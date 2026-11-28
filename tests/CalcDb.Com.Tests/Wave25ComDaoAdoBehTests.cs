@@ -110,13 +110,24 @@ public sealed unsafe class Wave25ComDaoAdoBehTests : IDisposable
         Ok(Method(rs, "Edit"));
         Ok(PutField(rs, "N", 999));
 
+        // r-cursor-1b/edit-pending-ops (#101..#114 Edit, #590..#599 AddNew)
         SelectRecordsetObject derived = Recover<SelectRecordsetObject>(Ok(Method(rs, "OpenRecordset")));
         Assert.Equal((short)1, Int16Value(Ok(Get(rs, "EditMode"))));
         Assert.Equal(999, Int32Value(Ok(FieldValue(rs, "N"))));
         Ok(Method(rs, "CancelUpdate"));
         Assert.Equal((short)0, Int16Value(Ok(Get(rs, "EditMode"))));
-
         Ok(Method(derived, "Close"));
+
+        Ok(Method(rs, "AddNew"));
+        Ok(PutField(rs, "ID", 99));
+        Ok(PutField(rs, "N", 888));
+        SelectRecordsetObject derivedAdd = Recover<SelectRecordsetObject>(Ok(Method(rs, "OpenRecordset")));
+        Assert.Equal((short)2, Int16Value(Ok(Get(rs, "EditMode"))));
+        Assert.Equal(888, Int32Value(Ok(FieldValue(rs, "N"))));
+        Ok(Method(rs, "CancelUpdate"));
+        Assert.Equal((short)0, Int16Value(Ok(Get(rs, "EditMode"))));
+        Ok(Method(derivedAdd, "Close"));
+
         Ok(Method(rs, "Close"));
     }
 
@@ -227,10 +238,50 @@ public sealed unsafe class Wave25ComDaoAdoBehTests : IDisposable
         Ok(Method(rsAll, "MoveNext"));
         Assert.False(BoolValue(Ok(Get(rsAll, "EOF"))));
         Assert.Equal(2, Int32Value(Ok(FieldValue(rsAll, "ID"))));
+        // All-deleted dynaset sets BOF && EOF and fails MoveFirst/MoveLast with DAO 3021 (r-cursor-1/pages-all-deleted #87, #95).
         Ok(Method(rsAll, "Delete"));
         Ok(Method(rsAll, "MoveNext"));
+        Assert.True(BoolValue(Ok(Get(rsAll, "BOF"))));
         Assert.True(BoolValue(Ok(Get(rsAll, "EOF"))));
+        AssertDaoError(Method(rsAll, "MoveFirst"), 3021, "DAO.Recordset", errorInfo: false);
+        AssertDaoError(Method(rsAll, "MoveLast"), 3021, "DAO.Recordset", errorInfo: false);
         Ok(Method(rsAll, "Close"));
+
+        // AbsolutePosition shifts by preceding deletes (r-cursor-1/pos-delete-ends #24..#75), FindNext skips deleted row,
+        // Move(0) on added row succeeds after Delete, and Move(-100) from EOF after Delete enters BeforeAndAfter.
+        DatabaseObject dbPos = CreateScratchDatabase();
+        Ok(Method(dbPos, "Execute", "CREATE TABLE P (ID LONG CONSTRAINT PK_P PRIMARY KEY, N LONG)"));
+        for (int id = 1; id <= 5; id++)
+        {
+            Ok(Method(dbPos, "Execute", $"INSERT INTO P (ID, N) VALUES ({id}, {id * 10})"));
+        }
+        SelectRecordsetObject rsPos = Recover<SelectRecordsetObject>(Ok(Method(dbPos, "OpenRecordset", "SELECT ID, N FROM P ORDER BY ID", 2)));
+        Ok(Method(rsPos, "Delete"));
+        Ok(Method(rsPos, "MoveNext"));
+        Assert.Equal(2, Int32Value(Ok(FieldValue(rsPos, "ID"))));
+        Assert.Equal(0, Int32Value(Ok(Get(rsPos, "AbsolutePosition"))));
+        Ok(Method(rsPos, "MoveLast"));
+        Assert.Equal(5, Int32Value(Ok(FieldValue(rsPos, "ID"))));
+        Assert.Equal(3, Int32Value(Ok(Get(rsPos, "AbsolutePosition"))));
+        Ok(Method(rsPos, "MoveFirst"));
+        Ok(Method(rsPos, "Delete")); // deletes ID=2
+        Ok(Method(rsPos, "FindNext", "ID > 2"));
+        Assert.False(BoolValue(Ok(Get(rsPos, "NoMatch"))));
+        Assert.Equal(3, Int32Value(Ok(FieldValue(rsPos, "ID"))));
+        Ok(Method(rsPos, "AddNew"));
+        Ok(PutField(rsPos, "ID", 6));
+        Ok(PutField(rsPos, "N", 60));
+        Ok(Method(rsPos, "Update"));
+        Ok(Method(rsPos, "MoveLast"));
+        Assert.Equal(6, Int32Value(Ok(FieldValue(rsPos, "ID"))));
+        Ok(Method(rsPos, "Move", 0));
+        Assert.Equal(6, Int32Value(Ok(FieldValue(rsPos, "ID"))));
+        Ok(Method(rsPos, "MoveNext")); // EOF
+        Ok(Method(rsPos, "Move", -100)); // EOF crossing BOF -> BeforeAndAfter
+        Assert.True(BoolValue(Ok(Get(rsPos, "BOF"))));
+        Assert.True(BoolValue(Ok(Get(rsPos, "EOF"))));
+        AssertNotModelled(Method(rsPos, "Move", 1), "NotModelled.BeforeAndAfterMove");
+        Ok(Method(rsPos, "Close"));
 
         // 2. Replays r-q2-cat-txn-lock/cat-v-requery-after-parameter-change (#3..#58).
         DatabaseObject dbParam = CreateScratchDatabase();
@@ -323,19 +374,39 @@ public sealed unsafe class Wave25ComDaoAdoBehTests : IDisposable
         Ok(Method(rsCon, "Update"));
         Ok(Method(rsCon, "Close"));
 
-        // 3. dbInconsistent (16): AddNew parent succeeds (#19..#22) AND AddNew child succeeds (#34..#37) with CID/CV written to C2!
+        // 3. dbInconsistent (16): AddNew parent (#19..#22) & child (#34..#37), partial failure preserves parent buffer for retry,
+        // and Delete rolls back child when parent fails 3200.
         DatabaseObject dbInc = OpenDao(Cursor1bMainAccdb, readOnly: false);
         SelectRecordsetObject rsInc = Recover<SelectRecordsetObject>(Ok(Method(dbInc, "OpenRecordset", joinSql, 2, 16)));
         Ok(Method(rsInc, "AddNew"));
         Ok(PutField(rsInc, "CID", 10));
         Ok(PutField(rsInc, "CV", "n"));
         Ok(Method(rsInc, "Update"));
+
+        // Two-frame AddNew partial failure (duplicate child PK CID=1 -> 3022) rolls back parent P2(4,40) & restores parent buffer for retry.
+        Ok(Method(rsInc, "AddNew"));
+        Ok(PutField(rsInc, "PID", 4));
+        Ok(PutField(rsInc, "PN", 40));
+        Ok(PutField(rsInc, "CID", 1)); // duplicate PK in C2
+        Ok(PutField(rsInc, "CV", "dup"));
+        AssertDaoError(Method(rsInc, "Update"), 3022, "DAO.Recordset", errorInfo: false);
+        Assert.Equal((short)2, Int16Value(Ok(Get(rsInc, "EditMode"))));
+        Assert.Equal(4, Int32Value(Ok(FieldValue(rsInc, "PID"))));
+        Assert.Equal(40, Int32Value(Ok(FieldValue(rsInc, "PN"))));
+        Ok(PutField(rsInc, "CID", 11));
+        Ok(Method(rsInc, "Update"));
+
+        // dbInconsistent Delete on P2(1) (which has two children C2 IDs 1 & 2) fails 3200 and rolls back child C2(1).
+        Ok(Method(rsInc, "MoveFirst"));
+        AssertDaoError(Method(rsInc, "Delete"), 3200, "DAO.Recordset", errorInfo: false);
         Ok(Method(rsInc, "Close"));
 
-        SelectRecordsetObject verifyChild = Recover<SelectRecordsetObject>(Ok(Method(dbInc, "OpenRecordset", "SELECT ID, V FROM C2 WHERE ID = 10", 4)));
-        Assert.False(BoolValue(Ok(Get(verifyChild, "EOF"))));
-        Assert.Equal("n", TextValue(Ok(FieldValue(verifyChild, "V"))));
+        SelectRecordsetObject verifyChild = Recover<SelectRecordsetObject>(Ok(Method(dbInc, "OpenRecordset", "SELECT ID, V FROM C2 WHERE ID IN (1, 10, 11) ORDER BY ID", 4)));
+        Assert.Equal([1, 10, 11], DrainIds(verifyChild));
         Ok(Method(verifyChild, "Close"));
+        SelectRecordsetObject verifyParent = Recover<SelectRecordsetObject>(Ok(Method(dbInc, "OpenRecordset", "SELECT ID FROM P2 WHERE ID = 4", 4)));
+        Assert.Equal([4], DrainIds(verifyParent));
+        Ok(Method(verifyParent, "Close"));
     }
 
     [Fact]

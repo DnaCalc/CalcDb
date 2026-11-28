@@ -878,13 +878,33 @@ internal static class AdoSchema
                 {
                     continue;
                 }
-                if (session.FindSavedQuery(entry.Name) is not { } sq || IsZeroParamView(session, sq))
+                if (session.FindSavedQuery(entry.Name) is not { } sq)
                 {
                     continue;
+                }
+                RenderedSql rendered = QuerySql.Render(sq);
+                if (rendered.Text is not { } sql)
+                {
+                    refusal = Failure.NotModelled(
+                        "NotModelled.AdoOpenSchemaProcedureSql",
+                        $"adSchemaProcedures for saved query '{entry.Name}' whose SQL did not render: {rendered.NotModelled}");
+                    return null;
                 }
                 short procType;
                 if (sq.Family is QueryFamily.Select or QueryFamily.Union)
                 {
+                    using BoundSelect? plan = BoundSelect.Prepare(sql, session.Sql, out SqlFailure? prepFailure);
+                    if (plan is null)
+                    {
+                        refusal = Failure.NotModelled(
+                            "NotModelled.AdoOpenSchemaProcedureSql",
+                            $"adSchemaProcedures for saved query '{entry.Name}' whose SQL did not bind: {prepFailure?.Message ?? "unknown"}");
+                        return null;
+                    }
+                    if (plan.Parameters.Count == 0)
+                    {
+                        continue;
+                    }
                     procType = 3; // DB_PT_FUNCTION (row-returning query: QParam, QMulti)
                 }
                 else if (sq.Family is QueryFamily.Update or QueryFamily.Delete or QueryFamily.Append or QueryFamily.MakeTable)
@@ -896,14 +916,6 @@ internal static class AdoSchema
                     refusal = Failure.NotModelled(
                         "NotModelled.AdoOpenSchemaProcedureFamily",
                         $"adSchemaProcedures for saved query '{entry.Name}' ({sq.Family}) is not recorded");
-                    return null;
-                }
-                RenderedSql rendered = QuerySql.Render(sq);
-                if (rendered.Text is not { } sql)
-                {
-                    refusal = Failure.NotModelled(
-                        "NotModelled.AdoOpenSchemaProcedureSql",
-                        $"adSchemaProcedures for saved query '{entry.Name}' whose SQL did not render: {rendered.NotModelled}");
                     return null;
                 }
                 items.Add((entry.Name, procType, sql, entry));
