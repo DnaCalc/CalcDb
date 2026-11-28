@@ -85,7 +85,7 @@ Every brief says "follow the standard brief of docs/work/landing-check.md" and a
   ByRef Move and Seek that r-q2-cursor-dao/byref-dao-move-seek records and qualified.md states; its reviewer and the
   organizer checked only what it admitted).
 - One of everything: extend the writer, reader or helper that exists; never add a second one.
-- You have `roslynskills` MCP (`roslyn_context`, `roslyn_search`, `roslyn_diag_snapshot`, `roslyn_nav_*`,
+- You have `roslynskills` MCP (`roslyn_context`, `roslyn_member`, `roslyn_search`, `roslyn_diag_snapshot`, `roslyn_nav_*`,
   `roslyn_edit_*`, `roslyn_run`) alongside fast NativeAOT `roscli` (auto-falling back to `roscli-slow`) and
   `rg`/`read_file` — choose whichever fits best. For C# navigation, callers/implementations, overlay code search, or
   `~110 ms` compile diagnostics, `roslynskills` MCP avoids shell startup, multi-turn `read_file` chains, and
