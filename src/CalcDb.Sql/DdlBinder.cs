@@ -1557,7 +1557,11 @@ public static class DdlBinder
         if (inUse)
         {
             // r-def-cursor-dao/err-drop-missing-index-column: 3211 is recorded for plain ALTER TABLE DROP COLUMN and before 3381.
-            if (stmt.Action is DropColumnsAlterAction && actionErr is null or { IsNotModelled: true } or { Number: 3381 })
+            // r-q54-excl-ddl-ix-cmd/excl-alter-add-drop-accdb (ALTER TABLE DROP COLUMN): ACE checks exclusive table access (3211).
+            // r-fix-wire-ado/str-schema-change-isolated #8 (ALTER TABLE S ADD COLUMN X TEXT(10) on held table):
+            // 3211 applies to valid modelled ADD COLUMN; unrecorded held-table ADD COLUMN types (TEXT(0), DOUBLE) stay NotModelled.DdlTableInUsePrecedence.
+            if ((stmt.Action is DropColumnsAlterAction && actionErr is null or { IsNotModelled: true } or { Number: 3381 })
+                || (stmt.Action is AddColumnsAlterAction && actionErr is null))
             {
                 return Fail(BindAce(3211, SqlMessages.TableInUse(stmt.TableName)), out failure);
             }
@@ -1709,6 +1713,9 @@ public static class DdlBinder
                         break;
                     case DdlTypeKind.DateTime2:
                         addField = new NewField(addCol.Name, NewFieldType.DateTime2, Required: addRequired, DefaultValue: addCol.DefaultExpression);
+                        break;
+                    case DdlTypeKind.Guid:
+                        addField = new NewField(addCol.Name, NewFieldType.Guid, Required: addRequired, DefaultValue: addCol.DefaultExpression);
                         break;
                     case DdlTypeKind.Decimal:
                     {

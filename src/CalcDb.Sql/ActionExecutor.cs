@@ -1562,7 +1562,8 @@ public static unsafe class ActionExecutor
             failure = SqlFailure.Ace(SqlPhase.Execute, 3464, SqlMessages.DataTypeMismatch);
             return false;
         }
-        if (vt is VarType.Empty or VarType.Error || ((ushort)vt & 0xF000) != 0)
+        if (vt is VarType.Empty or VarType.Error
+            || (((ushort)vt & 0xF000) != 0 && !(vt == (VarType.Array | VarType.UI1) && incoming.Pointer != 0 && column.TypeCode is NativeTypes.Binary or NativeTypes.Ole)))
         {
             failure = SqlFailure.Open(SqlPhase.Execute, "NotModelled.ActionConversion", $"value of VarType {vt} into column '{column.Name}'");
             return false;
@@ -1570,6 +1571,31 @@ public static unsafe class ActionExecutor
 
         switch (column.TypeCode)
         {
+            case NativeTypes.Binary:
+            case NativeTypes.Ole:
+            {
+                if (vt == (VarType.Array | VarType.UI1) && incoming.Pointer != 0)
+                {
+                    (int Lower, int Count)[] shape = SafeArrays.Shape(incoming.Pointer);
+                    if (shape.Length == 1)
+                    {
+                        // evidence/r-fix-wire-ado/create-sql-extra #20-#48: SQL INSERT of 0x<hex> writes binary bytes into
+                        // BINARY(N) (truncating 256 -> 255 at #32) and LONGBINARY (preserving full length at #40-#48).
+                        int count = shape[0].Count;
+                        int keep = column.TypeCode == NativeTypes.Binary && column.Length > 0 ? Math.Min(count, column.Length) : count;
+                        nint copy = SafeArrays.Create(VarType.UI1, (0, keep));
+                        if (keep > 0)
+                        {
+                            new ReadOnlySpan<byte>((byte*)SafeArrays.ElementPointer(incoming.Pointer, shape[0].Lower), keep)
+                                .CopyTo(new Span<byte>((byte*)SafeArrays.ElementPointer(copy, 0), keep));
+                        }
+                        converted = new NativeVariant { Vt = (ushort)(VarType.Array | VarType.UI1), Pointer = copy };
+                        return true;
+                    }
+                }
+                failure = SqlFailure.Open(SqlPhase.Execute, "NotModelled.ActionConversion", $"value of VarType {vt} into {(column.TypeCode == NativeTypes.Binary ? "BINARY" : "LONGBINARY")} column '{column.Name}'");
+                return false;
+            }
             case NativeTypes.Byte:
             {
                 ScalarOutcome whole = ScalarKernel.Apply(ScalarDescriptor.Unary(ScalarOperation.CLng, 0, OperandContract.Expression), incoming, context);
@@ -1666,7 +1692,8 @@ public static unsafe class ActionExecutor
                     converted = r.Value;
                     return true;
                 }
-                failure = MapConversionKernelFailure(r, column, overflowIs3464: false, overflowIs6: false);
+                // evidence/r-q-fmt-sort/money-ties-accdb #74: 922337203685477.58075 into Currency fails 3464.
+                failure = MapConversionKernelFailure(r, column, overflowIs3464: true, overflowIs6: false);
                 return false;
             }
             case NativeTypes.DateTime:

@@ -180,9 +180,15 @@ public static unsafe class AssignmentConversion
         {
             return new ConversionResult(NativeValue.Null);
         }
-        if (column.Length <= 0 || count > column.Length)
+        if (column.Length <= 0)
         {
             return Open(MutationOpen.ConversionNotRecorded);
+        }
+        // evidence/r-q-fmt-sort/binary-bytes-accdb #82 and evidence/r-fix-wire-ado/ado-write-values-text-binary #948:
+        // writing more bytes than BINARY(N) holds fails 3163 ("The field is too small...") from DAO/Field, matching Text.
+        if (count > column.Length)
+        {
+            return new ConversionResult(default, new MutationError(MutationError.FieldTooSmall, MutationErrorSource.Field));
         }
         ReadOnlySpan<byte> src = new(SafeArrays.ElementPointer(incoming.Pointer, shape[0].Lower), count);
         byte[] bytes;

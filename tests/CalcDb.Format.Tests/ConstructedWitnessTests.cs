@@ -291,4 +291,48 @@ public sealed class ConstructedWitnessTests
         Assert.Null(TableDefSegmentView.Open(9, p => pages.TryGetValue(p, out byte[]? b) ? b : null, D, 8, out string? missing));
         Assert.Contains("missing", missing, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void Multi_page_TableDefEncoder_EncodePages_round_trips_254_columns()
+    {
+        // evidence/r-q-fmt-sort/wide-accdb (#7), evidence/r-fmt-1-accdb-wide (pages 42->46->45):
+        // a 254-column TableDef spans multiple pages with page 0 free=0 and final continuation free computed from trailing slice.
+        var columns = new List<ColumnSpec>(254);
+        for (int i = 0; i < 254; i++)
+        {
+            columns.Add(new ColumnSpec($"C{i:D3}", NativeTypes.Long, (ushort)i, 0, (ushort)i, 0, 1, 0, (ushort)(i * 4), 4));
+        }
+        var spec = new TableDefSpec(
+            0x4E,
+            0,
+            0,
+            254,
+            0,
+            RowLocator.Decode(Convert.FromHexString("00010000")),
+            RowLocator.Decode(Convert.FromHexString("00020000")),
+            columns,
+            [],
+            [],
+            []);
+        int streamLen = TableDefEncoder.EncodedLength(spec, D);
+        int pageCount = TableDefEncoder.RequiredPageCount(streamLen, D);
+        Assert.True(pageCount >= 2);
+        byte[][] bufs = Enumerable.Range(0, pageCount).Select(_ => new byte[D.PageSize]).ToArray();
+        uint[] pageNums = Enumerable.Range(10, pageCount).Select(p => (uint)p).ToArray();
+
+        int writtenLen = TableDefEncoder.EncodePages(bufs, pageNums, spec, D);
+        Assert.Equal(streamLen, writtenLen);
+        Assert.Equal(0, System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(bufs[0].AsSpan(2)));
+        Assert.Equal(pageNums[1], System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(bufs[0].AsSpan(4)));
+        Assert.Equal(0u, System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(bufs[^1].AsSpan(4)));
+
+        var pageMap = pageNums.Zip(bufs).ToDictionary(x => x.First, x => x.Second);
+        TableDefSegmentView view = TableDefSegmentView.Open(pageNums[0], p => pageMap.TryGetValue(p, out byte[]? b) ? b : null, D, pageCount, out string? viewErr)!;
+        Assert.Null(viewErr);
+        TableDefinition? decoded = TableDefDecoder.Decode(view, pageNums[0], D, out string? decErr);
+        Assert.Null(decErr);
+        Assert.NotNull(decoded);
+        Assert.Equal(254, decoded!.Columns.Count);
+        Assert.Equal("C253", decoded.Columns[253].Name);
+    }
 }

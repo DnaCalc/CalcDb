@@ -80,4 +80,27 @@ public sealed class LikePatternTests
         Assert.False(LikePattern.Compile("?*").IsStarOnly);
         Assert.False(LikePattern.Compile("a*").IsStarOnly);
     }
+
+    [Theory]
+    [InlineData("a%", "a", true)]
+    [InlineData("a%", "ab", true)]
+    [InlineData("a%", "b", false)]
+    [InlineData("a*", "ab", false)]
+    [InlineData("a*", "a*", true)]
+    [InlineData("a_", "ab", true)]
+    [InlineData("a_", "a", false)]
+    [InlineData("a?", "ab", false)]
+    [InlineData("a?", "a?", true)]
+    [InlineData("a#", "a5", false)]
+    [InlineData("a#", "a#", true)]
+    [InlineData("[a-c]%", "bxx", true)]
+    public void Ansi92_like_mode_uses_percent_and_underscore_and_treats_jet_wildcards_as_literals(string pattern, string subject, bool expected)
+    {
+        // evidence/r-sort-3b/lg-ado-like calls #20, #24, #28, #32:
+        // ANSI-92 mode uses '%' and '_' for wildcards while keeping '[a-c]' character classes and treating '*', '?', '#' literally.
+        bool? matched = LikePattern.Compile(pattern, ansi92Like: true).Match(subject, ExpressionHarness.Context, out NotModelledCase open, out bool fault);
+        Assert.Equal(NotModelledCase.None, open);
+        Assert.False(fault);
+        Assert.Equal(expected, matched);
+    }
 }

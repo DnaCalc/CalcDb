@@ -540,6 +540,8 @@ public sealed class BoundSelect : IDisposable
 
     public string Source => _syntax.Source;
 
+    internal SelectSyntax Syntax => _syntax;
+
     public ExpressionContext Context { get; }
 
     public IReadOnlyList<SourceSlot> Sources => SourceList;
@@ -784,22 +786,25 @@ public sealed class BoundSelect : IDisposable
         return false;
     }
 
+    /// <summary>Whether <c>LIKE</c> inside this bound statement uses ANSI-92 wildcards (<c>%</c>, <c>_</c>).</summary>
+    public bool Ansi92Like => Context.Ansi92Like;
+
     /// <summary>Whether the statement carried trailing <c>WITH OWNERACCESS OPTION</c>.</summary>
     internal bool WithOwnerAccess => _syntax.WithOwnerAccess;
 
     /// <summary>Parse and bind a statement.</summary>
-    public static BoundSelect? Prepare(string sql, ISqlDatabase database, out SqlFailure? failure)
+    public static BoundSelect? Prepare(string sql, ISqlDatabase database, out SqlFailure? failure, bool ansi92Like = false)
     {
         SelectSyntax? syntax = SqlParser.Parse(sql, out failure);
-        return syntax is null ? null : Bind(syntax, database, out failure);
+        return syntax is null ? null : Bind(syntax, database, out failure, ansi92Like);
     }
 
     /// <summary>
     /// Bind a parsed statement; it takes the syntax over (disposed with the binding, or at once on failure). The
     /// declarations bind first (II-11 §2), then the arms, each in its own scope, then a union's output shape (§15).
     /// </summary>
-    public static BoundSelect? Bind(SelectSyntax syntax, ISqlDatabase database, out SqlFailure? failure) =>
-        Bind(syntax, database, ownsSyntax: true, parameters: [], out failure);
+    public static BoundSelect? Bind(SelectSyntax syntax, ISqlDatabase database, out SqlFailure? failure, bool ansi92Like = false) =>
+        Bind(syntax, database, ownsSyntax: true, parameters: [], out failure, ansi92Like: ansi92Like);
 
     internal static BoundSelect? BindWithParameters(
         SelectSyntax syntax,
@@ -807,8 +812,9 @@ public sealed class BoundSelect : IDisposable
         List<QueryParameter> parameters,
         out SqlFailure? failure,
         bool allowRepeatedSingleSourceColumn = false,
-        bool allowDuplicateOutputNames = false) =>
-        Bind(syntax, database, ownsSyntax: false, parameters, out failure, allowRepeatedSingleSourceColumn, allowDuplicateOutputNames: allowDuplicateOutputNames);
+        bool allowDuplicateOutputNames = false,
+        bool ansi92Like = false) =>
+        Bind(syntax, database, ownsSyntax: false, parameters, out failure, allowRepeatedSingleSourceColumn, allowDuplicateOutputNames: allowDuplicateOutputNames, ansi92Like: ansi92Like);
 
     internal static BoundSelect? BindSubquery(
         SelectSyntax syntax,
@@ -827,9 +833,12 @@ public sealed class BoundSelect : IDisposable
         bool allowRepeatedSingleSourceColumn = false,
         OuterScopeChain? outerChain = null,
         bool allowDuplicateOutputNames = false,
-        bool allowViewExpansion = true)
+        bool allowViewExpansion = true,
+        HashSet<string>? expandingViews = null,
+        bool ansi92Like = false)
     {
-        var bound = new BoundSelect(syntax, database.Context, parameters, ownsSyntax);
+        ExpressionContext context = ansi92Like ? database.Context.WithAnsi92Like(true) : database.Context;
+        var bound = new BoundSelect(syntax, context, parameters, ownsSyntax);
         failure = bound.Declare(syntax.Parameters);
         if (failure is null && ownsSyntax && CountSelects(syntax) > 50)
         {
@@ -843,7 +852,7 @@ public sealed class BoundSelect : IDisposable
         }
         else if (failure is null)
         {
-            failure = new Binder(bound, syntax, database, allowRepeatedSingleSourceColumn, outerChain, allowDuplicateOutputNames, allowViewExpansion).Run();
+            failure = new Binder(bound, syntax, database, allowRepeatedSingleSourceColumn, outerChain, allowDuplicateOutputNames, allowViewExpansion, expandingViews).Run();
         }
         if (failure is not null)
         {
@@ -1789,9 +1798,9 @@ public sealed class BoundSelect : IDisposable
         return sb.ToString();
     }
 
-    private sealed class Binder(BoundSelect bound, SelectSyntax syntax, ISqlDatabase database, bool allowRepeatedSingleSourceColumn = false, OuterScopeChain? outerChain = null, bool allowDuplicateOutputNames = false, bool allowViewExpansion = true)
+    private sealed class Binder(BoundSelect bound, SelectSyntax syntax, ISqlDatabase database, bool allowRepeatedSingleSourceColumn = false, OuterScopeChain? outerChain = null, bool allowDuplicateOutputNames = false, bool allowViewExpansion = true, HashSet<string>? expandingViews = null)
     {
-        private readonly ExpressionContext _context = database.Context;
+        private readonly ExpressionContext _context = bound.Context;
         private SourceScope _scope = null!;
 
         private static SqlFailure Open(string name, string detail) => SqlFailure.Open(SqlPhase.Bind, name, detail);
@@ -2160,26 +2169,49 @@ public sealed class BoundSelect : IDisposable
                         {
                             if (allowViewExpansion && database.SavedSelectSql(named.Name) is { } viewSql)
                             {
-                                SelectSyntax? viewSyntax = SqlParser.Parse(viewSql, out _);
-                                if (viewSyntax is not null && !viewSyntax.WithOwnerAccess)
+                                // r-cat-1/nested-querydef, r-cat-1b/rename-query-dependent-query: allow multi-hop saved query
+                                // expansion with cycle protection and propagate parse/bind errors (e.g. 3078 / 3061) instead of
+                                // collapsing them into NotModelled.QuerySource.
+                                HashSet<string> activeViews = expandingViews ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                                if (!activeViews.Add(named.Name))
                                 {
-                                    BoundSelect? viewInner = Bind(viewSyntax, database, ownsSyntax: true, parameters: [], out SqlFailure? viewBindFail, allowViewExpansion: false);
-                                    if (viewBindFail is null && viewInner is not null && viewInner.ParameterList.Count == 0)
+                                    return Open("NotModelled.QuerySource", $"recursive saved query cycle through '{named.Name}'");
+                                }
+                                try
+                                {
+                                    SelectSyntax? viewSyntax = SqlParser.Parse(viewSql, out SqlFailure? viewParseFailure);
+                                    if (viewSyntax is null)
                                     {
-                                        int viewIndex = bound.SourceList.Count;
-                                        bound.SourceList.Add(new SourceSlot(viewIndex, named.ScopeName, viewInner));
-                                        node = new TableNode(viewIndex);
-                                        return null;
+                                        return viewParseFailure!;
                                     }
-                                    viewInner?.Dispose();
-                                    if (viewInner is null)
+                                    if (!viewSyntax.WithOwnerAccess)
+                                    {
+                                        BoundSelect? viewInner = Bind(viewSyntax, database, ownsSyntax: true, parameters: [], out SqlFailure? viewBindFail, allowViewExpansion: true, expandingViews: activeViews, ansi92Like: _context.Ansi92Like);
+                                        if (viewBindFail is null && viewInner is not null && viewInner.ParameterList.Count == 0)
+                                        {
+                                            int viewIndex = bound.SourceList.Count;
+                                            bound.SourceList.Add(new SourceSlot(viewIndex, named.ScopeName, viewInner));
+                                            node = new TableNode(viewIndex);
+                                            return null;
+                                        }
+                                        viewInner?.Dispose();
+                                        if (viewInner is null)
+                                        {
+                                            viewSyntax.Dispose();
+                                        }
+                                        if (viewBindFail is not null)
+                                        {
+                                            return viewBindFail;
+                                        }
+                                    }
+                                    else
                                     {
                                         viewSyntax.Dispose();
                                     }
                                 }
-                                else
+                                finally
                                 {
-                                    viewSyntax?.Dispose();
+                                    activeViews.Remove(named.Name);
                                 }
                             }
                             return Open("NotModelled.QuerySource", $"saved query {named.Name} as a source (W-07/saved-definition reads it)");
@@ -2379,7 +2411,10 @@ public sealed class BoundSelect : IDisposable
                 if (root.Right is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text, Text: { Length: > 0 } pat })
                 {
                     char c0 = pat[0];
-                    SingleTableWhereKind kind = c0 is not ('*' or '?' or '#' or '[' or '!')
+                    bool leadingWildcard = _context.Ansi92Like
+                        ? c0 is '%' or '_' or '[' or '!'
+                        : c0 is '*' or '?' or '#' or '[' or '!';
+                    SingleTableWhereKind kind = !leadingWildcard
                         ? SingleTableWhereKind.ColumnRange
                         : SingleTableWhereKind.LeadingWildcardLike;
                     bound.SetSingleWhereOrder(new SingleTableWhereOrder(kind, likeCol));

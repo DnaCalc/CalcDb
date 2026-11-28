@@ -42,7 +42,7 @@ public static unsafe partial class ScalarKernel
                     return refused;
                 }
                 ReadOnlySpan<char> units = Tag(p) == VarType.Bstr ? Bstrs.Chars(p->Pointer) : Bstrs.Chars(text.Pointer);
-                return Match(d, a, LikePattern.Compile(units), context);
+                return Match(d, a, LikePattern.Compile(units, context.Ansi92Like), context);
             }
             finally
             {
