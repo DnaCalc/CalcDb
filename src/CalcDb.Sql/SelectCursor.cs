@@ -120,6 +120,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     private readonly string? _populationOpenName;
     private readonly string? _populationOpenDetail;
     private SqlFailure? _stickyFetchFailure;
+    private SqlFailure? _lastPausedWhereFailure;
     private bool _moved;
     private bool _reachedEnd;
     private int _group = -1;
@@ -155,15 +156,23 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         bool forwardOnly = kind == ResultKind.ForwardOnly;
         _producer = prepared.Rows is { } rows ? new ListSource(rows)
             : prepared.StreamIndex is { } nav ? new FilteredIndexScan(this, nav)
-            : new FilteredScan(this);
-        _store = new OccurrenceStore<ResultRow>(_producer, firstMoveChunk: forwardOnly ? 1 : 500);
+            : new FilteredScan(this, prepared.StreamCandidates);
+        _store = new OccurrenceStore<ResultRow>(_producer, firstMoveChunk: forwardOnly ? 1 : 500, isPaused: () => (_producer as IPendingWhereSource)?.HasPausedFailure ?? false);
+        if (_store.ObservedCount == 0 && _producer is IPendingWhereSource initPending && initPending.TryTakeFailureForIndex(0, out SqlFailure? initFail))
+        {
+            RecordFetchFailure(initFail!);
+        }
         if (_populationMode == PopulationMode.CompleteAtOpen)
         {
             // CUR-POP: only recorded complete-at-open shapes (ORDER BY snapshot, GROUP BY ... ORDER BY without HAVING,
             // two-table LEFT JOIN ... ORDER BY without WHERE, two-arm distinct UNION without ORDER BY) populate whole at open.
             _store.ProduceAll();
+            if (_producer is IPendingWhereSource allPending && allPending.TryTakeFailureForAny(out SqlFailure? openAllFail))
+            {
+                RecordFetchFailure(openAllFail!);
+            }
         }
-        _reachedEnd = _store.Complete && _stickyFetchFailure is null;
+        _reachedEnd = _store.Complete && _stickyFetchFailure is null && !((_producer as IPendingWhereSource)?.HasPausedFailure ?? false);
         _position = new PositionState<int>(_store, forwardOnly);
     }
 
@@ -197,11 +206,18 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     /// </summary>
     public bool TryRecordCount(out long count, out string? openName, out string? openDetail)
     {
-        if (_stickyFetchFailure is { } fetch)
+        if ((_stickyFetchFailure ?? FetchFailure ?? _lastPausedWhereFailure) is { } fetch)
         {
             count = 0;
             openName = "NotModelled.QueryRecordCount.FetchFailure";
             openDetail = "RecordCount after a fetch failure during streaming is not modelled: " + fetch.Message;
+            return false;
+        }
+        if (!_reachedEnd && (_producer as IPendingWhereSource)?.HasPausedFailure == true)
+        {
+            count = 0;
+            openName = "NotModelled.QueryRecordCount.FetchFailure";
+            openDetail = "RecordCount before EOF across a WHERE fetch failure is not modelled";
             return false;
         }
         switch (_populationMode)
@@ -434,7 +450,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         }
         FetchFailure = null;
         _moved = true;
-        return _position.MoveFirst();
+        PositionTag savedTag = _position.Tag;
+        int? savedCurrent = _position.Current;
+        MoveOutcome outcome = _position.MoveFirst();
+        return FinishMove(outcome, savedTag, savedCurrent, checkAnyFailure: false, trackEnd: false);
     }
 
     public MoveOutcome MoveLast()
@@ -446,12 +465,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         }
         FetchFailure = null;
         _moved = true;
+        PositionTag savedTag = _position.Tag;
+        int? savedCurrent = _position.Current;
         MoveOutcome outcome = _position.MoveLast();
-        if (outcome == MoveOutcome.Moved && FetchFailure is null)
-        {
-            _reachedEnd = true;
-        }
-        return outcome;
+        return FinishMove(outcome, savedTag, savedCurrent, checkAnyFailure: true, trackEnd: outcome == MoveOutcome.Moved);
     }
 
     public MoveOutcome MoveNext()
@@ -463,12 +480,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         }
         FetchFailure = null;
         _moved = true;
+        PositionTag savedTag = _position.Tag;
+        int? savedCurrent = _position.Current;
         MoveOutcome outcome = _position.MoveNext();
-        if (_position.Eof && FetchFailure is null)
-        {
-            _reachedEnd = true;
-        }
-        return outcome;
+        return FinishMove(outcome, savedTag, savedCurrent, checkAnyFailure: false, trackEnd: _position.Eof);
     }
 
     public MoveOutcome MovePrevious()
@@ -492,8 +507,39 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         }
         FetchFailure = null;
         _moved = true;
+        PositionTag savedTag = _position.Tag;
+        int? savedCurrent = _position.Current;
         MoveOutcome outcome = _position.Move(rows);
-        if (_position.Eof && FetchFailure is null)
+        return FinishMove(outcome, savedTag, savedCurrent, checkAnyFailure: false, trackEnd: _position.Eof);
+    }
+
+    private MoveOutcome FinishMove(MoveOutcome outcome, PositionTag savedTag, int? savedCurrent, bool checkAnyFailure, bool trackEnd)
+    {
+        if (_producer is IPendingWhereSource pending)
+        {
+            SqlFailure? fail = null;
+            bool hit = checkAnyFailure
+                ? pending.TryTakeFailureForAny(out fail)
+                : (outcome is not (MoveOutcome.Moved or MoveOutcome.ReachedBoundary) || (_position.Eof && outcome != MoveOutcome.Moved))
+                  && pending.TryTakeFailureForIndex(_store.ObservedCount, out fail);
+            if (hit)
+            {
+                if (fail!.IsNotModelled)
+                {
+                    RecordFetchFailure(fail);
+                }
+                else
+                {
+                    // evidence/r-q2-expr-sql/demand-ado-events-failing-row #28[1].3-#28[3]:
+                    // a failing WHERE row surfaces on MoveNext into that row, holds cursor prior to EOF, and advances past it on the next MoveNext.
+                    FetchFailure = fail;
+                    _lastPausedWhereFailure ??= fail;
+                }
+                _position.Return(savedTag, savedCurrent);
+                return MoveOutcome.NotSupported;
+            }
+        }
+        if (trackEnd && FetchFailure is null)
         {
             _reachedEnd = true;
         }
@@ -802,7 +848,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 failure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.Storage", storage ?? "the table cannot be read");
                 return false;
             }
-            reader.QueryTextRoundTrip = true;
+            // r-q2-wire/feff-compare-copy #22: WHERE reads raw stored Text without QueryTextRoundTrip.
+            reader.QueryTextRoundTrip = false;
             using (reader)
             {
                 var row = new ExistsRow(reader, parameters, outerValues ?? [], plan, database);
@@ -1163,6 +1210,9 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
 
         /// <summary>An opened index navigator for a streamed single-table unordered dynaset (CUR-POP / PAR-ORDER).</summary>
         public IndexNavigator? StreamIndex { get; init; }
+
+        /// <summary>Storage-ordered candidate <see cref="RowId"/>s narrowed by an indexed AND-conjunct range.</summary>
+        public RowId[]? StreamCandidates { get; init; }
     }
 
     /// <summary>
@@ -1175,35 +1225,119 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             row >= 0 && row < run.Length && run[row] is int r and >= 0 && differs[r][column] ? reasons[r] : null;
     }
 
-    /// <summary>The streamed rows: the storage scan through the WHERE (no allocation per row beyond the store's list).</summary>
-    private sealed class FilteredScan(SelectCursor owner) : IOrderedSource<ResultRow>
+    private interface IPendingWhereSource
     {
+        bool HasPausedFailure { get; }
+        bool TryTakeFailureForIndex(int targetIndex, out SqlFailure? failure);
+        bool TryTakeFailureForAny(out SqlFailure? failure);
+    }
+
+    private static RowTest TestWhereRaw(RowReader reader, BoundExpression where, SelectCursor owner)
+    {
+        reader.QueryTextRoundTrip = false;
+        try
+        {
+            return where.Test(owner);
+        }
+        finally
+        {
+            reader.QueryTextRoundTrip = true;
+        }
+    }
+
+    /// <summary>The streamed rows: the storage scan (or narrowed storage-ordered candidate rows) through the WHERE.</summary>
+    private sealed class FilteredScan(SelectCursor owner, RowId[]? candidates = null) : IOrderedSource<ResultRow>, IPendingWhereSource
+    {
+        private RowId? _lastScanned;
+        private int _candidatePos;
+        private int _emittedCount;
+        private int _pendingIndex = -1;
+        private SqlFailure? _pendingFailure;
+
+        public bool HasPausedFailure => _pendingFailure is not null;
+
+        public bool TryTakeFailureForIndex(int targetIndex, out SqlFailure? failure)
+        {
+            if (_pendingFailure is { } f && targetIndex >= _pendingIndex)
+            {
+                failure = f;
+                _pendingFailure = null;
+                _pendingIndex = -1;
+                return true;
+            }
+            failure = null;
+            return false;
+        }
+
+        public bool TryTakeFailureForAny(out SqlFailure? failure)
+        {
+            if (_pendingFailure is { } f)
+            {
+                failure = f;
+                _pendingFailure = null;
+                _pendingIndex = -1;
+                return true;
+            }
+            failure = null;
+            return false;
+        }
+
         public ResultRow? Next(ResultRow? after)
         {
+            if (_pendingFailure is not null)
+            {
+                return null;
+            }
             RowReader reader = owner._readers[0]!;
             BoundExpression? where = owner._plan.Where;
-            for (RowId? root = reader.Scan.Next(after?.Root); root is { } r; root = reader.Scan.Next(r))
+            if (candidates is not null)
             {
+                while (_candidatePos < candidates.Length)
+                {
+                    RowId r = candidates[_candidatePos++];
+                    reader.Position(r);
+                    if (where is null)
+                    {
+                        _emittedCount++;
+                        return new ResultRow(r, -1, -1);
+                    }
+                    switch (TestWhereRaw(reader, where, owner))
+                    {
+                        case RowTest.Match:
+                            _emittedCount++;
+                            return new ResultRow(r, -1, -1);
+                        case RowTest.Failed:
+                            SqlFailure fail = owner._isSubquery || where.LastFailureWasSubqueryOrDomain
+                                ? SqlFailure.Of(where.LastFailure!, SqlPhase.Open, owner._plan.Source, 0, owner._plan.Source.Length)
+                                : SqlFailure.Of(where.LastFailure!, SqlPhase.Fetch, owner._plan.Source, 0, owner._plan.Source.Length);
+                            _pendingFailure = fail;
+                            _pendingIndex = _emittedCount;
+                            return null;
+                    }
+                }
+                return null;
+            }
+            RowId? cursor = _lastScanned ?? after?.Root;
+            for (RowId? root = reader.Scan.Next(cursor); root is { } r; root = reader.Scan.Next(r))
+            {
+                _lastScanned = r;
                 reader.Position(r);
                 if (where is null)
                 {
+                    _emittedCount++;
                     return new ResultRow(r, -1, -1);
                 }
-                switch (where.Test(owner))
+                switch (TestWhereRaw(reader, where, owner))
                 {
                     case RowTest.Match:
+                        _emittedCount++;
                         return new ResultRow(r, -1, -1);
                     case RowTest.Failed:
-                        if (owner._isSubquery || where.LastFailureWasSubqueryOrDomain)
-                        {
-                            owner.RecordFetchFailure(SqlFailure.Of(where.LastFailure!, SqlPhase.Open, owner._plan.Source, 0, owner._plan.Source.Length));
-                        }
-                        else
-                        {
-                            // EXPR-STAGE: a failing WHERE term makes MoveNext fail at the bad row; where the cursor then
-                            // stands and how population continues are not identified.
-                            owner.RecordFetchFailure(SqlFailure.Open(SqlPhase.Fetch, "NotModelled.WhereRowFailure", where.LastFailure!.ToString()));
-                        }
+                        SqlFailure fail = owner._isSubquery || where.LastFailureWasSubqueryOrDomain
+                            ? SqlFailure.Of(where.LastFailure!, SqlPhase.Open, owner._plan.Source, 0, owner._plan.Source.Length)
+                            : SqlFailure.Of(where.LastFailure!, SqlPhase.Fetch, owner._plan.Source, 0, owner._plan.Source.Length);
+                        _pendingFailure = fail;
+                        _pendingIndex = _emittedCount;
                         return null;
                 }
             }
@@ -1218,37 +1352,70 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     }
 
     /// <summary>The streamed rows of an unordered single-table dynaset walked through an index (with optional WHERE).</summary>
-    private sealed class FilteredIndexScan(SelectCursor owner, IndexNavigator navigator) : IOrderedSource<ResultRow>
+    private sealed class FilteredIndexScan(SelectCursor owner, IndexNavigator navigator) : IOrderedSource<ResultRow>, IPendingWhereSource
     {
         private IndexPosition? _last;
+        private int _emittedCount;
+        private int _pendingIndex = -1;
+        private SqlFailure? _pendingFailure;
+
+        public bool HasPausedFailure => _pendingFailure is not null;
+
+        public bool TryTakeFailureForIndex(int targetIndex, out SqlFailure? failure)
+        {
+            if (_pendingFailure is { } f && targetIndex >= _pendingIndex)
+            {
+                failure = f;
+                _pendingFailure = null;
+                _pendingIndex = -1;
+                return true;
+            }
+            failure = null;
+            return false;
+        }
+
+        public bool TryTakeFailureForAny(out SqlFailure? failure)
+        {
+            if (_pendingFailure is { } f)
+            {
+                failure = f;
+                _pendingFailure = null;
+                _pendingIndex = -1;
+                return true;
+            }
+            failure = null;
+            return false;
+        }
 
         public ResultRow? Next(ResultRow? after)
         {
+            if (_pendingFailure is not null)
+            {
+                return null;
+            }
             RowReader reader = owner._readers[0]!;
             BoundExpression? where = owner._plan.Where;
-            IndexPosition? pos = after is null ? navigator.First() : _last is { } prev ? navigator.Next(prev) : null;
+            IndexPosition? pos = _last is { } prev ? navigator.Next(prev) : navigator.First();
             for (; pos is { } p; pos = navigator.Next(p))
             {
+                _last = p;
                 reader.Position(p.Row);
                 if (where is null)
                 {
-                    _last = p;
+                    _emittedCount++;
                     return new ResultRow(p.Row, -1, -1);
                 }
-                switch (where.Test(owner))
+                switch (TestWhereRaw(reader, where, owner))
                 {
                     case RowTest.Match:
-                        _last = p;
+                        _emittedCount++;
                         return new ResultRow(p.Row, -1, -1);
                     case RowTest.Failed:
-                        if (owner._isSubquery || where.LastFailureWasSubqueryOrDomain)
-                        {
-                            owner.RecordFetchFailure(SqlFailure.Of(where.LastFailure!, SqlPhase.Open, owner._plan.Source, 0, owner._plan.Source.Length));
-                        }
-                        else
-                        {
-                            owner.RecordFetchFailure(SqlFailure.Open(SqlPhase.Fetch, "NotModelled.WhereRowFailure", where.LastFailure!.ToString()));
-                        }
+                        SqlFailure fail = owner._isSubquery || where.LastFailureWasSubqueryOrDomain
+                            ? SqlFailure.Of(where.LastFailure!, SqlPhase.Open, owner._plan.Source, 0, owner._plan.Source.Length)
+                            : SqlFailure.Of(where.LastFailure!, SqlPhase.Fetch, owner._plan.Source, 0, owner._plan.Source.Length);
+                        _pendingFailure = fail;
+                        _pendingIndex = _emittedCount;
                         return null;
                 }
             }
@@ -1482,6 +1649,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 && plan.Top is null;
             List<ResultRow>? rows = null;
             IndexNavigator? streamIndex = null;
+            RowId[]? streamCandidates = null;
             Ambiguity? ambiguity = null;
             if (!streams)
             {
@@ -1529,6 +1697,34 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     return null;
                 }
             }
+            else if (kind == ResultKind.Snapshot
+                && !derived
+                && plan.Where is not null)
+            {
+                if (TryFloatIndexRangeRows(out List<ResultRow>? floatRows, out failure))
+                {
+                    if (floatRows is not null && plan.Order.Count == 0)
+                    {
+                        floatRows.Sort(static (a, b) => a.Root.Page != b.Root.Page ? a.Root.Page.CompareTo(b.Root.Page) : a.Root.Row.CompareTo(b.Root.Row));
+                        for (int i = 0; i < floatRows.Count; i++)
+                        {
+                            floatRows[i] = floatRows[i] with { Index = i };
+                        }
+                    }
+                    rows = floatRows;
+                }
+                else if (failure is not null)
+                {
+                    return null;
+                }
+                else if (TryIntegerIndexConjunctCandidates(out streamCandidates, out failure))
+                {
+                    if (failure is not null)
+                    {
+                        return null;
+                    }
+                }
+            }
             ClearSlots(_keys);
             (PopulationMode popMode, string? popOpenName, string? popOpenDetail) = ClassifyPopulation(plan, kind, hasSubquery);
             return new Prepared
@@ -1537,7 +1733,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 Constants = _constants, Types = _types, TypeOpen = open, ReadFailures = reads, Rows = rows, Slots = _slots, SlotWidth = _slotWidth,
                 DerivedSlots = _derivedSlots, DerivedWidth = _derivedWidth, Tuples = _tuples, Parameters = parameters, OuterValues = outerValues,
                 SubqueryCells = _subqueryCells, IsSubquery = isSubquery, Ambiguity = ambiguity,
-                PopulationMode = popMode, PopulationOpenName = popOpenName, PopulationOpenDetail = popOpenDetail, StreamIndex = streamIndex,
+                PopulationMode = popMode, PopulationOpenName = popOpenName, PopulationOpenDetail = popOpenDetail,
+                StreamIndex = streamIndex, StreamCandidates = streamCandidates,
             };
         }
 
@@ -1885,6 +2082,19 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     if (nav is null)
                     {
                         return GuardAtMostOneRow("NotModelled.DynasetOrder", "the row order of an unordered dynaset (index unavailable)", out probedRows, out failure);
+                    }
+                    if (whereOrder.Column.TypeCode is NativeTypes.Double or NativeTypes.Single
+                        && TryFloatIndexRangeRows(out List<ResultRow>? floatRows, out failure))
+                    {
+                        if (failure is not null)
+                        {
+                            return false;
+                        }
+                        if (floatRows is not null)
+                        {
+                            probedRows = floatRows;
+                            return true;
+                        }
                     }
                     streamIndex = nav;
                     return true;
@@ -2312,6 +2522,34 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 }
                 return roots;
             }
+            if (TryFloatIndexRangeRows(out List<ResultRow>? floatIndexRows, out failure))
+            {
+                return floatIndexRows;
+            }
+            if (failure is not null)
+            {
+                return null;
+            }
+            if (TryIntegerIndexConjunctCandidates(out RowId[]? intCandidates, out failure))
+            {
+                foreach (RowId r in intCandidates!)
+                {
+                    var row = new ResultRow(r, -1, roots.Count);
+                    if (Where(row, out failure) is not bool keep)
+                    {
+                        return null;
+                    }
+                    if (keep)
+                    {
+                        roots.Add(row);
+                    }
+                }
+                return roots;
+            }
+            if (failure is not null)
+            {
+                return null;
+            }
             RowReader reader = readers[0]!;
             for (RowId? root = reader.Scan.Next(null); root is { } r; root = reader.Scan.Next(r))
             {
@@ -2333,6 +2571,458 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             return roots;
         }
 
+        private static readonly byte[] NonNullAscendingPrefix = [0x7F];
+
+        /// <summary>
+        /// When a single-table SELECT filters by a floating-point (<c>Double</c>/<c>Single</c>) column range against a numeric
+        /// literal and the table has an ascending single-column non-IgnoreNulls index on that column, seek the index
+        /// (evidence/r-q-fmt-sort/neg-zero-accdb calls 77, 81, 85: index key order places <c>-0.0</c> before <c>+0.0</c>).
+        /// </summary>
+        private bool TryFloatIndexRangeRows(out List<ResultRow>? rows, out SqlFailure? failure)
+        {
+            rows = null;
+            failure = null;
+            if (plan.Where is null || plan.Sources.Count != 1 || plan.Sources[0].Subquery is not null)
+            {
+                return false;
+            }
+            if (plan.Syntax.Where?.Syntax.Root is not { Kind: SyntaxKind.Binary } root)
+            {
+                return false;
+            }
+            ScalarOperation op = root.Operation;
+            if (op is not (ScalarOperation.Equal or ScalarOperation.Less or ScalarOperation.LessOrEqual or ScalarOperation.Greater or ScalarOperation.GreaterOrEqual))
+            {
+                return false;
+            }
+            TableDefinition table = plan.Sources[0].Table;
+            ColumnDescriptor? col = null;
+            SyntaxNode? litNode = null;
+            if (TryMatchBareColumn(table, root.Left!, out ColumnDescriptor? leftCol))
+            {
+                col = leftCol;
+                litNode = root.Right!;
+            }
+            else if (TryMatchBareColumn(table, root.Right!, out ColumnDescriptor? rightCol))
+            {
+                col = rightCol;
+                litNode = root.Left!;
+                op = op switch
+                {
+                    ScalarOperation.Less => ScalarOperation.Greater,
+                    ScalarOperation.LessOrEqual => ScalarOperation.GreaterOrEqual,
+                    ScalarOperation.Greater => ScalarOperation.Less,
+                    ScalarOperation.GreaterOrEqual => ScalarOperation.LessOrEqual,
+                    _ => op,
+                };
+            }
+            if (col is null || col.TypeCode is not (NativeTypes.Double or NativeTypes.Single) || !TryGetFloatLiteral(litNode!, out double litVal))
+            {
+                return false;
+            }
+            IndexDescriptorRules idxRules = FormatDescriptor.Jet4Family.IndexDescriptor;
+            PhysicalIndex? floatIndex = null;
+            foreach (PhysicalIndex pi in table.PhysicalIndexes)
+            {
+                if (pi.Columns.Count == 1 && pi.Columns[0].Ascending && pi.Columns[0].PhysicalNumber == col.PhysicalNumber && !pi.IgnoreNulls(idxRules))
+                {
+                    floatIndex = pi;
+                    break;
+                }
+            }
+            if (floatIndex is null)
+            {
+                return false;
+            }
+            IndexNavigator? nav = database.OpenIndex(table, floatIndex, out string? indexFailure);
+            if (indexFailure is not null)
+            {
+                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Storage", indexFailure);
+                return false;
+            }
+            if (nav is null || IndexKeys.CodecFor(col, out _, ascending: true) is not { } codec)
+            {
+                return false;
+            }
+            if (litVal == 0.0)
+            {
+                litVal = 0.0;
+            }
+            KeyValue kv = col.TypeCode == NativeTypes.Single
+                ? new KeyValue(KeyValueKind.FloatBits, Bits: unchecked((uint)BitConverter.SingleToInt32Bits((float)litVal)))
+                : new KeyValue(KeyValueKind.FloatBits, Bits: unchecked((ulong)BitConverter.DoubleToInt64Bits(litVal)));
+            byte[] buf = new byte[codec.MaxFieldBytes];
+            if (!IndexKeys.TryWriteField(buf, codec, ascending: true, kv, out int written, TextKeyExtent.WholeSeekArgument))
+            {
+                return false;
+            }
+            ReadOnlySpan<byte> q = buf.AsSpan(0, written);
+            var matched = new List<ResultRow>();
+            switch (op)
+            {
+                case ScalarOperation.Equal:
+                    for (IndexPosition? p = nav.LowerBound(KeyBound.Low(q)); p is { } at && nav.CompareKey(at, q) == 0; p = nav.Next(at))
+                    {
+                        matched.Add(new ResultRow(at.Row, -1, matched.Count));
+                    }
+                    break;
+                case ScalarOperation.Greater:
+                    for (IndexPosition? p = nav.LowerBound(KeyBound.After(q)); p is { } at; p = nav.Next(at))
+                    {
+                        matched.Add(new ResultRow(at.Row, -1, matched.Count));
+                    }
+                    break;
+                case ScalarOperation.GreaterOrEqual:
+                    for (IndexPosition? p = nav.LowerBound(KeyBound.Low(q)); p is { } at; p = nav.Next(at))
+                    {
+                        matched.Add(new ResultRow(at.Row, -1, matched.Count));
+                    }
+                    break;
+                case ScalarOperation.Less:
+                    for (IndexPosition? p = nav.LowerBound(KeyBound.Low(NonNullAscendingPrefix)); p is { } at && nav.CompareKey(at, q) < 0; p = nav.Next(at))
+                    {
+                        matched.Add(new ResultRow(at.Row, -1, matched.Count));
+                    }
+                    break;
+                case ScalarOperation.LessOrEqual:
+                    for (IndexPosition? p = nav.LowerBound(KeyBound.Low(NonNullAscendingPrefix)); p is { } at && nav.CompareKey(at, q) <= 0; p = nav.Next(at))
+                    {
+                        matched.Add(new ResultRow(at.Row, -1, matched.Count));
+                    }
+                    break;
+            }
+            if (nav.LastFailure is { } navFailure)
+            {
+                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Storage", navFailure.Predicate);
+                return false;
+            }
+            rows = matched;
+            return true;
+        }
+
+        /// <summary>
+        /// When a single-table SELECT has an <c>AND</c> conjunct predicate combining an indexed integer range bound
+        /// (<c>col &gt;= N</c>, <c>col &lt; N</c>, <c>col BETWEEN a AND b</c>, etc.) with a residual expression
+        /// (<c>evidence/r-par-1/err-where-evaluation-order</c> calls 19, 32, 58, 71), collect candidate <see cref="RowId"/>s
+        /// from the ascending single-column non-IgnoreNulls index and sort them in storage order so Snapshot row order is preserved
+        /// while the residual expression is never evaluated on keys outside the indexed range.
+        /// </summary>
+        private bool TryIntegerIndexConjunctCandidates(out RowId[]? candidates, out SqlFailure? failure)
+        {
+            candidates = null;
+            failure = null;
+            if (plan.Where is null || plan.Sources.Count != 1 || plan.Sources[0].Subquery is not null)
+            {
+                return false;
+            }
+            if (plan.Syntax.Where?.Syntax.Root is not { Kind: SyntaxKind.Binary, Operation: ScalarOperation.And } root)
+            {
+                return false;
+            }
+            var conjuncts = new List<SyntaxNode>();
+            FlattenAndConjuncts(root, conjuncts);
+            if (conjuncts.Count < 2)
+            {
+                return false;
+            }
+
+            TableDefinition table = plan.Sources[0].Table;
+            IndexDescriptorRules idxRules = FormatDescriptor.Jet4Family.IndexDescriptor;
+            foreach (PhysicalIndex pi in table.PhysicalIndexes)
+            {
+                if (pi.Columns.Count != 1 || !pi.Columns[0].Ascending || pi.IgnoreNulls(idxRules))
+                {
+                    continue;
+                }
+                ColumnDescriptor col = table.Columns[pi.Columns[0].PhysicalNumber];
+                if (col.TypeCode is not (NativeTypes.Byte or NativeTypes.Integer or NativeTypes.Long))
+                {
+                    continue;
+                }
+
+                long? lower = null;
+                bool lowerExcl = false;
+                long? upper = null;
+                bool upperExcl = false;
+                bool matchedAnyBound = false;
+                bool hasResidual = false;
+
+                foreach (SyntaxNode conj in conjuncts)
+                {
+                    if (TryExtractIntegerRangeBound(table, col, conj, out long? bLow, out bool bLowExcl, out long? bHigh, out bool bHighExcl))
+                    {
+                        matchedAnyBound = true;
+                        if (bLow is { } l)
+                        {
+                            if (lower is null || l > lower.Value || (l == lower.Value && bLowExcl))
+                            {
+                                lower = l;
+                                lowerExcl = bLowExcl;
+                            }
+                        }
+                        if (bHigh is { } h)
+                        {
+                            if (upper is null || h < upper.Value || (h == upper.Value && bHighExcl))
+                            {
+                                upper = h;
+                                upperExcl = bHighExcl;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        hasResidual = true;
+                    }
+                }
+
+                if (!matchedAnyBound || !hasResidual)
+                {
+                    continue;
+                }
+                if (IndexKeys.CodecFor(col, out _, ascending: true) is not { } codec)
+                {
+                    continue;
+                }
+                IndexNavigator? nav = database.OpenIndex(table, pi, out string? indexFailure);
+                if (indexFailure is not null)
+                {
+                    failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Storage", indexFailure);
+                    return false;
+                }
+                if (nav is null)
+                {
+                    continue;
+                }
+
+                byte[]? startKey = null;
+                if (lower is { } lo)
+                {
+                    byte[] buf = new byte[codec.MaxFieldBytes];
+                    if (!IndexKeys.TryWriteField(buf, codec, ascending: true, new KeyValue(KeyValueKind.Integer, Integer: lo), out int w, TextKeyExtent.WholeSeekArgument))
+                    {
+                        continue;
+                    }
+                    startKey = buf[..w];
+                }
+                byte[]? endKey = null;
+                if (upper is { } hi)
+                {
+                    byte[] buf = new byte[codec.MaxFieldBytes];
+                    if (!IndexKeys.TryWriteField(buf, codec, ascending: true, new KeyValue(KeyValueKind.Integer, Integer: hi), out int w, TextKeyExtent.WholeSeekArgument))
+                    {
+                        continue;
+                    }
+                    endKey = buf[..w];
+                }
+
+                var matched = new List<RowId>();
+                IndexPosition? p = startKey is not null
+                    ? nav.LowerBound(lowerExcl ? KeyBound.After(startKey) : KeyBound.Low(startKey))
+                    : nav.LowerBound(KeyBound.Low(NonNullAscendingPrefix));
+                for (; p is { } at; p = nav.Next(at))
+                {
+                    if (endKey is not null
+                        && nav.CompareKey(at, endKey) is int cmp
+                        && (cmp > 0 || (upperExcl && cmp == 0)))
+                    {
+                        break;
+                    }
+                    matched.Add(at.Row);
+                }
+                if (nav.LastFailure is { } navFailure)
+                {
+                    failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Storage", navFailure.Predicate);
+                    return false;
+                }
+                matched.Sort(static (a, b) => a.Page != b.Page ? a.Page.CompareTo(b.Page) : a.Row.CompareTo(b.Row));
+                candidates = [.. matched];
+                return true;
+            }
+            return false;
+        }
+
+        private static void FlattenAndConjuncts(SyntaxNode node, List<SyntaxNode> conjuncts)
+        {
+            if (node is { Kind: SyntaxKind.Binary, Operation: ScalarOperation.And, Left: { } l, Right: { } r })
+            {
+                FlattenAndConjuncts(l, conjuncts);
+                FlattenAndConjuncts(r, conjuncts);
+            }
+            else
+            {
+                conjuncts.Add(node);
+            }
+        }
+
+        private static bool TryExtractIntegerRangeBound(
+            TableDefinition table,
+            ColumnDescriptor targetColumn,
+            SyntaxNode node,
+            out long? lower,
+            out bool lowerExcl,
+            out long? upper,
+            out bool upperExcl)
+        {
+            lower = null;
+            lowerExcl = false;
+            upper = null;
+            upperExcl = false;
+
+            if (node is { Kind: SyntaxKind.Between, Negated: false, Left: { } target, Items: [var lowNode, var highNode] })
+            {
+                if (!TryMatchBareColumn(table, target, out ColumnDescriptor? c) || c!.PhysicalNumber != targetColumn.PhysicalNumber)
+                {
+                    return false;
+                }
+                if (!TryGetIntegerLiteral(lowNode, targetColumn, out long a) || !TryGetIntegerLiteral(highNode, targetColumn, out long b))
+                {
+                    return false;
+                }
+                (lower, upper) = a <= b ? (a, b) : (b, a);
+                return true;
+            }
+            if (node.Kind != SyntaxKind.Binary)
+            {
+                return false;
+            }
+            ScalarOperation op = node.Operation;
+            if (op is not (ScalarOperation.Equal or ScalarOperation.Less or ScalarOperation.LessOrEqual or ScalarOperation.Greater or ScalarOperation.GreaterOrEqual))
+            {
+                return false;
+            }
+            SyntaxNode? litNode = null;
+            if (TryMatchBareColumn(table, node.Left!, out ColumnDescriptor? leftCol) && leftCol!.PhysicalNumber == targetColumn.PhysicalNumber)
+            {
+                litNode = node.Right!;
+            }
+            else if (TryMatchBareColumn(table, node.Right!, out ColumnDescriptor? rightCol) && rightCol!.PhysicalNumber == targetColumn.PhysicalNumber)
+            {
+                litNode = node.Left!;
+                op = op switch
+                {
+                    ScalarOperation.Less => ScalarOperation.Greater,
+                    ScalarOperation.LessOrEqual => ScalarOperation.GreaterOrEqual,
+                    ScalarOperation.Greater => ScalarOperation.Less,
+                    ScalarOperation.GreaterOrEqual => ScalarOperation.LessOrEqual,
+                    _ => op,
+                };
+            }
+            if (litNode is null || !TryGetIntegerLiteral(litNode, targetColumn, out long val))
+            {
+                return false;
+            }
+            switch (op)
+            {
+                case ScalarOperation.Equal:
+                    lower = val;
+                    upper = val;
+                    return true;
+                case ScalarOperation.Greater:
+                    lower = val;
+                    lowerExcl = true;
+                    return true;
+                case ScalarOperation.GreaterOrEqual:
+                    lower = val;
+                    return true;
+                case ScalarOperation.Less:
+                    upper = val;
+                    upperExcl = true;
+                    return true;
+                case ScalarOperation.LessOrEqual:
+                    upper = val;
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        private static bool TryGetIntegerLiteral(SyntaxNode node, ColumnDescriptor column, out long value)
+        {
+            bool neg = false;
+            if (node is { Kind: SyntaxKind.Unary, Operation: ScalarOperation.Negate, Left: { } inner })
+            {
+                neg = true;
+                node = inner;
+            }
+            if (node is not { Kind: SyntaxKind.Literal, Literal: LiteralKind.Number })
+            {
+                value = 0;
+                return false;
+            }
+            NativeVariant v = node.Value;
+            if ((VarType)v.Vt is not (VarType.UI1 or VarType.I2 or VarType.I4 or VarType.I8))
+            {
+                value = 0;
+                return false;
+            }
+            if (neg && v.Int64 == long.MinValue)
+            {
+                value = 0;
+                return false;
+            }
+            value = neg ? -v.Int64 : v.Int64;
+            return column.TypeCode switch
+            {
+                NativeTypes.Byte => value is >= byte.MinValue and <= byte.MaxValue,
+                NativeTypes.Integer => value is >= short.MinValue and <= short.MaxValue,
+                NativeTypes.Long => value is >= int.MinValue and <= int.MaxValue,
+                _ => false,
+            };
+        }
+
+        private static bool TryMatchBareColumn(TableDefinition table, SyntaxNode node, out ColumnDescriptor? col)
+        {
+            col = null;
+            if (node.Kind != SyntaxKind.Name || node.Text is not { } name || name.Contains('.', StringComparison.Ordinal))
+            {
+                return false;
+            }
+            string bare = name.Length >= 2 && name[0] == '[' && name[^1] == ']' ? name[1..^1] : name;
+            foreach (ColumnDescriptor c in table.Columns)
+            {
+                if (string.Equals(c.Name, bare, StringComparison.OrdinalIgnoreCase))
+                {
+                    col = c;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool TryGetFloatLiteral(SyntaxNode node, out double value)
+        {
+            bool neg = false;
+            if (node is { Kind: SyntaxKind.Unary, Operation: ScalarOperation.Negate, Left: { } inner })
+            {
+                neg = true;
+                node = inner;
+            }
+            if (node is not { Kind: SyntaxKind.Literal, Literal: LiteralKind.Number })
+            {
+                value = 0;
+                return false;
+            }
+            NativeVariant v = node.Value;
+            value = (VarType)v.Vt switch
+            {
+                VarType.UI1 or VarType.I2 or VarType.I4 or VarType.I8 => v.Int64,
+                VarType.R4 or VarType.R8 => v.Double,
+                VarType.Currency => v.Int64 / 10000.0,
+                VarType.Decimal when node.Text is { } text
+                    && double.TryParse(text, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double parsed) => parsed,
+                _ => double.NaN,
+            };
+            if (double.IsNaN(value) || double.IsInfinity(value))
+            {
+                return false;
+            }
+            if (neg)
+            {
+                value = -value;
+            }
+            return true;
+        }
+
         /// <summary>Whether a row passes the WHERE; null with the failure when the WHERE fails on it.</summary>
         private bool? Where(ResultRow row, out SqlFailure? failure)
         {
@@ -2342,7 +3032,29 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 return true;
             }
             Stand(row);
-            RowTest t = where.Test(this);
+            // r-q2-wire/feff-compare-copy #22: WHERE reads raw stored Text without QueryTextRoundTrip.
+            foreach (RowReader? r in readers)
+            {
+                if (r is not null)
+                {
+                    r.QueryTextRoundTrip = false;
+                }
+            }
+            RowTest t;
+            try
+            {
+                t = where.Test(this);
+            }
+            finally
+            {
+                foreach (RowReader? r in readers)
+                {
+                    if (r is not null)
+                    {
+                        r.QueryTextRoundTrip = true;
+                    }
+                }
+            }
             if (t == RowTest.Failed)
             {
                 ExpressionFailure wf = where.LastFailure!;

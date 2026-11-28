@@ -551,15 +551,17 @@ public sealed class PositionState<T> where T : struct
 public sealed class OccurrenceStore<T> : IOrderedSource<int> where T : struct
 {
     private readonly IOrderedSource<T> _producer;
+    private readonly Func<bool>? _isPaused;
     private readonly List<T> _occurrences = [];
     private readonly List<int> _keysetSlots = [];
     private int _nextKeysetSlot;
     private bool _complete;
     private bool _firstMoveDone;
 
-    public OccurrenceStore(IOrderedSource<T> producer, int firstMoveChunk = 500)
+    public OccurrenceStore(IOrderedSource<T> producer, int firstMoveChunk = 500, Func<bool>? isPaused = null)
     {
         _producer = producer;
+        _isPaused = isPaused;
         FirstMoveChunk = firstMoveChunk;
         Produce(1);
     }
@@ -672,7 +674,10 @@ public sealed class OccurrenceStore<T> : IOrderedSource<int> where T : struct
             T? next = _producer.Next(_occurrences.Count == 0 ? null : _occurrences[^1]);
             if (next is null)
             {
-                _complete = true;
+                if (_isPaused?.Invoke() != true)
+                {
+                    _complete = true;
+                }
                 break;
             }
             _occurrences.Add(next.Value);

@@ -232,6 +232,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
 {
     private readonly Instruction[] _program;
     private readonly NativeVariant[] _constants;
+    private readonly byte[][] _byteConstants;
     private readonly LikePattern?[] _patterns;
     private readonly string[] _collationLikePrefixes;
     private CollationLikePrefix?[]? _compiledCollationLikePrefixes;
@@ -254,6 +255,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
     {
         _program = [.. b.Program];
         _constants = [.. b.Constants];
+        _byteConstants = [.. b.ByteConstants];
         _patterns = [.. b.Patterns];
         _collationLikePrefixes = [.. b.CollationLikePrefixes];
         _descriptors = [.. b.Descriptors];
@@ -332,6 +334,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
     {
         LoadField,
         LoadConstant,
+        LoadBytes,
 
         /// <summary>A value the row supplies (<see cref="IExpressionRow.Slot"/>), borrowed.</summary>
         LoadSlot,
@@ -409,7 +412,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
         {
             return null;
         }
-        var b = new Builder(schema, context.Use, context.DatabaseOrder);
+        var b = new Builder(schema, context.Use, context.DatabaseOrder, context.Ansi92Like);
         StaticType type;
         try
         {
@@ -440,7 +443,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
     /// </summary>
     public static BoundExpression? Bind(SyntaxNode root, ExpressionSchema schema, ExpressionContext context, bool allowBareBinary, out ExpressionFailure? failure, bool allowBareGuid = false)
     {
-        var b = new Builder(schema, context.Use, context.DatabaseOrder);
+        var b = new Builder(schema, context.Use, context.DatabaseOrder, context.Ansi92Like);
         StaticType type;
         try
         {
@@ -501,8 +504,15 @@ public sealed unsafe partial class BoundExpression : IDisposable
             case VarType.Null:
                 verdict = RowTest.NoMatch;
                 break;
+            case VarType.UI1:
+                verdict = (byte)top.Value.Int64 != 0 ? RowTest.Match : RowTest.NoMatch;
+                break;
             case VarType.I2 or VarType.Bool:
-                verdict = (short)top.Value.Int64 == -1 ? RowTest.Match : (short)top.Value.Int64 == 0 ? RowTest.NoMatch : NotTruth();
+                // r-cursor-1b/filter-expression-forms #333 (rs.Filter = 1 -> "1"): any non-zero integer/Bool matches, 0 does not match.
+                verdict = (short)top.Value.Int64 != 0 ? RowTest.Match : RowTest.NoMatch;
+                break;
+            case VarType.I4:
+                verdict = (int)top.Value.Int64 != 0 ? RowTest.Match : RowTest.NoMatch;
                 break;
             default:
                 verdict = NotTruth();
@@ -565,6 +575,21 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     stack[sp].ExtendedDateTimeTag = false;
                     sp++;
                     continue;
+                case Op.LoadBytes:
+                {
+                    byte[] raw = _byteConstants[ins.Operand];
+                    nint array = SafeArrays.Create(VarType.UI1, (0, raw.Length));
+                    if (raw.Length > 0)
+                    {
+                        raw.AsSpan().CopyTo(new Span<byte>((byte*)SafeArrays.ElementPointer(array, 0), raw.Length));
+                    }
+                    stack[sp].Value = new NativeVariant { Vt = (ushort)(VarType.Array | VarType.UI1), Pointer = array };
+                    stack[sp].Owned = true;
+                    stack[sp].BooleanTag = false;
+                    stack[sp].ExtendedDateTimeTag = false;
+                    sp++;
+                    continue;
+                }
                 case Op.Unary:
                 {
                     bool prevBool = stack[sp - 1].BooleanTag;
@@ -1528,11 +1553,13 @@ public sealed unsafe partial class BoundExpression : IDisposable
     /// <summary>A bound node's result: its static type, its operand contract and the stack depth it needs.</summary>
     private readonly record struct Bound(StaticType Type, OperandContract Contract, int Depth);
 
-    private sealed class Builder(ExpressionSchema schema, ExpressionUse use, TextCollation? databaseOrder)
+    private sealed class Builder(ExpressionSchema schema, ExpressionUse use, TextCollation? databaseOrder, bool ansi92Like = false)
     {
         public List<Instruction> Program { get; } = [];
 
         public List<NativeVariant> Constants { get; } = [];
+
+        public List<byte[]> ByteConstants { get; } = [];
 
         public List<LikePattern?> Patterns { get; } = [];
 
@@ -1591,6 +1618,12 @@ public sealed unsafe partial class BoundExpression : IDisposable
 
         private Bound Literal(SyntaxNode node)
         {
+            if (node.Literal == LiteralKind.Bytes && node.Bytes is { } rawBytes)
+            {
+                Program.Add(new Instruction(Op.LoadBytes, ByteConstants.Count, 0));
+                ByteConstants.Add(rawBytes);
+                return new Bound(StaticType.Value, OperandContract.Literal, 1);
+            }
             Program.Add(new Instruction(Op.LoadConstant, Constants.Count, 0));
             Constants.Add(node.Value);
             return node.Literal switch
@@ -1752,11 +1785,11 @@ public sealed unsafe partial class BoundExpression : IDisposable
                 {
                     throw Open("NotModelled.IndexedLike", "LIKE with a non-literal pattern on a Text field that leads an ascending index, in a query");
                 }
-                if (literalText.Contains("**", StringComparison.Ordinal))
+                if (literalText.Contains(ansi92Like ? "%%" : "**", StringComparison.Ordinal))
                 {
-                    throw Open("NotModelled.IndexedLike", "LIKE with consecutive '*' wildcards on a Text field that leads an ascending index, in a query");
+                    throw Open("NotModelled.IndexedLike", $"LIKE with consecutive '{(ansi92Like ? '%' : '*')}' wildcards on a Text field that leads an ascending index, in a query");
                 }
-                if (IsCollationPrefixPattern(literalText, out string prefix))
+                if (IsCollationPrefixPattern(literalText, ansi92Like, out string prefix))
                 {
                     if (databaseOrder is not DatabaseCollation collation || !CollationLikePrefix.IsSupportedPrefix(collation.Sort, prefix))
                     {
@@ -1777,7 +1810,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
             if (pattern is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text })
             {
                 Program.Add(new Instruction(Op.LikeConstant, Patterns.Count, Descriptor(ScalarOperation.Like, node.Offset, 2, subject.Contract, OperandContract.Literal), findIndexed));
-                Patterns.Add(LikePattern.Compile(pattern.Text));
+                Patterns.Add(LikePattern.Compile(pattern.Text, ansi92Like));
             }
             else
             {
@@ -1792,11 +1825,13 @@ public sealed unsafe partial class BoundExpression : IDisposable
             return new Bound(StaticType.Boolean, BooleanExpression, depth);
         }
 
-        private static bool IsCollationPrefixPattern(string pattern, out string prefix)
+        private static bool IsCollationPrefixPattern(string pattern, bool ansi92Like, out string prefix)
         {
+            char wildcard = ansi92Like ? '%' : '*';
+            string wilds = ansi92Like ? "%_[" : "*?#[";
             if (pattern.Length >= 2
-                && pattern[^1] == '*'
-                && pattern.AsSpan(0, pattern.Length - 1).IndexOfAny("*?#[") < 0)
+                && pattern[^1] == wildcard
+                && pattern.AsSpan(0, pattern.Length - 1).IndexOfAny(wilds) < 0)
             {
                 prefix = pattern[..^1];
                 return true;

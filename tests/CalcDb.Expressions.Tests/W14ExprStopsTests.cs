@@ -160,6 +160,59 @@ public sealed class W14ExprStopsTests
         AssertEvalOpen("Str$(Null)", "NotModelled.Scalar.NullArgument");
     }
 
+    [Fact]
+    public void Wave25_semicolon_3075_hex_literals_verdict_numeric_and_ansi92_like()
+    {
+        // evidence/r-cat-1b/qd-create-invalid-sql call #34: semicolon inside expression raises syntax error (3077 at Expression layer; mapped to 3075 in SqlBinder).
+        using (ExpressionSyntax syn = ExpressionSyntax.Parse("(1 > 1;"))
+        {
+            Assert.NotNull(syn.Failure);
+            Assert.Equal(3077, syn.Failure!.Number);
+            Assert.Equal("Syntax error in expression.", syn.Failure.Message);
+            Assert.True(syn.Failure.FullClauseExcerpt);
+        }
+
+        // evidence/r-fix-wire-ado/create-sql-extra call #16: bare '0x' fails 3075 syntax error;
+        // calls #20..#48: even-length hex literal produces VT_ARRAY|VT_UI1 bytes.
+        using (ExpressionSyntax bareHex = ExpressionSyntax.Parse("0x"))
+        {
+            Assert.NotNull(bareHex.Failure);
+            Assert.Equal(3077, bareHex.Failure!.Number);
+        }
+        using (BoundExpression hexExpr = Bind("0x0102FE"))
+        {
+            Assert.True(hexExpr.Evaluate(EmptyRow.Instance), hexExpr.LastFailure?.ToString());
+            Assert.Equal((ushort)(VarType.Array | VarType.UI1), hexExpr.Value.Vt);
+            byte[] actual;
+            unsafe
+            {
+                actual = new ReadOnlySpan<byte>(SafeArrays.ElementPointer(hexExpr.Value.Pointer, 0), 3).ToArray();
+            }
+            Assert.Equal(new byte[] { 0x01, 0x02, 0xFE }, actual);
+        }
+
+        // evidence/r-cursor-1b/filter-expression-forms call #333: numeric 1 as a WHERE/Filter verdict passes (true).
+        using (BoundExpression verdict = Bind("1"))
+        {
+            Assert.Equal(RowTest.Match, verdict.Test(EmptyRow.Instance));
+        }
+
+        // evidence/r-sort-3b/lg-ado-like (#20..#40): ExpressionContext.WithAnsi92Like(true) controls LIKE wildcard syntax.
+        ExpressionContext ansiCtx = QueryContext.WithAnsi92Like(true);
+        using (BoundExpression ansiPercent = BoundExpression.Compile("'abc' LIKE 'a%'", Schema, ansiCtx, out ExpressionFailure? f1)!)
+        {
+            Assert.Null(f1);
+            Assert.True(ansiPercent.Evaluate(EmptyRow.Instance));
+            Assert.Equal(-1, (short)ansiPercent.Value.Int64);
+        }
+        using (BoundExpression ansiStar = BoundExpression.Compile("'abc' LIKE 'a*'", Schema, ansiCtx, out ExpressionFailure? f2)!)
+        {
+            Assert.Null(f2);
+            Assert.True(ansiStar.Evaluate(EmptyRow.Instance));
+            Assert.Equal(0, (short)ansiStar.Value.Int64);
+        }
+    }
+
     private sealed class EmptySchema : ExpressionSchema
     {
         public override ColumnBinding? Resolve(string name, out ExpressionFailure? failure)

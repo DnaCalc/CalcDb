@@ -390,11 +390,11 @@ public sealed class EditFrame : IDisposable
         {
             return EditOutcome.Fail(MutationError.NotSupported, MutationErrorSource.Recordset);
         }
-        if (Mode == EditMode.AddNew)
+        MutationSemantics s = _table.Semantics;
+        if (Mode == EditMode.AddNew && (s.AutoNumber is not null || s.Columns.Any(c => c.DefaultText is not null)))
         {
             return EditOutcome.NotModelled(MutationOpen.RepeatedAddNew, "AddNew during AddNew: whether the first ticket is consumed and the defaults sampled again is not recorded");
         }
-        MutationSemantics s = _table.Semantics;
         if (s.AutoNumber is { } autoWithCheck && s.HasCheckConstraints)
         {
             if (CheckAutoNumberWithCheckNotAdmitted(s, autoWithCheck, isAddNew: true) is { } autoCheckReason)

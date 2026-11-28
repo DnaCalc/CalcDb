@@ -213,6 +213,19 @@ public sealed class IndexNavigator
     /// <summary>Whether the key of the entry at a position starts with the bound's key (an equal group), without copying it.</summary>
     public bool KeyMatches(IndexPosition at, KeyBound bound) => Page(at.Leaf) is { } p && bound.Matches(p.Entry(at.Ordinal).Key);
 
+    /// <summary>Compare the full user-key bytes at <paramref name="at"/> against <paramref name="key"/>, or null if invalid.</summary>
+    public int? CompareKey(IndexPosition at, ReadOnlySpan<byte> key)
+    {
+        if (Page(at.Leaf) is not { } p)
+        {
+            return null;
+        }
+        IndexKeyView entryKey = p.Entry(at.Ordinal).Key;
+        int cut = Math.Min(entryKey.Length, key.Length);
+        int c = entryKey.ComparePrefix(key, cut);
+        return c != 0 ? c : entryKey.Length.CompareTo(key.Length);
+    }
+
     /// <summary>The stored user-key bytes of the entry at a position, copied (for checks against the encoder: R-SORT-3), or null.</summary>
     public byte[]? KeyBytes(IndexPosition at) => Page(at.Leaf) is { } p ? p.Entry(at.Ordinal).Key.ToArray() : null;
 

@@ -57,8 +57,9 @@ public sealed class ExpressionContext
         TextCompareMode compare,
         TextCollation? databaseOrder = null,
         ExpressionUse use = ExpressionUse.Query,
-        TextCollation? textOrder = null)
-        : this(lcid, compare, databaseOrder, use, textOrder, foldsAtOpen: false, new RndState())
+        TextCollation? textOrder = null,
+        bool ansi92Like = false)
+        : this(lcid, compare, databaseOrder, use, textOrder, foldsAtOpen: false, ansi92Like, new RndState())
     {
     }
 
@@ -69,6 +70,7 @@ public sealed class ExpressionContext
         ExpressionUse use,
         TextCollation? textOrder,
         bool foldsAtOpen,
+        bool ansi92Like,
         RndState rnd)
     {
         Lcid = lcid;
@@ -77,6 +79,7 @@ public sealed class ExpressionContext
         Use = use;
         TextOrder = textOrder;
         FoldsAtOpen = foldsAtOpen;
+        Ansi92Like = ansi92Like;
         _rnd = rnd;
     }
 
@@ -93,8 +96,15 @@ public sealed class ExpressionContext
     /// </summary>
     public bool FoldsAtOpen { get; }
 
+    /// <summary>Whether <c>LIKE</c> uses ANSI-92 SQL wildcards (<c>%</c>, <c>_</c>) instead of JET-89 (<c>*</c>, <c>?</c>, <c>#</c>).</summary>
+    public bool Ansi92Like { get; }
+
+    /// <summary>Return a copy of this context configured for ANSI-92 or JET-89 <c>LIKE</c> wildcards.</summary>
+    public ExpressionContext WithAnsi92Like(bool ansi92Like = true) =>
+        ansi92Like == Ansi92Like ? this : new ExpressionContext(Lcid, Compare, DatabaseOrder, Use, TextOrder, FoldsAtOpen, ansi92Like, _rnd);
+
     /// <summary>The same context for the open-time fold of a constant (made once, kept).</summary>
-    public ExpressionContext Folding => FoldsAtOpen ? this : _folding ??= new ExpressionContext(Lcid, Compare, DatabaseOrder, Use, TextOrder, foldsAtOpen: true, _rnd);
+    public ExpressionContext Folding => FoldsAtOpen ? this : _folding ??= new ExpressionContext(Lcid, Compare, DatabaseOrder, Use, TextOrder, foldsAtOpen: true, Ansi92Like, _rnd);
 
     private ExpressionContext? _folding;
 

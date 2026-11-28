@@ -798,6 +798,12 @@ public static class SqlParser
             {
                 return declarations;
             }
+            if (IsWord("TRANSFORM"))
+            {
+                // r-q2-expr-sql/demand-ado-events-shapes #68: runtime SELECT/Recordset TRANSFORM crosstab execution is not
+                // modelled yet (ParseCrosstab handles QueryDef definition compilation only); refuse by name rather than 3129.
+                return Open("NotModelled.Crosstab", "runtime TRANSFORM crosstab execution is not modelled");
+            }
             if (QueryBody(statement, allowInto, allowWith) is { } bodyFailure)
             {
                 return bodyFailure;

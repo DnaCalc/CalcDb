@@ -66,6 +66,7 @@ public enum LiteralKind : byte
     Date,
     Boolean,
     Null,
+    Bytes,
 }
 
 /// <summary>
@@ -84,6 +85,8 @@ public sealed class SyntaxNode
     public NativeVariant Value { get; init; }
 
     public string? Text { get; init; }
+
+    public byte[]? Bytes { get; init; }
 
     public bool Negated { get; init; }
 
@@ -345,6 +348,7 @@ public sealed unsafe class ExpressionSyntax : IDisposable
     {
         End,
         Number,
+        Bytes,
         Text,
         Date,
         Name,
@@ -352,7 +356,7 @@ public sealed unsafe class ExpressionSyntax : IDisposable
         Keyword,
     }
 
-    private readonly record struct Token(TokenKind Kind, int Start, int Length, string Text, bool Doubled = false);
+    private readonly record struct Token(TokenKind Kind, int Start, int Length, string Text, bool Doubled = false, byte[]? Bytes = null);
 
     /// <summary>The recursive-descent form of the precedence table; nesting depth is bounded by <see cref="MaxDepth"/>.</summary>
     private sealed class Parser(string source, int start, SubqueryParser? parseSubquery = null)
@@ -923,6 +927,7 @@ public sealed unsafe class ExpressionSyntax : IDisposable
                 Token t = Peek();
                 throw t.Kind == TokenKind.End ? new SyntaxError(ExpressionMessages.MissingParenthesis)
                     : t.Kind == TokenKind.Symbol && t.Text == "," ? new SyntaxError(ExpressionMessages.CommaSyntax)
+                    : t.Kind == TokenKind.Symbol && t.Text == ";" ? new SyntaxError(ExpressionMessages.SyntaxError, exactExcerpt: true, fullClauseExcerpt: true)
                     // r-sql-13b/agg-distinct-forms #5..#55/#75/#115 (Sum(DISTINCT v), Count(ALL v), Count(DISTINCT g, h)),
                     // r-q25-nz-3141/alias-precedence-forms #35 (CAST(1 AS LONG)): quote the full clause expression.
                     : new SyntaxError(ExpressionMessages.MissingOperator, exactExcerpt: true, fullClauseExcerpt: true);
@@ -1011,6 +1016,8 @@ public sealed unsafe class ExpressionSyntax : IDisposable
                         throw new SyntaxError(ExpressionMessages.NumberSyntax);
                     }
                     return new SyntaxNode { Kind = SyntaxKind.Literal, Literal = LiteralKind.Number, Value = number, Text = t.Text, Offset = t.Start };
+                case TokenKind.Bytes:
+                    return new SyntaxNode { Kind = SyntaxKind.Literal, Literal = LiteralKind.Bytes, Bytes = t.Bytes, Text = t.Text, Offset = t.Start };
                 case TokenKind.Text:
                     {
                         string text = t.Text;
@@ -1166,6 +1173,27 @@ public sealed unsafe class ExpressionSyntax : IDisposable
 
         private Token LexNumber(int start)
         {
+            if (source[start] == '0' && _position + 1 < source.Length && source[_position + 1] is 'x' or 'X')
+            {
+                _position += 2;
+                int hexStart = _position;
+                while (_position < source.Length && char.IsAsciiHexDigit(source[_position]))
+                {
+                    _position++;
+                }
+                int hexLen = _position - hexStart;
+                if (hexLen == 0)
+                {
+                    // evidence/r-fix-wire-ado/create-sql-extra #16, #36: bare '0x' fails 3075 "Syntax error in query expression '0x'."
+                    throw new SyntaxError(ExpressionMessages.SyntaxError, site: _position);
+                }
+                if ((hexLen & 1) != 0)
+                {
+                    throw new NotModelledSyntax("NotModelled.HexLiteralOddLength", $"odd-length hex literal '{source[start.._position]}'");
+                }
+                byte[] bytes = Convert.FromHexString(source.AsSpan(hexStart, hexLen));
+                return new Token(TokenKind.Bytes, start, _position - start, source[start.._position], Bytes: bytes);
+            }
             while (_position < source.Length && char.IsAsciiDigit(source[_position]))
             {
                 _position++;

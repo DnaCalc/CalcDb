@@ -286,6 +286,7 @@ public static class DdlParser
         ["LOGICAL"] = DdlTypeKind.YesNo,
         ["LOGICAL1"] = DdlTypeKind.YesNo,
         ["GUID"] = DdlTypeKind.Guid,
+        ["UNIQUEIDENTIFIER"] = DdlTypeKind.Guid,
         ["BINARY"] = DdlTypeKind.Binary,
         ["VARBINARY"] = DdlTypeKind.VarBinary,
         ["LONGBINARY"] = DdlTypeKind.LongBinary,
@@ -1096,7 +1097,9 @@ public static class DdlParser
                     expression = word;
                     return true;
                 }
-                if (word.Equals("Date", StringComparison.OrdinalIgnoreCase) && _p < s.Length && s[_p] == '(')
+                if ((word.Equals("Date", StringComparison.OrdinalIgnoreCase)
+                        || word.Equals("GenGUID", StringComparison.OrdinalIgnoreCase))
+                    && _p < s.Length && s[_p] == '(')
                 {
                     _p++;
                     Skip();

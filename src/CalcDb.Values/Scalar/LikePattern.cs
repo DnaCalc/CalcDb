@@ -44,8 +44,8 @@ public sealed class LikePattern
 
     private readonly record struct ClassMember(char Low, char High);
 
-    /// <summary>Compile <paramref name="pattern"/>; never fails.</summary>
-    public static LikePattern Compile(ReadOnlySpan<char> pattern)
+    /// <summary>Compile <paramref name="pattern"/>; never fails. When <paramref name="ansi92Like"/> is true, uses ANSI-92 SQL wildcards (<c>%</c>, <c>_</c>) instead of JET-89 (<c>*</c>, <c>?</c>, <c>#</c>).</summary>
+    public static LikePattern Compile(ReadOnlySpan<char> pattern, bool ansi92Like = false)
     {
         var program = new List<Instruction>(pattern.Length);
         var members = new List<ClassMember>();
@@ -53,30 +53,57 @@ public sealed class LikePattern
         while (i < pattern.Length)
         {
             char ch = pattern[i];
-            switch (ch)
+            if (ansi92Like)
             {
-                case '*':
-                    if (program.Count == 0 || program[^1].Kind != Kind.Star)
-                    {
-                        program.Add(new Instruction(Kind.Star));
-                    }
-                    i++;
-                    break;
-                case '?':
-                    program.Add(new Instruction(Kind.AnyOne));
-                    i++;
-                    break;
-                case '#':
-                    program.Add(new Instruction(Kind.Digit));
-                    i++;
-                    break;
-                case '[':
-                    i = CompileClass(pattern, i, program, members);
-                    break;
-                default:
-                    program.Add(new Instruction(Kind.Literal, ch));
-                    i++;
-                    break;
+                switch (ch)
+                {
+                    case '%':
+                        if (program.Count == 0 || program[^1].Kind != Kind.Star)
+                        {
+                            program.Add(new Instruction(Kind.Star));
+                        }
+                        i++;
+                        break;
+                    case '_':
+                        program.Add(new Instruction(Kind.AnyOne));
+                        i++;
+                        break;
+                    case '[':
+                        i = CompileClass(pattern, i, program, members);
+                        break;
+                    default:
+                        program.Add(new Instruction(Kind.Literal, ch));
+                        i++;
+                        break;
+                }
+            }
+            else
+            {
+                switch (ch)
+                {
+                    case '*':
+                        if (program.Count == 0 || program[^1].Kind != Kind.Star)
+                        {
+                            program.Add(new Instruction(Kind.Star));
+                        }
+                        i++;
+                        break;
+                    case '?':
+                        program.Add(new Instruction(Kind.AnyOne));
+                        i++;
+                        break;
+                    case '#':
+                        program.Add(new Instruction(Kind.Digit));
+                        i++;
+                        break;
+                    case '[':
+                        i = CompileClass(pattern, i, program, members);
+                        break;
+                    default:
+                        program.Add(new Instruction(Kind.Literal, ch));
+                        i++;
+                        break;
+                }
             }
         }
         // A star whose remainder holds a fault is marked: reaching it is the not-recorded case.
@@ -89,7 +116,8 @@ public sealed class LikePattern
             }
             fault |= program[k].Kind == Kind.Fault;
         }
-        return new LikePattern([.. program], [.. members], pattern is "*");
+        bool starOnly = ansi92Like ? pattern is "%" : pattern is "*";
+        return new LikePattern([.. program], [.. members], starOnly);
     }
 
     /// <summary>

@@ -291,4 +291,68 @@ public sealed class ConstructedWitnessTests
         Assert.Null(TableDefSegmentView.Open(9, p => pages.TryGetValue(p, out byte[]? b) ? b : null, D, 8, out string? missing));
         Assert.Contains("missing", missing, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void Multi_page_TableDefEncoder_EncodePages_round_trips_254_columns()
+    {
+        // evidence/r-q-fmt-sort/wide-accdb (#7), evidence/r-fmt-1-accdb-wide (pages 42->46->45):
+        // a 254-column TableDef spans multiple pages with page 0 free=0 and final continuation free computed from trailing slice.
+        var columns = new List<ColumnSpec>(254);
+        for (int i = 0; i < 254; i++)
+        {
+            columns.Add(new ColumnSpec($"C{i:D3}", NativeTypes.Long, (ushort)i, 0, (ushort)i, 0, 1, 0, (ushort)(i * 4), 4));
+        }
+        var spec = new TableDefSpec(
+            0x4E,
+            0,
+            0,
+            254,
+            0,
+            RowLocator.Decode(Convert.FromHexString("00010000")),
+            RowLocator.Decode(Convert.FromHexString("00020000")),
+            columns,
+            [],
+            [],
+            []);
+        int streamLen = TableDefEncoder.EncodedLength(spec, D);
+        int pageCount = TableDefEncoder.RequiredPageCount(streamLen, D);
+        Assert.True(pageCount >= 2);
+        byte[][] bufs = Enumerable.Range(0, pageCount).Select(_ => new byte[D.PageSize]).ToArray();
+        uint[] pageNums = Enumerable.Range(10, pageCount).Select(p => (uint)p).ToArray();
+
+        int writtenLen = TableDefEncoder.EncodePages(bufs, pageNums, spec, D);
+        Assert.Equal(streamLen, writtenLen);
+        Assert.Equal(0, System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(bufs[0].AsSpan(2)));
+        Assert.Equal(pageNums[1], System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(bufs[0].AsSpan(4)));
+        Assert.Equal(0u, System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(bufs[^1].AsSpan(4)));
+        int chunkCap = D.PageSize - D.TableDef.ContinuationDataOffset;
+        int finalSliceLen = (streamLen - D.PageSize) % chunkCap;
+        if (finalSliceLen == 0)
+        {
+            finalSliceLen = chunkCap;
+        }
+        Assert.Equal((ushort)(chunkCap - D.TableDef.ContinuationDataOffset - finalSliceLen), System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(bufs[^1].AsSpan(2)));
+
+        var pageMap = pageNums.Zip(bufs).ToDictionary(x => x.First, x => x.Second);
+        TableDefSegmentView view = TableDefSegmentView.Open(pageNums[0], p => pageMap.TryGetValue(p, out byte[]? b) ? b : null, D, pageCount, out string? viewErr)!;
+        Assert.Null(viewErr);
+        TableDefinition? decoded = TableDefDecoder.Decode(view, pageNums[0], D, out string? decErr);
+        Assert.Null(decErr);
+        Assert.NotNull(decoded);
+        Assert.Equal(254, decoded!.Columns.Count);
+        Assert.Equal("C253", decoded.Columns[253].Name);
+
+        // Trailing continuation slice in (4080..4088] refuses rather than underflowing ushort free count.
+        var edgeCols = new List<ColumnSpec>(200);
+        for (int i = 0; i < 200; i++)
+        {
+            string cname = i < 44 ? $"X{i:D5}" : $"XX{i:D5}"; // 44*14 + 156*16 + 5065 = 8177 -> final slice = 4081
+            edgeCols.Add(new ColumnSpec(cname, NativeTypes.Long, (ushort)i, 0, (ushort)i, 0, 1, 0, (ushort)(i * 4), 4));
+        }
+        TableDefSpec edgeSpec = spec with { MaxColumns = 200, Columns = edgeCols };
+        int edgeLen = TableDefEncoder.EncodedLength(edgeSpec, D);
+        Assert.InRange(edgeLen - D.PageSize, chunkCap - D.TableDef.ContinuationDataOffset + 1, chunkCap);
+        byte[][] edgeBufs = [new byte[D.PageSize], new byte[D.PageSize]];
+        Assert.Throws<InvalidOperationException>(() => TableDefEncoder.EncodePages(edgeBufs, [10u, 11u], edgeSpec, D));
+    }
 }

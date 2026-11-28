@@ -146,25 +146,33 @@ public sealed class SelectPopulationTests(SelectPopulationTests.Fixtures fixture
     }
 
     [Fact]
-    public void Sticky_fetch_failure_refuses_RecordCount_and_blocks_later_moves()
+    public void Fetch_failure_pauses_resumably_and_refuses_RecordCount_before_EOF()
     {
         SqlFixture db = fixtures.DefCursorDaoMain;
-        // Unordered single-table snapshot streams row 1 at open (ID=1 passes),
-        // then MoveNext prefetches and fails at ID=3 with division by zero.
+        // Unordered single-table snapshot emits ID=1 at open, buffers ID=2, then pauses on ID=3 with division by zero (11).
+        // evidence/r-q2-expr-sql/demand-ado-events-failing-row #28:
+        // MoveNext advances to ID=2, next MoveNext fails 11 before EOF, RecordCount is refused before EOF (even after MovePrevious),
+        // and a following MoveNext resumes at ID=4.
         using BoundSelect plan = Prepare(db, "SELECT ID FROM T WHERE 10 / (ID - 3) >= -100");
         using SelectCursor c = Open(plan, db, ResultKind.Snapshot);
 
         AssertCount(c, 1);
-        _ = c.MoveNext();
+        Assert.Equal(MoveOutcome.Moved, c.MoveNext());
+        Assert.Null(c.FetchFailure);
+
+        Assert.Equal(MoveOutcome.NotSupported, c.MoveNext());
         Assert.NotNull(c.FetchFailure);
-        Assert.Equal("NotModelled.WhereRowFailure", c.FetchFailure!.NotModelled);
+        Assert.Equal(11, c.FetchFailure!.Number);
+        Assert.False(c.Eof);
         AssertRefused(c, "NotModelled.QueryRecordCount.FetchFailure");
 
-        // A later MoveLast must not clear the sticky fetch failure or report a truncated count.
-        Assert.Equal(MoveOutcome.NotSupported, c.MoveLast());
-        Assert.NotNull(c.FetchFailure);
-        Assert.Equal("NotModelled.WhereRowFailure", c.FetchFailure!.NotModelled);
+        Assert.Equal(MoveOutcome.Moved, c.MovePrevious());
+        Assert.Null(c.FetchFailure);
         AssertRefused(c, "NotModelled.QueryRecordCount.FetchFailure");
+
+        Assert.Equal(MoveOutcome.Moved, c.MoveNext());
+        Assert.Equal(MoveOutcome.Moved, c.MoveNext());
+        Assert.Null(c.FetchFailure);
     }
 
     [Theory]

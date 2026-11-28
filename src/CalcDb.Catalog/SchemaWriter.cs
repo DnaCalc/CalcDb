@@ -1180,6 +1180,26 @@ public sealed class SchemaWriter
             // Jet 4 MDB refuses BIGINT and DATETIME2 with 3001 after stepping MSysObjects/MSysACEs UniqueEntryCount +1 and 0xE02 +2.
             return new SchemaRefusal(3001, null);
         }
+        TableDefSpec probeSpec = Spec(request, 0);
+        for (int i = 0; i < request.AllIndexes.Count; i++)
+        {
+            probeSpec = WithIndex(probeSpec, request.AllIndexes[i], new RowLocator(0, (byte)(2 + i)), 0);
+        }
+        int probeLength = TableDefEncoder.EncodedLength(probeSpec, _d);
+        int singlePageMax = _d.PageSize - _d.TableDef.ContinuationDataOffset;
+        if (probeLength > singlePageMax && probeLength <= _d.PageSize)
+        {
+            return new SchemaRefusal(null, $"TableDef stream of {probeLength} bytes falls between single-page ({singlePageMax}) and multi-page ({_d.PageSize + 1}+) boundaries");
+        }
+        if (probeLength > _d.PageSize)
+        {
+            int rem = (probeLength - _d.PageSize) % singlePageMax;
+            int finalSlice = rem == 0 ? singlePageMax : rem;
+            if (finalSlice > singlePageMax - _d.TableDef.ContinuationDataOffset)
+            {
+                return new SchemaRefusal(null, $"Multi-page TableDef final continuation slice of {finalSlice} bytes (stream {probeLength}) exceeds recorded free-space boundary ({singlePageMax - _d.TableDef.ContinuationDataOffset})");
+            }
+        }
         return null;
     }
 
@@ -7218,15 +7238,26 @@ public sealed class SchemaWriter
             }
             leaves.Add(leaf);
         }
-        extent = allocator.ExtentPages;
-
         TableDefSpec spec = Spec(request, mapPage);
         for (int i = 0; i < initialIndexCount; i++)
         {
             spec = WithIndex(spec, request.AllIndexes[i], new RowLocator(mapPage, (byte)(2 + i)), leaves[i]);
         }
-        byte[] tdef = new byte[_d.PageSize];
-        TableDefEncoder.Encode(tdef, spec, _d);
+        int tdefLen = TableDefEncoder.EncodedLength(spec, _d);
+        int tdefPageCount = TableDefEncoder.RequiredPageCount(tdefLen, _d);
+        List<uint> tdefPageNumbers = [tdefPage];
+        for (int i = 1; i < tdefPageCount; i++)
+        {
+            if (work.Allocate(allocator) is not { } contPage)
+            {
+                return work.NotWritten();
+            }
+            tdefPageNumbers.Add(contPage);
+        }
+        extent = allocator.ExtentPages;
+
+        byte[][] tdefPages = [.. Enumerable.Range(0, tdefPageCount).Select(_ => new byte[_d.PageSize])];
+        TableDefEncoder.EncodePages(tdefPages, tdefPageNumbers, spec, _d);
         byte[] map = new byte[_d.PageSize];
         // Map page rows: 0 = table owned, 1 = table free, then 1 map per inline index (r-q11 create-primary-key,
         // r-q34-ddl-sweep/lval-pk-*), then 2 empty maps per LVAL column (r-q21 col-memo/ole, r-q34-ddl-sweep/lval-pk-*).
@@ -7238,7 +7269,14 @@ public sealed class SchemaWriter
             .. Enumerable.Repeat<uint[]>([], spec.LvalColumnMaps.Count * 2),
         ];
         MapPages.Initialize(map, mapRows, _d);
-        if (!work.Apply(new PageEdit(tdefPage, new WholePage(tdef), PageRole.Catalog)) || !work.Apply(new PageEdit(mapPage, new WholePage(map), PageRole.Map))
+        for (int i = 0; i < tdefPageCount; i++)
+        {
+            if (!work.Apply(new PageEdit(tdefPageNumbers[i], new WholePage(tdefPages[i]), PageRole.Catalog)))
+            {
+                return work.NotWritten();
+            }
+        }
+        if (!work.Apply(new PageEdit(mapPage, new WholePage(map), PageRole.Map))
             || !leaves.All(leaf => work.Apply(new PageEdit(leaf, new WholePage(EmptyLeaf(allocatedTdef)), PageRole.Index))))
         {
             return work.NotWritten();

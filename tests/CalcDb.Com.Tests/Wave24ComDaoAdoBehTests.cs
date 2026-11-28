@@ -478,25 +478,33 @@ public sealed unsafe class Wave24ComDaoAdoBehTests : IDisposable
     [Fact]
     public void Unowned_lower_layer_open_cases_remain_cleanly_refused()
     {
-        // 1. r-fix-wire-ado/str-schema-change-isolated (#8): ALTER TABLE ADD COLUMN while table open -> unowned CalcDb.Sql DdlBinder.
+        // 1. r-fix-wire-ado/str-schema-change-isolated (#8): ALTER TABLE ADD COLUMN while table open -> resolved to 3211 in Wave 25 DdlBinder.
         DatabaseObject ddlDb = OpenDao(StrAdoActStrAccdb, readOnly: false);
         SelectRecordsetObject openRs = Recover<SelectRecordsetObject>(Ok(Method(ddlDb, "OpenRecordset", "SELECT ID, T FROM S ORDER BY ID", 2)));
-        AssertNotModelled(Method(ddlDb, "Execute", "ALTER TABLE S ADD COLUMN X TEXT(10)", 128), "NotModelled.DdlTableInUsePrecedence");
+        AssertDaoError(
+            Method(ddlDb, "Execute", "ALTER TABLE S ADD COLUMN X TEXT(10)", 128),
+            3211,
+            "DAO.Database",
+            errorInfo: false,
+            "The database engine could not lock table 'S' because it is already in use by another person or process.");
         Ok(Method(openRs, "Close"));
 
-        // 2. r-q-fmt-sort/binary-bytes-accdb (#82): 256 bytes into BINARY(255) -> unowned CalcDb.Isam AssignmentConversion.
+        // 2. r-q-fmt-sort/binary-bytes-accdb (#82): 256 bytes into BINARY(255) -> resolved to 3163 in Wave 25 AssignmentConversion.
         DatabaseObject binDb = CreateScratchDatabase();
         Ok(Method(binDb, "Execute", "CREATE TABLE BB (ID LONG CONSTRAINT PK_BB PRIMARY KEY, B BINARY(255), L LONGBINARY)"));
         RecordsetObject rs = Recover<RecordsetObject>(Ok(Method(binDb, "OpenRecordset", "BB", 1)));
         Ok(Method(rs, "AddNew"));
         Ok(PutField(rs, "ID", 6));
         CallResult overPut = PutField(rs, "B", new byte[256]);
-        Assert.NotNull(overPut.Failure);
-        Assert.Equal(FailureKind.NotModelled, overPut.Failure!.Kind);
+        AssertDaoError(
+            overPut,
+            3163,
+            "DAO.Field",
+            errorInfo: true,
+            "The field is too small to accept the amount of data you attempted to add. Try inserting or pasting less data.");
         Ok(Method(rs, "Close"));
 
-        // Note: r-sort-3b/lg-ado-like (#20/#21 "K LIKE 'a%'") hits unowned CalcDb.Sql/CalcDb.Expressions
-        // LikePattern.Compile (no ANSI-92 SQL wildcard mode; reported under Open).
+        // Note: r-sort-3b/lg-ado-like (#20/#21 "K LIKE 'a%'") waits on CalcDb.Com.Ado wiring ansi92Like: true (Wave 26).
     }
 
     private void VerifyMemoRows(DispatchObject rs)

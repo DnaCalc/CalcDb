@@ -86,10 +86,135 @@ public static class TableDefEncoder
             throw new ArgumentException($"TableDef page must be {d.PageSize} bytes, got {page.Length}.", nameof(page));
         }
         TableDefRules t = d.TableDef;
+        int totalLength = EncodedLength(spec, d);
+        if (totalLength > d.PageSize - t.ContinuationDataOffset)
+        {
+            throw new InvalidOperationException($"TableDef stream of {totalLength} bytes does not fit on a single {d.PageSize}-byte page.");
+        }
+
+        page.Clear();
+        int pos = EncodeStream(page, spec, d);
+        t.DefinitionLength.Write(page, (ulong)pos);
+        BinaryPrimitives.WriteUInt16LittleEndian(page[2..], (ushort)(d.PageSize - t.ContinuationDataOffset - pos));
+        return pos;
+    }
+
+    /// <summary>Exact logical stream byte length (header through trailing FF FF) of <paramref name="spec"/>.</summary>
+    public static int EncodedLength(TableDefSpec spec, FormatDescriptor d)
+    {
+        TableDefRules t = d.TableDef;
+        int pos = t.RealIndexRecordsOffset
+            + (spec.PhysicalIndexes.Count * t.RealIndexRecordBytes)
+            + (spec.Columns.Count * d.Column.BlockBytes)
+            + (spec.PhysicalIndexes.Count * d.IndexDescriptor.PhysicalBlockBytes)
+            + (spec.LogicalIndexes.Count * d.IndexDescriptor.LogicalBlockBytes)
+            + (spec.LvalColumnMaps.Count * 10)
+            + 2;
+        foreach (ColumnSpec col in spec.Columns)
+        {
+            pos += t.NameLengthBytes + Encoding.Unicode.GetByteCount(col.Name);
+        }
+        foreach (LogicalIndexSpec log in spec.LogicalIndexes)
+        {
+            pos += t.NameLengthBytes + Encoding.Unicode.GetByteCount(log.Name);
+        }
+        return pos;
+    }
+
+    /// <summary>
+    /// Number of pages required to store a TableDef logical stream of <paramref name="streamLength"/> bytes
+    /// (II-04 §1.2; evidence/r-q-fmt-sort/wide-accdb, r-fmt-1-accdb-wide). Returns 1 for single-page definitions
+    /// fitting within <c>PageSize - ContinuationDataOffset</c>; otherwise page 0 holds <c>PageSize</c> logical bytes
+    /// and each continuation page holds <c>PageSize - ContinuationDataOffset</c> logical bytes.
+    /// </summary>
+    public static int RequiredPageCount(int streamLength, FormatDescriptor d)
+    {
+        TableDefRules t = d.TableDef;
+        int chunkCap = d.PageSize - t.ContinuationDataOffset;
+        if (streamLength <= chunkCap)
+        {
+            return 1;
+        }
+        int remaining = Math.Max(0, streamLength - d.PageSize);
+        return 1 + Math.Max(1, (remaining + chunkCap - 1) / chunkCap);
+    }
+
+    /// <summary>
+    /// Encode a single- or multi-page TableDef across <paramref name="pages"/> with next-page links from
+    /// <paramref name="pageNumbers"/> and return the total logical definition length (evidence/r-fmt-1-accdb-wide
+    /// pages 42->46->45: non-final pages have free=0; final continuation page has
+    /// free = PageSize - 2 * ContinuationDataOffset - payloadSlice).
+    /// </summary>
+    public static int EncodePages(IReadOnlyList<byte[]> pages, IReadOnlyList<uint> pageNumbers, TableDefSpec spec, FormatDescriptor d)
+    {
+        if (pages.Count == 0 || pages.Count != pageNumbers.Count)
+        {
+            throw new ArgumentException("Page buffer and page number counts must match and be non-zero.");
+        }
+        TableDefRules t = d.TableDef;
+        int totalLength = EncodedLength(spec, d);
+        if (pages.Count == 1)
+        {
+            Encode(pages[0], spec, d);
+            return totalLength;
+        }
+
+        int expectedPages = RequiredPageCount(totalLength, d);
+        if (pages.Count != expectedPages)
+        {
+            throw new ArgumentException($"Expected {expectedPages} pages for {totalLength}-byte TableDef, got {pages.Count}.", nameof(pages));
+        }
+        foreach (byte[] p in pages)
+        {
+            if (p.Length != d.PageSize)
+            {
+                throw new ArgumentException($"TableDef page must be {d.PageSize} bytes, got {p.Length}.", nameof(pages));
+            }
+        }
+
+        byte[] stream = new byte[Math.Max(d.PageSize, totalLength)];
+        int written = EncodeStream(stream, spec, d);
+        t.DefinitionLength.Write(stream, (ulong)written);
+
+        // Page 0 carries [0..PageSize) of the logical stream, free=0, NextPage=pageNumbers[1].
+        stream.AsSpan(0, d.PageSize).CopyTo(pages[0]);
+        BinaryPrimitives.WriteUInt16LittleEndian(pages[0].AsSpan(2), 0);
+        t.NextPage.Write(pages[0], pageNumbers[1]);
+
+        int chunkCap = d.PageSize - t.ContinuationDataOffset;
+        int offset = d.PageSize;
+        for (int i = 1; i < pages.Count; i++)
+        {
+            byte[] page = pages[i];
+            Array.Clear(page);
+            d.DataPage.Kind.Write(page, 0x02);
+            page[1] = 0x01;
+            int sliceLen = Math.Min(chunkCap, Math.Max(0, written - offset));
+            if (sliceLen > 0)
+            {
+                stream.AsSpan(offset, sliceLen).CopyTo(page.AsSpan(t.ContinuationDataOffset, sliceLen));
+                offset += sliceLen;
+            }
+            bool isLast = i == pages.Count - 1;
+            t.NextPage.Write(page, isLast ? 0u : pageNumbers[i + 1]);
+            int rawFree = chunkCap - t.ContinuationDataOffset - sliceLen;
+            if (isLast && rawFree < 0)
+            {
+                throw new InvalidOperationException($"Final continuation TableDef slice of {sliceLen} bytes exceeds free-count capacity {chunkCap - t.ContinuationDataOffset}.");
+            }
+            ushort free = isLast ? (ushort)rawFree : (ushort)0;
+            BinaryPrimitives.WriteUInt16LittleEndian(page.AsSpan(2), free);
+        }
+
+        return written;
+    }
+
+    private static int EncodeStream(Span<byte> page, TableDefSpec spec, FormatDescriptor d)
+    {
+        TableDefRules t = d.TableDef;
         ColumnBlockRules c = d.Column;
         IndexDescriptorRules ix = d.IndexDescriptor;
 
-        page.Clear();
         d.DataPage.Kind.Write(page, 0x02);
         page[1] = 0x01;
         t.NextPage.Write(page, 0);
@@ -202,14 +327,6 @@ public static class TableDefEncoder
         // 8. Stream terminator FF FF.
         BinaryPrimitives.WriteUInt16LittleEndian(page[pos..], StreamTerminator);
         pos += 2;
-
-        if (pos > d.PageSize - t.ContinuationDataOffset)
-        {
-            throw new InvalidOperationException($"TableDef stream of {pos} bytes does not fit on a single {d.PageSize}-byte page.");
-        }
-
-        t.DefinitionLength.Write(page, (ulong)pos);
-        BinaryPrimitives.WriteUInt16LittleEndian(page[2..], (ushort)(d.PageSize - t.ContinuationDataOffset - pos));
         return pos;
     }
 
