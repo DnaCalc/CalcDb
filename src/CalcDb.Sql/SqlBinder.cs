@@ -821,8 +821,9 @@ public sealed class BoundSelect : IDisposable
         ISqlDatabase database,
         List<QueryParameter> parameters,
         OuterScopeChain outerChain,
-        out SqlFailure? failure) =>
-        Bind(syntax, database, ownsSyntax: false, parameters, out failure, allowRepeatedSingleSourceColumn: false, outerChain: outerChain);
+        out SqlFailure? failure,
+        bool ansi92Like = false) =>
+        Bind(syntax, database, ownsSyntax: false, parameters, out failure, allowRepeatedSingleSourceColumn: false, outerChain: outerChain, ansi92Like: ansi92Like);
 
     private static BoundSelect? Bind(
         SelectSyntax syntax,
@@ -2229,7 +2230,7 @@ public sealed class BoundSelect : IDisposable
                     node = new TableNode(index);
                     return null;
                 case SubquerySource sub:
-                    BoundSelect? inner = Bind(sub.Query, database, ownsSyntax: false, parameters: [], out SqlFailure? subFailure);
+                    BoundSelect? inner = Bind(sub.Query, database, ownsSyntax: false, parameters: [], out SqlFailure? subFailure, ansi92Like: _context.Ansi92Like);
                     if (subFailure is not null)
                     {
                         return subFailure;
@@ -5001,7 +5002,7 @@ public sealed class BoundSelect : IDisposable
         }
 
         private (SubqueryBinding? Binding, ExpressionFailure? Failure) BindEmbeddedSubquery(SyntaxNode node, ExpressionSchema enclosingScope, OperandContract leftContract) =>
-            BindEmbeddedSubqueryCore(node, enclosingScope, leftContract, bound.ParameterList, bound.Subqueries, database);
+            BindEmbeddedSubqueryCore(node, enclosingScope, leftContract, bound.ParameterList, bound.Subqueries, database, _context.Ansi92Like);
 
         /// <summary>
         /// The result of an aggregate over an expression or a derived-table column, by its kind and the argument's DAO type:
@@ -5107,7 +5108,8 @@ public sealed class BoundSelect : IDisposable
         OperandContract leftContract,
         List<QueryParameter> parameters,
         List<BoundSubquery> subqueries,
-        ISqlDatabase database)
+        ISqlDatabase database,
+        bool ansi92Like = false)
     {
         if (node.Subquery is not SelectSyntax subSyntax)
         {
@@ -5127,8 +5129,9 @@ public sealed class BoundSelect : IDisposable
             _ => SubqueryKind.Scalar,
         };
         var outerBindings = new List<OuterBinding>();
-        var chain = new OuterScopeChain(enclosingScope, database.Context, outerBindings);
-        BoundSelect? subPlan = BindSubquery(subSyntax, database, parameters, chain, out SqlFailure? subFailure);
+        ExpressionContext chainCtx = ansi92Like ? database.Context.WithAnsi92Like(true) : database.Context;
+        var chain = new OuterScopeChain(enclosingScope, chainCtx, outerBindings);
+        BoundSelect? subPlan = BindSubquery(subSyntax, database, parameters, chain, out SqlFailure? subFailure, ansi92Like: ansi92Like);
         if (subPlan is null)
         {
             foreach (OuterBinding ob in outerBindings)
@@ -5259,7 +5262,7 @@ public sealed class BoundSelect : IDisposable
             parameters,
             "",
             outerChain: null,
-            (node, enclosing, left) => BindEmbeddedSubqueryCore(node, enclosing, left, parameters, subqueries, database));
+            (node, enclosing, left) => BindEmbeddedSubqueryCore(node, enclosing, left, parameters, subqueries, database, database.Context.Ansi92Like));
 
         BoundExpression? exprProgram = null;
         BoundExpression? criteriaProgram = null;

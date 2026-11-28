@@ -197,9 +197,12 @@ public static class TableDefEncoder
             }
             bool isLast = i == pages.Count - 1;
             t.NextPage.Write(page, isLast ? 0u : pageNumbers[i + 1]);
-            ushort free = isLast
-                ? (ushort)(chunkCap - t.ContinuationDataOffset - sliceLen)
-                : (ushort)0;
+            int rawFree = chunkCap - t.ContinuationDataOffset - sliceLen;
+            if (isLast && rawFree < 0)
+            {
+                throw new InvalidOperationException($"Final continuation TableDef slice of {sliceLen} bytes exceeds free-count capacity {chunkCap - t.ContinuationDataOffset}.");
+            }
+            ushort free = isLast ? (ushort)rawFree : (ushort)0;
             BinaryPrimitives.WriteUInt16LittleEndian(page.AsSpan(2), free);
         }
 

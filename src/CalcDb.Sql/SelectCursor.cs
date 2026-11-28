@@ -120,6 +120,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     private readonly string? _populationOpenName;
     private readonly string? _populationOpenDetail;
     private SqlFailure? _stickyFetchFailure;
+    private SqlFailure? _lastPausedWhereFailure;
     private bool _moved;
     private bool _reachedEnd;
     private int _group = -1;
@@ -205,7 +206,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     /// </summary>
     public bool TryRecordCount(out long count, out string? openName, out string? openDetail)
     {
-        if ((_stickyFetchFailure ?? FetchFailure) is { } fetch)
+        if ((_stickyFetchFailure ?? FetchFailure ?? _lastPausedWhereFailure) is { } fetch)
         {
             count = 0;
             openName = "NotModelled.QueryRecordCount.FetchFailure";
@@ -529,9 +530,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 }
                 else
                 {
-                    // r-q2-expr-sql/demand-ado-events-failing-row #28[1].3-#28[3], r-q-expr-sql/demand-saved-querydefs #35[1].3-#35[3]:
+                    // evidence/r-q2-expr-sql/demand-ado-events-failing-row #28[1].3-#28[3]:
                     // a failing WHERE row surfaces on MoveNext into that row, holds cursor prior to EOF, and advances past it on the next MoveNext.
                     FetchFailure = fail;
+                    _lastPausedWhereFailure ??= fail;
                 }
                 _position.Return(savedTag, savedCurrent);
                 return MoveOutcome.NotSupported;
@@ -1701,6 +1703,14 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             {
                 if (TryFloatIndexRangeRows(out List<ResultRow>? floatRows, out failure))
                 {
+                    if (floatRows is not null && plan.Order.Count == 0)
+                    {
+                        floatRows.Sort(static (a, b) => a.Root.Page != b.Root.Page ? a.Root.Page.CompareTo(b.Root.Page) : a.Root.Row.CompareTo(b.Root.Row));
+                        for (int i = 0; i < floatRows.Count; i++)
+                        {
+                            floatRows[i] = floatRows[i] with { Index = i };
+                        }
+                    }
                     rows = floatRows;
                 }
                 else if (failure is not null)

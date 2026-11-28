@@ -1191,6 +1191,15 @@ public sealed class SchemaWriter
         {
             return new SchemaRefusal(null, $"TableDef stream of {probeLength} bytes falls between single-page ({singlePageMax}) and multi-page ({_d.PageSize + 1}+) boundaries");
         }
+        if (probeLength > _d.PageSize)
+        {
+            int rem = (probeLength - _d.PageSize) % singlePageMax;
+            int finalSlice = rem == 0 ? singlePageMax : rem;
+            if (finalSlice > singlePageMax - _d.TableDef.ContinuationDataOffset)
+            {
+                return new SchemaRefusal(null, $"Multi-page TableDef final continuation slice of {finalSlice} bytes (stream {probeLength}) exceeds recorded free-space boundary ({singlePageMax - _d.TableDef.ContinuationDataOffset})");
+            }
+        }
         return null;
     }
 

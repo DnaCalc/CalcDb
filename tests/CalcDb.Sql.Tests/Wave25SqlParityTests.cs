@@ -107,19 +107,33 @@ public sealed class Wave25SqlParityTests
     [Fact]
     public void NegZero_double_index_range_equality_and_inequality()
     {
-        // evidence/r-q-fmt-sort/neg-zero-accdb (#77, #78, #81): indexed DOUBLE -0.0 equals 0 and is not < 0.
+        // evidence/r-q-fmt-sort/neg-zero-accdb (#77, #78, #81, qualified.md:941):
+        // when -0.0 is written via DAO/ISAM into an indexed DOUBLE column (SQL literals normalize -0.0 -> +0.0),
+        // index key order places -0.0 before +0.0 so D = 0 returns only +0.0 ('2') and D < 0 returns -0.0 and -1.5 ('1', '3').
         using var db = new WritableSqlFixture(EmptyAccdbSha);
         Assert.True(ActionExecutor.Execute("CREATE TABLE NZ (ID LONG CONSTRAINT PK_NZ PRIMARY KEY, D DOUBLE)", db).Succeeded);
         Assert.True(ActionExecutor.Execute("CREATE INDEX IX_D ON NZ (D)", db).Succeeded);
-        Assert.True(ActionExecutor.Execute("INSERT INTO NZ (ID, D) VALUES (1, -0.0)", db).Succeeded);
+
+        TableDefinition nz = db.Table("NZ")!;
+        TableEditContext ctx = db.EditContext("NZ", out string? ctxErr)!;
+        Assert.Null(ctxErr);
+        using (TableCursor cursor = db.OpenCursor(nz, out string? curErr)!)
+        {
+            Assert.Null(curErr);
+            using var frame = new EditFrame(ctx, cursor, db.Workspace);
+            Assert.True(frame.AddNew().Succeeded);
+            Assert.True(frame.Assign(nz.Columns.Single(c => c.Name == "ID"), new NativeVariant { Vt = (ushort)VarType.I4, Int64 = 1 }).Succeeded);
+            Assert.True(frame.Assign(nz.Columns.Single(c => c.Name == "D"), new NativeVariant { Vt = (ushort)VarType.R8, Double = -0.0 }).Succeeded);
+            Assert.True(frame.Update().Succeeded);
+        }
         Assert.True(ActionExecutor.Execute("INSERT INTO NZ (ID, D) VALUES (2, 0.0)", db).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO NZ (ID, D) VALUES (3, -1.5)", db).Succeeded);
 
         List<CapturedValue[]> eqZero = db.ReadSelect("SELECT ID FROM NZ WHERE D = 0 ORDER BY ID");
-        Assert.Equal(["1", "2"], eqZero.Select(r => r[0].Integer!).ToArray());
+        Assert.Equal(["2"], eqZero.Select(r => r[0].Integer!).ToArray());
 
         List<CapturedValue[]> ltZero = db.ReadSelect("SELECT ID FROM NZ WHERE D < 0 ORDER BY ID");
-        Assert.Equal(["3"], ltZero.Select(r => r[0].Integer!).ToArray());
+        Assert.Equal(["1", "3"], ltZero.Select(r => r[0].Integer!).ToArray());
 
         List<CapturedValue[]> leZero = db.ReadSelect("SELECT ID FROM NZ WHERE D <= 0 ORDER BY ID");
         Assert.Equal(["1", "2", "3"], leZero.Select(r => r[0].Integer!).ToArray());
@@ -129,7 +143,7 @@ public sealed class Wave25SqlParityTests
     public void Feff_text_where_reads_raw_stored_text_while_projection_round_trips()
     {
         // evidence/r-q2-wire/feff-compare-copy (#22): stored '\uFEFFab' has raw length 3 in WHERE Len(T) = 2 (matches rows 3 and 4 only),
-        // while SELECT Len(T) round-trips uncompressed Text through QueryTextRoundTrip.
+        // while SELECT Len(T) round-trips uncompressed Text through QueryTextRoundTrip (returns length 2 for row 2).
         using var db = new WritableSqlFixture(EmptyAccdbSha);
         Assert.True(ActionExecutor.Execute("CREATE TABLE W (ID LONG CONSTRAINT PK_W PRIMARY KEY, T TEXT(255))", db).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO W (ID, T) VALUES (1, ChrW(65279))", db).Succeeded);
@@ -139,6 +153,10 @@ public sealed class Wave25SqlParityTests
 
         List<CapturedValue[]> len2 = db.ReadSelect("SELECT ID FROM W WHERE Len(T) = 2 ORDER BY ID");
         Assert.Equal(["3", "4"], len2.Select(r => r[0].Integer!).ToArray());
+
+        List<CapturedValue[]> proj = db.ReadSelect("SELECT ID, Len(T) FROM W WHERE ID = 2 ORDER BY ID");
+        Assert.Single(proj);
+        Assert.Equal(["2", "2"], [proj[0][0].Integer!, proj[0][1].Integer!]);
     }
 
     [Fact]
@@ -176,10 +194,16 @@ public sealed class Wave25SqlParityTests
             BoundDdl defGuid = DdlBinder.Prepare("CREATE TABLE GD (ID LONG CONSTRAINT PK_GD PRIMARY KEY, U UNIQUEIDENTIFIER DEFAULT GenGUID())", db, out SqlFailure? f1, SchemaRoute.Ado)!;
             Assert.Null(f1);
             Assert.NotNull(defGuid);
+            ActionOutcome execDefGuid = ActionExecutor.Execute("CREATE TABLE GD (ID LONG CONSTRAINT PK_GD PRIMARY KEY, U UNIQUEIDENTIFIER DEFAULT GenGUID())", db, source: ActionErrorSource.Ado);
+            Assert.False(execDefGuid.Succeeded);
+            Assert.True(execDefGuid.Failure!.IsNotModelled);
 
             BoundDdl addGuid = DdlBinder.Prepare("ALTER TABLE G ADD COLUMN U2 GUID", db, out SqlFailure? f2)!;
             Assert.Null(f2);
             Assert.NotNull(addGuid);
+            ActionOutcome execAddGuid = ActionExecutor.Execute("ALTER TABLE G ADD COLUMN U2 GUID", db);
+            Assert.False(execAddGuid.Succeeded);
+            Assert.True(execAddGuid.Failure!.IsNotModelled);
         }
 
         // evidence/r-q2-expr-sql/demand-ado-events-shapes (#68): TRANSFORM crosstab fails with named NotModelled.Crosstab.
@@ -224,6 +248,44 @@ public sealed class Wave25SqlParityTests
             cursor.MoveNext();
         }
         Assert.Equal(expectedIds, actual.ToArray());
+    }
+
+    [Fact]
+    public void Ansi92_like_forwards_into_derived_table_and_embedded_subquery()
+    {
+        // Gate 4 check (SqlBinder.SubquerySource & BindEmbeddedSubqueryCore): ansi92Like: true propagates into derived tables and EXISTS subqueries.
+        using var db = new WritableSqlFixture(Sort3bLgSha, readOnly: true);
+        using BoundSelect derived = BoundSelect.Prepare(
+            "SELECT ID FROM (SELECT ID, K FROM T WHERE K LIKE 'a_') AS D ORDER BY K, ID",
+            db,
+            out SqlFailure? f1,
+            ansi92Like: true)!;
+        Assert.Null(f1);
+        using SelectCursor c1 = SelectCursor.Open(derived, db, ResultKind.Snapshot, null, out SqlFailure? o1)!;
+        Assert.Null(o1);
+        var dIds = new List<int>();
+        for (MoveOutcome m = c1.MoveFirst(); m == MoveOutcome.Moved; m = c1.MoveNext())
+        {
+            Assert.True(c1.Read(0, out NativeVariant v, out _));
+            dIds.Add((int)v.Int64);
+        }
+        Assert.Equal([32, 36, 14], dIds.ToArray());
+
+        using BoundSelect subq = BoundSelect.Prepare(
+            "SELECT ID FROM T WHERE EXISTS (SELECT 1 FROM T AS S WHERE S.ID = T.ID AND S.K LIKE 'a_') ORDER BY K, ID",
+            db,
+            out SqlFailure? f2,
+            ansi92Like: true)!;
+        Assert.Null(f2);
+        using SelectCursor c2 = SelectCursor.Open(subq, db, ResultKind.Snapshot, null, out SqlFailure? o2)!;
+        Assert.Null(o2);
+        var sIds = new List<int>();
+        for (MoveOutcome m = c2.MoveFirst(); m == MoveOutcome.Moved; m = c2.MoveNext())
+        {
+            Assert.True(c2.Read(0, out NativeVariant v, out _));
+            sIds.Add((int)v.Int64);
+        }
+        Assert.Equal([32, 36, 14], sIds.ToArray());
     }
 
     private sealed class OverlayViewDatabase(ISqlDatabase inner, IReadOnlyDictionary<string, string> views) : ISqlDatabase
