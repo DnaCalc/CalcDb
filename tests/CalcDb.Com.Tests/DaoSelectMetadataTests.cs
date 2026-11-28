@@ -472,11 +472,12 @@ public sealed unsafe class DaoSelectMetadataTests : IDisposable
         Ok(Method(rs, "Delete"));
         Ok(Method(rs, "Close"));
 
-        // Snapshot SELECT keeps Edit refused by name.
+        // Snapshot SELECT Edit fails DAO 3251 without IErrorInfo (r-def-cursor-dao/assign-without-edit-by-type #79, delete-by-other-cursor-current-row #105).
         SelectRecordsetObject snap = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset", "SELECT ID, N FROM T WHERE ID = 3", 4)));
         CallResult snapEdit = Method(snap, "Edit");
-        Assert.NotNull(snapEdit.Failure);
-        Assert.Equal(FailureKind.NotModelled, snapEdit.Failure!.Kind);
+        AssertDaoError(snapEdit, 3251, "DAO.Recordset");
+        Assert.False(snapEdit.Failure!.PublishesErrorInfo);
+        Assert.Equal("Operation is not supported for this type of object.", snapEdit.Failure.Description);
         Ok(Method(snap, "Close"));
     }
 

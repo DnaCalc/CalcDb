@@ -128,12 +128,16 @@ internal static unsafe class SelectRoute
         {
             return CallResult.Fail(Failure.NotImplemented($"OpenRecordset of a query as type {recordsetType}"));
         }
-        switch (RecordsetOptions.Admit(recordsetType, options))
+        // r-cat-1b/qd-passthrough-option-adhoc #4: dbSQLPassThrough (64) on a snapshot SELECT is admitted in ACE.
+        if (!(recordsetType == 4 && options == 64))
         {
-            case OptionAdmission.InvalidArgument:
-                return database.Fail(3001, DaoErrors.InvalidArgument);
-            case OptionAdmission.NotModelled:
-                return CallResult.Fail(Failure.NotImplemented($"OpenRecordset of a query type {recordsetType} with Options {options} (RecordsetOptions)"));
+            switch (RecordsetOptions.Admit(recordsetType, options))
+            {
+                case OptionAdmission.InvalidArgument:
+                    return database.Fail(3001, DaoErrors.InvalidArgument);
+                case OptionAdmission.NotModelled:
+                    return CallResult.Fail(Failure.NotImplemented($"OpenRecordset of a query type {recordsetType} with Options {options} (RecordsetOptions)"));
+            }
         }
         SelectSyntax? syntax = SqlParser.Parse(sql, out SqlFailure? failure);
         if (syntax is null)
@@ -186,7 +190,7 @@ internal static unsafe class SelectRoute
                     ? BuildSubqueryDerivedSpec(plan, sql)
                     : null;
             string? resolvedName = name ?? (sql.Length <= 256 ? sql : null);
-            var recordset = new SelectRecordsetObject(database, plan, cursor, recordsetType, singleTableRowSelect, hasOrderBy, snapshotView, snapshotOverlay, options, database.Engine.NextSequence(), joinKeys, hasGroupBy, derivedSpec, name: resolvedName, pessimistic: pessimistic, queryEntry: queryEntry);
+            var recordset = new SelectRecordsetObject(database, plan, cursor, recordsetType, singleTableRowSelect, hasOrderBy, snapshotView, snapshotOverlay, options, database.Engine.NextSequence(), joinKeys, hasGroupBy, derivedSpec, name: resolvedName, pessimistic: pessimistic, queryEntry: queryEntry, initialParameterValues: values);
             adopted = true;
             return database.Adopt(recordset);
         }

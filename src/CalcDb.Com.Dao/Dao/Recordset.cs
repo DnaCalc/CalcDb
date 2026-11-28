@@ -2069,11 +2069,16 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             MoveOutcome.NoCurrentRecord => Fail(3021, DaoErrors.NoCurrentRecord),
             // Forward-only refuses backward movement with 3219 (CUR-POS, r-cursor-1/pos-moves-forwardonly).
             MoveOutcome.NotSupported when RecordsetType == 8 => Fail(3219, DaoErrors.InvalidOperation),
-            MoveOutcome.NotModelled => Cursor is PopulationCursor { PositionTag: PositionTag.Requeried }
-                ? CallResult.Fail(Failure.NotModelled("NotModelled.RequeriedMove", "MovePrevious or negative Move from Requeried state (not recorded)"))
-                : Cursor is PopulationCursor { PositionTag: PositionTag.RolledBackNoCurrent }
-                    ? CallResult.Fail(Failure.NotModelled("NotModelled.Txn.RecordsetAfterRollback", "relative Move after a Rollback that lost the current record (not recorded)"))
-                    : CallResult.Fail(Failure.NotModelled("NotModelled.BookmarkInvalidMove", "relative Move after a failed Bookmark assignment (not recorded)")),
+            MoveOutcome.NotModelled => Cursor switch
+            {
+                PopulationCursor { PositionTag: PositionTag.BeforeAndAfter } or TableCursor { PositionTag: PositionTag.BeforeAndAfter }
+                    => CallResult.Fail(Failure.NotModelled("NotModelled.BeforeAndAfterMove", "Move from BeforeAndAfter (BOF and EOF both true after negative Move from EOF) state (not recorded)")),
+                PopulationCursor { PositionTag: PositionTag.Requeried }
+                    => CallResult.Fail(Failure.NotModelled("NotModelled.RequeriedMove", "MovePrevious or negative Move from Requeried state (not recorded)")),
+                PopulationCursor { PositionTag: PositionTag.RolledBackNoCurrent }
+                    => CallResult.Fail(Failure.NotModelled("NotModelled.Txn.RecordsetAfterRollback", "relative Move after a Rollback that lost the current record (not recorded)")),
+                _ => CallResult.Fail(Failure.NotModelled("NotModelled.BookmarkInvalidMove", "relative Move after a failed Bookmark assignment (not recorded)")),
+            },
             _ => CallResult.Fail(Failure.NotImplemented($"Recordset movement outcome {outcome}")),
         };
     }
@@ -2146,10 +2151,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         {
             return Fail(3219, DaoErrors.InvalidOperation);
         }
-        if (EditPending("OpenRecordset") is { } pending)
-        {
-            return pending;
-        }
+        // r-cursor-1b/edit-pending-ops #107-#114: OpenRecordset with a pending Edit keeps the parent's EditMode=1 and buffered Field.Value.
         var spec = new DerivedSourceSpec(TableName, "*", BaseWhere: null, BaseOrderBy: null);
         CallResult result = SelectRoute.OpenDerived(Database, this, spec, RecordsetType, _filter, _sort, typeArg, optionsArg);
         if (result.Failure is null
@@ -2450,6 +2452,10 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             if (RecordsetType == 8 || Cursor is PopulationCursor { ForwardOnly: true })
             {
                 return Fail(3219, DaoErrors.InvalidOperation);
+            }
+            if (Cursor is PopulationCursor { PositionTag: PositionTag.BeforeAndAfter } or TableCursor { PositionTag: PositionTag.BeforeAndAfter })
+            {
+                return Moved(Cursor.Move(rows.Value));
             }
             if (Cursor.Bof && Cursor.Eof)
             {

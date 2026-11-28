@@ -20,6 +20,7 @@ internal static class AdoSchema
 {
     public const int AdSchemaColumns = 4;
     public const int AdSchemaIndexes = 12;
+    public const int AdSchemaProcedures = 16;
     public const int AdSchemaTables = 20;
     public const int AdSchemaForeignKeys = 27;
     public const int AdSchemaPrimaryKeys = 28;
@@ -47,6 +48,7 @@ internal static class AdoSchema
             AdSchemaTables => BuildTables(session, out refusal),
             AdSchemaColumns => BuildColumns(session, out refusal),
             AdSchemaIndexes => BuildIndexes(session, out refusal),
+            AdSchemaProcedures => BuildProcedures(session, out refusal),
             AdSchemaPrimaryKeys => BuildPrimaryKeys(session),
             AdSchemaForeignKeys => BuildForeignKeys(session, out refusal),
             _ => FailUnbuiltSchema(schemaId, out refusal),
@@ -57,7 +59,7 @@ internal static class AdoSchema
     {
         refusal = Failure.NotModelled(
             "NotModelled.AdoOpenSchemaType",
-            $"Connection.OpenSchema({schemaId}) is not implemented in this slice (only 4, 12, 20, 27, 28 are built)");
+            $"Connection.OpenSchema({schemaId}) is not implemented in this slice (only 4, 12, 16, 20, 27, 28 are built)");
         return null;
     }
 
@@ -846,5 +848,86 @@ internal static class AdoSchema
             rows.Add(item.Row);
         }
         return MemoryRowSource.FromRows(ForeignKeysColumns, rows);
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. adSchemaProcedures (16) — 8 columns (r-str-ado-act/ado-schema, r-oledb-odbc/schema-procedures-views)
+    // -------------------------------------------------------------------------
+
+    private static readonly AdoFieldDescriptor[] ProceduresColumns =
+    [
+        ColWStr("PROCEDURE_CATALOG"),
+        ColWStr("PROCEDURE_SCHEMA"),
+        ColWStr("PROCEDURE_NAME"),
+        ColSmall("PROCEDURE_TYPE"),
+        ColMemo("PROCEDURE_DEFINITION"),
+        ColMemo("DESCRIPTION"),
+        ColDate("DATE_CREATED"),
+        ColDate("DATE_MODIFIED"),
+    ];
+
+    private static MemoryRowSource? BuildProcedures(AdoOpenSession session, out Failure? refusal)
+    {
+        refusal = null;
+        var items = new List<(string Name, short ProcedureType, string Definition, CatalogEntry Entry)>();
+        if (session.Catalog.TablesContainer is int container)
+        {
+            foreach (CatalogEntry entry in session.Catalog.Entries)
+            {
+                if (entry.ParentId != container || entry.Type != 5)
+                {
+                    continue;
+                }
+                if (session.FindSavedQuery(entry.Name) is not { } sq || IsZeroParamView(session, sq))
+                {
+                    continue;
+                }
+                short procType;
+                if (sq.Family is QueryFamily.Select or QueryFamily.Union)
+                {
+                    procType = 3; // DB_PT_FUNCTION (row-returning query: QParam, QMulti)
+                }
+                else if (sq.Family is QueryFamily.Update or QueryFamily.Delete or QueryFamily.Append or QueryFamily.MakeTable)
+                {
+                    procType = 2; // DB_PT_PROCEDURE (non-row-returning action query: QAction)
+                }
+                else
+                {
+                    refusal = Failure.NotModelled(
+                        "NotModelled.AdoOpenSchemaProcedureFamily",
+                        $"adSchemaProcedures for saved query '{entry.Name}' ({sq.Family}) is not recorded");
+                    return null;
+                }
+                RenderedSql rendered = QuerySql.Render(sq);
+                if (rendered.Text is not { } sql)
+                {
+                    refusal = Failure.NotModelled(
+                        "NotModelled.AdoOpenSchemaProcedureSql",
+                        $"adSchemaProcedures for saved query '{entry.Name}' whose SQL did not render: {rendered.NotModelled}");
+                    return null;
+                }
+                items.Add((entry.Name, procType, sql, entry));
+            }
+        }
+
+        items.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name));
+
+        var rows = new List<MemoryCell[]>(items.Count);
+        foreach ((string name, short procType, string sql, CatalogEntry entry) in items)
+        {
+            string? descr = ReadObjectDescription(session, entry);
+            rows.Add(
+            [
+                CellNull(),
+                CellNull(),
+                CellText(name),
+                CellInt16(procType),
+                CellText(sql),
+                CellText(descr),
+                CellDateBits(entry.DateCreateBits),
+                CellDateBits(entry.DateUpdateBits),
+            ]);
+        }
+        return MemoryRowSource.FromRows(ProceduresColumns, rows);
     }
 }

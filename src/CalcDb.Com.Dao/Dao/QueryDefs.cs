@@ -956,12 +956,19 @@ internal sealed unsafe class ParameterObject : DaoObject
     private CallResult Assign(nint value)
     {
         NativeVariant incoming = ByRefValues.Dereference(Args.Cell(value));
-        if (_parameter.DaoType == 10
-            && incoming.Type == VarType.Bstr
-            && DaoLongValueChunks.BstrByteLength(incoming.Pointer) == 0)
+        if (_parameter.DaoType is 10 or 12 && incoming.Type == VarType.Bstr)
         {
-            // r-fix-wire-ado/param-select-text-fresh #8: empty string assigned to a Text parameter stores VT_NULL.
-            incoming = new NativeVariant { Vt = (ushort)VarType.Null };
+            if (Bstrs.Chars(incoming.Pointer).Length > 255)
+            {
+                // r-fix-wire-ado/param-select-text-fresh #231, create-param #1022, #1148, #1166, #1184, #1202:
+                // assigning a BSTR longer than 255 UTF-16 code units to Text or LongText Parameter.Value fails 3271 without IErrorInfo.
+                return Fail(3271, DaoErrors.InvalidPropertyValue);
+            }
+            if (DaoLongValueChunks.BstrByteLength(incoming.Pointer) == 0)
+            {
+                // r-fix-wire-ado/param-select-text-fresh #8, create-param #1040: empty string assigned to a Text or LongText parameter stores VT_NULL.
+                incoming = new NativeVariant { Vt = (ushort)VarType.Null };
+            }
         }
         SqlFailure? refused = SqlParameters.Adapt(_parameter, incoming, _owner.Database.Sql.Context, out NativeVariant adapted);
         if (refused is not null)

@@ -484,9 +484,13 @@ public sealed unsafe class DaoFieldValidationPutTests : IDisposable
         Assert.Null(Method(rs2, "CancelUpdate").Failure);
         Assert.Null(Method(rs2, "Close").Failure);
 
-        // Snapshot SELECT refuses Edit by name.
+        // Snapshot SELECT Edit fails DAO 3251 without IErrorInfo (r-def-cursor-dao/assign-without-edit-by-type #79, delete-by-other-cursor-current-row #105).
         SelectRecordsetObject snap = Recover<SelectRecordsetObject>(Method(db2, "OpenRecordset", "SELECT ID, W FROM T ORDER BY ID", 4));
-        Assert.Equal(FailureKind.NotModelled, Method(snap, "Edit").Failure!.Kind);
+        CallResult snapEdit = Method(snap, "Edit");
+        Assert.Equal(FailureKind.Dao, snapEdit.Failure!.Kind);
+        Assert.Equal(3251, snapEdit.Failure.Number);
+        Assert.Equal("DAO.Recordset", snapEdit.Failure.Source);
+        Assert.False(snapEdit.Failure.PublishesErrorInfo);
         Assert.Null(Method(snap, "Close").Failure);
         Assert.Null(Method(db2, "Close").Failure);
     }

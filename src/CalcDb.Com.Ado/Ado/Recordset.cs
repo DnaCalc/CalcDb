@@ -6282,6 +6282,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 case (1, 2): // r-ado-1b/rs-readonly-mode-edit
                 case (1, 3): // r-str-ado-act/ado-rs-cursors c5, r-ado-1b/rs-readonly-mode-edit
                 case (2, 2): // r-str-ado-act/ado-rs-cursors c3
+                case (2, 3): // r-dao-1-err-1/ado-recordset-warning-runtime #14..#29: Dynamic + Optimistic on Mode=Read -> ForwardOnly + ReadOnly
                     effectiveCursor = 0; effectiveLock = 1; hasBookmarks = false; supportedOptions = AdFind;
                     return true;
                 default:
