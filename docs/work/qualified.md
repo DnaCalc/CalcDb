@@ -3145,3 +3145,13 @@ locale changes conversions has not been asked.
 - **Claim**: Each provider failure leaves exactly one Errors entry (never accumulating) with Number, Description, SQLState, NativeError and help context; ADO-raised errors leave Errors empty; a retained Error keeps its fields after Clear, Command release, Close and collection release; open failures: absent file 0x80004005 (3024), no Data Source 0x80040E4D (source "Provider"), Excel/Text extended properties 3274/3044, User ID/Password 0x80040E4D (3028), Mode 99 0x800A0C93 (Open then uses 16).
 - **Records**: `evidence/r-oledb-odbc/error-record-channels/r-oledb-odbc.error-record-channels.529a1b1cbf.a1.json`, `evidence/r-oledb-odbc/error-retained-lifetime/r-oledb-odbc.error-retained-lifetime.c57e77d481.a1.json`, `evidence/r-oledb-odbc/error-open-failures/r-oledb-odbc.error-open-failures.f7cd849588.a1.json`, `evidence/r-oledb-odbc/error-ado-origin/r-oledb-odbc.error-ado-origin.54086c2722.a1.json`.
 - **Open**: raw `IErrorRecords` order and locale lookup (T).
+
+### R-SORT-3 (Wave 26): indexed-Text INNER JOIN key-prefix collisions
+- **Claim**: Single-column ascending Text indexed `INNER JOIN` equality matches colliding 508-byte `RetainedPrefix` keys up to 606 encoded bytes (`200 x U+FB03 + 'x'/'y'`, `RecordedJoinCollisionMaxEncodedBytes = 606`).
+- **Records**: `evidence/r-q2-fmt-sort/collide-bracket-sharp-s-accdb`, `evidence/r-q2-fmt-sort/collide-expansion-ae-ligature`, `evidence/r-q2-fmt-sort/collide-expansion-sharp-s`, `evidence/r-q2-fmt-sort/collide-expansion-sharp-s-mdb`, `evidence/r-q2-fmt-sort/collide-expansion-ffi-ligature` (`L200` `(3,4)`, `L254` excluded in `q98`).
+- **Open**: Exact collision cutoff between `200` and `254` `U+FB03` units (`> 606` encoded bytes, `NotModelled.IndexedJoinCollisionUpperLength`).
+
+### R-CURSOR-1 / R-SORT-3 (Wave 26): AddNew `3058` prior-index DistinctCount persistence
+- **Claim**: When `AddNew` fails `3058` (`NullInIndex`) on an index with physical number `N`, unique indexes strictly `< N` retain their incremented `UniqueEntryCount` (`DistinctCount`), while index `N` and physical indexes `> N` do not.
+- **Records**: `evidence/r-fix-fmt-sort/sort3b-nulls-refusals/r-fix-fmt-sort.sort3b-nulls-refusals.fc16f8a844.a1.json` (#261/#281 `PK_NI8`, #945/#965 `PK_NU2` `DistinctCount = 18 -> 19`).
+- **Open**: Whether `Edit` shares the same prior-index physical persistence boundary.
