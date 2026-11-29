@@ -1,6 +1,7 @@
 using CalcDb.Catalog;
 using CalcDb.Com.Com;
 using CalcDb.Com.Declarations;
+using CalcDb.Expressions;
 using CalcDb.Foundation;
 using CalcDb.Format;
 using CalcDb.Sql;
@@ -80,7 +81,9 @@ internal sealed unsafe class QueryDefObject : DaoObject
     private bool _planMade;
     private NativeVariant?[] _values = [];
     private bool[] _parameterTypeMismatch = [];
+    private bool[] _unusableTextParameter = [];
     private int _sqlGeneration;
+    private int _planGeneration = -1;
     private int? _temporaryMaxRecords;
 
     /// <summary>Wrap an already-saved QueryDef owned by <paramref name="owner"/> (or created in this session).</summary>
@@ -137,6 +140,8 @@ internal sealed unsafe class QueryDefObject : DaoObject
 
     internal int SqlGeneration => _sqlGeneration;
 
+    internal string SavedName => CurrentName;
+
     public string DraftName => _draftName;
 
     public string DraftSql => _rawSql;
@@ -186,6 +191,11 @@ internal sealed unsafe class QueryDefObject : DaoObject
         _properties?.Release();
         _properties = null;
         ResetPlan();
+        AttachCollectionOwner(owner);
+    }
+
+    internal void AttachCollectionOwner(DefinitionCollection? owner)
+    {
         if (owner is not null && _owner is null)
         {
             owner.AddRef();
@@ -250,6 +260,7 @@ internal sealed unsafe class QueryDefObject : DaoObject
         }
         _values = [];
         _parameterTypeMismatch = [];
+        _unusableTextParameter = [];
         _plan?.Dispose();
         _plan = null;
         _action?.Dispose();
@@ -596,6 +607,7 @@ internal sealed unsafe class QueryDefObject : DaoObject
         }
         _values = [];
         _parameterTypeMismatch = [];
+        _unusableTextParameter = [];
         _plan?.Dispose();
         _plan = null;
         _action?.Dispose();
@@ -651,6 +663,7 @@ internal sealed unsafe class QueryDefObject : DaoObject
             return Fail(3001, DaoErrors.InvalidArgument);
         }
         CallResult result;
+        IReadOnlyList<NativeVariant?> openValues = OpenRecordsetValues();
         if (_mode != QueryDefMode.Saved)
         {
             if (EffectiveFamily != QueryFamily.Select)
@@ -658,7 +671,7 @@ internal sealed unsafe class QueryDefObject : DaoObject
                 return CallResult.Fail(Failure.NotImplemented($"QueryDef.OpenRecordset of an unsaved {EffectiveFamily?.ToString() ?? "unclassified"} query"));
             }
             Plan();
-            result = SelectRoute.Open(Database, _rawSql, type, options.Value, _values);
+            result = SelectRoute.Open(Database, _rawSql, type, options.Value, openValues);
         }
         else
         {
@@ -671,7 +684,7 @@ internal sealed unsafe class QueryDefObject : DaoObject
             }
             result = (EffectiveFamily == QueryFamily.Select || (EffectiveFamily == QueryFamily.Union && type == 4 && options.Value == 0 && Database.Profile.IsAce))
                 && plan is not null && QuerySql.Render(_query!).Text is { } text
-                ? SelectRoute.Open(Database, text, type, options.Value, _values, name: _query!.Name, queryEntry: _query!.Entry)
+                ? SelectRoute.Open(Database, text, type, options.Value, openValues, name: _query!.Name, queryEntry: _query!.Entry)
                 : Database.OpenSaved(_query!, type, options.Value);
         }
         Opened |= result.Failure is null;
@@ -687,9 +700,81 @@ internal sealed unsafe class QueryDefObject : DaoObject
     /// </summary>
     public BoundSelect? Plan()
     {
+        if (_planMade && _planGeneration != Database.SqlSchemaGeneration)
+        {
+            Dictionary<string, (NativeVariant Value, bool TypeMismatch, bool UnusableText)>? preserved = null;
+            if (BoundParameters is { } oldBound)
+            {
+                int count = Math.Min(oldBound.Count, _values.Length);
+                for (int i = 0; i < count; i++)
+                {
+                    if (_values[i] is { } existingValue)
+                    {
+                        preserved ??= new Dictionary<string, (NativeVariant, bool, bool)>(StringComparer.OrdinalIgnoreCase);
+                        string key = Unbracketed(oldBound[i].Name);
+                        bool mismatch = (uint)i < (uint)_parameterTypeMismatch.Length && _parameterTypeMismatch[i];
+                        bool unusable = (uint)i < (uint)_unusableTextParameter.Length && _unusableTextParameter[i];
+                        if (preserved.TryGetValue(key, out var prior))
+                        {
+                            NativeVariant dup = prior.Value;
+                            SqlParameters.Release(ref dup);
+                        }
+                        preserved[key] = (existingValue, mismatch, unusable);
+                        _values[i] = null;
+                    }
+                }
+            }
+            for (int i = 0; i < _values.Length; i++)
+            {
+                if (_values[i] is { } leftover)
+                {
+                    SqlParameters.Release(ref leftover);
+                    _values[i] = null;
+                }
+            }
+            _values = [];
+            _parameterTypeMismatch = [];
+            _unusableTextParameter = [];
+            _plan?.Dispose();
+            _plan = null;
+            _action?.Dispose();
+            _action = null;
+            _planFailure = null;
+            _planMade = false;
+
+            BoundSelect? rebound = PlanCore();
+            if (preserved is not null)
+            {
+                if (BoundParameters is { } newBound)
+                {
+                    for (int i = 0; i < newBound.Count; i++)
+                    {
+                        string key = Unbracketed(newBound[i].Name);
+                        if (preserved.Remove(key, out var kept))
+                        {
+                            _values[i] = kept.Value;
+                            _parameterTypeMismatch[i] = kept.TypeMismatch;
+                            _unusableTextParameter[i] = kept.UnusableText;
+                        }
+                    }
+                }
+                foreach (var unused in preserved.Values)
+                {
+                    NativeVariant copy = unused.Value;
+                    SqlParameters.Release(ref copy);
+                }
+            }
+            return rebound;
+        }
+        return PlanCore();
+    }
+
+    private BoundSelect? PlanCore()
+    {
         if (!_planMade)
         {
             _planMade = true;
+            _planGeneration = Database.SqlSchemaGeneration;
             QueryFamily? family = EffectiveFamily;
             if (family is QueryFamily.Select or QueryFamily.Union or QueryFamily.Delete or QueryFamily.Update or QueryFamily.Append or QueryFamily.MakeTable
                 && EffectiveSqlText() is { Length: > 0 } text)
@@ -705,10 +790,58 @@ internal sealed unsafe class QueryDefObject : DaoObject
                 int paramCount = BoundParameters?.Count ?? 0;
                 _values = paramCount > 0 ? new NativeVariant?[paramCount] : [];
                 _parameterTypeMismatch = paramCount > 0 ? new bool[paramCount] : [];
+                _unusableTextParameter = paramCount > 0 ? new bool[paramCount] : [];
             }
         }
         return _plan;
     }
+
+    /// <summary>
+    /// Output column names parsed from an unstarred SELECT whose plan failed with 3061 (missing column in nested
+    /// query/table), so <c>QueryDef.Fields</c> still reports <c>Count</c>, <c>Name</c>, and <c>Type = 0</c>
+    /// (evidence/r-cat-1/nested-querydef calls 17–19).
+    /// </summary>
+    internal IReadOnlyList<string>? UnresolvedFieldNames()
+    {
+        if (Plan() is not null || _planFailure is not { Number: 3061 } || EffectiveFamily != QueryFamily.Select || EffectiveSqlText() is not { Length: > 0 } text)
+        {
+            return null;
+        }
+        using SelectSyntax? syntax = SqlParser.Parse(text, out _);
+        if (syntax is null || syntax.IsUnion || syntax.Items.Count == 0)
+        {
+            return null;
+        }
+        List<SelectItem> items = syntax.Items;
+        var names = new string[items.Count];
+        for (int i = 0; i < items.Count; i++)
+        {
+            SelectItem item = items[i];
+            if (item.Star)
+            {
+                return null;
+            }
+            if (item.Alias is { Length: > 0 } alias)
+            {
+                names[i] = alias;
+            }
+            else if (item.Expression?.Syntax.Root is { Kind: SyntaxKind.Name, Text: { Length: > 0 } rawName })
+            {
+                int dot = rawName.LastIndexOf('.');
+                names[i] = dot >= 0 && dot + 1 < rawName.Length ? rawName[(dot + 1)..] : rawName;
+            }
+            else
+            {
+                return null;
+            }
+        }
+        return names;
+    }
+
+    internal bool HasUnresolvedColumns() =>
+        (Plan() is null && UnresolvedFieldNames() is { Count: > 0 })
+        || (Plan() is { Columns.Count: > 0 } plan
+            && plan.Columns.Any(c => c is { Origin: ColumnOrigin.Parameter, TypeRule: ColumnTypeRule.NotModelled, FieldType: null }));
 
     /// <summary>The bound statement's parameters (a select's or an action's), or null when neither bound.</summary>
     private IReadOnlyList<Sql.QueryParameter>? BoundParameters => _plan?.Parameters ?? _action?.Parameters;
@@ -724,13 +857,43 @@ internal sealed unsafe class QueryDefObject : DaoObject
     public NativeVariant? ParameterValue(int index) => _values[index];
 
     /// <summary>Keep an adapted value (owned by this QueryDef), freeing the one it replaces.</summary>
-    public void SetParameterValue(int index, NativeVariant adapted)
+    public void SetParameterValue(int index, NativeVariant adapted, bool unusableTextForSelect = false)
     {
         if (_values[index] is { } old)
         {
             SqlParameters.Release(ref old);
         }
         _values[index] = adapted;
+        if ((uint)index < (uint)_unusableTextParameter.Length)
+        {
+            _unusableTextParameter[index] = unusableTextForSelect;
+        }
+    }
+
+    private IReadOnlyList<NativeVariant?> OpenRecordsetValues()
+    {
+        bool anyUnusable = false;
+        for (int i = 0; i < _unusableTextParameter.Length; i++)
+        {
+            if (_unusableTextParameter[i])
+            {
+                anyUnusable = true;
+                break;
+            }
+        }
+        if (!anyUnusable)
+        {
+            return _values;
+        }
+        NativeVariant?[] copy = (NativeVariant?[])_values.Clone();
+        for (int i = 0; i < _unusableTextParameter.Length && i < copy.Length; i++)
+        {
+            if (_unusableTextParameter[i])
+            {
+                copy[i] = null;
+            }
+        }
+        return copy;
     }
 
     /// <summary>
@@ -752,7 +915,7 @@ internal sealed unsafe class QueryDefObject : DaoObject
             empty.Release();
             return emptyResult;
         }
-        if (Plan() is null)
+        if (Plan() is null && UnresolvedFieldNames() is not { Count: > 0 })
         {
             return CallResult.Fail(Failure.NotImplemented(_planFailure is { } f
                 ? $"QueryDef.Fields of '{CurrentName}' whose SQL does not bind here: {f.NotModelled ?? f.Number.ToString(System.Globalization.CultureInfo.InvariantCulture)} {f.Message}"
@@ -956,6 +1119,7 @@ internal sealed unsafe class ParameterObject : DaoObject
     private CallResult Assign(nint value)
     {
         NativeVariant incoming = ByRefValues.Dereference(Args.Cell(value));
+        bool unusableTextForSelect = false;
         if (_parameter.DaoType is 10 or 12 && incoming.Type == VarType.Bstr)
         {
             if (Bstrs.Chars(incoming.Pointer).Length > 255)
@@ -964,10 +1128,17 @@ internal sealed unsafe class ParameterObject : DaoObject
                 // assigning a BSTR longer than 255 UTF-16 code units to Text or LongText Parameter.Value fails 3271 without IErrorInfo.
                 return Fail(3271, DaoErrors.InvalidPropertyValue);
             }
-            if (DaoLongValueChunks.BstrByteLength(incoming.Pointer) == 0)
+            uint byteLen = DaoLongValueChunks.BstrByteLength(incoming.Pointer);
+            if (byteLen == 0)
             {
                 // r-fix-wire-ado/param-select-text-fresh #8, create-param #1040: empty string assigned to a Text or LongText parameter stores VT_NULL.
                 incoming = new NativeVariant { Vt = (ushort)VarType.Null };
+            }
+            else if (_parameter.DaoType == 12 && IsUnusableTextBstr(incoming.Pointer, byteLen))
+            {
+                // r-fix-wire-ado/param-select-text-fresh #279-315: LongText (DaoType 12) lone UTF-16 surrogates (0xD800/0xDC00)
+                // and odd-byte BSTR (0x41) keep/read Parameter.Value, then fail 3061 at QueryDef.OpenRecordset; Text (10) opens cleanly (#103-210).
+                unusableTextForSelect = true;
             }
         }
         SqlFailure? refused = SqlParameters.Adapt(_parameter, incoming, _owner.Database.Sql.Context, out NativeVariant adapted);
@@ -975,8 +1146,34 @@ internal sealed unsafe class ParameterObject : DaoObject
         {
             return refused.IsNotModelled ? CallResult.Fail(Failure.NotModelled(refused.NotModelled!, refused.Message)) : Fail(refused.Number, refused.Message);
         }
-        _query.SetParameterValue(_boundIndex, adapted);
+        _query.SetParameterValue(_boundIndex, adapted, unusableTextForSelect);
         return CallResult.Nothing;
+    }
+
+    private static bool IsUnusableTextBstr(nint bstr, uint byteLen)
+    {
+        if ((byteLen & 1) != 0)
+        {
+            return true;
+        }
+        ReadOnlySpan<char> chars = Bstrs.Chars(bstr);
+        for (int i = 0; i < chars.Length; i++)
+        {
+            char ch = chars[i];
+            if (char.IsHighSurrogate(ch))
+            {
+                if (i + 1 >= chars.Length || !char.IsLowSurrogate(chars[i + 1]))
+                {
+                    return true;
+                }
+                i++;
+            }
+            else if (char.IsLowSurrogate(ch))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     public override bool Invalid => _invalidated || _query.Invalid;
@@ -1008,12 +1205,13 @@ internal sealed unsafe class QueryFieldsObject : DaoObject
     private static readonly InterfaceDecl Decl = DaoTypes.Fields;
     private static readonly nint Vtable = DualEntries.Build(Decl);
     private static readonly OperationTable Operations = new OperationTable(Decl)
-        .Get("Count", (self, args) => Live(self, f => Int16(f.Columns.Count)))
+        .Get("Count", (self, args) => Live(self, f => Int16(f.ColumnCount)))
         .Get("Item", (self, args) => { nint index = args[0]; return Live(self, f => f.Item(index)); })
         .Method("Delete", (self, args) => Live(self, f => f.Fail(3273, DaoErrors.MethodNotApplicable))) // r-dao-1b/coll-append-delete-unsupported call 38
         .Method("Refresh", (self, args) => Live(self, f => CallResult.Nothing));
 
     private IReadOnlyList<ResultColumn>? _namesFor;
+    private IReadOnlyList<string>? _unresolvedNamesFor;
     private CollectionNames? _names;
     private readonly Dictionary<int, QueryFieldObject> _held = [];
 
@@ -1030,13 +1228,18 @@ internal sealed unsafe class QueryFieldsObject : DaoObject
 
     public IReadOnlyList<ResultColumn> Columns => Query.Plan()?.Columns ?? [];
 
+    public IReadOnlyList<string> UnresolvedColumns => Query.Plan() is not null ? [] : Query.UnresolvedFieldNames() ?? [];
+
+    public int ColumnCount => Columns is { Count: > 0 } cols ? cols.Count : UnresolvedColumns.Count;
+
     public override bool Invalid => Query.Invalid;
 
     protected override OperationTable Table => Operations;
 
     public static CallResult Live<T>(T self, Func<T, CallResult> op, QueryDefObject query) where T : DaoObject =>
         query.Invalid ? self.Fail(3420, DaoErrors.ObjectInvalid)
-        : query.Opened ? CallResult.Fail(Failure.NotModelled("NotModelled.QueryDefFieldsAfterOpen", "QueryDef.Fields after an OpenRecordset of the QueryDef (SQL-META records it before one)"))
+        : query.Opened && !query.HasUnresolvedColumns()
+            ? CallResult.Fail(Failure.NotModelled("NotModelled.QueryDefFieldsAfterOpen", "QueryDef.Fields after an OpenRecordset of the QueryDef (SQL-META records it before one)"))
         : op(self);
 
     private static CallResult Live(ComObject self, Func<QueryFieldsObject, CallResult> op)
@@ -1048,10 +1251,24 @@ internal sealed unsafe class QueryFieldsObject : DaoObject
     private CallResult Item(nint index)
     {
         IReadOnlyList<ResultColumn> cols = Columns;
-        if (!ReferenceEquals(_namesFor, cols))
+        if (cols.Count > 0)
         {
-            _namesFor = cols;
-            _names = new CollectionNames([.. cols.Select(c => c.Name)]);
+            if (!ReferenceEquals(_namesFor, cols))
+            {
+                _namesFor = cols;
+                _unresolvedNamesFor = null;
+                _names = new CollectionNames([.. cols.Select(c => c.Name)]);
+            }
+        }
+        else
+        {
+            IReadOnlyList<string> unresolved = UnresolvedColumns;
+            if (!ReferenceEquals(_unresolvedNamesFor, unresolved))
+            {
+                _unresolvedNamesFor = unresolved;
+                _namesFor = null;
+                _names = new CollectionNames([.. unresolved]);
+            }
         }
         int? ordinal = CollectionLookup.Find(index, _names!, out bool objectIndex);
         if (objectIndex)
@@ -1088,32 +1305,34 @@ internal sealed unsafe class QueryFieldObject : DaoObject
     private static readonly InterfaceDecl Decl = DaoTypes.Field3;
     private static readonly nint Vtable = DualEntries.Build(Decl);
     private static readonly OperationTable Operations = new OperationTable(Decl)
-        .Get("Name", (self, args) => Live(self, f => Text(f.Column.Name)))
-        .Get("Type", (self, args) => Live(self, f => f.Column is { TypeRule: ColumnTypeRule.Bound, FieldType: int type }
-            ? Int16(type)
-            : CallResult.Fail(Failure.NotModelled(f.Column.TypeOpen ?? "NotModelled.ExpressionFieldType", $"QueryDef Field.Type of the column {f.Column.Name} before an open"))))
-        .Get("Size", (self, args) => Live(self, f => f.Size()))
-        .Get("Attributes", (self, args) => Live(self, f => f.Attributes()))
-        .Get("CollatingOrder", (self, args) => Live(self, f => f.CollatingOrder()))
-        .Get("CollectionIndex", (self, args) => Live(self, f => f.RecordedMember("CollectionIndex", () => Int16(0))))
-        .Get("OrdinalPosition", (self, args) => Live(self, f => f.RecordedMember("OrdinalPosition", () => Int16(f._ordinal))))
-        .Get("DataUpdatable", (self, args) => Live(self, f => f.DataUpdatable()))
-        .Get("SourceTable", (self, args) => Live(self, f => f.OriginText(f.Column.SourceTable, "SourceTable")))
-        .Get("SourceField", (self, args) => Live(self, f => f.OriginText(f.Column.SourceField, "SourceField")))
-        .Get("AllowZeroLength", (self, args) => Live(self, f => f.BaseStored("AllowZeroLength", Bool(false))))
-        .Get("Required", (self, args) => Live(self, f => f.BaseStored("Required", Bool(false))))
-        .Get("DefaultValue", (self, args) => Live(self, f => f.BaseStored("DefaultValue", Text(""))))
-        .Get("ValidationRule", (self, args) => Live(self, f => f.BaseStored("ValidationRule", Text(""))))
-        .Get("ValidationText", (self, args) => Live(self, f => f.BaseStored("ValidationText", Text(""))))
-        .Get("Expression", (self, args) => Live(self, f => f.RecordedMember("Expression", () => Text(""))))
-        .Get("ComplexType", (self, args) => Live(self, f => f.RecordedMember("ComplexType", () => f.Fail(3219, DaoErrors.InvalidOperation))))
-        .Get("ForeignName", (self, args) => Live(self, f => f.RecordedMember("ForeignName", () => f.Fail(3219, DaoErrors.InvalidOperation))))
-        .Get("ValidateOnSet", (self, args) => Live(self, f => f.RecordedMember("ValidateOnSet", () => f.Fail(3219, DaoErrors.InvalidOperation))))
-        .Get("Value", (self, args) => Live(self, f => f.RecordedMember("Value", () => f.Fail(3219, DaoErrors.InvalidOperation, publishesErrorInfo: true))))
-        .Get("FieldSize", (self, args) => Live(self, f => f.RecordedMember("FieldSize", () => f.Fail(3267, DaoErrors.RecordsetFieldOnly))))
-        .Get("OriginalValue", (self, args) => Live(self, f => f.RecordedMember("OriginalValue", () => f.Fail(3251, DaoErrors.NotSupportedForType))))
-        .Get("VisibleValue", (self, args) => Live(self, f => f.RecordedMember("VisibleValue", () => f.Fail(3251, DaoErrors.NotSupportedForType))))
-        .Get("Properties", (self, args) => Live(self, f => f.PropertiesCollection()));
+        .Get("Name", (self, args) => Live(self, f => Text(f.FieldName)))
+        .Get("Type", (self, args) => Live(self, f => f.IsUnresolved
+            ? Int16(0)
+            : f.Column is { TypeRule: ColumnTypeRule.Bound, FieldType: int type }
+                ? Int16(type)
+                : CallResult.Fail(Failure.NotModelled(f.Column.TypeOpen ?? "NotModelled.ExpressionFieldType", $"QueryDef Field.Type of the column {f.Column.Name} before an open"))))
+        .Get("Size", (self, args) => Live(self, f => f.ResolvedOnly("Size", () => f.Size())))
+        .Get("Attributes", (self, args) => Live(self, f => f.ResolvedOnly("Attributes", () => f.Attributes())))
+        .Get("CollatingOrder", (self, args) => Live(self, f => f.ResolvedOnly("CollatingOrder", () => f.CollatingOrder())))
+        .Get("CollectionIndex", (self, args) => Live(self, f => f.ResolvedOnly("CollectionIndex", () => f.RecordedMember("CollectionIndex", () => Int16(0)))))
+        .Get("OrdinalPosition", (self, args) => Live(self, f => f.ResolvedOnly("OrdinalPosition", () => f.RecordedMember("OrdinalPosition", () => Int16(f._ordinal)))))
+        .Get("DataUpdatable", (self, args) => Live(self, f => f.ResolvedOnly("DataUpdatable", () => f.DataUpdatable())))
+        .Get("SourceTable", (self, args) => Live(self, f => f.ResolvedOnly("SourceTable", () => f.OriginText(f.Column.SourceTable, "SourceTable"))))
+        .Get("SourceField", (self, args) => Live(self, f => f.ResolvedOnly("SourceField", () => f.OriginText(f.Column.SourceField, "SourceField"))))
+        .Get("AllowZeroLength", (self, args) => Live(self, f => f.ResolvedOnly("AllowZeroLength", () => f.BaseStored("AllowZeroLength", Bool(false)))))
+        .Get("Required", (self, args) => Live(self, f => f.ResolvedOnly("Required", () => f.BaseStored("Required", Bool(false)))))
+        .Get("DefaultValue", (self, args) => Live(self, f => f.ResolvedOnly("DefaultValue", () => f.BaseStored("DefaultValue", Text("")))))
+        .Get("ValidationRule", (self, args) => Live(self, f => f.ResolvedOnly("ValidationRule", () => f.BaseStored("ValidationRule", Text("")))))
+        .Get("ValidationText", (self, args) => Live(self, f => f.ResolvedOnly("ValidationText", () => f.BaseStored("ValidationText", Text("")))))
+        .Get("Expression", (self, args) => Live(self, f => f.ResolvedOnly("Expression", () => f.RecordedMember("Expression", () => Text("")))))
+        .Get("ComplexType", (self, args) => Live(self, f => f.ResolvedOnly("ComplexType", () => f.RecordedMember("ComplexType", () => f.Fail(3219, DaoErrors.InvalidOperation)))))
+        .Get("ForeignName", (self, args) => Live(self, f => f.ResolvedOnly("ForeignName", () => f.RecordedMember("ForeignName", () => f.Fail(3219, DaoErrors.InvalidOperation)))))
+        .Get("ValidateOnSet", (self, args) => Live(self, f => f.ResolvedOnly("ValidateOnSet", () => f.RecordedMember("ValidateOnSet", () => f.Fail(3219, DaoErrors.InvalidOperation)))))
+        .Get("Value", (self, args) => Live(self, f => f.ResolvedOnly("Value", () => f.RecordedMember("Value", () => f.Fail(3219, DaoErrors.InvalidOperation, publishesErrorInfo: true)))))
+        .Get("FieldSize", (self, args) => Live(self, f => f.ResolvedOnly("FieldSize", () => f.RecordedMember("FieldSize", () => f.Fail(3267, DaoErrors.RecordsetFieldOnly)))))
+        .Get("OriginalValue", (self, args) => Live(self, f => f.ResolvedOnly("OriginalValue", () => f.RecordedMember("OriginalValue", () => f.Fail(3251, DaoErrors.NotSupportedForType)))))
+        .Get("VisibleValue", (self, args) => Live(self, f => f.ResolvedOnly("VisibleValue", () => f.RecordedMember("VisibleValue", () => f.Fail(3251, DaoErrors.NotSupportedForType)))))
+        .Get("Properties", (self, args) => Live(self, f => f.ResolvedOnly("Properties", () => f.PropertiesCollection())));
 
     private readonly QueryFieldsObject _fields;
     private readonly int _ordinal;
@@ -1128,7 +1347,19 @@ internal sealed unsafe class QueryFieldObject : DaoObject
         fields.AddRef();
     }
 
+    private bool IsUnresolved =>
+        (_fields.Columns.Count == 0 && (uint)_ordinal < (uint)_fields.UnresolvedColumns.Count)
+        || ((uint)_ordinal < (uint)_fields.Columns.Count
+            && _fields.Columns[_ordinal] is { Origin: ColumnOrigin.Parameter, TypeRule: ColumnTypeRule.NotModelled, FieldType: null });
+
+    private string FieldName => _fields.Columns.Count > 0 ? Column.Name : _fields.UnresolvedColumns[_ordinal];
+
     private ResultColumn Column => _fields.Columns[_ordinal];
+
+    private CallResult ResolvedOnly(string member, Func<CallResult> op) =>
+        IsUnresolved
+            ? CallResult.Fail(Failure.NotModelled("NotModelled.QueryFieldMember", $"QueryDef Field.{member} of unresolved column {FieldName} is not recorded"))
+            : op();
 
     public override bool Invalid => _fields.Invalid;
 
@@ -1139,7 +1370,7 @@ internal sealed unsafe class QueryFieldObject : DaoObject
         var f = (QueryFieldObject)self;
         return QueryFieldsObject.Live(
             f,
-            field => field._generation != field._fields.Query.SqlGeneration || (uint)field._ordinal >= (uint)field._fields.Columns.Count
+            field => field._generation != field._fields.Query.SqlGeneration || (uint)field._ordinal >= (uint)field._fields.ColumnCount
                 ? CallResult.Fail(Failure.NotModelled(
                     "NotModelled.HeldQueryFieldAfterSqlPut",
                     "accessing a held QueryDef.Field after QueryDef.SQL rewrite is not recorded (qualified.md R-CAT-1 CAT-Q r-q39)"))

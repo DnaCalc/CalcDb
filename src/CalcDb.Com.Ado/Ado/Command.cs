@@ -578,7 +578,7 @@ internal sealed class ParametersObject : AdoObject
         bool preparedOk = false;
         if (AdoSqlText.IsSelect(rewritten))
         {
-            using CalcDb.Sql.BoundSelect? plan = CalcDb.Sql.BoundSelect.Prepare(rewritten, session.SqlWithViews, out CalcDb.Sql.SqlFailure? sqlFail);
+            using CalcDb.Sql.BoundSelect? plan = CalcDb.Sql.BoundSelect.Prepare(rewritten, session.SqlWithViews, out CalcDb.Sql.SqlFailure? sqlFail, ansi92Like: true);
             if (sqlFail is { IsNotModelled: true })
             {
                 return CallResult.Fail(Failure.NotModelled(sqlFail.NotModelled!, sqlFail.Message));

@@ -35,10 +35,13 @@ internal sealed unsafe class NewTableDefObject : DaoObject
         .Get("Properties", (self, args) => Live(self, t => Object(t._properties ??= new PropertiesObject(t, BuiltInProperties.TableDef, new PropertyMutationHost(null, null, null, DetachedAppendErrorSource: "DAO.Properties")))))
         .Get("Fields", (self, args) => Live(self, t => Object(t.Fields)))
         .Get("Indexes", (self, args) => Live(self, t => Object(t.Indexes)))
+        .Get("DateCreated", (self, args) => Live(self, t => t._appendedDateBits is { } bits ? CatalogDates.Date(bits) : t.Fail(3219, DaoErrors.InvalidOperation)))
+        .Get("LastUpdated", (self, args) => Live(self, t => t._appendedDateBits is { } bits ? CatalogDates.Date(bits) : t.Fail(3219, DaoErrors.InvalidOperation)))
         .Method("OpenRecordset", static (self, args) => CallResult.Fail(Failure.NotModelled("NotModelled.DraftTableDefOpenRecordset", "TableDef.OpenRecordset on a draft (unappended) TableDef is not recorded")));
 
     private readonly DatabaseObject _database;
     private PropertiesObject? _properties;
+    private ulong? _appendedDateBits;
 
     public NewTableDefObject(DatabaseObject database, string name) : base(Decl, Vtable, database.Engine, "DAO.TableDef")
     {
@@ -52,6 +55,8 @@ internal sealed unsafe class NewTableDefObject : DaoObject
     public string Name { get; private set; }
 
     public DateTime Created { get; }
+
+    internal void MarkAppended(ulong dateBits) => _appendedDateBits = dateBits;
 
     /// <summary>The draft's Fields: one collection object for the draft's life (the collection keeps the draft alive while held).</summary>
     public NewFieldsObject Fields { get; }

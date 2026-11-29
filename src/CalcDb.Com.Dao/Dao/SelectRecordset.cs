@@ -241,10 +241,15 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
 
     private sealed class SelectCloneFamily
     {
+        public readonly SelectRecordsetObject Root;
         public readonly List<SelectRecordsetObject> Live = [];
         public bool FullyPopulated;
 
-        public SelectCloneFamily(SelectRecordsetObject root) => Live.Add(root);
+        public SelectCloneFamily(SelectRecordsetObject root)
+        {
+            Root = root;
+            Live.Add(root);
+        }
     }
 
     private sealed class PlanRef
@@ -4379,6 +4384,22 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
 
     private CallResult Close()
     {
+        int depth = Database.Workspace.Transactions.Depth, openDepth = _openLevels.Length;
+        if (depth > openDepth)
+        {
+            if (_selectFamily is { Live.Count: > 1 })
+            {
+                return RecordsetType == 2 && openDepth == 0
+                    ? Fail(3246, DaoErrors.NotSupportedInTransactions)
+                    : CallResult.Fail(Failure.NotModelled("NotModelled.Txn.CloseCloneOpenedOutsideLevel", $"Close of a type {RecordsetType} clone-family SELECT recordset opened at depth {openDepth} and closed at depth {depth} (not recorded)"));
+            }
+            if (RecordsetType != 1)
+            {
+                return RecordsetType == 2 && openDepth == 0 && depth == 1
+                    ? Fail(3246, DaoErrors.NotSupportedInTransactions)
+                    : CallResult.Fail(Failure.NotModelled("NotModelled.Txn.CloseRecordsetOpenedOutsideLevel", $"Close of a type {RecordsetType} SELECT recordset opened at depth {openDepth} and closed at depth {depth} (TXN-CLOSE records a dynaset from depth 0 to 1)"));
+            }
+        }
         CloseCursor();
         Database.Forget(this);
         return CallResult.Nothing;
@@ -4438,7 +4459,16 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     {
         if (!Closed)
         {
-            Close();
+            if (_selectFamily is { Live.Count: > 1 } fam && RecordsetType == 2 && _openLevels.Length == 0 && Database.Workspace.Transactions.Depth > 0)
+            {
+                foreach (SelectRecordsetObject member in fam.Live)
+                {
+                    member._frame?.Discard();
+                }
+                Database.Workspace.AbortTransactionsForCloneClose(fam.Root);
+            }
+            CloseCursor();
+            Database.Forget(this);
         }
         _properties?.Release();
         _fields?.Release();

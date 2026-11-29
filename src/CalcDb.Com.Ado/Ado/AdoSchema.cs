@@ -109,7 +109,7 @@ internal static class AdoSchema
         {
             return false;
         }
-        using BoundSelect? plan = BoundSelect.Prepare(sql, session.Sql, out _);
+        using BoundSelect? plan = BoundSelect.Prepare(sql, session.Sql, out _, ansi92Like: true);
         return plan is not null && plan.Parameters.Count == 0;
     }
 
@@ -347,7 +347,7 @@ internal static class AdoSchema
                 {
                     continue;
                 }
-                using BoundSelect? plan = BoundSelect.Prepare(sql, session.Sql, out _);
+                using BoundSelect? plan = BoundSelect.Prepare(sql, session.Sql, out _, ansi92Like: true);
                 if (plan is null || plan.Parameters.Count > 0)
                 {
                     continue;
@@ -893,7 +893,7 @@ internal static class AdoSchema
                 short procType;
                 if (sq.Family is QueryFamily.Select or QueryFamily.Union)
                 {
-                    using BoundSelect? plan = BoundSelect.Prepare(sql, session.Sql, out SqlFailure? prepFailure);
+                    using BoundSelect? plan = BoundSelect.Prepare(sql, session.Sql, out SqlFailure? prepFailure, ansi92Like: true);
                     if (plan is null)
                     {
                         refusal = Failure.NotModelled(

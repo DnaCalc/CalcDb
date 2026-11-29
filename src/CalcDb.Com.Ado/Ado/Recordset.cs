@@ -191,7 +191,7 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
         string effectiveSql = !isSavedQuery && commandParameters is not null
             ? AdoSqlText.RewriteQuestionMarkParameters(sql, out _)
             : sql;
-        BoundSelect? plan = BoundSelect.Prepare(effectiveSql, session.SqlWithViews, out SqlFailure? failure);
+        BoundSelect? plan = BoundSelect.Prepare(effectiveSql, session.SqlWithViews, out SqlFailure? failure, ansi92Like: true);
         if (plan is null)
         {
             providerError = AdoSqlErrors.TryMap(failure!, isSavedQuery, out refusal, isSelect: true);
@@ -259,7 +259,7 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
     internal static bool TryPrepareColumns(AdoOpenSession session, string sql, out AdoFieldDescriptor[] columns)
     {
         columns = [];
-        using BoundSelect? plan = BoundSelect.Prepare(sql, session.SqlWithViews, out _);
+        using BoundSelect? plan = BoundSelect.Prepare(sql, session.SqlWithViews, out _, ansi92Like: true);
         if (plan is null)
         {
             return false;

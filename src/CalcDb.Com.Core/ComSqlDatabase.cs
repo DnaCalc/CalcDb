@@ -80,6 +80,23 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase
         || catalog.Queries.Any(q => string.Equals(q.Name, name, StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
+    /// SQL text of a parameterless saved SELECT query without <c>WITH OWNERACCESS OPTION</c>, used when expanding
+    /// a saved query/view named in a <c>FROM</c> or <c>JOIN</c> clause (r-cat-1/nested-querydef, wildcard-mode;
+    /// r-cat-1b/rename-query-dependent-query; r-q50-jk44-ddl-vis/ddl-view-create-drop-*).
+    /// </summary>
+    public virtual string? SavedSelectSql(string name)
+    {
+        if (host.Queries?.Queries.FirstOrDefault(q => string.Equals(q.Name, name, StringComparison.OrdinalIgnoreCase)) is { Family: QueryFamily.Select } q
+            && !q.Role(QueryAttributes.Parameter).Any()
+            && !q.Role(QueryAttributes.Options).Any(r => (r.Flag & 0x0004) != 0))
+        {
+            RenderedSql rendered = QuerySql.Render(q);
+            return rendered.Text;
+        }
+        return null;
+    }
+
+    /// <summary>
     /// The pages a statement reads: the Workspace/session overlay of the file when it has one, so a statement sees
     /// unpublished rows and keys, else the committed images.
     /// </summary>

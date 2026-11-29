@@ -478,6 +478,14 @@ internal sealed unsafe class TableDefObject : DaoObject
     /// </summary>
     internal bool DroppedByPeer => _owner.Database.DroppedByPeer(_entry);
 
+    /// <summary>
+    /// Whether this handle itself dropped this table via SQL <c>DROP TABLE</c> and <c>TableDefs.Refresh</c> has not run since
+    /// (<c>r-fix-cursor-dao/deleted-tabledef-held-calls</c> calls 19–47): <c>Name</c> stays valid, <c>Fields.Count</c> is 0,
+    /// <c>CreateIndex</c>/<c>Indexes</c> succeed, and <c>Indexes.Append</c> fails 3011 + 3078 until <c>Refresh()</c>.
+    /// </summary>
+    internal bool LocallyDropped => !DroppedByPeer && !_owner.Database.Catalog.LocalTables(_owner.Database.Format)
+        .Any(e => e.Id == _entry.Id && string.Equals(e.Name, _entry.Name, StringComparison.OrdinalIgnoreCase));
+
     /// <summary>DateCreated and LastUpdated of a TableDef whose table another binding dropped: VT_DATE 0 (mh-held-tdf-after-drop-* calls 51, 55).</summary>
     private static CallResult DroppedDate => CallResult.OfScalar(Foundation.VarType.Date, 0L);
 
@@ -597,7 +605,7 @@ internal sealed unsafe class TableDefObject : DaoObject
 
     private CallResult FieldsCollection()
     {
-        if (Definition is not { } d)
+        if (!LocallyDropped && Definition is not { } d)
         {
             return DefinitionFailure();
         }
@@ -622,6 +630,10 @@ internal sealed unsafe class TableDefObject : DaoObject
 
     private (IReadOnlyList<string> Names, Func<DefinitionCollection, int, DaoObject> Make, string? Failure) FieldsMembership(bool reload)
     {
+        if (LocallyDropped)
+        {
+            return ([], static (_, _) => throw new InvalidOperationException(), null);
+        }
         if (reload)
         {
             Refresh();
@@ -667,6 +679,7 @@ internal sealed unsafe class TableDefObject : DaoObject
                 Appender = (c, arg) => c.Database.AppendIndex(this, c, arg),
                 Deleter = (c, nameArg) => c.Database.DeleteIndex(this, c, nameArg),
                 IsOwnerInvalid = () => _dropped, // r-q47-bigint-expr-edges/mh-held-tdf-after-drop-* call 137: 3420 from DAO.TableDef
+                OwnerInvalidSource = "DAO.TableDef",
             };
         }
         return Object(_indexes);

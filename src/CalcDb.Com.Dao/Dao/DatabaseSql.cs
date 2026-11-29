@@ -630,6 +630,8 @@ internal static unsafe class SelectRoute
 
         public bool IsQuery(string name) => inner.IsQuery(name);
 
+        public string? SavedSelectSql(string name) => inner.SavedSelectSql(name);
+
         public bool IsSystemTable(string name, TableDefinition table) => ((ISqlDatabase)inner).IsSystemTable(name, table);
 
         public RowReader? OpenRows(TableDefinition table, out string? failure)

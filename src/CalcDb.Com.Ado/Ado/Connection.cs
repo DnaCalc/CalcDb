@@ -383,7 +383,11 @@ internal sealed class AdoOpenSession : ISqlSessionHost
     public SavedQuery? FindSavedQuery(string name) =>
         Queries?.Queries.FirstOrDefault(q => string.Equals(q.Name, name, StringComparison.OrdinalIgnoreCase));
 
-    public ExpressionContext CreateExpressionContext(ExpressionUse use) => _shared.Core.CreateExpressionContext(use);
+    public ExpressionContext CreateExpressionContext(ExpressionUse use)
+    {
+        ExpressionContext ctx = _shared.Core.CreateExpressionContext(use);
+        return use == ExpressionUse.Query ? ctx.WithAnsi92Like(true) : ctx;
+    }
 
     public TableDefinition? Definition(CatalogEntry entry, out string? failure) => _shared.Core.Definition(entry, out failure);
 
@@ -535,20 +539,7 @@ internal sealed class AdoSqlViewDatabase(AdoOpenSession session) : ISqlDatabase
 
     public bool IsQuery(string name) => session.Sql.IsQuery(name);
 
-    public string? SavedSelectSql(string name)
-    {
-        // r-q50-jk44-ddl-vis/ddl-view-create-drop-accdb, ddl-view-create-drop-mdb: only plain ADO-created
-        // views (Flags 0x10000000, QueryFamily.Select, no parameters, no WITH OWNERACCESS OPTION) are recorded as FROM sources.
-        if (session.FindSavedQuery(name) is { Family: QueryFamily.Select } q
-            && (q.Entry.Flags & 0x10000000) != 0
-            && !q.Role(QueryAttributes.Parameter).Any()
-            && !q.Role(QueryAttributes.Options).Any(r => (r.Flag & 0x0004) != 0))
-        {
-            RenderedSql rendered = QuerySql.Render(q);
-            return rendered.Text;
-        }
-        return null;
-    }
+    public string? SavedSelectSql(string name) => session.Sql.SavedSelectSql(name);
 
     public RowReader? OpenRows(TableDefinition table, out string? failure) => session.Sql.OpenRows(table, out failure);
 

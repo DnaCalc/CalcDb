@@ -362,7 +362,7 @@ internal sealed unsafe class ClientRowBuffer
         refusal = null;
         ineligible = false;
 
-        BoundSelect? plan = BoundSelect.Prepare(sql, session.Sql, out SqlFailure? failure);
+        BoundSelect? plan = BoundSelect.Prepare(sql, session.Sql, out SqlFailure? failure, ansi92Like: true);
         if (plan is null)
         {
             providerError = AdoSqlErrors.TryMap(failure!, isSavedQuery, out refusal, isSelect: !isSavedQuery);

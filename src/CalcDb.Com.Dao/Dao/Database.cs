@@ -91,7 +91,11 @@ internal sealed unsafe class DatabaseObject : DaoObject
     private readonly Dictionary<int, int> _sessionQueryTypeOverrides = [];
     private readonly Dictionary<int, string> _sessionSavedSqlOverrides = [];
     private readonly List<TableDefObject> _heldTableDefs = [];
+    private readonly Dictionary<int, WeakReference<QueryDefObject>> _pendingCreatedQueryDefs = [];
     private HashSet<int>? _peerDropped;
+
+    /// <summary>Monotonically increases whenever tables or saved queries change on this handle so held QueryDefs re-plan against the new schema (r-cat-1/nested-querydef).</summary>
+    internal int SqlSchemaGeneration { get; private set; }
 
     /// <summary>
     /// The RecordsAffected of this Database's Execute calls (R-SQL-2; r-sql-2-3/act-records-affected;
@@ -127,6 +131,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         _overlayRelationshipContext = null;
         _overlayRuleBinder = null;
         _sql?.Forget();
+        SqlSchemaGeneration++;
     }
 
     private void ClearSameWorkspaceOverlaySchemaCaches()
@@ -1508,7 +1513,8 @@ internal sealed unsafe class DatabaseObject : DaoObject
     /// <c>TableDefs.Delete(Name)</c>: when <paramref name="arg"/> names no member in the collection's current
     /// (possibly stale) snapshot, ACE fails 3265 from <c>DAO.TableDefs</c> without an <c>IErrorInfo</c>
     /// (<c>r-dao-1-err-1/coll-mutation-refresh</c> calls 17, 19: <c>tdfs.Delete("M1")</c> before <c>Refresh()</c>).
-    /// Deleting an existing table through DAO <c>TableDefs.Delete</c> remains a named gap.
+    /// Deleting an existing user table drops it via <see cref="SchemaWriter.DropTable"/>, relists <see cref="DefinitionCollection"/>,
+    /// and invalidates any held <see cref="TableDefObject"/> for that table immediately (<c>r-fix-cursor-dao/deleted-tabledef-held-calls</c> calls 15, 49–74).
     /// </summary>
     private CallResult DeleteTableDef(DefinitionCollection tableDefs, nint arg)
     {
@@ -1520,7 +1526,76 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             return tableDefs.Fail(3265, DaoErrors.ItemNotFound);
         }
-        return CallResult.Fail(Failure.NotImplemented("DAO.TableDefs.Delete"));
+        if (ReadOnly)
+        {
+            return CallResult.Fail(Failure.NotImplemented("DAO.TableDefs.Delete on a read-only Database (ACE's refusal is not recorded)"));
+        }
+        if (InheritedWritable)
+        {
+            return InheritedWriteRefusal("DAO.TableDefs.Delete");
+        }
+        if (PendingDeferredTableDefRefusal("NotModelled.DeleteTableDefWithPendingDeferredTableDef", "TableDefs.Delete") is { } deferredRefusal)
+        {
+            return deferredRefusal;
+        }
+        CatalogEntry? entry = Catalog.LocalTables(Format).FirstOrDefault(e => (e.Flags & HiddenFromTableDefs) == 0 && NamesEqual(e.Name, name));
+        if (entry is null)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.TableDefsDeleteLocallyDropped", $"DAO.TableDefs.Delete('{name}') after the table was already dropped via SQL before Refresh (not recorded)"));
+        }
+        if ((entry.Flags & TableDefObject.SystemObjectFlag) != 0)
+        {
+            return CallResult.Fail(Failure.NotImplemented("DAO.TableDefs.Delete on a system table (not recorded)"));
+        }
+        if (SharedHold(entry.Name) != TableHold.None)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.TableDefsDeleteInUse", $"DAO.TableDefs.Delete('{entry.Name}') while the table is held open by a Recordset (not recorded)"));
+        }
+        if (OpenSchemaWriter(out string? writerFailure) is not { } writer)
+        {
+            return CallResult.Fail(Failure.NotImplemented("TableDefs.Delete: " + writerFailure));
+        }
+        TransactionCoordinator workspace = _workspace.Transactions;
+        SchemaOutcome outcome = writer.DropTable(workspace, new DropTableRequest(entry.Name, SchemaRoute.Dao));
+        if (outcome.Refused is { } refused)
+        {
+            if (outcome.PublishedAny && SchemaPublished(outcome.ExtentPages) is { } staleRefused)
+            {
+                return CallResult.Fail(Failure.NotImplemented(staleRefused));
+            }
+            return CallResult.Fail(Failure.NotImplemented("TableDefs.Delete: " + refused.NotWritten));
+        }
+        AcceptOutcome accepted = outcome.Accepted;
+        if (workspace.Depth == 0 && outcome.PublishedAny)
+        {
+            _session.LastDeferredFieldAppendPage = null;
+            if (SchemaPublished(outcome.ExtentPages) is { } stale)
+            {
+                return CallResult.Fail(Failure.NotImplemented(stale));
+            }
+            tableDefs.Relist();
+        }
+        else if (workspace.Depth > 0 && accepted.Accepted)
+        {
+            ClearSameWorkspaceOverlaySchemaCaches();
+            tableDefs.Relist();
+        }
+        if (accepted.Error is { } error)
+        {
+            return EditPublication.Published(error);
+        }
+        if (accepted.Open != MutationOpen.None)
+        {
+            return EditPublication.Open(accepted.Open, accepted.Detail);
+        }
+        foreach (TableDefObject held in _heldTableDefs.ToArray())
+        {
+            if (held.Entry.Id == entry.Id)
+            {
+                held.InvalidateDropped();
+            }
+        }
+        return CallResult.Nothing;
     }
 
     /// <summary>
@@ -1576,10 +1651,8 @@ internal sealed unsafe class DatabaseObject : DaoObject
         bool validName = SchemaWriter.IsValidName(draft.Name);
         if (draft.Fields.Members.Count == 0)
         {
-            // A valid name and no fields is 3264 (r-dao-1-err-1/draft-tabledef-field); with an invalid name the order of
-            // 3125 and 3264 is not recorded.
-            return validName ? tableDefs.Fail(3264, DaoErrors.NoFieldDefined)
-                : CallResult.Fail(Failure.NotImplemented("TableDefs.Append of a draft with no fields and an invalid name (the order of 3125 and 3264 is not recorded)"));
+            // No fields defined fails 3264 from DAO.TableDefs before name validity or duplicate-name checks (r-dao-1-err-1/draft-tabledef-field, r-q15-ddl-open/refusal-precedence).
+            return tableDefs.Fail(3264, DaoErrors.NoFieldDefined);
         }
         if (draft.Fields.Members.FirstOrDefault(f => !SchemaWriter.IsValidName(f.Name)) is { } badField)
         {
@@ -1609,7 +1682,9 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             return CallResult.Fail(Failure.NotImplemented("TableDefs.Append: " + writerFailure));
         }
-        SchemaOutcome outcome = writer.CreateTable(workspace, request, SchemaWriter.DateBits(draft.Created), SchemaWriter.DateBits(DateTime.Now));
+        // r-q15-ddl-open/date-create-vs-append: both DateCreate and DateUpdate record the Append timestamp.
+        ulong appendBits = SchemaWriter.DateBits(DateTime.Now);
+        SchemaOutcome outcome = writer.CreateTable(workspace, request, appendBits, appendBits);
         if (outcome.Refused is { } refused)
         {
             if (outcome.PublishedAny && SchemaPublished(outcome.ExtentPages) is { } staleRefused)
@@ -1619,8 +1694,8 @@ internal sealed unsafe class DatabaseObject : DaoObject
             return refused.Error switch
             {
                 3010 => tableDefs.Fail(3010, DaoErrors.TableExists(request.Name)),
-                // An invalid table name is 3125 from DAO.TableDefs (r-cat-1/names, err-invalid-names); an empty one is not recorded.
-                3125 when request.Name.Length > 0 => tableDefs.Fail(3125, DaoErrors.InvalidName(request.Name)),
+                // Invalid table names (including empty "") fail 3125 from DAO.TableDefs (r-cat-1/names, r-q15-ddl-open/empty-name-append).
+                3125 => tableDefs.Fail(3125, DaoErrors.InvalidName(request.Name)),
                 // Draft TableDefs.Append with a duplicate field fails 3191 from DAO.TableDef after writing and
                 // dropping the first field (evidence/r-q28-schema-write-open/pair-dao-*).
                 3191 => CallResult.Fail(Failure.Dao(3191, "DAO.TableDef", "Cannot define field more than once.")),
@@ -1642,9 +1717,13 @@ internal sealed unsafe class DatabaseObject : DaoObject
             ClearSameWorkspaceOverlaySchemaCaches();
             tableDefs.Relist();
         }
-        return accepted.Error is { } error ? EditPublication.Published(error)
-            : accepted.Open != MutationOpen.None ? EditPublication.Open(accepted.Open, accepted.Detail)
-            : CallResult.Nothing;
+        if (accepted.Error is not null || accepted.Open != MutationOpen.None)
+        {
+            return accepted.Error is { } error ? EditPublication.Published(error)
+                : EditPublication.Open(accepted.Open, accepted.Detail);
+        }
+        draft.MarkAppended(appendBits);
+        return CallResult.Nothing;
     }
 
     /// <summary>
@@ -1823,6 +1902,14 @@ internal sealed unsafe class DatabaseObject : DaoObject
         if (index.IsAttached || index.AppendedTo is not null)
         {
             return indexes.Fail(3367, DaoErrors.AlreadyInCollection);
+        }
+        if (tableDef.LocallyDropped)
+        {
+            // r-fix-cursor-dao/deleted-tabledef-held-calls calls 45–47: Indexes.Append on a held TableDef dropped by SQL
+            // on the same handle before TableDefs.Refresh fails 3078 (with Preceding 3011) from DAO.Indexes.
+            Failure f3011 = Failure.Dao(3011, "DAO.Indexes", DaoErrors.ObjectNotFound(tableDef.Name));
+            Failure f3078 = Failure.Dao(3078, "DAO.Indexes", SqlMessages.NoInputTable(tableDef.Name)) with { Preceding = f3011 };
+            return CallResult.Fail(f3078);
         }
         if (ReadOnly)
         {
@@ -2102,6 +2189,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         _queries = null;
         _queriesFailure = null;
         _sql?.Forget();
+        SqlSchemaGeneration++;
         if (dropped.Count > 0)
         {
             (_peerDropped ??= []).UnionWith(dropped);
@@ -2134,14 +2222,14 @@ internal sealed unsafe class DatabaseObject : DaoObject
     {
         foreach (TableDefObject t in _heldTableDefs.ToArray())
         {
-            if (DroppedByPeer(t.Entry))
+            if (DroppedByPeer(t.Entry) || t.LocallyDropped)
             {
                 t.InvalidateDropped();
             }
         }
         foreach ((_, DaoObject wrapper) in held)
         {
-            if (wrapper is TableDefObject t && DroppedByPeer(t.Entry))
+            if (wrapper is TableDefObject t && (DroppedByPeer(t.Entry) || t.LocallyDropped))
             {
                 t.InvalidateDropped();
             }
@@ -2162,6 +2250,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         // _session.SchemaPublished clears the cached MSysRelationships list so Relations.Refresh() (or a first fetch
         // of db.Relations after DDL, r-ddl-limits/accdb-fk-alter #69-70) reads the updated Type 8 relationships.
         _sql?.Forget();
+        SqlSchemaGeneration++;
     }
 
     /// <summary>
@@ -2223,6 +2312,18 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 ClosedSource = "DAO.Database",
                 ObjectIndexFailure = (3421, DaoErrors.ConversionError), // r-q-cursor-dao/errorder-dispatch-ordinal-by-collection call 18
             };
+            if (_pendingCreatedQueryDefs.Count > 0)
+            {
+                foreach ((int _, WeakReference<QueryDefObject> weakQd) in _pendingCreatedQueryDefs)
+                {
+                    if (weakQd.TryGetTarget(out QueryDefObject? pendingQd) && !pendingQd.Invalid && pendingQd.ObjectId is not null)
+                    {
+                        pendingQd.AttachCollectionOwner(_queryDefs);
+                        _queryDefs.RegisterHeld(pendingQd.SavedName, pendingQd);
+                    }
+                }
+                _pendingCreatedQueryDefs.Clear();
+            }
         }
         return _queryDefs;
     }
@@ -2441,6 +2542,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
             _sessionQueryTypeOverrides.TryAdd(existing.Entry.Id, sessionType);
         }
         _sessionSavedSqlOverrides[existing.Entry.Id] = sql;
+        SqlSchemaGeneration++;
         queryDef.ApplySavedSqlUpdate(updatedQuery, sql);
         _queryDefs?.Relist();
         return CallResult.Nothing;
@@ -2516,6 +2618,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         }
         _sessionQueryTypeOverrides.Remove(deletedObjectId);
         _sessionSavedSqlOverrides.Remove(deletedObjectId);
+        SqlSchemaGeneration++;
         _queryOrder?.RemoveAll(n => string.Equals(n, entry.Name, StringComparison.OrdinalIgnoreCase));
         queryDefs.Relist();
         return CallResult.Nothing;
@@ -2606,11 +2709,8 @@ internal sealed unsafe class DatabaseObject : DaoObject
 
         _sessionQueryTypeOverrides[savedQuery.Entry.Id] = 0;
         _sessionSavedSqlOverrides.Remove(savedQuery.Entry.Id);
-        if (_queryDefs is null)
-        {
-            EnsureQueryDefsCollection(out _);
-        }
-        else
+        SqlSchemaGeneration++;
+        if (_queryDefs is not null)
         {
             if (_queryOrder is not null && !_queryOrder.Contains(savedQuery.Name, StringComparer.OrdinalIgnoreCase))
             {
@@ -2629,6 +2729,10 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             created = new QueryDefObject(_queryDefs, this, savedQuery, createdInSession: true);
             _queryDefs?.RegisterHeld(savedQuery.Name, created);
+        }
+        if (_queryDefs is null)
+        {
+            _pendingCreatedQueryDefs[savedQuery.Entry.Id] = new WeakReference<QueryDefObject>(created);
         }
         return CallResult.Nothing;
     }
