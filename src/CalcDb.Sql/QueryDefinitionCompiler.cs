@@ -34,7 +34,13 @@ public static class QueryDefinitionCompiler
     private const short TypeUnion = 9;
 
     private const short OptionStar = 0x0001;
+    private const short OptionDistinct = 0x0002;
     private const short OptionOwnerAccess = 0x0004;
+    private const short OptionDistinctRow = 0x0008;
+    private const short OptionTop = 0x0010;
+    private const short OptionPercent = 0x0020;
+    private const short JoinInnerFlag = 1;
+    private const short JoinLeftFlag = 2;
     private const short OptionUnionDistinct = 0x0003;
     private const short OptionUnionAll = 0x0001;
 
@@ -185,83 +191,178 @@ public static class QueryDefinitionCompiler
 
     private static QueryDefinitionCompilation CompileSelect(SelectSyntax select, short startFlag = 0)
     {
-        if (select.Predicate != SelectPredicate.All)
+        if (select.GroupBy.Count > 1)
         {
-            return Open("NotModelled.QueryDefSelectPredicate", $"CreateQueryDef with {select.Predicate} (undecided in r-q39)");
+            return Open("NotModelled.QueryDefGroupBy", $"CreateQueryDef with {select.GroupBy.Count} GROUP BY terms (only single-term GROUP BY is recorded in r-cat-1/querydefs)");
         }
-        if (select.Top is not null)
+        if (select.Having is not null && select.GroupBy.Count == 0)
         {
-            return Open("NotModelled.QueryDefTop", "CreateQueryDef with TOP (undecided in r-q39)");
-        }
-        if (select.GroupBy.Count > 0)
-        {
-            return Open("NotModelled.QueryDefGroupBy", "CreateQueryDef with GROUP BY outside a crosstab (undecided in r-q39)");
-        }
-        if (select.Having is not null)
-        {
-            return Open("NotModelled.QueryDefHaving", "CreateQueryDef with HAVING (undecided in r-q39)");
-        }
-        if (ValidateSingleSource(select, out string? tableName) is { } sourceRefusal)
-        {
-            return sourceRefusal;
+            return Open("NotModelled.QueryDefHaving", "CreateQueryDef with HAVING without GROUP BY (undecided in r-q39 / r-cat-1)");
         }
         if (ValidateParameters(select.Parameters) is { } paramRefusal)
         {
             return paramRefusal;
         }
+        if (ValidateOrderBy(select.OrderBy) is { } orderRefusal)
+        {
+            return orderRefusal;
+        }
 
         string src = select.Source;
-        var b = new RowBuilder(startFlag);
-        EmitParameters(b, select.Parameters);
-
         bool isBareStar = select.Items is [{ Star: true, StarSource: null }];
         if (isBareStar)
         {
-            if (select.Parameters.Count > 0 || select.Where is not null || select.OrderBy.Count > 0 || select.WithOwnerAccess)
+            if (select.Predicate != SelectPredicate.All
+                || select.Top is not null
+                || select.GroupBy.Count > 0
+                || select.Having is not null
+                || select.Parameters.Count > 0
+                || select.OrderBy.Count > 0
+                || select.WithOwnerAccess)
             {
-                return Open("NotModelled.QueryDefStarWithClauses", "CreateQueryDef of SELECT * with PARAMETERS/WHERE/ORDER BY/WITH OWNERACCESS OPTION (only bare SELECT * FROM T is recorded in r-q39/select-star-*)");
+                return Open("NotModelled.QueryDefStarWithClauses", "CreateQueryDef of SELECT * with DISTINCT/TOP/GROUP BY/HAVING/PARAMETERS/ORDER BY/WITH OWNERACCESS OPTION (only SELECT * FROM T [WHERE ...] is recorded in r-q39/select-star-* and r-fix-wire-ado/create-ado5 QEmpty)");
             }
-            // r-q39-querydef-bytes/select-star-accdb and select-star-mdb: [0x00, 0xFF, 0x05(Name1=T), 0x03(Flag=1)].
-            b.Add(QueryAttributes.Source, name1: tableName);
-            b.Add(QueryAttributes.Options, flag: OptionStar);
+            if (ValidateSingleSource(select, out string? starTable) is { } starSourceRefusal)
+            {
+                return starSourceRefusal;
+            }
+            // r-q39-querydef-bytes/select-star-accdb/mdb: [0x00, 0xFF, 0x05(Name1=T), 0x03(Flag=1)].
+            // r-fix-wire-ado/create-ado5 QEmpty (`SELECT * FROM K WHERE 1=0;`): [0x00, 0xFF, 0x05(Name1=K), 0x08(Expr), 0x03(Flag=1)].
+            var sb = new RowBuilder(startFlag);
+            sb.Add(QueryAttributes.Source, name1: starTable);
+            if (select.Where is { } starWhere)
+            {
+                sb.Add(QueryAttributes.Where, expression: starWhere.Text(src));
+            }
+            sb.Add(QueryAttributes.Options, flag: OptionStar);
+            return QueryDefinitionCompilation.Ok(QueryFamily.Select, sb.Build());
+        }
+
+        if (select.Items.Any(static i => i.Star))
+        {
+            return Open("NotModelled.QueryDefMixedStar", "CreateQueryDef with table.* or mixed * and column expressions (undecided in r-q39)");
+        }
+        if (select.WithOwnerAccess
+            && (select.Predicate != SelectPredicate.All
+                || select.Top is not null
+                || select.Parameters.Count > 0
+                || select.Where is not null
+                || select.GroupBy.Count > 0
+                || select.Having is not null
+                || select.OrderBy.Count > 0
+                || select.From.Any(static f => f is JoinSource)))
+        {
+            return Open("NotModelled.QueryDefOwnerAccess", "CreateQueryDef combining WITH OWNERACCESS OPTION with other clauses or JOIN (only plain SELECT WITH OWNERACCESS OPTION is observed in r-q50-jk44-ddl-vis/ddl-view-create-drop-*)");
+        }
+        if (ValidateSelectFrom(select, out string? leftTable, out string? rightTable, out short? joinFlag, out string? joinOn) is { } fromRefusal)
+        {
+            return fromRefusal;
+        }
+
+        var b = new RowBuilder(startFlag);
+        EmitParameters(b, select.Parameters);
+        foreach (SelectItem item in select.Items)
+        {
+            if (ValidatePlainIdentifier(item.Alias, "output alias") is { } aliasRefusal)
+            {
+                return aliasRefusal;
+            }
+            b.Add(QueryAttributes.Output, flag: 0, name1: item.Alias, expression: item.Expression!.Text(src));
+        }
+        if (joinFlag is { } jf)
+        {
+            // r-cat-1/querydefs QOuter (`LEFT JOIN`), QDistinctRow (`INNER JOIN`), and r-cat-1b/qd-updatable-by-shape QU2:
+            // Join(0x07, Flag=1|2, Name1=left, Name2=right, Expression=on) followed by both Source(0x05) rows in order.
+            b.Add(QueryAttributes.Join, flag: jf, name1: leftTable, name2: rightTable, expression: joinOn);
+            b.Add(QueryAttributes.Source, name1: leftTable);
+            b.Add(QueryAttributes.Source, name1: rightTable);
         }
         else
         {
-            if (select.Items.Any(static i => i.Star))
-            {
-                return Open("NotModelled.QueryDefMixedStar", "CreateQueryDef with table.* or mixed * and column expressions (undecided in r-q39)");
-            }
-            // r-q39-querydef-bytes/select-cols-accdb, select-where-order-*, select-params-*: Output(0x06)* then Source(0x05).
-            foreach (SelectItem item in select.Items)
-            {
-                if (ValidatePlainIdentifier(item.Alias, "output alias") is { } aliasRefusal)
-                {
-                    return aliasRefusal;
-                }
-                b.Add(QueryAttributes.Output, flag: 0, name1: item.Alias, expression: item.Expression!.Text(src));
-            }
-            b.Add(QueryAttributes.Source, name1: tableName);
-            if (select.WithOwnerAccess)
-            {
-                // r-q50-jk44-ddl-vis/ddl-view-create-drop-accdb, ddl-view-create-drop-mdb V2: Options(0x03, Flag=0x0004).
-                b.Add(QueryAttributes.Options, flag: OptionOwnerAccess);
-            }
+            b.Add(QueryAttributes.Source, name1: leftTable);
         }
-
+        if (select.WithOwnerAccess)
+        {
+            // r-q50-jk44-ddl-vis/ddl-view-create-drop-accdb, ddl-view-create-drop-mdb V2: Options(0x03, Flag=0x0004).
+            b.Add(QueryAttributes.Options, flag: OptionOwnerAccess);
+        }
         if (select.Where is { } where)
         {
             b.Add(QueryAttributes.Where, expression: where.Text(src));
         }
-        if (ValidateOrderBy(select.OrderBy) is { } orderRefusal)
+        if (select.GroupBy.Count == 1)
         {
-            return orderRefusal;
+            // r-cat-1/querydefs QGroup: GroupBy(0x09, Flag=0, Expression) followed by optional Having(0x0A).
+            b.Add(QueryAttributes.GroupBy, flag: 0, expression: select.GroupBy[0].Text(src));
+        }
+        if (select.Having is { } having)
+        {
+            b.Add(QueryAttributes.Having, expression: having.Text(src));
         }
         foreach (OrderItem order in select.OrderBy)
         {
             // r-q39-querydef-bytes/select-where-order-accdb/mdb: DESC stores Name1 = "d", ASC stores Name1 = null.
             b.Add(QueryAttributes.OrderBy, name1: order.Descending ? "d" : null, expression: order.Expression.Text(src));
         }
+        if (select.Predicate == SelectPredicate.Distinct)
+        {
+            // r-cat-1/querydefs QDistinct (`SELECT DISTINCT A FROM T;`): Options(0x03, Flag=2) last.
+            b.Add(QueryAttributes.Options, flag: OptionDistinct);
+        }
+        else if (select.Predicate == SelectPredicate.DistinctRow)
+        {
+            // r-cat-1/querydefs QDistinctRow (`SELECT DISTINCTROW T.A FROM T INNER JOIN U ...;`): Options(0x03, Flag=8) last.
+            b.Add(QueryAttributes.Options, flag: OptionDistinctRow);
+        }
+        else if (select.Top is { } top)
+        {
+            // r-cat-1/querydefs QTop (`TOP 2`), QTopPercent (`TOP 50 PERCENT`): Options(0x03, Flag=0x10|0x20, Name1=count) last.
+            short topFlags = (short)(OptionTop | (top.Percent ? OptionPercent : 0));
+            b.Add(QueryAttributes.Options, flag: topFlags, name1: top.Text);
+        }
         return QueryDefinitionCompilation.Ok(QueryFamily.Select, b.Build());
+    }
+
+    private static QueryDefinitionCompilation? ValidateSelectFrom(
+        SelectSyntax select,
+        out string? leftTable,
+        out string? rightTable,
+        out short? joinFlag,
+        out string? joinOn)
+    {
+        leftTable = null;
+        rightTable = null;
+        joinFlag = null;
+        joinOn = null;
+        if (select.From.Count != 1)
+        {
+            return Open("NotModelled.QueryDefMultipleSources", $"CreateQueryDef with {select.From.Count} FROM sources (only one source or recorded single JOIN is modelled)");
+        }
+        if (select.From[0] is JoinSource join)
+        {
+            if (join.Left is not NamedSource { Alias: null } leftSrc || join.Right is not NamedSource { Alias: null } rightSrc)
+            {
+                return Open("NotModelled.QueryDefJoin", "CreateQueryDef JOIN with aliased, nested, or non-table source (only unaliased two-table JOIN is recorded in r-cat-1/querydefs)");
+            }
+            if (join.Kind is not (JoinKind.Inner or JoinKind.Left))
+            {
+                return Open("NotModelled.QueryDefJoin", $"CreateQueryDef with {join.Kind} JOIN (only INNER and LEFT JOIN are recorded in r-cat-1/querydefs / r-cat-1b/qd-updatable-by-shape)");
+            }
+            if (ValidatePlainIdentifier(leftSrc.Name, "JOIN left source") is { } leftRefusal)
+            {
+                return leftRefusal;
+            }
+            if (ValidatePlainIdentifier(rightSrc.Name, "JOIN right source") is { } rightRefusal)
+            {
+                return rightRefusal;
+            }
+            leftTable = leftSrc.Name;
+            rightTable = rightSrc.Name;
+            joinFlag = join.Kind == JoinKind.Inner ? JoinInnerFlag : JoinLeftFlag;
+            joinOn = join.On.Text(select.Source);
+            return null;
+        }
+        return ValidateSingleSource(select, out leftTable);
     }
 
     private static QueryDefinitionCompilation CompileSelectInto(SelectSyntax select)

@@ -368,6 +368,42 @@ public sealed class ActionExecutionTests
         peerFrame.CancelUpdate();
     }
 
+    [Fact]
+    public void Update_multipage_pk_table_with_fail_on_error_stops_at_locked_page_in_pk_order()
+    {
+        // evidence/r-q2-cursor-dao/errpart-lock-multipage-failonerror (#47):
+        // in Big (1473d5a4, 2048 rows, PK_Big on ID), page 87 holds IDs 1153..1170 ahead of page 111 (991..1008)
+        // in UsageMap order, yet UPDATE Big SET V = 'u' with dbFailOnError visits PK order 1..990 and stops at
+        // locked page 111 (ID 1000's page), leaving COUNT=990, MIN(ID)=1, MAX(ID)=990.
+        const string q2MainSha = "1473d5a4c26300ae8206b5c014d9179b424cca71dfbb02144ed21ce064d473c2";
+        using var db = new WritableSqlFixture(q2MainSha);
+        TransactionCoordinator peer = db.CreatePeerWorkspace(2);
+        TableDefinition big = db.Table("Big")!;
+        TableEditContext ctx = db.EditContext("Big", out _)!;
+        using TableCursor peerCursor = db.OpenCursor(big, peer, out _)!;
+        for (MoveOutcome m = peerCursor.MoveFirst(); m == MoveOutcome.Moved; m = peerCursor.MoveNext())
+        {
+            if ((int)peerCursor.Read(big.Columns[0]).Value.Integer == 1000)
+            {
+                break;
+            }
+        }
+        using var peerFrame = new EditFrame(ctx, peerCursor, peer) { LockEdits = true };
+        Assert.True(peerFrame.Edit().Succeeded);
+
+        ActionOutcome outcome = ActionExecutor.Execute("UPDATE Big SET V = 'u'", db, options: 128);
+        Assert.False(outcome.Succeeded);
+        Assert.Equal(3188, outcome.Failure!.Number);
+        Assert.Equal(0, outcome.RecordsAffected);
+
+        var check = Assert.Single(db.ReadSelect("SELECT COUNT(*), MIN(ID), MAX(ID) FROM Big WHERE V = 'u'"));
+        Assert.Equal("990", check[0].Integer);
+        Assert.Equal("1", check[1].Integer);
+        Assert.Equal("990", check[2].Integer);
+
+        peerFrame.CancelUpdate();
+    }
+
     // ---- DELETE --------------------------------------------------------------------------------------------------------
 
     [Fact]

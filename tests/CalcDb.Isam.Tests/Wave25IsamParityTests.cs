@@ -119,5 +119,75 @@ public sealed class Wave25IsamParityTests
             Assert.False(second.Succeeded);
             Assert.Equal(MutationOpen.RepeatedAddNew, second.Open);
         }
+
+        // evidence/r-q-fmt-sort/len-series-sharp-s-accdb (#138): second AddNew after a 3022 Duplicate refusal resets
+        // EditMode back to AddNew and accepts a replacement row on a table without AutoNumber or defaults.
+        using (var noAuAfterDup = new ReplayFixture(StrAccdb))
+        {
+            (TableDefinition sTable, TableEditContext sCtx) = noAuAfterDup.Table("S")!.Value;
+            ColumnDescriptor idCol = sTable.Columns.Single(c => c.Name == "ID");
+            var ws = new TransactionCoordinator(new LockerId(1))
+            {
+                Publisher = noAuAfterDup,
+                Clock = static () => TimeSpan.Zero,
+            };
+            using var cursor = (TableCursor)noAuAfterDup.Open(sTable, 1)!;
+            var frame = new EditFrame(sCtx, cursor, ws);
+            Assert.True(frame.AddNew().Succeeded);
+            Assert.True(frame.Assign(idCol, I4(950)).Succeeded);
+            Assert.True(frame.Update().Succeeded);
+            Assert.True(frame.AddNew().Succeeded);
+            Assert.True(frame.Assign(idCol, I4(950)).Succeeded);
+            UpdateOutcome dup = frame.Update();
+            Assert.False(dup.Succeeded);
+            Assert.Equal(MutationError.Duplicate, dup.Error?.Number);
+            Assert.True(frame.AddNew().Succeeded);
+            Assert.True(frame.Assign(idCol, I4(951)).Succeeded);
+            Assert.True(frame.Update().Succeeded);
+        }
+    }
+
+    [Fact]
+    public void NullInIndex_refusal_on_secondary_index_persists_prior_index_DistinctCount()
+    {
+        // evidence/r-fix-fmt-sort/sort3b-nulls-refusals (#98): when NI8 (PK_NI8 at physical 0, IX DISALLOW NULL at physical 1)
+        // refuses an INSERT with 3058 because of Null in IX, PK_NI8's UniqueEntryCount still increments for each unique ID.
+        const string nullsRefusalsClosedSha = "917223122e368a882d1f1b254d0f8f8b02dc4fb10870e620939905a8e17a3298";
+        using var fx = new ReplayFixture(nullsRefusalsClosedSha);
+        (TableDefinition ni8, TableEditContext ni8Ctx) = fx.Table("NI8")!.Value;
+        uint beforePkDistinct = ni8.PhysicalIndexes.Single(p => p.Number == 0).UniqueEntryCount;
+        Assert.Equal(18u, beforePkDistinct);
+
+        ColumnDescriptor idCol = ni8.Columns.Single(c => c.Name == "ID");
+        ColumnDescriptor kCol = ni8.Columns.Single(c => c.Name == "K");
+        ColumnDescriptor nCol = ni8.Columns.Single(c => c.Name == "N");
+        var ws = new TransactionCoordinator(new LockerId(1))
+        {
+            Publisher = fx,
+            Clock = static () => TimeSpan.Zero,
+        };
+        using var cursor = (TableCursor)fx.Open(ni8, 1)!;
+        var frame = new EditFrame(ni8Ctx, cursor, ws);
+        Assert.True(frame.AddNew().Succeeded);
+        Assert.True(frame.Assign(idCol, I4(99)).Succeeded);
+        Assert.True(frame.Assign(kCol, new NativeVariant { Vt = (ushort)VarType.Null }).Succeeded);
+        Assert.True(frame.Assign(nCol, I4(1)).Succeeded);
+        UpdateOutcome refused = frame.Update();
+        Assert.False(refused.Succeeded);
+        Assert.Equal(MutationError.NullInIndex, refused.Error?.Number);
+
+        TableDefSegmentView? seg = TableDefSegmentView.Open(ni8.FirstPage, p => fx.Cache.Pin(p).Pin is { } pin ? CopyPin(pin) : null, FormatDescriptor.Jet4Family, 64, out _);
+        Assert.NotNull(seg);
+        TableDefinition? ni8After = TableDefDecoder.Decode(seg!, ni8.FirstPage, FormatDescriptor.Jet4Family, out _);
+        Assert.NotNull(ni8After);
+        Assert.Equal(19u, ni8After!.PhysicalIndexes.Single(p => p.Number == 0).UniqueEntryCount);
+    }
+
+    private static ReadOnlyMemory<byte> CopyPin(PagePin pin)
+    {
+        using (pin)
+        {
+            return pin.Bytes.ToArray();
+        }
     }
 }

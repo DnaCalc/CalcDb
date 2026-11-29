@@ -1579,6 +1579,8 @@ public sealed unsafe partial class BoundExpression : IDisposable
 
         private bool Query => use == ExpressionUse.Query;
 
+        private bool Find => use == ExpressionUse.Find;
+
         private static BindError Fail(int number, string message) => new(ExpressionFailure.Ace(ExpressionPhase.Bind, number, message));
 
         private static BindError Open(string name, string detail) => new(ExpressionFailure.Open(ExpressionPhase.Bind, name, detail));
@@ -1733,8 +1735,18 @@ public sealed unsafe partial class BoundExpression : IDisposable
                 // 0; Find Q <> Null finds the rows where Q is not Null).
                 return IsNull(node.Left!, negated: true, node.Offset, at);
             }
-            if (!Query)
+            if (Find)
             {
+                if (node.Operation == ScalarOperation.Equal
+                    && node.Left is { Kind: SyntaxKind.Name } eqField
+                    && node.Right is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text, DoubledDelimiter: true }
+                    && Indexed(eqField) is { } eqCol
+                    && IsIndexedText(eqCol))
+                {
+                    // r-cursor-1b/find-text-quotes calls 60/69 (`S = 'O''Brien'`), 132/141 (`S = "a""b"`):
+                    // indexed-Text Find equality against a literal whose spelling doubles its delimiter returns NoMatch (-1).
+                    return FalseBooleanLiteral();
+                }
                 CheckIndexedText(node.Left!, node.Right!, like: false);
             }
             Bound left = Bind(node.Left!, at);
@@ -1760,12 +1772,24 @@ public sealed unsafe partial class BoundExpression : IDisposable
         private Bound Like(SyntaxNode node, int at)
         {
             SyntaxNode pattern = node.Right!;
-            if (!Query)
+            if (Find)
             {
+                if (!node.Negated
+                    && node.Left is { Kind: SyntaxKind.Name } likeField
+                    && pattern is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text, Text: { } likeText } likeLit
+                    && Indexed(likeField) is { } likeCol
+                    && IsIndexedText(likeCol)
+                    && (likeText == "*" || (likeLit.DoubledDelimiter && System.Text.Ascii.IsValid(likeText) && IsCollationPrefixPattern(likeText, ansi92Like, out _))))
+                {
+                    // r-cursor-1b/find-like-patterns calls 276/285/294 (`S Like '*'`) and 411/420 (`S Like 'O''B*'`):
+                    // indexed-Text Find LIKE against '*' alone or an ASCII prefix literal with a doubled delimiter returns NoMatch (-1);
+                    // non-prefix doubled-delimiter patterns stay NotModelled.FindIndexedText (qualified.md:2078).
+                    return FalseBooleanLiteral();
+                }
                 CheckIndexedText(node.Left!, pattern, like: true);
             }
             ColumnBinding? likeColumn = node.Left is { Kind: SyntaxKind.Name } name ? Indexed(name) : null;
-            bool findIndexed = !Query && likeColumn is { } findCol && IsIndexedText(findCol);
+            bool findIndexed = Find && likeColumn is { } findCol && IsIndexedText(findCol);
             IndexedTextLikeKind queryIndexed = Query && likeColumn is { } queryCol
                 ? schema.QueryIndexedLike(queryCol)
                 : IndexedTextLikeKind.None;
@@ -2401,10 +2425,16 @@ public sealed unsafe partial class BoundExpression : IDisposable
         /// <summary>The field a name resolves to, without raising its failure (the indexed-Text checks only look).</summary>
         private ColumnBinding? Indexed(SyntaxNode name) => schema.Substitute(name) is null ? schema.Resolve(name.Text!, out _) : null;
 
+        private Bound FalseBooleanLiteral()
+        {
+            Program.Add(new Instruction(Op.LoadConstant, Constants.Count, 0));
+            Constants.Add(ScalarLiterals.Boolean(false));
+            return new Bound(StaticType.Boolean, OperandContract.BooleanLiteral, 1);
+        }
+
         /// <summary>
-        /// CUR-FIND indexed Text (qualified.md): a field leading an index compared with, or matched against, a literal
-        /// whose spelling doubles its delimiter, the pattern <c>*</c> alone, or a non-ASCII pattern, is answered differently
-        /// by ACE than over the same values unindexed, by a rule not identified: named, not answered.
+        /// CUR-FIND indexed Text (qualified.md): unrecorded combinations — non-equality or swapped-operand doubled delimiters,
+        /// NOT LIKE with doubled delimiter or <c>*</c>, and non-ASCII patterns — stay named NotModelled.FindIndexedText.
         /// </summary>
         private void CheckIndexedText(SyntaxNode left, SyntaxNode right, bool like)
         {

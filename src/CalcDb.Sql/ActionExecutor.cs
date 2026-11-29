@@ -1407,6 +1407,39 @@ public static unsafe class ActionExecutor
         NativeVariant[] paramValues,
         out SqlFailure? failure)
     {
+        if (plan.Kind == ActionKind.Update && plan.Where is null)
+        {
+            byte pkType = FormatDescriptor.Jet4Family.IndexDescriptor.PrimaryKeyType;
+            LogicalIndex? pkLogical = plan.TargetTable.LogicalIndexes.FirstOrDefault(l => l.IndexType == pkType);
+            PhysicalIndex? pkPhysical = pkLogical is null
+                ? null
+                : plan.TargetTable.PhysicalIndexes.FirstOrDefault(p => p.Number == pkLogical.PhysicalNumber);
+            if (pkPhysical is { Columns: [{ Ascending: true }] })
+            {
+                IndexNavigator? nav = database.OpenIndex(plan.TargetTable, pkPhysical, out string? indexFail);
+                if (indexFail is not null)
+                {
+                    failure = SqlFailure.Open(SqlPhase.Execute, "NotModelled.Storage", indexFail);
+                    return null;
+                }
+                if (nav is not null)
+                {
+                    var pkIds = new List<RowId>();
+                    for (IndexPosition? pos = nav.First(); pos is { } at; pos = nav.Next(at))
+                    {
+                        pkIds.Add(at.Row);
+                    }
+                    if (nav.LastFailure is { } navFailure)
+                    {
+                        failure = SqlFailure.Open(SqlPhase.Execute, "NotModelled.Storage", navFailure.Predicate);
+                        return null;
+                    }
+                    failure = null;
+                    return pkIds;
+                }
+            }
+        }
+
         RowReader? reader = database.OpenRows(plan.TargetTable, out string? readFail);
         if (reader is null)
         {
