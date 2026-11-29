@@ -437,12 +437,9 @@ public sealed class QueryDefBytesReplayTests
     }
 
     [Theory]
-    [InlineData("SELECT DISTINCT ID FROM T", "NotModelled.QueryDefSelectPredicate")]
-    [InlineData("SELECT DISTINCTROW ID FROM T", "NotModelled.QueryDefSelectPredicate")]
-    [InlineData("SELECT TOP 5 ID FROM T", "NotModelled.QueryDefTop")]
-    [InlineData("SELECT ID FROM T GROUP BY ID", "NotModelled.QueryDefGroupBy")]
-    [InlineData("SELECT ID FROM T GROUP BY ID HAVING Count(ID) > 1", "NotModelled.QueryDefGroupBy")]
-    [InlineData("SELECT T.ID FROM T INNER JOIN U ON T.ID = U.ID", "NotModelled.QueryDefJoin")]
+    [InlineData("SELECT ID FROM T HAVING Count(ID) > 1", "NotModelled.QueryDefHaving")]
+    [InlineData("SELECT ID FROM T GROUP BY ID, V", "NotModelled.QueryDefGroupBy")]
+    [InlineData("SELECT T.ID FROM T RIGHT JOIN U ON T.ID = U.ID", "NotModelled.QueryDefJoin")]
     [InlineData("SELECT ID FROM T, U", "NotModelled.QueryDefMultipleSources")]
     [InlineData("SELECT ID FROM (SELECT ID FROM T)", "NotModelled.QueryDefSubquery")]
     [InlineData("SELECT ID FROM T WITH OWNERACCESS OPTION", "NotModelled.QueryDefOwnerAccess")]
@@ -454,7 +451,7 @@ public sealed class QueryDefBytesReplayTests
     [InlineData("SELECT ID, V FROM T ORDER BY ID, V", "NotModelled.QueryDefOrderByShape")]
     [InlineData("SELECT [A] AS [My Col] FROM T", "NotModelled.QueryDefDelimitedIdentifier")]
     [InlineData("SELECT ID FROM [My Table]", "NotModelled.QueryDefDelimitedIdentifier")]
-    [InlineData("SELECT * FROM T WHERE ID > 1", "NotModelled.QueryDefStarWithClauses")]
+    [InlineData("SELECT * FROM T WHERE ID > 1 ORDER BY ID", "NotModelled.QueryDefStarWithClauses")]
     [InlineData("PARAMETERS pName Text(10), pId Long; SELECT ID FROM T WHERE ID = pId", "NotModelled.QueryDefParameterOrder")]
     [InlineData("TRANSFORM Count(ID) SELECT V FROM T GROUP BY V PIVOT W", "NotModelled.QueryDefCrosstabUnaliasedTransform")]
     [InlineData("TRANSFORM Count(ID) AS C SELECT V FROM T GROUP BY V, W PIVOT W", "NotModelled.QueryDefCrosstabClause")]
@@ -465,6 +462,54 @@ public sealed class QueryDefBytesReplayTests
         Assert.NotNull(compiled.Failure);
         Assert.True(compiled.Failure!.IsNotModelled);
         Assert.Equal(expectedNotModelled, compiled.Failure.NotModelled);
+    }
+
+    [Fact]
+    public void Recorded_star_where_join_distinct_groupby_and_top_shapes_match_saved_query_rows()
+    {
+        byte[] emptyAccdb = ReadSnapshots("select-star-accdb")["pg0"];
+
+        // r-fix-wire-ado/create-ado5 QEmpty (`SELECT * FROM K WHERE 1=0;`)
+        QueryDefinitionCompilation starWhere = QueryDefinitionCompiler.Compile("SELECT * FROM K WHERE 1=0;");
+        Assert.True(starWhere.Succeeded, starWhere.Failure?.ToString());
+        Assert.Equal(QueryFamily.Select, starWhere.Family);
+        Assert.Collection(starWhere.Rows!,
+            r => Assert.Equal((QueryAttributes.Start, (short?)0), (r.Attribute, r.Flag)),
+            r => Assert.Equal(QueryAttributes.End, r.Attribute),
+            r => Assert.Equal((QueryAttributes.Source, "K"), (r.Attribute, r.Name1)),
+            r => Assert.Equal((QueryAttributes.Where, "1=0"), (r.Attribute, r.Expression)),
+            r => Assert.Equal((QueryAttributes.Options, (short?)1), (r.Attribute, r.Flag)));
+        AssertSavedQueryRoundTrip(emptyAccdb, "QEmpty", starWhere, "SELECT *\r\nFROM K\r\nWHERE 1=0;\r\n");
+
+        // r-cat-1b/qd-updatable-by-shape QU2 + r-cat-1/querydefs QOuter/QDistinct/QDistinctRow/QGroup/QTop/QTopPercent:
+        (string Name, string Sql, string ExpectedRendered)[] cases =
+        [
+            ("QU2", "SELECT T.ID, T.A, U.V FROM T INNER JOIN U ON T.ID = U.TID;", "SELECT T.ID, T.A, U.V\r\nFROM T INNER JOIN U ON T.ID = U.TID;\r\n"),
+            ("QOuter", "SELECT T.ID, U.V FROM T LEFT JOIN U ON T.ID = U.TID;", "SELECT T.ID, U.V\r\nFROM T LEFT JOIN U ON T.ID = U.TID;\r\n"),
+            ("QDistinct", "SELECT DISTINCT A FROM T;", "SELECT DISTINCT A\r\nFROM T;\r\n"),
+            ("QDistinctRow", "SELECT DISTINCTROW T.A FROM T INNER JOIN U ON T.ID = U.TID;", "SELECT DISTINCTROW T.A\r\nFROM T INNER JOIN U ON T.ID = U.TID;\r\n"),
+            ("QGroup", "SELECT A, Count(*) AS N, Sum(B) AS SB FROM T GROUP BY A HAVING Count(*) > 0;", "SELECT A, Count(*) AS N, Sum(B) AS SB\r\nFROM T\r\nGROUP BY A\r\nHAVING Count(*) > 0;\r\n"),
+            ("QTop", "SELECT TOP 2 ID FROM T ORDER BY ID;", "SELECT TOP 2 ID\r\nFROM T\r\nORDER BY ID;\r\n"),
+            ("QTopPct", "SELECT TOP 50 PERCENT ID FROM T ORDER BY ID;", "SELECT TOP 50 PERCENT ID\r\nFROM T\r\nORDER BY ID;\r\n"),
+        ];
+        foreach ((string name, string sql, string expected) in cases)
+        {
+            QueryDefinitionCompilation compiled = QueryDefinitionCompiler.Compile(sql);
+            Assert.True(compiled.Succeeded, $"{sql}: {compiled.Failure}");
+            Assert.Equal(QueryFamily.Select, compiled.Family);
+            AssertSavedQueryRoundTrip(emptyAccdb, name, compiled, expected);
+        }
+    }
+
+    private static void AssertSavedQueryRoundTrip(byte[] emptyImage, string name, QueryDefinitionCompilation compiled, string expectedRendered)
+    {
+        using var db = new WritableSqlFixture(emptyImage);
+        SchemaWriter? writer = db.OpenSchemaWriter(out _);
+        Assert.NotNull(writer);
+        SchemaOutcome outcome = writer!.CreateQueryDef(db.Workspace, new CreateQueryDefRequest(name, compiled.Family, compiled.Rows!), 0, 0, out _);
+        Assert.True(outcome.Succeeded, $"{name}: {outcome.Refused?.NotWritten ?? outcome.Accepted.Detail}");
+        db.OnSchemaPublished(outcome.ExtentPages);
+        Assert.Equal(expectedRendered, db.SavedSelectSql(name));
     }
 
     private static string? ReadRecordedSql(string question)

@@ -102,9 +102,11 @@ public sealed class Wave21FindAndSortTests(ITestOutputHelper output)
             Assert.NotNull(ok);
         }
 
-        // Indexed F / FI (r-cursor-1b/find-text-quotes call 60, find-like-patterns call 276;
+        // Indexed F / FI (r-cursor-1b/find-text-quotes calls 60/69/132/141, find-like-patterns calls 276/285/294/411/420;
         // r-fix-cursor-dao/find-text-quotes-unindexed call 660, find-like-patterns-unindexed call 1179):
-        // single-delimiter quotes and non-indexed columns (P, Q on FI) bind; doubled-delimiter and Like '*' on indexed S stay NotModelled.FindIndexedText.
+        // single-delimiter quotes and non-indexed columns (P, Q on FI) match; recorded doubled-delimiter '=' / 'LIKE'
+        // and 'LIKE *' on indexed S bind cleanly and evaluate false (NoMatch = -1); unrecorded comparisons ('<>',
+        // swapped operands, 'NOT LIKE', non-ASCII LIKE patterns) stay NotModelled.FindIndexedText.
         var fSchema = new ExpressionSchema(cursorDb.Table("F")!);
         var fiSchema = new ExpressionSchema(fixDb.Table("FI")!);
         foreach (string expr in new[] { "P Like '*'", "Q Like '*'" })
@@ -115,14 +117,14 @@ public sealed class Wave21FindAndSortTests(ITestOutputHelper output)
         }
         foreach (ExpressionSchema indexedSchema in new[] { fSchema, fiSchema })
         {
-            foreach (string expr in new[] { "S = \"O'Brien\"", "S = 'a\"b'", "S Like 'a[\"]b'" })
+            foreach (string expr in new[] { "S = \"O'Brien\"", "S = 'a\"b'", "S Like 'a[\"]b'", "S = 'O''Brien'", "S = \"a\"\"b\"", "S Like 'O''B*'", "S Like '*'" })
             {
                 using FindCriteria? ok = FindCriteria.Bind(expr, indexedSchema, findContext, out ExpressionFailure? fail);
                 Assert.Null(fail);
                 Assert.NotNull(ok);
             }
 
-            foreach (string expr in new[] { "S = 'O''Brien'", "S = \"a\"\"b\"", "S Like 'O''B*'", "S Like '*'" })
+            foreach (string expr in new[] { "S <> 'O''Brien'", "'O''Brien' = S", "S Not Like 'O''B*'", "S Not Like '*'", "S Like '*O''B*'", "S Like 'a''b'", "S Like '\u00E9*'" })
             {
                 using FindCriteria? refused = FindCriteria.Bind(expr, indexedSchema, findContext, out ExpressionFailure? fail);
                 Assert.Null(refused);
@@ -217,6 +219,109 @@ public sealed class Wave21FindAndSortTests(ITestOutputHelper output)
         Assert.True(c3 < 0);
         Assert.True(RelationalOrder.TryCompare(posNan, posNan, null, out int c4));
         Assert.Equal(0, c4);
+    }
+
+    [Fact]
+    public void Collide_bracket_and_expansion_group_by_and_indexed_join_match_records()
+    {
+        const string emptyAccdbSha = "ea467b4c6d6472bc6819b0ddbe535612db76cc9d6bf2bf581d08f149c3765df8";
+
+        // 1. r-q2-fmt-sort/collide-bracket-sharp-s-accdb (q91, q95, q99, q103, q107, q111):
+        using (var db = new WritableSqlFixture(emptyAccdbSha))
+        {
+            Assert.True(ActionExecutor.Execute("CREATE TABLE L (ID LONG CONSTRAINT PK_L PRIMARY KEY, K TEXT(255))", db, options: 128).Succeeded);
+            Assert.True(ActionExecutor.Execute("CREATE INDEX IX_K ON L (K)", db, options: 128).Succeeded);
+            Assert.True(ActionExecutor.Execute("CREATE TABLE L0 (ID LONG CONSTRAINT PK_L0 PRIMARY KEY, K TEXT(255))", db, options: 128).Succeeded);
+
+            int[] heads = [200, 240, 245, 248, 250, 251, 252, 253, 254];
+            for (int k = 0; k < heads.Length; k++)
+            {
+                string head = new string('\u00DF', heads[k]);
+                Assert.True(ActionExecutor.Execute($"INSERT INTO L (ID, K) VALUES ({(2 * k) + 1}, '{head}x')", db, options: 128).Succeeded);
+                Assert.True(ActionExecutor.Execute($"INSERT INTO L (ID, K) VALUES ({(2 * k) + 2}, '{head}y')", db, options: 128).Succeeded);
+            }
+            Assert.True(ActionExecutor.Execute("INSERT INTO L0 (ID, K) SELECT ID, K FROM L", db, options: 128).Succeeded);
+
+            // q91 (L indexed): A.K = B.K matches (17, 18) ONLY; q103 (L0 unindexed): empty.
+            var q91 = db.ReadSelect("SELECT A.ID, B.ID FROM L AS A INNER JOIN L AS B ON A.K = B.K WHERE A.ID < B.ID");
+            Assert.Single(q91);
+            Assert.Equal(["17", "18"], [q91[0][0].Integer!, q91[0][1].Integer!]);
+            Assert.Empty(db.ReadSelect("SELECT A.ID, B.ID FROM L0 AS A INNER JOIN L0 AS B ON A.K = B.K WHERE A.ID < B.ID"));
+
+            // q99 (L) and q111 (L0): GROUP BY K ORDER BY K keeps 18 before 17, 15, 16, ..., 1, 2 (18 groups, count 1 each).
+            int[] expectedGroupIds = [18, 17, 15, 16, 13, 14, 11, 12, 9, 10, 7, 8, 5, 6, 3, 4, 1, 2];
+            var q99 = db.ReadSelect("SELECT MIN(ID), COUNT(*) FROM L GROUP BY K ORDER BY K");
+            var q111 = db.ReadSelect("SELECT MIN(ID), COUNT(*) FROM L0 GROUP BY K ORDER BY K");
+            Assert.Equal(expectedGroupIds, q99.Select(r => int.Parse(r[0].Integer!)).ToArray());
+            Assert.Equal(expectedGroupIds, q111.Select(r => int.Parse(r[0].Integer!)).ToArray());
+            Assert.All(q99, r => Assert.Equal("1", r[1].Integer));
+        }
+
+        // 2. r-q2-fmt-sort/collide-expansion-ae-ligature and collide-expansion-sharp-s (q90, q94, q98, q110, q114, q118):
+        foreach (char unit in new[] { '\u00E6', '\u00DF' })
+        {
+            using var db = new WritableSqlFixture(emptyAccdbSha);
+            Assert.True(ActionExecutor.Execute("CREATE TABLE L (ID LONG CONSTRAINT PK_L PRIMARY KEY, K TEXT(255))", db, options: 128).Succeeded);
+            Assert.True(ActionExecutor.Execute("CREATE INDEX IX_K ON L (K)", db, options: 128).Succeeded);
+            Assert.True(ActionExecutor.Execute("CREATE TABLE L0 (ID LONG CONSTRAINT PK_L0 PRIMARY KEY, K TEXT(255))", db, options: 128).Succeeded);
+            string h254 = new string(unit, 254), h200 = new string(unit, 200);
+            Assert.True(ActionExecutor.Execute($"INSERT INTO L (ID, K) VALUES (1, '{h254}x')", db, options: 128).Succeeded);
+            Assert.True(ActionExecutor.Execute($"INSERT INTO L (ID, K) VALUES (2, '{h254}y')", db, options: 128).Succeeded);
+            Assert.True(ActionExecutor.Execute($"INSERT INTO L (ID, K) VALUES (3, '{h200}x')", db, options: 128).Succeeded);
+            Assert.True(ActionExecutor.Execute($"INSERT INTO L (ID, K) VALUES (4, '{h200}y')", db, options: 128).Succeeded);
+            Assert.True(ActionExecutor.Execute($"INSERT INTO L (ID, K) VALUES (5, 'y{h254}')", db, options: 128).Succeeded);
+            Assert.True(ActionExecutor.Execute("INSERT INTO L0 (ID, K) SELECT ID, K FROM L", db, options: 128).Succeeded);
+
+            Assert.Equal([2, 1, 3, 4, 5], db.ReadSelect("SELECT MIN(ID), COUNT(*) FROM L GROUP BY K ORDER BY K").Select(r => int.Parse(r[0].Integer!)));
+            Assert.Equal([2, 1, 3, 4, 5], db.ReadSelect("SELECT MIN(ID), COUNT(*) FROM L0 GROUP BY K ORDER BY K").Select(r => int.Parse(r[0].Integer!)));
+            Assert.Equal([2, 1, 3, 4, 5], db.ReadSelect("SELECT ID FROM L ORDER BY K, ID").Select(r => int.Parse(r[0].Integer!)));
+            var jIndexed = db.ReadSelect("SELECT A.ID, B.ID FROM L AS A INNER JOIN L AS B ON A.K = B.K WHERE A.ID < B.ID");
+            Assert.Single(jIndexed);
+            Assert.Equal(["1", "2"], [jIndexed[0][0].Integer!, jIndexed[0][1].Integer!]);
+            Assert.Empty(db.ReadSelect("SELECT A.ID, B.ID FROM L0 AS A INNER JOIN L0 AS B ON A.K = B.K WHERE A.ID < B.ID"));
+        }
+
+        // 3. r-q2-fmt-sort/collide-expansion-ffi-ligature (q90, q94, q98, q110, q114, q118):
+        using (var db = new WritableSqlFixture(emptyAccdbSha))
+        {
+            Assert.True(ActionExecutor.Execute("CREATE TABLE L (ID LONG CONSTRAINT PK_L PRIMARY KEY, K TEXT(255))", db, options: 128).Succeeded);
+            Assert.True(ActionExecutor.Execute("CREATE INDEX IX_K ON L (K)", db, options: 128).Succeeded);
+            Assert.True(ActionExecutor.Execute("CREATE TABLE L0 (ID LONG CONSTRAINT PK_L0 PRIMARY KEY, K TEXT(255))", db, options: 128).Succeeded);
+            Assert.True(ActionExecutor.Execute("CREATE TABLE L200 (ID LONG CONSTRAINT PK_L200 PRIMARY KEY, K TEXT(255))", db, options: 128).Succeeded);
+            Assert.True(ActionExecutor.Execute("CREATE INDEX IX_K200 ON L200 (K)", db, options: 128).Succeeded);
+            string h254 = new string('\uFB03', 254), h200 = new string('\uFB03', 200);
+            Assert.True(ActionExecutor.Execute($"INSERT INTO L (ID, K) VALUES (1, '{h254}x')", db, options: 128).Succeeded);
+            Assert.True(ActionExecutor.Execute($"INSERT INTO L (ID, K) VALUES (2, '{h254}y')", db, options: 128).Succeeded);
+            Assert.True(ActionExecutor.Execute($"INSERT INTO L (ID, K) VALUES (3, '{h200}x')", db, options: 128).Succeeded);
+            Assert.True(ActionExecutor.Execute($"INSERT INTO L (ID, K) VALUES (4, '{h200}y')", db, options: 128).Succeeded);
+            Assert.True(ActionExecutor.Execute($"INSERT INTO L (ID, K) VALUES (5, 'y{h254}')", db, options: 128).Succeeded);
+            Assert.True(ActionExecutor.Execute("INSERT INTO L0 (ID, K) SELECT ID, K FROM L", db, options: 128).Succeeded);
+            Assert.True(ActionExecutor.Execute($"INSERT INTO L200 (ID, K) VALUES (3, '{h200}x')", db, options: 128).Succeeded);
+            Assert.True(ActionExecutor.Execute($"INSERT INTO L200 (ID, K) VALUES (4, '{h200}y')", db, options: 128).Succeeded);
+
+            int[] q90 = db.ReadSelect("SELECT MIN(ID), COUNT(*) FROM L GROUP BY K ORDER BY K").Select(r => int.Parse(r[0].Integer!)).ToArray();
+            int[] q94 = db.ReadSelect("SELECT ID FROM L ORDER BY K, ID").Select(r => int.Parse(r[0].Integer!)).ToArray();
+            int[] q110 = db.ReadSelect("SELECT MIN(ID), COUNT(*) FROM L0 GROUP BY K ORDER BY K").Select(r => int.Parse(r[0].Integer!)).ToArray();
+            int[] q114 = db.ReadSelect("SELECT ID FROM L0 ORDER BY K, ID").Select(r => int.Parse(r[0].Integer!)).ToArray();
+            Assert.Equal([4, 3, 2, 1, 5], q90);
+            Assert.Equal([2, 1, 4, 3, 5], q94);
+            Assert.Equal(q90, q110);
+            Assert.Equal(q94, q114);
+
+            // Verbatim q98 on L: 254 x U+FB03 (768 encoded bytes) reaches the unrecorded upper cutoff and stays refused
+            // by name, while the recorded 200 x U+FB03 pair (606 encoded bytes, L200 IDs 3/4) matches and q118 (L0) is empty.
+            using (BoundSelect? q98Plan = BoundSelect.Prepare("SELECT A.ID, B.ID FROM L AS A INNER JOIN L AS B ON A.K = B.K WHERE A.ID < B.ID", db, out SqlFailure? bindFail))
+            {
+                Assert.Null(bindFail);
+                using SelectCursor? q98Cur = SelectCursor.Open(q98Plan!, db, ResultKind.Snapshot, null, out SqlFailure? openFail);
+                Assert.Null(q98Cur);
+                Assert.Equal("NotModelled.IndexedJoinCollisionUpperLength", openFail?.NotModelled);
+            }
+            var q200Join = db.ReadSelect("SELECT A.ID, B.ID FROM L200 AS A INNER JOIN L200 AS B ON A.K = B.K WHERE A.ID < B.ID");
+            Assert.Single(q200Join);
+            Assert.Equal(["3", "4"], [q200Join[0][0].Integer!, q200Join[0][1].Integer!]);
+            Assert.Empty(db.ReadSelect("SELECT A.ID, B.ID FROM L0 AS A INNER JOIN L0 AS B ON A.K = B.K WHERE A.ID < B.ID"));
+        }
     }
 
     private static int[] ReadIds(SqlFixture db, string sql)

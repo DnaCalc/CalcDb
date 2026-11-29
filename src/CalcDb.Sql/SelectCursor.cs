@@ -3255,10 +3255,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     t[outerSlot] = o;
                     t[innerSlot] = i;
                     StandOn(t);
-                    RowTest test = join.On!.Test(this);
-                    if (test == RowTest.Failed)
+                    RowTest test = TestTwoTableJoinCondition(join, two, out SqlFailure? condFail);
+                    if (condFail is not null)
                     {
-                        failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.OnFailure", join.On.LastFailure!.ToString());
+                        failure = condFail;
                         return null;
                     }
                     if (test == RowTest.Match)
@@ -3389,10 +3389,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         t[outerSlot] = o;
                         t[innerSlot] = i;
                         StandOn(t);
-                        RowTest test = join.On!.Test(this);
-                        if (test == RowTest.Failed)
+                        RowTest test = TestTwoTableJoinCondition(join, two, out SqlFailure? condFail);
+                        if (condFail is not null)
                         {
-                            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.OnFailure", join.On.LastFailure!.ToString());
+                            failure = condFail;
                             return null;
                         }
                         if (test == RowTest.Match)
@@ -3981,68 +3981,9 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     }
                 }
 
-                byte nativeType;
-                int fieldMaxBytes;
-                switch (common)
+                if (!TryResolveCompositeFieldCodec(common, isGuidCol, bareType, sortDescriptor, maxUnits, out byte nativeType, out int fieldMaxBytes))
                 {
-                    case VarType.Empty:
-                        nativeType = NativeTypes.Byte;
-                        fieldMaxBytes = 1;
-                        break;
-                    case VarType.Bstr when isGuidCol:
-                        nativeType = NativeTypes.Guid;
-                        fieldMaxBytes = IndexKeys.ChunkedFieldBytes(16);
-                        break;
-                    case VarType.Bstr:
-                        if (sortDescriptor is null)
-                        {
-                            return;
-                        }
-                        nativeType = NativeTypes.Text;
-                        fieldMaxBytes = new FieldKeyCodec(NativeTypes.Text, sortDescriptor).MaxFieldBytesFor(maxUnits);
-                        break;
-                    case VarType.Bool:
-                        nativeType = NativeTypes.Boolean;
-                        fieldMaxBytes = IndexKeys.MaxFieldBytes;
-                        break;
-                    case VarType.UI1:
-                        nativeType = NativeTypes.Byte;
-                        fieldMaxBytes = IndexKeys.MaxFieldBytes;
-                        break;
-                    case VarType.I2:
-                        nativeType = NativeTypes.Integer;
-                        fieldMaxBytes = IndexKeys.MaxFieldBytes;
-                        break;
-                    case VarType.I4:
-                        nativeType = NativeTypes.Long;
-                        fieldMaxBytes = IndexKeys.MaxFieldBytes;
-                        break;
-                    case VarType.I8:
-                        nativeType = NativeTypes.BigInt;
-                        fieldMaxBytes = IndexKeys.MaxFieldBytes;
-                        break;
-                    case VarType.Currency:
-                        nativeType = NativeTypes.Currency;
-                        fieldMaxBytes = IndexKeys.MaxFieldBytes;
-                        break;
-                    case VarType.R4:
-                        nativeType = NativeTypes.Single;
-                        fieldMaxBytes = IndexKeys.MaxFieldBytes;
-                        break;
-                    case VarType.R8:
-                        nativeType = NativeTypes.Double;
-                        fieldMaxBytes = IndexKeys.MaxFieldBytes;
-                        break;
-                    case VarType.Date:
-                        nativeType = NativeTypes.DateTime;
-                        fieldMaxBytes = IndexKeys.MaxFieldBytes;
-                        break;
-                    case VarType.Array | VarType.UI1:
-                        nativeType = bareType!.Value;
-                        fieldMaxBytes = IndexKeys.ChunkedFieldBytes(Math.Max(maxUnits, 1));
-                        break;
-                    default:
-                        return;
+                    return;
                 }
                 codecs[j] = (nativeType, textExtent, fieldMaxBytes);
                 maxRowBytes += fieldMaxBytes;
@@ -4064,46 +4005,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         bool asc = !plan.Order[j].Descending;
                         NativeVariant kv = _keys[(r * k) + j];
                         (byte nt, TextKeyExtent ext, int mb) = codecs[j];
-                        FieldKeyCodec codec = nt == NativeTypes.Text
-                            ? new FieldKeyCodec(nt, sortDescriptor)
-                            : new FieldKeyCodec(nt, null, mb);
-                        KeyValue val;
-                        if (kv.Vt == (ushort)VarType.Null)
-                        {
-                            val = KeyValue.Null;
-                        }
-                        else if (nt == NativeTypes.Guid)
-                        {
-                            ReadOnlySpan<char> chars = Bstrs.Chars(kv.Pointer);
-                            _ = Guid.Parse(chars[6..^1]).TryWriteBytes(guidBuf);
-                            val = KeyValue.OfBytes(guidBuf);
-                        }
-                        else if (nt == NativeTypes.Text)
-                        {
-                            val = KeyValue.OfText(Bstrs.Chars(kv.Pointer).ToString().AsMemory());
-                        }
-                        else if (nt is NativeTypes.Binary or NativeTypes.ExtendedDateTime)
-                        {
-                            (int lower, int count) = SafeArrays.Shape(kv.Pointer)[0];
-                            byte[] bytes = count == 0 ? [] : new ReadOnlySpan<byte>(SafeArrays.ElementPointer(kv.Pointer, lower), count).ToArray();
-                            val = KeyValue.OfBytes(bytes);
-                        }
-                        else
-                        {
-                            val = nt switch
-                            {
-                                NativeTypes.Boolean => new KeyValue(KeyValueKind.Boolean, Boolean: (short)kv.Int64 != 0),
-                                NativeTypes.Byte => new KeyValue(KeyValueKind.Integer, Integer: (byte)kv.Int64),
-                                NativeTypes.Integer => new KeyValue(KeyValueKind.Integer, Integer: (short)kv.Int64),
-                                NativeTypes.Long => new KeyValue(KeyValueKind.Integer, Integer: (int)kv.Int64),
-                                NativeTypes.BigInt => new KeyValue(KeyValueKind.Integer, Integer: kv.Int64),
-                                NativeTypes.Currency => new KeyValue(KeyValueKind.ScaledCurrency, Integer: kv.Int64),
-                                NativeTypes.Single => new KeyValue(KeyValueKind.FloatBits, Bits: (uint)kv.Int64),
-                                NativeTypes.Double or NativeTypes.DateTime => new KeyValue(KeyValueKind.FloatBits, Bits: (ulong)kv.Int64),
-                                _ => KeyValue.Null,
-                            };
-                        }
-                        if (!IndexKeys.TryWriteField(scratch.AsSpan(pos), codec, asc, val, out int written, ext))
+                        if (!TryWriteCompositeKeyField(scratch.AsSpan(pos), kv, nt, ext, mb, sortDescriptor, asc, guidBuf, out int written))
                         {
                             return;
                         }
@@ -4125,6 +4027,235 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             _compositeSlab = slab;
             _compositeOffsets = offsets;
+        }
+
+        private enum IndexedJoinCollisionKind
+        {
+            None,
+            Match,
+            UnrecordedUpperLength,
+        }
+
+        private const int RecordedJoinCollisionMaxEncodedBytes = 606; // 200 x U+FB03 + 'x'/'y' (collide-expansion-ffi-ligature IDs 3, 4)
+
+        private RowTest TestTwoTableJoinCondition(JoinNode join, TwoTableJoin two, out SqlFailure? failure)
+        {
+            failure = null;
+            RowTest test = join.On!.Test(this);
+            if (test == RowTest.Failed)
+            {
+                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.OnFailure", join.On.LastFailure!.ToString());
+                return RowTest.Failed;
+            }
+            if (test == RowTest.NoMatch)
+            {
+                switch (ClassifyIndexedTextPrefixJoinCollision(two))
+                {
+                    case IndexedJoinCollisionKind.Match:
+                        return RowTest.Match;
+                    case IndexedJoinCollisionKind.UnrecordedUpperLength:
+                        failure = SqlFailure.Open(
+                            SqlPhase.Open,
+                            "NotModelled.IndexedJoinCollisionUpperLength",
+                            "indexed Text join equality over colliding >606-byte encoded keys has no decided rule (200 vs 254 U+FB03 in r-q2-fmt-sort/collide-expansion-ffi-ligature q98)");
+                        return RowTest.Failed;
+                }
+            }
+            return test;
+        }
+
+        /// <summary>
+        /// R-SORT-3 Shortened-key collisions (qualified.md; <c>evidence/r-q2-fmt-sort/collide-*</c>):
+        /// on an indexed <c>INNER JOIN</c> equality <c>A.K = B.K</c> where both sides hold single-column ascending Text
+        /// indexes over the same database collation, pairs whose unshortened index keys both exceed 510 bytes and share
+        /// identical 508-byte <see cref="IndexKeys.RetainedPrefix"/> weights match up to the recorded 606-byte witness
+        /// (200 x U+FB03, <c>collide-expansion-ffi-ligature</c> IDs 3/4); longer colliding pairs (254 x U+FB03, 768 bytes,
+        /// which did not match in <c>q98</c>) stay named until the cutoff between 200 and 254 units is probed.
+        /// </summary>
+        private IndexedJoinCollisionKind ClassifyIndexedTextPrefixJoinCollision(TwoTableJoin two)
+        {
+            if (two is not
+                {
+                    Form: TwoTableJoinForm.InnerEquality,
+                    IsCommaJoin: false,
+                    LeftIndex: { Columns: [{ Ascending: true }] },
+                    RightIndex: { Columns: [{ Ascending: true }] },
+                    LeftKey: { TypeCode: NativeTypes.Text } leftCol,
+                    RightKey: { TypeCode: NativeTypes.Text } rightCol,
+                }
+                || Collation is not DatabaseCollation dbCol)
+            {
+                return IndexedJoinCollisionKind.None;
+            }
+
+            FieldResult lr = readers[0]!.Read(leftCol);
+            FieldResult rr = readers[1]!.Read(rightCol);
+            if (!lr.Succeeded || !rr.Succeeded
+                || lr.Value.Kind != NativeKind.Text || lr.Value.Text is not { } leftText
+                || rr.Value.Kind != NativeKind.Text || rr.Value.Text is not { } rightText)
+            {
+                return IndexedJoinCollisionKind.None;
+            }
+
+            var codec = new FieldKeyCodec(NativeTypes.Text, dbCol.Sort);
+            int maxLeft = Math.Max(IndexKeys.MaxUnshortenedKey + 16, codec.MaxFieldBytesFor(leftText.Length));
+            int maxRight = Math.Max(IndexKeys.MaxUnshortenedKey + 16, codec.MaxFieldBytesFor(rightText.Length));
+            byte[] buf = ArrayPool<byte>.Shared.Rent(maxLeft + maxRight);
+            try
+            {
+                Span<byte> leftBuf = buf.AsSpan(0, maxLeft);
+                Span<byte> rightBuf = buf.AsSpan(maxLeft, maxRight);
+                if (!IndexKeys.TryWriteField(leftBuf, codec, ascending: true, KeyValue.OfText(leftText.AsMemory()), out int leftLen, TextKeyExtent.IndexedPrefix)
+                    || !IndexKeys.TryWriteField(rightBuf, codec, ascending: true, KeyValue.OfText(rightText.AsMemory()), out int rightLen, TextKeyExtent.IndexedPrefix))
+                {
+                    return IndexedJoinCollisionKind.None;
+                }
+                if (leftLen > IndexKeys.MaxUnshortenedKey
+                    && rightLen > IndexKeys.MaxUnshortenedKey
+                    && leftBuf[..IndexKeys.RetainedPrefix].SequenceEqual(rightBuf[..IndexKeys.RetainedPrefix]))
+                {
+                    return Math.Max(leftLen, rightLen) <= RecordedJoinCollisionMaxEncodedBytes
+                        ? IndexedJoinCollisionKind.Match
+                        : IndexedJoinCollisionKind.UnrecordedUpperLength;
+                }
+                return IndexedJoinCollisionKind.None;
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buf);
+            }
+        }
+
+        private static bool TryResolveCompositeFieldCodec(
+            VarType common,
+            bool isGuidCol,
+            byte? bareType,
+            SortDescriptor? sortDescriptor,
+            int maxUnits,
+            out byte nativeType,
+            out int maxFieldBytes)
+        {
+            nativeType = 0;
+            maxFieldBytes = 0;
+            switch (common)
+            {
+                case VarType.Empty:
+                    nativeType = NativeTypes.Byte;
+                    maxFieldBytes = 1;
+                    return true;
+                case VarType.Bstr when isGuidCol:
+                    nativeType = NativeTypes.Guid;
+                    maxFieldBytes = IndexKeys.ChunkedFieldBytes(16);
+                    return true;
+                case VarType.Bstr:
+                    if (sortDescriptor is null)
+                    {
+                        return false;
+                    }
+                    nativeType = NativeTypes.Text;
+                    maxFieldBytes = new FieldKeyCodec(NativeTypes.Text, sortDescriptor).MaxFieldBytesFor(maxUnits);
+                    return true;
+                case VarType.Bool:
+                    nativeType = NativeTypes.Boolean;
+                    maxFieldBytes = IndexKeys.MaxFieldBytes;
+                    return true;
+                case VarType.UI1:
+                    nativeType = NativeTypes.Byte;
+                    maxFieldBytes = IndexKeys.MaxFieldBytes;
+                    return true;
+                case VarType.I2:
+                    nativeType = NativeTypes.Integer;
+                    maxFieldBytes = IndexKeys.MaxFieldBytes;
+                    return true;
+                case VarType.I4:
+                    nativeType = NativeTypes.Long;
+                    maxFieldBytes = IndexKeys.MaxFieldBytes;
+                    return true;
+                case VarType.I8:
+                    nativeType = NativeTypes.BigInt;
+                    maxFieldBytes = IndexKeys.MaxFieldBytes;
+                    return true;
+                case VarType.Currency:
+                    nativeType = NativeTypes.Currency;
+                    maxFieldBytes = IndexKeys.MaxFieldBytes;
+                    return true;
+                case VarType.R4:
+                    nativeType = NativeTypes.Single;
+                    maxFieldBytes = IndexKeys.MaxFieldBytes;
+                    return true;
+                case VarType.R8:
+                    nativeType = NativeTypes.Double;
+                    maxFieldBytes = IndexKeys.MaxFieldBytes;
+                    return true;
+                case VarType.Date:
+                    nativeType = NativeTypes.DateTime;
+                    maxFieldBytes = IndexKeys.MaxFieldBytes;
+                    return true;
+                case VarType.Array | VarType.UI1 when bareType is NativeTypes.Binary or NativeTypes.ExtendedDateTime:
+                    nativeType = bareType.Value;
+                    maxFieldBytes = IndexKeys.ChunkedFieldBytes(Math.Max(maxUnits, 1));
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        private static unsafe bool TryWriteCompositeKeyField(
+            Span<byte> dest,
+            NativeVariant kv,
+            byte nt,
+            TextKeyExtent ext,
+            int maxBytes,
+            SortDescriptor? sortDescriptor,
+            bool ascending,
+            Span<byte> guidBuf,
+            out int written)
+        {
+            written = 0;
+            FieldKeyCodec codec = nt == NativeTypes.Text
+                ? new FieldKeyCodec(nt, sortDescriptor)
+                : new FieldKeyCodec(nt, null, maxBytes);
+            KeyValue val;
+            if (kv.Vt == (ushort)VarType.Null)
+            {
+                val = KeyValue.Null;
+            }
+            else if (nt == NativeTypes.Guid)
+            {
+                ReadOnlySpan<char> chars = Bstrs.Chars(kv.Pointer);
+                if (!Guid.TryParse(chars[6..^1], out Guid g))
+                {
+                    return false;
+                }
+                _ = g.TryWriteBytes(guidBuf);
+                val = KeyValue.OfBytes(guidBuf.ToArray());
+            }
+            else if (nt == NativeTypes.Text)
+            {
+                val = KeyValue.OfText(Bstrs.Chars(kv.Pointer).ToString().AsMemory());
+            }
+            else if (nt is NativeTypes.Binary or NativeTypes.ExtendedDateTime)
+            {
+                (int lower, int count) = SafeArrays.Shape(kv.Pointer)[0];
+                byte[] bytes = count == 0 ? [] : new ReadOnlySpan<byte>(SafeArrays.ElementPointer(kv.Pointer, lower), count).ToArray();
+                val = KeyValue.OfBytes(bytes);
+            }
+            else
+            {
+                val = nt switch
+                {
+                    NativeTypes.Boolean => new KeyValue(KeyValueKind.Boolean, Boolean: (short)kv.Int64 != 0),
+                    NativeTypes.Byte => new KeyValue(KeyValueKind.Integer, Integer: (byte)kv.Int64),
+                    NativeTypes.Integer => new KeyValue(KeyValueKind.Integer, Integer: (short)kv.Int64),
+                    NativeTypes.Long => new KeyValue(KeyValueKind.Integer, Integer: (int)kv.Int64),
+                    NativeTypes.BigInt => new KeyValue(KeyValueKind.Integer, Integer: kv.Int64),
+                    NativeTypes.Currency => new KeyValue(KeyValueKind.ScaledCurrency, Integer: kv.Int64),
+                    NativeTypes.Single => new KeyValue(KeyValueKind.FloatBits, Bits: (uint)kv.Int64),
+                    NativeTypes.Double or NativeTypes.DateTime => new KeyValue(KeyValueKind.FloatBits, Bits: (ulong)kv.Int64),
+                    _ => KeyValue.Null,
+                };
+            }
+            return IndexKeys.TryWriteField(dest, codec, ascending, val, out written, ext);
         }
 
         /// <summary>Record each run of two or more rows with equal ORDER BY keys as a run whose order is not identified.</summary>
@@ -4440,6 +4571,22 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     }
                 }
             }
+            SortDescriptor? groupSort = (Collation as DatabaseCollation)?.Sort;
+            bool useGroupComposite = keys > 0 && groupSort is not null;
+            var groupCommons = new VarType[keys];
+            var groupGuid = new bool[keys];
+            var groupBareType = new byte?[keys];
+            var groupExtent = new TextKeyExtent[keys];
+            for (int k = 0; k < keys; k++)
+            {
+                byte? bareType = plan.Keys[k].BareField?.Column.TypeCode;
+                groupGuid[k] = bareType == NativeTypes.Guid;
+                groupBareType[k] = bareType;
+                groupExtent[k] = (plan.KeyMemoPrefix[k] || bareType is NativeTypes.Text or NativeTypes.Memo)
+                    ? TextKeyExtent.IndexedPrefix
+                    : TextKeyExtent.WholeSeekArgument;
+            }
+            List<byte[]>? groupCompositeKeys = useGroupComposite ? [] : null;
             NativeVariant[] probe = new NativeVariant[Math.Max(keys, 1)];
             SqlFailure? unprobedMixedBigInt = null;
             foreach (ResultRow root in roots)
@@ -4469,22 +4616,42 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 }
                 else
                 {
+                    byte[]? probeKeyBytes = null;
+                    if (useGroupComposite
+                        && !TryEncodeGroupCompositeKey(probe, keys, groupSort, groupCommons, groupGuid, groupBareType, groupExtent, out probeKeyBytes))
+                    {
+                        useGroupComposite = false;
+                        groupCompositeKeys = null;
+                        if (sorted.Count > 1 && !TryResortGroupsRelational(sorted, keys, out failure))
+                        {
+                            ClearProbe(probe, keys);
+                            return null;
+                        }
+                    }
+
                     int lo = 0, hi = sorted.Count;
                     group = -1;
                     while (lo < hi)
                     {
                         int mid = (lo + hi) / 2;
                         int cmp = 0;
-                        for (int k = 0; k < keys && cmp == 0; k++)
+                        if (useGroupComposite)
                         {
-                            bool ok = plan.KeyMemoPrefix[k]
-                                ? RelationalOrder.TryComparePrefix(probe[k], _slots[(sorted[mid] * _slotWidth) + k], Collation, 255, out cmp)
-                                : RelationalOrder.TryCompare(probe[k], _slots[(sorted[mid] * _slotWidth) + k], Collation, out cmp);
-                            if (!ok)
+                            cmp = IndexKeys.Compare(probeKeyBytes, groupCompositeKeys![sorted[mid]]);
+                        }
+                        else
+                        {
+                            for (int k = 0; k < keys && cmp == 0; k++)
                             {
-                                ClearProbe(probe, keys);
-                                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.MixedOrderTypes", "GROUP BY over values the relational order does not rank");
-                                return null;
+                                bool ok = plan.KeyMemoPrefix[k]
+                                    ? RelationalOrder.TryComparePrefix(probe[k], _slots[(sorted[mid] * _slotWidth) + k], Collation, 255, out cmp)
+                                    : RelationalOrder.TryCompare(probe[k], _slots[(sorted[mid] * _slotWidth) + k], Collation, out cmp);
+                                if (!ok)
+                                {
+                                    ClearProbe(probe, keys);
+                                    failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.MixedOrderTypes", "GROUP BY over values the relational order does not rank");
+                                    return null;
+                                }
                             }
                         }
                         if (cmp == 0)
@@ -4518,6 +4685,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             _slots[(group * _slotWidth) + k] = probe[k];
                             probe[k] = default;
                         }
+                        groupCompositeKeys?.Add(probeKeyBytes!);
                         sorted.Insert(lo, group);
                     }
                     ClearProbe(probe, keys);
@@ -4581,6 +4749,139 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 }
                 return _slotWidth == 0 ? 0 : index;
             }
+        }
+
+        private unsafe bool TryEncodeGroupCompositeKey(
+            NativeVariant[] probe,
+            int keys,
+            SortDescriptor? sortDescriptor,
+            VarType[] commonTypes,
+            bool[] isGuidCols,
+            byte?[] bareTypes,
+            TextKeyExtent[] extents,
+            out byte[]? encoded)
+        {
+            encoded = null;
+            Span<(byte NativeType, TextKeyExtent Extent, int MaxBytes)> codecs = keys <= 16
+                ? stackalloc (byte, TextKeyExtent, int)[keys]
+                : new (byte, TextKeyExtent, int)[keys];
+            int totalMaxBytes = 0;
+            for (int k = 0; k < keys; k++)
+            {
+                NativeVariant kv = probe[k];
+                var vt = (VarType)kv.Vt;
+                VarType effective;
+                if (vt == VarType.Null)
+                {
+                    effective = commonTypes[k];
+                }
+                else if (commonTypes[k] == VarType.Empty)
+                {
+                    commonTypes[k] = vt;
+                    effective = vt;
+                }
+                else if (commonTypes[k] != vt)
+                {
+                    return false;
+                }
+                else
+                {
+                    effective = vt;
+                }
+
+                int units = 0;
+                if (vt == VarType.Bstr)
+                {
+                    ReadOnlySpan<char> chars = Bstrs.Chars(kv.Pointer);
+                    if (isGuidCols[k])
+                    {
+                        if (chars.Length < 8 || !chars.StartsWith("{guid ", StringComparison.OrdinalIgnoreCase) || !chars.EndsWith("}") || !Guid.TryParse(chars[6..^1], out _))
+                        {
+                            return false;
+                        }
+                    }
+                    else
+                    {
+                        units = extents[k] == TextKeyExtent.IndexedPrefix ? Math.Min(chars.Length, 255) : chars.Length;
+                    }
+                }
+                else if (vt == (VarType.Array | VarType.UI1))
+                {
+                    if (kv.Pointer == 0 || bareTypes[k] is not (NativeTypes.Binary or NativeTypes.ExtendedDateTime))
+                    {
+                        return false;
+                    }
+                    (int Lower, int Count)[] shape = SafeArrays.Shape(kv.Pointer);
+                    if (shape.Length != 1 || (bareTypes[k] == NativeTypes.ExtendedDateTime && shape[0].Count != 42))
+                    {
+                        return false;
+                    }
+                    units = shape[0].Count;
+                }
+
+                if (!TryResolveCompositeFieldCodec(effective, isGuidCols[k], bareTypes[k], sortDescriptor, units, out byte nt, out int mb))
+                {
+                    return false;
+                }
+                codecs[k] = (nt, extents[k], mb);
+                totalMaxBytes += mb;
+            }
+
+            byte[] scratch = ArrayPool<byte>.Shared.Rent(Math.Max(IndexKeys.MaxUnshortenedKey, totalMaxBytes));
+            byte[] guidBuf = new byte[16];
+            try
+            {
+                int pos = 0;
+                for (int k = 0; k < keys; k++)
+                {
+                    (byte nt, TextKeyExtent ext, int mb) = codecs[k];
+                    if (!TryWriteCompositeKeyField(scratch.AsSpan(pos), probe[k], nt, ext, mb, sortDescriptor, ascending: true, guidBuf, out int written))
+                    {
+                        return false;
+                    }
+                    pos += written;
+                }
+                int finalLen = IndexKeys.FinishComposite(scratch, pos);
+                encoded = scratch.AsSpan(0, finalLen).ToArray();
+                return true;
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(scratch);
+            }
+        }
+
+        private bool TryResortGroupsRelational(List<int> sorted, int keys, out SqlFailure? failure)
+        {
+            failure = null;
+            for (int i = 1; i < sorted.Count; i++)
+            {
+                int g = sorted[i];
+                int j = i - 1;
+                while (j >= 0)
+                {
+                    int cmp = 0;
+                    for (int k = 0; k < keys && cmp == 0; k++)
+                    {
+                        bool ok = plan.KeyMemoPrefix[k]
+                            ? RelationalOrder.TryComparePrefix(_slots[(g * _slotWidth) + k], _slots[(sorted[j] * _slotWidth) + k], Collation, 255, out cmp)
+                            : RelationalOrder.TryCompare(_slots[(g * _slotWidth) + k], _slots[(sorted[j] * _slotWidth) + k], Collation, out cmp);
+                        if (!ok)
+                        {
+                            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.MixedOrderTypes", "GROUP BY over values the relational order does not rank");
+                            return false;
+                        }
+                    }
+                    if (cmp >= 0)
+                    {
+                        break;
+                    }
+                    sorted[j + 1] = sorted[j];
+                    j--;
+                }
+                sorted[j + 1] = g;
+            }
+            return true;
         }
 
         /// <summary>

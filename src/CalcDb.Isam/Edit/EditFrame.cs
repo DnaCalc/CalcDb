@@ -670,7 +670,7 @@ public sealed class EditFrame : IDisposable
         // any other combination is named, as is a failing check at depth 6 or 7, where the order of 3003 against the
         // checks is not recorded.
         Span<UpdateOutcome> stages = [RequiredCheck(), ZeroLengthCheck(out int zeroLengthColumn), FieldRuleChecks(out int fieldRuleColumn), TableRuleCheck(), CheckConstraintCheck(), default, default, default];
-        (stages[5], stages[6], int? refusingPhysical, bool refusingIsPrimary) = IndexChecks();
+        (stages[5], int? nullRefusingPhysical, stages[6], int? refusingPhysical, bool refusingIsPrimary) = IndexChecks();
         IReadOnlyList<CascadeStep>? cascades = null;
         stages[7] = RelationshipUpdateCheck(out cascades);
         bool sameZeroLengthAndFieldRuleColumn = zeroLengthColumn >= 0 && zeroLengthColumn == fieldRuleColumn;
@@ -904,6 +904,48 @@ public sealed class EditFrame : IDisposable
                             ? null
                             : "a refused row";
                         _workspace.RecordConsumedAutoNumber(refuseWriter.File, s.Table.FirstPage, floorVal, refuseCounter.Increment, reseedRefuseAuto, unrecorded, isExplicit: reseedRefuseAuto);
+                    }
+                }
+            }
+            else if (failure.Error?.Number == MutationError.NullInIndex
+                && Mode == EditMode.AddNew
+                && nullRefusingPhysical is int nullPhys
+                && _table.Writer is { } nullWriter
+                && _workspace.Publisher is not null)
+            {
+                if (s.AutoNumber is not null)
+                {
+                    return new UpdateOutcome(null, MutationOpen.CounterWrite, $"a 3058 Null-in-index refusal on AutoNumber table {s.TableName} is not recorded (r-fix-fmt-sort/sort3b-nulls-refusals)");
+                }
+                if (nullPhys > 0)
+                {
+                    if (_workspace.Depth > 0)
+                    {
+                        return new UpdateOutcome(null, MutationOpen.CounterWrite, $"a 3058 Null-in-index refusal on secondary index inside BeginTrans on {s.TableName} is not recorded");
+                    }
+                    // R-FMT-2 II-05 (evidence/r-fix-fmt-sort/sort3b-nulls-refusals #98, NI8/NU2):
+                    // a 3058 Null-in-index refusal on AddNew persists UniqueEntryCount increments of physical indexes
+                    // strictly before the refusing index (e.g. PK_NI8 / PK_NU2 at physical 0 before IX at physical 1).
+                    var candidateValues = new NativeValue[_cells.Length];
+                    for (int i = 0; i < candidateValues.Length; i++)
+                    {
+                        candidateValues[i] = CandidateValue(i);
+                    }
+                    CompiledChange sideEffect = nullWriter.CompileRefusedUniqueInsert(s, candidateValues, nullPhys, autoNumberFloor: null, _workspace.OverlayOf(nullWriter.File), reseedAutoNumber: false);
+                    if (sideEffect.Change is not { } sideCompiled)
+                    {
+                        return new UpdateOutcome(null, MutationOpen.Publication, sideEffect.NotWritten);
+                    }
+                    (MutationOpen open, string? detail) = _workspace.InStatement
+                        ? _workspace.RecordStatementSideEffect(nullWriter.File, sideCompiled.Edits, sideCompiled.Footprint, ConflictSource, out MutationError? pubError, allowJet4Mdb: _workspace.InAutocommitFailOnErrorStatementLevel, targetHasAutoNumber: false)
+                        : _workspace.PublishNonTransactional(nullWriter.File, sideCompiled.Edits, sideCompiled.Footprint, CommitMode.Immediate, ConflictSource, out pubError);
+                    if (pubError is not null)
+                    {
+                        return new UpdateOutcome(pubError);
+                    }
+                    if (open != MutationOpen.None)
+                    {
+                        return new UpdateOutcome(null, open, detail);
                     }
                 }
             }
@@ -2561,10 +2603,11 @@ public sealed class EditFrame : IDisposable
             : s.CheckConstraintsNotAdmitted ?? "'CheckConstraints'";
 
     /// <summary>The Null-in-index check (3058) and the unique check (3022), each its first failure in index order.</summary>
-    private (UpdateOutcome NullIndex, UpdateOutcome Unique, int? RefusingPhysical, bool RefusingIsPrimary) IndexChecks()
+    private (UpdateOutcome NullIndex, int? NullRefusingPhysical, UpdateOutcome Unique, int? RefusingPhysical, bool RefusingIsPrimary) IndexChecks()
     {
         UpdateOutcome nullIndex = default;
-        foreach (IndexCheck index in _table.Semantics.Indexes)
+        int? nullRefusingPhysical = null;
+        foreach (IndexCheck index in _table.Semantics.Indexes.OrderBy(x => x.Physical.Number))
         {
             bool anyNull = false;
             foreach (ColumnDescriptor c in index.Columns)
@@ -2574,6 +2617,7 @@ public sealed class EditFrame : IDisposable
             if (anyNull && index.RefusesNull)
             {
                 nullIndex = Fail(MutationError.NullInIndex);
+                nullRefusingPhysical = index.Physical.Number;
                 break;
             }
         }
@@ -2603,21 +2647,21 @@ public sealed class EditFrame : IDisposable
             // the keys of the changes it accepted are nowhere to be read.
             if (_table.Writer is null && _workspace.HasAcceptedChanges(_table.Semantics))
             {
-                return (nullIndex, new UpdateOutcome(null, MutationOpen.PrivateRowKeys, $"{index.Logical.Name}: rows this Workspace accepted in {_table.Semantics.TableName} have no physical form"), null, false);
+                return (nullIndex, nullRefusingPhysical, new UpdateOutcome(null, MutationOpen.PrivateRowKeys, $"{index.Logical.Name}: rows this Workspace accepted in {_table.Semantics.TableName} have no physical form"), null, false);
             }
             UniqueAnswer answer = _table.Probe?.Probe(index, key, _original, _workspace) ?? UniqueAnswer.NotModelled;
             if (answer == UniqueAnswer.Taken)
             {
                 byte pkType = FormatDescriptor.Jet4Family.IndexDescriptor.PrimaryKeyType;
                 bool isPrimary = _table.Semantics.Table.LogicalIndexes.Any(l => l.PhysicalNumber == index.Physical.Number && l.IndexType == pkType);
-                return (nullIndex, Fail(MutationError.Duplicate), index.Physical.Number, isPrimary);
+                return (nullIndex, nullRefusingPhysical, Fail(MutationError.Duplicate), index.Physical.Number, isPrimary);
             }
             if (answer == UniqueAnswer.NotModelled)
             {
-                return (nullIndex, new UpdateOutcome(null, MutationOpen.UniqueIndex, index.Logical.Name), null, false);
+                return (nullIndex, nullRefusingPhysical, new UpdateOutcome(null, MutationOpen.UniqueIndex, index.Logical.Name), null, false);
             }
         }
-        return (nullIndex, default, null, false);
+        return (nullIndex, nullRefusingPhysical, default, null, false);
     }
 
     private UpdateOutcome RelationshipUpdateCheck(out IReadOnlyList<CascadeStep>? cascades)

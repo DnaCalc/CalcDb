@@ -229,14 +229,16 @@ public sealed class IndexedLikeAndDerivedSortTests(ITestOutputHelper output)
         Assert.Null(BoundExpression.Compile("K LIKE 'a*'", schema, generalContext, out ExpressionFailure? generalFail));
         Assert.Equal("NotModelled.IndexedLike", generalFail?.NotModelled);
 
-        // DAO FindCriteria keeps NotModelled.FindIndexedText untouched.
+        // DAO FindCriteria admits recorded 'LIKE *' as false constant (NoMatch -1, r-cursor-1b/find-like-patterns #276)
+        // and keeps unrecorded non-ASCII 'LIKE' patterns refused as NotModelled.FindIndexedText.
         var findContext = new CalcDb.Values.Scalar.ExpressionContext(
             db.Context.Lcid,
             db.Context.Compare,
             db.Context.DatabaseOrder,
             CalcDb.Values.Scalar.ExpressionUse.Find);
-        Assert.Null(FindCriteria.Bind("K LIKE '*'", schema, findContext, out ExpressionFailure? findStarFail));
-        Assert.Equal("NotModelled.FindIndexedText", findStarFail?.NotModelled);
+        using FindCriteria? findStar = FindCriteria.Bind("K LIKE '*'", schema, findContext, out ExpressionFailure? findStarFail);
+        Assert.NotNull(findStar);
+        Assert.Null(findStarFail);
 
         Assert.Null(FindCriteria.Bind("K LIKE '\u00E9*'", schema, findContext, out ExpressionFailure? findNonAsciiFail));
         Assert.Equal("NotModelled.FindIndexedText", findNonAsciiFail?.NotModelled);
