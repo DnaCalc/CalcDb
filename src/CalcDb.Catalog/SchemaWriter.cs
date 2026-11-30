@@ -207,6 +207,8 @@ public enum AlterColumnKind : byte
     SetDefault,
     /// <summary>ADO <c>ALTER COLUMN col DROP DEFAULT</c>: removes <c>DefaultValue</c> from <c>MSysObjects.LvProp</c>, preserving <c>Names</c>.</summary>
     DropDefault,
+    /// <summary>ACCDB SQL <c>ALTER COLUMN col COUNTER[(seed, step)]</c>: updates TDEF <c>AutoNumberLast</c>/<c>AutoNumberIncrement</c> without touching <c>MSysObjects.DateUpdate</c> (<c>evidence/r-q55-cat-pct/ddl-alter-col-counter-accdb</c>).</summary>
+    ReseedCounter,
 }
 
 /// <summary>
@@ -220,13 +222,27 @@ public sealed record AlterModifyColumnRequest(
     SchemaRoute Route,
     NewFieldType? TargetType = null,
     int TargetSize = 0,
-    string? DefaultValue = null);
+    string? DefaultValue = null,
+    int? CounterSeed = null,
+    int? CounterIncrement = null);
 
 /// <summary>
 /// A typed SQL/ADO <c>ALTER TABLE ... DROP COLUMN ...</c> request (W-07 / R-CAT-1;
 /// evidence/r-q44-ddl-alter-types/dropcol-*).
 /// </summary>
 public sealed record AlterDropColumnRequest(string Table, string ColumnName, SchemaRoute Route);
+
+/// <summary>
+/// A typed DAO <c>TableDef.Fields(col).Name = newName</c> request (W-07 / R-CAT-1, R-PRESERVE-1;
+/// <c>evidence/r-q55-cat-pct/rename-col-idx-rel-bytes</c>, <c>rename-col-val-bytes</c>).
+/// </summary>
+public sealed record RenameColumnRequest(string Table, string ColumnName, string NewName, SchemaRoute Route);
+
+/// <summary>
+/// A typed DAO <c>TableDefs(table).Name = newName</c> request (W-07 / R-CAT-1, R-PRESERVE-1;
+/// <c>evidence/r-q55-cat-pct/rename-table-qd-rel-bytes</c>, <c>r-q49/held-tabledefs-dao-mutations-*</c>).
+/// </summary>
+public sealed record RenameTableRequest(string Table, string NewName, SchemaRoute Route);
 
 /// <summary>
 /// A typed SQL <c>DROP INDEX ix ON table</c> or <c>ALTER TABLE table DROP CONSTRAINT pk_or_uq</c> request
@@ -2371,7 +2387,7 @@ public sealed class SchemaWriter
                 }
                 return new SchemaOutcome(new SchemaRefusal(3022, null), default, _pageCount, PublishedAny: true);
             }
-            if (((duplicateUnique && !request.Index.PrimaryKey) || nullInDisallowOrPrimary)
+            if ((duplicateUnique || nullInDisallowOrPrimary)
                 && request.Route is SchemaRoute.Sql or SchemaRoute.Dao
                 && !workspace.IsExclusiveSession(_cache))
             {
@@ -3231,6 +3247,13 @@ public sealed class SchemaWriter
                 return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN DECIMAL({f.Precision},{f.Scale}) on {(isJet4Mdb ? "Jet 4 MDB" : "ACCDB")} {request.Route} (rows={table.RowCount}, required={f.Required}, default={f.DefaultValue is not null}) is not recorded (evidence/r-q51-codecs-props-compact/dec-desc-keys-*, seek-args-decimal-* record empty ADO nullable DECIMAL(p,s) without DEFAULT)"), default, _pageCount);
             }
         }
+        else if (f.Type == NewFieldType.YesNo)
+        {
+            if (isJet4Mdb || request.Route != SchemaRoute.Sql || f.Required || f.DefaultValue is not null || table.MaxColumns > table.Columns.Count)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN YESNO on {(isJet4Mdb ? "Jet 4 MDB" : "ACCDB")} {request.Route} (required={f.Required}, default={f.DefaultValue is not null}, maxCols={table.MaxColumns}, cols={table.Columns.Count}) is not recorded (evidence/r-q55-cat-pct/ddl-alter-add-yesno-accdb records ACCDB SQL nullable YESNO without DEFAULT; MDB pending r-q56)"), default, _pageCount);
+            }
+        }
         else if (f.Type is not (NewFieldType.Long or NewFieldType.Text))
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN of type {f.Type} is not recorded (recorded: Long, Text, Memo, DateTime, Decimal, BigInt, DateTime2 in r-q44, r-q49, r-q51)"), default, _pageCount);
@@ -3332,6 +3355,11 @@ public sealed class SchemaWriter
                 // fixed 17-byte Numeric column with TypeInfo = precision | (scale << 8).
                 addedFixedBytes = 17;
                 newCol = new ColumnSpec(f.Name, NativeTypes.Numeric, nextPhysNum, variables, nextColId, f.Precision | ((uint)f.Scale << 8), FixedColumnFlags, 0x00, (ushort)fixedEnd, 17);
+                break;
+            case NewFieldType.YesNo:
+                // evidence/r-q55-cat-pct/ddl-alter-add-yesno-accdb: Boolean lives in row null bitmap (FixedOffset=0, Length=1);
+                // existing data pages are untouched and missing/zero bits read back as False.
+                newCol = new ColumnSpec(f.Name, NativeTypes.Boolean, nextPhysNum, variables, nextColId, sortInfo, FixedColumnFlags, 0x00, 0, 1);
                 break;
             default:
                 return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN of unrecorded type {f.Type}"), default, _pageCount);
@@ -3625,6 +3653,37 @@ public sealed class SchemaWriter
             return new SchemaOutcome(new SchemaRefusal(3381, null), default, _pageCount);
         }
         ColumnDescriptor col = table.Columns[colIdx];
+        if (request.Kind == AlterColumnKind.ReseedCounter)
+        {
+            if (!col.IsAutoNumber)
+            {
+                // evidence/r-q55-cat-pct/ddl-alter-col-counter-accdb (after-alter-t3-3259): non-AutoNumber -> COUNTER fails 3259, 0 bytes changed.
+                return new SchemaOutcome(new SchemaRefusal(3259, null), default, _pageCount);
+            }
+            if (isJet4Mdb || request.Route != SchemaRoute.Sql || col.TypeCode != NativeTypes.Long)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN '{col.Name}' COUNTER on {(isJet4Mdb ? "Jet 4 MDB" : "ACCDB")} {request.Route} (type=0x{col.TypeCode:X2}) is not recorded (evidence/r-q55-cat-pct/ddl-alter-col-counter-accdb records ACCDB SQL Long AutoNumber)"), default, _pageCount);
+            }
+            if (request.CounterSeed is not int seed || request.CounterIncrement is not int inc)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"ReseedCounter on '{col.Name}' requires CounterSeed and CounterIncrement"), default, _pageCount);
+            }
+            if (inc == 0)
+            {
+                return new SchemaOutcome(new SchemaRefusal(3001, null), default, _pageCount);
+            }
+            long initial = (long)seed - inc;
+            if (initial is < int.MinValue or > int.MaxValue)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"COUNTER({seed}, {inc}) on '{col.Name}': seed - increment overflows signed 32-bit int"), default, _pageCount);
+            }
+            uint newLast = unchecked((uint)(int)initial);
+            AcceptOutcome reseedAccepted = workspace.AcceptSchemaChange(
+                _cache,
+                ObjectSemantics,
+                p => CompileReseedCounter(p, table, newLast, inc));
+            return new SchemaOutcome(null, reseedAccepted, _pageCount, PublishedAny: Published(reseedAccepted));
+        }
         if (col.IsAutoNumber)
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN on AutoNumber/COUNTER column '{col.Name}' is not recorded (evidence/r-q44-ddl-alter-types and r-q49-dt2-draftprops record non-AutoNumber columns only)"), default, _pageCount);
@@ -3978,6 +4037,31 @@ public sealed class SchemaWriter
         return new SchemaOutcome(null, accepted, accepted.Accepted ? extent : _pageCount, PublishedAny: Published(accepted));
     }
 
+    private CompiledChange CompileReseedCounter(
+        FileParticipant p,
+        TableDefinition table,
+        uint newAutoNumberLast,
+        int newIncrement)
+    {
+        var work = new Work(p);
+        byte[] lastBytes = new byte[4];
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(lastBytes, newAutoNumberLast);
+        if (!work.Apply(new PageEdit(table.FirstPage, new BytePatch(_d.TableDef.AutoNumber.Offset, lastBytes), PageRole.Catalog)))
+        {
+            return work.NotWritten();
+        }
+        if (newIncrement != table.AutoNumberIncrement)
+        {
+            byte[] incBytes = new byte[4];
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(incBytes, newIncrement);
+            if (!work.Apply(new PageEdit(table.FirstPage, new BytePatch(_d.TableDef.AutoNumberIncrement.Offset, incBytes), PageRole.Catalog)))
+            {
+                return work.NotWritten();
+            }
+        }
+        return work.Change(_cache);
+    }
+
     private CompiledChange CompileAlterColumnLvPropOnly(
         FileParticipant p,
         RowId objectRow,
@@ -4226,6 +4310,401 @@ public sealed class SchemaWriter
         if (!work.SetDateUpdate(this, entry, dateUpdateBits))
         {
             return work.NotWritten();
+        }
+        return work.Change(_cache);
+    }
+
+    /// <summary>
+    /// DAO <c>TableDef.Fields(col).Name = newName</c> (W-07 / R-CAT-1, R-PRESERVE-1;
+    /// <c>evidence/r-q55-cat-pct/rename-col-idx-rel-bytes</c>, <c>rename-col-val-bytes</c>,
+    /// <c>r-cat-1/rename-column</c>, <c>r-cat-1b/rename-field-in-*</c>):
+    /// rewrites the TableDef column name (indexes reference columns by <c>PhysicalNumber</c>, so index keys and blocks stay
+    /// untouched), updates any matching <c>ColumnValues</c> map key in <c>MSysObjects.LvProp</c> without rewriting
+    /// <c>TableDef.ValidationRule</c> or saved <c>QueryDef</c> SQL, updates <c>MSysObjects.DateUpdate</c>, and propagates
+    /// the column name into matching <c>MSysRelationships</c> rows (<c>szColumn</c> / <c>szReferencedColumn</c>).
+    /// </summary>
+    public SchemaOutcome RenameColumn(TransactionCoordinator workspace, RenameColumnRequest request, ulong dateUpdateBits)
+    {
+        if (FileRefusal(allowJet4Mdb: false) is { } file)
+        {
+            return new SchemaOutcome(file, default, _pageCount);
+        }
+        if (workspace.Depth > 0)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, "RenameColumn inside BeginTrans is not recorded"), default, _pageCount);
+        }
+        if (workspace.IsExclusiveSession(_cache))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, "RenameColumn in an exclusive session is not recorded"), default, _pageCount);
+        }
+        if (request.Route != SchemaRoute.Dao)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"RenameColumn on {request.Route} route is not recorded (only DAO Field.Name put is recorded)"), default, _pageCount);
+        }
+        if (workspace.HasDeferredDeleteCounts(_cache) || workspace.TryPeekDeferredCatalogCommit(_cache, out _))
+        {
+            return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, "RenameColumn while deferred catalog/delete counts are pending is not recorded"), _pageCount);
+        }
+        if (FindTable(request.Table) is not { } entry || entry.Type != TableObjectType || (entry.Flags & unchecked((int)0x80000002)) != 0)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"RenameColumn on '{request.Table}' (missing, system, or linked table) is not recorded"), default, _pageCount);
+        }
+        if (Table(entry, out string? tableFail) is not { } table)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, tableFail), default, _pageCount);
+        }
+        string[] colNames = [.. table.Columns.Select(c => c.Name)];
+        if (!TryMatchFieldName(request.ColumnName, colNames, out int colIdx, out string? colUndecided))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, colUndecided), default, _pageCount);
+        }
+        if (colIdx < 0)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"column '{request.ColumnName}' was not found on table '{entry.Name}'"), default, _pageCount);
+        }
+        ColumnDescriptor col = table.Columns[colIdx];
+        if (!IsValidName(request.NewName) || request.NewName.Length > 64)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"RenameColumn to invalid or >64-char name '{request.NewName}' is not recorded (error number not probed in r-q55)"), default, _pageCount);
+        }
+        for (int i = 0; i < colNames.Length; i++)
+        {
+            FieldNameClash clash = FieldNameLookupClashOf(colNames[i], request.NewName, _sortOrder, out string? clashUndecided);
+            if (clash == FieldNameClash.Undecided)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, clashUndecided), default, _pageCount);
+            }
+            if (clash == FieldNameClash.Duplicate)
+            {
+                string why = i == colIdx
+                    ? $"no-op or case-only RenameColumn '{col.Name}' -> '{request.NewName}' is not recorded"
+                    : $"RenameColumn '{col.Name}' -> '{request.NewName}' duplicates existing column '{colNames[i]}' (error number not probed in r-q55)";
+                return new SchemaOutcome(new SchemaRefusal(null, why), default, _pageCount);
+            }
+        }
+        if (table.Columns.Any(c => c.TypeCode == 0x12 || ScalarCodecs.IsCalculated(c, _d.Payload)))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"RenameColumn on table '{entry.Name}' with complex or calculated column '{col.Name}' is not recorded"), default, _pageCount);
+        }
+        if (TableDefEncoder.SpecOf(table, out string? specFailure) is not { } spec)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"{entry.Name}'s TableDef: {specFailure}"), default, _pageCount);
+        }
+        if (PinCopy(table.FirstPage) is not { } storedTdef || !LiveTableDefMatchesStored(storedTdef, spec))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"{entry.Name}'s TableDef page {table.FirstPage} holds bytes its re-encoding does not reproduce (R-PRESERVE-1)"), default, _pageCount);
+        }
+        if (!TryReadTableLvProp(entry, out _, out List<string> lvNames, out List<PropertyMap> lvMaps, out SchemaRefusal? lvRefusal))
+        {
+            return new SchemaOutcome(lvRefusal, default, _pageCount);
+        }
+        if (lvMaps.Any(m => m.Kind == PropertySectionKind.ObjectValues && m.Properties.Any(p => string.Equals(p.Name, "CheckConstraints", StringComparison.Ordinal))))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"RenameColumn on '{entry.Name}' with CheckConstraints is not recorded"), default, _pageCount);
+        }
+        PropertyMap[]? updatedLvMaps = null;
+        for (int i = 0; i < lvMaps.Count; i++)
+        {
+            PropertyMap map = lvMaps[i];
+            if (map.Kind != PropertySectionKind.ColumnValues || map.MapName is null)
+            {
+                continue;
+            }
+            FieldNameClash mapClash = FieldNameLookupClashOf(map.MapName, col.Name, _sortOrder, out string? mapUndecided);
+            if (mapClash == FieldNameClash.Undecided)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, mapUndecided), default, _pageCount);
+            }
+            if (mapClash == FieldNameClash.Duplicate)
+            {
+                updatedLvMaps ??= [.. lvMaps];
+                updatedLvMaps[i] = new PropertyMap(map.Kind, request.NewName, map.Properties);
+            }
+        }
+        if (SystemTable(_d.Catalog.RelationshipTableName, out string? relTableFail) is not { } relTable)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, relTableFail), default, _pageCount);
+        }
+        IReadOnlyList<SystemRow>? relRows = SystemTables.Read(_cache, _d, _catalog, _pageCount, _d.Catalog.RelationshipTableName, _d.Catalog.RelationshipFields, out string? relReadFail, _overlay);
+        if (relRows is null)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"MSysRelationships could not be read: {relReadFail}"), default, _pageCount);
+        }
+        List<(RowId Root, bool RenameFkCol, bool RenamePkCol)> relUpdates = [];
+        foreach (SystemRow r in relRows)
+        {
+            string obj = r[1].Text ?? "";
+            string fkCol = r[2].Text ?? "";
+            string refObj = r[3].Text ?? "";
+            string pkCol = r[4].Text ?? "";
+            bool renameFk = false;
+            if (TablesContainerNamesEqual(obj, entry.Name))
+            {
+                FieldNameClash c = FieldNameLookupClashOf(fkCol, col.Name, _sortOrder, out string? cu);
+                if (c == FieldNameClash.Undecided)
+                {
+                    return new SchemaOutcome(new SchemaRefusal(null, cu), default, _pageCount);
+                }
+                renameFk = c == FieldNameClash.Duplicate;
+            }
+            bool renamePk = false;
+            if (TablesContainerNamesEqual(refObj, entry.Name))
+            {
+                FieldNameClash c = FieldNameLookupClashOf(pkCol, col.Name, _sortOrder, out string? cu);
+                if (c == FieldNameClash.Undecided)
+                {
+                    return new SchemaOutcome(new SchemaRefusal(null, cu), default, _pageCount);
+                }
+                renamePk = c == FieldNameClash.Duplicate;
+            }
+            if (renameFk || renamePk)
+            {
+                relUpdates.Add((r.Root, renameFk, renamePk));
+            }
+        }
+
+        List<ColumnSpec> newCols = [.. spec.Columns];
+        newCols[colIdx] = newCols[colIdx] with { Name = request.NewName };
+        TableDefSpec newSpec = spec with { Columns = newCols };
+        int maxSinglePage = _d.PageSize - _d.TableDef.ContinuationDataOffset;
+        int encodedLen = EncodedTableDefLength(newSpec);
+        if (encodedLen > maxSinglePage)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"{entry.Name}'s altered TableDef needs {encodedLen} bytes, exceeding one single-page TableDef ({maxSinglePage} bytes)"), default, _pageCount);
+        }
+        byte[] newTdefBytes = EncodeTableDefPreservingTail(newSpec, storedTdef);
+
+        IReadOnlyList<uint> sessionReserved = workspace.SessionReservedPages(_cache);
+        bool useSessionExtentReservation = !workspace.IsExclusiveSession(_cache) && !workspace.HasGlobalMapActivity(_cache);
+        ulong extent = _pageCount;
+        AcceptOutcome accepted = workspace.AcceptSchemaChange(
+            _cache,
+            ObjectSemantics,
+            p => CompileRenameColumn(
+                p,
+                entry,
+                table,
+                newTdefBytes,
+                updatedLvMaps is null ? null : lvNames,
+                updatedLvMaps,
+                relTable,
+                relUpdates,
+                request.NewName,
+                dateUpdateBits,
+                sessionReserved,
+                useSessionExtentReservation,
+                out extent));
+        return new SchemaOutcome(null, accepted, accepted.Accepted ? extent : _pageCount, PublishedAny: Published(accepted));
+    }
+
+    private CompiledChange CompileRenameColumn(
+        FileParticipant p,
+        CatalogEntry entry,
+        TableDefinition table,
+        byte[] newTdefBytes,
+        IReadOnlyList<string>? lvNames,
+        PropertyMap[]? updatedLvMaps,
+        TableDefinition relTable,
+        IReadOnlyList<(RowId Root, bool RenameFkCol, bool RenamePkCol)> relUpdates,
+        string newColName,
+        ulong dateUpdateBits,
+        IReadOnlyList<uint> sessionReserved,
+        bool useSessionExtentReservation,
+        out ulong extent)
+    {
+        extent = _pageCount;
+        var work = new Work(p);
+        var allocator = new PageAllocator(_cache, _d, _pageCount, sessionReserved);
+        List<uint> releasedAtClose = [];
+        List<uint> reservedExtentPages = [];
+        if (!work.Apply(new PageEdit(table.FirstPage, new WholePage(newTdefBytes), PageRole.Catalog)))
+        {
+            return work.NotWritten();
+        }
+        if (updatedLvMaps is not null)
+        {
+            if (!ApplyObjectProperties(
+                work,
+                p.Overlay,
+                allocator,
+                entry.Root,
+                updatedLvMaps,
+                dateUpdateBits,
+                releasedAtClose,
+                explicitNames: lvNames,
+                useSessionExtentReservation: useSessionExtentReservation,
+                allowShrinkToInline: true,
+                allowTwoPageChain: true,
+                refuse65ByteBlob: false,
+                reservedExtentPages: reservedExtentPages,
+                allowSharedLvalPage: true))
+            {
+                return work.NotWritten();
+            }
+        }
+        else if (!work.SetDateUpdate(this, entry, dateUpdateBits))
+        {
+            return work.NotWritten();
+        }
+        if (relUpdates.Count > 0)
+        {
+            int szColOrd = Ordinal(relTable, "szColumn");
+            int szRefColOrd = Ordinal(relTable, "szReferencedColumn");
+            foreach ((RowId relRoot, bool renameFk, bool renamePk) in relUpdates)
+            {
+                if (!work.UpdateRow(this, relTable, _d.Catalog.RelationshipTableName, relRoot, values =>
+                {
+                    if (renameFk)
+                    {
+                        values[szColOrd] = new NativeValue(NativeKind.Text) { Text = newColName };
+                    }
+                    if (renamePk)
+                    {
+                        values[szRefColOrd] = new NativeValue(NativeKind.Text) { Text = newColName };
+                    }
+                }))
+                {
+                    return work.NotWritten();
+                }
+            }
+        }
+        extent = PageAllocator.ExtentOf(_cache, Math.Max(_pageCount, allocator.ExtentPages), p.Overlay);
+        return work.Change(
+            _cache,
+            releasedAtClose,
+            hasReservedExtent: reservedExtentPages.Count > 0,
+            reservedExtentPages: reservedExtentPages,
+            consumedReservedPages: allocator.ConsumedReservedPages);
+    }
+
+    /// <summary>
+    /// DAO <c>TableDefs(table).Name = newName</c> (W-07 / R-CAT-1, R-PRESERVE-1;
+    /// <c>evidence/r-q55-cat-pct/rename-table-qd-rel-bytes</c>, <c>r-q-fmt-sort/rename-variants-accdb</c>,
+    /// <c>r-cat-1b/rename-table-in-relation</c>, <c>r-cat-1b/rename-table-dependent-query</c>,
+    /// <c>r-q49/held-tabledefs-dao-mutations-*</c>):
+    /// updates the table's <c>MSysObjects.Name</c> (updating the <c>ParentIdName</c> index and leaving the <c>Id</c>
+    /// index and TDEF page untouched) and <c>MSysObjects.DateUpdate</c>, propagates the new table name into matching
+    /// <c>MSysRelationships</c> rows (<c>szObject</c> / <c>szReferencedObject</c> and their indexes), and leaves saved
+    /// <c>QueryDef</c> SQL untouched.
+    /// </summary>
+    public SchemaOutcome RenameTable(TransactionCoordinator workspace, RenameTableRequest request, ulong dateUpdateBits)
+    {
+        if (FileRefusal(allowJet4Mdb: false) is { } file)
+        {
+            return new SchemaOutcome(file, default, _pageCount);
+        }
+        if (workspace.Depth > 0)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, "RenameTable inside BeginTrans is not recorded"), default, _pageCount);
+        }
+        if (workspace.IsExclusiveSession(_cache))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, "RenameTable in an exclusive session is not recorded"), default, _pageCount);
+        }
+        if (request.Route != SchemaRoute.Dao)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"RenameTable on {request.Route} route is not recorded (only DAO TableDef.Name put is recorded)"), default, _pageCount);
+        }
+        if (workspace.HasDeferredDeleteCounts(_cache) || workspace.TryPeekDeferredCatalogCommit(_cache, out _))
+        {
+            return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, "RenameTable while deferred catalog/delete counts are pending is not recorded"), _pageCount);
+        }
+        if (FindTable(request.Table) is not { } entry || entry.Type != TableObjectType || (entry.Flags & unchecked((int)0x80000002)) != 0)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"RenameTable on '{request.Table}' (missing, system, or linked table) is not recorded"), default, _pageCount);
+        }
+        if (!IsValidName(request.NewName) || request.NewName.Length > 64)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"RenameTable to invalid or >64-char name '{request.NewName}' is not recorded (error number not probed in r-q55)"), default, _pageCount);
+        }
+        if (TablesContainerNamesEqual(entry.Name, request.NewName) || FindTable(request.NewName) is not null)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"RenameTable '{entry.Name}' -> '{request.NewName}' to an existing/same table name is not recorded (error number not probed in r-q55)"), default, _pageCount);
+        }
+        if (!TryReadTableLvProp(entry, out _, out _, out List<PropertyMap> lvMaps, out SchemaRefusal? lvRefusal))
+        {
+            return new SchemaOutcome(lvRefusal, default, _pageCount);
+        }
+        if (lvMaps.Any(m => m.Kind == PropertySectionKind.ObjectValues && m.Properties.Any(p => string.Equals(p.Name, "CheckConstraints", StringComparison.Ordinal))))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"RenameTable on '{entry.Name}' with CheckConstraints is not recorded"), default, _pageCount);
+        }
+        if (Table(entry, out string? tableFail) is not { } table)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, tableFail), default, _pageCount);
+        }
+        if (table.Columns.Any(c => c.TypeCode == 0x12 || ScalarCodecs.IsCalculated(c, _d.Payload)))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"RenameTable on '{entry.Name}' with complex columns is not recorded"), default, _pageCount);
+        }
+        if (SystemTable(_d.Catalog.RelationshipTableName, out string? relTableFail) is not { } relTable)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, relTableFail), default, _pageCount);
+        }
+        IReadOnlyList<SystemRow>? relRows = SystemTables.Read(_cache, _d, _catalog, _pageCount, _d.Catalog.RelationshipTableName, _d.Catalog.RelationshipFields, out string? relReadFail, _overlay);
+        if (relRows is null)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"MSysRelationships could not be read: {relReadFail}"), default, _pageCount);
+        }
+        List<(RowId Root, bool RenameObj, bool RenameRefObj)> relUpdates = [];
+        foreach (SystemRow r in relRows)
+        {
+            bool renameObj = TablesContainerNamesEqual(r[1].Text ?? "", entry.Name);
+            bool renameRefObj = TablesContainerNamesEqual(r[3].Text ?? "", entry.Name);
+            if (renameObj || renameRefObj)
+            {
+                relUpdates.Add((r.Root, renameObj, renameRefObj));
+            }
+        }
+
+        AcceptOutcome accepted = workspace.AcceptSchemaChange(
+            _cache,
+            ObjectSemantics,
+            p => CompileRenameTable(p, entry, request.NewName, relTable, relUpdates, dateUpdateBits));
+        return new SchemaOutcome(null, accepted, _pageCount, PublishedAny: Published(accepted));
+    }
+
+    private CompiledChange CompileRenameTable(
+        FileParticipant p,
+        CatalogEntry entry,
+        string newTableName,
+        TableDefinition relTable,
+        IReadOnlyList<(RowId Root, bool RenameObj, bool RenameRefObj)> relUpdates,
+        ulong dateUpdateBits)
+    {
+        var work = new Work(p);
+        TableDefinition objects = _catalog.ObjectTable;
+        int objNameOrd = Ordinal(objects, "Name");
+        int objDateOrd = Ordinal(objects, "DateUpdate");
+        if (!work.UpdateRow(this, objects, "MSysObjects", entry.Root, values =>
+        {
+            values[objNameOrd] = new NativeValue(NativeKind.Text) { Text = newTableName };
+            values[objDateOrd] = new NativeValue(NativeKind.DateTime) { Bits = dateUpdateBits };
+        }))
+        {
+            return work.NotWritten();
+        }
+        if (relUpdates.Count > 0)
+        {
+            int szObjOrd = Ordinal(relTable, "szObject");
+            int szRefObjOrd = Ordinal(relTable, "szReferencedObject");
+            foreach ((RowId relRoot, bool renameObj, bool renameRefObj) in relUpdates)
+            {
+                if (!work.UpdateRow(this, relTable, _d.Catalog.RelationshipTableName, relRoot, values =>
+                {
+                    if (renameObj)
+                    {
+                        values[szObjOrd] = new NativeValue(NativeKind.Text) { Text = newTableName };
+                    }
+                    if (renameRefObj)
+                    {
+                        values[szRefObjOrd] = new NativeValue(NativeKind.Text) { Text = newTableName };
+                    }
+                }))
+                {
+                    return work.NotWritten();
+                }
+            }
         }
         return work.Change(_cache);
     }
@@ -11821,22 +12300,47 @@ public sealed class SchemaWriter
             return true;
         }
 
-        /// <summary>The table's MSysObjects DateUpdate set in place, a same-width Edit of its row (r-q11 create-then-index).</summary>
-        public bool SetDateUpdate(SchemaWriter owner, CatalogEntry entry, ulong dateUpdateBits, ulong? extent = null)
+        /// <summary>Update one catalog row in place through the one row compiler (<see cref="SameWidthWriter.Compile"/>).</summary>
+        public bool UpdateRow(
+            SchemaWriter owner,
+            TableDefinition table,
+            string tableName,
+            RowId root,
+            Action<NativeValue[]> mutate,
+            ulong? extent = null)
         {
-            TableDefinition objects = owner._catalog.ObjectTable;
             var source = new PageSource(owner._cache, participant.Overlay);
-            using RowView? resolved = RowResolver.Resolve(source, owner._d, entry.Root, out TraversalFailure? failure);
+            using RowView? resolved = RowResolver.Resolve(source, owner._d, root, out TraversalFailure? failure);
             if (resolved is not { } row)
             {
-                _failure = $"{entry.Name}'s MSysObjects row {entry.Root} cannot be read: {failure?.Predicate}";
+                _failure = $"{tableName} row {root} cannot be read: {failure?.Predicate ?? "deleted"}";
                 return false;
             }
-            NativeValue[] values = [.. objects.Columns.Select(c => FieldDecoder.Read(row, objects, c, source, owner._d))];
-            values[Ordinal(objects, "DateUpdate")] = new NativeValue(NativeKind.DateTime) { Bits = dateUpdateBits };
-            using MutationSemantics semantics = MutationSemantics.Compile("MSysObjects", objects, null, NoRules.Instance, owner._d.IndexDescriptor);
-            return Take(owner.Writer(objects, extent).Compile(semantics, entry.Root, values, participant.Overlay), $"{entry.Name}'s MSysObjects row");
+            var values = new NativeValue[table.Columns.Count];
+            for (int i = 0; i < table.Columns.Count; i++)
+            {
+                NativeValue read = FieldDecoder.Read(row, table, table.Columns[i], source, owner._d);
+                if (read.Kind == NativeKind.Failed)
+                {
+                    _failure = $"{tableName} row {root} column '{table.Columns[i].Name}': {read.Failure}";
+                    return false;
+                }
+                values[i] = read;
+            }
+            mutate(values);
+            using MutationSemantics semantics = MutationSemantics.Compile(tableName, table, null, NoRules.Instance, owner._d.IndexDescriptor);
+            return Take(owner.Writer(table, extent).Compile(semantics, root, values, participant.Overlay), $"{tableName} row {root}");
         }
+
+        /// <summary>The table's MSysObjects DateUpdate set in place, a same-width Edit of its row (r-q11 create-then-index).</summary>
+        public bool SetDateUpdate(SchemaWriter owner, CatalogEntry entry, ulong dateUpdateBits, ulong? extent = null) =>
+            UpdateRow(
+                owner,
+                owner._catalog.ObjectTable,
+                "MSysObjects",
+                entry.Root,
+                values => values[Ordinal(owner._catalog.ObjectTable, "DateUpdate")] = new NativeValue(NativeKind.DateTime) { Bits = dateUpdateBits },
+                extent);
 
         public CompiledChange NotWritten() => SchemaWriter.NotWritten(_failure);
 

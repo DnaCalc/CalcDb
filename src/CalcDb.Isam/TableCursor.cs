@@ -833,12 +833,18 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
         }
         if (_index is { } index)
         {
-            long ordinal = 0;
-            for (IndexPosition? p = index.First(); p is { } at && at.Row != current.Root; p = index.Next(at))
+            if (!index.TryGetLeafPosition(current.Root, current.Entry, out int leafOrdinal, out int entryOrdinal, out int leafEntryCount, out int leafCount))
             {
-                ordinal++;
+                failure = index.LastFailure is not null ? CursorFailure.Storage : CursorFailure.NotObserved;
+                return null;
             }
-            return (float)(100.0 * Math.Max(ordinal - 1, 0) / RecordCount);
+            if (leafCount > 1)
+            {
+                // R-CURSOR-1 CUR-POP (evidence/r-q55-cat-pct/pct-sparse-and-indexed, DL.IX_K):
+                // multi-leaf indexed scale is 100 * (k + max(r - 1, 0) / l) / N_leaves.
+                return (float)(100.0 * (leafOrdinal + ((double)Math.Max(entryOrdinal - 1, 0) / leafEntryCount)) / leafCount);
+            }
+            return (float)(100.0 * Math.Max(entryOrdinal - 1, 0) / RecordCount);
         }
         ScanNavigator scan = _scan.Navigator;
         if (scan.PagePosition(current.Root, out _) is not (int page, int rank, int live))
@@ -867,19 +873,36 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
         TableOccurrence? landing;
         if (_index is { } index)
         {
-            long count = RecordCount;
-            double target = Math.Truncate(percent * (double)count / 100.0);
-            if (target < 0 || target > count)
+            if (!index.TryGetLeafCount(out int leafCount))
             {
-                return CursorFailure.OutOfRange;
+                return CursorFailure.Storage;
             }
-            long steps = Math.Min((long)target, count - 1);
-            IndexPosition? p = index.First();
-            for (long i = 0; i < steps && p is { } at; i++)
+            if (leafCount > 1)
             {
-                p = index.Next(at);
+                double t = percent * (double)leafCount / 100.0;
+                if (float.IsNaN(percent) || t < 0 || t > leafCount)
+                {
+                    return CursorFailure.OutOfRange;
+                }
+                IndexPosition? leafHit = percent >= 100f ? index.Last() : index.AtLeafFraction(t);
+                landing = leafHit is { } lh ? CaptureOccurrence(lh) : null;
             }
-            landing = p is { } hit ? CaptureOccurrence(hit) : null;
+            else
+            {
+                long count = RecordCount;
+                double target = Math.Truncate(percent * (double)count / 100.0);
+                if (float.IsNaN(percent) || target < 0 || target > count)
+                {
+                    return CursorFailure.OutOfRange;
+                }
+                long steps = Math.Min((long)target, count - 1);
+                IndexPosition? p = index.First();
+                for (long i = 0; i < steps && p is { } at; i++)
+                {
+                    p = index.Next(at);
+                }
+                landing = p is { } hit ? CaptureOccurrence(hit) : null;
+            }
         }
         else
         {

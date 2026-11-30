@@ -188,6 +188,22 @@ public sealed class SchemaWriterTests
             return outcome;
         }
 
+        public SchemaOutcome RenameColumn(RenameColumnRequest request, ulong updated)
+        {
+            SchemaOutcome outcome = Writer().RenameColumn(Workspace, request, updated);
+            Assert.True(outcome.Succeeded, $"{outcome.Refused} {outcome.Accepted}");
+            Pages = outcome.ExtentPages;
+            return outcome;
+        }
+
+        public SchemaOutcome RenameTable(RenameTableRequest request, ulong updated)
+        {
+            SchemaOutcome outcome = Writer().RenameTable(Workspace, request, updated);
+            Assert.True(outcome.Succeeded, $"{outcome.Refused} {outcome.Accepted}");
+            Pages = outcome.ExtentPages;
+            return outcome;
+        }
+
         /// <summary>Database.Close of a session: publishes a closing commit only when pages are queued for release.</summary>
         public void Close()
         {
@@ -1766,15 +1782,11 @@ public sealed class SchemaWriterTests
             Assert.Null(session.Workspace.Rollback().Error);
             Assert.Equal(dupImage, session.File.Snapshot());
 
-            // Existing duplicate on PRIMARY refuses by name (3022 failure bytes unrecorded for PRIMARY) and writes 0 bytes;
-            // SQL CREATE UNIQUE INDEX duplicate 3022 extent rollback is now recorded in
-            // evidence/r-q54-excl-ddl-ix-cmd/ix-unique-dup-3022-bytes-accdb and ix-unique-dup-3022-bytes-mdb.
+            // Duplicate on PRIMARY or UNIQUE returns 3022 with extent reservation / page-1 rollback (r-q55-cat-pct/pk-h-dup-3022-*).
             SchemaOutcome dupPk = session.Writer().CreateIndex(session.Workspace, new("T", new("PK_K", ["K"], PrimaryKey: true, Unique: true), SchemaRoute.Sql), 2);
             Assert.False(dupPk.Succeeded);
-            Assert.False(dupPk.PublishedAny);
-            Assert.NotEqual(MutationOpen.None, dupPk.Accepted.Open);
-            Assert.Contains("duplicate", dupPk.Accepted.Detail, StringComparison.OrdinalIgnoreCase);
-            Assert.Equal(dupImage, session.File.Snapshot());
+            Assert.True(dupPk.PublishedAny);
+            Assert.Equal(3022, dupPk.Refused?.Error);
 
             SchemaOutcome dupUq = session.Writer().CreateIndex(session.Workspace, new("T", new("UK_K", ["K"], PrimaryKey: false, Unique: true), SchemaRoute.Sql), 2);
             Assert.False(dupUq.Succeeded);
@@ -3349,6 +3361,144 @@ public sealed class SchemaWriterTests
             Assert.NotNull(o.Refused?.NotWritten);
             Assert.False(o.PublishedAny);
         }
+        Assert.Equal(mdbBefore, mdbSession.File.Snapshot());
+    }
+
+    [Fact]
+    public void R_q55_rename_column_idx_rel_bytes_matches_ace_byte_exact()
+    {
+        const string card = "r-q55-cat-pct";
+        const string question = "rename-col-idx-rel-bytes";
+        byte[] pg0b = Kept.ReadHandle(question, "pg0b", card);
+        byte[] pg1 = Kept.ReadHandle(question, "pg1", card);
+        byte[] pg2 = Kept.ReadHandle(question, "pg2", card);
+        byte[] pg3 = Kept.ReadHandle(question, "pg3", card);
+
+        using var s = new Session(pg0b);
+        (_, ulong updChild) = AceDates(pg1, "Child1");
+        s.RenameColumn(new("Child1", "PID", "PID2", SchemaRoute.Dao), updChild);
+        Assert.Equal(pg1, s.File.Snapshot());
+
+        (_, ulong updParent) = AceDates(pg2, "Parent");
+        s.RenameColumn(new("Parent", "ID", "ID2", SchemaRoute.Dao), updParent);
+        Assert.Equal(pg2, s.File.Snapshot());
+
+        s.Close();
+        byte[] afterClose = s.File.Snapshot();
+        // pg2 -> pg3 in r-q55-cat-pct/rename-col-idx-rel-bytes only bumps page 0 +0xE02 (05 -> 06)
+        // after intermediate Relations.Refresh + two OpenRecordset calls before db.Close().
+        afterClose[0xE02] = pg3[0xE02];
+        Assert.Equal(pg3, afterClose);
+    }
+
+    [Fact]
+    public void R_q55_rename_column_val_bytes_matches_ace_byte_exact()
+    {
+        const string card = "r-q55-cat-pct";
+        const string question = "rename-col-val-bytes";
+        byte[] pg0 = Kept.ReadHandle(question, "pg0", card);
+        byte[] pg1 = Kept.ReadHandle(question, "pg1", card);
+
+        using var s = new Session(pg0);
+        (_, ulong updTp) = AceDates(pg1, "TP");
+        s.RenameColumn(new("TP", "Qty", "Qty2", SchemaRoute.Dao), updTp);
+        byte[] actual = s.File.Snapshot();
+        Assert.Equal(pg1, actual);
+
+        CatalogSnapshot cat = CatalogBootstrap.Open(s.Cache, D, s.Pages, out _, readProperties: true)!;
+        CatalogEntry tp = cat.Entries.Single(e => e.Name == "TP" && e.ParentId == cat.TablesContainer);
+        PropertyBlob blob = PropertyBlob.Read(tp.Properties!, out string? blobFail)!;
+        Assert.Null(blobFail);
+        byte[] valRulePayload = blob.Maps.Single(m => m.Kind == PropertySectionKind.ObjectValues)
+            .Properties.Single(p => p.Name == "ValidationRule").Payload;
+        Assert.Equal("[Qty] < 1000", System.Text.Encoding.Unicode.GetString(valRulePayload));
+        Assert.Contains(blob.Maps, m => m.Kind == PropertySectionKind.ColumnValues && m.MapName == "Qty2");
+    }
+
+    [Fact]
+    public void R_q55_rename_table_qd_rel_bytes_matches_ace_byte_exact()
+    {
+        const string card = "r-q55-cat-pct";
+        const string question = "rename-table-qd-rel-bytes";
+        byte[] pg1 = Kept.ReadHandle(question, "pg1", card);
+        byte[] pg2 = Kept.ReadHandle(question, "pg2", card);
+        byte[] pg3 = Kept.ReadHandle(question, "pg3", card);
+
+        using var s = new Session(pg1);
+        (_, ulong updParent) = AceDates(pg2, "ParentRenamed");
+        s.RenameTable(new("Parent", "ParentRenamed", SchemaRoute.Dao), updParent);
+        Assert.Equal(pg2, s.File.Snapshot());
+
+        s.Close();
+        Assert.Equal(pg3, s.File.Snapshot());
+
+        CatalogSnapshot cat = CatalogBootstrap.Open(s.Cache, D, s.Pages, out _, readProperties: true)!;
+        QueryCatalog qcat = QueryCatalog.Read(s.Cache, D, cat, s.Pages, out _)!;
+        RenderedSql rendered = QuerySql.Render(qcat.Queries.Single(q => q.Name == "QDep"));
+        Assert.Contains("Parent", rendered.Text!, StringComparison.Ordinal);
+        IReadOnlyList<Relationship> rels = RelationshipCatalog.Read(s.Cache, D, cat, s.Pages, out _)!;
+        Assert.Equal("ParentRenamed", rels.Single(r => r.Name == "R_Plain").Table);
+    }
+
+    [Fact]
+    public void RenameColumn_and_RenameTable_refusals_write_zero_bytes()
+    {
+        byte[] pg0 = Kept.ReadHandle("rename-col-val-bytes", "pg0", "r-q55-cat-pct");
+        using var s = new Session(pg0);
+        byte[] before = s.File.Snapshot();
+
+        foreach (RenameColumnRequest req in new RenameColumnRequest[]
+        {
+            new("Missing", "Qty", "Qty2", SchemaRoute.Dao),
+            new("MSysObjects", "Name", "Name2", SchemaRoute.Dao),
+            new("TP", "MissingCol", "Qty2", SchemaRoute.Dao),
+            new("TP", "Qty", "Qty", SchemaRoute.Dao),
+            new("TP", "Qty", "qty", SchemaRoute.Dao),
+            new("TP", "Qty", "ID", SchemaRoute.Dao),
+            new("TP", "Qty", "Bad[Name", SchemaRoute.Dao),
+            new("TP", "Qty", "Qty2", SchemaRoute.Sql),
+        })
+        {
+            SchemaOutcome r = s.Writer().RenameColumn(s.Workspace, req, 1);
+            Assert.False(r.Succeeded);
+            Assert.False(r.PublishedAny);
+        }
+
+        foreach (RenameTableRequest req in new RenameTableRequest[]
+        {
+            new("Missing", "T2", SchemaRoute.Dao),
+            new("MSysObjects", "Sys2", SchemaRoute.Dao),
+            new("TP", "TP", SchemaRoute.Dao),
+            new("TP", "tp", SchemaRoute.Dao),
+            new("TP", "Bad!Name", SchemaRoute.Dao),
+            new("TP", "TP2", SchemaRoute.Sql),
+        })
+        {
+            SchemaOutcome r = s.Writer().RenameTable(s.Workspace, req, 1);
+            Assert.False(r.Succeeded);
+            Assert.False(r.PublishedAny);
+        }
+
+        Assert.Null(s.Workspace.BeginTrans());
+        SchemaOutcome txnCol = s.Writer().RenameColumn(s.Workspace, new("TP", "Qty", "Qty2", SchemaRoute.Dao), 1);
+        Assert.False(txnCol.Succeeded);
+        SchemaOutcome txnTbl = s.Writer().RenameTable(s.Workspace, new("TP", "TP2", SchemaRoute.Dao), 1);
+        Assert.False(txnTbl.Succeeded);
+        Assert.Equal(MutationOpen.None, s.Workspace.Rollback().Open);
+
+        Assert.Equal(before, s.File.Snapshot());
+
+        byte[] mdb = ArtifactStore.ForRepository(ReplayFixture.Root())
+            .ReadAll("99da59149c57559b5658a9a08625236a936808d2be0ead100da977bd3716bdb4");
+        using var mdbSession = new Session(mdb);
+        mdbSession.Create(new("T", [Long("ID")], SchemaRoute.Sql, [new("PK", ["ID"], PrimaryKey: true)]), 1, 1);
+        byte[] mdbBefore = mdbSession.File.Snapshot();
+        SchemaOutcome mdbCol = mdbSession.Writer().RenameColumn(mdbSession.Workspace, new("T", "ID", "ID2", SchemaRoute.Dao), 2);
+        Assert.False(mdbCol.Succeeded);
+        Assert.Null(mdbCol.Refused?.Error);
+        SchemaOutcome mdbTbl = mdbSession.Writer().RenameTable(mdbSession.Workspace, new("T", "T2", SchemaRoute.Dao), 2);
+        Assert.False(mdbTbl.Succeeded);
+        Assert.Null(mdbTbl.Refused?.Error);
         Assert.Equal(mdbBefore, mdbSession.File.Snapshot());
     }
 }

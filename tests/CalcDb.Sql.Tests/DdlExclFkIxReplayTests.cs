@@ -298,6 +298,118 @@ public sealed class DdlExclFkIxReplayTests
         AssertImagesEqual($"{question} [after-close]", snaps["after-close"], db.Image.Snapshot());
     }
 
+    [Theory]
+    [InlineData("pk-h-dup-3022-fresh-accdb")]
+    [InlineData("pk-h-dup-3022-after-uniq-accdb")]
+    public void R_q55_pk_h_dup_3022_fresh_and_after_uniq_matches_ace_byte_exact(string question)
+    {
+        Dictionary<string, byte[]> snaps = ReadAllLabelSnapshots("r-q55-cat-pct", question);
+        using var db = new WritableSqlFixture((byte[])snaps["before"].Clone());
+
+        if (question == "pk-h-dup-3022-after-uniq-accdb")
+        {
+            ActionOutcome ux = ActionExecutor.Execute("CREATE UNIQUE INDEX UX_TN_dup ON T (N)", db);
+            Assert.False(ux.Succeeded);
+            Assert.Equal(3022, ux.Failure!.Number);
+            AssertImagesEqual($"{question} [after-ux-3022]", snaps["after-ux-3022"], db.Image.Snapshot());
+        }
+
+        ActionOutcome pk = ActionExecutor.Execute("ALTER TABLE H ADD CONSTRAINT PK_H PRIMARY KEY (A)", db);
+        Assert.False(pk.Succeeded);
+        Assert.Equal(3022, pk.Failure!.Number);
+        AssertImagesEqual($"{question} [after-pk-h-3022]", snaps["after-pk-h-3022"], db.Image.Snapshot());
+
+        if (db.Workspace.NeedsCloseCommit(db.Cache))
+        {
+            Assert.Equal(MutationOpen.None, db.Workspace.PublishCloseCommit(db.Cache).Open);
+        }
+        AssertImagesEqual($"{question} [after-close]", snaps["after-close"], db.Image.Snapshot());
+    }
+
+    [Fact]
+    public void R_q55_ddl_alter_add_yesno_accdb_matches_ace_byte_exact()
+    {
+        Dictionary<string, byte[]> snaps = ReadAllLabelSnapshots("r-q55-cat-pct", "ddl-alter-add-yesno-accdb");
+        using var db = new WritableSqlFixture((byte[])snaps["after-setup"].Clone());
+
+        foreach ((string table, string label) in new[] { ("T0", "after-alter-t0"), ("T1", "after-alter-t1"), ("M8", "after-alter-m8") })
+        {
+            ulong dt = ReadObjectDateUpdate(snaps[label], table);
+            db.DateBitsProvider = () => dt;
+            ActionOutcome o = ActionExecutor.Execute($"ALTER TABLE {table} ADD COLUMN YB YESNO", db);
+            Assert.True(o.Succeeded, $"{label} failed: {o.Failure}");
+            AssertImagesEqual($"ddl-alter-add-yesno-accdb [{label}]", snaps[label], db.Image.Snapshot());
+        }
+
+        // Existing rows read False (zero data-page edits across 2->3 and 8->9 bitmap boundary).
+        var t1Rows = db.ReadSelect("SELECT ID, A, YB FROM T1");
+        Assert.Single(t1Rows);
+        Assert.Equal("0", t1Rows[0][2].Integer);
+        var m8Rows = db.ReadSelect("SELECT ID, C7, YB FROM M8");
+        Assert.Single(m8Rows);
+        Assert.Equal("0", m8Rows[0][2].Integer);
+
+        // New row inserts True, and Close matches ACE bytes.
+        ActionOutcome ins = ActionExecutor.Execute("INSERT INTO T1 (ID, A, YB) VALUES (2, 20, True)", db, options: 128);
+        Assert.True(ins.Succeeded, $"INSERT T1 failed: {ins.Failure}");
+        if (db.Workspace.NeedsCloseCommit(db.Cache))
+        {
+            Assert.Equal(MutationOpen.None, db.Workspace.PublishCloseCommit(db.Cache).Open);
+        }
+        AssertImagesEqual("ddl-alter-add-yesno-accdb [after-close]", snaps["after-close"], db.Image.Snapshot());
+
+        // Jet 4 MDB ADD COLUMN YESNO stays honestly refused until r-q56 records it.
+        byte[] mdb = CalcDb.Evidence.ArtifactStore.ForRepository(SqlFixture.Root())
+            .ReadAll("99da59149c57559b5658a9a08625236a936808d2be0ead100da977bd3716bdb4");
+        using var mdbDb = new WritableSqlFixture(mdb);
+        Assert.True(ActionExecutor.Execute("CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY, A LONG)", mdbDb).Succeeded);
+        byte[] mdbBefore = mdbDb.Image.Snapshot();
+        ActionOutcome mdbAdd = ActionExecutor.Execute("ALTER TABLE T ADD COLUMN YB YESNO", mdbDb);
+        Assert.False(mdbAdd.Succeeded);
+        Assert.True(mdbAdd.Failure!.IsNotModelled);
+        Assert.Equal(mdbBefore, mdbDb.Image.Snapshot());
+    }
+
+    [Fact]
+    public void R_q55_ddl_alter_col_counter_accdb_matches_ace_byte_exact()
+    {
+        Dictionary<string, byte[]> snaps = ReadAllLabelSnapshots("r-q55-cat-pct", "ddl-alter-col-counter-accdb");
+        using var db = new WritableSqlFixture((byte[])snaps["after-setup"].Clone());
+
+        // 1. Bare COUNTER resets AutoNumberLast to 0 (seed=1, step=1) without touching MSysObjects.
+        ActionOutcome o1 = ActionExecutor.Execute("ALTER TABLE T1 ALTER COLUMN ID COUNTER", db);
+        Assert.True(o1.Succeeded, $"T1 bare COUNTER failed: {o1.Failure}");
+        AssertImagesEqual("ddl-alter-col-counter-accdb [after-alter-t1-bare]", snaps["after-alter-t1-bare"], db.Image.Snapshot());
+
+        // 2. COUNTER(50, 3) updates TDEF AutoNumberLast=47 (0x2F), AutoNumberIncrement=3.
+        ActionOutcome o2 = ActionExecutor.Execute("ALTER TABLE T2 ALTER COLUMN ID COUNTER(50, 3)", db);
+        Assert.True(o2.Succeeded, $"T2 COUNTER(50, 3) failed: {o2.Failure}");
+        AssertImagesEqual("ddl-alter-col-counter-accdb [after-alter-t2-seed]", snaps["after-alter-t2-seed"], db.Image.Snapshot());
+
+        // 3. Non-AutoNumber LONG -> COUNTER fails DAO 3259 with 0 bytes changed.
+        ActionOutcome o3 = ActionExecutor.Execute("ALTER TABLE T3 ALTER COLUMN ID COUNTER", db);
+        Assert.False(o3.Succeeded);
+        Assert.Equal(3259, o3.Failure!.Number);
+        AssertImagesEqual("ddl-alter-col-counter-accdb [after-alter-t3-3259]", snaps["after-alter-t3-3259"], db.Image.Snapshot());
+
+        // 4. Subsequent inserts consume 1 (colliding 3022) on T1 and generate 50, 53 on T2; Close matches ACE bytes.
+        ActionOutcome ins1 = ActionExecutor.Execute("INSERT INTO T1 (V) VALUES ('b')", db, options: 128);
+        Assert.False(ins1.Succeeded);
+        Assert.Equal(3022, ins1.Failure!.Number);
+        ActionOutcome ins2 = ActionExecutor.Execute("INSERT INTO T2 (V) VALUES ('b')", db, options: 128);
+        Assert.True(ins2.Succeeded, ins2.Failure?.ToString());
+        Assert.Equal(50L, ins2.LastIdentity);
+        ActionOutcome ins3 = ActionExecutor.Execute("INSERT INTO T2 (V) VALUES ('c')", db, options: 128);
+        Assert.True(ins3.Succeeded, ins3.Failure?.ToString());
+        Assert.Equal(53L, ins3.LastIdentity);
+
+        if (db.Workspace.NeedsCloseCommit(db.Cache))
+        {
+            Assert.Equal(MutationOpen.None, db.Workspace.PublishCloseCommit(db.Cache).Open);
+        }
+        AssertImagesEqual("ddl-alter-col-counter-accdb [after-close]", snaps["after-close"], db.Image.Snapshot());
+    }
+
     private static Dictionary<string, byte[]> ReadAllLabelSnapshots(string folder, string question)
     {
         string dir = Path.Combine(SqlFixture.Root(), "evidence", folder, question);
