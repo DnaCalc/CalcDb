@@ -2346,11 +2346,11 @@ public sealed class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, "CREATE INDEX via ADO on a table with LVAL column(s) is not recorded (only DAO/SQL is recorded: evidence/r-q21-ddl-types/ix-on-table-with-memo, evidence/r-q43-schema-lval-index/ix-lval-*)"), default, _pageCount);
         }
-        if (isJet4Mdb && table.RowCount > 0 && !isExtendedKeyType
+        if (isJet4Mdb && table.RowCount > 0 && request.Route != SchemaRoute.Dao && !isExtendedKeyType
             && request.Index.Descending is not null && request.Index.Descending.Any(d => d)
             && (request.Route != SchemaRoute.Sql || request.Index.Unique || request.Index.PrimaryKey || request.Index.DisallowNull || request.Index.IgnoreNull))
         {
-            return new SchemaOutcome(new SchemaRefusal(null, "CREATE INDEX with Long/Text DESC on a populated Jet 4 MDB table (non-SQL or UNIQUE/PRIMARY/DISALLOW NULL/IGNORE NULL) is not recorded (evidence/r-q34-ddl-sweep/*-mdb-dao; evidence/r-q56-dao-ddl-props/ddl-create-idx-desc-rows-mdb records non-unique SQL only)"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, "CREATE INDEX with Long/Text DESC on a populated Jet 4 MDB table (ADO or SQL UNIQUE/PRIMARY/DISALLOW NULL/IGNORE NULL) is not recorded (evidence/r-q52-ddl-make-domain/dao-idx-populated-mdb; evidence/r-q56-dao-ddl-props/ddl-create-idx-desc-rows-mdb)"), default, _pageCount);
         }
         // evidence/r-q52-ddl-make-domain/dao-idx-delete-accdb, dao-idx-delete-mdb (IX_Alias sharing IX_K);
         // evidence/r-q56-dao-ddl-props/dao-idx-append-exclusive-accdb:

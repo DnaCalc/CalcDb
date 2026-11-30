@@ -1743,8 +1743,9 @@ public sealed class SchemaWriterTests
             Assert.Equal(before, session.File.Snapshot());
         }
 
-        // Populated Jet 4 MDB refuses ADO and non-SQL / option-bearing Long/Text DESC with 0 bytes written;
-        // non-unique SQL Long/Text DESC is admitted by evidence/r-q56-dao-ddl-props/ddl-create-idx-desc-rows-mdb.
+        // Populated Jet 4 MDB refuses ADO and option-bearing SQL Long/Text DESC with 0 bytes written;
+        // DAO DESC is admitted by evidence/r-q52-ddl-make-domain/dao-idx-populated-mdb and
+        // non-unique SQL Long/Text DESC by evidence/r-q56-dao-ddl-props/ddl-create-idx-desc-rows-mdb.
         byte[] mdbPopImage = Kept.AfterSetupImage("ix-nonuq-rows-nopk-mdb-dao");
         using (var session = new Session(mdbPopImage))
         {
@@ -1752,7 +1753,6 @@ public sealed class SchemaWriterTests
             [
                 new("T", new("IX_ADO", ["K"], PrimaryKey: false), SchemaRoute.Ado),
                 new("T", new("IX_DESC_ADO", ["K"], PrimaryKey: false, Descending: [true]), SchemaRoute.Ado),
-                new("T", new("IX_DESC_DAO", ["K"], PrimaryKey: false, Descending: [true]), SchemaRoute.Dao),
                 new("T", new("UX_DESC_SQL", ["K"], PrimaryKey: false, Unique: true, Descending: [true]), SchemaRoute.Sql),
                 new("T", new("PK_DESC_SQL", ["K"], PrimaryKey: true, Unique: true, Descending: [true]), SchemaRoute.Sql),
                 new("T", new("IX_DESC_DIS", ["K"], PrimaryKey: false, DisallowNull: true, Descending: [true]), SchemaRoute.Sql),
