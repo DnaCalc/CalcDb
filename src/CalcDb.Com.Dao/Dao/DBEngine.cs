@@ -1377,6 +1377,24 @@ internal sealed unsafe class WorkspaceObject : DaoObject
         {
             return refused;
         }
+        List<RecordsetObject>? pendingAddNew = null;
+        if (level is { Level: 1 })
+        {
+            foreach (DatabaseObject d in _databases)
+            {
+                if (d.Closed)
+                {
+                    continue;
+                }
+                foreach (IDatabaseRecordset r in d.OpenRecordsets)
+                {
+                    if (r is RecordsetObject rs)
+                    {
+                        rs.CollectPendingAddNewForRollback(pendingAddNew ??= []);
+                    }
+                }
+            }
+        }
         ResolutionOutcome outcome = Transactions.Rollback();
         if (level is not null && outcome.Error is null && outcome.Open == MutationOpen.None)
         {
@@ -1384,6 +1402,13 @@ internal sealed unsafe class WorkspaceObject : DaoObject
             foreach (DatabaseObject d in _databases.ToArray())
             {
                 d.RolledBack(level, outermost: level.Level == 1);
+            }
+            if (pendingAddNew is not null)
+            {
+                foreach (RecordsetObject rs in pendingAddNew)
+                {
+                    rs.MarkReadsNullAfterAddNewRollback();
+                }
             }
         }
         return EditPublication.Of(outcome);

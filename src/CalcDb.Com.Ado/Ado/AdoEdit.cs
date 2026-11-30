@@ -517,6 +517,13 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
                 effective = *tempConverted!.Pointer;
             }
         }
+        else if (col.TypeCode is NativeTypes.Binary or NativeTypes.Ole && incoming.Type == VarType.Bstr)
+        {
+            if (TryCoerceToBinaryVariant(col.TypeCode, in incoming, out tempConverted))
+            {
+                effective = *tempConverted!.Pointer;
+            }
+        }
 
         EditOutcome assignRes;
         try
@@ -639,6 +646,77 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         }
         return false;
     }
+
+    /// <summary>
+    /// Convert ADO-recorded <c>VT_BSTR</c> puts into <see cref="NativeTypes.Binary"/> or <see cref="NativeTypes.Ole"/>:
+    /// an even-length hex string (e.g. <c>"AB"</c>) decodes to bytes (<c>0xAB</c>;
+    /// <c>r-fix-wire-ado/ado-write-values-text-binary</c> #980, #1204), while an odd-byte BSTR with valid UTF-16 hex
+    /// prefix on <see cref="NativeTypes.Binary"/> (<c>410042</c>, 3 B; #1012) coerces to <c>VT_NULL</c>; odd-length
+    /// hex (<c>"abc"</c>; <c>r-ado-1b/fields-assign-conversion</c> #183) and non-hex strings (<c>010203</c>; #1236) stay
+    /// uncoerced so <c>EditFrame.Assign</c> rejects them as Provider <c>0x80040E21</c>.
+    /// </summary>
+    private static bool TryCoerceToBinaryVariant(byte columnTypeCode, in NativeVariant incoming, out OwnedVariant? converted)
+    {
+        converted = null;
+        if (columnTypeCode is not (NativeTypes.Binary or NativeTypes.Ole) || incoming.Type != VarType.Bstr || incoming.Pointer == 0)
+        {
+            return false;
+        }
+        uint byteLen = *(uint*)(incoming.Pointer - 4);
+        if ((byteLen & 1) != 0)
+        {
+            if (columnTypeCode == NativeTypes.Binary)
+            {
+                ReadOnlySpan<char> prefixChars = new((void*)incoming.Pointer, (int)(byteLen / 2));
+                if ((prefixChars.Length & 1) == 1 && AllHexDigits(prefixChars))
+                {
+                    converted = OwnedVariant.Null();
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (byteLen == 0)
+        {
+            return false;
+        }
+        ReadOnlySpan<char> chars = new((void*)incoming.Pointer, (int)(byteLen / 2));
+        if ((chars.Length & 1) != 0 || !AllHexDigits(chars))
+        {
+            return false;
+        }
+        int outLen = chars.Length / 2;
+        nint psa = SafeArrays.Create(VarType.UI1, (0, outLen));
+        Span<byte> dst = new(SafeArrays.ElementPointer(psa, 0), outLen);
+        for (int i = 0; i < outLen; i++)
+        {
+            int hi = HexValue(chars[i * 2]);
+            int lo = HexValue(chars[i * 2 + 1]);
+            dst[i] = (byte)((hi << 4) | lo);
+        }
+        converted = OwnedVariant.TakeArray(psa, VarType.UI1);
+        return true;
+    }
+
+    private static bool AllHexDigits(ReadOnlySpan<char> chars)
+    {
+        foreach (char c in chars)
+        {
+            if (HexValue(c) < 0)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static int HexValue(char c) => c switch
+    {
+        >= '0' and <= '9' => c - '0',
+        >= 'a' and <= 'f' => c - 'a' + 10,
+        >= 'A' and <= 'F' => c - 'A' + 10,
+        _ => -1,
+    };
 
     public bool TryAddNew(out MappedProviderError? providerError, out Failure? refusal)
     {

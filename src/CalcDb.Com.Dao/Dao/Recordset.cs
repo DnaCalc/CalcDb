@@ -2683,8 +2683,27 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     /// <summary>The edit frame when an edit member has made it, else null (EditMode 0, ValidateOnSet False).</summary>
     public EditFrame? FrameIfMade => _frame;
 
-    /// <summary>True when <c>Move(0)</c> without <c>StartBookmark</c> discarded an <c>AddNew</c> buffer (<c>r-cursor-1b/edit-pending-ops</c> #668-#673).</summary>
+    /// <summary>True when <c>Move(0)</c> without <c>StartBookmark</c> (<c>r-cursor-1b/edit-pending-ops</c> #668-#673) or outermost <c>Rollback</c> (<c>r-cursor-1b/edit-pending-ops</c> #967-#974) discarded an <c>AddNew</c> buffer.</summary>
     public bool ReadsNullAfterAddNewMoveZero => _readsNullAfterAddNewMoveZero;
+
+    internal void CollectPendingAddNewForRollback(List<RecordsetObject> target)
+    {
+        foreach (RecordsetObject member in _family.Live)
+        {
+            if (!member.Closed && member._frame is { Mode: EditMode.AddNew })
+            {
+                target.Add(member);
+            }
+        }
+    }
+
+    internal void MarkReadsNullAfterAddNewRollback()
+    {
+        if (!Closed && _afterRollback == RecordsetAfterRollback.Valid)
+        {
+            _readsNullAfterAddNewMoveZero = true;
+        }
+    }
 
     protected override void OnFinalRelease()
     {
