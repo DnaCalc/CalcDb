@@ -93,6 +93,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
     private readonly List<TableDefObject> _heldTableDefs = [];
     private readonly Dictionary<int, WeakReference<QueryDefObject>> _pendingCreatedQueryDefs = [];
     private HashSet<int>? _peerDropped;
+    private Dictionary<int, int>? _sessionTableDefRowCounts;
 
     /// <summary>Monotonically increases whenever tables or saved queries change on this handle so held QueryDefs re-plan against the new schema (r-cat-1/nested-querydef).</summary>
     internal int SqlSchemaGeneration { get; private set; }
@@ -1161,7 +1162,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
             }
             return CallResult.Fail(Failure.NotModelled("NotModelled.OpenPassThroughConnect", $"OpenRecordset of PassThrough query '{query.Name}' with Connect '{connect}' (only ODBC;DSN=... is recorded in r-cat-1b/qd-passthrough-saved-run)"));
         }
-        if (query.Family != QueryFamily.Select && !(query.Family == QueryFamily.Union && type == 4 && options == 0 && Profile.IsAce))
+        if (query.Family != QueryFamily.Select && !(query.Family == QueryFamily.Union && type is 2 or 4 && options == 0 && Profile.IsAce))
         {
             return CallResult.Fail(Failure.NotImplemented($"OpenRecordset of a saved {query.Family?.ToString() ?? "unclassified"} query (W-06/relational-spill, W-07)"));
         }
@@ -1588,6 +1589,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             return EditPublication.Open(accepted.Open, accepted.Detail);
         }
+        _sessionTableDefRowCounts?.Remove(entry.Id);
         foreach (TableDefObject held in _heldTableDefs.ToArray())
         {
             if (held.Entry.Id == entry.Id)
@@ -2218,20 +2220,42 @@ internal sealed unsafe class DatabaseObject : DaoObject
     /// DAO.TableDef). Tracking all live wrappers on the Database ensures a prior <c>Refresh()</c> or self-DDL relist
     /// cannot lose a held <see cref="TableDefObject"/> before the post-drop <c>Refresh()</c>.
     /// </summary>
+    internal int? TryGetCachedTableDefRowCount(int entryId) =>
+        _sessionTableDefRowCounts is not null && _sessionTableDefRowCounts.TryGetValue(entryId, out int count) ? count : null;
+
+    internal void CacheTableDefRowCount(int entryId, int rowCount) =>
+        (_sessionTableDefRowCounts ??= [])[entryId] = rowCount;
+
+    internal void InvalidateTableDefRowCount(int entryId) =>
+        _sessionTableDefRowCounts?.Remove(entryId);
+
     private void TableDefsRefreshed(IReadOnlyList<(string Name, DaoObject Wrapper)> held)
     {
+        // qualified.md (r-q19-growth-open): TableDefs.Refresh clears cached TableDef.RecordCount so the next read sees live RowCount.
+        _sessionTableDefRowCounts?.Clear();
         foreach (TableDefObject t in _heldTableDefs.ToArray())
         {
             if (DroppedByPeer(t.Entry) || t.LocallyDropped)
             {
                 t.InvalidateDropped();
             }
+            else if (!t.Invalid)
+            {
+                t.RebindOrRefreshDefinition();
+            }
         }
         foreach ((_, DaoObject wrapper) in held)
         {
-            if (wrapper is TableDefObject t && (DroppedByPeer(t.Entry) || t.LocallyDropped))
+            if (wrapper is TableDefObject t)
             {
-                t.InvalidateDropped();
+                if (DroppedByPeer(t.Entry) || t.LocallyDropped)
+                {
+                    t.InvalidateDropped();
+                }
+                else if (!t.Invalid)
+                {
+                    t.RebindOrRefreshDefinition();
+                }
             }
         }
     }
@@ -2316,7 +2340,11 @@ internal sealed unsafe class DatabaseObject : DaoObject
             {
                 foreach ((int _, WeakReference<QueryDefObject> weakQd) in _pendingCreatedQueryDefs)
                 {
-                    if (weakQd.TryGetTarget(out QueryDefObject? pendingQd) && !pendingQd.Invalid && pendingQd.ObjectId is not null)
+                    if (weakQd.TryGetTarget(out QueryDefObject? pendingQd)
+                        && !pendingQd.IsReleased
+                        && !pendingQd.Invalid
+                        && pendingQd.ObjectId is not null
+                        && _queryDefs.ContainsName(pendingQd.SavedName))
                     {
                         pendingQd.AttachCollectionOwner(_queryDefs);
                         _queryDefs.RegisterHeld(pendingQd.SavedName, pendingQd);
@@ -2326,6 +2354,15 @@ internal sealed unsafe class DatabaseObject : DaoObject
             }
         }
         return _queryDefs;
+    }
+
+    internal void ForgetPendingQueryDef(int objectId, QueryDefObject qd)
+    {
+        if (_pendingCreatedQueryDefs.TryGetValue(objectId, out WeakReference<QueryDefObject>? existing)
+            && (!existing.TryGetTarget(out QueryDefObject? target) || ReferenceEquals(target, qd)))
+        {
+            _pendingCreatedQueryDefs.Remove(objectId);
+        }
     }
 
     private (IReadOnlyList<string> Names, Func<DefinitionCollection, int, DaoObject> Make, string? Failure) QueryDefsMembership()
@@ -3271,6 +3308,8 @@ internal sealed unsafe class DatabaseObject : DaoObject
         _tableDefs = null;
         _queryDefs?.Release();
         _queryDefs = null;
+        _pendingCreatedQueryDefs.Clear();
+        _sessionTableDefRowCounts?.Clear();
         _containers?.Release();
         _containers = null;
         _relations?.Release();

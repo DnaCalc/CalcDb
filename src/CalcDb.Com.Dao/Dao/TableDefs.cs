@@ -418,7 +418,7 @@ internal sealed unsafe class TableDefObject : DaoObject
             : Bool(!t._owner.Database.ReadOnly)))
         .Get("DateCreated", (self, args) => Live(self, t => t.DroppedByPeer ? DroppedDate : CatalogDates.Date(t._entry.DateCreateBits)))
         .Get("LastUpdated", (self, args) => Live(self, t => t.DroppedByPeer ? DroppedDate : CatalogDates.Date(t._entry.DateUpdateBits)))
-        .Get("RecordCount", (self, args) => Live(self, t => t.Definition is { } d ? Int32((int)d.RowCount) : t.DefinitionFailure()))
+        .Get("RecordCount", (self, args) => Live(self, t => t.RecordCountValue()))
         .Get("ValidationRule", (self, args) => Live(self, t => t.StoredText("ValidationRule")))
         .Put("ValidationRule", (self, args) => { nint value = args[^1]; return Live(self, t => t.PutValidationRule(value)); })
         .Get("ValidationText", (self, args) => Live(self, t => t.StoredText("ValidationText")))
@@ -483,8 +483,79 @@ internal sealed unsafe class TableDefObject : DaoObject
     /// (<c>r-fix-cursor-dao/deleted-tabledef-held-calls</c> calls 19–47): <c>Name</c> stays valid, <c>Fields.Count</c> is 0,
     /// <c>CreateIndex</c>/<c>Indexes</c> succeed, and <c>Indexes.Append</c> fails 3011 + 3078 until <c>Refresh()</c>.
     /// </summary>
-    internal bool LocallyDropped => !DroppedByPeer && !_owner.Database.Catalog.LocalTables(_owner.Database.Format)
-        .Any(e => e.Id == _entry.Id && string.Equals(e.Name, _entry.Name, StringComparison.OrdinalIgnoreCase));
+    internal bool LocallyDropped => !DroppedByPeer && CurrentLocalTableEntry() is null;
+
+    private CatalogEntry? CurrentLocalTableEntry()
+    {
+        CatalogEntry? fallbackByName = null;
+        foreach (CatalogEntry e in _owner.Database.Catalog.LocalTables(_owner.Database.Format))
+        {
+            if (e.Id == _entry.Id && string.Equals(e.Name, _entry.Name, StringComparison.OrdinalIgnoreCase))
+            {
+                return e;
+            }
+            // r-q-cursor-dao/id-recreate-same-name-held (#33, #55, #71): SQL DROP TABLE + CREATE TABLE of the same name
+            // creates a new catalog entry while a held TableDefObject (not invalidated by TableDefs.Delete) remains live.
+            if (fallbackByName is null
+                && (e.Flags & DatabaseObject.HiddenFromTableDefs) == 0
+                && string.Equals(e.Name, _entry.Name, StringComparison.OrdinalIgnoreCase))
+            {
+                fallbackByName = e;
+            }
+        }
+        return fallbackByName;
+    }
+
+    internal void RebindIfRecreated()
+    {
+        if (!Invalid && !DroppedByPeer && CurrentLocalTableEntry() is { } updated && updated.Id != _entry.Id)
+        {
+            _owner.Database.InvalidateTableDefRowCount(_entry.Id);
+            Refresh();
+            _fields?.Relist();
+            _indexes?.Relist();
+        }
+    }
+
+    internal void RebindOrRefreshDefinition()
+    {
+        if (Invalid || DroppedByPeer)
+        {
+            return;
+        }
+        if (CurrentLocalTableEntry() is { } updated && updated.Id != _entry.Id)
+        {
+            _owner.Database.InvalidateTableDefRowCount(_entry.Id);
+            Refresh();
+            _fields?.Relist();
+            _indexes?.Relist();
+        }
+        else
+        {
+            Definition = _owner.Database.Definition(_entry, out _definitionFailure);
+        }
+    }
+
+    private CallResult RecordCountValue()
+    {
+        RebindIfRecreated();
+        if (_owner.Database.TryGetCachedTableDefRowCount(_entry.Id) is int cached)
+        {
+            return Int32(cached);
+        }
+        if (!DroppedByPeer && !LocallyDropped)
+        {
+            Definition = _owner.Database.Definition(_entry, out _definitionFailure);
+        }
+        if (Definition is not { } d)
+        {
+            return DefinitionFailure();
+        }
+        // qualified.md (r-q19-growth-open): TableDef.RecordCount remembers its first read in the Database session until TableDefs.Refresh.
+        int count = (int)d.RowCount;
+        _owner.Database.CacheTableDefRowCount(_entry.Id, count);
+        return Int32(count);
+    }
 
     /// <summary>DateCreated and LastUpdated of a TableDef whose table another binding dropped: VT_DATE 0 (mh-held-tdf-after-drop-* calls 51, 55).</summary>
     private static CallResult DroppedDate => CallResult.OfScalar(Foundation.VarType.Date, 0L);
@@ -513,8 +584,7 @@ internal sealed unsafe class TableDefObject : DaoObject
     /// </summary>
     internal void Refresh(bool preserveProperties = false)
     {
-        CatalogEntry? updated = _owner.Database.Catalog.LocalTables(_owner.Database.Format)
-            .FirstOrDefault(e => e.Id == _entry.Id);
+        CatalogEntry? updated = DroppedByPeer ? null : CurrentLocalTableEntry();
         if (updated is not null)
         {
             _entry = updated;
@@ -605,6 +675,7 @@ internal sealed unsafe class TableDefObject : DaoObject
 
     private CallResult FieldsCollection()
     {
+        RebindIfRecreated();
         if (!LocallyDropped && Definition is not { } d)
         {
             return DefinitionFailure();
@@ -648,6 +719,7 @@ internal sealed unsafe class TableDefObject : DaoObject
 
     private CallResult IndexesCollection()
     {
+        RebindIfRecreated();
         if (Definition is not { } d)
         {
             return DefinitionFailure();

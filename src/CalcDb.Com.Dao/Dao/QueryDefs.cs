@@ -85,6 +85,9 @@ internal sealed unsafe class QueryDefObject : DaoObject
     private int _sqlGeneration;
     private int _planGeneration = -1;
     private int? _temporaryMaxRecords;
+    private bool _released;
+
+    internal bool IsReleased => _released;
 
     /// <summary>Wrap an already-saved QueryDef owned by <paramref name="owner"/> (or created in this session).</summary>
     public QueryDefObject(
@@ -663,7 +666,7 @@ internal sealed unsafe class QueryDefObject : DaoObject
             return Fail(3001, DaoErrors.InvalidArgument);
         }
         CallResult result;
-        IReadOnlyList<NativeVariant?> openValues = OpenRecordsetValues();
+        IReadOnlyList<NativeVariant?> openValues = EffectiveParameterValues();
         if (_mode != QueryDefMode.Saved)
         {
             if (EffectiveFamily != QueryFamily.Select)
@@ -682,7 +685,7 @@ internal sealed unsafe class QueryDefObject : DaoObject
                     "NotModelled.QueryDefExecuteAfterParameterTypeChange",
                     "opening a QueryDef after QueryDef.SQL changed a surviving parameter's declared type is not recorded (r-cat-1/held-sql-replace)"));
             }
-            result = (EffectiveFamily == QueryFamily.Select || (EffectiveFamily == QueryFamily.Union && type == 4 && options.Value == 0 && Database.Profile.IsAce))
+            result = (EffectiveFamily == QueryFamily.Select || (EffectiveFamily == QueryFamily.Union && type is 2 or 4 && options.Value == 0 && Database.Profile.IsAce))
                 && plan is not null && QuerySql.Render(_query!).Text is { } text
                 ? SelectRoute.Open(Database, text, type, options.Value, openValues, name: _query!.Name, queryEntry: _query!.Entry)
                 : Database.OpenSaved(_query!, type, options.Value);
@@ -857,7 +860,7 @@ internal sealed unsafe class QueryDefObject : DaoObject
     public NativeVariant? ParameterValue(int index) => _values[index];
 
     /// <summary>Keep an adapted value (owned by this QueryDef), freeing the one it replaces.</summary>
-    public void SetParameterValue(int index, NativeVariant adapted, bool unusableTextForSelect = false)
+    public void SetParameterValue(int index, NativeVariant adapted, bool unusableTextValue = false)
     {
         if (_values[index] is { } old)
         {
@@ -866,11 +869,11 @@ internal sealed unsafe class QueryDefObject : DaoObject
         _values[index] = adapted;
         if ((uint)index < (uint)_unusableTextParameter.Length)
         {
-            _unusableTextParameter[index] = unusableTextForSelect;
+            _unusableTextParameter[index] = unusableTextValue;
         }
     }
 
-    private IReadOnlyList<NativeVariant?> OpenRecordsetValues()
+    private IReadOnlyList<NativeVariant?> EffectiveParameterValues()
     {
         bool anyUnusable = false;
         for (int i = 0; i < _unusableTextParameter.Length; i++)
@@ -955,7 +958,8 @@ internal sealed unsafe class QueryDefObject : DaoObject
         }
         if (_action is { } action)
         {
-            return ActionRoute.Execute(Database, this, action, options, _values, ref _recordsAffected);
+            // r-fix-wire-ado/create-param #1078-#1132: LongText unusable BSTRs keep/read Parameter.Value, then fail 3061 on Execute.
+            return ActionRoute.Execute(Database, this, action, options, EffectiveParameterValues(), ref _recordsAffected);
         }
         if (_planFailure is { } failure)
         {
@@ -1057,6 +1061,7 @@ internal sealed unsafe class QueryDefObject : DaoObject
 
     protected override void OnFinalRelease()
     {
+        _released = true;
         _properties?.Release();
         ResetPlan();
         if (_owner is not null)
@@ -1066,6 +1071,10 @@ internal sealed unsafe class QueryDefObject : DaoObject
         }
         else
         {
+            if (ObjectId is int objectId)
+            {
+                _database.ForgetPendingQueryDef(objectId, this);
+            }
             _database.Release();
         }
     }
