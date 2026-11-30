@@ -1,0 +1,106 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q57-ready-gate/tdef-append-guid-autoincr-accdb",
+  "bookRefs": [
+    "R-CAT-1",
+    "R-FMT-2",
+    "R-DAO-1",
+    "II-06",
+    "W-07"
+  ],
+  "description": "ACCDB: DAO TableDefs.Append of a TableDef with a dbGUID(15) field with Attributes=16 (dbAutoIncrField, mirroring r-q-fmt-sort/auto-guid-random-accdb -> 3001 refusal), contrasted with a plain dbGUID(15) field (Attributes=0) TableDefs.Append, keeping full page bytes before and after each TableDefs.Append and Close.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "main",
+      "fileName": "r-cat-1-accdb-empty.accdb",
+      "sha256": "ea467b4c6d6472bc6819b0ddbe535612db76cc9d6bf2bf581d08f149c3765df8",
+      "length": 172032,
+      "provenance": "r-cat-1.create-accdb-empty.b0170e8e97.a1 qk1-b0170e8e97f4a900a587bc7248e12dc62914f621847a55144e7f596e8a500961 output:r-cat-1-accdb-empty.accdb"
+    }
+  ],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg0", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg0", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg0"},
+
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db"},
+
+    {"op": "invoke", "target": "db", "member": "CreateTableDef", "kind": "method", "args": [{"type": "bstr", "text": "AG"}], "bind": "t"},
+    {"op": "invoke", "target": "t", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "ID"}, {"type": "i4", "value": 4}], "bind": "fi"},
+    {"op": "invoke", "target": "t", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+    {"op": "invoke", "target": "fl", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "fi"}]},
+    {"op": "invoke", "target": "t", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "G"}, {"type": "i4", "value": 15}], "bind": "fg"},
+    {"op": "invoke", "target": "fg", "member": "Attributes", "kind": "propertyPut", "args": [{"type": "i4", "value": 16}]},
+    {"op": "invoke", "target": "fl", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "fg"}]},
+    {"op": "invoke", "target": "db", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "tds"},
+    {"op": "invoke", "target": "tds", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "t"}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "errs"},
+    {"op": "forEachItem", "target": "errs", "bind": "e", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Source", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "errs"},
+    {"op": "release", "target": "fg"},
+    {"op": "release", "target": "fi"},
+    {"op": "release", "target": "fl"},
+    {"op": "release", "target": "t"},
+    {"op": "observeFiles", "label": "after-append-guid-autoincr", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg1", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg1", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg1"},
+
+    {"op": "invoke", "target": "db", "member": "CreateTableDef", "kind": "method", "args": [{"type": "bstr", "text": "AGPlain"}], "bind": "tp"},
+    {"op": "invoke", "target": "tp", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "ID"}, {"type": "i4", "value": 4}], "bind": "fpi"},
+    {"op": "invoke", "target": "tp", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fpl"},
+    {"op": "invoke", "target": "fpl", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "fpi"}]},
+    {"op": "invoke", "target": "tp", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "G"}, {"type": "i4", "value": 15}], "bind": "fpg"},
+    {"op": "invoke", "target": "fpl", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "fpg"}]},
+    {"op": "invoke", "target": "tds", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "tp"}]},
+    {"op": "release", "target": "fpg"},
+    {"op": "release", "target": "fpi"},
+    {"op": "release", "target": "fpl"},
+    {"op": "release", "target": "tp"},
+    {"op": "release", "target": "tds"},
+    {"op": "observeFiles", "label": "after-append-guid-plain", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg2", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg2", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg2"},
+
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db"},
+    {"op": "observeFiles", "label": "after-close", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg3", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg3", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg3"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "db2"},
+    {"op": "invoke", "target": "db2", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "tds2"},
+    {"op": "invoke", "target": "tds2", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "AG"}], "bind": "ag_chk"},
+    {"op": "invoke", "target": "tds2", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "AGPlain"}], "bind": "agp"},
+    {"op": "invoke", "target": "agp", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "agpf"},
+    {"op": "invoke", "target": "agpf", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "G"}], "bind": "agpg"},
+    {"op": "invoke", "target": "agpg", "member": "Type", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "agpg", "member": "Size", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "agpg", "member": "Attributes", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "agpg"},
+    {"op": "release", "target": "agpf"},
+    {"op": "release", "target": "agp"},
+    {"op": "release", "target": "tds2"},
+    {"op": "invoke", "target": "db2", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db2"},
+    {"op": "release", "target": "eng"}
+  ]
+}
