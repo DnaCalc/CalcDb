@@ -665,11 +665,6 @@ internal static class ActionRoute
 
     private static CallResult ExecuteCore(DatabaseObject database, DaoObject caller, string sql, ActionSyntax? preParsed, int options, IReadOnlyList<NativeVariant?>? values, ActionErrorSource source, ref RecordsAffectedState recordsAffected)
     {
-        if (database.PendingDeferredTableDefRefusal("NotModelled.ExecuteWithPendingDeferredTableDef", "Execute") is { } deferredRefusal)
-        {
-            preParsed?.Dispose();
-            return deferredRefusal;
-        }
         if (database.SchemaFailure is { } stale)
         {
             preParsed?.Dispose();
@@ -696,6 +691,11 @@ internal static class ActionRoute
                 return CallResult.Fail(Failure.NotModelled(
                     "NotModelled.CrossSessionDdlStaleCatalog",
                     "DDL on a DAO Database whose catalog pages were modified by another in-process session without DBEngine.Idle(dbRefreshCache) is not recorded"));
+            }
+            if (!database.ReadOnly && database.FlushPendingDeferredTableDefForExecute() is { } ddlDeferredOpen)
+            {
+                preParsed?.Dispose();
+                return ddlDeferredOpen;
             }
             database.RefreshBeforeWrite(allPages: false);
         }
@@ -730,6 +730,10 @@ internal static class ActionRoute
                     {
                         recordsAffected.Fail();
                         return boundLockRefusal;
+                    }
+                    if (!database.ReadOnly && database.FlushPendingDeferredTableDefForExecute() is { } dmlDeferredOpen)
+                    {
+                        return dmlDeferredOpen;
                     }
                     outcome = ActionExecutor.Execute(plan, database.Sql, options, values, source);
                 }
@@ -868,10 +872,6 @@ internal static class ActionRoute
     /// <summary>Run a QueryDef's bound action plan with the QueryDef's parameter values (missing ones: 3061, SQL-B).</summary>
     public static CallResult Execute(DatabaseObject database, DaoObject caller, BoundAction plan, int options, IReadOnlyList<NativeVariant?> values, ref int recordsAffected)
     {
-        if (database.PendingDeferredTableDefRefusal("NotModelled.ExecuteWithPendingDeferredTableDef", "QueryDef.Execute") is { } deferredRefusal)
-        {
-            return deferredRefusal;
-        }
         if (database.SchemaFailure is { } stale)
         {
             return CallResult.Fail(Failure.NotImplemented("Execute after a catalog change whose catalog cannot be read: " + stale));
@@ -883,6 +883,10 @@ internal static class ActionRoute
         if (database.InheritedWritable)
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.ReadOnlyAction", "QueryDef.Execute through a read-only handle that inherited read/write from the file's writable binding is not recorded (r-q46-dao-ddl-multi/mh-rwro-* record Database.Execute only)"));
+        }
+        if (!database.ReadOnly && database.FlushPendingDeferredTableDefForExecute() is { } deferredOpen)
+        {
+            return deferredOpen;
         }
         if (DenyPlanLockRefusal(database, caller, plan) is { } denied)
         {
@@ -909,6 +913,10 @@ internal static class ActionRoute
     {
         if (query.Family is QueryFamily.Select or QueryFamily.Crosstab or QueryFamily.Union)
         {
+            if (database.PendingDeferredTableDefRefusal("NotModelled.ExecuteWithPendingDeferredTableDef", "Execute") is { } deferredRefusal)
+            {
+                return deferredRefusal;
+            }
             recordsAffected.Fail();
             return caller.Fail(3065, SelectRoute.CannotExecuteSelect);
         }

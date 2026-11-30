@@ -332,8 +332,8 @@ public sealed unsafe class ExclusiveSessionCommitCounterTests : IDisposable
         Ok(TryAppendLongTable(npDb, "T1", "ID"));
         Assert.Equal((0x0102UL, 0x0100UL), ReadCounters(npDb));
 
-        // Interleaved Execute, OpenRecordset, and BeginTrans while deferred TDEF is pending refuse by name without stepping 0xE00.
-        CallResult execRefused = Method(npDb, "Execute", "CREATE TABLE T3 (ID LONG)", DbFailOnError);
+        // Interleaved Execute of a SELECT, OpenRecordset, and BeginTrans while deferred TDEF is pending refuse by name without stepping 0xE00.
+        CallResult execRefused = Method(npDb, "Execute", "SELECT * FROM T1", DbFailOnError);
         Assert.Equal(FailureKind.NotModelled, execRefused.Failure?.Kind);
         Assert.StartsWith("NotModelled.ExecuteWithPendingDeferredTableDef:", execRefused.Failure?.Description);
         CallResult rsRefused = Method(npDb, "OpenRecordset", "T1");
@@ -433,5 +433,75 @@ public sealed unsafe class ExclusiveSessionCommitCounterTests : IDisposable
         DefinitionCollection verifyTds = Recover<DefinitionCollection>(Ok(Get(verify, "TableDefs")));
         Assert.Equal(3265, Call(verifyTds, "Item", InvokeKind.PropertyGet, "T2").Failure?.Number);
         Ok(Method(verify, "Close"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Dao_Execute_after_pending_deferred_tableDef_or_field_append_flushes_deferred_tdef(bool isAccdb)
+    {
+        // Replays r-q56-dao-ddl-props/exec-pending-deferred-tdef-accdb and exec-pending-deferred-tdef-mdb:
+        // Execute immediately after Fields.Append or TableDefs.Append flushes the deferred TDEF write (+1 0xE00)
+        // before running its own statement, in both exclusive CreateDatabase and shared OpenDatabase sessions.
+        DBEngineObject engine = CreateEngine();
+        TimeSpan now = TimeSpan.Zero;
+        string path = Path.Combine(_dir, isAccdb ? "exec-def-tdef.accdb" : "exec-def-tdef.mdb");
+
+        // 1. Exclusive CreateDatabase: 0x0101 -> CREATE TABLE T (+1 -> 0x0102) -> Fields.Append (+1 -> 0x0103)
+        //    -> Execute(INSERT) flushes deferred TDEF (+1 -> 0x0104) -> 1500 ms + TableDefs.Append (+2 -> 0x0106)
+        //    -> Execute(INSERT) flushes deferred TDEF (+1 -> 0x0107) -> Close (+2 -> 0x0109).
+        DatabaseObject db = Recover<DatabaseObject>(Ok(Method(engine, "CreateDatabase", path, DbLangGeneral, isAccdb ? DbVersion120 : DbVersion40)));
+        db.Workspace.Transactions.Clock = () => now;
+        Assert.Equal((0x0101UL, 0x0100UL), ReadCounters(db));
+
+        Ok(Method(db, "Execute", "CREATE TABLE T (ID COUNTER CONSTRAINT PK_T PRIMARY KEY, L LONG)", DbFailOnError));
+        Assert.Equal((0x0102UL, 0x0100UL), ReadCounters(db));
+
+        DefinitionCollection tds = Recover<DefinitionCollection>(Ok(Get(db, "TableDefs")));
+        TableDefObject tdT = Recover<TableDefObject>(Ok(Call(tds, "Item", InvokeKind.PropertyGet, "T")));
+        nint fN = HoldDispatch(Ok(Method(tdT, "CreateField", "N", isAccdb ? 20 : 4)));
+        DefinitionCollection fieldsT = Recover<DefinitionCollection>(Ok(Get(tdT, "Fields")));
+        Ok(MethodWithDispatch(fieldsT, "Append", fN));
+        Assert.Equal((0x0103UL, 0x0100UL), ReadCounters(db));
+
+        Ok(Method(db, "Execute", "INSERT INTO T (L, N) VALUES (10, 3)", DbFailOnError));
+        // StatementScope commits Execute(INSERT) eagerly (TransactionCoordinator.cs:561) after flushing deferred TDEF (+2 -> 0x0105);
+        // the 1500 ms pause then has no lazy burst left to flush, so TableDefs.Append steps +1 -> 0x0106 (matching ACE).
+        Assert.Equal((0x0105UL, 0x0100UL), ReadCounters(db));
+
+        now = TimeSpan.FromMilliseconds(1500);
+        Ok(TryAppendLongTable(db, "TD1", "ID"));
+        Assert.Equal((0x0106UL, 0x0100UL), ReadCounters(db));
+
+        Ok(Method(db, "Execute", "INSERT INTO TD1 VALUES (1)", DbFailOnError));
+        Assert.Equal((0x0108UL, 0x0100UL), ReadCounters(db));
+
+        Ok(Method(db, "Close"));
+        Assert.Equal((0x0109UL, 0x0100UL), ReadCounters(path));
+
+        // 2. Shared OpenDatabase: TableDefs.Append(TD2) (+1 -> 0x0101 local) -> Execute(INSERT) (+2 -> 0x0103)
+        //    -> Fields.Append(V) (+1 -> 0x0104) -> Execute(INSERT) (+2 -> 0x0106) -> Close (+1 -> 0x0107).
+        now = TimeSpan.Zero;
+        DatabaseObject db2 = Recover<DatabaseObject>(Ok(Method(engine, "OpenDatabase", path, false, false)));
+        db2.Workspace.Transactions.Clock = () => now;
+        Ok(TryAppendLongTable(db2, "TD2", "ID"));
+        Assert.Equal((0x0109UL, 0x0101UL), ReadCounters(db2));
+
+        Ok(Method(db2, "Execute", "INSERT INTO TD2 VALUES (1)", DbFailOnError));
+        Assert.Equal((0x0109UL, 0x0103UL), ReadCounters(db2));
+
+        now = TimeSpan.FromMilliseconds(1500);
+        DefinitionCollection tds2 = Recover<DefinitionCollection>(Ok(Get(db2, "TableDefs")));
+        TableDefObject td2 = Recover<TableDefObject>(Ok(Call(tds2, "Item", InvokeKind.PropertyGet, "TD2")));
+        nint fV = HoldDispatch(Ok(Method(td2, "CreateField", "V", 4)));
+        DefinitionCollection fields2 = Recover<DefinitionCollection>(Ok(Get(td2, "Fields")));
+        Ok(MethodWithDispatch(fields2, "Append", fV));
+        Assert.Equal((0x0109UL, 0x0104UL), ReadCounters(db2));
+
+        Ok(Method(db2, "Execute", "INSERT INTO TD2 (ID, V) VALUES (2, 20)", DbFailOnError));
+        Assert.Equal((0x0109UL, 0x0106UL), ReadCounters(db2));
+
+        Ok(Method(db2, "Close"));
+        Assert.Equal((0x0109UL, 0x0107UL), ReadCounters(path));
     }
 }

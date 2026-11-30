@@ -210,6 +210,7 @@ internal sealed unsafe class NewFieldObject : DaoObject
     private static readonly nint Vtable = DualEntries.Build(Decl);
     private static readonly OperationTable Operations = new OperationTable(Decl)
         .Get("Name", (self, args) => ForwardOrDraft(self, "Name", InvokeKind.PropertyGet, args, f => Text(f.Name)))
+        .Put("Name", (self, args) => { nint value = args[^1]; return ForwardOrDraft(self, "Name", InvokeKind.PropertyPut, args, f => f.PutDraftName(value)); })
         .Get("Type", (self, args) => ForwardOrDraft(self, "Type", InvokeKind.PropertyGet, args, f => Int16(f.Type)))
         .Get("Size", (self, args) => ForwardOrDraft(self, "Size", InvokeKind.PropertyGet, args, f => Int32(f.Size)))
         .Get("Attributes", (self, args) => ForwardOrDraft(self, "Attributes", InvokeKind.PropertyGet, args, f => Int32(f._attributes)))
@@ -291,7 +292,17 @@ internal sealed unsafe class NewFieldObject : DaoObject
 
     protected override Failure? ScalarArgumentRefusal(MemberDecl member, int parameter, VarType sourceType)
     {
-        if (!IsAttached || member.Kind != InvokeKind.PropertyPut)
+        if (member.Kind != InvokeKind.PropertyPut)
+        {
+            return null;
+        }
+        if (member.Name == "Name")
+        {
+            return sourceType != VarType.Bstr
+                ? Failure.NotImplemented($"Field.Name put of variant type {sourceType} (not recorded)")
+                : null;
+        }
+        if (!IsAttached)
         {
             return null;
         }
@@ -589,6 +600,17 @@ internal sealed unsafe class NewFieldObject : DaoObject
         return CallResult.Nothing;
     }
 
+    private CallResult PutDraftName(nint valueArg)
+    {
+        VarType vt = Args.TypeOf(valueArg);
+        if (vt != VarType.Bstr)
+        {
+            return CallResult.Fail(Failure.NotImplemented($"Draft Field.Name put of variant type {vt} (not recorded)"));
+        }
+        Name = Args.Text(valueArg) ?? "";
+        return CallResult.Nothing;
+    }
+
     private CallResult Keep(string name, nint value, Func<nint, bool> recorded)
     {
         if (IsAttached)
@@ -613,7 +635,7 @@ internal sealed unsafe class NewFieldObject : DaoObject
         ExtendedKind = extendedKind;
     }
 
-    public string Name { get; }
+    public string Name { get; private set; }
 
     public short Type { get; private set; }
 
