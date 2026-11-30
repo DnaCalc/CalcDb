@@ -4353,7 +4353,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 ResultKind.Dynaset when derived && count <= 9 => (-1, null),
                 ResultKind.Dynaset when derived => (1, "a derived dynaset of more than 9 rows' tie order is not recorded"),
                 ResultKind.Dynaset when mixed => (1, "a dynaset's tie order under keys of mixed directions is not recorded"),
-                ResultKind.Dynaset => (descending ? -1 : 1, null),
+                ResultKind.Dynaset => (DynasetTieSign(descending), null),
                 ResultKind.Snapshot when count <= 9 => (-1, null),
                 ResultKind.Snapshot => (1, "a snapshot of more than 9 rows lists ties in a permutation not identified"),
                 // evidence/r-cursor-1b/filter-derived-types calls 76[3..4].0, 176[3..4].0 (derived forward-only):
@@ -4361,6 +4361,64 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 ResultKind.ForwardOnly when !mixed && descending && count <= 9 => (-1, null),
                 _ => (1, "a forward-only result's tie order is not recorded"),
             };
+        }
+
+        /// <summary>
+        /// Tie direction for a single-table non-derived, non-mixed SQL <see cref="ResultKind.Dynaset"/> ORDER BY:
+        /// follows the walk direction of the chosen index on the ordered column (forward = +1 storage order,
+        /// backward = -1 reverse storage order). An unfiltered bare-column sort picks among non-unique single-column
+        /// indexes on that column by last name (PAR-ORDER; <c>IX_TND</c> DESC beats <c>IX_TN</c> ASC in
+        /// <c>r-def-cursor-dao/addnew-landing-by-index-and-type</c> #145/#175), whereas a <see cref="SingleTableWhereKind.ColumnRange"/>
+        /// filter uses an ascending index on that column (<c>r-cursor-1b/filter-sort-query-source</c>).
+        /// </summary>
+        private int DynasetTieSign(bool descending)
+        {
+            if (plan.Order.Count != 1
+                || plan.Sources.Count != 1
+                || plan.Sources[0].Subquery is not null
+                || plan.Order[0].Program.BareField is not { Column: var orderCol })
+            {
+                return descending ? -1 : 1;
+            }
+            if (plan.Where is not null)
+            {
+                // ColumnRange uses an ascending index (or storage scan); any other WHERE uses storage order.
+                return descending ? -1 : 1;
+            }
+            TableDefinition table = plan.Sources[0].Table;
+            IndexDescriptorRules idxRules = FormatDescriptor.Jet4Family.IndexDescriptor;
+            var candidates = new List<(LogicalIndex Logical, PhysicalIndex Physical)>();
+            foreach (LogicalIndex li in table.LogicalIndexes)
+            {
+                if (li.PhysicalNumber < 0 || li.PhysicalNumber >= table.PhysicalIndexes.Count)
+                {
+                    continue;
+                }
+                PhysicalIndex pi = table.PhysicalIndexes[li.PhysicalNumber];
+                if (pi.Columns.Count == 1
+                    && pi.Columns[0].PhysicalNumber == orderCol.PhysicalNumber
+                    && !pi.IgnoreNulls(idxRules))
+                {
+                    candidates.Add((li, pi));
+                }
+            }
+            if (candidates.Count == 0)
+            {
+                return descending ? -1 : 1;
+            }
+            var unique = candidates.Where(c => c.Physical.Unique(idxRules)).ToList();
+            if (unique.Count > 0)
+            {
+                return descending ? -1 : 1;
+            }
+            (LogicalIndex _, PhysicalIndex chosen) = PickBestIndex(candidates, static _ => 1L, database.Context.DatabaseOrder, out bool collationDisagrees);
+            if (collationDisagrees)
+            {
+                return descending ? -1 : 1;
+            }
+            bool indexAscending = chosen.Columns[0].Ascending;
+            bool walkForward = indexAscending != descending;
+            return walkForward ? 1 : -1;
         }
 
         private static long Count(TopClause top, int rows) => top.Percent ? (long)Math.Ceiling(rows * top.Count / 100.0) : (long)Math.Floor(top.Count);

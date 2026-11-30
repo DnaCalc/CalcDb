@@ -1040,6 +1040,8 @@ public static unsafe class ActionExecutor
         using (var frame = new EditFrame(editContext!, cursor!, database.Workspace)
         {
             ConflictSource = MutationErrorSource.Database,
+            AllowExplicitTxnReedit = !editContext!.HasRelationships && !editContext.Semantics.HasCheckConstraints,
+            AllowInStatementExplicitTxnReedit = !editContext.HasRelationships && !editContext.Semantics.HasCheckConstraints,
             AllowAdoCheckNullUpdate = errorSource == ActionErrorSource.Ado
                 && candidates.Count == 1
                 && database.Workspace.Depth == 0

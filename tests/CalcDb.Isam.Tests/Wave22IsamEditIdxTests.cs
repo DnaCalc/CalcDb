@@ -704,4 +704,79 @@ public sealed class Wave22IsamEditIdxTests
         AssertBulkTextNullUniqueEntryCount("47f8fa36bfcd0df6185061dc39e47fd46cdac20f372942f9a8ff3a177a8bfbf6", "F", "S", "IX_S", 7);
         AssertBulkTextNullUniqueEntryCount("f1d52fdbd7e5ea6db7b891d3a571671745b3c00a85f26b36df01a1cc5f7828c9", "T9N", "K", "IX_T9N_K", 3);
     }
+
+    [Fact]
+    public void Prov_heap_duplicate_rows_explicit_txn_reedit_and_delete_match_oracle()
+    {
+        // evidence/r-def-cursor-dao/prov-heap-duplicate-rows (#53..#163 dynaset, #164..#219 table-type):
+        // Inside BeginTrans, Edit+Update followed by Requery+MoveFirst+Delete, AddNew+Update, and Rollback on heap H.
+        const string defCursorDaoMain = "e6c0d23cc00a646991cc7c6cabd74305f2bc15ce8267745527e686ac13dd8dc0";
+        using var fixture = new ReplayFixture(defCursorDaoMain);
+        (TableDefinition hTable, TableEditContext hCtx) = fixture.Table("H")!.Value;
+        ColumnDescriptor colA = hTable.Columns.Single(c => c.Name == "A");
+        ColumnDescriptor colB = hTable.Columns.Single(c => c.Name == "B");
+
+        var ws = new TransactionCoordinator(new LockerId(1)) { Publisher = fixture, Scheduler = new CountingScheduler(), Clock = static () => TimeSpan.Zero };
+
+        // 1. Dynaset (PopulationCursor): Edit+Update -> Requery -> MoveFirst -> Delete -> AddNew -> Rollback
+        Assert.Null(ws.BeginTrans());
+        var txnSource = new PageSource(fixture.Cache, ws);
+        using (var dyn = PopulationCursor.Open(txnSource, D, hTable, fixture.Image.PageCount, forwardOnly: false, out _, bookmarkBase: KeysetBookmark.FirstBase)!)
+        {
+            var frame = new EditFrame(hCtx, dyn, ws) { AllowExplicitTxnReedit = true };
+            Assert.Equal(MoveOutcome.Moved, dyn.MoveFirst());
+            Assert.True(frame.Edit().Succeeded);
+            Assert.True(frame.Assign(colA, I4(9)).Succeeded);
+            WithBstr("u1", v => Assert.True(frame.Assign(colB, v).Succeeded));
+            UpdateOutcome upd = frame.Update();
+            Assert.True(upd.Succeeded, upd.Detail);
+
+            Assert.True(dyn.Requery(out TraversalFailure? req1Fail, txnSource, fixture.Image.PageCount), req1Fail?.ToString());
+            Assert.Equal(MoveOutcome.Moved, dyn.MoveFirst());
+            Assert.Equal(9, dyn.Read(colA).Value.Integer);
+
+            UpdateOutcome del = frame.Delete();
+            Assert.True(del.Succeeded, del.Detail);
+
+            Assert.True(dyn.Requery(out TraversalFailure? req2Fail, txnSource, fixture.Image.PageCount), req2Fail?.ToString());
+            Assert.Equal(MoveOutcome.Moved, dyn.MoveFirst());
+            Assert.Equal(1, dyn.Read(colA).Value.Integer);
+
+            Assert.True(frame.AddNew().Succeeded);
+            Assert.True(frame.Assign(colA, I4(2)).Succeeded);
+            WithBstr("y", v => Assert.True(frame.Assign(colB, v).Succeeded));
+            Assert.True(frame.Update().Succeeded);
+        }
+        Assert.True(ws.Rollback().Succeeded);
+
+        // 2. Table-type (TableCursor): Edit+Update -> MoveFirst -> Delete -> Rollback
+        Assert.Null(ws.BeginTrans());
+        using (var tbl = TableCursor.Open(txnSource, D, hTable, fixture.Image.PageCount, 0, out _)!)
+        {
+            var frame = new EditFrame(hCtx, tbl, ws) { AllowExplicitTxnReedit = true };
+            Assert.Equal(MoveOutcome.Moved, tbl.MoveFirst());
+            Assert.True(frame.Edit().Succeeded);
+            Assert.True(frame.Assign(colA, I4(7)).Succeeded);
+            WithBstr("t1", v => Assert.True(frame.Assign(colB, v).Succeeded));
+            Assert.True(frame.Update().Succeeded);
+
+            Assert.Equal(MoveOutcome.Moved, tbl.MoveFirst());
+            Assert.Equal(7, tbl.Read(colA).Value.Integer);
+            UpdateOutcome del = frame.Delete();
+            Assert.True(del.Succeeded, del.Detail);
+        }
+        Assert.True(ws.Rollback().Succeeded);
+
+        // After both rollbacks, H keeps all 4 original rows (1,'x'), (1,'x'), (2,'y'), (3,Null).
+        using var verify = fixture.Open(hTable, 1)!;
+        var rows = new List<(long A, string? B)>();
+        for (MoveOutcome m = verify.MoveFirst(); m == MoveOutcome.Moved; m = verify.MoveNext())
+        {
+            long a = verify.Read(colA).Value.Integer;
+            FieldResult rb = verify.Read(colB);
+            string? b = rb.Value.Kind == NativeKind.Null ? null : rb.Value.Text;
+            rows.Add((a, b));
+        }
+        Assert.Equal([(1L, "x"), (1L, "x"), (2L, "y"), (3L, null)], rows);
+    }
 }

@@ -290,4 +290,63 @@ public sealed class IndexedLikeAndDerivedSortTests(ITestOutputHelper output)
         Assert.True(bindFail!.IsNotModelled, bindFail.ToString());
         Assert.Equal(expectedNotModelled, bindFail.NotModelled);
     }
+
+    [Fact]
+    public void Explicit_txn_reedit_and_indexed_dynaset_tie_order_match_oracle()
+    {
+        // 1. r-str-ado-act/ado-txn: nested BeginTrans -> UPDATE -> BeginTrans -> UPDATE -> Rollback -> CommitTrans.
+        using (var db = new WritableSqlFixture(EmptyAccdbSha))
+        {
+            var cr = ActionExecutor.Execute("CREATE TABLE K (ID LONG CONSTRAINT PK_K PRIMARY KEY, Code TEXT(10), T TEXT(50))", db);
+            Assert.True(cr.Succeeded, cr.Failure?.ToString());
+            var ins = ActionExecutor.Execute("INSERT INTO K (ID, Code, T) VALUES (1, 'a1', 't0')", db);
+            Assert.True(ins.Succeeded, ins.Failure?.ToString());
+
+            Assert.Null(db.Workspace.BeginTrans());
+            ActionOutcome u1 = ActionExecutor.Execute("UPDATE K SET T = 't1' WHERE Code = 'a1'", db, 128);
+            Assert.True(u1.Succeeded, u1.Failure?.ToString());
+            Assert.Equal(1, u1.RecordsAffected);
+
+            Assert.Null(db.Workspace.BeginTrans());
+            ActionOutcome u2 = ActionExecutor.Execute("UPDATE K SET T = 't2' WHERE Code = 'a1'", db, 128);
+            Assert.True(u2.Succeeded, u2.Failure?.ToString());
+            Assert.Equal(1, u2.RecordsAffected);
+            Assert.Equal("t2", db.ReadSelect("SELECT T FROM K WHERE Code = 'a1'").Single()[0].Text);
+
+            Assert.True(db.Workspace.Rollback().Succeeded);
+            Assert.Equal("t1", db.ReadSelect("SELECT T FROM K WHERE Code = 'a1'").Single()[0].Text);
+            Assert.True(db.Workspace.CommitTrans().Succeeded);
+            Assert.Equal("t1", db.ReadSelect("SELECT T FROM K WHERE Code = 'a1'").Single()[0].Text);
+        }
+
+        // 2. r-q2-cat-txn-lock/engine-instances-in-process-admission: nested BeginTrans updates same row ID = 1 twice then ID = 64.
+        using (var db = new WritableSqlFixture(EmptyAccdbSha))
+        {
+            Assert.True(ActionExecutor.Execute("CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY, V LONG)", db).Succeeded);
+            Assert.True(ActionExecutor.Execute("INSERT INTO T VALUES (1, 0)", db).Succeeded);
+            Assert.True(ActionExecutor.Execute("INSERT INTO T VALUES (64, 0)", db).Succeeded);
+
+            Assert.Null(db.Workspace.BeginTrans());
+            Assert.True(ActionExecutor.Execute("UPDATE T SET V = V + 1 WHERE ID = 1", db, 128).Succeeded);
+            Assert.Null(db.Workspace.BeginTrans());
+            Assert.True(ActionExecutor.Execute("UPDATE T SET V = V + 1 WHERE ID = 1", db, 128).Succeeded);
+            Assert.Null(db.Workspace.BeginTrans());
+            Assert.True(ActionExecutor.Execute("UPDATE T SET V = V + 1 WHERE ID = 64", db, 128).Succeeded);
+
+            Assert.True(db.Workspace.CommitTrans().Succeeded);
+            Assert.True(db.Workspace.CommitTrans().Succeeded);
+            Assert.True(db.Workspace.CommitTrans().Succeeded);
+
+            var rows = db.ReadSelect("SELECT ID, V FROM T WHERE ID IN (1, 64) ORDER BY ID");
+            Assert.Equal(["1:2", "64:1"], rows.Select(r => $"{r[0].Integer}:{r[1].Integer}"));
+        }
+
+        // 3. r-def-cursor-dao/addnew-landing-by-index-and-type (#145, #175):
+        // Table T has IX_TN (N ASC) and IX_TND (N DESC); last-by-name selects IX_TND (DESC),
+        // so Dynaset ORDER BY N DESC walks IX_TND forward (4 before 5) and ORDER BY N walks it backward (5 before 4).
+        const string defCursorMainSha = "e6c0d23cc00a646991cc7c6cabd74305f2bc15ce8267745527e686ac13dd8dc0";
+        var defDb = new SqlFixture(defCursorMainSha);
+        Assert.Equal([8, 7, 6, 4, 5, 3, 2, 1], ReadIds(defDb, "SELECT ID, N FROM T ORDER BY N DESC", ResultKind.Dynaset));
+        Assert.Equal([1, 2, 3, 5, 4, 6, 7, 8], ReadIds(defDb, "SELECT ID, N FROM T ORDER BY N", ResultKind.Dynaset));
+    }
 }

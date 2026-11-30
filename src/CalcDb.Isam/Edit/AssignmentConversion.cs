@@ -224,8 +224,7 @@ public static unsafe class AssignmentConversion
             && column.NumericScale == 0;
         if ((!isSqlDraftDecimal38 && column.NumericPrecision is 0 or > 28)
             || column.NumericScale > column.NumericPrecision
-            || incoming.Type == VarType.Currency
-            || (!allowDaoConversions && incoming.Type is VarType.Bstr or VarType.R8))
+            || (!allowDaoConversions && incoming.Type is VarType.Bstr or VarType.R8 or VarType.Currency))
         {
             return Open(MutationOpen.ColumnType);
         }

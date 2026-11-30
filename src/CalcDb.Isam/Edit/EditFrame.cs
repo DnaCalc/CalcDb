@@ -235,6 +235,13 @@ public sealed class EditFrame : IDisposable
     public bool AllowExplicitTxnReedit { get; init; }
 
     /// <summary>
+    /// True on SQL UPDATE action frames so a row changed earlier in the same explicit transaction (<c>Depth &gt; 0</c>)
+    /// can be updated again across statements despite <see cref="TransactionCoordinator.InStatement"/>
+    /// (<c>r-str-ado-act/ado-txn</c>, <c>r-q2-cat-txn-lock/engine-instances-in-process-admission</c>).
+    /// </summary>
+    public bool AllowInStatementExplicitTxnReedit { get; init; }
+
+    /// <summary>
     /// True on depth-0 dynaset/append-only AddNew where TableDef RowCount/UniqueEntryCount (+1) are held back until
     /// Database.Close (r-q50/dao-edit-buf-commit-rb).
     /// </summary>
@@ -311,7 +318,8 @@ public sealed class EditFrame : IDisposable
             }
             return EditOutcome.Fail(MutationError.NoCurrentRecord, MutationErrorSource.Recordset);
         }
-        if (_workspace.HasAcceptedChange(_table.Semantics, row) && !(AllowExplicitTxnReedit && _workspace.Depth > 0 && !_workspace.InStatement))
+        if (_workspace.HasAcceptedChange(_table.Semantics, row)
+            && !(AllowExplicitTxnReedit && _workspace.Depth > 0 && (!_workspace.InStatement || AllowInStatementExplicitTxnReedit)))
         {
             return EditOutcome.NotModelled(MutationOpen.PrivateRow, $"row {row} was changed by this Workspace and is not published");
         }
@@ -1295,7 +1303,8 @@ public sealed class EditFrame : IDisposable
         }
 
         // 4. The lock footprint and, for an optimistic edit, the stored image (W-05/local-lockers-rebase).
-        if (Mode == EditMode.Edit && _original is { } edited && _workspace.HasAcceptedChange(s, edited) && !(AllowExplicitTxnReedit && _workspace.Depth > 0 && !_workspace.InStatement))
+        if (Mode == EditMode.Edit && _original is { } edited && _workspace.HasAcceptedChange(s, edited)
+            && !(AllowExplicitTxnReedit && _workspace.Depth > 0 && (!_workspace.InStatement || AllowInStatementExplicitTxnReedit)))
         {
             return new UpdateOutcome(null, MutationOpen.PrivateRow, $"row {edited} was changed by this Workspace after Edit read it and is not published");
         }
@@ -1594,7 +1603,8 @@ public sealed class EditFrame : IDisposable
         {
             return new UpdateOutcome(null, MutationOpen.Rule, $"CHECK constraint {DescribeCheckConstraints(s)} on {s.TableName}: DELETE on a table with a CHECK constraint is not recorded");
         }
-        if (_workspace.HasAcceptedChange(s, row))
+        if (_workspace.HasAcceptedChange(s, row)
+            && !(AllowExplicitTxnReedit && _workspace.Depth > 0 && !_workspace.InStatement && !_table.HasRelationships && _table.Relationships is null))
         {
             return new UpdateOutcome(null, MutationOpen.PrivateRow, $"row {row} was changed by this Workspace and is not published");
         }

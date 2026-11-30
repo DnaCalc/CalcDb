@@ -220,8 +220,9 @@ public sealed unsafe class CheckConstraintAndExtentTests
         var i4 = new NativeVariant { Vt = (ushort)VarType.I4, Int64 = 1 };
         Assert.Equal(MutationError.Conversion, AssignmentConversion.Convert(i4, colGuid, 7177, allowDaoConversions: true).Error?.Number);
 
-        // DECIMAL(18,4): valid BSTR succeeds; over-scale fails 3759; over-precision fails 3761; bad text fails 3421;
-        // unprobed Currency -> DECIMAL stays ColumnType; unprobed UI1/I2 -> Text stays ConversionNotRecorded.
+        // DECIMAL(18,4): valid BSTR/Currency succeed; over-scale fails 3759; over-precision fails 3761; bad text fails 3421;
+        // ADO immediate edit (allowDaoConversions: false) Currency -> DECIMAL stays ColumnType;
+        // unprobed UI1/I2 -> Text stays ConversionNotRecorded.
         using OwnedVariant decOk = OwnedVariant.FromText("12.3456");
         using OwnedVariant decScale = OwnedVariant.FromText("12.34565");
         using OwnedVariant decPrec = OwnedVariant.FromText("999999999999999.0");
@@ -230,8 +231,27 @@ public sealed unsafe class CheckConstraintAndExtentTests
         Assert.Equal(MutationError.DecimalScaleTruncation, AssignmentConversion.Convert(*decScale.Pointer, colDec, 7177, allowDaoConversions: true).Error?.Number);
         Assert.Equal(MutationError.DecimalPrecisionTooSmall, AssignmentConversion.Convert(*decPrec.Pointer, colDec, 7177, allowDaoConversions: true).Error?.Number);
         Assert.Equal(MutationError.Conversion, AssignmentConversion.Convert(*decBad.Pointer, colDec, 7177, allowDaoConversions: true).Error?.Number);
-        var cyVar = new NativeVariant { Vt = (ushort)VarType.Currency, Int64 = 10000 };
-        Assert.Equal(MutationOpen.ColumnType, AssignmentConversion.Convert(cyVar, colDec, 7177, allowDaoConversions: true).Open);
+        var cyVar = new NativeVariant { Vt = (ushort)VarType.Currency, Int64 = 15000 }; // 1.5
+        ConversionResult cyDao = AssignmentConversion.Convert(cyVar, colDec, 7177, allowDaoConversions: true);
+        Assert.True(cyDao.Succeeded);
+        Assert.Equal(NativeKind.Decimal, cyDao.Value.Kind);
+        Assert.Equal(MutationOpen.ColumnType, AssignmentConversion.Convert(cyVar, colDec, 7177, allowDaoConversions: false).Open);
+
+        // r-fix-wire-ado/create-fdec-dao-put (#32, #40, #48) & r-fix-fmt-sort/fmt2-scalar-admission-decimal (#42):
+        // DAO Currency -> DECIMAL(18,4) converts 1.5, -0.0001, and 12345678901234.5678 with exact sign/scale/magnitude.
+        var cyNegSmall = new NativeVariant { Vt = (ushort)VarType.Currency, Int64 = -1 }; // -0.0001
+        ConversionResult rNegSmall = AssignmentConversion.Convert(cyNegSmall, colDec, 7177, allowDaoConversions: true);
+        Assert.True(rNegSmall.Succeeded);
+        Assert.Equal((byte)4, rNegSmall.Value.Decimal.Scale);
+        Assert.True(rNegSmall.Value.Decimal.Negative);
+        Assert.Equal((UInt128)1, rNegSmall.Value.Decimal.Magnitude);
+
+        var cyMaxScale4 = new NativeVariant { Vt = (ushort)VarType.Currency, Int64 = 123456789012345678L }; // 12345678901234.5678
+        ConversionResult rMax = AssignmentConversion.Convert(cyMaxScale4, colDec, 7177, allowDaoConversions: true);
+        Assert.True(rMax.Succeeded);
+        Assert.Equal((byte)4, rMax.Value.Decimal.Scale);
+        Assert.False(rMax.Value.Decimal.Negative);
+        Assert.Equal((UInt128)123456789012345678UL, rMax.Value.Decimal.Magnitude);
         var ui1Var = new NativeVariant { Vt = (ushort)VarType.UI1, Int64 = 7 };
         Assert.Equal(MutationOpen.ConversionNotRecorded, AssignmentConversion.Convert(ui1Var, colText, 7177, allowDaoConversions: true).Open);
     }
