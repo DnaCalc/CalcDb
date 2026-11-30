@@ -1457,12 +1457,13 @@ public sealed unsafe partial class BoundExpression : IDisposable
     }
 
     /// <summary>
-    /// A Decimal field as VT_DECIMAL, as the DAO read path projects it (R-ORACLE-1 OR-WIRE; W-04/private-codecs): a value
-    /// beyond the DECIMAL's 96 bits or scale 28, or a column of precision above 28 (whose DAO read fails 3000, T-INT-34),
-    /// gives Empty, which the load names.
+    /// A Decimal field as VT_DECIMAL (r-ORACLE-1 OR-WIRE; W-04/private-codecs; r-ado-1b/param-decimal-scale #29;
+    /// r-dec-read/accdb-daofield-sql-literal #73/#116): precision-38 columns evaluate as VT_DECIMAL in expressions
+    /// whenever the value fits Automation DECIMAL's 96 bits and scale 28 (SelectCursor.Read keeps bare DAO reads at
+    /// NotModelled.FieldType -> 3000; values outside 96-bit/scale-28 give Empty, which the load names).
     /// </summary>
     private static NativeVariant Decimal(NativeDecimal value, ColumnDescriptor column) =>
-        !value.FitsAutomation || (column.CalculatedResultType is null && column.NumericPrecision > 28)
+        !value.FitsAutomation
             ? default
             : OwnedVariant.DecimalCell(new DecimalValue(value.Scale, value.Negative, value.High32, value.Low64));
 
@@ -1760,7 +1761,8 @@ public sealed unsafe partial class BoundExpression : IDisposable
 
         private Bound IsNull(SyntaxNode operand, bool negated, int site, int at)
         {
-            Bound value = Bind(operand, at);
+            // r-q-fmt-sort/binary-bytes-accdb #100: bare Binary / LongBinary columns admit IS NULL / IS NOT NULL.
+            Bound value = Bind(operand, at, allowBinary: true);
             Program.Add(new Instruction(Op.Unary, 0, Descriptor(ScalarOperation.IsNull, site, 1, value.Contract, default)));
             if (negated)
             {

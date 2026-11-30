@@ -124,8 +124,7 @@ public sealed unsafe class BinaryProjectionTests
     [InlineData("IsNull(FBin)")]
     [InlineData("FBin = FOle")]
     [InlineData("FBin = Null")]
-    [InlineData("FBin Is Null")]
-    [InlineData("FOle Is Not Null")]
+    [InlineData("FBin & 'x' Is Null")]
     [InlineData("-FBin")]
     [InlineData("Not FOle")]
     [InlineData("FBin Like '*'")]
@@ -142,6 +141,61 @@ public sealed unsafe class BinaryProjectionTests
             using BoundExpression? expr = BoundExpression.Bind(syntax.Root!, schema, ctx, allowBareBinary: true, out ExpressionFailure? failure);
             Assert.Null(expr);
             Assert.Equal("NotModelled.FieldType", failure?.NotModelled);
+        }
+    }
+
+    [Fact]
+    public void Binary_and_ole_is_null_evaluates_without_allowBareBinary_matching_binary_bytes_accdb()
+    {
+        // evidence/r-q-fmt-sort/binary-bytes-accdb call 100: B IS NULL / L IS NULL on Binary / LongBinary columns.
+        (TableDefinition table, RowReader reader, ExpressionContext ctx) = OpenWireTable();
+        using (reader)
+        {
+            var schema = new ExpressionSchema(table);
+            using ExpressionSyntax idSyn = ExpressionSyntax.Parse("ID");
+            using ExpressionSyntax binIsNullSyn = ExpressionSyntax.Parse("FBin Is Null");
+            using ExpressionSyntax binNotNullSyn = ExpressionSyntax.Parse("FBin Is Not Null");
+            using ExpressionSyntax oleIsNullSyn = ExpressionSyntax.Parse("FOle Is Null");
+            using ExpressionSyntax oleNotNullSyn = ExpressionSyntax.Parse("FOle Is Not Null");
+            using BoundExpression idExpr = BoundExpression.Bind(idSyn.Root!, schema, ctx, out _)!;
+            using BoundExpression binIsNull = BoundExpression.Bind(binIsNullSyn.Root!, schema, ctx, out ExpressionFailure? bf1)!;
+            using BoundExpression binNotNull = BoundExpression.Bind(binNotNullSyn.Root!, schema, ctx, out ExpressionFailure? bf2)!;
+            using BoundExpression oleIsNull = BoundExpression.Bind(oleIsNullSyn.Root!, schema, ctx, out ExpressionFailure? of1)!;
+            using BoundExpression oleNotNull = BoundExpression.Bind(oleNotNullSyn.Root!, schema, ctx, out ExpressionFailure? of2)!;
+            Assert.Null(bf1);
+            Assert.Null(bf2);
+            Assert.Null(of1);
+            Assert.Null(of2);
+
+            var row = new SingleRow(reader);
+            var binResults = new Dictionary<int, (short IsNull, short IsNotNull)>();
+            var oleResults = new Dictionary<int, (short IsNull, short IsNotNull)>();
+            for (RowId? root = reader.Scan.Next(null); root is not null; root = reader.Scan.Next(root))
+            {
+                reader.Position(root);
+                Assert.True(idExpr.Evaluate(row));
+                int id = (int)idExpr.Value.Int64;
+                Assert.True(binIsNull.Evaluate(row));
+                Assert.True(binNotNull.Evaluate(row));
+                Assert.True(oleIsNull.Evaluate(row));
+                Assert.True(oleNotNull.Evaluate(row));
+                Assert.Equal((ushort)VarType.I2, binIsNull.Value.Vt);
+                Assert.Equal((ushort)VarType.I2, oleIsNull.Value.Vt);
+                if (id is >= 1000 and <= 1007)
+                {
+                    binResults[id] = ((short)binIsNull.Value.Int64, (short)binNotNull.Value.Int64);
+                }
+                else if (id is >= 1100 and <= 1105)
+                {
+                    oleResults[id] = ((short)oleIsNull.Value.Int64, (short)oleNotNull.Value.Int64);
+                }
+            }
+
+            Assert.Equal((-1, 0), binResults[1000]);
+            Assert.Equal((-1, 0), binResults[1004]);
+            Assert.Equal((0, -1), binResults[1001]);
+            Assert.Equal((-1, 0), oleResults[1100]);
+            Assert.Equal((0, -1), oleResults[1101]);
         }
     }
 

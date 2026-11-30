@@ -4714,13 +4714,25 @@ public sealed class BoundSelect : IDisposable
                 }
                 output.Item = orderExpr.Text(syntax.Source);
                 _scope.TreatAliasesAsParameters = true;
+                bool[] savedKeyRefs = [.. bound.KeyReferenced];
                 SqlFailure? of = Program(orderExpr, output, out BoundExpression? key);
                 _scope.TreatAliasesAsParameters = false;
                 if (of is not null)
                 {
                     return of;
                 }
-                bool memoPrefix = key!.BareSlot is int s && s < keys.Count && bound.KeyMemoPrefix[s];
+                bool bareGroupKey = key!.BareSlot is int s && s < keys.Count;
+                if (bareGroupKey)
+                {
+                    // Bare GROUP BY keys in ORDER BY (controls-accdb #152/#160, v128-corpus-accdb #188/#196) sort by
+                    // collation key without projecting/observing a representative spelling; non-bare expressions over a
+                    // group key (e.g. ORDER BY AscW(K)) still read the slot's representative text and stay marked.
+                    for (int ri = 0; ri < savedKeyRefs.Length; ri++)
+                    {
+                        bound.KeyReferenced[ri] = savedKeyRefs[ri];
+                    }
+                }
+                bool memoPrefix = bareGroupKey && bound.KeyMemoPrefix[key!.BareSlot!.Value];
                 SyntaxNode orderRoot = orderExpr.Syntax.Root!;
                 if (!memoPrefix && Walk(orderRoot).Any(n => output.KeyColumn(n)?.TypeCode == NativeTypes.Memo || output.Aggregate(n)?.FieldType == 12))
                 {

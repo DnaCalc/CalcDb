@@ -553,6 +553,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     /// </summary>
     public bool Read(int column, out NativeVariant value, out SqlFailure? failure) => Read(column, out value, out failure, false, out _);
 
+    private static bool IsBarePrecision38DecimalRead(ResultColumn col, in NativeVariant value) =>
+        col.Origin is ColumnOrigin.BaseColumn or ColumnOrigin.GroupKey
+        && col.SourceColumn is { Column: { TypeCode: NativeTypes.Numeric, CalculatedResultType: null, NumericPrecision: > 28 } }
+        && value.Vt != (ushort)VarType.Null;
+
     /// <summary>
     /// A read that, with <paramref name="anyOrder"/>, gives the value even where the row's position in its run is not
     /// identified and says so in <paramref name="unordered"/> (a union arm's rows, whose order a distinct UNION does not keep).
@@ -606,6 +611,17 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         {
             ExpressionFailure f = program.LastFailure!;
             failure = SqlFailure.Of(f, SqlPhase.Read, _plan.Source, 0, _plan.Source.Length);
+            return false;
+        }
+        if (IsBarePrecision38DecimalRead(col, program.Value))
+        {
+            // r-dec-read/accdb-daofield-sql-literal #73/#74/#116 & r-ado-1b/param-decimal-scale #29:
+            // Precision-38 Decimal values evaluate in SQL expressions (WHERE N = ?, CStr(N), CDbl(N)) and ADO
+            // reads, while non-Null bare DAO Field.Value / Collect reads fail 3000 via SelectRecordset.cs:5699.
+            failure = SqlFailure.Open(
+                SqlPhase.Read,
+                "NotModelled.FieldType",
+                $"reading bare Decimal column '{col.SourceColumn!.Column.Name}' of precision {col.SourceColumn.Column.NumericPrecision} > 28");
             return false;
         }
         if (col.Origin == ColumnOrigin.Expression)
@@ -1562,6 +1578,15 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             if (!col.Program.Evaluate(this))
             {
                 failure = SqlFailure.Of(col.Program.LastFailure!, phase, plan.Source, 0, plan.Source.Length);
+                return false;
+            }
+            if (IsBarePrecision38DecimalRead(col, col.Program.Value))
+            {
+                // Keep non-Null bare Precision-38 reads at NotModelled.FieldType across DISTINCT/GROUP BY/subqueries/Ambiguous too.
+                failure = SqlFailure.Open(
+                    phase,
+                    "NotModelled.FieldType",
+                    $"reading bare Decimal column '{col.SourceColumn!.Column.Name}' of precision {col.SourceColumn.Column.NumericPrecision} > 28");
                 return false;
             }
             if (col.Origin == ColumnOrigin.Expression)
@@ -4076,7 +4101,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             UnrecordedUpperLength,
         }
 
-        private const int RecordedJoinCollisionMaxEncodedBytes = 606; // 200 x U+FB03 + 'x'/'y' (collide-expansion-ffi-ligature IDs 3, 4)
+        private const int RecordedJoinCollisionMatchMaxEncodedBytes = 604; // <= 200 x U+FB03 + 'x'/'y' (collide-expansion-ffi-ligature IDs 3, 4; ffi-cutoff IDs 1, 2)
+        private const int RecordedJoinCollisionCeaseMaxEncodedBytes = 610; // >= 202 x U+FB03 + 'x'/'y' (ffi-join-collision-cutoff-accdb IDs 5..18; L254 766 B)
 
         private RowTest TestTwoTableJoinCondition(JoinNode join, TwoTableJoin two, out SqlFailure? failure)
         {
@@ -4097,7 +4123,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         failure = SqlFailure.Open(
                             SqlPhase.Open,
                             "NotModelled.IndexedJoinCollisionUpperLength",
-                            "indexed Text join equality over colliding >606-byte encoded keys has no decided rule (200 vs 254 U+FB03 in r-q2-fmt-sort/collide-expansion-ffi-ligature q98)");
+                            "indexed Text join equality over colliding 605..609-byte encoded keys has no decided rule (qualified.md R-SORT-3 r-q55-cat-pct Open: (1,3) without CRC inversion vs inverted (1,4)/(2,3)/(2,4))");
                         return RowTest.Failed;
                 }
             }
@@ -4105,12 +4131,16 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         }
 
         /// <summary>
-        /// R-SORT-3 Shortened-key collisions (qualified.md; <c>evidence/r-q2-fmt-sort/collide-*</c>):
-        /// on an indexed <c>INNER JOIN</c> equality <c>A.K = B.K</c> where both sides hold single-column ascending Text
-        /// indexes over the same database collation, pairs whose unshortened index keys both exceed 510 bytes and share
-        /// identical 508-byte <see cref="IndexKeys.RetainedPrefix"/> weights match up to the recorded 606-byte witness
-        /// (200 x U+FB03, <c>collide-expansion-ffi-ligature</c> IDs 3/4); longer colliding pairs (254 x U+FB03, 768 bytes,
-        /// which did not match in <c>q98</c>) stay named until the cutoff between 200 and 254 units is probed.
+        /// R-SORT-3 Shortened-key collisions (qualified.md; <c>evidence/r-q2-fmt-sort/collide-*</c>,
+        /// <c>evidence/r-q55-cat-pct/ffi-join-collision-cutoff-accdb</c>): on an indexed <c>INNER JOIN</c> equality
+        /// <c>A.K = B.K</c> where both sides hold single-column ascending Text indexes over the same database collation,
+        /// pairs whose unshortened index keys both exceed 510 bytes and share identical 508-byte
+        /// <see cref="IndexKeys.RetainedPrefix"/> weights cease colliding once <c>max &gt;= 610</c>
+        /// (<c>202..250 x U+FB03</c> IDs 5..18 in <c>ffi-join-collision-cutoff-accdb</c> call 101 and <c>254 x U+FB03</c>
+        /// at 766 B in <c>r-q2-fmt-sort/collide-expansion-ffi-ligature</c> q98), false-match up to 604 bytes when the
+        /// CRC16 trailer ties or inverts value order (<c>200 x U+FB03</c>, <c>254 x 'æ'/'ß'</c>), and keep the
+        /// 605..609-byte band (<c>201 x U+FB03</c>, where call 101 matched <c>(1,3)</c> without CRC inversion while
+        /// omitting inverted <c>(1,4)/(2,3)/(2,4)</c>) refused as <c>NotModelled.IndexedJoinCollisionUpperLength</c>.
         /// </summary>
         private IndexedJoinCollisionKind ClassifyIndexedTextPrefixJoinCollision(TwoTableJoin two)
         {
@@ -4159,6 +4189,15 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     // (e.g. 254*'ß'+x/y CRC 3BFA/31FA in r-q2-fmt-sort/collide-bracket-sharp-s-accdb,
                     // 254*'æ'+x/y CRC 3B66/3166 in collide-expansion-ae-ligature, 200*'ﬃ'+x/y in collide-expansion-ffi-ligature),
                     // not when the trailer preserves the value order (254*'漢'+x/y CRC 344E < 3E4E in r-q-fmt-sort/len-series-han-accdb q747 EOF=-1).
+                    int maxLen = Math.Max(leftLen, rightLen);
+                    if (maxLen >= RecordedJoinCollisionCeaseMaxEncodedBytes)
+                    {
+                        return IndexedJoinCollisionKind.None;
+                    }
+                    if (maxLen > RecordedJoinCollisionMatchMaxEncodedBytes)
+                    {
+                        return IndexedJoinCollisionKind.UnrecordedUpperLength;
+                    }
                     int finishedLeftLen = IndexKeys.FinishComposite(leftBuf, leftLen);
                     int finishedRightLen = IndexKeys.FinishComposite(rightBuf, rightLen);
                     int keyOrder = Math.Sign(IndexKeys.Compare(leftBuf[..finishedLeftLen], rightBuf[..finishedRightLen]));
@@ -4167,9 +4206,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     {
                         return IndexedJoinCollisionKind.None;
                     }
-                    return Math.Max(leftLen, rightLen) <= RecordedJoinCollisionMaxEncodedBytes
-                        ? IndexedJoinCollisionKind.Match
-                        : IndexedJoinCollisionKind.UnrecordedUpperLength;
+                    return IndexedJoinCollisionKind.Match;
                 }
                 return IndexedJoinCollisionKind.None;
             }
@@ -4582,7 +4619,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     {
                         kept.Insert(lo, r);
                     }
-                    else if (!SameTuple(values, start, kept[(lo + hi) / 2] * n, n, observableColumns))
+                    else if (!SameTupleOrAdmittedSpelling(values, start, kept[(lo + hi) / 2] * n, n, observableColumns, plan.ColumnList))
                     {
                         failure = Spelling();
                         return null;
@@ -4597,12 +4634,53 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         }
 
         /// <summary>
-        /// qualified.md SQL-EQ: the spelling a group or DISTINCT row of differently spelled equal texts shows was the first
-        /// row's in one record and not in an earlier one ("æ" against "ae", r-sql-1/eq-distinct-text): not identified.
+        /// qualified.md SQL-EQ / r-q55-cat-pct: <c>SELECT DISTINCT</c> and <c>GROUP BY</c> keep the first row's spelling
+        /// in scan order for non-Memo <c>Text</c> values differing only in ASCII casing
+        /// (<c>evidence/r-q55-cat-pct/distinct-groupby-casing-rep-spelling</c>); other differing spellings (such as
+        /// <c>"æ"</c> vs <c>"ae"</c> in <c>r-sql-1/eq-distinct-text</c>, or Memo in <c>r-sort-3b/memo-equality-sql</c>)
+        /// stay named.
         /// </summary>
         private static SqlFailure Spelling() => SqlFailure.Open(SqlPhase.Open, "NotModelled.RepresentativeSpelling", "equal values spelled differently in one group or DISTINCT row");
 
-        private static bool SameTuple(List<NativeVariant> values, int a, int b, int n, bool[]? observable = null)
+        private static bool SameOrAdmittedSpelling(in NativeVariant a, in NativeVariant b, bool isMemo) =>
+            Same(a, b)
+            || (!isMemo
+                && a.Vt == (ushort)VarType.Bstr
+                && b.Vt == (ushort)VarType.Bstr
+                && EqualsAsciiIgnoreCase(Bstrs.Chars(a.Pointer), Bstrs.Chars(b.Pointer)));
+
+        private static bool EqualsAsciiIgnoreCase(ReadOnlySpan<char> a, ReadOnlySpan<char> b)
+        {
+            if (a.Length != b.Length)
+            {
+                return false;
+            }
+            for (int i = 0; i < a.Length; i++)
+            {
+                char ca = a[i], cb = b[i];
+                if (ca != cb && ToAsciiLower(ca) != ToAsciiLower(cb))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static char ToAsciiLower(char c) => (uint)(c - 'A') <= ('Z' - 'A') ? (char)(c | 0x20) : c;
+
+        private static bool SameTuple(List<NativeVariant> values, int a, int b, int n)
+        {
+            for (int j = 0; j < n; j++)
+            {
+                if (!Same(values[a + j], values[b + j]))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static bool SameTupleOrAdmittedSpelling(List<NativeVariant> values, int a, int b, int n, bool[]? observable, IReadOnlyList<ResultColumn> columns)
         {
             for (int j = 0; j < n; j++)
             {
@@ -4610,7 +4688,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 {
                     continue;
                 }
-                if (!Same(values[a + j], values[b + j]))
+                bool isMemo = columns[j].FieldType == 12 || columns[j].SourceColumn?.Column.TypeCode == NativeTypes.Memo;
+                if (!SameOrAdmittedSpelling(values[a + j], values[b + j], isMemo))
                 {
                     return false;
                 }
@@ -4770,7 +4849,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             group = sorted[mid];
                             for (int k = 0; k < keys; k++)
                             {
-                                if (plan.KeyReferenced[k] && !Same(probe[k], _slots[(group * _slotWidth) + k]))
+                                bool isMemo = plan.KeyMemoPrefix[k] || plan.Keys[k].BareField?.Column.TypeCode == NativeTypes.Memo;
+                                if (plan.KeyReferenced[k] && !SameOrAdmittedSpelling(probe[k], _slots[(group * _slotWidth) + k], isMemo))
                                 {
                                     ClearProbe(probe, keys);
                                     failure = Spelling();
