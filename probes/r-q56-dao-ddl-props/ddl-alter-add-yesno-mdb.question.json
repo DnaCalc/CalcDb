@@ -1,0 +1,105 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q56-dao-ddl-props/ddl-alter-add-yesno-mdb",
+  "bookRefs": [
+    "R-CAT-1",
+    "R-FMT-2",
+    "R-SQL-2",
+    "II-04",
+    "II-06"
+  ],
+  "description": "Jet 4 MDB: ALTER TABLE ADD COLUMN YB YESNO on empty T0, 1-row populated T1, and 8-column populated M8 (null-mask 8-bit boundary, plus second YESNO YB2), keeping all page bytes before, after each ALTER TABLE, and after Close, plus reading Field metadata, rows, and inserting True.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "main",
+      "fileName": "r-cat-1-mdb-empty.mdb",
+      "sha256": "99da59149c57559b5658a9a08625236a936808d2be0ead100da977bd3716bdb4",
+      "length": 77824,
+      "provenance": "r-cat-1.create-mdb-empty.cfd08f7225.a1 qk1-cfd08f72252d515b07316a6bd39ffcd763b2a381963ec089596450dc48b1dec3 output:r-cat-1-mdb-empty.mdb"
+    }
+  ],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg0", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg0", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg0"},
+
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db0"},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE T0 (ID LONG CONSTRAINT PK_T0 PRIMARY KEY, A LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE T1 (ID LONG CONSTRAINT PK_T1 PRIMARY KEY, A LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T1 VALUES (1, 10)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE M8 (ID LONG CONSTRAINT PK_M8 PRIMARY KEY, C1 LONG, C2 LONG, C3 LONG, C4 LONG, C5 LONG, C6 LONG, C7 LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO M8 VALUES (1, 10, 20, 30, 40, 50, 60, 70)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db0"},
+
+    {"op": "observeFiles", "label": "after-setup", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg1", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg1", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg1"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db"},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE T0 ADD COLUMN YB YESNO"}, {"type": "i4", "value": 128}]},
+    {"op": "observeFiles", "label": "after-alter-t0", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg2", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg2", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg2"},
+
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE T1 ADD COLUMN YB YESNO"}, {"type": "i4", "value": 128}]},
+    {"op": "observeFiles", "label": "after-alter-t1", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg3", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg3", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg3"},
+
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE M8 ADD COLUMN YB YESNO"}, {"type": "i4", "value": 128}]},
+    {"op": "observeFiles", "label": "after-alter-m8", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg4", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg4", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg4"},
+
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE M8 ADD COLUMN YB2 YESNO"}, {"type": "i4", "value": 128}]},
+    {"op": "observeFiles", "label": "after-alter-m8-yb2", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg5", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg5", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg5"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, A, YB FROM T1"}, {"type": "i4", "value": 4}], "bind": "r1"},
+    {"op": "invoke", "target": "r1", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "f1"},
+    {"op": "invoke", "target": "f1", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "YB"}], "bind": "yb1"},
+    {"op": "invoke", "target": "yb1", "member": "Type", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "yb1", "member": "Attributes", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "yb1", "member": "Value", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "yb1"}, {"op": "release", "target": "f1"},
+    {"op": "invoke", "target": "r1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "r1"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, C7, YB, YB2 FROM M8"}, {"type": "i4", "value": 4}], "bind": "r2"},
+    {"op": "invoke", "target": "r2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "f2"},
+    {"op": "invoke", "target": "f2", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "YB"}], "bind": "yb2"},
+    {"op": "invoke", "target": "yb2", "member": "Value", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "yb2"},
+    {"op": "invoke", "target": "f2", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "YB2"}], "bind": "yb2b"},
+    {"op": "invoke", "target": "yb2b", "member": "Value", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "yb2b"}, {"op": "release", "target": "f2"},
+    {"op": "invoke", "target": "r2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "r2"},
+
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T1 (ID, A, YB) VALUES (2, 20, True)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db"},
+    {"op": "release", "target": "eng"},
+    {"op": "observeFiles", "label": "after-close", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg6", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg6", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg6"}
+  ]
+}

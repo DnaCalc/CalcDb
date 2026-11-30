@@ -1,0 +1,105 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q56-dao-ddl-props/prop-db-chained-lvprop-accdb",
+  "bookRefs": [
+    "R-CAT-1",
+    "CAT-P",
+    "R-DAO-1",
+    "DAO-PROP",
+    "II-06",
+    "II-12"
+  ],
+  "description": "ACCDB: mutating user properties on Database (MSysDb) in r-cat-1-accdb-properties.accdb when MSysObjects.LvProp is a chained LVAL (Append PExtra, edit PText longer, shrink PMemo to 'short' while chained, shrink PMemoUnicode to 'tiny' to demote chained -> SingleRow LVAL, and Delete PText), keeping full page bytes before and after each mutation and Close.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "main",
+      "fileName": "r-cat-1-accdb-properties.accdb",
+      "sha256": "5c245d5304016b35aba3d8b3bc5e3eb7876668656b2b9e3fba3b769c76e90186",
+      "length": 303104,
+      "provenance": "r-cat-1.create-accdb-properties.42f4607b08.a1 qk1-42f4607b08c4842e1daf537966740764f083cf65386d11019316499f3724cbb5 output:r-cat-1-accdb-properties.accdb"
+    }
+  ],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg0", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg0", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg0"},
+
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db"},
+    {"op": "invoke", "target": "db", "member": "Properties", "kind": "propertyGet", "args": [], "bind": "prs"},
+
+    {"op": "invoke", "target": "db", "member": "CreateProperty", "kind": "method", "args": [{"type": "bstr", "text": "PExtra"}, {"type": "i4", "value": 4}, {"type": "i4", "value": 42}], "bind": "pe"},
+    {"op": "invoke", "target": "prs", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "pe"}]},
+    {"op": "release", "target": "pe"},
+    {"op": "observeFiles", "label": "after-append-chained", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg1", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg1", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg1"},
+
+    {"op": "invoke", "target": "prs", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "PText"}], "bind": "pt"},
+    {"op": "invoke", "target": "pt", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstr", "text": "a longer text value than before"}]},
+    {"op": "release", "target": "pt"},
+    {"op": "observeFiles", "label": "after-edit-ptext-chained", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg2", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg2", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg2"},
+
+    {"op": "invoke", "target": "prs", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "PMemo"}], "bind": "pm"},
+    {"op": "invoke", "target": "pm", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstr", "text": "short"}]},
+    {"op": "release", "target": "pm"},
+    {"op": "observeFiles", "label": "after-shrink-pmemo-still-chained", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg3", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg3", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg3"},
+
+    {"op": "invoke", "target": "prs", "member": "Delete", "kind": "method", "args": [{"type": "bstr", "text": "PText"}]},
+    {"op": "observeFiles", "label": "after-delete-ptext-chained", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg4", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg4", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg4"},
+
+    {"op": "invoke", "target": "prs", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "PMemoUnicode"}], "bind": "pmu"},
+    {"op": "invoke", "target": "pmu", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstr", "text": "tiny"}]},
+    {"op": "release", "target": "pmu"},
+    {"op": "release", "target": "prs"},
+    {"op": "observeFiles", "label": "after-shrink-to-singlerow", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg5", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg5", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg5"},
+
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db"},
+    {"op": "observeFiles", "label": "after-close", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg6", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg6", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg6"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "db2"},
+    {"op": "invoke", "target": "db2", "member": "Properties", "kind": "propertyGet", "args": [], "bind": "prs2"},
+    {"op": "invoke", "target": "prs2", "member": "Count", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "prs2", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "PExtra"}], "bind": "pe2"},
+    {"op": "invoke", "target": "pe2", "member": "Value", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "pe2"},
+    {"op": "invoke", "target": "prs2", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "PMemo"}], "bind": "pm2"},
+    {"op": "invoke", "target": "pm2", "member": "Value", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "pm2"},
+    {"op": "invoke", "target": "prs2", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "PMemoUnicode"}], "bind": "pmu2"},
+    {"op": "invoke", "target": "pmu2", "member": "Value", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "pmu2"},
+    {"op": "release", "target": "prs2"},
+    {"op": "invoke", "target": "db2", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db2"},
+    {"op": "release", "target": "eng"}
+  ]
+}

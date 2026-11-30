@@ -1,0 +1,97 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q56-dao-ddl-props/rename-qd-bytes-accdb",
+  "bookRefs": [
+    "R-CAT-1",
+    "R-DAO-1",
+    "R-PRESERVE-1",
+    "II-06",
+    "W-07"
+  ],
+  "description": "ACCDB: DAO QueryDef.Name put byte deltas in MSysObjects and its Name/SQL indexes (QBase -> QBase2, duplicate rename refusal QBase2 -> QNest, shorter rename QBase2 -> Q2, and dependent QNest.SQL/readback), keeping full page bytes before and after each put and Close.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "main",
+      "fileName": "r-cat-1b-base.accdb",
+      "sha256": "c875186a30d15756bfd03332da860ad60a9f6e14c470d0cf585e5617d8ae08a3",
+      "length": 221184,
+      "provenance": "r-cat-1b.create-base.a1bfa3fb28.a1 qk1-a1bfa3fb28c46982675dd3b0f6fee66e4f6b4ad4062147bf84f2b7bf04e7cbf1 output:r-cat-1b-base.accdb"
+    }
+  ],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg0", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg0", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg0"},
+
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db0"},
+    {"op": "invoke", "target": "db0", "member": "CreateQueryDef", "kind": "method", "args": [{"type": "bstr", "text": "QBase"}, {"type": "bstr", "text": "SELECT ID, B FROM T;"}], "bind": "qb0"},
+    {"op": "release", "target": "qb0"},
+    {"op": "invoke", "target": "db0", "member": "CreateQueryDef", "kind": "method", "args": [{"type": "bstr", "text": "QNest"}, {"type": "bstr", "text": "SELECT B FROM QBase;"}], "bind": "qn0"},
+    {"op": "release", "target": "qn0"},
+    {"op": "invoke", "target": "db0", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db0"},
+
+    {"op": "observeFiles", "label": "after-setup", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg1", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg1", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg1"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db"},
+    {"op": "invoke", "target": "db", "member": "QueryDefs", "kind": "propertyGet", "args": [], "bind": "qds"},
+    {"op": "invoke", "target": "qds", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "QBase"}], "bind": "qb"},
+    {"op": "invoke", "target": "qds", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "QNest"}], "bind": "qn"},
+
+    {"op": "invoke", "target": "qb", "member": "Name", "kind": "propertyPut", "args": [{"type": "bstr", "text": "QBase2"}]},
+    {"op": "invoke", "target": "qb", "member": "Name", "kind": "propertyGet", "args": []},
+    {"op": "observeFiles", "label": "after-rename-longer", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg2", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg2", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg2"},
+
+    {"op": "invoke", "target": "qb", "member": "Name", "kind": "propertyPut", "args": [{"type": "bstr", "text": "Q2"}]},
+    {"op": "invoke", "target": "qb", "member": "Name", "kind": "propertyGet", "args": []},
+    {"op": "observeFiles", "label": "after-rename-shorter", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg4", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg4", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg4"},
+
+    {"op": "invoke", "target": "qn", "member": "SQL", "kind": "propertyGet", "args": []},
+    {"op": "forEachItem", "target": "qds", "bind": "qi", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "qi", "member": "Name", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "qn"},
+    {"op": "release", "target": "qb"},
+    {"op": "release", "target": "qds"},
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db"},
+    {"op": "observeFiles", "label": "after-close", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg5", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg5", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg5"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "db2"},
+    {"op": "invoke", "target": "db2", "member": "QueryDefs", "kind": "propertyGet", "args": [], "bind": "qds2"},
+    {"op": "forEachItem", "target": "qds2", "bind": "qi2", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "qi2", "member": "Name", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "invoke", "target": "qds2", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "QNest"}], "bind": "qn2"},
+    {"op": "invoke", "target": "qn2", "member": "SQL", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "qn2"},
+    {"op": "release", "target": "qds2"},
+    {"op": "invoke", "target": "db2", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db2"},
+    {"op": "release", "target": "eng"}
+  ]
+}

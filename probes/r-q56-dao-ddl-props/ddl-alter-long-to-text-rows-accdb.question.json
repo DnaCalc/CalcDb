@@ -1,0 +1,106 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q56-dao-ddl-props/ddl-alter-long-to-text-rows-accdb",
+  "bookRefs": [
+    "R-CAT-1",
+    "R-FMT-2",
+    "R-SQL-2",
+    "II-04",
+    "II-06"
+  ],
+  "description": "ACCDB: SQL ALTER TABLE ALTER COLUMN B TEXT(10) from Long (0x04) on a populated 4-row table without LvProp (T1) and a populated 4-row table with existing MSysObjects.LvProp (T2, via NOT NULL on C), keeping full page bytes before and after each ALTER TABLE and Close, plus reading Field metadata and rewritten rows.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "main",
+      "fileName": "r-cat-1-accdb-empty.accdb",
+      "sha256": "ea467b4c6d6472bc6819b0ddbe535612db76cc9d6bf2bf581d08f149c3765df8",
+      "length": 172032,
+      "provenance": "r-cat-1.create-accdb-empty.b0170e8e97.a1 qk1-b0170e8e97f4a900a587bc7248e12dc62914f621847a55144e7f596e8a500961 output:r-cat-1-accdb-empty.accdb"
+    }
+  ],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg0", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg0", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg0"},
+
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db0"},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE T1 (ID LONG CONSTRAINT PK_T1 PRIMARY KEY, B LONG, S TEXT(10))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T1 VALUES (1, 10, 'a')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T1 VALUES (2, -5, 'b')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T1 VALUES (3, Null, 'c')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T1 VALUES (4, 123456, Null)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE T2 (ID LONG CONSTRAINT PK_T2 PRIMARY KEY, B LONG, C TEXT(10) NOT NULL)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T2 VALUES (1, 10, 'x')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T2 VALUES (2, -5, 'y')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T2 VALUES (3, Null, 'z')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T2 VALUES (4, 42, 'w')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db0"},
+
+    {"op": "observeFiles", "label": "after-setup", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg1", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg1", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg1"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db"},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE T1 ALTER COLUMN B TEXT(10)"}, {"type": "i4", "value": 128}]},
+    {"op": "observeFiles", "label": "after-alter-t1", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg2", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg2", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg2"},
+
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE T2 ALTER COLUMN B TEXT(10)"}, {"type": "i4", "value": 128}]},
+    {"op": "observeFiles", "label": "after-alter-t2", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg3", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg3", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg3"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, B, S FROM T1 ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "r1"},
+    {"op": "invoke", "target": "r1", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "r1f"},
+    {"op": "invoke", "target": "r1f", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "B"}], "bind": "r1b"},
+    {"op": "invoke", "target": "r1b", "member": "Type", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "r1b", "member": "Size", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "r1b"}, {"op": "release", "target": "r1f"},
+    {"op": "loopUntil", "target": "r1", "member": "EOF", "maxIterations": 8, "body": [
+      {"op": "invoke", "target": "r1", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "flds"},
+      {"op": "forEachItem", "target": "flds", "bind": "f", "maxItems": 4, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "flds"},
+      {"op": "invoke", "target": "r1", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "r1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "r1"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, B, C FROM T2 ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "r2"},
+    {"op": "loopUntil", "target": "r2", "member": "EOF", "maxIterations": 8, "body": [
+      {"op": "invoke", "target": "r2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "flds2"},
+      {"op": "forEachItem", "target": "flds2", "bind": "f2", "maxItems": 4, "body": [
+        {"op": "invoke", "target": "f2", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "flds2"},
+      {"op": "invoke", "target": "r2", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "r2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "r2"},
+
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db"},
+    {"op": "release", "target": "eng"},
+    {"op": "observeFiles", "label": "after-close", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg4", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg4", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg4"}
+  ]
+}

@@ -1,0 +1,111 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q56-dao-ddl-props/ddl-alter-add-dec28-ado-accdb",
+  "bookRefs": [
+    "R-CAT-1",
+    "R-FMT-2",
+    "R-SQL-2",
+    "II-04",
+    "II-06"
+  ],
+  "description": "ACCDB: ADO ALTER TABLE Fx ADD COLUMN Fm DECIMAL(28,0) and Fd DECIMAL(18,4) on a populated 3-row table (mirroring r-fix-fmt-sort/fmt2-fx-fixture), keeping all page bytes before and after each ADO ALTER TABLE, ADO Close, DAO UPDATE Fx SET Fm = 100, and DAO Close.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "main",
+      "fileName": "r-cat-1-accdb-empty.accdb",
+      "sha256": "ea467b4c6d6472bc6819b0ddbe535612db76cc9d6bf2bf581d08f149c3765df8",
+      "length": 172032,
+      "provenance": "r-cat-1.create-accdb-empty.b0170e8e97.a1 qk1-b0170e8e97f4a900a587bc7248e12dc62914f621847a55144e7f596e8a500961 output:r-cat-1-accdb-empty.accdb"
+    }
+  ],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg0", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg0", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg0"},
+
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db0"},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Fx (ID LONG CONSTRAINT PK_Fx PRIMARY KEY, Fl LONG, Vt TEXT(30))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Fx VALUES (1, 10, 'one')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Fx VALUES (2, Null, Null)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Fx VALUES (3, 30, 'three')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db0"},
+
+    {"op": "observeFiles", "label": "after-setup", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg1", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg1", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg1"},
+
+    {"op": "create", "progId": "ADODB.Connection", "bind": "cn"},
+    {"op": "observeModules", "label": "after-cn-create"},
+    {"op": "invoke", "target": "cn", "member": "Provider", "kind": "propertyPut", "args": [{"type": "bstr", "text": "Microsoft.ACE.OLEDB.12.0"}]},
+    {"op": "invoke", "target": "cn", "member": "Mode", "kind": "propertyPut", "args": [{"type": "i4", "value": 3}]},
+    {"op": "invoke", "target": "cn", "member": "Open", "kind": "method", "args": [{"type": "inputPath", "role": "main"}]},
+
+    {"op": "invoke", "target": "cn", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE Fx ADD COLUMN Fm DECIMAL(28,0)"}]},
+    {"op": "observeFiles", "label": "after-ado-alter-dec28", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg2", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg2", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg2"},
+
+    {"op": "invoke", "target": "cn", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE Fx ADD COLUMN Fd DECIMAL(18,4)"}]},
+    {"op": "observeFiles", "label": "after-ado-alter-dec18", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg3", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg3", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg3"},
+
+    {"op": "invoke", "target": "cn", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "cn"},
+    {"op": "observeFiles", "label": "after-ado-close", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg4", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg4", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg4"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db"},
+    {"op": "invoke", "target": "db", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "tdfs"},
+    {"op": "invoke", "target": "tdfs", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Fx"}], "bind": "tdf"},
+    {"op": "invoke", "target": "tdf", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "flds"},
+    {"op": "invoke", "target": "flds", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Fm"}], "bind": "fm"},
+    {"op": "invoke", "target": "fm", "member": "Type", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "fm", "member": "Size", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "fm", "member": "Precision", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "fm", "member": "Scale", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "fm"},
+    {"op": "release", "target": "flds"},
+    {"op": "release", "target": "tdf"},
+    {"op": "release", "target": "tdfs"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, Fm, Fd FROM Fx ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "rs"},
+    {"op": "loopUntil", "target": "rs", "member": "EOF", "maxIterations": 8, "body": [
+      {"op": "invoke", "target": "rs", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "rf"},
+      {"op": "forEachItem", "target": "rf", "bind": "rfi", "maxItems": 4, "body": [
+        {"op": "invoke", "target": "rfi", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "rf"},
+      {"op": "invoke", "target": "rs", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "rs"},
+
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "UPDATE Fx SET Fm = 100 WHERE ID = 1"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db"},
+    {"op": "release", "target": "eng"},
+    {"op": "observeFiles", "label": "after-close", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg5", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg5", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg5"}
+  ]
+}

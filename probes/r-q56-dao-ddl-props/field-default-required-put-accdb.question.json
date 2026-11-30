@@ -1,0 +1,174 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q56-dao-ddl-props/field-default-required-put-accdb",
+  "bookRefs": [
+    "R-CAT-1",
+    "CAT-P",
+    "R-DAO-1",
+    "II-06",
+    "W-07",
+    "W-08"
+  ],
+  "description": "ACCDB: attached TableDef Field3.Required and Field3.DefaultValue puts on empty TE (Required=True/False, DefaultValue='42'/'', Text DefaultValue='abc'/'1 +' error 3320) and populated TP with existing Null row (Required=True, DefaultValue='100', INSERT omitting B), keeping full page bytes before and after every step and Close.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "main",
+      "fileName": "r-cat-1-accdb-empty.accdb",
+      "sha256": "ea467b4c6d6472bc6819b0ddbe535612db76cc9d6bf2bf581d08f149c3765df8",
+      "length": 172032,
+      "provenance": "r-cat-1.create-accdb-empty.b0170e8e97.a1 qk1-b0170e8e97f4a900a587bc7248e12dc62914f621847a55144e7f596e8a500961 output:r-cat-1-accdb-empty.accdb"
+    }
+  ],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg0", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg0", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg0"},
+
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db0"},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TE (ID LONG CONSTRAINT PK_TE PRIMARY KEY, B LONG, S TEXT(20))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TP (ID LONG CONSTRAINT PK_TP PRIMARY KEY, B LONG, S TEXT(20))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TP VALUES (1, Null, 'one')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TP VALUES (2, 5, 'two')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db0"},
+
+    {"op": "observeFiles", "label": "after-setup", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg1", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg1", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg1"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db"},
+    {"op": "invoke", "target": "db", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "tds"},
+    {"op": "invoke", "target": "tds", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "TE"}], "bind": "te"},
+    {"op": "invoke", "target": "te", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "tef"},
+    {"op": "invoke", "target": "tef", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "B"}], "bind": "teb"},
+    {"op": "invoke", "target": "tef", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "S"}], "bind": "tes"},
+
+    {"op": "invoke", "target": "teb", "member": "Required", "kind": "propertyPut", "args": [{"type": "bool", "value": true}]},
+    {"op": "invoke", "target": "teb", "member": "Required", "kind": "propertyGet", "args": []},
+    {"op": "observeFiles", "label": "after-te-req-true", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg2", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg2", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg2"},
+
+    {"op": "invoke", "target": "teb", "member": "Required", "kind": "propertyPut", "args": [{"type": "bool", "value": false}]},
+    {"op": "invoke", "target": "teb", "member": "Required", "kind": "propertyGet", "args": []},
+    {"op": "observeFiles", "label": "after-te-req-false", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg3", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg3", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg3"},
+
+    {"op": "invoke", "target": "teb", "member": "DefaultValue", "kind": "propertyPut", "args": [{"type": "bstr", "text": "42"}]},
+    {"op": "invoke", "target": "teb", "member": "DefaultValue", "kind": "propertyGet", "args": []},
+    {"op": "observeFiles", "label": "after-te-def-42", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg4", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg4", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg4"},
+
+    {"op": "invoke", "target": "teb", "member": "DefaultValue", "kind": "propertyPut", "args": [{"type": "bstr", "text": ""}]},
+    {"op": "invoke", "target": "teb", "member": "DefaultValue", "kind": "propertyGet", "args": []},
+    {"op": "observeFiles", "label": "after-te-def-empty", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg5", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg5", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg5"},
+
+    {"op": "invoke", "target": "tes", "member": "DefaultValue", "kind": "propertyPut", "args": [{"type": "bstr", "text": "abc"}]},
+    {"op": "invoke", "target": "tes", "member": "DefaultValue", "kind": "propertyGet", "args": []},
+    {"op": "observeFiles", "label": "after-te-s-def-abc", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg6", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg6", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg6"},
+
+    {"op": "release", "target": "tes"},
+    {"op": "release", "target": "teb"},
+    {"op": "release", "target": "tef"},
+    {"op": "release", "target": "te"},
+
+    {"op": "invoke", "target": "tds", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "TP"}], "bind": "tp"},
+    {"op": "invoke", "target": "tp", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "tpf"},
+    {"op": "invoke", "target": "tpf", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "B"}], "bind": "tpb"},
+
+    {"op": "invoke", "target": "tpb", "member": "Required", "kind": "propertyPut", "args": [{"type": "bool", "value": true}]},
+    {"op": "invoke", "target": "tpb", "member": "Required", "kind": "propertyGet", "args": []},
+    {"op": "observeFiles", "label": "after-tp-req-true", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg8", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg8", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg8"},
+
+    {"op": "invoke", "target": "tpb", "member": "DefaultValue", "kind": "propertyPut", "args": [{"type": "bstr", "text": "100"}]},
+    {"op": "invoke", "target": "tpb", "member": "DefaultValue", "kind": "propertyGet", "args": []},
+    {"op": "observeFiles", "label": "after-tp-def-100", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg9", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg9", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg9"},
+
+    {"op": "release", "target": "tpb"},
+    {"op": "release", "target": "tpf"},
+    {"op": "release", "target": "tp"},
+    {"op": "release", "target": "tds"},
+
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TP (ID, S) VALUES (3, 'three')"}, {"type": "i4", "value": 128}]},
+    {"op": "observeFiles", "label": "after-tp-insert", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg10", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg10", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg10"},
+
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db"},
+    {"op": "observeFiles", "label": "after-close", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg11", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg11", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg11"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "db2"},
+    {"op": "invoke", "target": "db2", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "tds2"},
+    {"op": "invoke", "target": "tds2", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "TE"}], "bind": "te2"},
+    {"op": "invoke", "target": "te2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "tef2"},
+    {"op": "invoke", "target": "tef2", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "B"}], "bind": "teb2"},
+    {"op": "invoke", "target": "teb2", "member": "Required", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "teb2", "member": "DefaultValue", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "tef2", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "S"}], "bind": "tes2"},
+    {"op": "invoke", "target": "tes2", "member": "DefaultValue", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "tes2"},
+    {"op": "release", "target": "teb2"},
+    {"op": "release", "target": "tef2"},
+    {"op": "release", "target": "te2"},
+
+    {"op": "invoke", "target": "tds2", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "TP"}], "bind": "tp2"},
+    {"op": "invoke", "target": "tp2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "tpf2"},
+    {"op": "invoke", "target": "tpf2", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "B"}], "bind": "tpb2"},
+    {"op": "invoke", "target": "tpb2", "member": "Required", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "tpb2", "member": "DefaultValue", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "tpb2"},
+    {"op": "release", "target": "tpf2"},
+    {"op": "release", "target": "tp2"},
+    {"op": "release", "target": "tds2"},
+
+    {"op": "invoke", "target": "db2", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, B, S FROM TP ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "rs"},
+    {"op": "loopUntil", "target": "rs", "member": "EOF", "maxIterations": 8, "body": [
+      {"op": "invoke", "target": "rs", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "flds"},
+      {"op": "forEachItem", "target": "flds", "bind": "f", "maxItems": 4, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "flds"},
+      {"op": "invoke", "target": "rs", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "rs"},
+    {"op": "invoke", "target": "db2", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db2"},
+    {"op": "release", "target": "eng"}
+  ]
+}
