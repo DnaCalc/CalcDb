@@ -58,6 +58,22 @@ public sealed class PhysicalChange(PageCache file, IReadOnlyList<PageEdit> edits
     public IReadOnlyList<uint> ConsumedReservedPages { get; init; } = [];
 
     /// <summary>
+    /// Previously retired chained <c>MSysObjects.LvProp</c> pages that this edit freed mid-session on page 1 after
+    /// allocating/reserving its own replacement pages, removing them from the pending Close release list
+    /// (<c>evidence/r-q56-dao-ddl-props/prop-db-chained-lvprop-accdb</c>).
+    /// </summary>
+    public IReadOnlyList<uint> ReleasedFromPendingClose { get; init; } = [];
+
+    /// <summary>
+    /// When true, replaces this session's deferred retired-chain page list with <see cref="NextPendingRetiredChainPages"/>
+    /// (freed on the next chained <c>MSysObjects.LvProp</c> edit or at <c>Database.Close</c>).
+    /// </summary>
+    public bool ReplacesPendingRetiredChain { get; init; }
+
+    /// <summary>Old chain pages retired by the current chained <c>MSysObjects.LvProp</c> mutation.</summary>
+    public IReadOnlyList<uint> NextPendingRetiredChainPages { get; init; } = [];
+
+    /// <summary>
     /// Global-map page numbers allocated by this change (from <see cref="PageAllocator"/>), so a rolled-back statement
     /// can reserve the 4-byte extent in Group 1, free its allocated bit(s) in Group 2, and return the unused extent at
     /// Close (<c>evidence/r-q29-stmt-rollback-counters/noan-dup-row2-newpage-live</c>, <c>noan-dup-twopages</c>).

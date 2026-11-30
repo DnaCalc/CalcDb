@@ -345,7 +345,7 @@ public sealed class DdlAlterAndDefaultReplayTests
         ExpectRefused("ALTER TABLE T ALTER COLUMN S LONG", "NotModelled.SchemaWriter"); // Text -> Long not recorded
         ExpectRefused("ALTER TABLE T ALTER COLUMN D LONG", "NotModelled.SchemaWriter"); // Double -> Long not recorded
         ExpectRefused("ALTER TABLE T ALTER COLUMN D TEXT(20)", "NotModelled.SchemaWriter"); // Double(2.5) fractional -> Text not recorded (F6)
-        ExpectRefused("ALTER TABLE T ALTER COLUMN V TEXT(20)", "NotModelled.SchemaWriter"); // ACCDB SQL Long -> Text not recorded (F7)
+        ExpectRefused("ALTER TABLE T ALTER COLUMN V TEXT(20)", "NotModelled.SchemaWriter", ActionErrorSource.Ado); // populated ACCDB ADO Long -> Text not recorded (r-q56 records SQL only)
         ExpectRefused("ALTER TABLE T ALTER COLUMN ID DOUBLE", "NotModelled.SchemaWriter"); // indexed column alter not recorded
         ExpectRefused("ALTER TABLE T ALTER COLUMN V DOUBLE NOT NULL", "NotModelled.DdlAlterTable"); // combined type + NOT NULL
         ExpectRefused("ALTER TABLE T ALTER COLUMN V LONG", "NotModelled.DdlAlterTable"); // no-op same type/size

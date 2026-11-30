@@ -149,11 +149,15 @@ public sealed class PooledCloseObligations
 
     public bool ReservedExtent { get; set; }
 
+    public bool ReusableExtentSession { get; set; }
+
     public bool CloseCommitRequired { get; set; }
 
     public bool Jet4MdbRollbackPending { get; set; }
 
     public bool RollbackExtentPending { get; set; }
+
+    public List<uint> SessionReservedExtent { get; } = [];
 
     public List<uint> ReleaseAtClose { get; } = [];
 
@@ -163,27 +167,35 @@ public sealed class PooledCloseObligations
 
     public List<uint> PendingRolledBackPages { get; } = [];
 
+    public List<uint> PendingRetiredChainPages { get; } = [];
+
     public bool HasWork => AllocatedGlobalMap
         || ReservedExtent
+        || ReusableExtentSession
         || CloseCommitRequired
         || Jet4MdbRollbackPending
         || RollbackExtentPending
+        || SessionReservedExtent.Count > 0
         || ReleaseAtClose.Count > 0
         || DeferredCloseEdits.Count > 0
         || PendingGroup2AllocatedPages.Count > 0
-        || PendingRolledBackPages.Count > 0;
+        || PendingRolledBackPages.Count > 0
+        || PendingRetiredChainPages.Count > 0;
 
     public void Clear()
     {
         AllocatedGlobalMap = false;
         ReservedExtent = false;
+        ReusableExtentSession = false;
         CloseCommitRequired = false;
         Jet4MdbRollbackPending = false;
         RollbackExtentPending = false;
+        SessionReservedExtent.Clear();
         ReleaseAtClose.Clear();
         DeferredCloseEdits.Clear();
         PendingGroup2AllocatedPages.Clear();
         PendingRolledBackPages.Clear();
+        PendingRetiredChainPages.Clear();
     }
 }
 
@@ -685,6 +697,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     private readonly HashSet<PageCache> _splitDeferredCloseEdits = [];
     private readonly Dictionary<(PageCache Cache, uint Page), int> _pendingDdlRollbackRowCountDeltas = [];
     private readonly Dictionary<PageCache, List<uint>> _pendingRolledBackPages = [];
+    private readonly Dictionary<PageCache, List<uint>> _pendingRetiredChainPages = [];
     private readonly Dictionary<(PageCache Cache, ulong Page), PageRole> _sideEffectRoles = [];
     private readonly HashSet<PageCache> _pendingCloseCommit = [];
     private readonly HashSet<PageCache> _jet4MdbRollbackPending = [];
@@ -851,8 +864,11 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         {
             target.ReservedExtent = true;
         }
-        _reusableExtentSession.Remove(cache);
-        _sessionReservedExtent.Remove(cache);
+        if (_reusableExtentSession.Remove(cache))
+        {
+            target.ReusableExtentSession = true;
+        }
+        AppendDistinct(_sessionReservedExtent, cache, target.SessionReservedExtent);
         AppendDistinct(_releaseAtClose, cache, target.ReleaseAtClose);
         if (_closeCommitRequired.Remove(cache))
         {
@@ -872,6 +888,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         }
         AppendDistinct(_pendingGroup2AllocatedPages, cache, target.PendingGroup2AllocatedPages);
         AppendDistinct(_pendingRolledBackPages, cache, target.PendingRolledBackPages);
+        AppendDistinct(_pendingRetiredChainPages, cache, target.PendingRetiredChainPages);
         cache.UnregisterRollbackExtentOwner(Locker);
     }
 
@@ -886,6 +903,10 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         {
             _reservedExtent.Add(cache);
         }
+        if (source.ReusableExtentSession)
+        {
+            _reusableExtentSession.Add(cache);
+        }
         if (source.CloseCommitRequired)
         {
             _closeCommitRequired.Add(cache);
@@ -899,9 +920,11 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             _rollbackExtentPending.Add(cache);
             cache.RegisterRollbackExtentOwner(Locker);
         }
+        RestoreDistinct(source.SessionReservedExtent, _sessionReservedExtent, cache);
         RestoreDistinct(source.ReleaseAtClose, _releaseAtClose, cache);
         RestoreDistinct(source.PendingGroup2AllocatedPages, _pendingGroup2AllocatedPages, cache);
         RestoreDistinct(source.PendingRolledBackPages, _pendingRolledBackPages, cache);
+        RestoreDistinct(source.PendingRetiredChainPages, _pendingRetiredChainPages, cache);
         if (source.DeferredCloseEdits.Count > 0)
         {
             AppendDeferredCloseEdits(cache, source.DeferredCloseEdits);
@@ -1058,6 +1081,14 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             _releaseAtClose.Remove(cache);
         }
     }
+
+    /// <summary>
+    /// Previously retired chained <c>MSysObjects.LvProp</c> pages waiting for one-commit-deferred page-1 freeing
+    /// on the next chained edit or at <c>Database.Close</c>
+    /// (<c>evidence/r-q56-dao-ddl-props/prop-db-chained-lvprop-accdb</c>).
+    /// </summary>
+    public IReadOnlyList<uint> PendingRetiredChainPages(PageCache cache) =>
+        _pendingRetiredChainPages.TryGetValue(cache, out List<uint>? pages) ? [.. pages] : [];
 
     /// <summary>
     /// Report which kinds of deferred catalog commit are currently queued across all caches on this Workspace
@@ -2510,6 +2541,28 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             {
                 _reusableExtentSession.Add(physical.File);
                 _sessionReservedExtent[physical.File] = [.. physical.ReservedExtentPages];
+            }
+            if (physical.ReleasedFromPendingClose.Count > 0 && _releaseAtClose.TryGetValue(physical.File, out List<uint>? existingClose))
+            {
+                for (int ri = 0; ri < physical.ReleasedFromPendingClose.Count; ri++)
+                {
+                    existingClose.Remove(physical.ReleasedFromPendingClose[ri]);
+                }
+                if (existingClose.Count == 0)
+                {
+                    _releaseAtClose.Remove(physical.File);
+                }
+            }
+            if (physical.ReplacesPendingRetiredChain)
+            {
+                if (physical.NextPendingRetiredChainPages.Count == 0)
+                {
+                    _pendingRetiredChainPages.Remove(physical.File);
+                }
+                else
+                {
+                    _pendingRetiredChainPages[physical.File] = [.. physical.NextPendingRetiredChainPages];
+                }
             }
             IReadOnlyList<uint> releasedAtClose = physical.ReleasedAtClose;
             if (releasedAtClose.Count > 0)
@@ -4316,7 +4369,8 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         Func<FileParticipant, CompiledChange> compile,
         DeferredCatalogCommitKind? allowPendingDeferredKind = null,
         bool skipCommitCounter = false,
-        ulong baseExtentPages = 0)
+        ulong baseExtentPages = 0,
+        CommitMode commitMode = CommitMode.Immediate)
     {
         if (_unresolved.Contains(file))
         {
@@ -4436,7 +4490,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         {
             return new AcceptOutcome(true);
         }
-        (MutationOpen open, string? detail) = Publish(forceFlush: false, CommitMode.Immediate, skipCommitCounter: skipCommitCounter);
+        (MutationOpen open, string? detail) = Publish(forceFlush: false, commitMode, skipCommitCounter: skipCommitCounter);
         return new AcceptOutcome(true, null, open, detail);
     }
 
@@ -4699,6 +4753,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 _pendingDdlRollbackRowCountDeltas.Remove(key);
             }
             _pendingRolledBackPages.Remove(cache);
+            _pendingRetiredChainPages.Remove(cache);
             cache.UnregisterRollbackExtentOwner(Locker);
             if (ownedRollbackExtent && !cache.HasPendingRollbackExtent)
             {

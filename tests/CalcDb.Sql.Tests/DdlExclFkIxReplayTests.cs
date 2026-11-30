@@ -357,17 +357,143 @@ public sealed class DdlExclFkIxReplayTests
             Assert.Equal(MutationOpen.None, db.Workspace.PublishCloseCommit(db.Cache).Open);
         }
         AssertImagesEqual("ddl-alter-add-yesno-accdb [after-close]", snaps["after-close"], db.Image.Snapshot());
+    }
 
-        // Jet 4 MDB ADD COLUMN YESNO stays honestly refused until r-q56 records it.
-        byte[] mdb = CalcDb.Evidence.ArtifactStore.ForRepository(SqlFixture.Root())
-            .ReadAll("99da59149c57559b5658a9a08625236a936808d2be0ead100da977bd3716bdb4");
-        using var mdbDb = new WritableSqlFixture(mdb);
-        Assert.True(ActionExecutor.Execute("CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY, A LONG)", mdbDb).Succeeded);
-        byte[] mdbBefore = mdbDb.Image.Snapshot();
-        ActionOutcome mdbAdd = ActionExecutor.Execute("ALTER TABLE T ADD COLUMN YB YESNO", mdbDb);
-        Assert.False(mdbAdd.Succeeded);
-        Assert.True(mdbAdd.Failure!.IsNotModelled);
-        Assert.Equal(mdbBefore, mdbDb.Image.Snapshot());
+    [Fact]
+    public void R_q56_ddl_alter_add_yesno_mdb_matches_ace_byte_exact()
+    {
+        Dictionary<string, byte[]> snaps = ReadAllLabelSnapshots("r-q56-dao-ddl-props", "ddl-alter-add-yesno-mdb");
+        using var db = new WritableSqlFixture((byte[])snaps["after-setup"].Clone());
+
+        foreach ((string sql, string table, string label) in new[]
+        {
+            ("ALTER TABLE T0 ADD COLUMN YB YESNO", "T0", "after-alter-t0"),
+            ("ALTER TABLE T1 ADD COLUMN YB YESNO", "T1", "after-alter-t1"),
+            ("ALTER TABLE M8 ADD COLUMN YB YESNO", "M8", "after-alter-m8"),
+            ("ALTER TABLE M8 ADD COLUMN YB2 YESNO", "M8", "after-alter-m8-yb2"),
+        })
+        {
+            ulong dt = ReadObjectDateUpdate(snaps[label], table);
+            db.DateBitsProvider = () => dt;
+            ActionOutcome o = ActionExecutor.Execute(sql, db);
+            Assert.True(o.Succeeded, $"{label} failed: {o.Failure}");
+            AssertImagesEqual($"ddl-alter-add-yesno-mdb [{label}]", snaps[label], db.Image.Snapshot());
+        }
+
+        var t1Rows = db.ReadSelect("SELECT ID, A, YB FROM T1");
+        Assert.Single(t1Rows);
+        Assert.Equal("0", t1Rows[0][2].Integer);
+        var m8Rows = db.ReadSelect("SELECT ID, C7, YB, YB2 FROM M8");
+        Assert.Single(m8Rows);
+        Assert.Equal("0", m8Rows[0][2].Integer);
+        Assert.Equal("0", m8Rows[0][3].Integer);
+
+        ActionOutcome ins = ActionExecutor.Execute("INSERT INTO T1 (ID, A, YB) VALUES (2, 20, True)", db, options: 128);
+        Assert.True(ins.Succeeded, $"INSERT T1 failed: {ins.Failure}");
+        if (db.Workspace.NeedsCloseCommit(db.Cache))
+        {
+            Assert.Equal(MutationOpen.None, db.Workspace.PublishCloseCommit(db.Cache).Open);
+        }
+        AssertImagesEqual("ddl-alter-add-yesno-mdb [after-close]", snaps["after-close"], db.Image.Snapshot());
+    }
+
+    [Fact]
+    public void R_q56_ddl_create_idx_desc_rows_mdb_matches_ace_byte_exact()
+    {
+        Dictionary<string, byte[]> snaps = ReadAllLabelSnapshots("r-q56-dao-ddl-props", "ddl-create-idx-desc-rows-mdb");
+        using var db = new WritableSqlFixture((byte[])snaps["after-setup"].Clone());
+
+        foreach ((string sql, string label) in new[]
+        {
+            ("CREATE INDEX IX_TND ON T (N DESC)", "after-ix-n-desc"),
+            ("CREATE INDEX IX_TSD ON T (S DESC)", "after-ix-s-desc"),
+            ("CREATE INDEX IX_TComp ON T (N DESC, S ASC)", "after-ix-comp"),
+        })
+        {
+            ulong dt = ReadObjectDateUpdate(snaps[label], "T");
+            db.DateBitsProvider = () => dt;
+            ActionOutcome o = ActionExecutor.Execute(sql, db);
+            Assert.True(o.Succeeded, $"{label} failed: {o.Failure}");
+            AssertImagesEqual($"ddl-create-idx-desc-rows-mdb [{label}]", snaps[label], db.Image.Snapshot());
+        }
+
+        if (db.Workspace.NeedsCloseCommit(db.Cache))
+        {
+            Assert.Equal(MutationOpen.None, db.Workspace.PublishCloseCommit(db.Cache).Open);
+        }
+        AssertImagesEqual("ddl-create-idx-desc-rows-mdb [after-close]", snaps["after-close"], db.Image.Snapshot());
+    }
+
+    [Fact]
+    public void R_q56_ddl_alter_add_dec28_ado_accdb_matches_ace_byte_exact()
+    {
+        Dictionary<string, byte[]> snaps = ReadAllLabelSnapshots("r-q56-dao-ddl-props", "ddl-alter-add-dec28-ado-accdb");
+        using var db = new WritableSqlFixture((byte[])snaps["after-setup"].Clone());
+
+        foreach ((string sql, string label) in new[]
+        {
+            ("ALTER TABLE Fx ADD COLUMN Fm DECIMAL(28,0)", "after-ado-alter-dec28"),
+            ("ALTER TABLE Fx ADD COLUMN Fd DECIMAL(18,4)", "after-ado-alter-dec18"),
+        })
+        {
+            ulong dt = ReadObjectDateUpdate(snaps[label], "Fx");
+            db.DateBitsProvider = () => dt;
+            ActionOutcome o = ActionExecutor.Execute(sql, db, source: ActionErrorSource.Ado);
+            Assert.True(o.Succeeded, $"{label} failed: {o.Failure}");
+            AssertImagesEqual($"ddl-alter-add-dec28-ado-accdb [{label}]", snaps[label], db.Image.Snapshot());
+        }
+
+        if (db.Workspace.NeedsCloseCommit(db.Cache))
+        {
+            Assert.Equal(MutationOpen.None, db.Workspace.PublishCloseCommit(db.Cache).Open);
+        }
+        AssertImagesEqual("ddl-alter-add-dec28-ado-accdb [after-ado-close]", snaps["after-ado-close"], db.Image.Snapshot());
+
+        var rows = db.ReadSelect("SELECT ID, Fm, Fd FROM Fx ORDER BY ID");
+        Assert.Equal(3, rows.Count);
+        Assert.All(rows, r => Assert.Null(r[1].Text));
+        Assert.All(rows, r => Assert.Null(r[2].Text));
+
+        // Reopen DAO session and UPDATE Fx SET Fm = 100 WHERE ID = 1.
+        using var daoDb = new WritableSqlFixture((byte[])db.Image.Snapshot().Clone());
+        ActionOutcome upd = ActionExecutor.Execute("UPDATE Fx SET Fm = 100 WHERE ID = 1", daoDb, options: 128);
+        Assert.True(upd.Succeeded, $"UPDATE Fm=100 failed: {upd.Failure}");
+        if (daoDb.Workspace.NeedsCloseCommit(daoDb.Cache))
+        {
+            Assert.Equal(MutationOpen.None, daoDb.Workspace.PublishCloseCommit(daoDb.Cache).Open);
+        }
+        AssertImagesEqual("ddl-alter-add-dec28-ado-accdb [after-close]", snaps["after-close"], daoDb.Image.Snapshot());
+    }
+
+    [Fact]
+    public void R_q56_ddl_alter_long_to_text_rows_accdb_matches_ace_byte_exact()
+    {
+        Dictionary<string, byte[]> snaps = ReadAllLabelSnapshots("r-q56-dao-ddl-props", "ddl-alter-long-to-text-rows-accdb");
+        using var db = new WritableSqlFixture((byte[])snaps["after-setup"].Clone());
+
+        foreach ((string sql, string table, string label) in new[]
+        {
+            ("ALTER TABLE T1 ALTER COLUMN B TEXT(10)", "T1", "after-alter-t1"),
+            ("ALTER TABLE T2 ALTER COLUMN B TEXT(10)", "T2", "after-alter-t2"),
+        })
+        {
+            ulong dt = ReadObjectDateUpdate(snaps[label], table);
+            db.DateBitsProvider = () => dt;
+            ActionOutcome o = ActionExecutor.Execute(sql, db);
+            Assert.True(o.Succeeded, $"{label} failed: {o.Failure}");
+            AssertImagesEqual($"ddl-alter-long-to-text-rows-accdb [{label}]", snaps[label], db.Image.Snapshot());
+        }
+
+        if (db.Workspace.NeedsCloseCommit(db.Cache))
+        {
+            Assert.Equal(MutationOpen.None, db.Workspace.PublishCloseCommit(db.Cache).Open);
+        }
+        AssertImagesEqual("ddl-alter-long-to-text-rows-accdb [after-close]", snaps["after-close"], db.Image.Snapshot());
+
+        var t1 = db.ReadSelect("SELECT ID, B, S FROM T1 ORDER BY ID");
+        Assert.Equal(["10", "-5", null, "123456"], t1.Select(r => r[1].Text));
+        var t2 = db.ReadSelect("SELECT ID, B, C FROM T2 ORDER BY ID");
+        Assert.Equal(["10", "-5", null, "42"], t2.Select(r => r[1].Text));
     }
 
     [Fact]
