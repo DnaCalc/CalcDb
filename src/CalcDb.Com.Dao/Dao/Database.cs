@@ -894,6 +894,27 @@ internal sealed unsafe class DatabaseObject : DaoObject
     }
 
     /// <summary>
+    /// Flush any pending deferred <c>TableDefs.Append</c> / <c>Fields.Append</c> commit before a SQL <c>Execute</c>
+    /// statement (<c>Database.Execute</c>, <c>QueryDef.Execute</c>): ACE writes the deferred TDEF page (+1 to page-0
+    /// <c>0xE00</c>) before the statement runs (<c>evidence/r-q56-dao-ddl-props/exec-pending-deferred-tdef-accdb</c>,
+    /// <c>-mdb</c>; <c>evidence/r-ado-1b/create-main</c>, <c>create-mdb</c>; <c>evidence/r-cursor-1b/create-bulk</c>).
+    /// </summary>
+    internal CallResult? FlushPendingDeferredTableDefForExecute()
+    {
+        if (_workspace.Transactions.TryPeekDeferredCatalogCommit(Cache, out DeferredCatalogCommit? pending)
+            && pending is { Kind: DeferredCatalogCommitKind.TableDefAppend })
+        {
+            _session.LastDeferredFieldAppendPage = null;
+            (MutationOpen open, string? detail) = _workspace.Transactions.FlushDeferredCatalogCommitIfAny(Cache);
+            if (open != MutationOpen.None)
+            {
+                return EditPublication.Open(open, detail);
+            }
+        }
+        return null;
+    }
+
+    /// <summary>
     /// OpenRecordset(Name, Type, Options, LockEdit) on a local table: table-type, dynaset, snapshot or forward-only; on
     /// SELECT text or a saved select query, a recordset over the SQL executor (<see cref="SelectRoute"/>). Not yet:
     /// crosstabs and the other saved families (W-06/relational-spill, W-07), LockEdit, editing (W-05).
@@ -1319,13 +1340,13 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             return Args.TypeOf(optionsArg) == Foundation.VarType.Bstr ? Fail(3421, DaoErrors.ConversionError) : CallResult.Fail(Failure.NotImplemented("Execute with an Options argument that is not numeric"));
         }
-        if (PendingDeferredTableDefRefusal("NotModelled.ExecuteWithPendingDeferredTableDef", "Database.Execute") is { } deferredRefusal)
-        {
-            return deferredRefusal;
-        }
         string sql = Args.Text(query) ?? "";
         if (SelectRoute.IsSelect(sql))
         {
+            if (PendingDeferredTableDefRefusal("NotModelled.ExecuteWithPendingDeferredTableDef", "Database.Execute") is { } deferredRefusal)
+            {
+                return deferredRefusal;
+            }
             // A SELECT with a PARAMETERS clause: no record shows whether Execute answers 3061 (no values) or 3065 first
             // (DAO-QUERY records only a saved QueryDef's Execute).
             return sql.AsSpan().TrimStart().StartsWith("PARAMETERS", StringComparison.OrdinalIgnoreCase)
@@ -2142,6 +2163,209 @@ internal sealed unsafe class DatabaseObject : DaoObject
     }
 
     /// <summary>
+    /// Flush a pending deferred <see cref="DeferredCatalogCommitKind.QueryDef"/> commit before an outer shared-ACCDB
+    /// catalog rename so <c>CreateQueryDef</c> followed by <c>Field.Name</c> or <c>TableDef.Name</c> put matches
+    /// <c>evidence/r-cat-1/rename-column</c> and <c>evidence/r-cat-1b/rename-table-dependent-query</c>
+    /// (<c>evidence/r-q54-excl-ddl-ix-cmd/qd-deferred-then-ddl-accdb</c>).
+    /// </summary>
+    private CallResult? FlushPendingDeferredQueryDefForSchemaWrite()
+    {
+        if (_workspace.Transactions.Depth == 0
+            && !_workspace.Transactions.IsExclusiveSession(Cache)
+            && Profile.IsAce
+            && _workspace.Transactions.TryPeekDeferredCatalogCommit(Cache, out DeferredCatalogCommit? pending)
+            && pending is { Kind: DeferredCatalogCommitKind.QueryDef })
+        {
+            (MutationOpen open, string? detail) = _workspace.Transactions.FlushDeferredCatalogCommitIfAny(Cache);
+            if (open != MutationOpen.None)
+            {
+                return EditPublication.Open(open, detail);
+            }
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Rename an attached TableDef's column through <see cref="SchemaWriter.RenameColumn"/>, refresh the catalog and
+    /// held TableDef metadata, update the live <see cref="DefinitionFieldObject"/> wrapper, and relist
+    /// <paramref name="fields"/> preserving its held COM identity under <paramref name="newName"/>
+    /// (<c>evidence/r-cat-1/rename-column</c>, <c>evidence/r-cat-1b/rename-field-in-*</c>,
+    /// <c>evidence/r-q55-cat-pct/rename-col-*</c>, <c>evidence/r-q-cursor-dao/draft-setters-after-attach-txn</c>).
+    /// </summary>
+    internal CallResult RenameField(
+        TableDefObject tableDef,
+        DefinitionCollection fields,
+        DefinitionFieldObject field,
+        ColumnDescriptor column,
+        string newName)
+    {
+        if (tableDef.DroppedByPeer)
+        {
+            return CallResult.Fail(Failure.NotImplemented("Field.Name put on a TableDef dropped by another binding (not recorded)"));
+        }
+        if (tableDef.LocallyDropped)
+        {
+            return CallResult.Fail(Failure.NotImplemented("Field.Name put on a locally dropped TableDef (not recorded)"));
+        }
+        if (ReadOnly)
+        {
+            return CallResult.Fail(Failure.NotImplemented("Field.Name put on a read-only Database (not recorded)"));
+        }
+        if (InheritedWritable)
+        {
+            return InheritedWriteRefusal("Field.Name put");
+        }
+        if (tableDef.IsSystem)
+        {
+            return CallResult.Fail(Failure.NotImplemented("Field.Name put on a system table (not recorded)"));
+        }
+        if (SharedHold(tableDef.Name) != TableHold.None)
+        {
+            return CallResult.Fail(Failure.NotImplemented($"Field.Name put on '{tableDef.Name}' while a recordset of it is open (not recorded)"));
+        }
+        if (OpenSchemaWriter(out string? writerFailure) is not { } writer)
+        {
+            return CallResult.Fail(Failure.NotImplemented("Field.Name put: " + writerFailure));
+        }
+        TransactionCoordinator workspace = _workspace.Transactions;
+        string oldColName = column.Name;
+        if (tableDef.Definition is { } preDef
+            && !preDef.Columns.Any(c => c.TypeCode == 0x12)
+            && SchemaWriter.IsValidName(newName)
+            && newName.Length <= 64
+            && !preDef.Columns.Any(c => NamesEqual(c.Name, newName))
+            && FlushPendingDeferredQueryDefForSchemaWrite() is { } deferredOpen)
+        {
+            return deferredOpen;
+        }
+        SchemaOutcome outcome = writer.RenameColumn(
+            workspace,
+            new RenameColumnRequest(tableDef.Name, oldColName, newName, SchemaRoute.Dao),
+            SchemaWriter.DateBits(DateTime.Now));
+        if (outcome.Refused is { } refused)
+        {
+            if (outcome.PublishedAny && SchemaPublished(outcome.ExtentPages) is { } staleRefused)
+            {
+                return CallResult.Fail(Failure.NotImplemented(staleRefused));
+            }
+            return CallResult.Fail(Failure.NotImplemented("Field.Name put: " + refused.NotWritten));
+        }
+        AcceptOutcome accepted = outcome.Accepted;
+        if (outcome.PublishedAny)
+        {
+            _session.LastDeferredFieldAppendPage = null;
+            if (SchemaPublished(outcome.ExtentPages) is { } stale)
+            {
+                return CallResult.Fail(Failure.NotImplemented(stale));
+            }
+            tableDef.Refresh();
+            if (tableDef.Definition is { } updatedDef
+                && (uint)field.Ordinal < (uint)updatedDef.Columns.Count)
+            {
+                field.UpdateColumn(updatedDef.Columns[field.Ordinal]);
+            }
+            field.InvalidateProperties();
+            fields.Relist(renamed: (oldColName, newName));
+        }
+        return accepted.Error is { } error ? EditPublication.Published(error)
+            : accepted.Open != MutationOpen.None ? EditPublication.Open(accepted.Open, accepted.Detail)
+            : CallResult.Nothing;
+    }
+
+    /// <summary>
+    /// Rename an attached TableDef through <see cref="SchemaWriter.RenameTable"/>, refresh the catalog, update held
+    /// <see cref="TableDefObject"/> entries in place, and relist <see cref="_tableDefs"/> immediately preserving the held
+    /// COM wrapper identity under <paramref name="newName"/> (<c>evidence/r-q55-cat-pct/rename-table-qd-rel-bytes</c>,
+    /// <c>evidence/r-cat-1b/rename-table-*</c>, <c>evidence/r-dao-1-err-1/id-held-rename</c>,
+    /// <c>evidence/r-q-cursor-dao/draft-setters-after-attach-txn</c>, <c>evidence/r-q-fmt-sort/rename-variants-accdb</c>,
+    /// <c>evidence/r-q49-dt2-draftprops/held-tabledefs-dao-mutations-accdb</c>).
+    /// </summary>
+    internal CallResult RenameTable(TableDefObject tableDef, string newName)
+    {
+        if (tableDef.DroppedByPeer)
+        {
+            return CallResult.Fail(Failure.NotImplemented("TableDef.Name put on a TableDef dropped by another binding (not recorded)"));
+        }
+        if (tableDef.LocallyDropped)
+        {
+            return CallResult.Fail(Failure.NotImplemented("TableDef.Name put on a locally dropped TableDef (not recorded)"));
+        }
+        if (ReadOnly)
+        {
+            return CallResult.Fail(Failure.NotImplemented("TableDef.Name put on a read-only Database (not recorded)"));
+        }
+        if (InheritedWritable)
+        {
+            return InheritedWriteRefusal("TableDef.Name put");
+        }
+        if (tableDef.IsSystem)
+        {
+            return CallResult.Fail(Failure.NotImplemented("TableDef.Name put on a system table (not recorded)"));
+        }
+        if (SharedHold(tableDef.Name) != TableHold.None)
+        {
+            return CallResult.Fail(Failure.NotImplemented($"TableDef.Name put on '{tableDef.Name}' while a recordset of it is open (not recorded)"));
+        }
+        if (OpenSchemaWriter(out string? writerFailure) is not { } writer)
+        {
+            return CallResult.Fail(Failure.NotImplemented("TableDef.Name put: " + writerFailure));
+        }
+        TransactionCoordinator workspace = _workspace.Transactions;
+        string oldName = tableDef.Name;
+        int tableId = tableDef.Entry.Id;
+        if (tableDef.Definition is { } preTableDef
+            && !preTableDef.Columns.Any(c => c.TypeCode == 0x12)
+            && SchemaWriter.IsValidName(newName)
+            && newName.Length <= 64
+            && !NamesEqual(oldName, newName)
+            && !Catalog.LocalTables(Format).Any(e => NamesEqual(e.Name, newName))
+            && FlushPendingDeferredQueryDefForSchemaWrite() is { } deferredOpen)
+        {
+            return deferredOpen;
+        }
+        SchemaOutcome outcome = writer.RenameTable(
+            workspace,
+            new RenameTableRequest(oldName, newName, SchemaRoute.Dao),
+            SchemaWriter.DateBits(DateTime.Now));
+        if (outcome.Refused is { } refused)
+        {
+            if (outcome.PublishedAny && SchemaPublished(outcome.ExtentPages) is { } staleRefused)
+            {
+                return CallResult.Fail(Failure.NotImplemented(staleRefused));
+            }
+            return CallResult.Fail(Failure.NotImplemented("TableDef.Name put: " + refused.NotWritten));
+        }
+        AcceptOutcome accepted = outcome.Accepted;
+        if (outcome.PublishedAny)
+        {
+            _session.LastDeferredFieldAppendPage = null;
+            if (SchemaPublished(outcome.ExtentPages) is { } stale)
+            {
+                return CallResult.Fail(Failure.NotImplemented(stale));
+            }
+            CatalogEntry? updatedEntry = Catalog.LocalTables(Format).FirstOrDefault(e => e.Id == tableId);
+            foreach (TableDefObject held in _heldTableDefs.ToArray())
+            {
+                if (!held.Invalid && held.Entry.Id == tableId)
+                {
+                    if (updatedEntry is not null)
+                    {
+                        held.UpdateRenamedEntry(updatedEntry);
+                    }
+                    else
+                    {
+                        held.Refresh();
+                    }
+                }
+            }
+            _tableDefs?.Relist(renamed: (oldName, updatedEntry?.Name ?? newName));
+        }
+        return accepted.Error is { } error ? EditPublication.Published(error)
+            : accepted.Open != MutationOpen.None ? EditPublication.Open(accepted.Open, accepted.Detail)
+            : CallResult.Nothing;
+    }
+
+    /// <summary>
     /// A catalog change of this session was published: the extent grows to what it allocated, the catalog is read again
     /// from the committed images, and the one TableDefs collection lists its members again (r-q15-ddl-open/lv-rewrite-
     /// byte-n: the same object after the Append finds the new table; DefinitionCollection.Membership).
@@ -2171,7 +2395,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             if (!ReferenceEquals(d, this) && !d.Closed && ReferenceEquals(d._pooled, _pooled))
             {
-                dropped ??= [.. before.LocalTables(Format).Where(e => !Catalog.LocalTables(Format).Any(n => n.Id == e.Id && NamesEqual(n.Name, e.Name))).Select(e => e.Id)];
+                dropped ??= [.. before.LocalTables(Format).Where(e => !Catalog.LocalTables(Format).Any(n => n.Id == e.Id)).Select(e => e.Id)];
                 d.OnPeerCatalogReloaded(dropped);
             }
         }

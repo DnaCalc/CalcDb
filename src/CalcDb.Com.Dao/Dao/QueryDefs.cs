@@ -942,6 +942,10 @@ internal sealed unsafe class QueryDefObject : DaoObject
         if (family is QueryFamily.Select or QueryFamily.Crosstab or QueryFamily.Union
             || (family == QueryFamily.PassThrough && _mode == QueryDefMode.Saved))
         {
+            if (Database.PendingDeferredTableDefRefusal("NotModelled.ExecuteWithPendingDeferredTableDef", "QueryDef.Execute") is { } deferredRefusal)
+            {
+                return deferredRefusal;
+            }
             _recordsAffected = 0;
             return Fail(3065, SelectRoute.CannotExecuteSelect);
         }

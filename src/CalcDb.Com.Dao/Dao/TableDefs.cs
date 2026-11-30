@@ -52,7 +52,7 @@ internal sealed unsafe class DefinitionCollection : DaoObject, IDaoEnumerableCol
     public bool ContainsName(string name) => _lookup.Find(name) is not null;
 
     /// <summary>List the members again from <see cref="Membership"/>; held member wrappers stay valid for their clients.</summary>
-    public string? Relist(bool appendNew = false)
+    public string? Relist(bool appendNew = false, (string OldName, string NewName)? renamed = null)
     {
         if (Membership is { } membership)
         {
@@ -73,7 +73,10 @@ internal sealed unsafe class DefinitionCollection : DaoObject, IDaoEnumerableCol
                 var seen = new bool[names.Count];
                 for (int i = 0; i < _names.Count; i++)
                 {
-                    if (newIndexByName.TryGetValue(_names[i], out int newIdx) && !seen[newIdx])
+                    string lookupName = renamed is { } r && string.Equals(_names[i], r.OldName, StringComparison.OrdinalIgnoreCase)
+                        ? r.NewName
+                        : _names[i];
+                    if (newIndexByName.TryGetValue(lookupName, out int newIdx) && !seen[newIdx])
                     {
                         seen[newIdx] = true;
                         orderedNames.Add(names[newIdx]);
@@ -101,7 +104,10 @@ internal sealed unsafe class DefinitionCollection : DaoObject, IDaoEnumerableCol
                 {
                     if ((uint)oldIndex < (uint)_names.Count)
                     {
-                        preserved.TryAdd(_names[oldIndex], wrapper);
+                        string keyName = renamed is { } r && string.Equals(_names[oldIndex], r.OldName, StringComparison.OrdinalIgnoreCase)
+                            ? r.NewName
+                            : _names[oldIndex];
+                        preserved.TryAdd(keyName, wrapper);
                     }
                 }
             }
@@ -410,6 +416,7 @@ internal sealed unsafe class TableDefObject : DaoObject
     private static readonly nint Vtable = DualEntries.Build(Decl);
     private static readonly OperationTable Operations = new OperationTable(Decl)
         .Get("Name", (self, args) => Live(self, t => Text(t._entry.Name)))
+        .Put("Name", (self, args) => { nint value = args[^1]; return Live(self, t => t.PutName(value)); })
         .Get("Attributes", (self, args) => Live(self, t => Int32(t._entry.Flags)))
         .Get("Connect", (self, args) => Live(self, t => Text("")))
         .Get("SourceTableName", (self, args) => Live(self, t => Text("")))
@@ -573,9 +580,27 @@ internal sealed unsafe class TableDefObject : DaoObject
     protected override OperationTable Table => Operations;
 
     protected override Failure? ScalarArgumentRefusal(MemberDecl member, int parameter, Foundation.VarType sourceType) =>
-        member.Kind == InvokeKind.PropertyPut && member.Name == "ValidationRule" && sourceType != Foundation.VarType.Bstr
-            ? Failure.NotImplemented($"TableDef.ValidationRule put of variant type {sourceType} (not recorded)")
+        member.Kind == InvokeKind.PropertyPut && member.Name is "ValidationRule" or "Name" && sourceType != Foundation.VarType.Bstr
+            ? Failure.NotImplemented($"TableDef.{member.Name} put of variant type {sourceType} (not recorded)")
             : null;
+
+    /// <summary>Update this TableDef's cached catalog entry after an in-place rename and reload its definition and blob.</summary>
+    internal void UpdateRenamedEntry(CatalogEntry entry)
+    {
+        _entry = entry;
+        Refresh();
+    }
+
+    private CallResult PutName(nint valueArg)
+    {
+        Foundation.VarType vt = Args.TypeOf(valueArg);
+        if (vt != Foundation.VarType.Bstr)
+        {
+            return CallResult.Fail(Failure.NotImplemented($"TableDef.Name put of variant type {vt} (not recorded)"));
+        }
+        string newName = Args.Text(valueArg) ?? "";
+        return _owner.Database.RenameTable(this, newName);
+    }
 
     /// <summary>
     /// Reload this TableDef's catalog row, TableDef page, and MR2 property blob after a property put or catalog DDL
@@ -954,6 +979,28 @@ internal sealed unsafe class IndexObject : DaoObject
             _table = table;
             _logical = logical;
             _physical = physical;
+            if (_fields is not null)
+            {
+                ColumnDescriptor[] columns = [.. physical.Columns.Select(ic => table.Columns.First(c => c.PhysicalNumber == ic.PhysicalNumber))];
+                var preserved = new Dictionary<int, DaoObject>();
+                IReadOnlyList<(string Name, DaoObject Wrapper)> snap = _fields.SnapshotHeld();
+                for (int i = 0; i < snap.Count && i < columns.Length; i++)
+                {
+                    if (snap[i].Wrapper is DefinitionFieldObject f)
+                    {
+                        f.UpdateColumn(columns[i]);
+                        f.InvalidateProperties();
+                        preserved[i] = f;
+                    }
+                }
+                _fields.Rebind(
+                    [.. columns.Select(c => c.Name)],
+                    (c, i) => new DefinitionFieldObject(c, null, columns[i], physical.Columns[i], i),
+                    preservedHeld: preserved,
+                    gap: _fields.Gap,
+                    countDenied: _fields.CountDenied,
+                    itemGap: _fields.ItemGap);
+            }
         }
     }
 
@@ -1034,6 +1081,7 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
     private static readonly nint Vtable = DualEntries.Build(Decl);
     private static readonly OperationTable Operations = new OperationTable(Decl)
         .Get("Name", (self, args) => Live(self, f => Text(f._column.Name)))
+        .Put("Name", (self, args) => { nint value = args[^1]; return Live(self, f => f.PutName(value)); })
         .Get("Type", (self, args) => Live(self, f => f.OfTable(t => ColumnFacts.DaoType(f._column) is int type ? Int16(type) : CallResult.Fail(Failure.NotImplemented($"Field.Type of native type {f._column.TypeCode}")))))
         .Get("Size", (self, args) => Live(self, f => f.OfTable(t => ColumnFacts.Size(f._column) is int s ? Int32(s) : CallResult.Fail(Failure.NotImplemented($"Field.Size of native type {f._column.TypeCode}")))))
         .Get("OrdinalPosition", (self, args) => Live(self, f => f.OfTable(t => Int16(f._ordinal))))
@@ -1091,12 +1139,16 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
 
     private readonly DefinitionCollection _owner;
     private readonly TableDefObject? _table;
-    private readonly ColumnDescriptor _column;
+    private ColumnDescriptor _column;
     private readonly IndexColumn? _indexColumn;
     private readonly int _ordinal;
     private PropertiesObject? _properties;
     private bool _validationRuleRead;
     private string? _validationRuleOverride;
+
+    internal int Ordinal => _ordinal;
+
+    internal void UpdateColumn(ColumnDescriptor column) => _column = column;
 
     /// <param name="table">The TableDef of a TableDef field; null for an index field, whose further members are not yet built.</param>
     public DefinitionFieldObject(DefinitionCollection owner, TableDefObject? table, ColumnDescriptor column, IndexColumn? indexColumn, int ordinal) : base(Decl, Vtable, owner.Engine, "DAO.Field")
@@ -1125,6 +1177,12 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
         {
             return sourceType != Foundation.VarType.Bool
                 ? Failure.NotImplemented($"Field.AllowZeroLength put of variant type {sourceType} (not recorded)")
+                : null;
+        }
+        if (member.Name == "Name")
+        {
+            return sourceType != Foundation.VarType.Bstr
+                ? Failure.NotImplemented($"Field.Name put of variant type {sourceType} (not recorded)")
                 : null;
         }
         if (member.Name is not ("ValidationRule" or "ValidationText"))
@@ -1224,6 +1282,21 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
     {
         _properties?.Release();
         _properties = null;
+    }
+
+    private CallResult PutName(nint valueArg)
+    {
+        if (_table is not { } t)
+        {
+            return CallResult.Fail(Failure.NotImplemented("Field.Name put on an Index Field (not recorded)"));
+        }
+        Foundation.VarType vt = Args.TypeOf(valueArg);
+        if (vt != Foundation.VarType.Bstr)
+        {
+            return CallResult.Fail(Failure.NotImplemented($"Field.Name put of variant type {vt} (not recorded)"));
+        }
+        string newName = Args.Text(valueArg) ?? "";
+        return _owner.Database.RenameField(t, _owner, this, _column, newName);
     }
 
     /// <summary>
