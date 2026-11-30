@@ -3960,6 +3960,16 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     /// <c>r-q54-excl-ddl-ix-cmd/select-dynaset-edit-*</c>, <c>join-dynaset-edit-*</c>). Non-default <c>Type</c>/<c>Force</c>
     /// arguments stay refused by name.
     /// </summary>
+    private CallResult JoinMissingParentError()
+    {
+        JoinKeys jk = _joinKeys!.Value;
+        string parentTable = Plan.Sources[0].TableName;
+        string childKeyName = Plan.Sources[_joinChildSource].Table?.Columns
+            .FirstOrDefault(c => string.Equals(c.Name, jk.RightColumn, StringComparison.OrdinalIgnoreCase))?.Name
+            ?? jk.RightColumn;
+        return Fail(3101, $"The Microsoft Access database engine cannot find a record in the table '{parentTable}' with key matching field(s) '{childKeyName}'.");
+    }
+
     private CallResult Update(nint typeArg, nint forceArg)
     {
         if (Args.Int32(typeArg, omitted: 1) is not 1 || Args.Bool(forceArg, omitted: false) is not false)
@@ -3988,7 +3998,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 FieldResult keyRead = leftChildFrame.Read(childKeyCol);
                 if (!keyRead.Succeeded || keyRead.Value.Kind == NativeKind.Null)
                 {
-                    return Fail(3101, $"The Microsoft Access database engine cannot find a record in the table '{Plan.Sources[0].TableName}' with key matching field(s) '{childKeyCol.Name}'.");
+                    return JoinMissingParentError();
                 }
                 return CallResult.Fail(Failure.NotModelled("NotModelled.QueryRecordsetLeftJoinAddNew", "LEFT JOIN AddNew Update with non-Null child join key (not recorded)"));
             }
@@ -4018,6 +4028,10 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                     {
                         stmt.Abort();
                         RestoreJoinAddParentFrame(jf0);
+                        if ((_options & 16) == 0 && childOutcome.Error is { Number: MutationError.RelatedRecordRequired })
+                        {
+                            return JoinMissingParentError();
+                        }
                         return addUpdateRes;
                     }
                     ResolutionOutcome resolved = stmt.Complete();
@@ -4057,6 +4071,10 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                     }
                     else
                     {
+                        if ((_options & 16) == 0 && singleOutcome.Error is { Number: MutationError.RelatedRecordRequired })
+                        {
+                            return JoinMissingParentError();
+                        }
                         return addUpdateRes;
                     }
                 }
@@ -4082,6 +4100,12 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             int active = _dirtyJoinSource >= 0 ? _dirtyJoinSource : 0;
             EditFrame targetFrame = _joinFrames?[active] ?? jf0;
             UpdateOutcome joinOutcome = targetFrame.Update(type: 1, force: false);
+            if ((_options & 16) == 0 && joinOutcome.Error is { Number: MutationError.RelatedRecordRequired })
+            {
+                // r-def-cursor-dao/prov-join-field-change #24, prov-inconsistent-referential-integrity #57:
+                // consistent join Update with an unmatched child FK fails 3101 (whereas dbInconsistent 16 keeps 3201).
+                return JoinMissingParentError();
+            }
             CallResult joinResult = EditPublication.Of(joinOutcome, Database);
             if (joinResult.Failure is null && targetFrame.Mode == EditMode.None)
             {
@@ -5038,13 +5062,14 @@ internal sealed unsafe class SelectFieldObject : DaoObject
             return Int32(s);
         }
         if (Column.Origin == ColumnOrigin.BaseColumn
-            && Column.SourceColumn?.Column is { TypeCode: NativeTypes.Numeric, CalculatedResultType: null, NumericPrecision: 38 })
+            && Column.SourceColumn?.Column is { TypeCode: NativeTypes.Numeric, CalculatedResultType: null } decCol
+            && ColumnFacts.Size(decCol) is int decSize)
         {
             return Recordset.RecordsetType is 2 or 4 or 8
-                ? Int32(20)
+                ? Int32(decSize)
                 : CallResult.Fail(Failure.NotModelled(
-                    "NotModelled.FieldSize.Decimal38CursorType",
-                    $"Field.Size of Decimal(38) base column {Column.Name} on cursor type {Recordset.RecordsetType} (only dynaset 2, snapshot 4 and forward-only 8 are recorded)"));
+                    decCol.NumericPrecision == 38 ? "NotModelled.FieldSize.Decimal38CursorType" : "NotModelled.FieldSize.DecimalCursorType",
+                    $"Field.Size of Decimal({decCol.NumericPrecision}) base column {Column.Name} on cursor type {Recordset.RecordsetType} (only dynaset 2, snapshot 4 and forward-only 8 are recorded)"));
         }
         if (Column.Origin == ColumnOrigin.Expression || (Column.Origin == ColumnOrigin.GroupKey && Column.IsGroupExpressionKey))
         {
