@@ -594,6 +594,13 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             return true;
         }
         Stand(row);
+        if (Kind == ResultKind.Dynaset
+            && row.Tuple >= 0
+            && _plan.TwoTable is { Form: TwoTableJoinForm.InnerEquality, IsCommaJoin: false } two
+            && _plan.Tree is JoinNode { On: { } joinOn })
+        {
+            RefreshUpdatedTwoTableJoinTuple(row, two, joinOn);
+        }
         BoundExpression program = col.Program;
         if (!program.Evaluate(this))
         {
@@ -758,6 +765,39 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     }
 
     IRecordCursor? IExpressionRow.Source(int source) => _nullExtended[source] ? null : _readers[source];
+
+    /// <summary>
+    /// On an INNER JOIN dynaset where a child row's foreign-key edit persisted in place, re-resolve the unique parent
+    /// side if the current tuple no longer satisfies <paramref name="joinOn"/> (R-CURSOR-1 CUR-PROV;
+    /// <c>evidence/r-def-cursor-dao/prov-join-field-change</c> calls 15-17[0..1]).
+    /// </summary>
+    private void RefreshUpdatedTwoTableJoinTuple(ResultRow row, TwoTableJoin two, BoundExpression joinOn)
+    {
+        if (_readers.Length != 2 || _nullExtended[0] || _nullExtended[1])
+        {
+            return;
+        }
+        bool leftUnique = two.LeftIndex is { Flags: byte lf } && (lf & 0x01) != 0;
+        bool rightUnique = two.RightIndex is { Flags: byte rf } && (rf & 0x01) != 0;
+        int parentSlot = leftUnique && !rightUnique ? 0 : rightUnique && !leftUnique ? 1 : -1;
+        if (parentSlot < 0 || joinOn.Test(this) != RowTest.NoMatch)
+        {
+            return;
+        }
+        int baseIndex = row.Tuple * _readers.Length;
+        RowId? previousParent = _tuples[baseIndex + parentSlot];
+        RowReader parentReader = _readers[parentSlot]!;
+        for (RowId? candidate = parentReader.Scan.Next(null); candidate is { } rid; candidate = parentReader.Scan.Next(rid))
+        {
+            parentReader.Position(rid);
+            if (joinOn.Test(this) == RowTest.Match)
+            {
+                _tuples[baseIndex + parentSlot] = rid;
+                return;
+            }
+        }
+        parentReader.Position(previousParent);
+    }
 
     NativeVariant IExpressionRow.Slot(int slot) =>
         slot >= BoundSelect.ParameterSlot0 ? _parameters[slot - BoundSelect.ParameterSlot0]
@@ -4114,6 +4154,19 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     && rightLen > IndexKeys.MaxUnshortenedKey
                     && leftBuf[..IndexKeys.RetainedPrefix].SequenceEqual(rightBuf[..IndexKeys.RetainedPrefix]))
                 {
+                    // Shortened (>510-byte) keys carry a 2-byte CRC16 trailer at [508..510].
+                    // The indexed join false-matches only when that trailer ties or inverts the value order
+                    // (e.g. 254*'ß'+x/y CRC 3BFA/31FA in r-q2-fmt-sort/collide-bracket-sharp-s-accdb,
+                    // 254*'æ'+x/y CRC 3B66/3166 in collide-expansion-ae-ligature, 200*'ﬃ'+x/y in collide-expansion-ffi-ligature),
+                    // not when the trailer preserves the value order (254*'漢'+x/y CRC 344E < 3E4E in r-q-fmt-sort/len-series-han-accdb q747 EOF=-1).
+                    int finishedLeftLen = IndexKeys.FinishComposite(leftBuf, leftLen);
+                    int finishedRightLen = IndexKeys.FinishComposite(rightBuf, rightLen);
+                    int keyOrder = Math.Sign(IndexKeys.Compare(leftBuf[..finishedLeftLen], rightBuf[..finishedRightLen]));
+                    int valueOrder = Math.Sign(dbCol.Compare(leftText, rightText));
+                    if (keyOrder != 0 && keyOrder == valueOrder)
+                    {
+                        return IndexedJoinCollisionKind.None;
+                    }
                     return Math.Max(leftLen, rightLen) <= RecordedJoinCollisionMaxEncodedBytes
                         ? IndexedJoinCollisionKind.Match
                         : IndexedJoinCollisionKind.UnrecordedUpperLength;

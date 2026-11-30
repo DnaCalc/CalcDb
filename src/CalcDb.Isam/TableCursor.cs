@@ -1984,6 +1984,8 @@ public sealed class PopulationCursor : IRecordCursor, IRowPositioned, IMutableCu
     /// <summary>The occurrences populated so far (CUR-POP).</summary>
     public long RecordCount => _family.Store.ObservedCount;
 
+    internal void EnsurePopulatedOnPendingEdit() => _family.Store.EnsureFirstChunk();
+
     private RowId? CurrentRoot => _position.Current is int ordinal ? _family.Store[ordinal] : null;
 
     public RowId? CurrentRow => CurrentRoot;

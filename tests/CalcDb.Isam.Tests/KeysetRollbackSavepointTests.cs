@@ -421,6 +421,31 @@ public sealed class KeysetRollbackSavepointTests
         }
     }
 
+    [Fact]
+    public void Pending_edit_or_addnew_populates_first_chunk_for_recordcount_and_bookmark()
+    {
+        // r-cursor-1b/edit-pending-ops (#149-#160, #245-#251, #636-#648, #736-#743):
+        // Edit() / AddNew() on an unpopulated 8-row F dynaset outside BeginTrans populates F's 8 rows so
+        // RecordCount reads 8 and Bookmark = 02020000 succeeds; unedited fresh open / Requery stays at 1 (3159).
+        const string c1bMain = "47f8fa36bfcd0df6185061dc39e47fd46cdac20f372942f9a8ff3a177a8bfbf6";
+        using var rig = new DynasetRig(c1bMain);
+        (EditFrame frame1, PopulationCursor rs1, TableDefinition fTable) = rig.OpenDynaset("F");
+        Assert.Equal(1, rs1.RecordCount);
+        Assert.True(frame1.Edit().Succeeded);
+        Assert.Equal(8, rs1.RecordCount);
+        Assert.Null(rs1.SetBookmark(Convert.FromHexString("02020000")));
+        Assert.Equal(30L, rs1.Read(fTable.Columns.Single(c => c.Name == "N")).Value.Integer);
+        frame1.Discard();
+
+        (EditFrame frame2, PopulationCursor rs2, _) = rig.OpenDynaset("F");
+        Assert.Equal(1, rs2.RecordCount);
+        Assert.True(frame2.AddNew().Succeeded);
+        Assert.Equal(8, rs2.RecordCount);
+        Assert.Null(rs2.SetBookmark(Convert.FromHexString("02020000")));
+        Assert.Equal(30L, rs2.Read(fTable.Columns.Single(c => c.Name == "N")).Value.Integer);
+        frame2.Discard();
+    }
+
     private sealed class RangeSource(int count) : IOrderedSource<int>
     {
         public int? Next(int? after)

@@ -324,6 +324,99 @@ public sealed class Wave21FindAndSortTests(ITestOutputHelper output)
         }
     }
 
+    [Fact]
+    public void LenSeries_indexed_text_join_collisions_follow_crc16_order_inversion()
+    {
+        const string emptyAccdbSha = "ea467b4c6d6472bc6819b0ddbe535612db76cc9d6bf2bf581d08f149c3765df8";
+
+        // r-q-fmt-sort/len-series-han-accdb q746/q747: 254*'漢'+'x'/'y' (512 bytes > 510, identical 508-byte prefix),
+        // CRC16 34 4E < 3E 4E preserves value order x < y so ACE returns empty (EOF = -1).
+        using (var db = new WritableSqlFixture(emptyAccdbSha))
+        {
+            Assert.True(ActionExecutor.Execute("CREATE TABLE LD (ID LONG CONSTRAINT PK_LD PRIMARY KEY, K TEXT(255))", db, options: 128).Succeeded);
+            Assert.True(ActionExecutor.Execute("CREATE INDEX IX_KD ON LD (K)", db, options: 128).Succeeded);
+            string han254 = new('\u6F22', 254);
+            Assert.True(ActionExecutor.Execute($"INSERT INTO LD (ID, K) VALUES (81, '{han254}x')", db, options: 128).Succeeded);
+            Assert.True(ActionExecutor.Execute($"INSERT INTO LD (ID, K) VALUES (82, '{han254}y')", db, options: 128).Succeeded);
+
+            Assert.Empty(db.ReadSelect("SELECT A.ID, B.ID FROM LD AS A INNER JOIN LD AS B ON A.K = B.K WHERE A.ID < B.ID"));
+        }
+
+        // r-q-fmt-sort/len-series-sharp-s-accdb q746/q747: 254*'ß'+'x'/'y' (512 bytes > 510, identical 508-byte prefix),
+        // CRC16 3B FA > 31 FA inverts value order x < y so ACE false-matches (81, 82).
+        using (var db = new WritableSqlFixture(emptyAccdbSha))
+        {
+            Assert.True(ActionExecutor.Execute("CREATE TABLE LD (ID LONG CONSTRAINT PK_LD PRIMARY KEY, K TEXT(255))", db, options: 128).Succeeded);
+            Assert.True(ActionExecutor.Execute("CREATE INDEX IX_KD ON LD (K)", db, options: 128).Succeeded);
+            string ss254 = new('\u00DF', 254);
+            Assert.True(ActionExecutor.Execute($"INSERT INTO LD (ID, K) VALUES (81, '{ss254}x')", db, options: 128).Succeeded);
+            Assert.True(ActionExecutor.Execute($"INSERT INTO LD (ID, K) VALUES (82, '{ss254}y')", db, options: 128).Succeeded);
+
+            var rows = db.ReadSelect("SELECT A.ID, B.ID FROM LD AS A INNER JOIN LD AS B ON A.K = B.K WHERE A.ID < B.ID");
+            Assert.Single(rows);
+            Assert.Equal(["81", "82"], [rows[0][0].Integer!, rows[0][1].Integer!]);
+        }
+    }
+
+    [Fact]
+    public void Prov_join_field_change_re_resolves_parent_row_on_read()
+    {
+        // r-def-cursor-dao/prov-join-field-change calls 15-17[0..1]: editing CH.PID from 1 to 2 on a PA INNER JOIN CH
+        // dynaset and clearing source reader positions updates the tuple's parent RowId so PAID=2 and PA.V="p2" read
+        // immediately before Requery.
+        const string defCursorDaoMain = "e6c0d23cc00a646991cc7c6cabd74305f2bc15ce8267745527e686ac13dd8dc0";
+        using var db = new WritableSqlFixture(defCursorDaoMain);
+        Assert.Null(db.Workspace.BeginTrans());
+        ISqlDatabase dynDb = new DynamicTransactionDb(db);
+
+        using BoundSelect? plan = BoundSelect.Prepare(
+            "SELECT PA.ID AS PAID, PA.V, CH.ID AS CHID, CH.PID, CH.W FROM PA INNER JOIN CH ON PA.ID = CH.PID ORDER BY CH.ID",
+            dynDb,
+            out SqlFailure? bindFail);
+        Assert.Null(bindFail);
+        using SelectCursor? cur = SelectCursor.Open(plan!, dynDb, ResultKind.Dynaset, out SqlFailure? openFail);
+        Assert.Null(openFail);
+        Assert.NotNull(cur);
+
+        Assert.True(cur!.Read(0, out NativeVariant beforePaid, out _));
+        Assert.Equal(1L, beforePaid.Int64);
+
+        var rowExpr = (CalcDb.Expressions.IExpressionRow)cur;
+        var parentReader = (CalcDb.Isam.RowReader)rowExpr.Source(0)!;
+        var childReader = (CalcDb.Isam.RowReader)rowExpr.Source(1)!;
+        CalcDb.Format.TableDefinition chTable = db.Table("CH")!;
+        CalcDb.Format.ColumnDescriptor pidCol = chTable.Columns.Single(c => c.Name == "PID");
+        using var frame = new CalcDb.Isam.Edit.EditFrame(db.EditContext("CH", out _)!, childReader, db.Workspace, updatable: true);
+        Assert.True(frame.Edit().Succeeded);
+        Assert.True(frame.Assign(pidCol, new NativeVariant { Vt = 3, Int64 = 2 }).Succeeded);
+        Assert.True(frame.Update().Succeeded);
+
+        parentReader.Position(null);
+        childReader.Position(null);
+
+        Assert.True(cur.Read(3, out NativeVariant afterPid, out SqlFailure? r3Fail), r3Fail?.ToString());
+        Assert.Equal(2L, afterPid.Int64);
+        Assert.True(cur.Read(0, out NativeVariant afterPaid, out SqlFailure? r0Fail), r0Fail?.ToString());
+        Assert.Equal(2L, afterPaid.Int64);
+        Assert.True(cur.Read(1, out NativeVariant afterV, out SqlFailure? r1Fail), r1Fail?.ToString());
+        Assert.Equal("p2", Bstrs.Chars(afterV.Pointer).ToString());
+    }
+
+    private sealed class DynamicTransactionDb(WritableSqlFixture inner) : ISqlDatabase
+    {
+        public CalcDb.Format.TableDefinition? Table(string name) => inner.Table(name);
+        public bool IsQuery(string name) => inner.IsQuery(name);
+        public ExpressionContext Context => inner.Context;
+        public CalcDb.Isam.RowReader? OpenRows(CalcDb.Format.TableDefinition table, out string? failure)
+        {
+            ulong extent = CalcDb.Isam.Transactions.PageAllocator.ExtentOf(inner.Cache, inner.Image.PageCount, inner.Workspace.OverlayOf(inner.Cache));
+            CalcDb.Isam.RowReader? reader = CalcDb.Isam.RowReader.Open(new CalcDb.Isam.PageSource(inner.Cache, inner.Workspace), CalcDb.Format.FormatDescriptor.Jet4Family, table, extent, out CalcDb.Isam.TraversalFailure? f);
+            failure = f?.Predicate;
+            return reader;
+        }
+        public CalcDb.Isam.IndexNavigator? OpenIndex(CalcDb.Format.TableDefinition table, CalcDb.Format.PhysicalIndex index, out string? failure) => inner.OpenIndex(table, index, out failure);
+    }
+
     private static int[] ReadIds(SqlFixture db, string sql)
     {
         using BoundSelect? plan = BoundSelect.Prepare(sql, db, out SqlFailure? bindFail);

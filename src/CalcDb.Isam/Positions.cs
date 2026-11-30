@@ -628,6 +628,19 @@ public sealed class OccurrenceStore<T> : IOrderedSource<int> where T : struct
         return ordinal;
     }
 
+    /// <summary>
+    /// Populate the initial <see cref="FirstMoveChunk"/> frontier when a pending Edit or AddNew begins outside an
+    /// explicit transaction (<c>r-cursor-1b/edit-pending-ops</c> #155, #251, #643, #743).
+    /// </summary>
+    public void EnsureFirstChunk()
+    {
+        if (!_firstMoveDone)
+        {
+            _firstMoveDone = true;
+            Produce(1 + FirstMoveChunk);
+        }
+    }
+
     /// <summary>Ordinals are the cursor's positions; the store produces on demand.</summary>
     public int? Next(int? after)
     {

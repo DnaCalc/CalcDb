@@ -612,6 +612,10 @@ public static class SqlParser
                 if (f.Message == ExpressionMessages.CommaSyntax || f.FullClauseExcerpt)
                 {
                     int spanEnd = ScanClauseExpressionEnd(start);
+                    if (f.Message == ExpressionMessages.SyntaxError && spanEnd < s.Length && s[spanEnd] == ';')
+                    {
+                        spanEnd++;
+                    }
                     return SqlFailure.Of(f with { Site = spanEnd, ExactExcerpt = true }, SqlPhase.Parse, s, start, spanEnd);
                 }
                 return SqlFailure.Of(f, SqlPhase.Parse, s, start, end);
