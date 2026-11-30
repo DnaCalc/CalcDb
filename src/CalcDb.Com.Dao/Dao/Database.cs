@@ -54,7 +54,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
             nint type = args.Length > 1 ? args[1] : 0;
             nint value = args.Length > 2 ? args[2] : 0;
             nint ddl = args.Length > 3 ? args[3] : 0;
-            return Live(self, d => PropertyObject.CreateDraft(d.Engine, name, type, value, ddl));
+            return Live(self, d => PropertyObject.CreateDraft(d.Engine, d.Source, name, type, value, ddl));
         })
         .Get("Updatable", (self, args) => Live(self, d => d.UpdatableResult()))
         .Get("Transactions", (self, args) => Live(self, d => Bool(true)))

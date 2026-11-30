@@ -190,6 +190,9 @@ internal static class DaoErrors
     /// <summary>3386 (r-q51-codecs-props-compact/prop-errors-*: Properties.Append of a draft Property before Value is set).</summary>
     public const string PropertyValueRequired = "Property 'Value' must be set before using this method.";
 
+    /// <summary>3386 (r-cat-1/property-inputs call 77: Properties.Append of a draft Property with empty Name).</summary>
+    public const string PropertyNameRequired = "Property 'Name' must be set before using this method.";
+
     /// <summary>3273 (r-dao-1b/coll-append-delete-unsupported: Workspaces.Delete, Recordset.Fields.Append/Delete, QueryDef.Fields.Delete).</summary>
     public const string MethodNotApplicable = "Method not applicable for this object.";
 

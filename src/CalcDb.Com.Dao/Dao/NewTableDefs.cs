@@ -30,7 +30,7 @@ internal sealed unsafe class NewTableDefObject : DaoObject
             nint type = args.Length > 1 ? args[1] : 0;
             nint value = args.Length > 2 ? args[2] : 0;
             nint ddl = args.Length > 3 ? args[3] : 0;
-            return Live(self, t => PropertyObject.CreateDraft(t.Engine, name, type, value, ddl));
+            return Live(self, t => PropertyObject.CreateDraft(t.Engine, t.Source, name, type, value, ddl));
         })
         .Get("Properties", (self, args) => Live(self, t => Object(t._properties ??= new PropertiesObject(t, BuiltInProperties.TableDef, new PropertyMutationHost(null, null, null, DetachedAppendErrorSource: "DAO.Properties")))))
         .Get("Fields", (self, args) => Live(self, t => Object(t.Fields)))
@@ -241,7 +241,7 @@ internal sealed unsafe class NewFieldObject : DaoObject
             nint type = args.Length > 1 ? args[1] : 0;
             nint value = args.Length > 2 ? args[2] : 0;
             nint ddl = args.Length > 3 ? args[3] : 0;
-            return ForwardOrDraft(self, "CreateProperty", InvokeKind.Method, args, f => PropertyObject.CreateDraft(f.Engine, name, type, value, ddl));
+            return ForwardOrDraft(self, "CreateProperty", InvokeKind.Method, args, f => PropertyObject.CreateDraft(f.Engine, f.Source, name, type, value, ddl));
         })
         .Put("Type", (self, args) => ((NewFieldObject)self).SetType(args[^1]))
         .Put("Attributes", (self, args) => ((NewFieldObject)self).SetAttributes(args[^1]))

@@ -323,8 +323,8 @@ public sealed unsafe class DaoSelectMetadataTests : IDisposable
     {
         DatabaseObject db = Open(DefCursorMain, readOnly: false);
 
-        // Base column on a writable snapshot: DataUpdatable and Attributes are not recorded
-        // (NotModelled.FieldDataUpdatable.ReadOnlyCursor), Properties refuses snapshot (NotModelled.FieldProperties.CursorType);
+        // Base column on a writable snapshot: DataUpdatable is False and Attributes is 1 (r-fix-cursor-dao/updatable-members-rw #28-#41,
+        // r-fix-wire-ado/create-param #1219-#1279), Properties refuses snapshot (NotModelled.FieldProperties.CursorType);
         // typed expressions on the same snapshot report DataUpdatable False and Attributes 1 (r-fix-cursor-dao/field-metadata-rw),
         // while an unrecorded expression whose static type Sql leaves open (all-Null IIf; bare literal 7 is now statically
         // typed per r-wire/expr-literal-tags) refuses Size and Attributes with NotModelled.ExpressionFieldType.
@@ -332,8 +332,8 @@ public sealed unsafe class DaoSelectMetadataTests : IDisposable
         Assert.False(BoolValue(Ok(Get(snap, "Updatable"))));
         SelectFieldsObject snapFields = Object<SelectFieldsObject>(snap, "Fields");
         SelectFieldObject snapId = Object<SelectFieldObject>(snapFields, "Item", 0);
-        AssertNotModelled(Get(snapId, "DataUpdatable"), "NotModelled.FieldDataUpdatable.ReadOnlyCursor");
-        AssertNotModelled(Get(snapId, "Attributes"), "NotModelled.FieldDataUpdatable.ReadOnlyCursor");
+        Assert.False(BoolValue(Ok(Get(snapId, "DataUpdatable"))));
+        Assert.Equal(1, Int32Value(Ok(Get(snapId, "Attributes"))));
         AssertNotModelled(Get(snapId, "Properties"), "NotModelled.FieldProperties.CursorType");
         AssertField(snapFields, 1, "A1", attributes: 1, dataUpdatable: false, "T", "N", required: false);
         AssertField(snapFields, 2, "A5", attributes: 1, dataUpdatable: false, "", "", required: false);

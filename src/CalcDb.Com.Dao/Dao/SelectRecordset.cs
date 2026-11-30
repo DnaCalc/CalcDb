@@ -5091,6 +5091,13 @@ internal sealed unsafe class SelectFieldObject : DaoObject
             updatable = false;
             return null;
         }
+        // Snapshot / ForwardOnly cursors on base columns report DataUpdatable = False and Attributes 1/2
+        // even on writable databases (r-fix-cursor-dao/updatable-members-rw #28-#41, r-fix-wire-ado/create-param #1219-#1279).
+        if (Column.Origin == ColumnOrigin.BaseColumn && Recordset.Cursor.Kind is ResultKind.Snapshot or ResultKind.ForwardOnly)
+        {
+            updatable = false;
+            return null;
+        }
         if (Recordset.Cursor.FieldDataUpdatable(_ordinal, out string? open) is not bool result)
         {
             return CallResult.Fail(Failure.NotModelled(open ?? "NotModelled.FieldDataUpdatable", $"Field.DataUpdatable of the column {Column.Name}"));

@@ -509,6 +509,8 @@ internal static unsafe class AdoFieldValues
                 return OwnedVariant.FromInt16((short)cell->Int64);
             case VarType.I4:
                 return OwnedVariant.FromInt32((int)cell->Int64);
+            case VarType.UI4:
+                return source.CopyPreservingReference();
             case VarType.I8:
                 return OwnedVariant.FromInt64(cell->Int64);
             case VarType.Currency:

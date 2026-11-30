@@ -355,7 +355,12 @@ internal sealed unsafe class PropertiesObject : DaoObject, IDaoEnumerableCollect
         }
         if (string.IsNullOrEmpty(prop.PropertyName))
         {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.PropertiesAppendEmptyName", "Properties.Append with empty Property.Name is not recorded (evidence/r-q51-codecs-props-compact/prop-errors-accdb)"));
+            // evidence/r-cat-1/property-inputs call 77: Properties.Append with empty Property.Name fails 3386 from DAO.Property.
+            return CallResult.Fail(Failure.Dao(3386, "DAO.Property", DaoErrors.PropertyNameRequired));
+        }
+        if (prop.PropertyName.Length > 64)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.PropertyNameTooLong", "Properties.Append with Property.Name longer than 64 characters is not recorded"));
         }
         if (_names.Find(prop.PropertyName) is not null)
         {
@@ -555,7 +560,7 @@ internal sealed unsafe class PropertyObject : DaoObject
 /// <c>prop-fld-lifecycle-accdb</c>, <c>prop-errors-accdb</c>, and Jet 4 MDB twins).
     /// Rejects Null or empty-string Value with 3385 from <c>DAO.Property</c>.
     /// </summary>
-    public static CallResult CreateDraft(EngineState engine, nint nameArg, nint typeArg, nint valueArg, nint ddlArg)
+    public static CallResult CreateDraft(EngineState engine, string ownerSource, nint nameArg, nint typeArg, nint valueArg, nint ddlArg)
     {
         string name = "";
         if (!IsArgOmitted(nameArg))
@@ -567,6 +572,11 @@ internal sealed unsafe class PropertyObject : DaoObject
             if (Args.Text(nameArg) is not { } parsedName)
             {
                 return CallResult.Fail(Failure.Dao(3421, "DAO.Property", DaoErrors.ConversionError));
+            }
+            if (parsedName.Length > 64)
+            {
+                // evidence/r-cat-1/property-inputs call 95: 65-char Name fails 3001 from owner (DAO.Database).
+                return CallResult.Fail(Failure.Dao(3001, ownerSource, DaoErrors.InvalidArgument));
             }
             name = parsedName;
         }
@@ -582,6 +592,11 @@ internal sealed unsafe class PropertyObject : DaoObject
             {
                 // evidence/r-dao-1b/property-append-all-types call 148: CreateProperty(..., 16 (dbBigInt), ...) fails 3035 from DAO.Property.
                 return CallResult.Fail(Failure.Dao(3035, "DAO.Property", "System resource exceeded."));
+            }
+            if (!IsKnownDaoDataType(rawType))
+            {
+                // evidence/r-cat-1/property-inputs call 85: unknown DataTypeEnum value (e.g. 99) fails 3259 from owner (DAO.Database).
+                return CallResult.Fail(Failure.Dao(3259, ownerSource, DaoErrors.InvalidFieldType));
             }
             if (!IsSupportedUserPropertyType(rawType))
             {
@@ -617,6 +632,9 @@ internal sealed unsafe class PropertyObject : DaoObject
         return result;
     }
 
+    private static bool IsKnownDaoDataType(int daoType) => daoType is
+        (>= 1 and <= 12) or (>= 15 and <= 23) or 26 or (>= 101 and <= 109);
+
     private static bool IsSupportedUserPropertyType(int daoType) => daoType is
         NativeTypes.Boolean or NativeTypes.Byte or NativeTypes.Integer or NativeTypes.Long or
         NativeTypes.Currency or NativeTypes.Single or NativeTypes.Double or NativeTypes.DateTime or
@@ -638,6 +656,10 @@ internal sealed unsafe class PropertyObject : DaoObject
         if (Args.Text(arg) is not { } s)
         {
             return Fail(3421, DaoErrors.ConversionError);
+        }
+        if (s.Length > 64)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.PropertyNameTooLong", "Property.Name put longer than 64 characters is not recorded"));
         }
         _draftName = s;
         return CallResult.Nothing;
@@ -875,6 +897,36 @@ internal sealed unsafe class PropertyObject : DaoObject
                 payload = Encoding.Unicode.GetBytes(text);
                 return true;
 
+            case NativeTypes.Binary or NativeTypes.Ole:
+            {
+                NativeVariant incoming = ByRefValues.Dereference(Args.Cell(arg));
+                if (incoming.Type != (VarType.Array | VarType.UI1))
+                {
+                    failure = Failure.Dao(3421, "DAO.Property", DaoErrors.ConversionError);
+                    return false;
+                }
+                if (incoming.Pointer == 0)
+                {
+                    failure = Failure.Dao(3385, "DAO.Property", DaoErrors.UserPropertyNoNull);
+                    return false;
+                }
+                (int Lower, int Count)[] shape = SafeArrays.Shape(incoming.Pointer);
+                if (shape.Length != 1)
+                {
+                    failure = Failure.NotModelled("NotModelled.PropertyBinaryRank", $"CreateProperty Binary/Ole with {shape.Length}D SAFEARRAY is not recorded");
+                    return false;
+                }
+                int count = shape[0].Count;
+                if (count == 0)
+                {
+                    // evidence/r-cat-1/property-inputs call 25: 0-byte SafeArray fails 3385 from DAO.Property.
+                    failure = Failure.Dao(3385, "DAO.Property", DaoErrors.UserPropertyNoNull);
+                    return false;
+                }
+                payload = new ReadOnlySpan<byte>(SafeArrays.ElementPointer(incoming.Pointer, shape[0].Lower), count).ToArray();
+                return true;
+            }
+
             default:
                 failure = Failure.NotModelled("NotModelled.PropertyEncodeType", $"encoding DAO user property of type {daoType} is not recorded");
                 return false;
@@ -899,9 +951,17 @@ internal sealed unsafe class PropertyObject : DaoObject
             NativeTypes.Double => CallResult.OfScalar(VarType.R8, (long)v.Bits),
             NativeTypes.DateTime => CallResult.OfScalar(VarType.Date, (long)v.Bits),
             NativeTypes.Currency => CallResult.OfScalar(VarType.Currency, (long)v.Bits),
+            NativeTypes.Binary or NativeTypes.Ole => BytesValue(v.Bytes!),
             NativeTypes.Text or NativeTypes.Memo => Text(v.Text!),
             _ => CallResult.Fail(Failure.NotModelled("NotModelled.PropertyPayload", $"a stored property of native type {stored.NativeType} as a VARIANT")),
         };
+    }
+
+    private static CallResult BytesValue(byte[] bytes)
+    {
+        nint array = SafeArrays.Create(VarType.UI1, (0, bytes.Length));
+        bytes.CopyTo(new Span<byte>(SafeArrays.ElementPointer(array, 0), bytes.Length));
+        return CallResult.Of(OwnedVariant.TakeArray(array, VarType.UI1));
     }
 
     protected override void OnFinalRelease()
