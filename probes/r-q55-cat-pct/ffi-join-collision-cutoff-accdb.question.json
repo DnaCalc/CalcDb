@@ -1,0 +1,161 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q55-cat-pct/ffi-join-collision-cutoff-accdb",
+  "bookRefs": [
+    "R-SORT-3",
+    "SORT-CHECK",
+    "Shortened-key collisions"
+  ],
+  "description": "Pinpoints the indexed Text INNER JOIN key-collision cutoff between 200 and 254 U+FB03 units: tests 200, 201, 202, 203, 204, 205, 225, 245, 250 x U+FB03 + 'x'/'y' on indexed L (IX_K) and unindexed L0 (INNER JOIN A.K = B.K, A.K < B.K, GROUP BY K, Len(K)), keeping all page bytes after setup and Close.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before-open", "keep": false},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "scratch-q55-ffi-cutoff.accdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "db0"},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE L (ID LONG CONSTRAINT PK_L PRIMARY KEY, K TEXT(255))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX_K ON L (K)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE L0 (ID LONG CONSTRAINT PK_L0 PRIMARY KEY, K TEXT(255))"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db0", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "L"}, {"type": "i4", "value": 1}], "bind": "rs"},
+    {"op": "invoke", "target": "rs", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+    {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "ID"}], "bind": "f0"},
+    {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "K"}], "bind": "f1"},
+
+    {"op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyPut", "args": [{"type": "i4", "value": 1}]},
+    {"op": "invoke", "target": "f1", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstrBytes", "hex": "03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb7800"}]},
+    {"op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyPut", "args": [{"type": "i4", "value": 2}]},
+    {"op": "invoke", "target": "f1", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstrBytes", "hex": "03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb7900"}]},
+    {"op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": []},
+
+    {"op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyPut", "args": [{"type": "i4", "value": 3}]},
+    {"op": "invoke", "target": "f1", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstrBytes", "hex": "03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb7800"}]},
+    {"op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyPut", "args": [{"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "f1", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstrBytes", "hex": "03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb7900"}]},
+    {"op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": []},
+
+    {"op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyPut", "args": [{"type": "i4", "value": 5}]},
+    {"op": "invoke", "target": "f1", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstrBytes", "hex": "03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb7800"}]},
+    {"op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyPut", "args": [{"type": "i4", "value": 6}]},
+    {"op": "invoke", "target": "f1", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstrBytes", "hex": "03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb7900"}]},
+    {"op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": []},
+
+    {"op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyPut", "args": [{"type": "i4", "value": 7}]},
+    {"op": "invoke", "target": "f1", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstrBytes", "hex": "03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb7800"}]},
+    {"op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyPut", "args": [{"type": "i4", "value": 8}]},
+    {"op": "invoke", "target": "f1", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstrBytes", "hex": "03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb7900"}]},
+    {"op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": []},
+
+    {"op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyPut", "args": [{"type": "i4", "value": 9}]},
+    {"op": "invoke", "target": "f1", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstrBytes", "hex": "03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb7800"}]},
+    {"op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyPut", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "f1", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstrBytes", "hex": "03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb7900"}]},
+    {"op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": []},
+
+    {"op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyPut", "args": [{"type": "i4", "value": 11}]},
+    {"op": "invoke", "target": "f1", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstrBytes", "hex": "03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb7800"}]},
+    {"op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyPut", "args": [{"type": "i4", "value": 12}]},
+    {"op": "invoke", "target": "f1", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstrBytes", "hex": "03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb7900"}]},
+    {"op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": []},
+
+    {"op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyPut", "args": [{"type": "i4", "value": 13}]},
+    {"op": "invoke", "target": "f1", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstrBytes", "hex": "03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb7800"}]},
+    {"op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyPut", "args": [{"type": "i4", "value": 14}]},
+    {"op": "invoke", "target": "f1", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstrBytes", "hex": "03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb7900"}]},
+    {"op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": []},
+
+    {"op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyPut", "args": [{"type": "i4", "value": 15}]},
+    {"op": "invoke", "target": "f1", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstrBytes", "hex": "03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb7800"}]},
+    {"op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyPut", "args": [{"type": "i4", "value": 16}]},
+    {"op": "invoke", "target": "f1", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstrBytes", "hex": "03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb7900"}]},
+    {"op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": []},
+
+    {"op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyPut", "args": [{"type": "i4", "value": 17}]},
+    {"op": "invoke", "target": "f1", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstrBytes", "hex": "03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb7800"}]},
+    {"op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyPut", "args": [{"type": "i4", "value": 18}]},
+    {"op": "invoke", "target": "f1", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstrBytes", "hex": "03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb03fb7900"}]},
+    {"op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": []},
+
+    {"op": "release", "target": "f0"}, {"op": "release", "target": "f1"}, {"op": "release", "target": "fl"},
+    {"op": "invoke", "target": "rs", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs"},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO L0 SELECT ID, K FROM L"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db0"},
+
+    {"op": "observeFiles", "label": "after-setup", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg0", "file": "work:scratch-q55-ffi-cutoff.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg0", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg0"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "scratch-q55-ffi-cutoff.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "db"},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, Len(K) AS N FROM L ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "rl"},
+    {"op": "invoke", "target": "rl", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 32}]},
+    {"op": "invoke", "target": "rl", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rl"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT A.ID, B.ID FROM L AS A INNER JOIN L AS B ON A.K = B.K WHERE A.ID < B.ID ORDER BY A.ID"}, {"type": "i4", "value": 4}], "bind": "rj1"},
+    {"op": "loopUntil", "target": "rj1", "member": "EOF", "maxIterations": 32, "body": [
+      {"op": "invoke", "target": "rj1", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "flds"},
+      {"op": "forEachItem", "target": "flds", "bind": "f", "maxItems": 4, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "flds"},
+      {"op": "invoke", "target": "rj1", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rj1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rj1"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT A.ID, B.ID FROM L0 AS A INNER JOIN L0 AS B ON A.K = B.K WHERE A.ID < B.ID ORDER BY A.ID"}, {"type": "i4", "value": 4}], "bind": "rj0"},
+    {"op": "invoke", "target": "rj0", "member": "EOF", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rj0", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rj0"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT MIN(ID) AS FirstId, COUNT(*) AS Cnt FROM L GROUP BY K ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "rg"},
+    {"op": "invoke", "target": "rg", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 32}]},
+    {"op": "invoke", "target": "rg", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rg"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT A.ID, B.ID FROM L AS A INNER JOIN L AS B ON A.K < B.K WHERE A.ID + 1 = B.ID ORDER BY A.ID"}, {"type": "i4", "value": 4}], "bind": "rlt"},
+    {"op": "invoke", "target": "rlt", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 32}]},
+    {"op": "invoke", "target": "rlt", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rlt"},
+
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db"},
+    {"op": "observeFiles", "label": "after-close", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg1", "file": "work:scratch-q55-ffi-cutoff.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg1", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg1"}
+  ]
+}

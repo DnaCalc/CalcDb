@@ -1,0 +1,131 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q55-cat-pct/rename-col-idx-rel-bytes",
+  "bookRefs": [
+    "R-CAT-1",
+    "R-FMT-2",
+    "R-PRESERVE-1",
+    "II-06"
+  ],
+  "description": "DAO Field3.Name rename bytes in r-cat-1b-rel.accdb: Child1.Fields('PID').Name = 'PID2' (FK index & relation) and Parent.Fields('ID').Name = 'ID2' (PK index & relations), keeping all page bytes before, after each rename, and after Close, plus reading Relations, Indexes, MSysRelationships, and Field.Value.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "main",
+      "fileName": "r-cat-1b-rel.accdb",
+      "sha256": "476bf9ec945ded0309c840bdffcd19ee8d2211039e1674ac4a0b4d5590231587",
+      "length": 327680,
+      "provenance": "r-cat-1b.create-rel.21b7e0b11d.a1 qk1-21b7e0b11d636ef022bd955e316c64ceeed73dbb1063942fa997cec9d8abff83 output:r-cat-1b-rel.accdb"
+    }
+  ],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg0", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg0", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg0"},
+
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db0"},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Parent VALUES (1, 'p')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Child1 VALUES (10, 1)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db0"},
+    {"op": "observeFiles", "label": "after-setup", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg0b", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg0b", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg0b"},
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db"},
+
+    {"op": "invoke", "target": "db", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "tdfs"},
+    {"op": "invoke", "target": "tdfs", "member": "Refresh", "kind": "method", "args": []},
+    {"op": "invoke", "target": "tdfs", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Child1"}], "bind": "tdc"},
+    {"op": "invoke", "target": "tdc", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fc"},
+    {"op": "invoke", "target": "fc", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "PID"}], "bind": "fpid"},
+    {"op": "invoke", "target": "fpid", "member": "Name", "kind": "propertyPut", "args": [{"type": "bstr", "text": "PID2"}]},
+    {"op": "invoke", "target": "fpid", "member": "Name", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "fpid"}, {"op": "release", "target": "fc"},
+
+    {"op": "observeFiles", "label": "after-rename-fk-col", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg1", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg1", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg1"},
+
+    {"op": "invoke", "target": "tdfs", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Parent"}], "bind": "tdp"},
+    {"op": "invoke", "target": "tdp", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fp"},
+    {"op": "invoke", "target": "fp", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "ID"}], "bind": "fid"},
+    {"op": "invoke", "target": "fid", "member": "Name", "kind": "propertyPut", "args": [{"type": "bstr", "text": "ID2"}]},
+    {"op": "invoke", "target": "fid", "member": "Name", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "fid"}, {"op": "release", "target": "fp"},
+
+    {"op": "observeFiles", "label": "after-rename-pk-col", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg2", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg2", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg2"},
+
+    {"op": "invoke", "target": "tdc", "member": "Indexes", "kind": "propertyGet", "args": [], "bind": "ixc"},
+    {"op": "invoke", "target": "ixc", "member": "Refresh", "kind": "method", "args": []},
+    {"op": "forEachItem", "target": "ixc", "bind": "ixci", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "ixci", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ixci", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "ixcf"},
+      {"op": "forEachItem", "target": "ixcf", "bind": "ixcfi", "maxItems": 4, "body": [
+        {"op": "invoke", "target": "ixcfi", "member": "Name", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "ixcf"}
+    ]},
+    {"op": "release", "target": "ixc"}, {"op": "release", "target": "tdc"},
+
+    {"op": "invoke", "target": "tdp", "member": "Indexes", "kind": "propertyGet", "args": [], "bind": "ixp"},
+    {"op": "invoke", "target": "ixp", "member": "Refresh", "kind": "method", "args": []},
+    {"op": "forEachItem", "target": "ixp", "bind": "ixpi", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "ixpi", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ixpi", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "ixpf"},
+      {"op": "forEachItem", "target": "ixpf", "bind": "ixpfi", "maxItems": 4, "body": [
+        {"op": "invoke", "target": "ixpfi", "member": "Name", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "ixpf"}
+    ]},
+    {"op": "release", "target": "ixp"}, {"op": "release", "target": "tdp"}, {"op": "release", "target": "tdfs"},
+
+    {"op": "invoke", "target": "db", "member": "Relations", "kind": "propertyGet", "args": [], "bind": "rels"},
+    {"op": "invoke", "target": "rels", "member": "Refresh", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rels", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "R_Plain"}], "bind": "rp"},
+    {"op": "invoke", "target": "rp", "member": "Table", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rp", "member": "ForeignTable", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rp", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "rpf"},
+    {"op": "forEachItem", "target": "rpf", "bind": "rpfi", "maxItems": 4, "body": [
+      {"op": "invoke", "target": "rpfi", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "rpfi", "member": "ForeignName", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "rpf"}, {"op": "release", "target": "rp"}, {"op": "release", "target": "rels"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID2, N FROM Parent ORDER BY ID2"}, {"type": "i4", "value": 4}], "bind": "rs_p"},
+    {"op": "invoke", "target": "rs_p", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "rsp_f"},
+    {"op": "invoke", "target": "rsp_f", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "ID2"}], "bind": "rsp_id"},
+    {"op": "invoke", "target": "rsp_id", "member": "Value", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "rsp_id"}, {"op": "release", "target": "rsp_f"},
+    {"op": "invoke", "target": "rs_p", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_p"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, PID2 FROM Child1 ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "rs_c"},
+    {"op": "invoke", "target": "rs_c", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "rsc_f"},
+    {"op": "invoke", "target": "rsc_f", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "PID2"}], "bind": "rsc_pid"},
+    {"op": "invoke", "target": "rsc_pid", "member": "Value", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "rsc_pid"}, {"op": "release", "target": "rsc_f"},
+    {"op": "invoke", "target": "rs_c", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_c"},
+
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db"},
+    {"op": "observeFiles", "label": "after-close", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg3", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg3", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg3"}
+  ]
+}

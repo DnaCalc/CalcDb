@@ -1,0 +1,68 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q55-cat-pct/create-casing-fixtures",
+  "bookRefs": [
+    "R-SORT-3",
+    "R-SQL-1",
+    "SQL-EQ"
+  ],
+  "description": "Creates frozen ACCDB (General, dbVersion120) and Jet 4 MDB (General Legacy, dbVersion40) fixtures with 2-row casing tables for RepresentativeSpelling: T_Lower ('abc', 'ABC'), T_Upper ('ABC', 'abc'), T_Title ('Abc', 'abc'), and indexed copy TI_Lower.",
+  "createsFixture": true,
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before-open", "keep": false},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "r-q55-cat-pct-casing-gen.accdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "dbg"},
+    {"op": "invoke", "target": "dbg", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE T_Lower (ID LONG CONSTRAINT PK_TLower PRIMARY KEY, K TEXT(20))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbg", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T_Lower VALUES (1, 'abc')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbg", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T_Lower VALUES (2, 'ABC')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbg", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE T_Upper (ID LONG CONSTRAINT PK_TUpper PRIMARY KEY, K TEXT(20))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbg", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T_Upper VALUES (1, 'ABC')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbg", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T_Upper VALUES (2, 'abc')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbg", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE T_Title (ID LONG CONSTRAINT PK_TTitle PRIMARY KEY, K TEXT(20))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbg", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T_Title VALUES (1, 'Abc')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbg", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T_Title VALUES (2, 'abc')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbg", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TI_Lower (ID LONG CONSTRAINT PK_TILower PRIMARY KEY, K TEXT(20))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbg", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX_K ON TI_Lower (K)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbg", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TI_Lower VALUES (1, 'abc')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbg", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TI_Lower VALUES (2, 'ABC')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbg", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "dbg"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "r-q55-cat-pct-casing-lg.mdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 64}], "bind": "dbl"},
+    {"op": "invoke", "target": "dbl", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE T_Lower (ID LONG CONSTRAINT PK_TLower PRIMARY KEY, K TEXT(20))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbl", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T_Lower VALUES (1, 'abc')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbl", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T_Lower VALUES (2, 'ABC')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbl", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE T_Upper (ID LONG CONSTRAINT PK_TUpper PRIMARY KEY, K TEXT(20))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbl", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T_Upper VALUES (1, 'ABC')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbl", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T_Upper VALUES (2, 'abc')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbl", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE T_Title (ID LONG CONSTRAINT PK_TTitle PRIMARY KEY, K TEXT(20))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbl", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T_Title VALUES (1, 'Abc')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbl", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T_Title VALUES (2, 'abc')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbl", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TI_Lower (ID LONG CONSTRAINT PK_TILower PRIMARY KEY, K TEXT(20))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbl", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX_K ON TI_Lower (K)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbl", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TI_Lower VALUES (1, 'abc')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbl", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TI_Lower VALUES (2, 'ABC')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbl", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "dbl"},
+
+    {"op": "observeFiles", "label": "after-close", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg1", "file": "work:r-q55-cat-pct-casing-gen.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg1", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg1"},
+    {"op": "nativeOpen", "bind": "pg2", "file": "work:r-q55-cat-pct-casing-lg.mdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg2", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg2"}
+  ]
+}
