@@ -215,10 +215,8 @@ public sealed unsafe class BinaryProjectionTests
     [InlineData("SELECT FOle & 'x' FROM W", "NotModelled.FieldType")]
     [InlineData("SELECT Len(FOle) FROM W", "NotModelled.FieldType")]
     [InlineData("SELECT FBin = FOle FROM W", "NotModelled.FieldType")]
-    [InlineData("SELECT FBin Is Null FROM W", "NotModelled.FieldType")]
+    [InlineData("SELECT FBin & 'x' Is Null FROM W", "NotModelled.FieldType")]
     [InlineData("SELECT -FBin FROM W", "NotModelled.FieldType")]
-    [InlineData("SELECT ID FROM W WHERE FBin Is Null", "NotModelled.FieldType")]
-    [InlineData("SELECT ID FROM W WHERE FOle Is Not Null", "NotModelled.FieldType")]
     [InlineData("SELECT ID FROM W ORDER BY FOle", "NotModelled.FieldType")]
     [InlineData("SELECT FBin FROM W GROUP BY FBin", "NotModelled.FieldType")]
     [InlineData("SELECT Count(FBin) FROM W", "NotModelled.FieldType")]
@@ -237,6 +235,35 @@ public sealed unsafe class BinaryProjectionTests
         Assert.Null(plan);
         Assert.NotNull(failure);
         Assert.Equal(expectedNotModelled, failure!.NotModelled);
+    }
+
+    [Fact]
+    public void Select_evaluates_binary_and_ole_is_null_matching_binary_bytes_accdb()
+    {
+        // evidence/r-q-fmt-sort/binary-bytes-accdb call 100: SELECT ID, B IS NULL, L IS NULL FROM BB ORDER BY ID.
+        const string emptyAccdbSha = "ea467b4c6d6472bc6819b0ddbe535612db76cc9d6bf2bf581d08f149c3765df8";
+        using var bb = new WritableSqlFixture(emptyAccdbSha);
+        Assert.True(ActionExecutor.Execute("CREATE TABLE BB (ID LONG CONSTRAINT PK_BB PRIMARY KEY, B BINARY(255), L LONGBINARY)", bb).Succeeded);
+        Assert.True(ActionExecutor.Execute("INSERT INTO BB (ID, B, L) VALUES (1, 0x0102, 0x03)", bb).Succeeded);
+        Assert.True(ActionExecutor.Execute("INSERT INTO BB (ID, B, L) VALUES (2, 0x00, 0x0000)", bb).Succeeded);
+        Assert.True(ActionExecutor.Execute("INSERT INTO BB (ID, B, L) VALUES (3, Null, Null)", bb).Succeeded);
+        Assert.True(ActionExecutor.Execute("INSERT INTO BB (ID) VALUES (4)", bb).Succeeded);
+
+        var rows = bb.ReadSelect("SELECT ID, B IS NULL, L IS NULL FROM BB ORDER BY ID");
+        Assert.Equal(4, rows.Count);
+        Assert.Equal(["1", "0", "0"], [rows[0][0].Integer!, rows[0][1].Integer!, rows[0][2].Integer!]);
+        Assert.Equal(["2", "0", "0"], [rows[1][0].Integer!, rows[1][1].Integer!, rows[1][2].Integer!]);
+        Assert.Equal(["3", "-1", "-1"], [rows[2][0].Integer!, rows[2][1].Integer!, rows[2][2].Integer!]);
+        Assert.Equal(["4", "-1", "-1"], [rows[3][0].Integer!, rows[3][1].Integer!, rows[3][2].Integer!]);
+
+        // WireDaoSha W: WHERE FBin Is Null / FOle Is Not Null also succeed cleanly.
+        using var wire = new WritableSqlFixture(WireDaoSha);
+        var binNullIds = wire.ReadSelect("SELECT ID FROM W WHERE ID >= 1000 AND ID <= 1007 AND FBin Is Null ORDER BY ID")
+            .Select(r => int.Parse(r[0].Integer!)).ToArray();
+        Assert.Equal([1000, 1004], binNullIds);
+        var oleNotNullIds = wire.ReadSelect("SELECT ID FROM W WHERE ID >= 1100 AND ID <= 1105 AND FOle Is Not Null ORDER BY ID")
+            .Select(r => int.Parse(r[0].Integer!)).ToArray();
+        Assert.Equal([1101, 1102, 1103, 1104, 1105], oleNotNullIds);
     }
 
     private static byte[]? ReadBytesOrNull(in NativeVariant v)

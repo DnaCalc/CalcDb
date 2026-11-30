@@ -308,20 +308,60 @@ public sealed class Wave21FindAndSortTests(ITestOutputHelper output)
             Assert.Equal(q90, q110);
             Assert.Equal(q94, q114);
 
-            // Verbatim q98 on L: 254 x U+FB03 (768 encoded bytes) reaches the unrecorded upper cutoff and stays refused
-            // by name, while the recorded 200 x U+FB03 pair (606 encoded bytes, L200 IDs 3/4) matches and q118 (L0) is empty.
-            using (BoundSelect? q98Plan = BoundSelect.Prepare("SELECT A.ID, B.ID FROM L AS A INNER JOIN L AS B ON A.K = B.K WHERE A.ID < B.ID", db, out SqlFailure? bindFail))
-            {
-                Assert.Null(bindFail);
-                using SelectCursor? q98Cur = SelectCursor.Open(q98Plan!, db, ResultKind.Snapshot, null, out SqlFailure? openFail);
-                Assert.Null(q98Cur);
-                Assert.Equal("NotModelled.IndexedJoinCollisionUpperLength", openFail?.NotModelled);
-            }
+            // Verbatim q98 on L: 254 x U+FB03 (766 encoded bytes >= 610) does not match, leaving only the 200 x U+FB03
+            // pair (604 encoded bytes, IDs 3/4), matching r-q2-fmt-sort/collide-expansion-ffi-ligature call 98/99.
+            var q98 = db.ReadSelect("SELECT A.ID, B.ID FROM L AS A INNER JOIN L AS B ON A.K = B.K WHERE A.ID < B.ID");
+            Assert.Single(q98);
+            Assert.Equal(["3", "4"], [q98[0][0].Integer!, q98[0][1].Integer!]);
             var q200Join = db.ReadSelect("SELECT A.ID, B.ID FROM L200 AS A INNER JOIN L200 AS B ON A.K = B.K WHERE A.ID < B.ID");
             Assert.Single(q200Join);
             Assert.Equal(["3", "4"], [q200Join[0][0].Integer!, q200Join[0][1].Integer!]);
             Assert.Empty(db.ReadSelect("SELECT A.ID, B.ID FROM L0 AS A INNER JOIN L0 AS B ON A.K = B.K WHERE A.ID < B.ID"));
         }
+    }
+
+    [Fact]
+    public void Ffi_join_collision_cutoff_matches_at_604_ceases_at_610_and_leaves_607_boundary_named()
+    {
+        // evidence/r-q55-cat-pct/ffi-join-collision-cutoff-accdb call 101 & 109:
+        // (1, 2) [604, 604] collide and match; (5, 6) [610, 610], (7, 8) [613, 613], (11, 12) [619, 619], and
+        // (17, 18) [628, 628] have inverted CRC16 trailers in call 109 yet cease matching at >= 202 U+FB03 (>= 610 B),
+        // as do cross-length pairs (1, 5..18) [604, >=610].
+        const string emptyAccdbSha = "ea467b4c6d6472bc6819b0ddbe535612db76cc9d6bf2bf581d08f149c3765df8";
+        using var db = new WritableSqlFixture(emptyAccdbSha);
+        Assert.True(ActionExecutor.Execute("CREATE TABLE L (ID LONG CONSTRAINT PK_L PRIMARY KEY, K TEXT(255))", db, options: 128).Succeeded);
+        Assert.True(ActionExecutor.Execute("CREATE INDEX IX_K ON L (K)", db, options: 128).Succeeded);
+        (int Id, int FfiCount, char Suffix)[] rows =
+        [
+            (1, 200, 'x'), (2, 200, 'y'),
+            (5, 202, 'x'), (6, 202, 'y'),
+            (7, 203, 'x'), (8, 203, 'y'),
+            (11, 205, 'x'), (12, 205, 'y'),
+            (17, 208, 'x'), (18, 208, 'y'),
+        ];
+        foreach ((int id, int ffiCount, char suffix) in rows)
+        {
+            string val = new string('\uFB03', ffiCount) + suffix;
+            Assert.True(ActionExecutor.Execute($"INSERT INTO L (ID, K) VALUES ({id}, '{val}')", db, options: 128).Succeeded);
+        }
+
+        var joined = db.ReadSelect("SELECT A.ID, B.ID FROM L AS A INNER JOIN L AS B ON A.K = B.K WHERE A.ID < B.ID ORDER BY A.ID, B.ID");
+        string[] actualPairs = [.. joined.Select(r => $"{r[0].Integer}-{r[1].Integer}")];
+        Assert.Equal(["1-2"], actualPairs);
+
+        // 201 * U+FB03 (607 B) stays named NotModelled.IndexedJoinCollisionUpperLength because call 101 matched (1, 3)
+        // without CRC inversion while omitting CRC-inverted (1, 4), (2, 3), and (2, 4).
+        using var boundaryDb = new WritableSqlFixture(emptyAccdbSha);
+        Assert.True(ActionExecutor.Execute("CREATE TABLE LB (ID LONG CONSTRAINT PK_LB PRIMARY KEY, K TEXT(255))", boundaryDb, options: 128).Succeeded);
+        Assert.True(ActionExecutor.Execute("CREATE INDEX IX_KB ON LB (K)", boundaryDb, options: 128).Succeeded);
+        string h200 = new('\uFB03', 200), h201 = new('\uFB03', 201);
+        Assert.True(ActionExecutor.Execute($"INSERT INTO LB (ID, K) VALUES (1, '{h200}x')", boundaryDb, options: 128).Succeeded);
+        Assert.True(ActionExecutor.Execute($"INSERT INTO LB (ID, K) VALUES (3, '{h201}x')", boundaryDb, options: 128).Succeeded);
+        using BoundSelect? plan = BoundSelect.Prepare("SELECT A.ID, B.ID FROM LB AS A INNER JOIN LB AS B ON A.K = B.K WHERE A.ID < B.ID", boundaryDb, out SqlFailure? prepFail);
+        Assert.Null(prepFail);
+        using SelectCursor? cur = SelectCursor.Open(plan!, boundaryDb, ResultKind.Snapshot, out SqlFailure? openFail);
+        Assert.Null(cur);
+        Assert.Equal("NotModelled.IndexedJoinCollisionUpperLength", openFail?.NotModelled);
     }
 
     [Fact]
