@@ -1,0 +1,98 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q55-cat-pct/distinct-groupby-casing-rep-spelling",
+  "bookRefs": [
+    "R-SORT-3",
+    "R-SQL-1",
+    "SQL-EQ"
+  ],
+  "description": "Read-only RepresentativeSpelling test under General (ACCDB) and General Legacy (MDB): SELECT DISTINCT K and GROUP BY K over 2-row casing tables T_Lower ('abc', 'ABC'), T_Upper ('ABC', 'abc'), T_Title ('Abc', 'abc'), and indexed TI_Lower.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "gen",
+      "fileName": "r-q55-cat-pct-casing-gen.accdb",
+      "sha256": "1b2286d79c9e617b329b1f527af1735d57c6c44f5f0c44c3f234c980eab90fcc",
+      "length": 241664,
+      "provenance": "r-q55-cat-pct-create-casing-v2.a1 qk1-0064faf307eefe627855fede699ecad3500999eca6a822edc28fae5bae31d7c7 output:r-q55-cat-pct-casing-gen.accdb"
+    },
+    {
+      "role": "lg",
+      "fileName": "r-q55-cat-pct-casing-lg.mdb",
+      "sha256": "2f81dbc2df9b5a7ddbcaec85ce232550909f9d7e41e8a8dbd0e5a58f9580eec1",
+      "length": 147456,
+      "provenance": "r-q55-cat-pct-create-casing-v2.a1 qk1-0064faf307eefe627855fede699ecad3500999eca6a822edc28fae5bae31d7c7 output:r-q55-cat-pct-casing-lg.mdb"
+    }
+  ],
+  "program": [
+    {"op": "observeFiles", "label": "before-open", "keep": false},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "gen"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "dbg"},
+    {"op": "invoke", "target": "dbg", "member": "CollatingOrder", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "dbg", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT DISTINCT K FROM T_Lower"}, {"type": "i4", "value": 4}], "bind": "g1"},
+    {"op": "invoke", "target": "g1", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "g1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "g1"},
+    {"op": "invoke", "target": "dbg", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT K, COUNT(*) AS N FROM T_Lower GROUP BY K"}, {"type": "i4", "value": 4}], "bind": "g2"},
+    {"op": "invoke", "target": "g2", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "g2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "g2"},
+    {"op": "invoke", "target": "dbg", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT DISTINCT K FROM T_Upper"}, {"type": "i4", "value": 4}], "bind": "g3"},
+    {"op": "invoke", "target": "g3", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "g3", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "g3"},
+    {"op": "invoke", "target": "dbg", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT K, COUNT(*) AS N FROM T_Upper GROUP BY K"}, {"type": "i4", "value": 4}], "bind": "g4"},
+    {"op": "invoke", "target": "g4", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "g4", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "g4"},
+    {"op": "invoke", "target": "dbg", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT DISTINCT K FROM T_Title"}, {"type": "i4", "value": 4}], "bind": "g5"},
+    {"op": "invoke", "target": "g5", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "g5", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "g5"},
+    {"op": "invoke", "target": "dbg", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT K, COUNT(*) AS N FROM T_Title GROUP BY K"}, {"type": "i4", "value": 4}], "bind": "g6"},
+    {"op": "invoke", "target": "g6", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "g6", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "g6"},
+    {"op": "invoke", "target": "dbg", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT DISTINCT K FROM TI_Lower"}, {"type": "i4", "value": 4}], "bind": "g7"},
+    {"op": "invoke", "target": "g7", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "g7", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "g7"},
+    {"op": "invoke", "target": "dbg", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT K, COUNT(*) AS N FROM TI_Lower GROUP BY K"}, {"type": "i4", "value": 4}], "bind": "g8"},
+    {"op": "invoke", "target": "g8", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "g8", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "g8"},
+    {"op": "invoke", "target": "dbg", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "dbg"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "lg"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "dbl"},
+    {"op": "invoke", "target": "dbl", "member": "CollatingOrder", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "dbl", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT DISTINCT K FROM T_Lower"}, {"type": "i4", "value": 4}], "bind": "l1"},
+    {"op": "invoke", "target": "l1", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "l1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "l1"},
+    {"op": "invoke", "target": "dbl", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT K, COUNT(*) AS N FROM T_Lower GROUP BY K"}, {"type": "i4", "value": 4}], "bind": "l2"},
+    {"op": "invoke", "target": "l2", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "l2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "l2"},
+    {"op": "invoke", "target": "dbl", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT DISTINCT K FROM T_Upper"}, {"type": "i4", "value": 4}], "bind": "l3"},
+    {"op": "invoke", "target": "l3", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "l3", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "l3"},
+    {"op": "invoke", "target": "dbl", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT K, COUNT(*) AS N FROM T_Upper GROUP BY K"}, {"type": "i4", "value": 4}], "bind": "l4"},
+    {"op": "invoke", "target": "l4", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "l4", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "l4"},
+    {"op": "invoke", "target": "dbl", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT DISTINCT K FROM T_Title"}, {"type": "i4", "value": 4}], "bind": "l5"},
+    {"op": "invoke", "target": "l5", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "l5", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "l5"},
+    {"op": "invoke", "target": "dbl", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT K, COUNT(*) AS N FROM T_Title GROUP BY K"}, {"type": "i4", "value": 4}], "bind": "l6"},
+    {"op": "invoke", "target": "l6", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "l6", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "l6"},
+    {"op": "invoke", "target": "dbl", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT DISTINCT K FROM TI_Lower"}, {"type": "i4", "value": 4}], "bind": "l7"},
+    {"op": "invoke", "target": "l7", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "l7", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "l7"},
+    {"op": "invoke", "target": "dbl", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT K, COUNT(*) AS N FROM TI_Lower GROUP BY K"}, {"type": "i4", "value": 4}], "bind": "l8"},
+    {"op": "invoke", "target": "l8", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "l8", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "l8"},
+    {"op": "invoke", "target": "dbl", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "dbl"},
+
+    {"op": "observeFiles", "label": "after-close", "keep": false}
+  ]
+}

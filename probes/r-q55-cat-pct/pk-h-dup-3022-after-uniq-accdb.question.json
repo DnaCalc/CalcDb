@@ -1,0 +1,73 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q55-cat-pct/pk-h-dup-3022-after-uniq-accdb",
+  "bookRefs": [
+    "R-ERR-1",
+    "R-FMT-2",
+    "R-PRESERVE-1",
+    "ERR-PARTIAL"
+  ],
+  "description": "Same-session CREATE UNIQUE INDEX UX_TN_dup ON T (N) (3022 failure) followed by ALTER TABLE H ADD CONSTRAINT PK_H PRIMARY KEY (A) (3022 failure) in r-def-cursor-dao-main.accdb, keeping all page bytes before, after UX_TN_dup 3022, after PK_H 3022, and after Close.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "main",
+      "fileName": "r-def-cursor-dao-main.accdb",
+      "sha256": "e6c0d23cc00a646991cc7c6cabd74305f2bc15ce8267745527e686ac13dd8dc0",
+      "length": 327680,
+      "provenance": "r-def-cursor-dao.create-main.e3e5c59e24.a1 qk1-e3e5c59e24fa4bdb81c3bdbb646ec2cc18f5365d5b2110d4daf7094bd684254a output:r-def-cursor-dao-main.accdb"
+    }
+  ],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg0", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg0", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg0"},
+
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db"},
+
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE UNIQUE INDEX UX_TN_dup ON T (N)"}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "errs1"},
+    {"op": "forEachItem", "target": "errs1", "bind": "e1", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "e1", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e1", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "errs1"},
+
+    {"op": "observeFiles", "label": "after-ux-3022", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg1", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg1", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg1"},
+
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE H ADD CONSTRAINT PK_H PRIMARY KEY (A)"}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "errs2"},
+    {"op": "forEachItem", "target": "errs2", "bind": "e2", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "e2", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e2", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "errs2"},
+
+    {"op": "observeFiles", "label": "after-pk-h-3022", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg2", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg2", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg2"},
+
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db"},
+
+    {"op": "observeFiles", "label": "after-close", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg3", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg3", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg3"}
+  ]
+}

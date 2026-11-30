@@ -1,0 +1,76 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q55-cat-pct/rename-col-val-bytes",
+  "bookRefs": [
+    "R-CAT-1",
+    "R-FMT-2",
+    "R-PRESERVE-1",
+    "II-06"
+  ],
+  "description": "DAO Field3.Name rename bytes with validation rules in r-cat-1b-props.accdb: TP.Fields('Qty').Name = 'Qty2', keeping all page bytes before, right after rename, and after Close, plus reading ValidationRule and testing INSERT enforcement.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "main",
+      "fileName": "r-cat-1b-props.accdb",
+      "sha256": "be06e19621bcda37f44443957e7765d2e0df92472ccdeca0a2b1697704944cc4",
+      "length": 184320,
+      "provenance": "r-cat-1b.create-props.7bebee222a.a1 qk1-7bebee222a91711532d092f2659235f065e1d6eaefa801a379a9b1e19c24677d output:r-cat-1b-props.accdb"
+    }
+  ],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg0", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg0", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg0"},
+
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db"},
+
+    {"op": "invoke", "target": "db", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "tdfs"},
+    {"op": "invoke", "target": "tdfs", "member": "Refresh", "kind": "method", "args": []},
+    {"op": "invoke", "target": "tdfs", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "TP"}], "bind": "td"},
+    {"op": "invoke", "target": "td", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "flds"},
+    {"op": "invoke", "target": "flds", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Qty"}], "bind": "fq"},
+    {"op": "invoke", "target": "fq", "member": "Name", "kind": "propertyPut", "args": [{"type": "bstr", "text": "Qty2"}]},
+    {"op": "invoke", "target": "fq", "member": "Name", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "fq", "member": "ValidationRule", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "td", "member": "ValidationRule", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "fq"}, {"op": "release", "target": "flds"}, {"op": "release", "target": "td"}, {"op": "release", "target": "tdfs"},
+
+    {"op": "observeFiles", "label": "after-rename-val-col", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg1", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg1", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg1"},
+
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TP (ID, Qty2, Req) VALUES (99, 5000, 'r')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "errs"},
+    {"op": "forEachItem", "target": "errs", "bind": "e", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "errs"},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TP (ID, Qty2, Req) VALUES (99, 5, 'r')"}, {"type": "i4", "value": 128}]},
+
+    {"op": "observeFiles", "label": "after-insert", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg2", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg2", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg2"},
+
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db"},
+    {"op": "observeFiles", "label": "after-close", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg3", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg3", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg3"}
+  ]
+}
