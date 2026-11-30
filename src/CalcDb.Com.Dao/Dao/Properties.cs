@@ -554,6 +554,10 @@ internal sealed unsafe class PropertyObject : DaoObject
 
     private static bool IsArgEmpty(nint arg) => arg == 0 || Args.TypeOf(arg) == VarType.Empty;
 
+    private static CallResult BigIntNotSupportedFailure() =>
+        // evidence/r-dao-1b/property-append-all-types call 148: dbBigInt (16) fails 3035 from DAO.Property with no helpFile and helpContext 0xFFFFFFFF (-1).
+        CallResult.Fail(Failure.Dao(3035, "DAO.Property", DaoErrors.SystemResourceExceeded) with { HelpFile = null, HelpContext = unchecked((int)0xFFFFFFFF) });
+
     /// <summary>
     /// <c>CreateProperty([Name], [Type], [Value], [DDL])</c> (R-DAO-1 DAO-PROP;
     /// <c>evidence/r-q51-codecs-props-compact/prop-db-lifecycle-accdb</c>, <c>prop-tdf-lifecycle-accdb</c>,
@@ -590,8 +594,7 @@ internal sealed unsafe class PropertyObject : DaoObject
             }
             if (rawType == 16)
             {
-                // evidence/r-dao-1b/property-append-all-types call 148: CreateProperty(..., 16 (dbBigInt), ...) fails 3035 from DAO.Property.
-                return CallResult.Fail(Failure.Dao(3035, "DAO.Property", "System resource exceeded."));
+                return BigIntNotSupportedFailure();
             }
             if (!IsKnownDaoDataType(rawType))
             {
@@ -679,8 +682,7 @@ internal sealed unsafe class PropertyObject : DaoObject
         }
         if (rawType == 16)
         {
-            // evidence/r-dao-1b/property-append-all-types call 148: dbBigInt (16) fails 3035 from DAO.Property.
-            return Fail(3035, "System resource exceeded.");
+            return BigIntNotSupportedFailure();
         }
         if (!IsSupportedUserPropertyType(rawType))
         {
