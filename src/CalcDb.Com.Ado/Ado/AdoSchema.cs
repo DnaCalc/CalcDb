@@ -10,10 +10,13 @@ namespace CalcDb.Com.Ado;
 
 /// <summary>
 /// <c>Connection.OpenSchema</c> rowset builders for <c>adSchemaTables(20)</c>, <c>adSchemaColumns(4)</c>,
-/// <c>adSchemaIndexes(12)</c>, <c>adSchemaPrimaryKeys(28)</c>, and <c>adSchemaForeignKeys(27)</c>
+/// <c>adSchemaIndexes(12)</c>, <c>adSchemaProcedures(16)</c>, <c>adSchemaProviderTypes(22)</c>,
+/// <c>adSchemaViews(23)</c>, <c>adSchemaForeignKeys(27)</c>, <c>adSchemaPrimaryKeys(28)</c>,
+/// <c>adSchemaDBInfoKeywords(30)</c>, and <c>adSchemaDBInfoLiterals(31)</c>
 /// (W-09; R-ADO-1 ADO-SCHEMA, R-OLEDB-1 OLE-BUFFER; evidence/r-q54-excl-ddl-ix-cmd/ado-openschema-accdb,
-/// evidence/r-q54-excl-ddl-ix-cmd/ado-openschema-mdb, evidence/r-oledb-odbc/schema-tables,
-/// evidence/r-oledb-odbc/schema-columns, evidence/r-oledb-odbc/schema-keys-indexes,
+/// evidence/r-q54-excl-ddl-ix-cmd/ado-openschema-mdb, evidence/r-str-ado-act/ado-schema,
+/// evidence/r-oledb-odbc/schema-tables, evidence/r-oledb-odbc/schema-columns,
+/// evidence/r-oledb-odbc/schema-keys-indexes, evidence/r-oledb-odbc/schema-procedures-views,
 /// evidence/r-oledb-odbc/schema-others, evidence/r-q-ado-misc/schema-ids-no-restrictions).
 /// </summary>
 internal static class AdoSchema
@@ -22,8 +25,12 @@ internal static class AdoSchema
     public const int AdSchemaIndexes = 12;
     public const int AdSchemaProcedures = 16;
     public const int AdSchemaTables = 20;
+    public const int AdSchemaProviderTypes = 22;
+    public const int AdSchemaViews = 23;
     public const int AdSchemaForeignKeys = 27;
     public const int AdSchemaPrimaryKeys = 28;
+    public const int AdSchemaDBInfoKeywords = 30;
+    public const int AdSchemaDBInfoLiterals = 31;
 
     /// <summary>
     /// SchemaEnum values ACE refuses with 0x800A0CB3 when called with no restrictions
@@ -36,9 +43,9 @@ internal static class AdoSchema
         or (>= 32 and <= 43);
 
     /// <summary>
-    /// Build a materialized <see cref="MemoryRowSource"/> for one of the five implemented schema rowsets,
-    /// or return null with a named refusal for other ACE-supported schemas (5, 6, 8, 9, 10, 16, 19, 22, 23, 30, 31)
-    /// or unrecorded catalog shapes inside the five schemas.
+    /// Build a materialized <see cref="MemoryRowSource"/> for one of the implemented schema rowsets,
+    /// or return null with a named refusal for other ACE-supported schemas (5, 6, 8, 9, 10, 19)
+    /// or unrecorded catalog shapes inside the implemented schemas.
     /// </summary>
     public static MemoryRowSource? TryBuild(AdoOpenSession session, int schemaId, out Failure? refusal)
     {
@@ -49,8 +56,12 @@ internal static class AdoSchema
             AdSchemaColumns => BuildColumns(session, out refusal),
             AdSchemaIndexes => BuildIndexes(session, out refusal),
             AdSchemaProcedures => BuildProcedures(session, out refusal),
+            AdSchemaProviderTypes => BuildProviderTypes(),
+            AdSchemaViews => BuildViews(session, out refusal),
             AdSchemaPrimaryKeys => BuildPrimaryKeys(session),
             AdSchemaForeignKeys => BuildForeignKeys(session, out refusal),
+            AdSchemaDBInfoKeywords => BuildDbInfoKeywords(),
+            AdSchemaDBInfoLiterals => BuildDbInfoLiterals(),
             _ => FailUnbuiltSchema(schemaId, out refusal),
         };
     }
@@ -59,7 +70,7 @@ internal static class AdoSchema
     {
         refusal = Failure.NotModelled(
             "NotModelled.AdoOpenSchemaType",
-            $"Connection.OpenSchema({schemaId}) is not implemented in this slice (only 4, 12, 16, 20, 27, 28 are built)");
+            $"Connection.OpenSchema({schemaId}) is not implemented in this slice (only 4, 12, 16, 20, 22, 23, 27, 28, 30, 31 are built)");
         return null;
     }
 
@@ -68,6 +79,7 @@ internal static class AdoSchema
     // -------------------------------------------------------------------------
 
     private static AdoFieldDescriptor ColWStr(string name) => new(name, 202, 255, 255, 255, 70, false, null, -1);
+    private static AdoFieldDescriptor ColVarChar(string name) => new(name, 200, 255, 255, 255, 70, false, null, -1);
     private static AdoFieldDescriptor ColMemo(string name) => new(name, 203, 536870910, 255, 255, 198, false, null, -1);
     private static AdoFieldDescriptor ColGuid(string name) => new(name, 72, 16, 255, 255, 86, false, null, -1);
     private static AdoFieldDescriptor ColUInt(string name) => new(name, 19, 4, 10, 255, 86, false, null, -1);
@@ -89,6 +101,13 @@ internal static class AdoSchema
         : CellNull();
     private static MemoryCell CellDecimalUInt(uint v) =>
         new(OwnedVariant.FromDecimal(new DecimalValue(0, false, 0, v)), null);
+    private static unsafe MemoryCell CellUInt32(uint v)
+    {
+        using var tmp = OwnedVariant.Empty();
+        tmp.Pointer->Vt = (ushort)VarType.UI4;
+        *(uint*)&tmp.Pointer->Int64 = v;
+        return new(tmp.CopyPreservingReference(), null);
+    }
 
     // -------------------------------------------------------------------------
     // Catalog classification helpers
@@ -100,7 +119,8 @@ internal static class AdoSchema
 
     private static bool IsZeroParamView(AdoOpenSession session, SavedQuery query)
     {
-        if (query.Family is not (QueryFamily.Select or QueryFamily.Union))
+        if (query.Family is not (QueryFamily.Select or QueryFamily.Union)
+            || query.DeclaredParameters.Count != 0)
         {
             return false;
         }
@@ -338,7 +358,8 @@ internal static class AdoSchema
         {
             foreach (SavedQuery sq in session.Queries.Queries)
             {
-                if (sq.Family is not (QueryFamily.Select or QueryFamily.Union))
+                if (sq.Family is not (QueryFamily.Select or QueryFamily.Union)
+                    || sq.DeclaredParameters.Count != 0)
                 {
                     continue;
                 }
@@ -941,5 +962,289 @@ internal static class AdoSchema
             ]);
         }
         return MemoryRowSource.FromRows(ProceduresColumns, rows);
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. adSchemaViews (23) — 9 columns (r-oledb-odbc/schema-procedures-views, r-str-ado-act/ado-schema)
+    // -------------------------------------------------------------------------
+
+    private static readonly AdoFieldDescriptor[] ViewsColumns =
+    [
+        ColWStr("TABLE_CATALOG"),
+        ColWStr("TABLE_SCHEMA"),
+        ColWStr("TABLE_NAME"),
+        ColMemo("VIEW_DEFINITION"),
+        ColBool("CHECK_OPTION"),
+        ColBool("IS_UPDATABLE"),
+        ColMemo("DESCRIPTION"),
+        ColDate("DATE_CREATED"),
+        ColDate("DATE_MODIFIED"),
+    ];
+
+    private static MemoryRowSource? BuildViews(AdoOpenSession session, out Failure? refusal)
+    {
+        refusal = null;
+        var items = new List<(string Name, string Definition, bool IsUpdatable, CatalogEntry Entry)>();
+        if (session.Catalog.TablesContainer is int container)
+        {
+            foreach (CatalogEntry entry in session.Catalog.Entries)
+            {
+                if (entry.ParentId != container || entry.Type != 5)
+                {
+                    continue;
+                }
+                if (session.FindSavedQuery(entry.Name) is not { } sq)
+                {
+                    continue;
+                }
+                if (sq.Family is not (QueryFamily.Select or QueryFamily.Union)
+                    || sq.DeclaredParameters.Count != 0)
+                {
+                    continue;
+                }
+                RenderedSql rendered = QuerySql.Render(sq);
+                if (rendered.Text is not { } sql)
+                {
+                    refusal = Failure.NotModelled(
+                        "NotModelled.AdoOpenSchemaViewSql",
+                        $"adSchemaViews for saved query '{entry.Name}' whose SQL did not render: {rendered.NotModelled}");
+                    return null;
+                }
+                using BoundSelect? plan = BoundSelect.Prepare(sql, session.Sql, out SqlFailure? prepFailure, ansi92Like: true);
+                if (plan is null)
+                {
+                    refusal = Failure.NotModelled(
+                        "NotModelled.AdoOpenSchemaViewSql",
+                        $"adSchemaViews for saved query '{entry.Name}' whose SQL did not bind: {prepFailure?.Message ?? "unknown"}");
+                    return null;
+                }
+                if (plan.Parameters.Count != 0)
+                {
+                    continue;
+                }
+                if (plan.TryUpdatable(ResultKind.Dynaset, out string? open) is not true)
+                {
+                    refusal = Failure.NotModelled(
+                        open ?? "NotModelled.AdoOpenSchemaViewUpdatable",
+                        $"adSchemaViews IS_UPDATABLE for non-updatable view '{entry.Name}' is not recorded (evidence/r-oledb-odbc/schema-procedures-views only records updatable views)");
+                    return null;
+                }
+                items.Add((entry.Name, sql, true, entry));
+            }
+        }
+
+        items.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name));
+
+        var rows = new List<MemoryCell[]>(items.Count);
+        foreach ((string name, string sql, bool isUpdatable, CatalogEntry entry) in items)
+        {
+            string? descr = ReadObjectDescription(session, entry);
+            rows.Add(
+            [
+                CellNull(),
+                CellNull(),
+                CellText(name),
+                CellText(sql),
+                CellNull(),
+                CellBool(isUpdatable),
+                CellText(descr),
+                CellDateBits(entry.DateCreateBits),
+                CellDateBits(entry.DateUpdateBits),
+            ]);
+        }
+        return MemoryRowSource.FromRows(ViewsColumns, rows);
+    }
+
+    // -------------------------------------------------------------------------
+    // 8. adSchemaProviderTypes (22) — 21 columns, 15 fixed rows (r-str-ado-act/ado-schema #52-57, r-oledb-odbc/schema-others #10-16)
+    // -------------------------------------------------------------------------
+
+    private static readonly AdoFieldDescriptor[] ProviderTypesColumns =
+    [
+        ColWStr("TYPE_NAME"),
+        ColUSmall("DATA_TYPE"),
+        ColUInt("COLUMN_SIZE"),
+        ColWStr("LITERAL_PREFIX"),
+        ColWStr("LITERAL_SUFFIX"),
+        ColWStr("CREATE_PARAMS"),
+        ColBool("IS_NULLABLE"),
+        ColBool("CASE_SENSITIVE"),
+        ColUInt("SEARCHABLE"),
+        ColBool("UNSIGNED_ATTRIBUTE"),
+        ColBool("FIXED_PREC_SCALE"),
+        ColBool("AUTO_UNIQUE_VALUE"),
+        ColWStr("LOCAL_TYPE_NAME"),
+        ColSmall("MINIMUM_SCALE"),
+        ColSmall("MAXIMUM_SCALE"),
+        ColGuid("GUID"),
+        ColWStr("TYPELIB"),
+        ColWStr("VERSION"),
+        ColBool("IS_LONG"),
+        ColBool("BEST_MATCH"),
+        ColBool("IS_FIXEDLENGTH"),
+    ];
+
+    private sealed record ProviderTypeRowSpec(
+        string TypeName,
+        int DataType,
+        double ColumnSize,
+        string? LiteralPrefix,
+        string? LiteralSuffix,
+        string? CreateParams,
+        bool IsNullable,
+        bool UnsignedAttribute,
+        bool FixedPrecScale,
+        bool AutoUniqueValue,
+        short? MinScale,
+        short? MaxScale,
+        bool IsLong,
+        bool BestMatch,
+        bool IsFixedLength);
+
+    private static readonly ProviderTypeRowSpec[] ProviderTypeSpecs =
+    [
+        new("Short",      2,   5,          null,  null, null,              true,  false, true,  false, null, null, false, true,  true),
+        new("Long",       3,   10,         null,  null, null,              true,  false, true,  true,  null, null, false, true,  true),
+        new("Single",     4,   7,          null,  null, null,              true,  false, false, false, null, null, false, true,  true),
+        new("Double",     5,   15,         null,  null, null,              true,  false, false, false, null, null, false, true,  true),
+        new("Currency",   6,   19,         null,  null, null,              true,  false, true,  false, null, null, false, true,  true),
+        new("DateTime",   7,   8,          "#",   "#",  null,              true,  true,  true,  false, null, null, false, true,  true),
+        new("Bit",        11,  2,          null,  null, null,              false, true,  true,  false, null, null, false, true,  true),
+        new("Byte",       17,  3,          null,  null, null,              true,  true,  true,  false, null, null, false, true,  true),
+        new("GUID",       72,  16,         null,  null, null,              true,  true,  true,  false, null, null, false, true,  true),
+        new("BigBinary",  128, 4000,       "0x",  null, null,              true,  true,  false, false, null, null, false, false, false),
+        new("LongBinary", 128, 1073741823, "0x",  null, null,              true,  true,  true,  false, null, null, true,  false, false),
+        new("VarBinary",  128, 510,        "0x",  null, "max length",      true,  true,  true,  false, null, null, false, true,  false),
+        new("LongText",   130, 536870910,  "'",   "'",  null,              true,  true,  true,  false, null, null, true,  false, false),
+        new("VarChar",    130, 255,        "'",   "'",  "max length",      true,  true,  true,  false, null, null, false, true,  false),
+        new("Decimal",    131, 28,         null,  null, "precision,scale", true,  false, true,  false, 0,    28,   false, true,  true),
+    ];
+
+    private static MemoryRowSource BuildProviderTypes()
+    {
+        var rows = new List<MemoryCell[]>(ProviderTypeSpecs.Length);
+        foreach (ProviderTypeRowSpec s in ProviderTypeSpecs)
+        {
+            rows.Add(
+            [
+                CellText(s.TypeName),
+                CellInt32(s.DataType),
+                CellDouble(s.ColumnSize),
+                CellText(s.LiteralPrefix),
+                CellText(s.LiteralSuffix),
+                CellText(s.CreateParams),
+                CellBool(s.IsNullable),
+                CellBool(false),
+                CellDouble(4),
+                CellBool(s.UnsignedAttribute),
+                CellBool(s.FixedPrecScale),
+                CellBool(s.AutoUniqueValue),
+                CellNull(),
+                s.MinScale is short minS ? CellInt16(minS) : CellNull(),
+                s.MaxScale is short maxS ? CellInt16(maxS) : CellNull(),
+                CellNull(),
+                CellNull(),
+                CellNull(),
+                CellBool(s.IsLong),
+                CellBool(s.BestMatch),
+                CellBool(s.IsFixedLength),
+            ]);
+        }
+        return MemoryRowSource.FromRows(ProviderTypesColumns, rows);
+    }
+
+    // -------------------------------------------------------------------------
+    // 9. adSchemaDBInfoKeywords (30) — 1 column, 67 rows (r-oledb-odbc/schema-others #26-32)
+    // -------------------------------------------------------------------------
+
+    private static readonly AdoFieldDescriptor[] DbInfoKeywordsColumns =
+    [
+        ColVarChar("Keyword"),
+    ];
+
+    private static readonly string[] DbInfoKeywords =
+    [
+        "AdminDB", "Alphanumeric", "Autoincrement", "BAND", "Binary", "BNOT", "BOR", "BXOR",
+        "Byte", "Comp", "Compression", "Container", "Counter", "CreateDB", "Currency", "Database",
+        "DateTime", "Disallow", "ExclusiveConnect", "Float4", "Float8", "General", "Guid",
+        "IEEEDouble", "IEEESingle", "Ignore", "Image", "Index", "Inheritable", "Integer1",
+        "Integer2", "Integer4", "Logical", "Logical1", "Long", "LongBinary", "LongChar",
+        "LongText", "Memo", "Money", "Note", "Number", "Object", "OLEObject", "OwnerAccess",
+        "Pad", "Parameters", "Password", "Percent", "Pivot", "Proc", "SelectSchema",
+        "SelectSecurity", "Short", "Single", "Space", "String", "Tableid", "Text", "Top",
+        "Transform", "Uniqueidentifier", "UpdateIdentity", "UpdateOwner", "UpdateSecurity",
+        "Varbinary", "YesNo",
+    ];
+
+    private static MemoryRowSource BuildDbInfoKeywords()
+    {
+        var rows = new List<MemoryCell[]>(DbInfoKeywords.Length);
+        foreach (string kw in DbInfoKeywords)
+        {
+            rows.Add([CellText(kw)]);
+        }
+        return MemoryRowSource.FromRows(DbInfoKeywordsColumns, rows);
+    }
+
+    // -------------------------------------------------------------------------
+    // 10. adSchemaDBInfoLiterals (31) — 7 columns, 16 rows (r-oledb-odbc/schema-others #18-24)
+    // -------------------------------------------------------------------------
+
+    private static readonly AdoFieldDescriptor[] DbInfoLiteralsColumns =
+    [
+        ColWStr("LiteralName"),
+        ColWStr("LiteralValue"),
+        ColWStr("InvalidChars"),
+        ColWStr("InvalidStartingChars"),
+        ColUInt("Literal"),
+        ColBool("Supported"),
+        ColUInt("Maxlen"),
+    ];
+
+    private sealed record DbInfoLiteralSpec(
+        string Name,
+        string Value,
+        string InvalidChars,
+        string InvalidStartingChars,
+        uint Literal,
+        uint Maxlen);
+
+    private static readonly DbInfoLiteralSpec[] DbInfoLiteralSpecs =
+    [
+        new("BINARY_LITERAL",           "",  "",      " ", 1,  255),
+        new("CHAR_LITERAL",             "",  ".!`[]", " ", 4,  255),
+        new("COLUMN_ALIAS",             "",  ".!`[]", " ", 5,  64),
+        new("COLUMN_NAME",              "",  ".!`[]", " ", 6,  64),
+        new("ESCAPE_PERCENT",           "[", "",      "",  9,  3),
+        new("ESCAPE_UNDERSCORE",        "[", "",      "",  10, 3),
+        new("ESCAPE_PERCENT_SUFFIX",    "]", "",      "",  29, 3),
+        new("ESCAPE_UNDERSCORE_SUFFIX", "]", "",      "",  30, 3),
+        new("INDEX_NAME",               "",  ".!`[]", " ", 11, 64),
+        new("LIKE_PERCENT",             "%", "",      "",  12, 3),
+        new("LIKE_UNDERSCORE",          "_", "",      "",  13, 3),
+        new("PROCEDURE_NAME",           "",  ".!`[]", " ", 14, 64),
+        new("TABLE_NAME",               "",  ".!`[]", " ", 17, 64),
+        new("TEXT_COMMAND",             "",  ".!`[]", "",  18, uint.MaxValue),
+        new("QUOTE",                    "`", "",      "",  15, 3),
+        new("QUOTE_SUFFIX",             "`", "",      "",  28, 3),
+    ];
+
+    private static MemoryRowSource BuildDbInfoLiterals()
+    {
+        var rows = new List<MemoryCell[]>(DbInfoLiteralSpecs.Length);
+        foreach (DbInfoLiteralSpec s in DbInfoLiteralSpecs)
+        {
+            rows.Add(
+            [
+                CellText(s.Name),
+                CellText(s.Value),
+                CellText(s.InvalidChars),
+                CellText(s.InvalidStartingChars),
+                CellUInt32(s.Literal),
+                CellBool(true),
+                CellUInt32(s.Maxlen),
+            ]);
+        }
+        return MemoryRowSource.FromRows(DbInfoLiteralsColumns, rows);
     }
 }

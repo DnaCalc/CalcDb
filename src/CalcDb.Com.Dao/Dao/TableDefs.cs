@@ -435,7 +435,7 @@ internal sealed unsafe class TableDefObject : DaoObject
             nint type = args.Length > 1 ? args[1] : 0;
             nint value = args.Length > 2 ? args[2] : 0;
             nint ddl = args.Length > 3 ? args[3] : 0;
-            return Live(self, t => PropertyObject.CreateDraft(t.Engine, name, type, value, ddl));
+            return Live(self, t => PropertyObject.CreateDraft(t.Engine, t.Source, name, type, value, ddl));
         })
         .Method("OpenRecordset", (self, args) => { nint type = args.Length > 0 ? args[0] : 0, options = args.Length > 1 ? args[1] : 0; return Live(self, t => t.OpenRecordset(type, options)); });
 
@@ -1086,7 +1086,7 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
             nint type = args.Length > 1 ? args[1] : 0;
             nint value = args.Length > 2 ? args[2] : 0;
             nint ddl = args.Length > 3 ? args[3] : 0;
-            return Live(self, f => PropertyObject.CreateDraft(f.Engine, name, type, value, ddl));
+            return Live(self, f => PropertyObject.CreateDraft(f.Engine, f.Source, name, type, value, ddl));
         });
 
     private readonly DefinitionCollection _owner;

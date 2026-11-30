@@ -5340,6 +5340,13 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             return NotImplemented("Recordset.Open with a non-numeric Options argument");
         }
+        if (rawOptions != AdoSqlText.AdCmdUnspecified
+            && (rawOptions & (AdoSqlText.AdCmdTableDirect | AdoSqlText.AdAsyncExecute)) == (AdoSqlText.AdCmdTableDirect | AdoSqlText.AdAsyncExecute))
+        {
+            // evidence/r-q-ado-misc/async-flag-matrix #51: adCmdTableDirect | adAsyncExecute (528) fails 0x800A0BB9
+            // synchronously on ADODB.Recordset without populating Connection.Errors.
+            return FailAdo(AdoErrors.ArgumentsWrongType);
+        }
         if (!AdoSqlText.TryDecodeOptions(rawOptions, "Recordset.Open", allowNoRecords: false, out int cmdType, out _, out Failure? optRefusal, allowCmdFile: true))
         {
             return CallResult.Fail(optRefusal!);
@@ -7549,7 +7556,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 "NotModelled.AdoActualSizeBinaryCursor",
                 $"Field.ActualSize of field type {desc.AdoType} on live client batch SELECT is not recorded"));
         }
-        if (desc.AdoType is 20 or 135)
+        if (desc.AdoType is 18 or 19 or 20 or 21 or 135 or 200)
         {
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.AdoFieldActualSizeExtendedType",
