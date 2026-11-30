@@ -1,9 +1,9 @@
 # calcdb compare-set run
-# name	wave28-1
+# name	wave29-1
 # rule	calls.trace@14
-# candidate	08bd6d08c89dce4db57ace8dbdd8fde3cb0625d34d241e2f210604bae0d8c657
-# source	47c37c5729
-# at	2026-11-30T08:53:01Z
+# candidate	8e8b864ee2c6c07e1f1c4d9701a3f669f6e8b8732cf688e395dc0fafa11e7b1d
+# source	35879183fc
+# at	2026-11-30T11:26:37Z
 folder	case	status	differences	stop	first
 r-act-1-meta	r-act-1-meta/support-ado-objects	Matched	0		
 r-act-1-meta	r-act-1-meta/support-dao-objects	Mismatched	3	interfaces	6 $.results.{B196B284-BAB4-101A-B69C-00AA00341D07} [InterfacesEvent]: expected "0x00000000" actual "0x80004002"
@@ -46,7 +46,7 @@ r-ado-1b	r-ado-1b/fields-meta-mdb	Matched	0
 r-ado-1b	r-ado-1b/fields-refresh-ddl	Matched	0		
 r-ado-1b	r-ado-1b/param-connection-change	Matched	0		
 r-ado-1b	r-ado-1b/param-create-forms	Matched	0		
-r-ado-1b	r-ado-1b/param-decimal-scale	Mismatched	16	Execute	29 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
+r-ado-1b	r-ado-1b/param-decimal-scale	Mismatched	16	EOF	70[0].check $.result.integer [call]: expected "-1" actual "0"
 r-ado-1b	r-ado-1b/param-mutate-after-append	Matched	0		
 r-ado-1b	r-ado-1b/param-refresh-after-text-change	Matched	0		
 r-ado-1b	r-ado-1b/param-value-tag-matrix	Matched	0		
@@ -77,7 +77,7 @@ r-ado-1b	r-ado-1b/view-sort-grammar	Matched	0
 r-ado-1b	r-ado-1b/view-sort-server	Matched	0		
 r-cat-1	r-cat-1/catalog-accdb	Matched	0		
 r-cat-1	r-cat-1/catalog-mdb	Matched	0		
-r-cat-1	r-cat-1/collection-refresh	Mismatched	1	files	47 $.files[0].sha256 [files]: expected "7e2022e2a30230777810385670217bfd8326190c60442e496d59fc49ee12d855" actual "f6c795f88e313d5b11c7584888e2b83e57ce45c70cc62b5a50f29e49d6fa7daa"
+r-cat-1	r-cat-1/collection-refresh	Mismatched	1	files	47 $.files[0].sha256 [files]: expected "7e2022e2a30230777810385670217bfd8326190c60442e496d59fc49ee12d855" actual "38fab1c5d376e9e00b8a57b34bad2364bc8086a56eed9fbb96579b1dc64562ba"
 r-cat-1	r-cat-1/column-type-change	Mismatched	6	Execute	13 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-cat-1	r-cat-1/create-accdb-catalog	Mismatched	2	Execute	17 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-cat-1	r-cat-1/create-accdb-empty	Matched	0		
@@ -87,7 +87,7 @@ r-cat-1	r-cat-1/create-accdb-in-transaction	Matched	0
 r-cat-1	r-cat-1/create-accdb-option-omitted	Matched	0		
 r-cat-1	r-cat-1/create-accdb-properties	Mismatched	16	Append	20 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-cat-1	r-cat-1/create-accdb-queries	Mismatched	16	CreateQueryDef	32 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
-r-cat-1	r-cat-1/create-accdb-queries-compacted	Mismatched	1	files	10 $.files[1].sha256 [files]: expected "07064241ab3105bc00d944a5442aa0a7fea4b9bbad5c137692cbae72f5a9955c; at clock field 2: CatalogDate page 17 offset 0x80 MSysObjects vacated copy page 17 offset 116 DateCreate" actual "14f168b839b6904d9045…
+r-cat-1	r-cat-1/create-accdb-queries-compacted	Mismatched	1	files	10 $.files[1].sha256 [files]: expected "07064241ab3105bc00d944a5442aa0a7fea4b9bbad5c137692cbae72f5a9955c; at clock field 2: CatalogDate page 17 offset 0x80 MSysObjects vacated copy page 17 offset 116 DateCreate" actual "11fcb160184fa6938916…
 r-cat-1	r-cat-1/create-accdb-workspace-route	Matched	0		
 r-cat-1	r-cat-1/create-mdb-catalog	Mismatched	2	Execute	17 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-cat-1	r-cat-1/create-mdb-empty	Matched	0		
@@ -95,16 +95,16 @@ r-cat-1	r-cat-1/create-mdb-version30	Mismatched	1	CreateDatabase	4 $.excepInfo.s
 r-cat-1	r-cat-1/drop-column	Mismatched	16	Execute	16 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-cat-1	r-cat-1/field-rules	Mismatched	16	Required	9 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-cat-1	r-cat-1/held-querydef-lifetime	Mismatched	16	Name	10 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
-r-cat-1	r-cat-1/held-sql-replace	Mismatched	1	files	46 $.files[0].sha256 [files]: expected "5ed93436a0470e23cbb3512b5b0b5e870b6889622ebdd45e2d982598812a813d" actual "e6dd7ac93599dba5d7e404d871bbe0e1ca9dde73e790a6b065e025335b1847d5"
+r-cat-1	r-cat-1/held-sql-replace	Mismatched	1	files	46 $.files[0].sha256 [files]: expected "5ed93436a0470e23cbb3512b5b0b5e870b6889622ebdd45e2d982598812a813d" actual "7d8339d0739110d73dab40430bf6f7f0a69452fda7f2f9b15de81eff76fa6178"
 r-cat-1	r-cat-1/id-reuse	Mismatched	2	Execute	44 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
-r-cat-1	r-cat-1/msys-add-objects	Mismatched	1	files	38 $.files[0].sha256 [files]: expected "30debd561d0ccc28b921b33c0ee62de2e056af9cb819157e0257b2afe2ce4bd4" actual "7bb8d51afda0dcc192444c3365aa32c2a97777bb2d03b9abdaedecd6fb904c85"
+r-cat-1	r-cat-1/msys-add-objects	Mismatched	1	files	38 $.files[0].sha256 [files]: expected "30debd561d0ccc28b921b33c0ee62de2e056af9cb819157e0257b2afe2ce4bd4" actual "7c45a7e19245519e25d3ee010a670f6238320ad50f2baa40f1a8c17d9b7272e4"
 r-cat-1	r-cat-1/msys-queries	Matched	0		
 r-cat-1	r-cat-1/msys-queries-compacted	Matched	0		
 r-cat-1	r-cat-1/names	Mismatched	16	Append	28 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-cat-1	r-cat-1/nested-querydef	Mismatched	1	files	37 $.files[0].length [files]: expected 258048 actual 241664
 r-cat-1	r-cat-1/order-variants	Mismatched	16	CreateQueryDef	5 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-cat-1	r-cat-1/parameter-values	Missing	0		
-r-cat-1	r-cat-1/properties	Mismatched	1	Value	6[27].2 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
+r-cat-1	r-cat-1/properties	Matched	0		
 r-cat-1	r-cat-1/property-edits	Mismatched	16	Value	10 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-cat-1	r-cat-1/property-inputs	Matched	0		
 r-cat-1	r-cat-1/querydefs	Mismatched	16	Count	7[3].7.count $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
@@ -112,11 +112,11 @@ r-cat-1	r-cat-1/recreate-table	Mismatched	1	files	49 $.files[0].length [files]: 
 r-cat-1	r-cat-1/rename-column	Mismatched	16	Name	14 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-cat-1	r-cat-1/select-star	Mismatched	16	Execute	18 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-cat-1	r-cat-1/sql-round-trip	Mismatched	3	SQL	13 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
-r-cat-1	r-cat-1/temporary-querydef	Mismatched	1	files	42 $.files[0].sha256 [files]: expected "7fa204e8b96653af33c8d0576ef6e3d5cfccf8cd06ff523de608b0a9a53f2967" actual "65824d841d9f0f58cb4ad95eb37db9e9df68793c73dfdb31604817a5f08a4bb2"
+r-cat-1	r-cat-1/temporary-querydef	Mismatched	1	files	42 $.files[0].sha256 [files]: expected "7fa204e8b96653af33c8d0576ef6e3d5cfccf8cd06ff523de608b0a9a53f2967" actual "1346891bf5ed5261c4585077112e96454776538d2d5a5a602a3ffd524748ecc7"
 r-cat-1	r-cat-1/unresolved-identifier	Mismatched	16	Execute	14 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-cat-1	r-cat-1/wildcard-mode	Matched	0		
 r-cat-1b	r-cat-1b/containers-enum	Matched	0		
-r-cat-1b	r-cat-1b/containers-membership-after-ddl	Mismatched	1	files	31 $.files[0].sha256 [files]: expected "b88a30ce119a8e911e1c5e1a7e85cbe8fe4e4fdcce7618461d10d7a4ea59e2dd" actual "edb1b8b02b8b240c18325c67bef153fdcd255dd5e57d7e620dba49f157fc58e9"
+r-cat-1b	r-cat-1b/containers-membership-after-ddl	Mismatched	1	files	31 $.files[0].sha256 [files]: expected "b88a30ce119a8e911e1c5e1a7e85cbe8fe4e4fdcce7618461d10d7a4ea59e2dd" actual "f501a3b8aa338db0abf0a31c178de7efe6b28f63f7978669f1f0f9305f0989ab"
 r-cat-1b	r-cat-1b/containers-tables-documents	Matched	0		
 r-cat-1b	r-cat-1b/create-base	Matched	0		
 r-cat-1b	r-cat-1b/create-idx	Matched	0		
@@ -136,11 +136,11 @@ r-cat-1b	r-cat-1b/index-dao-create-flags	Mismatched	16	Append	28 $.invokeHresult
 r-cat-1b	r-cat-1b/index-members-ddl	Matched	0		
 r-cat-1b	r-cat-1b/index-properties-enum	Matched	0		
 r-cat-1b	r-cat-1b/index-rename	Mismatched	16	Name	10 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
-r-cat-1b	r-cat-1b/qd-create-invalid-sql	Mismatched	1	files	54 $.files[0].sha256 [files]: expected "2d1a7890a9df1e7664b8d660e508408329f8ee1edf4df077506ade7bab5f906f" actual "a9b6800899c4e794b98c9a462874063b9a64348fd1cfc26e6708a95cffe85817"
+r-cat-1b	r-cat-1b/qd-create-invalid-sql	Mismatched	1	files	54 $.files[0].sha256 [files]: expected "2d1a7890a9df1e7664b8d660e508408329f8ee1edf4df077506ade7bab5f906f" actual "bd00031df0c9adcf365755fab705eeac2dbbb38c60ffff6985f48c6cc3fcf617"
 r-cat-1b	r-cat-1b/qd-execute-action-saved	Mismatched	16	Execute	28 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-cat-1b	r-cat-1b/qd-execute-on-row-returning	Matched	0		
 r-cat-1b	r-cat-1b/qd-execute-param-action	Mismatched	1	files	38 $.files[0].length [files]: expected 241664 actual 229376
-r-cat-1b	r-cat-1b/qd-lastupdated-after-change	Mismatched	7	DateCreated	9 $.result.bits [call]: expected "1f4a3e62e4a0e640" actual "82f332318ea2e640"
+r-cat-1b	r-cat-1b/qd-lastupdated-after-change	Mismatched	7	DateCreated	9 $.result.bits [call]: expected "1f4a3e62e4a0e640" actual "c34039a691a2e640"
 r-cat-1b	r-cat-1b/qd-maxrecords-put	Mismatched	1	files	31 $.files[0].length [files]: expected 237568 actual 229376
 r-cat-1b	r-cat-1b/qd-members-builtin	Matched	0		
 r-cat-1b	r-cat-1b/qd-openrecordset-on-action	Matched	0		
@@ -149,18 +149,18 @@ r-cat-1b	r-cat-1b/qd-passthrough-saved-run	Matched	0
 r-cat-1b	r-cat-1b/qd-returnsrecords-put	Mismatched	1	files	54 $.files[0].length [files]: expected 237568 actual 229376
 r-cat-1b	r-cat-1b/qd-sql-change-type-tracking	Mismatched	16	Count	45 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-cat-1b	r-cat-1b/qd-updatable-by-shape	Mismatched	1	files	85 $.files[0].length [files]: expected 270336 actual 229376
-r-cat-1b	r-cat-1b/qd-view-append	Mismatched	1	files	44 $.files[0].sha256 [files]: expected "b3894c7bfca0d47bf87edd98c7d753b13b8a6de5333600dedca2a1c7d6b07e5d" actual "7a6ba0786e440eaa9152eb5d9bc1af4f121af476885fa97e788fc94caa7773e8"
+r-cat-1b	r-cat-1b/qd-view-append	Mismatched	1	files	44 $.files[0].sha256 [files]: expected "b3894c7bfca0d47bf87edd98c7d753b13b8a6de5333600dedca2a1c7d6b07e5d" actual "a38ba8c4363408eeb60c024c72a2ec0cc75e516b8d4693ce7c0f0d42fba206b5"
 r-cat-1b	r-cat-1b/qd-view-crosstab	Mismatched	16	Count	13 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
-r-cat-1b	r-cat-1b/qd-view-ddl	Mismatched	1	files	44 $.files[0].sha256 [files]: expected "50476449c412b28dcdf59aaccd77f24ca760f7bced3d8deb1b3b619327ba5d4d" actual "7899a27ef9d05173e936e78b5b6d6b365707ef5ddc2d42abc121d5378cbde68f"
-r-cat-1b	r-cat-1b/qd-view-delete	Mismatched	1	files	44 $.files[0].sha256 [files]: expected "990639ca1412fded070ddf96a8c6080efce43f7ae3fdad5ae53cdf816f1f0d2c" actual "36eee3dffabd96b7b7f62f1714b579a6aa88236f17987abd4dbea85cea5dc51b"
-r-cat-1b	r-cat-1b/qd-view-maketable	Mismatched	1	files	44 $.files[0].sha256 [files]: expected "19108390fec67a7ebb50aac7e16325b04eed38a231c66b4a8eceeaa847667fd7" actual "afd4a9c27cb4c7009b2b3e4a7fe00dcc5cde2724d83258504b5f2601efce1434"
-r-cat-1b	r-cat-1b/qd-view-parameterized	Mismatched	1	files	44 $.files[0].sha256 [files]: expected "f3d56c6149c5ad1b96150e00a8b60b41bc839f19e43ed3fb6e1cda36b318c90a" actual "c429b343a4ffaf4db8cea983c4d4c24ebcb8b6681d1015c0ea0845fdcc2e44ca"
-r-cat-1b	r-cat-1b/qd-view-passthrough	Mismatched	1	files	51 $.files[0].sha256 [files]: expected "4877cba1901a32a1846eada5c6f8d9394067a6cd7a18e225f92abccb564cce63" actual "1b2f846bac3bad9ffa79084da532a82323814218e826893dd6091efa78928bac"
-r-cat-1b	r-cat-1b/qd-view-select	Mismatched	1	files	44 $.files[0].sha256 [files]: expected "bb4d2900fbdb39cbe891b610bd8254e2adabb0c98f90337d94ccfe385db61b20" actual "8051856cad5834edf713b078492413c5772021bf63b4dc03a15952959aaa4b82"
+r-cat-1b	r-cat-1b/qd-view-ddl	Mismatched	1	files	44 $.files[0].sha256 [files]: expected "50476449c412b28dcdf59aaccd77f24ca760f7bced3d8deb1b3b619327ba5d4d" actual "e048d0ac8ced62507e2abad71ed66f7e88ec293b52af5ebcb6b044ecba03f48a"
+r-cat-1b	r-cat-1b/qd-view-delete	Mismatched	1	files	44 $.files[0].sha256 [files]: expected "990639ca1412fded070ddf96a8c6080efce43f7ae3fdad5ae53cdf816f1f0d2c" actual "b0337c41a1e7e1f22e105d539cef3f0b6e5b440dd11f54b92ee550ff57238ba3"
+r-cat-1b	r-cat-1b/qd-view-maketable	Mismatched	1	files	44 $.files[0].sha256 [files]: expected "19108390fec67a7ebb50aac7e16325b04eed38a231c66b4a8eceeaa847667fd7" actual "b53c01b6f6e2061be52ff362ac12cec7086b58d4b7b60bc98e9dbe5209c23f82"
+r-cat-1b	r-cat-1b/qd-view-parameterized	Mismatched	1	files	44 $.files[0].sha256 [files]: expected "f3d56c6149c5ad1b96150e00a8b60b41bc839f19e43ed3fb6e1cda36b318c90a" actual "4c4b7a85457f3fe3d35352f6bd3583251112830902e795ace2eca80fdc422d79"
+r-cat-1b	r-cat-1b/qd-view-passthrough	Mismatched	1	files	51 $.files[0].sha256 [files]: expected "4877cba1901a32a1846eada5c6f8d9394067a6cd7a18e225f92abccb564cce63" actual "4e48ca895bc7ba385cf68a4d37a7c4db973371b1d5859ae68cf65de27fe1b74b"
+r-cat-1b	r-cat-1b/qd-view-select	Mismatched	1	files	44 $.files[0].sha256 [files]: expected "bb4d2900fbdb39cbe891b610bd8254e2adabb0c98f90337d94ccfe385db61b20" actual "84a37a5ba5a47f54abad6c6f72d38322c1bc46e70898a735f4da6df7f2ac42f5"
 r-cat-1b	r-cat-1b/qd-view-union	Mismatched	1	files	44 $.files[0].length [files]: expected 245760 actual 229376
-r-cat-1b	r-cat-1b/qd-view-update	Mismatched	1	files	44 $.files[0].sha256 [files]: expected "4a738e72f1a7718323683b01d4841767b336f08effb3411c6cef7792c01466e7" actual "9c6e30085371784a5f831a233735e881608079000f91f5cb17bdb096283a707a"
+r-cat-1b	r-cat-1b/qd-view-update	Mismatched	1	files	44 $.files[0].sha256 [files]: expected "4a738e72f1a7718323683b01d4841767b336f08effb3411c6cef7792c01466e7" actual "25a88e0515c2c13d4cd5a9cbaac274a835c10d845e7527784c54e185e0f15d2e"
 r-cat-1b	r-cat-1b/rel-append-over-existing-orphans	Mismatched	1	files	56 $.files[0].length [files]: expected 233472 actual 225280
-r-cat-1b	r-cat-1b/rel-delete-relation	Mismatched	1	files	51 $.files[0].sha256 [files]: expected "c61184ccc727cd253a57b7af38cda66dfb4e1b46620be21a4753dee2ee6d62c1" actual "fef586812189e67e6595e0c10ba648955a7cc0c03c2ee222bc777a6fecfe4d47"
+r-cat-1b	r-cat-1b/rel-delete-relation	Mismatched	1	files	51 $.files[0].sha256 [files]: expected "c61184ccc727cd253a57b7af38cda66dfb4e1b46620be21a4753dee2ee6d62c1" actual "c2175ea2ab4d16c36cd7bf11e2a43d7f25f24df95b4099e04667e035c008cdb2"
 r-cat-1b	r-cat-1b/rel-index-ownership	Matched	0		
 r-cat-1b	r-cat-1b/rel-members	Matched	0		
 r-cat-1b	r-cat-1b/rel-msys-rows	Matched	0		
@@ -249,7 +249,7 @@ r-cursor-1b	r-cursor-1b/clone-chain-close-orders	Matched	0
 r-cursor-1b	r-cursor-1b/clone-write-visibility	Mismatched	1	files	90 $.files[0].sha256 [files]: expected "caa209272fc099b8b41b75a2738bfeee738d9b7edeb64b6bdc5bc4116e7a7c41" actual "f29ab87dda933895ae845cfd77f7a04863df8f18044bb9ae445e20f43d824c38"
 r-cursor-1b	r-cursor-1b/create-bulk	Mismatched	3	Execute	43 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-cursor-1b	r-cursor-1b/create-main	Mismatched	12	Execute	18 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
-r-cursor-1b	r-cursor-1b/edit-pending-ops	Mismatched	2	Value	673 $.result.vt [call]: expected 1 actual 3
+r-cursor-1b	r-cursor-1b/edit-pending-ops	Mismatched	1	Value	974 $.result.vt [call]: expected 1 actual 3
 r-cursor-1b	r-cursor-1b/editmode-by-type	Matched	0		
 r-cursor-1b	r-cursor-1b/editmode-unusual-transitions	Mismatched	1	files	309 $.files[0].sha256 [files]: expected "385eba0501ef660eb17d42d600513082be12300b7efef848a161394b9128b3ce" actual "a6d40527080cbf0745f1418b052bf067b019c5f83301c1ee3f703db8d427bc23"
 r-cursor-1b	r-cursor-1b/filter-derived-types	Matched	0		
@@ -316,7 +316,7 @@ r-dao-1-err-1	r-dao-1-err-1/create-accdb-base	Mismatched	2	Append	35 $.invokeHre
 r-dao-1-err-1	r-dao-1-err-1/create-mdb-base	Mismatched	2	Append	35 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-dao-1-err-1	r-dao-1-err-1/create-workspace-route	Mismatched	8	CreateDatabase	41 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-dao-1-err-1	r-dao-1-err-1/draft-index-relation	Matched	0		
-r-dao-1-err-1	r-dao-1-err-1/draft-querydef	Mismatched	1	files	42 $.files[0].sha256 [files]: expected "49b675975b1362ce9e5462222279dacb778a3e37c4b0307cb51c7ffe1f4bf712" actual "bcc237dacd8dc4d342ec936618aa7ac15132f07a9ad90b6701873fbcc9501ef8"
+r-dao-1-err-1	r-dao-1-err-1/draft-querydef	Mismatched	1	files	42 $.files[0].sha256 [files]: expected "49b675975b1362ce9e5462222279dacb778a3e37c4b0307cb51c7ffe1f4bf712" actual "85af313d8898492d3802f4dfe1ec7bbdd15a37ad1145d410d21cebb65bbfd87b"
 r-dao-1-err-1	r-dao-1-err-1/draft-tabledef-field	Mismatched	1	files	61 $.files[0].length [files]: expected 266240 actual 258048
 r-dao-1-err-1	r-dao-1-err-1/err-base-scope	Matched	0		
 r-dao-1-err-1	r-dao-1-err-1/err-bind-arity-member	Matched	0		
@@ -345,7 +345,7 @@ r-dao-1-err-1	r-dao-1-err-1/sec-default-admin-accdb	Matched	0
 r-dao-1-err-1	r-dao-1-err-1/sec-default-admin-mdb	Matched	0		
 r-dao-1-err-1	r-dao-1-err-1/sec-logon-defaults	Matched	0		
 r-dao-1b	r-dao-1b/coll-append-delete-unsupported	Matched	0		
-r-dao-1b	r-dao-1b/coll-append-field-existing-rows	Mismatched	1	files	28 $.files[0].sha256 [files]: expected "355829f339a8d922e64f01289ed35a36a7889f2cebf3cebd7824e85a2dd1062a" actual "c2073e199fb03e1cb3cd3ea6126713ad15e398c8cd0c98e628a3d47a21822036"
+r-dao-1b	r-dao-1b/coll-append-field-existing-rows	Mismatched	1	files	28 $.files[0].sha256 [files]: expected "355829f339a8d922e64f01289ed35a36a7889f2cebf3cebd7824e85a2dd1062a" actual "dcf2c0da7248a3d62fba6f43afcfbb52a7acc567c88d2eba7e1358eec9a3c4cd"
 r-dao-1b	r-dao-1b/coll-delete-builtin-property	Matched	0		
 r-dao-1b	r-dao-1b/coll-delete-field-indexed	Matched	0		
 r-dao-1b	r-dao-1b/coll-delete-index-in-relation	Mismatched	16	Delete	26 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
@@ -372,13 +372,13 @@ r-dao-1b	r-dao-1b/eng-members-each	Matched	0
 r-dao-1b	r-dao-1b/eng-properties-enumerated	Matched	0		
 r-dao-1b	r-dao-1b/field-members-typed-each	Matched	0		
 r-dao-1b	r-dao-1b/field-properties-enumerated	Matched	0		
-r-dao-1b	r-dao-1b/index-create-readback	Mismatched	1	files	40 $.files[0].sha256 [files]: expected "b7cc539d5ea5aa460b91b72137caefa01002b70f7f760cb6986916e74493ec44" actual "c945009878eec84522a83ae6698981c7a39b667143302b3b6c5399ffa112813b"
+r-dao-1b	r-dao-1b/index-create-readback	Mismatched	1	files	40 $.files[0].sha256 [files]: expected "b7cc539d5ea5aa460b91b72137caefa01002b70f7f760cb6986916e74493ec44" actual "3acca2d8fadf047fb168d59739633945f3ef4c31530726545c1bdd7aa11e037c"
 r-dao-1b	r-dao-1b/index-members-each	Matched	0		
 r-dao-1b	r-dao-1b/index-properties-enumerated	Matched	0		
 r-dao-1b	r-dao-1b/indexfield-members-each	Matched	0		
 r-dao-1b	r-dao-1b/parameter-members-each	Matched	0		
 r-dao-1b	r-dao-1b/parameter-properties-enumerated	Matched	0		
-r-dao-1b	r-dao-1b/property-append-all-types	Mismatched	16	CreateProperty	137 $.excepInfo.scode [call]: expected "0x800A0D5D" actual "0x80004001"
+r-dao-1b	r-dao-1b/property-append-all-types	Mismatched	16	CreateProperty	148 $.excepInfo.helpContext [call]: expected 4294967295 actual 5003035
 r-dao-1b	r-dao-1b/property-members-user-types	Matched	0		
 r-dao-1b	r-dao-1b/querydef-fields-members	Mismatched	16	Fields	18 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-dao-1b	r-dao-1b/querydef-members-each	Mismatched	16	Fields	5[1].17 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
@@ -454,8 +454,8 @@ r-def-cursor-dao	r-def-cursor-dao/prov-alias-edit-duplicate-source	Matched	0
 r-def-cursor-dao	r-def-cursor-dao/prov-alias-fields-metadata	Matched	0		
 r-def-cursor-dao	r-def-cursor-dao/prov-distinct-distinctrow-plain	Matched	0		
 r-def-cursor-dao	r-def-cursor-dao/prov-heap-duplicate-rows	Matched	0		
-r-def-cursor-dao	r-def-cursor-dao/prov-inconsistent-referential-integrity	Mismatched	12	Update	29 $.excepInfo.scode [call]: expected "0x800A0BF2" actual "0x80004001"
-r-def-cursor-dao	r-def-cursor-dao/prov-join-field-change	Mismatched	4	Update	24 $.excepInfo.scode [call]: expected "0x800A0C1D" actual "0x800A0C81"
+r-def-cursor-dao	r-def-cursor-dao/prov-inconsistent-referential-integrity	Mismatched	8	Update	29 $.excepInfo.scode [call]: expected "0x800A0BF2" actual "0x80004001"
+r-def-cursor-dao	r-def-cursor-dao/prov-join-field-change	Matched	0		
 r-def-cursor-dao	r-def-cursor-dao/prov-missing-projected-key	Matched	0		
 r-def-cursor-dao	r-def-cursor-dao/prov-outer-join-absent-side	Matched	0		
 r-def-cursor-dao	r-def-cursor-dao/prov-parent-edit-two-children	Matched	0		
@@ -470,7 +470,7 @@ r-fix-cursor-dao	r-fix-cursor-dao/ado-connection-errors-clear-with-entries	Match
 r-fix-cursor-dao	r-fix-cursor-dao/arg-percentposition-150-readback	Matched	0		
 r-fix-cursor-dao	r-fix-cursor-dao/assign-without-edit-own-transaction	Matched	0		
 r-fix-cursor-dao	r-fix-cursor-dao/clone-write-visibility-same-row	Mismatched	1	files	127 $.files[0].sha256 [files]: expected "21a1257f5b4448bc2c2af12fbdffbf7e3c5804851bd85d8eea90a7091fe95c1a" actual "4bfdbb5ef8f520d945cd6749eb9610e506f372a6951d453ac6bdaee297f76f62"
-r-fix-cursor-dao	r-fix-cursor-dao/coll-append-field-readback	Mismatched	1	files	64 $.files[0].sha256 [files]: expected "ebc96e97d502bf2d63f68b19a94a7986cd0a53c3559ef611a8700e176fa594ba" actual "5a22c4bd4e9b07e58b1c3fde3ffaae36dc771a466f93ef0554749094c3041936"
+r-fix-cursor-dao	r-fix-cursor-dao/coll-append-field-readback	Mismatched	1	files	64 $.files[0].sha256 [files]: expected "ebc96e97d502bf2d63f68b19a94a7986cd0a53c3559ef611a8700e176fa594ba" actual "2dd5779b3111cf0ac1fa9033c792504b82aa830d9462f106558a7409f2cd91f0"
 r-fix-cursor-dao	r-fix-cursor-dao/coll-delete-field-unindexed	Mismatched	16	Delete	16 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-fix-cursor-dao	r-fix-cursor-dao/con-field-validation-insert-failonerror	Matched	0		
 r-fix-cursor-dao	r-fix-cursor-dao/con-fk-orphan-insert-failonerror	Mismatched	1	files	22 $.files[0].sha256 [files]: expected "8c1473812afd1e56174dd17c05d3c25d61136457627dbd4abb6f562d3b809c0c" actual "33192b8c7ea72f4d74393996eedd0b157654218c623c63c99de672149b49e5ed"
@@ -482,7 +482,7 @@ r-fix-cursor-dao	r-fix-cursor-dao/con-zero-length-required-failonerror	Matched	0
 r-fix-cursor-dao	r-fix-cursor-dao/create-dec	Matched	0		
 r-fix-cursor-dao	r-fix-cursor-dao/create-find	Matched	0		
 r-fix-cursor-dao	r-fix-cursor-dao/create-pages	Mismatched	2	Value	33 $.result.integer [call]: expected "199" actual "101"
-r-fix-cursor-dao	r-fix-cursor-dao/deleted-tabledef-held-calls	Mismatched	1	files	92 $.files[0].sha256 [files]: expected "7968e271d520e6fb269ee9a8081a1205d1667fc7ef405e903ef4eb806cc0bb10" actual "15dc7719f80f10147eabdd28b11e6bf325e1fa2ac1bc6b12602e79bc1401c744"
+r-fix-cursor-dao	r-fix-cursor-dao/deleted-tabledef-held-calls	Mismatched	1	files	92 $.files[0].sha256 [files]: expected "7968e271d520e6fb269ee9a8081a1205d1667fc7ef405e903ef4eb806cc0bb10" actual "f7489a19bccdf66499dcb64805c3c2ac4d24fc813a762deb53461de14e6b1c37"
 r-fix-cursor-dao	r-fix-cursor-dao/edit-conflict-optimistic-readback	Mismatched	1	files	83 $.files[0].sha256 [files]: expected "5f65db0e867adc215b048592cf1fca805662c820376bdff634e4df2fab8fe46d" actual "e586b69b3d28363ddbd802b2c5db35bf88d70d190c335d4c259550bb9b6cf4bc"
 r-fix-cursor-dao	r-fix-cursor-dao/edit-conflict-pessimistic-second-workspace	Mismatched	1	files	64 $.files[0].sha256 [files]: expected "3240990ee6fcf48baa73f2bf89b9a38dc32dcd615d728266a43dcb6be78d6e9c" actual "158467ad74b6084661a502c4592ab8f3772b375ffc2ca55e42f5933fff27e567"
 r-fix-cursor-dao	r-fix-cursor-dao/edit-under-commit-second-workspace	Mismatched	1	files	76 $.files[0].sha256 [files]: expected "943fecf9e467dcf7e3b71e6f29156819e457af34521762153beb1bbe80a36c6d" actual "e3fd8bd1d857b9b81aff6763c42b5b80d4699df32165b9dffe92f6105d6a73e4"
@@ -519,12 +519,12 @@ r-fix-cursor-dao	r-fix-cursor-dao/seek-duplicates-null-from-last	Matched	0
 r-fix-cursor-dao	r-fix-cursor-dao/seek-operator-spelling-controls	Matched	0		
 r-fix-cursor-dao	r-fix-cursor-dao/sql-insert-text-into-number-failonerror	Matched	0		
 r-fix-cursor-dao	r-fix-cursor-dao/updatable-members-rw	Mismatched	1	files	74 $.files[0].length [files]: expected 278528 actual 274432
-r-fix-fmt-sort	r-fix-fmt-sort/fmt1-accdb-decimal	Mismatched	1	files	18 $.files[0].sha256 [files]: expected "6a8086f446933fe400b00ceaf2e27afabb5f9e9299c1108aeaef6e35373c6328" actual "54abb21ee4b6f4e1bb2ef996a44b3dfa7a5127172b06f4f0025e6005d0438b7d"
+r-fix-fmt-sort	r-fix-fmt-sort/fmt1-accdb-decimal	Mismatched	1	files	18 $.files[0].sha256 [files]: expected "6a8086f446933fe400b00ceaf2e27afabb5f9e9299c1108aeaef6e35373c6328" actual "d6103ce5cc2155d6e1602d62ccbae2d8034c4ef38a9e8eca002c0b1e56c718c5"
 r-fix-fmt-sort	r-fix-fmt-sort/fmt1-accdb-properties	Mismatched	16	Append	11 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
-r-fix-fmt-sort	r-fix-fmt-sort/fmt1-collating-contrast	Mismatched	16	files	26 $.files[0].sha256 [files]: expected "42b874c75f24a6598d02f416ba123585c95cfa7f7718a67f81a9f4f10743e53b" actual "b16472924660da14bf7d3476c202d45c12dac264ca33b45d8975bfb050202d6a"
+r-fix-fmt-sort	r-fix-fmt-sort/fmt1-collating-contrast	Mismatched	16	files	26 $.files[0].sha256 [files]: expected "42b874c75f24a6598d02f416ba123585c95cfa7f7718a67f81a9f4f10743e53b" actual "6912a88b7f24997eb5a4fec140ea842e042a8ba14eeb075643dd5a9019e897e3"
 r-fix-fmt-sort	r-fix-fmt-sort/fmt1-mdb-bigint	Mismatched	16	Execute	19 $.excepInfo.scode [call]: expected "0x800A0BB9" actual "0x80004001"
 r-fix-fmt-sort	r-fix-fmt-sort/fmt1-mdb-datetime2	Mismatched	16	Execute	19 $.excepInfo.scode [call]: expected "0x800A0BB9" actual "0x80004001"
-r-fix-fmt-sort	r-fix-fmt-sort/fmt1-mdb-decimal	Mismatched	1	files	18 $.files[0].sha256 [files]: expected "c6710f0f6a5728c7ce8e26184007ce0a53495d58f9c04a2226b39923691e1afa" actual "c3efb6cba2976266439601589c2f55b6936381824be759d5051b9ea7c566064a"
+r-fix-fmt-sort	r-fix-fmt-sort/fmt1-mdb-decimal	Mismatched	1	files	18 $.files[0].sha256 [files]: expected "c6710f0f6a5728c7ce8e26184007ce0a53495d58f9c04a2226b39923691e1afa" actual "1983f8b375b294a568afcb6afb6e1fcbf2abbd349828a866ef1049ec7b00ccf2"
 r-fix-fmt-sort	r-fix-fmt-sort/fmt1-mdb-properties	Mismatched	16	Append	11 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-fix-fmt-sort	r-fix-fmt-sort/fmt2-fx-fixture	Mismatched	16	Execute	154 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-fix-fmt-sort	r-fix-fmt-sort/fmt2-scalar-admission-date-range	Matched	0		
@@ -548,29 +548,29 @@ r-fix-fmt-sort	r-fix-fmt-sort/fmt2b-ix-dup-ladder	Matched	0
 r-fix-fmt-sort	r-fix-fmt-sort/fmt2b-ix-text-ladder	Mismatched	9	files	29 $.files[0].sha256 [files]: expected "f8686d9a599bf97551dd1f8ed2e2c033ca6e8c33f7c81decd56121cba78cfecb" actual "8e2afb3b81b06ed606afad3ac192c6fd635e4d57c99cf4e7ef5deb25fd50b168"
 r-fix-fmt-sort	r-fix-fmt-sort/fmt2b-kill-after-close-fixed-update	CandidateIncomplete	0	(incomplete)	candidate attempt Uncertain
 r-fix-fmt-sort	r-fix-fmt-sort/fmt2b-settle-fixed-update	Matched	0		
-r-fix-fmt-sort	r-fix-fmt-sort/sort3-comp-accdb	Mismatched	16	files	14 $.files[0].sha256 [files]: expected "85912d08960c71ee4cfb044b6d40b8d980627e80034dcc492e2f5bfecf1c7e1f" actual "1b314593f19824d2aa4704c033f514a0bb4a3bb6b95bb50e34dfa6d953bb29ed"
-r-fix-fmt-sort	r-fix-fmt-sort/sort3-comp-mdb	Mismatched	16	files	14 $.files[0].sha256 [files]: expected "cb8ae54fddc1e4623208ebd9c7e4b63e7593a6c4b908c801f83097c13171788b" actual "ed0e3d666fb3eb31f11fa64a263c730224fafceba5ad4f576e752a367e3d9e11"
+r-fix-fmt-sort	r-fix-fmt-sort/sort3-comp-accdb	Mismatched	16	files	14 $.files[0].sha256 [files]: expected "85912d08960c71ee4cfb044b6d40b8d980627e80034dcc492e2f5bfecf1c7e1f" actual "3c2daba4153b2f7c2d9ff6dc021c58996aa2a37f840f787b91a757fac102833b"
+r-fix-fmt-sort	r-fix-fmt-sort/sort3-comp-mdb	Mismatched	16	files	14 $.files[0].sha256 [files]: expected "cb8ae54fddc1e4623208ebd9c7e4b63e7593a6c4b908c801f83097c13171788b" actual "ded43e7d750011d72890b39721d75d18fd0719eb9dce08eac135493830ff5507"
 r-fix-fmt-sort	r-fix-fmt-sort/sort3-fr-accdb	Mismatched	16	Execute	404 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-fix-fmt-sort	r-fix-fmt-sort/sort3-fr-mdb	Mismatched	16	Execute	392 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-fix-fmt-sort	r-fix-fmt-sort/sort3-np-accdb	Mismatched	16	Execute	79 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-fix-fmt-sort	r-fix-fmt-sort/sort3-np-mdb	Mismatched	16	Execute	79 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
-r-fix-fmt-sort	r-fix-fmt-sort/sort3-nums-decimal-accdb	Mismatched	1	files	23 $.files[0].sha256 [files]: expected "e3c5f2cf05512c426385e733aa50045db05472218df1c54be154818031a0d695" actual "2f44706bd22b87c2539ffaf477e25360f35c989f673604be58e030eb1026efb0"
-r-fix-fmt-sort	r-fix-fmt-sort/sort3-nums-decimal-mdb	Mismatched	1	files	23 $.files[0].sha256 [files]: expected "5ce869e050bd007879ea8622a288ca71779b95712a4c39708d9c7560a4c1f521" actual "983f9686fa1c3e20a4515473d8304d35dd4b2ed37a5743db7307f5c8c0bb5b2a"
-r-fix-fmt-sort	r-fix-fmt-sort/sort3-stages-accdb	Mismatched	16	files	15 $.files[0].sha256 [files]: expected "420028bcec78f344e4192b90c9d2ce7e6bf60203442ea699df4b713d03c2ad87" actual "77a368e5b98ba0f3c921b3cd5e8d2fb3841534caefdace9a78a97a7e447b44dd"
-r-fix-fmt-sort	r-fix-fmt-sort/sort3-stages-mdb	Mismatched	16	files	15 $.files[0].sha256 [files]: expected "bf5bfcbacfae462335b96a6c748d4d40d7a78c676d018e763a71e1b564f287ac" actual "e482d6a2800422220df3223238dda0d0bebb8bc1432a11e806bbb8231f29a520"
-r-fix-fmt-sort	r-fix-fmt-sort/sort3-unique-corpus-accdb	Mismatched	2	files	1012 $.files[0].sha256 [files]: expected "beac4297340a0859a83cff46978875ef385032d05c889d831c6e70ce549d9523" actual "32611d1f3153dccf38ff8d66d2783f042e6be2761bc463998f88e50a4ff1d15e"
-r-fix-fmt-sort	r-fix-fmt-sort/sort3-unique-corpus-mdb	Mismatched	2	files	1012 $.files[0].sha256 [files]: expected "a01d9e13bac0bcaee5b10f0e0ba73f4a8378d4615ca8b7fa16e0d6d6bd9500ae" actual "00da07ab7acb2483fc679195807e759b94fc33a26c78bb11b997432f5b3ea4b9"
+r-fix-fmt-sort	r-fix-fmt-sort/sort3-nums-decimal-accdb	Mismatched	1	files	23 $.files[0].sha256 [files]: expected "e3c5f2cf05512c426385e733aa50045db05472218df1c54be154818031a0d695" actual "789386abfcb0e400e19d780b0320b7bbc756b52fe94d1eb878d420882c51b2e8"
+r-fix-fmt-sort	r-fix-fmt-sort/sort3-nums-decimal-mdb	Mismatched	1	files	23 $.files[0].sha256 [files]: expected "5ce869e050bd007879ea8622a288ca71779b95712a4c39708d9c7560a4c1f521" actual "3aa3671247e3a7ef81ab8d0560930bd97908ca7281d5e487059ed41790226e22"
+r-fix-fmt-sort	r-fix-fmt-sort/sort3-stages-accdb	Mismatched	16	files	15 $.files[0].sha256 [files]: expected "420028bcec78f344e4192b90c9d2ce7e6bf60203442ea699df4b713d03c2ad87" actual "9de33586e330a7511e3884b341c6758fc6346644e2c2d778e7bf75ee223617e9"
+r-fix-fmt-sort	r-fix-fmt-sort/sort3-stages-mdb	Mismatched	16	files	15 $.files[0].sha256 [files]: expected "bf5bfcbacfae462335b96a6c748d4d40d7a78c676d018e763a71e1b564f287ac" actual "5089c6c85c99e7025aa2fd49fdd74090e4a508776e8e9335aad222e6a758cf37"
+r-fix-fmt-sort	r-fix-fmt-sort/sort3-unique-corpus-accdb	Mismatched	2	files	1012 $.files[0].sha256 [files]: expected "beac4297340a0859a83cff46978875ef385032d05c889d831c6e70ce549d9523" actual "a4ec77e391babc9efef0b35db0a3327e78f05a796be7bd0f6cdb3628091c5ed6"
+r-fix-fmt-sort	r-fix-fmt-sort/sort3-unique-corpus-mdb	Mismatched	2	files	1012 $.files[0].sha256 [files]: expected "a01d9e13bac0bcaee5b10f0e0ba73f4a8378d4615ca8b7fa16e0d6d6bd9500ae" actual "780ea0df470ae6d3bda1208049989c01329ead7756e4dd947af3dfc77eeb06b7"
 r-fix-fmt-sort	r-fix-fmt-sort/sort3-unique-lu-accdb	Mismatched	16	Execute	66 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-fix-fmt-sort	r-fix-fmt-sort/sort3-unique-lu-mdb	Mismatched	16	Execute	66 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
-r-fix-fmt-sort	r-fix-fmt-sort/sort3b-dao-index-flags	Mismatched	16	files	9 $.files[0].sha256 [files]: expected "486fbdc4a022f0877f37bf8af89f4606f918e3f24a17c6e5fcb97d79847ebfb8" actual "39cc591b8ff708980c79dc9d4259e512b1317df58439e78ef68be356ac92708a"
-r-fix-fmt-sort	r-fix-fmt-sort/sort3b-existing-nulls-isolated	Mismatched	16	files	117 $.files[0].sha256 [files]: expected "7548550af90223557e2c132755914f5b2ddc03e6ea83220547e79109bab2d75d" actual "9df3a6ddf4d8fcb5608cba89f70172e6af134e99576024efeac7c72181e62fc5"
-r-fix-fmt-sort	r-fix-fmt-sort/sort3b-image-build-order-a	Mismatched	5	files	118 $.files[0].sha256 [files]: expected "65999e0ee6e23a15bd84f72ab2d053dd3c7173fdf64b07ed306443d499769330" actual "0447aaa1a6d749d09f3cd04ba8d9f2d12aaa5608a3a842246cf0eb2e294540e8"
-r-fix-fmt-sort	r-fix-fmt-sort/sort3b-image-build-order-b	Mismatched	5	files	118 $.files[0].sha256 [files]: expected "15f39e2d62ff5278b11c5ee784f69bbd93dbad51db06025ad0b28086c64e3317" actual "f221da2e5c3ea5d64221cb59cf738de183c865551464f4c33477533fb6e39da8"
-r-fix-fmt-sort	r-fix-fmt-sort/sort3b-image-drop-rebuild	Mismatched	16	files	118 $.files[0].sha256 [files]: expected "e124ad86a16d90a0b2f7b7a2bd86e3f197f3176dbbd4e4a5de83c1c48aecbb0b" actual "f5d1aaa764481138da7e774f8093626ebd6f1a2e6aa757529db29146e693fab1"
-r-fix-fmt-sort	r-fix-fmt-sort/sort3b-image-failed-unique	Mismatched	9	files	62 $.files[0].sha256 [files]: expected "4cf13adf477b543f95d341325d4c6af924ca5559d7f19234abb8403a60b3cfe7" actual "4a2e1a7c45045d6b80037dc2e92de11af44dae418572c5dcbbb23c5e5fabacb4"
-r-fix-fmt-sort	r-fix-fmt-sort/sort3b-memo-index-ddl	Mismatched	16	files	74 $.files[0].sha256 [files]: expected "1eb24dbaa074c131aeba77f22bff0efecd19560f0b9cc7f7b1029522f21b9780" actual "51dbb2b33c64c66ea7687d0e953e2587718ff1604898822f9666458ce4e28ff7"
+r-fix-fmt-sort	r-fix-fmt-sort/sort3b-dao-index-flags	Mismatched	16	files	9 $.files[0].sha256 [files]: expected "486fbdc4a022f0877f37bf8af89f4606f918e3f24a17c6e5fcb97d79847ebfb8" actual "79072ea7f131d2f1bae40a24c27e0d3ddc92140d34746326c554b6b4efcd55c6"
+r-fix-fmt-sort	r-fix-fmt-sort/sort3b-existing-nulls-isolated	Mismatched	16	files	117 $.files[0].sha256 [files]: expected "7548550af90223557e2c132755914f5b2ddc03e6ea83220547e79109bab2d75d" actual "df6e83ad27d7db9dca8f86fb6b4e5dfdbd9050a53131a71dc0928c3fa2afc18c"
+r-fix-fmt-sort	r-fix-fmt-sort/sort3b-image-build-order-a	Mismatched	5	files	118 $.files[0].sha256 [files]: expected "65999e0ee6e23a15bd84f72ab2d053dd3c7173fdf64b07ed306443d499769330" actual "ddb8918531c77f6c87473b3eafba01dda6247d12ea26c4ebee1178db62858c34"
+r-fix-fmt-sort	r-fix-fmt-sort/sort3b-image-build-order-b	Mismatched	5	files	118 $.files[0].sha256 [files]: expected "15f39e2d62ff5278b11c5ee784f69bbd93dbad51db06025ad0b28086c64e3317" actual "eea0f5dba2a903169c6e46325f2ac402de40ef0410d05ed19da5429968e10a4a"
+r-fix-fmt-sort	r-fix-fmt-sort/sort3b-image-drop-rebuild	Mismatched	16	files	118 $.files[0].sha256 [files]: expected "e124ad86a16d90a0b2f7b7a2bd86e3f197f3176dbbd4e4a5de83c1c48aecbb0b" actual "58905fbc1a7fdea8fc89a47e708925f9aa08b378288bdeddba5e3b9cdd93cca8"
+r-fix-fmt-sort	r-fix-fmt-sort/sort3b-image-failed-unique	Mismatched	9	files	62 $.files[0].sha256 [files]: expected "4cf13adf477b543f95d341325d4c6af924ca5559d7f19234abb8403a60b3cfe7" actual "09dba5fdebe75c69351431c15842c7f36c10e090d57a6b9cbbb5e3b908075297"
+r-fix-fmt-sort	r-fix-fmt-sort/sort3b-memo-index-ddl	Mismatched	16	files	74 $.files[0].sha256 [files]: expected "1eb24dbaa074c131aeba77f22bff0efecd19560f0b9cc7f7b1029522f21b9780" actual "7857a11e04d65b4ba094dbdaf252eeb146fb892b5a030c504509b0f16efe9969"
 r-fix-fmt-sort	r-fix-fmt-sort/sort3b-nulls-refusals	Mismatched	16	Execute	123 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
-r-fix-fmt-sort	r-fix-fmt-sort/sort3b-unique-refusals-lg	Mismatched	2	files	484 $.files[0].sha256 [files]: expected "b66a32f9b3c559f106a283e5f78b6fa8581a60adb8b339f7c195fa4c6a4377a0" actual "c41236dc6b5ea004bb6a8cb6ace4851ea57fa44364a9fc1ef2ef104385eb44a3"
+r-fix-fmt-sort	r-fix-fmt-sort/sort3b-unique-refusals-lg	Mismatched	2	files	484 $.files[0].sha256 [files]: expected "b66a32f9b3c559f106a283e5f78b6fa8581a60adb8b339f7c195fa4c6a4377a0" actual "2ad0b449d81cfa34794f939cf0258ed69ee06b731b414a4d6447dbce0dd3b37b"
 r-fix-fmt-sort	r-fix-fmt-sort/sort3b-unique-refusals-lu	Mismatched	16	Execute	6 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-fix-wire-ado	r-fix-wire-ado/ado-bulk-elements	Matched	0		
 r-fix-wire-ado	r-fix-wire-ado/ado-command-parameters-fresh	Matched	0		
@@ -593,14 +593,14 @@ r-fix-wire-ado	r-fix-wire-ado/batch-scope-group-unposted-edit	Mismatched	1	files
 r-fix-wire-ado	r-fix-wire-ado/book-position-readback	Matched	0		
 r-fix-wire-ado	r-fix-wire-ado/chunk-memo-text-append-fieldsize	Matched	0		
 r-fix-wire-ado	r-fix-wire-ado/chunk-ole-append-fieldsize	Matched	0		
-r-fix-wire-ado	r-fix-wire-ado/create-ado5	Mismatched	1	files	194 $.files[0].sha256 [files]: expected "f0e5a1384126593d7cd78696de7102db28c8d805a628e7789fe3b9ec4fa81cb3; at page 0 offset 0xE02 (outside ACE clock fields): 1E01000100010001" actual "b82e2530718fdfe4f69bd8a8ff288f41fad3e2b76eeebaa49385406a…
-r-fix-wire-ado	r-fix-wire-ado/create-fdec-dao-put	Mismatched	16	Size	156[1].2 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
-r-fix-wire-ado	r-fix-wire-ado/create-fdec-sql-literal	Mismatched	16	Size	101[1].2 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
+r-fix-wire-ado	r-fix-wire-ado/create-ado5	Mismatched	1	files	194 $.files[0].sha256 [files]: expected "f0e5a1384126593d7cd78696de7102db28c8d805a628e7789fe3b9ec4fa81cb3; at page 0 offset 0xE02 (outside ACE clock fields): 1E01000100010001" actual "ce95c8a900d8d14782bfa8e0d083ff1f051e4acfe33f4b4f66ba7965…
+r-fix-wire-ado	r-fix-wire-ado/create-fdec-dao-put	Mismatched	16	Type	190[0].1 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
+r-fix-wire-ado	r-fix-wire-ado/create-fdec-sql-literal	Mismatched	16	Type	135[0].1 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-fix-wire-ado	r-fix-wire-ado/create-param	Matched	0		
 r-fix-wire-ado	r-fix-wire-ado/create-sql-extra	Matched	0		
 r-fix-wire-ado	r-fix-wire-ado/fields-meta-decimal-expressions	Mismatched	16	Type	59[0].1 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
-r-fix-wire-ado	r-fix-wire-ado/fields-refresh-ddl-client-only	Mismatched	1	files	87 $.files[0].sha256 [files]: expected "49cd7d4d718f099ed855b0f675a02bf3fbd07047e6022af8d2c723045cc8b6d9" actual "455de376963cc7dacc2d7a7e03ca6da6f99eb2260956c52d18ddc1f795bcf1ba"
-r-fix-wire-ado	r-fix-wire-ado/fields-refresh-ddl-closed	Mismatched	1	files	180 $.files[0].sha256 [files]: expected "3a24cb45c80814613f15da94ec856ad8ea1055fcb88ed8e035f284c04ac7ca81" actual "8753e22676287314420e4efd7ca902555ec78622b4ba26c039f464fb5197366d"
+r-fix-wire-ado	r-fix-wire-ado/fields-refresh-ddl-client-only	Mismatched	1	files	87 $.files[0].sha256 [files]: expected "49cd7d4d718f099ed855b0f675a02bf3fbd07047e6022af8d2c723045cc8b6d9" actual "4516253fc766c16eafb3c5006ad34e74af31977376e7bc01b174749d658798fe"
+r-fix-wire-ado	r-fix-wire-ado/fields-refresh-ddl-closed	Mismatched	1	files	180 $.files[0].sha256 [files]: expected "3a24cb45c80814613f15da94ec856ad8ea1055fcb88ed8e035f284c04ac7ca81" actual "e3af4a05aeaae930101912f5a0118511d18dabf215db9d13f1adb7ccebb9bd1c"
 r-fix-wire-ado	r-fix-wire-ado/fields-refresh-ddl-keyset-only	Matched	0		
 r-fix-wire-ado	r-fix-wire-ado/opt-opendatabase-all-empty	Matched	0		
 r-fix-wire-ado	r-fix-wire-ado/opt-opendatabase-all-missing	Matched	0		
@@ -621,7 +621,7 @@ r-fix-wire-ado	r-fix-wire-ado/param-decimal-scale-fresh	Matched	0
 r-fix-wire-ado	r-fix-wire-ado/param-select-text-fresh	Matched	0		
 r-fix-wire-ado	r-fix-wire-ado/persist-save-two-parameter	Mismatched	2	files	124 $.files[3].length [files]: expected 1430 actual 1460
 r-fix-wire-ado	r-fix-wire-ado/str-memo-fieldsize	Matched	0		
-r-fix-wire-ado	r-fix-wire-ado/str-schema-change-isolated	Mismatched	1	files	53 $.files[0].sha256 [files]: expected "72834e1dfe0420a15b704e4db689d3e47ba81cca3563cc0cf0a204e46640594a" actual "756444601429c3bf0d5d5e32a488bc3dc1a599baa9132c15631a8a02303a8567"
+r-fix-wire-ado	r-fix-wire-ado/str-schema-change-isolated	Mismatched	1	files	53 $.files[0].sha256 [files]: expected "72834e1dfe0420a15b704e4db689d3e47ba81cca3563cc0cf0a204e46640594a" actual "798013270ef65fd0eb628293f0b827143139d1ee1e9e78cfc7a23a2042bb90c0"
 r-fix-wire-ado	r-fix-wire-ado/txn-client-cache-rollback-distinct-rows	Mismatched	1	files	199 $.files[0].sha256 [files]: expected "0ade4a152f255f6ecc80d4381988383aa45d1a2007b4551c388cdc37533f1fee" actual "612dea90cd639ee52fd6abacf9033b19957eb30aa50f187b3774d50a74e33ea7"
 r-oracle-1	r-oracle-1/create-fixture-t1	Matched	0		
 r-oracle-1	r-oracle-1/failed-call-t1	Matched	0		
@@ -632,7 +632,7 @@ r-q-ado-misc	r-q-ado-misc/async-open-connect-polled	Mismatched	16	Open	14 $.invo
 r-q-ado-misc	r-q-ado-misc/batch-conflict-last	Mismatched	2	Value	138[2].1[1].0 $.result.bytes [call]: expected "650078007400650072006e0061006c003300" actual "730074006100670065003300"
 r-q-ado-misc	r-q-ado-misc/batch-scope-current	Mismatched	3	Value	57[1].1[1].0 $.result.bytes [call]: expected "6200650074006100" actual "6300750072003200"
 r-q-ado-misc	r-q-ado-misc/batch-scope-pending-deletes	Mismatched	2	Value	103[5].1[2].0 $.result.bytes [call]: expected "670061006d006d0061003200" actual "76006900610063006c006f006e006500"
-r-q-ado-misc	r-q-ado-misc/create-main	Mismatched	1	files	26 $.files[0].sha256 [files]: expected "8ce44b486c3496e0903cdeae890bbe83fc1709ca82f353ca7c0175c34a91fbea; at page 0 offset 0xE00 (outside ACE clock fields): 1201000100010001" actual "abb3061e4c03e16890bdffd173214fa396dbd19f62345d7d792f29d1b…
+r-q-ado-misc	r-q-ado-misc/create-main	Mismatched	1	files	26 $.files[0].sha256 [files]: expected "8ce44b486c3496e0903cdeae890bbe83fc1709ca82f353ca7c0175c34a91fbea; at page 0 offset 0xE00 (outside ACE clock fields): 1201000100010001" actual "479f352a38ab5ebe8dd1b2528402b06e83426e738006996bc41169cc3…
 r-q-ado-misc	r-q-ado-misc/cursor-cachesize-window	Matched	0		
 r-q-ado-misc	r-q-ado-misc/cursor-external-visibility	Mismatched	16	Value	83[1].1[3].0 $.result.integer [call]: expected "999" actual "20"
 r-q-ado-misc	r-q-ado-misc/cx-history-appendonly-persist	Mismatched	5	Value	18 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
@@ -650,7 +650,7 @@ r-q-ado-misc	r-q-ado-misc/param-markers-names	Matched	0
 r-q-ado-misc	r-q-ado-misc/param-saved-declared-order	Mismatched	1	files	34 $.files[0].length [files]: expected 204800 actual 200704
 r-q-ado-misc	r-q-ado-misc/param-saved-names-swapped	Mismatched	1	files	32 $.files[0].length [files]: expected 204800 actual 200704
 r-q-ado-misc	r-q-ado-misc/param-saved-wrong-names	Mismatched	1	files	69 $.files[0].length [files]: expected 212992 actual 200704
-r-q-ado-misc	r-q-ado-misc/props-conn-inventory	Mismatched	1	files	30 $.files[0].sha256 [files]: expected "4f3d991522bd819c7605232cd7e84a149c5df5d6718d442f4de1be91020e41c5" actual "1d37811a548f02198bd8d9d855693c0763263dbd071a184ded3852bdba9c2151"
+r-q-ado-misc	r-q-ado-misc/props-conn-inventory	Mismatched	1	files	30 $.files[0].sha256 [files]: expected "4f3d991522bd819c7605232cd7e84a149c5df5d6718d442f4de1be91020e41c5" actual "4f3058f6b4a9934b42f12d03b3d68434790c0d284ab2fbcfd449826dffc247c3"
 r-q-ado-misc	r-q-ado-misc/props-failed-open	Matched	0		
 r-q-ado-misc	r-q-ado-misc/props-lookup-refresh	Matched	0		
 r-q-ado-misc	r-q-ado-misc/rebuild-repair-variants	Mismatched	5	OpenDatabase	21 $.excepInfo.scode [call]: expected "0x800A0D0F" actual "0x80004001"
@@ -671,7 +671,7 @@ r-q-cursor-dao	r-q-cursor-dao/boot-systemdb-properties-first	Matched	0
 r-q-cursor-dao	r-q-cursor-dao/bulk-getrows-deletion-discovery	Matched	0		
 r-q-cursor-dao	r-q-cursor-dao/bulk-getrows-large-count	Matched	0		
 r-q-cursor-dao	r-q-cursor-dao/create-main	Mismatched	2	Execute	51 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
-r-q-cursor-dao	r-q-cursor-dao/create-membership-refresh	Mismatched	1	files	25 $.files[0].sha256 [files]: expected "90b478e2e51b0482f8d8533e4a5094ff6833aeeff388787d9ea951e224b42b58" actual "30824c74087772ae0d7c41e92840af7f43f5459eb278cb5153209ca018366aee"
+r-q-cursor-dao	r-q-cursor-dao/create-membership-refresh	Mismatched	1	files	25 $.files[0].sha256 [files]: expected "90b478e2e51b0482f8d8533e4a5094ff6833aeeff388787d9ea951e224b42b58" actual "841ef9b92d578ad2c202c7a0f9fbb5259cff17853d9bc501af988dab0cdd9da9"
 r-q-cursor-dao	r-q-cursor-dao/draft-correct-after-failure	Mismatched	7	Append	37 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-q-cursor-dao	r-q-cursor-dao/draft-setters-after-attach-txn	Mismatched	16	Name	14 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-q-cursor-dao	r-q-cursor-dao/edit-addnew-counter-rollback-reopen	Matched	0		
@@ -691,7 +691,7 @@ r-q-cursor-dao	r-q-cursor-dao/id-bookmark-after-requery-and-reinsert	Matched	0
 r-q-cursor-dao	r-q-cursor-dao/id-bookmark-assign-deleted-and-beyond	Matched	0		
 r-q-cursor-dao	r-q-cursor-dao/id-bookmark-bytes-by-row	Matched	0		
 r-q-cursor-dao	r-q-cursor-dao/id-held-field-after-delete-reinsert	Matched	0		
-r-q-cursor-dao	r-q-cursor-dao/id-recreate-same-name-held	Mismatched	1	files	88 $.files[0].sha256 [files]: expected "26373faa85d240a2c39115c97409451e512e7162b48b02febc11d2f12a7cdd28" actual "93e8e3db2676ddec3690a0853bce36694cb9693ba3b15a80c778d4642d40beeb"
+r-q-cursor-dao	r-q-cursor-dao/id-recreate-same-name-held	Mismatched	1	files	88 $.files[0].sha256 [files]: expected "26373faa85d240a2c39115c97409451e512e7162b48b02febc11d2f12a7cdd28" actual "0ff3264c5c31e223a42cd5611ed98c2449c808c8ada8169d1f506c6c9c18125e"
 r-q-cursor-dao	r-q-cursor-dao/index-build-order-failure	Mismatched	7	Execute	10 $.excepInfo.scode [call]: expected "0x800A0BF2" actual "0x80004001"
 r-q-cursor-dao	r-q-cursor-dao/index-distinctcount-dml	Matched	0		
 r-q-cursor-dao	r-q-cursor-dao/index-nonindexable-types	Mismatched	3	Append	47 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
@@ -701,7 +701,7 @@ r-q-cursor-dao	r-q-cursor-dao/life-clone-population-order	Matched	0
 r-q-cursor-dao	r-q-cursor-dao/life-release-without-close-database	Matched	0		
 r-q-cursor-dao	r-q-cursor-dao/life-release-without-close-database-and-engine	Matched	0		
 r-q-cursor-dao	r-q-cursor-dao/meta-document-permissions-repeat	Matched	0		
-r-q-cursor-dao	r-q-cursor-dao/meta-held-document-recreate	Mismatched	15	DateCreated	16 $.result.bits [call]: expected "621139c9efa0e640" actual "2c4ace378ea2e640"
+r-q-cursor-dao	r-q-cursor-dao/meta-held-document-recreate	Mismatched	15	DateCreated	16 $.result.bits [call]: expected "621139c9efa0e640" actual "1b9129ac91a2e640"
 r-q-cursor-dao	r-q-cursor-dao/pop-frontier-dynaset-big	Matched	0		
 r-q-cursor-dao	r-q-cursor-dao/pop-frontier-snapshot-big	Matched	0		
 r-q-cursor-dao	r-q-cursor-dao/pop-snapshot-change-after-first-move	Matched	0		
@@ -710,7 +710,7 @@ r-q-cursor-dao	r-q-cursor-dao/pop-snapshot-change-after-open	Matched	0
 r-q-cursor-dao	r-q-cursor-dao/prov-heap-second-row-edit	Matched	0		
 r-q-cursor-dao	r-q-cursor-dao/prov-missing-key-second-row-edit	Mismatched	1	files	39 $.files[0].sha256 [files]: expected "ee3d1145710dd5b58031093a49b56cc94779964edd77e050d97d92b39ba83296" actual "07be179100e521f5298d8c7be58a8dd5368aac0f3c9b98e3361072caf12d6154"
 r-q-cursor-dao	r-q-cursor-dao/prov-readonly-option-forms	Matched	0		
-r-q-cursor-dao	r-q-cursor-dao/query-param-remove-reintroduce	Mismatched	1	files	50 $.files[0].sha256 [files]: expected "85bdfa188f25bce81b15f3e2228981838623325af8631e7631c1808ab5998673" actual "c33bcad841490a227c715d7f5860dfd9cce18d4d967f7e05f3048a824d20eb9c"
+r-q-cursor-dao	r-q-cursor-dao/query-param-remove-reintroduce	Mismatched	1	files	50 $.files[0].sha256 [files]: expected "85bdfa188f25bce81b15f3e2228981838623325af8631e7631c1808ab5998673" actual "8d90356989fadc072bbda7aa4e80b5d906d8717b8d2b7371493ecb94070c61e8"
 r-q-cursor-dao	r-q-cursor-dao/seek-long-key-collision	Matched	0		
 r-q-cursor-dao	r-q-cursor-dao/seek-omission-positions	Matched	0		
 r-q-cursor-dao	r-q-cursor-dao/seek-short-keys-from-first	Matched	0		
@@ -718,23 +718,23 @@ r-q-cursor-dao	r-q-cursor-dao/seek-short-keys-from-last	Matched	0
 r-q-fmt-sort	r-q-fmt-sort/auto-cancel-fail-accdb	Mismatched	16	OpenRecordset	33 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-q-fmt-sort	r-q-fmt-sort/auto-compact-accdb	Mismatched	16	OpenRecordset	51 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-q-fmt-sort	r-q-fmt-sort/auto-guid-random-accdb	Mismatched	16	Append	23 $.excepInfo.scode [call]: expected "0x800A0BB9" actual "0x80004001"
-r-q-fmt-sort	r-q-fmt-sort/binary-bytes-accdb	Mismatched	16	OpenRecordset	100 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
+r-q-fmt-sort	r-q-fmt-sort/binary-bytes-accdb	Mismatched	1	files	105 $.files[0].sha256 [files]: expected "c2c1d2b23d9b0c6e67ba71dffc80c751220c71a4394a11100b815e48c795aac3" actual "428e5c5f93e0da4d6fd08ec16355209db322113fe92f3cdf817f40e8c6e50e82"
 r-q-fmt-sort	r-q-fmt-sort/calc-dependency-accdb	Mismatched	6	Expression	15 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-q-fmt-sort	r-q-fmt-sort/calc-types-accdb	Mismatched	16	Expression	14 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
-r-q-fmt-sort	r-q-fmt-sort/controls-accdb	Mismatched	16	OpenRecordset	152 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
+r-q-fmt-sort	r-q-fmt-sort/controls-accdb	Mismatched	1	files	189 $.files[0].sha256 [files]: expected "36f9e74ca6d51c9931930d8e5140a682fd3dc96320697f6f89126dfd7e47f8f6" actual "1b26afc05201ff210fd4bb08bf359032d0d823cd44a492e9fa0aaac17b4cc4b6"
 r-q-fmt-sort	r-q-fmt-sort/dao-index-primary-accdb	Mismatched	16	Append	20 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
-r-q-fmt-sort	r-q-fmt-sort/dc-rules-accdb	Mismatched	2	files	238 $.files[0].sha256 [files]: expected "62b8179baa2e7cc0470ccbd7890b2be24bc647e1ad4857da90b520aff09e4f4f" actual "ce01f23f5b1785793dbe84389d420651989a7008ef2b84048c05ca6cef11cf65"
-r-q-fmt-sort	r-q-fmt-sort/dc-rules-mdb	Mismatched	2	files	238 $.files[0].sha256 [files]: expected "c092cc0fe75c44a71dbc3dfc75b240221127c16b49831cf6b95c58720bf5f000" actual "44ffe4903bded47df93492f9e33ab3eb18aa0a749159a89cd26b4f86b91f6744"
-r-q-fmt-sort	r-q-fmt-sort/decimal-grid-accdb	Mismatched	1	files	520 $.files[0].sha256 [files]: expected "b1900e359b9e4de497aec3957a2b6fb04bcdb172e71df28b6201e7bc3b874db4" actual "d9d8cc7df307e9373e94b6b74f563b68814b204492f5841713c5bdb052c3bea8"
-r-q-fmt-sort	r-q-fmt-sort/decimal-grid-mdb	Mismatched	1	files	520 $.files[0].sha256 [files]: expected "d77eb3e8e8fb81e4f9dda1187abd64a7bca8ffef070d823ab816d7add71b3436" actual "4a745e2b36028c36cb9a201481f9c2181fa34d8709a8195b4e255dc1b5780f2a"
+r-q-fmt-sort	r-q-fmt-sort/dc-rules-accdb	Mismatched	2	files	238 $.files[0].sha256 [files]: expected "62b8179baa2e7cc0470ccbd7890b2be24bc647e1ad4857da90b520aff09e4f4f" actual "8d046f959320587a4f02c8c38123fd62ead62e9670f842e4092af1620ada02fd"
+r-q-fmt-sort	r-q-fmt-sort/dc-rules-mdb	Mismatched	2	files	238 $.files[0].sha256 [files]: expected "c092cc0fe75c44a71dbc3dfc75b240221127c16b49831cf6b95c58720bf5f000" actual "c0a4bc7c6fae7a809f610042adc8a35ba66f2924421567e01d34c09f24f3ec7f"
+r-q-fmt-sort	r-q-fmt-sort/decimal-grid-accdb	Mismatched	1	files	520 $.files[0].sha256 [files]: expected "b1900e359b9e4de497aec3957a2b6fb04bcdb172e71df28b6201e7bc3b874db4" actual "5dd26015bf9bf86d080f02e472a207019fa4116e602f732d52bcac1a2b12354f"
+r-q-fmt-sort	r-q-fmt-sort/decimal-grid-mdb	Mismatched	1	files	520 $.files[0].sha256 [files]: expected "d77eb3e8e8fb81e4f9dda1187abd64a7bca8ffef070d823ab816d7add71b3436" actual "ffe557e24c0fc1cb897fa22437969bb0e1199ae56b2fb76283050370ff0381bc"
 r-q-fmt-sort	r-q-fmt-sort/dt2-ticks-accdb	Mismatched	16	Execute	277 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-q-fmt-sort	r-q-fmt-sort/fail-hash-fk	Mismatched	4	files	13 $.files[0].sha256 [files]: expected "e1335ca16c9f3e5243be4669b4a4f60f0f2f4d78f9a8e7da472ca7c406aa56bf" actual "7fdc5ee1cb0058486a5bb3bb56de5deebd126e6fc550eab37d1d8dcc4c0868d0"
 r-q-fmt-sort	r-q-fmt-sort/fail-hash-unique	Matched	0		
 r-q-fmt-sort	r-q-fmt-sort/fail-hash-validation	Matched	0		
 r-q-fmt-sort	r-q-fmt-sort/fx-fail-accdb	Matched	0		
-r-q-fmt-sort	r-q-fmt-sort/fx-noop-accdb	Mismatched	2	files	42 $.files[0].sha256 [files]: expected "665158af3a47dd7e8823bc0a4e62b97e6550e1d71859a9736caecfac5486e7aa; at page 0 offset 0xE00 (outside ACE clock fields): 2601000100010001" actual "32a3c7f15fe2f7048a2d5ad5296500d95f8095ac0a97e50e5e71fb673…
-r-q-fmt-sort	r-q-fmt-sort/fx-noop-mdb	Mismatched	2	files	42 $.files[0].sha256 [files]: expected "f5df8af24ac3e4b5cb09643b72a918304c297329a698cd45aa422980c0ca3373; at page 0 offset 0xE00 (outside ACE clock fields): 2601000100010001" actual "37ba0d1ea3d9f849fb27964b40279957b2fddd6db09e124a37a9e5899…
-r-q-fmt-sort	r-q-fmt-sort/guid-order-accdb	Mismatched	1	files	133 $.files[0].sha256 [files]: expected "4f75c853f406c7f7160e7432aa305df94848f8edd0f888ec005fe29dc781d112" actual "77badd2105fa0bb8437e74d4abc08c5ea900c7212d69f2545cb766c9876861b1"
+r-q-fmt-sort	r-q-fmt-sort/fx-noop-accdb	Mismatched	2	files	42 $.files[0].sha256 [files]: expected "665158af3a47dd7e8823bc0a4e62b97e6550e1d71859a9736caecfac5486e7aa; at page 0 offset 0xE00 (outside ACE clock fields): 2601000100010001" actual "8b8a1e15f71493cc1ede28ffed0cc3d5c5572c789de2d1faa85ce2fbc…
+r-q-fmt-sort	r-q-fmt-sort/fx-noop-mdb	Mismatched	2	files	42 $.files[0].sha256 [files]: expected "f5df8af24ac3e4b5cb09643b72a918304c297329a698cd45aa422980c0ca3373; at page 0 offset 0xE00 (outside ACE clock fields): 2601000100010001" actual "ff486489bd6b066e070aa584b053ed8a4184213624f8fe14530b8788d…
+r-q-fmt-sort	r-q-fmt-sort/guid-order-accdb	Mismatched	1	files	133 $.files[0].sha256 [files]: expected "4f75c853f406c7f7160e7432aa305df94848f8edd0f888ec005fe29dc781d112" actual "7d519df4e07799cdf7331cf2199b975fc57f0b6855f01b96eeb93163df854609"
 r-q-fmt-sort	r-q-fmt-sort/index-enum-order-accdb	Mismatched	16	Execute	98 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-q-fmt-sort	r-q-fmt-sort/len-series-a-accdb	Mismatched	16	Update	540 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-q-fmt-sort	r-q-fmt-sort/len-series-a-mdb-mdb	Mismatched	16	Update	540 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
@@ -742,62 +742,62 @@ r-q-fmt-sort	r-q-fmt-sort/len-series-e-acute-accdb	Mismatched	16	Value	751[0].1[
 r-q-fmt-sort	r-q-fmt-sort/len-series-han-accdb	Mismatched	16	Value	751[0].1[0].0 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-q-fmt-sort	r-q-fmt-sort/len-series-sharp-s-accdb	Mismatched	16	Value	751[0].1[0].0 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-q-fmt-sort	r-q-fmt-sort/like-index-accdb	Mismatched	16	Execute	293 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
-r-q-fmt-sort	r-q-fmt-sort/locale-extra-accdb	Mismatched	16	OpenRecordset	131 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
+r-q-fmt-sort	r-q-fmt-sort/locale-extra-accdb	Mismatched	16	CreateDatabase	141 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-q-fmt-sort	r-q-fmt-sort/mask-boundary-accdb	Mismatched	16	Execute	109 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-q-fmt-sort	r-q-fmt-sort/mask-boundary-mdb	Mismatched	16	Execute	109 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-q-fmt-sort	r-q-fmt-sort/memo-prefix-accdb	Mismatched	16	Update	78 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
-r-q-fmt-sort	r-q-fmt-sort/money-ties-accdb	Mismatched	1	files	320 $.files[0].sha256 [files]: expected "9f8f66f944f9ed1b0415692af409925382846ac7887350cb04f61984aca84700" actual "44ff9d07859d092467c9e1ceed21e30e0c23de6ed4fb2ac8bfb3b0b96e06c105"
-r-q-fmt-sort	r-q-fmt-sort/neg-zero-accdb	Mismatched	1	files	110 $.files[0].sha256 [files]: expected "5a9dc44618bd79908e8a9318d0fc82f245bf5383a1ef9bccc6df0e737aa9102a" actual "b32b28510e9932e8b40488d534ed1ad9394b31d09d587ff0ac1dafcf324da916"
+r-q-fmt-sort	r-q-fmt-sort/money-ties-accdb	Mismatched	1	files	320 $.files[0].sha256 [files]: expected "9f8f66f944f9ed1b0415692af409925382846ac7887350cb04f61984aca84700" actual "19a178bd896177503c3bad9882b1f589fa8a4c7a555ea417acf57475c9b2c3d1"
+r-q-fmt-sort	r-q-fmt-sort/neg-zero-accdb	Mismatched	1	files	110 $.files[0].sha256 [files]: expected "5a9dc44618bd79908e8a9318d0fc82f245bf5383a1ef9bccc6df0e737aa9102a" actual "a16fdce33a710c62f818a25f1509d4eb457a296e440823d45bbe5b815a64e9eb"
 r-q-fmt-sort	r-q-fmt-sort/noop-rw-accdb	Matched	0		
 r-q-fmt-sort	r-q-fmt-sort/noop-rw-mdb	Matched	0		
 r-q-fmt-sort	r-q-fmt-sort/query-props-accdb	Mismatched	16	Append	21 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-q-fmt-sort	r-q-fmt-sort/rename-variants-accdb	Mismatched	16	Name	41 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-q-fmt-sort	r-q-fmt-sort/rollback-size-accdb	Mismatched	9	files	23 $.files[0].sha256 [files]: expected "19ed9789d841169c6e90ac440e80e6bfb9421d8cf17ec22bd4ee92bca6bc7279" actual "7fdc5ee1cb0058486a5bb3bb56de5deebd126e6fc550eab37d1d8dcc4c0868d0"
-r-q-fmt-sort	r-q-fmt-sort/scalar-bounds-accdb	Mismatched	1	files	417 $.files[0].sha256 [files]: expected "f03ce9c75d3f1fc138934cfb2cb914dfabd4f9f674a75fe6988c47c705d2346e" actual "7c159a2cd390cad58d672eaceb8be16b20ae8c282f8b4bb6294c3450888b050d"
-r-q-fmt-sort	r-q-fmt-sort/scalar-bounds-mdb	Mismatched	1	files	359 $.files[0].sha256 [files]: expected "01672e80724fb1270d8b9df5987e7cffbb408e4c25e14f4db3ec5a8db4c8e7ed" actual "8ae59ed9657873d7c51f538f317635d021d8e96683447e5d2ce70db8e2c22220"
-r-q-fmt-sort	r-q-fmt-sort/text-units-accdb	Mismatched	1	files	82 $.files[0].sha256 [files]: expected "b1d3b89462ed56593a0cb545d4c42300dbd9bf98d16052bbc0490275deaa6dfe" actual "f7f19dd4f20675285c44e60520c0e891749a17bca37fb9ecbe9a49acb4cc17d4"
-r-q-fmt-sort	r-q-fmt-sort/text-units-mdb	Mismatched	1	files	82 $.files[0].sha256 [files]: expected "3e75fdf46163b9db642077ab105b6c115bc3cd3740a7f4e6f534dfbde94a2e15" actual "e924bb4b594fc1184f86e3be547b473d8b6926b1bb16700e224f2f997acaaecb"
-r-q-fmt-sort	r-q-fmt-sort/tie-order-accdb	Mismatched	1	files	200 $.files[0].sha256 [files]: expected "b3acebbaf87f44a39f8a0f97c5966bb220d3efc7bd36b76d75c96c994c449190" actual "5a073818b05a72f42cbd11f7fa6980a1438ffb0e961f87c5a1b15178064a701f"
-r-q-fmt-sort	r-q-fmt-sort/tie-order-mdb	Mismatched	1	files	200 $.files[0].sha256 [files]: expected "2b8cf9e14bb462eae353a332a8de114217497fa4acdd1445927893803d1566b2" actual "cae5752ae28883c125c6803ff0c9a314431e31b429fdc57d3fd591f7263fb114"
-r-q-fmt-sort	r-q-fmt-sort/v128-corpus-accdb	Mismatched	16	OpenRecordset	188 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
+r-q-fmt-sort	r-q-fmt-sort/scalar-bounds-accdb	Mismatched	1	files	417 $.files[0].sha256 [files]: expected "f03ce9c75d3f1fc138934cfb2cb914dfabd4f9f674a75fe6988c47c705d2346e" actual "c71516d8686143c36e9e35d9f827eabe838de3e79a92f9be9bd79ddc80136a71"
+r-q-fmt-sort	r-q-fmt-sort/scalar-bounds-mdb	Mismatched	1	files	359 $.files[0].sha256 [files]: expected "01672e80724fb1270d8b9df5987e7cffbb408e4c25e14f4db3ec5a8db4c8e7ed" actual "bbc25fa103590bcb6d94d79e3a7d0e980beb4fd95ece4a4ea4dd754c5ab9f709"
+r-q-fmt-sort	r-q-fmt-sort/text-units-accdb	Mismatched	1	files	82 $.files[0].sha256 [files]: expected "b1d3b89462ed56593a0cb545d4c42300dbd9bf98d16052bbc0490275deaa6dfe" actual "bbd2e7e23a1116cc6cdd31cb521a6aa9eba76a01a96a8b0afa302c86805d9070"
+r-q-fmt-sort	r-q-fmt-sort/text-units-mdb	Mismatched	1	files	82 $.files[0].sha256 [files]: expected "3e75fdf46163b9db642077ab105b6c115bc3cd3740a7f4e6f534dfbde94a2e15" actual "b060d6ed3fa660b811cc73d87708c97f7ab105889b4c308819b4816792ddeb91"
+r-q-fmt-sort	r-q-fmt-sort/tie-order-accdb	Mismatched	1	files	200 $.files[0].sha256 [files]: expected "b3acebbaf87f44a39f8a0f97c5966bb220d3efc7bd36b76d75c96c994c449190" actual "eb858dfce0caa0351c88b4c73d94ab11ef0f1238514c160d1dd82dbb7162d296"
+r-q-fmt-sort	r-q-fmt-sort/tie-order-mdb	Mismatched	1	files	200 $.files[0].sha256 [files]: expected "2b8cf9e14bb462eae353a332a8de114217497fa4acdd1445927893803d1566b2" actual "336cd5584f59a25604fe98db812a8ee1a658d7c45b14105d3be4fc03e571a65f"
+r-q-fmt-sort	r-q-fmt-sort/v128-corpus-accdb	Mismatched	1	files	225 $.files[0].sha256 [files]: expected "ae81cf1c7f081d4291a3cbbbe9976ac00d642aa1076e0842f6ae3b198b3f5195" actual "4f30ea2a62984ceb0f5d52c1f03980e401b818c5322ea718f0998faaf3f0a25d"
 r-q-fmt-sort	r-q-fmt-sort/v256-corpus-accdb	Mismatched	16	CreateDatabase	3 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
-r-q-fmt-sort	r-q-fmt-sort/v64-corpus-mdb	Mismatched	16	OpenRecordset	188 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
+r-q-fmt-sort	r-q-fmt-sort/v64-corpus-mdb	Mismatched	1	files	225 $.files[0].sha256 [files]: expected "46d433c05ef849a661d70ef9e83ad9849e14162912a59d4dd93da0b540948f40" actual "8d45792f55cf611cdbc167c5c190e52925cf5edc7069957fadf173bf2ef0ba95"
 r-q-fmt-sort	r-q-fmt-sort/wide-accdb	Mismatched	10	Execute	139 $.excepInfo.scode [call]: expected "0x800A0BE7" actual "0x80004001"
 r-q-wire	r-q-wire/ado-connectionless-recordset	Matched	0		
-r-q-wire	r-q-wire/dec-ddl-precision-limits	Mismatched	1	files	55 $.files[0].sha256 [files]: expected "7d88888ad2a8c5abb39d8262893e52ec1bbd62f367fd162730b7e02644dbd0a3" actual "ed34ab6261597ace6f29752b77532d642db1924c6e5952ad96f1adeede536bf6"
-r-q-wire	r-q-wire/dec-scale-endpoints	Mismatched	1	files	97 $.files[0].sha256 [files]: expected "01c4df5afe4fcdf8c29174dfe0eabb15d997fad1fc678edc051d8c2d0e53cec8" actual "b21d9b0d705d67c52cb522a8beeea8a504c33dbd3aa9dc6ba33a3efb49b1c615"
-r-q-wire	r-q-wire/feff-accdb-ado-put	Mismatched	1	files	191 $.files[0].sha256 [files]: expected "b41d592cf83141286a3297fa596455f3e128d7f0c45d8a0bc960ba5c83910640" actual "d65320da02a5bd10d09b566166ff88235e844578cb383b68f5f4deae84b1fc41"
-r-q-wire	r-q-wire/feff-accdb-ado-sql	Mismatched	1	files	53 $.files[0].sha256 [files]: expected "b613182ec8c67f26330bdc22756b0884b6d8cf68b597840c802f499513b31b92" actual "7612f4a8191da8d76bcc779d9dc3ba5fefa679297858439daad560d7f10fdef5"
-r-q-wire	r-q-wire/feff-accdb-chrw-expr	Mismatched	1	files	40 $.files[0].sha256 [files]: expected "1975c34ff8b4a101c75622b9510043ef8b2ed1bf85bb0f731ab652ef6eeae4cc" actual "d1d60eb26dff7d4081a35f1df4f9265b6b8886a593bffce69954324184ec7abb"
-r-q-wire	r-q-wire/feff-accdb-compression-and-properties	Mismatched	1	files	94 $.files[0].sha256 [files]: expected "e91524c07dc33dd8fdc328da2aa12ef1cc1da015dbd11b0815269000590eee68" actual "7297371731ed9df3183c9f1258c3edc9612623a8730edf3b73f04112398ab599"
-r-q-wire	r-q-wire/feff-accdb-dao-put	Mismatched	1	files	183 $.files[0].sha256 [files]: expected "f4736f6aaef5064b23df7de7f6414d15753fbcb3b48f0630fba0d611f5d80189" actual "84df1d5a4f85351f89951808e85b2a2214d0448277ee9df9a9d58b7a4a03176d"
-r-q-wire	r-q-wire/feff-accdb-dao-put-refetch	Mismatched	1	files	185 $.files[0].sha256 [files]: expected "5c6bf159c03bfa0884cbc55a0f0892a17c3cd6a9113a506d6ace3003f90d1960" actual "97ea06e6d1513ba2b4eae38428abf3891916cb219c2f6525a985256efa285d4c"
-r-q-wire	r-q-wire/feff-accdb-param	Mismatched	1	files	67 $.files[0].sha256 [files]: expected "c3c3ee2d4ee195fccb6be6087ec153dc86e3f1654e32f12a5ba9e45fd7138349" actual "1933ae4f7091578cb31879b0710e3aa7b35210c16960c9a626bc6d8475ff3c50"
-r-q-wire	r-q-wire/feff-accdb-sql-literal	Mismatched	1	files	46 $.files[0].sha256 [files]: expected "2c1ad5a2db4cb61cc7b9de562036056767b89ecdfb55ca9c2e966155782a8252" actual "f7f346828edff8b46c1e15de17e1e668561ac89606edf4c0289672e0bd2322d8"
-r-q-wire	r-q-wire/feff-mdb-dao-put	Mismatched	1	files	183 $.files[0].sha256 [files]: expected "23485cce2a70cc584141d08b126f48a42a874cb8293895f720a09c4afb569015" actual "7a7ab3a6b960b869110e605517eae90b1ff6560ed9bd9f04b2716f62306c71c2"
+r-q-wire	r-q-wire/dec-ddl-precision-limits	Mismatched	1	files	55 $.files[0].sha256 [files]: expected "7d88888ad2a8c5abb39d8262893e52ec1bbd62f367fd162730b7e02644dbd0a3" actual "22c6a8279d715909d95dd67916e6810e8b046b84e1063c9c5af33c7d3a44ad78"
+r-q-wire	r-q-wire/dec-scale-endpoints	Mismatched	1	files	97 $.files[0].sha256 [files]: expected "01c4df5afe4fcdf8c29174dfe0eabb15d997fad1fc678edc051d8c2d0e53cec8" actual "93d3654fae29e4cedfd4ef6c4b9064f740be0abb254dbad7552af312c6bc8f73"
+r-q-wire	r-q-wire/feff-accdb-ado-put	Mismatched	1	files	191 $.files[0].sha256 [files]: expected "b41d592cf83141286a3297fa596455f3e128d7f0c45d8a0bc960ba5c83910640" actual "1ff92a202f953b33b9299229b79d4b6f8c1e923e48e0fac0335112b963897f43"
+r-q-wire	r-q-wire/feff-accdb-ado-sql	Mismatched	1	files	53 $.files[0].sha256 [files]: expected "b613182ec8c67f26330bdc22756b0884b6d8cf68b597840c802f499513b31b92" actual "35adc5ffc0746b96e104a55023946e4c2c3682b7c2b1632e0151e9b06e7e534d"
+r-q-wire	r-q-wire/feff-accdb-chrw-expr	Mismatched	1	files	40 $.files[0].sha256 [files]: expected "1975c34ff8b4a101c75622b9510043ef8b2ed1bf85bb0f731ab652ef6eeae4cc" actual "4f71dfe419a719f03a2a29b35421bf6d0f44d9fcfceeb31837d7c42f3778559a"
+r-q-wire	r-q-wire/feff-accdb-compression-and-properties	Mismatched	1	files	94 $.files[0].sha256 [files]: expected "e91524c07dc33dd8fdc328da2aa12ef1cc1da015dbd11b0815269000590eee68" actual "a2d027275c3f333c4bd3f654ec99a7aec3a465a4959b451bebc4556123075d2e"
+r-q-wire	r-q-wire/feff-accdb-dao-put	Mismatched	1	files	183 $.files[0].sha256 [files]: expected "f4736f6aaef5064b23df7de7f6414d15753fbcb3b48f0630fba0d611f5d80189" actual "060bf716abc605fe836b7f5bd17baf925f228e801b745e748cca0c1613f2083f"
+r-q-wire	r-q-wire/feff-accdb-dao-put-refetch	Mismatched	1	files	185 $.files[0].sha256 [files]: expected "5c6bf159c03bfa0884cbc55a0f0892a17c3cd6a9113a506d6ace3003f90d1960" actual "19173c1579f1bf05b9da2a91dbaa5e4967c4424e37aec6265ec97d5479b9c08a"
+r-q-wire	r-q-wire/feff-accdb-param	Mismatched	1	files	67 $.files[0].sha256 [files]: expected "c3c3ee2d4ee195fccb6be6087ec153dc86e3f1654e32f12a5ba9e45fd7138349" actual "f62039e8af3f312a23336df6bf7e7ea128fe9dc4d2f83dfac8d2dea278194630"
+r-q-wire	r-q-wire/feff-accdb-sql-literal	Mismatched	1	files	46 $.files[0].sha256 [files]: expected "2c1ad5a2db4cb61cc7b9de562036056767b89ecdfb55ca9c2e966155782a8252" actual "76b13c391a54e45e174f4668cd10e2a504391101866507233f61c467bcd08756"
+r-q-wire	r-q-wire/feff-mdb-dao-put	Mismatched	1	files	183 $.files[0].sha256 [files]: expected "23485cce2a70cc584141d08b126f48a42a874cb8293895f720a09c4afb569015" actual "5a20e545a66a9650bdeb0be0dbf85e9a6a5a9614ef4f8c24703ba096e171475f"
 r-q-wire	r-q-wire/ident-ado-lazy-load	Matched	0		
-r-q-wire	r-q-wire/int-sql-literal-byte	Mismatched	1	files	29 $.files[0].sha256 [files]: expected "c1617a75c7dc288bc5e05c1932227911fc0a5d56495c6e8fe6d19b257afa69ec" actual "31736c9814d8d1c65263cc6353fb52dad137c34a914fb5b81ca81a55f8c5559c"
-r-q-wire	r-q-wire/int-sql-literal-integer	Mismatched	1	files	28 $.files[0].sha256 [files]: expected "50ac48668494b28333add300085171b441ed163d9f8f3b13eef9132d86e146d6" actual "cb4f8480bd5d34613c36d32f17a8dd5f298dc03e1ef5c14304efa5db39efc1c4"
-r-q-wire	r-q-wire/int-sql-literal-long	Mismatched	1	files	26 $.files[0].sha256 [files]: expected "f8b5b2f47e8d9bef19c51d9b0992c7a3be45863d86dcf00d4ccdbfe6e5341107" actual "bbf7c299a78c1d00b2d84304bb5ce5b469b61500f45d6fda5c2d5b1f5dde0764"
+r-q-wire	r-q-wire/int-sql-literal-byte	Mismatched	1	files	29 $.files[0].sha256 [files]: expected "c1617a75c7dc288bc5e05c1932227911fc0a5d56495c6e8fe6d19b257afa69ec" actual "945e78dcd473ad502ccd8e62ee784a5d2e3db743600e5b32f124346786a0c3c8"
+r-q-wire	r-q-wire/int-sql-literal-integer	Mismatched	1	files	28 $.files[0].sha256 [files]: expected "50ac48668494b28333add300085171b441ed163d9f8f3b13eef9132d86e146d6" actual "f03947dc0f1b85c1c99c3dab2803d04c8158c65c9a5caf53900444aa911fdd90"
+r-q-wire	r-q-wire/int-sql-literal-long	Mismatched	1	files	26 $.files[0].sha256 [files]: expected "f8b5b2f47e8d9bef19c51d9b0992c7a3be45863d86dcf00d4ccdbfe6e5341107" actual "fcb6788f8efe4c2989b500b9babb7ec398c45973e43a9fdfa73803496f9d44ef"
 r-q-wire	r-q-wire/name-ado-versioned-progids	Matched	0		
-r-q-wire	r-q-wire/obs-ado-errors-clear	Mismatched	1	files	45 $.files[0].sha256 [files]: expected "afdf9191492f2e154669cda1f723dbf8f80fae77fd02f616b4812cb0d6aa82b1" actual "67f7ce43df1a78b3d03ba6ba9216a2bdb041a9d056a158c7e66e2ec811da0765"
-r-q-wire	r-q-wire/obs-engine-versus-expression-errors	Mismatched	1	files	38 $.files[0].sha256 [files]: expected "14af2c1a5c03864d9e75a0357abf491958f480d0d04300e4e28fef64cd56b418" actual "7c8d8554b1e0705990008862fff327cd8bd70f7e8e000f5a1b6bbd9ed1c99b15"
-r-q-wire	r-q-wire/obs-errors-replace-persist	Mismatched	1	files	31 $.files[0].sha256 [files]: expected "330798f3fdb6be88b5a1cc94d5dae2b384f994368466e142a55a9c7a86d620fb" actual "81bd16e1cd66b7909e481d5e1642143f1b1b423850077a4c95f68abb3677038e"
-r-q-wire	r-q-wire/opt-opendatabase-options-null-alone	Mismatched	1	files	42 $.files[0].sha256 [files]: expected "72af328ab3bfeefd1b72bd02c1d0869f2e3603482ad069db152df9a43d4e5d4d" actual "5eaa550060324691ef0795c0c04e9c7d12f3ab25e9f5cfff8c7f1eff4c8d32e1"
-r-q-wire	r-q-wire/retain-ado-field-after-recordset-and-connection-close	Mismatched	1	files	38 $.files[0].sha256 [files]: expected "c20387f2b0f5d9276ba9a8478b5f56791a13584e839765a33fc75e8e486dec8a" actual "6e78387c623bd16afd54ae9969407ca6f26de2b84edfb086d9cf4041c35da701"
-r-q-wire	r-q-wire/retain-database-after-workspace-close	Mismatched	1	files	26 $.files[0].sha256 [files]: expected "5330f934290a02a1e13f621436f3f15f109f7d497230452258f66812f61aaec6" actual "23b1fbf77612af365f85906d05e983f3e03092343e7284b2ae6be16c7510214a"
-r-q-wire	r-q-wire/retain-errors-after-engine-release	Mismatched	1	files	23 $.files[0].sha256 [files]: expected "1338de5870f29cd034344369f7d13d861ba3b3d5a13fc747b1fcc04421a7769d" actual "02afc02748b638ec64b062631f6aca785dc879fda942ca382339d1161e4ee697"
-r-q-wire	r-q-wire/retain-querydef-after-db-close	Mismatched	1	files	21 $.files[0].sha256 [files]: expected "a77525bae910cdb8e5bb59168c82a059f1b7c0e922f4ceff3298dd3e5eae23f9" actual "3c79465f0f834d4313a96a837086f3d07af609d9b0669be71310810a7dccd2ba"
-r-q-wire	r-q-wire/retain-recordset-field-after-db-close	Mismatched	1	files	34 $.files[0].sha256 [files]: expected "e0af8748c4b7079bd84781077589e326544be513e128f95f6b0a99acd7c6a781" actual "f0743449b6071c3bc4dd473a18fa4eabe162c3e21f118ced7167a991e245107d"
-r-q-wire	r-q-wire/retain-tabledef-after-db-close	Mismatched	1	files	28 $.files[0].sha256 [files]: expected "025ffba42130b57194f168ce7f9c2351d2a703c5a1842856b2819205e27ac15d" actual "dbd4cc2e56c1ea890d111bd3f866928efe7f421a3aa48e0578408ddeec941c7c"
-r-q-wire	r-q-wire/rnd-seeded-repeat	Mismatched	1	files	29 $.files[0].sha256 [files]: expected "f380f4385496b7b58d641096e173a13f6c363cd8ca3577de68a5721c201d7021" actual "7a0a57fca662a6981f1f4f428ba03839e967c24d84b65b18f425c06af8a5d97f"
+r-q-wire	r-q-wire/obs-ado-errors-clear	Mismatched	1	files	45 $.files[0].sha256 [files]: expected "afdf9191492f2e154669cda1f723dbf8f80fae77fd02f616b4812cb0d6aa82b1" actual "cb2642a78ca6027db9f83b059a85b0308dc92f67f4f8e76421b7539f9140877f"
+r-q-wire	r-q-wire/obs-engine-versus-expression-errors	Mismatched	1	files	38 $.files[0].sha256 [files]: expected "14af2c1a5c03864d9e75a0357abf491958f480d0d04300e4e28fef64cd56b418" actual "ff38d94c9e8764a0f0672345ca106661c5c2123c1ab00fbf44a475c2e285e008"
+r-q-wire	r-q-wire/obs-errors-replace-persist	Mismatched	1	files	31 $.files[0].sha256 [files]: expected "330798f3fdb6be88b5a1cc94d5dae2b384f994368466e142a55a9c7a86d620fb" actual "d2e6501041fd4794e4f2b250e8b19aaeeda8c6c8efd3b1561b282d0e1c273560"
+r-q-wire	r-q-wire/opt-opendatabase-options-null-alone	Mismatched	1	files	42 $.files[0].sha256 [files]: expected "72af328ab3bfeefd1b72bd02c1d0869f2e3603482ad069db152df9a43d4e5d4d" actual "429dbd1a4dd42f5f81840431262cbb1bb688f224dbcb1d2b8649703ac57c66ef"
+r-q-wire	r-q-wire/retain-ado-field-after-recordset-and-connection-close	Mismatched	1	files	38 $.files[0].sha256 [files]: expected "c20387f2b0f5d9276ba9a8478b5f56791a13584e839765a33fc75e8e486dec8a" actual "cd5f7724a9719cff9afebf7e505f9063cafe2a8ad677093cfc01518a710025e0"
+r-q-wire	r-q-wire/retain-database-after-workspace-close	Mismatched	1	files	26 $.files[0].sha256 [files]: expected "5330f934290a02a1e13f621436f3f15f109f7d497230452258f66812f61aaec6" actual "a92a3d77b3347da43fcaf680672cf550fe4280c0d8272d1880c9eebe79ec153c"
+r-q-wire	r-q-wire/retain-errors-after-engine-release	Mismatched	1	files	23 $.files[0].sha256 [files]: expected "1338de5870f29cd034344369f7d13d861ba3b3d5a13fc747b1fcc04421a7769d" actual "f3ef1e57300f2f43ba68198620eefe12eee2bbd6f202d938437ed3f6f0399f34"
+r-q-wire	r-q-wire/retain-querydef-after-db-close	Mismatched	1	files	21 $.files[0].sha256 [files]: expected "a77525bae910cdb8e5bb59168c82a059f1b7c0e922f4ceff3298dd3e5eae23f9" actual "1a729488ceebbe5fabf85fc7b657a2e8638451319762f13599d81405c49f4b58"
+r-q-wire	r-q-wire/retain-recordset-field-after-db-close	Mismatched	1	files	34 $.files[0].sha256 [files]: expected "e0af8748c4b7079bd84781077589e326544be513e128f95f6b0a99acd7c6a781" actual "c897f1095c2f91c02b32299233d68ac9a61ee0fa360b6762f9e2485cf1fb6a90"
+r-q-wire	r-q-wire/retain-tabledef-after-db-close	Mismatched	1	files	28 $.files[0].sha256 [files]: expected "025ffba42130b57194f168ce7f9c2351d2a703c5a1842856b2819205e27ac15d" actual "e8bd0d79e244dd47a605a7ecbd804990ccf968ca1d3e8d3637156806676a3488"
+r-q-wire	r-q-wire/rnd-seeded-repeat	Mismatched	1	files	29 $.files[0].sha256 [files]: expected "f380f4385496b7b58d641096e173a13f6c363cd8ca3577de68a5721c201d7021" actual "402b54ccd59e920db180da227cc8131e37cb8fb229829268998c24d84a6d8f8a"
 r-q-wire	r-q-wire/str-edit-requery-mdb	Mismatched	16	Update	18 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
-r-q-wire	r-q-wire/str-memo-fieldsize-by-recordset-type	Mismatched	1	files	30 $.files[0].sha256 [files]: expected "1d0a3f0192e0bc4bf490a5976effbf03a6567748139a4b6b3c8e949268a912b2" actual "78880dc29de45c79440972804b7bc0db7e4451ce4b9b551339fb953e1ed5d22c"
-r-q-wire	r-q-wire/str-odd-bstr-into-binary	Mismatched	1	files	118 $.files[0].sha256 [files]: expected "d914c58096ae28020f763f0d38f545e366822b92bd212a4955b57ed249123aec" actual "4bd8b0da1a6bbc225a074f44885281fd43f7046c4b5626c3f4cdf77a1b8a10f8"
+r-q-wire	r-q-wire/str-memo-fieldsize-by-recordset-type	Mismatched	1	files	30 $.files[0].sha256 [files]: expected "1d0a3f0192e0bc4bf490a5976effbf03a6567748139a4b6b3c8e949268a912b2" actual "2ff3cff3b76c8fc1b39031b5528454cdd1bf0985a76f6ad3e24c9decc15c00f0"
+r-q-wire	r-q-wire/str-odd-bstr-into-binary	Mismatched	1	files	118 $.files[0].sha256 [files]: expected "d914c58096ae28020f763f0d38f545e366822b92bd212a4955b57ed249123aec" actual "99d12c5951158ee0481d30abc3424d8bdbbbd0137dabbea96174afd5f0193ea7"
 r-q-wire	r-q-wire/thread-ado-command-main-sta	AcceptedDifference	0		
 r-q-wire	r-q-wire/thread-ado-command-new-mta	AcceptedDifference	0		
-r-q-wire	r-q-wire/thread-ado-data-read-main-sta	Mismatched	1	files	30 $.files[0].sha256 [files]: expected "18c8d4f8d7e92df53043c892c16ed0abe6af841d9200a8efcafd7d6c09ea1b0b" actual "bb5d488ee557613226e9f84258ac97f367fbca05e7506ac506d64376efeaa5c1"
-r-q-wire	r-q-wire/thread-ado-data-read-new-mta	Mismatched	1	files	12 $.files[0].sha256 [files]: expected "4f9b5b794a71b4b364d7e2ed0416340242e524aada6c0ec0543488b0bd21acff" actual "7f6b1aeec39476450d21d49dfe28145b32f7a35bd92f51cfee2c98ded98519e3"
+r-q-wire	r-q-wire/thread-ado-data-read-main-sta	Mismatched	1	files	30 $.files[0].sha256 [files]: expected "18c8d4f8d7e92df53043c892c16ed0abe6af841d9200a8efcafd7d6c09ea1b0b" actual "2788f9d40257e208781267f769e5ee112568da61f651f12586c7e9cca17511e6"
+r-q-wire	r-q-wire/thread-ado-data-read-new-mta	Mismatched	1	files	12 $.files[0].sha256 [files]: expected "4f9b5b794a71b4b364d7e2ed0416340242e524aada6c0ec0543488b0bd21acff" actual "ceef07e1460bb998888cafd34d87daa1db0f499c811659176855e8a59fa1f425"
 r-q-wire	r-q-wire/thread-ado-recordset-main-sta	AcceptedDifference	0		
 r-q-wire	r-q-wire/thread-ado-recordset-new-mta	AcceptedDifference	0		
 r-q-wire	r-q-wire/thread-ado-stream-main-sta	AcceptedDifference	0		
@@ -826,26 +826,26 @@ r-q12-snapshot-fix	r-q12-snapshot-fix/read-then-deleted	Matched	0
 r-q15-ddl-open	r-q15-ddl-open/columns-a-z	Matched	0		
 r-q15-ddl-open	r-q15-ddl-open/columns-z-a	Matched	0		
 r-q15-ddl-open	r-q15-ddl-open/columns-z-a-dao	Matched	0		
-r-q15-ddl-open	r-q15-ddl-open/counter-close-pages	Mismatched	3	files	10 $.files[0].sha256 [files]: expected "8024161d8050e5b6d85226be891b2bd367777550fddfcc0fe6f3eb9b11c4c547" actual "7fd61279476328840e9265c4dc1197dabf4d7a0f9768746fc125a56b38b99e64"
-r-q15-ddl-open	r-q15-ddl-open/counter-close-pages-insert	Mismatched	6	files	8 $.files[0].sha256 [files]: expected "56cc44dabf8410e20f41d3871d1446442c09e25ddec75f433a23964cd50fe3f8" actual "42e039242948fd0cd270e83d9a34d86943091f2e11f2bf8b531c276c964c0c7b"
-r-q15-ddl-open	r-q15-ddl-open/counter-close-pages-rename	Mismatched	14	files	8 $.files[0].sha256 [files]: expected "ce0cbda407f91aeb9ae41523eeb9e00066b50aba39b9645df39045c094d03e63" actual "bb44523622a3180e5cfdbb4115999ae0e91516be081a5ddb248f1cc235ef0c8f"
-r-q15-ddl-open	r-q15-ddl-open/counter-create-second-session	Mismatched	4	files	8 $.files[0].sha256 [files]: expected "d1384c251801c413d732208392ce25c15ee1bf21c6bd9321b7bca0f3bb032573" actual "3b0a2a837ed750ceb545feb93ec16ebc8a04f6eecfe6b5c44547f6b7c98df98b"
-r-q15-ddl-open	r-q15-ddl-open/counter-create-then-read	Mismatched	4	files	10 $.files[0].sha256 [files]: expected "52a678d16bd979d09aab2bbdf9fcf21c8f889fa63a21d464709235fea75d82ed" actual "c8d2c82648abd3ca2fc92a1ca7253592f9b817d6600c6aba98484228b6d009ef"
-r-q15-ddl-open	r-q15-ddl-open/counter-dao-append	Mismatched	3	files	28 $.files[0].sha256 [files]: expected "ae4514017219a46e6d375300eeb891538c3819823acc3b5391f19eb75c43a884" actual "799711e57795c3a265ee64ad1ca626a338f7c082e49bc0c76ed6c0bdbc9e4aa1"
-r-q15-ddl-open	r-q15-ddl-open/counter-dao-append-pages	Mismatched	5	files	19 $.files[0].sha256 [files]: expected "3534df91e8e8d224069880e0dd88fb1e26d03db7281096cc019e1a75a082162c" actual "e0e3f935ab28b6720613a54531c1ffdd5a0bc91f2922cd7b2be3bf96fb790281"
-r-q15-ddl-open	r-q15-ddl-open/counter-drop-pages	Mismatched	6	files	10 $.files[0].sha256 [files]: expected "a27632043fe1a0824cffa8584c8eac130f7dfc8638e93ca402b90602c27739b6" actual "828c0e7d45d312f3a987ab05e2b5f7ac6dc35319c5e39b55b00a57b890ac6ca9"
-r-q15-ddl-open	r-q15-ddl-open/counter-insert-second-session	Mismatched	5	files	8 $.files[0].sha256 [files]: expected "3697c7a097e0a261ece47d6fb501f9cb1f785b09e6767ea4f58c50e5eaf422be" actual "b80da8255940cf31a634df1093a69f0497aedfa7dbb1dfc9942dec936f0d3295"
-r-q15-ddl-open	r-q15-ddl-open/counter-one-create	Mismatched	2	files	10 $.files[0].sha256 [files]: expected "c101d20327a2b2b5822ecd16c64d919bc6917df184f687f3ef42b0c3c12f4f44" actual "7f30343605b5efe490e07616b907441b74619eca8ad9ccdffed7973b07c49bed"
-r-q15-ddl-open	r-q15-ddl-open/counter-rename-second-session	Mismatched	12	files	8 $.files[0].sha256 [files]: expected "1b54aa5974a272df317cb2c76b51561226fb59dc055131f8cfbea87ffc92e512" actual "13cec43d970b425094de7407817a863326282f0e7b378fa0549ab08b398825bf"
-r-q15-ddl-open	r-q15-ddl-open/counter-reserve-later-start	Mismatched	5	files	11 $.files[0].sha256 [files]: expected "140abc09cd9e8c895a5b9d063c3812d42876184669f6121007cf2ff8d7d69ce2" actual "4a4c60b34364b342f9bcda6080af62ce8474f0a63e14f8db432b9910ac9acfa7"
-r-q15-ddl-open	r-q15-ddl-open/counter-reserve-overflow	Mismatched	3	files	25 $.files[0].sha256 [files]: expected "c1f012c6241a7db821a9b90d1e76dc2d9c4d638f3c236ca9b853cabeaad41a7e" actual "f30e5bc0995bd99bccf188aa94f4464ba86cac967be26356b4ff8837ae075dd0"
-r-q15-ddl-open	r-q15-ddl-open/counter-two-creates	Mismatched	4	files	10 $.files[0].sha256 [files]: expected "94fd5f93707c8a16e9bea38ff30da14fead44df1a6ed299f62a22902aa85c534" actual "53d6d5738155ae481670cec462b8ba2c80dec36da52217e38707cda3832146bd"
-r-q15-ddl-open	r-q15-ddl-open/date-create-vs-append	Mismatched	5	DateCreated	25 $.result.bits [call]: expected "a063cbcb64a1e640" actual "1e0935608ea2e640"
+r-q15-ddl-open	r-q15-ddl-open/counter-close-pages	Mismatched	3	files	10 $.files[0].sha256 [files]: expected "8024161d8050e5b6d85226be891b2bd367777550fddfcc0fe6f3eb9b11c4c547" actual "70b13d9d52b547ddec22db9ebcbaf9b65997836e8143d6ba01a32341ab59f962"
+r-q15-ddl-open	r-q15-ddl-open/counter-close-pages-insert	Mismatched	6	files	8 $.files[0].sha256 [files]: expected "56cc44dabf8410e20f41d3871d1446442c09e25ddec75f433a23964cd50fe3f8" actual "39835f55ca872c6759c412359551be35cac52584aca1b1ea2da3742312200944"
+r-q15-ddl-open	r-q15-ddl-open/counter-close-pages-rename	Mismatched	14	files	8 $.files[0].sha256 [files]: expected "ce0cbda407f91aeb9ae41523eeb9e00066b50aba39b9645df39045c094d03e63" actual "6539e5b10736cb81b7a205cbcda5222ceb065564e9c8ff4904e75c26fcaeb89f"
+r-q15-ddl-open	r-q15-ddl-open/counter-create-second-session	Mismatched	4	files	8 $.files[0].sha256 [files]: expected "d1384c251801c413d732208392ce25c15ee1bf21c6bd9321b7bca0f3bb032573" actual "8abf924cda9192c3c7e6b6ac4fc2226113f5c781b5640891bfefbbd9e808ded4"
+r-q15-ddl-open	r-q15-ddl-open/counter-create-then-read	Mismatched	4	files	10 $.files[0].sha256 [files]: expected "52a678d16bd979d09aab2bbdf9fcf21c8f889fa63a21d464709235fea75d82ed" actual "0df9005452853a991c82841c83d30a4ba3c012799f366af7852296d93731a323"
+r-q15-ddl-open	r-q15-ddl-open/counter-dao-append	Mismatched	3	files	28 $.files[0].sha256 [files]: expected "ae4514017219a46e6d375300eeb891538c3819823acc3b5391f19eb75c43a884" actual "6c6ac64ee708645b2933b8a71509ff3db007107e8997185b07b1e32391940756"
+r-q15-ddl-open	r-q15-ddl-open/counter-dao-append-pages	Mismatched	5	files	19 $.files[0].sha256 [files]: expected "3534df91e8e8d224069880e0dd88fb1e26d03db7281096cc019e1a75a082162c" actual "5732fa1bfbe7212853f23e9dc00ebfc22e6b37e4fe7f6f5684d3aac74cf5f5d5"
+r-q15-ddl-open	r-q15-ddl-open/counter-drop-pages	Mismatched	6	files	10 $.files[0].sha256 [files]: expected "a27632043fe1a0824cffa8584c8eac130f7dfc8638e93ca402b90602c27739b6" actual "cf04b4585b6d113935fc1c3215570967987e15c6078cecf61333cbe64b6922dc"
+r-q15-ddl-open	r-q15-ddl-open/counter-insert-second-session	Mismatched	5	files	8 $.files[0].sha256 [files]: expected "3697c7a097e0a261ece47d6fb501f9cb1f785b09e6767ea4f58c50e5eaf422be" actual "a9d253fa7efb1ff6c15dd6380aae9e22ffb6efc871b1bde304307584bb28df37"
+r-q15-ddl-open	r-q15-ddl-open/counter-one-create	Mismatched	2	files	10 $.files[0].sha256 [files]: expected "c101d20327a2b2b5822ecd16c64d919bc6917df184f687f3ef42b0c3c12f4f44" actual "92b43304e1b582e807bfa38b4cb5b1d1bb94504f4f388a6a50543a8de263d7ca"
+r-q15-ddl-open	r-q15-ddl-open/counter-rename-second-session	Mismatched	12	files	8 $.files[0].sha256 [files]: expected "1b54aa5974a272df317cb2c76b51561226fb59dc055131f8cfbea87ffc92e512" actual "6815ed848bbea0b9568181d46fe6f3e20a6332bb6003c46dd80ef637ba49f64c"
+r-q15-ddl-open	r-q15-ddl-open/counter-reserve-later-start	Mismatched	5	files	11 $.files[0].sha256 [files]: expected "140abc09cd9e8c895a5b9d063c3812d42876184669f6121007cf2ff8d7d69ce2" actual "efb3481b38472a930b00b885adebcc1eba3c735649e6750a9b2c5077ed62617b"
+r-q15-ddl-open	r-q15-ddl-open/counter-reserve-overflow	Mismatched	3	files	25 $.files[0].sha256 [files]: expected "c1f012c6241a7db821a9b90d1e76dc2d9c4d638f3c236ca9b853cabeaad41a7e" actual "eceb0a8f804a1f3261943601d970ec70ef6f7612d6251c6487c68a30cbcfef61"
+r-q15-ddl-open	r-q15-ddl-open/counter-two-creates	Mismatched	4	files	10 $.files[0].sha256 [files]: expected "94fd5f93707c8a16e9bea38ff30da14fead44df1a6ed299f62a22902aa85c534" actual "c3dcdda7599650b107e527694223ed06f0de6d02426b3156a3317f151779204e"
+r-q15-ddl-open	r-q15-ddl-open/date-create-vs-append	Mismatched	5	DateCreated	25 $.result.bits [call]: expected "a063cbcb64a1e640" actual "145d66d291a2e640"
 r-q15-ddl-open	r-q15-ddl-open/drop-pause-create	Matched	0		
 r-q15-ddl-open	r-q15-ddl-open/drop-then-create	Matched	0		
-r-q15-ddl-open	r-q15-ddl-open/drop-then-create-next-session	Mismatched	1	files	9 $.files[0].sha256 [files]: expected "a486f409324be230a1ad5a94dff16c967c2d248b3f17cb0833354275b755fe90" actual "93cc0d58d2d52ec7111b0d7a351f5c381065b089d348d034acaf19d1ba36a31e"
-r-q15-ddl-open	r-q15-ddl-open/dup-append-dao	Mismatched	2	files	31 $.files[0].sha256 [files]: expected "7d4637561c8c733653b39bf40e7ffbf5b1226e4a51cce5992e1c3526d6c98f17; at page 0 offset 0xE02 (outside ACE clock fields): 0401000100010001" actual "85d919c14ddfeedc9cbcc29a54b203587723626a179c9fde2548234c9…
-r-q15-ddl-open	r-q15-ddl-open/dup-create-sql	Mismatched	2	files	22 $.files[0].sha256 [files]: expected "25bf77620931faa717c519407be8b62cd81ea1d1e74eb4421e91e99630d8fc11; at page 0 offset 0xE02 (outside ACE clock fields): 0401000100010001" actual "8ed8fd5cfc52c07212f7f04eaea9a872ae32d8dbc95c854d56aacd51e…
+r-q15-ddl-open	r-q15-ddl-open/drop-then-create-next-session	Mismatched	1	files	9 $.files[0].sha256 [files]: expected "a486f409324be230a1ad5a94dff16c967c2d248b3f17cb0833354275b755fe90" actual "774ec2cd04f84bd0d62bd383392a7d69f8b9d02a4a31b3a92e1d11861566fdf3"
+r-q15-ddl-open	r-q15-ddl-open/dup-append-dao	Mismatched	2	files	31 $.files[0].sha256 [files]: expected "7d4637561c8c733653b39bf40e7ffbf5b1226e4a51cce5992e1c3526d6c98f17; at page 0 offset 0xE02 (outside ACE clock fields): 0401000100010001" actual "7e330cb418ec343075996d161e29918e13e57f97c6e6c4226b6ad7119…
+r-q15-ddl-open	r-q15-ddl-open/dup-create-sql	Mismatched	2	files	22 $.files[0].sha256 [files]: expected "25bf77620931faa717c519407be8b62cd81ea1d1e74eb4421e91e99630d8fc11; at page 0 offset 0xE02 (outside ACE clock fields): 0401000100010001" actual "8749770659b9e94277598438d2afe02545714fc9dcf5bb8ba829fa8e2…
 r-q15-ddl-open	r-q15-ddl-open/empty-name-append	Matched	0		
 r-q15-ddl-open	r-q15-ddl-open/lv-dao-byte-property-1	Matched	0		
 r-q15-ddl-open	r-q15-ddl-open/lv-dao-byte-property-2	Matched	0		
@@ -904,8 +904,8 @@ r-q17-growth	r-q17-growth/freemap-free-2060	Matched	0
 r-q17-growth	r-q17-growth/freemap-free-2100	Matched	0		
 r-q17-growth	r-q17-growth/freemap-free-2250	Matched	0		
 r-q17-growth	r-q17-growth/freemap-free-2500	Matched	0		
-r-q17-growth	r-q17-growth/lval-memo	Mismatched	11	files	7 $.files[0].sha256 [files]: expected "8f473f9a3e38e97a6fba847f0dbe87e93b94113f15190c4e0f8dd44f0e22fe0d" actual "668dd31dab2cb7eab5ced148c1b42ff6d5432acd0bea5b94f2f1b59f039aace6"
-r-q17-growth	r-q17-growth/lval-ole	Mismatched	11	files	7 $.files[0].sha256 [files]: expected "5cb5097cd717b1454889a26154940fbd8cbca1f11df5bf01d5b63bcdc8427702" actual "15e108f30eff31b3371196d4d5e13d97695fe92b0cc10ad02e3d1fb71e0eeb9f"
+r-q17-growth	r-q17-growth/lval-memo	Mismatched	11	files	7 $.files[0].sha256 [files]: expected "8f473f9a3e38e97a6fba847f0dbe87e93b94113f15190c4e0f8dd44f0e22fe0d" actual "698032121fa9fea498a1081f5b6a3d7f7b482d41c607429a0c11207e3d8ad745"
+r-q17-growth	r-q17-growth/lval-ole	Mismatched	11	files	7 $.files[0].sha256 [files]: expected "5cb5097cd717b1454889a26154940fbd8cbca1f11df5bf01d5b63bcdc8427702" actual "9a1fd6db2c7e6f5818556c656e2f64998f660c40b81ab551bf490d097bd12917"
 r-q17-growth	r-q17-growth/retire-delete-au1	Matched	0		
 r-q17-growth	r-q17-growth/retire-delete-au1-nine-then-last	Matched	0		
 r-q17-growth	r-q17-growth/retire-delete-au1-read-open	Matched	0		
@@ -914,108 +914,108 @@ r-q17-growth	r-q17-growth/retire-rs-delete-au1	Mismatched	16	files	8 $.files[0].
 r-q17-growth	r-q17-growth/shrink-row2-minus-30	Matched	0		
 r-q17-growth	r-q17-growth/shrink-row4-minus-30	Matched	0		
 r-q17-growth	r-q17-growth/split-inner-below	Mismatched	4	files	3128 $.files[0].length [files]: expected 204800 actual 208896
-r-q17-growth	r-q17-growth/split-inner-below-sync	Mismatched	16	files	581 $.files[0].sha256 [files]: expected "1fea8b0f558a4ec1301eb63465e051dc62cd0273e9735c5dcabf36b509707c66" actual "d0a704c8730139f0bb120a2bdf193a552176191ad5d3913b3609a68b95d6764e"
+r-q17-growth	r-q17-growth/split-inner-below-sync	Mismatched	16	files	581 $.files[0].sha256 [files]: expected "1fea8b0f558a4ec1301eb63465e051dc62cd0273e9735c5dcabf36b509707c66" actual "55dbe0d721f285ff881ef4322ea35e8d6bb94c5460a1e3b64a1d6c83273c246a"
 r-q17-growth	r-q17-growth/split-inner-middle	Mismatched	4	files	3128 $.files[0].length [files]: expected 204800 actual 208896
-r-q17-growth	r-q17-growth/split-inner-middle-sync	Mismatched	16	files	581 $.files[0].sha256 [files]: expected "02355570aa3312a5abea056406f25af9cf9f6cdcfc5f3792e640b6ede8464acc" actual "284125e9568507dc3ed2702434e832d0a2295468bbe4c82b8164603594348198"
+r-q17-growth	r-q17-growth/split-inner-middle-sync	Mismatched	16	files	581 $.files[0].sha256 [files]: expected "02355570aa3312a5abea056406f25af9cf9f6cdcfc5f3792e640b6ede8464acc" actual "ffb0f0df1f3104f36c9bfd555eb3c85f13f8ddbd350b164ee21a4c761380b06d"
 r-q17-growth	r-q17-growth/split-ix-mid-insert-302	Matched	0		
-r-q17-growth	r-q17-growth/split-long-descending-sync	Mismatched	16	files	410 $.files[0].sha256 [files]: expected "62f3d38ebc285e41a22efe6d8affab88db968551c2f8ffecb693fefd8373d398" actual "140cb739c6bb2c95d9c27e36f4114189387ad8b2792b8d3a88892f529ccf2535"
-r-q18-statements	r-q18-statements/ins-clean-existing-fail	Mismatched	8	files	32 $.files[0].sha256 [files]: expected "3d5b7d554b78b28b2a25d903c71767d9450b47d4f2b8230f490ff03caf11158b" actual "13e533e8ab1f8e7c54e2d2d3729ce4cdebc5ba3a672c8422d17aa6ca65ab58dc"
-r-q18-statements	r-q18-statements/ins-clean-fail	Mismatched	8	files	31 $.files[0].sha256 [files]: expected "f97036988c7805717ef3b9d3cce12544139783219de5f8b6c8891eded9d36fc6" actual "9da2b807e62d47bfc6c379b59e79819584697a261d92e84cc368052c780e4029"
-r-q18-statements	r-q18-statements/ins-clean-fail-nopause	Mismatched	8	files	31 $.files[0].sha256 [files]: expected "3588c8d34bb00b81b06d0eafb6bcebe5ad149edc69f8ddab25e9487be1984f6d" actual "a8c475223a9b6e4e7aecc3a90064a4ed17cfde71876c1eb63f8d80ece7318734"
-r-q18-statements	r-q18-statements/ins-clean-fail-txn	Mismatched	8	files	31 $.files[0].sha256 [files]: expected "22d4e6c2b9c0057b2959e385444ff9d32c6f95b3e41ba4d3a4c8278dc0bcd31c" actual "aa2ac02a22dc0b95bd260441e21eed3c520eeb075d92f7de1cb6a3011d70eb11"
-r-q18-statements	r-q18-statements/ins-clean-fail-txn-rollback	Mismatched	8	files	31 $.files[0].sha256 [files]: expected "ed88218a6d260c1c47299d177a70d2d092809642f2593f9962ae39912b7a8ab6" actual "002def3d1f561a352f245f25254df20bfb020852ba3854a71dcb9b0d2e92516d"
-r-q18-statements	r-q18-statements/ins-clean-plain	Mismatched	8	files	31 $.files[0].sha256 [files]: expected "67292767d73c01b7a167debef0a074842d185a6a418f8182666c1954f9f882d1" actual "a75a99f4638721e7ca4f99981742efa8a075c63c3f5352f38b701cb59d3a56e9"
-r-q18-statements	r-q18-statements/ins-clean-plain-txn	Mismatched	8	files	31 $.files[0].sha256 [files]: expected "a971c5eb5a9963943e706b988e4149d960a8fe1b895e6370a8126371270b12b2" actual "613a95284c5a19dc5f622a68d5f5d88a8a712b1a96e6ac47c10e6a7c89dad933"
-r-q18-statements	r-q18-statements/ins-conv-plain	Mismatched	16	files	31 $.files[0].sha256 [files]: expected "959c7ae532903be0384807e99a4f5fd7d3d64b3c267b9b2bfe38ed71c1c12ef0" actual "e65fc03c1f90aff44472fc8f3665ad535d364ecf2d00d1ca773f1ad086b64247"
-r-q18-statements	r-q18-statements/ins-conv-values-plain	Mismatched	16	files	31 $.files[0].sha256 [files]: expected "fd767ef365e1a93e8d77e1e97ac9d57a7589835f303e06b185e133b8733f2f68" actual "48b8a4ae3f3707633d1b152bab0bd9894f809536891a070509d8078f3432455e"
-r-q18-statements	r-q18-statements/ins-div0-fail	Mismatched	8	files	31 $.files[0].sha256 [files]: expected "1de57f035f139a47af69ed89f53586c0950d7f057545467642017097b34031d1" actual "ef2aae16718dd631cc6ef2397c9612f8278e7daf40ba4301e6a74b42b6af6414"
-r-q18-statements	r-q18-statements/ins-div0-plain	Mismatched	16	files	31 $.files[0].sha256 [files]: expected "0d6972978cfb61bbdbc4327ffb87ba433310e63e6fbae6de47aa7d23125a1325" actual "371980afc21b46992672ba9a576630c27f0ff97934b804d7de355962859292ae"
-r-q18-statements	r-q18-statements/ins-div0-values-plain	Mismatched	16	files	31 $.files[0].sha256 [files]: expected "49cca108d0ac41cc003efcce05bed2b6117e3c420ada2276cd6590122ff28b6e" actual "366cfbe4ad145099a82db3c86b3587dc239075a464f7cfa29ef4f7cab7cfdcae"
-r-q18-statements	r-q18-statements/ins-dup-fail	Mismatched	8	files	31 $.files[0].sha256 [files]: expected "1853ca5efae4011ed30191aa9db306e582ac2006f55fb331aeae38188ce281a4" actual "6e9f0a9151ad81bbaa6d31f9d860d8ad8fff059b2252b633fe03a2593bd1fe0a"
-r-q18-statements	r-q18-statements/ins-dup-fail-count	Mismatched	10	files	31 $.files[0].sha256 [files]: expected "4c7ed2e52a77afccecc1f67262d98f80d82e3bf343361049c46ee4249891ca8e" actual "b908aa49482f6c967e459272035673cf1873fb0eee23819397ab3d3da0c5aa8b"
-r-q18-statements	r-q18-statements/ins-dup-fail-txn	Mismatched	8	files	31 $.files[0].sha256 [files]: expected "359042f2412d0634f8586a8248aaa8c910f5c2f4d5c99667c49039c8f3996b00" actual "20819eb64e91295741dbcb8e4e0d54aa0c1300a0a9d7c2312642cb571acce8cb"
-r-q18-statements	r-q18-statements/ins-dup-plain	Mismatched	8	files	31 $.files[0].sha256 [files]: expected "a9f7eb65246cffe6a9c64efa0c6f988ee9841cb2896ceb72d6719a19761d21b6" actual "11358bc93a629a0d2582811ec61c0825ee237ab06ef753d4795870857729b863"
-r-q18-statements	r-q18-statements/ins-dup-plain-count	Mismatched	10	files	31 $.files[0].sha256 [files]: expected "55437f45e1906db7aa76927e8bd5bacda75c59f88013d571a0fb7acebe481c36" actual "d9c9c0e568a584fd961419b58779b338361d1c3d8ef12338db73c883cef3df78"
-r-q18-statements	r-q18-statements/ins-dup-plain-txn	Mismatched	8	files	31 $.files[0].sha256 [files]: expected "b4152f54d50e7469edcd0dcdb6c6b75026d8187e2e1f650466efc1e57bb08227" actual "e0f14518f75a3fc859866f80cf9d5b7889d07f8be8c657f9db541dcb1f49c0c4"
-r-q18-statements	r-q18-statements/ins-one-existing-fail	Mismatched	8	files	32 $.files[0].sha256 [files]: expected "5e1e27fba692eb44631701aa96fa89109710752f421ee6ea1b37181dee43be59" actual "5f7a644da154c070f85c22181fcfa76c89ec7aa8be470e44e1077ce7e56bfd2a"
-r-q18-statements	r-q18-statements/ins-one-newpage-fail	Mismatched	8	files	31 $.files[0].sha256 [files]: expected "ec27e68ae4ee686996d2bafeafc7a47897d9de09d043c99ee7dde19ac1b41084" actual "a54879e903e002146bbee114b8a2c56e2311cd410e381be1abd42faa37307040"
-r-q18-statements	r-q18-statements/ro-excl-ins-fail	Mismatched	8	files	31 $.files[0].sha256 [files]: expected "0040148b747cfb1446b081a65b70c78e1ac51a2b916182d04e6f8c0cdb8162d7" actual "1a883d4aae7799ed1d9e4d6ba3b059295c125457fb1fb71e67595521afeefca6"
-r-q18-statements	r-q18-statements/ro-ins-fail	Mismatched	8	files	31 $.files[0].sha256 [files]: expected "47c9611ae8467172a2ce9ed6af73b31c40b28ac55582c01b3fa8e5a391b9a2d4" actual "579d81921bd9dae860958f34379080e08acd07393b9151c2e77cba19d2affc01"
-r-q18-statements	r-q18-statements/ro-ins-plain	Mismatched	8	files	31 $.files[0].sha256 [files]: expected "27155aea8f7ff4cae61312aa853b089f0160d2ff6a7b1a3041ccc05083850f1d" actual "720db9f93cd4cc503fa748e003940ce5074208ba797ab91b9c922cd60d2f7b82"
-r-q18-statements	r-q18-statements/upd-dup-fail	Mismatched	8	files	31 $.files[0].sha256 [files]: expected "44c87454afbe1fcc7dc0c9f800cbe01eeb47fdaa64d2cbadf400605eddc48d58" actual "61804f72da7bf31d4781e440ff81c461572e8e0c7d42ab77b67de27a63e8d559"
-r-q18-statements	r-q18-statements/upd-dup-plain	Mismatched	8	files	31 $.files[0].sha256 [files]: expected "5768df7d83b2a7afbc0e461215be457d716d3d2b19d81d0588ee48c375afd4d2" actual "6042e458ada2b485391da1b2234406d05076f45b445dbc339df73dbd7776bf8b"
-r-q18-statements	r-q18-statements/upd-dup-plain-desc	Mismatched	8	files	31 $.files[0].sha256 [files]: expected "4483118265b367030c818598736fcdbf89b3933a8f55ccc74a96440ae0f40c6d" actual "8f5ab9603c36119e036788b765134a0d7254415eb453a34bd74b9e1fada7f5f3"
-r-q18-statements	r-q18-statements/upd-dup-plain-three	Mismatched	8	files	31 $.files[0].sha256 [files]: expected "8356d7e599242ac5b2e97d824074ba30bd826fcba473153c00e94983464471b9" actual "1863e8aa45976b94df659de7a03aa1d0feb258206b970836eb50490688cad432"
-r-q19-growth-open	r-q19-growth-open/append-full-rightmost-covered	Mismatched	16	files	1199 $.files[0].sha256 [files]: expected "0d26227a015001380e4fc2cba711247c9478069b72957af12ed45d4b022b142b" actual "88c3fd8b8b31a1a8fa046867d6531e8c3839e10c19f790b5bf867b2e66eec2c8"
-r-q19-growth-open	r-q19-growth-open/append-full-rightmost-uncovered	Mismatched	16	files	1199 $.files[0].sha256 [files]: expected "16796ac2e00a82916097f61bd57618a91edad079fb30faf2e5390a409a8af001" actual "352d70b3f011fc6e1755dd9e3f7d0a65ed36eeb2dc35721a54abecc505c8838e"
-r-q19-growth-open	r-q19-growth-open/delete-all-intermediate-root	Mismatched	16	files	1207 $.files[0].sha256 [files]: expected "f8e2441ada4cc1d8b9224c0b5ab16cdd52a8974eb1dcef85a5ea301fab3912e3" actual "409ed811e9d0efae7dad711b358a132731e25674fc99652e665d5a360ceb9111"
-r-q19-growth-open	r-q19-growth-open/delete-all-long-values	Mismatched	16	files	37 $.files[0].sha256 [files]: expected "f94c2f2b245e4f9040c206f9c61c3ef44953626cbb8facaf6ec36818584920ab" actual "1c56f724ff7172b87379189a8e1a9a2860c9e1c37ae93c3ee8034ae0933aaeac"
-r-q19-growth-open	r-q19-growth-open/delete-all-no-index	Mismatched	15	files	37 $.files[0].sha256 [files]: expected "8e5a6d825f83f3533fa0b6b0a2ef8190c5837b415ac4705506a71606661c38b1" actual "e9b7ec172ac98f71cd59dbc9c49ae4e9e1142bb39339e5259434f681e41c3146"
-r-q19-growth-open	r-q19-growth-open/delete-all-pk	Mismatched	16	files	37 $.files[0].sha256 [files]: expected "337846bef30778b1a6c89d5cdbc9ab83b98d48fd5c64fdbdb513bd7ec77c289f" actual "01ced3f80981e316142fe4547b3c85972499021c562e4c2713665f74feb43acd"
-r-q19-growth-open	r-q19-growth-open/delete-all-two-indexes	Mismatched	16	files	38 $.files[0].sha256 [files]: expected "f7c680d92515f4e1d6bc3232bb9bbfc8b4acd0ef6a7a3e95c7748ed608bbbd4a" actual "2d756931aef95e7f3e81bfc08d2d2965daddfd7f7229df6dd659026ee5c9356b"
+r-q17-growth	r-q17-growth/split-long-descending-sync	Mismatched	16	files	410 $.files[0].sha256 [files]: expected "62f3d38ebc285e41a22efe6d8affab88db968551c2f8ffecb693fefd8373d398" actual "ed1ce363c9508ba785ff5aa8861dc278ae2f98037495ad66d3ce01ce7408daae"
+r-q18-statements	r-q18-statements/ins-clean-existing-fail	Mismatched	8	files	32 $.files[0].sha256 [files]: expected "3d5b7d554b78b28b2a25d903c71767d9450b47d4f2b8230f490ff03caf11158b" actual "eb44d17ddb2ee6be23014a03e02e7a3e12ac11e63d11c8bb060f36a5205a9716"
+r-q18-statements	r-q18-statements/ins-clean-fail	Mismatched	8	files	31 $.files[0].sha256 [files]: expected "f97036988c7805717ef3b9d3cce12544139783219de5f8b6c8891eded9d36fc6" actual "b7272aa3455ac447a1de1ac388d6773b42ed3d97382515b855807d7f6560c88e"
+r-q18-statements	r-q18-statements/ins-clean-fail-nopause	Mismatched	8	files	31 $.files[0].sha256 [files]: expected "3588c8d34bb00b81b06d0eafb6bcebe5ad149edc69f8ddab25e9487be1984f6d" actual "4763fb2dd66a1398e1a9ae5e4e7b0289963f1a6381d64f97c9be5e8a10a156ee"
+r-q18-statements	r-q18-statements/ins-clean-fail-txn	Mismatched	8	files	31 $.files[0].sha256 [files]: expected "22d4e6c2b9c0057b2959e385444ff9d32c6f95b3e41ba4d3a4c8278dc0bcd31c" actual "a83a7f3cfe9db629a4d46387e32ef81f5aaecc08a096461400ed862f589e3642"
+r-q18-statements	r-q18-statements/ins-clean-fail-txn-rollback	Mismatched	8	files	31 $.files[0].sha256 [files]: expected "ed88218a6d260c1c47299d177a70d2d092809642f2593f9962ae39912b7a8ab6" actual "c1ddf090a02a5451989860cca3a05d293505e8c1228e54fdb6f31bf143233d4d"
+r-q18-statements	r-q18-statements/ins-clean-plain	Mismatched	8	files	31 $.files[0].sha256 [files]: expected "67292767d73c01b7a167debef0a074842d185a6a418f8182666c1954f9f882d1" actual "eaa56ddd99f3fd59b3a6b6144a0c8e7e6f34430a678d6ffa3dc0e24d1582753d"
+r-q18-statements	r-q18-statements/ins-clean-plain-txn	Mismatched	8	files	31 $.files[0].sha256 [files]: expected "a971c5eb5a9963943e706b988e4149d960a8fe1b895e6370a8126371270b12b2" actual "7067feab40b3450b0c51442e0e2e1fde7083e6671459f8b65c06b7efe525de5f"
+r-q18-statements	r-q18-statements/ins-conv-plain	Mismatched	16	files	31 $.files[0].sha256 [files]: expected "959c7ae532903be0384807e99a4f5fd7d3d64b3c267b9b2bfe38ed71c1c12ef0" actual "30f9afee18a557abbab17019c834647bf5eb32d44501a1bf45ad160e811fa08a"
+r-q18-statements	r-q18-statements/ins-conv-values-plain	Mismatched	16	files	31 $.files[0].sha256 [files]: expected "fd767ef365e1a93e8d77e1e97ac9d57a7589835f303e06b185e133b8733f2f68" actual "1ef929086c7c22fc2fb3d4a5a1b8b490476c7fe80cf7cdd8775f79130d0e5cf0"
+r-q18-statements	r-q18-statements/ins-div0-fail	Mismatched	8	files	31 $.files[0].sha256 [files]: expected "1de57f035f139a47af69ed89f53586c0950d7f057545467642017097b34031d1" actual "698178786e563ce3d9641c1d7219e12af8117922cb2681648bbcb3fd83a368ac"
+r-q18-statements	r-q18-statements/ins-div0-plain	Mismatched	16	files	31 $.files[0].sha256 [files]: expected "0d6972978cfb61bbdbc4327ffb87ba433310e63e6fbae6de47aa7d23125a1325" actual "e8643e36e1fefae151c3dbe6f7a5c8d7d9e1468c95c46f1ef6b6822b80f93ffd"
+r-q18-statements	r-q18-statements/ins-div0-values-plain	Mismatched	16	files	31 $.files[0].sha256 [files]: expected "49cca108d0ac41cc003efcce05bed2b6117e3c420ada2276cd6590122ff28b6e" actual "c3fc3ab426d8cf4eae77be3eddeab9dffec34d60386e79358ae75bcca2ee1c42"
+r-q18-statements	r-q18-statements/ins-dup-fail	Mismatched	8	files	31 $.files[0].sha256 [files]: expected "1853ca5efae4011ed30191aa9db306e582ac2006f55fb331aeae38188ce281a4" actual "f4fc762782023c12971249ff1e6e5fd70138462e5b7aa7eee0061dedc29b8eaa"
+r-q18-statements	r-q18-statements/ins-dup-fail-count	Mismatched	10	files	31 $.files[0].sha256 [files]: expected "4c7ed2e52a77afccecc1f67262d98f80d82e3bf343361049c46ee4249891ca8e" actual "a09093e26f5a0e41c783fb16ea23dee5995a53ba1675c4fe9e55e10197984405"
+r-q18-statements	r-q18-statements/ins-dup-fail-txn	Mismatched	8	files	31 $.files[0].sha256 [files]: expected "359042f2412d0634f8586a8248aaa8c910f5c2f4d5c99667c49039c8f3996b00" actual "b0cb843ba6cde6832e286ab4de9a1fbc433196480178685d13a8ac00502bdb64"
+r-q18-statements	r-q18-statements/ins-dup-plain	Mismatched	8	files	31 $.files[0].sha256 [files]: expected "a9f7eb65246cffe6a9c64efa0c6f988ee9841cb2896ceb72d6719a19761d21b6" actual "1acd5c190da1e79615ca10e40537e28b88669731b065222dd6ee43d57a76fc8d"
+r-q18-statements	r-q18-statements/ins-dup-plain-count	Mismatched	10	files	31 $.files[0].sha256 [files]: expected "55437f45e1906db7aa76927e8bd5bacda75c59f88013d571a0fb7acebe481c36" actual "0876868b6c460c704938bca976821abe28736b29b38bb6c9063054bffd497446"
+r-q18-statements	r-q18-statements/ins-dup-plain-txn	Mismatched	8	files	31 $.files[0].sha256 [files]: expected "b4152f54d50e7469edcd0dcdb6c6b75026d8187e2e1f650466efc1e57bb08227" actual "1811496398d33ec8d43fe2d2b8308cbf64ff8bcea92548dfda3069170c44cc46"
+r-q18-statements	r-q18-statements/ins-one-existing-fail	Mismatched	8	files	32 $.files[0].sha256 [files]: expected "5e1e27fba692eb44631701aa96fa89109710752f421ee6ea1b37181dee43be59" actual "02194ba302574c88f74f3f6627b5d9097024d9a09ddce0f3a2fbc6fa3a9b1a01"
+r-q18-statements	r-q18-statements/ins-one-newpage-fail	Mismatched	8	files	31 $.files[0].sha256 [files]: expected "ec27e68ae4ee686996d2bafeafc7a47897d9de09d043c99ee7dde19ac1b41084" actual "38c5ffa4915128104f0fc9ab9ab24b1fde036c4d2cb5084a280d75f0196a8858"
+r-q18-statements	r-q18-statements/ro-excl-ins-fail	Mismatched	8	files	31 $.files[0].sha256 [files]: expected "0040148b747cfb1446b081a65b70c78e1ac51a2b916182d04e6f8c0cdb8162d7" actual "efc82eedff8b5bb62acd23d862451ba10f594305a7816d10c731c35b9f0fb753"
+r-q18-statements	r-q18-statements/ro-ins-fail	Mismatched	8	files	31 $.files[0].sha256 [files]: expected "47c9611ae8467172a2ce9ed6af73b31c40b28ac55582c01b3fa8e5a391b9a2d4" actual "aedea90bbc06f586da7da7c9ceac8b40d0a06379e2fd15832ab6352a9d6f44e3"
+r-q18-statements	r-q18-statements/ro-ins-plain	Mismatched	8	files	31 $.files[0].sha256 [files]: expected "27155aea8f7ff4cae61312aa853b089f0160d2ff6a7b1a3041ccc05083850f1d" actual "71fb8bc7d4f7b6df797fcc47262ab891f4ae9fc6940a4047e575bc3be7352385"
+r-q18-statements	r-q18-statements/upd-dup-fail	Mismatched	8	files	31 $.files[0].sha256 [files]: expected "44c87454afbe1fcc7dc0c9f800cbe01eeb47fdaa64d2cbadf400605eddc48d58" actual "76fda84a67dc750c47d0ce691543b6c7cf5c446bb685ec20d14b96f15ee72c28"
+r-q18-statements	r-q18-statements/upd-dup-plain	Mismatched	8	files	31 $.files[0].sha256 [files]: expected "5768df7d83b2a7afbc0e461215be457d716d3d2b19d81d0588ee48c375afd4d2" actual "3be3494e9129f525fc1427eaaeb0af38ade57aacc2ad502b64f575400291cc15"
+r-q18-statements	r-q18-statements/upd-dup-plain-desc	Mismatched	8	files	31 $.files[0].sha256 [files]: expected "4483118265b367030c818598736fcdbf89b3933a8f55ccc74a96440ae0f40c6d" actual "94ae538525bcf9f84c79ac3f4b5acee5ccdb4697c87204d5449471f75e20656c"
+r-q18-statements	r-q18-statements/upd-dup-plain-three	Mismatched	8	files	31 $.files[0].sha256 [files]: expected "8356d7e599242ac5b2e97d824074ba30bd826fcba473153c00e94983464471b9" actual "64e1c876766a8720e9dc25fd7688ac1e27b97bbc64031f3d8ea0214549c9d917"
+r-q19-growth-open	r-q19-growth-open/append-full-rightmost-covered	Mismatched	16	files	1199 $.files[0].sha256 [files]: expected "0d26227a015001380e4fc2cba711247c9478069b72957af12ed45d4b022b142b" actual "43477db9b4895500aae435600d405cff3f9eea7eab1982cfcffa77f01be11cba"
+r-q19-growth-open	r-q19-growth-open/append-full-rightmost-uncovered	Mismatched	16	files	1199 $.files[0].sha256 [files]: expected "16796ac2e00a82916097f61bd57618a91edad079fb30faf2e5390a409a8af001" actual "abe84f779bd4eda3969991347aef76c30eb9124231ddd94996f9a64c42126d73"
+r-q19-growth-open	r-q19-growth-open/delete-all-intermediate-root	Mismatched	16	files	1207 $.files[0].sha256 [files]: expected "f8e2441ada4cc1d8b9224c0b5ab16cdd52a8974eb1dcef85a5ea301fab3912e3" actual "cf83d979691ab7d1f87efadc9a8ded30111a7c4315ddce5987b33cc9b2a492f6"
+r-q19-growth-open	r-q19-growth-open/delete-all-long-values	Mismatched	16	files	37 $.files[0].sha256 [files]: expected "f94c2f2b245e4f9040c206f9c61c3ef44953626cbb8facaf6ec36818584920ab" actual "97e5debb37decab41e3eb16caa47f1ce3f986d0b3f1b5241fcd89f61f73c24db"
+r-q19-growth-open	r-q19-growth-open/delete-all-no-index	Mismatched	15	files	37 $.files[0].sha256 [files]: expected "8e5a6d825f83f3533fa0b6b0a2ef8190c5837b415ac4705506a71606661c38b1" actual "3f49cbf3134298d7e3510694c955524f4261d9e80eb160f68bd925c2eb951d51"
+r-q19-growth-open	r-q19-growth-open/delete-all-pk	Mismatched	16	files	37 $.files[0].sha256 [files]: expected "337846bef30778b1a6c89d5cdbc9ab83b98d48fd5c64fdbdb513bd7ec77c289f" actual "1e815c55ea19eaf33c182812d56f1c7a0b4b293eae6a28d007aba62a50509994"
+r-q19-growth-open	r-q19-growth-open/delete-all-two-indexes	Mismatched	16	files	38 $.files[0].sha256 [files]: expected "f7c680d92515f4e1d6bc3232bb9bbfc8b4acd0ef6a7a3e95c7748ed608bbbd4a" actual "880f8d7306296c3d2c70dadf9d149781985ce68b50288a9ea923463368cba999"
 r-q19-growth-open	r-q19-growth-open/insert-free-1080	Matched	0		
 r-q19-growth-open	r-q19-growth-open/insert-free-2040	Matched	0		
 r-q19-growth-open	r-q19-growth-open/insert-free-2042	Matched	0		
 r-q19-growth-open	r-q19-growth-open/insert-free-3080	Matched	0		
-r-q19-growth-open	r-q19-growth-open/lv-fill-2000-1976	Mismatched	6	files	7 $.files[0].sha256 [files]: expected "bfbc318f978609ca7ec8eb59c04f5adaa9fc0f15f3d43345264e614b148033d3" actual "88bc57f687b111070ab6cabb64a0757d43df762d34735f69dd85f34906df4809"
-r-q19-growth-open	r-q19-growth-open/lv-fill-2000-1978	Mismatched	16	files	7 $.files[0].sha256 [files]: expected "2a13d30319ea77fecc303bde7f3381c44d872c6bed995937a982c6cf1f40d242" actual "5a40fe819b971b1423138781b2c967bbd238653df8fa3505ec88e215ea6051cb"
-r-q19-growth-open	r-q19-growth-open/lv-fill-2000-2000	Mismatched	16	files	7 $.files[0].sha256 [files]: expected "a378211c623cafd31f55b0b8d901d14041f4d2ebd05adf84b3e33cfc5123198a" actual "3c44ad57a987aa1cb116c9251c0d36cacdfa22bb4d4fdd1fb22e555799a285b2"
-r-q19-growth-open	r-q19-growth-open/lv-inline-memo	Mismatched	7	files	7 $.files[0].sha256 [files]: expected "707811d4c6dfa3600bf49c4c8162becfaad7085d7660d6741c7d99ad57ce6d55" actual "8c70bf64826973871d8e0c37850a59f79147102ef35334bc516e1e77d5703efe"
-r-q19-growth-open	r-q19-growth-open/lv-inline-ole	Mismatched	7	files	7 $.files[0].sha256 [files]: expected "ddb9125f5a5ce3c2c9ff4eb6fc518a594c4fe809bb3d1f25c59b54463ef782fb" actual "c5b5055786d0848d8fbb3c1c1336f75c414718366122bd468af757b842bc2fb5"
-r-q19-growth-open	r-q19-growth-open/lv-op-chain-larger	Mismatched	8	files	10 $.files[0].sha256 [files]: expected "be4ab87fb3c341b67cd7eea9c00a56bafe971ba5904893ec9db4e4c23b0a3636" actual "b95493d8816290769ba23119ae71f46ca40767443f5b6dee196f5fed85a966c3"
-r-q19-growth-open	r-q19-growth-open/lv-op-chain-null	Mismatched	6	files	10 $.files[0].sha256 [files]: expected "e7add187ceec87bc8002a168125465285c01381fe459999ae14e673bc652c404" actual "b116a82a64482345ae70f9b8b493fb4d916a370fe3cb3ef473155cc07d2f6514"
-r-q19-growth-open	r-q19-growth-open/lv-op-chain-smaller	Mismatched	8	files	10 $.files[0].sha256 [files]: expected "acb714e64669b2d648c7c0634d62e51120d69019604d4812708eda1aff975ed4" actual "996a0a8284884b7acaf8a1db40aa5f4538458e718a24a1f87caf3e2c3e4c1db7"
-r-q19-growth-open	r-q19-growth-open/lv-op-chain-to-single	Mismatched	6	files	10 $.files[0].sha256 [files]: expected "15022209fb1dadf3a659217b3dc0b17c92635cd10b5e8bf4d50838bedfb63f69" actual "4348d81721f5e3b22e4489381545ccdb07a9f351688f776958389bb2a7a8408e"
-r-q19-growth-open	r-q19-growth-open/lv-op-delete-row-chain	Mismatched	7	files	10 $.files[0].sha256 [files]: expected "184bcbd1e1502b133743b4f66cd18538568b9312664d92958ecef336f140e92a" actual "ee922ed89e527728d6b9168a42e7e9e96986d1981699b02231b99333047249bc"
-r-q19-growth-open	r-q19-growth-open/lv-op-delete-row-single	Mismatched	7	files	10 $.files[0].sha256 [files]: expected "09a5b6186705ff2e35081e9a436c757bc44a3217a57371e9e121a09df707aed9" actual "eaf3a5ca574fbe2c5da3a51ccb57b9cb496b69dc3edfeeabe539e31a5266cbd6"
-r-q19-growth-open	r-q19-growth-open/lv-op-single-larger	Mismatched	7	files	10 $.files[0].sha256 [files]: expected "7b5dc1efb438b2f6ff75be7e3701695b391be792ce09fcd8627691c31239c366" actual "6c1ba10df86e22d57c702f5af02377210913b73e78d4cda30f7646a2c0d0de65"
-r-q19-growth-open	r-q19-growth-open/lv-op-single-null	Mismatched	7	files	10 $.files[0].sha256 [files]: expected "2eb455a8ae7d52731635147ffa010ca87eb6ce1c5ed95f38948b6f36a797926e" actual "93a23dc450d303db3a207ecd0b503006f2d49adb6f382f9b4d4c581d6b979aa3"
-r-q19-growth-open	r-q19-growth-open/lv-op-single-smaller	Mismatched	7	files	10 $.files[0].sha256 [files]: expected "b4a12f59f5d582ac521bcb7cf15d806921315b8632d6a0b15d9287c19f05844f" actual "673cb9ae2416b35438167eb0d49d7242010b0031206b2f3ac8c7e60b676e3257"
-r-q19-growth-open	r-q19-growth-open/lv-op-single-to-chain	Mismatched	8	files	10 $.files[0].sha256 [files]: expected "90803d01d5303d46dfb48f90eff434018f58c6ec9b8125ed6e3bdb54ce38c601" actual "673cb9ae2416b35438167eb0d49d7242010b0031206b2f3ac8c7e60b676e3257"
-r-q19-growth-open	r-q19-growth-open/lv-single-2002	Mismatched	3	files	7 $.files[0].sha256 [files]: expected "f7241b13288fd05792484f443c0c432002b9d2c70db07f8e9e466fabde4830e9" actual "1ea4bde17105c681021c6dc4d9ebdf3da5e70cc7a098608d282bbdedb9fd9caf"
-r-q19-growth-open	r-q19-growth-open/lv-single-2500	Mismatched	3	files	7 $.files[0].sha256 [files]: expected "449df6a9438db7b9229912de8a79c4f1cf2f044fde31b01a4664dd11e3701c18" actual "39cafc5f7c10ed204ecdaf56335b29e12ed34cd976761a6ffafbdcf1228a239d"
-r-q19-growth-open	r-q19-growth-open/lv-single-3000	Mismatched	3	files	7 $.files[0].sha256 [files]: expected "0ea858bff623abfdf2a8916c44d10647aed925c1e28bcbda4d1edfc34b4ed9e2" actual "169fe9318b0701487c2a1a78904da10602cbaf5af92f03904ccd60c18494efc1"
-r-q19-growth-open	r-q19-growth-open/lv-single-3500	Mismatched	3	files	7 $.files[0].sha256 [files]: expected "e7e20a8edad071b92b332bc49512367a888eb5763f76a9f0171afecc016dee36" actual "d0e6b1a557a83cb404a215708a823292d237f018394bb6778fd4274f2fae6c8e"
-r-q19-growth-open	r-q19-growth-open/lv-single-3600	Mismatched	3	files	7 $.files[0].sha256 [files]: expected "8913950b420f3e97dde9874a99f2f13d9cf3fae46a968130599bc50bac4432d7" actual "f69a934ef7907898847456d822e349025f012a6412aa9924e26c41c4c86d9e5d"
-r-q19-growth-open	r-q19-growth-open/lv-single-3700	Mismatched	3	files	7 $.files[0].sha256 [files]: expected "4d17f97280176d10a30b958c3cee7bc1877b9e86efa47a378e028adcc50c217d" actual "f47f182d826ead3dabb794f17c6e1da982b66eb7f2945f7265536fa8c4eaf954"
-r-q19-growth-open	r-q19-growth-open/lv-single-3800	Mismatched	3	files	7 $.files[0].sha256 [files]: expected "30f5d5619624a5da64a419f1413f1873dd7ffaff891287e534fa124dfb1b4859" actual "bc5a8d970060dafdca468764cd7b750cb3db0c6f7c6b12b98b8ddcd2b90cf0fb"
-r-q19-growth-open	r-q19-growth-open/lv-single-3810	Mismatched	3	files	7 $.files[0].sha256 [files]: expected "e5cc8ff6b4d0645bf6ea51648a76c271c04b6c513642d70b399b86fcff2c68ce" actual "1834929a73d966fcab2d44ddb542e0b4a509e8d9d0bcf45939964322d542356c"
-r-q19-growth-open	r-q19-growth-open/lv-single-3811	Mismatched	3	files	7 $.files[0].sha256 [files]: expected "b222cadd49f2658439b0e748f1d016bb73c96f5166edf832f3d8eac93e0aca09" actual "efd2967d195ccc1f02cc6f6cb8798a3b9c7a182e0e3b16374a2983b8009f422b"
-r-q19-growth-open	r-q19-growth-open/lv-single-3812	Mismatched	3	files	7 $.files[0].sha256 [files]: expected "656a3bf8af4372b79fd417bc66644055329ced19bccfefa6f27cdc6d34e2005f" actual "f36b6e045e30197a1b7cf8de37addcc63c2658025660974de82b51f9b0f650cb"
-r-q19-growth-open	r-q19-growth-open/lv-single-3813	Mismatched	3	files	7 $.files[0].sha256 [files]: expected "b5b93de53d4d74d6ae84723efc5aa628eab20f917fd38fe6ce2bafe5b8f56a8c" actual "dd57a2c8f9419b93c58a8e583a8e2e247f9f6eb95fcc60ef2b40ed846e1dd0cd"
-r-q19-growth-open	r-q19-growth-open/lv-single-3814	Mismatched	3	files	7 $.files[0].sha256 [files]: expected "481a75d6033c26888a31063c3a9cf838eb17084c6af7211f3c36840faef2597b" actual "6c27e4e215f158adeb39192fb20700c1ec8a7a98a8afee6d34d3d114e5f5e23a"
-r-q19-growth-open	r-q19-growth-open/lv-single-3815	Mismatched	3	files	7 $.files[0].sha256 [files]: expected "687e9a2a7cd0527080707b7260e03c64bd1ca67293e6ddf55f91ba7106407bb6" actual "64df9f3863a3ec38283d68f6f7d60681fe5a2d689f8cbac9e281daab1bf6efd4"
-r-q19-growth-open	r-q19-growth-open/lv-single-3816	Mismatched	3	files	7 $.files[0].sha256 [files]: expected "97431b909eb2537ca3849997628c799aeb68b7cd9e1720c8b457975a6f0c79b7" actual "5bfc9f6302e5d8be3b0b5a213872c7dfb9cff17d7edb89d5669eec49b090f30f"
-r-q19-growth-open	r-q19-growth-open/lv-single-3817	Mismatched	5	files	7 $.files[0].sha256 [files]: expected "d0db9b0e7d9687ae99357d13084d59f744f3882421d2d17544028bd1bf1c4120" actual "d277e09b90d768df5edb539370adfa5071ef57a41f7a7bf9bcc1944def3ffcbb"
-r-q19-growth-open	r-q19-growth-open/lv-single-3818	Mismatched	5	files	7 $.files[0].sha256 [files]: expected "2faf550ca08a7dfc2b148af2b54bcfc7429378fe51fec92b4c0711d7b17bf46d" actual "fc1c914d4a1e28c49ee90b1e99c893451b892b28cff444addefc5c136e0b281b"
-r-q19-growth-open	r-q19-growth-open/lv-single-3819	Mismatched	5	files	7 $.files[0].sha256 [files]: expected "06edbddb0fa020823479fbc6927d94919c590b56205cf8a25f09e62689176590" actual "f9eeb904a93585190ed623052f36f409e66000f3562c31840ccf1414e6642f94"
-r-q19-growth-open	r-q19-growth-open/lv-single-3820	Mismatched	5	files	7 $.files[0].sha256 [files]: expected "95c06bbcadf9cd6a5521305263e0a208c9f93469fe03c1c5ea0410c7c79835cf" actual "39c57b67a4efecb1f77c1dd01ac63e5d49ed282f81cd40cb3aba348b72c12625"
-r-q19-growth-open	r-q19-growth-open/lv-single-3830	Mismatched	5	files	7 $.files[0].sha256 [files]: expected "e6bc624ab73e85fa42cb4718cf1846d73db628c65c7700ad8bbf44e05f7f4289" actual "d98e5b0e1a9b5554b6235dbce1243f64f4a3c9cf803018dae01317a9714320cb"
-r-q19-growth-open	r-q19-growth-open/lv-single-3840	Mismatched	5	files	7 $.files[0].sha256 [files]: expected "3b938470b28b7ecaa8754eb6f416cf8eaa01bf4b7052ebd4fefc5ad6f1303f91" actual "2d093e6ab33074d83726347a262039065747e963c948c471bf7b3af66c28bdb6"
-r-q19-growth-open	r-q19-growth-open/lv-single-3850	Mismatched	5	files	7 $.files[0].sha256 [files]: expected "2d5b3d326669e5e78c7367db7d5ec235cad38b91a12905bd62fb868f4aada67e" actual "4f85d0943ac7a3b917dd90f3c8bce8daeb20d8ba969a3b2963c8970be58a4d67"
-r-q19-growth-open	r-q19-growth-open/lv-single-3860	Mismatched	5	files	7 $.files[0].sha256 [files]: expected "2470a3ecc4127ec9eda0bdb6269d4fb0959cd221be489954f6c2a5413d4728e7" actual "3679ba11a0a0c662efa2dfa42bc418eed9667d03943b903524ebdc2d6d1654d5"
-r-q19-growth-open	r-q19-growth-open/lv-single-3870	Mismatched	5	files	7 $.files[0].sha256 [files]: expected "68d362bde6fec8b99aa72c27fe80e3024275ad2c0f3ded941a20118dd531448f" actual "55aea5158857a54570e7ebc64a5b93249550fe97216414d36c33710b720e7c58"
-r-q19-growth-open	r-q19-growth-open/lv-single-3880	Mismatched	5	files	7 $.files[0].sha256 [files]: expected "617bf1fbec1d3b6f077775ba354ff09c4517fb7e63d328c9cc184339dda211bd" actual "5a47dcec8b5dd95aab08917c7e8c41b40528167b00ffaea5c884f1f9264cea8c"
-r-q19-growth-open	r-q19-growth-open/lv-single-3890	Mismatched	5	files	7 $.files[0].sha256 [files]: expected "cf15b11b99188422906682a81f238213364f8dafbf38c0062ca4374dd50b9594" actual "829053b61692b897e699bdf2977979fb92399591aedb6bd54c107252b30dd64b"
-r-q19-growth-open	r-q19-growth-open/lv-single-3900	Mismatched	5	files	7 $.files[0].sha256 [files]: expected "748d1480a925b1a06301d1704b34dc5221cba892373f0568193fbb2866f7de24" actual "9f28c71dc8d170be486f85e082863ad06653690130fc1cc7e1a117fec49a3e02"
-r-q19-growth-open	r-q19-growth-open/lv-single-3950	Mismatched	5	files	7 $.files[0].sha256 [files]: expected "d29f519df23cbba781d16c437a8e94fb516e969f331267a76320ae4a1dfc5f8e" actual "6fc4a3286fc62d890233968226ed120a1269599375009e0b07e45a4be71eef5e"
-r-q19-growth-open	r-q19-growth-open/lv-single-3990	Mismatched	5	files	7 $.files[0].sha256 [files]: expected "8b5f32584696fd94e681359f5eb16cd80813cca3360802e24f890fc3f03dac4b" actual "edbe464bb8cf577c7697d1913983a4cb73a94cb41e42f378641357f99daeff68"
-r-q19-growth-open	r-q19-growth-open/lv-single-4000	Mismatched	5	files	7 $.files[0].sha256 [files]: expected "7e0a8b4409105ac7dc781a390ba6af6e8f45484050f76deef841cba4aadcadec" actual "5b6c65b1e010532c8d94b45899c7fe7113748904eab4d5cbfe70f913e82facae"
-r-q19-growth-open	r-q19-growth-open/lv-single-4060	Mismatched	5	files	7 $.files[0].sha256 [files]: expected "9e9f0df2914e2b68b66d7c56674971982385ba75c36c401e2a548dd8ccf0c8ce" actual "93e0a723b53d16821f76593ea45a07b9ceaf8c3f4d4d195bd225ebb393469b73"
-r-q19-growth-open	r-q19-growth-open/lv-single-4072	Mismatched	5	files	7 $.files[0].sha256 [files]: expected "01cd5e7adf895e8cac45d49b61de86622611994010c81e82ff62f18396b56eac" actual "d33e1950f4635b8d36e91b0523f1ec5d0f9ae9c51569323be0fcc33551812dae"
-r-q19-growth-open	r-q19-growth-open/lv-single-4074	Mismatched	5	files	7 $.files[0].sha256 [files]: expected "658284c87ac26231a4bea85d473342c2259bea77364971ad8fa78a3b6460ca60" actual "4dd5124f44aff38052103c05e9139e5e077809c9132c2c65c9c8e29c7f772702"
+r-q19-growth-open	r-q19-growth-open/lv-fill-2000-1976	Mismatched	6	files	7 $.files[0].sha256 [files]: expected "bfbc318f978609ca7ec8eb59c04f5adaa9fc0f15f3d43345264e614b148033d3" actual "11cd70751a61469e68726eb4e8279fbfc2e407bd9aae69ed48db8085b379cb25"
+r-q19-growth-open	r-q19-growth-open/lv-fill-2000-1978	Mismatched	16	files	7 $.files[0].sha256 [files]: expected "2a13d30319ea77fecc303bde7f3381c44d872c6bed995937a982c6cf1f40d242" actual "596dbf310baea1f2244b8e05b3b2bf434018640a69c57b3ed9c224aef8887db2"
+r-q19-growth-open	r-q19-growth-open/lv-fill-2000-2000	Mismatched	16	files	7 $.files[0].sha256 [files]: expected "a378211c623cafd31f55b0b8d901d14041f4d2ebd05adf84b3e33cfc5123198a" actual "0ec66bd6276416fb9e190d53a3d383d16a06a1d1539de09643bdeff463140fed"
+r-q19-growth-open	r-q19-growth-open/lv-inline-memo	Mismatched	7	files	7 $.files[0].sha256 [files]: expected "707811d4c6dfa3600bf49c4c8162becfaad7085d7660d6741c7d99ad57ce6d55" actual "72b5f20e1933ec8429d2a9776967732e1c5ebd66ca73abffe49d11f6bc8cab7b"
+r-q19-growth-open	r-q19-growth-open/lv-inline-ole	Mismatched	7	files	7 $.files[0].sha256 [files]: expected "ddb9125f5a5ce3c2c9ff4eb6fc518a594c4fe809bb3d1f25c59b54463ef782fb" actual "44febac6bee3861313fcd05c587bb283d322786fca7b13a9b234f6c4a6d7e86a"
+r-q19-growth-open	r-q19-growth-open/lv-op-chain-larger	Mismatched	8	files	10 $.files[0].sha256 [files]: expected "be4ab87fb3c341b67cd7eea9c00a56bafe971ba5904893ec9db4e4c23b0a3636" actual "52bdecb375f0bff85720d9befda11e6d2ecb512e107ba2f5ee752b4d112a71f3"
+r-q19-growth-open	r-q19-growth-open/lv-op-chain-null	Mismatched	6	files	10 $.files[0].sha256 [files]: expected "e7add187ceec87bc8002a168125465285c01381fe459999ae14e673bc652c404" actual "16b6b32305962e34a177a56b55eb21dddcb9ca19602f70a0744620d240d61234"
+r-q19-growth-open	r-q19-growth-open/lv-op-chain-smaller	Mismatched	8	files	10 $.files[0].sha256 [files]: expected "acb714e64669b2d648c7c0634d62e51120d69019604d4812708eda1aff975ed4" actual "8773e50ddf08e7d57cf2f3264f44ed6c7ef71de0429b3a06396960c79077a034"
+r-q19-growth-open	r-q19-growth-open/lv-op-chain-to-single	Mismatched	6	files	10 $.files[0].sha256 [files]: expected "15022209fb1dadf3a659217b3dc0b17c92635cd10b5e8bf4d50838bedfb63f69" actual "969e4375701513845a4d860636824c39afd86d342c455c9bb5887a00a253737b"
+r-q19-growth-open	r-q19-growth-open/lv-op-delete-row-chain	Mismatched	7	files	10 $.files[0].sha256 [files]: expected "184bcbd1e1502b133743b4f66cd18538568b9312664d92958ecef336f140e92a" actual "b2429541a8e2e1fe30b8fcd93b26609afba895b2fdb46b58d8861ee48a4973f6"
+r-q19-growth-open	r-q19-growth-open/lv-op-delete-row-single	Mismatched	7	files	10 $.files[0].sha256 [files]: expected "09a5b6186705ff2e35081e9a436c757bc44a3217a57371e9e121a09df707aed9" actual "e55ee27a4a35ed5a855e76840a5bb8b26cd7e86a8df280d853efe28a8ca2cec7"
+r-q19-growth-open	r-q19-growth-open/lv-op-single-larger	Mismatched	7	files	10 $.files[0].sha256 [files]: expected "7b5dc1efb438b2f6ff75be7e3701695b391be792ce09fcd8627691c31239c366" actual "a770840c979ea8c7cdfa8fee0c9d3f3a278b625a545d47cf4717c090913bd472"
+r-q19-growth-open	r-q19-growth-open/lv-op-single-null	Mismatched	7	files	10 $.files[0].sha256 [files]: expected "2eb455a8ae7d52731635147ffa010ca87eb6ce1c5ed95f38948b6f36a797926e" actual "728563dc7dbb504395e1e7feadb7e831024d2515085d71787d473e21b8120a12"
+r-q19-growth-open	r-q19-growth-open/lv-op-single-smaller	Mismatched	7	files	10 $.files[0].sha256 [files]: expected "b4a12f59f5d582ac521bcb7cf15d806921315b8632d6a0b15d9287c19f05844f" actual "35cc934ca21b713e359940836c4e233e219c822a7890750337ebd7b030da53b5"
+r-q19-growth-open	r-q19-growth-open/lv-op-single-to-chain	Mismatched	8	files	10 $.files[0].sha256 [files]: expected "90803d01d5303d46dfb48f90eff434018f58c6ec9b8125ed6e3bdb54ce38c601" actual "40018a9b9a1ae89325930789a35ba412074796a2bcb2089d20c064698a887f7f"
+r-q19-growth-open	r-q19-growth-open/lv-single-2002	Mismatched	3	files	7 $.files[0].sha256 [files]: expected "f7241b13288fd05792484f443c0c432002b9d2c70db07f8e9e466fabde4830e9" actual "723f6af5bea20390e7a7c6285152bb2db75bfa819aa45cb8bfb35ed38aae840d"
+r-q19-growth-open	r-q19-growth-open/lv-single-2500	Mismatched	3	files	7 $.files[0].sha256 [files]: expected "449df6a9438db7b9229912de8a79c4f1cf2f044fde31b01a4664dd11e3701c18" actual "c8bc34e70bdb66c03b04e8c74d9f695c8570c01fbbe41c825df921718abd1923"
+r-q19-growth-open	r-q19-growth-open/lv-single-3000	Mismatched	3	files	7 $.files[0].sha256 [files]: expected "0ea858bff623abfdf2a8916c44d10647aed925c1e28bcbda4d1edfc34b4ed9e2" actual "cd26634126ac60bd9e8e19b3bd4dfa9247dbea05a2e3baef9bb4aee5d388482b"
+r-q19-growth-open	r-q19-growth-open/lv-single-3500	Mismatched	3	files	7 $.files[0].sha256 [files]: expected "e7e20a8edad071b92b332bc49512367a888eb5763f76a9f0171afecc016dee36" actual "8484b0d504e2799d927c45e1e29d077353d5f520d097bdf6705a826d26fa26d8"
+r-q19-growth-open	r-q19-growth-open/lv-single-3600	Mismatched	3	files	7 $.files[0].sha256 [files]: expected "8913950b420f3e97dde9874a99f2f13d9cf3fae46a968130599bc50bac4432d7" actual "f8db31cbc77b318e160769d2f67e8e4608033da7caac4c5161f07d77acd0fb46"
+r-q19-growth-open	r-q19-growth-open/lv-single-3700	Mismatched	3	files	7 $.files[0].sha256 [files]: expected "4d17f97280176d10a30b958c3cee7bc1877b9e86efa47a378e028adcc50c217d" actual "50efc6ac6d7efb0f95905a07ce1ba3cf6ba0399057dd6a920d95170d2c0d09f3"
+r-q19-growth-open	r-q19-growth-open/lv-single-3800	Mismatched	3	files	7 $.files[0].sha256 [files]: expected "30f5d5619624a5da64a419f1413f1873dd7ffaff891287e534fa124dfb1b4859" actual "8dba8844158b3e2a77084c9ca6a43d6b2751f8e571f93c5732f556cadd1a8c3f"
+r-q19-growth-open	r-q19-growth-open/lv-single-3810	Mismatched	3	files	7 $.files[0].sha256 [files]: expected "e5cc8ff6b4d0645bf6ea51648a76c271c04b6c513642d70b399b86fcff2c68ce" actual "925cc6c5895bf059ad1e517b6f198329981a335387fa0fb5d21928fd5a0184c5"
+r-q19-growth-open	r-q19-growth-open/lv-single-3811	Mismatched	3	files	7 $.files[0].sha256 [files]: expected "b222cadd49f2658439b0e748f1d016bb73c96f5166edf832f3d8eac93e0aca09" actual "0c351528c17cb1310273c15ee58a0445fc983022b6564fea61cb2ebf847ad9ab"
+r-q19-growth-open	r-q19-growth-open/lv-single-3812	Mismatched	3	files	7 $.files[0].sha256 [files]: expected "656a3bf8af4372b79fd417bc66644055329ced19bccfefa6f27cdc6d34e2005f" actual "c57e4b8bed7438f3a0aff5aa2ac475f9e8bd098694d722b1904ba5c1ad3dfaad"
+r-q19-growth-open	r-q19-growth-open/lv-single-3813	Mismatched	3	files	7 $.files[0].sha256 [files]: expected "b5b93de53d4d74d6ae84723efc5aa628eab20f917fd38fe6ce2bafe5b8f56a8c" actual "c31f17050dc784c81e32ad72bb8b2f69535e1653cc39b1ff101296a02d087fe3"
+r-q19-growth-open	r-q19-growth-open/lv-single-3814	Mismatched	3	files	7 $.files[0].sha256 [files]: expected "481a75d6033c26888a31063c3a9cf838eb17084c6af7211f3c36840faef2597b" actual "f515546ac42063e6b442af801d190953a084a00af3459c486b05fcadc8fffc7b"
+r-q19-growth-open	r-q19-growth-open/lv-single-3815	Mismatched	3	files	7 $.files[0].sha256 [files]: expected "687e9a2a7cd0527080707b7260e03c64bd1ca67293e6ddf55f91ba7106407bb6" actual "e5542a88aeb3413b8e5741536aa3bc9d5fcea910d31114174f5890d0615cc8bf"
+r-q19-growth-open	r-q19-growth-open/lv-single-3816	Mismatched	3	files	7 $.files[0].sha256 [files]: expected "97431b909eb2537ca3849997628c799aeb68b7cd9e1720c8b457975a6f0c79b7" actual "e4a638ba3197a1d3ff1aabab06ade0f8850af3ac4a32d800cd123df00bd926e9"
+r-q19-growth-open	r-q19-growth-open/lv-single-3817	Mismatched	5	files	7 $.files[0].sha256 [files]: expected "d0db9b0e7d9687ae99357d13084d59f744f3882421d2d17544028bd1bf1c4120" actual "1422edc9c73f98b950fef373fbebac6044f74d594f900889d14829ed046aecdf"
+r-q19-growth-open	r-q19-growth-open/lv-single-3818	Mismatched	5	files	7 $.files[0].sha256 [files]: expected "2faf550ca08a7dfc2b148af2b54bcfc7429378fe51fec92b4c0711d7b17bf46d" actual "b12e69c0a1beed2f67084c6b97630db642d7e2631d889adc4c05ad2e0bb7dc37"
+r-q19-growth-open	r-q19-growth-open/lv-single-3819	Mismatched	5	files	7 $.files[0].sha256 [files]: expected "06edbddb0fa020823479fbc6927d94919c590b56205cf8a25f09e62689176590" actual "7c9e4bbc7105e5fb4a14e73f56490c6d4bd6cf50e22d6a9fb93c2f61c3f8061d"
+r-q19-growth-open	r-q19-growth-open/lv-single-3820	Mismatched	5	files	7 $.files[0].sha256 [files]: expected "95c06bbcadf9cd6a5521305263e0a208c9f93469fe03c1c5ea0410c7c79835cf" actual "1f2b2f3cb6649e12ddc9f82c638cee6146f8407b1865b7942cb4c41f2bf50343"
+r-q19-growth-open	r-q19-growth-open/lv-single-3830	Mismatched	5	files	7 $.files[0].sha256 [files]: expected "e6bc624ab73e85fa42cb4718cf1846d73db628c65c7700ad8bbf44e05f7f4289" actual "a6ccfeefa0e2fd4accf1895fb02ab9c7469294c0906c6b67e67715a4eaabb6cc"
+r-q19-growth-open	r-q19-growth-open/lv-single-3840	Mismatched	5	files	7 $.files[0].sha256 [files]: expected "3b938470b28b7ecaa8754eb6f416cf8eaa01bf4b7052ebd4fefc5ad6f1303f91" actual "83bc0279e5c854d70acbe93364f72abaa61d4d5c7a425f8a6fc235aacc92ed08"
+r-q19-growth-open	r-q19-growth-open/lv-single-3850	Mismatched	5	files	7 $.files[0].sha256 [files]: expected "2d5b3d326669e5e78c7367db7d5ec235cad38b91a12905bd62fb868f4aada67e" actual "257d2775446b9803514fbbdad9ce81ed68228c87b4733eb4ba86874ced643a1f"
+r-q19-growth-open	r-q19-growth-open/lv-single-3860	Mismatched	5	files	7 $.files[0].sha256 [files]: expected "2470a3ecc4127ec9eda0bdb6269d4fb0959cd221be489954f6c2a5413d4728e7" actual "c207170bbdeae6ef4690712994e0fcf3f845efad5486fbfad8561c5fec11bb6f"
+r-q19-growth-open	r-q19-growth-open/lv-single-3870	Mismatched	5	files	7 $.files[0].sha256 [files]: expected "68d362bde6fec8b99aa72c27fe80e3024275ad2c0f3ded941a20118dd531448f" actual "f40244596410be1767dae7114636e8e9217b15a6946567e98b11ed9aa5ffaa1b"
+r-q19-growth-open	r-q19-growth-open/lv-single-3880	Mismatched	5	files	7 $.files[0].sha256 [files]: expected "617bf1fbec1d3b6f077775ba354ff09c4517fb7e63d328c9cc184339dda211bd" actual "5fdd5bac7bf407f57842891e214c9478572d79082dffd35f21b74c301bc9b5fc"
+r-q19-growth-open	r-q19-growth-open/lv-single-3890	Mismatched	5	files	7 $.files[0].sha256 [files]: expected "cf15b11b99188422906682a81f238213364f8dafbf38c0062ca4374dd50b9594" actual "7cf597a3076c4b21e06903a9abb2c8c9c8c496acc66898185efcc4dc3d061911"
+r-q19-growth-open	r-q19-growth-open/lv-single-3900	Mismatched	5	files	7 $.files[0].sha256 [files]: expected "748d1480a925b1a06301d1704b34dc5221cba892373f0568193fbb2866f7de24" actual "7ee9714cdac638a68892352dfed2777a99ff05562b435f828006e3df5cd17849"
+r-q19-growth-open	r-q19-growth-open/lv-single-3950	Mismatched	5	files	7 $.files[0].sha256 [files]: expected "d29f519df23cbba781d16c437a8e94fb516e969f331267a76320ae4a1dfc5f8e" actual "a64214788b347a2d4163e0446ab490ca1629309ef027ce81bae63c8ddfd9fca2"
+r-q19-growth-open	r-q19-growth-open/lv-single-3990	Mismatched	5	files	7 $.files[0].sha256 [files]: expected "8b5f32584696fd94e681359f5eb16cd80813cca3360802e24f890fc3f03dac4b" actual "9a0ade799deef43f2ca7f9a4ef3e0d677510a88f8c9df115d919e957d041e9f2"
+r-q19-growth-open	r-q19-growth-open/lv-single-4000	Mismatched	5	files	7 $.files[0].sha256 [files]: expected "7e0a8b4409105ac7dc781a390ba6af6e8f45484050f76deef841cba4aadcadec" actual "69ba3df188c655f45690e1d1c66f6e066c1ccd0c017627c84557cbc3a8b67d75"
+r-q19-growth-open	r-q19-growth-open/lv-single-4060	Mismatched	5	files	7 $.files[0].sha256 [files]: expected "9e9f0df2914e2b68b66d7c56674971982385ba75c36c401e2a548dd8ccf0c8ce" actual "fb1b11bdef5a6bd28bf9a5da38eaf51a870149cfa7a09b181bf6aacc0679ddb4"
+r-q19-growth-open	r-q19-growth-open/lv-single-4072	Mismatched	5	files	7 $.files[0].sha256 [files]: expected "01cd5e7adf895e8cac45d49b61de86622611994010c81e82ff62f18396b56eac" actual "b2849e34a5d6bab1ce387740fae017d658e83a38ef47315111d86f3f6c36d35a"
+r-q19-growth-open	r-q19-growth-open/lv-single-4074	Mismatched	5	files	7 $.files[0].sha256 [files]: expected "658284c87ac26231a4bea85d473342c2259bea77364971ad8fa78a3b6460ca60" actual "16c48602288a89f457d02a782fb1f7f488045fcc8c2a716fc558b289f04b7521"
 r-q19-growth-open	r-q19-growth-open/rs-dynaset-delete-au1-counts	Mismatched	8	files	12 $.files[0].sha256 [files]: expected "b7c179770f03c14277c274ed356e1b5ae6943b263b1ed17d0431eb52517e67b2; at page 107 offset 0x10 (outside ACE clock fields): 0A0000000A000000" actual "980a6df27bcf9df7fd4f783ea16e11b3dbaa3a3114fd9eda3523917d…
 r-q19-growth-open	r-q19-growth-open/rs-dynaset-delete-au1-td-before	Mismatched	8	files	22 $.files[0].sha256 [files]: expected "b7c179770f03c14277c274ed356e1b5ae6943b263b1ed17d0431eb52517e67b2; at page 107 offset 0x10 (outside ACE clock fields): 0A0000000A000000" actual "980a6df27bcf9df7fd4f783ea16e11b3dbaa3a3114fd9eda3523917d…
 r-q19-growth-open	r-q19-growth-open/rs-table-delete-au1	Mismatched	12	files	20 $.files[0].sha256 [files]: expected "13c5070c413408cd57171cb99c1861354c768a317707d37960ef611216956bb4; at page 107 offset 0x10 (outside ACE clock fields): 0A0000000A000000" actual "b2dc0d10f8a1fd6bccc9798829ce73f8b1c0360d12c1e6d580c19978…
 r-q19-growth-open	r-q19-growth-open/rs-table-delete-au1-td-after	Mismatched	8	files	21 $.files[0].sha256 [files]: expected "b7c179770f03c14277c274ed356e1b5ae6943b263b1ed17d0431eb52517e67b2; at page 107 offset 0x10 (outside ACE clock fields): 0A0000000A000000" actual "980a6df27bcf9df7fd4f783ea16e11b3dbaa3a3114fd9eda3523917d…
 r-q19-growth-open	r-q19-growth-open/rs-table-delete-au1-td-refresh	Mismatched	8	files	40 $.files[0].sha256 [files]: expected "b7c179770f03c14277c274ed356e1b5ae6943b263b1ed17d0431eb52517e67b2; at page 107 offset 0x10 (outside ACE clock fields): 0A0000000A000000" actual "980a6df27bcf9df7fd4f783ea16e11b3dbaa3a3114fd9eda3523917d…
-r-q19-growth-open	r-q19-growth-open/split-empty-left-leaf	Mismatched	16	files	1207 $.files[0].sha256 [files]: expected "061acdf81546509304d0fdcdbd17450a6ef2a86d68dea995a6141a9b1808dd67" actual "332844833e23e573172d5a16a0f7bbbaf388b2e0c6ee891850c199a358611f05"
-r-q19-growth-open	r-q19-growth-open/split-empty-right-leaf	Mismatched	16	files	1207 $.files[0].sha256 [files]: expected "c0f42a14c0b98b8c330c812caebae705bddd4cf95929aa77bac9e91ef318a3d4" actual "1610f41074f48ba289a1821a7f198ba25a076c9ee3b1923c9b1e956e58ab56ac"
+r-q19-growth-open	r-q19-growth-open/split-empty-left-leaf	Mismatched	16	files	1207 $.files[0].sha256 [files]: expected "061acdf81546509304d0fdcdbd17450a6ef2a86d68dea995a6141a9b1808dd67" actual "f8d86123e48dc0cf3f3cf9c7060aea6b1f32e27011b75091de382ea08562047f"
+r-q19-growth-open	r-q19-growth-open/split-empty-right-leaf	Mismatched	16	files	1207 $.files[0].sha256 [files]: expected "c0f42a14c0b98b8c330c812caebae705bddd4cf95929aa77bac9e91ef318a3d4" actual "2cc2af55326cb144f97e08433f61d520e744304eaa22c3f62da3dccaefacebc6"
 r-q19-growth-open	r-q19-growth-open/split-text-deep-descending	Mismatched	16	Execute	23 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
-r-q19-growth-open	r-q19-growth-open/split-text-odd-count	Mismatched	16	files	405 $.files[0].sha256 [files]: expected "6a7c897f93ab13a40b5c9a33beda0b31f24c604f92cfa613e487dfcff44fc6df" actual "9875b9ab8fbb930f855f318cecdf4e9ee223cd5e3c5bfe6a1a1150bfdcc84ad9"
-r-q19-growth-open	r-q19-growth-open/split-uncovered-between-leaves	Mismatched	11	files	1209 $.files[0].sha256 [files]: expected "daef34d7f085a40475dc76e368094b67abb5363239d75e9c96267b7ed2170584" actual "f8c3286f7a913b4702ebcfd8697c493a28b89614df5e8efba8109b8f960f4b7e"
-r-q19-growth-open	r-q19-growth-open/split-uncovered-right-leaf-below	Mismatched	16	files	611 $.files[0].sha256 [files]: expected "d5cd796e0bcd5bac71ed9e30abde1d4f0740db6d12936ee7d5e140a921a8b2ef" actual "3d1666f22777e1c8f7f043b3db407ae163139546a57504027abe8578fadfc9d5"
-r-q19-growth-open	r-q19-growth-open/split-uncovered-root-below	Mismatched	16	files	609 $.files[0].sha256 [files]: expected "04c591682864a9ec00a74c9d5181b0796250ba23438e15a77a2d626c900fddd8" actual "8b29df44ff5472c6d3e967575a4194c5c79877ee34c761f086573dfe4e6338db"
+r-q19-growth-open	r-q19-growth-open/split-text-odd-count	Mismatched	16	files	405 $.files[0].sha256 [files]: expected "6a7c897f93ab13a40b5c9a33beda0b31f24c604f92cfa613e487dfcff44fc6df" actual "761eee17117a9699e0ae78749b708c90aa0f3e1b30d6a1bc811aaa8d9d862c68"
+r-q19-growth-open	r-q19-growth-open/split-uncovered-between-leaves	Mismatched	11	files	1209 $.files[0].sha256 [files]: expected "daef34d7f085a40475dc76e368094b67abb5363239d75e9c96267b7ed2170584" actual "32b98cbfa9ffadf48991da4680b2988909343441aa3e55f22b1af9ba4fd1ae43"
+r-q19-growth-open	r-q19-growth-open/split-uncovered-right-leaf-below	Mismatched	16	files	611 $.files[0].sha256 [files]: expected "d5cd796e0bcd5bac71ed9e30abde1d4f0740db6d12936ee7d5e140a921a8b2ef" actual "cf41d1944e3f244dc70c59ef18052a71989b1c29a75ac54ea4559aab82506b9d"
+r-q19-growth-open	r-q19-growth-open/split-uncovered-root-below	Mismatched	16	files	609 $.files[0].sha256 [files]: expected "04c591682864a9ec00a74c9d5181b0796250ba23438e15a77a2d626c900fddd8" actual "27aa513bc95a9524b6fb266863a99a813cb20e09340afc8b4d9a0d0c04a19810"
 r-q19-growth-open	r-q19-growth-open/split-uncovered-sparse-leaf-below	Mismatched	16	Execute	611 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-q2-ado-misc	r-q2-ado-misc/ado-async-fetch-rows	Mismatched	16	sinkcall	15 $.event [SinkCallEvent]: expected "sinkCall" actual "invoke"
 r-q2-ado-misc	r-q2-ado-misc/ado-events-async-execute	Mismatched	16	sinkcall	12 $.event [SinkCallEvent]: expected "sinkCall" actual "invoke"
@@ -1026,16 +1026,16 @@ r-q2-ado-misc	r-q2-ado-misc/ado-events-recordset-batch	Mismatched	1	files	78 $.f
 r-q2-ado-misc	r-q2-ado-misc/ado-events-recordset-edit	Mismatched	1	files	56 $.files[0].length [files]: expected 204800 actual 200704
 r-q2-ado-misc	r-q2-ado-misc/ado-events-recordset-moves	Matched	0		
 r-q2-ado-misc	r-q2-ado-misc/ado-named-arguments	Matched	0		
-r-q2-ado-misc	r-q2-ado-misc/ado-recordsaffected-byref	Mismatched	1	files	135 $.files[0].sha256 [files]: expected "8a4f690cddc1531cbcd2738c12ec3f391e76b6541e359c6a0de3e36318023a2b" actual "49d651da73c8f633f8f3f593a62e39740d9786b62e710f7fbef3f6276f3b608f"
+r-q2-ado-misc	r-q2-ado-misc/ado-recordsaffected-byref	Mismatched	1	files	135 $.files[0].sha256 [files]: expected "8a4f690cddc1531cbcd2738c12ec3f391e76b6541e359c6a0de3e36318023a2b" actual "b9d4964f976083890187310c18b149ca2911a52d77f7f01d36c1119c4ae07fbd"
 r-q2-ado-misc	r-q2-ado-misc/async-lock-wait-cancel	Mismatched	16	Execute	14 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-q2-ado-misc	r-q2-ado-misc/batch-scope-clone-submit-clone	Matched	0		
 r-q2-ado-misc	r-q2-ado-misc/batch-scope-clone-submit-original	Matched	0		
 r-q2-ado-misc	r-q2-ado-misc/book-static-exchange	Matched	0		
 r-q2-ado-misc	r-q2-ado-misc/create-cx	Mismatched	16	CreateField	8 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
-r-q2-ado-misc	r-q2-ado-misc/create-main	Mismatched	1	files	26 $.files[0].sha256 [files]: expected "dfe5bf3ce6e08aeb6e9f3b4edb71b33feda26e2cd4b1380709b9bfb6ef642c5b; at page 0 offset 0xE00 (outside ACE clock fields): 1201000100010001" actual "5b38bb8ba9642b20457c29377b4a54783529cdca34c4f82f9e395e26f…
+r-q2-ado-misc	r-q2-ado-misc/create-main	Mismatched	1	files	26 $.files[0].sha256 [files]: expected "dfe5bf3ce6e08aeb6e9f3b4edb71b33feda26e2cd4b1380709b9bfb6ef642c5b; at page 0 offset 0xE00 (outside ACE clock fields): 1201000100010001" actual "37ec20e2aa1b5613f0d35cabce6d0098db93cac12bf33f4ba19a24122…
 r-q2-ado-misc	r-q2-ado-misc/cx-edit-commit-variant	Mismatched	16	OpenRecordset	8 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-q2-ado-misc	r-q2-ado-misc/cx-hold-bookmark-reuse	Mismatched	16	OpenRecordset	5 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
-r-q2-ado-misc	r-q2-ado-misc/disconnect-null-binding	Mismatched	1	files	67 $.files[0].sha256 [files]: expected "9921f09a310a34e4672d4fa7f104dbb70a77d5fb0a3caebd60292ca2ea05869e" actual "2f1ae47bc8f5ca546d4999c2420bac4b2fafdc576b7fd24bcc291add06bd5aea"
+r-q2-ado-misc	r-q2-ado-misc/disconnect-null-binding	Mismatched	1	files	67 $.files[0].sha256 [files]: expected "9921f09a310a34e4672d4fa7f104dbb70a77d5fb0a3caebd60292ca2ea05869e" actual "06290ac842ccdfff206794cb1a01368bc299f1c7691f57a8f15c5e19fc2eb028"
 r-q2-ado-misc	r-q2-ado-misc/link-txn-xproc	Mismatched	16	Append	14 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-q2-ado-misc	r-q2-ado-misc/ole-act-datasource-interfaces	Mismatched	3	(provenance)	modules [provenance]: expected no native engine module actual C:\Program Files\Common Files\Microsoft Shared\OFFICE16\ACECORE.DLL
 r-q2-ado-misc	r-q2-ado-misc/ole-act-datasource-routes	Mismatched	2	(provenance)	modules [provenance]: expected no native engine module actual C:\Program Files\Common Files\Microsoft Shared\OFFICE16\ACECORE.DLL
@@ -1073,17 +1073,17 @@ r-q2-cursor-dao	r-q2-cursor-dao/boot-alias-path-open-twice	Matched	0
 r-q2-cursor-dao	r-q2-cursor-dao/bulk-getrows-cursor-on-deleted-row	Matched	0		
 r-q2-cursor-dao	r-q2-cursor-dao/byref-dao-move-seek	Mismatched	1	files	59 $.files[0].sha256 [files]: expected "4df3d89fb95eae13beac6721abaaf26148e03ac2a3318f1dc37b43ea3a63e589" actual "1473d5a4c26300ae8206b5c014d9179b424cca71dfbb02144ed21ce064d473c2"
 r-q2-cursor-dao	r-q2-cursor-dao/byref-dao-openrecordset	Matched	0		
-r-q2-cursor-dao	r-q2-cursor-dao/create-held-databases-before-engine-create	Mismatched	1	files	28 $.files[0].sha256 [files]: expected "b4f478113cd592f39fbf6bce028a36aef2d26128521b029934992efe3508c1d2" actual "1797950ea0f226c8f3630592afa8d571bc713b61885d1bf2a8d1886693be96d5"
+r-q2-cursor-dao	r-q2-cursor-dao/create-held-databases-before-engine-create	Mismatched	1	files	28 $.files[0].sha256 [files]: expected "b4f478113cd592f39fbf6bce028a36aef2d26128521b029934992efe3508c1d2" actual "7a0e8c2756f0f3c53d62e78047145be3875f9017b0225451008cb54055253ee2"
 r-q2-cursor-dao	r-q2-cursor-dao/create-main	Mismatched	1	files	69 $.files[0].length [files]: expected 786432 actual 774144
-r-q2-cursor-dao	r-q2-cursor-dao/create-suspend-mid-call-early	Mismatched	1	files	13 $.files[0].sha256 [files]: expected "63c44480d54b660ca747369d23a1b26fbe1cf422586443cfe5b4978bb9b69696" actual "a020850d510fc402be0a93e7dce9978e36da85aea8c2aa9a35e214dad7b69035"
-r-q2-cursor-dao	r-q2-cursor-dao/create-suspend-mid-call-late	Mismatched	1	files	13 $.files[0].sha256 [files]: expected "9cb27c7cdbc430b5d7459ec9052c70a888973721b44558aa344d6ac57b8630ba" actual "2801d7aec4ebe522854a47bb69fed74e7e527143138818171110f3feae207266"
+r-q2-cursor-dao	r-q2-cursor-dao/create-suspend-mid-call-early	Mismatched	1	files	13 $.files[0].sha256 [files]: expected "63c44480d54b660ca747369d23a1b26fbe1cf422586443cfe5b4978bb9b69696" actual "2e832060b8a7dbc53837bd600799a4c8b5bdc85332ee98a367e87d04efe28055"
+r-q2-cursor-dao	r-q2-cursor-dao/create-suspend-mid-call-late	Mismatched	1	files	13 $.files[0].sha256 [files]: expected "9cb27c7cdbc430b5d7459ec9052c70a888973721b44558aa344d6ac57b8630ba" actual "581face6b8c318906f6ea43b05073c7e88f7e11aec35b9988fa9978f5ee1ae70"
 r-q2-cursor-dao	r-q2-cursor-dao/enum-close-during-walk	Matched	0		
 r-q2-cursor-dao	r-q2-cursor-dao/enum-dao-child-collections	Matched	0		
 r-q2-cursor-dao	r-q2-cursor-dao/enum-dao-top-level-collections	Matched	0		
 r-q2-cursor-dao	r-q2-cursor-dao/enum-errors-partial-consume	Matched	0		
-r-q2-cursor-dao	r-q2-cursor-dao/enum-mutation-add-during-walk	Mismatched	1	files	15 $.files[0].sha256 [files]: expected "6746dbb162e618e626e27a0eeb317dbbe8e14ff94906bb7cc8ff95abf068f372" actual "5f88ebab8baca30c6595a0ece74b1d1e8518362156bddf80b7d1d348471eb402"
-r-q2-cursor-dao	r-q2-cursor-dao/enum-mutation-remove-during-walk	Mismatched	1	files	18 $.files[0].sha256 [files]: expected "93da0303ddd1c1ad482043f62aa2f9f0567daeefa1099c968d996f358f4093c6" actual "d70c01474d71113d45537d8c62d2cb42d6b87da3c7ead7d6306c98235501c9b2"
-r-q2-cursor-dao	r-q2-cursor-dao/enum-refresh-during-walk	Mismatched	1	files	18 $.files[0].sha256 [files]: expected "ce078498225ff2d95448516600575aa92b1eb33471750782d040606bb4eb5ad5" actual "ba3944cda5940a95c11423f39ecd99e4d58b7e222d42b4603ec68af59dbca4d2"
+r-q2-cursor-dao	r-q2-cursor-dao/enum-mutation-add-during-walk	Mismatched	1	files	15 $.files[0].sha256 [files]: expected "6746dbb162e618e626e27a0eeb317dbbe8e14ff94906bb7cc8ff95abf068f372" actual "c27d939e028133eb2ba114d403b305de878dcca3e51bbbcbd5527fde3cb0b321"
+r-q2-cursor-dao	r-q2-cursor-dao/enum-mutation-remove-during-walk	Mismatched	1	files	18 $.files[0].sha256 [files]: expected "93da0303ddd1c1ad482043f62aa2f9f0567daeefa1099c968d996f358f4093c6" actual "26c936eae09a3ae50497b59234e4d78603feb35c7b1fe5263df90c67a0e2a499"
+r-q2-cursor-dao	r-q2-cursor-dao/enum-refresh-during-walk	Mismatched	1	files	18 $.files[0].sha256 [files]: expected "ce078498225ff2d95448516600575aa92b1eb33471750782d040606bb4eb5ad5" actual "4b3b711d8be5c4797c9114fa43d5a693e18c74c719fc958a297bf7724d9c4819"
 r-q2-cursor-dao	r-q2-cursor-dao/errado-warning-infomessage	Matched	0		
 r-q2-cursor-dao	r-q2-cursor-dao/errbase-activation-failure-then-member	Matched	0		
 r-q2-cursor-dao	r-q2-cursor-dao/errnest-ado-connection-event-error	Matched	0		
@@ -1104,7 +1104,7 @@ r-q2-cursor-dao	r-q2-cursor-dao/named-dao-refusals	Matched	0
 r-q2-cursor-dao	r-q2-cursor-dao/pop-snapshot-orderby-small	Matched	0		
 r-q2-cursor-dao	r-q2-cursor-dao/pop-snapshot-plain-table-big	Matched	0		
 r-q2-cursor-dao	r-q2-cursor-dao/pop-snapshot-select-noorder-big	Matched	0		
-r-q2-expr-sql	r-q2-expr-sql/act-ado-failure-lane	Mismatched	1	files	107 $.files[0].sha256 [files]: expected "b327886a64e8fbade405669fe87bc0b0e61e3e5e8b519ec9f32ac163493453d0" actual "1c07a5fe9847107e232590cfb6b724619507848da6a36dc7eef9537e00cbab39"
+r-q2-expr-sql	r-q2-expr-sql/act-ado-failure-lane	Mismatched	1	files	107 $.files[0].sha256 [files]: expected "b327886a64e8fbade405669fe87bc0b0e61e3e5e8b519ec9f32ac163493453d0" actual "3edefb1ca7c2f919893b5455bec9c793fbaa4c1bde601a8c90833cbe6483c4e5"
 r-q2-expr-sql	r-q2-expr-sql/act-frozen-update-ddl	Mismatched	16	Execute	9 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-q2-expr-sql	r-q2-expr-sql/act-frozen-update-dml-early	Mismatched	16	Execute	9 $.excepInfo.scode [call]: expected "0x800A0C7D" actual "0x80004001"
 r-q2-expr-sql	r-q2-expr-sql/act-frozen-update-dml-late	Mismatched	16	Execute	9 $.excepInfo.scode [call]: expected "0x800A0C7D" actual "0x80004001"
@@ -1128,13 +1128,13 @@ r-q2-fmt-sort	r-q2-fmt-sort/calc-text-date-accdb	Mismatched	16	Expression	18 $.i
 r-q2-fmt-sort	r-q2-fmt-sort/collide-bracket-sharp-s-accdb	Mismatched	16	Value	96[0].1[0].0 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-q2-fmt-sort	r-q2-fmt-sort/collide-expansion-ae-ligature	Mismatched	16	Value	103[0].1[0].0 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-q2-fmt-sort	r-q2-fmt-sort/collide-expansion-decomposed-e	Mismatched	16	Value	103[0].1[0].0 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
-r-q2-fmt-sort	r-q2-fmt-sort/collide-expansion-ffi-ligature	Mismatched	16	OpenRecordset	98 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
+r-q2-fmt-sort	r-q2-fmt-sort/collide-expansion-ffi-ligature	Mismatched	16	Value	103[0].1[0].0 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-q2-fmt-sort	r-q2-fmt-sort/collide-expansion-sharp-s	Mismatched	16	Value	103[0].1[0].0 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-q2-fmt-sort	r-q2-fmt-sort/collide-expansion-sharp-s-mdb	Mismatched	16	Value	103[0].1[0].0 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-q2-fmt-sort	r-q2-fmt-sort/dao-newvalues-accdb	Mismatched	16	Append	89 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
-r-q2-fmt-sort	r-q2-fmt-sort/ntail-bracket-e-acute-accdb	Mismatched	1	files	124 $.files[0].sha256 [files]: expected "0c77c93affc2a0d9b9dfd91392d6810412b755ca33e2592bb7d8fd181ad7f12f" actual "d4c3e9b1ff466c18e5cf52a64f3435a1a1bff19a497b0c285a7d68d4aab4ac13"
-r-q2-fmt-sort	r-q2-fmt-sort/ntail-bracket-han-accdb	Mismatched	1	files	124 $.files[0].sha256 [files]: expected "c7893b247f7d776b0806954dcdd4d34c68885fe9af0304d9ec63f72feba7c0a0" actual "d8919091a71f389ce329018f481b2339d322f74ef4245b8f4be8b11dbcbd203d"
-r-q2-fmt-sort	r-q2-fmt-sort/ntail-bracket-sharp-s-accdb	Mismatched	1	files	124 $.files[0].sha256 [files]: expected "c8a6997532f4ae0f6e9afff11722b0ca8bfdd6022ae5308503b553f611ae77b9" actual "b982056c678c0116bce791588af56df10a6f97178aa9eee2bd99a931ce4628d1"
+r-q2-fmt-sort	r-q2-fmt-sort/ntail-bracket-e-acute-accdb	Mismatched	1	files	124 $.files[0].sha256 [files]: expected "0c77c93affc2a0d9b9dfd91392d6810412b755ca33e2592bb7d8fd181ad7f12f" actual "6835f626f97d74a3562ea6a8326e0ca02144421639333c7274673c57f30486aa"
+r-q2-fmt-sort	r-q2-fmt-sort/ntail-bracket-han-accdb	Mismatched	1	files	124 $.files[0].sha256 [files]: expected "c7893b247f7d776b0806954dcdd4d34c68885fe9af0304d9ec63f72feba7c0a0" actual "2833c7ac56daa98520d2d80d8c3f9650e96d621191d9a5bb06e46704c28b7c21"
+r-q2-fmt-sort	r-q2-fmt-sort/ntail-bracket-sharp-s-accdb	Mismatched	1	files	124 $.files[0].sha256 [files]: expected "c8a6997532f4ae0f6e9afff11722b0ca8bfdd6022ae5308503b553f611ae77b9" actual "de05486935f9ce304e17fcaf334d7ab1a2ad3133b8fab2d1036d0385e562a59e"
 r-q2-wire	r-q2-wire/act-ado-clsctx-iids	Mismatched	13	activation	2 $.steps[1] [ActivationEvent]: expected "CoCreateInstance 0x00000000" actual "CoCreateInstance 0x80004002"
 r-q2-wire	r-q2-wire/act-aggregate-ado-cocreate	Matched	0		
 r-q2-wire	r-q2-wire/act-aggregate-classobject	Matched	0		
@@ -1143,28 +1143,28 @@ r-q2-wire	r-q2-wire/act-factory-ado-classes	Matched	0
 r-q2-wire	r-q2-wire/act-factory-dao-identity	Matched	0		
 r-q2-wire	r-q2-wire/act-typecreate-ado-coclasses	Matched	0		
 r-q2-wire	r-q2-wire/act-typecreate-dao-identity	Matched	0		
-r-q2-wire	r-q2-wire/byref-ado-command-execute	Mismatched	1	files	25 $.files[0].sha256 [files]: expected "4b2c62c50eff1f9b4254de33251983e3cad082434ad89ef5e745f45e2869e776" actual "50c86d68f269ae0347de903da6315d85d285a03a24cb52ba0e651e9d64b45ca3"
-r-q2-wire	r-q2-wire/byref-ado-records-affected-counts	Mismatched	1	files	25 $.files[0].sha256 [files]: expected "b115e27bfcc0d585ba12a2adaa5aa70282e63f3960f82444830ec03181ceee5e" actual "55771dabb7c5158ed8f915890a840af2bafd4cdd7f475c8acfcec9a2a5ed8b1e"
-r-q2-wire	r-q2-wire/byref-dao-openrecordset-args	Mismatched	1	files	23 $.files[0].sha256 [files]: expected "5b2a1c5e39c7ca2cc7b0bdb3a9a01f268bcf04510e638287a64a60c2d05d6857" actual "577dd795a25536b48ac03da29255802a869e5d4c675b5637815a10840258125b"
-r-q2-wire	r-q2-wire/byref-dao-put-values	Mismatched	1	files	81 $.files[0].sha256 [files]: expected "a3eed9686fa6198c67dd67f34fb4c9de488ccbab313b1c849e4e4c11ffdfcc7b" actual "911be403b84ec4de744a61eb2999e4417b3af957264ff0fc1cb4a46ec0d4ea5b"
+r-q2-wire	r-q2-wire/byref-ado-command-execute	Mismatched	1	files	25 $.files[0].sha256 [files]: expected "4b2c62c50eff1f9b4254de33251983e3cad082434ad89ef5e745f45e2869e776" actual "c3f362df44251c511669e87677ddd4367796d9b59f71d084e8f1ac3a400baeb4"
+r-q2-wire	r-q2-wire/byref-ado-records-affected-counts	Mismatched	1	files	25 $.files[0].sha256 [files]: expected "b115e27bfcc0d585ba12a2adaa5aa70282e63f3960f82444830ec03181ceee5e" actual "8787dbf14a369282a1c3b988f7cf00d8716be4d76ed25dc4dc8319f7f8cc71ad"
+r-q2-wire	r-q2-wire/byref-dao-openrecordset-args	Mismatched	1	files	23 $.files[0].sha256 [files]: expected "5b2a1c5e39c7ca2cc7b0bdb3a9a01f268bcf04510e638287a64a60c2d05d6857" actual "8c209e4d5ec779a729b6118dfc67ed58481bbb5882be5893e470552b9a61df73"
+r-q2-wire	r-q2-wire/byref-dao-put-values	Mismatched	1	files	81 $.files[0].sha256 [files]: expected "a3eed9686fa6198c67dd67f34fb4c9de488ccbab313b1c849e4e4c11ffdfcc7b" actual "9ef71f3358af25deab1cd24e722d7017455b17e76896ae9713e8bca293b2f15e"
 r-q2-wire	r-q2-wire/events-ado-async-main-sta	Mismatched	14	sinkcall	59 $.event [SinkCallEvent]: expected "sinkCall" actual "invoke"
 r-q2-wire	r-q2-wire/events-ado-async-new-mta	Mismatched	15	sinkcall	50.9 $.event [SinkCallEvent]: expected "sinkCall" actual "invoke"
-r-q2-wire	r-q2-wire/events-ado-connection-main-sta	Mismatched	1	files	28 $.files[0].sha256 [files]: expected "4f2b8779d7d031582a9d1f07cfee28fe95268e85303d68b2bb97a2b0a1b9297f" actual "3b85db2379b253c068aa1f3dfa189351e9c0963130667e86249b13eaf3efa071"
-r-q2-wire	r-q2-wire/events-ado-connection-new-mta	Mismatched	1	files	10 $.files[0].sha256 [files]: expected "10db307f28fc66cfec738fb8a95052edf4ab62466fef8a11b314185791dd4563" actual "a7b1f5d44ae26ac8b4d5f6214b7879065dd30c9732abb9592f0337012d8a8c3a"
+r-q2-wire	r-q2-wire/events-ado-connection-main-sta	Mismatched	1	files	28 $.files[0].sha256 [files]: expected "4f2b8779d7d031582a9d1f07cfee28fe95268e85303d68b2bb97a2b0a1b9297f" actual "ea82231f45efc768ce369c5afd0b9df32009aa6bf20d861f0ce8d9bd5e8e8ccd"
+r-q2-wire	r-q2-wire/events-ado-connection-new-mta	Mismatched	1	files	10 $.files[0].sha256 [files]: expected "10db307f28fc66cfec738fb8a95052edf4ab62466fef8a11b314185791dd4563" actual "066e34d24d71ec16a54ec216c305c7fec3c23d8209cc4a131c18a0712fee78f6"
 r-q2-wire	r-q2-wire/events-ado-recordset	Mismatched	1	files	33 $.files[0].length [files]: expected 192512 actual 188416
-r-q2-wire	r-q2-wire/feff-compare-copy	Mismatched	1	files	43 $.files[0].sha256 [files]: expected "a170826f3f5f5a090170165e2c222744746fba38df517b2eb7a3ed66393ea81c" actual "38be797e10de721d823bb923ff1aa4e9c283bb1698879da3986a9646447ec24a"
-r-q2-wire	r-q2-wire/feff-len-ascii-accdb	Mismatched	1	files	216 $.files[0].sha256 [files]: expected "30b4dcfc41700ce8e776b48c7f0c430cae096ca97c080cf5208094c3de73e794" actual "05eb616ad319c42b3ddefff35d57a48abefb581f423bd613a979f52f994b1f03"
-r-q2-wire	r-q2-wire/feff-len-ascii-mdb	Mismatched	1	files	216 $.files[0].sha256 [files]: expected "e5c742f10753ce01e45e184ae37fe2c99bd564488f751aa4f23b5c6b28b6559a" actual "928597e9fb725a9e95825d573efa38010eef1c883299c899476ff5c871c41db0"
-r-q2-wire	r-q2-wire/feff-len-content	Mismatched	1	files	183 $.files[0].sha256 [files]: expected "5aac38618b3e5d573039ac05983f9c340c31c9fac5c71c906158e472e2b3f6d9" actual "e87ee10a3079305095e8d920d37dcdc6ed082b31a71c9852106fdbcf56fc26c5"
-r-q2-wire	r-q2-wire/feff-memo-long	Mismatched	1	files	104 $.files[0].sha256 [files]: expected "3ec621f105f33fbd86e4f5fe91c8fff6fc1ab985777db81403ea8a7db3f44aa6" actual "aef732d004c89bbf7b8c787cf9a40ba7d95e5a93806e876a37d58cf5a72365ef"
+r-q2-wire	r-q2-wire/feff-compare-copy	Mismatched	1	files	43 $.files[0].sha256 [files]: expected "a170826f3f5f5a090170165e2c222744746fba38df517b2eb7a3ed66393ea81c" actual "9aede1e3bd8b81783bade59192337c046e54a0674f61c3df4efa2640c8335f83"
+r-q2-wire	r-q2-wire/feff-len-ascii-accdb	Mismatched	1	files	216 $.files[0].sha256 [files]: expected "30b4dcfc41700ce8e776b48c7f0c430cae096ca97c080cf5208094c3de73e794" actual "bac13bb886a80610ed06264a2acfdb3ac0a75dff8402921bcb5306686f53ccfc"
+r-q2-wire	r-q2-wire/feff-len-ascii-mdb	Mismatched	1	files	216 $.files[0].sha256 [files]: expected "e5c742f10753ce01e45e184ae37fe2c99bd564488f751aa4f23b5c6b28b6559a" actual "41b0c5c4d7d5f373b0617bd0740fb95e83849deb4e990457ed5e53ffa0b85c95"
+r-q2-wire	r-q2-wire/feff-len-content	Mismatched	1	files	183 $.files[0].sha256 [files]: expected "5aac38618b3e5d573039ac05983f9c340c31c9fac5c71c906158e472e2b3f6d9" actual "b270846be1102014f0fd8585bdd9af36e086295efedf02b620d46af8e0cbce13"
+r-q2-wire	r-q2-wire/feff-memo-long	Mismatched	1	files	104 $.files[0].sha256 [files]: expected "3ec621f105f33fbd86e4f5fe91c8fff6fc1ab985777db81403ea8a7db3f44aa6" actual "baa67691c5ac9467f3519630a06496ba8e387b0227b7db62cad063770f3395de"
 r-q2-wire	r-q2-wire/freeze-after-close	Mismatched	2	Execute	25 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-q2-wire	r-q2-wire/freeze-after-commit-return	Mismatched	3	Execute	28 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-q2-wire	r-q2-wire/freeze-after-implicit-return	Mismatched	3	Execute	25 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
-r-q2-wire	r-q2-wire/named-ado-methods	Mismatched	1	files	28 $.files[0].sha256 [files]: expected "fed3d94ab55051ee4b6ddf19da5d64ed5a86f5946ec7dcaad33a95a2de7fefb8" actual "7e36bec2bdcd23b11e677d3f1ffef2b99a8745e15c8bc0c95a3b2bc944adbfc4"
-r-q2-wire	r-q2-wire/named-dao-methods	Mismatched	1	files	19 $.files[0].sha256 [files]: expected "d1a0dff146333983aa46f1bc143f154bf71e19bb9ccba84da61424be5b02f77a" actual "515918c0f9c5f270847acf26c2a0f7ecd86f3522007e54bb19b0e6db92086dce"
-r-q2-wire	r-q2-wire/obs-errors-foreach-enumeration	Mismatched	1	files	29 $.files[0].sha256 [files]: expected "f9ec891203cf8cdb15bfd3b55b027649973b6879d350d8968e0ce9c2b4c2185a" actual "b6523f80d19310ca5a75a63f1ce1aabda3f46ca87aab55e94ee820adf3a5bc5a"
-r-q2-wire	r-q2-wire/retain-enum-ado-after-close	Mismatched	1	files	30 $.files[0].sha256 [files]: expected "118b158e3895a72e087739c459dd545730539a881b42e5fb4e3ef28eeb0fbd83" actual "5eb183dadbde6414e42764e93329098fbe5119097e1905d6f6cd747cafc8eab1"
-r-q2-wire	r-q2-wire/retain-enum-dao-after-close	Mismatched	1	files	23 $.files[0].sha256 [files]: expected "c01cc5d0b018695c9895030e4e7a2436ac8922843a83864ce29e1c05682caca1" actual "b5a4c2a2bb85fd953231791a4c19cf2ecda1a5eaf15cf489480de59bd66e3bf6"
+r-q2-wire	r-q2-wire/named-ado-methods	Mismatched	1	files	28 $.files[0].sha256 [files]: expected "fed3d94ab55051ee4b6ddf19da5d64ed5a86f5946ec7dcaad33a95a2de7fefb8" actual "89e2161246560e66b1d34b17161f853ba41adb061feb25f0e9c271187646994e"
+r-q2-wire	r-q2-wire/named-dao-methods	Mismatched	1	files	19 $.files[0].sha256 [files]: expected "d1a0dff146333983aa46f1bc143f154bf71e19bb9ccba84da61424be5b02f77a" actual "f4a35406037a22cc683571a1f8993e98dfc08f4a1f76b27e47f6fa30a00e0663"
+r-q2-wire	r-q2-wire/obs-errors-foreach-enumeration	Mismatched	1	files	29 $.files[0].sha256 [files]: expected "f9ec891203cf8cdb15bfd3b55b027649973b6879d350d8968e0ce9c2b4c2185a" actual "f58c487ca98dcd6d7738af9a8f2f97719f6aafda3e876b691baf3f8a6d59d23a"
+r-q2-wire	r-q2-wire/retain-enum-ado-after-close	Mismatched	1	files	30 $.files[0].sha256 [files]: expected "118b158e3895a72e087739c459dd545730539a881b42e5fb4e3ef28eeb0fbd83" actual "2183ca614fdf9ee6d6252166c85484539b3a7a39d2c87dc3ea210514daf17dd2"
+r-q2-wire	r-q2-wire/retain-enum-dao-after-close	Mismatched	1	files	23 $.files[0].sha256 [files]: expected "c01cc5d0b018695c9895030e4e7a2436ac8922843a83864ce29e1c05682caca1" actual "575a6864310f9be4814c7c6682b0728434de6583529212a36bd44ee4c6d264af"
 r-q20-delete-pages	r-q20-delete-pages/dynaset-empty-all-asc	Mismatched	11	files	25 $.files[0].sha256 [files]: expected "177cb075a82e3b14feb29a55b25851802c91278525ab1d9debb3c0509df8f0ab; at page 52 offset 0x10 (outside ACE clock fields): 0C00000000000000" actual "baebf7b666fad01a55e36432da049dfeb4f90d54cd0593c898c141424…
 r-q20-delete-pages	r-q20-delete-pages/dynaset-empty-all-desc	Mismatched	11	files	25 $.files[0].sha256 [files]: expected "985bdde85b8d40a3cbec7836d55af97dfef71006f7fd0a958a9fc70167091e05; at page 52 offset 0x10 (outside ACE clock fields): 0C00000000000000" actual "1a23e7796ea3e2a2ff27167c54c40c5939e575026a7099b8380f13ce7…
 r-q20-delete-pages	r-q20-delete-pages/slot-delete-bottom	Matched	0		
@@ -1297,7 +1297,7 @@ r-sort-3b	r-sort-3b/lu-seek-ops	Mismatched	16	Seek	10 $.invokeHresult [call]: ex
 r-sort-3b	r-sort-3b/lu-sql-order	Mismatched	16	OpenRecordset	6 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-sort-3b	r-sort-3b/lu-unique-survivors	Matched	0		
 r-sort-3b	r-sort-3b/lu-walk	Matched	0		
-r-sort-3b	r-sort-3b/memo-assign-truncation	Mismatched	16	files	18 $.files[0].sha256 [files]: expected "358201b77eb571f97fc373f1d29c58406940f9da4bfa1f0d714e0daa1e0daf56" actual "58d04c46fe8a830dbe10448e75d6f4c7779bb9c6eb30bb5206fd0b50f7695ab1"
+r-sort-3b	r-sort-3b/memo-assign-truncation	Mismatched	16	files	18 $.files[0].sha256 [files]: expected "358201b77eb571f97fc373f1d29c58406940f9da4bfa1f0d714e0daa1e0daf56" actual "55408224d73dc13cc722b794ebba7a5987e070b20e43eec18c8bb553c46ba005"
 r-sort-3b	r-sort-3b/memo-compare-ops	Matched	0		
 r-sort-3b	r-sort-3b/memo-equality-sql	Matched	0		
 r-sort-3b	r-sort-3b/memo-index-ddl	Mismatched	16	files	59 $.files[0].length [files]: expected 184320 actual 192512
@@ -1344,7 +1344,7 @@ r-str-ado-act	r-str-ado-act/ado-session	Matched	0
 r-str-ado-act	r-str-ado-act/ado-stream	Matched	0		
 r-str-ado-act	r-str-ado-act/ado-txn	Mismatched	2	Execute	14 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-str-ado-act	r-str-ado-act/ado-view	Matched	0		
-r-str-ado-act	r-str-ado-act/create-ado-accdb	Mismatched	1	files	44 $.files[0].sha256 [files]: expected "c51bda5dc047da3b999460fec2985687ae7db18171841c909d6020cd88e9bcd5; at page 0 offset 0xE00 (outside ACE clock fields): 1501000100010001" actual "f9178a81a604761b4f34d59525a760bbf00bc27f3c5928906045ee3e9…
+r-str-ado-act	r-str-ado-act/create-ado-accdb	Mismatched	1	files	44 $.files[0].sha256 [files]: expected "c51bda5dc047da3b999460fec2985687ae7db18171841c909d6020cd88e9bcd5; at page 0 offset 0xE00 (outside ACE clock fields): 1501000100010001" actual "f16180779e0c42de8654fdd0d64611f8d28946693d4f279f2723334b1…
 r-str-ado-act	r-str-ado-act/create-ado2-accdb	Mismatched	16	Execute	17 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-str-ado-act	r-str-ado-act/create-ado3-accdb	Mismatched	16	Execute	17 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
 r-str-ado-act	r-str-ado-act/create-ado4-accdb	Mismatched	16	Execute	17 $.invokeHresult [call]: expected "0x00000000" actual "0x80020009"
@@ -1359,7 +1359,7 @@ r-str-ado-act	r-str-ado-act/str-ordinal-accdb	Matched	0
 r-str-ado-act	r-str-ado-act/str-ordinal-mdb	Matched	0		
 r-str-ado-act	r-str-ado-act/str-projection	Matched	0		
 r-str-ado-act	r-str-ado-act/str-revisit	Matched	0		
-r-str-ado-act	r-str-ado-act/str-schema-change	Mismatched	1	files	36 $.files[0].sha256 [files]: expected "8a47fae7021b69f2c2932888e134eaf0d31ca53f449175d6fad5e77f891f658e" actual "8687e588a182fd4b30b759ba2fb3afceffa3e2852bfff6c862168225b1b25132"
+r-str-ado-act	r-str-ado-act/str-schema-change	Mismatched	1	files	36 $.files[0].sha256 [files]: expected "8a47fae7021b69f2c2932888e134eaf0d31ca53f449175d6fad5e77f891f658e" actual "d43202086d76faf456b42c24f65b259fa0fef26ab1a0e1281a145d7e4da02b75"
 w-01-dao-cost	w-01-dao-cost/scan-big	Matched	0		
 w-01-dao-cost	w-01-dao-cost/seek-big	Matched	0		
 w-04-key-navigation	w-04-key-navigation/seek-miss-position	Matched	0		
