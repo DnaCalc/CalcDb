@@ -927,6 +927,27 @@ internal sealed unsafe class PropertyObject : DaoObject
                 return true;
             }
 
+            case NativeTypes.Guid:
+            {
+                // r-cat-1/create-accdb-properties #98 accepts GUID BSTR "{...}" (or "{guid {...}}");
+                // r-dao-1b/property-append-all-types #137 refuses VT_ARRAY|VT_UI1 with 3421 from DAO.Property.
+                if (Args.Text(arg) is { } guidText)
+                {
+                    ReadOnlySpan<char> span = guidText.AsSpan().Trim();
+                    if (span.StartsWith("{guid ", StringComparison.OrdinalIgnoreCase) && span.EndsWith("}"))
+                    {
+                        span = span[6..^1].Trim();
+                    }
+                    if (Guid.TryParseExact(span, "B", out Guid g))
+                    {
+                        payload = g.ToByteArray();
+                        return true;
+                    }
+                }
+                failure = Failure.Dao(3421, "DAO.Property", DaoErrors.ConversionError);
+                return false;
+            }
+
             default:
                 failure = Failure.NotModelled("NotModelled.PropertyEncodeType", $"encoding DAO user property of type {daoType} is not recorded");
                 return false;
@@ -952,6 +973,9 @@ internal sealed unsafe class PropertyObject : DaoObject
             NativeTypes.DateTime => CallResult.OfScalar(VarType.Date, (long)v.Bits),
             NativeTypes.Currency => CallResult.OfScalar(VarType.Currency, (long)v.Bits),
             NativeTypes.Binary or NativeTypes.Ole => BytesValue(v.Bytes!),
+            NativeTypes.Guid => v.Bytes is { Length: 16 }
+                ? Text("{guid " + new Guid(v.Bytes).ToString("B").ToUpperInvariant() + "}")
+                : CallResult.Fail(Failure.NotModelled("NotModelled.PropertyPayload", $"a GUID property payload of {v.Bytes?.Length ?? 0} bytes")),
             NativeTypes.Text or NativeTypes.Memo => Text(v.Text!),
             _ => CallResult.Fail(Failure.NotModelled("NotModelled.PropertyPayload", $"a stored property of native type {stored.NativeType} as a VARIANT")),
         };

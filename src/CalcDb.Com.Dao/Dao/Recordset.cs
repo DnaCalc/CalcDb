@@ -38,7 +38,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         .Method("MoveLast", (self, args) => args.Length > 0 && args[0] != 0 ? CallResult.Fail(Failure.NotImplemented("MoveLast with Options")) : Moving(self, "MoveLast", r => r.MoveLastTableBoundary()))
         .Method("MoveNext", (self, args) => Moving(self, "MoveNext", r => r.Moved(r.Cursor.MoveNext())))
         .Method("MovePrevious", (self, args) => Moving(self, "MovePrevious", r => r.Moved(r.Cursor.MovePrevious())))
-        .Method("Move", (self, args) => { nint rows = args[0], start = args.Length > 1 ? args[1] : 0; return Moving(self, "Move", r => r.Move(rows, start)); })
+        .Method("Move", (self, args) => { nint rows = args[0], start = args.Length > 1 ? args[1] : 0; return Moving(self, "Move", (r, wasAddNew) => r.Move(rows, start, wasAddNew)); })
         .Get("AbsolutePosition", (self, args) => Read(self, "AbsolutePosition", r => r.AbsolutePosition()))
         .Put("AbsolutePosition", (self, args) => { nint value = args[^1]; return Read(self, "AbsolutePosition", r => r.SetAbsolutePosition(value)); })
         .Get("PercentPosition", (self, args) => Read(self, "PercentPosition", r => r.PercentPosition()))
@@ -204,6 +204,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     private EditFrame? _frame;
     private HashSet<int>? _chunkAppendOrdinals;
     private bool _staleEditModeAfterCloneCloseAbort;
+    private bool _readsNullAfterAddNewMoveZero;
     private RecordsetAfterRollback _afterRollback;
     private bool _fieldsTakenAfterMoveFirst;
     private uint _afterMoveFirstEpoch;
@@ -587,6 +588,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         IndexRefusal refusal = table.SetIndex(lookup);
         if (refusal == IndexRefusal.None)
         {
+            _readsNullAfterAddNewMoveZero = false;
             _indexName = raw;
             return CallResult.Nothing;
         }
@@ -674,6 +676,10 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             return Fail(3250, DaoErrors.CouldNotBuildKey);
         }
         IndexRefusal refusal = table.Seek(op.Value, keys, out _);
+        if (refusal == IndexRefusal.None)
+        {
+            _readsNullAfterAddNewMoveZero = false;
+        }
         return refusal switch
         {
             IndexRefusal.None => CallResult.Nothing,
@@ -997,6 +1003,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         FindResult result = criteria is null ? cursor.CriteriaFailed(direction) : cursor.Find(direction, criteria);
         if (result.Outcome is FindOutcome.Found or FindOutcome.NotFound)
         {
+            _readsNullAfterAddNewMoveZero = false;
             CaptureSeeChangesRow();
         }
         return result.Outcome switch
@@ -1049,7 +1056,10 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     }
 
     /// <summary>A move or a Bookmark assignment: it discards a pending edit (CUR-EDIT, edit-move-close-buffered), then reads as <see cref="Read"/>.</summary>
-    private static CallResult Moving(ComObject self, string member, Func<RecordsetObject, CallResult> op)
+    private static CallResult Moving(ComObject self, string member, Func<RecordsetObject, CallResult> op) =>
+        Moving(self, member, (r, _) => op(r));
+
+    private static CallResult Moving(ComObject self, string member, Func<RecordsetObject, bool, CallResult> op)
     {
         var r = (RecordsetObject)self;
         if (r.Closed)
@@ -1061,14 +1071,16 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             return CallResult.Fail(Failure.NotModelled("NotModelled.CloneRequeryMove", $"{member} on a clone after the clone called Requery (not recorded)"));
         }
         r._lockEditsChangedDuringEdit = false;
+        bool wasAddNew = r._frame is { Mode: EditMode.AddNew };
         r._frame?.Discard();
         r._staleEditModeAfterCloneCloseAbort = false;
         if (r.UnpublishedRead(member) is { } unpublished)
         {
             return unpublished;
         }
+        r._readsNullAfterAddNewMoveZero = false;
         r.RecordMoveAfterEdit(member);
-        return op(r);
+        return op(r, wasAddNew);
     }
 
     /// <summary>
@@ -1388,6 +1400,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
                 }
                 _lockEditsChangedDuringEdit = false;
                 _frame?.Discard(); // the move discards the edit (EditMode 0 after, CancelUpdate 3020)
+                _readsNullAfterAddNewMoveZero = false;
                 rows++;
                 if (Cursor.MoveNext() is not (MoveOutcome.Moved or MoveOutcome.ReachedBoundary))
                 {
@@ -1474,6 +1487,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         CallResult editResult = EditPublication.Of(frame.Edit(), Database);
         if (editResult.Failure is null)
         {
+            _readsNullAfterAddNewMoveZero = false;
             ClearChunkAppends();
         }
         return editResult;
@@ -1502,6 +1516,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         CallResult addResult = EditPublication.Of(outcome);
         if (addResult.Failure is null)
         {
+            _readsNullAfterAddNewMoveZero = false;
             ClearChunkAppends();
         }
         return addResult;
@@ -1534,6 +1549,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         CallResult result = EditPublication.Of(outcome, Database);
         if (result.Failure is null && frame.Mode == EditMode.None)
         {
+            _readsNullAfterAddNewMoveZero = false;
             if (outcome.Change is { } change && Database.Workspace.Transactions.Depth == 0)
             {
                 Database.Engine.Changes.MarkPublished([change]);
@@ -2049,9 +2065,13 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             return unpublished;
         }
         CallResult result = EditPublication.Of(frame.Delete(), Database);
-        if (result.Failure is null && Database.Workspace.Transactions.Depth > 0)
+        if (result.Failure is null)
         {
-            _family.DeletedInFrame = Database.Workspace.Transactions.Frames[0];
+            _readsNullAfterAddNewMoveZero = false;
+            if (Database.Workspace.Transactions.Depth > 0)
+            {
+                _family.DeletedInFrame = Database.Workspace.Transactions.Frames[0];
+            }
         }
         return result;
     }
@@ -2131,6 +2151,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         if (failure is null)
         {
             _frame?.Discard();
+            _readsNullAfterAddNewMoveZero = false;
             _staleEditModeAfterCloneCloseAbort = false;
             RecordMoveAfterEdit("AbsolutePosition");
             CaptureSeeChangesRow();
@@ -2356,6 +2377,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         _family.NestedInFrame = null;
         _family.ResetEditTracking(null);
         _frame?.Discard();
+        _readsNullAfterAddNewMoveZero = false;
         foreach (RecordsetObject member in _family.Live)
         {
             member._staleEditModeAfterCloneCloseAbort = false;
@@ -2383,7 +2405,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     /// applies Rows. Other StartBookmark types or cursor types are refused by name.</item>
     /// </list>
     /// </summary>
-    private CallResult Move(nint rowsArg, nint startBookmark)
+    private CallResult Move(nint rowsArg, nint startBookmark, bool wasAddNew)
     {
         int? rows = Args.Int32(rowsArg, omitted: null);
         if (rows is null)
@@ -2463,7 +2485,14 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             }
             return Moved(rows.Value == int.MaxValue ? Cursor.MoveLast() : Cursor.MoveFirst());
         }
-        return Moved(Cursor.Move(rows.Value));
+        CallResult moveResult = Moved(Cursor.Move(rows.Value));
+        if (wasAddNew && rows.Value == 0 && !hasStartBookmark && moveResult.Failure is null)
+        {
+            // r-cursor-1b/edit-pending-ops #665-#674: Move(0) during AddNew discards the buffer, sets EditMode = 0,
+            // and leaves Field.Value reading VT_NULL until the next move or edit operation.
+            _readsNullAfterAddNewMoveZero = true;
+        }
+        return moveResult;
     }
 
     private CallResult GetBookmark()
@@ -2635,6 +2664,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         if (!Closed)
         {
             _staleEditModeAfterCloneCloseAbort = false;
+            _readsNullAfterAddNewMoveZero = false;
             _frame?.Dispose();
             _frame = null;
             _seeChangesReader?.Dispose();
@@ -2652,6 +2682,9 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
 
     /// <summary>The edit frame when an edit member has made it, else null (EditMode 0, ValidateOnSet False).</summary>
     public EditFrame? FrameIfMade => _frame;
+
+    /// <summary>True when <c>Move(0)</c> without <c>StartBookmark</c> discarded an <c>AddNew</c> buffer (<c>r-cursor-1b/edit-pending-ops</c> #668-#673).</summary>
+    public bool ReadsNullAfterAddNewMoveZero => _readsNullAfterAddNewMoveZero;
 
     protected override void OnFinalRelease()
     {
@@ -3078,7 +3111,15 @@ internal sealed unsafe class FieldObject : DaoObject
             }
             return Published(buffered, column);
         }
-        return recordset.UnpublishedRead("Field.Value") ?? StoredValue(recordset, column);
+        if (recordset.UnpublishedRead("Field.Value") is { } unpublished)
+        {
+            return unpublished;
+        }
+        if (recordset.ReadsNullAfterAddNewMoveZero)
+        {
+            return CallResult.Of(OwnedVariant.Null());
+        }
+        return StoredValue(recordset, column);
     }
 
     /// <summary>The current row's stored value of <paramref name="column"/>, with Field.Value's failures (no edit pending, the read admitted).</summary>
