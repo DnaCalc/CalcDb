@@ -97,7 +97,7 @@ public sealed class PageAllocator
     /// evidence/r-q47-bigint-expr-edges/rel-mismatch-3368-*), permits jumping past freed rolled-back pages and records
     /// the intervening zero-filled pages in <see cref="ZeroGapPages"/>.
     /// </summary>
-    public bool TryAllocateFromReserved(PrivateOverlay? seen, out uint page, out string? failure)
+    public bool TryAllocateFromReserved(PrivateOverlay? seen, out uint page, out string? failure, bool allowInteriorReserved = false)
     {
         page = 0;
         if (!_allowPendingRollbackExtent && _cache.HasPendingRollbackExtent && !SharedRollbackExtent.IsActiveShared(_cache))
@@ -114,7 +114,10 @@ public sealed class PageAllocator
         uint candidate = _sessionReservedPages[0];
         if (candidate != ExtentPages)
         {
-            if (_allowNonContiguousReserved && candidate > ExtentPages)
+            if (allowInteriorReserved && candidate < ExtentPages)
+            {
+            }
+            else if (_allowNonContiguousReserved && candidate > ExtentPages)
             {
                 for (ulong gap = ExtentPages; gap < candidate; gap++)
                 {
@@ -133,7 +136,7 @@ public sealed class PageAllocator
             _consumedReservedPages.Add(candidate);
         }
         _handedOut.Add(candidate);
-        ExtentPages = candidate + 1UL;
+        ExtentPages = Math.Max(ExtentPages, candidate + 1UL);
         page = candidate;
         failure = null;
         return true;
@@ -324,7 +327,7 @@ public sealed class PageAllocator
     /// chained long value allocates or frees pages (<see cref="TryReserveExtent"/>;
     /// evidence/r-q22-lv-open/lv-free-timing-update-chain-smaller and lv-free-timing-update-chain-to-single).
     /// </summary>
-    public bool TryCaptureGlobalFreeMap(PrivateOverlay? seen, out uint firstFree, out byte[] globalMapImage, out string? failure)
+    public bool TryCaptureGlobalFreeMap(PrivateOverlay? seen, out uint firstFree, out byte[] globalMapImage, out string? failure, bool allowFreeInsideExtent = false)
     {
         firstFree = 0;
         globalMapImage = [];
@@ -352,7 +355,7 @@ public sealed class PageAllocator
             return false;
         }
         firstFree = free[0];
-        if (firstFree < ExtentPages)
+        if (!allowFreeInsideExtent && firstFree < ExtentPages)
         {
             failure = $"the lowest free page {firstFree} lies inside the file extent {ExtentPages}: the page-1 reservation extent when free pages lie inside the file is not recorded (R-CRASH-1 CRASH-ORDER Open)";
             return false;

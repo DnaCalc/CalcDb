@@ -1743,17 +1743,20 @@ public sealed class SchemaWriterTests
             Assert.Equal(before, session.File.Snapshot());
         }
 
-        // Finding 4b: Populated Jet 4 MDB refuses DESC (and ADO route) with 0 bytes written;
-        // PRIMARY KEY is recorded in evidence/r-q34-ddl-sweep/alt-pk-rows-mdb-dao, and IGNORE NULL / DISALLOW NULL
-        // on populated MDB are recorded in evidence/r-q50-jk44-ddl-vis/ddl-index-ignore-null-rows-mdb and
-        // ddl-index-disallow-primary-rows-mdb.
+        // Populated Jet 4 MDB refuses ADO and non-SQL / option-bearing Long/Text DESC with 0 bytes written;
+        // non-unique SQL Long/Text DESC is admitted by evidence/r-q56-dao-ddl-props/ddl-create-idx-desc-rows-mdb.
         byte[] mdbPopImage = Kept.AfterSetupImage("ix-nonuq-rows-nopk-mdb-dao");
         using (var session = new Session(mdbPopImage))
         {
             CreateIndexRequest[] mdbRefused =
             [
                 new("T", new("IX_ADO", ["K"], PrimaryKey: false), SchemaRoute.Ado),
-                new("T", new("IX_DESC", ["K"], PrimaryKey: false, Descending: [true]), SchemaRoute.Sql),
+                new("T", new("IX_DESC_ADO", ["K"], PrimaryKey: false, Descending: [true]), SchemaRoute.Ado),
+                new("T", new("IX_DESC_DAO", ["K"], PrimaryKey: false, Descending: [true]), SchemaRoute.Dao),
+                new("T", new("UX_DESC_SQL", ["K"], PrimaryKey: false, Unique: true, Descending: [true]), SchemaRoute.Sql),
+                new("T", new("PK_DESC_SQL", ["K"], PrimaryKey: true, Unique: true, Descending: [true]), SchemaRoute.Sql),
+                new("T", new("IX_DESC_DIS", ["K"], PrimaryKey: false, DisallowNull: true, Descending: [true]), SchemaRoute.Sql),
+                new("T", new("IX_DESC_IGN", ["K"], PrimaryKey: false, IgnoreNull: true, Descending: [true]), SchemaRoute.Sql),
             ];
             foreach (CreateIndexRequest req in mdbRefused)
             {
@@ -1800,16 +1803,17 @@ public sealed class SchemaWriterTests
         byte[] nullImage = Kept.AfterSetupImage("ix-cat1b-rows-chain-accdb-dao");
         using (var session = new Session(nullImage))
         {
-            // Existing NULL on PRIMARY, DISALLOW NULL (fresh session without prior global-map activity), and DESC
+            // Existing NULL on PRIMARY, DISALLOW NULL (fresh session without prior global-map activity), and UNIQUE DESC
             // non-IGNORE NULL refuse by name (0-byte 3058 on PRIMARY / DISALLOW NULL is recorded after prior global-map
-            // activity in r-q50-jk44-ddl-vis; single-col UNIQUE, 2-col non-unique, and 2-col WITH IGNORE NULL with
-            // partial Nulls are now recorded in evidence/r-q54-excl-ddl-ix-cmd/ix-existing-nulls-uniq-multi-accdb and
-            // ix-existing-nulls-uniq-multi-mdb).
+            // activity in r-q50-jk44-ddl-vis; non-unique Long/Text DESC with Null is now recorded in
+            // evidence/r-q56-dao-ddl-props/ddl-create-idx-desc-rows-mdb; single-col UNIQUE ASC, 2-col non-unique, and
+            // 2-col WITH IGNORE NULL with partial Nulls are recorded in
+            // evidence/r-q54-excl-ddl-ix-cmd/ix-existing-nulls-uniq-multi-accdb and ix-existing-nulls-uniq-multi-mdb).
             NewIndex[] nullRefused =
             [
                 new("PK_C", ["C"], PrimaryKey: true, Unique: true),
                 new("IX_C_DIS", ["C"], PrimaryKey: false, DisallowNull: true),
-                new("IX_C_DESC", ["C"], PrimaryKey: false, Descending: [true]),
+                new("UX_C_DESC", ["C"], PrimaryKey: false, Unique: true, Descending: [true]),
             ];
             foreach (NewIndex idx in nullRefused)
             {
@@ -3500,6 +3504,414 @@ public sealed class SchemaWriterTests
         Assert.False(mdbTbl.Succeeded);
         Assert.Null(mdbTbl.Refused?.Error);
         Assert.Equal(mdbBefore, mdbSession.File.Snapshot());
+    }
+
+    private static uint ReadObjectLvPropStamp(byte[] image, string objectName, int parentId)
+    {
+        using var file = new MemoryDatabaseFile(image, D.PageSize);
+        var cache = new PageCache(file, file.Incarnation, D.PageSize, 64);
+        CatalogSnapshot catalog = CatalogBootstrap.Open(cache, D, file.PageCount, out _)!;
+        CatalogEntry entry = catalog.Entries.Single(e => e.Name == objectName && e.ParentId == parentId);
+        using RowView? resolved = RowResolver.Resolve(cache, D, entry.Root, out _);
+        RowView row = resolved!.Value;
+        ColumnDescriptor lvCol = catalog.ObjectTable.Columns.Single(c => c.Name == "LvProp");
+        RowEnvelope.TryOpen(row.Body, D, out RowEnvelope env, out _);
+        FieldRead lvRead = env.ReadField(lvCol, catalog.ObjectTable.KnownFixedEnd(env.ColumnCount, D));
+        return LongValuePlan.Inspect(row.Body[lvRead.Start..lvRead.End], out _)!.OpaqueWord;
+    }
+
+    private static (RowId Root, uint ParentId) ReadCatalogObjectRow(byte[] image, string name, short type)
+    {
+        using var file = new MemoryDatabaseFile(image, D.PageSize);
+        var cache = new PageCache(file, file.Incarnation, D.PageSize, 64);
+        CatalogSnapshot catalog = CatalogBootstrap.Open(cache, D, file.PageCount, out _)!;
+        CatalogEntry entry = catalog.Entries.Single(e => e.Name == name && e.Type == type);
+        return (entry.Root, (uint)entry.ParentId);
+    }
+
+    [Fact]
+    public void R_q56_prop_db_exclusive_accdb_matches_ace_byte_exact()
+    {
+        const string card = "r-q56-dao-ddl-props";
+        const string question = "prop-db-exclusive-accdb";
+        byte[] pg0 = Kept.ReadHandle(question, "pg0", card);
+        byte[] pg1 = Kept.ReadHandle(question, "pg1", card);
+        byte[] pg2 = Kept.ReadHandle(question, "pg2", card);
+        byte[] pg3 = Kept.ReadHandle(question, "pg3", card);
+        byte[] pg4 = Kept.ReadHandle(question, "pg4", card);
+        byte[] pg5 = Kept.ReadHandle(question, "pg5", card);
+
+        RowId msysDbRow = ReadCatalogObjectRow(pg0, "MSysDb", 2).Root;
+
+        using (var s1 = new Session(pg0, exclusive: true))
+        {
+            SchemaOutcome o = s1.Writer().MutateUserProperty(s1.Workspace, msysDbRow, "Database", PropertySectionKind.ObjectValues, "", "PBool", new("PBool", 0x00, NativeTypes.Boolean, [0xFF]), isAppend: true);
+            Assert.True(o.Succeeded, $"{o.Refused} {o.Accepted}");
+            s1.SyncExtent();
+            s1.Close();
+            Assert.Equal(pg1, s1.File.Snapshot());
+        }
+
+        using (var s2 = new Session(pg1, exclusive: true))
+        {
+            SchemaOutcome o1 = s2.Writer().MutateUserProperty(s2.Workspace, msysDbRow, "Database", PropertySectionKind.ObjectValues, "", "PLong", new("PLong", 0x00, NativeTypes.Long, BitConverter.GetBytes(42)), isAppend: true);
+            Assert.True(o1.Succeeded, $"{o1.Refused} {o1.Accepted}");
+            s2.SyncExtent();
+            SchemaOutcome o2 = s2.Writer().MutateUserProperty(s2.Workspace, msysDbRow, "Database", PropertySectionKind.ObjectValues, "", "PText", new("PText", 0x00, NativeTypes.Text, System.Text.Encoding.Unicode.GetBytes("hello-db")), isAppend: true);
+            Assert.True(o2.Succeeded, $"{o2.Refused} {o2.Accepted}");
+            s2.SyncExtent();
+            s2.Close();
+            Assert.Equal(pg2, s2.File.Snapshot());
+        }
+
+        using (var s3 = new Session(pg2, exclusive: true))
+        {
+            SchemaOutcome o = s3.Writer().MutateUserProperty(s3.Workspace, msysDbRow, "Database", PropertySectionKind.ObjectValues, "", "PLong", new("PLong", 0x00, NativeTypes.Long, BitConverter.GetBytes(99)), isAppend: false);
+            Assert.True(o.Succeeded, $"{o.Refused} {o.Accepted}");
+            s3.SyncExtent();
+            s3.Close();
+            Assert.Equal(pg3, s3.File.Snapshot());
+        }
+
+        using (var s4 = new Session(pg3, exclusive: true))
+        {
+            string longText = "long-db-value-" + new string('x', 300);
+            SchemaOutcome o = s4.Writer().MutateUserProperty(s4.Workspace, msysDbRow, "Database", PropertySectionKind.ObjectValues, "", "PText", new("PText", 0x00, NativeTypes.Text, System.Text.Encoding.Unicode.GetBytes(longText)), isAppend: false);
+            Assert.True(o.Succeeded, $"{o.Refused} {o.Accepted}");
+            s4.SyncExtent();
+            s4.Close();
+            Assert.Equal(pg4, s4.File.Snapshot());
+        }
+
+        using (var s5 = new Session(pg4, exclusive: true))
+        {
+            SchemaOutcome o = s5.Writer().MutateUserProperty(s5.Workspace, msysDbRow, "Database", PropertySectionKind.ObjectValues, "", "PBool", propertyValue: null, isAppend: false);
+            Assert.True(o.Succeeded, $"{o.Refused} {o.Accepted}");
+            s5.SyncExtent();
+            s5.Close();
+            Assert.Equal(pg5, s5.File.Snapshot());
+        }
+    }
+
+    [Fact]
+    public void R_q56_prop_tdef_exclusive_accdb_matches_ace_byte_exact()
+    {
+        const string card = "r-q56-dao-ddl-props";
+        const string question = "prop-tdef-exclusive-accdb";
+        byte[] pg0 = Kept.ReadHandle(question, "pg0", card);
+        byte[] pg1 = Kept.ReadHandle(question, "pg1", card);
+        byte[] pg2 = Kept.ReadHandle(question, "pg2", card);
+        byte[] pg3 = Kept.ReadHandle(question, "pg3", card);
+
+        RowId tpRow = ReadCatalogObjectRow(pg0, "TP", 1).Root;
+
+        // Also verify CreateDatabase-exclusive session property append from EmptyAccdb.
+        using (var sCreate = new Session(Fixture(), exclusive: true))
+        {
+            sCreate.Create(new("TP", [Long("ID"), Text("Name", 40)], SchemaRoute.Sql, [new("PK_TP", ["ID"], PrimaryKey: true)]), 1, 1);
+            RowId createdRow = ReadCatalogObjectRow(sCreate.File.Snapshot(), "TP", 1).Root;
+            SchemaOutcome o1 = sCreate.Writer().MutateUserProperty(sCreate.Workspace, createdRow, "TableDef 'TP'", PropertySectionKind.ObjectValues, "", "Description", new("Description", 0x00, NativeTypes.Text, System.Text.Encoding.Unicode.GetBytes("table TP")), isAppend: true);
+            SchemaOutcome o2 = sCreate.Writer().MutateUserProperty(sCreate.Workspace, createdRow, "TableDef 'TP'", PropertySectionKind.ObjectValues, "", "TLong", new("TLong", 0x00, NativeTypes.Long, BitConverter.GetBytes(-7)), isAppend: true);
+            SchemaOutcome o3 = sCreate.Writer().MutateUserProperty(sCreate.Workspace, createdRow, "TableDef 'TP'", PropertySectionKind.ObjectValues, "", "TText", new("TText", 0x00, NativeTypes.Text, System.Text.Encoding.Unicode.GetBytes("t-val")), isAppend: true);
+            Assert.True(o1.Succeeded && o2.Succeeded && o3.Succeeded);
+            sCreate.Close();
+            Assert.Equal(6, (int)sCreate.File.Snapshot()[0xE00]);
+        }
+
+        using (var s1 = new Session(pg0, exclusive: true))
+        {
+            SchemaOutcome o = s1.Writer().MutateUserProperty(s1.Workspace, tpRow, "TableDef 'TP'", PropertySectionKind.ObjectValues, "", "TLong", new("TLong", 0x00, NativeTypes.Long, BitConverter.GetBytes(77)), isAppend: false);
+            Assert.True(o.Succeeded, $"{o.Refused} {o.Accepted}");
+            s1.SyncExtent();
+            s1.Close();
+            Assert.Equal(pg1, s1.File.Snapshot());
+        }
+
+        using (var s2 = new Session(pg1, exclusive: true))
+        {
+            string longText = "long-tdef-value-" + new string('x', 204);
+            SchemaOutcome o = s2.Writer().MutateUserProperty(s2.Workspace, tpRow, "TableDef 'TP'", PropertySectionKind.ObjectValues, "", "TText", new("TText", 0x00, NativeTypes.Text, System.Text.Encoding.Unicode.GetBytes(longText)), isAppend: false);
+            Assert.True(o.Succeeded, $"{o.Refused} {o.Accepted}");
+            s2.SyncExtent();
+            s2.Close();
+            Assert.Equal(pg2, s2.File.Snapshot());
+        }
+
+        using (var s3 = new Session(pg2, exclusive: true))
+        {
+            SchemaOutcome d = s3.Writer().MutateUserProperty(s3.Workspace, tpRow, "TableDef 'TP'", PropertySectionKind.ObjectValues, "", "Description", propertyValue: null, isAppend: false);
+            Assert.True(d.Succeeded, $"{d.Refused} {d.Accepted}");
+            s3.SyncExtent();
+            SchemaOutcome a = s3.Writer().MutateUserProperty(s3.Workspace, tpRow, "TableDef 'TP'", PropertySectionKind.ObjectValues, "", "TExtra", new("TExtra", 0x00, NativeTypes.Long, BitConverter.GetBytes(123)), isAppend: true);
+            Assert.True(a.Succeeded, $"{a.Refused} {a.Accepted}");
+            s3.SyncExtent();
+            s3.Close();
+            Assert.Equal(pg3, s3.File.Snapshot());
+        }
+    }
+
+    [Fact]
+    public void R_q56_prop_db_chained_lvprop_accdb_matches_ace_byte_exact()
+    {
+        const string card = "r-q56-dao-ddl-props";
+        const string question = "prop-db-chained-lvprop-accdb";
+        byte[] pg0 = Kept.ReadHandle(question, "pg0", card);
+        byte[] pg1 = Kept.ReadHandle(question, "pg1", card);
+        byte[] pg2 = Kept.ReadHandle(question, "pg2", card);
+        byte[] pg3 = Kept.ReadHandle(question, "pg3", card);
+        byte[] pg4 = Kept.ReadHandle(question, "pg4", card);
+        byte[] pg5 = Kept.ReadHandle(question, "pg5", card);
+        byte[] pg6 = Kept.ReadHandle(question, "pg6", card);
+
+        (RowId msysDbRow, uint parentId) = ReadCatalogObjectRow(pg0, "MSysDb", 2);
+
+        using var s = new Session(pg0);
+
+        uint t1 = ReadObjectLvPropStamp(pg1, "MSysDb", (int)parentId);
+        SchemaOutcome o1 = s.Writer().MutateUserProperty(s.Workspace, msysDbRow, "Database", PropertySectionKind.ObjectValues, "", "PExtra", new("PExtra", 0x00, NativeTypes.Long, BitConverter.GetBytes(42)), isAppend: true, longValueTicks: t1);
+        Assert.True(o1.Succeeded, $"{o1.Refused} {o1.Accepted}");
+        s.SyncExtent();
+        Assert.Equal(pg1, s.File.Snapshot());
+
+        uint t2 = ReadObjectLvPropStamp(pg2, "MSysDb", (int)parentId);
+        SchemaOutcome o2 = s.Writer().MutateUserProperty(s.Workspace, msysDbRow, "Database", PropertySectionKind.ObjectValues, "", "PText", new("PText", 0x00, NativeTypes.Text, System.Text.Encoding.Unicode.GetBytes("a longer text value than before")), isAppend: false, longValueTicks: t2);
+        Assert.True(o2.Succeeded, $"{o2.Refused} {o2.Accepted}");
+        s.SyncExtent();
+        Assert.Equal(pg2, s.File.Snapshot());
+
+        uint t3 = ReadObjectLvPropStamp(pg3, "MSysDb", (int)parentId);
+        SchemaOutcome o3 = s.Writer().MutateUserProperty(s.Workspace, msysDbRow, "Database", PropertySectionKind.ObjectValues, "", "PMemo", new("PMemo", 0x00, NativeTypes.Memo, System.Text.Encoding.Unicode.GetBytes("short")), isAppend: false, longValueTicks: t3);
+        Assert.True(o3.Succeeded, $"{o3.Refused} {o3.Accepted}");
+        s.SyncExtent();
+        Assert.Equal(pg3, s.File.Snapshot());
+
+        uint t4 = ReadObjectLvPropStamp(pg4, "MSysDb", (int)parentId);
+        SchemaOutcome o4 = s.Writer().MutateUserProperty(s.Workspace, msysDbRow, "Database", PropertySectionKind.ObjectValues, "", "PText", propertyValue: null, isAppend: false, longValueTicks: t4);
+        Assert.True(o4.Succeeded, $"{o4.Refused} {o4.Accepted}");
+        s.SyncExtent();
+        Assert.Equal(pg4, s.File.Snapshot());
+
+        uint t5 = ReadObjectLvPropStamp(pg5, "MSysDb", (int)parentId);
+        SchemaOutcome o5 = s.Writer().MutateUserProperty(s.Workspace, msysDbRow, "Database", PropertySectionKind.ObjectValues, "", "PMemoUnicode", new("PMemoUnicode", 0x00, NativeTypes.Memo, System.Text.Encoding.Unicode.GetBytes("tiny")), isAppend: false, longValueTicks: t5);
+        Assert.True(o5.Succeeded, $"{o5.Refused} {o5.Accepted}");
+        s.SyncExtent();
+        Assert.Equal(pg5, s.File.Snapshot());
+
+        s.Close();
+        Assert.Equal(pg6, s.File.Snapshot());
+    }
+
+    [Fact]
+    public void R_q56_dao_idx_append_exclusive_accdb_matches_ace_byte_exact()
+    {
+        const string card = "r-q56-dao-ddl-props";
+        const string question = "dao-idx-append-exclusive-accdb";
+        byte[] pg5 = Kept.ReadHandle(question, "pg5", card);
+        byte[] pg7 = Kept.ReadHandle(question, "pg7", card);
+        byte[] pg8 = Kept.ReadHandle(question, "pg8", card);
+
+        byte[] decodedPage0 = HeaderMask.Decode(pg5.AsSpan(0, D.PageSize), D);
+        ulong creationDateBits = BitConverter.ToUInt64(decodedPage0.AsSpan(DatabaseHeaderEncoder.CreationDateOffset, 8));
+        byte[] createdBase = NewDatabaseSynthesizer.SynthesizeImage(
+            new NewDatabaseRequest(FileFormat.Ace2007, NewDatabaseRequest.GeneralLegacySort, NewDatabaseRequest.WesternCodePage, creationDateBits), D);
+
+        (ulong creE1, ulong updE1) = AceDates(pg5, "E1");
+        (ulong creP1, ulong updP1) = AceDates(pg5, "P1");
+
+        // CreateDatabase exclusive session: create E1, P1, insert 2 rows into P1, pause 1500ms, append 4 DAO indexes, Close.
+        using (var s1 = new Session(createdBase, exclusive: true))
+        {
+            s1.Create(new("E1", [Long("ID"), Long("K"), Text("S", 10)], SchemaRoute.Sql), creE1, creE1);
+            s1.Create(new("P1", [Long("ID"), Long("K"), Text("S", 10)], SchemaRoute.Sql), creP1, creP1);
+
+            TableDefinition p1Def = OpenTableDef(s1, "P1");
+            using (var sem = MutationSemantics.Compile("P1", p1Def, null, NoTestRules.Instance, D.IndexDescriptor))
+            {
+                foreach ((int id, int k, string str) in new[] { (1, 10, "a"), (2, 20, "b") })
+                {
+                    ulong ext = Math.Max(s1.Pages, s1.Cache.KnownExtentPages);
+                    var writer = new SameWidthWriter(new TableFootprints(s1.Cache, D, p1Def, ext));
+                    CompiledChange ins = writer.CompileInsert(sem,
+                        [new(NativeKind.Long) { Integer = id }, new(NativeKind.Long) { Integer = k }, new(NativeKind.Text) { Text = str }],
+                        null, s1.Workspace.OverlayOf(s1.Cache));
+                    using StatementScope stmt = s1.Workspace.BeginStatement();
+                    Assert.True(s1.Workspace.Accept(new AcceptedRowChange(sem, RowChangeKind.Insert, null, [], [], null, ins)).Accepted);
+                    Assert.Equal(MutationOpen.None, stmt.Complete().Open);
+                }
+            }
+            s1.SyncExtent();
+            s1.Now += TimeSpan.FromMilliseconds(1500);
+
+            s1.CreateIndex(new("E1", new("PK_E1", ["ID"], PrimaryKey: true), SchemaRoute.Dao), updE1);
+            s1.CreateIndex(new("E1", new("IX_E1_K", ["K"], PrimaryKey: false), SchemaRoute.Dao), updE1);
+            s1.CreateIndex(new("P1", new("PK_P1", ["ID"], PrimaryKey: true), SchemaRoute.Dao), updP1);
+            s1.CreateIndex(new("P1", new("UX_P1_K", ["K"], PrimaryKey: false, Unique: true), SchemaRoute.Dao), updP1);
+            s1.Close();
+            byte[] actualPg5 = s1.File.Snapshot();
+            Assert.Equal(pg5, actualPg5);
+        }
+
+        // Exclusive OpenDatabase(True, False) on populated P1: IX_P1_S + Close.
+        using (var s2 = new Session(pg5, exclusive: true))
+        {
+            (_, ulong updP1b) = AceDates(pg7, "P1");
+            s2.CreateIndex(new("P1", new("IX_P1_S", ["S"], PrimaryKey: false), SchemaRoute.Dao), updP1b);
+            s2.Close();
+            Assert.Equal(pg7, s2.File.Snapshot());
+        }
+
+        // Exclusive OpenDatabase(True, False) on empty E1: UX_E1_S + Close.
+        using (var s3 = new Session(pg7, exclusive: true))
+        {
+            (_, ulong updE1b) = AceDates(pg8, "E1");
+            s3.CreateIndex(new("E1", new("UX_E1_S", ["S"], PrimaryKey: false, Unique: true), SchemaRoute.Dao), updE1b);
+            s3.Close();
+            Assert.Equal(pg8, s3.File.Snapshot());
+        }
+    }
+
+    [Fact]
+    public void R_q56_rename_querydef_accdb_matches_ace_byte_exact()
+    {
+        const string card = "r-q56-dao-ddl-props";
+        const string question = "rename-qd-bytes-accdb";
+        byte[] pg1 = Kept.ReadHandle(question, "pg1", card);
+        byte[] pg2 = Kept.ReadHandle(question, "pg2", card);
+        byte[] pg4 = Kept.ReadHandle(question, "pg4", card);
+        byte[] pg5 = Kept.ReadHandle(question, "pg5", card);
+
+        using var s = new Session(pg1);
+
+        (_, ulong updLonger) = AceDates(pg2, "QBase2");
+        SchemaOutcome o1 = s.Writer().RenameQueryDef(s.Workspace, new("QBase", "QBase2", SchemaRoute.Dao), updLonger);
+        Assert.True(o1.Succeeded, $"{o1.Refused} {o1.Accepted}");
+        Assert.Equal(pg2, s.File.Snapshot());
+
+        (_, ulong updShorter) = AceDates(pg4, "Q2");
+        SchemaOutcome o2 = s.Writer().RenameQueryDef(s.Workspace, new("QBase2", "Q2", SchemaRoute.Dao), updShorter);
+        Assert.True(o2.Succeeded, $"{o2.Refused} {o2.Accepted}");
+        Assert.Equal(pg4, s.File.Snapshot());
+
+        s.Close();
+        Assert.Equal(pg5, s.File.Snapshot());
+
+        CatalogSnapshot cat = CatalogBootstrap.Open(s.Cache, D, s.Pages, out _, readProperties: true)!;
+        QueryCatalog qcat = QueryCatalog.Read(s.Cache, D, cat, s.Pages, out _)!;
+        RenderedSql nestedSql = QuerySql.Render(qcat.Queries.Single(q => q.Name == "QNest"));
+        Assert.Contains("QBase", nestedSql.Text!, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void R_q56_field_metadata_required_default_accdb_matches_ace_byte_exact()
+    {
+        const string card = "r-q56-dao-ddl-props";
+        const string question = "field-default-required-put-accdb";
+        byte[] pg1 = Kept.ReadHandle(question, "pg1", card);
+        byte[] pg2 = Kept.ReadHandle(question, "pg2", card);
+        byte[] pg3 = Kept.ReadHandle(question, "pg3", card);
+        byte[] pg4 = Kept.ReadHandle(question, "pg4", card);
+        byte[] pg5 = Kept.ReadHandle(question, "pg5", card);
+        byte[] pg6 = Kept.ReadHandle(question, "pg6", card);
+        byte[] pg8 = Kept.ReadHandle(question, "pg8", card);
+        byte[] pg9 = Kept.ReadHandle(question, "pg9", card);
+
+        using var s = new Session(pg1);
+
+        void ApplyAndAssert(string table, string col, FieldMetadataProperty prop, bool? req, string? def, byte[] expected, string step)
+        {
+            (_, ulong upd) = AceDates(expected, table);
+            SchemaOutcome o = s.Writer().SetFieldMetadata(s.Workspace, table, col, prop, req, def, upd);
+            Assert.True(o.Succeeded, $"{step}: {o.Refused} {o.Accepted}");
+            s.SyncExtent();
+            Assert.Equal(expected, s.File.Snapshot());
+        }
+
+        ApplyAndAssert("TE", "B", FieldMetadataProperty.Required, true, null, pg2, "pg2");
+        ApplyAndAssert("TE", "B", FieldMetadataProperty.Required, false, null, pg3, "pg3");
+        ApplyAndAssert("TE", "B", FieldMetadataProperty.DefaultValue, null, "42", pg4, "pg4");
+        ApplyAndAssert("TE", "B", FieldMetadataProperty.DefaultValue, null, "", pg5, "pg5");
+        ApplyAndAssert("TE", "S", FieldMetadataProperty.DefaultValue, null, "abc", pg6, "pg6");
+        ApplyAndAssert("TP", "B", FieldMetadataProperty.Required, true, null, pg8, "pg8");
+        ApplyAndAssert("TP", "B", FieldMetadataProperty.DefaultValue, null, "100", pg9, "pg9");
+
+        // Close release matches page 1 / page 0 counter obligation cleanly.
+        s.Close();
+        Assert.Equal(0x00, s.File.Snapshot()[0x1FC5]);
+        Assert.Equal(0xFC, s.File.Snapshot()[0x1FC6]);
+    }
+
+    [Fact]
+    public void R_q56_exclusive_chained_rename_qd_and_metadata_refusals_write_zero_bytes()
+    {
+        byte[] propPg0 = Kept.ReadHandle("prop-db-chained-lvprop-accdb", "pg0", "r-q56-dao-ddl-props");
+        RowId msysDbRow = ReadCatalogObjectRow(propPg0, "MSysDb", 2).Root;
+        using (var sExclChain = new Session(propPg0, exclusive: true))
+        {
+            byte[] before = sExclChain.File.Snapshot();
+            SchemaOutcome r = sExclChain.Writer().MutateUserProperty(sExclChain.Workspace, msysDbRow, "Database", PropertySectionKind.ObjectValues, "", "PExtra", new("PExtra", 0x01, NativeTypes.Long, BitConverter.GetBytes(1)), isAppend: true);
+            Assert.False(r.Succeeded);
+            Assert.False(r.PublishedAny);
+            Assert.Equal(before, sExclChain.File.Snapshot());
+        }
+
+        byte[] qdPg1 = Kept.ReadHandle("rename-qd-bytes-accdb", "pg1", "r-q56-dao-ddl-props");
+        using (var sQd = new Session(qdPg1))
+        {
+            byte[] before = sQd.File.Snapshot();
+            foreach (RenameQueryDefRequest req in new RenameQueryDefRequest[]
+            {
+                new("MissingQ", "Q2", SchemaRoute.Dao),
+                new("QBase", "QBase", SchemaRoute.Dao),
+                new("QBase", "qbase", SchemaRoute.Dao),
+                new("QBase", "QNest", SchemaRoute.Dao),
+                new("QBase", "T", SchemaRoute.Dao),
+                new("QBase", "Bad[Name", SchemaRoute.Dao),
+                new("QBase", "Q2", SchemaRoute.Sql),
+            })
+            {
+                SchemaOutcome r = sQd.Writer().RenameQueryDef(sQd.Workspace, req, 1);
+                Assert.False(r.Succeeded);
+                Assert.False(r.PublishedAny);
+            }
+            Assert.Null(sQd.Workspace.BeginTrans());
+            Assert.False(sQd.Writer().RenameQueryDef(sQd.Workspace, new("QBase", "Q2", SchemaRoute.Dao), 1).Succeeded);
+            Assert.Equal(MutationOpen.None, sQd.Workspace.Rollback().Open);
+            Assert.Equal(before, sQd.File.Snapshot());
+        }
+
+        byte[] fmPg1 = Kept.ReadHandle("field-default-required-put-accdb", "pg1", "r-q56-dao-ddl-props");
+        using (var sFmExcl = new Session(fmPg1, exclusive: true))
+        {
+            byte[] before = sFmExcl.File.Snapshot();
+            SchemaOutcome r = sFmExcl.Writer().SetFieldMetadata(sFmExcl.Workspace, "TE", "B", FieldMetadataProperty.Required, required: true);
+            Assert.False(r.Succeeded);
+            Assert.False(r.PublishedAny);
+            Assert.Equal(before, sFmExcl.File.Snapshot());
+        }
+        using (var sMissingClear = new Session(fmPg1))
+        {
+            byte[] before = sMissingClear.File.Snapshot();
+            SchemaOutcome rClear = sMissingClear.Writer().SetFieldMetadata(sMissingClear.Workspace, "TE", "B", FieldMetadataProperty.DefaultValue, defaultValue: "");
+            Assert.False(rClear.Succeeded);
+            Assert.False(rClear.PublishedAny);
+            RowId msysDbRowMissing = ReadCatalogObjectRow(before, "MSysDb", 2).Root;
+            SchemaOutcome rDel = sMissingClear.Writer().MutateUserProperty(sMissingClear.Workspace, msysDbRowMissing, "Database", PropertySectionKind.ObjectValues, "", "NoSuchProp", null, isAppend: false);
+            Assert.False(rDel.Succeeded);
+            Assert.False(rDel.PublishedAny);
+            Assert.Equal(before, sMissingClear.File.Snapshot());
+        }
+
+        using var mdbExcl = new Session(FixtureMdb(), exclusive: true);
+        mdbExcl.Create(new("T", [Long("ID"), Long("K")], SchemaRoute.Sql), 1, 1);
+        byte[] mdbBefore = mdbExcl.File.Snapshot();
+        SchemaOutcome idxExclMdb = mdbExcl.Writer().CreateIndex(mdbExcl.Workspace, new("T", new("IX_K", ["K"], PrimaryKey: false), SchemaRoute.Dao), 2);
+        Assert.False(idxExclMdb.Succeeded);
+        Assert.False(idxExclMdb.PublishedAny);
+        RowId mdbRow = ReadCatalogObjectRow(mdbBefore, "MSysDb", 2).Root;
+        SchemaOutcome propExclMdb = mdbExcl.Writer().MutateUserProperty(mdbExcl.Workspace, mdbRow, "Database", PropertySectionKind.ObjectValues, "", "P", new("P", 0x01, NativeTypes.Long, BitConverter.GetBytes(1)), isAppend: true);
+        Assert.False(propExclMdb.Succeeded);
+        Assert.False(propExclMdb.PublishedAny);
+        Assert.Equal(mdbBefore, mdbExcl.File.Snapshot());
     }
 }
 
