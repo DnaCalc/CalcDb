@@ -653,17 +653,14 @@ public sealed class Wave22IsamEditIdxTests
             var writer = new SchemaWriter(cache, D, catalog, image.PageCount, header.SortOrder);
 
             // r-def-cursor-dao/err-index-over-duplicates #8: CREATE UNIQUE INDEX UX_TN_dup -> 3022.
-            // Call #9 (ALTER TABLE H ADD CONSTRAINT PK_H PRIMARY KEY) has no per-call kept failure bytes in
-            // err-index-over-duplicates or err-fix-cursor-dao/err-index-over-duplicates-two-pass, so PRIMARY duplicate
-            // stays honestly refused by name (SchemaWriterTests.CreateIndex_populated_table_unrecorded_neighbours_refuse_without_writing).
+            // #9: ALTER TABLE H ADD CONSTRAINT PK_H PRIMARY KEY -> 3022 (pk-h-dup-3022-fresh-accdb / pk-h-dup-3022-after-uniq-accdb).
             SchemaOutcome ux = writer.CreateIndex(ws, new CreateIndexRequest("T", new NewIndex("UX_TN_dup", ["N"], PrimaryKey: false, Unique: true), SchemaRoute.Sql), dateUpdateBits: 0);
             Assert.False(ux.Succeeded);
             Assert.Equal(3022, ux.Refused?.Error);
 
             SchemaOutcome pk = writer.CreateIndex(ws, new CreateIndexRequest("H", new NewIndex("PK_H", ["A"], PrimaryKey: true, Unique: true), SchemaRoute.Sql), dateUpdateBits: 0);
             Assert.False(pk.Succeeded);
-            Assert.NotEqual(MutationOpen.None, pk.Accepted.Open);
-            Assert.Contains("duplicate", pk.Accepted.Detail, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(3022, pk.Refused?.Error);
         }
 
         // r-def-cursor-dao/create-main (T.IX_TS: 7 distinct non-Null + 1 Null -> 8),

@@ -176,6 +176,38 @@ public sealed class PercentPositionTests
         Assert.Equal(CursorFailure.NoCurrentRecord, dynaset.SetPercentPosition(50f));
     }
 
+    [Fact]
+    public void Multi_leaf_index_scales_get_and_set_by_leaf_page()
+    {
+        // R-CURSOR-1 CUR-POP (evidence/r-q55-cat-pct/pct-sparse-and-indexed, DL.IX_K, 3 leaf pages):
+        // 100 * (k + max(r - 1, 0) / l) / N_leaves; assignment lands at leaf k = floor(t), ordinal trunc((t - k) * l).
+        using TableCursor rs = Table(Pages, "DL");
+        Assert.Equal(IndexRefusal.None, rs.SetIndex("IX_K"));
+        Assert.Equal(1001, Id(rs));
+        Assert.Equal(0f, Percent(rs));
+
+        Assert.Equal(MoveOutcome.Moved, rs.Move(5));
+        Assert.Equal(5, Id(rs));
+        Assert.Equal(7.4074073f, Percent(rs));
+
+        foreach ((float assigned, float expectedPct, long expectedId) in new[]
+        {
+            (0f, 0f, 1001L),
+            (20f, 16.666666f, 10L),
+            (50f, 49.790794f, 137L),
+            (75f, 66.666664f, 1002L),
+            (100f, 66.666664f, 1002L),
+        })
+        {
+            Assert.Null(rs.SetPercentPosition(assigned));
+            Assert.Equal(expectedId, Id(rs));
+            Assert.Equal(expectedPct, Percent(rs));
+        }
+
+        Assert.Equal(CursorFailure.OutOfRange, rs.SetPercentPosition(-1f));
+        Assert.Equal(CursorFailure.OutOfRange, rs.SetPercentPosition(101f));
+    }
+
     private static ReadOnlyMemory<byte> Copy(PagePin pin)
     {
         using (pin)

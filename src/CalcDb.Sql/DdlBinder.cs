@@ -1717,6 +1717,9 @@ public static class DdlBinder
                     case DdlTypeKind.Guid:
                         addField = new NewField(addCol.Name, NewFieldType.Guid, Required: addRequired, DefaultValue: addCol.DefaultExpression);
                         break;
+                    case DdlTypeKind.YesNo:
+                        addField = new NewField(addCol.Name, NewFieldType.YesNo, Required: addRequired, DefaultValue: addCol.DefaultExpression);
+                        break;
                     case DdlTypeKind.Decimal:
                     {
                         if (route != SchemaRoute.Ado)
@@ -1966,10 +1969,44 @@ public static class DdlBinder
                 {
                     return typeErr;
                 }
-                NewFieldType targetType;
+                NewFieldType targetType = default;
                 int targetSize = 0;
                 switch (alterCol.DataType.Kind)
                 {
+                    case DdlTypeKind.Counter:
+                    {
+                        if (alterCol.Nullability != DdlNullability.Unspecified || alterCol.DefaultExpression is not null)
+                        {
+                            return BindOpen("NotModelled.DdlAlterTable", $"ALTER TABLE ALTER COLUMN '{existing.Name}' COUNTER with NULL/NOT NULL or DEFAULT is not recorded");
+                        }
+                        int seed = 1;
+                        int inc = 1;
+                        if (alterCol.DataType.Seed is int explicitSeed)
+                        {
+                            if (alterCol.DataType.Increment is not int explicitInc)
+                            {
+                                return BindOpen("NotModelled.DdlCounterSingleArg", $"single-argument COUNTER({explicitSeed}) in ALTER COLUMN '{existing.Name}' is not recorded");
+                            }
+                            long initial = (long)explicitSeed - explicitInc;
+                            if (initial is < int.MinValue or > int.MaxValue)
+                            {
+                                return BindOpen("NotModelled.DdlCounterOverflow", $"COUNTER({explicitSeed}, {explicitInc}) on ALTER COLUMN '{existing.Name}': seed - increment overflows signed 32-bit int");
+                            }
+                            seed = explicitSeed;
+                            inc = explicitInc;
+                        }
+                        boundPlan = new BoundDdl(
+                            stmt,
+                            BoundDdlKind.AlterModifyColumn,
+                            AlterModifyColumn: new AlterModifyColumnRequest(
+                                stmt.TableName,
+                                existing.Name,
+                                AlterColumnKind.ReseedCounter,
+                                Route: route,
+                                CounterSeed: seed,
+                                CounterIncrement: inc));
+                        return null;
+                    }
                     case DdlTypeKind.Long:
                         targetType = NewFieldType.Long;
                         break;
@@ -2410,6 +2447,7 @@ public static class DdlExecutor
         3022 => SqlMessages.DuplicateIndexValue,
         3058 => SqlMessages.NullInIndex,
         3125 => SqlMessages.InvalidObjectName(plan.CreateTable?.Name ?? plan.CreateIndex?.Index.Name ?? plan.AddCheckConstraint?.ConstraintName ?? plan.AddForeignKey?.ForeignKey.Name ?? ""),
+        3259 => SqlMessages.InvalidFieldDataType,
         3280 => SqlMessages.CannotDeleteIndexedField,
         3355 => FormatUnrecognizedDefaultMessage(plan),
         3372 => SqlMessages.NoSuchIndex(plan.DropIndex?.IndexName ?? "", plan.DropIndex?.Table ?? ""),

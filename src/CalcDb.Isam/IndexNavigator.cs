@@ -295,6 +295,158 @@ public sealed class IndexNavigator
         return null;
     }
 
+    /// <summary>
+    /// Locate a row's leaf ordinal (0-based in peer order), entry ordinal within that leaf,
+    /// entry count on that leaf, and total leaf page count (<c>N_leaves</c>).
+    /// </summary>
+    public bool TryGetLeafPosition(RowId row, IndexPosition? hint, out int leafOrdinal, out int entryOrdinal, out int leafEntryCount, out int leafCount)
+    {
+        leafOrdinal = 0;
+        entryOrdinal = 0;
+        leafEntryCount = 0;
+        leafCount = 0;
+        LastFailure = null;
+        IndexPosition? target = hint is { } h ? Revalidate(h) : Find(row);
+        if (target is not { } pos)
+        {
+            return false;
+        }
+        uint? first = LeftmostLeaf();
+        if (first is not uint leaf)
+        {
+            return false;
+        }
+        var seen = new VisitedSet<uint>(stackalloc uint[PeerWalkOnStack], PeerWalkBudget);
+        while (leaf != 0)
+        {
+            if (!seen.Add(leaf))
+            {
+                Fail($"index {Index.Number}: leaf peer cycle at page {leaf}", leaf);
+                return false;
+            }
+            if (Page(leaf) is not { } p)
+            {
+                return false;
+            }
+            if (leaf == pos.Leaf)
+            {
+                leafOrdinal = leafCount;
+                entryOrdinal = pos.Ordinal;
+                leafEntryCount = p.Count;
+            }
+            leafCount++;
+            leaf = p.NextPeer;
+        }
+        return leafEntryCount > 0;
+    }
+
+    /// <summary>Count the leaf pages in peer order from the leftmost leaf.</summary>
+    public bool TryGetLeafCount(out int leafCount)
+    {
+        leafCount = 0;
+        LastFailure = null;
+        uint? first = LeftmostLeaf();
+        if (first is not uint leaf)
+        {
+            return false;
+        }
+        var seen = new VisitedSet<uint>(stackalloc uint[PeerWalkOnStack], PeerWalkBudget);
+        while (leaf != 0)
+        {
+            if (!seen.Add(leaf))
+            {
+                Fail($"index {Index.Number}: leaf peer cycle at page {leaf}", leaf);
+                return false;
+            }
+            if (Page(leaf) is not { } p)
+            {
+                return false;
+            }
+            leafCount++;
+            leaf = p.NextPeer;
+        }
+        return leafCount > 0;
+    }
+
+    /// <summary>
+    /// Land on a leaf fraction <paramref name="leafPosition"/> in <c>[0, N_leaves)</c>
+    /// (R-CURSOR-1 CUR-POP, <c>evidence/r-q55-cat-pct/pct-sparse-and-indexed</c>:
+    /// leaf <c>k = floor(t)</c>, ordinal <c>trunc((t - k) * l)</c> on leaf <c>k</c>, skipping empty leaves if any).
+    /// </summary>
+    public IndexPosition? AtLeafFraction(double leafPosition)
+    {
+        LastFailure = null;
+        int k = Math.Max(0, (int)Math.Floor(leafPosition));
+        double frac = Math.Clamp(leafPosition - k, 0.0, 1.0);
+        uint? first = LeftmostLeaf();
+        if (first is not uint leaf)
+        {
+            return null;
+        }
+        var seen = new VisitedSet<uint>(stackalloc uint[PeerWalkOnStack], PeerWalkBudget);
+        int idx = 0;
+        IndexPage? lastNonEmptyPage = null;
+        uint lastNonEmptyLeaf = 0;
+        while (leaf != 0)
+        {
+            if (!seen.Add(leaf))
+            {
+                return Fail($"index {Index.Number}: leaf peer cycle at page {leaf}", leaf);
+            }
+            if (Page(leaf) is not { } p)
+            {
+                return null;
+            }
+            if (p.Count > 0)
+            {
+                lastNonEmptyPage = p;
+                lastNonEmptyLeaf = leaf;
+            }
+            if (idx == k)
+            {
+                if (p.Count > 0)
+                {
+                    int ord = Math.Clamp((int)Math.Truncate(frac * p.Count), 0, p.Count - 1);
+                    return At(leaf, ord, p);
+                }
+                return NextFrom(leaf, p) ?? (lastNonEmptyPage is not null ? At(lastNonEmptyLeaf, lastNonEmptyPage.Count - 1, lastNonEmptyPage) : null);
+            }
+            idx++;
+            leaf = p.NextPeer;
+        }
+        return lastNonEmptyPage is not null ? At(lastNonEmptyLeaf, lastNonEmptyPage.Count - 1, lastNonEmptyPage) : null;
+    }
+
+    private uint? LeftmostLeaf()
+    {
+        uint page = Index.RootPage;
+        var seen = new VisitedSet<uint>(stackalloc uint[DescentBudget]);
+        while (true)
+        {
+            if (!seen.Add(page))
+            {
+                Fail($"index {Index.Number}: descent revisits page {page} or exceeds {DescentBudget} pages", page);
+                return null;
+            }
+            if (Page(page) is not { } p)
+            {
+                return null;
+            }
+            if (p.IsLeaf)
+            {
+                return page;
+            }
+            uint? child = p.Count > 0 ? p.Entry(0).ChildPage : null;
+            child ??= p.TailChild != 0 ? p.TailChild : null;
+            if (child is not uint next || next == 0)
+            {
+                Fail($"index {Index.Number}: interior page {page} has no child to descend to", page);
+                return null;
+            }
+            page = next;
+        }
+    }
+
     private IndexPosition? NextFrom(uint leaf, IndexPage p)
     {
         var seen = new VisitedSet<uint>(stackalloc uint[PeerWalkOnStack], PeerWalkBudget);
