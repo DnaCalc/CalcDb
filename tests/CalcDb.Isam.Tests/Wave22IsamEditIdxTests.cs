@@ -634,4 +634,74 @@ public sealed class Wave22IsamEditIdxTests
             Assert.Equal(beforeSha, Convert.ToHexStringLower(SHA256.HashData(mdbFixture.Image.Snapshot())));
         }
     }
+
+    [Fact]
+    public void Text_null_unique_entry_counts_match_oracle_and_pk_duplicate_stays_refused_by_name()
+    {
+        const string defCursorDaoMain = "e6c0d23cc00a646991cc7c6cabd74305f2bc15ce8267745527e686ac13dd8dc0";
+        byte[] bytes = ArtifactStore.ForRepository(FindRepoRoot()).ReadAll(defCursorDaoMain);
+        (MemoryDatabaseFile image, PageCache cache, CatalogSnapshot catalog, DatabaseHeader header, IPublicationTarget target) =
+            CreateWritableHost(bytes);
+        using (image)
+        {
+            var ws = new TransactionCoordinator(new LockerId(1))
+            {
+                Publisher = target,
+                Scheduler = new CountingScheduler(),
+                Clock = static () => TimeSpan.Zero,
+            };
+            var writer = new SchemaWriter(cache, D, catalog, image.PageCount, header.SortOrder);
+
+            // r-def-cursor-dao/err-index-over-duplicates #8: CREATE UNIQUE INDEX UX_TN_dup -> 3022.
+            // Call #9 (ALTER TABLE H ADD CONSTRAINT PK_H PRIMARY KEY) has no per-call kept failure bytes in
+            // err-index-over-duplicates or err-fix-cursor-dao/err-index-over-duplicates-two-pass, so PRIMARY duplicate
+            // stays honestly refused by name (SchemaWriterTests.CreateIndex_populated_table_unrecorded_neighbours_refuse_without_writing).
+            SchemaOutcome ux = writer.CreateIndex(ws, new CreateIndexRequest("T", new NewIndex("UX_TN_dup", ["N"], PrimaryKey: false, Unique: true), SchemaRoute.Sql), dateUpdateBits: 0);
+            Assert.False(ux.Succeeded);
+            Assert.Equal(3022, ux.Refused?.Error);
+
+            SchemaOutcome pk = writer.CreateIndex(ws, new CreateIndexRequest("H", new NewIndex("PK_H", ["A"], PrimaryKey: true, Unique: true), SchemaRoute.Sql), dateUpdateBits: 0);
+            Assert.False(pk.Succeeded);
+            Assert.NotEqual(MutationOpen.None, pk.Accepted.Open);
+            Assert.Contains("duplicate", pk.Accepted.Detail, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // r-def-cursor-dao/create-main (T.IX_TS: 7 distinct non-Null + 1 Null -> 8),
+        // r-cursor-1b/create-main (F.IX_S: 'abc'/'ABC' fold -> 6 distinct non-Null + 1 Null -> 7),
+        // r-q3-sql/create-main (T9N.IX_T9N_K: 2 distinct non-Null + 5 Nulls -> 3):
+        // building a single-column ascending 0x0A Text index over Null keys via SchemaWriter sets UniqueEntryCount = seenKeys.Count.
+        void AssertBulkTextNullUniqueEntryCount(string sha, string tableName, string colName, string existingIndexName, uint expectedUniqueCount)
+        {
+            byte[] src = ArtifactStore.ForRepository(FindRepoRoot()).ReadAll(sha);
+            (MemoryDatabaseFile img, PageCache pc, CatalogSnapshot cat, DatabaseHeader hdr, IPublicationTarget pub) = CreateWritableHost(src);
+            using (img)
+            {
+                (TableDefinition td, _) = CompileTableEdit(img, pc, cat, hdr, tableName);
+                ColumnDescriptor col = td.Columns.Single(c => c.Name == colName);
+                PhysicalIndex existing = td.PhysicalIndexes.Single(p => p.Columns.Count == 1 && p.Columns[0].PhysicalNumber == col.PhysicalNumber && (p.Flags & 0x01) == 0);
+                Assert.Equal(expectedUniqueCount, existing.UniqueEntryCount);
+
+                var tx = new TransactionCoordinator(new LockerId(1)) { Publisher = pub, Scheduler = new CountingScheduler(), Clock = static () => TimeSpan.Zero };
+                var w = new SchemaWriter(pc, D, cat, img.PageCount, hdr.SortOrder);
+                string newIxName = existingIndexName + "_Verify";
+                SchemaOutcome created = w.CreateIndex(tx, new CreateIndexRequest(tableName, new NewIndex(newIxName, [colName], PrimaryKey: false), SchemaRoute.Sql), dateUpdateBits: 0);
+                Assert.True(created.Succeeded, created.Refused?.ToString() ?? created.Accepted.Detail);
+                tx.EndLazyBurst(pc);
+                if (tx.NeedsCloseCommit(pc))
+                {
+                    Assert.Equal(MutationOpen.None, tx.PublishCloseCommit(pc).Open);
+                }
+                CatalogSnapshot afterCat = CatalogBootstrap.Open(pc, D, img.PageCount, out _, readProperties: true)!;
+                (TableDefinition afterTd, _) = CompileTableEdit(img, pc, afterCat, hdr, tableName);
+                LogicalIndex newLogical = afterTd.LogicalIndexes.Single(l => l.Name == newIxName);
+                PhysicalIndex newPhysical = afterTd.PhysicalIndexes[newLogical.PhysicalNumber];
+                Assert.Equal(existing.EntryCount, newPhysical.EntryCount);
+                Assert.Equal(expectedUniqueCount, newPhysical.UniqueEntryCount);
+            }
+        }
+
+        AssertBulkTextNullUniqueEntryCount(defCursorDaoMain, "T", "S", "IX_TS", 8);
+        AssertBulkTextNullUniqueEntryCount("47f8fa36bfcd0df6185061dc39e47fd46cdac20f372942f9a8ff3a177a8bfbf6", "F", "S", "IX_S", 7);
+        AssertBulkTextNullUniqueEntryCount("f1d52fdbd7e5ea6db7b891d3a571671745b3c00a85f26b36df01a1cc5f7828c9", "T9N", "K", "IX_T9N_K", 3);
+    }
 }

@@ -119,6 +119,20 @@ public sealed class SubqueryAndGroupByExprTests
         Assert.Equal(3075, ordFail!.Number);
         Assert.Equal("Syntax error in query expression '(SELECT Count(*) FROM JB WHERE JB.b = GA.v'.", ordFail.Message);
 
+        // r-cat-1b/qd-create-invalid-sql #34 and r-fix-cat-txn/qd-create-invalid-sql-errors #52:
+        // unclosed '(' meeting ';' reports 3075 without '(missing operator)' and retains ';' in the quote.
+        using (BoundSelect? qUnclosed = BoundSelect.Prepare("SELECT ID FROM T WHERE (ID > 1;", db13, out SqlFailure? unclosedFail))
+        {
+            Assert.Null(qUnclosed);
+            Assert.NotNull(unclosedFail);
+            Assert.Equal(3075, unclosedFail!.Number);
+            Assert.Equal("Syntax error in query expression '(ID > 1;'.", unclosedFail.Message);
+        }
+        QueryDefinitionCompilation qdUnclosed = QueryDefinitionCompiler.Compile("SELECT ID FROM T WHERE (ID > 1;");
+        Assert.False(qdUnclosed.Succeeded);
+        Assert.Equal(3075, qdUnclosed.Failure!.Number);
+        Assert.Equal("Syntax error in query expression '(ID > 1;'.", qdUnclosed.Failure.Message);
+
         // Qualified outer reference (JA.g) to an unqualified GROUP BY key (g) resolves (r-sql-13b/sub-correlated-select-list #740).
         using (BoundSelect grpCorr = Prepare(db13, "SELECT g, (SELECT Count(*) FROM JB WHERE JB.h = JA.g) AS n FROM JA GROUP BY g"))
         using (SelectCursor cur = OpenSnapshot(db13, grpCorr))

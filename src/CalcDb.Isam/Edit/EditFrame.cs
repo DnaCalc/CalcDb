@@ -376,6 +376,10 @@ public sealed class EditFrame : IDisposable
         }
         _original = row;
         Mode = EditMode.Edit;
+        if (_workspace.Depth == 0 && _cursor is PopulationCursor pop && !pop.IsMdbFile && pop.Table.RowCount <= 500)
+        {
+            pop.EnsurePopulatedOnPendingEdit();
+        }
         return EditOutcome.Ok;
     }
 
@@ -514,6 +518,10 @@ public sealed class EditFrame : IDisposable
         }
         _original = null;
         Mode = EditMode.AddNew;
+        if (_workspace.Depth == 0 && _cursor is PopulationCursor pop && !pop.IsMdbFile && pop.Table.RowCount <= 500)
+        {
+            pop.EnsurePopulatedOnPendingEdit();
+        }
         return EditOutcome.Ok;
     }
 

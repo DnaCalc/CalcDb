@@ -10333,7 +10333,9 @@ public sealed class SchemaWriter
                     }
                     // evidence/r-q43-schema-lval-index/ix-lval-pk-rows-accdb, ix-lval-pk-rows-mdb, ix-lval-second-uq-rows-accdb;
                     // evidence/r-q51-codecs-props-compact/dec-desc-keys-accdb, dec-desc-keys-mdb, bin-desc-keys-accdb, bin-desc-keys-mdb;
-                    // evidence/r-q54-excl-ddl-ix-cmd/ix-existing-nulls-uniq-multi-accdb, ix-existing-nulls-uniq-multi-mdb:
+                    // evidence/r-q54-excl-ddl-ix-cmd/ix-existing-nulls-uniq-multi-accdb, ix-existing-nulls-uniq-multi-mdb;
+                    // evidence/r-def-cursor-dao/create-main (T.IX_TS unique=8), evidence/r-cursor-1b/create-main (F.IX_S unique=7),
+                    // evidence/r-q3-sql/create-main (T9N.IX_T9N_K unique=3 with 5 Nulls), evidence/r-q-fmt-sort/controls-accdb (T.IX_K):
                     bool recordedNull =
                         (keyCols.Length == 1 && (
                             (nullKeyRows == 0 && (
@@ -10342,7 +10344,8 @@ public sealed class SchemaWriter
                                 || (keyCols[0].TypeCode == NativeTypes.Memo && keySpecs[0].Ascending)
                                 || (!index.Unique && keyCols[0].TypeCode == NativeTypes.Numeric)))
                             || (!index.Unique && keyCols[0].TypeCode == NativeTypes.Binary)
-                            || (index.Unique && keyCols[0].TypeCode is NativeTypes.Long or NativeTypes.Text && keySpecs[0].Ascending)))
+                            || (keyCols[0].TypeCode == NativeTypes.Text && keySpecs[0].Ascending)
+                            || (index.Unique && keyCols[0].TypeCode == NativeTypes.Long && keySpecs[0].Ascending)))
                         || (keyCols.Length == 2
                             && keyCols.All(c => c.TypeCode is NativeTypes.Long or NativeTypes.Text));
                     if (!recordedNull)
