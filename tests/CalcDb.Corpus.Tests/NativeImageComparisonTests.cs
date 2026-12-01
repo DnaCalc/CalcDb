@@ -797,6 +797,45 @@ public sealed class NativeImageComparisonTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public void QueryRowsSignature_normalizes_where_attribute_0x08_lvextra_while_preserving_other_attributes()
+    {
+        RowId dummy = default;
+        var baseline = new List<QueryRow>
+        {
+            new(dummy, 1, 0x00, null, 0, 1, null, null, [0, 0, 0, 1]),
+            new(dummy, 1, 0x01, "Expr", null, 10, null, null, [0, 0, 0, 1]),
+            new(dummy, 1, 0x05, null, null, 20, "T", null, [0, 0, 0, 1]),
+            new(dummy, 1, 0x06, "ID", 0, 30, null, null, [0, 0, 0, 1]),
+            new(dummy, 1, 0x08, "ID = ?", null, 505, null, null, [0, 0, 0, 1]),
+            new(dummy, 1, 0xFF, null, null, 40, null, null, [0, 0, 0, 1]),
+        };
+        var volatileWhereLvExtra = new List<QueryRow>
+        {
+            new(dummy, 1, 0x00, null, 0, 1, null, null, [0, 0, 0, 1]),
+            new(dummy, 1, 0x01, "Expr", null, 10, null, null, [0, 0, 0, 1]),
+            new(dummy, 1, 0x05, null, null, 20, "T", null, [0, 0, 0, 1]),
+            new(dummy, 1, 0x06, "ID", 0, 30, null, null, [0, 0, 0, 1]),
+            new(dummy, 1, 0x08, "ID = ?", null, 718, null, null, [0, 0, 0, 1]),
+            new(dummy, 1, 0xFF, null, null, 40, null, null, [0, 0, 0, 1]),
+        };
+
+        Assert.Equal(
+            NativeImageComparison.QueryRowsSignature(baseline),
+            NativeImageComparison.QueryRowsSignature(volatileWhereLvExtra));
+
+        foreach (byte strictAttr in new byte[] { 0x00, 0x01, 0x05, 0x06, 0xFF })
+        {
+            var modified = new List<QueryRow>(baseline);
+            int idx = modified.FindIndex(r => r.Attribute == strictAttr);
+            QueryRow orig = modified[idx];
+            modified[idx] = orig with { LvExtra = (orig.LvExtra ?? 0) + 1 };
+            Assert.NotEqual(
+                NativeImageComparison.QueryRowsSignature(baseline),
+                NativeImageComparison.QueryRowsSignature(modified));
+        }
+    }
+
+    [Fact]
     public void Canonical_unnamed_primary_key_names_match_valid_shapes_only_and_CatQueries_compacts_equivalently()
     {
         Assert.True(NativeImageComparison.IsGeneratedUnnamedPrimaryKeyName("Index_01234567_89AB_CDEF"));

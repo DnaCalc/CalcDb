@@ -330,6 +330,97 @@ public sealed unsafe class Wave38ComDaoR58Tests : IDisposable
         Assert.Equal(FailureKind.NotImplemented, Fail(Method(eng, "OpenDatabase", jet3, false, true)).Kind);
     }
 
+    [Fact]
+    public void R_q59_ready_gate_com_table_rule_3320_draft_expression_3270_and_attached_expression_3191()
+    {
+        DBEngineObject eng = OpenEngine();
+
+        // 1. TableDef.ValidationRule = "[B] >" fails DAO 3320 from DAO.TableDef without IErrorInfo and writes 0 bytes
+        // on both ACCDB (128) and Jet 4 MDB (64) (evidence/r-q59-ready-gate/valrule-clear-and-field-edges-accdb #20,
+        // valrule-mdb-table-and-field #20).
+        foreach ((string ext, int version) in new[] { (".accdb", 128), (".mdb", 64) })
+        {
+            string path = TempPath(ext);
+            DatabaseObject dbFmt = Recover<DatabaseObject>(Ok(Method(eng, "CreateDatabase", path, ";LANGID=0x0409;CP=1252;COUNTRY=0", version)));
+            Ok(Method(dbFmt, "Execute", "CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY, B LONG)", 128));
+            Ok(Method(dbFmt, "Close"));
+
+            byte[] beforeBytes = File.ReadAllBytes(path);
+            DatabaseObject dbReopen = OpenDaoPath(path, readOnly: false);
+            TableDefObject td = Item(Recover<DispatchObject>(Ok(Get(dbReopen, "TableDefs"))), "T") as TableDefObject
+                ?? throw new InvalidOperationException("Expected TableDefObject");
+            CallResult fail3320 = Put(td, "ValidationRule", "[B] >");
+            AssertDaoError(fail3320, 3320, "DAO.TableDef", expectedIErrorInfo: false);
+            Assert.Equal("Syntax error (missing operator) in table-level validation expression.", fail3320.Failure!.Description);
+            Assert.Equal("jeterr40.chm", fail3320.Failure.HelpFile);
+            Assert.Equal(5003320, fail3320.Failure.HelpContext);
+
+            // Empty string clear delegates past FieldValidationRuleValidator (currently refused by master SchemaWriter);
+            // non-empty whitespace stays refused by FieldValidationRuleValidator.
+            CallResult clearAttempt = Put(td, "ValidationRule", "");
+            Assert.Equal(FailureKind.NotImplemented, Fail(clearAttempt).Kind);
+            Assert.Contains(
+                version == 128 ? "clearing TableDef.ValidationRule" : "TableDef.ValidationRule put:",
+                clearAttempt.Failure!.Description,
+                StringComparison.Ordinal);
+            Assert.Equal(FailureKind.NotImplemented, Fail(Put(td, "ValidationRule", "   ")).Kind);
+            Ok(Method(dbReopen, "Close"));
+            Assert.Equal(beforeBytes, File.ReadAllBytes(path));
+        }
+
+        // 2. Calculated Field Expression COM surface (evidence/r-q59-ready-gate/calc-field-expression-accdb #16-19, #65):
+        // - Draft NewFieldObject: Expression put/get succeeds, Properties("ResultType") fails DAO 3270 without IErrorInfo.
+        // - Appended TableDef DefinitionFieldObject & attached NewFieldObject: Expression put fails DAO 3191 without IErrorInfo.
+        string accdbPath = CopyFixture(Cat1EmptyAccdb, ".accdb");
+        DatabaseObject db = OpenDaoPath(accdbPath, readOnly: false);
+
+        DispatchObject draftTd = Recover<DispatchObject>(Ok(Method(db, "CreateTableDef", "CD")));
+        DispatchObject draftFields = Recover<DispatchObject>(Ok(Get(draftTd, "Fields")));
+        DispatchObject fc = Recover<DispatchObject>(Ok(Method(draftTd, "CreateField", "C", 10, 255)));
+
+        Assert.Equal(FailureKind.NotModelled, Fail(Get(fc, "Expression")).Kind);
+        Ok(Put(fc, "Expression", "[B] & '-' & [A]"));
+        Assert.Equal("[B] & '-' & [A]", TextValue(Ok(Get(fc, "Expression"))));
+
+        DispatchObject fcProps = Recover<DispatchObject>(Ok(Get(fc, "Properties")));
+        CallResult rtFail = Get(fcProps, "Item", "ResultType");
+        AssertDaoError(rtFail, 3270, "DAO.Properties", expectedIErrorInfo: false);
+        Assert.Equal("Property not found.", rtFail.Failure!.Description);
+        Assert.Equal("jeterr40.chm", rtFail.Failure.HelpFile);
+        Assert.Equal(5003270, rtFail.Failure.HelpContext);
+
+        // Non-BSTR Expression on draft Field refuses cleanly without touching state.
+        Assert.Equal(FailureKind.NotModelled, Fail(Put(fc, "Expression", 123)).Kind);
+        Assert.Equal("[B] & '-' & [A]", TextValue(Ok(Get(fc, "Expression"))));
+
+        // Appending a draft TableDef with a draft Expression stays cleanly refused until SchemaWriter adds Expression support.
+        Ok(Method(draftFields, "Append", fc));
+        DispatchObject tds = Recover<DispatchObject>(Ok(Get(db, "TableDefs")));
+        Assert.Equal(FailureKind.NotImplemented, Fail(Method(tds, "Append", draftTd)).Kind);
+
+        // Attached TableDef Field.Expression put fails DAO 3191 ("Cannot define field more than once.", DAO.Field, no IErrorInfo).
+        Ok(Method(db, "Execute", "CREATE TABLE Existing (ID LONG CONSTRAINT PK_Existing PRIMARY KEY, B TEXT(20))", 128));
+        Ok(Method(tds, "Refresh"));
+        DispatchObject existingTd = Item(tds, "Existing");
+        DispatchObject existingFields = Recover<DispatchObject>(Ok(Get(existingTd, "Fields")));
+        DispatchObject fb = Item(existingFields, "B");
+        CallResult attachedExprFail = Put(fb, "Expression", "[B] & ':' & [ID]");
+        AssertDaoError(attachedExprFail, 3191, "DAO.Field", expectedIErrorInfo: false);
+        Assert.Equal("Cannot define field more than once.", attachedExprFail.Failure!.Description);
+        Assert.Equal("jeterr40.chm", attachedExprFail.Failure.HelpFile);
+        Assert.Equal(5003191, attachedExprFail.Failure.HelpContext);
+        Assert.Equal(FailureKind.NotImplemented, Fail(Put(fb, "Expression", 123)).Kind);
+
+        // Attached NewFieldObject via TableDef.Fields.Append forwards Expression put to DefinitionFieldObject -> 3191.
+        DispatchObject fExtra = Recover<DispatchObject>(Ok(Method(existingTd, "CreateField", "Extra", 10, 20)));
+        Ok(Method(existingFields, "Append", fExtra));
+        CallResult attachedNewExprFail = Put(fExtra, "Expression", "[B] & ':' & [ID]");
+        AssertDaoError(attachedNewExprFail, 3191, "DAO.Field", expectedIErrorInfo: false);
+        Assert.Equal(FailureKind.NotImplemented, Fail(Put(fExtra, "Expression", 123)).Kind);
+
+        Ok(Method(db, "Close"));
+    }
+
     private DBEngineObject OpenEngine()
     {
         if (_eng is not null)
