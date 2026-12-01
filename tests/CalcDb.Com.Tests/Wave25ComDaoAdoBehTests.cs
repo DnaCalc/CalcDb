@@ -465,7 +465,7 @@ public sealed unsafe class Wave25ComDaoAdoBehTests : IDisposable
     {
         // Keeps Open items explicitly guarded against accidental regressions:
         // - r-q-ado-misc/schema-ids-no-restrictions OpenSchema(5) (undecided schema schema/rows)
-        // - r-dao-1-err-1/query-sql-rewrite QueryDefParameterOrder (unowned CalcDb.Sql)
+        // - r-dao-1-err-1/query-sql-rewrite QueryDefParameterOrder is resolved in CalcDb.Sql Wave 38.
         AdoConnectionObject cn = OpenAdo(WireBlankAccdb);
         AssertNotModelled(Method(cn, "OpenSchema", 5), "NotModelled.AdoOpenSchemaType");
 
@@ -476,7 +476,8 @@ public sealed unsafe class Wave25ComDaoAdoBehTests : IDisposable
         Ok(Method(qd, "Close"));
 
         QueryDefObject qOrd = Recover<QueryDefObject>(Ok(Method(db, "CreateQueryDef", "QOrd", "SELECT * FROM T")));
-        AssertNotModelled(Put(qOrd, "SQL", "PARAMETERS pT Text(10), pL Long; SELECT ID FROM T"), "NotModelled.QueryDefParameterOrder");
+        Ok(Put(qOrd, "SQL", "PARAMETERS pT Text(10), pL Long; SELECT ID FROM T"));
+        Ok(Get(qOrd, "SQL"));
         Ok(Method(qOrd, "Close"));
 
         DatabaseObject dbMk = OpenDao(Cat1bBaseAccdb, readOnly: false);
