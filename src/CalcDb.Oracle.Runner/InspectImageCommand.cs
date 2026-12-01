@@ -6,7 +6,7 @@ using CalcDb.Evidence;
 namespace CalcDb.Oracle.Runner;
 
 /// <summary>
-/// <c>inspect-image (--attempt ID --file NAME | --path FILE)</c>: runs II-15 §14 4-view standalone structural
+/// <c>inspect-image (--attempt ID --file NAME | --path FILE) [--strict-row-count]</c>: runs II-15 §14 4-view standalone structural
 /// verification (<see cref="NativeImageInspector.VerifyStandalone"/>) on an <c>.mdb</c> or <c>.accdb</c> file,
 /// reporting catalog/schema, row counts, B-tree index integrity, page allocation ownership, and header invariants.
 /// </summary>
@@ -44,7 +44,8 @@ internal static class InspectImageCommand
         }
 
         byte[] bytes = File.ReadAllBytes(path);
-        NativeImageReport report = NativeImageInspector.VerifyStandalone(bytes);
+        var inspectionOptions = new NativeImageInspectionOptions(RequireExactTableDefRowCount: options.Has("strict-row-count"));
+        NativeImageReport report = NativeImageInspector.VerifyStandalone(bytes, options: inspectionOptions);
         Console.Write(Render(report, label));
         return report.IsValid ? 0 : 1;
     }
@@ -62,6 +63,10 @@ internal static class InspectImageCommand
             sb.AppendLine(string.Create(
                 CultureInfo.InvariantCulture,
                 $"  table {table.Entry.Name}: rows={table.Rows.Count} cols={table.Definition.Columns.Count} indexes={table.Definition.LogicalIndexes.Count}"));
+        }
+        foreach (string note in report.Notes)
+        {
+            sb.AppendLine($"  [Note] {note}");
         }
         foreach (StructuralFinding f in report.Findings)
         {

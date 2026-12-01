@@ -22,6 +22,8 @@ internal static class CompareStops
     internal const string AceErrorStop = "(ace-error)";
     internal const string ValueDiffStop = "(value-diff)";
     internal const string FileDiffStop = "(file-diff)";
+    internal const string FileDiffNoOracleBytesStop = "(file-diff:no-oracle-bytes)";
+    internal const string FileDiffStructuralFaultStop = "(file-diff:structural-fault)";
     internal const string NoDetail = "(no detail)";
 
     private const string NotModelledPrefix = "NotModelled.";
@@ -352,7 +354,7 @@ internal static class CompareStops
         }
 
         List<InvokeStopProjection> invokes = ReadCaptureInvokesUntil(capturePath, parsed.ProgramPath, parsed.Kind == "call");
-        (string stop, string? detail) = ClassifyFromInvokes(parsed, invokes);
+        (string stop, string? detail) = ClassifyFromInvokes(parsed, invokes, entry.First);
         return new QuestionStop(entry.Folder, entry.CaseId, entry.Status, stop, attemptId, detail);
     }
 
@@ -361,7 +363,7 @@ internal static class CompareStops
     /// events at or before the first difference's program path, returning the stop name and the EXCEPINFO/IErrorInfo
     /// description (if any) that produced it.
     /// </summary>
-    internal static (string Stop, string? Detail) ClassifyFromInvokes(ParsedFirstDifference parsed, IReadOnlyList<InvokeStopProjection> invokes)
+    internal static (string Stop, string? Detail) ClassifyFromInvokes(ParsedFirstDifference parsed, IReadOnlyList<InvokeStopProjection> invokes, string? firstDifference = null)
     {
         InvokeStopProjection? atTarget = null;
         for (int i = 0; i < invokes.Count; i++)
@@ -391,11 +393,51 @@ internal static class CompareStops
         }
         if (parsed.Kind == "files")
         {
+            if (firstDifference is not null)
+            {
+                if (firstDifference.Contains("candidate-valid-standalone", StringComparison.Ordinal))
+                {
+                    return (FileDiffNoOracleBytesStop, "candidate-valid-standalone; oracle bytes not retained");
+                }
+                if (firstDifference.Contains("candidate-structural-fault:", StringComparison.Ordinal)
+                    || firstDifference.Contains("structural-fault:", StringComparison.Ordinal))
+                {
+                    return (FileDiffStructuralFaultStop, ExtractStructuralFaultDetail(firstDifference));
+                }
+            }
             return (FileDiffStop, null);
         }
 
         string kindLabel = string.IsNullOrEmpty(parsed.Kind) ? "unknown" : parsed.Kind;
         return ($"(unclassified:{kindLabel})", null);
+    }
+
+    private static string? ExtractStructuralFaultDetail(string firstDifference)
+    {
+        const string candidatePrefix = "candidate-structural-fault:";
+        const string pairPrefix = "structural-fault:";
+        int idx = firstDifference.IndexOf(candidatePrefix, StringComparison.Ordinal);
+        int prefixLen = candidatePrefix.Length;
+        if (idx < 0)
+        {
+            idx = firstDifference.IndexOf(pairPrefix, StringComparison.Ordinal);
+            prefixLen = pairPrefix.Length;
+        }
+        if (idx < 0)
+        {
+            return null;
+        }
+        string rest = firstDifference[(idx + prefixLen)..].TrimStart();
+        int semi = rest.IndexOf(';');
+        if (semi >= 0)
+        {
+            rest = rest[..semi];
+        }
+        else if (rest.EndsWith('"'))
+        {
+            rest = rest[..^1];
+        }
+        return rest.Length > 0 ? rest.Trim() : null;
     }
 
     /// <summary>

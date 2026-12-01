@@ -195,9 +195,16 @@ public sealed partial class PageCache
             }
             if (_gate is { } attempt)
             {
-                foreach (AttemptPage page in attempt.Pages.Where(p => p.OwnsOld))
+                foreach (AttemptPage page in attempt.Pages)
                 {
-                    Expect(page.Old);
+                    if (page.OwnsOld)
+                    {
+                        Expect(page.Old);
+                    }
+                    if (page.FinalImage is { } finalImage)
+                    {
+                        Expect(finalImage);
+                    }
                 }
             }
             foreach (ImageRecord record in _directory.Values)

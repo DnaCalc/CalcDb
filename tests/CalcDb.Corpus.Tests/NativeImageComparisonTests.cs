@@ -91,6 +91,9 @@ public sealed class NativeImageComparisonTests(ITestOutputHelper output)
 
         // Physical bytes and page placements differ, but 4-view structural verification matches.
         Assert.False(source.AsSpan().SequenceEqual(compacted.Image));
+        NativeImageReport strictCompacted = NativeImageInspector.VerifyStandalone(compacted.Image!, options: NativeImageInspectionOptions.Strict);
+        Assert.True(strictCompacted.IsValid, string.Join("; ", strictCompacted.Findings.Select(f => $"{f.Code}@{f.Path}: {f.Message}")));
+
         NativeImageVerdict verdict = NativeImageComparison.Compare(source, compacted.Image!);
         foreach (StructuralFinding f in verdict.Findings)
         {
@@ -487,10 +490,21 @@ public sealed class NativeImageComparisonTests(ITestOutputHelper output)
     [Fact]
     public void Failed_ddl_rollback_fixture_detects_stale_catalog_rowcount()
     {
-        // r-cplx-rebuild-rb-rich-mdb failed DDL mid-execution; VerifyStandalone flags ACE's stale MSysObjects/MSysACEs RowCount.
-        NativeImageReport report = NativeImageInspector.VerifyStandalone(Bytes("08fa09985711660d4c8492455bd5cb5ffadc96a062b5bf2ed41a7ca6c54d6fd7"));
-        Assert.False(report.IsValid);
-        Assert.Contains(report.Findings, f => f.View == StructuralView.CatalogAndSchema && f.Code == "SchemaRowCountMismatch");
+        // r-cplx-rebuild-rb-rich-mdb failed DDL mid-execution; VerifyStandalone flags ACE's stale MSysObjects/MSysACEs
+        // RowCount when RequireExactTableDefRowCount is true, and records it as an informational note when false.
+        byte[] bytes = Bytes("08fa09985711660d4c8492455bd5cb5ffadc96a062b5bf2ed41a7ca6c54d6fd7");
+
+        NativeImageReport relaxed = NativeImageInspector.VerifyStandalone(bytes);
+        Assert.True(relaxed.IsValid, string.Join("; ", relaxed.Findings.Select(f => $"{f.Code}@{f.Path}: {f.Message}")));
+        Assert.Contains(relaxed.Notes, n => n.Contains("SchemaRowCountMismatch", StringComparison.Ordinal));
+
+        NativeImageReport strict = NativeImageInspector.VerifyStandalone(bytes, options: NativeImageInspectionOptions.Strict);
+        Assert.False(strict.IsValid);
+        Assert.Contains(strict.Findings, f => f.View == StructuralView.CatalogAndSchema && f.Code == "SchemaRowCountMismatch");
+
+        // r-str-ado-act/create-ado3-accdb intermediate ACE capture with stale TableDef.RowCount passes relaxed inspection.
+        NativeImageReport ado3 = NativeImageInspector.VerifyStandalone(Bytes("64cd6881b60bf53773e28a4af30ef2063023c078713261ff8a23fc15bf50487a"));
+        Assert.True(ado3.IsValid, string.Join("; ", ado3.Findings.Select(f => $"{f.Code}@{f.Path}: {f.Message}")));
     }
 
     [Fact]
@@ -526,6 +540,12 @@ public sealed class NativeImageComparisonTests(ITestOutputHelper output)
             var store = new JobStore(dir);
             Assert.Equal(0, InspectImageCommand.Run(store, Options.Parse(["--path", goodPath])));
             Assert.Equal(1, InspectImageCommand.Run(store, Options.Parse(["--path", badPath])));
+
+            // --strict-row-count flags stale TableDef.RowCount on r-cplx-rebuild-rb-rich-mdb while default passes.
+            string stalePath = Path.Combine(dir, "stale-rowcount.mdb");
+            File.WriteAllBytes(stalePath, Bytes("08fa09985711660d4c8492455bd5cb5ffadc96a062b5bf2ed41a7ca6c54d6fd7"));
+            Assert.Equal(0, InspectImageCommand.Run(store, Options.Parse(["--path", stalePath])));
+            Assert.Equal(1, InspectImageCommand.Run(store, Options.Parse(["--path", stalePath, "--strict-row-count"])));
 
             // FileCompare --expected --actual --structural vs without --structural
             File.WriteAllBytes(Path.Combine(dir, "rebuilt.accdb"), rebuilt);
@@ -572,12 +592,242 @@ public sealed class NativeImageComparisonTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public void Structural_rule_ignores_kept_read_clock_normalization_and_CompareStops_maps_Unresolved()
+    public void Structural_rule_includes_kept_read_clock_normalization_and_CompareStops_maps_Unresolved()
     {
-        Assert.DoesNotContain(CallTraceComparison.StructuralRule.Normalizations, n => n.Name == CallTraceComparison.ClockNormalization);
+        Assert.Contains(CallTraceComparison.StructuralRule.Normalizations, n => n.Name == CallTraceComparison.ClockNormalization);
         Assert.Contains(CallTraceComparison.StructuralRule.Normalizations, n => n.Name == CallTraceComparison.StructuralNormalization);
         Assert.Equal("(unresolved)", CompareStops.UnresolvedStop);
     }
+
+    [Fact]
+    public void Calls_structural_rule_normalizes_HandleEvent_kept_reads_outside_clock_fields()
+    {
+        // Two native repeats created at different timestamps (FmtEmpty vs CatEmpty) plus a compacted output file:
+        // HandleEvent page-0 nativeRead differs only in ACE clock fields, and FilesEvent differs physically but matches structurally.
+        byte[] db1 = Bytes(FmtEmpty);
+        byte[] db2 = Bytes(CatEmpty);
+        CompactResult compacted = DatabaseCompactor.Compact(db2, new CompactRequest(FileFormat.Ace2007, CreationDateBits: BitConverter.DoubleToUInt64Bits(new DateTime(2026, 12, 1, 12, 0, 0, DateTimeKind.Utc).ToOADate())));
+        Assert.True(compacted.Succeeded);
+        byte[] compactedDb = compacted.Image!;
+
+        string sha1 = Convert.ToHexStringLower(SHA256.HashData(db1));
+        string compactedSha = Convert.ToHexStringLower(SHA256.HashData(compactedDb));
+        byte[] page0A = db1[..4096];
+        byte[] page0B = db2[..4096];
+        Assert.False(page0A.AsSpan().SequenceEqual(page0B));
+
+        Capture oracle = CaptureWithOutputAndKeptRead("oracle", "out.accdb", sha1, db1.Length, page0A);
+        Capture candidate = CaptureWithOutputAndKeptRead("cand", "out.accdb", compactedSha, compactedDb.Length, page0B);
+
+        ComparisonRecord verdict = CallTraceComparison.Compare(
+            "kept-read-structural-case",
+            "oracle.a1",
+            oracle,
+            "cand.a1",
+            candidate,
+            candidateModule: null,
+            CallTraceComparison.StructuralRule,
+            oracleFiles: sha => sha == sha1 ? db1 : null,
+            candidateFiles: sha => sha == compactedSha ? compactedDb : null);
+
+        Assert.Equal(ComparisonStatus.Matched, verdict.Status);
+        Assert.Contains(verdict.Notes, n => n.Contains(CallTraceComparison.ClockNormalization, StringComparison.Ordinal));
+        Assert.Contains(verdict.Notes, n => n.Contains(CallTraceComparison.StructuralNormalization, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Calls_structural_rule_verifies_candidate_standalone_when_oracle_bytes_not_retained_and_CompareStops_classifies()
+    {
+        byte[] cleanCandidate = Bytes(ChangedA2);
+        string oracleSha = new string('a', 64);
+        string cleanSha = Convert.ToHexStringLower(SHA256.HashData(cleanCandidate));
+
+        Capture oracleCapture = CaptureWithOutput("oracle", "out.accdb", oracleSha, cleanCandidate.Length + 4096);
+        Capture cleanCandCapture = CaptureWithOutput("cand", "out.accdb", cleanSha, cleanCandidate.Length);
+
+        ComparisonRecord cleanRecord = CallTraceComparison.Compare(
+            "no-oracle-clean",
+            "oracle.a1",
+            oracleCapture,
+            "cand.a1",
+            cleanCandCapture,
+            candidateModule: null,
+            CallTraceComparison.StructuralRule,
+            oracleFiles: _ => null,
+            candidateFiles: sha => sha == cleanSha ? cleanCandidate : null);
+
+        // Must NEVER fake Matched when oracle bytes were not retained.
+        Assert.Equal(ComparisonStatus.Mismatched, cleanRecord.Status);
+        Assert.Equal("files", cleanRecord.FirstDifference?.Kind);
+        Assert.Contains("candidate-valid-standalone; oracle bytes not retained", cleanRecord.FirstDifference?.Actual, StringComparison.Ordinal);
+        Assert.Contains(cleanRecord.Notes, n => n.Contains("candidate-valid-standalone; oracle bytes not retained", StringComparison.Ordinal));
+
+        CompareSet.Entry cleanEntry = CompareSet.FromComparison("f-test", cleanRecord, oracleCapture);
+        (string cleanStop, string? cleanDetail) = CompareStops.ClassifyFromInvokes(
+            CompareStops.ParseFirstDifference(cleanEntry.First), [], cleanEntry.First);
+        Assert.Equal(CompareStops.FileDiffNoOracleBytesStop, cleanStop);
+        Assert.Equal("candidate-valid-standalone; oracle bytes not retained", cleanDetail);
+
+        // Damaged candidate with missing oracle bytes must surface structural fault and classify as (file-diff:structural-fault).
+        byte[] damagedCandidate = (byte[])cleanCandidate.Clone();
+        damagedCandidate[DatabaseHeaderEncoder.FormatStringOffset] = (byte)'X';
+        string damagedSha = Convert.ToHexStringLower(SHA256.HashData(damagedCandidate));
+        Capture damagedCandCapture = CaptureWithOutput("cand-bad", "out.accdb", damagedSha, damagedCandidate.Length);
+
+        ComparisonRecord damagedRecord = CallTraceComparison.Compare(
+            "no-oracle-damaged",
+            "oracle.a1",
+            oracleCapture,
+            "cand-bad.a1",
+            damagedCandCapture,
+            candidateModule: null,
+            CallTraceComparison.StructuralRule,
+            oracleFiles: _ => null,
+            candidateFiles: sha => sha == damagedSha ? damagedCandidate : null);
+
+        Assert.Equal(ComparisonStatus.Mismatched, damagedRecord.Status);
+        Assert.Equal("files", damagedRecord.FirstDifference?.Kind);
+        Assert.Contains("OpaqueHeaderSignatureMismatch", damagedRecord.FirstDifference?.Actual, StringComparison.Ordinal);
+        Assert.Contains(damagedRecord.Notes, n => n.Contains("OpaqueHeaderSignatureMismatch", StringComparison.Ordinal));
+
+        CompareSet.Entry damagedEntry = CompareSet.FromComparison("f-test", damagedRecord, oracleCapture);
+        (string damagedStop, string? damagedDetail) = CompareStops.ClassifyFromInvokes(
+            CompareStops.ParseFirstDifference(damagedEntry.First), [], damagedEntry.First);
+        Assert.Equal(CompareStops.FileDiffStructuralFaultStop, damagedStop);
+        Assert.Contains("OpaqueHeaderSignatureMismatch", damagedDetail, StringComparison.Ordinal);
+
+        // Two-sided structural fault also classifies as (file-diff:structural-fault).
+        ComparisonRecord pairFaultRecord = CallTraceComparison.Compare(
+            "pair-fault",
+            "oracle.a1",
+            CaptureWithOutput("oracle", "out.accdb", cleanSha, cleanCandidate.Length),
+            "cand-bad.a1",
+            damagedCandCapture,
+            candidateModule: null,
+            CallTraceComparison.StructuralRule,
+            oracleFiles: sha => sha == cleanSha ? cleanCandidate : null,
+            candidateFiles: sha => sha == damagedSha ? damagedCandidate : null);
+
+        CompareSet.Entry pairFaultEntry = CompareSet.FromComparison("f-test", pairFaultRecord, oracleCapture);
+        (string pairStop, string? pairDetail) = CompareStops.ClassifyFromInvokes(
+            CompareStops.ParseFirstDifference(pairFaultEntry.First), [], pairFaultEntry.First);
+        Assert.Equal(CompareStops.FileDiffStructuralFaultStop, pairStop);
+        Assert.Contains("OpaqueHeaderSignatureMismatch", pairDetail, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Runner_auto_keeps_candidate_files_and_detects_pruned_outputs_for_structural_rule()
+    {
+        Assert.False(Oracle.Runner.Program.ShouldKeepCandidateFiles(Options.Parse([]), CallTraceComparison.Rule));
+        Assert.True(Oracle.Runner.Program.ShouldKeepCandidateFiles(Options.Parse(["--keep-candidate-files"]), CallTraceComparison.Rule));
+        Assert.True(Oracle.Runner.Program.ShouldKeepCandidateFiles(Options.Parse([]), CallTraceComparison.StructuralRule));
+
+        string dir = Path.Combine(Path.GetTempPath(), "calcdb-prune-check-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var store = new JobStore(dir);
+            var retained = new ArtifactStore(Path.Combine(dir, "retained"), Path.Combine(dir, "cas"));
+            string attemptId = "test.a1";
+            string attemptDir = store.AttemptDirectory(attemptId);
+            string artifactRel = "artifacts/output_out.accdb";
+            string artifactPath = Path.Combine(attemptDir, artifactRel);
+            Directory.CreateDirectory(Path.GetDirectoryName(artifactPath)!);
+            File.WriteAllBytes(artifactPath, [1, 2, 3, 4]);
+            string sha = Hashing.Sha256File(artifactPath);
+
+            var manifest = new CaptureManifest
+            {
+                AttemptId = attemptId,
+                Token = "test",
+                QuestionKey = "qk1-test",
+                WorkerGeneration = 1,
+                Execution = Execution.ReturnedSuccess,
+                Capture = "Complete",
+                Problems = [],
+                Artifacts = [new ArtifactRef("output:out.accdb", "output-file", artifactRel, 4, sha)],
+                Owner = new OwnerReport { Ownership = "test" },
+                SealedUtc = DateTimeOffset.UtcNow,
+            };
+
+            Assert.False(Oracle.Runner.Program.NeedsRerunBecausePruned(store, retained, manifest));
+            File.Delete(artifactPath);
+            Assert.True(Oracle.Runner.Program.NeedsRerunBecausePruned(store, retained, manifest));
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    private static Capture CaptureWithOutputAndKeptRead(string dir, string relPath, string sha256, long length, byte[] page0Bytes) => new()
+    {
+        AttemptId = dir + ".a1",
+        WorkerGeneration = 1,
+        QuestionKey = "qk1-structural-read-test",
+        Environment = ((EnvironmentReceipt)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(EnvironmentReceipt)))
+            with { AttemptDirectory = @"C:\runs\" + dir },
+        Events =
+        [
+            new InvokeEvent { Seq = 1, ProgramPath = "0", Target = "eng", Member = "OpenDatabase", Flags = 1, Args = [], InvokeHresult = "0x00000000" },
+            new FilesEvent
+            {
+                Seq = 2,
+                ProgramPath = "1",
+                Label = "after-close",
+                Files =
+                [
+                    new FileObservation
+                    {
+                        RelativePath = relPath,
+                        Length = length,
+                        Sha256 = sha256,
+                        ArtifactRole = "output:" + relPath,
+                    },
+                ],
+            },
+            new HandleEvent
+            {
+                Seq = 3,
+                ProgramPath = "2",
+                Op = "open",
+                Handle = "pg",
+                RelativePath = relPath,
+                Success = true,
+                AtUtc = DateTimeOffset.UtcNow,
+            },
+            new HandleEvent
+            {
+                Seq = 4,
+                ProgramPath = "3",
+                Op = "read",
+                Handle = "pg",
+                RelativePath = relPath,
+                Success = true,
+                AtUtc = DateTimeOffset.UtcNow,
+                Offset = 0,
+                BytesRead = page0Bytes.Length,
+                BytesSha256 = Convert.ToHexStringLower(SHA256.HashData(page0Bytes)),
+                Bytes = Convert.ToHexStringLower(page0Bytes),
+            },
+            new HandleEvent
+            {
+                Seq = 5,
+                ProgramPath = "4",
+                Op = "close",
+                Handle = "pg",
+                RelativePath = relPath,
+                Success = true,
+                AtUtc = DateTimeOffset.UtcNow,
+            },
+        ],
+        Artifacts =
+        [
+            new ArtifactRef("output:" + relPath, "output-file", relPath, length, sha256),
+        ],
+        Execution = "ReturnedSuccess",
+        CaptureErrors = [],
+    };
 
     private static Capture CaptureWithOutput(string dir, string relPath, string sha256, long length, string hresult = "0x00000000") => new()
     {

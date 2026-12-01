@@ -46,6 +46,14 @@ public sealed record InspectedTable(
     IReadOnlyList<InspectedRow> Rows,
     bool IsSystemTable);
 
+/// <summary>Options controlling standalone 4-view verification (<see cref="NativeImageInspector.VerifyStandalone"/>).</summary>
+public sealed record NativeImageInspectionOptions(bool RequireExactTableDefRowCount = false)
+{
+    public static NativeImageInspectionOptions Default { get; } = new();
+
+    public static NativeImageInspectionOptions Strict { get; } = new(RequireExactTableDefRowCount: true);
+}
+
 /// <summary>The complete 4-view standalone verification result for a Jet 4 / ACE database image (II-15 §14).</summary>
 public sealed record NativeImageReport
 {
@@ -61,6 +69,7 @@ public sealed record NativeImageReport
     public IReadOnlyList<SavedQuery> Queries { get; init; } = [];
     public IReadOnlyList<Relationship> Relationships { get; init; } = [];
     public IReadOnlyList<StructuralFinding> Findings { get; init; } = [];
+    public IReadOnlyList<string> Notes { get; init; } = [];
 
     public IEnumerable<StructuralFinding> Faults => Findings.Where(f => f.Severity == StructuralSeverity.Fault);
 
@@ -93,11 +102,16 @@ public static class NativeImageInspector
         (0x002C, 0x05),
     ];
 
-    public static NativeImageReport VerifyStandalone(ReadOnlyMemory<byte> imageBytes, FormatDescriptor? descriptor = null)
+    public static NativeImageReport VerifyStandalone(
+        ReadOnlyMemory<byte> imageBytes,
+        FormatDescriptor? descriptor = null,
+        NativeImageInspectionOptions? options = null)
     {
         FormatDescriptor d = descriptor ?? FormatDescriptor.Jet4Family;
+        NativeImageInspectionOptions opts = options ?? NativeImageInspectionOptions.Default;
         ReadOnlySpan<byte> bytes = imageBytes.Span;
         var findings = new List<StructuralFinding>();
+        var notes = new List<string>();
         int pageCount = bytes.Length / d.PageSize;
 
         // View 4 (prefix): File extent and page-0 header / opaque signature invariants.
@@ -339,7 +353,7 @@ public static class NativeImageInspector
 
             // View 2: Scan & decode logical rows, verify overflow & LVAL locators.
             List<InspectedRow> decodedRows = VerifyTableRowsAndLongValues(
-                bytes, source, d, pageCount, table, entry.Name, tableDataOwned, lvalOwnedByCol, globalFreePages, pageOwnership, verifiedSlotPages, findings);
+                bytes, source, d, pageCount, table, entry.Name, tableDataOwned, lvalOwnedByCol, globalFreePages, pageOwnership, verifiedSlotPages, findings, opts, notes);
 
             // View 3: Verify every B-tree index on this table.
             VerifyTableIndexes(
@@ -373,6 +387,7 @@ public static class NativeImageInspector
             Queries = queries,
             Relationships = relationships,
             Findings = findings,
+            Notes = notes,
         };
     }
 
@@ -860,7 +875,9 @@ public static class NativeImageInspector
         HashSet<uint> globalFreePages,
         OwnershipTracker ownership,
         HashSet<uint> verifiedSlotPages,
-        List<StructuralFinding> findings)
+        List<StructuralFinding> findings,
+        NativeImageInspectionOptions options,
+        List<string> notes)
     {
         var decodedRows = new List<InspectedRow>();
 
@@ -988,13 +1005,20 @@ public static class NativeImageInspector
 
         if ((uint)decodedRows.Count != table.RowCount)
         {
-            findings.Add(new StructuralFinding(
-                StructuralView.CatalogAndSchema,
-                "SchemaRowCountMismatch",
-                $"table[{tableName}].RowCount",
-                $"TableDef declares RowCount={table.RowCount}, but scan yielded {decodedRows.Count} live rows.",
-                Expected: table.RowCount.ToString(CultureInfo.InvariantCulture),
-                Actual: decodedRows.Count.ToString(CultureInfo.InvariantCulture)));
+            if (options.RequireExactTableDefRowCount)
+            {
+                findings.Add(new StructuralFinding(
+                    StructuralView.CatalogAndSchema,
+                    "SchemaRowCountMismatch",
+                    $"table[{tableName}].RowCount",
+                    $"TableDef declares RowCount={table.RowCount}, but scan yielded {decodedRows.Count} live rows.",
+                    Expected: table.RowCount.ToString(CultureInfo.InvariantCulture),
+                    Actual: decodedRows.Count.ToString(CultureInfo.InvariantCulture)));
+            }
+            else
+            {
+                notes.Add($"SchemaRowCountMismatch (informational): table[{tableName}].RowCount={table.RowCount}, liveRows={decodedRows.Count}");
+            }
         }
 
         return decodedRows;

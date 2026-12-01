@@ -18,7 +18,7 @@ namespace CalcDb.Oracle.Runner;
 /// <item><c>show --attempt ID [--all-modules]</c> or <c>show --record FILE</c>: a compact view of a capture.</item>
 /// <item><c>inspect (--attempt ID --file NAME | --path FILE) [--table NAME] [--index-pages] [--data-pages] [--page N]</c>: the
 /// structure of a database file (<see cref="InspectCommand"/>).</item>
-/// <item><c>inspect-image (--attempt ID --file NAME | --path FILE)</c>: run II-15 §14 4-view standalone structural
+/// <item><c>inspect-image (--attempt ID --file NAME | --path FILE) [--strict-row-count]</c>: run II-15 §14 4-view standalone structural
 /// verification (<see cref="Corpus.NativeImageInspector.VerifyStandalone"/>) on an <c>.mdb</c>/<c>.accdb</c> file
 /// (<see cref="InspectImageCommand"/>).</item>
 /// <item><c>fixtures [--failed-only]</c>: every named fixture of <c>probes/fixtures.json</c> with the creating attempt
@@ -217,6 +217,10 @@ internal static partial class Program
             .LastOrDefault();
     }
 
+    /// <summary>Whether candidate working/output files should be kept after comparison (explicit opt-in or <c>calls.structural@1</c>).</summary>
+    internal static bool ShouldKeepCandidateFiles(Options options, Corpus.ComparisonRule rule) =>
+        options.Has("keep-candidate-files") || rule == Corpus.CallTraceComparison.StructuralRule;
+
     /// <summary>Resolve <c>--rule &lt;calls.trace|calls.structural&gt;</c> (defaulting to <see cref="Corpus.CallTraceComparison.Rule"/>).</summary>
     internal static Corpus.ComparisonRule ResolveComparisonRule(Options options) =>
         options.Get("rule") switch
@@ -389,7 +393,7 @@ internal static partial class Program
             failures.AddRange(capture.Events.OfType<HandleEvent>().Where(h => !h.Success).Select(h => $"{who}{h.Op}({h.Handle}):w32={h.Win32Error}"));
             failures.AddRange(capture.Events.OfType<SyncEvent>().Where(s => s.TimedOut).Select(s => $"{who}await({s.Name}):timeout"));
         }
-        bool pruneCandidate = compare && setup.Implementation is not null && !options.Has("keep-candidate-files");
+        bool pruneCandidate = compare && setup.Implementation is not null && !ShouldKeepCandidateFiles(options, rule);
         if (!manifest.IsComplete || !compare)
         {
             if (pruneCandidate)

@@ -84,9 +84,14 @@ public static class CallTraceComparison
         Normalizations =
         [
             .. Rule.Normalizations.Where(n => n.Name != ClockNormalization),
+            new(ClockNormalization,
+                "ACE writes its clock and SID keystream into kept page-aligned nativeRead observations (HandleEvent) even on otherwise identical reads (e.g. r-q15-ddl-open, r-q8-header-counter).",
+                "Under calls.structural@1, kept page-aligned nativeRead HandleEvent observations are still compared outside ACE's clock fields while FilesEvent database observations are judged by structural-file-image.",
+                "Non-page-aligned or non-clock kept-read byte differences still differ.",
+                ["II-15 §12", "II-15 §14"]),
             new(StructuralNormalization,
                 "Physical page numbers, slot offsets, allocation bitmaps, and row placement can legitimately differ between equivalent database writes (II-15 §14).",
-                "Database file observations (.accdb, .mdb) whose lengths or SHA-256 hashes differ are verified standalone and compared across all 4 structural views (catalog/schema, logical row multiset, B-tree index consistency, page allocation/opaque regions) when both files' bytes are available.",
+                "Database file observations (.accdb, .mdb) whose lengths or SHA-256 hashes differ are verified standalone and compared across all 4 structural views (catalog/schema, logical row multiset, B-tree index consistency, page allocation/opaque regions) when both files' bytes are available; when only candidate bytes are available, standalone 4-view verification still runs without faking Matched.",
                 "Any schema mismatch, logical row multiset mismatch, B-tree key/RID/link fault, allocation double-ownership/free-conflict, dangling LVAL/overflow locator, or header invariant violation still fails.",
                 ["II-15 §14", "RQ-PROD-04", "RQ-STORE-04"]),
         ],
@@ -192,7 +197,7 @@ public static class CallTraceComparison
             {
                 if (structural)
                 {
-                    if (CompareFileBytesStructural(expected, actual, i, expectedNodes[i], actualNodes[i], oracleFiles, candidateFiles, normalized))
+                    if (CompareFileBytesStructural(expected, actual, i, expectedNodes[i], actualNodes[i], oracleFiles, candidateFiles, blockFiles, normalized))
                     {
                         anyUnresolvedStructural = true;
                     }
@@ -202,7 +207,7 @@ public static class CallTraceComparison
                     CompareFileBytes(expected, actual, i, expectedNodes[i], actualNodes[i], oracleFiles, candidateFiles, blockFiles, normalized);
                 }
             }
-            else if (!structural && expected[i] is HandleEvent eh && actual[i] is HandleEvent ah)
+            else if (expected[i] is HandleEvent eh && actual[i] is HandleEvent ah)
             {
                 CompareKeptRead(expected, actual, i, eh, ah, expectedNodes[i], actualNodes[i], oracleFiles, candidateFiles, blockFiles, normalized);
             }
@@ -349,6 +354,7 @@ public static class CallTraceComparison
         JsonNode actual,
         Func<string, byte[]?>? oracleFiles,
         Func<string, byte[]?>? candidateFiles,
+        Dictionary<string, VerifiedFilePair> blockFiles,
         List<string> notes)
     {
         if (expected["files"] is not JsonArray e || actual["files"] is not JsonArray a)
@@ -397,6 +403,39 @@ public static class CallTraceComparison
             {
                 yb = ReconstructFromReads(actualEvents, eventIndex, relPath, yLength, ys, candidateFiles, otherFullFile: xb, out yOutcome);
             }
+            if (xb is null && yb is not null)
+            {
+                // Oracle bytes were not retained (or could not be reconstructed), so we cannot claim structural parity;
+                // still verify the candidate image standalone so structural faults are surfaced separately from missing oracle bytes.
+                string? detail = DescribeReconstructionFailure(xOutcome, ReadReconstructionOutcome.Reconstructed, bothMissing: false);
+                NativeImageReport standalone = NativeImageInspector.VerifyStandalone(yb);
+                x.Remove("pageHashes");
+                y.Remove("pageHashes");
+                if (xLength != yLength)
+                {
+                    x["length"] = "(structural-compare)";
+                    y["length"] = "(structural-compare)";
+                }
+                x["sha256"] = $"oracle bytes not retained; {xs}";
+                if (standalone.Findings.Count > 0)
+                {
+                    StructuralFinding ff = standalone.Faults.FirstOrDefault() ?? standalone.Findings[0];
+                    y["sha256"] = $"candidate-structural-fault: {ff.Code} at {ff.Path}: {ff.Message}; {ys}";
+                    notes.AddRange(standalone.Findings.Take(8).Select(f => $"{label}: candidate-standalone {f.View}/{f.Code} at {f.Path}: {f.Message}"));
+                }
+                else
+                {
+                    y["sha256"] = $"candidate-valid-standalone; oracle bytes not retained; {ys}";
+                    notes.Add(detail is null
+                        ? $"{label}: candidate-valid-standalone; oracle bytes not retained"
+                        : $"{label}: candidate-valid-standalone; oracle bytes not retained ({detail})");
+                    foreach (string n in standalone.Notes)
+                    {
+                        notes.Add($"{label}: candidate-standalone {n}");
+                    }
+                }
+                continue;
+            }
             if (xb is null || yb is null)
             {
                 bool bothMissing = xb is null && yb is null;
@@ -411,6 +450,7 @@ public static class CallTraceComparison
                 continue;
             }
 
+            blockFiles[relPath] = new VerifiedFilePair(xb, yb);
             NativeImageVerdict verdict = NativeImageComparison.Compare(xb, yb);
             x.Remove("pageHashes");
             y.Remove("pageHashes");
@@ -446,8 +486,8 @@ public static class CallTraceComparison
                 }
                 StructuralFinding? ff = verdict.FirstFinding;
                 string summary = ff is null ? verdict.Status.ToString() : $"{ff.Code} at {ff.Path}: {ff.Message}";
-                x["sha256"] = $"{xs}; {summary}{(ff?.Expected is not null ? $" ({ff.Expected})" : "")}";
-                y["sha256"] = $"{ys}; {summary}{(ff?.Actual is not null ? $" ({ff.Actual})" : "")}";
+                x["sha256"] = $"structural-fault: {summary}{(ff?.Expected is not null ? $" ({ff.Expected})" : "")}; {xs}";
+                y["sha256"] = $"structural-fault: {summary}{(ff?.Actual is not null ? $" ({ff.Actual})" : "")}; {ys}";
                 notes.AddRange(verdict.Findings.Take(8).Select(f => $"{label}: {f.View}/{f.Code} at {f.Path}: {f.Message}"));
             }
         }

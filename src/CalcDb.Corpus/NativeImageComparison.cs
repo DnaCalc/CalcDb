@@ -44,13 +44,14 @@ public static class NativeImageComparison
         ReadOnlyMemory<byte> candidateBytes,
         FormatDescriptor? descriptor = null,
         int maxFindings = 64,
-        RowDigest? digest = null)
+        RowDigest? digest = null,
+        NativeImageInspectionOptions? options = null)
     {
         FormatDescriptor d = descriptor ?? FormatDescriptor.Jet4Family;
         digest ??= Sha256Digest;
 
-        NativeImageReport oracle = NativeImageInspector.VerifyStandalone(oracleBytes, d);
-        NativeImageReport candidate = NativeImageInspector.VerifyStandalone(candidateBytes, d);
+        NativeImageReport oracle = NativeImageInspector.VerifyStandalone(oracleBytes, d, options);
+        NativeImageReport candidate = NativeImageInspector.VerifyStandalone(candidateBytes, d, options);
 
         var findings = new List<StructuralFinding>();
         bool truncated = false;
@@ -76,6 +77,14 @@ public static class NativeImageComparison
         }
 
         var notes = new List<string>();
+        foreach (string n in oracle.Notes)
+        {
+            notes.Add("oracle: " + n);
+        }
+        foreach (string n in candidate.Notes)
+        {
+            notes.Add("candidate: " + n);
+        }
         if (oracle.Profile is not null && candidate.Profile is not null)
         {
             CompareCatalogAndSchema(oracle, candidate, d, AddFinding);

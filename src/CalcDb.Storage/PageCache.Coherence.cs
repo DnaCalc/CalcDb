@@ -145,6 +145,8 @@ public sealed class PublicationAttempt : IDisposable
 
     internal List<AttemptPage> Pages { get; }
 
+    internal bool SpillBacked { get; set; }
+
     internal ManualResetEventSlim AdmissionReleased { get; } = new(false);
 
     /// <summary>The native program the write step compiled and ran, with its receipts (null before the write step).</summary>
@@ -225,6 +227,9 @@ internal sealed class AttemptPage(ulong pageNumber, bool needsBase)
     public int? ReadSlot { get; set; }
 
     public int? FinalSlot { get; set; }
+
+    /// <summary>A prepared final image owned by the attempt when capacity spills beyond the RAM frame count.</summary>
+    public ImageId? FinalImage { get; set; }
 }
 
 public sealed partial class PageCache
@@ -455,15 +460,36 @@ public sealed partial class PageCache
             _gate = attempt;
             overlay.Publishing = true;
         }
-        foreach (AttemptPage page in attempt.Pages.Where(p => p.NeedsBase))
+        int needsBaseCount = attempt.Pages.Count(p => p.NeedsBase);
+        if (_spill is null || needsBaseCount <= _slots.Length / 2)
         {
-            PinResult input = Pin(page.Old);
-            if (!input.Succeeded)
+            foreach (AttemptPage page in attempt.Pages.Where(p => p.NeedsBase))
             {
-                Abandon(attempt, $"The latest committed page {page.PageNumber} could not be read: {input.Failure} {input.Detail}");
-                return new PublicationStart(null, attempt.Failure);
+                PinResult input = Pin(page.Old);
+                if (!input.Succeeded)
+                {
+                    if (_spill is not null && input.Failure == PinFailureKind.NoFrame)
+                    {
+                        List<PagePin> pinnedSoFar = [];
+                        lock (_latch)
+                        {
+                            foreach (AttemptPage p in attempt.Pages)
+                            {
+                                if (p.Input is { } pin)
+                                {
+                                    pinnedSoFar.Add(pin);
+                                    p.Input = null;
+                                }
+                            }
+                        }
+                        pinnedSoFar.ForEach(p => p.Dispose());
+                        break;
+                    }
+                    Abandon(attempt, $"The latest committed page {page.PageNumber} could not be read: {input.Failure} {input.Detail}");
+                    return new PublicationStart(null, attempt.Failure);
+                }
+                page.Input = input.Pin;
             }
-            page.Input = input.Pin;
         }
         return new PublicationStart(attempt, null);
     }
@@ -515,41 +541,82 @@ public sealed partial class PageCache
             needed = attempt.Pages.Count + attempt.Pages.Count(p => p.ViewsNeedOld && !p.OwnsOld);
         }
         // Reserve preservation and final-image capacity before any freeze, so loaders cannot hold every frame while
-        // the writer waits for one (II-03 §4.2).
-        List<int> reserved = [];
-        for (int i = 0; i < needed; i++)
+        // the writer waits for one (II-03 §4.2). When a spill store is present and the unit exceeds RAM capacity,
+        // verify at least one working frame is obtainable and spill prepared/preserved images incrementally (II-03 §5.2).
+        bool spillBacked = false;
+        if (_spill is not null && needed > _slots.Length)
         {
-            if (ReserveWithPressure(out string? failure) is not { } slot)
+            spillBacked = true;
+        }
+        else
+        {
+            List<int> reserved = [];
+            for (int i = 0; i < needed; i++)
+            {
+                if (ReserveWithPressure(out string? failure) is not { } slot)
+                {
+                    lock (_latch)
+                    {
+                        reserved.ForEach(Unreserve);
+                    }
+                    if (_spill is not null && !IsHardReserveFailure(failure))
+                    {
+                        spillBacked = true;
+                        break;
+                    }
+                    Abandon(attempt, $"Preservation capacity could not be reserved: {failure}");
+                    return new PublicationOutcome(false, attempt.Failure);
+                }
+                reserved.Add(slot);
+            }
+            if (!spillBacked)
             {
                 lock (_latch)
                 {
-                    reserved.ForEach(Unreserve);
+                    int next = 0;
+                    foreach (AttemptPage page in attempt.Pages)
+                    {
+                        page.FinalSlot = reserved[next++];
+                        if (page.ViewsNeedOld && !page.OwnsOld)
+                        {
+                            page.ReadSlot = reserved[next++];
+                        }
+                    }
+                    attempt.Step = PublicationStep.Selected;
                 }
-                Abandon(attempt, $"Preservation capacity could not be reserved: {failure}");
+                return PublicationOutcome.Ok;
+            }
+        }
+
+        if (needed > 0)
+        {
+            if (ReserveWithPressure(out string? probeFailure) is not { } probeSlot)
+            {
+                Abandon(attempt, $"Preservation capacity could not be reserved: {probeFailure}");
                 return new PublicationOutcome(false, attempt.Failure);
             }
-            reserved.Add(slot);
+            lock (_latch)
+            {
+                Unreserve(probeSlot);
+            }
         }
         lock (_latch)
         {
-            int next = 0;
-            foreach (AttemptPage page in attempt.Pages)
-            {
-                page.FinalSlot = reserved[next++];
-                if (page.ViewsNeedOld && !page.OwnsOld)
-                {
-                    page.ReadSlot = reserved[next++];
-                }
-            }
+            attempt.SpillBacked = true;
             attempt.Step = PublicationStep.Selected;
         }
         return PublicationOutcome.Ok;
     }
 
-    /// <summary>Own a resident old image so eviction cannot take it as a reload promise (T-LOCK-23). Under the latch.</summary>
+    private static bool IsHardReserveFailure(string? failure) =>
+        failure is not null
+        && (failure.StartsWith("The session is closed", StringComparison.Ordinal)
+            || failure.StartsWith("A retained image could not be spilled", StringComparison.Ordinal));
+
+    /// <summary>Own a resident or spilled old image so eviction cannot take it as a reload promise (T-LOCK-23). Under the latch.</summary>
     private void TryOwnResident(AttemptPage page)
     {
-        if (_directory.TryGetValue(page.Old, out ImageRecord? record) && record.Ready is not null)
+        if (_directory.TryGetValue(page.Old, out ImageRecord? record) && (record.Ready is not null || record.Source == ImageSource.Spill))
         {
             record.Owners++;
             if (record.Source == ImageSource.Native)
@@ -569,12 +636,39 @@ public sealed partial class PageCache
         }
         foreach (AttemptPage page in attempt.Pages)
         {
-            // The final frame is reserved and exclusive; the overlay refuses edits while it publishes.
-            Span<byte> final = _slots[page.FinalSlot!.Value].Backing.Span;
-            if (page.Input is { } input)
+            int? dynamicSlot = null;
+            int slot;
+            if (page.FinalSlot is { } reservedSlot)
             {
-                input.Bytes.CopyTo(final);
-                input.Dispose();
+                slot = reservedSlot;
+            }
+            else
+            {
+                if (page.NeedsBase && page.Input is null)
+                {
+                    PinResult input = Pin(page.Old);
+                    if (!input.Succeeded)
+                    {
+                        Abandon(attempt, $"The latest committed page {page.PageNumber} could not be read: {input.Failure} {input.Detail}");
+                        return new PublicationOutcome(false, attempt.Failure);
+                    }
+                    page.Input = input.Pin;
+                }
+                if (ReserveWithPressure(out string? reserveFailure) is not { } allocated)
+                {
+                    Abandon(attempt, $"Preservation capacity could not be reserved: {reserveFailure}");
+                    return new PublicationOutcome(false, attempt.Failure);
+                }
+                slot = allocated;
+                dynamicSlot = allocated;
+            }
+
+            // The final frame is reserved and exclusive; the overlay refuses edits while it publishes.
+            Span<byte> final = _slots[slot].Backing.Span;
+            if (page.Input is { } inputPin)
+            {
+                inputPin.Bytes.CopyTo(final);
+                inputPin.Dispose();
                 page.Input = null;
             }
             else
@@ -595,9 +689,44 @@ public sealed partial class PageCache
                 bool check = rebased && seen is not null;
                 if (!ApplyDelta(page.PageNumber, final, delta, check ? (decoded, footprint) => footprint.Same(seen, decoded) : null))
                 {
+                    if (dynamicSlot is { } unbind)
+                    {
+                        lock (_latch)
+                        {
+                            Unreserve(unbind);
+                        }
+                    }
                     var conflict = new RebaseConflict(page.PageNumber, i, delta.Footprint);
                     Abandon(attempt, $"Rebase conflict on page {page.PageNumber}: delta {i} ({delta.GetType().Name}, footprint {delta.Footprint}) was accepted over bytes another publication changed.");
                     return new PublicationOutcome(false, attempt.Failure, conflict);
+                }
+            }
+
+            if (dynamicSlot is { } builtSlot)
+            {
+                lock (_latch)
+                {
+                    if (_closed)
+                    {
+                        Unreserve(builtSlot);
+                        Abandon(attempt, "The session is closed.");
+                        return new PublicationOutcome(false, attempt.Failure);
+                    }
+                    FrameSlot frame = _slots[builtSlot];
+                    _reserved--;
+                    var finalImage = new ImageId(page.Old.Page, ++_nextImageSerial);
+                    var record = new ImageRecord(finalImage)
+                    {
+                        Source = ImageSource.ResidentOnly,
+                        Owners = 1,
+                        Locker = attempt.Overlay.Locker.Value,
+                        Ready = new FrameHandle(builtSlot, frame.Generation),
+                    };
+                    _directory[finalImage] = record;
+                    frame.Record = record;
+                    SetFrameStateAndClass(frame, FrameState.Immutable, AdmissionClass.ReuseCandidate);
+                    frame.ReferenceBit = true;
+                    page.FinalImage = finalImage;
                 }
             }
         }
@@ -681,7 +810,7 @@ public sealed partial class PageCache
     /// <summary>One round of preservation reads; null on success, else the failure.</summary>
     private string? PreserveRound(PublicationAttempt attempt)
     {
-        List<(AttemptPage Page, LoadToken? Token, int Slot)> reads = [];
+        List<(AttemptPage Page, LoadToken? Token, int? Slot)> reads = [];
         lock (_latch)
         {
             foreach (AttemptPage page in attempt.Pages)
@@ -697,7 +826,7 @@ public sealed partial class PageCache
                 }
                 else if (page.ViewsNeedOld && !page.OwnsOld)
                 {
-                    reads.Add((page, null, page.ReadSlot!.Value));
+                    reads.Add((page, null, page.ReadSlot));
                     continue;
                 }
                 if (page.OwnsOld && page.ReadSlot is { } unused)
@@ -707,10 +836,22 @@ public sealed partial class PageCache
                 }
             }
         }
-        foreach ((AttemptPage page, LoadToken? token, int slot) in reads)
+        foreach ((AttemptPage page, LoadToken? token, int? initialSlot) in reads)
         {
+            int? slot = initialSlot;
+            bool dynamicSlot = false;
+            if (slot is null)
+            {
+                slot = ReserveWithPressure(out string? reserveFailure);
+                if (slot is null)
+                {
+                    return $"Preservation capacity could not be reserved: {reserveFailure}";
+                }
+                dynamicSlot = true;
+            }
             // The writer's admitted preservation read of its own frozen page: no overwrite has been submitted.
-            PageLoad load = _source.Load(page.Old, _slots[slot].Backing, CancellationToken.None);
+            PageLoad load = _source.Load(page.Old, _slots[slot.Value].Backing, CancellationToken.None);
+            LoadToken? wakeToken = token;
             lock (_latch)
             {
                 _preservationReads++;
@@ -729,17 +870,57 @@ public sealed partial class PageCache
                 }
                 else if (load.Succeeded)
                 {
-                    FrameSlot frame = _slots[slot];
-                    _reserved--;
-                    var record = new ImageRecord(page.Old) { Source = ImageSource.ResidentOnly, Owners = 1, Ready = new FrameHandle(slot, frame.Generation) };
-                    _directory[page.Old] = record;
-                    frame.Record = record;
-                    SetFrameStateAndClass(frame, FrameState.Immutable, AdmissionClass.ReuseCandidate);
-                    page.OwnsOld = true;
+                    if (_directory.TryGetValue(page.Old, out ImageRecord? existing) && existing.Ready is not null)
+                    {
+                        Unreserve(slot.Value);
+                        if (page.ViewsNeedOld && !page.OwnsOld)
+                        {
+                            TryOwnResident(page);
+                        }
+                    }
+                    else if (existing?.Loading is { Kind: LoadKind.Parked } parked)
+                    {
+                        _slots[slot.Value].Backing.CopyTo(_slots[parked.Frame.Slot].Backing);
+                        CompleteLoad(parked, load, retainedOnly: true);
+                        Unreserve(slot.Value);
+                        wakeToken = parked;
+                        if (page.ViewsNeedOld && !page.OwnsOld)
+                        {
+                            TryOwnResident(page);
+                        }
+                    }
+                    else
+                    {
+                        FrameSlot frame = _slots[slot.Value];
+                        _reserved--;
+                        ImageRecord record;
+                        if (existing is not null)
+                        {
+                            record = existing;
+                            if (record.Source == ImageSource.Native)
+                            {
+                                record.Source = ImageSource.ResidentOnly;
+                            }
+                            record.Owners++;
+                            record.Ready = new FrameHandle(slot.Value, frame.Generation);
+                        }
+                        else
+                        {
+                            record = new ImageRecord(page.Old) { Source = ImageSource.ResidentOnly, Owners = 1, Ready = new FrameHandle(slot.Value, frame.Generation) };
+                            _directory[page.Old] = record;
+                        }
+                        frame.Record = record;
+                        SetFrameStateAndClass(frame, FrameState.Immutable, AdmissionClass.ReuseCandidate);
+                        page.OwnsOld = true;
+                    }
                     page.ReadSlot = null;
                 }
+                else if (dynamicSlot)
+                {
+                    Unreserve(slot.Value);
+                }
             }
-            token?.Done.Set();
+            wakeToken?.Done.Set();
             if (!load.Succeeded)
             {
                 return $"The preservation read of page {page.PageNumber} failed: {load.Failure}";
@@ -819,7 +1000,25 @@ public sealed partial class PageCache
         for (int i = 0; i < attempt.Pages.Count; i++)
         {
             AttemptPage page = attempt.Pages[i];
-            ReadOnlyMemory<byte> image = _slots[page.FinalSlot!.Value].Backing;
+            ReadOnlyMemory<byte> image;
+            if (page.FinalSlot is { } finalSlot)
+            {
+                image = _slots[finalSlot].Backing;
+            }
+            else
+            {
+                PinResult pinned = Pin(page.FinalImage!.Value);
+                if (!pinned.Succeeded)
+                {
+                    return SettleStopped(attempt, null, $"The prepared image for page {page.PageNumber} could not be read: {pinned.Failure} {pinned.Detail}");
+                }
+                byte[] copy = new byte[PageSize];
+                using (PagePin pin = pinned.Pin!)
+                {
+                    pin.Bytes.CopyTo(copy);
+                }
+                image = copy;
+            }
             if (bracket is { } b && page.PageNumber == b.PageNumber)
             {
                 int beforeId = nextId++;
@@ -939,6 +1138,11 @@ public sealed partial class PageCache
                         Unreserve(final);
                         page.FinalSlot = null;
                     }
+                    if (page.FinalImage is { } finalId)
+                    {
+                        ReleaseOwner(finalId);
+                        page.FinalImage = null;
+                    }
                     entry.Publication = null;
                     TrimEntry(entry);
                 }
@@ -988,16 +1192,50 @@ public sealed partial class PageCache
                 {
                     entry.Versions.RemoveAt(entry.Versions.Count - 1);
                 }
-                int slot = page.FinalSlot!.Value;
-                FrameSlot frame = _slots[slot];
-                _reserved--;
                 var image = new ImageId(old.Page, ++_nextImageSerial);
-                var record = new ImageRecord(image) { Source = ImageSource.Native, Ready = new FrameHandle(slot, frame.Generation) };
-                _directory[image] = record;
-                frame.Record = record;
-                SetFrameStateAndClass(frame, FrameState.Immutable, AdmissionClass.ReuseCandidate);
-                frame.ReferenceBit = true;
-                page.FinalSlot = null;
+                if (page.FinalSlot is { } slot)
+                {
+                    FrameSlot frame = _slots[slot];
+                    _reserved--;
+                    var record = new ImageRecord(image) { Source = ImageSource.Native, Ready = new FrameHandle(slot, frame.Generation) };
+                    _directory[image] = record;
+                    frame.Record = record;
+                    SetFrameStateAndClass(frame, FrameState.Immutable, AdmissionClass.ReuseCandidate);
+                    frame.ReferenceBit = true;
+                    page.FinalSlot = null;
+                }
+                else if (page.FinalImage is { } finalId)
+                {
+                    if (_directory.TryGetValue(finalId, out ImageRecord? finalRecord)
+                        && finalRecord.Ready is { } ready
+                        && _slots[ready.Slot].Generation == ready.Generation
+                        && _slots[ready.Slot].Pins == 0
+                        && _slots[ready.Slot].IoReferences == 0
+                        && _slots[ready.Slot].Handoff == 0
+                        && finalRecord.Owners == 1
+                        && finalRecord.Loading is null)
+                    {
+                        FrameSlot frame = _slots[ready.Slot];
+                        if (finalRecord.Spill is { } locator)
+                        {
+                            _spill!.Release(locator);
+                            finalRecord.Spill = null;
+                        }
+                        finalRecord.Ready = null;
+                        finalRecord.Owners = 0;
+                        _directory.Remove(finalId);
+                        var record = new ImageRecord(image) { Source = ImageSource.Native, Ready = ready };
+                        _directory[image] = record;
+                        frame.Record = record;
+                        SetFrameStateAndClass(frame, FrameState.Immutable, AdmissionClass.ReuseCandidate);
+                        frame.ReferenceBit = true;
+                    }
+                    else
+                    {
+                        ReleaseOwner(finalId);
+                    }
+                    page.FinalImage = null;
+                }
                 if (entry.Versions is not null)
                 {
                     entry.Versions.Add(new PageVersion(serial, image));
@@ -1073,8 +1311,13 @@ public sealed partial class PageCache
                 if (page.OwnsOld)
                 {
                     ImageRecord record = _directory[page.Old];
-                    if (record.Source == ImageSource.ResidentOnly && record.Owners == 1)
+                    if (record.Ready is not null && record.Owners == 1)
                     {
+                        if (record.Spill is { } locator)
+                        {
+                            _spill!.Release(locator);
+                            record.Spill = null;
+                        }
                         record.Source = ImageSource.Native;
                     }
                     ReleaseOwner(page.Old);
@@ -1089,6 +1332,11 @@ public sealed partial class PageCache
                 {
                     Unreserve(final);
                     page.FinalSlot = null;
+                }
+                if (page.FinalImage is { } finalId)
+                {
+                    ReleaseOwner(finalId);
+                    page.FinalImage = null;
                 }
                 if (_directory.TryGetValue(page.Old, out ImageRecord? old) && old.Loading is { Kind: LoadKind.Parked } token)
                 {

@@ -66,7 +66,7 @@ internal static partial class Program
         {
             environmentOptions.Add("--rerun");
         }
-        if (options.Has("keep-candidate-files"))
+        if (ShouldKeepCandidateFiles(options, rule))
         {
             environmentOptions.Add("--keep-candidate-files");
         }

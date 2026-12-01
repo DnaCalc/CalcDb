@@ -449,6 +449,112 @@ public sealed class CoherenceTests
         Assert.Equal(0, c.LoadTokens);
     }
 
+    [Fact]
+    public void Preserved_commit_and_rollback_exceeding_512_pages_succeed_through_spill_on_256_frame_cache()
+    {
+        const int Frames = 256;
+        const int PageCount = 600;
+        var spill = new PositionedSpillStore(new MemoryFile(), PageSize);
+        var file = new ControlledFile(PageSize);
+        var cache = new PageCache(file, 1, PageSize, Frames, spill: spill);
+
+        ReadView before = cache.RegisterView().View!;
+        PrivateOverlay overlay = cache.CreateOverlay(A);
+
+        // Mix BytePatch (NeedsBase=true, > 256) and WholePage (NeedsBase=false) across 600 pages.
+        for (ulong p = 1; p <= PageCount; p++)
+        {
+            EditResult edited = p <= 400
+                ? overlay.Edit(p, new BytePatch(0, [(byte)(p & 0xFF), (byte)(p >> 8)]))
+                : overlay.Edit(p, new WholePage(Filled((byte)((p & 0x7F) | 0x80))));
+            Assert.True(edited.Succeeded, edited.Detail);
+        }
+
+        // Nested scope edit + rollback over > 512 pages must preserve outer private edits cleanly.
+        overlay.BeginScope();
+        for (ulong p = 1; p <= PageCount; p++)
+        {
+            Assert.True(overlay.Edit(p, new BytePatch(10, [0xDD])).Succeeded);
+        }
+        overlay.RollbackScope();
+        for (ulong p = 1; p <= PageCount; p++)
+        {
+            using PagePin check = overlay.Pin(p).Pin!;
+            if (p <= 400)
+            {
+                Assert.Equal((byte)(p & 0xFF), check.Bytes[0]);
+                Assert.Equal(ControlledFile.Marker(p), check.Bytes[10]);
+            }
+            else
+            {
+                Assert.Equal((byte)((p & 0x7F) | 0x80), check.Bytes[10]);
+            }
+        }
+
+        // Full publication preserving > 512 old pages for the registered ReadView must succeed and spill cleanly.
+        PublicationOutcome published = cache.Publish(overlay, file);
+        Assert.True(published.Succeeded, published.Failure);
+        Assert.True(cache.Counters.SpillWrites > 0);
+        Assert.Empty(overlay.ChangedPages);
+
+        // The registered ReadView still sees every original pre-commit page image across all 600 pages.
+        for (ulong p = 1; p <= PageCount; p++)
+        {
+            using PagePin oldPin = before.Pin(p).Pin!;
+            Assert.True(All(oldPin.Bytes, ControlledFile.Marker(p)), $"Old view mismatch at page {p}");
+        }
+
+        // A fresh ReadView sees every committed post-commit page image across all 600 pages.
+        ReadView after = cache.RegisterView().View!;
+        for (ulong p = 1; p <= PageCount; p++)
+        {
+            using PagePin newPin = after.Pin(p).Pin!;
+            if (p <= 400)
+            {
+                Assert.Equal((byte)(p & 0xFF), newPin.Bytes[0]);
+                Assert.Equal((byte)(p >> 8), newPin.Bytes[1]);
+                Assert.Equal(ControlledFile.Marker(p), newPin.Bytes[2]);
+            }
+            else
+            {
+                Assert.True(All(newPin.Bytes, (byte)((p & 0x7F) | 0x80)));
+            }
+        }
+
+        // Second > 512-page overlay: prepare, then abandon/rollback before native write; original committed state survives.
+        PrivateOverlay rollbackOverlay = cache.CreateOverlay(new LockerId(2));
+        for (ulong p = 1; p <= PageCount; p++)
+        {
+            Assert.True(rollbackOverlay.Edit(p, new BytePatch(5, [0x77])).Succeeded);
+        }
+        PublicationAttempt abandoned = cache.BeginPublication(rollbackOverlay).Attempt!;
+        using (abandoned)
+        {
+            Assert.True(abandoned.ClaimAdmission().Succeeded);
+            Assert.True(abandoned.SelectAndReserve().Succeeded);
+            Assert.True(abandoned.Prepare().Succeeded);
+            Conservation.Conserved(cache);
+        }
+        Assert.Equal(PublicationStep.Abandoned, abandoned.Step);
+        rollbackOverlay.Rollback();
+        Assert.Empty(rollbackOverlay.ChangedPages);
+
+        for (ulong p = 1; p <= PageCount; p++)
+        {
+            using PagePin pin = after.Pin(p).Pin!;
+            if (p <= 400)
+            {
+                Assert.Equal(ControlledFile.Marker(p), pin.Bytes[5]);
+            }
+        }
+
+        before.Dispose();
+        after.Dispose();
+        overlay.Dispose();
+        rollbackOverlay.Dispose();
+        Conservation.Settled(cache, spill);
+    }
+
     private static void AssertUnchanged(PageCache cache, ControlledFile file, PrivateOverlay overlay, ReadView view)
     {
         Assert.Equal(PhysicalState.Readable, cache.StateOf(17));
