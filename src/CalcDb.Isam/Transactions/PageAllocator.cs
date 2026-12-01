@@ -150,6 +150,27 @@ public sealed class PageAllocator
     }
 
     /// <summary>
+    /// Releases and consumes the lowest page in the session's reserved page-1 extent pool without allocating it
+    /// (<c>evidence/r-q59-ready-gate/create-accdb-properties-lvprop</c>: shared <c>Chain -> SingleRow</c> that reuses
+    /// a free-map LVAL page frees the leading reserved page bit in page 1).
+    /// </summary>
+    public uint? ReleaseFirstReservedPage()
+    {
+        if (_sessionReservedPages.Count == 0)
+        {
+            return null;
+        }
+        uint page = _sessionReservedPages[0];
+        _sessionReservedPages.RemoveAt(0);
+        _reservedBlockPages.Remove(page);
+        if (!_newlyReservedExtentPages.Remove(page))
+        {
+            _consumedReservedPages.Add(page);
+        }
+        return page;
+    }
+
+    /// <summary>
     /// Allocate the next contiguous page on page 1 and clear the remaining pages of its 4-byte (32-page) global-map
     /// extent block when a session's prior 32-page extent has been exhausted
     /// (<c>evidence/r-q54-excl-ddl-ix-cmd/second-32page-extent-accdb</c>,
@@ -327,8 +348,8 @@ public sealed class PageAllocator
     /// page 1 or an existing <c>0x05</c> bitmap page, or promotes page 1 to a <c>0x01</c> reference declaration and
     /// initializes a new <c>0x05</c> bitmap page when the inline window or current bitmap blocks are exhausted.
     /// </summary>
-    public bool TryAllocate(PrivateOverlay? seen, List<PageEdit> edits, out uint page, out string? failure) =>
-        TryAllocateCore(seen, allowMultiEdit: true, out _, edits, out page, out failure);
+    public bool TryAllocate(PrivateOverlay? seen, List<PageEdit> edits, out uint page, out string? failure, bool skipFirstFree = false) =>
+        TryAllocateCore(seen, allowMultiEdit: true, out _, edits, out page, out failure, skipFirstFree: skipFirstFree);
 
     private bool TryAllocateCore(
         PrivateOverlay? seen,
@@ -337,7 +358,8 @@ public sealed class PageAllocator
         List<PageEdit>? multiEdits,
         out uint page,
         out string? failure,
-        bool ignoreSessionReservedGuard = false)
+        bool ignoreSessionReservedGuard = false,
+        bool skipFirstFree = false)
     {
         singleEdit = default;
         page = 0;
@@ -360,6 +382,7 @@ public sealed class PageAllocator
         {
             return false;
         }
+        bool skippedFirst = false;
         if (decl!.IsInline)
         {
             int bitLimit = decl.InlineBitmap.Length * 8;
@@ -372,6 +395,11 @@ public sealed class PageAllocator
                 uint candidate = decl.InlineBase + (uint)bit;
                 if (_handedOut.Contains(candidate) || _reservedBlockPages.Contains(candidate))
                 {
+                    continue;
+                }
+                if (skipFirstFree && !skippedFirst)
+                {
+                    skippedFirst = true;
                     continue;
                 }
                 if (candidate > ExtentPages)
@@ -438,6 +466,11 @@ public sealed class PageAllocator
                     uint candidate = (uint)((block * perBitmap) + pageInBlock);
                     if (_handedOut.Contains(candidate) || _reservedBlockPages.Contains(candidate))
                     {
+                        continue;
+                    }
+                    if (skipFirstFree && !skippedFirst)
+                    {
+                        skippedFirst = true;
                         continue;
                     }
                     if (candidate > ExtentPages)

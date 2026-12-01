@@ -1324,6 +1324,13 @@ public static class DdlBinder
         {
             return Fail(BindOpen("NotModelled.DdlIndexShape", $"CREATE INDEX with {stmt.Columns.Count} columns is not modelled in SchemaWriter (r-q11/r-q21 record 1–2 columns; r-q58 records 3-column UNIQUE Long)"), out failure);
         }
+        bool hasExtendedTwoColMix = stmt.Columns.Count == 2
+            && !stmt.Unique
+            && !primary
+            && !disallowNull
+            && !ignoreNull
+            && boundCols![0].TypeCode == NativeTypes.Long && stmt.Columns[0].Descending
+            && boundCols[1].TypeCode == NativeTypes.Double && !stmt.Columns[1].Descending;
         for (int i = 0; i < boundCols!.Count; i++)
         {
             ColumnDescriptor col = boundCols[i];
@@ -1334,9 +1341,11 @@ public static class DdlBinder
             if (col.TypeCode is NativeTypes.Double or NativeTypes.DateTime or NativeTypes.Guid or NativeTypes.Memo
                 or NativeTypes.Numeric or NativeTypes.Binary or NativeTypes.BigInt or NativeTypes.ExtendedDateTime)
             {
-                if (route != SchemaRoute.Sql || stmt.Columns.Count != 1 || primary || disallowNull || ignoreNull)
+                bool allowedDoubleIgnoreNull = col.TypeCode == NativeTypes.Double && ignoreNull && !primary && !stmt.Unique && !disallowNull && stmt.Columns.Count == 1;
+                bool allowedMixedDouble = col.TypeCode == NativeTypes.Double && hasExtendedTwoColMix;
+                if (route != SchemaRoute.Sql || (!allowedMixedDouble && (stmt.Columns.Count != 1 || primary || disallowNull || (ignoreNull && !allowedDoubleIgnoreNull))))
                 {
-                    return Fail(BindOpen("NotModelled.DdlIndexKeyType", $"CREATE INDEX on native type 0x{col.TypeCode:X2} via {route} with {stmt.Columns.Count} column(s) or PRIMARY/DISALLOW NULL/IGNORE NULL options is not recorded (r-q44/r-q47/r-q49/r-q51 record single-column DAO CREATE [UNIQUE] INDEX only)"), out failure);
+                    return Fail(BindOpen("NotModelled.DdlIndexKeyType", $"CREATE INDEX on native type 0x{col.TypeCode:X2} via {route} with {stmt.Columns.Count} column(s) or PRIMARY/DISALLOW NULL/IGNORE NULL options is not recorded (r-q44/r-q47/r-q49/r-q51/r-q59 record supported options only)"), out failure);
                 }
                 if (col.TypeCode == NativeTypes.Memo && stmt.Columns[i].Descending)
                 {
@@ -1865,9 +1874,9 @@ public static class DdlBinder
                     {
                         return BindOpen("NotModelled.DdlForeignKey", $"ALTER TABLE ADD CONSTRAINT FOREIGN KEY on {route} route is not recorded (only DAO/SQL is recorded: evidence/r-q34-ddl-sweep/alt-fk-*)");
                     }
-                    if (boundCols.Count != 1)
+                    if (boundCols.Count is < 1 or > 2)
                     {
-                        return BindOpen("NotModelled.DdlForeignKey", $"ALTER TABLE ADD CONSTRAINT FOREIGN KEY with {boundCols.Count} columns is not modelled in SchemaWriter (evidence/r-q34-ddl-sweep/alt-fk-* records 1-column Long FOREIGN KEY only)");
+                        return BindOpen("NotModelled.DdlForeignKey", $"ALTER TABLE ADD CONSTRAINT FOREIGN KEY with {boundCols.Count} columns is not modelled in SchemaWriter (r-q34/r-q59 record 1–2 column Long FOREIGN KEY only)");
                     }
                     foreach (ColumnDescriptor col in boundCols)
                     {

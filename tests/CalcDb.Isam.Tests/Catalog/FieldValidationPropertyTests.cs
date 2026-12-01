@@ -296,13 +296,13 @@ public sealed class FieldValidationPropertyTests
         StoredProperty textProp = updated.Map(PropertySectionKind.ColumnValues, "W")!.Properties.Single(p => p.Name == "ValidationText");
         Assert.Equal("W must not be a or b", PropertyBlob.Decode(textProp).Text);
 
-        // Field.ValidationRule (non-empty) succeeds on populated ACCDB tables (r-q58-ready-gate/field-rules-and-tdef-valrule-accdb),
-        // while clearing it ("") and AllowZeroLength remain refused by name.
+        // Field.ValidationRule (non-empty and "" clear) succeeds on populated ACCDB tables
+        // (r-q58-ready-gate/field-rules-and-tdef-valrule-accdb, r-q59-ready-gate/valrule-clear-and-field-edges-accdb),
+        // while AllowZeroLength on non-empty tables remains refused by name.
         SchemaOutcome ruleOnPopulated = session2.Set("T", "W", FieldValidationProperty.ValidationRule, "<> 'z'");
         Assert.True(ruleOnPopulated.Succeeded, $"{ruleOnPopulated.Refused} {ruleOnPopulated.Accepted}");
         SchemaOutcome clearOnPopulated = session2.Set("T", "W", FieldValidationProperty.ValidationRule, "");
-        Assert.NotNull(clearOnPopulated.Refused);
-        Assert.Contains("non-empty", clearOnPopulated.Refused.Value.NotWritten);
+        Assert.True(clearOnPopulated.Succeeded, $"{clearOnPopulated.Refused} {clearOnPopulated.Accepted}");
         SchemaOutcome azlOnPopulated = session2.SetAllowZeroLength("T", "W", false);
         Assert.NotNull(azlOnPopulated.Refused);
         Assert.Contains("non-empty", azlOnPopulated.Refused.Value.NotWritten);

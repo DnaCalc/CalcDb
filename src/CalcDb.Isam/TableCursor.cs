@@ -826,6 +826,23 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
         {
             return 0f;
         }
+        if (_position.Tag == PositionTag.Deleted && _position.DeletedAnchor is { } deleted && _index is not null)
+        {
+            // r-def-cursor-dao/mdb-pos-table (#117, #136): under an index on a non-empty table, deleting the first row
+            // reports 0; deleting the last row fails 3021 ("No current record."). Intermediate deleted rows, storage
+            // order, and deleting the sole remaining row are not recorded and stay NotObserved.
+            bool hasPrev = _order.PreviousBeforeDeleted(deleted) is not null;
+            bool hasNext = _order.NextAfterDeleted(deleted) is not null;
+            if (!hasPrev && hasNext)
+            {
+                return 0f;
+            }
+            if (hasPrev && !hasNext)
+            {
+                failure = CursorFailure.NoCurrentRecord;
+                return null;
+            }
+        }
         if (_position.Current is not { } current)
         {
             failure = CursorFailure.NotObserved; // the seek-miss state: neither BOF nor EOF, no current row

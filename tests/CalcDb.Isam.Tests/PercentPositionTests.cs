@@ -1,5 +1,8 @@
 using CalcDb.Catalog;
 using CalcDb.Format;
+using CalcDb.Isam.Edit;
+using CalcDb.Isam.Tests.Edit;
+using CalcDb.Isam.Transactions;
 using CalcDb.Storage;
 
 namespace CalcDb.Isam.Tests;
@@ -206,6 +209,43 @@ public sealed class PercentPositionTests
 
         Assert.Equal(CursorFailure.OutOfRange, rs.SetPercentPosition(-1f));
         Assert.Equal(CursorFailure.OutOfRange, rs.SetPercentPosition(101f));
+    }
+
+    [Fact]
+    public void Indexed_table_cursor_percent_position_on_deleted_first_and_last_row_matches_ace()
+    {
+        // r-def-cursor-dao/mdb-pos-table (#117, #136): deleting the first row under PK_T reads PercentPosition 0;
+        // deleting an intermediate row keeps NotObserved; deleting the last row fails 3021 (NoCurrentRecord).
+        const string mdbDef = "af2f812ccca59485010332dfa1dea88a41aec02f070d61373c18905ec48d8c06";
+        using var fixture = new ReplayFixture(mdbDef);
+        (TableDefinition table, TableEditContext ctx) = fixture.Table("T")!.Value;
+        using var ws = new TransactionCoordinator(new LockerId(1)) { Publisher = fixture, Scheduler = new CountingScheduler(), Clock = static () => TimeSpan.Zero };
+        var source = new PageSource(fixture.Cache, ws);
+        using var rs = TableCursor.Open(source, D, table, fixture.Image.PageCount, 1, out _)!;
+        Assert.Equal(IndexRefusal.None, rs.SetIndex("PK_T"));
+        using var frame = new EditFrame(ctx, rs, ws);
+
+        // #117: MoveFirst (ID=1) -> Delete -> PercentPosition == 0.
+        Assert.Equal(MoveOutcome.Moved, rs.MoveFirst());
+        Assert.True(frame.Delete().Succeeded);
+        Assert.False(rs.Bof);
+        Assert.False(rs.Eof);
+        Assert.Equal(0f, rs.PercentPosition(out CursorFailure? firstFail));
+        Assert.Null(firstFail);
+
+        // Unrecorded intermediate deleted row stays refused with NotObserved.
+        Assert.Equal(MoveOutcome.Moved, rs.Move(2));
+        Assert.True(frame.Delete().Succeeded);
+        Assert.Null(rs.PercentPosition(out CursorFailure? midFail));
+        Assert.Equal(CursorFailure.NotObserved, midFail);
+
+        // #136: MoveLast -> Delete -> PercentPosition fails NoCurrentRecord (3021).
+        Assert.Equal(MoveOutcome.Moved, rs.MoveLast());
+        Assert.True(frame.Delete().Succeeded);
+        Assert.False(rs.Bof);
+        Assert.False(rs.Eof);
+        Assert.Null(rs.PercentPosition(out CursorFailure? lastFail));
+        Assert.Equal(CursorFailure.NoCurrentRecord, lastFail);
     }
 
     private static ReadOnlyMemory<byte> Copy(PagePin pin)

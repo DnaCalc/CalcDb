@@ -3845,13 +3845,12 @@ public sealed class SchemaWriterTests
         RowId msysDbRow = ReadCatalogObjectRow(propPg0, "MSysDb", 2).Root;
         using (var sExclChain = new Session(propPg0, exclusive: true))
         {
-            byte[] before = sExclChain.File.Snapshot();
-            // Deleting a property on a chained MSysObjects.LvProp in an exclusive ACCDB session remains unrecorded
-            // (evidence/r-q58-ready-gate/prop-db-excl-singlerow-to-chain-accdb records Append and Value growth only).
+            // Deleting a property on a chained MSysObjects.LvProp in an exclusive ACCDB session is now admitted
+            // (evidence/r-q59-ready-gate/create-accdb-properties-lvprop).
             SchemaOutcome r = sExclChain.Writer().MutateUserProperty(sExclChain.Workspace, msysDbRow, "Database", PropertySectionKind.ObjectValues, "", "PMemo", propertyValue: null, isAppend: false);
-            Assert.False(r.Succeeded);
-            Assert.False(r.PublishedAny);
-            Assert.Equal(before, sExclChain.File.Snapshot());
+            Assert.True(r.Succeeded, $"{r.Refused} {r.Accepted}");
+            Assert.True(r.PublishedAny);
+            Assert.Empty(Inspector.Inspect(sExclChain.File.Snapshot(), D).Problems);
         }
 
         byte[] qdPg1 = Kept.ReadHandle("rename-qd-bytes-accdb", "pg1", "r-q56-dao-ddl-props");
@@ -4064,6 +4063,94 @@ public sealed class SchemaWriterTests
             s6.SyncExtent();
             s6.Close();
             Assert.Equal(pg6, s6.File.Snapshot());
+        }
+    }
+
+    [Fact]
+    public void R_q59_create_accdb_properties_lvprop_matches_ace_byte_exact()
+    {
+        const string card = "r-q59-ready-gate";
+        const string question = "create-accdb-properties-lvprop";
+        byte[] pg0 = Kept.ReadHandle(question, "pg0", card);
+        byte[] pg1 = Kept.ReadHandle(question, "pg1", card);
+        byte[] pg2 = Kept.ReadHandle(question, "pg2", card);
+        byte[] pg3 = Kept.ReadHandle(question, "pg3", card);
+        byte[] pg4 = Kept.ReadHandle(question, "pg4", card);
+        byte[] pg5 = Kept.ReadHandle(question, "pg5", card);
+        byte[] pg6 = Kept.ReadHandle(question, "pg6", card);
+        byte[] pg7 = Kept.ReadHandle(question, "pg7", card);
+
+        (RowId msysDbRow, uint dbPid) = ReadCatalogObjectRow(pg0, "MSysDb", 2);
+        (RowId tableTRow, uint tPid) = ReadCatalogObjectRow(pg0, "T", 1);
+        static byte[] Utf16Repeat(char ch, int count) => System.Text.Encoding.Unicode.GetBytes(new string(ch, count));
+        static uint PageStamp(byte[] image, int page) =>
+            System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(image.AsSpan(page * D.PageSize + 8, 4));
+
+        // 1. Exclusive shrink 3 -> 2 chained pages: PMemo3.Value("short") + Close.
+        using (var s1 = new Session(pg0, exclusive: true))
+        {
+            uint t1 = ReadObjectLvPropStamp(pg1, "MSysDb", (int)dbPid);
+            SchemaOutcome o1 = s1.Writer().MutateUserProperty(s1.Workspace, msysDbRow, "Database", PropertySectionKind.ObjectValues, "", "PMemo3", new("PMemo3", 0x00, NativeTypes.Memo, System.Text.Encoding.Unicode.GetBytes("short")), isAppend: false, longValueTicks: t1);
+            Assert.True(o1.Succeeded, $"{o1.Refused} {o1.Accepted}");
+            s1.SyncExtent();
+            s1.Close();
+            Assert.Equal(pg1, s1.File.Snapshot());
+        }
+
+        // 2. Exclusive Chain (49->50) -> Chain (51->52) -> SingleRow (page 55, skipping page 48 FreeMap and page 53 firstFree) + Close.
+        using (var s2 = new Session(pg1, exclusive: true))
+        {
+            uint t2a = PageStamp(pg2, 51);
+            SchemaOutcome o2a = s2.Writer().MutateUserProperty(s2.Workspace, msysDbRow, "Database", PropertySectionKind.ObjectValues, "", "PMemo3", propertyValue: null, isAppend: false, longValueTicks: t2a);
+            Assert.True(o2a.Succeeded, $"{o2a.Refused} {o2a.Accepted}");
+            s2.SyncExtent();
+            SchemaOutcome o2b = s2.Writer().MutateUserProperty(s2.Workspace, msysDbRow, "Database", PropertySectionKind.ObjectValues, "", "PMemo2", propertyValue: null, isAppend: false);
+            Assert.True(o2b.Succeeded, $"{o2b.Refused} {o2b.Accepted}");
+            s2.SyncExtent();
+            s2.Close();
+            Assert.Equal(pg2, s2.File.Snapshot());
+        }
+
+        // 3. Exclusive re-add SingleRow (55) -> Chain (49->50): CreateProperty("PMemo4", ...) + Close.
+        using (var s3 = new Session(pg2, exclusive: true))
+        {
+            uint t3 = ReadObjectLvPropStamp(pg3, "MSysDb", (int)dbPid);
+            SchemaOutcome o3 = s3.Writer().MutateUserProperty(s3.Workspace, msysDbRow, "Database", PropertySectionKind.ObjectValues, "", "PMemo4", new("PMemo4", 0x00, NativeTypes.Memo, Utf16Repeat('t', 1216)), isAppend: true, longValueTicks: t3);
+            Assert.True(o3.Succeeded, $"{o3.Refused} {o3.Accepted}");
+            s3.SyncExtent();
+            s3.Close();
+            Assert.Equal(pg3, s3.File.Snapshot());
+        }
+
+        // 4. Exclusive Chain (49->50) -> SingleRow (52, skipping 48 and 51) -> SingleRow on FreeMap[0] (48 slot 7, 99B <= 250B, retiring 52) + Close.
+        using (var s4 = new Session(pg3, exclusive: true))
+        {
+            SchemaOutcome o4a = s4.Writer().MutateUserProperty(s4.Workspace, msysDbRow, "Database", PropertySectionKind.ObjectValues, "", "PMemo4", propertyValue: null, isAppend: false);
+            Assert.True(o4a.Succeeded, $"{o4a.Refused} {o4a.Accepted}");
+            s4.SyncExtent();
+            SchemaOutcome o4b = s4.Writer().MutateUserProperty(s4.Workspace, msysDbRow, "Database", PropertySectionKind.ObjectValues, "", "PMemo1", propertyValue: null, isAppend: false);
+            Assert.True(o4b.Succeeded, $"{o4b.Refused} {o4b.Accepted}");
+            s4.SyncExtent();
+            s4.Close();
+            Assert.Equal(pg4, s4.File.Snapshot());
+        }
+
+        // 5. Shared session: Field 'T.M' SingleRow (54) -> Chain (49->50) -> SingleRow on FreeMap[0] (48 slot 8, freeing reserved bit 51 on p1) -> Close.
+        using (var s5 = new Session(pg4, exclusive: false))
+        {
+            uint t5a = ReadObjectLvPropStamp(pg5, "T", (int)tPid);
+            SchemaOutcome o5a = s5.Writer().MutateUserProperty(s5.Workspace, tableTRow, "Field 'T.M'", PropertySectionKind.ColumnValues, "M", "CalcDbMemo2", new("CalcDbMemo2", 0x00, NativeTypes.Memo, Utf16Repeat('u', 1216)), isAppend: true, longValueTicks: t5a);
+            Assert.True(o5a.Succeeded, $"{o5a.Refused} {o5a.Accepted}");
+            s5.SyncExtent();
+            Assert.Equal(pg5, s5.File.Snapshot());
+
+            SchemaOutcome o5b = s5.Writer().MutateUserProperty(s5.Workspace, tableTRow, "Field 'T.M'", PropertySectionKind.ColumnValues, "M", "CalcDbMemo2", propertyValue: null, isAppend: false);
+            Assert.True(o5b.Succeeded, $"{o5b.Refused} {o5b.Accepted}");
+            s5.SyncExtent();
+            Assert.Equal(pg6, s5.File.Snapshot());
+
+            s5.Close();
+            Assert.Equal(pg7, s5.File.Snapshot());
         }
     }
 }

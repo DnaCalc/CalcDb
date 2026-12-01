@@ -142,6 +142,9 @@ public sealed class PositionState<T> where T : struct
     /// <summary>The occurrence held before a failed Bookmark assignment (<see cref="PositionTag.BookmarkInvalid"/>), or null.</summary>
     public T? BookmarkInvalidAnchor => Tag == PositionTag.BookmarkInvalid ? _invalidAnchor : null;
 
+    /// <summary>The occurrence held when this cursor deleted its own current row (<see cref="PositionTag.Deleted"/>), or null.</summary>
+    public T? DeletedAnchor => Tag == PositionTag.Deleted ? _deletedAnchor : null;
+
     /// <summary>The occurrence held when a sibling deleted the current row (<see cref="PositionTag.DeletedBySibling"/>), or null.</summary>
     public T? DeletedBySiblingAnchor => Tag == PositionTag.DeletedBySibling ? _deletedAnchor : null;
 

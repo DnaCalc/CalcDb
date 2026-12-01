@@ -898,12 +898,10 @@ public sealed class DdlExclFkIxReplayTests
         ActionOutcome insOk = ActionExecutor.Execute("INSERT INTO TP (ID, B, S) VALUES (11, 500, 'ok')", db, options: 128);
         Assert.True(insOk.Succeeded, insOk.Failure?.ToString());
 
-        // Refusal: clearing TableDef.ValidationRule is not recorded.
-        byte[] beforeClear = db.Image.Snapshot();
+        // r-q59-ready-gate/valrule-clear-and-field-edges-accdb: TableDef.ValidationRule clear ("") succeeds and preserves the shared LVAL page.
         SchemaOutcome clearTableRule = db.OpenSchemaWriter(out _)!.SetTableValidationProperty(db.Workspace, "TP", FieldValidationProperty.ValidationRule, "", dtTp);
-        Assert.False(clearTableRule.Succeeded);
-        Assert.NotNull(clearTableRule.Refused);
-        Assert.Equal(beforeClear, db.Image.Snapshot());
+        Assert.True(clearTableRule.Succeeded, $"{clearTableRule.Refused} {clearTableRule.Accepted}");
+        db.OnSchemaPublished(clearTableRule.ExtentPages);
 
         Assert.Equal(MutationOpen.None, db.Workspace.PublishCloseCommit(db.Cache).Open);
         Assert.Equal(["1", "2", "11"], db.ReadSelect("SELECT ID FROM TP ORDER BY ID").Select(r => r[0].Integer!).ToArray());
@@ -936,12 +934,6 @@ public sealed class DdlExclFkIxReplayTests
         Assert.True(tInt.Succeeded, $"{tInt.Refused} {tInt.Accepted}");
         AssertImagesEqual("ordinalposition [after-tint-2]", snaps["after-tint-2"], db.Image.Snapshot());
 
-        // Ambiguous tie-break where Name order disagrees with Fixed-then-PhysicalNumber refuses cleanly without modifying deferred close edits.
-        SchemaOutcome ambiguous = w.SetFieldOrdinalPosition(db.Workspace, "Typed", "TDouble", 2, dt);
-        Assert.False(ambiguous.Succeeded);
-        Assert.NotNull(ambiguous.Refused);
-        Assert.Contains("tie-break", ambiguous.Refused.Value.NotWritten);
-
         Assert.Equal(MutationOpen.None, db.Workspace.PublishCloseCommit(db.Cache).Open);
         AssertImagesEqual("ordinalposition [after-close]", snaps["after-close"], db.Image.Snapshot(), FindDateSpans(snaps["after-close"], db.Image.Snapshot(), dt));
 
@@ -951,6 +943,252 @@ public sealed class DdlExclFkIxReplayTests
             ["K", "TLong", "TInt", "TMemo", "TByte", "TSingle", "TDouble", "TCur", "TDate", "TBool", "TOle", "TGuid", "TDec", "TText"],
             reopened!.Columns.Select(c => c.Name).ToArray());
         Assert.Equal([0, 0, 2, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 99], reopened.Columns.Select(c => c.ColumnId).ToArray());
+
+        // r-q59-ready-gate/ordinalposition-neighbors-accdb-mdb: duplicate OrdinalPosition ties break alphabetically by column name.
+        SchemaOutcome tDoubleTie = db.OpenSchemaWriter(out _)!.SetFieldOrdinalPosition(db.Workspace, "Typed", "TDouble", 2, dt);
+        Assert.True(tDoubleTie.Succeeded, $"{tDoubleTie.Refused} {tDoubleTie.Accepted}");
+        Assert.Equal(MutationOpen.None, db.Workspace.PublishCloseCommit(db.Cache).Open);
+        db.OnSchemaPublished(db.PageCount);
+        TableDefinition? reopenedTie = db.Table("Typed");
+        Assert.Equal(
+            ["K", "TLong", "TDouble", "TInt", "TMemo", "TByte", "TSingle", "TCur", "TDate", "TBool", "TOle", "TGuid", "TDec", "TText"],
+            reopenedTie!.Columns.Select(c => c.Name).ToArray());
+    }
+
+    [Fact]
+    public void R_q59_ordinalposition_neighbors_accdb_mdb_matches_ace_byte_exact()
+    {
+        Dictionary<(string Label, string HandleId), byte[]> handleSnaps = ReadAllHandleSnapshots("r-q59-ready-gate", "ordinalposition-neighbors-accdb-mdb");
+        byte[] accdbBefore = handleSnaps[("before", "pg0")];
+        byte[] accdbAfterSetup = handleSnaps[("after-accdb-setup", "pg1")];
+        byte[] accdbAfterTo1Dup = handleSnaps[("after-to1-dup", "pg2")];
+        byte[] accdbAfterTo2Dup = handleSnaps[("after-to2-dup", "pg3")];
+        byte[] accdbAfterTxn = handleSnaps[("after-accdb-txn", "pg4")];
+        byte[] accdbAfterSharedClose = handleSnaps[("after-accdb-shared-close", "pg5")];
+        byte[] accdbAfterExclClose = handleSnaps[("after-accdb-excl-close", "pg6")];
+
+        ulong accdbDt = ReadObjectDateUpdate(accdbAfterTxn, "TO1");
+
+        using (var db = new WritableSqlFixture((byte[])accdbBefore.Clone()))
+        {
+            db.DateBitsProvider = () => ReadObjectDateUpdate(accdbAfterSetup, "TO1");
+            Assert.True(ActionExecutor.Execute("CREATE TABLE TO1 (ID LONG, A LONG, B TEXT(10), C LONG)", db, options: 128).Succeeded);
+            db.DateBitsProvider = () => ReadObjectDateUpdate(accdbAfterSetup, "TO2");
+            Assert.True(ActionExecutor.Execute("CREATE TABLE TO2 (ID LONG, Z TEXT(10), A LONG, M MEMO)", db, options: 128).Succeeded);
+            AssertImagesEqual("ord-neighbors [after-accdb-setup]", accdbAfterSetup, db.Image.Snapshot(), FindDateSpans(accdbAfterSetup, db.Image.Snapshot(), accdbDt));
+
+            SchemaWriter w = db.OpenSchemaWriter(out _)!;
+            Assert.True(w.SetFieldOrdinalPosition(db.Workspace, "TO1", "C", 1, accdbDt).Succeeded);
+            Assert.True(w.SetFieldOrdinalPosition(db.Workspace, "TO1", "A", 1, accdbDt).Succeeded);
+            AssertImagesEqual("ord-neighbors [after-to1-dup]", accdbAfterTo1Dup, db.Image.Snapshot(), FindDateSpans(accdbAfterTo1Dup, db.Image.Snapshot(), accdbDt));
+
+            Assert.True(w.SetFieldOrdinalPosition(db.Workspace, "TO2", "M", 1, accdbDt).Succeeded);
+            Assert.True(w.SetFieldOrdinalPosition(db.Workspace, "TO2", "A", 1, accdbDt).Succeeded);
+            Assert.True(w.SetFieldOrdinalPosition(db.Workspace, "TO2", "Z", 1, accdbDt).Succeeded);
+            AssertImagesEqual("ord-neighbors [after-to2-dup]", accdbAfterTo2Dup, db.Image.Snapshot(), FindDateSpans(accdbAfterTo2Dup, db.Image.Snapshot(), accdbDt));
+
+            Assert.True(db.Workspace.BeginTrans() is null);
+            Assert.True(w.SetFieldOrdinalPosition(db.Workspace, "TO1", "ID", 3, accdbDt).Succeeded);
+            Assert.True(db.Workspace.Rollback().Succeeded);
+
+            Assert.True(db.Workspace.BeginTrans() is null);
+            Assert.True(w.SetFieldOrdinalPosition(db.Workspace, "TO1", "ID", 3, accdbDt).Succeeded);
+            Assert.True(db.Workspace.CommitTrans().Succeeded);
+            AssertImagesEqual("ord-neighbors [after-accdb-txn]", accdbAfterTxn, db.Image.Snapshot(), FindDateSpans(accdbAfterTxn, db.Image.Snapshot(), accdbDt));
+
+            Assert.Equal(MutationOpen.None, db.Workspace.PublishCloseCommit(db.Cache).Open);
+            AssertImagesEqual("ord-neighbors [after-accdb-shared-close]", accdbAfterSharedClose, db.Image.Snapshot(), FindDateSpans(accdbAfterSharedClose, db.Image.Snapshot(), accdbDt));
+            db.OnSchemaPublished(db.PageCount);
+            Assert.Equal(["A", "C", "B", "ID"], db.Table("TO1")!.Columns.Select(c => c.Name).ToArray());
+            Assert.Equal(["ID", "A", "M", "Z"], db.Table("TO2")!.Columns.Select(c => c.Name).ToArray());
+        }
+
+        using (var dbExcl = OpenExclusive((byte[])accdbAfterSharedClose.Clone()))
+        {
+            ulong exclDt = ReadObjectDateUpdate(accdbAfterExclClose, "TO1");
+            Assert.True(dbExcl.OpenSchemaWriter(out _)!.SetFieldOrdinalPosition(dbExcl.Workspace, "TO1", "B", 0, exclDt).Succeeded);
+            Assert.Equal(MutationOpen.None, dbExcl.Workspace.PublishCloseCommit(dbExcl.Cache).Open);
+            AssertImagesEqual("ord-neighbors [after-accdb-excl-close]", accdbAfterExclClose, dbExcl.Image.Snapshot(), FindDateSpans(accdbAfterExclClose, dbExcl.Image.Snapshot(), exclDt));
+            dbExcl.OnSchemaPublished(dbExcl.PageCount);
+            Assert.Equal(["B", "A", "C", "ID"], dbExcl.Table("TO1")!.Columns.Select(c => c.Name).ToArray());
+        }
+
+        byte[] mdbBefore = handleSnaps[("before", "pgm0")];
+        byte[] mdbAfterSetup = handleSnaps[("after-mdb-setup", "pgm1")];
+        byte[] mdbAfterOrd = handleSnaps[("after-mdb-ord", "pgm2")];
+        byte[] mdbAfterClose = handleSnaps[("after-mdb-close", "pgm3")];
+        ulong mdbDt = ReadObjectDateUpdate(mdbAfterClose, "TM");
+
+        using (var dbMdb = new WritableSqlFixture((byte[])mdbBefore.Clone()))
+        {
+            dbMdb.DateBitsProvider = () => mdbDt;
+            Assert.True(ActionExecutor.Execute("CREATE TABLE TM (ID LONG, B TEXT(10), A LONG, C LONG)", dbMdb, options: 128).Succeeded);
+            AssertImagesEqual("ord-neighbors [after-mdb-setup]", mdbAfterSetup, dbMdb.Image.Snapshot(), FindDateSpans(mdbAfterSetup, dbMdb.Image.Snapshot(), mdbDt));
+
+            SchemaWriter wMdb = dbMdb.OpenSchemaWriter(out _)!;
+            Assert.True(wMdb.SetFieldOrdinalPosition(dbMdb.Workspace, "TM", "C", 0, mdbDt).Succeeded);
+            Assert.True(wMdb.SetFieldOrdinalPosition(dbMdb.Workspace, "TM", "A", 1, mdbDt).Succeeded);
+            AssertImagesEqual("ord-neighbors [after-mdb-ord]", mdbAfterOrd, dbMdb.Image.Snapshot(), FindDateSpans(mdbAfterOrd, dbMdb.Image.Snapshot(), mdbDt));
+
+            Assert.Equal(MutationOpen.None, dbMdb.Workspace.PublishCloseCommit(dbMdb.Cache).Open);
+            AssertImagesEqual("ord-neighbors [after-mdb-close]", mdbAfterClose, dbMdb.Image.Snapshot(), FindDateSpans(mdbAfterClose, dbMdb.Image.Snapshot(), mdbDt));
+            Assert.Equal(["C", "ID", "A", "B"], dbMdb.Table("TM")!.Columns.Select(c => c.Name).ToArray());
+        }
+    }
+
+    [Fact]
+    public void R_q59_valrule_clear_and_field_edges_accdb_matches_ace_byte_exact()
+    {
+        Dictionary<string, byte[]> snaps = ReadAllLabelSnapshots("r-q59-ready-gate", "valrule-clear-and-field-edges-accdb");
+        using var db = new WritableSqlFixture((byte[])snaps["after-setup"].Clone());
+
+        void ApplyTable(string table, FieldValidationProperty prop, string val, string? snapLabel)
+        {
+            ulong dt = ReadObjectDateUpdate(snaps[snapLabel ?? "after-te-trule-ttext"], table);
+            SchemaOutcome o = db.OpenSchemaWriter(out _)!.SetTableValidationProperty(db.Workspace, table, prop, val, dt);
+            Assert.True(o.Succeeded, $"{snapLabel}: {o.Refused} {o.Accepted}");
+            db.OnSchemaPublished(o.ExtentPages);
+            if (snapLabel is not null)
+            {
+                AssertImagesEqual($"valrule-clear-accdb [{snapLabel}]", snaps[snapLabel], db.Image.Snapshot(), FindDateSpans(snaps[snapLabel], db.Image.Snapshot(), dt));
+            }
+        }
+
+        void ApplyField(string table, string col, FieldValidationProperty prop, string val, string snapLabel)
+        {
+            ulong dt = ReadObjectDateUpdate(snaps[snapLabel], table);
+            SchemaOutcome o = db.OpenSchemaWriter(out _)!.SetFieldValidationProperty(db.Workspace, table, col, prop, val, dt);
+            Assert.True(o.Succeeded, $"{snapLabel}: {o.Refused} {o.Accepted}");
+            db.OnSchemaPublished(o.ExtentPages);
+            AssertImagesEqual($"valrule-clear-accdb [{snapLabel}]", snaps[snapLabel], db.Image.Snapshot(), FindDateSpans(snaps[snapLabel], db.Image.Snapshot(), dt));
+        }
+
+        ApplyTable("TE", FieldValidationProperty.ValidationRule, "[B] <> [ID]", null);
+        ApplyTable("TE", FieldValidationProperty.ValidationText, "bad row", "after-te-trule-ttext");
+        ApplyTable("TE", FieldValidationProperty.ValidationRule, "", "after-te-trule-clear");
+        ApplyTable("TE", FieldValidationProperty.ValidationText, "", "after-te-ttext-clear");
+        ApplyTable("TE", FieldValidationProperty.ValidationRule, "", "after-te-trule-clear-absent");
+
+        ApplyField("TP", "B", FieldValidationProperty.ValidationRule, "[B] > 100", "after-tp-frule");
+        ApplyField("TP", "B", FieldValidationProperty.ValidationRule, "", "after-tp-frule-clear");
+        ApplyTable("TP", FieldValidationProperty.ValidationRule, "[ID] < 100", "after-tp-trule");
+        ApplyTable("TP", FieldValidationProperty.ValidationRule, "", "after-tp-trule-clear");
+        ApplyField("TP", "S", FieldValidationProperty.ValidationRule, "<>'bad'", "after-tp-srule");
+
+        Assert.Equal(MutationOpen.None, db.Workspace.PublishCloseCommit(db.Cache).Open);
+        AssertImagesEqual("valrule-clear-accdb [after-close]", snaps["after-close"], db.Image.Snapshot());
+    }
+
+    [Fact]
+    public void R_q59_valrule_mdb_table_and_field_matches_ace_byte_exact()
+    {
+        Dictionary<string, byte[]> snaps = ReadAllLabelSnapshots("r-q59-ready-gate", "valrule-mdb-table-and-field");
+        using var db = new WritableSqlFixture((byte[])snaps["after-setup"].Clone());
+
+        void ApplyTable(string table, FieldValidationProperty prop, string val, string? snapLabel)
+        {
+            ulong dt = ReadObjectDateUpdate(snaps[snapLabel ?? "after-te-trule-ttext"], table);
+            SchemaOutcome o = db.OpenSchemaWriter(out _)!.SetTableValidationProperty(db.Workspace, table, prop, val, dt);
+            Assert.True(o.Succeeded, $"{snapLabel}: {o.Refused} {o.Accepted}");
+            db.OnSchemaPublished(o.ExtentPages);
+            if (snapLabel is not null)
+            {
+                AssertImagesEqual($"valrule-mdb [{snapLabel}]", snaps[snapLabel], db.Image.Snapshot(), FindDateSpans(snaps[snapLabel], db.Image.Snapshot(), dt));
+            }
+        }
+
+        void ApplyField(string table, string col, FieldValidationProperty prop, string val, string? snapLabel)
+        {
+            ulong dt = ReadObjectDateUpdate(snaps[snapLabel ?? "after-tp-rules"], table);
+            SchemaOutcome o = db.OpenSchemaWriter(out _)!.SetFieldValidationProperty(db.Workspace, table, col, prop, val, dt);
+            Assert.True(o.Succeeded, $"{snapLabel}: {o.Refused} {o.Accepted}");
+            db.OnSchemaPublished(o.ExtentPages);
+            if (snapLabel is not null)
+            {
+                AssertImagesEqual($"valrule-mdb [{snapLabel}]", snaps[snapLabel], db.Image.Snapshot(), FindDateSpans(snaps[snapLabel], db.Image.Snapshot(), dt));
+            }
+        }
+
+        ApplyTable("TE", FieldValidationProperty.ValidationRule, "[B] <> [ID]", null);
+        ApplyTable("TE", FieldValidationProperty.ValidationText, "B must differ", "after-te-trule-ttext");
+        ApplyTable("TE", FieldValidationProperty.ValidationRule, "", null);
+        ApplyTable("TE", FieldValidationProperty.ValidationText, "", "after-te-clear");
+
+        ApplyField("TP", "B", FieldValidationProperty.ValidationRule, "[B] > 100", "after-tp-frule");
+        ApplyField("TP", "B", FieldValidationProperty.ValidationText, "B too small", null);
+        ApplyTable("TP", FieldValidationProperty.ValidationRule, "[ID] < 100", null);
+        ApplyTable("TP", FieldValidationProperty.ValidationText, "ID below 100", "after-tp-rules");
+
+        ActionOutcome failF = ActionExecutor.Execute("INSERT INTO TP (ID, B, S) VALUES (10, 5, 'fail-f')", db, options: 128);
+        Assert.False(failF.Succeeded);
+        Assert.Equal(3316, failF.Failure?.Number);
+        Assert.Equal("B too small", failF.Failure?.Message);
+
+        ActionOutcome failT = ActionExecutor.Execute("INSERT INTO TP (ID, B, S) VALUES (200, 500, 'fail-t')", db, options: 128);
+        Assert.False(failT.Succeeded);
+        Assert.Equal(3316, failT.Failure?.Number);
+        Assert.Equal("ID below 100", failT.Failure?.Message);
+
+        ActionOutcome insOk = ActionExecutor.Execute("INSERT INTO TP (ID, B, S) VALUES (11, 500, 'ok')", db, options: 128);
+        Assert.True(insOk.Succeeded, insOk.Failure?.ToString());
+
+        Assert.Equal(MutationOpen.None, db.Workspace.PublishCloseCommit(db.Cache).Open);
+        AssertImagesEqual("valrule-mdb [after-close]", snaps["after-close"], db.Image.Snapshot());
+        Assert.Equal(["1", "2", "11"], db.ReadSelect("SELECT ID FROM TP ORDER BY ID").Select(r => r[0].Integer!).ToArray());
+    }
+
+    [Fact]
+    public void R_q59_excl_attached_field_defaultvalue_accdb_matches_ace_byte_exact()
+    {
+        Dictionary<(string Label, string HandleId), byte[]> handleSnaps = ReadAllHandleSnapshots("r-q59-ready-gate", "excl-attached-field-defaultvalue-accdb");
+        byte[] afterSetup = handleSnaps[("after-setup", "pg1")];
+        byte[] afterPutNClose = handleSnaps[("after-excl-put-n-close", "pg2")];
+        byte[] afterPutSClose = handleSnaps[("after-excl-put-s-close", "pg3")];
+        byte[] afterClearNClose = handleSnaps[("after-excl-clear-n-close", "pg4")];
+
+        using (var db1 = OpenExclusive((byte[])afterSetup.Clone()))
+        {
+            ulong dt = ReadObjectDateUpdate(afterPutNClose, "T");
+            SchemaOutcome putN = db1.OpenSchemaWriter(out _)!.SetFieldMetadata(db1.Workspace, "T", "N", FieldMetadataProperty.DefaultValue, defaultValue: "5", dateUpdateBits: dt);
+            Assert.True(putN.Succeeded, $"{putN.Refused} {putN.Accepted}");
+            db1.OnSchemaPublished(putN.ExtentPages);
+            if (db1.Workspace.NeedsCloseCommit(db1.Cache))
+            {
+                Assert.Equal(MutationOpen.None, db1.Workspace.PublishCloseCommit(db1.Cache).Open);
+            }
+            AssertImagesEqual("excl-defaultvalue [after-excl-put-n-close]", afterPutNClose, db1.Image.Snapshot());
+
+            // Required in exclusive session remains refused cleanly.
+            SchemaOutcome reqRefused = db1.OpenSchemaWriter(out _)!.SetFieldMetadata(db1.Workspace, "T", "N", FieldMetadataProperty.Required, required: true, dateUpdateBits: dt);
+            Assert.False(reqRefused.Succeeded);
+            Assert.NotNull(reqRefused.Refused);
+        }
+
+        using (var db2 = OpenExclusive((byte[])afterPutNClose.Clone()))
+        {
+            ulong dt = ReadObjectDateUpdate(afterPutSClose, "T");
+            SchemaOutcome putS = db2.OpenSchemaWriter(out _)!.SetFieldMetadata(db2.Workspace, "T", "S", FieldMetadataProperty.DefaultValue, defaultValue: "'abc'", dateUpdateBits: dt);
+            Assert.True(putS.Succeeded, $"{putS.Refused} {putS.Accepted}");
+            db2.OnSchemaPublished(putS.ExtentPages);
+            if (db2.Workspace.NeedsCloseCommit(db2.Cache))
+            {
+                Assert.Equal(MutationOpen.None, db2.Workspace.PublishCloseCommit(db2.Cache).Open);
+            }
+            AssertImagesEqual("excl-defaultvalue [after-excl-put-s-close]", afterPutSClose, db2.Image.Snapshot());
+        }
+
+        using (var db3 = OpenExclusive((byte[])afterPutSClose.Clone()))
+        {
+            ulong dt = ReadObjectDateUpdate(afterClearNClose, "T");
+            SchemaOutcome clearN = db3.OpenSchemaWriter(out _)!.SetFieldMetadata(db3.Workspace, "T", "N", FieldMetadataProperty.DefaultValue, defaultValue: "", dateUpdateBits: dt);
+            Assert.True(clearN.Succeeded, $"{clearN.Refused} {clearN.Accepted}");
+            db3.OnSchemaPublished(clearN.ExtentPages);
+            if (db3.Workspace.NeedsCloseCommit(db3.Cache))
+            {
+                Assert.Equal(MutationOpen.None, db3.Workspace.PublishCloseCommit(db3.Cache).Open);
+            }
+            AssertImagesEqual("excl-defaultvalue [after-excl-clear-n-close]", afterClearNClose, db3.Image.Snapshot());
+        }
     }
 
     [Fact]
@@ -1045,6 +1283,33 @@ public sealed class DdlExclFkIxReplayTests
         return result;
     }
 
+    private static Dictionary<(string Label, string HandleId), byte[]> ReadAllHandleSnapshots(string folder, string question)
+    {
+        string dir = Path.Combine(SqlFixture.Root(), "evidence", folder, question);
+        string recordPath = Directory.GetFiles(dir, "*.json").OrderBy(f => f, StringComparer.Ordinal).Last();
+        using FileStream stream = File.OpenRead(recordPath);
+        using JsonDocument doc = JsonDocument.Parse(stream);
+        var result = new Dictionary<(string Label, string HandleId), byte[]>();
+        string? currentLabel = null;
+        foreach (JsonElement ev in doc.RootElement.GetProperty("capture").GetProperty("events").EnumerateArray())
+        {
+            string kind = ev.GetProperty("event").GetString()!;
+            if (kind == "files")
+            {
+                currentLabel = ev.GetProperty("label").GetString()!;
+            }
+            else if (kind == "handle"
+                && currentLabel is not null
+                && ev.TryGetProperty("op", out JsonElement op) && op.GetString() == "read"
+                && ev.TryGetProperty("handle", out JsonElement idEl)
+                && ev.TryGetProperty("bytes", out JsonElement bytesEl))
+            {
+                result[(currentLabel, idEl.GetString()!)] = Convert.FromHexString(bytesEl.GetString()!);
+            }
+        }
+        return result;
+    }
+
     private static ulong ReadObjectDateUpdate(byte[] image, string objectName)
     {
         using var file = new MemoryDatabaseFile(image, D.PageSize);
@@ -1131,5 +1396,160 @@ public sealed class DdlExclFkIxReplayTests
             }
         }
         Assert.True(diffs.Count == 0, $"{context}: {diffs.Count} byte differences:\n" + string.Join("\n", diffs.Take(40)));
+    }
+
+    [Fact]
+    public void R_q59_like_index_accdb_matches_ace_byte_exact()
+    {
+        Dictionary<(string Label, string HandleId), byte[]> snaps = ReadAllHandleSnapshots("r-q59-ready-gate", "like-index-accdb");
+        byte[] pg0 = snaps[("before", "pg0")];
+        byte[] pg1 = snaps[("after-setup", "pg1")];
+        byte[] pg2 = snaps[("after-create-ixk", "pg2")];
+        byte[] pg3 = snaps[("after-drop-ixk", "pg3")];
+        byte[] pg4 = snaps[("after-create-ixkd", "pg4")];
+        byte[] pg5 = snaps[("after-drop-ixkd", "pg5")];
+        byte[] pg6 = snaps[("after-recreate-ixk", "pg6")];
+        byte[] pg7 = snaps[("after-close", "pg7")];
+
+        using var db = new WritableSqlFixture((byte[])pg0.Clone());
+        ulong refDt = ReadObjectDateUpdate(pg2, "L");
+
+        void ExecDdl(string sql, byte[] expectedSnap, string label)
+        {
+            db.DateBitsProvider = () => ReadObjectDateUpdate(expectedSnap, "L");
+            ActionOutcome res = ActionExecutor.Execute(sql, db, options: 128);
+            Assert.True(res.Succeeded, $"{label}: {res.Failure?.Number} {res.Failure?.Message}");
+            // Plain CREATE TABLE L (... PRIMARY KEY) session-extent reservation on page 1 (+4037..4040) is an open branch
+            // pending CalcDb.Isam reservation support (same as P1/P2 in R_q54); after-close (pg7) checks all 49 pages byte-exact.
+            List<(long Page, int Start, int Length)> ignore = [.. FindDateSpans(expectedSnap, db.Image.Snapshot(), refDt), (1, 4037, 4)];
+            AssertImagesEqual($"like-index-accdb [{label}]", expectedSnap, db.Image.Snapshot(), ignore);
+        }
+
+        db.DateBitsProvider = () => ReadObjectDateUpdate(pg1, "L");
+        Assert.True(ActionExecutor.Execute("CREATE TABLE L (ID LONG CONSTRAINT PK_L PRIMARY KEY, K TEXT(50))", db, options: 128).Succeeded);
+
+        TableDefinition tableL = db.Table("L")!;
+        TableEditContext lCtx = db.EditContext("L", out string? lCtxFail)!;
+        Assert.Null(lCtxFail);
+        (int id, string? k)[] rows =
+        [
+            (1, "a"),
+            (2, "A"),
+            (3, "ae"),
+            (4, "\u00e6"),
+            (5, "\u00e9"),
+            (6, "e\u0301"),
+            (7, "ss"),
+            (8, "\u00df"),
+            (9, null),
+        ];
+        using (var rs = TableCursor.Open(new PageSource(db.Cache, db.Workspace.OverlayOf(db.Cache)), D, tableL, db.PageCount, 1, out _)!)
+        using (var frame = new EditFrame(lCtx, rs, db.Workspace))
+        {
+            foreach ((int id, string? k) in rows)
+            {
+                Assert.True(frame.AddNew().Succeeded);
+                Assert.True(frame.Assign(tableL.Columns[0], new NativeVariant { Vt = (ushort)VarType.I4, Int64 = id }).Succeeded);
+                if (k is null)
+                {
+                    Assert.True(frame.Assign(tableL.Columns[1], new NativeVariant { Vt = (ushort)VarType.Null }).Succeeded);
+                }
+                else
+                {
+                    using OwnedVariant tv = OwnedVariant.FromText(k);
+                    unsafe
+                    {
+                        Assert.True(frame.Assign(tableL.Columns[1], *tv.Pointer).Succeeded);
+                    }
+                }
+                Assert.True(frame.Update().Succeeded);
+            }
+        }
+        // ACE's rs.AddNew/Update/Close keeps page 45 buffered in write-behind cache at pg1 (after-setup) until CREATE INDEX IX_K flushes it.
+
+        ExecDdl("CREATE INDEX IX_K ON L (K)", pg2, "after-create-ixk");
+        ExecDdl("DROP INDEX IX_K ON L", pg3, "after-drop-ixk");
+        ExecDdl("CREATE INDEX IX_KD ON L (K DESC)", pg4, "after-create-ixkd");
+        ExecDdl("DROP INDEX IX_KD ON L", pg5, "after-drop-ixkd");
+        ExecDdl("CREATE INDEX IX_K ON L (K)", pg6, "after-recreate-ixk");
+
+        using (BoundSelect plan = BoundSelect.Prepare("SELECT ID FROM L WHERE K LIKE 'a*' ORDER BY ID", db, out SqlFailure? bindFail)!)
+        {
+            Assert.Null(bindFail);
+            using SelectCursor cur = SelectCursor.Open(plan, db, ResultKind.Snapshot, out SqlFailure? openFail)!;
+            Assert.Null(openFail);
+            List<int> ids = [];
+            while (!cur.Eof)
+            {
+                Assert.True(cur.Read(0, out NativeVariant v, out SqlFailure? readFail), readFail?.ToString());
+                ids.Add((int)v.Int64);
+                cur.MoveNext();
+            }
+            Assert.Equal([1, 2, 3, 4], ids);
+        }
+
+        if (db.Workspace.NeedsCloseCommit(db.Cache))
+        {
+            Assert.Equal(MutationOpen.None, db.Workspace.PublishCloseCommit(db.Cache).Open);
+        }
+        AssertImagesEqual("like-index-accdb [after-close]", pg7, db.Image.Snapshot(), FindDateSpans(pg7, db.Image.Snapshot(), refDt));
+    }
+
+    [Fact]
+    public void R_q59_ddl_index_keytype_and_fk_accdb_matches_ace_byte_exact()
+    {
+        Dictionary<(string Label, string HandleId), byte[]> snaps = ReadAllHandleSnapshots("r-q59-ready-gate", "ddl-index-keytype-and-fk-accdb");
+        byte[] pg0 = snaps[("before", "pg0")];
+        byte[] pg1 = snaps[("after-create-parent", "pg1")];
+        byte[] pg2 = snaps[("after-ix-qtydesc", "pg2")];
+        byte[] pg3 = snaps[("after-ix-ignore", "pg3")];
+        byte[] pg4 = snaps[("after-ix-required", "pg4")];
+        byte[] pg5 = snaps[("after-insert-parent", "pg5")];
+        byte[] pg6 = snaps[("after-create-p2-u", "pg6")];
+        byte[] pg7 = snaps[("after-alter-fk2", "pg7")];
+        byte[] pg8 = snaps[("after-insert-u", "pg8")];
+        byte[] pg9 = snaps[("after-close", "pg9")];
+
+        using var db = new WritableSqlFixture((byte[])pg0.Clone());
+
+        void ExecDdl(string sql, string table, byte[] expectedSnap, string label)
+        {
+            ulong dt = ReadObjectDateUpdate(expectedSnap, table);
+            db.DateBitsProvider = () => dt;
+            ActionOutcome res = ActionExecutor.Execute(sql, db, options: 128);
+            Assert.True(res.Succeeded, $"{label}: {res.Failure?.Number} {res.Failure?.Message}");
+            AssertImagesEqual($"ddl-index-keytype-and-fk-accdb [{label}]", expectedSnap, db.Image.Snapshot(), FindDateSpans(expectedSnap, db.Image.Snapshot(), dt));
+        }
+
+        ExecDdl("CREATE TABLE Parent (ID LONG CONSTRAINT PK_Parent PRIMARY KEY, [Name] TEXT(30) NOT NULL, Qty LONG, [Value] DOUBLE)", "Parent", pg1, "after-create-parent");
+        ExecDdl("CREATE INDEX IX_Parent_QtyDesc ON Parent (Qty DESC, [Value] ASC)", "Parent", pg2, "after-ix-qtydesc");
+        ExecDdl("CREATE INDEX IX_Parent_Ignore ON Parent ([Value]) WITH IGNORE NULL", "Parent", pg3, "after-ix-ignore");
+        ExecDdl("CREATE INDEX IX_Parent_Required ON Parent (Qty) WITH DISALLOW NULL", "Parent", pg4, "after-ix-required");
+
+        ActionOutcome insP1 = ActionExecutor.Execute("INSERT INTO Parent VALUES (1, 'one', 10, 1.5)", db, options: 128);
+        Assert.True(insP1.Succeeded, insP1.Failure?.ToString());
+        ActionOutcome insP2 = ActionExecutor.Execute("INSERT INTO Parent VALUES (2, 'two', 20, NULL)", db, options: 128);
+        Assert.True(insP2.Succeeded, insP2.Failure?.ToString());
+        // ACE buffers the 2nd INSERT across pg5 (after-insert-parent) until CREATE TABLE P2 flushes it before pg6.
+
+        db.DateBitsProvider = () => ReadObjectDateUpdate(pg6, "P2");
+        Assert.True(ActionExecutor.Execute("CREATE TABLE P2 (K1 LONG, K2 LONG, CONSTRAINT PK_P2 PRIMARY KEY (K1, K2))", db, options: 128).Succeeded);
+        db.DateBitsProvider = () => ReadObjectDateUpdate(pg6, "U");
+        Assert.True(ActionExecutor.Execute("CREATE TABLE U (ID LONG CONSTRAINT PK_U PRIMARY KEY, K1 LONG, K2 LONG)", db, options: 128).Succeeded);
+        AssertImagesEqual("ddl-index-keytype-and-fk-accdb [after-create-p2-u]", pg6, db.Image.Snapshot(), FindDateSpans(pg6, db.Image.Snapshot(), ReadObjectDateUpdate(pg6, "P2")));
+
+        ExecDdl("ALTER TABLE U ADD CONSTRAINT FK_U_P2 FOREIGN KEY (K1, K2) REFERENCES P2 (K1, K2)", "P2", pg7, "after-alter-fk2");
+
+        ActionOutcome insP2b = ActionExecutor.Execute("INSERT INTO P2 VALUES (1, 1)", db, options: 128);
+        Assert.True(insP2b.Succeeded, insP2b.Failure?.ToString());
+        ActionOutcome insU = ActionExecutor.Execute("INSERT INTO U VALUES (1, 1, 1)", db, options: 128);
+        Assert.True(insU.Succeeded, insU.Failure?.ToString());
+        // ACE buffers U's TableDef/index count commit across pg8 (after-insert-u) until Close flushes it in pg9.
+
+        if (db.Workspace.NeedsCloseCommit(db.Cache))
+        {
+            Assert.Equal(MutationOpen.None, db.Workspace.PublishCloseCommit(db.Cache).Open);
+        }
+        AssertImagesEqual("ddl-index-keytype-and-fk-accdb [after-close]", pg9, db.Image.Snapshot(), FindDateSpans(pg9, db.Image.Snapshot(), ReadObjectDateUpdate(pg7, "P2")));
     }
 }

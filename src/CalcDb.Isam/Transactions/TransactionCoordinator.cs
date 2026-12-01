@@ -1623,6 +1623,55 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         {
             return new MutationError(MutationError.TooManyTransactions, MutationErrorSource.Workspace);
         }
+        if (_frames.Count == 0 && Publisher is not null && _deferredCloseEdits.Count > 0)
+        {
+            // r-q59-ready-gate/ordinalposition-neighbors-accdb-mdb: queued deferred close edits
+            // (e.g. Field.OrdinalPosition put at depth 0) publish immediately when BeginTrans starts.
+            List<PageCache> catalogCaches = [];
+            foreach ((PageCache cache, List<PageEdit> closeEdits) in _deferredCloseEdits)
+            {
+                if (closeEdits.Any(e => e.Delta is WholePage or DataPageReplaceRowDelta))
+                {
+                    catalogCaches.Add(cache);
+                }
+            }
+            foreach (PageCache cache in catalogCaches)
+            {
+                List<PageEdit> closeEdits = _deferredCloseEdits[cache];
+                List<PageEdit> flushEdits = [.. closeEdits.Where(e => e.Delta is WholePage or DataPageReplaceRowDelta)];
+                List<LockResource> closeFootprint = [];
+                HashSet<ulong> lockedPages = [];
+                foreach (PageEdit edit in flushEdits)
+                {
+                    if (lockedPages.Add(edit.Page))
+                    {
+                        closeFootprint.Add(new LockResource(edit.Page, LockPurpose.TableDef));
+                    }
+                }
+                (MutationOpen flushOpen, string? flushDetail) = PublishNonTransactional(
+                    cache,
+                    flushEdits,
+                    [.. closeFootprint],
+                    CommitMode.Immediate,
+                    MutationErrorSource.Workspace,
+                    out MutationError? flushError,
+                    allowDuringRollbackExtent: true);
+                if (flushError is { } flushRefused)
+                {
+                    return flushRefused;
+                }
+                if (flushOpen != MutationOpen.None)
+                {
+                    throw new InvalidOperationException(flushDetail ?? "Deferred close catalog edits could not be published before BeginTrans.");
+                }
+                closeEdits.RemoveAll(e => e.Delta is WholePage or DataPageReplaceRowDelta);
+                if (closeEdits.Count == 0)
+                {
+                    _deferredCloseEdits.Remove(cache);
+                    _splitDeferredCloseEdits.Remove(cache);
+                }
+            }
+        }
         ExplicitFrame frame = new(_frames.Count + 1);
         _frames.Add(frame);
         if (_statement is not null)
@@ -4850,7 +4899,9 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         }
         if (_deferredCloseEdits.TryGetValue(cache, out List<PageEdit>? closeEdits) && closeEdits.Count > 0)
         {
-            if (_splitDeferredCloseEdits.Contains(cache) && releasedPages.Count > 0)
+            if ((_splitDeferredCloseEdits.Contains(cache)
+                || closeEdits.Any(e => e.Delta is WholePage or DataPageReplaceRowDelta))
+                && releasedPages.Count > 0)
             {
                 // 4nfc (evidence/r-q53-conv-abspos-subq-loc/txnddl-commit-rollback-accdb, txnddl-commit-rollback-mdb,
                 // dao-ddl-begintrans-accdb, dao-ddl-begintrans-mdb p1-after-rollback-close): after 2+ catalog-creating DDL ops roll
