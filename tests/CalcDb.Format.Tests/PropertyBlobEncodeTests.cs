@@ -55,4 +55,31 @@ public sealed class PropertyBlobEncodeTests
         Assert.True(blob is not null, failure);
         Assert.Equal(["Required", "AllowZeroLength"], blob.Names);
     }
+
+    [Fact]
+    public void Decode_property_decimal_0x14_matches_r_q57_prop_decimal_codec_accdb()
+    {
+        // evidence/r-q57-ready-gate/prop-decimal-codec-accdb (323e806f61), page 42 tagDEC payloads:
+        // [0e 00][scale][sign][Hi32 LE][Lo32 LE][Mid32 LE]
+        (byte[] Payload, decimal Expected)[] cases =
+        [
+            ([0x0E, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x7D, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], 1.25m),
+            ([0x0E, 0x00, 0x08, 0x80, 0x60, 0xAF, 0xE9, 0x1F, 0x4E, 0x0B, 0x3A, 0xDE, 0xB8, 0x0F, 0xCC, 0x4C], -98765432109876543210.12345678m),
+            ([0x0E, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], 42m),
+            ([0x0E, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0xE2, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00], 12.3456m),
+        ];
+
+        foreach ((byte[] payload, decimal expected) in cases)
+        {
+            PropertyValue decoded = PropertyBlob.Decode(new StoredProperty("AP_dec", 0, 0x14, payload));
+            Assert.Null(decoded.Failure);
+            Assert.Equal(expected, decoded.Decimal);
+        }
+
+        // Malformed width / header fails cleanly with Failure and null Decimal.
+        Assert.NotNull(PropertyBlob.Decode(new StoredProperty("BadLen", 0, 0x14, new byte[15])).Failure);
+        Assert.NotNull(PropertyBlob.Decode(new StoredProperty("BadRes", 0, 0x14, [0x0D, 0x00, 0x00, 0x00, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0])).Failure);
+        Assert.NotNull(PropertyBlob.Decode(new StoredProperty("BadScale", 0, 0x14, [0x0E, 0x00, 29, 0x00, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0])).Failure);
+        Assert.NotNull(PropertyBlob.Decode(new StoredProperty("BadSign", 0, 0x14, [0x0E, 0x00, 0x00, 0x01, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0])).Failure);
+    }
 }

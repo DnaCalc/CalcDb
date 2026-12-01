@@ -65,20 +65,18 @@ public sealed class Wave23CatSqlIdxDdlTests
         using var sqlDb = new WritableSqlFixture(fixtureSha);
         byte[] startBytes = sqlDb.Image.Snapshot();
 
-        // Fresh-session 3058 page bytes on DISALLOW NULL remain unrecorded (SchemaWriterTests PK_C / IX_C_DIS contract),
-        // so BuildIndexLeaf detects Null first (3058) and refuses cleanly with NotModelled.SchemaAccept.Publication rather than 3022.
-        ActionOutcome freshDisallow = ActionExecutor.Execute(
-            $"CREATE UNIQUE INDEX {disallowNullIndex} ON {table} (A, B) WITH DISALLOW NULL",
-            sqlDb);
-        Assert.False(freshDisallow.Succeeded);
-        Assert.Equal("NotModelled.SchemaAccept.Publication", freshDisallow.Failure?.NotModelled);
-        Assert.Contains("existing Null row in DISALLOW NULL index", freshDisallow.Failure?.Message, StringComparison.Ordinal);
-        Assert.Equal(startBytes, sqlDb.Image.Snapshot());
-
         if (hasCleanTailExtent)
         {
-            // Without DISALLOW NULL, duplicate keys fail 3022 and reserve the 32-page session extent;
-            // a subsequent DISALLOW NULL attempt in that session then returns ACE 3058.
+            // r-q57-ready-gate/idx-disallow-null-3058-accdb (df99dec5f1), r-q-cursor-dao/index-build-order-failure (#10):
+            // fresh-session DISALLOW NULL returns ACE 3058, reserves the 32-page session extent + 1 rolled-back page,
+            // and subsequent duplicates (3022) and DISALLOW NULL (3058) continue flushing/consuming that extent.
+            ActionOutcome freshDisallow = ActionExecutor.Execute(
+                $"CREATE UNIQUE INDEX {disallowNullIndex} ON {table} (A, B) WITH DISALLOW NULL",
+                sqlDb);
+            Assert.False(freshDisallow.Succeeded);
+            Assert.False(freshDisallow.Failure?.IsNotModelled);
+            Assert.Equal(3058, freshDisallow.Failure?.Number);
+
             ActionOutcome dupOutcome = ActionExecutor.Execute(
                 $"CREATE UNIQUE INDEX {duplicateIndex} ON {table} (A, B)",
                 sqlDb);
@@ -92,6 +90,19 @@ public sealed class Wave23CatSqlIdxDdlTests
             Assert.False(postResDisallow.Succeeded);
             Assert.False(postResDisallow.Failure?.IsNotModelled);
             Assert.Equal(3058, postResDisallow.Failure?.Number);
+        }
+        else
+        {
+            // Post-activity 3058 page bytes on DISALLOW NULL remain unrecorded (r-q50-jk44-ddl-vis; here
+            // CompileRelationMismatch3368Rollback also refuses capturing a reservation when free pages lie inside extent),
+            // so DISALLOW NULL refuses cleanly with NotModelled.SchemaAccept.Publication rather than 3022.
+            ActionOutcome postActivityDisallow = ActionExecutor.Execute(
+                $"CREATE UNIQUE INDEX {disallowNullIndex} ON {table} (A, B) WITH DISALLOW NULL",
+                sqlDb);
+            Assert.False(postActivityDisallow.Succeeded);
+            Assert.Equal("NotModelled.SchemaAccept.Publication", postActivityDisallow.Failure?.NotModelled);
+            Assert.Contains("lies inside the file extent", postActivityDisallow.Failure?.Message, StringComparison.Ordinal);
+            Assert.Equal(startBytes, sqlDb.Image.Snapshot());
         }
     }
 

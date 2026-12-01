@@ -1131,8 +1131,15 @@ public static class DdlParser
                 : Syntax(3290, SqlMessages.CreateTableSyntaxError);
 
             string? word = PeekWord();
-            if (word is not null && allowAdoCheck && string.Equals(word, "DECIMAL", StringComparison.OrdinalIgnoreCase))
+            if (word is not null && string.Equals(word, "DECIMAL", StringComparison.OrdinalIgnoreCase))
             {
+                if (!allowAdoCheck)
+                {
+                    // evidence/r-q57-ready-gate/ddl-alter-add-dec28-sql-mdb (751e6d834e):
+                    // DAO ANSI-89 SQL rejects DECIMAL with 3292 in both CREATE TABLE and ALTER TABLE ADD COLUMN.
+                    failure = Syntax(3292, SqlMessages.FieldDefinitionSyntaxError);
+                    return null;
+                }
                 // evidence/r-q21-ddl-types/col-decimal-ado*, evidence/r-q36-publication-bytes/create-nullfix-*,
                 // evidence/r-q51-codecs-props-compact/dec-desc-keys-accdb, seek-args-decimal-accdb:
                 // ADO CREATE TABLE accepts DECIMAL and DECIMAL(precision, scale), and ADO ALTER TABLE ADD COLUMN

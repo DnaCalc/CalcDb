@@ -2270,6 +2270,27 @@ public static class DdlExecutor
         DdlStatement? stmt = DdlParser.Parse(sql, out SqlFailure? failure, allowAdoCheck: route == SchemaRoute.Ado);
         if (stmt is null)
         {
+            if (failure is { IsNotModelled: false, Number: 3292 }
+                && database is ISqlSchemaDatabase decSchemaDb
+                && decSchemaDb.OpenSchemaWriter(out _) is { } decWriter
+                && decWriter.HasPendingRolledBackPages(database.Workspace))
+            {
+                if (acceptsFailure is null || acceptsFailure(failure))
+                {
+                    SchemaOutcome flushOutcome = decWriter.FlushPendingRolledBackPages(database.Workspace);
+                    if (flushOutcome.PublishedAny)
+                    {
+                        decSchemaDb.OnSchemaPublished(flushOutcome.ExtentPages);
+                    }
+                    if (!flushOutcome.Succeeded && flushOutcome.Accepted.Open != MutationOpen.None)
+                    {
+                        return ActionOutcome.Fail(SqlFailure.Open(
+                            SqlPhase.Execute,
+                            $"NotModelled.SchemaAccept.{flushOutcome.Accepted.Open}",
+                            flushOutcome.Accepted.Detail ?? flushOutcome.Accepted.Open.ToString()));
+                    }
+                }
+            }
             return ActionOutcome.Fail(failure!);
         }
         BoundDdl? plan = DdlBinder.Bind(stmt, database, out failure, route);
@@ -2398,7 +2419,7 @@ public static class DdlExecutor
             BoundDdlKind.DropTable => writer.DropTable(database.Workspace, plan.DropTable!),
             BoundDdlKind.AddCheckConstraint => writer.AddCheckConstraint(database.Workspace, plan.AddCheckConstraint!, schemaDb.NowDateBits(), schemaDb.NowDateBits()),
             BoundDdlKind.AddForeignKey => writer.AddForeignKey(database.Workspace, plan.AddForeignKey!, schemaDb.NowDateBits(), schemaDb.NowDateBits()),
-            BoundDdlKind.AlterAddColumn => writer.AlterAddColumn(database.Workspace, plan.AlterAddColumn!, schemaDb.NowDateBits()),
+            BoundDdlKind.AlterAddColumn => writer.AlterAddColumn(database.Workspace, plan.AlterAddColumn!, schemaDb.NowDateBits(), acceptsError),
             BoundDdlKind.AlterModifyColumn => writer.AlterModifyColumn(database.Workspace, plan.AlterModifyColumn!, schemaDb.NowDateBits()),
             BoundDdlKind.AlterDropColumn => writer.AlterDropColumn(database.Workspace, plan.AlterDropColumn!, schemaDb.NowDateBits()),
             BoundDdlKind.DropIndex => writer.DropIndex(database.Workspace, plan.DropIndex!, schemaDb.NowDateBits()),
