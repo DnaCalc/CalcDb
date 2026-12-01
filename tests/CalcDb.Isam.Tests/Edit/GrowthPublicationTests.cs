@@ -812,8 +812,9 @@ public sealed class GrowthPublicationTests
             AssertInspectorClean(rig.File.Image.Snapshot());
         }
 
-        // 3. Uncovered prefix (gqv4): set PK_R's root leaf stored prefix to 2 bytes (0x7F, 0x80) for positive IDs,
-        // then insert a negative ID (-5 -> starts with 0x7F, 0x7F), which does not match the 2-byte prefix.
+        // 3. Uncovered prefix (W-05/growth-structural-closure; r-q19-growth-open): set PK_R's root leaf stored
+        // prefix to 2 bytes (0x7F, 0x80) for positive IDs, then insert a negative ID (-5 -> starts with 0x7F, 0x7F),
+        // which does not match the 2-byte prefix and splits the leaf at once with prefix 0 on the lower half.
         using (var rig = new Rig(EditFixture))
         {
             (TableDefinition r, _) = rig.Table("R");
@@ -822,14 +823,19 @@ public sealed class GrowthPublicationTests
             byte[][] entries = IndexPages.Entries(IndexPages.Decode(leaf, D, out _)!);
             Assert.True(IndexPages.TryWriteEntries(leaf, entries, prefixLength: 2, D, out string? pErr), pErr);
             WriteRawPage(rig.File, leafPage, leaf);
-            byte[] beforePrefix = rig.File.Image.Snapshot();
 
             (EditFrame frame, _) = rig.OpenTable(rig.A, "R");
             Assert.True(frame.AddNew().Succeeded);
             Assert.True(frame.Assign(Col(r, "ID"), I4(-5)).Succeeded);
             AssignText(frame, Col(r, "V"), "neg");
             UpdateOutcome prefOut = frame.Update();
-            AssertNotWritten(prefOut, rig.A, "gqv4", beforePrefix, rig.File.Image);
+            Assert.True(prefOut.Succeeded, prefOut.ToString());
+            (TableDefinition rAfter, _) = rig.Table("R");
+            PhysicalIndex pkAfter = rAfter.PhysicalOf(rAfter.FindIndex("PK_R")!)!;
+            IndexPage rootAfter = IndexPages.Decode(rig.File.Image.Snapshot().AsSpan((int)(pkAfter.RootPage * D.PageSize), D.PageSize), D, out _)!;
+            Assert.False(rootAfter.IsLeaf);
+            InspectionReport report = Inspector.Inspect(rig.File.Image.Snapshot(), D);
+            Assert.Empty(report.Problems);
         }
     }
 
@@ -1005,6 +1011,56 @@ public sealed class GrowthPublicationTests
             Assert.NotNull(slot);
             ReadOnlySpan<byte> body = page.Slice(slot.Value.Start, slot.Value.Length);
             return body.Slice(D.Row.FixedBase + col.FixedOffset, 4).ToArray();
+        }
+    }
+
+    [Fact]
+    public void Uncovered_root_append_and_Text_overflow_uncovered_inserts_split_cleanly()
+    {
+        // W-05/growth-structural-closure:
+        // 1. Appending past a root leaf whose stored prefix does not cover the new entry splits the root.
+        using (var rig = new Rig(EditFixture))
+        {
+            (TableDefinition r, _) = rig.Table("R");
+            uint leafPage = r.PhysicalOf(r.FindIndex("PK_R")!)!.RootPage;
+            byte[] leaf = rig.File.Image.Snapshot().AsSpan((int)(leafPage * D.PageSize), D.PageSize).ToArray();
+            byte[][] entries = IndexPages.Entries(IndexPages.Decode(leaf, D, out _)!);
+            Assert.True(IndexPages.TryWriteEntries(leaf, entries, prefixLength: 2, D, out string? pErr), pErr);
+            WriteRawPage(rig.File, leafPage, leaf);
+
+            (EditFrame frame, _) = rig.OpenTable(rig.A, "R");
+            Assert.True(frame.AddNew().Succeeded);
+            Assert.True(frame.Assign(Col(r, "ID"), I4(1_000_000)).Succeeded);
+            AssignText(frame, Col(r, "V"), "hi");
+            UpdateOutcome appendOut = frame.Update();
+            Assert.True(appendOut.Succeeded, appendOut.ToString());
+            InspectionReport report = Inspector.Inspect(rig.File.Image.Snapshot(), D);
+            Assert.Empty(report.Problems);
+        }
+
+        // 2. r-cursor-1/create-pages shape: filling a Text index leaf with a long shared prefix ('kkk...') and then
+        // inserting an uncovered 'aaa...' entry falls back cleanly from even halving when unprefixed half overflows.
+        using (var rig = new Rig(PagesFixture))
+        {
+            (TableDefinition dl, _) = rig.Table("DL");
+            string common = new('k', 40);
+            for (int i = 0; i < 120; i++)
+            {
+                (EditFrame frame, _) = rig.OpenTable(rig.A, "DL");
+                Assert.True(frame.AddNew().Succeeded);
+                Assert.True(frame.Assign(Col(dl, "ID"), I4(10000 + i)).Succeeded);
+                AssignText(frame, Col(dl, "K"), $"{common}{i:D4}");
+                UpdateOutcome u = frame.Update();
+                Assert.True(u.Succeeded, u.ToString());
+            }
+            (EditFrame lowFrame, _) = rig.OpenTable(rig.A, "DL");
+            Assert.True(lowFrame.AddNew().Succeeded);
+            Assert.True(lowFrame.Assign(Col(dl, "ID"), I4(99999)).Succeeded);
+            AssignText(lowFrame, Col(dl, "K"), "aaa0000");
+            UpdateOutcome lowOut = lowFrame.Update();
+            Assert.True(lowOut.Succeeded, lowOut.ToString());
+            InspectionReport report = Inspector.Inspect(rig.File.Image.Snapshot(), D);
+            Assert.Empty(report.Problems);
         }
     }
 }

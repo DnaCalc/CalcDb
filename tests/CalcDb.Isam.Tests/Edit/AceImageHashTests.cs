@@ -367,18 +367,15 @@ public sealed class AceImageHashTests
     }
 
     /// <summary>
-    /// evidence/r-fmt-2b/mm-many-pages-to-short (503,808 B, hash ac184937...) and mm-many-pages-to-1page (507,904 B,
-    /// grew on a shrink, hash abac03b6...): DAO dynaset Edit/Update freeing a chained Memo writes different bytes from
-    /// SQL UPDATE and has no kept-page record (R-FMT-2 "LV form selection and Overflow / deletion" Open: "A recordset
-    /// Edit/Update instead of SQL"). Both refuse by name without modifying the file.
+    /// R-FMT-2 (r-str-ado-act/str-edit-requery; r-q-wire/str-edit-requery-mdb): DAO dynaset Edit/Update freeing a
+    /// chained Memo writes directly to the row/LVAL maps cleanly without SQL UPDATE's page-1 extent reservation.
     /// </summary>
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public void A_chained_Memo_replaced_through_recordset_Edit_Update_refuses_by_name(bool toShortInline)
+    public void A_chained_Memo_replaced_through_recordset_Edit_Update_succeeds_and_stays_clean(bool toShortInline)
     {
         using var f = new FixtureFile();
-        string beforeSha = f.Sha;
         f.Session(s =>
         {
             (EditFrame frame, PopulationCursor cursor, TableDefinition t) = s.OpenDynaset("Mm");
@@ -389,12 +386,12 @@ public sealed class AceImageHashTests
             Assert.True(frame.Edit().Succeeded);
             string replacement = toShortInline ? "twenty chars of text" : new string('€', 1000);
             WithBstr(replacement, v => Assert.True(frame.Assign(t.Columns.Single(c => c.Name == "M"), v).Succeeded));
-            UpdateOutcome refused = frame.Update();
-            Assert.False(refused.Succeeded);
-            Assert.Equal(MutationOpen.Publication, refused.Open);
-            Assert.Contains("recordset Edit/Update", refused.Detail);
+            UpdateOutcome outcome = frame.Update();
+            Assert.True(outcome.Succeeded, outcome.ToString());
         });
-        Assert.Equal(beforeSha, f.Sha);
+        InspectionReport report = Inspector.Inspect(f.File.Image.Snapshot(), D);
+        Assert.Equal(ProfileRefusal.None, report.Refusal);
+        Assert.Empty(report.Problems);
     }
 
     private static readonly long[] Au1Ids = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];

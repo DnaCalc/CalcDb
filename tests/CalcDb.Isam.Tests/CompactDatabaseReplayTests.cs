@@ -185,6 +185,49 @@ public sealed class CompactDatabaseReplayTests
         }
     }
 
+    [Fact]
+    public void Compact_r_cat_1_queries_orders_MSysQueries_rows_matching_ACE_compacted_artifact()
+    {
+        // evidence/r-cat-1/create-accdb-queries (d53c7ee6e0f1) -> create-accdb-queries-compacted (07064241ab31):
+        // CompactDatabase writes MSysQueries rows in [0x00, 0xFF, ascending Attribute] order per query (fixing QAlias et al.).
+        ArtifactStore store = ArtifactStore.ForRepository(RepoRoot());
+        byte[] orig = store.ReadAll("d53c7ee6e0f16c69107e0be625e15f985312a22f5c03c74b05cb7f6744550b01");
+        byte[] aceCompacted = store.ReadAll("07064241ab3105bc00d944a5442aa0a7fea4b9bbad5c137692cbae72f5a9955c");
+
+        CompactResult res = DatabaseCompactor.Compact(orig, new CompactRequest(FileFormat.Ace2007), D);
+        Assert.True(res.Succeeded, $"{res.FailureKind} {res.NotModelledTag} {res.Detail}");
+        Assert.Empty(Inspector.Inspect(res.Image!, D).Problems);
+
+        static QueryCatalog ReadQueries(byte[] img)
+        {
+            var f = new MemoryDatabaseFile(img, D.PageSize);
+            var c = new PageCache(f, f.Incarnation, D.PageSize, 256);
+            CatalogSnapshot cat = CatalogBootstrap.Open(c, D, f.PageCount, out _)!;
+            return QueryCatalog.Read(c, D, cat, f.PageCount, out _)!;
+        }
+
+        QueryCatalog expected = ReadQueries(aceCompacted);
+        QueryCatalog actual = ReadQueries(res.Image!);
+        Assert.Equal(expected.Queries.Count, actual.Queries.Count);
+        foreach (SavedQuery oq in expected.Queries)
+        {
+            SavedQuery cq = Assert.Single(actual.Queries, q => q.Name == oq.Name);
+            Assert.Equal(oq.Rows.Count, cq.Rows.Count);
+            for (int i = 0; i < oq.Rows.Count; i++)
+            {
+                QueryRow er = oq.Rows[i];
+                QueryRow ar = cq.Rows[i];
+                Assert.Equal(er.Attribute, ar.Attribute);
+                Assert.Equal(er.Flag, ar.Flag);
+                Assert.Equal(er.LvExtra, ar.LvExtra);
+                Assert.Equal(er.Expression, ar.Expression);
+                Assert.Equal(er.Name1, ar.Name1);
+                Assert.Equal(er.Name2, ar.Name2);
+                Assert.Equal(er.Order, ar.Order);
+            }
+        }
+    }
+
     private static byte[] NormalizeCloseClockTicks(byte[] image, ulong page0DateBits, FileFormat format, double maxDeltaMs = 100.0)
     {
         byte[] copy = [.. image];

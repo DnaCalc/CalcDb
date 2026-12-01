@@ -564,11 +564,10 @@ public static class DdlBinder
         List<NewIndex>? indexes = null;
         if (primaryKeys.Count == 1)
         {
-            (string? pkName, IReadOnlyList<string> pkCols) = primaryKeys[0];
-            if (pkName is null)
-            {
-                return Fail(BindOpen("NotModelled.DdlUnnamedPrimaryKey", "unnamed PRIMARY KEY constraint index name/bytes are not modelled in SchemaWriter"), out failure);
-            }
+            (string? rawPkName, IReadOnlyList<string> pkCols) = primaryKeys[0];
+            // evidence/r-q55-cat-pct/ddl-unnamed-pk-accdb: unnamed PRIMARY KEY generates Index_<8HEX>_<4HEX>_<4HEX>.
+            bool pkGenerated = rawPkName is null;
+            string pkName = rawPkName ?? SchemaWriter.GenerateUnnamedPrimaryKeyIndexName();
             if (pkCols.Count is < 1 or > 2)
             {
                 return Fail(BindOpen("NotModelled.DdlPrimaryKeyShape", $"PRIMARY KEY with {pkCols.Count} columns is not modelled in SchemaWriter (evidence/r-q34-ddl-sweep/fk-table-2col-accdb-dao records 1-2 columns)"), out failure);
@@ -605,7 +604,7 @@ public static class DdlBinder
                     lastIndexedIdx = pkIdx;
                 }
             }
-            indexes = [new NewIndex(pkName, pkBoundCols, PrimaryKey: true)];
+            indexes = [new NewIndex(pkName, pkBoundCols, PrimaryKey: true, IsGeneratedName: pkGenerated)];
 
             if (uniqueConstraints.Count > 0)
             {
@@ -1908,17 +1907,18 @@ public static class DdlBinder
                 }
 
                 // ALTER TABLE ADD CONSTRAINT UNIQUE / PRIMARY KEY lowers to SchemaWriter.CreateIndex
-                // (evidence/r-q34-ddl-sweep/alt-uq-*, alt-pk-*).
-                if (tc.Name is null)
+                // (evidence/r-q34-ddl-sweep/alt-uq-*, alt-pk-*, evidence/r-q55-cat-pct/ddl-unnamed-pk-accdb).
+                if (tc.Name is null && tc.Kind != DdlConstraintKind.PrimaryKey)
                 {
                     return BindOpen("NotModelled.DdlUnnamedConstraint", $"unnamed {tc.Kind} constraint in ALTER TABLE is not modelled in SchemaWriter");
                 }
+                string constraintName = tc.Name ?? SchemaWriter.GenerateUnnamedPrimaryKeyIndexName();
                 foreach (LogicalIndex existingIdx in table.LogicalIndexes)
                 {
-                    switch (SchemaWriter.FieldNameLookupClashOf(existingIdx.Name, tc.Name, sortOrder, out string? clashUndecided))
+                    switch (SchemaWriter.FieldNameLookupClashOf(existingIdx.Name, constraintName, sortOrder, out string? clashUndecided))
                     {
                         case FieldNameClash.Duplicate:
-                            return BindOpen("NotModelled.DdlDuplicateConstraintName", $"constraint '{tc.Name}' clashes with existing index '{existingIdx.Name}' on table '{stmt.TableName}'");
+                            return BindOpen("NotModelled.DdlDuplicateConstraintName", $"constraint '{constraintName}' clashes with existing index '{existingIdx.Name}' on table '{stmt.TableName}'");
                         case FieldNameClash.Undecided:
                             return BindOpen("NotModelled.DdlFieldNamePair", clashUndecided!);
                     }
@@ -1935,10 +1935,11 @@ public static class DdlBinder
                     }
                 }
                 var newIndex = new NewIndex(
-                    tc.Name,
+                    constraintName,
                     [.. boundCols.Select(c => c.Name)],
                     PrimaryKey: tc.Kind == DdlConstraintKind.PrimaryKey,
-                    Unique: tc.Kind == DdlConstraintKind.Unique);
+                    Unique: tc.Kind == DdlConstraintKind.Unique,
+                    IsGeneratedName: tc.Name is null);
                 boundPlan = new BoundDdl(
                     stmt,
                     BoundDdlKind.CreateIndex,

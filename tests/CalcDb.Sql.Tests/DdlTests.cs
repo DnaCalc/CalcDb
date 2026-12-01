@@ -720,7 +720,29 @@ public sealed class DdlTests
         AssertNotModelled(db, "CREATE TABLE PkText (s TEXT(10) CONSTRAINT PK_Txt PRIMARY KEY)", "NotModelled.DdlPrimaryKeyShape");
         AssertNotModelled(db, "CREATE TABLE PkMulti (a LONG, b LONG, c LONG, CONSTRAINT PK_M PRIMARY KEY (a, b, c))", "NotModelled.DdlPrimaryKeyShape");
         Assert.True(ActionExecutor.Execute("CREATE TABLE Pk2 (a LONG, b LONG, CONSTRAINT PK_2 PRIMARY KEY (a, b))", db).Succeeded);
-        AssertNotModelled(db, "CREATE TABLE PkU (a LONG PRIMARY KEY)", "NotModelled.DdlUnnamedPrimaryKey");
+        // evidence/r-q55-cat-pct/ddl-unnamed-pk-accdb: column-level, table-level composite, and ALTER TABLE unnamed PK.
+        Assert.True(ActionExecutor.Execute("CREATE TABLE PkU (a LONG PRIMARY KEY)", db).Succeeded);
+        Assert.True(ActionExecutor.Execute("CREATE TABLE PkUTbl (a LONG, b LONG, PRIMARY KEY (a, b))", db).Succeeded);
+        Assert.True(ActionExecutor.Execute("CREATE TABLE PkUAlt (id LONG, v TEXT(20))", db).Succeeded);
+        Assert.True(ActionExecutor.Execute("ALTER TABLE PkUAlt ADD PRIMARY KEY (id)", db).Succeeded);
+        foreach (string tblName in new[] { "PkU", "PkUTbl", "PkUAlt" })
+        {
+            TableDefinition tdPk = db.Table(tblName)!;
+            LogicalIndex liPk = Assert.Single(tdPk.LogicalIndexes);
+            Assert.Matches("^Index_[0-9A-F]{8}_[0-9A-F]{4}_[0-9A-F]{4}$", liPk.Name);
+            Assert.Equal(D.IndexDescriptor.PrimaryKeyType, liPk.IndexType);
+            PhysicalIndex piPk = tdPk.PhysicalOf(liPk)!;
+            Assert.NotEqual(0, piPk.Flags & D.IndexDescriptor.UniqueFlag);
+            Assert.NotEqual(0, piPk.Flags & D.IndexDescriptor.RequiredFlag);
+        }
+
+        // Jet 4 MDB unnamed PRIMARY KEY stays explicitly refused by SchemaWriter (only ACCDB is recorded).
+        using (var mdbUnnamedPk = new WritableSqlFixture(ArtifactStore.ForRepository(SqlFixture.Root()).ReadAll(EmptyMdbSha)))
+        {
+            AssertNotModelled(mdbUnnamedPk, "CREATE TABLE PkMdb (id LONG PRIMARY KEY)", "NotModelled.SchemaWriter");
+            Assert.True(ActionExecutor.Execute("CREATE TABLE PkMdbAlt (id LONG)", mdbUnnamedPk).Succeeded);
+            AssertNotModelled(mdbUnnamedPk, "ALTER TABLE PkMdbAlt ADD PRIMARY KEY (id)", "NotModelled.SchemaWriter");
+        }
 
         Assert.True(ActionExecutor.Execute("CREATE TABLE P (a LONG CONSTRAINT PK_P PRIMARY KEY)", db).Succeeded);
         AssertNotModelled(db, "CREATE TABLE Fk (a LONG REFERENCES P (a))", "NotModelled.DdlForeignKey");

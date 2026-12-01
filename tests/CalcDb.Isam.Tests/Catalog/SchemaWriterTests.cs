@@ -2563,24 +2563,23 @@ public sealed class SchemaWriterTests
             Assert.Equal(afterT1, excl.File.Snapshot());
         }
 
-        // 2. Shared ACCDB: second TableDefs.Append while deferred TDEF is pending refuses at both 0 ms and 1500 ms.
+        // 2. Shared ACCDB: failed invalid TableDefs.Append preserves pending deferred TDEF; valid second TableDefs.Append flushes cleanly.
         using (var shared = new Session(accdb, exclusive: false))
         {
             shared.Create(new CreateTableRequest("T1", [Long("ID")], SchemaRoute.Dao), 1, 1);
             byte[] afterT1 = shared.File.Snapshot();
 
-            SchemaOutcome secondImmediate = shared.Writer().CreateTable(shared.Workspace, new("T2", [Long("ID")], SchemaRoute.Dao), 2, 2);
-            Assert.False(secondImmediate.Succeeded);
-            Assert.Equal(MutationOpen.Publication, secondImmediate.Accepted.Open);
-            Assert.Contains("shared session", secondImmediate.Accepted.Detail);
-
-            shared.Now = TimeSpan.FromMilliseconds(1500);
-            SchemaOutcome secondAfterPause = shared.Writer().CreateTable(shared.Workspace, new("T2", [Long("ID")], SchemaRoute.Dao), 2, 2);
-            Assert.False(secondAfterPause.Succeeded);
-            Assert.Equal(MutationOpen.Publication, secondAfterPause.Accepted.Open);
-            Assert.Contains("shared session", secondAfterPause.Accepted.Detail);
-
+            SchemaOutcome badSecond = shared.Writer().CreateTable(shared.Workspace, new CreateTableRequest("bad!name", [Long("ID")], SchemaRoute.Dao), 2, 2);
+            Assert.False(badSecond.Succeeded);
+            Assert.Equal(3125, badSecond.Refused?.Error);
             Assert.Equal(afterT1, shared.File.Snapshot());
+            Assert.True(shared.Workspace.TryPeekDeferredCatalogCommit(shared.Cache, out DeferredCatalogCommit? stillPending));
+            Assert.Equal(DeferredCatalogCommitKind.TableDefAppend, stillPending!.Kind);
+
+            SchemaOutcome secondOk = shared.Writer().CreateTable(shared.Workspace, new CreateTableRequest("T2", [Long("ID")], SchemaRoute.Dao), 2, 2);
+            Assert.True(secondOk.Succeeded, secondOk.Accepted.Detail ?? secondOk.Refused?.NotWritten);
+            Assert.True(secondOk.PublishedAny);
+            Assert.True(Inspector.Inspect(shared.File.Snapshot(), D).Problems.Count == 0);
         }
 
         // 3. Jet 4 MDB DAO TableDefs.Append: exclusive 1-Long inline and shared MDB (evidence/r-q46-dao-ddl-multi/cf-*-mdb)
@@ -3923,6 +3922,68 @@ public sealed class SchemaWriterTests
         Assert.False(propExclMdb.Succeeded);
         Assert.False(propExclMdb.PublishedAny);
         Assert.Equal(mdbBefore, mdbExcl.File.Snapshot());
+    }
+
+    [Fact]
+    public void Pending_deferred_TableDefAppend_and_QueryDef_commits_compose_cleanly_across_properties_and_exclusive_sessions()
+    {
+        byte[] emptyAccdb = Fixture();
+
+        // 1. r-q15-ddl-open/lv-rewrite-byte-n: shared TableDefs.Append(T(n LONG)) + ColumnValues property append X
+        // absorbs the TableDefAppend deferred commit cleanly (+1 on 0x0E02, +3 total after Close) and matches
+        // ACE's kept pages byte for byte (file length 180,224B).
+        Kept lvKept = Kept.Of("lv-rewrite-byte-n", "r-q15-ddl-open");
+        byte[] lvRewriteAce = lvKept.AceImage(emptyAccdb);
+        (ulong lvCreated, ulong lvUpdated) = AceDates(lvRewriteAce, "T");
+        using (var shared = new Session(emptyAccdb, exclusive: false))
+        {
+            shared.Create(new CreateTableRequest("T", [Long("n")], SchemaRoute.Dao), lvCreated, lvUpdated);
+            RowId tRow = ReadCatalogObjectRow(shared.File.Snapshot(), "T", 1).Root;
+            SchemaOutcome propOut = shared.Writer().MutateUserProperty(
+                shared.Workspace,
+                tRow,
+                "Table 'T' field 'n'",
+                PropertySectionKind.ColumnValues,
+                "n",
+                "X",
+                new StoredProperty("X", 0x00, NativeTypes.Byte, [1]),
+                isAppend: true);
+            Assert.True(propOut.Succeeded, propOut.Accepted.Detail ?? propOut.Refused?.NotWritten);
+            Assert.Equal(MutationOpen.None, shared.Workspace.PublishCloseCommit(shared.Cache).Open);
+            byte[] closed = shared.File.Snapshot();
+            AssertAsAce(lvKept, emptyAccdb, closed);
+            Assert.Empty(Inspector.Inspect(closed, D).Problems);
+        }
+
+        // 2. r-cat-1/create-accdb-properties: exclusive session CreateQueryDef followed by Database.Properties.Append
+        // (including 600B SingleRow LvProp + subsequent mutation) absorbs pending QueryDef commit cleanly.
+        using (var excl = new Session(emptyAccdb, exclusive: true))
+        {
+            excl.Create(new CreateTableRequest("T", [Long("ID")], SchemaRoute.Sql), 1, 1);
+            QueryRow[] qRows =
+            [
+                new(default, 0, QueryAttributes.Start, null, 0, null, null, null, [0, 0, 0, 1]),
+                new(default, 0, QueryAttributes.End, null, null, null, null, null, [0, 0, 0, 1]),
+                new(default, 0, QueryAttributes.Source, null, null, null, "T", null, [0, 0, 0, 1]),
+                new(default, 0, QueryAttributes.Output, "ID", 0, null, null, null, [0, 0, 0, 1]),
+            ];
+            SchemaOutcome qOut = excl.Writer().CreateQueryDef(excl.Workspace, new CreateQueryDefRequest("QP", QueryFamily.Select, qRows), 2, 2, out _);
+            Assert.True(qOut.Succeeded, qOut.Accepted.Detail ?? qOut.Refused?.NotWritten);
+
+            RowId dbRow = ReadCatalogObjectRow(excl.File.Snapshot(), "MSysDb", 2).Root;
+            SchemaOutcome p1 = excl.Writer().MutateUserProperty(excl.Workspace, dbRow, "Database", PropertySectionKind.ObjectValues, "", "PBoolean", new StoredProperty("PBoolean", 0x01, NativeTypes.Boolean, [0xFF]), isAppend: true);
+            Assert.True(p1.Succeeded, p1.Accepted.Detail ?? p1.Refused?.NotWritten);
+
+            byte[] extText = System.Text.Encoding.Unicode.GetBytes(new string('u', 300));
+            SchemaOutcome pExt = excl.Writer().MutateUserProperty(excl.Workspace, dbRow, "Database", PropertySectionKind.ObjectValues, "", "PText300", new StoredProperty("PText300", 0x01, NativeTypes.Text, extText), isAppend: true);
+            Assert.True(pExt.Succeeded, pExt.Accepted.Detail ?? pExt.Refused?.NotWritten);
+
+            SchemaOutcome pAfterExt = excl.Writer().MutateUserProperty(excl.Workspace, dbRow, "Database", PropertySectionKind.ObjectValues, "", "PLong", new StoredProperty("PLong", 0x01, NativeTypes.Long, BitConverter.GetBytes(123456)), isAppend: true);
+            Assert.True(pAfterExt.Succeeded, pAfterExt.Accepted.Detail ?? pAfterExt.Refused?.NotWritten);
+
+            Assert.Equal(MutationOpen.None, excl.Workspace.PublishCloseCommit(excl.Cache).Open);
+            Assert.Empty(Inspector.Inspect(excl.File.Snapshot(), D).Problems);
+        }
     }
 }
 
