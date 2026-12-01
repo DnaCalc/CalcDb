@@ -813,6 +813,126 @@ public sealed class NativeImageComparisonTests(ITestOutputHelper output)
         Assert.Equal(ComparisonStatus.Matched, verdict.Status);
     }
 
+    [Fact]
+    public void Open_database_deferred_global_free_calibration_accepts_ace_mid_session_delete_with_lock_file_and_rejects_closed_or_leaked()
+    {
+        // Positive control on ACE's own retained open-after-delete bytes (evidence/r-q17-growth/retire-delete-au1-read-open):
+        // ACE clears table Au1's OwnedMap/FreeMap for page 110 mid-session while leaving page 110 allocated in page 1 (GlobalUsageMap) until Close().
+        string recordPath = Directory.GetFiles(
+            Path.Combine(RepoRoot(), "evidence", "r-q17-growth", "retire-delete-au1-read-open"),
+            "*.json").Single();
+        Capture capture = EvidenceJson.Read<EvidenceRecord>(recordPath).Capture!;
+        byte[] openAfterDelete = Bytes("4f42d3faa7c46ac394eaa6c8a62df0cbec4bbf1af93e84ea7f794fb2b98303be");
+        foreach (HandleEvent he in capture.Events.OfType<HandleEvent>())
+        {
+            if (he.Handle == "pg-open-after-delete" && he.Op == "read" && he.Bytes is { Length: > 0 } hex && he.Offset is long offset)
+            {
+                byte[] patch = Convert.FromHexString(hex);
+                patch.CopyTo(openAfterDelete, (int)offset);
+            }
+        }
+        string openSha = Convert.ToHexStringLower(SHA256.HashData(openAfterDelete));
+        FilesEvent aceOpenFiles = capture.Events.OfType<FilesEvent>().Single(f => f.Label == "open-after-delete");
+        Assert.Equal(aceOpenFiles.Files[0].Sha256, openSha);
+
+        // Standalone Default and Strict (and closed-DB comparison without lock file) remain strict Fault on page 110.
+        NativeImageReport strictDefault = NativeImageInspector.VerifyStandalone(openAfterDelete);
+        Assert.False(strictDefault.IsValid);
+        Assert.Contains(strictDefault.Faults, f => f.Code == "AllocationUnreachableAllocatedPage" && f.Path == "page[110]");
+
+        NativeImageReport strictExplicit = NativeImageInspector.VerifyStandalone(openAfterDelete, options: NativeImageInspectionOptions.Strict);
+        Assert.False(strictExplicit.IsValid);
+        Assert.Contains(strictExplicit.Faults, f => f.Code == "AllocationUnreachableAllocatedPage" && f.Path == "page[110]");
+
+        // With AllowDeferredGlobalFreeOnOpenDatabase = true, table Au1's OwnedMap-freed page 110 becomes an informational note.
+        NativeImageReport openCalibrated = NativeImageInspector.VerifyStandalone(
+            openAfterDelete,
+            options: new NativeImageInspectionOptions(AllowDeferredGlobalFreeOnOpenDatabase: true));
+        Assert.True(openCalibrated.IsValid, string.Join("; ", openCalibrated.Findings.Select(f => $"{f.Code}@{f.Path}: {f.Message}")));
+        Assert.Contains(openCalibrated.Notes, n => n.Contains("AllocationUnreachableAllocatedPage (informational, deferred-global-free): page[110]", StringComparison.Ordinal));
+
+        // Negative control 1 (closed image): CallTraceComparison.StructuralRule without companion .laccdb stays strict Fault.
+        byte[] cleanBytes = Bytes(ChangedA2);
+        string cleanSha = Convert.ToHexStringLower(SHA256.HashData(cleanBytes));
+        Capture cleanClosedCapture = CaptureWithOutput("clean-closed", "inputs/db.accdb", cleanSha, cleanBytes.Length);
+        Capture openBytesWithoutLock = CaptureWithOutput("no-lock", "inputs/db.accdb", openSha, openAfterDelete.Length);
+        ComparisonRecord closedRecord = CallTraceComparison.Compare(
+            "closed-no-lock",
+            "oracle.a1",
+            cleanClosedCapture,
+            "cand.a1",
+            openBytesWithoutLock,
+            candidateModule: null,
+            CallTraceComparison.StructuralRule,
+            oracleFiles: sha => sha == cleanSha ? cleanBytes : null,
+            candidateFiles: sha => sha == openSha ? openAfterDelete : null);
+        Assert.Equal(ComparisonStatus.Mismatched, closedRecord.Status);
+        Assert.Contains("AllocationUnreachableAllocatedPage", closedRecord.FirstDifference?.Actual ?? "", StringComparison.Ordinal);
+
+        // Positive control (open image): CallTraceComparison.StructuralRule WITH companion .laccdb accepts ACE's open-after-delete bytes.
+        Capture openWithLockA = CaptureWithOutputAndLock("open-a", "inputs/db.accdb", openSha, openAfterDelete.Length);
+        Capture openWithLockB = CaptureWithOutputAndLock("open-b", "inputs/db.accdb", openSha, openAfterDelete.Length);
+        ComparisonRecord openPairRecord = CallTraceComparison.Compare(
+            "open-with-lock",
+            "oracle.a1",
+            openWithLockA,
+            "cand.a1",
+            openWithLockB,
+            candidateModule: null,
+            CallTraceComparison.StructuralRule,
+            oracleFiles: sha => sha == openSha ? openAfterDelete : null,
+            candidateFiles: sha => sha == openSha ? openAfterDelete : null);
+        Assert.Equal(ComparisonStatus.Matched, openPairRecord.Status);
+
+        // Negative control 2 (genuinely leaked/corrupt unowned page even while open with .laccdb):
+        // Corrupting page 110's Owner to a bogus non-catalog TableDef ID (0x7FFFFFFF) must STILL fail AllocationUnreachableAllocatedPage.
+        byte[] leakedPage = (byte[])openAfterDelete.Clone();
+        BinaryPrimitives.WriteUInt32LittleEndian(leakedPage.AsSpan((110 * 4096) + FormatDescriptor.Jet4Family.DataPage.Owner.Offset, 4), 0x7FFFFFFFu);
+        string leakedSha = Convert.ToHexStringLower(SHA256.HashData(leakedPage));
+
+        NativeImageReport leakedOpenReport = NativeImageInspector.VerifyStandalone(
+            leakedPage,
+            options: new NativeImageInspectionOptions(AllowDeferredGlobalFreeOnOpenDatabase: true));
+        Assert.False(leakedOpenReport.IsValid);
+        Assert.Contains(leakedOpenReport.Faults, f => f.Code == "AllocationUnreachableAllocatedPage" && f.Path == "page[110]");
+
+        Capture leakedWithLock = CaptureWithOutputAndLock("leaked-lock", "inputs/db.accdb", leakedSha, leakedPage.Length);
+        ComparisonRecord leakedRecord = CallTraceComparison.Compare(
+            "open-leaked-fault",
+            "oracle.a1",
+            openWithLockA,
+            "cand.a1",
+            leakedWithLock,
+            candidateModule: null,
+            CallTraceComparison.StructuralRule,
+            oracleFiles: sha => sha == openSha ? openAfterDelete : null,
+            candidateFiles: sha => sha == leakedSha ? leakedPage : null);
+        Assert.Equal(ComparisonStatus.Mismatched, leakedRecord.Status);
+        Assert.Contains("AllocationUnreachableAllocatedPage", leakedRecord.FirstDifference?.Actual ?? "", StringComparison.Ordinal);
+    }
+
+    private static Capture CaptureWithOutputAndLock(string dir, string relPath, string sha256, long length)
+    {
+        string lockRelPath = Path.ChangeExtension(relPath, relPath.EndsWith(".mdb", StringComparison.OrdinalIgnoreCase) ? ".ldb" : ".laccdb").Replace('\\', '/');
+        string lockSha = Convert.ToHexStringLower(SHA256.HashData(new byte[64]));
+        Capture baseCap = CaptureWithOutput(dir, relPath, sha256, length);
+        FilesEvent filesEvent = (FilesEvent)baseCap.Events[^1];
+        var updatedFiles = new FileObservation[]
+        {
+            filesEvent.Files[0],
+            new FileObservation
+            {
+                RelativePath = lockRelPath,
+                Length = 64,
+                Sha256 = lockSha,
+                ArtifactRole = "lockfile:" + lockRelPath,
+            },
+        };
+        CaptureEvent[] events = [.. baseCap.Events];
+        events[^1] = filesEvent with { Label = "open-after-delete", Files = updatedFiles };
+        return baseCap with { Events = events };
+    }
+
     private static Capture CaptureWithOutputAndKeptRead(string dir, string relPath, string sha256, long length, byte[] page0Bytes) => new()
     {
         AttemptId = dir + ".a1",

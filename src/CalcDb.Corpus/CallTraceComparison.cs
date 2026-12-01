@@ -408,7 +408,10 @@ public static class CallTraceComparison
                 // Oracle bytes were not retained (or could not be reconstructed), so we cannot claim structural parity;
                 // still verify the candidate image standalone so structural faults are surfaced separately from missing oracle bytes.
                 string? detail = DescribeReconstructionFailure(xOutcome, ReadReconstructionOutcome.Reconstructed, bothMissing: false);
-                NativeImageReport standalone = NativeImageInspector.VerifyStandalone(yb);
+                bool candidateOpen = HasCompanionLockFile(a, relPath);
+                NativeImageReport standalone = NativeImageInspector.VerifyStandalone(
+                    yb,
+                    options: new NativeImageInspectionOptions(AllowDeferredGlobalFreeOnOpenDatabase: candidateOpen));
                 x.Remove("pageHashes");
                 y.Remove("pageHashes");
                 if (xLength != yLength)
@@ -451,7 +454,11 @@ public static class CallTraceComparison
             }
 
             blockFiles[relPath] = new VerifiedFilePair(xb, yb);
-            NativeImageVerdict verdict = NativeImageComparison.Compare(xb, yb);
+            bool bothOpen = HasCompanionLockFile(e, relPath) && HasCompanionLockFile(a, relPath);
+            NativeImageVerdict verdict = NativeImageComparison.Compare(
+                xb,
+                yb,
+                options: new NativeImageInspectionOptions(AllowDeferredGlobalFreeOnOpenDatabase: bothOpen));
             x.Remove("pageHashes");
             y.Remove("pageHashes");
             if (verdict.Matched)
@@ -492,6 +499,31 @@ public static class CallTraceComparison
             }
         }
         return anyUnresolved;
+    }
+
+    private static bool HasCompanionLockFile(JsonArray files, string databaseRelativePath)
+    {
+        string lockExtension = databaseRelativePath.EndsWith(".accdb", StringComparison.OrdinalIgnoreCase)
+            ? ".laccdb"
+            : databaseRelativePath.EndsWith(".mdb", StringComparison.OrdinalIgnoreCase)
+                ? ".ldb"
+                : "";
+        if (lockExtension.Length == 0)
+        {
+            return false;
+        }
+        int dot = databaseRelativePath.LastIndexOf('.');
+        string expectedLock = (dot >= 0 ? databaseRelativePath[..dot] : databaseRelativePath) + lockExtension;
+        string expectedNormalized = expectedLock.Replace('\\', '/');
+        foreach (JsonNode? item in files)
+        {
+            if (item is JsonObject obj && obj["relativePath"]?.GetValue<string>() is { } p
+                && string.Equals(p.Replace('\\', '/'), expectedNormalized, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     /// <summary>

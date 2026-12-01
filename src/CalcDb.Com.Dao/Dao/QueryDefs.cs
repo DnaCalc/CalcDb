@@ -290,7 +290,8 @@ internal sealed unsafe class QueryDefObject : DaoObject
         }
 
         QueryFamily? family = EffectiveFamily;
-        if (family is QueryFamily.PassThrough or QueryFamily.DataDefinition)
+        if (family is QueryFamily.PassThrough or QueryFamily.DataDefinition
+            || (family == QueryFamily.Crosstab && HasZeroCrosstabParameters()))
         {
             InvalidatePriorParameters(priorParams, priorValuesByName);
             _parameters.Rebind([], static (_, _) => throw new InvalidOperationException("no parameters"));
@@ -1141,7 +1142,8 @@ internal sealed unsafe class QueryDefObject : DaoObject
             return _parameters;
         }
         QueryFamily? family = EffectiveFamily;
-        if (family is QueryFamily.PassThrough or QueryFamily.DataDefinition)
+        if (family is QueryFamily.PassThrough or QueryFamily.DataDefinition
+            || (family == QueryFamily.Crosstab && HasZeroCrosstabParameters()))
         {
             return _parameters = new DefinitionCollection(DaoTypes.Parameters, "DAO.Parameters", Database, [], (c, i) => throw new InvalidOperationException("no parameters"))
             {
@@ -1176,6 +1178,61 @@ internal sealed unsafe class QueryDefObject : DaoObject
 
     /// <summary>The name a parameter is looked up by: without the brackets it was declared with (the binder's QueryParameter key).</summary>
     private static string Unbracketed(string name) => name is ['[', .., ']'] ? name[1..^1] : name;
+
+    /// <summary>
+    /// True when a crosstab query (<c>TRANSFORM ... SELECT ... PIVOT ...</c>) declares no <c>PARAMETERS</c> and its
+    /// underlying <c>SELECT</c>, transform, and pivot expressions introduce no unbound parameters
+    /// (<c>r-cat-1b/qd-sql-change-type-tracking</c> #45: <c>s2pc.Count() == 0</c>).
+    /// </summary>
+    private bool HasZeroCrosstabParameters()
+    {
+        if (EffectiveSqlText() is not { Length: > 0 } text)
+        {
+            return false;
+        }
+        QueryDefinitionCompilation compiled = QueryDefinitionCompiler.Compile(text, connect: null);
+        if (!compiled.Succeeded || compiled.Family != QueryFamily.Crosstab || compiled.Rows is not { Count: > 0 } rows)
+        {
+            return false;
+        }
+        string? tableName = null;
+        var outputs = new List<string>();
+        var groups = new List<string>();
+        string? whereExpr = null;
+        foreach (QueryRow row in rows)
+        {
+            switch (row.Attribute)
+            {
+                case QueryAttributes.Parameter:
+                    return false;
+                case QueryAttributes.Source:
+                    if (tableName is not null || string.IsNullOrEmpty(row.Name1))
+                    {
+                        return false;
+                    }
+                    tableName = row.Name1;
+                    break;
+                case QueryAttributes.Output when !string.IsNullOrEmpty(row.Expression):
+                    outputs.Add(row.Expression);
+                    break;
+                case QueryAttributes.Where when !string.IsNullOrEmpty(row.Expression):
+                    whereExpr = row.Expression;
+                    break;
+                case QueryAttributes.GroupBy when !string.IsNullOrEmpty(row.Expression):
+                    groups.Add(row.Expression);
+                    break;
+            }
+        }
+        if (tableName is null || outputs.Count == 0)
+        {
+            return false;
+        }
+        string probe = $"SELECT {string.Join(", ", outputs)} FROM [{tableName}]"
+            + (whereExpr is not null ? $" WHERE {whereExpr}" : "")
+            + (groups.Count > 0 ? $" GROUP BY {string.Join(", ", groups)}" : "");
+        using BoundSelect? plan = BoundSelect.Prepare(probe, Database.Sql, out _);
+        return plan is not null && plan.Parameters.Count == 0;
+    }
 
     /// <summary>
     /// The 14 built-ins, then the stored ones (r-cat-1/querydefs QProp: Description, Text, after Prepare). A row-returning

@@ -285,9 +285,55 @@ public sealed unsafe class Wave35ComDaoAdoParityTests : IDisposable
         Assert.False(BoolValue(Ok(Get(rs, "EOF"))));
         Assert.Equal(2, Int32Value(Ok(Get(rs, "AbsolutePosition"))));
         AssertDaoError(Get(dId, "Value"), 3167, "DAO.Field", errorInfo: true, "Record is deleted.");
+        Assert.Equal(7, Int32Value(Ok(Get(rs, "RecordCount"))));
+        Ok(Method(rs, "MoveNext"));
+        Assert.Equal(4, Int32Value(Ok(Get(dId, "Value"))));
+        Ok(Method(rs, "MovePrevious"));
+        Assert.Equal(2, Int32Value(Ok(Get(dId, "Value"))));
+        Ok(Method(rs, "MovePrevious"));
+        Assert.Equal(1, Int32Value(Ok(Get(dId, "Value"))));
+        Ok(Method(rs, "Edit"));
+        Ok(Method(rs, "CancelUpdate"));
+        Ok(Method(rs, "Requery"));
+        Assert.Equal(1, Int32Value(Ok(Get(rs, "RecordCount"))));
         Ok(Method(rc, "Close"));
         Ok(Method(rs, "Close"));
         Ok(Method(eng, "Rollback"));
+    }
+
+    [Fact]
+    public void TableDefs_NFD_lookup_fails_3265_and_crosstab_QueryDef_SQL_put_reports_zero_Parameters()
+    {
+        // 1. r-cat-1/names #150 vs r-dao-1-err-1/coll-name-variants #13:
+        // TableDefs.Item("Te\u0301") (NFD) fails 3265 from DAO.TableDefs while TableDefs.Item("T\u00e9") (NFC) succeeds,
+        // and TableDef.Fields.Item("Cafe\u0301") (NFD) continues to compose NFC and return "Café".
+        DatabaseObject dbNames = OpenDao(Cat1EmptyAccdb, readOnly: false);
+        Ok(Method(dbNames, "Execute", "CREATE TABLE [T\u00e9] ([Caf\u00e9] LONG)"));
+        DispatchObject tdfs = Recover<DispatchObject>(Ok(Get(dbNames, "TableDefs")));
+        Ok(Method(tdfs, "Refresh"));
+        AssertDaoError(Get(tdfs, "Item", "Te\u0301"), 3265, "DAO.TableDefs", errorInfo: false);
+        DispatchObject td = Item(tdfs, "T\u00e9");
+        DispatchObject tdFields = Recover<DispatchObject>(Ok(Get(td, "Fields")));
+        DispatchObject cafe = Item(tdFields, "Cafe\u0301");
+        Assert.Equal("Caf\u00e9", TextValue(Ok(Get(cafe, "Name"))));
+        Ok(Method(dbNames, "Close"));
+
+        // 2. r-cat-1b/qd-sql-change-type-tracking #45: parameterless Crosstab after QueryDef.SQL put reports Parameters.Count == 0
+        // (while QueryDef.Fields on Crosstab and unresolved/parameterized Crosstab Parameters stay refused).
+        DatabaseObject dbQd = OpenDao(Cat1bIndexAccdb, readOnly: false);
+        DispatchObject qd = Recover<DispatchObject>(Ok(Method(dbQd, "CreateQueryDef", "QRet", "SELECT ID FROM T;")));
+        Ok(Put(qd, "SQL", "TRANSFORM Sum(B) AS SB SELECT A FROM T GROUP BY A PIVOT ID;"));
+        DispatchObject qdParams = Recover<DispatchObject>(Ok(Get(qd, "Parameters")));
+        Assert.Equal((short)0, Int16Value(Ok(Get(qdParams, "Count"))));
+        CallResult xtabFields = Get(qd, "Fields");
+        Assert.NotNull(xtabFields.Failure);
+        Assert.Equal(FailureKind.NotImplemented, xtabFields.Failure!.Kind);
+
+        Ok(Put(qd, "SQL", "TRANSFORM Sum(MissingCol) AS SM SELECT A FROM T GROUP BY A PIVOT ID;"));
+        CallResult badXtabParams = Get(qdParams, "Count");
+        Assert.NotNull(badXtabParams.Failure);
+        Assert.Equal(FailureKind.NotImplemented, badXtabParams.Failure!.Kind);
+        Ok(Method(dbQd, "Close"));
     }
 
     private DBEngineObject OpenEngine()

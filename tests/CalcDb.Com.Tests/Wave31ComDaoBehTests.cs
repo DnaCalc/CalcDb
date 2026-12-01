@@ -169,13 +169,24 @@ public sealed unsafe class Wave31ComDaoBehTests : IDisposable
         Assert.Equal("PID2", TextValue(Ok(Get(rpf0, "ForeignName"))));
         Ok(Method(relDb, "Close"));
 
-        DatabaseObject propDb = OpenDao(Cat1bPropsAccdb, readOnly: false);
+        string propPath = CopyFixture(Cat1bPropsAccdb, ".accdb");
+        DatabaseObject propDb = OpenDaoPath(propPath, readOnly: false);
         DispatchObject propTdfs = Recover<DispatchObject>(Ok(Get(propDb, "TableDefs")));
         DispatchObject tp = Item(propTdfs, "TP");
         DispatchObject fq = FieldObj(tp, "Qty");
         Ok(Put(fq, "Name", "Qty2"));
         Assert.Equal("Qty2", TextValue(Ok(Get(fq, "Name"))));
         Assert.Equal("[Qty] < 1000", TextValue(Ok(Get(tp, "ValidationRule"))));
+        // r-cat-1b/rename-field-in-validation-expr #17: held Field3 reports "" for ValidationRule until Close/reopen (#45).
+        Assert.Equal("", TextValue(Ok(Get(fq, "ValidationRule"))));
+        Ok(Method(propDb, "Close"));
+
+        DatabaseObject propDb2 = OpenDaoPath(propPath, readOnly: true);
+        DispatchObject propTdfs2 = Recover<DispatchObject>(Ok(Get(propDb2, "TableDefs")));
+        DispatchObject tp2 = Item(propTdfs2, "TP");
+        DispatchObject fq2 = FieldObj(tp2, "Qty2");
+        Assert.Equal("> 0", TextValue(Ok(Get(fq2, "ValidationRule"))));
+        Ok(Method(propDb2, "Close"));
     }
 
     [Fact]
