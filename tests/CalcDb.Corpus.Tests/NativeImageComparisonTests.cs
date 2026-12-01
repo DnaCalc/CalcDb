@@ -760,6 +760,59 @@ public sealed class NativeImageComparisonTests(ITestOutputHelper output)
         }
     }
 
+    [Fact]
+    public void QueryRowsSignature_normalizes_attribute_group_order_while_preserving_within_attribute_order()
+    {
+        RowId dummy = default;
+        var creationOrder = new List<QueryRow>
+        {
+            new(dummy, 1, 0x00, null, 0, null, null, null, [0, 0, 0, 1]),
+            new(dummy, 1, 0xFF, null, null, null, null, null, [0, 0, 0, 1]),
+            new(dummy, 1, 0x06, "ID", 0, null, null, null, [0, 0, 0, 1]),
+            new(dummy, 1, 0x06, "S", 0, null, null, null, [0, 0, 0, 2]),
+            new(dummy, 1, 0x05, null, null, null, "T", null, [0, 0, 0, 1]),
+            new(dummy, 1, 0x0B, "ID", null, null, null, null, [0, 0, 0, 1]),
+        };
+        var compactOrder = new List<QueryRow>
+        {
+            new(dummy, 1, 0x00, null, 0, null, null, null, [0, 0, 0, 1]),
+            new(dummy, 1, 0xFF, null, null, null, null, null, [0, 0, 0, 1]),
+            new(dummy, 1, 0x05, null, null, null, "T", null, [0, 0, 0, 1]),
+            new(dummy, 1, 0x06, "ID", 0, null, null, null, [0, 0, 0, 1]),
+            new(dummy, 1, 0x06, "S", 0, null, null, null, [0, 0, 0, 2]),
+            new(dummy, 1, 0x0B, "ID", null, null, null, null, [0, 0, 0, 1]),
+        };
+        var swappedSameAttr = new List<QueryRow>
+        {
+            new(dummy, 1, 0x00, null, 0, null, null, null, [0, 0, 0, 1]),
+            new(dummy, 1, 0xFF, null, null, null, null, null, [0, 0, 0, 1]),
+            new(dummy, 1, 0x05, null, null, null, "T", null, [0, 0, 0, 1]),
+            new(dummy, 1, 0x06, "S", 0, null, null, null, [0, 0, 0, 2]),
+            new(dummy, 1, 0x06, "ID", 0, null, null, null, [0, 0, 0, 1]),
+            new(dummy, 1, 0x0B, "ID", null, null, null, null, [0, 0, 0, 1]),
+        };
+
+        Assert.Equal(NativeImageComparison.QueryRowsSignature(creationOrder), NativeImageComparison.QueryRowsSignature(compactOrder));
+        Assert.NotEqual(NativeImageComparison.QueryRowsSignature(creationOrder), NativeImageComparison.QueryRowsSignature(swappedSameAttr));
+    }
+
+    [Fact]
+    public void Canonical_unnamed_primary_key_names_match_valid_shapes_only_and_CatQueries_compacts_equivalently()
+    {
+        Assert.True(NativeImageComparison.IsGeneratedUnnamedPrimaryKeyName("Index_01234567_89AB_CDEF"));
+        Assert.True(NativeImageComparison.IsGeneratedUnnamedPrimaryKeyName("Index_deadbeef_cafe_babe"));
+        Assert.False(NativeImageComparison.IsGeneratedUnnamedPrimaryKeyName("PrimaryKey"));
+        Assert.False(NativeImageComparison.IsGeneratedUnnamedPrimaryKeyName("Index_0123456G_89AB_CDEF"));
+        Assert.False(NativeImageComparison.IsGeneratedUnnamedPrimaryKeyName("Index_01234567-89AB-CDEF"));
+        Assert.False(NativeImageComparison.IsGeneratedUnnamedPrimaryKeyName("Index_01234567_89AB_CDEFF"));
+
+        byte[] src = Bytes(CatQueries);
+        CompactResult compacted = DatabaseCompactor.Compact(src, new CompactRequest(FileFormat.Ace2007, CreationDateBits: BitConverter.DoubleToUInt64Bits(new DateTime(2026, 12, 1, 12, 0, 0, DateTimeKind.Utc).ToOADate())));
+        Assert.True(compacted.Succeeded, compacted.Detail);
+        NativeImageVerdict verdict = NativeImageComparison.Compare(src, compacted.Image!);
+        Assert.Equal(ComparisonStatus.Matched, verdict.Status);
+    }
+
     private static Capture CaptureWithOutputAndKeptRead(string dir, string relPath, string sha256, long length, byte[] page0Bytes) => new()
     {
         AttemptId = dir + ".a1",

@@ -13,4 +13,7 @@
     <ProjectReference Include="..\CalcDb.Isam\CalcDb.Isam.csproj" />
     <ProjectReference Include="..\CalcDb.Catalog\CalcDb.Catalog.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="CalcDb.Corpus.Tests" />
+  </ItemGroup>
 </Project>

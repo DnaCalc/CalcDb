@@ -270,10 +270,10 @@ public static class NativeImageComparison
             }
         }
 
-        // Compare logical indexes by Name (physical/logical index ordinals may differ after compaction or recreation).
-        var oIndexes = ToSafeLookup(od.LogicalIndexes, x => x.Name, StringComparer.OrdinalIgnoreCase,
+        // Compare logical indexes by canonical Name (physical/logical index ordinals and random hex unnamed-PK names may differ across ACE and CalcDb).
+        var oIndexes = ToSafeLookup(od.LogicalIndexes, CanonicalIndexName, StringComparer.OrdinalIgnoreCase,
             dup => addFinding(new StructuralFinding(StructuralView.CatalogAndSchema, "SchemaDuplicateIndexName", $"oracle.{tablePath}.index[{dup.Name}]", $"Oracle table '{ot.Entry.Name}' has duplicate index name '{dup.Name}'.")));
-        var cIndexes = ToSafeLookup(cd.LogicalIndexes, x => x.Name, StringComparer.OrdinalIgnoreCase,
+        var cIndexes = ToSafeLookup(cd.LogicalIndexes, CanonicalIndexName, StringComparer.OrdinalIgnoreCase,
             dup => addFinding(new StructuralFinding(StructuralView.CatalogAndSchema, "SchemaDuplicateIndexName", $"{tablePath}.index[{dup.Name}]", $"Candidate table '{ot.Entry.Name}' has duplicate index name '{dup.Name}'.")));
         var oColsByPhys = ToSafeLookup(od.Columns, c => c.PhysicalNumber, c => c.Name);
         var cColsByPhys = ToSafeLookup(cd.Columns, c => c.PhysicalNumber, c => c.Name);
@@ -343,7 +343,30 @@ public static class NativeImageComparison
         bool required = p?.Required(d.IndexDescriptor) ?? false;
         return string.Create(
             CultureInfo.InvariantCulture,
-            $"name={l.Name};type={l.IndexType};unique={unique};ignoreNulls={ignoreNulls};disallowNull={required};relType={l.RelatedTableType};relTable={relTable};upd=0x{l.UpdateAction:X2};del=0x{l.DeleteAction:X2};cols=[{cols}]");
+            $"name={CanonicalIndexName(l)};type={l.IndexType};unique={unique};ignoreNulls={ignoreNulls};disallowNull={required};relType={l.RelatedTableType};relTable={relTable};upd=0x{l.UpdateAction:X2};del=0x{l.DeleteAction:X2};cols=[{cols}]");
+    }
+
+    private static string CanonicalIndexName(LogicalIndex index) =>
+        IsGeneratedUnnamedPrimaryKeyName(index.Name) ? "(unnamed-primary-key)" : index.Name;
+
+    internal static bool IsGeneratedUnnamedPrimaryKeyName(string name)
+    {
+        if (name.Length != 24 || !name.StartsWith("Index_", StringComparison.Ordinal) || name[14] != '_' || name[19] != '_')
+        {
+            return false;
+        }
+        for (int i = 6; i < 24; i++)
+        {
+            if (i == 14 || i == 19)
+            {
+                continue;
+            }
+            if (!Uri.IsHexDigit(name[i]))
+            {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static void CompareQueries(
@@ -414,10 +437,21 @@ public static class NativeImageComparison
         }
     }
 
-    private static string QueryRowsSignature(IReadOnlyList<QueryRow> rows) =>
-        string.Join(" | ", rows.Select(r => string.Create(
-            CultureInfo.InvariantCulture,
-            $"attr=0x{r.Attribute:X2};flag={r.Flag?.ToString(CultureInfo.InvariantCulture) ?? "-"};lv={r.LvExtra?.ToString(CultureInfo.InvariantCulture) ?? "-"};expr={r.Expression ?? "-"};n1={r.Name1 ?? "-"};n2={r.Name2 ?? "-"};ord={(r.Order is null ? "-" : Convert.ToHexStringLower(r.Order))}")));
+    internal static string QueryRowsSignature(IReadOnlyList<QueryRow> rows) =>
+        string.Join(" | ", rows
+            .Select((r, idx) => (Row: r, Index: idx))
+            .OrderBy(x => QueryAttributeRank(x.Row.Attribute))
+            .ThenBy(x => x.Index)
+            .Select(x =>
+            {
+                QueryRow r = x.Row;
+                return string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"attr=0x{r.Attribute:X2};flag={r.Flag?.ToString(CultureInfo.InvariantCulture) ?? "-"};lv={r.LvExtra?.ToString(CultureInfo.InvariantCulture) ?? "-"};expr={r.Expression ?? "-"};n1={r.Name1 ?? "-"};n2={r.Name2 ?? "-"};ord={(r.Order is null ? "-" : Convert.ToHexStringLower(r.Order))}");
+            }));
+
+    private static int QueryAttributeRank(byte attribute) =>
+        attribute == 0x00 ? 0 : attribute == 0xFF ? 1 : 2 + attribute;
 
     private static void CompareRelationships(
         IReadOnlyList<Relationship> oracle,
