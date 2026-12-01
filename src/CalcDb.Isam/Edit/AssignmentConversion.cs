@@ -240,10 +240,24 @@ public static unsafe class AssignmentConversion
         DecimalValue dv = OwnedVariant.ReadDecimal(result);
         UInt128 magnitude = ((UInt128)dv.High32 << 64) | dv.Low64;
         byte scale = dv.Scale;
-        while (scale > column.NumericScale && magnitude != 0 && magnitude % 10 == 0)
+        if (isSqlDraftDecimal38)
         {
-            magnitude /= 10;
-            scale--;
+            // r-str-ado-act/create-ado2-accdb, r-str-ado-act/create-ado3-accdb, r-str-ado-act/create-ado4-accdb,
+            // r-ado-1b/create-main, r-ado-1b/create-mdb, r-cursor-1b/create-bulk:
+            // SQL INSERT into Decimal(38, 0) truncates fractional digits toward zero (3.125 -> 3, -0.0001 -> -0, 1.5 -> 1).
+            while (scale > column.NumericScale)
+            {
+                magnitude /= 10;
+                scale--;
+            }
+        }
+        else
+        {
+            while (scale > column.NumericScale && magnitude != 0 && magnitude % 10 == 0)
+            {
+                magnitude /= 10;
+                scale--;
+            }
         }
         if (scale > column.NumericScale)
         {
@@ -277,7 +291,7 @@ public static unsafe class AssignmentConversion
                     : Open(MutationOpen.ConversionNotRecorded);
             }
         }
-        bool negative = magnitude != 0 && dv.Negative;
+        bool negative = isSqlDraftDecimal38 ? dv.Negative : magnitude != 0 && dv.Negative;
         return new ConversionResult(NativeValue.Of(new NativeDecimal(negative, magnitude, column.NumericScale)));
     }
 

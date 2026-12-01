@@ -1884,7 +1884,8 @@ public sealed class SchemaWriter
         bool allowedWithReserved =
             (request.Route == SchemaRoute.Sql && !hasExtendedType && !request.Fields.Any(f => f.Required))
             || (hasDefault && preparedFk is null && !hasExtendedType)
-            || (request.IsMakeTable && preparedFk is null && !request.Fields.Any(f => f.Required));
+            || (request.IsMakeTable && preparedFk is null && !request.Fields.Any(f => f.Required))
+            || deferCatalogCountsAfterQueryDef;
         if (sessionReserved.Count > 0 && !allowedWithReserved)
         {
             return new SchemaOutcome(
@@ -2459,9 +2460,15 @@ public sealed class SchemaWriter
                 }
                 if (reserveExtent || priorRolledBack.Count > 0)
                 {
-                    if (nullInDisallowOrPrimary && (reserveExtent || request.Index.PrimaryKey))
+                    // r-q57-ready-gate/idx-disallow-null-3058-accdb (df99dec5f1): fresh ACCDB DISALLOW NULL runs
+                    // CompileRelationMismatch3368Rollback (32-page extent reservation + 1 rolled-back page + 0xE02 +1).
+                    // Fresh PRIMARY (ACCDB/MDB) and fresh Jet 4 MDB DISALLOW NULL remain refused.
+                    if (nullInDisallowOrPrimary && (request.Index.PrimaryKey || (isJet4Mdb && reserveExtent)))
                     {
-                        return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, $"{request.Index.Name}: existing Null row in {(request.Index.PrimaryKey ? "PRIMARY" : "DISALLOW NULL")} index in this session state is not recorded (r-q50-jk44-ddl-vis/ddl-index-disallow-primary-rows-accdb and ddl-index-disallow-primary-rows-mdb record 0-byte 3058 after prior global-map activity; r-q54-excl-ddl-ix-cmd/ix-unique-dup-3022-bytes-accdb and r-q54-excl-ddl-ix-cmd/ix-unique-dup-3022-bytes-mdb record WITH DISALLOW NULL 3058 after prior extent reservation)"), _pageCount);
+                        string detail = request.Index.PrimaryKey
+                            ? $"{request.Index.Name}: existing Null row in PRIMARY index in this session state is not recorded (r-q50-jk44-ddl-vis/ddl-index-disallow-primary-rows-accdb and ddl-index-disallow-primary-rows-mdb record 0-byte 3058 after prior global-map activity)"
+                            : $"{request.Index.Name}: fresh-session Jet 4 MDB DISALLOW NULL 3058 rollback is not recorded (r-q57-ready-gate/idx-disallow-null-3058-accdb records ACCDB; r-q54-excl-ddl-ix-cmd/ix-unique-dup-3022-bytes-mdb records post-reservation MDB DISALLOW NULL 3058)";
+                        return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, detail), _pageCount);
                     }
                     if (acceptsError is not null && !acceptsError(errNum))
                     {
@@ -2508,9 +2515,11 @@ public sealed class SchemaWriter
         IReadOnlyList<uint> sessionReserved = workspace.SessionReservedPages(_cache);
         // evidence/r-q50-jk44-ddl-vis/ddl-index-opts-empty-mdb, r-q54-excl-ddl-ix-cmd/ix-existing-nulls-uniq-multi-accdb,
         // r-q54-excl-ddl-ix-cmd/ix-existing-nulls-uniq-multi-mdb, r-q52-ddl-make-domain/dao-idx-empty-accdb,
-        // r-q52-ddl-make-domain/dao-idx-populated-accdb, r-q56-dao-ddl-props/ddl-create-idx-desc-rows-mdb:
-        // CREATE [UNIQUE / WITH IGNORE NULL / DISALLOW NULL / PRIMARY / DESC] INDEX and DAO Indexes.Append reserve the
-        // 32-page session extent on page 1 on first global-map activity (non-unique SQL MDB DESC proven in r-q56).
+        // r-q52-ddl-make-domain/dao-idx-populated-accdb, r-q56-dao-ddl-props/ddl-create-idx-desc-rows-mdb,
+        // r-q57-ready-gate/idx-bulk-null-unique-counts-accdb:
+        // CREATE [UNIQUE / WITH IGNORE NULL / DISALLOW NULL / PRIMARY / DESC / non-unique ACCDB] INDEX and DAO Indexes.Append
+        // reserve the 32-page session extent on page 1 on first global-map activity (non-unique SQL MDB DESC proven in r-q56;
+        // non-unique SQL ACCDB ASC proven in r-q57 IX_N).
         bool useSessionExtentReservation =
             workspace.Depth == 0
             && !workspace.IsExclusiveSession(_cache)
@@ -2518,7 +2527,10 @@ public sealed class SchemaWriter
                 || request.Index.IgnoreNull
                 || request.Index.DisallowNull
                 || request.Index.PrimaryKey
-                || (!isExtendedKeyType && (request.Index.Unique || (isJet4Mdb && request.Route == SchemaRoute.Sql && request.Index.Descending is not null && request.Index.Descending.Any(d => d)))))
+                || (!isExtendedKeyType
+                    && (request.Index.Unique
+                        || (request.Route == SchemaRoute.Sql
+                            && (!isJet4Mdb || (request.Index.Descending is not null && request.Index.Descending.Any(d => d)))))))
             && !workspace.HasGlobalMapAllocationOrReservation(_cache)
             && sessionReserved.Count == 0;
         bool daoBurstCommit = !fromDraftTableCreate && request.Route == SchemaRoute.Dao;
@@ -2822,6 +2834,11 @@ public sealed class SchemaWriter
         }
 
         bool publishedAny = false;
+        if (TryFlushPendingQueryDef(workspace, out bool flushedQueryDef, out SchemaOutcome? qdFlushFail))
+        {
+            return qdFlushFail!.Value;
+        }
+        publishedAny |= flushedQueryDef;
         if (isDao)
         {
             // evidence/r-q47-bigint-expr-edges/rel-mismatch-3368-accdb, rel-mismatch-3368-mdb (after-l2t-ne-live):
@@ -2840,7 +2857,7 @@ public sealed class SchemaWriter
                     p => CompileFreePagesOnGlobalMap(p, pendingRolledBack));
                 if (!Published(freeOutcome))
                 {
-                    return new SchemaOutcome(null, freeOutcome, _pageCount);
+                    return new SchemaOutcome(null, freeOutcome, _pageCount, PublishedAny: publishedAny);
                 }
                 workspace.RemoveReleasedAtClose(_cache, pendingRolledBack);
                 workspace.SetPendingRolledBackPages(_cache, []);
@@ -3180,7 +3197,7 @@ public sealed class SchemaWriter
     /// <c>Required</c> and/or ADO <c>DefaultValue</c> incrementally to <c>MSysObjects.LvProp</c> (without backfilling
     /// existing data pages), and updates <c>MSysObjects.DateUpdate</c>.
     /// </summary>
-    public SchemaOutcome AlterAddColumn(TransactionCoordinator workspace, AlterAddColumnRequest request, ulong dateUpdateBits)
+    public SchemaOutcome AlterAddColumn(TransactionCoordinator workspace, AlterAddColumnRequest request, ulong dateUpdateBits, Func<int, bool>? acceptsError = null)
     {
         if (FileRefusal(allowJet4Mdb: true, out bool isJet4Mdb) is { } file)
         {
@@ -3229,6 +3246,42 @@ public sealed class SchemaWriter
         bool isMemo = f.Type == NewFieldType.Memo;
         if (isExt)
         {
+            if (isJet4Mdb
+                && workspace.Depth == 0
+                && !workspace.IsExclusiveSession(_cache)
+                && !f.Required
+                && f.DefaultValue is null
+                && request.Route is SchemaRoute.Sql or SchemaRoute.Ado)
+            {
+                // evidence/r-q57-ready-gate/ddl-alter-add-dec28-sql-mdb (751e6d834e):
+                // Jet 4 MDB refuses ALTER TABLE ADD COLUMN BIGINT/DATETIME2 with 3001, reserves the 32-page
+                // page-1 extent / consumes 1 rolled-back page (flushing any prior rolled-back page), and steps 0xE02 +1.
+                IReadOnlyList<uint> priorRolledBack = workspace.PendingRolledBackPages(_cache);
+                IReadOnlyList<uint> failReserved = workspace.SessionReservedPages(_cache);
+                bool reserveExtent = !workspace.HasGlobalMapAllocationOrReservation(_cache) && failReserved.Count == 0;
+                if (reserveExtent || priorRolledBack.Count > 0 || failReserved.Count > 0)
+                {
+                    if (acceptsError is not null && !acceptsError(3001))
+                    {
+                        return new SchemaOutcome(new SchemaRefusal(3001, null), default, _pageCount, PublishedAny: false);
+                    }
+                    List<uint> newlyRolledBack = [];
+                    AcceptOutcome rollbackStep = workspace.AcceptSchemaChange(
+                        _cache,
+                        ObjectSemantics,
+                        p => CompileRelationMismatch3368Rollback(p, priorRolledBack, failReserved, reserveExtent, pagesToRollBack: 1, newlyRolledBack));
+                    if (!Published(rollbackStep))
+                    {
+                        return new SchemaOutcome(null, rollbackStep, _pageCount);
+                    }
+                    if (priorRolledBack.Count > 0)
+                    {
+                        workspace.RemoveReleasedAtClose(_cache, priorRolledBack);
+                    }
+                    workspace.SetPendingRolledBackPages(_cache, newlyRolledBack);
+                    return new SchemaOutcome(new SchemaRefusal(3001, null), rollbackStep, _pageCount, PublishedAny: true);
+                }
+            }
             if (isJet4Mdb || request.Route != SchemaRoute.Sql || table.RowCount > 0 || f.Required || f.DefaultValue is not null)
             {
                 return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN {f.Type} on {(isJet4Mdb ? "Jet 4 MDB" : "ACCDB")} {request.Route} (rows={table.RowCount}, required={f.Required}, default={f.DefaultValue is not null}) is not recorded (evidence/r-q44-ddl-alter-types/ext-*-alter-accdb-dao records empty ACCDB SQL without NOT NULL/DEFAULT)"), default, _pageCount);
@@ -3483,6 +3536,24 @@ public sealed class SchemaWriter
             }
         }
 
+        bool publishedAny = false;
+        if (workspace.Depth == 0 && workspace.PendingRolledBackPages(_cache).Count > 0)
+        {
+            // evidence/r-q57-ready-gate/ddl-alter-add-dec28-sql-mdb (751e6d834e, after-ado-dec28):
+            // a succeeding ALTER TABLE ADD COLUMN flushes pending rolled-back pages (+1 commit) before adding the column.
+            SchemaOutcome flushOutcome = FlushPendingRolledBackPages(workspace);
+            if (!flushOutcome.Succeeded)
+            {
+                return flushOutcome;
+            }
+            publishedAny |= flushOutcome.PublishedAny;
+        }
+        if (TryFlushPendingQueryDef(workspace, out bool flushedQueryDef, out SchemaOutcome? qdFlushFail))
+        {
+            return qdFlushFail!.Value with { PublishedAny = qdFlushFail.Value.PublishedAny || publishedAny };
+        }
+        publishedAny |= flushedQueryDef;
+
         IReadOnlyList<uint> sessionReserved = workspace.SessionReservedPages(_cache);
         bool useSessionExtentReservation = !workspace.IsExclusiveSession(_cache) && !workspace.HasGlobalMapActivity(_cache);
         ulong extent = _pageCount;
@@ -3505,7 +3576,7 @@ public sealed class SchemaWriter
                 sessionReserved,
                 useSessionExtentReservation,
                 out extent));
-        return new SchemaOutcome(null, accepted, accepted.Accepted ? extent : _pageCount, PublishedAny: workspace.Depth == 0 && Published(accepted));
+        return new SchemaOutcome(null, accepted, accepted.Accepted ? extent : _pageCount, PublishedAny: (workspace.Depth == 0 && Published(accepted)) || publishedAny);
     }
 
     private CompiledChange CompileAlterAddColumn(
@@ -3689,11 +3760,15 @@ public sealed class SchemaWriter
                 return new SchemaOutcome(new SchemaRefusal(null, $"COUNTER({seed}, {inc}) on '{col.Name}': seed - increment overflows signed 32-bit int"), default, _pageCount);
             }
             uint newLast = unchecked((uint)(int)initial);
+            if (TryFlushPendingQueryDef(workspace, out bool reseedFlushedQd, out SchemaOutcome? reseedQdFail))
+            {
+                return reseedQdFail!.Value;
+            }
             AcceptOutcome reseedAccepted = workspace.AcceptSchemaChange(
                 _cache,
                 ObjectSemantics,
                 p => CompileReseedCounter(p, table, newLast, inc));
-            return new SchemaOutcome(null, reseedAccepted, _pageCount, PublishedAny: Published(reseedAccepted));
+            return new SchemaOutcome(null, reseedAccepted, _pageCount, PublishedAny: Published(reseedAccepted) || reseedFlushedQd);
         }
         if (col.IsAutoNumber)
         {
@@ -3726,12 +3801,16 @@ public sealed class SchemaWriter
             }
             PropertyMap[] reqMaps = [new PropertyMap(PropertySectionKind.ColumnValues, col.Name, [SqlFieldRequired])];
             string[] reqNames = [SqlFieldRequired.Name];
+            if (TryFlushPendingQueryDef(workspace, out bool reqFlushedQd, out SchemaOutcome? reqQdFail))
+            {
+                return reqQdFail!.Value;
+            }
             ulong reqExtent = _pageCount;
             AcceptOutcome reqAccepted = workspace.AcceptSchemaChange(
                 _cache,
                 ObjectSemantics,
                 p => CompileAlterColumnLvPropOnly(p, entry.Root, reqNames, reqMaps, dateUpdateBits, workspace.SessionReservedPages(_cache), !workspace.HasGlobalMapActivity(_cache), out reqExtent));
-            return new SchemaOutcome(null, reqAccepted, reqAccepted.Accepted ? reqExtent : _pageCount, PublishedAny: Published(reqAccepted));
+            return new SchemaOutcome(null, reqAccepted, reqAccepted.Accepted ? reqExtent : _pageCount, PublishedAny: Published(reqAccepted) || reqFlushedQd);
         }
 
         if (request.Kind is AlterColumnKind.SetDefault or AlterColumnKind.DropDefault)
@@ -3799,12 +3878,16 @@ public sealed class SchemaWriter
             {
                 return new SchemaOutcome(new SchemaRefusal(null, $"ALTER COLUMN {request.Kind} property blob ({defBlobLen} bytes) outside SingleRow LVAL range ({LongValuePlan.InlinePayloadMax + 1}..{LongValuePlan.SingleRowPayloadMax}) is not recorded (evidence/r-q49-dt2-draftprops/ddl-default-alter-ado-accdb, ddl-default-alter-ado-mdb)"), default, _pageCount);
             }
+            if (TryFlushPendingQueryDef(workspace, out bool defFlushedQd, out SchemaOutcome? defQdFail))
+            {
+                return defQdFail!.Value;
+            }
             ulong defExtent = _pageCount;
             AcceptOutcome defAccepted = workspace.AcceptSchemaChange(
                 _cache,
                 ObjectSemantics,
                 p => CompileAlterColumnLvPropOnly(p, entry.Root, defNames, [.. defMaps], dateUpdateBits, workspace.SessionReservedPages(_cache), !workspace.HasGlobalMapActivity(_cache), out defExtent));
-            return new SchemaOutcome(null, defAccepted, defAccepted.Accepted ? defExtent : _pageCount, PublishedAny: Published(defAccepted));
+            return new SchemaOutcome(null, defAccepted, defAccepted.Accepted ? defExtent : _pageCount, PublishedAny: Published(defAccepted) || defFlushedQd);
         }
 
         // AlterColumnKind.ModifyTypeOrSize
@@ -4035,6 +4118,10 @@ public sealed class SchemaWriter
             }
         }
 
+        if (TryFlushPendingQueryDef(workspace, out bool flushedQueryDef, out SchemaOutcome? qdFlushFail))
+        {
+            return qdFlushFail!.Value;
+        }
         IReadOnlyList<uint> sessionReserved = workspace.SessionReservedPages(_cache);
         bool useSessionExtentReservation = !workspace.IsExclusiveSession(_cache) && !workspace.HasGlobalMapActivity(_cache);
         ulong extent = _pageCount;
@@ -4054,7 +4141,7 @@ public sealed class SchemaWriter
                 sessionReserved,
                 useSessionExtentReservation,
                 out extent));
-        return new SchemaOutcome(null, accepted, accepted.Accepted ? extent : _pageCount, PublishedAny: Published(accepted));
+        return new SchemaOutcome(null, accepted, accepted.Accepted ? extent : _pageCount, PublishedAny: Published(accepted) || flushedQueryDef);
     }
 
     private CompiledChange CompileReseedCounter(
@@ -4299,11 +4386,16 @@ public sealed class SchemaWriter
         };
         byte[] newTdefBytes = EncodeTableDefPreservingTail(newSpec, storedTdef);
 
+        if (TryFlushPendingQueryDef(workspace, out bool flushedPriorDeferred, out SchemaOutcome? qdFlushFail))
+        {
+            return qdFlushFail!.Value;
+        }
+
         AcceptOutcome accepted = workspace.AcceptSchemaChange(
             _cache,
             ObjectSemantics,
             p => CompileAlterDropColumn(p, entry, table, newTdefBytes, memoMapsToDelete, dateUpdateBits));
-        return new SchemaOutcome(null, accepted, _pageCount, PublishedAny: Published(accepted));
+        return new SchemaOutcome(null, accepted, _pageCount, PublishedAny: Published(accepted) || flushedPriorDeferred);
     }
 
     private CompiledChange CompileAlterDropColumn(
@@ -5610,6 +5702,68 @@ public sealed class SchemaWriter
             consumedReservedPages: consumedReserved);
     }
 
+    /// <summary>
+    /// Flush any pending <see cref="DeferredCatalogCommitKind.QueryDef"/> commit in a shared session before publishing
+    /// a non-absorbing catalog write (e.g. <c>ALTER TABLE DROP COLUMN</c>, <c>ALTER COLUMN</c>, <c>DROP TABLE</c>,
+    /// <c>Relations.Append</c>; <c>evidence/r-q57-ready-gate/cat-write-pending-deferred-qd-accdb</c>,
+    /// <c>r-q54-excl-ddl-ix-cmd/qd-deferred-then-ddl-*</c>).
+    /// </summary>
+    private bool TryFlushPendingQueryDef(TransactionCoordinator workspace, out bool flushed, out SchemaOutcome? failureOutcome)
+    {
+        flushed = false;
+        failureOutcome = null;
+        if (workspace.Depth == 0
+            && !workspace.IsExclusiveSession(_cache)
+            && workspace.TryPeekDeferredCatalogCommit(_cache, out DeferredCatalogCommit? priorDeferred)
+            && priorDeferred!.Kind == DeferredCatalogCommitKind.QueryDef)
+        {
+            (MutationOpen flushOpen, string? flushDetail) = workspace.FlushDeferredCatalogCommit(_cache);
+            if (flushOpen != MutationOpen.None)
+            {
+                failureOutcome = new SchemaOutcome(null, new AcceptOutcome(false, null, flushOpen, flushDetail), _pageCount);
+                return true;
+            }
+            flushed = true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Whether this file has pending rolled-back pages in <paramref name="workspace"/> eligible for a global-map free flush.
+    /// </summary>
+    public bool HasPendingRolledBackPages(TransactionCoordinator workspace) =>
+        workspace.Depth == 0
+        && !workspace.IsExclusiveSession(_cache)
+        && workspace.PendingRolledBackPages(_cache).Count > 0;
+
+    /// <summary>
+    /// Free any pending rolled-back pages in page 1 (+1 commit) before executing or rejecting a subsequent DDL statement
+    /// (<c>evidence/r-q57-ready-gate/ddl-alter-add-dec28-sql-mdb</c>).
+    /// </summary>
+    public SchemaOutcome FlushPendingRolledBackPages(TransactionCoordinator workspace)
+    {
+        if (workspace.Depth > 0 || workspace.IsExclusiveSession(_cache))
+        {
+            return new SchemaOutcome(null, new AcceptOutcome(true, null, MutationOpen.None, null), _pageCount, PublishedAny: false);
+        }
+        IReadOnlyList<uint> pendingRolledBack = workspace.PendingRolledBackPages(_cache);
+        if (pendingRolledBack.Count == 0)
+        {
+            return new SchemaOutcome(null, new AcceptOutcome(true, null, MutationOpen.None, null), _pageCount, PublishedAny: false);
+        }
+        AcceptOutcome freeOutcome = workspace.AcceptSchemaChange(
+            _cache,
+            ObjectSemantics,
+            p => CompileFreePagesOnGlobalMap(p, pendingRolledBack));
+        if (!Published(freeOutcome))
+        {
+            return new SchemaOutcome(null, freeOutcome, _pageCount, PublishedAny: false);
+        }
+        workspace.RemoveReleasedAtClose(_cache, pendingRolledBack);
+        workspace.SetPendingRolledBackPages(_cache, []);
+        return new SchemaOutcome(null, freeOutcome, _pageCount, PublishedAny: true);
+    }
+
     private CompiledChange CompileFreePagesOnGlobalMap(FileParticipant p, IReadOnlyList<uint> pages)
     {
         var work = new Work(p);
@@ -5780,20 +5934,9 @@ public sealed class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"DROP TABLE of '{entry.Name}' with external MSysObjects.LvProp LVAL pages or non-ColumnValues LvProp sections (e.g. CheckConstraints) is not recorded"), default, _pageCount);
         }
-        bool flushedPriorDeferred = false;
-        if (!workspace.IsExclusiveSession(_cache)
-            && workspace.TryPeekDeferredCatalogCommit(_cache, out DeferredCatalogCommit? priorDeferred)
-            && priorDeferred!.Kind == DeferredCatalogCommitKind.QueryDef)
+        if (TryFlushPendingQueryDef(workspace, out bool flushedPriorDeferred, out SchemaOutcome? qdFlushFail))
         {
-            // evidence/r-q54-excl-ddl-ix-cmd/qd-deferred-then-ddl-accdb, qd-deferred-then-ddl-mdb (after-qd3-then-drop):
-            // SQL DROP TABLE immediately after CreateQueryDef flushes the deferred QueryDef commit (+1, MSysQueries
-            // TableDef counts) before publishing DROP TABLE (+1, +2 total on 0xE02).
-            (MutationOpen flushOpen, string? flushDetail) = workspace.FlushDeferredCatalogCommit(_cache);
-            if (flushOpen != MutationOpen.None)
-            {
-                return new SchemaOutcome(null, new AcceptOutcome(false, null, flushOpen, flushDetail), _pageCount);
-            }
-            flushedPriorDeferred = true;
+            return qdFlushFail!.Value;
         }
         bool inSameTxn = workspace.Depth == 1;
         AcceptOutcome accepted = workspace.AcceptSchemaChange(_cache, ObjectSemantics, p => CompileDropTable(p, entry, table, inSameTxn));
@@ -6883,6 +7026,18 @@ public sealed class SchemaWriter
         }
 
         bool hasOldChain = existingForm == LongValueForm.Chain;
+        DeferredCatalogCommit? absorbedQueryDeferred = null;
+        if (sectionKind == PropertySectionKind.ObjectValues
+            && isAppend
+            && !isJet4Mdb
+            && !workspace.IsExclusiveSession(_cache)
+            && workspace.TryPeekDeferredCatalogCommit(_cache, out DeferredCatalogCommit? priorDeferred)
+            && priorDeferred!.Kind == DeferredCatalogCommitKind.QueryDef)
+        {
+            // evidence/r-q57-ready-gate/cat-write-pending-deferred-qd-accdb (e22bb8ff55, after-prop-append):
+            // Database.Properties.Append after CreateQueryDef composes the pending QueryDef deferred commit (+0 extra commits).
+            absorbedQueryDeferred = priorDeferred;
+        }
         IReadOnlyList<uint> sessionReserved = workspace.SessionReservedPages(_cache);
         IReadOnlyList<uint> priorRetiredChainPages = hasOldChain ? workspace.PendingRetiredChainPages(_cache) : [];
         // evidence/r-q56-dao-ddl-props/prop-db-chained-lvprop-accdb (step 5 pg4 -> pg5): when a chained LvProp mutation
@@ -6905,8 +7060,15 @@ public sealed class SchemaWriter
                 allowChainedReplacement: hasOldChain && !isJet4Mdb && !workspace.IsExclusiveSession(_cache),
                 priorRetiredChainPages,
                 longValueTicks,
-                out extent));
-        return new SchemaOutcome(null, accepted, accepted.Accepted ? extent : _pageCount, PublishedAny: Published(accepted));
+                absorbedQueryDeferred,
+                out extent),
+            allowPendingDeferredKind: absorbedQueryDeferred?.Kind);
+        bool published = Published(accepted);
+        if (published && absorbedQueryDeferred is not null)
+        {
+            workspace.ClearDeferredCatalogCommit(_cache);
+        }
+        return new SchemaOutcome(null, accepted, accepted.Accepted ? extent : _pageCount, PublishedAny: published);
     }
 
     private CompiledChange CompileMutateUserProperty(
@@ -6919,10 +7081,21 @@ public sealed class SchemaWriter
         bool allowChainedReplacement,
         IReadOnlyList<uint> priorRetiredChainPages,
         uint? longValueTicks,
+        DeferredCatalogCommit? priorQueryDeferred,
         out ulong extent)
     {
         extent = _pageCount;
         var work = new Work(p);
+        if (priorQueryDeferred is not null)
+        {
+            foreach (PageEdit edit in priorQueryDeferred.Edits)
+            {
+                if (!work.Apply(edit))
+                {
+                    return work.NotWritten();
+                }
+            }
+        }
         var allocator = new PageAllocator(_cache, _d, _pageCount, sessionReserved);
         List<uint> releasedAtClose = [];
         List<uint> reservedExtentPages = [];
@@ -7005,7 +7178,7 @@ public sealed class SchemaWriter
         ulong? initialDateUpdateBits = null)
     {
         createdObjectId = 0;
-        if (FileRefusal(allowJet4Mdb: true) is { } fileRefusal)
+        if (FileRefusal(allowJet4Mdb: true, out bool isJet4Mdb) is { } fileRefusal)
         {
             return new SchemaOutcome(fileRefusal, default, _pageCount);
         }
@@ -7069,8 +7242,19 @@ public sealed class SchemaWriter
         }
         IReadOnlyList<uint> sessionReserved = workspace.SessionReservedPages(_cache);
         bool useSessionExtentReservation = !workspace.HasGlobalMapAllocationOrReservation(_cache);
-        workspace.TryPeekDeferredCatalogCommit(_cache, out DeferredCatalogCommit? priorDeferred);
-        DeferredCatalogCommit? priorQueryDeferred = priorDeferred is { Kind: DeferredCatalogCommitKind.QueryDef } ? priorDeferred : null;
+        DeferredCatalogCommit? priorQueryDeferred = null;
+        if (!isAdoDdl
+            && workspace.TryPeekDeferredCatalogCommit(_cache, out DeferredCatalogCommit? priorDeferred)
+            && (priorDeferred!.Kind == DeferredCatalogCommitKind.QueryDef
+                || (priorDeferred.Kind == DeferredCatalogCommitKind.TableDefAppend
+                    && !isUnion
+                    && !isJet4Mdb
+                    && !workspace.IsExclusiveSession(_cache))))
+        {
+            // evidence/r-q57-ready-gate/cat-write-pending-deferred-qd-accdb (e22bb8ff55, after-create-qd3):
+            // CreateQueryDef absorbs prior QueryDef (ACCDB/MDB) or pending shared ACCDB TableDefAppend in Commit 1.
+            priorQueryDeferred = priorDeferred;
+        }
 
         TableDefinition objects = _catalog.ObjectTable;
         int flagsFixedOffset = objects.Columns[Ordinal(objects, "Flags")].FixedOffset;
@@ -7095,7 +7279,7 @@ public sealed class SchemaWriter
                 priorQueryDeferred,
                 out objectRow,
                 out extent),
-            allowPendingDeferredKind: DeferredCatalogCommitKind.QueryDef);
+            allowPendingDeferredKind: priorQueryDeferred?.Kind);
         if (!accepted.Accepted)
         {
             return new SchemaOutcome(null, accepted, _pageCount);
@@ -11103,15 +11287,19 @@ public sealed class SchemaWriter
                     // evidence/r-def-cursor-dao/create-main (T.IX_TS unique=8), evidence/r-cursor-1b/create-main (F.IX_S unique=7),
                     // evidence/r-q3-sql/create-main (T9N.IX_T9N_K unique=3 with 5 Nulls), evidence/r-q-fmt-sort/controls-accdb (T.IX_K),
                     // evidence/r-q56-dao-ddl-props/ddl-create-idx-desc-rows-mdb (IX_TND N DESC unique=3, IX_TSD S DESC unique=4, IX_TComp unique=4):
+                    // r-q57-ready-gate/idx-bulk-null-unique-counts-accdb (27f3c5d004): bulk CREATE INDEX counts
+                    // Null in UniqueEntryCount (= nonNullDistinct + 1) across Long, DateTime (ASC), Text (ASC/DESC), and
+                    // ExtendedDateTime (ASC/DESC), including non-IGNORE NULL indexes with multiple Null rows.
                     bool recordedNull =
                         (keyCols.Length == 1 && (
                             (nullKeyRows == 0 && (
-                                (!index.Unique && keyCols[0].TypeCode == NativeTypes.Long)
-                                || keyCols[0].TypeCode is NativeTypes.Double or NativeTypes.DateTime or NativeTypes.Guid
+                                keyCols[0].TypeCode is NativeTypes.Double or NativeTypes.DateTime or NativeTypes.Guid
                                 || (keyCols[0].TypeCode == NativeTypes.Memo && keySpecs[0].Ascending)
                                 || (!index.Unique && keyCols[0].TypeCode == NativeTypes.Numeric)))
-                            || (!index.Unique && keyCols[0].TypeCode == NativeTypes.Binary)
-                            || (keyCols[0].TypeCode == NativeTypes.Text && (keySpecs[0].Ascending || !index.Unique))
+                            || (!index.Unique && (
+                                keyCols[0].TypeCode is NativeTypes.Long or NativeTypes.Text or NativeTypes.ExtendedDateTime or NativeTypes.Binary
+                                || (keyCols[0].TypeCode == NativeTypes.DateTime && keySpecs[0].Ascending)))
+                            || (keyCols[0].TypeCode == NativeTypes.Text && keySpecs[0].Ascending)
                             || (index.Unique && keyCols[0].TypeCode == NativeTypes.Long && keySpecs[0].Ascending)))
                         || (keyCols.Length == 2
                             && keyCols.All(c => c.TypeCode is NativeTypes.Long or NativeTypes.Text));

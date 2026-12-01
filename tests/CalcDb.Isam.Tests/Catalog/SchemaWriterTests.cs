@@ -1803,16 +1803,14 @@ public sealed class SchemaWriterTests
         byte[] nullImage = Kept.AfterSetupImage("ix-cat1b-rows-chain-accdb-dao");
         using (var session = new Session(nullImage))
         {
-            // Existing NULL on PRIMARY, DISALLOW NULL (fresh session without prior global-map activity), and UNIQUE DESC
-            // non-IGNORE NULL refuse by name (0-byte 3058 on PRIMARY / DISALLOW NULL is recorded after prior global-map
-            // activity in r-q50-jk44-ddl-vis; non-unique Long/Text DESC with Null is now recorded in
-            // evidence/r-q56-dao-ddl-props/ddl-create-idx-desc-rows-mdb; single-col UNIQUE ASC, 2-col non-unique, and
-            // 2-col WITH IGNORE NULL with partial Nulls are recorded in
+            // Existing NULL on PRIMARY and UNIQUE DESC non-IGNORE NULL refuse by name (0-byte 3058 on PRIMARY /
+            // DISALLOW NULL is recorded after prior global-map activity in r-q50-jk44-ddl-vis; non-unique Long/Text DESC
+            // with Null is recorded in evidence/r-q56-dao-ddl-props/ddl-create-idx-desc-rows-mdb; single-col UNIQUE ASC,
+            // 2-col non-unique, and 2-col WITH IGNORE NULL with partial Nulls are recorded in
             // evidence/r-q54-excl-ddl-ix-cmd/ix-existing-nulls-uniq-multi-accdb and ix-existing-nulls-uniq-multi-mdb).
             NewIndex[] nullRefused =
             [
                 new("PK_C", ["C"], PrimaryKey: true, Unique: true),
-                new("IX_C_DIS", ["C"], PrimaryKey: false, DisallowNull: true),
                 new("UX_C_DESC", ["C"], PrimaryKey: false, Unique: true, Descending: [true]),
             ];
             foreach (NewIndex idx in nullRefused)
@@ -1824,6 +1822,16 @@ public sealed class SchemaWriterTests
                 Assert.Contains("Null", outcome.Accepted.Detail, StringComparison.OrdinalIgnoreCase);
                 Assert.Equal(nullImage, session.File.Snapshot());
             }
+
+            // Fresh-session DISALLOW NULL (r-q57-ready-gate/idx-disallow-null-3058-accdb, df99dec5f1) emits ACE 3058
+            // after reserving the 32-page extent and consuming 1 rolled-back page.
+            SchemaOutcome disallowOutcome = session.Writer().CreateIndex(
+                session.Workspace,
+                new("TI", new("IX_C_DIS", ["C"], PrimaryKey: false, DisallowNull: true), SchemaRoute.Sql),
+                2);
+            Assert.False(disallowOutcome.Succeeded);
+            Assert.Equal(3058, disallowOutcome.Refused?.Error);
+            Assert.True(disallowOutcome.PublishedAny);
         }
     }
 
@@ -2660,14 +2668,16 @@ public sealed class SchemaWriterTests
     }
 
     [Fact]
-    public void R_q43_create_index_multiple_null_rows_refuses_without_writing()
+    public void R_q43_create_index_multiple_null_rows_succeeds_for_long_matching_r_q57()
     {
+        // Previously refused ("multiple" Null rows) before evidence/r-q57-ready-gate/idx-bulk-null-unique-counts-accdb
+        // (27f3c5d004) recorded UniqueEntryCount = nonNullDistinct + 1 for bulk CREATE INDEX on Long with Nulls.
         byte[] startImage = Kept.ReadHandle("ix-lval-pk-rows-accdb", "pg0", "r-q43-schema-lval-index");
         using var session = new Session(startImage);
         TableDefinition table = OpenTableDef(session, "T");
         using MutationSemantics sem = MutationSemantics.Compile("T", table, null, NoTestRules.Instance, D.IndexDescriptor);
         var writer = new SameWidthWriter(new TableFootprints(session.Cache, D, table, session.Pages));
-        // Add a second row with K = NULL (table already has ID=4, K=NULL).
+        // Add a second row with K = NULL (table already has 2 distinct non-null K values + ID=4, K=NULL).
         NativeValue[] row =
         [
             new(NativeKind.Long) { Integer = 5 },
@@ -2680,13 +2690,14 @@ public sealed class SchemaWriterTests
         CompiledChange compiled = writer.CompileInsert(sem, row, null, session.Workspace.OverlayOf(session.Cache));
         Assert.NotNull(compiled.Change);
         Assert.True(session.Workspace.Accept(new AcceptedRowChange(sem, RowChangeKind.Insert, null, [], [], null, compiled)).Accepted);
-        byte[] beforeIx = session.File.Snapshot();
 
-        SchemaOutcome refused = session.Writer().CreateIndex(session.Workspace, new("T", new("IX_K", ["K"], PrimaryKey: false), SchemaRoute.Sql), 2);
-        Assert.False(refused.Succeeded);
-        Assert.False(refused.PublishedAny);
-        Assert.Contains("multiple", refused.Accepted.Detail);
-        Assert.Equal(beforeIx, session.File.Snapshot());
+        SchemaOutcome created = session.Writer().CreateIndex(session.Workspace, new("T", new("IX_K", ["K"], PrimaryKey: false), SchemaRoute.Sql), 2);
+        Assert.True(created.Succeeded, created.Accepted.Detail);
+        Assert.True(created.PublishedAny);
+        TableDefinition updated = OpenTableDef(session, "T");
+        LogicalIndex ixK = updated.LogicalIndexes.Single(l => l.Name == "IX_K");
+        PhysicalIndex phys = updated.PhysicalIndexes.Single(p => p.Number == ixK.PhysicalNumber);
+        Assert.Equal(3u, phys.UniqueEntryCount);
     }
 
     /// <summary>Single-DDL ADO ADD CONSTRAINT CHECK with existing LvProp records of evidence/r-q43-schema-lval-index.</summary>

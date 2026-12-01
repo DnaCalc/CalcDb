@@ -24,7 +24,7 @@ public sealed record StoredProperty(string Name, byte Flags, byte NativeType, by
 public sealed record PropertyMap(PropertySectionKind Kind, string MapName, IReadOnlyList<StoredProperty> Properties);
 
 /// <summary>A property payload decoded under its native type; <see cref="Failure"/> names an undecoded type or a bad width.</summary>
-public readonly record struct PropertyValue(byte NativeType, long Integer, ulong Bits, bool Boolean, string? Text, byte[]? Bytes, string? Failure);
+public readonly record struct PropertyValue(byte NativeType, long Integer, ulong Bits, bool Boolean, string? Text, byte[]? Bytes, string? Failure, decimal? Decimal = null);
 
 /// <summary>
 /// An MR2 property blob (II-06 §§5, 6.1), read with the bounded directory algorithm of §6.1: signature, then sections
@@ -321,8 +321,29 @@ public sealed class PropertyBlob
             }
             case NativeTypes.Binary or NativeTypes.Ole or NativeTypes.Guid:
                 return new(p.NativeType, 0, 0, false, null, b, null);
+            case 0x14: // dbDecimal in Jet property blobs (evidence/r-q57-ready-gate/prop-decimal-codec-accdb, page 42 tagDEC)
+                return DecodeDecimal(p.NativeType, b);
             default:
                 return Fail($"property type {p.NativeType} (its payload codec is not qualified)");
         }
+    }
+
+    private static PropertyValue DecodeDecimal(byte nativeType, byte[] b)
+    {
+        if (b.Length != 16)
+        {
+            return new(nativeType, 0, 0, false, null, null, $"a type {nativeType} payload of {b.Length} bytes");
+        }
+        ushort wReserved = BinaryPrimitives.ReadUInt16LittleEndian(b.AsSpan(0, 2));
+        byte scale = b[2];
+        byte sign = b[3];
+        if (wReserved != 0x000E || scale > 28 || (sign != 0x00 && sign != 0x80))
+        {
+            return new(nativeType, 0, 0, false, null, null, $"property decimal header (reserved=0x{wReserved:X4}, scale={scale}, sign=0x{sign:X2})");
+        }
+        int hi = BinaryPrimitives.ReadInt32LittleEndian(b.AsSpan(4, 4));
+        int lo = BinaryPrimitives.ReadInt32LittleEndian(b.AsSpan(8, 4));
+        int mid = BinaryPrimitives.ReadInt32LittleEndian(b.AsSpan(12, 4));
+        return new(nativeType, 0, 0, false, null, null, null, new decimal(lo, mid, hi, sign != 0, scale));
     }
 }
