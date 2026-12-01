@@ -341,46 +341,44 @@ public sealed class Wave23CatSqlIdxDdlTests
             using SelectCursor? cur = SelectCursor.Open(plan, ado5Db, ResultKind.Dynaset, null, out SqlFailure? openFail);
             Assert.Null(openFail);
             Assert.False(cur!.Eof);
-            if (sql.Contains("-N", StringComparison.Ordinal))
-            {
-                Assert.True(cur.Read(0, out NativeVariant v, out SqlFailure? readFail), $"{sql}: {readFail}");
-                Assert.Equal(VarType.Decimal, v.Type);
-                Assert.Equal(expected, OwnedVariant.ReadDecimal(v).ToDecimal());
-            }
-            else
-            {
-                // CalcDb.Values/Scalar/ScalarKernel.cs:129 intentionally keeps stored-decimal binary +, *, / runtime evaluation
-                // refused as NotModelled.Scalar.StoredDecimalArithmetic (outside CalcDb.Sql ownership).
-                Assert.False(cur.Read(0, out _, out SqlFailure? readFail));
-                Assert.Equal("NotModelled.Scalar.StoredDecimalArithmetic", readFail?.NotModelled);
-            }
+            Assert.True(cur.Read(0, out NativeVariant v, out SqlFailure? readFail), $"{sql}: {readFail}");
+            Assert.Equal(VarType.Decimal, v.Type);
+            Assert.Equal(expected, OwnedVariant.ReadDecimal(v).ToDecimal());
         }
 
-        // N * 1.5 AS x2 is ADO Type 5 (Double) / VT_R8 in fields-meta-decimal-expressions; stays refused while VarMul inner type is VT_DECIMAL.
+        // N * 1.5 AS x2 is ADO Type 5 (Double) / VT_R8 = 4.6875 in fields-meta-decimal-expressions (calls 83..114);
+        // FieldType is 7 (Double) while TypeRule remains NotModelled (inner VarType not recorded).
         using (BoundSelect? mulDecLit = BoundSelect.Prepare("SELECT N * 1.5 AS x2 FROM K WHERE ID = 1", ado5Db, out SqlFailure? mulFail))
         {
             Assert.Null(mulFail);
             Assert.Equal(ColumnTypeRule.NotModelled, mulDecLit!.Columns[0].TypeRule);
+            Assert.Equal(7, mulDecLit.Columns[0].FieldType);
             Assert.Equal("NotModelled.ExpressionFieldType", mulDecLit.Columns[0].TypeOpen);
+            using SelectCursor? cur = SelectCursor.Open(mulDecLit, ado5Db, ResultKind.Dynaset, null, out SqlFailure? openFail);
+            Assert.Null(openFail);
+            Assert.False(cur!.Eof);
+            Assert.True(cur.Read(0, out NativeVariant v, out SqlFailure? readFail), $"x2: {readFail}");
+            Assert.Equal(VarType.R8, v.Type);
+            Assert.Equal(4.6875, v.Double);
         }
 
         // evidence/r-fix-wire-ado/create-fdec-dao-put & create-fdec-sql-literal (calls 185..284 / 130..225):
-        // FDecS DECIMAL(18,4) and FDecI DECIMAL(28,0) arithmetic & Sum() report DAO Field.Type = 20, Size = 16, Attributes = 1.
+        // FDecS DECIMAL(18,4) and FDecI DECIMAL(28,0) arithmetic & Sum() report DAO Field.Type = 20 and exact VT_DECIMAL values.
         var fdecDb = new SqlFixture(RfixWireAdoFdecDaoPutSha);
-        (string Sql, bool ExpectValue)[] fdecSqls =
+        (string Sql, int RowIndex, decimal ExpectedNonNull)[] fdecSqls =
         [
-            ("SELECT FDecS + 1 AS V FROM WD ORDER BY ID", false),
-            ("SELECT FDecS * 3 AS V FROM WD ORDER BY ID", false),
-            ("SELECT FDecS / 3 AS V FROM WD ORDER BY ID", false),
-            ("SELECT -FDecS AS V FROM WD ORDER BY ID", true),
-            ("SELECT FDecS + FDecS AS V FROM WD ORDER BY ID", false),
-            ("SELECT FDecI + 1 AS V FROM WD ORDER BY ID", false),
-            ("SELECT FDecI * 2 AS V FROM WD ORDER BY ID", false),
-            ("SELECT FDecI / 7 AS V FROM WD ORDER BY ID", false),
-            ("SELECT Sum(FDecS) AS V FROM WD", true),
-            ("SELECT Sum(FDecI) AS V FROM WD", true),
+            ("SELECT FDecS + 1 AS V FROM WD ORDER BY ID", 0, 2.5000m),
+            ("SELECT FDecS * 3 AS V FROM WD ORDER BY ID", 0, 4.5000m),
+            ("SELECT FDecS / 3 AS V FROM WD ORDER BY ID", 0, 0.5m),
+            ("SELECT -FDecS AS V FROM WD ORDER BY ID", 0, -1.5000m),
+            ("SELECT FDecS + FDecS AS V FROM WD ORDER BY ID", 0, 3.0000m),
+            ("SELECT FDecI + 1 AS V FROM WD ORDER BY ID", 6, 7922816251426433759354395034m),
+            ("SELECT FDecI * 2 AS V FROM WD ORDER BY ID", 6, 15845632502852867518708790066m),
+            ("SELECT FDecI / 7 AS V FROM WD ORDER BY ID", 6, 1131830893060919108479199290.4m),
+            ("SELECT Sum(FDecS) AS V FROM WD", 0, 12345678901243.6677m),
+            ("SELECT Sum(FDecI) AS V FROM WD", 0, 7922816251426433759354395033m),
         ];
-        foreach ((string sql, bool expectValue) in fdecSqls)
+        foreach ((string sql, int rowIndex, decimal expected) in fdecSqls)
         {
             using BoundSelect? plan = BoundSelect.Prepare(sql, fdecDb, out SqlFailure? bindFail);
             Assert.Null(bindFail);
@@ -390,28 +388,105 @@ public sealed class Wave23CatSqlIdxDdlTests
             using SelectCursor? cur = SelectCursor.Open(plan, fdecDb, ResultKind.Snapshot, null, out SqlFailure? openFail);
             Assert.Null(openFail);
             Assert.Equal(20, cur!.FieldType(0, out _));
-            Assert.False(cur.Eof);
-            if (expectValue)
+            int row = 0;
+            bool verifiedTarget = false;
+            while (!cur.Eof)
             {
-                Assert.True(cur.Read(0, out NativeVariant v, out SqlFailure? readFail), $"{sql}: {readFail}");
-                if (v.Type != VarType.Null)
+                Assert.True(cur.Read(0, out NativeVariant v, out SqlFailure? readFail), $"{sql} row {row}: {readFail}");
+                if (row == rowIndex)
+                {
+                    Assert.Equal(VarType.Decimal, v.Type);
+                    Assert.Equal(expected, OwnedVariant.ReadDecimal(v).ToDecimal());
+                    verifiedTarget = true;
+                }
+                else if (v.Type != VarType.Null)
                 {
                     Assert.Equal(VarType.Decimal, v.Type);
                 }
+                row++;
+                cur.MoveNext();
+            }
+            Assert.True(verifiedTarget, $"{sql}: missing expected row {rowIndex}");
+        }
+
+        // evidence/r-fix-expr-sql/dec-mixed-precedence & dec-fixed-point-fidelity:
+        const string rFixExprSqlSha = "14e62bb80b399f2f7110153e276e8f44d3c244e57506f40dacf1d6ffd3fe9bbf";
+        var valsDb = new SqlFixture(rFixExprSqlSha);
+        (string Sql, int ExpectedFieldType, bool ExpectDecimal, decimal ExpectedDec, double ExpectedDbl)[] valsCases =
+        [
+            ("SELECT M + 0 AS v FROM Vals", 20, true, -1844674407370955.1621m, 0),
+            ("SELECT M * 1 AS v FROM Vals", 20, true, -1844674407370955.1621m, 0),
+            ("SELECT M / 1 AS v FROM Vals", 20, true, -1844674407370955.1621m, 0),
+            ("SELECT M + L AS v FROM Vals", 20, true, -1844672259887308.1621m, 0),
+            ("SELECT M * L AS v FROM Vals", 20, true, -3961408123868542473379984.1787m, 0),
+            ("SELECT M + C AS v FROM Vals", 20, true, -1844674407370942.8165m, 0),
+            ("SELECT C + M AS v FROM Vals", 20, true, -1844674407370942.8165m, 0),
+            ("SELECT M + D AS v FROM Vals", 7, false, 0m, -1844674407370952.8),
+            ("SELECT D + M AS v FROM Vals", 7, false, 0m, -1844674407370952.8),
+            ("SELECT M * C AS v FROM Vals", 7, false, 0m, -22773612363638864.0),
+        ];
+        foreach ((string sql, int expectedFieldType, bool expectDecimal, decimal expectedDec, double expectedDbl) in valsCases)
+        {
+            using BoundSelect? plan = BoundSelect.Prepare(sql, valsDb, out SqlFailure? bindFail);
+            Assert.Null(bindFail);
+            Assert.Equal(expectedFieldType, plan!.Columns[0].FieldType);
+            using SelectCursor? cur = SelectCursor.Open(plan, valsDb, ResultKind.Snapshot, null, out SqlFailure? openFail);
+            Assert.Null(openFail);
+            Assert.True(cur!.Read(0, out NativeVariant v, out SqlFailure? readFail), $"{sql}: {readFail}");
+            if (expectDecimal)
+            {
+                Assert.Equal(VarType.Decimal, v.Type);
+                Assert.Equal(expectedDec, OwnedVariant.ReadDecimal(v).ToDecimal());
             }
             else
             {
-                // Row 0 has a non-Null FDecS or Wait: FDecI row 0..5 are Null, row 6 (ID 1310) is non-Null.
-                while (!cur.Eof)
-                {
-                    if (!cur.Read(0, out _, out SqlFailure? readFail))
-                    {
-                        Assert.Equal("NotModelled.Scalar.StoredDecimalArithmetic", readFail?.NotModelled);
-                        break;
-                    }
-                    cur.MoveNext();
-                }
+                Assert.Equal(VarType.R8, v.Type);
+                Assert.Equal(expectedDbl, v.Double);
             }
+        }
+        // VarType(M + L), VarType(M * L), VarType(M + C), VarType(C + M), VarType(M + D), VarType(D + M) are all 14 (VT_DECIMAL).
+        using (BoundSelect? vtPlan = BoundSelect.Prepare("SELECT VarType(M + L) AS vt1, VarType(M * L) AS vt2, VarType(M + C) AS vt3, VarType(M + D) AS vt4 FROM Vals", valsDb, out SqlFailure? vtFail))
+        {
+            Assert.Null(vtFail);
+            using SelectCursor? cur = SelectCursor.Open(vtPlan!, valsDb, ResultKind.Snapshot, null, out SqlFailure? openFail);
+            Assert.Null(openFail);
+            for (int i = 0; i < 4; i++)
+            {
+                Assert.True(cur!.Read(i, out NativeVariant v, out _));
+                Assert.Equal(14, (int)v.Int64);
+            }
+        }
+
+        // evidence/r-q-expr-sql/dec-scale-compare (DT.a (28,4), DT.b (28,20), DT.c (28,28)):
+        const string rQExprSqlSha = "bd6c4e90988859170c0750bd1982c30a7ea8e484c1fbc81478c25ffcf7198f5a";
+        var dtDb = new SqlFixture(rQExprSqlSha);
+        using (BoundSelect? abPlan = BoundSelect.Prepare("SELECT id, a + b AS s, a * b AS m, a - b AS d FROM DT ORDER BY id", dtDb, out SqlFailure? abFail))
+        {
+            Assert.Null(abFail);
+            for (int i = 1; i <= 3; i++)
+            {
+                Assert.Equal(7, abPlan!.Columns[i].FieldType);
+            }
+            using SelectCursor? cur = SelectCursor.Open(abPlan!, dtDb, ResultKind.Snapshot, null, out SqlFailure? openFail);
+            Assert.Null(openFail);
+            Assert.True(cur!.Read(1, out NativeVariant s, out _));
+            Assert.Equal(3.0, s.Double);
+            Assert.True(cur.Read(2, out NativeVariant m, out _));
+            Assert.Equal(2.25, m.Double);
+            Assert.True(cur.Read(3, out NativeVariant d, out _));
+            Assert.Equal(0.0, d.Double);
+        }
+        using (BoundSelect? cPlan = BoundSelect.Prepare("SELECT id, c + c AS cc, c * 1 AS c1 FROM DT ORDER BY id", dtDb, out SqlFailure? cFail))
+        {
+            Assert.Null(cFail);
+            Assert.Equal(20, cPlan!.Columns[1].FieldType);
+            Assert.Equal(7, cPlan.Columns[2].FieldType);
+            using SelectCursor? cur = SelectCursor.Open(cPlan, dtDb, ResultKind.Snapshot, null, out SqlFailure? openFail);
+            Assert.Null(openFail);
+            Assert.True(cur!.Read(1, out NativeVariant cc0, out _));
+            Assert.Equal(0.0000000000000000000000000002m, OwnedVariant.ReadDecimal(cc0).ToDecimal());
+            Assert.True(cur.Read(2, out NativeVariant c10, out _));
+            Assert.Equal(1.0000000000000001E-28, c10.Double);
         }
     }
 }

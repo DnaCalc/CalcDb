@@ -4030,7 +4030,7 @@ public sealed class BoundSelect : IDisposable
             (OperandKind.BigInt, OperandKind.LongLiteral) => new(OperandKind.BigInt, 16, false),
             // r-fix-wire-ado/fields-meta-decimal-expressions (x3: N / 2 -> Type 131, (18,4)),
             // r-fix-wire-ado/create-fdec-dao-put & create-fdec-sql-literal (FDecS / 3, FDecI / 7 -> Type 20, VT_DECIMAL):
-            (OperandKind.StoredDecimal, OperandKind.LongLiteral) => new(OperandKind.StoredDecimal, 20, bothInner, DecimalPrecision: left.DecimalPrecision, DecimalScale: left.DecimalScale),
+            (OperandKind.StoredDecimal, OperandKind.LongLiteral) when left.DecimalScale is 0 or 4 => new(OperandKind.StoredDecimal, 20, bothInner, DecimalPrecision: left.DecimalPrecision, DecimalScale: left.DecimalScale),
             _ => StaticTypeResult.Unknown,
         };
 
@@ -4169,11 +4169,29 @@ public sealed class BoundSelect : IDisposable
                 (OperandKind.StoredDecimal, OperandKind.Double)
                     or (OperandKind.Double, OperandKind.StoredDecimal) => new(OperandKind.Double, 7, false),
                 // r-fix-wire-ado/fields-meta-decimal-expressions (x1: N + 1, x5: N + N -> Type 131, (18,4)),
-                // r-fix-wire-ado/create-fdec-dao-put & create-fdec-sql-literal (FDecS + 1, FDecS + FDecS, FDecI + 1 -> Type 20, VT_DECIMAL):
-                (OperandKind.StoredDecimal, OperandKind.LongLiteral) => new(OperandKind.StoredDecimal, 20, bothInner, DecimalPrecision: left.DecimalPrecision, DecimalScale: left.DecimalScale),
+                // r-fix-wire-ado/create-fdec-dao-put & create-fdec-sql-literal (FDecS + 1, FDecS + FDecS, FDecI + 1 -> Type 20, VT_DECIMAL),
+                // r-fix-expr-sql/dec-mixed-precedence (M + L, M + C, C + M -> Type 20, VT_DECIMAL),
+                // r-fix-expr-sql/dec-fixed-point-fidelity (M + 0, M + C -> Type 20, VT_DECIMAL):
+                (OperandKind.StoredDecimal, OperandKind.LongLiteral)
+                    or (OperandKind.StoredDecimal, OperandKind.Long)
+                    when left.DecimalScale is 0 or 4 =>
+                    new(OperandKind.StoredDecimal, 20, bothInner, DecimalPrecision: left.DecimalPrecision, DecimalScale: left.DecimalScale),
+                (OperandKind.StoredDecimal, OperandKind.Currency)
+                    when left.DecimalScale == 4 =>
+                    new(OperandKind.StoredDecimal, 20, bothInner, DecimalPrecision: left.DecimalPrecision, DecimalScale: left.DecimalScale),
+                (OperandKind.Currency, OperandKind.StoredDecimal)
+                    when right.DecimalScale == 4 =>
+                    new(OperandKind.StoredDecimal, 20, bothInner, DecimalPrecision: right.DecimalPrecision, DecimalScale: right.DecimalScale),
                 (OperandKind.StoredDecimal, OperandKind.StoredDecimal)
-                    when left.DecimalPrecision is > 0 && left.DecimalPrecision == right.DecimalPrecision && left.DecimalScale == right.DecimalScale
+                    when (left.DecimalPrecision, left.DecimalScale) is (18, 4) or (28, 28)
+                    && left.DecimalPrecision == right.DecimalPrecision
+                    && left.DecimalScale == right.DecimalScale
                     => new(OperandKind.StoredDecimal, 20, bothInner, DecimalPrecision: left.DecimalPrecision, DecimalScale: left.DecimalScale),
+                // r-q-expr-sql/dec-scale-compare (a + b: DECIMAL(28,4) + DECIMAL(28,20) -> Double Type 7):
+                (OperandKind.StoredDecimal, OperandKind.StoredDecimal)
+                    when left.DecimalPrecision == 28 && right.DecimalPrecision == 28
+                    && ((left.DecimalScale == 4 && right.DecimalScale == 20) || (left.DecimalScale == 20 && right.DecimalScale == 4))
+                    => new(OperandKind.Double, 7, false),
                 // r-expr-1/b-mixed-precedence, r-fix-expr-sql/dec-mixed-precedence, r-expr-1b/op-plus-amp-precedence-and-types,
                 // r-expr-1/c-date-payloads, r-def-expr-sql/expr-literals-date-forms: Date + number/Date/Text is 8 (Date).
                 (OperandKind.Date, OperandKind.LongLiteral)
@@ -4230,6 +4248,11 @@ public sealed class BoundSelect : IDisposable
                 // r-expr-1/b-floating-fidelity: Double - Double and Single - Double are 7 (Double).
                 (OperandKind.Double, OperandKind.Double)
                     or (OperandKind.Single, OperandKind.Double) => new(OperandKind.Double, 7, bothInner),
+                // r-q-expr-sql/dec-scale-compare (a - b: DECIMAL(28,4) - DECIMAL(28,20) -> Double Type 7):
+                (OperandKind.StoredDecimal, OperandKind.StoredDecimal)
+                    when left.DecimalPrecision == 28 && right.DecimalPrecision == 28
+                    && ((left.DecimalScale == 4 && right.DecimalScale == 20) || (left.DecimalScale == 20 && right.DecimalScale == 4))
+                    => new(OperandKind.Double, 7, false),
                 // r-expr-1/b-mixed-precedence, r-fix-expr-sql/dec-mixed-precedence, r-expr-1b/arith-overflow-promotion,
                 // r-expr-1/c-date-payloads, r-def-expr-sql/expr-literals-date-forms: Date - Date is 7 (Double).
                 (OperandKind.Date, OperandKind.Date) => new(OperandKind.Double, 7, bothInner),
@@ -4303,8 +4326,22 @@ public sealed class BoundSelect : IDisposable
                 // r-expr-1b/arith-overflow-promotion (0.1 * 3), r-ado-1b/fields-meta-expressions (e2: L * 1.5): 20 (Decimal).
                 (OperandKind.DecimalLiteral, OperandKind.LongLiteral)
                     or (OperandKind.Long, OperandKind.DecimalLiteral) => new(OperandKind.DecimalLiteral, 20, bothInner),
-                // r-fix-wire-ado/create-fdec-dao-put & create-fdec-sql-literal (FDecS * 3, FDecI * 2 -> Type 20, VT_DECIMAL):
-                (OperandKind.StoredDecimal, OperandKind.LongLiteral) => new(OperandKind.StoredDecimal, 20, bothInner, DecimalPrecision: left.DecimalPrecision, DecimalScale: left.DecimalScale),
+                // r-fix-wire-ado/fields-meta-decimal-expressions (x2: N * 1.5 -> Type 5 ADO / 7 DAO Double):
+                (OperandKind.StoredDecimal, OperandKind.DecimalLiteral) when left.DecimalScale == 4 => new(OperandKind.Double, 7, false),
+                // r-q-expr-sql/dec-scale-compare (c * 1: DECIMAL(28,28) * 1 -> Double Type 7):
+                (OperandKind.StoredDecimal, OperandKind.LongLiteral) when left.DecimalScale == 28 => new(OperandKind.Double, 7, false),
+                // r-fix-wire-ado/create-fdec-dao-put & create-fdec-sql-literal (FDecS * 3, FDecI * 2 -> Type 20, VT_DECIMAL),
+                // r-fix-expr-sql/dec-mixed-precedence (M * L -> Type 20, VT_DECIMAL),
+                // r-fix-expr-sql/dec-fixed-point-fidelity (M * 1 -> Type 20, VT_DECIMAL):
+                (OperandKind.StoredDecimal, OperandKind.LongLiteral)
+                    or (OperandKind.StoredDecimal, OperandKind.Long)
+                    when left.DecimalScale is 0 or 4
+                    => new(OperandKind.StoredDecimal, 20, bothInner, DecimalPrecision: left.DecimalPrecision, DecimalScale: left.DecimalScale),
+                // r-q-expr-sql/dec-scale-compare (a * b: DECIMAL(28,4) * DECIMAL(28,20) -> Double Type 7):
+                (OperandKind.StoredDecimal, OperandKind.StoredDecimal)
+                    when left.DecimalPrecision == 28 && right.DecimalPrecision == 28
+                    && ((left.DecimalScale == 4 && right.DecimalScale == 20) || (left.DecimalScale == 20 && right.DecimalScale == 4))
+                    => new(OperandKind.Double, 7, false),
                 // r-expr-1b/arith-overflow-promotion: #1/1/2000# * 2 is 7 (Double).
                 (OperandKind.Date, OperandKind.LongLiteral) => new(OperandKind.Double, 7, bothInner),
                 // r-expr-1/b-plus-versus-concat, r-expr-1b/op-plus-amp-precedence-and-types, r-def-expr-sql/expr-operator-spellings:

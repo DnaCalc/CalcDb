@@ -264,6 +264,8 @@ public static class FunctionInventory
             "FreeFile", "EOF", "LOF", "Loc", "Seek", "FileAttr", "Spc", "Tab",
             "TempVars", "SysCmd", "IsLoaded", "HyperlinkPart",
             "Error", "Error$", "Err", "Erl",
+            // r-cat-1/field-rules #31..35 (Field.DefaultValue put fails 3388 DAO.Field).
+            "NoSuchFunction",
         })
         {
             names.Add(name, new Record(new Entry(FunctionAvailability.Unknown, null, StaticType.Unknown), ExprFunction.None));
