@@ -221,7 +221,8 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     /// <param name="tempSlot">Slot in <see cref="EngineState"/>'s temp-page allocator for table-opened dynasets and snapshots.</param>
     /// <param name="bookmarkBaseRefusal">Named refusal when a snapshot opened without a recorded bookmark base.</param>
     /// <param name="readOnlyByLockEdit">True when opened with LockEdit = dbReadOnly (4) (r-cursor-1b/open-lockedits-values).</param>
-    public RecordsetObject(DatabaseObject database, CatalogEntry entry, IRecordCursor cursor, int recordsetType, int options, bool pessimistic, int? tempSlot = null, (string Name, string Detail)? bookmarkBaseRefusal = null, bool readOnlyByLockEdit = false) : base(Decl, Vtable, database.Engine, "DAO.Recordset")
+    public RecordsetObject(DatabaseObject database, CatalogEntry entry, IRecordCursor cursor, int recordsetType, int options, bool pessimistic, int? tempSlot = null, (string Name, string Detail)? bookmarkBaseRefusal = null, bool readOnlyByLockEdit = false)
+        : base(Decl, Vtable, database.Engine, "DAO.Recordset", new ConnectionPointHub())
     {
         _family = new RecordsetFamily(this, tempSlot, bookmarkBaseRefusal);
         Database = database;
@@ -237,7 +238,8 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         CaptureSeeChangesRow();
     }
 
-    private RecordsetObject(RecordsetObject parent, IRecordCursor cursor) : base(Decl, Vtable, parent.Engine, "DAO.Recordset")
+    private RecordsetObject(RecordsetObject parent, IRecordCursor cursor)
+        : base(Decl, Vtable, parent.Engine, "DAO.Recordset", new ConnectionPointHub())
     {
         _family = parent._family;
         Database = parent.Database;

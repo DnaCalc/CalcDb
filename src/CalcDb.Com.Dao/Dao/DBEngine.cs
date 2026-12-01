@@ -1159,7 +1159,8 @@ internal sealed unsafe class WorkspaceObject : DaoObject
     private PropertiesObject? _properties;
     private readonly Dictionary<ExplicitFrame, ulong> _frameBeginSeq = [];
 
-    public WorkspaceObject(EngineState engine, string name, string userName, bool isDefault) : base(Decl, Vtable, engine, "DAO.Workspace")
+    public WorkspaceObject(EngineState engine, string name, string userName, bool isDefault)
+        : base(Decl, Vtable, engine, "DAO.Workspace", new ConnectionPointHub())
     {
         Name = name;
         UserName = userName;

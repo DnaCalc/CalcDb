@@ -76,6 +76,8 @@ internal sealed unsafe class QueryDefObject : DaoObject
     private PropertiesObject? _properties;
     private BoundSelect? _plan;
     private BoundAction? _action;
+    private IReadOnlyList<ResultColumn>? _preOpenFieldColumns;
+    private bool[]? _preOpenDataUpdatable;
     private int _recordsAffected;
     private SqlFailure? _planFailure;
     private bool _planMade;
@@ -274,6 +276,8 @@ internal sealed unsafe class QueryDefObject : DaoObject
         _unusableTextParameter = [];
         _plan?.Dispose();
         _plan = null;
+        _preOpenFieldColumns = null;
+        _preOpenDataUpdatable = null;
         _action?.Dispose();
         _action = null;
         _planFailure = null;
@@ -625,6 +629,8 @@ internal sealed unsafe class QueryDefObject : DaoObject
         _unusableTextParameter = [];
         _plan?.Dispose();
         _plan = null;
+        _preOpenFieldColumns = null;
+        _preOpenDataUpdatable = null;
         _action?.Dispose();
         _action = null;
         _planFailure = null;
@@ -816,7 +822,28 @@ internal sealed unsafe class QueryDefObject : DaoObject
     /// query/table), so <c>QueryDef.Fields</c> still reports <c>Count</c>, <c>Name</c>, and <c>Type = 0</c>
     /// (evidence/r-cat-1/nested-querydef calls 17–19).
     /// </summary>
-    internal IReadOnlyList<string>? UnresolvedFieldNames()
+    internal readonly record struct UnresolvedQueryColumn(string Name, int DaoType);
+
+    /// <summary>
+    /// Output columns parsed from an unstarred SELECT whose plan failed with 3061: resolves surviving base-table
+    /// columns from catalog tables, returns <c>Type = 9</c> (<c>dbBinary</c>) for a column missing directly from a
+    /// base table (<c>r-cat-1/drop-column</c> 22[1].1), and <c>Type = 0</c> when missing through a nested QueryDef
+    /// (<c>r-cat-1/nested-querydef</c> 18[0].1).
+    /// </summary>
+    internal bool AreFromSourcesBaseTablesOnly()
+    {
+        if (EffectiveFamily == QueryFamily.Select && EffectiveSqlText() is { Length: > 0 } text)
+        {
+            using SelectSyntax? syntax = SqlParser.Parse(text, out _);
+            if (syntax is not null && !syntax.IsUnion)
+            {
+                return CollectBaseTables(syntax.From) is not null;
+            }
+        }
+        return false;
+    }
+
+    internal IReadOnlyList<UnresolvedQueryColumn>? UnresolvedColumnsList()
     {
         if (Plan() is not null || _planFailure is not { Number: 3061 } || EffectiveFamily != QueryFamily.Select || EffectiveSqlText() is not { Length: > 0 } text)
         {
@@ -827,8 +854,9 @@ internal sealed unsafe class QueryDefObject : DaoObject
         {
             return null;
         }
+        List<(string Scope, string TableName, TableDefinition Table)>? baseTables = CollectBaseTables(syntax.From);
         List<SelectItem> items = syntax.Items;
-        var names = new string[items.Count];
+        var cols = new UnresolvedQueryColumn[items.Count];
         for (int i = 0; i < items.Count; i++)
         {
             SelectItem item = items[i];
@@ -836,25 +864,106 @@ internal sealed unsafe class QueryDefObject : DaoObject
             {
                 return null;
             }
+            string rawName = "";
+            string outName;
             if (item.Alias is { Length: > 0 } alias)
             {
-                names[i] = alias;
+                outName = alias;
+                if (item.Expression?.Syntax.Root is { Kind: SyntaxKind.Name, Text: { Length: > 0 } exprName })
+                {
+                    rawName = exprName;
+                }
             }
-            else if (item.Expression?.Syntax.Root is { Kind: SyntaxKind.Name, Text: { Length: > 0 } rawName })
+            else if (item.Expression?.Syntax.Root is { Kind: SyntaxKind.Name, Text: { Length: > 0 } rn })
             {
+                rawName = rn;
                 int dot = rawName.LastIndexOf('.');
-                names[i] = dot >= 0 && dot + 1 < rawName.Length ? rawName[(dot + 1)..] : rawName;
+                outName = dot >= 0 && dot + 1 < rawName.Length ? rawName[(dot + 1)..] : rawName;
             }
             else
             {
                 return null;
             }
+
+            int daoType = 0;
+            if (baseTables is not null)
+            {
+                daoType = ResolveBaseTableColumnDaoType(baseTables, rawName) ?? 9;
+            }
+            cols[i] = new UnresolvedQueryColumn(outName, daoType);
         }
-        return names;
+        return cols;
     }
 
+    private List<(string Scope, string TableName, TableDefinition Table)>? CollectBaseTables(IReadOnlyList<SourceSyntax> from)
+    {
+        var list = new List<(string, string, TableDefinition)>();
+        foreach (SourceSyntax source in from)
+        {
+            if (!CollectSourceTables(source, list))
+            {
+                return null;
+            }
+        }
+        return list.Count > 0 ? list : null;
+    }
+
+    private bool CollectSourceTables(SourceSyntax source, List<(string Scope, string TableName, TableDefinition Table)> list)
+    {
+        switch (source)
+        {
+            case NamedSource ns:
+                if (Database.Sql.Table(ns.Name) is not { } table)
+                {
+                    return false;
+                }
+                list.Add((ns.ScopeName, ns.Name, table));
+                return true;
+            case JoinSource join:
+                return CollectSourceTables(join.Left, list) && CollectSourceTables(join.Right, list);
+            default:
+                return false;
+        }
+    }
+
+    private static int? ResolveBaseTableColumnDaoType(List<(string Scope, string TableName, TableDefinition Table)> baseTables, string rawName)
+    {
+        if (rawName.Length == 0)
+        {
+            return null;
+        }
+        int dot = rawName.LastIndexOf('.');
+        string? prefix = dot > 0 ? rawName[..dot] : null;
+        string colName = dot >= 0 && dot + 1 < rawName.Length ? rawName[(dot + 1)..] : rawName;
+        int? matched = null;
+        foreach ((string scope, string tableName, TableDefinition table) in baseTables)
+        {
+            if (prefix is not null
+                && !string.Equals(prefix, scope, StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(prefix, tableName, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            ColumnDescriptor? col = table.Columns.FirstOrDefault(c => string.Equals(c.Name, colName, StringComparison.OrdinalIgnoreCase));
+            if (col is not null && ColumnFacts.DaoType(col) is int daoType)
+            {
+                if (matched is not null)
+                {
+                    return null;
+                }
+                matched = daoType;
+            }
+        }
+        return matched;
+    }
+
+    internal IReadOnlyList<ResultColumn>? PreOpenFieldColumns => _preOpenFieldColumns;
+
+    internal bool PreOpenColumnDataUpdatable(int ordinal) =>
+        _preOpenDataUpdatable is { } flags && (uint)ordinal < (uint)flags.Length && flags[ordinal];
+
     internal bool HasUnresolvedColumns() =>
-        (Plan() is null && UnresolvedFieldNames() is { Count: > 0 })
+        (Plan() is null && UnresolvedColumnsList() is { Count: > 0 })
         || (Plan() is { Columns.Count: > 0 } plan
             && plan.Columns.Any(c => c is { Origin: ColumnOrigin.Parameter, TypeRule: ColumnTypeRule.NotModelled, FieldType: null }));
 
@@ -930,11 +1039,29 @@ internal sealed unsafe class QueryDefObject : DaoObject
             empty.Release();
             return emptyResult;
         }
-        if (Plan() is null && UnresolvedFieldNames() is not { Count: > 0 })
+        if (_preOpenFieldColumns is null)
         {
-            return CallResult.Fail(Failure.NotImplemented(_planFailure is { } f
-                ? $"QueryDef.Fields of '{CurrentName}' whose SQL does not bind here: {f.NotModelled ?? f.Number.ToString(System.Globalization.CultureInfo.InvariantCulture)} {f.Message}"
-                : $"QueryDef.Fields of a {family?.ToString() ?? "unclassified"} query (the binder reads SELECT; W-06, W-07)"));
+            if (Plan() is { } plan && !Opened && plan.Parameters.Count == 0)
+            {
+                // r-cat-1/select-star calls 6, 19, 33, 39: a non-parameterized QueryDef whose Fields was materialized before
+                // OpenRecordset keeps its pre-open/pre-DDL field metadata even across later OpenRecordset and ALTER TABLE changes.
+                _preOpenFieldColumns = [.. plan.Columns];
+                if (plan.Sources.Count == 1)
+                {
+                    var flags = new bool[plan.Columns.Count];
+                    for (int i = 0; i < flags.Length; i++)
+                    {
+                        flags[i] = plan.TryColumnDataUpdatable(i, ResultKind.Dynaset, out _) == true;
+                    }
+                    _preOpenDataUpdatable = flags;
+                }
+            }
+            else if (Plan() is null && UnresolvedColumnsList() is not { Count: > 0 })
+            {
+                return CallResult.Fail(Failure.NotImplemented(_planFailure is { } f
+                    ? $"QueryDef.Fields of '{CurrentName}' whose SQL does not bind here: {f.NotModelled ?? f.Number.ToString(System.Globalization.CultureInfo.InvariantCulture)} {f.Message}"
+                    : $"QueryDef.Fields of a {family?.ToString() ?? "unclassified"} query (the binder reads SELECT; W-06, W-07)"));
+            }
         }
         var fields = new QueryFieldsObject(this);
         CallResult result = Object(fields);
@@ -1236,11 +1363,11 @@ internal sealed unsafe class QueryFieldsObject : DaoObject
         .Method("Refresh", (self, args) => Live(self, f => CallResult.Nothing));
 
     private IReadOnlyList<ResultColumn>? _namesFor;
-    private IReadOnlyList<string>? _unresolvedNamesFor;
+    private IReadOnlyList<QueryDefObject.UnresolvedQueryColumn>? _unresolvedNamesFor;
     private CollectionNames? _names;
     private readonly Dictionary<int, QueryFieldObject> _held = [];
 
-    /// <summary>A collection per Fields get (its identity is not recorded); it holds its QueryDef, whose plan its columns are.</summary>
+    /// <summary>A collection per Fields get; holds its QueryDef, whose pre-open snapshot or current plan its columns are.</summary>
     public QueryFieldsObject(QueryDefObject query) : base(Decl, Vtable, query.Engine, "DAO.Fields")
     {
         Query = query;
@@ -1251,9 +1378,10 @@ internal sealed unsafe class QueryFieldsObject : DaoObject
 
     public QueryDefObject Query { get; }
 
-    public IReadOnlyList<ResultColumn> Columns => Query.Plan()?.Columns ?? [];
+    public IReadOnlyList<ResultColumn> Columns => Query.PreOpenFieldColumns ?? Query.Plan()?.Columns ?? [];
 
-    public IReadOnlyList<string> UnresolvedColumns => Query.Plan() is not null ? [] : Query.UnresolvedFieldNames() ?? [];
+    public IReadOnlyList<QueryDefObject.UnresolvedQueryColumn> UnresolvedColumns =>
+        Query.PreOpenFieldColumns is null && Query.Plan() is null ? Query.UnresolvedColumnsList() ?? [] : [];
 
     public int ColumnCount => Columns is { Count: > 0 } cols ? cols.Count : UnresolvedColumns.Count;
 
@@ -1263,7 +1391,7 @@ internal sealed unsafe class QueryFieldsObject : DaoObject
 
     public static CallResult Live<T>(T self, Func<T, CallResult> op, QueryDefObject query) where T : DaoObject =>
         query.Invalid ? self.Fail(3420, DaoErrors.ObjectInvalid)
-        : query.Opened && !query.HasUnresolvedColumns()
+        : query.Opened && query.PreOpenFieldColumns is null && !query.HasUnresolvedColumns()
             ? CallResult.Fail(Failure.NotModelled("NotModelled.QueryDefFieldsAfterOpen", "QueryDef.Fields after an OpenRecordset of the QueryDef (SQL-META records it before one)"))
         : op(self);
 
@@ -1287,12 +1415,12 @@ internal sealed unsafe class QueryFieldsObject : DaoObject
         }
         else
         {
-            IReadOnlyList<string> unresolved = UnresolvedColumns;
+            IReadOnlyList<QueryDefObject.UnresolvedQueryColumn> unresolved = UnresolvedColumns;
             if (!ReferenceEquals(_unresolvedNamesFor, unresolved))
             {
                 _unresolvedNamesFor = unresolved;
                 _namesFor = null;
-                _names = new CollectionNames([.. unresolved]);
+                _names = new CollectionNames([.. unresolved.Select(u => u.Name)]);
             }
         }
         int? ordinal = CollectionLookup.Find(index, _names!, out bool objectIndex);
@@ -1332,7 +1460,7 @@ internal sealed unsafe class QueryFieldObject : DaoObject
     private static readonly OperationTable Operations = new OperationTable(Decl)
         .Get("Name", (self, args) => Live(self, f => Text(f.FieldName)))
         .Get("Type", (self, args) => Live(self, f => f.IsUnresolved
-            ? Int16(0)
+            ? Int16(f.UnresolvedDaoType)
             : f.Column is { TypeRule: ColumnTypeRule.Bound, FieldType: int type }
                 ? Int16(type)
                 : CallResult.Fail(Failure.NotModelled(f.Column.TypeOpen ?? "NotModelled.ExpressionFieldType", $"QueryDef Field.Type of the column {f.Column.Name} before an open"))))
@@ -1377,7 +1505,11 @@ internal sealed unsafe class QueryFieldObject : DaoObject
         || ((uint)_ordinal < (uint)_fields.Columns.Count
             && _fields.Columns[_ordinal] is { Origin: ColumnOrigin.Parameter, TypeRule: ColumnTypeRule.NotModelled, FieldType: null });
 
-    private string FieldName => _fields.Columns.Count > 0 ? Column.Name : _fields.UnresolvedColumns[_ordinal];
+    private string FieldName => _fields.Columns.Count > 0 ? Column.Name : _fields.UnresolvedColumns[_ordinal].Name;
+
+    private int UnresolvedDaoType => _fields.Columns.Count == 0 && (uint)_ordinal < (uint)_fields.UnresolvedColumns.Count
+        ? _fields.UnresolvedColumns[_ordinal].DaoType
+        : _fields.Query.AreFromSourcesBaseTablesOnly() ? 9 : 0;
 
     private ResultColumn Column => _fields.Columns[_ordinal];
 
@@ -1403,9 +1535,16 @@ internal sealed unsafe class QueryFieldObject : DaoObject
             f._fields.Query);
     }
 
-    private bool IsSingleTableNonDistinctSelect() =>
-        _fields.Query.Plan() is { Sources.Count: 1 } plan
-        && plan.TryColumnDataUpdatable(_ordinal, ResultKind.Dynaset, out _) == true;
+    private bool IsSingleTableNonDistinctSelect()
+    {
+        if (_fields.Query.PreOpenFieldColumns is not null)
+        {
+            return _fields.Query.PreOpenColumnDataUpdatable(_ordinal);
+        }
+        return _fields.Query.Plan() is { Sources.Count: 1 } plan
+            && (uint)_ordinal < (uint)plan.Columns.Count
+            && plan.TryColumnDataUpdatable(_ordinal, ResultKind.Dynaset, out _) == true;
+    }
 
     private bool IsRecordedUnionLongColumn() =>
         Column.Origin == ColumnOrigin.Union && Column is { TypeRule: ColumnTypeRule.Bound, FieldType: 4 };

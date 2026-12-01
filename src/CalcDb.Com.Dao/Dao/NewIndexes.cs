@@ -32,7 +32,8 @@ internal sealed unsafe class NewIndexObject : DaoObject
         .Put("Required", (self, args) => { nint v = args[^1]; return ForwardOrDraft(self, "Required", InvokeKind.PropertyPut, args, x => x.SetBool(v, b => x.Required = b, "Required")); })
         .Get("IgnoreNulls", (self, args) => ForwardOrDraft(self, "IgnoreNulls", InvokeKind.PropertyGet, args, x => Bool(x.IgnoreNulls)))
         .Put("IgnoreNulls", (self, args) => { nint v = args[^1]; return ForwardOrDraft(self, "IgnoreNulls", InvokeKind.PropertyPut, args, x => x.SetBool(v, b => x.IgnoreNulls = b, "IgnoreNulls")); })
-        .Get("Clustered", (self, args) => ForwardOrDraft(self, "Clustered", InvokeKind.PropertyGet, args, _ => Bool(false)))
+        .Get("Clustered", (self, args) => ForwardOrDraft(self, "Clustered", InvokeKind.PropertyGet, args, x => Bool(x.Clustered)))
+        .Put("Clustered", (self, args) => { nint v = args[^1]; return ForwardOrDraft(self, "Clustered", InvokeKind.PropertyPut, args, x => x.SetBool(v, b => x.Clustered = b, "Clustered")); })
         .Get("Foreign", (self, args) => ForwardOrDraft(self, "Foreign", InvokeKind.PropertyGet, args, _ => Bool(false)))
         // r-dao-1b/index-create-readback calls 18, 27, 36-38: a newly appended Index reads DistinctCount 0 until Indexes.Refresh rebinds it.
         .Get("DistinctCount", (self, args) =>
@@ -76,6 +77,8 @@ internal sealed unsafe class NewIndexObject : DaoObject
     public bool Required { get; private set; }
 
     public bool IgnoreNulls { get; private set; }
+
+    public bool Clustered { get; private set; }
 
     public NewIndexFieldsObject Fields { get; }
 

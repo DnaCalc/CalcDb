@@ -957,6 +957,7 @@ internal sealed unsafe class IndexObject : DaoObject
         .Get("Required", (self, args) => Live(self, x => Bool(x._physical.Required(x.Rules))))
         .Put("Required", (self, args) => Live(self, x => x.Fail(3268, DaoErrors.CannotSetOnceInCollection)))
         .Get("Clustered", (self, args) => Live(self, x => Bool(false)))
+        .Put("Clustered", (self, args) => Live(self, x => x.Fail(3268, DaoErrors.CannotSetOnceInCollection)))
         .Get("DistinctCount", (self, args) => Live(self, x => x.DistinctCount()))
         .Get("Fields", (self, args) => Live(self, x => x.FieldsCollection()))
         .Get("Properties", (self, args) => Live(self, x => Object(x._properties ??= new PropertiesObject(x, BuiltInProperties.Index))))
@@ -1084,6 +1085,8 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
         .Put("Name", (self, args) => { nint value = args[^1]; return Live(self, f => f.PutName(value)); })
         .Get("Type", (self, args) => Live(self, f => f.OfTable(t => ColumnFacts.DaoType(f._column) is int type ? Int16(type) : CallResult.Fail(Failure.NotImplemented($"Field.Type of native type {f._column.TypeCode}")))))
         .Get("Size", (self, args) => Live(self, f => f.OfTable(t => ColumnFacts.Size(f._column) is int s ? Int32(s) : CallResult.Fail(Failure.NotImplemented($"Field.Size of native type {f._column.TypeCode}")))))
+        // r-q-cursor-dao/draft-setters-after-attach-txn calls 19-23: Field.Size put on an appended TableDef field fails 3219 ("Invalid operation.", DAO.Field).
+        .Put("Size", (self, args) => Live(self, f => f.Fail(3219, DaoErrors.InvalidOperation)))
         .Get("OrdinalPosition", (self, args) => Live(self, f => f.OfTable(t => Int16(f._ordinal))))
         // CollectionIndex of a definition field is 0 at every ordinal, unlike a recordset field's (r-dao-1b/field-members-
         // typed-each: 14 TableDef fields; indexfield-members-each: the second field of a two-field index).
