@@ -272,8 +272,8 @@ public sealed unsafe class Wave29ComDaoAdoBehTests : IDisposable
     public void Unowned_Catalog_SchemaWriter_stops_remain_refused_cleanly()
     {
         // Shared-session QueryDef.Name, Field3.DefaultValue, and Field3.Required are wired in Wave 32;
-        // exclusive-session TableDef.Name (r-q-fmt-sort/rename-variants-accdb #41) and exclusive-session
-        // Field3.DefaultValue (r-cursor-1/create-edit #12) still refuse cleanly in unowned CalcDb.Catalog.
+        // exclusive-session TableDef.Name is enabled per r-q58-ready-gate/dao-delete-rel-and-tdef-in-txn-accdb;
+        // exclusive-session Field3.DefaultValue (r-cursor-1/create-edit #12) still refuses cleanly in CalcDb.Catalog.
         DatabaseObject dbB = OpenDao(Cat1bBaseAccdb, readOnly: false);
         DispatchObject qd = Recover<DispatchObject>(Ok(Method(dbB, "CreateQueryDef", "QOpen", "SELECT * FROM T")));
         Ok(Put(qd, "Name", "QOpenRenamed"));
@@ -294,9 +294,8 @@ public sealed unsafe class Wave29ComDaoAdoBehTests : IDisposable
         _databases.Add(dbExcl);
         Ok(Method(dbExcl, "Execute", "CREATE TABLE ET (ID LONG CONSTRAINT PK_ET PRIMARY KEY, A TEXT(10))"));
         DispatchObject etd = Item(Recover<DispatchObject>(Ok(Get(dbExcl, "TableDefs"))), "ET");
-        Failure renameFail = Fail(Put(etd, "Name", "ETRenamed"));
-        Assert.Equal(FailureKind.NotImplemented, renameFail.Kind);
-        Assert.Contains("TableDef.Name", renameFail.Description, StringComparison.Ordinal);
+        Ok(Put(etd, "Name", "ETRenamed"));
+        Assert.Equal("ETRenamed", TextValue(Ok(Get(etd, "Name"))));
         DispatchObject efA = Item(Recover<DispatchObject>(Ok(Get(etd, "Fields"))), "A");
         Failure defFail = Fail(Put(efA, "DefaultValue", "abc"));
         Assert.Equal(FailureKind.NotImplemented, defFail.Kind);

@@ -73,6 +73,7 @@ public sealed class BulkInsertScalingTests(ITestOutputHelper output)
                 0,
                 0);
             Assert.True(created.Succeeded, $"{created.Refused} {created.Accepted}");
+            Assert.Equal(MutationOpen.None, Workspace.PublishCloseCommit(_cache).Open);
 
             CatalogSnapshot updated = CatalogBootstrap.Open(_cache, D, _image.PageCount, out _)!;
             CatalogEntry entry = updated.LocalTables(D).Single(e => e.Name == "Bulk");

@@ -1993,6 +1993,12 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     throw Open("NotModelled.Function", $"{node.Text}: availability in Find criteria is not recorded");
             }
             ExprFunction fn = FunctionInventory.ResolveExpressionFunction(node.Text!);
+            if (fn == ExprFunction.GenGUID && use != ExpressionUse.DefaultValue)
+            {
+                throw Query
+                    ? new BindError(ExpressionFailure.Ace(ExpressionPhase.Bind, 3085, ExpressionMessages.UndefinedFunction(node.Text!)) with { Site = node.Offset, Subject = node.Text })
+                    : Fail(3072, ExpressionMessages.UnknownFunction);
+            }
             if (fn == ExprFunction.IIf)
             {
                 return BindIIf(node, at);
@@ -2202,7 +2208,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
                         throw WrongArity(node.Text!, n, node.Offset);
                     }
                     break;
-                case ExprFunction.IMEStatus:
+                case ExprFunction.IMEStatus or ExprFunction.GenGUID:
                     if (n != 0)
                     {
                         throw WrongArity(node.Text!, n, node.Offset);

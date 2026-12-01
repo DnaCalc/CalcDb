@@ -115,6 +115,7 @@ public sealed class Wave23CatSqlIdxDdlTests
         Assert.True(ActionExecutor.Execute("INSERT INTO IbA (A, B) VALUES (1, 1)", setupDb).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO IbA (A, B) VALUES (1, 1)", setupDb).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO IbA (A, B) VALUES (9, NULL)", setupDb).Succeeded);
+        Assert.Equal(default, setupDb.Workspace.PublishCloseCommit(setupDb.Cache).Open);
         byte[] cleanBytes = setupDb.Image.Snapshot();
 
         using var daoDb = new WritableSqlFixture(cleanBytes);

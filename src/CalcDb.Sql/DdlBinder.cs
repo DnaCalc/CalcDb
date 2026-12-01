@@ -1319,9 +1319,10 @@ public static class DdlBinder
         {
             return Fail(BindOpen("NotModelled.DdlIndexOptions", "combining WITH PRIMARY with DISALLOW/IGNORE NULL, or DISALLOW NULL with IGNORE NULL, is not recorded in r-q21-ddl-types"), out failure);
         }
-        if (stmt.Columns.Count is < 1 or > 2)
+        if (stmt.Columns.Count is < 1 or > 3
+            || (stmt.Columns.Count == 3 && (!stmt.Unique || primary || disallowNull || ignoreNull || !boundCols!.All(c => c.TypeCode == NativeTypes.Long))))
         {
-            return Fail(BindOpen("NotModelled.DdlIndexShape", $"CREATE INDEX with {stmt.Columns.Count} columns is not modelled in SchemaWriter (r-q11/r-q21 record 1–2 columns)"), out failure);
+            return Fail(BindOpen("NotModelled.DdlIndexShape", $"CREATE INDEX with {stmt.Columns.Count} columns is not modelled in SchemaWriter (r-q11/r-q21 record 1–2 columns; r-q58 records 3-column UNIQUE Long)"), out failure);
         }
         for (int i = 0; i < boundCols!.Count; i++)
         {

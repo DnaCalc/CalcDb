@@ -373,9 +373,9 @@ public sealed unsafe class Wave32ComDaoBehTests : IDisposable
     [Fact]
     public void Unowned_exclusive_TableDef_Name_and_Field_DefaultValue_stops_remain_refused_cleanly()
     {
-        // Replays r-q-fmt-sort/rename-variants-accdb (#41) and r-cursor-1/create-edit (#12):
-        // CreateDatabase opens an exclusive session where unowned CalcDb.Catalog SchemaWriter.RenameTable and
-        // SchemaWriter.SetFieldMetadata refuse cleanly as NotImplemented.
+        // Exclusive ACCDB TableDef.Name rename is enabled per r-q58-ready-gate/dao-delete-rel-and-tdef-in-txn-accdb;
+        // exclusive-session Field.DefaultValue (r-cursor-1/create-edit #12) still refuses cleanly as NotImplemented
+        // in CalcDb.Catalog.SchemaWriter.SetFieldMetadata.
         string path = TempPath(".accdb");
         DBEngineObject eng = OpenEngine();
         DatabaseObject db = Recover<DatabaseObject>(Ok(Method(eng, "CreateDatabase", path, ";LANGID=0x0409;CP=1252;COUNTRY=0;")));
@@ -383,10 +383,8 @@ public sealed unsafe class Wave32ComDaoBehTests : IDisposable
 
         Ok(Method(db, "Execute", "CREATE TABLE R1 (ID LONG CONSTRAINT PK_R1 PRIMARY KEY, A TEXT(10))"));
         DispatchObject td = Item(Recover<DispatchObject>(Ok(Get(db, "TableDefs"))), "R1");
-        Failure tdRename = Fail(Put(td, "Name", "R1x"));
-        Assert.Equal(FailureKind.NotImplemented, tdRename.Kind);
-        Assert.Contains("TableDef.Name", tdRename.Description, StringComparison.Ordinal);
-        Assert.Contains("exclusive", tdRename.Description, StringComparison.OrdinalIgnoreCase);
+        Ok(Put(td, "Name", "R1x"));
+        Assert.Equal("R1x", TextValue(Ok(Get(td, "Name"))));
 
         DispatchObject fa = FieldObj(td, "A");
         Failure defFail = Fail(Put(fa, "DefaultValue", "5"));

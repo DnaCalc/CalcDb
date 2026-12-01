@@ -432,7 +432,8 @@ public sealed class SchemaWriter
         NewFieldType type,
         string defaultText,
         out string? unrecognizedFieldName,
-        out string? undecidedReason)
+        out string? undecidedReason,
+        bool isJet4Mdb = false)
     {
         unrecognizedFieldName = null;
         undecidedReason = null;
@@ -458,6 +459,15 @@ public sealed class SchemaWriter
                 return DefaultValueCheckKind.Valid;
             }
             undecidedReason = $"DEFAULT Date() on {type} column is not recorded (only DateTime is recorded: evidence/r-q49-dt2-draftprops/ddl-default-create-ado-* T4)";
+            return DefaultValueCheckKind.Undecided;
+        }
+        if (string.Equals(trimmed, "GenGUID()", StringComparison.OrdinalIgnoreCase))
+        {
+            if (type == NewFieldType.Guid && !isJet4Mdb)
+            {
+                return DefaultValueCheckKind.Valid;
+            }
+            undecidedReason = $"DEFAULT GenGUID() on {(isJet4Mdb ? "Jet 4 MDB " : "")}{type} column is not recorded (only ACCDB Guid is recorded: evidence/r-q58-ready-gate/ddl-ado-guid-default-genguid-accdb)";
             return DefaultValueCheckKind.Undecided;
         }
         if (string.Equals(trimmed, "True", StringComparison.OrdinalIgnoreCase)
@@ -726,7 +736,7 @@ public sealed class SchemaWriter
                     {
                         return new SchemaRefusal(null, $"CREATE TABLE column {f.Name} DEFAULT on {request.Route} route is not recorded (ADO only: evidence/r-q49-dt2-draftprops/ddl-default-create-ado-*; DAO fails 3290 at SQL parse)");
                     }
-                    switch (ClassifyDefaultValue(f.Type, f.DefaultValue, out _, out string? defUndecided))
+                    switch (ClassifyDefaultValue(f.Type, f.DefaultValue, out _, out string? defUndecided, isJet4Mdb))
                     {
                         case DefaultValueCheckKind.Valid:
                             hasDefault = true;
@@ -1036,6 +1046,7 @@ public sealed class SchemaWriter
             {
                 NewIndex uq = request.AllIndexes[1];
                 if (uq.PrimaryKey || !uq.Unique || uq.DisallowNull || uq.IgnoreNull
+                    || uq.Fields.Count is < 1 or > 2
                     || (uq.Descending is not null && uq.Descending.Any(d => d)))
                 {
                     return new SchemaRefusal(null, "CREATE TABLE with a second index other than one named ascending UNIQUE constraint on 1-2 Long/Text columns after PRIMARY KEY is not recorded (evidence/r-q34-ddl-sweep/uq-*, lval-pk-uq-alltypes-*)");
@@ -1275,7 +1286,7 @@ public sealed class SchemaWriter
             List<DaoPropertyStep> sqlSteps = useMultiSteps
                 ? BuildSqlAdoPropertySteps(request.Fields, checkConstraint: request.CheckConstraint)
                 : BuildSinglePropertySteps(requiredFields, SqlFieldRequired);
-            if (CheckLvPropSteps(request, sqlSteps, allowMultiLvalWrite: useMultiSteps, allowWithIndexesAndSharedLval: useMultiSteps, sessionReserved: sessionReserved) is { } sqlLvRefusal)
+            if (CheckLvPropSteps(request, sqlSteps, allowMultiLvalWrite: useMultiSteps || sqlSteps.Count > 1, allowWithIndexesAndSharedLval: useMultiSteps, sessionReserved: sessionReserved) is { } sqlLvRefusal)
             {
                 return sqlLvRefusal;
             }
@@ -1825,12 +1836,25 @@ public sealed class SchemaWriter
         {
             return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, "CreateTable while deferred RenameIndex/SetTableAttributes Close edits are pending is not recorded"), _pageCount);
         }
-        if (workspace.Depth > 0 && workspace.HasPublishedGlobalMapActivity(_cache))
-        {
-            return new SchemaOutcome(new SchemaRefusal(null, "CREATE TABLE inside BeginTrans after prior published global-map activity is not recorded (4nfc)"), default, _pageCount);
-        }
         bool hasExtendedType = request.Fields.Any(f => f.Type is NewFieldType.BigInt or NewFieldType.DateTime2);
         bool hasDefault = request.Route == SchemaRoute.Ado && request.Fields.Any(f => f.DefaultValue is not null);
+        if (workspace.Depth > 0 && workspace.HasPublishedGlobalMapActivity(_cache))
+        {
+            IReadOnlyList<uint> txnReserved = workspace.SessionReservedPages(_cache);
+            bool allowReservedInTxn = !exclusiveSession
+                && request.Route is SchemaRoute.Sql or SchemaRoute.Dao
+                && !request.IsMakeTable
+                && preparedFk is null
+                && request.CheckConstraint is null
+                && !hasExtendedType
+                && !hasDefault
+                && !request.Fields.Any(f => f.Required)
+                && txnReserved.Count >= 2 + request.AllIndexes.Count;
+            if (!allowReservedInTxn)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, "CREATE TABLE inside BeginTrans after prior published global-map activity is not recorded (4nfc)"), default, _pageCount);
+            }
+        }
         if (hasDefault && workspace.Depth > 0)
         {
             return new SchemaOutcome(new SchemaRefusal(null, "ADO CREATE TABLE with DEFAULT inside BeginTrans is not recorded (evidence/r-q49-dt2-draftprops/ddl-default-* run outside BeginTrans)"), default, _pageCount);
@@ -1989,6 +2013,16 @@ public sealed class SchemaWriter
             }
         }
 
+        if (workspace.Depth == 0 && workspace.PendingRolledBackPages(_cache).Count > 0)
+        {
+            SchemaOutcome flushRb = FlushPendingRolledBackPages(workspace);
+            if (!flushRb.Succeeded)
+            {
+                return flushRb;
+            }
+            flushedPriorDeferred |= flushRb.PublishedAny;
+        }
+
         bool deferCatalogCountsAfterQueryDef = absorbedDeferred is { Kind: DeferredCatalogCommitKind.QueryDef };
         bool daoHasPreAppendProps = request.Route == SchemaRoute.Dao
             && !exclusiveSession
@@ -1999,7 +2033,7 @@ public sealed class SchemaWriter
                 || f.AllowZeroLength
                 || (f.Required && f.Type != NewFieldType.Decimal));
         bool allowedWithReserved =
-            (request.Route == SchemaRoute.Sql && !hasExtendedType && !request.Fields.Any(f => f.Required))
+            (request.Route is SchemaRoute.Sql or SchemaRoute.Ado && !request.IsMakeTable)
             || (hasDefault && preparedFk is null && !hasExtendedType)
             || (request.IsMakeTable && preparedFk is null && !request.Fields.Any(f => f.Required))
             || (request.Route == SchemaRoute.Dao && !hasExtendedType && preparedFk is null && !request.Fields.Any(f => f.Required) && request.Fields.Any(f => f.Type == NewFieldType.Guid))
@@ -2036,7 +2070,13 @@ public sealed class SchemaWriter
             workspace.Depth == 0
             && !workspace.HasGlobalMapAllocationOrReservation(_cache)
             && sessionReserved.Count == 0
-            && (((request.Route is SchemaRoute.Sql or SchemaRoute.Ado) && (hasDefault || preparedFk is not null))
+            && (((request.Route is SchemaRoute.Sql or SchemaRoute.Ado)
+                    && (hasDefault
+                        || preparedFk is not null
+                        || (!exclusiveSession
+                            && (request.AllIndexes.Count == 0
+                                || request.Fields.Any(f => f.Required || f.Type == NewFieldType.Guid)
+                                || workspace.ReleasesAtClose(_cache)))))
                 || daoHasPreAppendProps
                 || deferCatalogCountsAfterQueryDef);
         bool daoWithDraftIndexes = request.Route == SchemaRoute.Dao && request.AllIndexes.Count > 0;
@@ -2051,7 +2091,7 @@ public sealed class SchemaWriter
         AcceptOutcome accepted = workspace.AcceptSchemaChange(
             _cache,
             ObjectSemantics,
-            p => CompileCreateTable(p, compileRequest, preparedFk, dateCreateBits, dateUpdateBits, initialLvProp: null, firstDaoStep: daoSteps.Count > 0 ? daoSteps[0] : null, out tdefPage, out _, out objectRow, out _, out extent, absorbedDeferred, sessionReserved, useSessionExtentReservation, deferCatalogCounts: deferCatalogCountsAfterQueryDef, allowNonContiguousReserved: allowSharedRollbackExtent && workspace.AllowNonContiguousReserved(_cache), allowSharedLvalPage: exclusiveSession),
+            p => CompileCreateTable(p, compileRequest, preparedFk, dateCreateBits, dateUpdateBits, initialLvProp: null, firstDaoStep: daoSteps.Count > 0 ? daoSteps[0] : null, out tdefPage, out _, out objectRow, out _, out extent, absorbedDeferred, sessionReserved, useSessionExtentReservation, deferCatalogCounts: deferCatalogCountsAfterQueryDef, allowNonContiguousReserved: workspace.AllowNonContiguousReserved(_cache) && (allowSharedRollbackExtent || (workspace.Depth == 0 && request.Route is SchemaRoute.Sql or SchemaRoute.Ado && !request.IsMakeTable && !exclusiveSession)), allowSharedLvalPage: exclusiveSession),
             allowPendingDeferredKind: absorbedDeferred?.Kind,
             baseExtentPages: _pageCount);
         if (!accepted.Accepted)
@@ -2180,7 +2220,8 @@ public sealed class SchemaWriter
     /// </summary>
     private SchemaOutcome CreateTableSqlAdoDuplicateRollback(TransactionCoordinator workspace, SchemaRefusal refused, bool allowJet4Mdb)
     {
-        if (!allowJet4Mdb && IsJet4Mdb(PinCopy(0) ?? []))
+        bool isJet4Mdb = IsJet4Mdb(PinCopy(0) ?? []);
+        if (!allowJet4Mdb && isJet4Mdb)
         {
             return new SchemaOutcome(
                 new SchemaRefusal(null, "SQL/ADO CREATE TABLE with duplicate field in a Jet 4 MDB: page-0 and catalog-count writes are not recorded (evidence/r-q28-schema-write-open/pair-sql-*, pair-ado-* are ACCDB only)"),
@@ -2193,6 +2234,21 @@ public sealed class SchemaWriter
                 new SchemaRefusal(null, $"SQL/ADO CREATE TABLE {refused.Error} rollback inside BeginTrans: page-0 and catalog-count writes are not recorded"),
                 default,
                 _pageCount);
+        }
+        IReadOnlyList<uint> sessionReserved = workspace.SessionReservedPages(_cache);
+        if (!isJet4Mdb && !workspace.IsExclusiveSession(_cache) && sessionReserved.Count >= 2)
+        {
+            if (SystemTable("MSysACEs", out string? acesFailure) is not { } aces)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, acesFailure), default, _pageCount);
+            }
+            int[] objectIndexes = [.. _catalog.ObjectTable.PhysicalIndexes.Select(i => i.Number)];
+            int[] aceIndexes = [.. aces.PhysicalIndexes.Select(i => i.Number)];
+            workspace.RecordReservedPageRollback(
+                _cache,
+                [sessionReserved[0], sessionReserved[1]],
+                [(_catalog.ObjectTable.FirstPage, objectIndexes), (aces.FirstPage, aceIndexes)]);
+            return new SchemaOutcome(refused, default, _pageCount, PublishedAny: false);
         }
         AcceptOutcome countsStep = workspace.AcceptSchemaChange(_cache, ObjectSemantics, CompileDuplicateCatalogCounts);
         if (!Published(countsStep))
@@ -2516,6 +2572,10 @@ public sealed class SchemaWriter
         if (IndexRefusal(request.Index, [.. table.Columns.Select(c => (c.Name, c.TypeCode))], allowText: true, allowExtendedCreateIndexTypes: true, route: request.Route) is { } invalid)
         {
             return new SchemaOutcome(invalid, default, _pageCount);
+        }
+        if (isJet4Mdb && request.Index.Fields.Count == 3)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, "3-column SQL UNIQUE Long CREATE INDEX on Jet 4 MDB is not recorded (evidence/r-q58-ready-gate/ddl-create-table-multi-notnull-lvprop-accdb records ACCDB only)"), default, _pageCount);
         }
         bool isExtendedKeyType = false;
         bool isAccdbOnlyExtendedKeyType = false;
@@ -3232,7 +3292,8 @@ public sealed class SchemaWriter
             {
                 return new SchemaOutcome(new SchemaRefusal(null, $"DAO Relations.Delete of self-referencing relation '{targetRel.Name}' is not recorded (evidence/r-q47-bigint-expr-edges/reldel-*)"), default, _pageCount);
             }
-            if (childTable.RowCount > 0 && request.Route != SchemaRoute.Sql && workspace.Depth == 0)
+            // evidence/r-q58-ready-gate/dao-delete-rel-and-tdef-in-txn-accdb records ACCDB DAO Relations.Delete on a populated child table (Child, 4 rows) outside BeginTrans.
+            if (isJet4Mdb && childTable.RowCount > 0 && request.Route != SchemaRoute.Sql && workspace.Depth == 0)
             {
                 return new SchemaOutcome(new SchemaRefusal(null, $"DAO Relations.Delete of enforced relation '{targetRel.Name}' on populated child table '{childEntry.Name}' ({childTable.RowCount} rows) is not recorded outside BeginTrans (evidence/r-q47-bigint-expr-edges/reldel-*; evidence/r-q53-conv-abspos-subq-loc/dao-ddl-begintrans-* records depth-1 BeginTrans)"), default, _pageCount);
             }
@@ -3453,13 +3514,30 @@ public sealed class SchemaWriter
         {
             if (isJet4Mdb
                 && workspace.Depth == 0
-                && !workspace.IsExclusiveSession(_cache)
                 && !f.Required
                 && f.DefaultValue is null
                 && request.Route is SchemaRoute.Sql or SchemaRoute.Ado)
             {
+                if (workspace.IsExclusiveSession(_cache))
+                {
+                    // evidence/r-q58-ready-gate/ddl-alter-mdb-excl-bigint-dt2:
+                    // Exclusive Jet 4 MDB refuses ALTER TABLE ADD COLUMN BIGINT/DATETIME2 with 3001, writes only a lazy-burst
+                    // page-0 0xE00 counter commit (+1 on first, +0 on immediate second), and requires Close (+1 at Close).
+                    if (acceptsError is not null && !acceptsError(3001))
+                    {
+                        return new SchemaOutcome(new SchemaRefusal(3001, null), default, _pageCount, PublishedAny: false);
+                    }
+                    (MutationOpen open, string? detail) = workspace.PublishCounterCommit(_cache, CommitMode.LazyBurst);
+                    if (open != MutationOpen.None)
+                    {
+                        return new SchemaOutcome(null, new AcceptOutcome(false, null, open, detail), _pageCount);
+                    }
+                    workspace.MarkCloseCommitRequired(_cache);
+                    return new SchemaOutcome(new SchemaRefusal(3001, null), new AcceptOutcome(true), _pageCount, PublishedAny: true);
+                }
+
                 // evidence/r-q57-ready-gate/ddl-alter-add-dec28-sql-mdb (751e6d834e):
-                // Jet 4 MDB refuses ALTER TABLE ADD COLUMN BIGINT/DATETIME2 with 3001, reserves the 32-page
+                // Shared Jet 4 MDB refuses ALTER TABLE ADD COLUMN BIGINT/DATETIME2 with 3001, reserves the 32-page
                 // page-1 extent / consumes 1 rolled-back page (flushing any prior rolled-back page), and steps 0xE02 +1.
                 IReadOnlyList<uint> priorRolledBack = workspace.PendingRolledBackPages(_cache);
                 IReadOnlyList<uint> failReserved = workspace.SessionReservedPages(_cache);
@@ -3523,6 +3601,13 @@ public sealed class SchemaWriter
                 return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN YESNO on {(isJet4Mdb ? "Jet 4 MDB" : "ACCDB")} {request.Route} (required={f.Required}, default={f.DefaultValue is not null}, maxCols={table.MaxColumns}, cols={table.Columns.Count}) is not recorded (evidence/r-q55-cat-pct/ddl-alter-add-yesno-accdb, r-q56-dao-ddl-props/ddl-alter-add-yesno-mdb)"), default, _pageCount);
             }
         }
+        else if (f.Type == NewFieldType.Guid)
+        {
+            if (isJet4Mdb || request.Route != SchemaRoute.Ado || table.RowCount > 0 || f.Required || f.DefaultValue is null)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN GUID on {(isJet4Mdb ? "Jet 4 MDB" : "ACCDB")} {request.Route} (rows={table.RowCount}, required={f.Required}, default={f.DefaultValue is not null}) is not recorded (evidence/r-q58-ready-gate/ddl-ado-guid-default-genguid-accdb records empty ACCDB ADO GUID DEFAULT only)"), default, _pageCount);
+            }
+        }
         else if (f.Type is not (NewFieldType.Long or NewFieldType.Text))
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN of type {f.Type} is not recorded (recorded: Long, Text, Memo, DateTime, Decimal, BigInt, DateTime2 in r-q44, r-q49, r-q51)"), default, _pageCount);
@@ -3548,7 +3633,7 @@ public sealed class SchemaWriter
             {
                 return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN DEFAULT on {request.Route} route is not recorded (ADO only; DAO fails 3293 at SQL parse)"), default, _pageCount);
             }
-            DefaultValueCheckKind defCheck = ClassifyDefaultValue(f.Type, f.DefaultValue, out _, out string? defUndecided);
+            DefaultValueCheckKind defCheck = ClassifyDefaultValue(f.Type, f.DefaultValue, out _, out string? defUndecided, isJet4Mdb);
             if (defCheck != DefaultValueCheckKind.Valid)
             {
                 return new SchemaOutcome(new SchemaRefusal(null, defUndecided ?? $"failing ALTER TABLE ADD COLUMN DEFAULT ({defCheck}) post-failure bytes are not recorded"), default, _pageCount);
@@ -3630,6 +3715,10 @@ public sealed class SchemaWriter
                 // existing data pages are untouched and missing/zero bits read back as False.
                 newCol = new ColumnSpec(f.Name, NativeTypes.Boolean, nextPhysNum, variables, nextColId, sortInfo, FixedColumnFlags, 0x00, 0, 1);
                 break;
+            case NewFieldType.Guid:
+                newCol = new ColumnSpec(f.Name, NativeTypes.Guid, nextPhysNum, variables, nextColId, sortInfo, VariableColumnFlags, 0x00, 0, 16);
+                variables++;
+                break;
             default:
                 return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN of unrecorded type {f.Type}"), default, _pageCount);
         }
@@ -3696,6 +3785,8 @@ public sealed class SchemaWriter
         byte[] newTdefBytes = EncodeTableDefPreservingTail(newSpec, storedTdef);
 
         List<DaoPropertyStep> propSteps = [];
+        IReadOnlyList<string>? extBaseNames = null;
+        IReadOnlyList<PropertyMap>? extBaseMaps = null;
         bool setDateUpdateBeforeSpill = false;
         if (isExt || f.Required || f.DefaultValue is not null)
         {
@@ -3705,7 +3796,24 @@ public sealed class SchemaWriter
             }
             if (isExt && oldPlan is not null)
             {
-                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN {f.Type} on '{entry.Name}' that already holds MSysObjects.LvProp is not recorded (evidence/r-q44-ddl-alter-types/ext-*-alter-accdb-dao)"), default, _pageCount);
+                if (oldPlan is { Form: LongValueForm.Chain }
+                    || baseMaps.Any(m => m.Kind != PropertySectionKind.ColumnValues))
+                {
+                    return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN {f.Type} on '{entry.Name}' that already holds {(oldPlan is { Form: LongValueForm.Chain } ? "chained" : "non-ColumnValues")} MSysObjects.LvProp is not recorded (evidence/r-q44-ddl-alter-types/ext-*-alter-accdb-dao, r-q58-ready-gate/ddl-alter-add-dt2-existing-lvprop-accdb)"), default, _pageCount);
+                }
+                if (oldPlan is { Form: LongValueForm.Inline })
+                {
+                    string ver = f.Type == NewFieldType.BigInt ? BigIntMinVersion : DateTime2MinVersion;
+                    List<string> step0Names = [.. baseNames];
+                    if (!step0Names.Contains(FeatureMinVersionNames[0], StringComparer.Ordinal))
+                    {
+                        step0Names.Add(FeatureMinVersionNames[0]);
+                    }
+                    PropertyMap[] step0Maps = [.. baseMaps, new PropertyMap(PropertySectionKind.ObjectValues, "", [FeatureVersionProperty(FeatureMinVersionNames[0], ver)])];
+                    setDateUpdateBeforeSpill = PropertyBlob.Encode(step0Names, step0Maps).Length > LongValuePlan.InlinePayloadMax;
+                }
+                extBaseNames = [.. baseNames];
+                extBaseMaps = [.. baseMaps];
             }
             if (f.Required || f.DefaultValue is not null)
             {
@@ -3775,6 +3883,8 @@ public sealed class SchemaWriter
                 lvalFreeSlot,
                 f.Type == NewFieldType.BigInt,
                 f.Type == NewFieldType.DateTime2,
+                extBaseNames,
+                extBaseMaps,
                 propSteps,
                 setDateUpdateBeforeSpill,
                 dateUpdateBits,
@@ -3794,6 +3904,8 @@ public sealed class SchemaWriter
         byte lvalFreeSlot,
         bool hasBigInt,
         bool hasDateTime2,
+        IReadOnlyList<string>? extBaseNames,
+        IReadOnlyList<PropertyMap>? extBaseMaps,
         IReadOnlyList<DaoPropertyStep> propSteps,
         bool setDateUpdateBeforeSpill,
         ulong dateUpdateBits,
@@ -3834,6 +3946,10 @@ public sealed class SchemaWriter
                     return work.NotWritten();
                 }
             }
+            if (setDateUpdateBeforeSpill && !work.SetDateUpdate(this, entry, dateUpdateBits))
+            {
+                return work.NotWritten();
+            }
             if (!ApplyFeatureVersionProperties(
                 work,
                 p.Overlay,
@@ -3844,7 +3960,9 @@ public sealed class SchemaWriter
                 dateUpdateBits,
                 releasedAtClose,
                 useSessionExtentReservation: useSessionExtentReservation,
-                reservedExtentPages: reservedExtentPages))
+                reservedExtentPages: reservedExtentPages,
+                baseNames: extBaseNames,
+                baseMaps: extBaseMaps))
             {
                 return work.NotWritten();
             }
@@ -4059,7 +4177,7 @@ public sealed class SchemaWriter
                 {
                     return new SchemaOutcome(new SchemaRefusal(null, $"ALTER COLUMN SET DEFAULT on column '{col.Name}' of type 0x{col.TypeCode:X2} is not recorded"), default, _pageCount);
                 }
-                if (ClassifyDefaultValue(fieldType.Value, request.DefaultValue, out _, out string? defUndecided) != DefaultValueCheckKind.Valid)
+                if (ClassifyDefaultValue(fieldType.Value, request.DefaultValue, out _, out string? defUndecided, isJet4Mdb) != DefaultValueCheckKind.Valid)
                 {
                     return new SchemaOutcome(new SchemaRefusal(null, defUndecided ?? $"failing ALTER COLUMN SET DEFAULT post-failure bytes are not recorded"), default, _pageCount);
                 }
@@ -4155,7 +4273,7 @@ public sealed class SchemaWriter
             {
                 return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN '{col.Name}' ... DEFAULT when MSysObjects.LvProp is not already ColumnValues-only SingleRow LVAL is not recorded (evidence/r-q49-dt2-draftprops/ddl-default-alter-ado-accdb, ddl-default-alter-ado-mdb)"), default, _pageCount);
             }
-            if (ClassifyDefaultValue(targetType, request.DefaultValue, out _, out string? modDefUndecided) != DefaultValueCheckKind.Valid)
+            if (ClassifyDefaultValue(targetType, request.DefaultValue, out _, out string? modDefUndecided, isJet4Mdb) != DefaultValueCheckKind.Valid)
             {
                 return new SchemaOutcome(new SchemaRefusal(null, modDefUndecided ?? "failing ALTER TABLE ALTER COLUMN DEFAULT post-failure bytes are not recorded"), default, _pageCount);
             }
@@ -5087,10 +5205,6 @@ public sealed class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, "RenameTable inside BeginTrans is not recorded"), default, _pageCount);
         }
-        if (workspace.IsExclusiveSession(_cache))
-        {
-            return new SchemaOutcome(new SchemaRefusal(null, "RenameTable in an exclusive session is not recorded"), default, _pageCount);
-        }
         if (request.Route != SchemaRoute.Dao)
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"RenameTable on {request.Route} route is not recorded (only DAO TableDef.Name put is recorded)"), default, _pageCount);
@@ -5435,6 +5549,155 @@ public sealed class SchemaWriter
         }
 
         UpsertDeferredCloseEdits(workspace, [objEdit]);
+        return new SchemaOutcome(null, new AcceptOutcome(true, null, MutationOpen.None, null), _pageCount, PublishedAny: false);
+    }
+
+    /// <summary>
+    /// Attached DAO <c>Field.OrdinalPosition = value</c> put on a single-page ACCDB user table
+    /// (W-07 / R-CAT-1; <c>evidence/r-q58-ready-gate/coll-fields-ordinalposition-accdb</c>): refuses negative
+    /// <paramref name="ordinalPosition"/> with DAO 3219 (<c>Invalid operation</c>) and 0 bytes written; otherwise
+    /// updates the target column's stored <c>ColumnId</c>, sorts columns by <c>OrdinalPosition</c> (and agrees on
+    /// duplicate ties where name order and fixed-before-variable/physical order coincide, refusing unrecorded tie
+    /// disagreements), updates <c>MSysObjects.DateUpdate</c>, and queues the TableDef + MSysObjects rewrite via
+    /// <see cref="UpsertDeferredCloseEdits"/> so 0 bytes reach disk until <c>Database.Close</c>.
+    /// </summary>
+    public SchemaOutcome SetFieldOrdinalPosition(
+        TransactionCoordinator workspace,
+        string tableName,
+        string columnName,
+        int ordinalPosition,
+        ulong dateUpdateBits)
+    {
+        if (FileRefusal(allowJet4Mdb: false) is { } file)
+        {
+            return new SchemaOutcome(file, default, _pageCount);
+        }
+        if (workspace.Depth > 0)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, "SetFieldOrdinalPosition inside BeginTrans is not recorded"), default, _pageCount);
+        }
+        if (workspace.IsExclusiveSession(_cache))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, "SetFieldOrdinalPosition in an exclusive session is not recorded"), default, _pageCount);
+        }
+        if (workspace.HasDeferredDeleteCounts(_cache) || workspace.TryPeekDeferredCatalogCommit(_cache, out _))
+        {
+            return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, "SetFieldOrdinalPosition while deferred catalog/delete counts are pending is not recorded"), _pageCount);
+        }
+        if (ordinalPosition < 0)
+        {
+            return new SchemaOutcome(new SchemaRefusal(3219, null), default, _pageCount);
+        }
+        if (ordinalPosition > short.MaxValue)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"SetFieldOrdinalPosition {ordinalPosition} on '{tableName}.{columnName}' exceeds Int16 max ({short.MaxValue}) and is not recorded"), default, _pageCount);
+        }
+        if (FindTable(tableName) is not { } entry || entry.Type != TableObjectType || (entry.Flags & unchecked((int)0x80000002)) != 0)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"SetFieldOrdinalPosition on '{tableName}' (missing, system, or linked table) is not recorded"), default, _pageCount);
+        }
+        if (Table(entry, out string? tableFail) is not { } baseTable)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, tableFail), default, _pageCount);
+        }
+        if (baseTable.TableType != UserTableType)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"{entry.Name} is not a user table (type {baseTable.TableType:X2})"), default, _pageCount);
+        }
+        byte[]? effectiveTdef = EffectivePageCopy(workspace, baseTable.FirstPage);
+        if (effectiveTdef is null)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"{entry.Name} TableDef page {baseTable.FirstPage} could not be pinned"), default, _pageCount);
+        }
+        if (_d.TableDef.NextPage.Read(effectiveTdef) != 0)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"{entry.Name} has a multi-page TableDef: Field.OrdinalPosition rewrite on multi-page TableDef is not recorded"), default, _pageCount);
+        }
+        TableDefSegmentView? effStream = TableDefSegmentView.Open(
+            baseTable.FirstPage,
+            pg => pg == baseTable.FirstPage ? effectiveTdef : PinCopy(pg) ?? [],
+            _d,
+            16,
+            out string? streamFail);
+        if (effStream is null || TableDefDecoder.Decode(effStream, baseTable.FirstPage, _d, out streamFail) is not { } effectiveTable)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"{entry.Name}'s effective TableDef could not be decoded: {streamFail}"), default, _pageCount);
+        }
+        if (TableDefEncoder.SpecOf(effectiveTable, out string? specFailure) is not { } spec)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"{entry.Name}'s TableDef: {specFailure}"), default, _pageCount);
+        }
+        if (!LiveTableDefMatchesStored(effectiveTdef, spec))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"{entry.Name}'s TableDef page {baseTable.FirstPage} holds bytes its re-encoding does not reproduce (R-PRESERVE-1)"), default, _pageCount);
+        }
+
+        string[] colNames = [.. spec.Columns.Select(c => c.Name)];
+        if (!TryMatchFieldName(columnName, colNames, out int colIdx, out string? colUndecided) || colIdx < 0)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, colUndecided ?? $"SetFieldOrdinalPosition on '{entry.Name}.{columnName}', which the table does not have"), default, _pageCount);
+        }
+
+        List<ColumnSpec> reordered = [.. spec.Columns];
+        reordered[colIdx] = reordered[colIdx] with { ColumnId = (ushort)ordinalPosition };
+
+        for (int i = 0; i < reordered.Count; i++)
+        {
+            for (int j = i + 1; j < reordered.Count; j++)
+            {
+                if (reordered[i].ColumnId != reordered[j].ColumnId)
+                {
+                    continue;
+                }
+                int cmpName = string.Compare(reordered[i].Name, reordered[j].Name, StringComparison.OrdinalIgnoreCase);
+                bool aVar = (reordered[i].Flags & _d.Column.FixedFlag) == 0;
+                bool bVar = (reordered[j].Flags & _d.Column.FixedFlag) == 0;
+                int cmpLayout = aVar.CompareTo(bVar);
+                if (cmpLayout == 0)
+                {
+                    cmpLayout = reordered[i].PhysicalNumber.CompareTo(reordered[j].PhysicalNumber);
+                }
+                if (cmpName != 0 && cmpLayout != 0 && Math.Sign(cmpName) != Math.Sign(cmpLayout))
+                {
+                    return new SchemaOutcome(
+                        new SchemaRefusal(null, $"SetFieldOrdinalPosition duplicate OrdinalPosition={reordered[i].ColumnId} between '{reordered[i].Name}' and '{reordered[j].Name}': tie-break order (name vs fixed-then-physical) is not decided by evidence/r-q58-ready-gate/coll-fields-ordinalposition-accdb"),
+                        default,
+                        _pageCount);
+                }
+            }
+        }
+
+        reordered.Sort((a, b) =>
+        {
+            int cmpId = a.ColumnId.CompareTo(b.ColumnId);
+            if (cmpId != 0)
+            {
+                return cmpId;
+            }
+            bool aVar = (a.Flags & _d.Column.FixedFlag) == 0;
+            bool bVar = (b.Flags & _d.Column.FixedFlag) == 0;
+            int cmpLayout = aVar.CompareTo(bVar);
+            return cmpLayout != 0 ? cmpLayout : a.PhysicalNumber.CompareTo(b.PhysicalNumber);
+        });
+
+        TableDefSpec newSpec = spec with { Columns = reordered };
+        int maxSinglePage = _d.PageSize - _d.TableDef.ContinuationDataOffset;
+        int encodedLen = EncodedTableDefLength(newSpec);
+        if (encodedLen > maxSinglePage)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"{entry.Name}'s reordered TableDef needs {encodedLen} bytes, exceeding one single-page TableDef ({maxSinglePage} bytes)"), default, _pageCount);
+        }
+        byte[] newTdefBytes = EncodeTableDefPreservingTail(newSpec, effectiveTdef);
+
+        string? objFail = null;
+        byte[]? effectiveObjPage = EffectivePageCopy(workspace, entry.Root.Page);
+        if (effectiveObjPage is null
+            || !TryBuildObjectRowUpdateEdit(entry, newLvPropField: null, newFlags: null, dateUpdateBits, effectiveObjPage, out PageEdit objEdit, out objFail))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, objFail ?? $"MSysObjects page {entry.Root.Page} could not be pinned"), default, _pageCount);
+        }
+
+        UpsertDeferredCloseEdits(workspace, [new PageEdit(baseTable.FirstPage, new WholePage(newTdefBytes), PageRole.Catalog), objEdit]);
         return new SchemaOutcome(null, new AcceptOutcome(true, null, MutationOpen.None, null), _pageCount, PublishedAny: false);
     }
 
@@ -6603,7 +6866,7 @@ public sealed class SchemaWriter
     /// </summary>
     public SchemaOutcome DropTable(TransactionCoordinator workspace, DropTableRequest request)
     {
-        if (FileRefusal(allowJet4Mdb: true) is { } file)
+        if (FileRefusal(allowJet4Mdb: true, out bool isJet4Mdb) is { } file)
         {
             return new SchemaOutcome(file, default, _pageCount);
         }
@@ -6615,9 +6878,10 @@ public sealed class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"DROP TABLE of {request.Table}, which the catalog does not list (ACE's refusal is not recorded)"), default, _pageCount);
         }
-        if (workspace.Depth == 1 && !workspace.IsTxnCreatedTable(_cache, entry.Name))
+        bool isSameTxnCreated = workspace.Depth == 1 && workspace.IsTxnCreatedTable(_cache, entry.Name);
+        if (workspace.Depth == 1 && !isSameTxnCreated && (request.Route != SchemaRoute.Dao || isJet4Mdb))
         {
-            return new SchemaOutcome(new SchemaRefusal(null, $"DROP TABLE of existing persisted table '{entry.Name}' inside BeginTrans is not recorded (qualified.md R-TXN-1 4nfc Open)"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, $"DROP TABLE of existing persisted table '{entry.Name}' inside BeginTrans is not recorded for {request.Route} or Jet 4 MDB (evidence/r-q58-ready-gate/dao-delete-rel-and-tdef-in-txn-accdb records DAO ACCDB)"), default, _pageCount);
         }
         if (workspace.Depth > 0 && workspace.IsExclusiveSession(_cache))
         {
@@ -6631,9 +6895,9 @@ public sealed class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, failure), default, _pageCount);
         }
-        if (workspace.Depth == 1 && table.LongValueMaps.Count > 0)
+        if (workspace.Depth == 1 && (table.LongValueMaps.Count > 0 || (!isSameTxnCreated && (table.RowCount > 0 || table.Columns.Any(c => c.IsAutoNumber)))))
         {
-            return new SchemaOutcome(new SchemaRefusal(null, $"DROP TABLE of same-transaction table '{entry.Name}' with Memo/OLE columns inside BeginTrans is not recorded (4nfc)"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, $"DROP TABLE of table '{entry.Name}' (rows={table.RowCount}, lval={table.LongValueMaps.Count}) inside BeginTrans is not recorded (4nfc / r-q58-ready-gate/dao-delete-rel-and-tdef-in-txn-accdb)"), default, _pageCount);
         }
         if (table.LogicalIndexes.Any(li => li.IndexType == _d.IndexDescriptor.ForeignKeyType || li.RelatedTable != 0))
         {
@@ -6670,9 +6934,10 @@ public sealed class SchemaWriter
         {
             return qdFlushFail!.Value;
         }
-        bool inSameTxn = workspace.Depth == 1;
-        AcceptOutcome accepted = workspace.AcceptSchemaChange(_cache, ObjectSemantics, p => CompileDropTable(p, entry, table, inSameTxn));
-        if (accepted.Accepted && workspace.Depth > 0)
+        bool inSameTxn = isSameTxnCreated;
+        bool clearIndexMapBits = workspace.Depth > 0;
+        AcceptOutcome accepted = workspace.AcceptSchemaChange(_cache, ObjectSemantics, p => CompileDropTable(p, entry, table, inSameTxn, clearIndexMapBits));
+        if (accepted.Accepted && isSameTxnCreated)
         {
             workspace.RemoveTxnCreatedTable(_cache, entry.Name);
         }
@@ -7217,6 +7482,84 @@ public sealed class SchemaWriter
     }
 
     /// <summary>
+    /// DAO <c>TableDef.ValidationRule</c> and <c>TableDef.ValidationText</c> puts on a stored empty or populated
+    /// ACCDB table (W-08 / R-CAT-1; <c>evidence/r-q58-ready-gate/field-rules-and-tdef-valrule-accdb</c>): merges the
+    /// property into <c>ObjectValues("")</c> of the table's <c>MSysObjects.LvProp</c> (<c>ValidationRule</c> flags
+    /// <c>0x01</c>, Memo <c>0x0C</c> without trailing NUL; <c>ValidationText</c> flags <c>0x01</c>, Text <c>0x0A</c>),
+    /// preserving existing <c>ColumnValues</c> sections and updating <c>DateUpdate</c>. Clearing, MDB, and
+    /// <c>BeginTrans</c> remain refused by name.
+    /// </summary>
+    public SchemaOutcome SetTableValidationProperty(
+        TransactionCoordinator workspace,
+        string tableName,
+        FieldValidationProperty property,
+        string value,
+        ulong dateUpdateBits,
+        uint? longValueTicks = null)
+    {
+        if (FileRefusal(allowJet4Mdb: false, out bool isJet4Mdb) is { } file)
+        {
+            return new SchemaOutcome(file, default, _pageCount);
+        }
+        if (property is not (FieldValidationProperty.ValidationRule or FieldValidationProperty.ValidationText))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"TableDef.{property} is not a TableDef validation property"), default, _pageCount);
+        }
+        if (workspace.Depth > 0)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"setting TableDef.{property} inside BeginTrans is not recorded (evidence/r-q58-ready-gate/field-rules-and-tdef-valrule-accdb)"), default, _pageCount);
+        }
+        if (value.Length == 0)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"clearing TableDef.{property} with empty string is not recorded (evidence/r-q58-ready-gate/field-rules-and-tdef-valrule-accdb)"), default, _pageCount);
+        }
+        if (value.Contains('\0'))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"setting TableDef.{property} to a string containing an embedded NUL is not recorded"), default, _pageCount);
+        }
+        if (FindTable(tableName) is not { } entry || entry.Type != TableObjectType || (entry.Flags & unchecked((int)0x80000002)) != 0)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"setting TableDef.{property} on table '{tableName}', which the catalog does not list as a user table"), default, _pageCount);
+        }
+        if (TryLoadEditableTableLvProp(entry, out List<string> names, out List<PropertyMap> updatedMaps) is { } loadFailure)
+        {
+            return loadFailure;
+        }
+
+        string propName = property == FieldValidationProperty.ValidationRule ? "ValidationRule" : "ValidationText";
+        StoredProperty newProp = property == FieldValidationProperty.ValidationRule
+            ? new StoredProperty("ValidationRule", 0x01, NativeTypes.Memo, System.Text.Encoding.Unicode.GetBytes(value))
+            : new StoredProperty("ValidationText", 0x01, NativeTypes.Text, System.Text.Encoding.Unicode.GetBytes(value));
+
+        if (!names.Contains(propName, StringComparer.Ordinal))
+        {
+            names.Add(propName);
+        }
+        int targetMapIndex = updatedMaps.FindIndex(m => m.Kind == PropertySectionKind.ObjectValues && m.MapName.Length == 0);
+        if (targetMapIndex >= 0)
+        {
+            PropertyMap existing = updatedMaps[targetMapIndex];
+            List<StoredProperty> props = [.. existing.Properties];
+            int existingPropIndex = props.FindIndex(p => string.Equals(p.Name, propName, StringComparison.Ordinal));
+            if (existingPropIndex >= 0)
+            {
+                props[existingPropIndex] = newProp;
+            }
+            else
+            {
+                props.Add(newProp);
+            }
+            updatedMaps[targetMapIndex] = new PropertyMap(existing.Kind, existing.MapName, props);
+        }
+        else
+        {
+            updatedMaps.Add(new PropertyMap(PropertySectionKind.ObjectValues, string.Empty, [newProp]));
+        }
+
+        return PublishLvPropUpdate(workspace, entry, names, [.. updatedMaps], isJet4Mdb, dateUpdateBits, longValueTicks);
+    }
+
+    /// <summary>
     /// DAO <c>Field.AllowZeroLength</c> put on a stored empty ACCDB or Jet 4 MDB table's Text field (W-08, task nk97;
     /// <c>evidence/r-q42-field-rule-and/rule-and2-ne-accdb</c>, <c>evidence/r-q42-field-rule-and/rule-and2-ne-mdb</c>,
     /// <c>evidence/r-q42-field-rule-and/azl-explicit-false-accdb</c>, <c>evidence/r-q42-field-rule-and/azl-explicit-false-mdb</c>,
@@ -7319,7 +7662,10 @@ public sealed class SchemaWriter
                 FieldValidationProperty.ValidationText => new StoredProperty("ValidationText", 0x01, NativeTypes.Text, System.Text.Encoding.Unicode.GetBytes(value!)),
                 _ => new StoredProperty("AllowZeroLength", 0x01, NativeTypes.Boolean, [allowZeroLength!.Value ? (byte)0xFF : (byte)0x00]),
             };
-        bool allowNonEmpty = property == FieldValidationProperty.ValidationText && !string.IsNullOrEmpty(value);
+        bool isAccdb = !IsJet4Mdb(PinCopy(0) ?? []);
+        bool allowNonEmpty = !string.IsNullOrEmpty(value)
+            && (property == FieldValidationProperty.ValidationText
+                || (property == FieldValidationProperty.ValidationRule && isAccdb));
         return SetFieldColumnPropertyCore(
             workspace,
             tableName,
@@ -7400,6 +7746,86 @@ public sealed class SchemaWriter
         }
 
         // Inspect the existing MSysObjects.LvProp blob and build the updated Names + Maps preserving existing order.
+        if (TryLoadEditableTableLvProp(entry, out List<string> names, out List<PropertyMap> updatedMaps) is { } loadFailure)
+        {
+            return loadFailure;
+        }
+
+        int targetMapIndex = -1;
+        for (int i = 0; i < updatedMaps.Count; i++)
+        {
+            PropertyMap m = updatedMaps[i];
+            if (m.Kind == PropertySectionKind.ColumnValues)
+            {
+                if (string.Equals(m.MapName, column.Name, StringComparison.Ordinal))
+                {
+                    targetMapIndex = i;
+                }
+                else if (string.Equals(m.MapName, column.Name, StringComparison.OrdinalIgnoreCase))
+                {
+                    return new SchemaOutcome(new SchemaRefusal(null, $"table '{entry.Name}' MSysObjects.LvProp holds column section '{m.MapName}' differing only in case from column '{column.Name}': case-differing MR2 column sections are not recorded"), default, _pageCount);
+                }
+            }
+        }
+
+        if (deleteProperty)
+        {
+            if (targetMapIndex < 0)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"clearing {propertyLabel} on '{entry.Name}.{column.Name}': column has no section in MSysObjects.LvProp"), default, _pageCount);
+            }
+            PropertyMap existing = updatedMaps[targetMapIndex];
+            List<StoredProperty> kept = [.. existing.Properties.Where(p => !string.Equals(p.Name, propName, StringComparison.Ordinal))];
+            if (kept.Count == existing.Properties.Count)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"clearing {propertyLabel} on '{entry.Name}.{column.Name}': property '{propName}' is missing from MSysObjects.LvProp"), default, _pageCount);
+            }
+            if (kept.Count == 0)
+            {
+                updatedMaps.RemoveAt(targetMapIndex);
+            }
+            else
+            {
+                updatedMaps[targetMapIndex] = new PropertyMap(existing.Kind, existing.MapName, kept);
+            }
+        }
+        else
+        {
+            if (!names!.Contains(propName, StringComparer.Ordinal))
+            {
+                names.Add(propName);
+            }
+            if (targetMapIndex >= 0)
+            {
+                PropertyMap existing = updatedMaps[targetMapIndex];
+                List<StoredProperty> props = [.. existing.Properties];
+                int existingPropIndex = props.FindIndex(p => string.Equals(p.Name, propName, StringComparison.Ordinal));
+                if (existingPropIndex >= 0)
+                {
+                    props[existingPropIndex] = newProp!;
+                }
+                else
+                {
+                    props.Add(newProp!);
+                }
+                updatedMaps[targetMapIndex] = new PropertyMap(existing.Kind, existing.MapName, props);
+            }
+            else
+            {
+                updatedMaps.Add(new PropertyMap(PropertySectionKind.ColumnValues, column.Name, [newProp!]));
+            }
+        }
+
+        return PublishLvPropUpdate(workspace, entry, names!, [.. updatedMaps], isJet4Mdb, dateUpdateBits, longValueTicks);
+    }
+
+    private SchemaOutcome? TryLoadEditableTableLvProp(
+        CatalogEntry entry,
+        out List<string> names,
+        out List<PropertyMap> maps)
+    {
+        names = [];
+        maps = [];
         TableDefinition objects = _catalog.ObjectTable;
         ColumnDescriptor lvPropCol = objects.Columns[Ordinal(objects, "LvProp")];
         using RowView? tableObjResolved = RowResolver.Resolve(_cache, _d, entry.Root, out TraversalFailure? objFailure);
@@ -7457,83 +7883,24 @@ public sealed class SchemaWriter
             existingBlob = decoded;
         }
 
-        List<string> names = existingBlob is null ? [] : [.. existingBlob.Names];
+        names = existingBlob is null ? [] : [.. existingBlob.Names];
+        maps = existingBlob is null ? [] : [.. existingBlob.Maps];
+        return null;
+    }
 
-        List<PropertyMap> updatedMaps = [];
-        int targetMapIndex = -1;
-        if (existingBlob is not null)
-        {
-            for (int i = 0; i < existingBlob.Maps.Count; i++)
-            {
-                PropertyMap m = existingBlob.Maps[i];
-                if (m.Kind == PropertySectionKind.ColumnValues)
-                {
-                    if (string.Equals(m.MapName, column.Name, StringComparison.Ordinal))
-                    {
-                        targetMapIndex = i;
-                    }
-                    else if (string.Equals(m.MapName, column.Name, StringComparison.OrdinalIgnoreCase))
-                    {
-                        return new SchemaOutcome(new SchemaRefusal(null, $"table '{entry.Name}' MSysObjects.LvProp holds column section '{m.MapName}' differing only in case from column '{column.Name}': case-differing MR2 column sections are not recorded"), default, _pageCount);
-                    }
-                }
-                updatedMaps.Add(m);
-            }
-        }
-
-        if (deleteProperty)
-        {
-            if (targetMapIndex < 0)
-            {
-                return new SchemaOutcome(new SchemaRefusal(null, $"clearing {propertyLabel} on '{entry.Name}.{column.Name}': column has no section in MSysObjects.LvProp"), default, _pageCount);
-            }
-            PropertyMap existing = updatedMaps[targetMapIndex];
-            List<StoredProperty> kept = [.. existing.Properties.Where(p => !string.Equals(p.Name, propName, StringComparison.Ordinal))];
-            if (kept.Count == existing.Properties.Count)
-            {
-                return new SchemaOutcome(new SchemaRefusal(null, $"clearing {propertyLabel} on '{entry.Name}.{column.Name}': property '{propName}' is missing from MSysObjects.LvProp"), default, _pageCount);
-            }
-            if (kept.Count == 0)
-            {
-                updatedMaps.RemoveAt(targetMapIndex);
-            }
-            else
-            {
-                updatedMaps[targetMapIndex] = new PropertyMap(existing.Kind, existing.MapName, kept);
-            }
-        }
-        else
-        {
-            if (!names.Contains(propName, StringComparer.Ordinal))
-            {
-                names.Add(propName);
-            }
-            if (targetMapIndex >= 0)
-            {
-                PropertyMap existing = updatedMaps[targetMapIndex];
-                List<StoredProperty> props = [.. existing.Properties];
-                int existingPropIndex = props.FindIndex(p => string.Equals(p.Name, propName, StringComparison.Ordinal));
-                if (existingPropIndex >= 0)
-                {
-                    props[existingPropIndex] = newProp!;
-                }
-                else
-                {
-                    props.Add(newProp!);
-                }
-                updatedMaps[targetMapIndex] = new PropertyMap(existing.Kind, existing.MapName, props);
-            }
-            else
-            {
-                updatedMaps.Add(new PropertyMap(PropertySectionKind.ColumnValues, column.Name, [newProp!]));
-            }
-        }
-
+    private SchemaOutcome PublishLvPropUpdate(
+        TransactionCoordinator workspace,
+        CatalogEntry entry,
+        IReadOnlyList<string> names,
+        PropertyMap[] finalMaps,
+        bool isJet4Mdb,
+        ulong dateUpdateBits,
+        uint? longValueTicks)
+    {
         IReadOnlyList<uint> sessionReserved = workspace.SessionReservedPages(_cache);
         bool useSessionExtentReservation = !workspace.IsExclusiveSession(_cache) && !workspace.HasGlobalMapActivity(_cache);
         bool allowTwoPageChain = !isJet4Mdb;
         ulong extent = _pageCount;
-        PropertyMap[] finalMaps = [.. updatedMaps];
         AcceptOutcome accepted = workspace.AcceptSchemaChange(
             _cache,
             ObjectSemantics,
@@ -7680,9 +8047,9 @@ public sealed class SchemaWriter
             {
                 return new SchemaOutcome(new SchemaRefusal(null, $"{objectLabel} MSysObjects.LvProp: {planFail}"), default, _pageCount);
             }
-            if (inspected.Form == LongValueForm.Chain && (isJet4Mdb || workspace.IsExclusiveSession(_cache)))
+            if (inspected.Form == LongValueForm.Chain && (isJet4Mdb || (workspace.IsExclusiveSession(_cache) && propertyValue is null)))
             {
-                return new SchemaOutcome(new SchemaRefusal(null, $"mutating user property '{propertyName}' on {objectLabel} with a chained MSysObjects.LvProp in {(isJet4Mdb ? "Jet 4 MDB" : "an exclusive ACCDB session")} is not recorded (evidence/r-q56-dao-ddl-props/prop-db-chained-lvprop-accdb)"), default, _pageCount);
+                return new SchemaOutcome(new SchemaRefusal(null, $"mutating user property '{propertyName}' on {objectLabel} with a chained MSysObjects.LvProp in {(isJet4Mdb ? "Jet 4 MDB" : "an exclusive ACCDB session (delete)")} is not recorded (evidence/r-q56-dao-ddl-props/prop-db-chained-lvprop-accdb, r-q58-ready-gate/prop-db-excl-singlerow-to-chain-accdb)"), default, _pageCount);
             }
             existingForm = inspected.Form;
             NativeValue lvValue = FieldDecoder.Read(objRow, objects, lvPropCol, _cache, _d);
@@ -7816,10 +8183,13 @@ public sealed class SchemaWriter
             }
         }
         IReadOnlyList<uint> sessionReserved = workspace.SessionReservedPages(_cache);
-        IReadOnlyList<uint> priorRetiredChainPages = hasOldChain ? workspace.PendingRetiredChainPages(_cache) : [];
+        bool isExclusive = workspace.IsExclusiveSession(_cache);
+        IReadOnlyList<uint> priorRetiredChainPages = (hasOldChain && !isExclusive) ? workspace.PendingRetiredChainPages(_cache) : [];
         // evidence/r-q56-dao-ddl-props/prop-db-chained-lvprop-accdb (step 5 pg4 -> pg5): when a chained LvProp mutation
         // runs after prior reusable-extent allocations exhaust sessionReserved, ACE reserves the next 32-page block.
-        bool useSessionExtentReservation = !workspace.IsExclusiveSession(_cache)
+        // r-q58-ready-gate/prop-db-excl-singlerow-to-chain-accdb: exclusive ACCDB defers all retired SingleRow/Chain
+        // pages until Database.Close() rather than freeing priorRetiredChainPages mid-session.
+        bool useSessionExtentReservation = !isExclusive
             && (!workspace.HasGlobalMapActivity(_cache)
                 || (hasOldChain && workspace.HasReusableExtentSession(_cache) && sessionReserved.Count == 0));
         ulong extent = _pageCount;
@@ -7834,7 +8204,9 @@ public sealed class SchemaWriter
                 finalMaps,
                 sessionReserved,
                 useSessionExtentReservation,
-                allowChainedReplacement: hasOldChain && !isJet4Mdb && !workspace.IsExclusiveSession(_cache),
+                allowChainedReplacement: hasOldChain && !isJet4Mdb,
+                allowSingleRowToChain: !isJet4Mdb && isExclusive,
+                isExclusiveSession: isExclusive,
                 priorRetiredChainPages,
                 longValueTicks,
                 absorbedQueryDeferred,
@@ -7856,6 +8228,8 @@ public sealed class SchemaWriter
         IReadOnlyList<uint> sessionReserved,
         bool useSessionExtentReservation,
         bool allowChainedReplacement,
+        bool allowSingleRowToChain,
+        bool isExclusiveSession,
         IReadOnlyList<uint> priorRetiredChainPages,
         uint? longValueTicks,
         DeferredCatalogCommit? priorQueryDeferred,
@@ -7876,7 +8250,7 @@ public sealed class SchemaWriter
         var allocator = new PageAllocator(_cache, _d, _pageCount, sessionReserved);
         List<uint> releasedAtClose = [];
         List<uint> reservedExtentPages = [];
-        List<uint> retiredChainPages = [];
+        List<uint>? retiredChainPages = isExclusiveSession ? null : [];
         if (!ApplyObjectProperties(
             work,
             p.Overlay,
@@ -7896,7 +8270,8 @@ public sealed class SchemaWriter
             deferExtentReservation: false,
             updateDateUpdate: false,
             allowMultiPageChain: allowChainedReplacement,
-            allowInteriorReservedPages: allowChainedReplacement,
+            allowSingleRowToChain: allowSingleRowToChain,
+            allowInteriorReservedPages: allowChainedReplacement && !isExclusiveSession,
             retiredChainPages: retiredChainPages))
         {
             return work.NotWritten();
@@ -7924,7 +8299,7 @@ public sealed class SchemaWriter
             reservedExtentPages: reservedExtentPages,
             consumedReservedPages: allocator.ConsumedReservedPages,
             releasedFromPendingClose: priorRetiredChainPages,
-            replacesPendingRetiredChain: retiredChainPages.Count > 0 || priorRetiredChainPages.Count > 0,
+            replacesPendingRetiredChain: (retiredChainPages is { Count: > 0 }) || priorRetiredChainPages.Count > 0,
             nextPendingRetiredChainPages: retiredChainPages);
     }
 
@@ -8873,7 +9248,7 @@ public sealed class SchemaWriter
         uint firstFreeBefore = 0;
         byte[] globalMapBefore = [];
         bool captureForExtent = useSessionExtentReservation && !allocator.HasSessionReservedPages;
-        if (captureForExtent && !allocator.TryCaptureGlobalFreeMap(p.Overlay, out firstFreeBefore, out globalMapBefore, out string? captureFailure))
+        if (captureForExtent && !allocator.TryCaptureGlobalFreeMap(p.Overlay, out firstFreeBefore, out globalMapBefore, out string? captureFailure, allowFreeInsideExtent: request.IsMakeTable))
         {
             return NotWritten(captureFailure);
         }
@@ -9133,11 +9508,14 @@ public sealed class SchemaWriter
             }
         }
         List<uint> reservedExtentPages = [];
-        if (captureForExtent && allocator.AllocatedCount > 0 && CanReserveWithinBlock(allocator, firstFreeBefore, globalMapBefore))
+        uint reserveAnchor = (request.IsMakeTable && firstFreeBefore < _pageCount && allocator.AllocatedPages.Any(pg => pg >= _pageCount))
+            ? (uint)_pageCount
+            : firstFreeBefore;
+        if (captureForExtent && allocator.AllocatedCount > 0 && CanReserveWithinBlock(allocator, reserveAnchor, globalMapBefore))
         {
             List<PageEdit> reserveEdits = [];
             List<uint> reserved = [];
-            if (!allocator.TryReserveExtent(firstFreeBefore, globalMapBefore, reserveEdits, reserved, out string? reserveFailure, allowCrossByteWithinBlock: true))
+            if (!allocator.TryReserveExtent(reserveAnchor, globalMapBefore, reserveEdits, reserved, out string? reserveFailure, allowCrossByteWithinBlock: true))
             {
                 work.Fail(reserveFailure!);
                 return work.NotWritten();
@@ -9338,14 +9716,21 @@ public sealed class SchemaWriter
         ulong dateUpdateBits,
         List<uint> releasedAtClose,
         bool useSessionExtentReservation = false,
-        List<uint>? reservedExtentPages = null)
+        List<uint>? reservedExtentPages = null,
+        IReadOnlyList<string>? baseNames = null,
+        IReadOnlyList<PropertyMap>? baseMaps = null)
     {
         string firstVersion = hasBigInt ? BigIntMinVersion : DateTime2MinVersion;
         List<StoredProperty> props = [];
+        List<string>? stepNames = baseNames is { Count: > 0 } ? [.. baseNames] : null;
         for (int i = 0; i < FeatureMinVersionNames.Length; i++)
         {
             props.Add(FeatureVersionProperty(FeatureMinVersionNames[i], firstVersion));
-            PropertyMap[] maps = [new PropertyMap(PropertySectionKind.ObjectValues, "", [.. props])];
+            if (stepNames is not null && !stepNames.Contains(FeatureMinVersionNames[i], StringComparer.Ordinal))
+            {
+                stepNames.Add(FeatureMinVersionNames[i]);
+            }
+            PropertyMap[] maps = [.. (baseMaps ?? []), new PropertyMap(PropertySectionKind.ObjectValues, "", [.. props])];
             if (!ApplyObjectProperties(
                 work,
                 overlay,
@@ -9354,6 +9739,7 @@ public sealed class SchemaWriter
                 maps,
                 dateUpdateBits,
                 releasedAtClose,
+                explicitNames: stepNames,
                 useSessionExtentReservation: i == 0 && useSessionExtentReservation,
                 reservedExtentPages: i == 0 ? reservedExtentPages : null,
                 allowSharedLvalPage: true))
@@ -9366,8 +9752,8 @@ public sealed class SchemaWriter
             for (int i = 0; i < FeatureMinVersionNames.Length; i++)
             {
                 props[i] = FeatureVersionProperty(FeatureMinVersionNames[i], DateTime2MinVersion);
-                PropertyMap[] maps = [new PropertyMap(PropertySectionKind.ObjectValues, "", [.. props])];
-                if (!ApplyObjectProperties(work, overlay, allocator, objectRow, maps, dateUpdateBits, releasedAtClose, allowSharedLvalPage: true))
+                PropertyMap[] maps = [.. (baseMaps ?? []), new PropertyMap(PropertySectionKind.ObjectValues, "", [.. props])];
+                if (!ApplyObjectProperties(work, overlay, allocator, objectRow, maps, dateUpdateBits, releasedAtClose, explicitNames: stepNames, allowSharedLvalPage: true))
                 {
                     return false;
                 }
@@ -9402,6 +9788,7 @@ public sealed class SchemaWriter
         bool deferExtentReservation = false,
         bool updateDateUpdate = true,
         bool allowMultiPageChain = false,
+        bool allowSingleRowToChain = false,
         bool allowInteriorReservedPages = false,
         List<uint>? retiredChainPages = null)
     {
@@ -9440,7 +9827,7 @@ public sealed class SchemaWriter
         }
         if (blob.Length > LongValuePlan.SingleRowPayloadMax)
         {
-            if (!allowTwoPageChain && !allowMultiPageChain)
+            if (!allowTwoPageChain && !allowMultiPageChain && !allowSingleRowToChain)
             {
                 work.Fail($"table property blob ({blob.Length} bytes) exceeds single-row LVAL limit ({LongValuePlan.SingleRowPayloadMax}): chained MSysObjects.LvProp is not recorded");
                 return false;
@@ -9791,10 +10178,44 @@ public sealed class SchemaWriter
                     retiredChainPages?.Add(oldPage);
                 }
             }
-            else if (oldPlan is { Form: LongValueForm.SingleRow })
+            else if (oldPlan is { Form: LongValueForm.SingleRow } oldSingle)
             {
-                work.Fail("growing an existing single-row LVAL MSysObjects.LvProp into a chained blob is not recorded (evidence/r-q37-valrule-put)");
-                return false;
+                if (!allowSingleRowToChain)
+                {
+                    work.Fail("growing an existing single-row LVAL MSysObjects.LvProp into a chained blob is not recorded (evidence/r-q37-valrule-put)");
+                    return false;
+                }
+                uint oldPage = oldSingle.First.Page;
+                byte oldSlot = oldSingle.First.Row;
+                using PagePin? oldPin = source.Pin(oldPage).Pin;
+                if (oldPin is null)
+                {
+                    work.Fail($"MSysObjects.LvProp LVAL page {oldPage} could not be pinned");
+                    return false;
+                }
+                byte[] oldCopy = oldPin.Bytes.ToArray();
+                if (!DataPages.TryDeleteSlot(oldCopy, oldSlot, _d, out string? delFailure, lval: true))
+                {
+                    work.Fail($"MSysObjects.LvProp LVAL page {oldPage} slot {oldSlot}: {delFailure}");
+                    return false;
+                }
+                if (!DataPages.IsEmpty(oldCopy, _d, lval: true))
+                {
+                    work.Fail($"MSysObjects.LvProp LVAL page {oldPage} still holds other live slots after deleting slot {oldSlot}: growing a shared single-row MSysObjects LVAL page into a chain is not recorded");
+                    return false;
+                }
+                if (allocator.Free(overlay, oldPage, out string? freeFailure) is null)
+                {
+                    work.Fail(freeFailure!);
+                    return false;
+                }
+                if (!work.Apply(new PageEdit(oldPage, new LvalDeleteAndReleaseDelta(oldSlot, _d), PageRole.Data))
+                    || !ApplyMapBit(work, overlay, lvMaps.OwnedMap, oldPage, member: false, out _)
+                    || !ApplyMapBit(work, overlay, lvMaps.FreeMap, oldPage, member: false, out _))
+                {
+                    return false;
+                }
+                releasedAtClose.Add(oldPage);
             }
             int chunkMax = LongValuePlan.ChainChunkPayloadMax;
             int chainPagesCount = (blob.Length + chunkMax - 1) / chunkMax;
@@ -9809,7 +10230,7 @@ public sealed class SchemaWriter
                 out uint[] pages,
                 allowInteriorReserved: allowInteriorReservedPages,
                 allowFreeInsideExtent: allowInteriorReservedPages,
-                allowCrossByteWithinBlock: allowMultiPageChain || allowInteriorReservedPages))
+                allowCrossByteWithinBlock: allowMultiPageChain || allowSingleRowToChain || allowInteriorReservedPages))
             {
                 return false;
             }
@@ -12564,7 +12985,7 @@ public sealed class SchemaWriter
         return pages;
     }
 
-    private CompiledChange CompileDropTable(FileParticipant p, CatalogEntry entry, TableDefinition table, bool inSameTxn = false)
+    private CompiledChange CompileDropTable(FileParticipant p, CatalogEntry entry, TableDefinition table, bool inSameTxn = false, bool clearIndexMapBits = false)
     {
         var work = new Work(p);
         uint mapPageNumber = table.OwnedMap.Page;
@@ -12617,12 +13038,13 @@ public sealed class SchemaWriter
             }
             AddReleased(idxPages);
             secondaryOwnedSlots.Add(pi.OwnedMap.Row);
-            if (inSameTxn)
+            if (inSameTxn || clearIndexMapBits)
             {
                 // evidence/r-q53-conv-abspos-subq-loc/txnddl-commit-rollback-accdb (page 47 0xF3C),
-                // evidence/r-q53-conv-abspos-subq-loc/txnddl-commit-rollback-mdb (page 24 0xF39):
-                // when a table created in depth-1 BeginTrans is dropped in the same transaction, ACE clears the
-                // index OwnedMap page bits before deleting the map slot.
+                // evidence/r-q53-conv-abspos-subq-loc/txnddl-commit-rollback-mdb (page 24 0xF39),
+                // evidence/r-q58-ready-gate/dao-delete-rel-and-tdef-in-txn-accdb (page 68 +3902):
+                // when a table is dropped inside depth-1 BeginTrans, ACE clears the index OwnedMap page bits
+                // before deleting the map slot.
                 foreach (uint idxPg in idxPages)
                 {
                     if (MapPages.TryInlineBit(mapPage, pi.OwnedMap.Row, idxPg, _d, out int bitOff, out byte bitMask, out _))
@@ -12777,29 +13199,30 @@ public sealed class SchemaWriter
             uint typeInfo = request.Route == SchemaRoute.Dao
                 ? (f.Type == NewFieldType.Text ? sortInfo : 0u)
                 : sortInfo;
+            ushort colId = request.IsMakeTable ? (ushort)(i + 1) : (ushort)i;
             switch (f.Type)
             {
                 case NewFieldType.YesNo:
                     // Boolean values live in the row's null bitmap: FixedOffset is always 0 and does not advance (r-q21 col-yesno-long, MSysACEs.FInheritable).
-                    columns.Add(new ColumnSpec(f.Name, NativeTypes.Boolean, (ushort)i, variables, (ushort)i, typeInfo, FixedColumnFlags, 0x00, 0, 1));
+                    columns.Add(new ColumnSpec(f.Name, NativeTypes.Boolean, (ushort)i, variables, colId, typeInfo, FixedColumnFlags, 0x00, 0, 1));
                     break;
                 case NewFieldType.Byte:
-                    columns.Add(new ColumnSpec(f.Name, NativeTypes.Byte, (ushort)i, variables, (ushort)i, typeInfo, FixedColumnFlags, 0x00, fixedOffset, 1));
+                    columns.Add(new ColumnSpec(f.Name, NativeTypes.Byte, (ushort)i, variables, colId, typeInfo, FixedColumnFlags, 0x00, fixedOffset, 1));
                     fixedOffset += 1;
                     break;
                 case NewFieldType.Short:
-                    columns.Add(new ColumnSpec(f.Name, NativeTypes.Integer, (ushort)i, variables, (ushort)i, typeInfo, FixedColumnFlags, 0x00, fixedOffset, 2));
+                    columns.Add(new ColumnSpec(f.Name, NativeTypes.Integer, (ushort)i, variables, colId, typeInfo, FixedColumnFlags, 0x00, fixedOffset, 2));
                     fixedOffset += 2;
                     break;
                 case NewFieldType.Long:
                     if (f.VariableLayout)
                     {
-                        columns.Add(new ColumnSpec(f.Name, NativeTypes.Long, (ushort)i, variables, (ushort)i, typeInfo, VariableColumnFlags, 0x00, 0, 4));
+                        columns.Add(new ColumnSpec(f.Name, NativeTypes.Long, (ushort)i, variables, colId, typeInfo, VariableColumnFlags, 0x00, 0, 4));
                         variables++;
                     }
                     else
                     {
-                        columns.Add(new ColumnSpec(f.Name, NativeTypes.Long, (ushort)i, variables, (ushort)i, typeInfo, FixedColumnFlags, 0x00, fixedOffset, 4));
+                        columns.Add(new ColumnSpec(f.Name, NativeTypes.Long, (ushort)i, variables, colId, typeInfo, FixedColumnFlags, 0x00, fixedOffset, 4));
                         fixedOffset += 4;
                     }
                     break;
@@ -12809,68 +13232,68 @@ public sealed class SchemaWriter
                     int inc = f.Increment ?? 1;
                     autoNumber = unchecked((uint)(seed - inc));
                     autoNumberIncrement = inc;
-                    columns.Add(new ColumnSpec(f.Name, NativeTypes.Long, (ushort)i, variables, (ushort)i, typeInfo, AutoNumberColumnFlags, 0x00, fixedOffset, 4));
+                    columns.Add(new ColumnSpec(f.Name, NativeTypes.Long, (ushort)i, variables, colId, typeInfo, AutoNumberColumnFlags, 0x00, fixedOffset, 4));
                     fixedOffset += 4;
                     break;
                 }
                 case NewFieldType.Currency:
                     if (f.VariableLayout)
                     {
-                        columns.Add(new ColumnSpec(f.Name, NativeTypes.Currency, (ushort)i, variables, (ushort)i, typeInfo, VariableColumnFlags, 0x00, 0, 8));
+                        columns.Add(new ColumnSpec(f.Name, NativeTypes.Currency, (ushort)i, variables, colId, typeInfo, VariableColumnFlags, 0x00, 0, 8));
                         variables++;
                     }
                     else
                     {
-                        columns.Add(new ColumnSpec(f.Name, NativeTypes.Currency, (ushort)i, variables, (ushort)i, typeInfo, FixedColumnFlags, 0x00, fixedOffset, 8));
+                        columns.Add(new ColumnSpec(f.Name, NativeTypes.Currency, (ushort)i, variables, colId, typeInfo, FixedColumnFlags, 0x00, fixedOffset, 8));
                         fixedOffset += 8;
                     }
                     break;
                 case NewFieldType.Single:
                     if (f.VariableLayout)
                     {
-                        columns.Add(new ColumnSpec(f.Name, NativeTypes.Single, (ushort)i, variables, (ushort)i, typeInfo, VariableColumnFlags, 0x00, 0, 4));
+                        columns.Add(new ColumnSpec(f.Name, NativeTypes.Single, (ushort)i, variables, colId, typeInfo, VariableColumnFlags, 0x00, 0, 4));
                         variables++;
                     }
                     else
                     {
-                        columns.Add(new ColumnSpec(f.Name, NativeTypes.Single, (ushort)i, variables, (ushort)i, typeInfo, FixedColumnFlags, 0x00, fixedOffset, 4));
+                        columns.Add(new ColumnSpec(f.Name, NativeTypes.Single, (ushort)i, variables, colId, typeInfo, FixedColumnFlags, 0x00, fixedOffset, 4));
                         fixedOffset += 4;
                     }
                     break;
                 case NewFieldType.Double:
                     if (f.VariableLayout)
                     {
-                        columns.Add(new ColumnSpec(f.Name, NativeTypes.Double, (ushort)i, variables, (ushort)i, typeInfo, VariableColumnFlags, 0x00, 0, 8));
+                        columns.Add(new ColumnSpec(f.Name, NativeTypes.Double, (ushort)i, variables, colId, typeInfo, VariableColumnFlags, 0x00, 0, 8));
                         variables++;
                     }
                     else
                     {
-                        columns.Add(new ColumnSpec(f.Name, NativeTypes.Double, (ushort)i, variables, (ushort)i, typeInfo, FixedColumnFlags, 0x00, fixedOffset, 8));
+                        columns.Add(new ColumnSpec(f.Name, NativeTypes.Double, (ushort)i, variables, colId, typeInfo, FixedColumnFlags, 0x00, fixedOffset, 8));
                         fixedOffset += 8;
                     }
                     break;
                 case NewFieldType.DateTime:
                     if (f.VariableLayout)
                     {
-                        columns.Add(new ColumnSpec(f.Name, NativeTypes.DateTime, (ushort)i, variables, (ushort)i, typeInfo, VariableColumnFlags, 0x00, 0, 8));
+                        columns.Add(new ColumnSpec(f.Name, NativeTypes.DateTime, (ushort)i, variables, colId, typeInfo, VariableColumnFlags, 0x00, 0, 8));
                         variables++;
                     }
                     else
                     {
-                        columns.Add(new ColumnSpec(f.Name, NativeTypes.DateTime, (ushort)i, variables, (ushort)i, typeInfo, FixedColumnFlags, 0x00, fixedOffset, 8));
+                        columns.Add(new ColumnSpec(f.Name, NativeTypes.DateTime, (ushort)i, variables, colId, typeInfo, FixedColumnFlags, 0x00, fixedOffset, 8));
                         fixedOffset += 8;
                     }
                     break;
                 case NewFieldType.Binary:
-                    columns.Add(new ColumnSpec(f.Name, NativeTypes.Binary, (ushort)i, variables, (ushort)i, typeInfo, FixedColumnFlags, 0x00, fixedOffset, (ushort)f.Size));
+                    columns.Add(new ColumnSpec(f.Name, NativeTypes.Binary, (ushort)i, variables, colId, typeInfo, FixedColumnFlags, 0x00, fixedOffset, (ushort)f.Size));
                     fixedOffset += (ushort)f.Size;
                     break;
                 case NewFieldType.VarBinary:
-                    columns.Add(new ColumnSpec(f.Name, NativeTypes.Binary, (ushort)i, variables, (ushort)i, typeInfo, VariableColumnFlags, 0x00, 0, (ushort)f.Size));
+                    columns.Add(new ColumnSpec(f.Name, NativeTypes.Binary, (ushort)i, variables, colId, typeInfo, VariableColumnFlags, 0x00, 0, (ushort)f.Size));
                     variables++;
                     break;
                 case NewFieldType.Text:
-                    columns.Add(new ColumnSpec(f.Name, NativeTypes.Text, (ushort)i, variables, (ushort)i, typeInfo, VariableColumnFlags, f.UnicodeCompression ? (byte)0x01 : (byte)0x00, 0, (ushort)(f.Size * 2)));
+                    columns.Add(new ColumnSpec(f.Name, NativeTypes.Text, (ushort)i, variables, colId, typeInfo, VariableColumnFlags, f.UnicodeCompression ? (byte)0x01 : (byte)0x00, 0, (ushort)(f.Size * 2)));
                     variables++;
                     break;
                 case NewFieldType.Ole:
@@ -12878,7 +13301,7 @@ public sealed class SchemaWriter
                 {
                     byte typeCode = f.Type == NewFieldType.Memo ? NativeTypes.Memo : NativeTypes.Ole;
                     byte extFlags = f.Type == NewFieldType.Memo && f.UnicodeCompression ? (byte)0x01 : (byte)0x00;
-                    columns.Add(new ColumnSpec(f.Name, typeCode, (ushort)i, variables, (ushort)i, typeInfo, VariableColumnFlags, extFlags, 0, 0));
+                    columns.Add(new ColumnSpec(f.Name, typeCode, (ushort)i, variables, colId, typeInfo, VariableColumnFlags, extFlags, 0, 0));
                     variables++;
                     // Inline constraint index maps take rows 2..2+I-1; LVAL (owned, free) pairs follow (evidence/r-q34-ddl-sweep/lval-pk-*).
                     byte ownedRow = (byte)(2 + request.AllIndexes.Count + (lvalMaps.Count * 2));
@@ -12891,12 +13314,12 @@ public sealed class SchemaWriter
                     {
                         // evidence/r-q46-dao-ddl-multi/cf-guid-accdb, cf-guid-mdb, cf-multi-mixed-*:
                         // DAO dbGUID is fixed (Flags=0x03, Length=16, advances FixedOffset by 16).
-                        columns.Add(new ColumnSpec(f.Name, NativeTypes.Guid, (ushort)i, variables, (ushort)i, typeInfo, FixedColumnFlags, 0x00, fixedOffset, 16));
+                        columns.Add(new ColumnSpec(f.Name, NativeTypes.Guid, (ushort)i, variables, colId, typeInfo, FixedColumnFlags, 0x00, fixedOffset, 16));
                         fixedOffset += 16;
                     }
                     else
                     {
-                        columns.Add(new ColumnSpec(f.Name, NativeTypes.Guid, (ushort)i, variables, (ushort)i, typeInfo, VariableColumnFlags, 0x00, 0, 16));
+                        columns.Add(new ColumnSpec(f.Name, NativeTypes.Guid, (ushort)i, variables, colId, typeInfo, VariableColumnFlags, 0x00, 0, 16));
                         variables++;
                     }
                     break;
@@ -12907,12 +13330,12 @@ public sealed class SchemaWriter
                     uint decimalInfo = f.Precision | ((uint)f.Scale << 8);
                     if (f.VariableLayout)
                     {
-                        columns.Add(new ColumnSpec(f.Name, NativeTypes.Numeric, (ushort)i, variables, (ushort)i, decimalInfo, VariableColumnFlags, 0x00, 0, 13));
+                        columns.Add(new ColumnSpec(f.Name, NativeTypes.Numeric, (ushort)i, variables, colId, decimalInfo, VariableColumnFlags, 0x00, 0, 13));
                         variables++;
                     }
                     else
                     {
-                        columns.Add(new ColumnSpec(f.Name, NativeTypes.Numeric, (ushort)i, variables, (ushort)i, decimalInfo, FixedColumnFlags, 0x00, fixedOffset, 17));
+                        columns.Add(new ColumnSpec(f.Name, NativeTypes.Numeric, (ushort)i, variables, colId, decimalInfo, FixedColumnFlags, 0x00, fixedOffset, 17));
                         fixedOffset += 17;
                     }
                     break;
@@ -12922,14 +13345,14 @@ public sealed class SchemaWriter
                     {
                         // evidence/r-q47-bigint-expr-edges/bi-dao-createfield-addnew-accdb (page 42):
                         // DAO CreateField(..., dbBigInt=16) writes TypeCode 0x13, fixed Flags 0x03, Length 8, TypeInfo 0.
-                        columns.Add(new ColumnSpec(f.Name, NativeTypes.BigInt, (ushort)i, variables, (ushort)i, 0u, FixedColumnFlags, 0x00, fixedOffset, 8));
+                        columns.Add(new ColumnSpec(f.Name, NativeTypes.BigInt, (ushort)i, variables, colId, 0u, FixedColumnFlags, 0x00, fixedOffset, 8));
                         fixedOffset += 8;
                     }
                     else
                     {
                         // ACCDB BIGINT (SQL/ADO): TypeCode 0x13 (19), variable Flags 0x02, Length 8, TypeInfo = sortInfo
                         // (evidence/r-q44-ddl-alter-types/ext-bigint-create-accdb-*, ext-both-accdb-dao, r-q36 create-nullfix-ext-accdb).
-                        columns.Add(new ColumnSpec(f.Name, NativeTypes.BigInt, (ushort)i, variables, (ushort)i, typeInfo, VariableColumnFlags, 0x00, 0, 8));
+                        columns.Add(new ColumnSpec(f.Name, NativeTypes.BigInt, (ushort)i, variables, colId, typeInfo, VariableColumnFlags, 0x00, 0, 8));
                         variables++;
                     }
                     break;
@@ -12939,7 +13362,7 @@ public sealed class SchemaWriter
                     // (evidence/r-q49-dt2-draftprops/dt2-dao-createfield-addnew-accdb page 42) and 0x00000009 on SQL/ADO
                     // (evidence/r-q44-ddl-alter-types/ext-datetime2-create-accdb-*, ext-both-accdb-dao, r-q36 create-nullfix-ext-accdb).
                     uint dt2TypeInfo = request.Route == SchemaRoute.Dao ? 0u : DateTime2TypeInfo;
-                    columns.Add(new ColumnSpec(f.Name, NativeTypes.ExtendedDateTime, (ushort)i, variables, (ushort)i, dt2TypeInfo, FixedColumnFlags, 0x00, fixedOffset, 42));
+                    columns.Add(new ColumnSpec(f.Name, NativeTypes.ExtendedDateTime, (ushort)i, variables, colId, dt2TypeInfo, FixedColumnFlags, 0x00, fixedOffset, 42));
                     fixedOffset += 42;
                     break;
                 }
@@ -13308,11 +13731,18 @@ public sealed class SchemaWriter
         {
             return new SchemaRefusal(null, $"index {index.Name} combines DISALLOW NULL and IGNORE NULL (not recorded in r-q21-ddl-types)");
         }
-        if (index.Fields.Count is < 1 or > 2)
+        if (index.Fields.Count is < 1 or > 3
+            || (index.Fields.Count == 3
+                && (!index.Unique
+                    || index.PrimaryKey
+                    || index.DisallowNull
+                    || index.IgnoreNull
+                    || route != SchemaRoute.Sql
+                    || index.Fields.Any(fn => fields.FirstOrDefault(f => FieldNameLookupClashOf(f.Name, fn, _sortOrder, out _) == FieldNameClash.Duplicate).TypeCode != NativeTypes.Long))))
         {
             return isDao && index.Fields.Count == 0
                 ? new SchemaRefusal(3264, null)
-                : new SchemaRefusal(null, $"index {index.Name} of {index.Fields.Count} fields (r-q11/r-q21 record 1–2 field indexes)");
+                : new SchemaRefusal(null, $"index {index.Name} of {index.Fields.Count} fields (r-q11/r-q21 record 1–2 field indexes; r-q58 records 3-column SQL UNIQUE Long index)");
         }
         if (index.Descending is not null && index.Descending.Count != index.Fields.Count)
         {

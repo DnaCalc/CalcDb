@@ -285,7 +285,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     public static SelectCursor? Open(BoundSelect plan, ISqlDatabase database, ResultKind kind, IReadOnlyList<NativeVariant?>? parameters, out SqlFailure? failure, bool derived = false) =>
         Open(plan, database, kind, parameters, observableColumns: null, out failure, derived);
 
-    internal static SelectCursor? Open(BoundSelect plan, ISqlDatabase database, ResultKind kind, IReadOnlyList<NativeVariant?>? parameters, bool[]? observableColumns, out SqlFailure? failure, bool derived = false)
+    internal static SelectCursor? Open(BoundSelect plan, ISqlDatabase database, ResultKind kind, IReadOnlyList<NativeVariant?>? parameters, bool[]? observableColumns, out SqlFailure? failure, bool derived = false, bool queryTextRoundTrip = true)
     {
         if (plan.WithOwnerAccess)
         {
@@ -351,7 +351,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Storage", storage ?? "the table cannot be read");
                 return null;
             }
-            reader.QueryTextRoundTrip = true;
+            reader.QueryTextRoundTrip = queryTextRoundTrip;
             readers[s] = reader;
         }
         var preparing = new Preparer(plan, readers, kind, values, database, observableColumns, outerValues: [], isSubquery: false, derived);

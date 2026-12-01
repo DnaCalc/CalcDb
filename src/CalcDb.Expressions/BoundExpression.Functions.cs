@@ -214,6 +214,9 @@ public sealed unsafe partial class BoundExpression
                 ReleaseArgs(ref sp, sp - 1);
                 result = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.I2, Int64 = 0 });
                 return true;
+            case ExprFunction.GenGUID:
+                result = MakeBstr(Guid.NewGuid().ToString("B").ToUpperInvariant());
+                return true;
             default:
                 LastFailure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.Function", $"unhandled expression function {ins.Function}");
                 return false;
