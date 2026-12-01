@@ -1,0 +1,141 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q60-ready-gate/querydef-delete-shared-lvprop-accdb",
+  "bookRefs": [
+    "R-CAT-1",
+    "CAT-Q",
+    "R-TXN-1",
+    "II-06",
+    "W-07"
+  ],
+  "description": "ACCDB: creates saved queries Q1, Q2, QTxn (sharing MSysObjects.LvProp LVAL page), QExpr1 (~180-char single-page external LVAL Expression), and QExpr (~2500-char >2KB external LVAL Expression) in Session 1; Session 2 tests QueryDefs.Delete on Q1 (shared LvProp), QTxn inside BeginTrans (+ Rollback and CommitTrans), QExpr1 (single-page LVAL Expression), QExpr (>2KB external LVAL Expression), and Q2 (last on shared LvProp), keeping all page bytes before and after each step and Close.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "main",
+      "fileName": "r-cat-1-accdb-empty.accdb",
+      "sha256": "ea467b4c6d6472bc6819b0ddbe535612db76cc9d6bf2bf581d08f149c3765df8",
+      "length": 172032,
+      "provenance": "r-cat-1.create-accdb-empty.b0170e8e97.a1 qk1-b0170e8e97f4a900a587bc7248e12dc62914f621847a55144e7f596e8a500961 output:r-cat-1-accdb-empty.accdb"
+    }
+  ],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg0", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg0", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg0"},
+
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+    {"op": "invoke", "target": "eng", "member": "Workspaces", "kind": "propertyGet", "args": [], "bind": "wss"},
+    {"op": "invoke", "target": "wss", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "ws"},
+    {"op": "release", "target": "wss"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db1"},
+    {"op": "invoke", "target": "db1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY, V LONG, W TEXT(255))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db1", "member": "CreateQueryDef", "kind": "method", "args": [{"type": "bstr", "text": "Q1"}, {"type": "bstr", "text": "SELECT * FROM T"}], "bind": "qd1"},
+    {"op": "release", "target": "qd1"},
+    {"op": "invoke", "target": "db1", "member": "CreateQueryDef", "kind": "method", "args": [{"type": "bstr", "text": "Q2"}, {"type": "bstr", "text": "SELECT ID FROM T WHERE V > 0"}], "bind": "qd2"},
+    {"op": "release", "target": "qd2"},
+    {"op": "invoke", "target": "db1", "member": "CreateQueryDef", "kind": "method", "args": [{"type": "bstr", "text": "QTxn"}, {"type": "bstr", "text": "SELECT ID, W FROM T WHERE ID > 0"}], "bind": "qdt"},
+    {"op": "release", "target": "qdt"},
+    {"op": "invoke", "target": "db1", "member": "CreateQueryDef", "kind": "method", "args": [{"type": "bstr", "text": "QExpr1"}, {"type": "bstr", "text": "SELECT ID FROM T WHERE W = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'"}], "bind": "qde1"},
+    {"op": "release", "target": "qde1"},
+    {"op": "invoke", "target": "db1", "member": "CreateQueryDef", "kind": "method", "args": [{"type": "bstr", "text": "QExpr"}, {"type": "bstr", "text": "SELECT ID FROM T WHERE W = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' OR W = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' OR W = 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc' OR W = 'dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd' OR W = 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee' OR W = 'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff' OR W = 'gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg' OR W = 'hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh' OR W = 'iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii' OR W = 'jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj' OR W = 'kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk' OR W = 'llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll'"}], "bind": "qde"},
+    {"op": "release", "target": "qde"},
+    {"op": "invoke", "target": "db1", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db1"},
+    {"op": "observeFiles", "label": "after-setup-close", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg1", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg1", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg1"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db2"},
+    {"op": "invoke", "target": "db2", "member": "QueryDefs", "kind": "propertyGet", "args": [], "bind": "qdfs"},
+
+    {"op": "invoke", "target": "qdfs", "member": "Delete", "kind": "method", "args": [{"type": "bstr", "text": "Q1"}]},
+    {"op": "observeFiles", "label": "after-del-q1-open", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg2", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg2", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg2"},
+
+    {"op": "invoke", "target": "ws", "member": "BeginTrans", "kind": "method", "args": []},
+    {"op": "invoke", "target": "qdfs", "member": "Delete", "kind": "method", "args": [{"type": "bstr", "text": "QTxn"}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "errs1"},
+    {"op": "forEachItem", "target": "errs1", "bind": "e1", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e1", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e1", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "errs1"},
+    {"op": "invoke", "target": "qdfs", "member": "Count", "kind": "propertyGet", "args": []},
+    {"op": "observeFiles", "label": "after-del-qtxn-in-txn", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg3", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg3", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg3"},
+
+    {"op": "invoke", "target": "ws", "member": "Rollback", "kind": "method", "args": []},
+    {"op": "invoke", "target": "qdfs", "member": "Refresh", "kind": "method", "args": []},
+    {"op": "invoke", "target": "qdfs", "member": "Count", "kind": "propertyGet", "args": []},
+    {"op": "observeFiles", "label": "after-del-qtxn-rollback", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg4", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg4", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg4"},
+
+    {"op": "invoke", "target": "ws", "member": "BeginTrans", "kind": "method", "args": []},
+    {"op": "invoke", "target": "qdfs", "member": "Delete", "kind": "method", "args": [{"type": "bstr", "text": "QTxn"}]},
+    {"op": "observeFiles", "label": "after-del-qtxn-in-txn2", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg5", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg5", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg5"},
+
+    {"op": "invoke", "target": "ws", "member": "CommitTrans", "kind": "method", "args": []},
+    {"op": "invoke", "target": "qdfs", "member": "Count", "kind": "propertyGet", "args": []},
+    {"op": "observeFiles", "label": "after-del-qtxn-commit", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg6", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg6", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg6"},
+
+    {"op": "invoke", "target": "qdfs", "member": "Delete", "kind": "method", "args": [{"type": "bstr", "text": "QExpr1"}]},
+    {"op": "observeFiles", "label": "after-del-qexpr1-open", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg7", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg7", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg7"},
+
+    {"op": "invoke", "target": "qdfs", "member": "Delete", "kind": "method", "args": [{"type": "bstr", "text": "QExpr"}]},
+    {"op": "observeFiles", "label": "after-del-qexpr-open", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg8", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg8", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg8"},
+
+    {"op": "invoke", "target": "qdfs", "member": "Delete", "kind": "method", "args": [{"type": "bstr", "text": "Q2"}]},
+    {"op": "observeFiles", "label": "after-del-q2-open", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg9", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg9", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg9"},
+
+    {"op": "release", "target": "qdfs"},
+    {"op": "invoke", "target": "db2", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db2"},
+    {"op": "observeFiles", "label": "after-s2-close", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg10", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg10", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg10"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "dbro"},
+    {"op": "invoke", "target": "dbro", "member": "QueryDefs", "kind": "propertyGet", "args": [], "bind": "qdfsr"},
+    {"op": "invoke", "target": "qdfsr", "member": "Count", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "qdfsr"},
+    {"op": "invoke", "target": "dbro", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "dbro"},
+    {"op": "release", "target": "ws"},
+    {"op": "release", "target": "eng"}
+  ]
+}

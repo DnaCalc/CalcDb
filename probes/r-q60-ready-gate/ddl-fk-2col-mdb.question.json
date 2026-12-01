@@ -1,0 +1,143 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q60-ready-gate/ddl-fk-2col-mdb",
+  "bookRefs": [
+    "R-CAT-1",
+    "CAT-R",
+    "R-DAO-1",
+    "II-06",
+    "II-11"
+  ],
+  "description": "Jet 4 MDB: CREATE TABLE P2 (composite PK), CREATE TABLE U, ALTER TABLE U ADD CONSTRAINT FK_U_P2 FOREIGN KEY (K1, K2) REFERENCES P2 (K1, K2), valid/orphan/partial-NULL/all-NULL INSERTs with dbFailOnError, and Relations + MSysRelationships readback, keeping all page bytes before and after each DDL step, INSERT, and Close.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "main",
+      "fileName": "r-cat-1-mdb-empty.mdb",
+      "sha256": "99da59149c57559b5658a9a08625236a936808d2be0ead100da977bd3716bdb4",
+      "length": 77824,
+      "provenance": "r-cat-1.create-mdb-empty.cfd08f7225.a1 qk1-cfd08f72252d515b07316a6bd39ffcd763b2a381963ec089596450dc48b1dec3 output:r-cat-1-mdb-empty.mdb"
+    }
+  ],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg0", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg0", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg0"},
+
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db"},
+
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE P2 (K1 LONG, K2 LONG, CONSTRAINT PK_P2 PRIMARY KEY (K1, K2))"}, {"type": "i4", "value": 128}]},
+    {"op": "observeFiles", "label": "after-create-p2", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg1", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg1", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg1"},
+
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE U (ID LONG CONSTRAINT PK_U PRIMARY KEY, K1 LONG, K2 LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "observeFiles", "label": "after-create-u", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg2", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg2", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg2"},
+
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE U ADD CONSTRAINT FK_U_P2 FOREIGN KEY (K1, K2) REFERENCES P2 (K1, K2)"}, {"type": "i4", "value": 128}]},
+    {"op": "observeFiles", "label": "after-alter-fk", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg3", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg3", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg3"},
+
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO P2 VALUES (1, 1)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO U VALUES (1, 1, 1)"}, {"type": "i4", "value": 128}]},
+    {"op": "observeFiles", "label": "after-valid-insert", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg4", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg4", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg4"},
+
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO U VALUES (2, 1, 2)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "errs1"},
+    {"op": "forEachItem", "target": "errs1", "bind": "e1", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e1", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e1", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "errs1"},
+
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO U VALUES (3, 1, NULL)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "errs2"},
+    {"op": "forEachItem", "target": "errs2", "bind": "e2", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e2", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e2", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "errs2"},
+
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO U VALUES (4, NULL, NULL)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "errs3"},
+    {"op": "forEachItem", "target": "errs3", "bind": "e3", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e3", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e3", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "errs3"},
+
+    {"op": "observeFiles", "label": "after-fk-checks", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg5", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg5", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg5"},
+
+    {"op": "invoke", "target": "db", "member": "Relations", "kind": "propertyGet", "args": [], "bind": "rels"},
+    {"op": "invoke", "target": "rels", "member": "Refresh", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rels", "member": "Count", "kind": "propertyGet", "args": []},
+    {"op": "forEachItem", "target": "rels", "bind": "rel", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "rel", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "rel", "member": "Table", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "rel", "member": "ForeignTable", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "rel", "member": "Attributes", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "rel", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "rfl"},
+      {"op": "forEachItem", "target": "rfl", "bind": "rf", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "rf", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "rf", "member": "ForeignName", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "rfl"}
+    ]},
+    {"op": "release", "target": "rels"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT szRelationship, szObject, szColumn, szReferencedObject, szReferencedColumn, grbit, icolumn, ccolumn FROM MSysRelationships ORDER BY szRelationship, icolumn"}, {"type": "i4", "value": 4}], "bind": "rms"},
+    {"op": "loopUntil", "target": "rms", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rms", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "rmf"},
+      {"op": "forEachItem", "target": "rmf", "bind": "rmfi", "maxItems": 16, "body": [
+        {"op": "invoke", "target": "rmfi", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "rmf"},
+      {"op": "invoke", "target": "rms", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rms", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "rms"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, K1, K2 FROM U ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "ru"},
+    {"op": "loopUntil", "target": "ru", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "ru", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "ruf"},
+      {"op": "forEachItem", "target": "ruf", "bind": "rufi", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "rufi", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "ruf"},
+      {"op": "invoke", "target": "ru", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "ru", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "ru"},
+
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db"},
+    {"op": "observeFiles", "label": "after-close", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg6", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg6", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg6"},
+    {"op": "release", "target": "eng"}
+  ]
+}
