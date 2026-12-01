@@ -1162,20 +1162,20 @@ public sealed unsafe class AdoReadViewBulkAndPropsTests
             Assert.Equal(16, Get(fNeg, "ActualSize"));
             Release(fNeg);
 
-            // Binary StoredDecimal +, /, and matching + arithmetic resolve Type=131 (adNumeric) in SqlBinder
-            // (evidence/r-fix-wire-ado/fields-meta-decimal-expressions), while Value still refuses as
-            // NotModelled.Scalar.StoredDecimalArithmetic in CalcDb.Values; N * 1.5 remains E_NOTIMPL on Type and Value.
-            foreach (string col in new[] { "A", "C", "E" })
+            // Binary StoredDecimal +, /, and matching + arithmetic resolve Type=131 (adNumeric) and exact decimal
+            // Value in ScalarKernel + SqlBinder (evidence/r-fix-wire-ado/fields-meta-decimal-expressions); N * 1.5
+            // resolves Type=5 (adDouble) and exact double Value=4.6875.
+            foreach ((string col, decimal expectedValue) in new[] { ("A", 4.1250m), ("C", 1.5625m), ("E", 6.2500m) })
             {
                 nint fBin = (nint)Get(sf, "Item", col)!;
                 Assert.Equal(131, Convert.ToInt32(Get(fBin, "Type")));
-                Assert.Equal(HResults.E_NOTIMPL, TryGet(fBin, "Value").Failure!.Value.Scode);
+                Assert.Equal(expectedValue, Convert.ToDecimal(Get(fBin, "Value")));
                 Release(fBin);
             }
             {
                 nint fMul = (nint)Get(sf, "Item", "B")!;
-                Assert.Equal(HResults.E_NOTIMPL, TryGet(fMul, "Type").Failure!.Value.Scode);
-                Assert.Equal(HResults.E_NOTIMPL, TryGet(fMul, "Value").Failure!.Value.Scode);
+                Assert.Equal(5, Convert.ToInt32(Get(fMul, "Type")));
+                Assert.Equal(4.6875, Convert.ToDouble(Get(fMul, "Value")));
                 Release(fMul);
             }
 

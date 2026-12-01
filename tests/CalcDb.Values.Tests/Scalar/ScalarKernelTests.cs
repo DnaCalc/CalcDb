@@ -228,4 +228,98 @@ public sealed unsafe class ScalarKernelTests(ITestOutputHelper output)
         Assert.False(ScalarLiterals.TryNegateInt32Min("2147483649", out _));
         Assert.False(ScalarLiterals.TryNegateInt32Min("2147483647", out _));
     }
+
+    [WindowsFact]
+    public void Stored_decimal_arithmetic_matches_recorded_shapes_and_refuses_unrecorded_origins_or_types()
+    {
+        Assert.True(ScalarLiterals.TryNumber("3.1250", out NativeVariant decA));
+        Assert.True(ScalarLiterals.TryNumber("1.5", out NativeVariant decLit));
+        NativeVariant one = Long(1), two = Long(2), zero = Long(0);
+        OperandContract storedDec = OperandContract.Field(VarType.Decimal);
+
+        ScalarOutcome addInt = ScalarKernel.Apply(ScalarDescriptor.Binary(ScalarOperation.Add, 1, storedDec, OperandContract.Literal), decA, one, Context);
+        Assert.True(addInt.Succeeded);
+        Assert.Equal(VarType.Decimal, addInt.Type);
+        Assert.Equal(4.1250m, OwnedVariant.ReadDecimal(addInt.Value).ToDecimal());
+
+        ScalarOutcome divInt = ScalarKernel.Apply(ScalarDescriptor.Binary(ScalarOperation.Divide, 2, storedDec, OperandContract.Literal), decA, two, Context);
+        Assert.True(divInt.Succeeded);
+        Assert.Equal(VarType.Decimal, divInt.Type);
+        Assert.Equal(1.5625m, OwnedVariant.ReadDecimal(divInt.Value).ToDecimal());
+
+        ScalarOutcome mulLit = ScalarKernel.Apply(ScalarDescriptor.Binary(ScalarOperation.Multiply, 3, storedDec, OperandContract.Literal), decA, decLit, Context);
+        Assert.True(mulLit.Succeeded);
+        Assert.Equal(VarType.Decimal, mulLit.Type);
+        Assert.Equal(4.6875m, OwnedVariant.ReadDecimal(mulLit.Value).ToDecimal());
+
+        ScalarOutcome addSame = ScalarKernel.Apply(ScalarDescriptor.Binary(ScalarOperation.Add, 4, storedDec, storedDec), decA, decA, Context);
+        Assert.True(addSame.Succeeded);
+        Assert.Equal(6.2500m, OwnedVariant.ReadDecimal(addSame.Value).ToDecimal());
+
+        using OwnedVariant cur = OwnedVariant.FromCurrency(123456);
+        ScalarOutcome addCur = ScalarKernel.Apply(ScalarDescriptor.Binary(ScalarOperation.Add, 5, storedDec, OperandContract.Field(VarType.Currency)), decA, *cur.Pointer, Context);
+        Assert.True(addCur.Succeeded);
+        Assert.Equal(15.4706m, OwnedVariant.ReadDecimal(addCur.Value).ToDecimal());
+
+        using OwnedVariant dbl = OwnedVariant.FromDouble(2.5);
+        ScalarOutcome addDbl = ScalarKernel.Apply(ScalarDescriptor.Binary(ScalarOperation.Add, 6, OperandContract.Field(VarType.R8), storedDec), *dbl.Pointer, decA, Context);
+        Assert.True(addDbl.Succeeded);
+        Assert.Equal(5.625m, OwnedVariant.ReadDecimal(addDbl.Value).ToDecimal());
+
+        ScalarOutcome divZero = ScalarKernel.Apply(ScalarDescriptor.Binary(ScalarOperation.Divide, 7, storedDec, OperandContract.Literal), decA, zero, Context);
+        Assert.False(divZero.Succeeded);
+        Assert.Equal(AceError.DivisionByZero, divZero.Failure.Number);
+
+        // Parameter/Derived origins and unrecorded partner types/shapes remain refused as NotModelled.Scalar.StoredDecimalArithmetic.
+        using OwnedVariant txt = OwnedVariant.FromText("1");
+        NativeVariant ui1 = new() { Vt = (ushort)VarType.UI1, Int64 = 1 };
+        NativeVariant i2 = new() { Vt = (ushort)VarType.I2, Int64 = 1 };
+        NativeVariant nullVal = new() { Vt = (ushort)VarType.Null };
+        Assert.True(ScalarLiterals.TryNumber("0.00000000000000000001", out NativeVariant decScale20));
+
+        // Mismatched (4, 20) Decimal pair succeeds on -, *, and +; same-scale (4, 4) refuses on - and *.
+        ScalarOutcome subMismatch = ScalarKernel.Apply(ScalarDescriptor.Binary(ScalarOperation.Subtract, 11, storedDec, storedDec), decA, decScale20, Context);
+        Assert.True(subMismatch.Succeeded);
+        ScalarOutcome mulMismatch = ScalarKernel.Apply(ScalarDescriptor.Binary(ScalarOperation.Multiply, 12, storedDec, storedDec), decA, decScale20, Context);
+        Assert.True(mulMismatch.Succeeded);
+
+        // Null on Currency/Double LHS + StoredDecimal succeeds with Null; Null * N and Null / N refuse.
+        ScalarOutcome nullCurAdd = ScalarKernel.Apply(ScalarDescriptor.Binary(ScalarOperation.Add, 13, OperandContract.Field(VarType.Currency), storedDec), nullVal, decA, Context);
+        Assert.True(nullCurAdd.Succeeded);
+        Assert.Equal(VarType.Null, nullCurAdd.Type);
+
+        Assert.Equal(
+            NotModelledCase.StoredDecimalArithmetic,
+            ScalarKernel.Apply(ScalarDescriptor.Binary(ScalarOperation.Add, 8, OperandContract.Parameter(VarType.Decimal), OperandContract.Literal), decA, one, Context).Failure.Case);
+        Assert.Equal(
+            NotModelledCase.StoredDecimalArithmetic,
+            ScalarKernel.Apply(ScalarDescriptor.Binary(ScalarOperation.Add, 9, OperandContract.Derived(VarType.Decimal), OperandContract.Literal), decA, one, Context).Failure.Case);
+        Assert.Equal(
+            NotModelledCase.StoredDecimalArithmetic,
+            ScalarKernel.Apply(ScalarDescriptor.Binary(ScalarOperation.Add, 10, storedDec, OperandContract.Literal), decA, *txt.Pointer, Context).Failure.Case);
+        Assert.Equal(
+            NotModelledCase.StoredDecimalArithmetic,
+            ScalarKernel.Apply(ScalarDescriptor.Binary(ScalarOperation.Add, 14, storedDec, OperandContract.Field(VarType.UI1)), decA, ui1, Context).Failure.Case);
+        Assert.Equal(
+            NotModelledCase.StoredDecimalArithmetic,
+            ScalarKernel.Apply(ScalarDescriptor.Binary(ScalarOperation.Add, 15, storedDec, OperandContract.Field(VarType.I2)), decA, i2, Context).Failure.Case);
+        Assert.Equal(
+            NotModelledCase.StoredDecimalArithmetic,
+            ScalarKernel.Apply(ScalarDescriptor.Binary(ScalarOperation.Add, 16, OperandContract.Literal, storedDec), one, decA, Context).Failure.Case);
+        Assert.Equal(
+            NotModelledCase.StoredDecimalArithmetic,
+            ScalarKernel.Apply(ScalarDescriptor.Binary(ScalarOperation.Multiply, 17, OperandContract.Field(VarType.I4), storedDec), nullVal, decA, Context).Failure.Case);
+        Assert.Equal(
+            NotModelledCase.StoredDecimalArithmetic,
+            ScalarKernel.Apply(ScalarDescriptor.Binary(ScalarOperation.Divide, 18, OperandContract.Field(VarType.I4), storedDec), nullVal, decA, Context).Failure.Case);
+        Assert.Equal(
+            NotModelledCase.StoredDecimalArithmetic,
+            ScalarKernel.Apply(ScalarDescriptor.Binary(ScalarOperation.Subtract, 19, storedDec, storedDec), decA, decA, Context).Failure.Case);
+        Assert.Equal(
+            NotModelledCase.StoredDecimalArithmetic,
+            ScalarKernel.Apply(ScalarDescriptor.Binary(ScalarOperation.Multiply, 20, storedDec, storedDec), decA, decA, Context).Failure.Case);
+        Assert.Equal(
+            NotModelledCase.StoredDecimalArithmetic,
+            ScalarKernel.Apply(ScalarDescriptor.Binary(ScalarOperation.Multiply, 21, storedDec, OperandContract.Derived(VarType.Decimal)), decA, decLit, Context).Failure.Case);
+    }
 }

@@ -769,4 +769,21 @@ public sealed class ExpressionFunctionsTests
 
         public NativeVariant Slot(int slot) => default;
     }
+
+    [Fact]
+    public void NoSuchFunction_is_inventoried_as_Unknown_and_fails_3085_or_3072_without_NotModelled_Function()
+    {
+        // evidence/r-cat-1/field-rules calls 31..35: DefaultValue put of NoSuchFunction() resolves as Unknown (3072 -> DAO 3388).
+        FunctionInventory.Entry? entry = FunctionInventory.Resolve("NoSuchFunction");
+        Assert.NotNull(entry);
+        Assert.Equal(FunctionAvailability.Unknown, entry!.Value.Availability);
+
+        using BoundExpression? defaultBound = BoundExpression.Compile("NoSuchFunction()", new EmptySchema(), new ExpressionContext(7177, TextCompareMode.Database, use: ExpressionUse.DefaultValue), out ExpressionFailure? defaultFailure);
+        Assert.Null(defaultBound);
+        Assert.NotNull(defaultFailure);
+        Assert.Equal(3072, defaultFailure!.Number);
+        Assert.Equal(ExpressionMessages.UnknownFunction, defaultFailure.Message);
+
+        AssertBindAce("NoSuchFunction()", 3085);
+    }
 }

@@ -122,10 +122,9 @@ public static unsafe partial class ScalarKernel
         }
         VarType ta = Tag(a), tb = Tag(b);
         bool scaled = d.Operation <= ScalarOperation.Divide;
-        if (scaled && ((ta == VarType.Decimal && !d.First.Origin.IsComputed()) || (tb == VarType.Decimal && !d.Second.Origin.IsComputed())))
+        if (scaled && ((ta == VarType.Decimal && !d.First.Origin.IsComputed()) || (tb == VarType.Decimal && !d.Second.Origin.IsComputed()))
+            && !IsAdmittedStoredDecimalArithmetic(d, a, b, ta, tb))
         {
-            // dec-scale-compare: stored Decimals of different scale give Double, and c * 1 gives Double where M * 1 stays
-            // Decimal; the rule is not determined.
             return Open(d, NotModelledCase.StoredDecimalArithmetic);
         }
         if ((ta == VarType.I8 && tb == VarType.Decimal) || (ta == VarType.Decimal && tb == VarType.I8))
@@ -161,6 +160,54 @@ public static unsafe partial class ScalarKernel
         // (or always for '/'), so inner VarType(...) sees 5 (Double) while SQL projection to Field.Type = 16 converts
         // back to VT_I8 and raises 6 (Overflow) when out of 64-bit range (SelectCursor.TryProjectValue).
         return ScalarOutcome.Of(r);
+    }
+
+    private static unsafe bool IsAdmittedStoredDecimalArithmetic(in ScalarDescriptor d, NativeVariant* a, NativeVariant* b, VarType ta, VarType tb)
+    {
+        bool firstStored = ta == VarType.Decimal && !d.First.Origin.IsComputed();
+        bool secondStored = tb == VarType.Decimal && !d.Second.Origin.IsComputed();
+        if ((firstStored && d.First.Origin != OperandOrigin.Field)
+            || (secondStored && d.Second.Origin != OperandOrigin.Field))
+        {
+            return false;
+        }
+        if (firstStored && secondStored)
+        {
+            // fields-meta-decimal-expressions (N + N), create-fdec-dao-put & create-fdec-sql-literal (FDecS + FDecS),
+            // dec-scale-compare (c + c, a + b, a * b, a - b).
+            byte sa = OwnedVariant.ReadDecimal(*a).Scale;
+            byte sb = OwnedVariant.ReadDecimal(*b).Scale;
+            bool mismatchedPair = (sa == 4 && sb == 20) || (sa == 20 && sb == 4);
+            return d.Operation switch
+            {
+                ScalarOperation.Add => sa == sb || mismatchedPair,
+                ScalarOperation.Subtract or ScalarOperation.Multiply => mismatchedPair,
+                _ => false,
+            };
+        }
+        VarType other = firstStored ? tb : ta;
+        if (other == VarType.Null)
+        {
+            return d.Operation switch
+            {
+                ScalarOperation.Add => firstStored || d.First.Declared is VarType.Currency or VarType.R8,
+                ScalarOperation.Multiply or ScalarOperation.Divide => firstStored,
+                _ => false,
+            };
+        }
+        return d.Operation switch
+        {
+            // fields-meta-decimal-expressions (N + 1), create-fdec-dao-put & create-fdec-sql-literal (FDecS + 1, FDecI + 1),
+            // dec-fixed-point-fidelity (M + 0, M + C, M + D), dec-mixed-precedence (M + L, M + C, C + M, M + D, D + M).
+            ScalarOperation.Add => (firstStored && other == VarType.I4) || other is VarType.Currency or VarType.R8,
+            // fields-meta-decimal-expressions (N * 1.5), create-fdec-dao-put & create-fdec-sql-literal (FDecS * 3, FDecI * 2),
+            // dec-fixed-point-fidelity (M * 1, M * C), dec-mixed-precedence (M * L), dec-scale-compare (c * 1).
+            ScalarOperation.Multiply => firstStored && (other is VarType.I4 or VarType.Currency || (other == VarType.Decimal && d.Second.Origin == OperandOrigin.Literal)),
+            // fields-meta-decimal-expressions (N / 2), create-fdec-dao-put & create-fdec-sql-literal (FDecS / 3, FDecI / 7),
+            // dec-fixed-point-fidelity (M / 1).
+            ScalarOperation.Divide => firstStored && other == VarType.I4,
+            _ => false,
+        };
     }
 
     /// <summary>

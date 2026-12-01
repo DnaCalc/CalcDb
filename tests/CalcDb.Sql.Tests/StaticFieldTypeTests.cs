@@ -72,6 +72,16 @@ public sealed class StaticFieldTypeTests
     [InlineData("SELECT M * 3 AS v FROM T", 20, ColumnTypeRule.Bound)]
     [InlineData("SELECT M / 2 AS v FROM T", 20, ColumnTypeRule.Bound)]
     [InlineData("SELECT M + M AS v FROM T", 20, ColumnTypeRule.Bound)]
+    [InlineData("SELECT M + L AS v FROM T", 20, ColumnTypeRule.Bound)]
+    [InlineData("SELECT M * L AS v FROM T", 20, ColumnTypeRule.Bound)]
+    [InlineData("SELECT M + C AS v FROM T", 20, ColumnTypeRule.Bound)]
+    [InlineData("SELECT C + M AS v FROM T", 20, ColumnTypeRule.Bound)]
+    [InlineData("SELECT M * 1.5 AS v FROM T", 7, ColumnTypeRule.NotModelled)]
+    [InlineData("SELECT M28_4 + M28_20 AS v FROM T", 7, ColumnTypeRule.NotModelled)]
+    [InlineData("SELECT M28_4 - M28_20 AS v FROM T", 7, ColumnTypeRule.NotModelled)]
+    [InlineData("SELECT M28_4 * M28_20 AS v FROM T", 7, ColumnTypeRule.NotModelled)]
+    [InlineData("SELECT M28_28 + M28_28 AS v FROM T", 20, ColumnTypeRule.Bound)]
+    [InlineData("SELECT M28_28 * 1 AS v FROM T", 7, ColumnTypeRule.NotModelled)]
     [InlineData("SELECT DT + 1 AS v FROM T", 8, ColumnTypeRule.Bound)]
     [InlineData("SELECT DT - DT AS v FROM T", 7, ColumnTypeRule.Bound)]
     [InlineData("SELECT #1/1/2000# + 0.5 AS v FROM T", 20, ColumnTypeRule.Bound)]
@@ -207,9 +217,12 @@ public sealed class StaticFieldTypeTests
 
     [Theory]
     [InlineData("SELECT M + M28 AS v FROM T")]
-    [InlineData("SELECT M + L AS v FROM T")]
-    [InlineData("SELECT M * L AS v FROM T")]
-    [InlineData("SELECT M + C AS v FROM T")]
+    [InlineData("SELECT M28_20 * 1 AS v FROM T")]
+    [InlineData("SELECT 1 + M AS v FROM T")]
+    [InlineData("SELECT M28_4 - M28_4 AS v FROM T")]
+    [InlineData("SELECT M28_4 * M28_4 AS v FROM T")]
+    [InlineData("SELECT M / C AS v FROM T")]
+    [InlineData("SELECT M - L AS v FROM T")]
     [InlineData("SELECT MemoCol + MemoCol AS v FROM T")]
     [InlineData("SELECT DT * DT AS v FROM T")]
     [InlineData("SELECT Y + Y AS v FROM T")]
@@ -574,13 +587,27 @@ public sealed class StaticFieldTypeTests
                 ("MemoCol", NativeTypes.Memo, 0, false),
                 ("M", NativeTypes.Numeric, 17, true),
                 ("M28", NativeTypes.Numeric, 17, true),
+                ("M28_4", NativeTypes.Numeric, 17, true),
+                ("M28_20", NativeTypes.Numeric, 17, true),
+                ("M28_28", NativeTypes.Numeric, 17, true),
             ];
             var columns = new ColumnDescriptor[specs.Length];
             for (int i = 0; i < specs.Length; i++)
             {
                 (string name, byte type, int length, bool isFixed) = specs[i];
-                byte prec = name switch { "M" => 18, "M28" => 28, _ => 0 };
-                byte scale = name == "M" ? (byte)4 : (byte)0;
+                byte prec = name switch
+                {
+                    "M" => 18,
+                    "M28" or "M28_4" or "M28_20" or "M28_28" => 28,
+                    _ => 0,
+                };
+                byte scale = name switch
+                {
+                    "M" or "M28_4" => 4,
+                    "M28_20" => 20,
+                    "M28_28" => 28,
+                    _ => 0,
+                };
                 columns[i] = new ColumnDescriptor
                 {
                     Name = name,
