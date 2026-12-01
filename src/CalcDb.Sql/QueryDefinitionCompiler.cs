@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Text;
 using CalcDb.Catalog;
 using CalcDb.Format;
 
@@ -418,12 +419,11 @@ public static class QueryDefinitionCompiler
         {
             return Open("NotModelled.QueryDefUnionOrderBy", "CreateQueryDef of UNION with ORDER BY (undecided in r-q39)");
         }
-        if (select.Unions.Count != 1)
+        if (select.Unions.Count is < 1 or > 2)
         {
-            return Open("NotModelled.QueryDefMultiUnion", $"CreateQueryDef of a {select.Unions.Count + 1}-arm UNION (only 2-arm UNION is recorded in r-q39)");
+            return Open("NotModelled.QueryDefMultiUnion", $"CreateQueryDef of a {select.Unions.Count + 1}-arm UNION (only 2-arm and 3-arm UNIONs are recorded in r-q39 and r-cat-1/create-accdb-queries)");
         }
-        UnionArm second = select.Unions[0];
-        if (select.ParenthesizedArm || second.Select.ParenthesizedArm)
+        if (select.ParenthesizedArm || select.Unions.Any(static u => u.Select.ParenthesizedArm))
         {
             return Open("NotModelled.QueryDefParenthesizedUnion", "CreateQueryDef of parenthesized UNION arms (undecided in r-q39)");
         }
@@ -431,20 +431,32 @@ public static class QueryDefinitionCompiler
         {
             return firstRefusal;
         }
-        if (ValidateUnionArm(second.Select) is { } secondRefusal)
+        foreach (UnionArm arm in select.Unions)
         {
-            return secondRefusal;
+            if (ValidateUnionArm(arm.Select) is { } armRefusal)
+            {
+                return armRefusal;
+            }
         }
 
-        // r-q39-querydef-bytes/union-accdb & union-all-accdb:
-        // [0x00, 0xFF, 0x05(Name2="X7YZ_____1", Expr=arm1+" "), 0x01(Flag=9), 0x05(Name2="X7YZ_____2", Expr=arm2), 0x03(Flag=3|1)].
-        string arm1 = select.Source[select.ArmStart..select.ArmEnd].Trim();
-        string arm2 = select.Source[second.Select.ArmStart..second.Select.ArmEnd].Trim();
+        // r-q39-querydef-bytes/union-accdb & union-all-accdb, r-cat-1/create-accdb-queries #52 (QUnion3):
+        // [0x00, 0xFF, 0x05(Name2="X7YZ_____1", Expr=arms[0..N-2]+" "), 0x01(Flag=9), 0x05(Name2="X7YZ_____2", Expr=lastArm), 0x03(Flag=3|1)].
+        var firstArms = new StringBuilder();
+        firstArms.Append(select.Source[select.ArmStart..select.ArmEnd].Trim());
+        for (int i = 0; i < select.Unions.Count - 1; i++)
+        {
+            UnionArm mid = select.Unions[i];
+            firstArms.Append(mid.All ? " UNION ALL " : " UNION ");
+            firstArms.Append(mid.Select.Source[mid.Select.ArmStart..mid.Select.ArmEnd].Trim());
+        }
+        firstArms.Append(' ');
+        UnionArm last = select.Unions[^1];
+        string armLast = last.Select.Source[last.Select.ArmStart..last.Select.ArmEnd].Trim();
         var b = new RowBuilder();
-        b.Add(QueryAttributes.Source, name2: "X7YZ_____1", expression: arm1 + " ");
+        b.Add(QueryAttributes.Source, name2: "X7YZ_____1", expression: firstArms.ToString());
         b.Add(QueryAttributes.Type, flag: TypeUnion);
-        b.Add(QueryAttributes.Source, name2: "X7YZ_____2", expression: arm2);
-        b.Add(QueryAttributes.Options, flag: second.All ? OptionUnionAll : OptionUnionDistinct);
+        b.Add(QueryAttributes.Source, name2: "X7YZ_____2", expression: armLast);
+        b.Add(QueryAttributes.Options, flag: last.All ? OptionUnionAll : OptionUnionDistinct);
         return QueryDefinitionCompilation.Ok(QueryFamily.Union, b.Build());
     }
 
@@ -466,9 +478,9 @@ public static class QueryDefinitionCompiler
         }
         if (action.Parameters.Count > 0)
         {
-            if (startFlag == 0 || action.Kind != ActionKind.Update)
+            if (action.Kind != ActionKind.Update)
             {
-                return Open("NotModelled.QueryDefActionParameters", $"CreateQueryDef of {action.Kind} with PARAMETERS (only ADO CREATE PROCEDURE UPDATE is recorded in r-q50-jk44-ddl-vis/ddl-proc-create-exec-drop-*)");
+                return Open("NotModelled.QueryDefActionParameters", $"CreateQueryDef of {action.Kind} with PARAMETERS (only UPDATE is recorded in r-cat-1b/create-qd, r-ado-1b/create-main, and r-q50-jk44-ddl-vis/ddl-proc-create-exec-drop-*)");
             }
             if (ValidateParameters(action.Parameters) is { } actionParamRefusal)
             {
@@ -711,7 +723,6 @@ public static class QueryDefinitionCompiler
 
     private static QueryDefinitionCompilation? ValidateParameters(IReadOnlyList<ParameterDeclaration> parameters)
     {
-        bool seenText = false;
         foreach (ParameterDeclaration p in parameters)
         {
             if (ValidatePlainIdentifier(p.Name, "parameter name") is { } nameRefusal)
@@ -720,15 +731,10 @@ public static class QueryDefinitionCompiler
             }
             if (p.DaoType is NativeTypes.Long or NativeTypes.Integer && p.TextSize is null)
             {
-                if (seenText)
-                {
-                    return Open("NotModelled.QueryDefParameterOrder", "CreateQueryDef PARAMETERS with Long/Short after Text(n) (LvExtra stickiness after Text(n) is only recorded for non-parameter rows in r-q39/select-params-*)");
-                }
                 continue;
             }
             if (p.DaoType == NativeTypes.Text && p.TextSize is > 0)
             {
-                seenText = true;
                 continue;
             }
             return Open("NotModelled.QueryDefParameterType", $"CreateQueryDef PARAMETERS type {p.DaoType} (size {p.TextSize?.ToString() ?? "none"}): only Long, Short, and Text(n) are recorded in r-q39/select-params-* and r-cat-1/create-accdb-queries");
@@ -829,7 +835,9 @@ public static class QueryDefinitionCompiler
 
         public void AddParameter(string name, short nativeType, int? textSize)
         {
-            Add(QueryAttributes.Parameter, flag: nativeType, lvExtra: textSize, name1: name, overrideSticky: true);
+            // r-ado-1b/create-main & create-mdb (QSet: PARAMETERS pS Text(50), pI Long):
+            // once a Text(n) parameter sets _lvExtraStickyZero, subsequent non-Text Parameter rows also store LvExtra = 0.
+            Add(QueryAttributes.Parameter, flag: nativeType, lvExtra: textSize, name1: name);
             if (textSize is not null)
             {
                 // r-q39-querydef-bytes/select-params-accdb & select-params-mdb: after a Text(n) parameter sets LvExtra,

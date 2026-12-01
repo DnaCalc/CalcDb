@@ -68,6 +68,10 @@ public sealed class StaticFieldTypeTests
     [InlineData("SELECT M + D AS v FROM T", 7, ColumnTypeRule.NotModelled)]
     [InlineData("SELECT M * C AS v FROM T", 7, ColumnTypeRule.NotModelled)]
     [InlineData("SELECT M \\ 1 AS v FROM T", 4, ColumnTypeRule.Bound)]
+    [InlineData("SELECT M + 0 AS v FROM T", 20, ColumnTypeRule.Bound)]
+    [InlineData("SELECT M * 3 AS v FROM T", 20, ColumnTypeRule.Bound)]
+    [InlineData("SELECT M / 2 AS v FROM T", 20, ColumnTypeRule.Bound)]
+    [InlineData("SELECT M + M AS v FROM T", 20, ColumnTypeRule.Bound)]
     [InlineData("SELECT DT + 1 AS v FROM T", 8, ColumnTypeRule.Bound)]
     [InlineData("SELECT DT - DT AS v FROM T", 7, ColumnTypeRule.Bound)]
     [InlineData("SELECT #1/1/2000# + 0.5 AS v FROM T", 20, ColumnTypeRule.Bound)]
@@ -202,7 +206,7 @@ public sealed class StaticFieldTypeTests
     }
 
     [Theory]
-    [InlineData("SELECT M + 0 AS v FROM T")]
+    [InlineData("SELECT M + M28 AS v FROM T")]
     [InlineData("SELECT M + L AS v FROM T")]
     [InlineData("SELECT M * L AS v FROM T")]
     [InlineData("SELECT M + C AS v FROM T")]
@@ -569,11 +573,14 @@ public sealed class StaticFieldTypeTests
                 ("Txt", NativeTypes.Text, 100, false),
                 ("MemoCol", NativeTypes.Memo, 0, false),
                 ("M", NativeTypes.Numeric, 17, true),
+                ("M28", NativeTypes.Numeric, 17, true),
             ];
             var columns = new ColumnDescriptor[specs.Length];
             for (int i = 0; i < specs.Length; i++)
             {
                 (string name, byte type, int length, bool isFixed) = specs[i];
+                byte prec = name switch { "M" => 18, "M28" => 28, _ => 0 };
+                byte scale = name == "M" ? (byte)4 : (byte)0;
                 columns[i] = new ColumnDescriptor
                 {
                     Name = name,
@@ -581,13 +588,15 @@ public sealed class StaticFieldTypeTests
                     PhysicalNumber = i,
                     VariableIndex = isFixed ? 0 : i,
                     ColumnId = i,
-                    TypeInfo = 0,
+                    TypeInfo = (uint)(prec | (scale << 8)),
                     Flags = isFixed ? (byte)1 : (byte)0,
                     ExtendedFlags = 0,
                     FixedOffset = i * 16,
                     Length = length,
                     IsFixed = isFixed,
                     Ordinal = i,
+                    NumericPrecision = prec,
+                    NumericScale = scale,
                 };
             }
             return new TableDefinition

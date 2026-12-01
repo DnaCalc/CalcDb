@@ -1844,6 +1844,37 @@ public sealed class DdlTests
         }
     }
 
+    [Fact]
+    public void R_q_fmt_sort_create_index_digit_leading_0_ix_orders_before_letters()
+    {
+        // evidence/r-q-fmt-sort/index-enum-order-accdb calls 18..123:
+        // CREATE INDEX 0_ix ON T (A) succeeds and SchemaWriter places 0_ix after _first and before a_ix.
+        using var db = new WritableSqlFixture(EmptyAccdbSha);
+        Assert.True(ActionExecutor.Execute("CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY, A LONG, B LONG, C LONG, D LONG, E LONG)", db).Succeeded);
+        foreach (string stmt in new[]
+        {
+            "CREATE INDEX Z_ix ON T (A)",
+            "CREATE INDEX M_ix ON T (B)",
+            "CREATE INDEX a_ix ON T (C)",
+            "CREATE INDEX B_ix ON T (D)",
+            "CREATE INDEX _first ON T (E)",
+            "CREATE INDEX 0_ix ON T (A)",
+        })
+        {
+            ActionOutcome outcome = ActionExecutor.Execute(stmt, db);
+            Assert.True(outcome.Succeeded, $"{stmt}: {outcome.Failure}");
+        }
+
+        Assert.Equal(MutationOpen.None, db.Workspace.PublishCloseCommit(db.Cache).Open);
+        TableDefinition t = db.Table("T")!;
+        Assert.Equal(["_first", "0_ix", "a_ix", "B_ix", "M_ix", "PK_T", "Z_ix"], [.. t.LogicalIndexes.Select(i => i.Name)]);
+
+        // Digit-leading names outside CREATE INDEX indexName stay rejected (CREATE TABLE -> 3290),
+        // and pure-numeric CREATE INDEX names stay refused.
+        AssertAceError(db, "CREATE TABLE 0_t (A LONG)", 3290);
+        AssertNotModelled(db, "CREATE INDEX 123 ON T (A)", "NotModelled.DdlCreateIndexSyntax");
+    }
+
     private sealed class LockedTableDatabase(WritableSqlFixture inner, string lockedTable) : ISqlSchemaDatabase
     {
         public CalcDb.Values.Scalar.ExpressionContext Context => inner.Context;

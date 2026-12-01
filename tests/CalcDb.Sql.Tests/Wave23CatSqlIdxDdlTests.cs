@@ -1,5 +1,6 @@
 using CalcDb.Catalog;
 using CalcDb.Format;
+using CalcDb.Foundation;
 using CalcDb.Isam.Transactions;
 using CalcDb.Values;
 
@@ -16,6 +17,8 @@ public sealed class Wave23CatSqlIdxDdlTests
     private const string Rq2CursorDaoMainSha = "1473d5a4c26300ae8206b5c014d9179b424cca71dfbb02144ed21ce064d473c2";
     private const string Rq2AdoMiscMainSha = "dfe5bf3ce6e08aeb6e9f3b4edb71b33feda26e2cd4b1380709b9bfb6ef642c5b";
     private const string Rado1bMainSha = "612dea90cd639ee52fd6abacf9033b19957eb30aa50f187b3774d50a74e33ea7";
+    private const string RfixWireAdo5Sha = "f0e5a1384126593d7cd78696de7102db28c8d805a628e7789fe3b9ec4fa81cb3";
+    private const string RfixWireAdoFdecDaoPutSha = "a52d39cecc9d61a545bca35995a2a95bfbba7b47773539d01650431f0ccebd19";
 
     private const string Sort3bMixSha = "b2ce06328efc99cd7f9d422ec16f173656f75b0a23dce96912884ede2cd8fe51";
     private const string Sort3bLgSha = "a9f42cfc94a8907aaa00c139401d8f1a6b5e0619e284de100e3dbbfd9610e629";
@@ -310,6 +313,105 @@ public sealed class Wave23CatSqlIdxDdlTests
                 cursor.MoveNext();
             }
             Assert.True(sawRowOrder, $"{question} '{sql}': expected NotModelled.RowOrder");
+        }
+    }
+
+    [Fact]
+    public void Stored_decimal_arithmetic_field_types_match_fields_meta_and_fdec_records()
+    {
+        // evidence/r-fix-wire-ado/fields-meta-decimal-expressions (calls 49..214):
+        // N is DECIMAL(18, 4) = 3.1250 on K WHERE ID = 1.
+        var ado5Db = new SqlFixture(RfixWireAdo5Sha);
+        (string Sql, decimal Expected)[] ado5Cases =
+        [
+            ("SELECT N + 1 AS x1 FROM K WHERE ID = 1", 4.1250m),
+            ("SELECT N / 2 AS x3 FROM K WHERE ID = 1", 1.5625m),
+            ("SELECT -N AS x4 FROM K WHERE ID = 1", -3.1250m),
+            ("SELECT N + N AS x5 FROM K WHERE ID = 1", 6.2500m),
+        ];
+        foreach ((string sql, decimal expected) in ado5Cases)
+        {
+            using BoundSelect? plan = BoundSelect.Prepare(sql, ado5Db, out SqlFailure? bindFail);
+            Assert.Null(bindFail);
+            ResultColumn col = plan!.Columns[0];
+            Assert.Equal(ColumnTypeRule.Bound, col.TypeRule);
+            Assert.Equal(20, col.FieldType);
+            Assert.Equal((byte)18, col.DecimalPrecision);
+            Assert.Equal((byte)4, col.DecimalScale);
+            using SelectCursor? cur = SelectCursor.Open(plan, ado5Db, ResultKind.Dynaset, null, out SqlFailure? openFail);
+            Assert.Null(openFail);
+            Assert.False(cur!.Eof);
+            if (sql.Contains("-N", StringComparison.Ordinal))
+            {
+                Assert.True(cur.Read(0, out NativeVariant v, out SqlFailure? readFail), $"{sql}: {readFail}");
+                Assert.Equal(VarType.Decimal, v.Type);
+                Assert.Equal(expected, OwnedVariant.ReadDecimal(v).ToDecimal());
+            }
+            else
+            {
+                // CalcDb.Values/Scalar/ScalarKernel.cs:129 intentionally keeps stored-decimal binary +, *, / runtime evaluation
+                // refused as NotModelled.Scalar.StoredDecimalArithmetic (outside CalcDb.Sql ownership).
+                Assert.False(cur.Read(0, out _, out SqlFailure? readFail));
+                Assert.Equal("NotModelled.Scalar.StoredDecimalArithmetic", readFail?.NotModelled);
+            }
+        }
+
+        // N * 1.5 AS x2 is ADO Type 5 (Double) / VT_R8 in fields-meta-decimal-expressions; stays refused while VarMul inner type is VT_DECIMAL.
+        using (BoundSelect? mulDecLit = BoundSelect.Prepare("SELECT N * 1.5 AS x2 FROM K WHERE ID = 1", ado5Db, out SqlFailure? mulFail))
+        {
+            Assert.Null(mulFail);
+            Assert.Equal(ColumnTypeRule.NotModelled, mulDecLit!.Columns[0].TypeRule);
+            Assert.Equal("NotModelled.ExpressionFieldType", mulDecLit.Columns[0].TypeOpen);
+        }
+
+        // evidence/r-fix-wire-ado/create-fdec-dao-put & create-fdec-sql-literal (calls 185..284 / 130..225):
+        // FDecS DECIMAL(18,4) and FDecI DECIMAL(28,0) arithmetic & Sum() report DAO Field.Type = 20, Size = 16, Attributes = 1.
+        var fdecDb = new SqlFixture(RfixWireAdoFdecDaoPutSha);
+        (string Sql, bool ExpectValue)[] fdecSqls =
+        [
+            ("SELECT FDecS + 1 AS V FROM WD ORDER BY ID", false),
+            ("SELECT FDecS * 3 AS V FROM WD ORDER BY ID", false),
+            ("SELECT FDecS / 3 AS V FROM WD ORDER BY ID", false),
+            ("SELECT -FDecS AS V FROM WD ORDER BY ID", true),
+            ("SELECT FDecS + FDecS AS V FROM WD ORDER BY ID", false),
+            ("SELECT FDecI + 1 AS V FROM WD ORDER BY ID", false),
+            ("SELECT FDecI * 2 AS V FROM WD ORDER BY ID", false),
+            ("SELECT FDecI / 7 AS V FROM WD ORDER BY ID", false),
+            ("SELECT Sum(FDecS) AS V FROM WD", true),
+            ("SELECT Sum(FDecI) AS V FROM WD", true),
+        ];
+        foreach ((string sql, bool expectValue) in fdecSqls)
+        {
+            using BoundSelect? plan = BoundSelect.Prepare(sql, fdecDb, out SqlFailure? bindFail);
+            Assert.Null(bindFail);
+            ResultColumn col = plan!.Columns[0];
+            Assert.Equal(ColumnTypeRule.Bound, col.TypeRule);
+            Assert.Equal(20, col.FieldType);
+            using SelectCursor? cur = SelectCursor.Open(plan, fdecDb, ResultKind.Snapshot, null, out SqlFailure? openFail);
+            Assert.Null(openFail);
+            Assert.Equal(20, cur!.FieldType(0, out _));
+            Assert.False(cur.Eof);
+            if (expectValue)
+            {
+                Assert.True(cur.Read(0, out NativeVariant v, out SqlFailure? readFail), $"{sql}: {readFail}");
+                if (v.Type != VarType.Null)
+                {
+                    Assert.Equal(VarType.Decimal, v.Type);
+                }
+            }
+            else
+            {
+                // Row 0 has a non-Null FDecS or Wait: FDecI row 0..5 are Null, row 6 (ID 1310) is non-Null.
+                while (!cur.Eof)
+                {
+                    if (!cur.Read(0, out _, out SqlFailure? readFail))
+                    {
+                        Assert.Equal("NotModelled.Scalar.StoredDecimalArithmetic", readFail?.NotModelled);
+                        break;
+                    }
+                    cur.MoveNext();
+                }
+            }
         }
     }
 }

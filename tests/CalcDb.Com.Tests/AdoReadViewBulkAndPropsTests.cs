@@ -1162,13 +1162,21 @@ public sealed unsafe class AdoReadViewBulkAndPropsTests
             Assert.Equal(16, Get(fNeg, "ActualSize"));
             Release(fNeg);
 
-            // Binary StoredDecimal arithmetic expressions are unimplemented in CalcDb.Expressions and refused by name on metadata & value.
-            foreach (string col in new[] { "A", "B", "C", "E" })
+            // Binary StoredDecimal +, /, and matching + arithmetic resolve Type=131 (adNumeric) in SqlBinder
+            // (evidence/r-fix-wire-ado/fields-meta-decimal-expressions), while Value still refuses as
+            // NotModelled.Scalar.StoredDecimalArithmetic in CalcDb.Values; N * 1.5 remains E_NOTIMPL on Type and Value.
+            foreach (string col in new[] { "A", "C", "E" })
             {
                 nint fBin = (nint)Get(sf, "Item", col)!;
-                Assert.Equal(HResults.E_NOTIMPL, TryGet(fBin, "Type").Failure!.Value.Scode);
+                Assert.Equal(131, Convert.ToInt32(Get(fBin, "Type")));
                 Assert.Equal(HResults.E_NOTIMPL, TryGet(fBin, "Value").Failure!.Value.Scode);
                 Release(fBin);
+            }
+            {
+                nint fMul = (nint)Get(sf, "Item", "B")!;
+                Assert.Equal(HResults.E_NOTIMPL, TryGet(fMul, "Type").Failure!.Value.Scode);
+                Assert.Equal(HResults.E_NOTIMPL, TryGet(fMul, "Value").Failure!.Value.Scode);
+                Release(fMul);
             }
 
             Release(sf);

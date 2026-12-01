@@ -216,13 +216,18 @@ public static unsafe class AssignmentConversion
         // Unrecorded precision/scale or non-decimal direct COM puts (BSTR/R8/Currency) on non-DAO routes stay
         // ColumnType so ADO immediate edit preserves 0x80040E21 (AdoImmediateEditTests); SQL INSERT converts literals
         // to VT_DECIMAL first. Draft DAO CreateField(dbDecimal) persists Decimal(38, 0) (evidence/r-q53-conv-abspos-subq-loc/
-        // dao-draft-decimal-accdb, dao-draft-decimal-mdb), which SQL INSERT populates (dt2Mode == SqlInsert &&
-        // !allowDaoConversions) while DAO, ADO, and DAO SELECT dynaset puts remain refused.
+        // dao-draft-decimal-accdb, dao-draft-decimal-mdb): SQL INSERT truncates fractional digits toward zero
+        // (dt2Mode == SqlInsert && !allowDaoConversions), while DAO puts (allowDaoConversions == true;
+        // r-sort-3/create-nums-accdb, r-sort-3/create-nums-mdb #380..#416) accept whole numbers and fail 3759 on
+        // non-zero fractional digits; ADO and DAO SELECT dynaset puts remain refused.
         bool isSqlDraftDecimal38 = dt2Mode == ExtendedDateTimeWriteMode.SqlInsert
             && !allowDaoConversions
             && column.NumericPrecision == 38
             && column.NumericScale == 0;
-        if ((!isSqlDraftDecimal38 && column.NumericPrecision is 0 or > 28)
+        bool isDaoDraftDecimal38 = allowDaoConversions
+            && column.NumericPrecision == 38
+            && column.NumericScale == 0;
+        if ((!isSqlDraftDecimal38 && !isDaoDraftDecimal38 && column.NumericPrecision is 0 or > 28)
             || column.NumericScale > column.NumericPrecision
             || (!allowDaoConversions && incoming.Type is VarType.Bstr or VarType.R8 or VarType.Currency))
         {
