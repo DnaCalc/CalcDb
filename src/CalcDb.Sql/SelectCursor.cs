@@ -315,6 +315,13 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             failure = SqlFailure.Ace(SqlPhase.Open, 3061, SqlMessages.TooFewParameters(plan.Parameters.Count));
             return null;
         }
+        if (plan.HasImplicitAggregateParameter)
+        {
+            // r-cat-1/drop-column #35: Sum(implicit_param) fails 3061 when missing > 0; executing with a supplied
+            // parameter value has no deciding record.
+            failure = SqlFailure.Open(SqlPhase.Bind, "NotModelled.AggregateArgumentType", $"aggregate over implicit parameter with {plan.Parameters.Count} parameter(s) bound");
+            return null;
+        }
         for (int i = 0; i < plan.Parameters.Count; i++)
         {
             if (plan.Parameters[i].DaoType == 19)
@@ -383,6 +390,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         for (int i = 0; i < outerCopy.Length; i++)
         {
             outerCopy[i] = SelectValues.Copy(outerValues![i]);
+        }
+        if (plan.HasImplicitAggregateParameter)
+        {
+            failure = SqlFailure.Open(SqlPhase.Bind, "NotModelled.AggregateArgumentType", $"aggregate over implicit parameter in subquery with {plan.Parameters.Count} parameter(s) bound");
+            return null;
         }
         var readers = new RowReader?[plan.Sources.Count];
         for (int s = 0; s < readers.Length; s++)

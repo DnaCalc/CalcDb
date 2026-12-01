@@ -491,6 +491,8 @@ public sealed class QueryDefBytesReplayTests
             ("QGroup", "SELECT A, Count(*) AS N, Sum(B) AS SB FROM T GROUP BY A HAVING Count(*) > 0;", "SELECT A, Count(*) AS N, Sum(B) AS SB\r\nFROM T\r\nGROUP BY A\r\nHAVING Count(*) > 0;\r\n"),
             ("QTop", "SELECT TOP 2 ID FROM T ORDER BY ID;", "SELECT TOP 2 ID\r\nFROM T\r\nORDER BY ID;\r\n"),
             ("QTopPct", "SELECT TOP 50 PERCENT ID FROM T ORDER BY ID;", "SELECT TOP 50 PERCENT ID\r\nFROM T\r\nORDER BY ID;\r\n"),
+            ("QUnicode", "SELECT ID AS [Bä€] FROM T WHERE A <> 'Bä€ \U0001D11E';", "SELECT ID AS Bä€\r\nFROM T\r\nWHERE A <> 'Bä€ \U0001D11E';\r\n"),
+            ("QParamTypes", "PARAMETERS pId Short, pName Text ( 10 ); SELECT ID, A FROM T WHERE ID = pId OR A = pName;", "PARAMETERS pId Short, pName Text ( 10 );\r\nSELECT ID, A\r\nFROM T\r\nWHERE ID = pId OR A = pName;\r\n"),
         ];
         foreach ((string name, string sql, string expected) in cases)
         {

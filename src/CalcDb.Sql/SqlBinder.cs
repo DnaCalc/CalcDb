@@ -613,6 +613,13 @@ public sealed class BoundSelect : IDisposable
     /// </summary>
     internal string? ShadowedAlias { get; private set; }
 
+    /// <summary>
+    /// True when an aggregate (<c>Sum</c>) bound an undeclared implicit parameter (e.g. a dropped column in a saved
+    /// QueryDef: <c>r-cat-1/drop-column</c> #35): open fails <c>3061</c> when missing parameters &gt; 0, while bound
+    /// execution with supplied parameters remains refused (<c>NotModelled.AggregateArgumentType</c>).
+    /// </summary>
+    internal bool HasImplicitAggregateParameter { get; private set; }
+
     public SelectPredicate Predicate => _syntax.Predicate;
 
     public TopClause? Top => _syntax.Top;
@@ -5102,7 +5109,13 @@ public sealed class BoundSelect : IDisposable
             if (argument.BareSlot is int pSlot && pSlot >= ParameterSlot0)
             {
                 // r-sql-1/agg-arg-kinds calls 36, 61: Sum of a bare declared Currency (5), Double (7), or Long (4) parameter.
+                // r-cat-1/drop-column call 35: Sum of an implicit parameter (dropped column B in QGroup) binds so open fails 3061.
                 QueryParameter p = bound.ParameterList[pSlot - ParameterSlot0];
+                if (kind == AggregateKind.Sum && p.DaoType == 10 && !p.Declared)
+                {
+                    bound.HasImplicitAggregateParameter = true;
+                    return (VarType.R8, 7, false);
+                }
                 return (kind, p.FieldType) switch
                 {
                     (AggregateKind.Sum, 5) => (VarType.Currency, 5, false),

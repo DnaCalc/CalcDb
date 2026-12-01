@@ -110,9 +110,10 @@ public struct RecordsAffectedState
 /// </summary>
 public static unsafe class ActionExecutor
 {
-    /// <summary>DAO RecordsetOptionEnum bits admitted by Execute (r-sql-2-3/act-upd-join, act-records-affected, SQL-ACT-FAIL).</summary>
+    /// <summary>DAO RecordsetOptionEnum bits admitted by Execute (r-sql-2-3/act-upd-join, act-records-affected, SQL-ACT-FAIL; r-cat-1b/qd-passthrough-option-adhoc).</summary>
     private const int DbInconsistent = 16;
     private const int DbConsistent = 32;
+    private const int DbSqlPassThrough = 64;
     private const int DbFailOnError = 128;
     private const int AdmittedOptionsMask = DbInconsistent | DbConsistent | DbFailOnError;
 
@@ -148,7 +149,7 @@ public static unsafe class ActionExecutor
         }
         if (ActionParser.IsMakeTable(normalized))
         {
-            if (source is not (ActionErrorSource.Database or ActionErrorSource.Ado))
+            if (source is not (ActionErrorSource.Database or ActionErrorSource.Ado or ActionErrorSource.QueryDef))
             {
                 return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.MakeTableRoute", $"SELECT ... INTO via {source} is not recorded"));
             }
@@ -177,9 +178,11 @@ public static unsafe class ActionExecutor
         ActionErrorSource source = ActionErrorSource.Database,
         Func<SqlFailure, bool>? acceptsFailure = null)
     {
-        if ((options & ~AdmittedOptionsMask) != 0)
+        bool validPassThrough = (options & DbSqlPassThrough) != 0 && source == ActionErrorSource.Database;
+        int checkOptions = validPassThrough ? (options & ~DbSqlPassThrough) : options;
+        if ((checkOptions & ~AdmittedOptionsMask) != 0)
         {
-            return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.ExecuteOptions", $"Execute options 0x{options:X} outside dbFailOnError/dbConsistent/dbInconsistent"));
+            return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.ExecuteOptions", $"Execute options 0x{options:X} outside dbFailOnError/dbConsistent/dbInconsistent (or dbSQLPassThrough on Database)"));
         }
         if (database.ReadOnly)
         {
@@ -319,7 +322,7 @@ public static unsafe class ActionExecutor
         ActionErrorSource errorSource,
         Func<SqlFailure, bool>? acceptsFailure)
     {
-        if (errorSource is not (ActionErrorSource.Database or ActionErrorSource.Ado))
+        if (errorSource is not (ActionErrorSource.Database or ActionErrorSource.Ado or ActionErrorSource.QueryDef))
         {
             return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.MakeTableRoute", $"SELECT ... INTO via {errorSource} is not recorded"));
         }
