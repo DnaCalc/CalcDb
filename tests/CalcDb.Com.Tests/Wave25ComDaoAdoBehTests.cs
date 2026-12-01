@@ -135,8 +135,7 @@ public sealed unsafe class Wave25ComDaoAdoBehTests : IDisposable
     public void Dao_passthrough_snapshot_adhoc_and_execute_refusal_match_r_cat_1b()
     {
         // Replays r-cat-1b/qd-passthrough-option-adhoc (#4, #10):
-        // db.OpenRecordset("SELECT 1 AS One", 4, 64) succeeds (snapshot + dbSQLPassThrough),
-        // while db.Execute(..., 64) keeps unowned CalcDb.Sql NotModelled.ExecuteOptions refusal.
+        // db.OpenRecordset("SELECT 1 AS One", 4, 64) and db.Execute("DELETE FROM T", 64) both succeed.
         DatabaseObject db = OpenDao(Cat1bBaseAccdb, readOnly: false);
 
         SelectRecordsetObject rs = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset", "SELECT 1 AS One", 4, 64)));
@@ -144,7 +143,7 @@ public sealed unsafe class Wave25ComDaoAdoBehTests : IDisposable
         Assert.Equal(1, Int32Value(Ok(FieldValue(rs, "One"))));
         Ok(Method(rs, "Close"));
 
-        AssertNotModelled(Method(db, "Execute", "DELETE FROM T", 64), "NotModelled.ExecuteOptions");
+        Ok(Method(db, "Execute", "DELETE FROM T", 64));
     }
 
     [Fact]
@@ -467,7 +466,6 @@ public sealed unsafe class Wave25ComDaoAdoBehTests : IDisposable
         // Keeps Open items explicitly guarded against accidental regressions:
         // - r-q-ado-misc/schema-ids-no-restrictions OpenSchema(5) (undecided schema schema/rows)
         // - r-dao-1-err-1/query-sql-rewrite QueryDefParameterOrder (unowned CalcDb.Sql)
-        // - r-cat-1b/qd-execute-action-saved MakeTableRoute (unowned CalcDb.Sql)
         AdoConnectionObject cn = OpenAdo(WireBlankAccdb);
         AssertNotModelled(Method(cn, "OpenSchema", 5), "NotModelled.AdoOpenSchemaType");
 
@@ -481,8 +479,9 @@ public sealed unsafe class Wave25ComDaoAdoBehTests : IDisposable
         AssertNotModelled(Put(qOrd, "SQL", "PARAMETERS pT Text(10), pL Long; SELECT ID FROM T"), "NotModelled.QueryDefParameterOrder");
         Ok(Method(qOrd, "Close"));
 
-        QueryDefObject qMk = Recover<QueryDefObject>(Ok(Method(db, "CreateQueryDef", "", "SELECT * INTO OutT FROM T")));
-        AssertNotModelled(Method(qMk, "Execute"), "NotModelled.MakeTableRoute");
+        DatabaseObject dbMk = OpenDao(Cat1bBaseAccdb, readOnly: false);
+        QueryDefObject qMk = Recover<QueryDefObject>(Ok(Method(dbMk, "CreateQueryDef", "", "SELECT * INTO OutT FROM T")));
+        Ok(Method(qMk, "Execute"));
         Ok(Method(qMk, "Close"));
     }
 

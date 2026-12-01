@@ -718,11 +718,11 @@ public static class QueryDefinitionCompiler
             {
                 return nameRefusal;
             }
-            if (p.DaoType == NativeTypes.Long && p.TextSize is null)
+            if (p.DaoType is NativeTypes.Long or NativeTypes.Integer && p.TextSize is null)
             {
                 if (seenText)
                 {
-                    return Open("NotModelled.QueryDefParameterOrder", "CreateQueryDef PARAMETERS with Long after Text(n) (LvExtra stickiness after Text(n) is only recorded for non-parameter rows in r-q39/select-params-*)");
+                    return Open("NotModelled.QueryDefParameterOrder", "CreateQueryDef PARAMETERS with Long/Short after Text(n) (LvExtra stickiness after Text(n) is only recorded for non-parameter rows in r-q39/select-params-*)");
                 }
                 continue;
             }
@@ -731,7 +731,7 @@ public static class QueryDefinitionCompiler
                 seenText = true;
                 continue;
             }
-            return Open("NotModelled.QueryDefParameterType", $"CreateQueryDef PARAMETERS type {p.DaoType} (size {p.TextSize?.ToString() ?? "none"}): only Long and Text(n) are recorded in r-q39/select-params-*");
+            return Open("NotModelled.QueryDefParameterType", $"CreateQueryDef PARAMETERS type {p.DaoType} (size {p.TextSize?.ToString() ?? "none"}): only Long, Short, and Text(n) are recorded in r-q39/select-params-* and r-cat-1/create-accdb-queries");
         }
         return null;
     }
@@ -756,7 +756,12 @@ public static class QueryDefinitionCompiler
         }
         foreach (char c in name)
         {
-            if (!(char.IsLetterOrDigit(c) || c == '_'))
+            // r-cat-1/create-accdb-queries & r-cat-1/sql-round-trip (QUnicode: SELECT ID AS [Bä€] ...):
+            // MSysQueries stores non-ASCII non-whitespace/non-control characters unbracketed and QuerySql renders them verbatim.
+            bool valid = char.IsLetterOrDigit(c)
+                || c == '_'
+                || (c > 0x7F && !char.IsWhiteSpace(c) && !char.IsControl(c));
+            if (!valid)
             {
                 return Open("NotModelled.QueryDefDelimitedIdentifier", $"CreateQueryDef {role} '{name}' requires delimiter bracketing (MSysQueries Name1/Name2 bracketing is not recorded in r-q39)");
             }
