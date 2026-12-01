@@ -297,9 +297,11 @@ public sealed unsafe class Wave29ComDaoAdoBehTests : IDisposable
         Ok(Put(etd, "Name", "ETRenamed"));
         Assert.Equal("ETRenamed", TextValue(Ok(Get(etd, "Name"))));
         DispatchObject efA = Item(Recover<DispatchObject>(Ok(Get(etd, "Fields"))), "A");
-        Failure defFail = Fail(Put(efA, "DefaultValue", "abc"));
-        Assert.Equal(FailureKind.NotImplemented, defFail.Kind);
-        Assert.Contains("Field.DefaultValue", defFail.Description, StringComparison.Ordinal);
+        Ok(Put(efA, "DefaultValue", "abc"));
+        Assert.Equal("abc", TextValue(Ok(Get(efA, "DefaultValue"))));
+        Failure reqFail = Fail(Put(efA, "Required", true));
+        Assert.Equal(FailureKind.NotImplemented, reqFail.Kind);
+        Assert.Contains("Field.Required", reqFail.Description, StringComparison.Ordinal);
     }
 
     private DBEngineObject OpenEngine()

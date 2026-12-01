@@ -377,8 +377,8 @@ public sealed unsafe class Wave32ComDaoBehTests : IDisposable
     public void Unowned_exclusive_TableDef_Name_and_Field_DefaultValue_stops_remain_refused_cleanly()
     {
         // Exclusive ACCDB TableDef.Name rename is enabled per r-q58-ready-gate/dao-delete-rel-and-tdef-in-txn-accdb;
-        // exclusive-session Field.DefaultValue (r-cursor-1/create-edit #12) still refuses cleanly as NotImplemented
-        // in CalcDb.Catalog.SchemaWriter.SetFieldMetadata.
+        // exclusive ACCDB Field.DefaultValue is enabled per r-q59-ready-gate/excl-attached-field-defaultvalue-accdb;
+        // exclusive-session Field.Required still refuses cleanly as NotImplemented in CalcDb.Catalog.SchemaWriter.SetFieldMetadata.
         string path = TempPath(".accdb");
         DBEngineObject eng = OpenEngine();
         DatabaseObject db = Recover<DatabaseObject>(Ok(Method(eng, "CreateDatabase", path, ";LANGID=0x0409;CP=1252;COUNTRY=0;")));
@@ -390,10 +390,13 @@ public sealed unsafe class Wave32ComDaoBehTests : IDisposable
         Assert.Equal("R1x", TextValue(Ok(Get(td, "Name"))));
 
         DispatchObject fa = FieldObj(td, "A");
-        Failure defFail = Fail(Put(fa, "DefaultValue", "5"));
-        Assert.Equal(FailureKind.NotImplemented, defFail.Kind);
-        Assert.Contains("DefaultValue", defFail.Description, StringComparison.Ordinal);
-        Assert.Contains("exclusive", defFail.Description, StringComparison.OrdinalIgnoreCase);
+        Ok(Put(fa, "DefaultValue", "5"));
+        Assert.Equal("5", TextValue(Ok(Get(fa, "DefaultValue"))));
+
+        Failure reqFail = Fail(Put(fa, "Required", true));
+        Assert.Equal(FailureKind.NotImplemented, reqFail.Kind);
+        Assert.Contains("Required", reqFail.Description, StringComparison.Ordinal);
+        Assert.Contains("exclusive", reqFail.Description, StringComparison.OrdinalIgnoreCase);
     }
 
     private short ErrorCount() => Int16Value(Ok(Get(Recover<DispatchObject>(Ok(Get(OpenEngine(), "Errors"))), "Count")));

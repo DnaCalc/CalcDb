@@ -108,8 +108,9 @@ public sealed unsafe class Wave38ComDaoR58Tests : IDisposable
         Ok(Put(tp, "ValidationText", "ID must be below 100"));
         Assert.Equal("ID must be below 100", TextValue(Ok(Get(tp, "ValidationText"))));
 
-        // Honest refusals: clearing TableDef rule/text, constant rules without column refs, and BeginTrans stay NotImplemented.
-        Assert.Equal(FailureKind.NotImplemented, Fail(Put(tp, "ValidationRule", "")).Kind);
+        // Populated TP ValidationRule clear succeeds per r-q59-ready-gate/valrule-clear-and-field-edges-accdb
+        // (tested after immediate 3316 enforcement below); clearing TableDef.ValidationText, constant rules without
+        // column refs, and BeginTrans stay NotImplemented.
         Assert.Equal(FailureKind.NotImplemented, Fail(Put(tp, "ValidationText", "")).Kind);
         Assert.Equal(FailureKind.NotImplemented, Fail(Put(tp, "ValidationRule", "True")).Kind);
         Ok(Method(OpenEngine(), "BeginTrans"));
@@ -130,6 +131,9 @@ public sealed unsafe class Wave38ComDaoR58Tests : IDisposable
         Assert.Equal("B too small", tpFieldViol.Failure!.Description);
 
         Ok(Method(db, "Execute", "INSERT INTO TP VALUES (11, 500, 'ok')", 128));
+        Ok(Put(tp, "ValidationRule", ""));
+        Assert.Equal("", TextValue(Ok(Get(tp, "ValidationRule"))));
+        Ok(Put(tp, "ValidationRule", "[ID] < 100"));
         // Pending deferred OrdinalPosition close edit blocks immediate LvProp commit cleanly (Finding #3).
         DispatchObject fS = FieldObj(te, "S");
         Ok(Put(fS, "OrdinalPosition", 0));
@@ -355,14 +359,11 @@ public sealed unsafe class Wave38ComDaoR58Tests : IDisposable
             Assert.Equal("jeterr40.chm", fail3320.Failure.HelpFile);
             Assert.Equal(5003320, fail3320.Failure.HelpContext);
 
-            // Empty string clear delegates past FieldValidationRuleValidator (currently refused by master SchemaWriter);
-            // non-empty whitespace stays refused by FieldValidationRuleValidator.
+            // Empty string clear delegates past FieldValidationRuleValidator (refused by SchemaWriter when T has no
+            // MSysObjects.LvProp blob); non-empty whitespace stays refused by FieldValidationRuleValidator.
             CallResult clearAttempt = Put(td, "ValidationRule", "");
             Assert.Equal(FailureKind.NotImplemented, Fail(clearAttempt).Kind);
-            Assert.Contains(
-                version == 128 ? "clearing TableDef.ValidationRule" : "TableDef.ValidationRule put:",
-                clearAttempt.Failure!.Description,
-                StringComparison.Ordinal);
+            Assert.Contains("clearing TableDef.ValidationRule", clearAttempt.Failure!.Description, StringComparison.Ordinal);
             Assert.Equal(FailureKind.NotImplemented, Fail(Put(td, "ValidationRule", "   ")).Kind);
             Ok(Method(dbReopen, "Close"));
             Assert.Equal(beforeBytes, File.ReadAllBytes(path));
