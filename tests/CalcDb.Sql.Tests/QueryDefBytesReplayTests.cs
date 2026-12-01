@@ -444,15 +444,15 @@ public sealed class QueryDefBytesReplayTests
     [InlineData("SELECT ID FROM (SELECT ID FROM T)", "NotModelled.QueryDefSubquery")]
     [InlineData("SELECT ID FROM T WITH OWNERACCESS OPTION", "NotModelled.QueryDefOwnerAccess")]
     [InlineData("PARAMETERS pD DateTime; SELECT ID FROM T WHERE D = pD", "NotModelled.QueryDefParameterType")]
-    [InlineData("PARAMETERS pV Long; UPDATE T SET V = pV WHERE ID = 1", "NotModelled.QueryDefActionParameters")]
+    [InlineData("PARAMETERS pV Long; DELETE FROM T WHERE ID = pV", "NotModelled.QueryDefActionParameters")]
     [InlineData("TRANSFORM Count(ID) SELECT V FROM T GROUP BY V PIVOT W IN ('a','b')", "NotModelled.QueryDefPivotIn")]
+    [InlineData("SELECT ID FROM T UNION SELECT ID FROM T UNION SELECT ID FROM T UNION SELECT ID FROM T", "NotModelled.QueryDefMultiUnion")]
     [InlineData("DROP TABLE T", "NotModelled.QueryDefDdlStatement")]
     [InlineData("SELECT ID FROM T ORDER BY ID DESC", "NotModelled.QueryDefOrderByShape")]
     [InlineData("SELECT ID, V FROM T ORDER BY ID, V", "NotModelled.QueryDefOrderByShape")]
     [InlineData("SELECT [A] AS [My Col] FROM T", "NotModelled.QueryDefDelimitedIdentifier")]
     [InlineData("SELECT ID FROM [My Table]", "NotModelled.QueryDefDelimitedIdentifier")]
     [InlineData("SELECT * FROM T WHERE ID > 1 ORDER BY ID", "NotModelled.QueryDefStarWithClauses")]
-    [InlineData("PARAMETERS pName Text(10), pId Long; SELECT ID FROM T WHERE ID = pId", "NotModelled.QueryDefParameterOrder")]
     [InlineData("TRANSFORM Count(ID) SELECT V FROM T GROUP BY V PIVOT W", "NotModelled.QueryDefCrosstabUnaliasedTransform")]
     [InlineData("TRANSFORM Count(ID) AS C SELECT V FROM T GROUP BY V, W PIVOT W", "NotModelled.QueryDefCrosstabClause")]
     public void Undecided_shapes_refuse_by_name(string sql, string expectedNotModelled)
@@ -501,6 +501,46 @@ public sealed class QueryDefBytesReplayTests
             Assert.Equal(QueryFamily.Select, compiled.Family);
             AssertSavedQueryRoundTrip(emptyAccdb, name, compiled, expected);
         }
+
+        // r-cat-1/create-accdb-queries #52 (QUnion3): multi-arm UNION places arms 0..N-2 in X7YZ_____1 (trailing space) and last arm in X7YZ_____2.
+        QueryDefinitionCompilation union3 = QueryDefinitionCompiler.Compile("SELECT ID, A FROM T UNION SELECT ID, A FROM W UNION ALL SELECT ID, V FROM U;");
+        Assert.True(union3.Succeeded, union3.Failure?.ToString());
+        Assert.Equal(QueryFamily.Union, union3.Family);
+        Assert.Collection(union3.Rows!,
+            r => Assert.Equal((QueryAttributes.Start, (short?)0), (r.Attribute, r.Flag)),
+            r => Assert.Equal(QueryAttributes.End, r.Attribute),
+            r => Assert.Equal((QueryAttributes.Source, "X7YZ_____1", "SELECT ID, A FROM T UNION SELECT ID, A FROM W "), (r.Attribute, r.Name2, r.Expression)),
+            r => Assert.Equal((QueryAttributes.Type, (short?)9), (r.Attribute, r.Flag)),
+            r => Assert.Equal((QueryAttributes.Source, "X7YZ_____2", "SELECT ID, V FROM U"), (r.Attribute, r.Name2, r.Expression)),
+            r => Assert.Equal((QueryAttributes.Options, (short?)1), (r.Attribute, r.Flag)));
+        AssertSavedQueryRoundTrip(emptyAccdb, "QUnion3", union3, "SELECT ID, A FROM T UNION SELECT ID, A FROM W UNION ALL SELECT ID, V FROM U;\r\n");
+
+        // r-cat-1b/create-qd (QParamUpd): DAO CreateQueryDef of parameterized UPDATE.
+        QueryDefinitionCompilation paramUpd = QueryDefinitionCompiler.Compile("PARAMETERS pId Long, pV Long; UPDATE T SET V = pV WHERE ID = pId;");
+        Assert.True(paramUpd.Succeeded, paramUpd.Failure?.ToString());
+        Assert.Equal(QueryFamily.Update, paramUpd.Family);
+        AssertSavedQueryRoundTrip(emptyAccdb, "QParamUpd", paramUpd, "PARAMETERS pId Long, pV Long;\r\nUPDATE T SET V = pV\r\nWHERE ID = pId;\r\n");
+
+        // r-ado-1b/create-main & create-mdb (QSet): UPDATE with Text(50) followed by Long parameter sets LvExtra=50 on pS and sticky 0 on pI and subsequent rows.
+        QueryDefinitionCompilation qSet = QueryDefinitionCompiler.Compile("PARAMETERS pS Text(50), pI Long; UPDATE T SET S = pS WHERE ID = pI;");
+        Assert.True(qSet.Succeeded, qSet.Failure?.ToString());
+        Assert.Equal(QueryFamily.Update, qSet.Family);
+        Assert.Collection(qSet.Rows!,
+            r => Assert.Equal((QueryAttributes.Start, (short?)0, (int?)null), (r.Attribute, r.Flag, r.LvExtra)),
+            r => Assert.Equal((QueryAttributes.End, (int?)null), (r.Attribute, r.LvExtra)),
+            r => Assert.Equal((QueryAttributes.Parameter, "pS", (short?)10, (int?)50), (r.Attribute, r.Name1, r.Flag, r.LvExtra)),
+            r => Assert.Equal((QueryAttributes.Parameter, "pI", (short?)4, (int?)0), (r.Attribute, r.Name1, r.Flag, r.LvExtra)),
+            r => Assert.Equal((QueryAttributes.Type, (short?)4, (int?)0), (r.Attribute, r.Flag, r.LvExtra)),
+            r => Assert.Equal((QueryAttributes.Source, "T", (int?)0), (r.Attribute, r.Name1, r.LvExtra)),
+            r => Assert.Equal((QueryAttributes.Output, "S", "pS", (int?)0), (r.Attribute, r.Name2, r.Expression, r.LvExtra)),
+            r => Assert.Equal((QueryAttributes.Where, "ID = pI", (int?)0), (r.Attribute, r.Expression, r.LvExtra)));
+        AssertSavedQueryRoundTrip(emptyAccdb, "QSet", qSet, "PARAMETERS pS Text ( 50 ), pI Long;\r\nUPDATE T SET S = pS\r\nWHERE ID = pI;\r\n");
+
+        // r-dao-1-err-1/query-sql-rewrite call 30: Text(10) followed by Long on SELECT.
+        QueryDefinitionCompilation qOrd = QueryDefinitionCompiler.Compile("PARAMETERS pT Text(10), pL Long; SELECT ID FROM T");
+        Assert.True(qOrd.Succeeded, qOrd.Failure?.ToString());
+        Assert.Equal(QueryFamily.Select, qOrd.Family);
+        AssertSavedQueryRoundTrip(emptyAccdb, "QOrd", qOrd, "PARAMETERS pT Text ( 10 ), pL Long;\r\nSELECT ID\r\nFROM T;\r\n");
     }
 
     private static void AssertSavedQueryRoundTrip(byte[] emptyImage, string name, QueryDefinitionCompilation compiled, string expectedRendered)
@@ -511,7 +551,16 @@ public sealed class QueryDefBytesReplayTests
         SchemaOutcome outcome = writer!.CreateQueryDef(db.Workspace, new CreateQueryDefRequest(name, compiled.Family, compiled.Rows!), 0, 0, out _);
         Assert.True(outcome.Succeeded, $"{name}: {outcome.Refused?.NotWritten ?? outcome.Accepted.Detail}");
         db.OnSchemaPublished(outcome.ExtentPages);
-        Assert.Equal(expectedRendered, db.SavedSelectSql(name));
+        if (db.Workspace.NeedsCloseCommit(db.Cache))
+        {
+            Assert.Equal(MutationOpen.None, db.Workspace.PublishCloseCommit(db.Cache).Open);
+        }
+        CatalogSnapshot cat = CatalogBootstrap.Open(db.Cache, D, db.PageCount, out _)!;
+        QueryCatalog qcat = QueryCatalog.Read(db.Cache, D, cat, db.PageCount, out _)!;
+        SavedQuery q = qcat.Queries.Single(x => string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase));
+        RenderedSql rendered = QuerySql.Render(q);
+        Assert.True(rendered.Text is not null, $"{name} (family={q.Family}, flagClass=0x{q.FlagClass:X2}): {rendered.NotModelled}");
+        Assert.Equal(expectedRendered, rendered.Text);
     }
 
     private static string? ReadRecordedSql(string question)

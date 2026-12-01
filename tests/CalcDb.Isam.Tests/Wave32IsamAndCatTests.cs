@@ -78,9 +78,67 @@ public sealed class Wave32IsamAndCatTests
         Assert.False(nonDraft.Succeeded);
         Assert.Equal(MutationOpen.ConversionNotRecorded, nonDraft.Open);
 
-        // Numeric(38, 0) on non-SQL-INSERT route (e.g. DaoTable) still retains ColumnType refusal.
+        // Numeric(38, 0) on non-SQL-INSERT route (e.g. DaoTable) without allowDaoConversions still retains ColumnType refusal.
         ConversionResult nonSql = AssignmentConversion.Convert(DecimalVariant(3.125m), dec38, 1033, dt2Mode: ExtendedDateTimeWriteMode.DaoTable, allowDaoConversions: false);
         Assert.False(nonSql.Succeeded);
         Assert.Equal(MutationOpen.ColumnType, nonSql.Open);
+    }
+
+    private static unsafe ConversionResult ConvertOwned(OwnedVariant variant, ColumnDescriptor column) =>
+        AssignmentConversion.Convert(*variant.Pointer, column, 1033, allowDaoConversions: true, dt2Mode: ExtendedDateTimeWriteMode.DaoTable);
+
+    [Fact]
+    public void DaoPut_into_Decimal_38_0_accepts_integers_and_fails_3759_on_fraction()
+    {
+        // evidence/r-sort-3/create-nums-accdb & create-nums-mdb (#380..#416):
+        // NU.X (DAO CreateField dbDecimal => Decimal(38, 0)) accepts "-1", "0", "1", VT_I4 7 and fails 3759 on fractional values.
+        ColumnDescriptor dec38 = NumericCol(38, 0);
+
+        using (OwnedVariant v = OwnedVariant.FromText("-1"))
+        {
+            ConversionResult negOne = ConvertOwned(v, dec38);
+            Assert.True(negOne.Succeeded);
+            Assert.Equal((UInt128)1, negOne.Value.Decimal.Magnitude);
+            Assert.True(negOne.Value.Decimal.Negative);
+        }
+
+        using (OwnedVariant v = OwnedVariant.FromText("0"))
+        {
+            ConversionResult zero = ConvertOwned(v, dec38);
+            Assert.True(zero.Succeeded);
+            Assert.Equal(UInt128.Zero, zero.Value.Decimal.Magnitude);
+            Assert.False(zero.Value.Decimal.Negative);
+        }
+
+        using (OwnedVariant v = OwnedVariant.FromText("1"))
+        {
+            ConversionResult one = ConvertOwned(v, dec38);
+            Assert.True(one.Succeeded);
+            Assert.Equal((UInt128)1, one.Value.Decimal.Magnitude);
+            Assert.False(one.Value.Decimal.Negative);
+        }
+
+        using (OwnedVariant v = OwnedVariant.FromInt32(7))
+        {
+            ConversionResult i4 = ConvertOwned(v, dec38);
+            Assert.True(i4.Succeeded);
+            Assert.Equal((UInt128)7, i4.Value.Decimal.Magnitude);
+            Assert.False(i4.Value.Decimal.Negative);
+        }
+
+        foreach (string fracText in new[] { "-12345678901234.5678", "-0.0001", "0.0001", "1.5", "12345678901234.5678" })
+        {
+            using OwnedVariant v = OwnedVariant.FromText(fracText);
+            ConversionResult frac = ConvertOwned(v, dec38);
+            Assert.False(frac.Succeeded);
+            Assert.Equal(MutationError.DecimalScaleTruncation, frac.Error?.Number);
+        }
+
+        using (OwnedVariant v = OwnedVariant.FromCurrency(15_000L))
+        {
+            ConversionResult cyFrac = ConvertOwned(v, dec38);
+            Assert.False(cyFrac.Succeeded);
+            Assert.Equal(MutationError.DecimalScaleTruncation, cyFrac.Error?.Number);
+        }
     }
 }

@@ -1238,7 +1238,13 @@ public sealed class BoundSelect : IDisposable
     /// DAO Field.Value VarType (e.g. CSng returns VT_R4 while DAO Field.Type is 7; Byte+Byte returns VT_UI1/VT_I2 while DAO
     /// Field.Type is 4).
     /// </summary>
-    internal readonly record struct StaticTypeResult(OperandKind Kind, int? FieldType, bool InnerMatchesDao, long? LiteralLong = null)
+    internal readonly record struct StaticTypeResult(
+        OperandKind Kind,
+        int? FieldType,
+        bool InnerMatchesDao,
+        long? LiteralLong = null,
+        byte? DecimalPrecision = null,
+        byte? DecimalScale = null)
     {
         public static StaticTypeResult Unknown => default;
     }
@@ -3949,7 +3955,7 @@ public sealed class BoundSelect : IDisposable
                 // r-expr-1b/arith-overflow-promotion, r-expr-1b/op-plus-amp-precedence-and-types: -'3' is 7 (Double).
                 OperandKind.Text => new(OperandKind.Double, 7, op.InnerMatchesDao),
                 // r-expr-1/b-fixed-point-fidelity, r-fix-expr-sql/dec-fixed-point-fidelity: -M (stored Decimal) is 20 (Decimal).
-                OperandKind.StoredDecimal => new(OperandKind.StoredDecimal, 20, op.InnerMatchesDao),
+                OperandKind.StoredDecimal => new(OperandKind.StoredDecimal, 20, op.InnerMatchesDao, DecimalPrecision: op.DecimalPrecision, DecimalScale: op.DecimalScale),
                 _ => StaticTypeResult.Unknown,
             };
         }
@@ -4022,6 +4028,9 @@ public sealed class BoundSelect : IDisposable
             // r-q47-bigint-expr-edges/bi-select-arith-dao-ado-accdb, r-def-expr-sql/expr-bigint-stored-arith (#364/#369):
             // B / 2 is DAO Field.Type 16 (BigInt), while inner oleaut32 VarDiv returns VT_R8 (VarType 5).
             (OperandKind.BigInt, OperandKind.LongLiteral) => new(OperandKind.BigInt, 16, false),
+            // r-fix-wire-ado/fields-meta-decimal-expressions (x3: N / 2 -> Type 131, (18,4)),
+            // r-fix-wire-ado/create-fdec-dao-put & create-fdec-sql-literal (FDecS / 3, FDecI / 7 -> Type 20, VT_DECIMAL):
+            (OperandKind.StoredDecimal, OperandKind.LongLiteral) => new(OperandKind.StoredDecimal, 20, bothInner, DecimalPrecision: left.DecimalPrecision, DecimalScale: left.DecimalScale),
             _ => StaticTypeResult.Unknown,
         };
 
@@ -4159,6 +4168,12 @@ public sealed class BoundSelect : IDisposable
                 // M + D and D + M are 7 (Double); inner VarAdd with Decimal can be VT_DECIMAL.
                 (OperandKind.StoredDecimal, OperandKind.Double)
                     or (OperandKind.Double, OperandKind.StoredDecimal) => new(OperandKind.Double, 7, false),
+                // r-fix-wire-ado/fields-meta-decimal-expressions (x1: N + 1, x5: N + N -> Type 131, (18,4)),
+                // r-fix-wire-ado/create-fdec-dao-put & create-fdec-sql-literal (FDecS + 1, FDecS + FDecS, FDecI + 1 -> Type 20, VT_DECIMAL):
+                (OperandKind.StoredDecimal, OperandKind.LongLiteral) => new(OperandKind.StoredDecimal, 20, bothInner, DecimalPrecision: left.DecimalPrecision, DecimalScale: left.DecimalScale),
+                (OperandKind.StoredDecimal, OperandKind.StoredDecimal)
+                    when left.DecimalPrecision is > 0 && left.DecimalPrecision == right.DecimalPrecision && left.DecimalScale == right.DecimalScale
+                    => new(OperandKind.StoredDecimal, 20, bothInner, DecimalPrecision: left.DecimalPrecision, DecimalScale: left.DecimalScale),
                 // r-expr-1/b-mixed-precedence, r-fix-expr-sql/dec-mixed-precedence, r-expr-1b/op-plus-amp-precedence-and-types,
                 // r-expr-1/c-date-payloads, r-def-expr-sql/expr-literals-date-forms: Date + number/Date/Text is 8 (Date).
                 (OperandKind.Date, OperandKind.LongLiteral)
@@ -4288,6 +4303,8 @@ public sealed class BoundSelect : IDisposable
                 // r-expr-1b/arith-overflow-promotion (0.1 * 3), r-ado-1b/fields-meta-expressions (e2: L * 1.5): 20 (Decimal).
                 (OperandKind.DecimalLiteral, OperandKind.LongLiteral)
                     or (OperandKind.Long, OperandKind.DecimalLiteral) => new(OperandKind.DecimalLiteral, 20, bothInner),
+                // r-fix-wire-ado/create-fdec-dao-put & create-fdec-sql-literal (FDecS * 3, FDecI * 2 -> Type 20, VT_DECIMAL):
+                (OperandKind.StoredDecimal, OperandKind.LongLiteral) => new(OperandKind.StoredDecimal, 20, bothInner, DecimalPrecision: left.DecimalPrecision, DecimalScale: left.DecimalScale),
                 // r-expr-1b/arith-overflow-promotion: #1/1/2000# * 2 is 7 (Double).
                 (OperandKind.Date, OperandKind.LongLiteral) => new(OperandKind.Double, 7, bothInner),
                 // r-expr-1/b-plus-versus-concat, r-expr-1b/op-plus-amp-precedence-and-types, r-def-expr-sql/expr-operator-spellings:
@@ -4358,7 +4375,7 @@ public sealed class BoundSelect : IDisposable
             NativeTypes.DateTime => new(OperandKind.Date, null, true),
             NativeTypes.Text => new(OperandKind.Text, null, true),
             NativeTypes.Memo => new(OperandKind.Memo, null, true),
-            NativeTypes.Numeric => new(OperandKind.StoredDecimal, null, true),
+            NativeTypes.Numeric when column.CalculatedResultType is null => new(OperandKind.StoredDecimal, null, true, DecimalPrecision: column.NumericPrecision, DecimalScale: column.NumericScale),
             _ => StaticTypeResult.Unknown,
         };
 

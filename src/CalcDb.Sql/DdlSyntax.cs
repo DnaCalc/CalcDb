@@ -374,19 +374,29 @@ public static class DdlParser
             return _p < s.Length && s[_p] is '[' or '`';
         }
 
-        private string? PeekWord()
+        private string? PeekWord(bool allowDigitLeading = false)
         {
             Skip();
             int q = _p;
-            if (q >= s.Length || !(char.IsLetter(s[q]) || s[q] == '_'))
+            if (q >= s.Length)
             {
                 return null;
             }
+            bool startsDigit = allowDigitLeading && char.IsAsciiDigit(s[q]);
+            if (!startsDigit && !(char.IsLetter(s[q]) || s[q] == '_'))
+            {
+                return null;
+            }
+            bool hasNonDigit = !startsDigit;
             while (q < s.Length && (char.IsLetterOrDigit(s[q]) || s[q] == '_'))
             {
+                if (!char.IsAsciiDigit(s[q]))
+                {
+                    hasNonDigit = true;
+                }
                 q++;
             }
-            return s[_p..q];
+            return hasNonDigit ? s[_p..q] : null;
         }
 
         private bool IsWord(string word) => string.Equals(PeekWord(), word, StringComparison.OrdinalIgnoreCase);
@@ -425,7 +435,7 @@ public static class DdlParser
         /// Bare reserved words fail with recorded ACE syntax errors only at CREATE TABLE table/column name sites;
         /// unprobed type/DDL keywords and all other DDL identifier sites refuse by name (<c>NotModelled.DdlReservedWord</c>).
         /// </summary>
-        private string? ReadIdentifier(IdentifierMode mode, out SqlFailure? notModelled)
+        private string? ReadIdentifier(IdentifierMode mode, out SqlFailure? notModelled, bool allowDigitLeading = false)
         {
             notModelled = null;
             Skip();
@@ -459,7 +469,7 @@ public static class DdlParser
                 _p = end + 1;
                 return inside;
             }
-            string? word = PeekWord();
+            string? word = PeekWord(allowDigitLeading);
             if (word is null)
             {
                 return null;
@@ -1541,7 +1551,8 @@ public static class DdlParser
                 failure = Syntax(3291, SqlMessages.CreateIndexSyntaxError);
                 return null;
             }
-            string? indexName = ReadIdentifier(IdentifierMode.OtherDdlName, out SqlFailure? idxNameFail);
+            // r-q-fmt-sort/index-enum-order-accdb call 98: CREATE INDEX 0_ix ON T (A) accepts unbracketed digit-leading index names.
+            string? indexName = ReadIdentifier(IdentifierMode.OtherDdlName, out SqlFailure? idxNameFail, allowDigitLeading: true);
             if (indexName is null)
             {
                 failure = idxNameFail ?? Open("NotModelled.DdlCreateIndexSyntax", "missing or malformed index name in CREATE INDEX");
