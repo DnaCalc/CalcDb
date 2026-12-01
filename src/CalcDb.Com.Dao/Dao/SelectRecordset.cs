@@ -677,11 +677,12 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     }
 
     /// <summary>
-    /// True when <see cref="SelectCursor"/> materialized all column values into slots at open (UNION, DISTINCT, GROUP BY
-    /// or aggregate), so subsequent reads do not touch base-table pages.
+    /// True when <see cref="SelectCursor"/> materialized all column values into slots at open (UNION, CROSSTAB,
+    /// DISTINCT, GROUP BY or aggregate), so subsequent reads do not touch base-table pages.
     /// </summary>
     private static bool IsMaterializedPlan(BoundSelect plan) =>
         plan.IsUnion
+        || plan.IsCrosstab
         || plan.Predicate == SelectPredicate.Distinct
         || plan.Columns.Any(static c => c.Origin is ColumnOrigin.GroupKey or ColumnOrigin.Aggregate)
         || (plan.Sources.Count == 1
@@ -2077,7 +2078,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return kept;
         }
-        _schema ??= new SelectFindSchema(Plan);
+        _schema ??= new SelectFindSchema(Plan, Cursor.Columns);
         _context ??= Database.CreateExpressionContext(ExpressionUse.Find);
         string textStr = text.ToString();
         BoundExpression? bound = BoundExpression.Compile(textStr, _schema, _context, out failure);
@@ -2110,9 +2111,9 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         private readonly HashSet<string> _expressionAliases = new(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<(int SourceIndex, int PhysicalNumber)> _indexedFirst = [];
 
-        public SelectFindSchema(BoundSelect plan)
+        public SelectFindSchema(BoundSelect plan, IReadOnlyList<ResultColumn> columns)
         {
-            foreach (ResultColumn col in plan.Columns)
+            foreach (ResultColumn col in columns)
             {
                 if (col.Origin == ColumnOrigin.BaseColumn && col.SourceColumn is { } sc)
                 {
@@ -2936,6 +2937,10 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         // r-fix-cursor-dao/prov-outer-join-cancel-after-failed-update (call 60) and
         // r-def-cursor-dao/prov-outer-join-absent-side (call 44): Requery on a writable updatable-join ACCDB SELECT
         // dynaset at depth 0..1 discards pending join edit/AddNew buffers and refreshes the cursor.
+        if (Plan.IsCrosstab)
+        {
+            return Fail(3251, DaoErrors.NotSupportedForType);
+        }
         bool allowSingleTableNoOrderDynaset = !IsMdb && !Database.ReadOnly && RecordsetType == 2 && _isSingleTableRowSelect && !_hasOrderBy && _openLevels.Length <= 1;
         bool allowKnownNonUpdatableNoOrderDynaset = !IsMdb && !Database.ReadOnly && RecordsetType == 2 && IsKnownNonUpdatable && !_hasOrderBy && !_appendOnly && Plan.Parameters.Count == 0 && _openLevels.Length <= 1 && Database.Workspace.Transactions.Depth == _openLevels.Length;
         bool allowUpdatableJoinDynaset = !IsMdb && !Database.ReadOnly && RecordsetType == 2 && _isUpdatableJoin && !_isDerived && Plan.Parameters.Count == 0 && Database.Workspace.Transactions.Depth == _openLevels.Length && _openLevels.Length <= 1;

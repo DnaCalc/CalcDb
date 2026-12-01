@@ -111,6 +111,11 @@ public sealed class SelectSyntax : IDisposable
 
     public List<OrderItem> OrderBy { get; } = [];
 
+    /// <summary>The parsed TRANSFORM ... PIVOT clause when this statement is a crosstab query, else null.</summary>
+    internal CrosstabClause? Crosstab { get; set; }
+
+    public bool IsCrosstab => Crosstab is not null;
+
     /// <summary>Source span of this SELECT arm (used by UNION definition storage, r-q39).</summary>
     internal int ArmStart { get; set; }
 
@@ -155,6 +160,28 @@ public sealed class SelectSyntax : IDisposable
     }
 }
 
+/// <summary>An item inside a crosstab <c>PIVOT expr IN (...)</c> fixed heading list.</summary>
+internal sealed record PivotInItem(string RawText, bool IsQuoted, int Offset);
+
+/// <summary>
+/// A parsed Access crosstab clause (<c>TRANSFORM expr [AS alias] SELECT ... FROM ... GROUP BY ... PIVOT expr [IN (...)]</c>)
+/// attached to <see cref="SelectSyntax.Crosstab"/>; its fragments live in <see cref="SelectSyntax.Fragments"/>.
+/// </summary>
+internal sealed class CrosstabClause(
+    Fragment transform,
+    string? transformAlias,
+    Fragment pivot,
+    IReadOnlyList<PivotInItem>? pivotIn)
+{
+    public Fragment Transform { get; } = transform;
+
+    public string? TransformAlias { get; } = transformAlias;
+
+    public Fragment Pivot { get; } = pivot;
+
+    public IReadOnlyList<PivotInItem>? PivotIn { get; } = pivotIn;
+}
+
 /// <summary>
 /// A parsed Access crosstab query (<c>TRANSFORM expr [AS alias] SELECT ... FROM ... GROUP BY ... PIVOT expr [IN (...)]</c>,
 /// r-q39 crosstab-accdb). Owns its <see cref="Select"/> and its expression fragments until <see cref="Dispose"/>.
@@ -181,13 +208,19 @@ internal sealed class CrosstabSyntax(Fragment transform, string? transformAlias,
 /// sources [WHERE e] [GROUP BY e, …] [HAVING e] [ORDER BY e [ASC|DESC], …] [;]</c>, items <c>*</c>, <c>s.*</c> and
 /// <c>e [AS alias]</c>, sources a name with an optional alias, a comma list and <c>INNER|LEFT [OUTER]|RIGHT [OUTER] JOIN
 /// … ON …</c>, a chain of joins only parenthesized (R-SQL-1 SQL-B: unparenthesised chains fail 3075); a leading
-/// <c>PARAMETERS name type, …;</c>; arms joined by <c>UNION [ALL]</c>, each optionally parenthesized, with the union's
-/// ORDER BY after the last. Other statements and forms (TRANSFORM, subqueries, IN 'file') are named not-modelled cases.
+/// <c>PARAMETERS name type, …;</c>; <c>TRANSFORM … PIVOT … [IN (…)]</c> crosstabs; arms joined by <c>UNION [ALL]</c>,
+/// each optionally parenthesized, with the union's ORDER BY after the last. Other statements and forms (<c>IN 'file'</c>) are named not-modelled cases.
 /// </summary>
 public static class SqlParser
 {
     /// <summary>3141, the SELECT statement's own syntax error (r-sql-2-3/top-arguments: TOP 0, TOP -1; r-q25-nz-3141/baseline, alias-int-alone: unbracketed reserved word after AS).</summary>
     public const string SelectSyntaxError = "The SELECT statement includes a reserved word or an argument name that is misspelled or missing, or the punctuation is incorrect.";
+
+    /// <summary>3143 (r-def-expr-sql/crosstab-syntax-errors, r-sql-13b/pivot-in-list-forms).</summary>
+    public const string TransformSyntaxError = "Syntax error in TRANSFORM statement.";
+
+    /// <summary>3318 (r-def-expr-sql/crosstab-syntax-errors #126, #138: TOP inside TRANSFORM).</summary>
+    public const string TopNotAllowedInTransform = "Values specified in a TOP clause are not allowed in delete queries or reports.";
 
     /// <summary>3131, the FROM clause syntax error (r-q25-nz-3141/alias-int-positions, alias-from-words, alias-more-words; r-def-expr-sql/sql-insert-values-forms; r-sql-13b/union-syntax-forms).</summary>
     public const string FromSyntaxError = "Syntax error in FROM clause.";
@@ -802,11 +835,46 @@ public static class SqlParser
             {
                 return declarations;
             }
+            int parenSave = _p;
+            if (TakeSymbol('(') && IsWord("TRANSFORM"))
+            {
+                _armDepth++;
+                if (Crosstab(statement, out _, out _, out _, out _, parseParameters: false) is { } nestedXtabFailure)
+                {
+                    _armDepth--;
+                    return nestedXtabFailure;
+                }
+                _armDepth--;
+                if (!TakeSymbol(')'))
+                {
+                    return SqlFailure.Ace(SqlPhase.Parse, 3143, TransformSyntaxError);
+                }
+                if (allowWith && TakeWord("WITH"))
+                {
+                    if (!TakeWord("OWNERACCESS") || !TakeWord("OPTION"))
+                    {
+                        return Open("NotModelled.SqlSyntax", $"WITH clause at {_p} (ACE's answer not recorded)");
+                    }
+                    statement.WithOwnerAccess = true;
+                }
+                if (TakeSymbol(';'))
+                {
+                    if (!AtEnd())
+                    {
+                        return SqlFailure.Ace(SqlPhase.Parse, 3142, SqlMessages.CharactersAfterEnd);
+                    }
+                    return null;
+                }
+                if (!AtEnd())
+                {
+                    return Open("NotModelled.SqlSyntax", $"text after the statement at {_p} (ACE's answer not recorded)");
+                }
+                return null;
+            }
+            _p = parenSave;
             if (IsWord("TRANSFORM"))
             {
-                // r-q2-expr-sql/demand-ado-events-shapes #68: runtime SELECT/Recordset TRANSFORM crosstab execution is not
-                // modelled yet (ParseCrosstab handles QueryDef definition compilation only); refuse by name rather than 3129.
-                return Open("NotModelled.Crosstab", "runtime TRANSFORM crosstab execution is not modelled");
+                return Crosstab(statement, out _, out _, out _, out _, parseParameters: false);
             }
             if (QueryBody(statement, allowInto, allowWith) is { } bodyFailure)
             {
@@ -837,13 +905,13 @@ public static class SqlParser
             return null;
         }
 
-        public SqlFailure? Crosstab(SelectSyntax statement, out Fragment? transform, out string? transformAlias, out Fragment? pivot, out bool hasPivotIn)
+        public SqlFailure? Crosstab(SelectSyntax statement, out Fragment? transform, out string? transformAlias, out Fragment? pivot, out bool hasPivotIn, bool parseParameters = true)
         {
             transform = null;
             transformAlias = null;
             pivot = null;
             hasPivotIn = false;
-            if (LeadingParameters(statement) is { } declarations)
+            if (parseParameters && LeadingParameters(statement) is { } declarations)
             {
                 return declarations;
             }
@@ -863,21 +931,34 @@ public static class SqlParser
                     return SqlFailure.Ace(SqlPhase.Parse, 3141, SelectSyntaxError);
                 }
             }
+            if (IsSymbol(',') || !IsWord("SELECT"))
+            {
+                return SqlFailure.Ace(SqlPhase.Parse, 3143, TransformSyntaxError);
+            }
             if (ArmBody(statement, allowNoFrom: false, allowWith: false, out _, allowInto: false, allowPivot: true) is { } bodyFailure)
             {
                 return bodyFailure;
             }
+            if (statement.Top is not null)
+            {
+                return SqlFailure.Ace(SqlPhase.Parse, 3318, TopNotAllowedInTransform);
+            }
+            if (statement.Having is not null || statement.GroupBy.Count == 0)
+            {
+                return SqlFailure.Ace(SqlPhase.Parse, 3143, TransformSyntaxError);
+            }
             if (!TakeWord("PIVOT"))
             {
-                return Open("NotModelled.CrosstabSyntax", "TRANSFORM without PIVOT (ACE's answer not recorded)");
+                return SqlFailure.Ace(SqlPhase.Parse, 3143, TransformSyntaxError);
             }
-            if (Clause(statement, out pivot, "IN", "WITH") is { } pivotFailure)
+            if (ParsePivotClause(statement, out pivot, out List<PivotInItem>? pivotIn) is { } pivotFailure)
             {
                 return pivotFailure;
             }
-            if (pivot!.Syntax.Root is { Kind: SyntaxKind.In, Negated: false } || TakeWord("IN"))
+            hasPivotIn = pivotIn is not null;
+            statement.Crosstab = new CrosstabClause(transform!, transformAlias, pivot!, pivotIn);
+            if (_armDepth > 0)
             {
-                hasPivotIn = true;
                 return null;
             }
             if (TakeWord("WITH"))
@@ -901,6 +982,334 @@ public static class SqlParser
                 return Open("NotModelled.SqlSyntax", $"text after the statement at {_p} (ACE's answer not recorded)");
             }
             return null;
+        }
+
+        private SqlFailure? ParsePivotClause(SelectSyntax statement, out Fragment? pivot, out List<PivotInItem>? pivotIn)
+        {
+            pivot = null;
+            pivotIn = null;
+            Skip();
+            int pivotStart = _p;
+            int inOffset = FindPivotInKeyword(pivotStart);
+            if (inOffset < 0)
+            {
+                if (Expression(statement, out pivot) is { } pivotFailure)
+                {
+                    return pivotFailure;
+                }
+                if (IsSymbol(','))
+                {
+                    int commaStop = ScanPivotTailEnd(pivotStart);
+                    return new SqlFailure(SqlPhase.Parse, 3075, $"Syntax error (comma){SqlFailure.QueryExpression}{s[pivotStart..commaStop]}'.") { ExcerptExact = false };
+                }
+                if (!AtEnd() && !IsSymbol(';') && !(_armDepth > 0 && IsSymbol(')')) && !IsWord("WITH"))
+                {
+                    return MissingOperator(pivotStart);
+                }
+                return null;
+            }
+            string pivotSlice = s[..inOffset];
+            ExpressionSyntax pivotSyntax = ExpressionSyntax.ParseFragment(pivotSlice, pivotStart, ParseSubquery, out int pivotEnd);
+            if (pivotSyntax.Failure is { } pf)
+            {
+                if (!pf.IsNotModelled && Depth(pivotStart, inOffset) >= 31)
+                {
+                    return new SqlFailure(SqlPhase.Parse, 3075, $"Expression too complex{SqlFailure.QueryExpression}{s[pivotStart..inOffset].TrimEnd()}'.") { ExcerptExact = false };
+                }
+                return SqlFailure.Of(pf, SqlPhase.Parse, s, pivotStart, inOffset);
+            }
+            int trimmedEnd = inOffset;
+            while (trimmedEnd > pivotStart && char.IsWhiteSpace(s[trimmedEnd - 1]))
+            {
+                trimmedEnd--;
+            }
+            if (pivotEnd < trimmedEnd)
+            {
+                _p = pivotEnd;
+                Skip();
+                if (IsSymbol(','))
+                {
+                    int commaStop = ScanPivotTailEnd(pivotStart);
+                    return new SqlFailure(SqlPhase.Parse, 3075, $"Syntax error (comma){SqlFailure.QueryExpression}{s[pivotStart..commaStop]}'.") { ExcerptExact = false };
+                }
+                return MissingOperator(pivotStart);
+            }
+            pivot = new Fragment(pivotSyntax, pivotStart, pivotEnd);
+            statement.Fragments.Add(pivot);
+            if (Complexity(pivot) is { } complexFailure)
+            {
+                return complexFailure;
+            }
+            _p = inOffset;
+            TakeWord("IN");
+            if (!TakeSymbol('('))
+            {
+                return SqlFailure.Ace(SqlPhase.Parse, 3143, TransformSyntaxError);
+            }
+            Skip();
+            if (TakeSymbol(')'))
+            {
+                return SqlFailure.Ace(SqlPhase.Parse, 3143, TransformSyntaxError);
+            }
+            if (ParsePivotInItems(pivotStart, out pivotIn) is { } itemsFailure)
+            {
+                return itemsFailure;
+            }
+            if (IsWord("IN"))
+            {
+                return SqlFailure.Ace(SqlPhase.Parse, 3143, TransformSyntaxError);
+            }
+            if (!AtEnd() && !IsSymbol(';') && !(_armDepth > 0 && IsSymbol(')')) && !IsWord("WITH"))
+            {
+                return MissingOperator(pivotStart);
+            }
+            return null;
+        }
+
+        private int FindPivotInKeyword(int start)
+        {
+            int p = start;
+            int depth = 0;
+            char quote = '\0';
+            while (p < s.Length)
+            {
+                char c = s[p];
+                if (quote != '\0')
+                {
+                    if ((quote == '[' && c == ']') || (quote != '[' && c == quote))
+                    {
+                        quote = '\0';
+                    }
+                    p++;
+                    continue;
+                }
+                if (c is '\'' or '"' or '[' or '`' or '#')
+                {
+                    quote = c;
+                    p++;
+                    continue;
+                }
+                if (c == '(')
+                {
+                    depth++;
+                    p++;
+                    continue;
+                }
+                if (c == ')')
+                {
+                    if (depth == 0)
+                    {
+                        break;
+                    }
+                    depth--;
+                    p++;
+                    continue;
+                }
+                if (depth == 0)
+                {
+                    if (c == ';')
+                    {
+                        break;
+                    }
+                    if (char.IsLetter(c) && (p == start || (!char.IsLetterOrDigit(s[p - 1]) && s[p - 1] is not ('_' or '.' or '!'))))
+                    {
+                        int wEnd = p;
+                        while (wEnd < s.Length && (char.IsLetterOrDigit(s[wEnd]) || s[wEnd] == '_'))
+                        {
+                            wEnd++;
+                        }
+                        ReadOnlySpan<char> word = s.AsSpan(p, wEnd - p);
+                        if (word.Equals("IN", StringComparison.OrdinalIgnoreCase))
+                        {
+                            return p;
+                        }
+                        if (word.Equals("WITH", StringComparison.OrdinalIgnoreCase))
+                        {
+                            break;
+                        }
+                        p = wEnd;
+                        continue;
+                    }
+                }
+                p++;
+            }
+            return -1;
+        }
+
+        private int ScanPivotTailEnd(int start)
+        {
+            int p = start;
+            char quote = '\0';
+            int depth = 0;
+            while (p < s.Length)
+            {
+                char c = s[p];
+                if (quote != '\0')
+                {
+                    if ((quote == '[' && c == ']') || (quote != '[' && c == quote))
+                    {
+                        quote = '\0';
+                    }
+                    p++;
+                    continue;
+                }
+                if (c is '\'' or '"' or '[' or '`' or '#')
+                {
+                    quote = c;
+                    p++;
+                    continue;
+                }
+                if (c == '(')
+                {
+                    depth++;
+                }
+                else if (c == ')')
+                {
+                    if (depth == 0 && _armDepth > 0)
+                    {
+                        break;
+                    }
+                    depth = Math.Max(0, depth - 1);
+                }
+                else if (depth == 0 && c == ';')
+                {
+                    break;
+                }
+                p++;
+            }
+            while (p > start && char.IsWhiteSpace(s[p - 1]))
+            {
+                p--;
+            }
+            return p;
+        }
+
+        private SqlFailure? ParsePivotInItems(int pivotStart, out List<PivotInItem>? items)
+        {
+            items = [];
+            while (true)
+            {
+                Skip();
+                int itemStart = _p;
+                char quote = '\0';
+                while (_p < s.Length)
+                {
+                    char c = s[_p];
+                    if (quote != '\0')
+                    {
+                        if ((quote == '[' && c == ']') || (quote != '[' && c == quote))
+                        {
+                            quote = '\0';
+                        }
+                        _p++;
+                        continue;
+                    }
+                    if (c is '\'' or '"' or '[' or '`' or '#')
+                    {
+                        quote = c;
+                        _p++;
+                        continue;
+                    }
+                    if (c == '(')
+                    {
+                        // r-sql-13b/pivot-in-list-forms #35: nested calls like IN (UCase('a'), 'b') fail 3075 Missing ), ], or Item.
+                        _p++;
+                        char innerQuote = '\0';
+                        while (_p < s.Length)
+                        {
+                            char ic = s[_p++];
+                            if (innerQuote != '\0')
+                            {
+                                if ((innerQuote == '[' && ic == ']') || (innerQuote != '[' && ic == innerQuote))
+                                {
+                                    innerQuote = '\0';
+                                }
+                            }
+                            else if (ic is '\'' or '"' or '[' or '`' or '#')
+                            {
+                                innerQuote = ic;
+                            }
+                            else if (ic == ')')
+                            {
+                                break;
+                            }
+                        }
+                        return new SqlFailure(SqlPhase.Parse, 3075, $"{ExpressionMessages.MissingParenthesis}{SqlFailure.QueryExpression}{s[pivotStart.._p].TrimEnd()}'.") { ExcerptExact = false };
+                    }
+                    if (c is ',' or ')')
+                    {
+                        break;
+                    }
+                    _p++;
+                }
+                if (_p >= s.Length)
+                {
+                    return new SqlFailure(SqlPhase.Parse, 3075, $"{ExpressionMessages.MissingParenthesis}{SqlFailure.QueryExpression}{s[pivotStart..].TrimEnd()}'.") { ExcerptExact = false };
+                }
+                int itemEnd = _p;
+                string raw = s[itemStart..itemEnd].Trim();
+                if (raw.Length == 0)
+                {
+                    return SqlFailure.Ace(SqlPhase.Parse, 3143, TransformSyntaxError);
+                }
+                bool looksSelect = raw.StartsWith("SELECT", StringComparison.OrdinalIgnoreCase)
+                    && (raw.Length == 6 || char.IsWhiteSpace(raw[6]));
+                if (!looksSelect)
+                {
+                    using ExpressionSyntax parsed = ExpressionSyntax.ParseFragment(raw, 0, ParseSubquery, out int consumed);
+                    if (parsed.Failure is { } itemFailure)
+                    {
+                        int stop = FindCloseParenAfter(_p);
+                        return new SqlFailure(SqlPhase.Parse, 3075, $"{itemFailure.Message}{SqlFailure.QueryExpression}{s[pivotStart..stop].TrimEnd()}'.") { ExcerptExact = false };
+                    }
+                    int rawLen = raw.Length;
+                    while (consumed < rawLen && char.IsWhiteSpace(raw[consumed]))
+                    {
+                        consumed++;
+                    }
+                    if (consumed < rawLen)
+                    {
+                        int stop = FindCloseParenAfter(_p);
+                        return new SqlFailure(SqlPhase.Parse, 3075, $"{ExpressionMessages.MissingOperator}{SqlFailure.QueryExpression}{s[pivotStart..stop].TrimEnd()}'.") { ExcerptExact = false };
+                    }
+                }
+                bool isQuoted = raw.Length >= 2 && ((raw[0] == '\'' && raw[^1] == '\'') || (raw[0] == '"' && raw[^1] == '"'));
+                items.Add(new PivotInItem(raw, isQuoted, itemStart));
+                if (TakeSymbol(','))
+                {
+                    continue;
+                }
+                if (TakeSymbol(')'))
+                {
+                    return null;
+                }
+                return SqlFailure.Ace(SqlPhase.Parse, 3143, TransformSyntaxError);
+            }
+        }
+
+        private int FindCloseParenAfter(int p)
+        {
+            char quote = '\0';
+            while (p < s.Length)
+            {
+                char c = s[p++];
+                if (quote != '\0')
+                {
+                    if ((quote == '[' && c == ']') || (quote != '[' && c == quote))
+                    {
+                        quote = '\0';
+                    }
+                }
+                else if (c is '\'' or '"' or '[' or '`' or '#')
+                {
+                    quote = c;
+                }
+                else if (c == ')')
+                {
+                    return p;
+                }
+            }
+            return s.Length;
         }
 
         private SqlFailure? QueryBody(SelectSyntax statement, bool allowInto = false, bool allowWith = false)

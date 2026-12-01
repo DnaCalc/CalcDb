@@ -1769,6 +1769,10 @@ internal sealed unsafe class WorkspaceObject : DaoObject
                 return CallResult.Fail(Failure.NotModelled(
                     "NotModelled.CreateDatabaseArgumentType",
                     $"CreateDatabase Option 64 with {vt} argument (only VT_I4 64 is recorded for Jet 4 MDB)"));
+            case 32:
+                // r-cat-1/create-mdb-version30 (#4), r-sort-3/create-version-32 (#4, #8[0].0):
+                // dbVersion30 (32) fails 3170 (0x800A0C62, DAO.Workspace) without creating a file.
+                return Fail(3170, DaoErrors.CouldNotFindInstallableIsam);
             case 2:
                 return Fail(3001, DaoErrors.InvalidArgument); // r-q-cat-txn-lock/cat-new-argument-forms: dbEncrypt alone -> 3001
             case 192:

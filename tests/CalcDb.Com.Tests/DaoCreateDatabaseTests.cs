@@ -445,7 +445,6 @@ public sealed unsafe class DaoCreateDatabaseTests : IDisposable
         // Partial dbLangGeneral spellings are recorded for ACCDB only, not Jet 4 MDB (r-q38-mdb-new-image).
         Refused(Method(eng, "CreateDatabase", TempPath("m5c.mdb"), ";LANGID=0x0409;CP=1252", 64), "NotModelled.CreateLocale");
         Refused(Method(eng, "CreateDatabase", TempPath("m5d.mdb"), ";LANGID=0x0409;COUNTRY=0", 64), "NotModelled.CreateLocale");
-        Refused(Method(eng, "CreateDatabase", TempPath("m6.accdb"), DbLangGeneral, 32), "NotModelled.CreateOption");
         Refused(Method(eng, "CreateDatabase", TempPath("m6b.mdb"), DbLangGeneral, 66), "NotModelled.CreateOption"); // dbVersion40 | dbEncrypt
         // Non-VT_I4 spellings of option 64 are not recorded for Jet 4 MDB.
         Refused(Method(eng, "CreateDatabase", TempPath("m7a.mdb"), DbLangGeneral, (short)64), "NotModelled.CreateDatabaseArgumentType");
@@ -486,5 +485,17 @@ public sealed unsafe class DaoCreateDatabaseTests : IDisposable
         Assert.Empty(report.Problems);
         Assert.Equal(expectedFormat, report.Profile!.Format);
         Assert.Equal((ushort)expectedCollatingOrder, report.Header!.SortOrder.Identifier);
+    }
+
+    [Fact]
+    public void CreateDatabase_version30_option_32_fails_3170_without_creating_file()
+    {
+        // evidence/r-cat-1/create-mdb-version30 (#4) and evidence/r-sort-3/create-version-32 (#4, #8[0].0):
+        // CreateDatabase(..., dbVersion30 = 32) fails DAO 3170 (0x800A0C62, source "DAO.Workspace") and creates no file.
+        DBEngineObject eng = Engine();
+        string targetPath = TempPath("version30.mdb");
+        CallResult result = Method(eng, "CreateDatabase", targetPath, DbLangGeneral, 32);
+        Fails(result, 3170, "DAO.Workspace", "Could not find installable ISAM.");
+        Assert.False(File.Exists(targetPath));
     }
 }

@@ -318,21 +318,19 @@ public sealed unsafe class Wave35ComDaoAdoParityTests : IDisposable
         Assert.Equal("Caf\u00e9", TextValue(Ok(Get(cafe, "Name"))));
         Ok(Method(dbNames, "Close"));
 
-        // 2. r-cat-1b/qd-sql-change-type-tracking #45: parameterless Crosstab after QueryDef.SQL put reports Parameters.Count == 0
-        // (while QueryDef.Fields on Crosstab and unresolved/parameterized Crosstab Parameters stay refused).
+        // 2. r-cat-1b/qd-sql-change-type-tracking #45, #50 and r-sql-13b/pivot-parameter-positions #142:
+        // Crosstab after QueryDef.SQL put reports Parameters.Count == 0 and exposes QueryDef.Fields;
+        // unresolved field in Crosstab fails Parameters.Count with DAO 3070 (does not infer implicit parameters).
         DatabaseObject dbQd = OpenDao(Cat1bIndexAccdb, readOnly: false);
         DispatchObject qd = Recover<DispatchObject>(Ok(Method(dbQd, "CreateQueryDef", "QRet", "SELECT ID FROM T;")));
         Ok(Put(qd, "SQL", "TRANSFORM Sum(B) AS SB SELECT A FROM T GROUP BY A PIVOT ID;"));
         DispatchObject qdParams = Recover<DispatchObject>(Ok(Get(qd, "Parameters")));
         Assert.Equal((short)0, Int16Value(Ok(Get(qdParams, "Count"))));
-        CallResult xtabFields = Get(qd, "Fields");
-        Assert.NotNull(xtabFields.Failure);
-        Assert.Equal(FailureKind.NotImplemented, xtabFields.Failure!.Kind);
+        DispatchObject xtabFields = Recover<DispatchObject>(Ok(Get(qd, "Fields")));
+        Assert.Equal((short)5, Int16Value(Ok(Get(xtabFields, "Count"))));
 
         Ok(Put(qd, "SQL", "TRANSFORM Sum(MissingCol) AS SM SELECT A FROM T GROUP BY A PIVOT ID;"));
-        CallResult badXtabParams = Get(qdParams, "Count");
-        Assert.NotNull(badXtabParams.Failure);
-        Assert.Equal(FailureKind.NotImplemented, badXtabParams.Failure!.Kind);
+        AssertDaoError(Get(qdParams, "Count"), 3070, "DAO.Parameters", errorInfo: false);
         Ok(Method(dbQd, "Close"));
     }
 

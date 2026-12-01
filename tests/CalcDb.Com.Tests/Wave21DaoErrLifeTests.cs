@@ -356,7 +356,7 @@ public sealed unsafe class Wave21DaoErrLifeTests : IDisposable
     [Fact]
     public void Query_sources_AbsolutePosition_and_PercentPosition_across_dynaset_and_snapshot()
     {
-        // Replays r-fix-cursor-dao/pos-query-sources-rw across DISTINCT, GROUP BY, TOP, UNION, LEFT JOIN (TRANSFORM stays NotImplemented).
+        // Replays r-fix-cursor-dao/pos-query-sources-rw and r-def-cursor-dao/pos-query-crosstab across DISTINCT, GROUP BY, TOP, UNION, LEFT JOIN, TRANSFORM.
         DatabaseObject db = Open(DefCursorMainAccdb, readOnly: false);
         (string Sql, int ExpectedLastOrdinal, float ExpectedLastPercent)[] shapes =
         [
@@ -365,6 +365,7 @@ public sealed unsafe class Wave21DaoErrLifeTests : IDisposable
             ("SELECT TOP 3 ID, N FROM T ORDER BY N DESC, ID", 2, 100f * 2f / 3f),
             ("SELECT ID, N FROM T WHERE ID <= 3 UNION SELECT ID + 10, N FROM T WHERE ID > 6", 4, 80f),
             ("SELECT PA.ID AS PAID, CH.ID AS CHID FROM PA LEFT JOIN CH ON PA.ID = CH.PID ORDER BY PA.ID, CH.ID", 3, 75f),
+            ("TRANSFORM Count(ID) AS Cn SELECT S FROM T GROUP BY S PIVOT Fl", 7, 87.5f),
         ];
 
         foreach ((string sql, int lastOrd, float lastPct) in shapes)
@@ -388,10 +389,6 @@ public sealed unsafe class Wave21DaoErrLifeTests : IDisposable
                 Ok(Method(rs, "Close"));
             }
         }
-
-        CallResult xtab = Method(db, "OpenRecordset", "TRANSFORM Count(ID) AS Cn SELECT S FROM T GROUP BY S PIVOT Fl", 2);
-        Assert.NotNull(xtab.Failure);
-        Assert.Equal(FailureKind.NotImplemented, xtab.Failure!.Kind);
 
         // Unrecorded query shapes refuse by name on AbsolutePosition/PercentPosition (including at EOF) instead of returning -1/3021.
         SelectRecordsetObject ij = Recover<SelectRecordsetObject>(Ok(Method(

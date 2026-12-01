@@ -85,7 +85,7 @@ public sealed unsafe class Wave24ComDaoAdoBehTests : IDisposable
         // Replays:
         // - r-def-cursor-dao/prov-aggregate-groupby (#6, #17, #21, #22, #30, #41, #45, #46)
         // - r-def-cursor-dao/prov-distinct-distinctrow-plain (#6, #17, #21, #22, #30, #41, #45, #46, #54, #65, #69, #70)
-        // - r-def-cursor-dao/prov-union-crosstab (#6, #17, #21, #22; #30 TRANSFORM stays unowned Open)
+        // - r-def-cursor-dao/prov-union-crosstab (#6, #17, #21, #22, #30..#46)
         // - r-fix-cursor-dao/prov-sources-errors-per-call (#7..#178)
         DatabaseObject db = OpenDao(DefCursorMainAccdb, readOnly: false);
 
@@ -142,9 +142,15 @@ public sealed unsafe class Wave24ComDaoAdoBehTests : IDisposable
         AssertNotModelled(Method(roRs, "Requery"), "NotModelled.QueryRecordsetRequery");
         Ok(Method(roRs, "Close"));
 
-        // TRANSFORM crosstab (prov-union-crosstab #30, prov-sources-errors-per-call #187) stays refused in unowned CalcDb.Sql.
-        CallResult xtabOpen = Method(db, "OpenRecordset", "TRANSFORM Count(ID) AS Cn SELECT S FROM T GROUP BY S PIVOT Fl", 2);
-        Assert.NotNull(xtabOpen.Failure);
+        // r-def-cursor-dao/prov-union-crosstab (#30..#46): TRANSFORM crosstab dynaset is read-only (Updatable=False, Edit/Put=3027, Update/CancelUpdate=3020, Requery=3251).
+        SelectRecordsetObject xtabRs = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset", "TRANSFORM Count(ID) AS Cn SELECT S FROM T GROUP BY S PIVOT Fl", 2)));
+        Assert.False(BoolValue(Ok(Get(xtabRs, "Updatable"))));
+        AssertDaoError(Method(xtabRs, "Edit"), 3027, "DAO.Recordset", errorInfo: false);
+        AssertDaoError(PutField(xtabRs, "S", "changed"), 3027, "DAO.Field", errorInfo: true);
+        AssertDaoError(Method(xtabRs, "Update"), 3020, "DAO.Recordset", errorInfo: false);
+        AssertDaoError(Method(xtabRs, "CancelUpdate"), 3020, "DAO.Recordset", errorInfo: false);
+        AssertDaoError(Method(xtabRs, "Requery"), 3251, "DAO.Recordset", errorInfo: false);
+        Ok(Method(xtabRs, "Close"));
     }
 
     [Fact]
@@ -243,7 +249,12 @@ public sealed unsafe class Wave24ComDaoAdoBehTests : IDisposable
         AssertQueryField(FieldObj(qUnion3, "A"), "A", expectedType: 10, expectedSize: 255, expectedSourceTable: "", expectedSourceField: "");
 
         QueryDefObject qXtab = ItemRecover<QueryDefObject>(qds, "QCrosstab");
-        Assert.NotNull(Get(qXtab, "Fields").Failure);
+        AssertQueryField(FieldObj(qXtab, "A"), "A", expectedType: 10, expectedSize: 20, expectedSourceTable: "T", expectedSourceField: "A");
+        for (int p = 1; p <= 4; p++)
+        {
+            string name = p.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            AssertQueryField(FieldObj(qXtab, name), name, expectedType: 7, expectedSize: 8, expectedSourceTable: "", expectedSourceField: "");
+        }
     }
 
     [Fact]
