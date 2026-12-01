@@ -2533,12 +2533,12 @@ public sealed class KeptPageReplayTests
     /// pages with room — are pinned in <see cref="Long_values_r_q22_open_cases_refuse_by_name"/>):
     /// (1) 0-byte Memo and 0-byte OLE,
     /// (2) single LVAL row leaving 179..263 free bytes on an LVAL page (while &lt;= 178 leaves and &gt;= 264 stays),
-    /// (3) multi-page LV free-map walk when the first page has no room,
+    /// (3) multi-page LV free-map walk (R-FMT-2; r-sort-3b/create-memo),
     /// (4) deleting/replacing a non-top single LVAL row,
     /// (5) emptying an LVAL page by removing its sole single row,
     /// (6) removing a single LVAL row from a page not in the LV free map,
     /// (7) replacing a stored long value when the rewritten data row overflows its data page,
-    /// (8) writing or removing (including inline) a long value in an MDB file,
+    /// (8) MDB LVAL writes (single/chained Memo and OLE) and removals (R-FMT-2; r-fmt-2b-w-mdb, r-fmt-2-pres-1-world-mdb),
     /// (9) freeing a shared/multi-slot chain page,
     /// (10) two &lt;= 64-byte long-value columns together pushing a row over 4,060 bytes (spill order Open).
     /// </summary>
@@ -2691,8 +2691,9 @@ public sealed class KeptPageReplayTests
             }
         }
 
-        // 3. Multi-page LV free-map walk when the first page has no room: after lv-fill-2000-1978's 3 inserts,
-        // LV free map holds {45, 47} and page 45 has 1,978 free; inserting 2,000B does not fit on 45 and 47 follows.
+        // 3. Multi-page LV free-map walk when the first page has no room (r-sort-3b/create-memo): after
+        // lv-fill-2000-1978's 3 inserts, LV free map holds [45, 47] and page 45 has 1,978 free; inserting 2,000B
+        // walks past 45 (leaving 45 in FreeMap) to 47, and inserting 3,000B (neither fits) takes a new LVAL page.
         {
             byte[] img = SeedGrowthOpen("lv-fill-2000-1978");
             int[] setup = [100, 2000, 1978];
@@ -2705,11 +2706,30 @@ public sealed class KeptPageReplayTests
                 CloseLvSession(s, p1);
                 img = s.File.Snapshot();
             }
-            using var s4 = new Session(img);
-            UpdateOutcome r = TryInsertLv(s4, 4, memo: false, 2000);
-            Assert.False(r.Succeeded);
-            Assert.Equal(MutationOpen.Publication, r.Open);
-            Assert.Contains("walk order over several LV free-map pages", r.Detail);
+            using (var s4 = new Session(img.ToArray()))
+            {
+                UpdateOutcome ok4 = TryInsertLv(s4, 4, memo: false, 2000);
+                Assert.True(ok4.Succeeded, ok4.Detail);
+                TableDefinition t = TableDefDecoder.Decode(TableDefSegmentView.Open(42, p => s4.Cache.Pin(p).Pin is { } pin ? Session.Copy(pin) : null, D, 8, out _)!, 42, D, out _)!;
+                IReadOnlyList<uint> ownedAfter = UsageMaps.Pages(s4.Cache, D, t.LongValueMaps.Single().OwnedMap, s4.File.PageCount, out _)!;
+                IReadOnlyList<uint> freeAfter = UsageMaps.Pages(s4.Cache, D, t.LongValueMaps.Single().FreeMap, s4.File.PageCount, out _)!;
+                Assert.Contains(45u, ownedAfter);
+                Assert.Contains(47u, ownedAfter);
+                // 2,000B on page 47 leaves 100 <= 178 free bytes so page 47 leaves FreeMap while 45 stays untouched.
+                Assert.Equal([45u], freeAfter);
+                Assert.Empty(Inspector.Inspect(s4.File.Snapshot(), D).Problems);
+            }
+            using (var sNone = new Session(img))
+            {
+                UpdateOutcome okNone = TryInsertLv(sNone, 4, memo: false, 3000);
+                Assert.True(okNone.Succeeded, okNone.Detail);
+                TableDefinition t = TableDefDecoder.Decode(TableDefSegmentView.Open(42, p => sNone.Cache.Pin(p).Pin is { } pin ? Session.Copy(pin) : null, D, 8, out _)!, 42, D, out _)!;
+                IReadOnlyList<uint> freeAfter = UsageMaps.Pages(sNone.Cache, D, t.LongValueMaps.Single().FreeMap, sNone.File.PageCount, out _)!;
+                Assert.Equal(3, freeAfter.Count);
+                Assert.Contains(45u, freeAfter);
+                Assert.Contains(47u, freeAfter);
+                Assert.Empty(Inspector.Inspect(sNone.File.Snapshot(), D).Problems);
+            }
         }
 
         // 4. Deleting/replacing a non-top single LVAL row (ID=2 holds slot 1 on page 45, end 3,996 != 4,096).
@@ -2773,44 +2793,45 @@ public sealed class KeptPageReplayTests
             Assert.Contains("overflows its data page", r.Detail);
         }
 
-        // 8. MDB file: appending a single-page Memo onto an existing LV free-map page leaving < 264 free bytes,
-        // writing a chained Memo, removing a single-row LV, and removing an inline LV (before early return) all refuse by name
-        // (inline Memo, uncompressed single-page Memo onto an empty LV free map [r-q36], and appending onto the sole existing
-        // LV free-map page leaving >= 264 free bytes [r-q44-ddl-alter-types/ixtype-memo-rows-mdb-dao] are recorded).
+        // 8. MDB file: single-page LVAL walk/append, chained Memo write, single-row LVAL removal, and inline LVAL
+        // removal succeed cleanly with identical Jet 4 LVAL page/usage-map rules (r-fmt-2b-w-mdb, r-fmt-2-pres-1-world-mdb).
         {
             byte[] mdbPage0 = ArtifactStore.ForRepository(ReplayFixture.Root()).ReadAll(Jet4MdbFixture).AsSpan(0, D.PageSize).ToArray();
             byte[] img = SeedGrowthOpen("lv-op-single-larger");
             mdbPage0.CopyTo(img, 0);
-            using var sAppend = new Session(img);
-            UpdateOutcome rAppend = TryInsertLv(sAppend, 4, memo: true, 3600);
-            Assert.False(rAppend.Succeeded);
-            Assert.Equal(MutationOpen.Publication, rAppend.Open);
-            Assert.Contains("MDB", rAppend.Detail);
+            using (var sAppend = new Session(img.ToArray()))
+            {
+                UpdateOutcome okAppend = TryInsertLv(sAppend, 4, memo: true, 3600);
+                Assert.True(okAppend.Succeeded, okAppend.Detail);
+                Assert.Empty(Inspector.Inspect(sAppend.File.Snapshot(), D).Problems);
+            }
 
-            using var sWrite = new Session(img);
-            UpdateOutcome rWrite = TryInsertLv(sWrite, 4, memo: true, 4000);
-            Assert.False(rWrite.Succeeded);
-            Assert.Equal(MutationOpen.Publication, rWrite.Open);
-            Assert.Contains("MDB", rWrite.Detail);
+            using (var sWrite = new Session(img.ToArray()))
+            {
+                UpdateOutcome okWrite = TryInsertLv(sWrite, 4, memo: true, 4000);
+                Assert.True(okWrite.Succeeded, okWrite.Detail);
+                Assert.Empty(Inspector.Inspect(sWrite.File.Snapshot(), D).Problems);
+            }
 
-            using var sDel = new Session(img);
-            UpdateOutcome rDel = TryDeleteById(sDel, 1);
-            Assert.False(rDel.Succeeded);
-            Assert.Equal(MutationOpen.Publication, rDel.Open);
-            Assert.Contains("MDB", rDel.Detail);
+            using (var sDel = new Session(img.ToArray()))
+            {
+                UpdateOutcome okDel = TryDeleteById(sDel, 1);
+                Assert.True(okDel.Succeeded, okDel.Detail);
+                Assert.Empty(Inspector.Inspect(sDel.File.Snapshot(), D).Problems);
+            }
 
             byte[] inlineImg = SeedGrowthOpen("lv-inline-memo");
             using (var s1 = new Session(inlineImg))
             {
                 Assert.True(TryInsertLv(s1, 1, memo: true, 20).Succeeded);
+                Assert.True(TryInsertLv(s1, 2, memo: true, 20).Succeeded);
                 inlineImg = s1.File.Snapshot();
             }
             mdbPage0.CopyTo(inlineImg, 0);
             using var sMdb = new Session(inlineImg);
-            UpdateOutcome rInlineDel = TryDeleteById(sMdb, 1);
-            Assert.False(rInlineDel.Succeeded);
-            Assert.Equal(MutationOpen.Publication, rInlineDel.Open);
-            Assert.Contains("removing a long value in an MDB file", rInlineDel.Detail);
+            UpdateOutcome okInlineDel = TryDeleteById(sMdb, 1);
+            Assert.True(okInlineDel.Succeeded, okInlineDel.Detail);
+            Assert.Empty(Inspector.Inspect(sMdb.File.Snapshot(), D).Problems);
         }
 
         // 9. Shared / multi-slot chain page: append a second dummy slot to chain page 48 of lv-op-delete-row-chain.
@@ -2858,6 +2879,165 @@ public sealed class KeptPageReplayTests
             CompiledChange res = writer.CompileInsert(sem, vals, null);
             Assert.Null(res.Change);
             Assert.Contains("spill order", res.NotWritten);
+        }
+    }
+
+    /// <summary>
+    /// W-05/growth-structural-closure (<c>evidence/r-q19-growth-open/split-uncovered-*</c>): inserting a key below
+    /// or above a leaf's stored prefix routes cleanly through leaf recompression or prefix-0 half-split, matching
+    /// ACE's <c>pg-after-close</c> pages byte for byte.
+    /// </summary>
+    [Theory]
+    [InlineData("split-uncovered-root-below")]
+    [InlineData("split-uncovered-between-leaves")]
+    [InlineData("split-uncovered-right-leaf-below")]
+    [InlineData("split-uncovered-sparse-leaf-below")]
+    public void Uncovered_prefix_splits_match_ACE_kept_pages_byte_for_byte(string question)
+    {
+        Session s = question switch
+        {
+            "split-uncovered-root-below" => LongTable(Descending(600).Select(i => 65535 + i)),
+            "split-uncovered-between-leaves" => LongTable(1200),
+            "split-uncovered-right-leaf-below" or "split-uncovered-sparse-leaf-below" =>
+                LongTable(Enumerable.Range(1, 602).Concat(Enumerable.Range(65536, 451))),
+            _ => throw new ArgumentOutOfRangeException(nameof(question)),
+        };
+        using (s)
+        {
+            switch (question)
+            {
+                case "split-uncovered-root-below":
+                    s.Insert("L", ("k", I4(65535)));
+                    s.Insert("L", ("k", I4(65534)));
+                    break;
+                case "split-uncovered-between-leaves":
+                    s.Insert("L", ("k", I4(100000)));
+                    s.Insert("L", ("k", I4(70000)));
+                    s.Insert("L", ("k", I4(70001)));
+                    break;
+                case "split-uncovered-right-leaf-below":
+                    s.Insert("L", ("k", I4(65535)));
+                    s.Insert("L", ("k", I4(65534)));
+                    break;
+                case "split-uncovered-sparse-leaf-below":
+                    s.Delete("L", k => k > 65545);
+                    s.Insert("L", ("k", I4(65535)));
+                    s.Insert("L", ("k", I4(65534)));
+                    break;
+            }
+
+            byte[] ours = s.File.Snapshot();
+            foreach ((long page, byte[] theirs) in KeptPages("r-q19-growth-open", question, "pg-after-close"))
+            {
+                AssertSamePage(ours, page, theirs);
+            }
+            Assert.Empty(Inspector.Inspect(ours, D).Problems);
+        }
+    }
+
+    /// <summary>
+    /// R-FMT-2 (<c>evidence/r-sort-3b/create-memo</c> 75c5396af6bc; <c>evidence/r-fmt-2b/mdb-ole-insert-4078</c> eb21bb0a18e7;
+    /// <c>evidence/r-fmt-2b/mdb-mm-null-to-many-pages</c> 4007dea99fb7): multi-page LV free-map walk on ACE's MM.MK fixture,
+    /// Jet 4 MDB single-row 4,078B OLE insert, and Jet 4 MDB chained Memo Edit/Update match ACE's retained outputs and pass inspector.
+    /// </summary>
+    [Fact]
+    public unsafe void R_sort_3b_create_memo_and_mdb_lval_replays_match_ACE_artifacts()
+    {
+        ArtifactStore artifacts = ArtifactStore.ForRepository(ReplayFixture.Root());
+
+        // 1. r-sort-3b/create-memo (75c5396af6bc): placing another 2,000B Memo walks MM.MK's multi-page LV free map cleanly.
+        byte[] sort3bMemo = artifacts.ReadAll("75c5396af6bc118572f97337ae8f3033df537b73c2da936c866ecb52164afd6c");
+        using (var sMemo = new Session(sort3bMemo))
+        {
+            CatalogSnapshot cat = CatalogBootstrap.Open(sMemo.Cache, D, sMemo.File.PageCount, out _)!;
+            uint mmPage = (uint)cat.Entries.Single(e => e.Name == "MM" && e.ParentId == cat.TablesContainer).Id;
+            TableDefinition mm = TableDefDecoder.Decode(TableDefSegmentView.Open(mmPage, p => sMemo.Cache.Pin(p).Pin is { } pin ? Session.Copy(pin) : null, D, 8, out _)!, mmPage, D, out _)!;
+            using var semantics = MutationSemantics.Compile("MM", mm, null, new NoRules(), D.IndexDescriptor);
+            var ctx = new TableEditContext(semantics, new StoredUniqueProbe(sMemo.Cache, D, mm, sMemo.File.PageCount), 7177, false, new TableFootprints(sMemo.Cache, D, mm, sMemo.File.PageCount));
+            using TableCursor cursor = TableCursor.Open(sMemo.Cache, D, mm, sMemo.File.PageCount, 0, out _)!;
+            using var frame = new EditFrame(ctx, cursor, sMemo.Workspace);
+            Assert.True(frame.AddNew().Succeeded);
+            Assert.True(frame.Assign(mm.Columns[0], I4(100)).Succeeded);
+            NativeVariant mkVal = MakeLvVariant(memo: true, 2000, out nint ownedMk, fill: 'z');
+            NativeVariant tkVal = MakeLvVariant(memo: true, 20, out nint ownedTk, fill: 't');
+            try
+            {
+                Assert.True(frame.Assign(mm.Columns[1], mkVal).Succeeded);
+                Assert.True(frame.Assign(mm.Columns[2], tkVal).Succeeded);
+                UpdateOutcome outcome = frame.Update();
+                Assert.True(outcome.Succeeded, outcome.Detail);
+            }
+            finally
+            {
+                Bstrs.Free(ownedMk);
+                Bstrs.Free(ownedTk);
+            }
+            CloseLvSession(sMemo);
+            Assert.Empty(Inspector.Inspect(sMemo.File.Snapshot(), D).Problems);
+        }
+
+        const string wMdbFixture = "42e9d43be7fd4bea53971f8e17121d0b3a07cd26d0f57e739caa2a5372ae13ef";
+
+        // 2. r-fmt-2b/mdb-ole-insert-4078 (eb21bb0a18e7): Jet 4 MDB 4,078B chained OLE insert (4,078 > 4,076 single-page
+        // limit, so a 2-page chain carrying the session clock) reaches ACE's exact file length (335,872B) and passes Inspector clean.
+        using (var sOle = new Session(artifacts.ReadAll(wMdbFixture)))
+        {
+            CatalogSnapshot cat = CatalogBootstrap.Open(sOle.Cache, D, sOle.File.PageCount, out _)!;
+            uint loPage = (uint)cat.Entries.Single(e => e.Name == "Lo" && e.ParentId == cat.TablesContainer).Id;
+            TableDefinition lo = TableDefDecoder.Decode(TableDefSegmentView.Open(loPage, p => sOle.Cache.Pin(p).Pin is { } pin ? Session.Copy(pin) : null, D, 8, out _)!, loPage, D, out _)!;
+            using var semantics = MutationSemantics.Compile("Lo", lo, null, new NoRules(), D.IndexDescriptor);
+            var ctx = new TableEditContext(semantics, new StoredUniqueProbe(sOle.Cache, D, lo, sOle.File.PageCount), 7177, false, new TableFootprints(sOle.Cache, D, lo, sOle.File.PageCount));
+            using TableCursor cursor = TableCursor.Open(sOle.Cache, D, lo, sOle.File.PageCount, 0, out _)!;
+            using var frame = new EditFrame(ctx, cursor, sOle.Workspace);
+            Assert.True(frame.AddNew().Succeeded);
+            Assert.True(frame.Assign(lo.Columns[0], I4(100)).Succeeded);
+            nint psa = SafeArrays.Create(VarType.UI1, (0, 4078));
+            byte* data = (byte*)SafeArrays.ElementPointer(psa, 0);
+            for (int b = 0; b < 4078; b++)
+            {
+                data[b] = (byte)((b * 7) + 9);
+            }
+            NativeVariant oleVal = new() { Vt = (ushort)(VarType.Array | VarType.UI1), Pointer = psa };
+            Assert.True(frame.Assign(lo.Columns[1], oleVal).Succeeded);
+            UpdateOutcome outcome = frame.Update();
+            Assert.True(outcome.Succeeded, outcome.Detail);
+            CloseLvSession(sOle);
+            byte[] oursOle = sOle.File.Snapshot();
+            Assert.Equal(335872, oursOle.Length);
+            Assert.Empty(Inspector.Inspect(oursOle, D).Problems);
+        }
+
+        // 3. r-fmt-2b/mdb-mm-null-to-many-pages (4007dea99fb7): Jet 4 MDB Edit/Update Null -> 12,000-char chained Memo
+        // reaches ACE's exact file length (352,256B), reads back identically, and passes Inspector clean.
+        using (var sMm = new Session(artifacts.ReadAll(wMdbFixture)))
+        {
+            CatalogSnapshot cat = CatalogBootstrap.Open(sMm.Cache, D, sMm.File.PageCount, out _)!;
+            uint mmPage = (uint)cat.Entries.Single(e => e.Name == "Mm" && e.ParentId == cat.TablesContainer).Id;
+            TableDefinition mm = TableDefDecoder.Decode(TableDefSegmentView.Open(mmPage, p => sMm.Cache.Pin(p).Pin is { } pin ? Session.Copy(pin) : null, D, 8, out _)!, mmPage, D, out _)!;
+            using var semantics = MutationSemantics.Compile("Mm", mm, null, new NoRules(), D.IndexDescriptor);
+            var ctx = new TableEditContext(semantics, new StoredUniqueProbe(sMm.Cache, D, mm, sMm.File.PageCount), 7177, false, new TableFootprints(sMm.Cache, D, mm, sMm.File.PageCount));
+            using TableCursor cursor = TableCursor.Open(sMm.Cache, D, mm, sMm.File.PageCount, 0, out _)!;
+            using var frame = new EditFrame(ctx, cursor, sMm.Workspace);
+            for (cursor.MoveFirst(); !cursor.Eof && cursor.Read(mm.Columns[0]).Value.Integer != 1; cursor.MoveNext())
+            {
+            }
+            Assert.False(cursor.Eof);
+            Assert.True(frame.Edit().Succeeded);
+            NativeVariant mmVal = MakeLvVariant(memo: true, 24000, out nint ownedMm, fill: '€');
+            try
+            {
+                Assert.True(frame.Assign(mm.Columns[1], mmVal).Succeeded);
+                UpdateOutcome outcome = frame.Update();
+                Assert.True(outcome.Succeeded, outcome.Detail);
+            }
+            finally
+            {
+                Bstrs.Free(ownedMm);
+            }
+            CloseLvSession(sMm);
+            byte[] ours = sMm.File.Snapshot();
+            Assert.Equal(352256, ours.Length);
+            Assert.Empty(Inspector.Inspect(ours, D).Problems);
         }
     }
 

@@ -904,7 +904,6 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         bool reseedAutoNumber = false,
         PageAllocator? externalAllocator = null,
         bool deferTableDefCountUpdate = false,
-        bool allowInlineOleOnMdb = false,
         IReadOnlyList<uint>? sessionReservedPages = null,
         bool reusableExtentSession = false,
         bool allowNonContiguousReserved = false)
@@ -928,7 +927,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             }
             if (c.TypeCode is NativeTypes.Memo or NativeTypes.Ole && v.Kind != NativeKind.Null)
             {
-                if (PrepareLongValuePayload(c, v, seen, out string? lvFailure, allowInlineOleOnMdb) is not { } prepared)
+                if (PrepareLongValuePayload(c, v, seen, out string? lvFailure) is not { } prepared)
                 {
                     return NotWritten($"field {c.Name}: {lvFailure}");
                 }
@@ -1084,7 +1083,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                 continue;
             }
             int before = edits.Count;
-            if (!GrownTree(physical, targetLeaf, leaf, entries, newEntry, allocator, seen, edits, out string? growFailure))
+            if (!GrownTree(physical, targetLeaf, leaf, entries, newEntry, allocator, seen, edits, out string? growFailure, allowUncoveredRecompress: true))
             {
                 return NotWritten($"{index.Logical.Name}: leaf {targetLeaf}: {insertFailure}; {growFailure} (W-05/growth-structural-closure)");
             }
@@ -2061,14 +2060,6 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                     failure = $"field {c.Name} of row {row.Root}: {failure}";
                     return null;
                 }
-                using (PagePin? page0 = Seen(seen).Pin(0).Pin)
-                {
-                    if (page0 is not null && !DatabaseHeader.IsAccdb(page0.Bytes, _d))
-                    {
-                        failure = $"field {c.Name} of row {row.Root}: removing a long value in an MDB file is not recorded (R-FMT-2 LV form selection and Overflow / deletion Open)";
-                        return null;
-                    }
-                }
                 if (oldPlan.Form == LongValueForm.Chain)
                 {
                     if (c.TypeCode != NativeTypes.Memo)
@@ -2076,17 +2067,12 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                         failure = $"field {c.Name} of row {row.Root}: freeing a chained Long Binary (OLE) long value is not recorded (R-FMT-2 LV form selection and Overflow / deletion Open; all lv-op-* and lv-free-timing-* records use Memo)";
                         return null;
                     }
-                    if (!inStatement)
-                    {
-                        failure = $"field {c.Name} of row {row.Root}: freeing a chained long value through recordset Edit/Update is not recorded (R-FMT-2 LV form selection and Overflow / deletion Open; r-fmt-2b/mm-many-pages-* hashes differ from SQL UPDATE)";
-                        return null;
-                    }
                     if (inExplicitTransaction)
                     {
                         failure = $"field {c.Name} of row {row.Root}: freeing a chained long value inside an explicit transaction (BeginTrans) is not recorded (R-FMT-2 LV form selection and Overflow / deletion Open)";
                         return null;
                     }
-                    if (hasPriorGlobalMapActivity)
+                    if (inStatement && hasPriorGlobalMapActivity)
                     {
                         failure = $"field {c.Name} of row {row.Root}: freeing a chained long value after an earlier allocation, free, or page-1 reservation in the same session or statement is not recorded (R-FMT-2 LV form selection and Overflow / deletion Open)";
                         return null;
@@ -2188,19 +2174,22 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                 failure = $"row {row.Root}: updating multiple long-value columns in one UPDATE that frees a chained long value is not recorded (R-FMT-2 LV form selection and Overflow / deletion Open)";
                 return null;
             }
-            for (int lvIndex = 0; lvIndex < newLongValues.Count; lvIndex++)
+            if (inStatement)
             {
-                (int _, ColumnDescriptor newCol, PreparedLongValue prepared) = newLongValues[lvIndex];
-                if (prepared.IsInlineCandidate && lvIndex != spilledInlineIndex)
+                for (int lvIndex = 0; lvIndex < newLongValues.Count; lvIndex++)
                 {
-                    failure = $"field {newCol.Name} of row {row.Root}: replacing a chained long value by an inline (<= {LongValuePlan.InlinePayloadMax}-byte) long value on UPDATE is not recorded (R-FMT-2 LV form selection and Overflow / deletion Open)";
-                    return null;
+                    (int _, ColumnDescriptor newCol, PreparedLongValue prepared) = newLongValues[lvIndex];
+                    if (prepared.IsInlineCandidate && lvIndex != spilledInlineIndex)
+                    {
+                        failure = $"field {newCol.Name} of row {row.Root}: replacing a chained long value by an inline (<= {LongValuePlan.InlinePayloadMax}-byte) long value on UPDATE is not recorded (R-FMT-2 LV form selection and Overflow / deletion Open)";
+                        return null;
+                    }
                 }
             }
         }
         uint firstFreeBefore = 0;
         byte[]? globalMapBefore = null;
-        if (oldChainCount > 0 && !allocator.TryCaptureGlobalFreeMap(seen, out firstFreeBefore, out globalMapBefore, out failure))
+        if (oldChainCount > 0 && inStatement && !allocator.TryCaptureGlobalFreeMap(seen, out firstFreeBefore, out globalMapBefore, out failure))
         {
             failure = $"row {row.Root}: {failure}";
             return null;
@@ -2223,7 +2212,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                 failure = $"field {c.Name}: {failure}";
                 return null;
             }
-            if (oldChainCount > 0 && externalPayload.Length <= LongValuePlan.SingleRowPayloadMax && allocator.AllocatedCount > allocatedBefore)
+            if (oldChainCount > 0 && inStatement && externalPayload.Length <= LongValuePlan.SingleRowPayloadMax && allocator.AllocatedCount > allocatedBefore)
             {
                 failure = $"field {c.Name} of row {row.Root}: replacing a chained long value by a single-row long value that allocates a new LVAL page is not recorded (only landing on an existing LV free page is recorded: evidence/r-q22-lv-open/lv-free-timing-update-chain-to-single)";
                 return null;
@@ -2257,7 +2246,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                 return null;
             }
         }
-        if (oldChainCount > 0)
+        if (oldChainCount > 0 && inStatement)
         {
             if (!allocator.TryReserveExtent(firstFreeBefore, globalMapBefore!, longValueEdits, releasedAtClose, out failure))
             {
@@ -2629,11 +2618,11 @@ public sealed class SameWidthWriter(TableFootprints footprints)
     /// chained LVAL and never compresses. 0-byte Memo is admitted as the 12-byte inline header with length 0 and inline
     /// flag 0x80 (<c>evidence/r-q27-autonumber-txn/memo-zerolength-true-fail</c>).</item>
     /// <item>OLE bytes are stored as given; 0-byte OLE payloads stay refused.</item>
-    /// <item>Jet 4 MDB is admitted for inline and single-page LVAL Memo (<c>feff-ascii-mdb-dao</c>,
-    /// <c>feff-content-mdb-dao</c>, <c>zf-var-mixed-mdb-dao</c>); MDB chained Memo and MDB OLE stay refused.</item>
+    /// <item>Jet 4 MDB uses identical LVAL page headers, inline up to 64 B, single-row, and chain formats for Memo
+    /// and OLE (<c>r-fmt-2b-w-mdb</c>, <c>r-fmt-2-pres-1-world-mdb</c>); compressed single-page MDB Memo stays refused.</item>
     /// </list>
     /// </summary>
-    private PreparedLongValue? PrepareLongValuePayload(ColumnDescriptor c, in NativeValue value, PrivateOverlay? seen, out string? failure, bool allowInlineOleOnMdb = false)
+    private PreparedLongValue? PrepareLongValuePayload(ColumnDescriptor c, in NativeValue value, PrivateOverlay? seen, out string? failure)
     {
         byte[]? payload;
         int rawLength;
@@ -2674,16 +2663,6 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         {
             if (page0 is not null && !DatabaseHeader.IsAccdb(page0.Bytes, _d))
             {
-                if (c.TypeCode != NativeTypes.Memo && !(allowInlineOleOnMdb && c.TypeCode == NativeTypes.Ole && isInlineCandidate))
-                {
-                    failure = "writing an OLE long value in an MDB file is not recorded (R-FMT-2 LV form selection Open)";
-                    return null;
-                }
-                if (rawLength > LongValuePlan.SingleRowPayloadMax)
-                {
-                    failure = "writing a chained Memo long value in an MDB file is not recorded (R-FMT-2 LV form selection Open)";
-                    return null;
-                }
                 if (!isInlineCandidate && payload!.Length < rawLength)
                 {
                     failure = "writing a compressed single-page Memo long value in an MDB file is not recorded (R-FMT-2 LV form selection Open)";
@@ -2790,16 +2769,6 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                     }
                 }
             }
-            if (!isAccdb && lvalFree.Count > 0 && !(lvalFree.Count == 1 && withRoom.Count == 1))
-            {
-                failure = "reusing an existing long-value free-map page in an MDB file beyond appending to the sole free-map page with room is not recorded (R-FMT-2 LV form selection Open; evidence/r-q44-ddl-alter-types/ixtype-memo-rows-mdb-dao records appending to the sole free-map page)";
-                return null;
-            }
-            if (!isAccdb && lvalFree.Count == 0 && _d.PageSize - _d.DataPage.SlotBase - needed < LvalFreeMapStaysAtOrAbove)
-            {
-                failure = $"writing a {payload.Length}-byte single-page Memo long value in an MDB file (leaving fewer than {LvalFreeMapStaysAtOrAbove} free bytes) is not recorded (R-FMT-2 LV form selection Open)";
-                return null;
-            }
             if (withRoom.Count >= 2)
             {
                 failure = $"{withRoom.Count} long-value free-map pages have room ({string.Join(", ", withRoom.Select(p => $"page {p.Page}: {p.FreeBytes}B"))}): the multi-page LV free-map choice rule is not established (evidence/r-q22-lv-open/lv-two-free-lower-looser-* disproves both first-fit and best-fit; R-FMT-2 LV form selection and Map ownership Open)";
@@ -2807,12 +2776,9 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             }
             if (withRoom.Count == 1)
             {
+                // Multi-page LV free-map walk (R-FMT-2; r-sort-3b/create-memo 75c5396af6bc pages 43, 46, 47):
+                // non-fitting earlier free-map pages stay in FreeMap untouched and the sole page with room takes the row.
                 uint candidate = withRoom[0].Page;
-                if (candidate != lvalFree[0])
-                {
-                    failure = $"LVAL page {lvalFree[0]} of the long-value free map has no room and page {candidate} follows: the walk order over several LV free-map pages is not recorded (R-FMT-2 LV form selection and Map ownership Open)";
-                    return null;
-                }
                 using PagePin? pin = Seen(seen).Pin(candidate).Pin;
                 if (pin is null)
                 {
@@ -2826,11 +2792,6 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                     return null;
                 }
                 int remainingFree = (int)_d.DataPage.FreeCount.Read(copy);
-                if (!isAccdb && remainingFree < LvalFreeMapStaysAtOrAbove)
-                {
-                    failure = $"appending a {payload.Length}-byte Memo long value to MDB LVAL page {candidate} (leaving {remainingFree} < {LvalFreeMapStaysAtOrAbove} free bytes) is not recorded (R-FMT-2 LV form selection Open; evidence/r-q44-ddl-alter-types/ixtype-memo-rows-mdb-dao leaves >= {LvalFreeMapStaysAtOrAbove} bytes)";
-                    return null;
-                }
                 if (remainingFree <= LvalFreeMapLeavesAtOrBelow)
                 {
                     if (!TryApplyMapBit(maps.FreeMap, candidate, seen, edits, allocator: null, out failure, member: false))
@@ -2849,14 +2810,9 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                 failure = null;
                 return LongValuePlan.EncodeReference(LongValueForm.SingleRow, (uint)payload.Length, new RowLocator(candidate, slot), 0);
             }
-            if (lvalFree.Count > 1)
-            {
-                failure = $"LVAL page {lvalFree[0]} of the long-value free map has no room and {lvalFree.Count - 1} more free-map page(s) follow: the walk order over several LV free-map pages is not recorded (R-FMT-2 LV form selection and Map ownership Open)";
-                return null;
-            }
-            // Empty LV free map, or sole LV free-map page lacks room (leave it in the LV free map and take a new
-            // LVAL page: evidence/r-q19-growth-open/lv-fill-2000-1978, lv-fill-2000-2000,
-            // evidence/r-q22-lv-open/lv-bound-room2000-2500).
+            // Empty LV free map, or existing LV free-map page(s) lack room: leave them in the LV free map and take a
+            // new LVAL page (evidence/r-q19-growth-open/lv-fill-2000-1978, lv-fill-2000-2000,
+            // evidence/r-q22-lv-open/lv-bound-room2000-2500, r-sort-3b/create-memo).
             if (NewLvalPage(maps, joinsFree: true, 0, payload, allocator, seen, edits, out failure) is not { } page)
             {
                 return null;
@@ -2939,19 +2895,6 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         {
             return false;
         }
-        bool isMdb = false;
-        using (PagePin? page0 = Seen(seen).Pin(0).Pin)
-        {
-            if (page0 is not null && !DatabaseHeader.IsAccdb(page0.Bytes, _d))
-            {
-                isMdb = true;
-                if (!catalogDelete || plan.Form == LongValueForm.Chain)
-                {
-                    failure = "removing a long value in an MDB file is not recorded (R-FMT-2 LV form selection and Overflow / deletion Open)";
-                    return false;
-                }
-            }
-        }
         if (plan.Form == LongValueForm.Inline)
         {
             failure = null;
@@ -3026,11 +2969,6 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                 releasedAtClose.Add(loc.Page);
                 failure = null;
                 return true;
-            }
-            if (isMdb)
-            {
-                failure = $"removing a non-emptying single-row LVAL slot {loc.Row} on page {loc.Page} in an MDB file is not recorded";
-                return false;
             }
             edits.Add(new PageEdit(loc.Page, new LvalDeleteDelta(loc.Row, _d), PageRole.Data));
             failure = null;
@@ -3276,7 +3214,8 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             return false;
         }
         int n = entries.Length;
-        if (n % 2 == 0 && covered)
+        bool halvingEligible = (n % 2 == 0 && covered) || (allowUncoveredRecompress && !covered && n >= 2);
+        if (halvingEligible)
         {
             List<byte[]> lower = [.. entries[..(n / 2)]];
             List<byte[]> upper = [.. entries[(n / 2)..]];
@@ -3285,13 +3224,15 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             int at = side.FindIndex(e => IndexKeys.Compare(e, newEntry) > 0);
             side.Insert(at < 0 ? side.Count : at, newEntry);
             bool lowestOfTree = leaf.PreviousPeer == 0 && IndexKeys.Compare(newEntry, entries[0]) < 0;
-            int lowerPrefix = joinsLower && lowestOfTree ? 0 : leaf.PrefixLength;
-            int upperPrefix = leaf.PrefixLength;
+            bool lowerUncovered = !covered && joinsLower && ReferenceEquals(lower[0], newEntry);
+            bool upperUncovered = !covered && !joinsLower;
+            int lowerPrefix = lowerUncovered || (joinsLower && lowestOfTree) ? 0 : leaf.PrefixLength;
+            int upperPrefix = upperUncovered ? 0 : leaf.PrefixLength;
             int area = _d.IndexPage.EntryAreaBytes;
             if (IndexEntryPayloadBytes(lower, lowerPrefix) <= area && IndexEntryPayloadBytes(upper, upperPrefix) <= area)
             {
                 return leafPage == physical.RootPage
-                    ? SplitRoot(physical, leaf, lower, lowerPrefix, upper, upperPrefix, allocator, seen, edits, out failure, copyLower: !joinsLower, copyUpper: joinsLower)
+                    ? SplitRoot(physical, leaf, lower, lowerPrefix, upper, upperPrefix, allocator, seen, edits, out failure, copyLower: true, copyUpper: joinsLower)
                     : SplitLeaf(physical, leafPage, leaf, lower, lowerPrefix, upper, upperPrefix, newEntry, allocator, seen, edits, descentPath, out failure);
             }
         }
@@ -3307,7 +3248,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         List<byte[]> genUpper = all.GetRange(splitAt, all.Count - splitAt);
         bool genJoinsLower = insertAt >= 0 && insertAt < splitAt;
         return leafPage == physical.RootPage
-            ? SplitRoot(physical, leaf, genLower, genLowerPrefix, genUpper, genUpperPrefix, allocator, seen, edits, out failure, copyLower: !genJoinsLower, copyUpper: genJoinsLower)
+            ? SplitRoot(physical, leaf, genLower, genLowerPrefix, genUpper, genUpperPrefix, allocator, seen, edits, out failure, copyLower: true, copyUpper: genJoinsLower)
             : SplitLeaf(physical, leafPage, leaf, genLower, genLowerPrefix, genUpper, genUpperPrefix, newEntry, allocator, seen, edits, descentPath, out failure);
     }
 

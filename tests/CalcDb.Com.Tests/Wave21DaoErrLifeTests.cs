@@ -92,7 +92,7 @@ public sealed unsafe class Wave21DaoErrLifeTests : IDisposable
             Ok(Method(rs, "Close"));
         }
 
-        // 2. r-str-ado-act/str-edit-requery call 37: unowned CalcDb.Isam NotModelled.Edit.Publication (chained LV free).
+        // 2. r-str-ado-act/str-edit-requery call 37: recordset Edit/Update freeing a chained LV now succeeds cleanly.
         {
             DatabaseObject db = Open(StrAccdb, readOnly: false);
             SelectRecordsetObject rs = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset", "SELECT ID, T, M FROM S ORDER BY ID", 2)));
@@ -106,11 +106,10 @@ public sealed unsafe class Wave21DaoErrLifeTests : IDisposable
             Ok(Method(rs, "Edit"));
             Ok(PutField(rs, "T", DBNull.Value));
             Ok(PutField(rs, "M", ""));
-            CallResult upd = Method(rs, "Update");
-            Assert.NotNull(upd.Failure);
-            Assert.Equal(FailureKind.NotModelled, upd.Failure!.Kind);
-            Assert.StartsWith("NotModelled.Edit.Publication:", upd.Failure.Description);
-            Ok(Method(rs, "CancelUpdate"));
+            Ok(Method(rs, "Update"));
+            Ok(Method(rs, "Requery"));
+            Ok(Method(rs, "FindFirst", "ID = 6"));
+            Assert.Equal("", TextValue(Ok(FieldValue(rs, "M"))));
             Ok(Method(rs, "Close"));
         }
 

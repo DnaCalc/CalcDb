@@ -582,18 +582,15 @@ public sealed class Wave22IsamEditIdxTests
     }
 
     /// <summary>
-    /// evidence/r-str-ado-act/str-edit-requery (#37 chained 6000-char LVAL free/update on recordset Edit/Update)
-    /// and evidence/r-q-wire/str-edit-requery-mdb (#18 chained Memo write in MDB): both stay cleanly refused
-    /// (<see cref="MutationOpen.Publication"/>) with zero byte changes to the underlying image.
+    /// R-FMT-2 (r-str-ado-act/str-edit-requery #37 chained LVAL update on recordset Edit/Update;
+    /// r-q-wire/str-edit-requery-mdb #18 chained Memo write in MDB): both succeed cleanly and pass Inspector.
     /// </summary>
     [Fact]
-    public void Chained_memo_edit_update_and_mdb_chained_memo_stay_cleanly_refused()
+    public void Chained_memo_edit_update_and_mdb_chained_memo_succeed_and_pass_inspector()
     {
-        // 1) ACCDB dynaset Edit/Update freeing or updating a chained Memo stays refused (no kept-page evidence).
+        // 1) ACCDB dynaset Edit/Update freeing or replacing a chained Memo succeeds cleanly.
         using (var wFixture = new ReplayFixture(WAccdb))
         {
-            byte[] before = wFixture.Image.Snapshot();
-            string beforeSha = Convert.ToHexStringLower(SHA256.HashData(before));
             (TableDefinition mmTable, TableEditContext mmCtx) = wFixture.Table("Mm")!.Value;
             ColumnDescriptor idCol = mmTable.Columns.Single(c => c.Name == "ID");
             ColumnDescriptor mCol = mmTable.Columns.Single(c => c.Name == "M");
@@ -606,17 +603,14 @@ public sealed class Wave22IsamEditIdxTests
             var frame = new EditFrame(mmCtx, dyn, ws);
             Assert.True(frame.Edit().Succeeded);
             WithBstr(new string('e', 6001), v => Assert.True(frame.Assign(mCol, v).Succeeded));
-            UpdateOutcome refused = frame.Update();
-            Assert.False(refused.Succeeded);
-            Assert.Equal(MutationOpen.Publication, refused.Open);
-            Assert.Equal(beforeSha, Convert.ToHexStringLower(SHA256.HashData(wFixture.Image.Snapshot())));
+            UpdateOutcome outcome = frame.Update();
+            Assert.True(outcome.Succeeded, outcome.Detail);
+            Assert.Empty(Inspector.Inspect(wFixture.Image.Snapshot(), D).Problems);
         }
 
-        // 2) MDB chained Memo write via Edit/AddNew stays cleanly refused (RowWriter: "chained Memo long value in an MDB file").
+        // 2) MDB chained Memo write via Edit/AddNew succeeds cleanly.
         using (var mdbFixture = new ReplayFixture(StrMdb))
         {
-            byte[] before = mdbFixture.Image.Snapshot();
-            string beforeSha = Convert.ToHexStringLower(SHA256.HashData(before));
             (TableDefinition sTable, TableEditContext sCtx) = mdbFixture.Table("S")!.Value;
             ColumnDescriptor idCol = sTable.Columns.Single(c => c.Name == "ID");
             ColumnDescriptor mCol = sTable.Columns.Single(c => c.Name == "M");
@@ -627,11 +621,9 @@ public sealed class Wave22IsamEditIdxTests
             Assert.True(frame.AddNew().Succeeded);
             Assert.True(frame.Assign(idCol, I4(999)).Succeeded);
             WithBstr(new string('e', 6001), v => Assert.True(frame.Assign(mCol, v).Succeeded));
-            UpdateOutcome refused = frame.Update();
-            Assert.False(refused.Succeeded);
-            Assert.Equal(MutationOpen.Publication, refused.Open);
-            Assert.Contains("MDB", refused.Detail, StringComparison.OrdinalIgnoreCase);
-            Assert.Equal(beforeSha, Convert.ToHexStringLower(SHA256.HashData(mdbFixture.Image.Snapshot())));
+            UpdateOutcome outcome = frame.Update();
+            Assert.True(outcome.Succeeded, outcome.Detail);
+            Assert.Empty(Inspector.Inspect(mdbFixture.Image.Snapshot(), D).Problems);
         }
     }
 

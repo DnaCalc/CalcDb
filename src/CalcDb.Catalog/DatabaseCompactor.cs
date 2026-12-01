@@ -1515,17 +1515,48 @@ public static class DatabaseCompactor
 
         TableDefinition dstDef = NewDatabaseSynthesizer.DecodeSinglePageTableDef(pages[4], 4, d);
         ColumnDescriptor srcObjCol = srcDef.Columns.Single(c => c.Name == "ObjectId");
+        ColumnDescriptor srcAttrCol = srcDef.Columns.Single(c => c.Name == "Attribute");
         var srcColByName = srcDef.Columns.ToDictionary(c => c.Name);
+
+        int RemappedObjectId(SourceRawRow r)
+        {
+            if (r.FieldsByPhysicalNumber.TryGetValue(srcObjCol.PhysicalNumber, out SourceFieldData f)
+                && !f.IsNull && f.RawBytes is { Length: >= 4 })
+            {
+                int oldId = BinaryPrimitives.ReadInt32LittleEndian(f.RawBytes);
+                return idMap.TryGetValue(oldId, out int remapped) ? remapped : oldId;
+            }
+            return int.MaxValue;
+        }
+
+        int CompactAttributeRank(SourceRawRow r)
+        {
+            if (r.FieldsByPhysicalNumber.TryGetValue(srcAttrCol.PhysicalNumber, out SourceFieldData f)
+                && !f.IsNull && f.RawBytes is { Length: >= 1 })
+            {
+                return f.RawBytes[0] switch
+                {
+                    0x00 => 0,
+                    0xFF => 1,
+                    var b => 2 + b,
+                };
+            }
+            return int.MaxValue;
+        }
+
+        // ACE CompactDatabase writes MSysQueries rows grouped by ObjectId in [0x00, 0xFF, ascending Attribute] order
+        // (evidence/r-cat-1/create-accdb-queries-compacted 07064241ab31).
+        List<SourceRawRow> orderedRows = [.. srcRows.OrderBy(RemappedObjectId).ThenBy(CompactAttributeRank)];
 
         var lvalWriters = new Dictionary<int, LvalColumnWriter>
         {
             [dstDef.Columns.Single(c => c.Name == "Expression").PhysicalNumber] = new(),
         };
         var dataPages = new List<uint>();
-        var placed = new List<(SourceRawRow Row, RowId Id)>(srcRows.Count);
+        var placed = new List<(SourceRawRow Row, RowId Id)>(orderedRows.Count);
         uint currentDataPage = 0;
 
-        foreach (SourceRawRow srcRow in srcRows)
+        foreach (SourceRawRow srcRow in orderedRows)
         {
             // Remap columns by name from source MSysQueries into target MSysQueries physical numbers, remapping ObjectId.
             var mappedFields = new Dictionary<int, SourceFieldData>(dstDef.Columns.Count);

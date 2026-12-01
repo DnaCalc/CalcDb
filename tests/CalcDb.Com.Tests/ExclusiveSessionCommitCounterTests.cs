@@ -370,7 +370,7 @@ public sealed unsafe class ExclusiveSessionCommitCounterTests : IDisposable
         Ok(Method(pauseDb, "Close"));
         Assert.Equal((0x0106UL, 0x0100UL), ReadCounters(pausePath));
 
-        // 3. Shared ACCDB session refuses a second TableDefs.Append while deferred TDEF is pending.
+        // 3. Shared ACCDB session flushes a pending deferred TDEF before a second TableDefs.Append.
         if (isAccdb)
         {
             now = TimeSpan.Zero;
@@ -378,11 +378,10 @@ public sealed unsafe class ExclusiveSessionCommitCounterTests : IDisposable
             shared.Workspace.Transactions.Clock = () => now;
             Ok(TryAppendLongTable(shared, "T3", "ID"));
             Assert.Equal((0x0105UL, 0x0101UL), ReadCounters(shared));
-            CallResult secondShared = TryAppendLongTable(shared, "T4", "ID");
-            Assert.Equal(FailureKind.NotModelled, secondShared.Failure?.Kind);
-            Assert.StartsWith("NotModelled.Edit.Publication:", secondShared.Failure?.Description);
+            Ok(TryAppendLongTable(shared, "T4", "ID"));
             Ok(Method(shared, "Close"));
-            Assert.Equal((0x0105UL, 0x0103UL), ReadCounters(npPath));
+            InspectionReport report = Inspector.Inspect(File.ReadAllBytes(npPath), D);
+            Assert.Empty(report.Problems);
         }
     }
 

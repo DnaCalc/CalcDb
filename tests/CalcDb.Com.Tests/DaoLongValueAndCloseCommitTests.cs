@@ -428,13 +428,12 @@ public sealed unsafe class DaoLongValueAndCloseCommitTests : IDisposable
     }
 
     [Fact]
-    public void Dynaset_Edit_Update_freeing_chained_Memo_refuses_by_name_without_touching_the_file()
+    public void Dynaset_Edit_Update_freeing_chained_Memo_succeeds_without_reserving_extent()
     {
-        // R-FMT-2 Open (r-fmt-2b/mm-many-pages-to-short, mm-many-pages-to-1page): DAO recordset Edit/Update
-        // freeing a chained long value follows a different rule than SQL UPDATE and is refused by name.
+        // R-FMT-2 (r-str-ado-act/str-edit-requery): DAO recordset Edit/Update freeing a chained long value clears the
+        // old chain directly without SQL UPDATE's page-1 extent reservation.
         DBEngineObject eng = CreateEngine();
-        var (path, _, _, _, _) = CreateChainedMemoFixture(eng, "dynaset-refuse.accdb");
-        byte[] before = File.ReadAllBytes(path);
+        var (path, _, chainPages, _, _) = CreateChainedMemoFixture(eng, "dynaset-free-chain.accdb");
 
         DatabaseObject db = Recover<DatabaseObject>(Ok(Method(eng, "OpenDatabase", path, false, false)));
         DispatchObject rs = Recover<DispatchObject>(Ok(Method(db, "OpenRecordset", "V", DbOpenDynaset)));
@@ -450,14 +449,20 @@ public sealed unsafe class DaoLongValueAndCloseCommitTests : IDisposable
         Ok(Method(rs, "Edit"));
         Ok(Put(vField, "Value", "twenty chars of text"));
         CallResult update = Method(rs, "Update");
-        Assert.NotNull(update.Failure);
-        Assert.Equal(FailureKind.NotModelled, update.Failure!.Kind);
-        Assert.Contains("recordset Edit/Update", update.Failure.Description, StringComparison.Ordinal);
+        Assert.Null(update.Failure);
 
         Assert.False(db.Workspace.Transactions.NeedsCloseCommit(db.Cache));
         Ok(Method(rs, "Close"));
         Ok(Method(db, "Close"));
-        Assert.Equal(before, File.ReadAllBytes(path));
+
+        byte[] after = File.ReadAllBytes(path);
+        ReadOnlySpan<byte> page1 = after.AsSpan(D.PageSize, D.PageSize);
+        foreach (uint page in chainPages)
+        {
+            Assert.True(GlobalFreeBit(page1, page), $"chain page {page} should be free in page 1");
+        }
+        InspectionReport report = Inspector.Inspect(after, D);
+        Assert.Empty(report.Problems);
     }
 
     [Fact]
