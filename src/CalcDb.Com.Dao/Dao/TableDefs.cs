@@ -172,7 +172,8 @@ internal sealed unsafe class DefinitionCollection : DaoObject, IDaoEnumerableCol
         IReadOnlyDictionary<int, DaoObject>? preservedHeld = null,
         string? gap = null,
         (int Number, string Text)? countDenied = null,
-        string? itemGap = null)
+        string? itemGap = null,
+        (int Number, string Text)? denied = null)
     {
         _names = names;
         _lookup = new CollectionNames(names, _normalizeComposed);
@@ -180,6 +181,7 @@ internal sealed unsafe class DefinitionCollection : DaoObject, IDaoEnumerableCol
         Gap = gap;
         CountDenied = countDenied;
         ItemGap = itemGap;
+        Denied = denied;
         _held.Clear();
         if (preservedHeld is not null)
         {
@@ -229,7 +231,7 @@ internal sealed unsafe class DefinitionCollection : DaoObject, IDaoEnumerableCol
     public Func<bool>? IsOwnerInvalid { get; init; }
 
     /// <summary>The failure every member gives instead of an answer (number and text), or null.</summary>
-    public (int Number, string Text)? Denied { get; init; }
+    public (int Number, string Text)? Denied { get; set; }
 
     /// <summary>A named gap: when set, Count and Item give it as not implemented (a membership CalcDb cannot yet decide).</summary>
     public string? Gap { get; set; }

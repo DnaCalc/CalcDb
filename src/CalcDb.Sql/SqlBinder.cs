@@ -1,7 +1,10 @@
+using System.Globalization;
+
 using CalcDb.Expressions;
 using CalcDb.Format;
 using CalcDb.Foundation;
 using CalcDb.Isam;
+using CalcDb.Values;
 using CalcDb.Values.Scalar;
 
 namespace CalcDb.Sql;
@@ -391,6 +394,9 @@ public sealed class ResultColumn
     /// <summary>True when this column projects a bare scalar subquery <c>(SELECT …)</c>.</summary>
     public bool IsScalarSubquery { get; internal set; }
 
+    /// <summary>True when this column is a dynamic or fixed pivot value column of a <c>TRANSFORM</c> crosstab.</summary>
+    public bool IsCrosstabPivot { get; internal set; }
+
     /// <summary>
     /// The resolved base-table column when <see cref="Origin"/> is <see cref="ColumnOrigin.BaseColumn"/> or
     /// <see cref="ColumnOrigin.GroupKey"/>; null for expressions, aggregates, unions, parameters, and derived-table columns.
@@ -417,6 +423,28 @@ public sealed class ResultColumn
     /// where <c>5 Between '1' And '9'</c> fails at the read (r-expr-1b/cmp-between-in).
     /// </summary>
     internal bool FoldsAtOpen => Program.IsConstant && Root is { } root && BoundSelect.Walk(root).Any(n => n.Kind is SyntaxKind.Call or SyntaxKind.In);
+
+    /// <summary>Return a copy of this column metadata under <paramref name="name"/>, borrowing <see cref="Program"/>.</summary>
+    internal ResultColumn WithName(string name) => new(name, Program, Root)
+    {
+        Origin = Origin,
+        Aggregate = Aggregate,
+        AggregateColumn = AggregateColumn,
+        DecimalPrecision = DecimalPrecision,
+        DecimalScale = DecimalScale,
+        IsGroupExpressionKey = IsGroupExpressionKey,
+        IsScalarSubquery = IsScalarSubquery,
+        IsCrosstabPivot = IsCrosstabPivot,
+        SourceColumn = SourceColumn,
+        TypeRule = TypeRule,
+        FieldType = FieldType,
+        NonNullType = NonNullType,
+        Union = Union,
+        TypeOpen = TypeOpen,
+        Size = Size,
+        SourceTable = SourceTable,
+        SourceField = SourceField,
+    };
 }
 
 /// <summary>The aggregates of a grouped SELECT (II-11 §14: an aggregate descriptor per occurrence).</summary>
@@ -511,6 +539,168 @@ internal sealed class BoundSubquery(
     }
 }
 
+internal enum PivotInMatchKind : byte
+{
+    Null,
+    Text,
+    Boolean,
+    Number,
+    NumberOrText,
+    Date,
+}
+
+internal sealed record BoundPivotInEntry(
+    string Heading,
+    PivotInMatchKind Kind,
+    string? TextValue,
+    bool BoolValue,
+    double NumValue,
+    double DateOaValue);
+
+internal sealed class BoundCrosstab(
+    BoundExpression transform,
+    ResultColumn transformTemplate,
+    BoundExpression pivot,
+    int? pivotDaoType,
+    IReadOnlyList<BoundPivotInEntry>? pivotIn,
+    int rowHeadingCount,
+    int rowAggregateCount) : IDisposable
+{
+    public BoundExpression Transform { get; } = transform;
+
+    public ResultColumn TransformTemplate { get; } = transformTemplate;
+
+    public BoundExpression Pivot { get; } = pivot;
+
+    public int? PivotDaoType { get; } = pivotDaoType;
+
+    public IReadOnlyList<BoundPivotInEntry>? PivotIn { get; } = pivotIn;
+
+    public int RowHeadingCount { get; } = rowHeadingCount;
+
+    public int RowAggregateCount { get; } = rowAggregateCount;
+
+    public void Dispose()
+    {
+        Transform.Dispose();
+        Pivot.Dispose();
+    }
+}
+
+internal static class CrosstabHeading
+{
+    public static string Sanitize(string? raw)
+    {
+        if (raw is null)
+        {
+            return "<>";
+        }
+        string trimmed = raw.TrimStart(' ');
+        if (trimmed.Length == 0)
+        {
+            return "<>";
+        }
+        string sanitized = trimmed;
+        if (sanitized.IndexOfAny(['.', '!', '[', ']']) >= 0)
+        {
+            sanitized = sanitized.Replace('.', '_').Replace('!', '_').Replace('[', '_').Replace(']', '_');
+        }
+        if (sanitized.Length > 64)
+        {
+            sanitized = sanitized[..64];
+        }
+        return sanitized;
+    }
+
+    public static string FormatRuntimeValue(in NativeVariant value, ExpressionContext context, out bool isNull)
+    {
+        switch ((VarType)value.Vt)
+        {
+            case VarType.Empty:
+            case VarType.Null:
+                isNull = true;
+                return "<>";
+            case VarType.Bstr:
+                isNull = false;
+                return Sanitize(Bstrs.Chars(value.Pointer).ToString());
+            case VarType.Bool:
+                isNull = false;
+                return (short)value.Int64 != 0 ? "-1" : "0";
+            case VarType.Date:
+                isNull = false;
+                try
+                {
+                    return DateTime.FromOADate(value.Double).ToString("yyyy/MM/dd", CultureInfo.InvariantCulture);
+                }
+                catch (ArgumentException)
+                {
+                    break;
+                }
+        }
+        isNull = false;
+        ScalarOutcome r = ScalarKernel.Apply(ScalarDescriptor.Unary(ScalarOperation.CStr, 0, OperandContract.Expression), value, context);
+        if (!r.Succeeded)
+        {
+            return Sanitize(value.Vt.ToString(CultureInfo.InvariantCulture));
+        }
+        NativeVariant tmp = r.Value;
+        try
+        {
+            return Sanitize(tmp.Vt == (ushort)VarType.Bstr ? Bstrs.Chars(tmp.Pointer).ToString() : "");
+        }
+        finally
+        {
+            SelectValues.Clear(ref tmp);
+        }
+    }
+
+    public static BoundPivotInEntry ParseInEntry(PivotInItem item, int? pivotDaoType)
+    {
+        string raw = item.RawText;
+        if (item.IsQuoted)
+        {
+            string inner = raw[1..^1];
+            return new BoundPivotInEntry(Sanitize(inner), PivotInMatchKind.Text, inner, false, 0, 0);
+        }
+        if (raw.Equals("Null", StringComparison.OrdinalIgnoreCase))
+        {
+            return new BoundPivotInEntry("<>", PivotInMatchKind.Null, null, false, 0, 0);
+        }
+        if (raw.Equals("True", StringComparison.OrdinalIgnoreCase) || raw.Equals("False", StringComparison.OrdinalIgnoreCase))
+        {
+            bool b = raw.Equals("True", StringComparison.OrdinalIgnoreCase);
+            return new BoundPivotInEntry(raw, PivotInMatchKind.Boolean, raw, b, b ? -1 : 0, 0);
+        }
+        if (raw.Length >= 2 && raw[0] == '#' && raw[^1] == '#')
+        {
+            string dateText = raw[1..^1].Trim();
+            if (DateTime.TryParse(dateText, CultureInfo.InvariantCulture, DateTimeStyles.AllowWhiteSpaces, out DateTime dt))
+            {
+                return new BoundPivotInEntry(dt.ToString("yyyy/MM/dd", CultureInfo.InvariantCulture), PivotInMatchKind.Date, raw, false, 0, dt.ToOADate());
+            }
+        }
+        if (double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out double num))
+        {
+            string heading = Sanitize(raw);
+            if (pivotDaoType == 1)
+            {
+                return new BoundPivotInEntry(heading, PivotInMatchKind.Boolean, raw, num != 0, num, 0);
+            }
+            if (pivotDaoType is 2 or 3 or 4)
+            {
+                double coerced = Math.Round(num, MidpointRounding.ToEven);
+                return new BoundPivotInEntry(heading, PivotInMatchKind.Number, raw, coerced != 0, coerced, 0);
+            }
+            if (pivotDaoType is 5 or 6 or 7 or 19 or 20)
+            {
+                return new BoundPivotInEntry(heading, PivotInMatchKind.Number, raw, num != 0, num, 0);
+            }
+            return new BoundPivotInEntry(heading, PivotInMatchKind.NumberOrText, raw, num != 0, num, 0);
+        }
+        return new BoundPivotInEntry(Sanitize(raw), PivotInMatchKind.Text, raw, false, 0, 0);
+    }
+}
+
 /// <summary>
 /// A bound SELECT (II-11 §1 BoundStatement): its sources, result columns with their metadata, predicate, grouping,
 /// ordering and TOP, made once per statement text and reused by every execution (The Plan §3.2). It owns the parsed
@@ -583,6 +773,12 @@ public sealed class BoundSelect : IDisposable
 
     public bool IsUnion => Arms is not null;
 
+    internal BoundCrosstab? Crosstab { get; private set; }
+
+    public bool IsCrosstab => Crosstab is not null;
+
+    internal void SetCrosstab(BoundCrosstab crosstab) => Crosstab = crosstab;
+
     internal BoundExpression? Where { get; private set; }
 
     /// <summary>Whether the SELECT groups (GROUP BY or an aggregate): its rows are groups and its columns read slots.</summary>
@@ -644,7 +840,7 @@ public sealed class BoundSelect : IDisposable
             open = "NotModelled.QueryUpdatable.ResultKind";
             return null;
         }
-        if (IsUnion)
+        if (IsUnion || IsCrosstab)
         {
             // r-fix-cursor-dao/pos-query-sources-rw, prov-sources-errors-per-call; r-def-cursor-dao/prov-union-crosstab; r-cat-1b/qd-updatable-by-shape.
             return false;
@@ -755,6 +951,11 @@ public sealed class BoundSelect : IDisposable
     public bool? TryColumnDataUpdatable(int columnIndex, ResultKind kind, out string? open)
     {
         open = null;
+        if (IsCrosstab)
+        {
+            // r-def-cursor-dao/prov-union-crosstab calls 33[0..2].4: crosstab row-heading and pivot columns all have DataUpdatable = 0.
+            return false;
+        }
         ResultColumn col = ColumnList[columnIndex];
         if (col.Origin is ColumnOrigin.Expression or ColumnOrigin.Aggregate or ColumnOrigin.GroupKey or ColumnOrigin.Union)
         {
@@ -1077,6 +1278,8 @@ public sealed class BoundSelect : IDisposable
         {
             o.Program.Dispose();
         }
+        Crosstab?.Dispose();
+        Crosstab = null;
         foreach (SourceSlot s in SourceList)
         {
             s.Subquery?.Dispose();
@@ -1848,7 +2051,7 @@ public sealed class BoundSelect : IDisposable
             {
                 return joinFailure;
             }
-            bool grouped = syntax.GroupBy.Count > 0 || Expressions().Any(f => Walk(f.Syntax.Root!).Any(n => AggregateOf(n) is not null));
+            bool grouped = syntax.IsCrosstab || syntax.GroupBy.Count > 0 || Expressions().Any(f => Walk(f.Syntax.Root!).Any(n => AggregateOf(n) is not null));
             if (syntax.Predicate == SelectPredicate.DistinctRow && (bound.SourceList.Count != 1 || bound.SourceList[0].Subquery is not null || grouped))
             {
                 // qualified.md R-SQL-3 SQL-DR-01..05: single-table DISTINCTROW never merges equal rows (r-sql-2-3/dr-long-values,
@@ -1877,7 +2080,9 @@ public sealed class BoundSelect : IDisposable
             {
                 return aliasFailure;
             }
-            SqlFailure? failure = grouped ? BindGrouped() : BindPlain();
+            SqlFailure? failure = syntax.IsCrosstab
+                ? BindCrosstab()
+                : grouped ? BindGrouped() : BindPlain();
             if (failure is not null)
             {
                 return failure;
@@ -4508,17 +4713,12 @@ public sealed class BoundSelect : IDisposable
             return null;
         }
 
-        private SqlFailure? BindGrouped()
+        private SqlFailure? BindGroupKeys(
+            List<SyntaxNode> keys,
+            List<(VarType, StaticType)> keyTypes,
+            List<ColumnBinding?> keyFieldTypes,
+            List<StaticTypeResult> keyStaticTypes)
         {
-            bound.SetGrouped();
-            if (syntax.Items.Any(i => i.Star))
-            {
-                return Open("NotModelled.GroupedStar", "* in a grouped SELECT (ACE's answer not recorded)");
-            }
-            var keys = new List<SyntaxNode>();
-            var keyTypes = new List<(VarType, StaticType)>();
-            var keyFieldTypes = new List<ColumnBinding?>();
-            var keyStaticTypes = new List<StaticTypeResult>();
             foreach (Fragment k in syntax.GroupBy)
             {
                 if (Walk(k.Syntax.Root!).Any(n => AggregateOf(n) is not null))
@@ -4584,208 +4784,159 @@ public sealed class BoundSelect : IDisposable
                     return Open("NotModelled.GroupByExpression", "a GROUP BY key containing a subquery");
                 }
             }
-            foreach (Fragment f in Expressions())
+            return null;
+        }
+
+        private SqlFailure? BindGroupedColumnMetadata(
+            ref ResultColumn column,
+            string? explicitAlias,
+            SyntaxNode root,
+            BoundExpression program,
+            List<SyntaxNode> keys,
+            List<ColumnBinding?> keyFieldTypes,
+            List<StaticTypeResult> keyStaticTypes,
+            GroupScope output)
+        {
+            column.TypeRule = ColumnTypeRule.NotModelled;
+            column.TypeOpen = "NotModelled.ExpressionFieldType";
+            if (program.BareSlot is int slot)
             {
-                foreach (SyntaxNode n in Walk(f.Syntax.Root!))
+                if (slot < keys.Count)
                 {
-                    if (AggregateOf(n) is not { } kind)
+                    if (keyFieldTypes[slot] is { } field)
                     {
-                        continue;
-                    }
-                    if (Aggregate(kind, n, f) is { } af)
-                    {
-                        return af;
-                    }
-                }
-            }
-            var output = new GroupScope(keys, bound.KeyReferenced, bound.Aggregates, keyTypes, keyFieldTypes, keyStaticTypes, _scope, BindEmbeddedSubquery);
-            foreach (SelectItem item in syntax.Items)
-            {
-                // r-def-expr-sql/sql-nonstandard-clauses-select call 196: SELECT G AS k, Count(*) FROM Dm GROUP BY k quotes 'k';
-                // r-sql-13b/group-expression-forms call 15: SELECT v Mod 2 AS r, Count(*) FROM GA GROUP BY r quotes 'v Mod 2'.
-                output.Item = item.Alias is { } itemAlias && item.Expression!.Syntax.Root is { Kind: SyntaxKind.Name }
-                    ? itemAlias
-                    : item.Expression!.Text(syntax.Source);
-                if (Program(item.Expression, output, out BoundExpression? program) is { } f)
-                {
-                    return f;
-                }
-                ResultColumn column = Column(item, program!);
-                column.TypeRule = ColumnTypeRule.NotModelled;
-                column.TypeOpen = "NotModelled.ExpressionFieldType";
-                if (program!.BareSlot is int slot)
-                {
-                    if (slot < keys.Count)
-                    {
-                        if (keyFieldTypes[slot] is { } field)
+                        SourceSlot source = bound.SourceList[field.Source];
+                        column.Origin = ColumnOrigin.GroupKey;
+                        column.SourceColumn = new ColumnSource(field.Source, source.TableName, source.Table, field.Column);
+                        column.TypeRule = ColumnFacts.DaoType(field.Column) is null ? ColumnTypeRule.NotModelled : ColumnTypeRule.Bound;
+                        column.FieldType = ColumnFacts.DaoType(field.Column);
+                        column.TypeOpen = column.FieldType is null ? "NotModelled.FieldType" : null;
+                        column.Size = ColumnFacts.Size(field.Column);
+                        // r-def-cursor-dao/prov-aggregate-groupby, query-field-metadata-aggregates: a bare GROUP BY key column
+                        // carries its base table's SourceTable and SourceField. In r-sql-1/eq-numeric-domains, a select-list
+                        // alias differing only in case from the table name (`AS n` with `FROM N`) changed ACE's SourceTable
+                        // spelling to "n"; leave SourceTable null on that case collision rather than mismatch.
+                        bool aliasCaseCollision = syntax.Items.Any(i => i.Alias is { } a
+                            && string.Equals(a, source.TableName, StringComparison.OrdinalIgnoreCase)
+                            && !string.Equals(a, source.TableName, StringComparison.Ordinal));
+                        column.SourceTable = aliasCaseCollision ? null : source.TableName;
+                        column.SourceField = field.Column.Name;
+                        if (explicitAlias is null)
                         {
-                            SourceSlot source = bound.SourceList[field.Source];
-                            column.Origin = ColumnOrigin.GroupKey;
-                            column.SourceColumn = new ColumnSource(field.Source, source.TableName, source.Table, field.Column);
-                            column.TypeRule = ColumnFacts.DaoType(field.Column) is null ? ColumnTypeRule.NotModelled : ColumnTypeRule.Bound;
-                            column.FieldType = ColumnFacts.DaoType(field.Column);
-                            column.TypeOpen = column.FieldType is null ? "NotModelled.FieldType" : null;
-                            column.Size = ColumnFacts.Size(field.Column);
-                            // r-def-cursor-dao/prov-aggregate-groupby, query-field-metadata-aggregates: a bare GROUP BY key column
-                            // carries its base table's SourceTable and SourceField. In r-sql-1/eq-numeric-domains, a select-list
-                            // alias differing only in case from the table name (`AS n` with `FROM N`) changed ACE's SourceTable
-                            // spelling to "n"; leave SourceTable null on that case collision rather than mismatch.
-                            bool aliasCaseCollision = syntax.Items.Any(i => i.Alias is { } a
-                                && string.Equals(a, source.TableName, StringComparison.OrdinalIgnoreCase)
-                                && !string.Equals(a, source.TableName, StringComparison.Ordinal));
-                            column.SourceTable = aliasCaseCollision ? null : source.TableName;
-                            column.SourceField = field.Column.Name;
-                            if (item.Alias is null)
-                            {
-                                column = Renamed(column, field.Column.Name);
-                            }
+                            column = Renamed(column, field.Column.Name);
                         }
-                        else
-                        {
-                            // r-q53-conv-abspos-subq-loc/groupby-expr-decagg-dao-*, subq-grp-decagg-ado-*,
-                            // r-sql-13b/group-expression-forms: projected GROUP BY expression key.
-                            StaticTypeResult st = keyStaticTypes[slot];
-                            if (st.FieldType is not int ft)
-                            {
-                                return Open("NotModelled.GroupByExpression", "a projected GROUP BY expression key whose static type is not identified");
-                            }
-                            column.Origin = ColumnOrigin.Expression;
-                            column.IsGroupExpressionKey = true;
-                            column.TypeRule = ColumnTypeRule.Bound;
-                            column.FieldType = ft;
-                            column.TypeOpen = null;
-                            column.Size = ft switch { 3 => 2, 4 => 4, 7 => 8, 10 => 0, _ => null };
-                            column.SourceTable = "";
-                            column.SourceField = "";
-                            if (bound.Keys[slot].BareSlot is int keyDerivedSlot
-                                && keyDerivedSlot >= DerivedSlot0
-                                && keyDerivedSlot < ParameterSlot0
-                                && bound.SourceList.Count == 1
-                                && bound.SourceList[0].Subquery is { } keySubq)
-                            {
-                                column.Origin = ColumnOrigin.GroupKey;
-                                column.IsGroupExpressionKey = false;
-                                if (item.Alias is null)
-                                {
-                                    column = Renamed(column, keySubq.Columns[keyDerivedSlot - DerivedSlot0].Name);
-                                }
-                            }
-                        }
-                    }
-                    else if (slot < OuterSlot0)
-                    {
-                        AggregateSpec agg = bound.Aggregates[slot - keys.Count];
-                        int aggType = agg.FieldType;
-                        column.Origin = ColumnOrigin.Aggregate;
-                        column.Aggregate = ToResultAggregateKind(agg.Kind);
-                        column.AggregateColumn = agg.SourceColumn;
-                        column.TypeRule = ColumnTypeRule.Bound;
-                        column.FieldType = aggType;
-                        column.Size = AggregateSize(aggType);
-                        column.TypeOpen = null;
-                        column.SourceTable = "";
-                        column.SourceField = "";
-                        if (aggType == 20 && agg.SourceColumn is { TypeCode: NativeTypes.Numeric, CalculatedResultType: null } decCol)
-                        {
-                            // ADO Field.Precision/NumericScale metadata (r-q53-conv-abspos-subq-loc/subq-grp-decagg-ado-*,
-                            // r-fix-wire-ado/fields-meta-decimal-expressions): SUM(DECIMAL(p,s)) -> (28, s);
-                            // AVG(DECIMAL(18,4)) -> (28, 10) (note: DAO Field.Properties("Scale") reports 4 in
-                            // groupby-expr-decagg-dao-* call 122[2], and CalcDb.Com.Dao keeps query Decimal Scale NotModelled);
-                            // MIN/MAX/FIRST/LAST -> (p, s).
-                            (byte? dp, byte? ds) = agg.Kind switch
-                            {
-                                AggregateKind.Sum => ((byte?)28, (byte?)decCol.NumericScale),
-                                AggregateKind.Avg when decCol.NumericPrecision == 18 && decCol.NumericScale == 4 => ((byte?)28, (byte?)10),
-                                AggregateKind.Min or AggregateKind.Max or AggregateKind.First or AggregateKind.Last => ((byte?)decCol.NumericPrecision, (byte?)decCol.NumericScale),
-                                _ => ((byte?)null, (byte?)null),
-                            };
-                            column.DecimalPrecision = dp;
-                            column.DecimalScale = ds;
-                        }
-                    }
-                    else if (slot < DerivedSlot0 && outerChain is not null)
-                    {
-                        OuterBinding ob = outerChain.Binding(slot);
-                        column.Origin = ColumnOrigin.Expression;
-                        if (ob.Expression.BareField is { } outerField)
-                        {
-                            int? ft = ColumnFacts.DaoType(outerField.Column);
-                            column.TypeRule = ft is null ? ColumnTypeRule.NotModelled : ColumnTypeRule.Bound;
-                            column.FieldType = ft;
-                            column.TypeOpen = ft is null ? "NotModelled.FieldType" : null;
-                            column.Size = ColumnFacts.Size(outerField.Column);
-                        }
-                        else
-                        {
-                            column.TypeRule = ColumnTypeRule.NotModelled;
-                            column.TypeOpen = "NotModelled.OuterColumnFieldType";
-                        }
-                        column.SourceTable = "";
-                        column.SourceField = "";
                     }
                     else
                     {
-                        Parameter(column, bound.ParameterList[slot - ParameterSlot0]);
+                        // r-q53-conv-abspos-subq-loc/groupby-expr-decagg-dao-*, subq-grp-decagg-ado-*,
+                        // r-sql-13b/group-expression-forms: projected GROUP BY expression key.
+                        StaticTypeResult st = keyStaticTypes[slot];
+                        if (st.FieldType is not int ft)
+                        {
+                            return Open("NotModelled.GroupByExpression", "a projected GROUP BY expression key whose static type is not identified");
+                        }
+                        column.Origin = ColumnOrigin.Expression;
+                        column.IsGroupExpressionKey = true;
+                        column.TypeRule = ColumnTypeRule.Bound;
+                        column.FieldType = ft;
+                        column.TypeOpen = null;
+                        column.Size = ft switch { 3 => 2, 4 => 4, 7 => 8, 10 => 0, _ => null };
+                        column.SourceTable = "";
+                        column.SourceField = "";
+                        if (bound.Keys[slot].BareSlot is int keyDerivedSlot
+                            && keyDerivedSlot >= DerivedSlot0
+                            && keyDerivedSlot < ParameterSlot0
+                            && bound.SourceList.Count == 1
+                            && bound.SourceList[0].Subquery is { } keySubq)
+                        {
+                            column.Origin = ColumnOrigin.GroupKey;
+                            column.IsGroupExpressionKey = false;
+                            if (explicitAlias is null)
+                            {
+                                column = Renamed(column, keySubq.Columns[keyDerivedSlot - DerivedSlot0].Name);
+                            }
+                        }
                     }
                 }
-                else if (program.BareSubquery is int subId && bound.Subqueries[subId].Kind == SubqueryKind.Scalar)
+                else if (slot < OuterSlot0)
                 {
-                    ResultColumn innerCol = bound.Subqueries[subId].Plan.Columns[0];
+                    AggregateSpec agg = bound.Aggregates[slot - keys.Count];
+                    int aggType = agg.FieldType;
+                    column.Origin = ColumnOrigin.Aggregate;
+                    column.Aggregate = ToResultAggregateKind(agg.Kind);
+                    column.AggregateColumn = agg.SourceColumn;
+                    column.TypeRule = ColumnTypeRule.Bound;
+                    column.FieldType = aggType;
+                    column.Size = AggregateSize(aggType);
+                    column.TypeOpen = null;
+                    column.SourceTable = "";
+                    column.SourceField = "";
+                    if (aggType == 20 && agg.SourceColumn is { TypeCode: NativeTypes.Numeric, CalculatedResultType: null } decCol)
+                    {
+                        // ADO Field.Precision/NumericScale metadata (r-q53-conv-abspos-subq-loc/subq-grp-decagg-ado-*,
+                        // r-fix-wire-ado/fields-meta-decimal-expressions): SUM(DECIMAL(p,s)) -> (28, s);
+                        // AVG(DECIMAL(18,4)) -> (28, 10) (note: DAO Field.Properties("Scale") reports 4 in
+                        // groupby-expr-decagg-dao-* call 122[2], and CalcDb.Com.Dao keeps query Decimal Scale NotModelled);
+                        // MIN/MAX/FIRST/LAST -> (p, s).
+                        (byte? dp, byte? ds) = agg.Kind switch
+                        {
+                            AggregateKind.Sum => ((byte?)28, (byte?)decCol.NumericScale),
+                            AggregateKind.Avg when decCol.NumericPrecision == 18 && decCol.NumericScale == 4 => ((byte?)28, (byte?)10),
+                            AggregateKind.Min or AggregateKind.Max or AggregateKind.First or AggregateKind.Last => ((byte?)decCol.NumericPrecision, (byte?)decCol.NumericScale),
+                            _ => ((byte?)null, (byte?)null),
+                        };
+                        column.DecimalPrecision = dp;
+                        column.DecimalScale = ds;
+                    }
+                }
+                else if (slot < DerivedSlot0 && outerChain is not null)
+                {
+                    OuterBinding ob = outerChain.Binding(slot);
                     column.Origin = ColumnOrigin.Expression;
-                    column.IsScalarSubquery = true;
-                    column.TypeRule = innerCol.TypeRule == ColumnTypeRule.Bound ? ColumnTypeRule.Bound : ColumnTypeRule.NotModelled;
-                    column.FieldType = innerCol.TypeRule == ColumnTypeRule.Bound ? innerCol.FieldType : null;
-                    column.TypeOpen = innerCol.TypeRule == ColumnTypeRule.Bound ? null : (innerCol.TypeOpen ?? "NotModelled.ScalarSubqueryFieldType");
-                    column.Size = innerCol.Size;
-                    column.DecimalPrecision = innerCol.DecimalPrecision;
-                    column.DecimalScale = innerCol.DecimalScale;
+                    if (ob.Expression.BareField is { } outerField)
+                    {
+                        int? ft = ColumnFacts.DaoType(outerField.Column);
+                        column.TypeRule = ft is null ? ColumnTypeRule.NotModelled : ColumnTypeRule.Bound;
+                        column.FieldType = ft;
+                        column.TypeOpen = ft is null ? "NotModelled.FieldType" : null;
+                        column.Size = ColumnFacts.Size(outerField.Column);
+                    }
+                    else
+                    {
+                        column.TypeRule = ColumnTypeRule.NotModelled;
+                        column.TypeOpen = "NotModelled.OuterColumnFieldType";
+                    }
                     column.SourceTable = "";
                     column.SourceField = "";
                 }
                 else
                 {
-                    Computed(column, item.Expression!.Syntax.Root!, output);
+                    Parameter(column, bound.ParameterList[slot - ParameterSlot0]);
                 }
-                bound.ColumnList.Add(column);
             }
-            output.Item = null;
-            if (syntax.Having is { } having)
+            else if (program.BareSubquery is int subId && bound.Subqueries[subId].Kind == SubqueryKind.Scalar)
             {
-                bool hasAggregate = Walk(having.Syntax.Root!).Any(n => AggregateOf(n) is not null);
-                if (keys.Count == 0 && !hasAggregate && Walk(having.Syntax.Root!).Any(n => n.Kind == SyntaxKind.Name))
-                {
-                    if (syntax.Where is not null)
-                    {
-                        return Open("NotModelled.HavingField", "HAVING over a field without GROUP BY alongside a WHERE clause");
-                    }
-                    // r-sql-13b/group-aggregate-placement call 45: SELECT Count(*) AS n FROM GA HAVING v > 3
-                    // applies the aggregate-free HAVING predicate as a pre-aggregation row filter (returns n = 6).
-                    _scope.InWhere = true;
-                    SqlFailure? hwf = Program(having, _scope, out BoundExpression? hw);
-                    _scope.InWhere = false;
-                    if (hwf is not null)
-                    {
-                        return hwf;
-                    }
-                    bound.SetWhere(hw!);
-                }
-                else
-                {
-                    if (keys.Count == 0 && Walk(having.Syntax.Root!).Any(n => n.Kind == SyntaxKind.Name && !Walk(having.Syntax.Root!).Any(a => AggregateOf(a) is not null && Walk(a).Contains(n))))
-                    {
-                        return Open("NotModelled.HavingField", "HAVING mixing an ungrouped field and an aggregate without GROUP BY");
-                    }
-                    output.Item = having.Text(syntax.Source);
-                    _scope.TreatAliasesAsParameters = true;
-                    SqlFailure? hf = Program(having, output, out BoundExpression? h);
-                    _scope.TreatAliasesAsParameters = false;
-                    if (hf is not null)
-                    {
-                        return hf;
-                    }
-                    bound.SetHaving(h!);
-                }
+                ResultColumn innerCol = bound.Subqueries[subId].Plan.Columns[0];
+                column.Origin = ColumnOrigin.Expression;
+                column.IsScalarSubquery = true;
+                column.TypeRule = innerCol.TypeRule == ColumnTypeRule.Bound ? ColumnTypeRule.Bound : ColumnTypeRule.NotModelled;
+                column.FieldType = innerCol.TypeRule == ColumnTypeRule.Bound ? innerCol.FieldType : null;
+                column.TypeOpen = innerCol.TypeRule == ColumnTypeRule.Bound ? null : (innerCol.TypeOpen ?? "NotModelled.ScalarSubqueryFieldType");
+                column.Size = innerCol.Size;
+                column.DecimalPrecision = innerCol.DecimalPrecision;
+                column.DecimalScale = innerCol.DecimalScale;
+                column.SourceTable = "";
+                column.SourceField = "";
             }
+            else
+            {
+                Computed(column, root, output);
+            }
+            return null;
+        }
+
+        private SqlFailure? BindOrderClause(List<SyntaxNode> keys, GroupScope output)
+        {
             foreach (OrderItem o in syntax.OrderBy)
             {
                 Fragment orderExpr;
@@ -4830,6 +4981,235 @@ public sealed class BoundSelect : IDisposable
                 }
                 bound.Order.Add(new OrderKey(key!, o.Descending, memoPrefix, IsMixedTextIIf(orderRoot)));
             }
+            return null;
+        }
+
+        private SqlFailure? BindGrouped()
+        {
+            bound.SetGrouped();
+            if (syntax.Items.Any(i => i.Star))
+            {
+                return Open("NotModelled.GroupedStar", "* in a grouped SELECT (ACE's answer not recorded)");
+            }
+            var keys = new List<SyntaxNode>();
+            var keyTypes = new List<(VarType, StaticType)>();
+            var keyFieldTypes = new List<ColumnBinding?>();
+            var keyStaticTypes = new List<StaticTypeResult>();
+            if (BindGroupKeys(keys, keyTypes, keyFieldTypes, keyStaticTypes) is { } keyFailure)
+            {
+                return keyFailure;
+            }
+            foreach (Fragment f in Expressions())
+            {
+                foreach (SyntaxNode n in Walk(f.Syntax.Root!))
+                {
+                    if (AggregateOf(n) is not { } kind)
+                    {
+                        continue;
+                    }
+                    if (Aggregate(kind, n, f) is { } af)
+                    {
+                        return af;
+                    }
+                }
+            }
+            var output = new GroupScope(keys, bound.KeyReferenced, bound.Aggregates, keyTypes, keyFieldTypes, keyStaticTypes, _scope, BindEmbeddedSubquery);
+            foreach (SelectItem item in syntax.Items)
+            {
+                // r-def-expr-sql/sql-nonstandard-clauses-select call 196: SELECT G AS k, Count(*) FROM Dm GROUP BY k quotes 'k';
+                // r-sql-13b/group-expression-forms call 15: SELECT v Mod 2 AS r, Count(*) FROM GA GROUP BY r quotes 'v Mod 2'.
+                output.Item = item.Alias is { } itemAlias && item.Expression!.Syntax.Root is { Kind: SyntaxKind.Name }
+                    ? itemAlias
+                    : item.Expression!.Text(syntax.Source);
+                if (Program(item.Expression, output, out BoundExpression? program) is { } f)
+                {
+                    return f;
+                }
+                ResultColumn column = Column(item, program!);
+                if (BindGroupedColumnMetadata(ref column, item.Alias, item.Expression!.Syntax.Root!, program!, keys, keyFieldTypes, keyStaticTypes, output) is { } mf)
+                {
+                    return mf;
+                }
+                bound.ColumnList.Add(column);
+            }
+            output.Item = null;
+            if (syntax.Having is { } having)
+            {
+                bool hasAggregate = Walk(having.Syntax.Root!).Any(n => AggregateOf(n) is not null);
+                if (keys.Count == 0 && !hasAggregate && Walk(having.Syntax.Root!).Any(n => n.Kind == SyntaxKind.Name))
+                {
+                    if (syntax.Where is not null)
+                    {
+                        return Open("NotModelled.HavingField", "HAVING over a field without GROUP BY alongside a WHERE clause");
+                    }
+                    // r-sql-13b/group-aggregate-placement call 45: SELECT Count(*) AS n FROM GA HAVING v > 3
+                    // applies the aggregate-free HAVING predicate as a pre-aggregation row filter (returns n = 6).
+                    _scope.InWhere = true;
+                    SqlFailure? hwf = Program(having, _scope, out BoundExpression? hw);
+                    _scope.InWhere = false;
+                    if (hwf is not null)
+                    {
+                        return hwf;
+                    }
+                    bound.SetWhere(hw!);
+                }
+                else
+                {
+                    if (keys.Count == 0 && Walk(having.Syntax.Root!).Any(n => n.Kind == SyntaxKind.Name && !Walk(having.Syntax.Root!).Any(a => AggregateOf(a) is not null && Walk(a).Contains(n))))
+                    {
+                        return Open("NotModelled.HavingField", "HAVING mixing an ungrouped field and an aggregate without GROUP BY");
+                    }
+                    output.Item = having.Text(syntax.Source);
+                    _scope.TreatAliasesAsParameters = true;
+                    SqlFailure? hf = Program(having, output, out BoundExpression? h);
+                    _scope.TreatAliasesAsParameters = false;
+                    if (hf is not null)
+                    {
+                        return hf;
+                    }
+                    bound.SetHaving(h!);
+                }
+            }
+            return BindOrderClause(keys, output);
+        }
+
+        private SqlFailure? BindCrosstab()
+        {
+            CrosstabClause xtab = syntax.Crosstab!;
+            bound.SetGrouped();
+            if (syntax.Items.Any(i => i.Star))
+            {
+                return Open("NotModelled.GroupedStar", "* in a TRANSFORM crosstab query (ACE's answer not recorded)");
+            }
+            var keys = new List<SyntaxNode>();
+            var keyTypes = new List<(VarType, StaticType)>();
+            var keyFieldTypes = new List<ColumnBinding?>();
+            var keyStaticTypes = new List<StaticTypeResult>();
+            if (BindGroupKeys(keys, keyTypes, keyFieldTypes, keyStaticTypes) is { } keyFailure)
+            {
+                return keyFailure;
+            }
+            foreach (Fragment f in Expressions())
+            {
+                foreach (SyntaxNode n in Walk(f.Syntax.Root!))
+                {
+                    if (AggregateOf(n) is not { } kind)
+                    {
+                        continue;
+                    }
+                    if (Aggregate(kind, n, f) is { } af)
+                    {
+                        return af;
+                    }
+                }
+            }
+            int rowAggCount = bound.Aggregates.Count;
+            var output = new GroupScope(keys, bound.KeyReferenced, bound.Aggregates, keyTypes, keyFieldTypes, keyStaticTypes, _scope, BindEmbeddedSubquery);
+            foreach (SelectItem item in syntax.Items)
+            {
+                output.Item = item.Alias is { } itemAlias && item.Expression!.Syntax.Root is { Kind: SyntaxKind.Name }
+                    ? itemAlias
+                    : item.Expression!.Text(syntax.Source);
+                if (Program(item.Expression, output, out BoundExpression? program) is { } f)
+                {
+                    return f;
+                }
+                ResultColumn column = Column(item, program!);
+                if (BindGroupedColumnMetadata(ref column, item.Alias, item.Expression!.Syntax.Root!, program!, keys, keyFieldTypes, keyStaticTypes, output) is { } mf)
+                {
+                    return mf;
+                }
+                bound.ColumnList.Add(column);
+            }
+            int rowHeadingCount = bound.ColumnList.Count;
+            output.Item = null;
+            if (BindOrderClause(keys, output) is { } orderFailure)
+            {
+                return orderFailure;
+            }
+            foreach (SyntaxNode n in Walk(xtab.Transform.Syntax.Root!))
+            {
+                if (AggregateOf(n) is not { } kind)
+                {
+                    continue;
+                }
+                if (Aggregate(kind, n, xtab.Transform) is { } af)
+                {
+                    return af;
+                }
+            }
+            string transformName = xtab.TransformAlias ?? xtab.Transform.Text(syntax.Source).Trim();
+            output.Item = transformName;
+            if (Program(xtab.Transform, output, out BoundExpression? transformProgram) is { } tf)
+            {
+                return tf;
+            }
+            output.Item = null;
+            var transformTemplate = new ResultColumn(transformName, transformProgram!, xtab.Transform.Syntax.Root);
+            if (BindGroupedColumnMetadata(ref transformTemplate, xtab.TransformAlias ?? transformName, xtab.Transform.Syntax.Root!, transformProgram!, keys, keyFieldTypes, keyStaticTypes, output) is { } tmf)
+            {
+                transformProgram!.Dispose();
+                return tmf;
+            }
+            transformTemplate.SourceTable = "";
+            transformTemplate.SourceField = "";
+            transformTemplate.IsCrosstabPivot = true;
+
+            _scope.TreatAliasesAsParameters = true;
+            SqlFailure? pf = Program(xtab.Pivot, _scope, out BoundExpression? pivotProgram);
+            _scope.TreatAliasesAsParameters = false;
+            if (pf is not null)
+            {
+                transformProgram!.Dispose();
+                return pf;
+            }
+            if (pivotProgram!.UsesSubqueries)
+            {
+                transformProgram!.Dispose();
+                pivotProgram.Dispose();
+                return Open("NotModelled.PivotSubquery", "subquery inside crosstab PIVOT expression");
+            }
+            int? pivotDaoType = pivotProgram.BareField is { } pField
+                ? ColumnFacts.DaoType(pField.Column)
+                : StaticTypeOf(xtab.Pivot.Syntax.Root!, null).FieldType;
+
+            // r-sql-13b/pivot-parameter-positions #142/#144/#155: crosstab queries do not infer undeclared parameters;
+            // unresolved names fail 3070 ("does not recognize '<name>' as a valid field name or expression.").
+            foreach (QueryParameter p in bound.ParameterList)
+            {
+                if (!p.Declared)
+                {
+                    transformProgram!.Dispose();
+                    pivotProgram.Dispose();
+                    return SqlFailure.Ace(SqlPhase.Bind, 3070, $"The Microsoft Access database engine does not recognize '{p.Name}' as a valid field name or expression.");
+                }
+            }
+
+            List<BoundPivotInEntry>? pivotIn = null;
+            if (xtab.PivotIn is { } rawIn)
+            {
+                pivotIn = new List<BoundPivotInEntry>(rawIn.Count);
+                var seenHeadings = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (PivotInItem item in rawIn)
+                {
+                    BoundPivotInEntry entry = CrosstabHeading.ParseInEntry(item, pivotDaoType);
+                    if (!seenHeadings.TryAdd(entry.Heading, entry.Heading))
+                    {
+                        transformProgram!.Dispose();
+                        pivotProgram.Dispose();
+                        return SqlFailure.Ace(SqlPhase.Bind, 3104, $"Cannot specify fixed column heading '{seenHeadings[entry.Heading]}' in a crosstab query more than once.");
+                    }
+                    pivotIn.Add(entry);
+                }
+                int totalCols = rowHeadingCount + pivotIn.Count;
+                if (totalCols > 255)
+                {
+                    transformProgram!.Dispose();
+                    pivotProgram.Dispose();
+                    return SqlFailure.Ace(SqlPhase.Bind, 3205, $"Too many crosstab column headers ({totalCols}).");
+                }
+            }
+            bound.SetCrosstab(new BoundCrosstab(transformProgram!, transformTemplate, pivotProgram, pivotDaoType, pivotIn, rowHeadingCount, rowAggCount));
             return null;
         }
 
@@ -4940,7 +5320,7 @@ public sealed class BoundSelect : IDisposable
         }
 
         /// <summary>A column under another name (a bare key column takes the key's name, not ExprNNNN; a qualified one its qualified name).</summary>
-        private static ResultColumn Renamed(ResultColumn c, string name) => new(name, c.Program, c.Root)
+        private ResultColumn Renamed(ResultColumn c, string name) => new(name, c.Program, c.Root)
         {
             Origin = c.Origin,
             Aggregate = c.Aggregate,
@@ -4949,6 +5329,7 @@ public sealed class BoundSelect : IDisposable
             DecimalScale = c.DecimalScale,
             IsGroupExpressionKey = c.IsGroupExpressionKey,
             IsScalarSubquery = c.IsScalarSubquery,
+            IsCrosstabPivot = c.IsCrosstabPivot,
             SourceColumn = c.SourceColumn,
             TypeRule = c.TypeRule,
             FieldType = c.FieldType,

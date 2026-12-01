@@ -108,6 +108,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     private readonly PositionState<int> _position;
     private readonly NativeVariant[] _constants;
     private readonly NativeVariant[] _projected;
+    private readonly IReadOnlyList<ResultColumn> _columns;
+    private readonly NativeVariant[]? _pivotCells;
+    private readonly int _rowHeadingCount;
+    private readonly int _pivotWidth;
     private readonly int?[] _types;
     private readonly string?[] _typeOpen;
     private readonly SqlFailure?[] _readFailures;
@@ -139,7 +143,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         _subqueryCells = prepared.SubqueryCells;
         _isSubquery = prepared.IsSubquery;
         _constants = prepared.Constants;
-        _projected = new NativeVariant[plan.ColumnList.Count];
+        _columns = prepared.Columns;
+        _pivotCells = prepared.PivotCells;
+        _rowHeadingCount = prepared.RowHeadingCount;
+        _pivotWidth = prepared.PivotWidth;
+        _projected = new NativeVariant[_columns.Count];
         _types = prepared.Types;
         _typeOpen = prepared.TypeOpen;
         _readFailures = prepared.ReadFailures;
@@ -176,7 +184,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         _position = new PositionState<int>(_store, forwardOnly);
     }
 
-    public IReadOnlyList<ResultColumn> Columns => _plan.Columns;
+    public IReadOnlyList<ResultColumn> Columns => _columns;
 
     /// <summary>The cursor kind this result was opened as.</summary>
     public ResultKind Kind { get; }
@@ -287,7 +295,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
 
     internal static SelectCursor? Open(BoundSelect plan, ISqlDatabase database, ResultKind kind, IReadOnlyList<NativeVariant?>? parameters, bool[]? observableColumns, out SqlFailure? failure, bool derived = false, bool queryTextRoundTrip = true)
     {
-        if (plan.WithOwnerAccess)
+        if (plan.WithOwnerAccess && !plan.IsCrosstab)
         {
             // r-q50-jk44-ddl-vis/ddl-view-create-drop-accdb, ddl-view-create-drop-mdb only inspect QueryDef metadata
             // (Type/SQL/Parameters) on WITH OWNERACCESS OPTION views; executing a SELECT with WITH OWNERACCESS OPTION is unrecorded.
@@ -595,6 +603,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             return true;
         }
         ResultRow row = _store[ordinal];
+        if (_pivotCells is not null && column >= _rowHeadingCount)
+        {
+            value = _pivotCells[(row.Index * _pivotWidth) + (column - _rowHeadingCount)];
+            return true;
+        }
         if (_ambiguity?.Differs(row.Index, column) is { } why)
         {
             unordered = true;
@@ -1139,6 +1152,13 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 SelectValues.Clear(ref _subqueryCells[i]);
             }
         }
+        if (_pivotCells is not null)
+        {
+            for (int i = 0; i < _pivotCells.Length; i++)
+            {
+                SelectValues.Clear(ref _pivotCells[i]);
+            }
+        }
         ClearSlots(_slots);
         ClearSlots(_derivedSlots);
         Close(_readers, _parameters, _outerValues);
@@ -1237,6 +1257,14 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     private sealed class Prepared
     {
         public required ISqlDatabase Database { get; init; }
+
+        public required IReadOnlyList<ResultColumn> Columns { get; init; }
+
+        public NativeVariant[]? PivotCells { get; init; }
+
+        public int RowHeadingCount { get; init; }
+
+        public int PivotWidth { get; init; }
 
         public required NativeVariant[] Constants { get; init; }
 
@@ -1533,7 +1561,13 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         private readonly List<(int Start, int Count, string Reason)> _runs = [];
         private NativeVariant[] _constants = [];
         private NativeVariant[]? _subqueryCells;
+        private IReadOnlyList<ResultColumn> _columns = plan.ColumnList;
+        private NativeVariant[]? _pivotCells;
+        private int _rowHeadingCount;
+        private int _pivotWidth;
         private int?[] _types = [];
+        private string?[] _open = [];
+        private SqlFailure?[] _reads = [];
         private int _slotWidth;
         private int _derivedWidth;
         private int _group = -1;
@@ -1570,6 +1604,13 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 for (int i = 0; i < _subqueryCells.Length; i++)
                 {
                     SelectValues.Clear(ref _subqueryCells[i]);
+                }
+            }
+            if (_pivotCells is not null)
+            {
+                for (int i = 0; i < _pivotCells.Length; i++)
+                {
+                    SelectValues.Clear(ref _pivotCells[i]);
                 }
             }
         }
@@ -1627,14 +1668,14 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             int n = plan.ColumnList.Count;
             _constants = new NativeVariant[n];
             _types = new int?[n];
-            var open = new string?[n];
-            var reads = new SqlFailure?[n];
+            _open = new string?[n];
+            _reads = new SqlFailure?[n];
             bool hasSubquery = plan.Sources.Count == 1 && plan.Sources[0].Subquery is not null;
             for (int i = 0; i < n; i++)
             {
                 ResultColumn c = plan.ColumnList[i];
                 _types[i] = c.FieldType;
-                open[i] = c.TypeOpen;
+                _open[i] = c.TypeOpen;
                 // r-expr-1/b-numeric-text-compare (pn = pt fails 3464 at open), r-expr-1/b-fixed-point-fidelity (pc +
                 // CCur(0.0001) overflows at open): a column over parameters and no field is computed once at open. In a
                 // plain SELECT over base tables the only slots are the parameters.
@@ -1657,12 +1698,12 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         // the failure is the read's; the read evaluates the column again.
                         continue;
                     }
-                    if (Fold(c, out reads[i]) is { } folded)
+                    if (Fold(c, out _reads[i]) is { } folded)
                     {
                         failure = folded;
                         return null;
                     }
-                    if (reads[i] is not null)
+                    if (_reads[i] is not null)
                     {
                         continue;
                     }
@@ -1675,7 +1716,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     }
                     else if (projFailure is not null)
                     {
-                        reads[i] = projFailure;
+                        _reads[i] = projFailure;
                         continue;
                     }
                     else
@@ -1696,7 +1737,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     // qualified.md "the DAO Field.Type of a projected column": a Null-literal operator whose value is Null is
                     // 9; otherwise its operator's type where recorded (1 <> Null and False And Null are 3, 7 & Null is 10).
                     _types[i] = _constants[i].Vt == (ushort)VarType.Null ? 9 : c.NonNullType;
-                    open[i] = null;
+                    _open[i] = null;
                 }
             }
             if (plan.ShadowedAlias is { } shadowedAlias)
@@ -1730,7 +1771,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             Ambiguity? ambiguity = null;
             if (!streams)
             {
-                rows = plan.IsUnion ? Union(out failure) : Materialize(out failure);
+                rows = plan.IsUnion ? Union(out failure) : plan.IsCrosstab ? CrosstabMaterialize(out failure) : Materialize(out failure);
                 if (rows is null)
                 {
                     return null;
@@ -1807,7 +1848,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             return new Prepared
             {
                 Database = database,
-                Constants = _constants, Types = _types, TypeOpen = open, ReadFailures = reads, Rows = rows, Slots = _slots, SlotWidth = _slotWidth,
+                Columns = _columns, PivotCells = _pivotCells, RowHeadingCount = _rowHeadingCount, PivotWidth = _pivotWidth,
+                Constants = _constants, Types = _types, TypeOpen = _open, ReadFailures = _reads, Rows = rows, Slots = _slots, SlotWidth = _slotWidth,
                 DerivedSlots = _derivedSlots, DerivedWidth = _derivedWidth, Tuples = _tuples, Parameters = parameters, OuterValues = outerValues,
                 SubqueryCells = _subqueryCells, IsSubquery = isSubquery, Ambiguity = ambiguity,
                 PopulationMode = popMode, PopulationOpenName = popOpenName, PopulationOpenDetail = popOpenDetail,
@@ -1829,6 +1871,12 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             if (kind is not (ResultKind.Dynaset or ResultKind.Snapshot))
             {
                 return (PopulationMode.Unrecorded, "NotModelled.QueryRecordCount.ResultKind", $"SELECT RecordCount on cursor kind {kind} is not recorded");
+            }
+            if (plan.IsCrosstab)
+            {
+                // r-def-cursor-dao/pos-query-crosstab calls 5..9, 24, 67..86: dynaset and snapshot crosstab recordsets
+                // report 1 at open (0 when empty) and full RecordCount after MoveLast/EOF.
+                return (PopulationMode.LazyOpenAndComplete, "NotModelled.QueryRecordCount.CrosstabPartialMove", "RecordCount after a partial move before MoveLast/EOF on TRANSFORM crosstab is not recorded (CUR-POP)");
             }
             if (plan.IsUnion)
             {
@@ -2378,7 +2426,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         private Ambiguity? Ambiguous(List<ResultRow> rows, out SqlFailure? failure)
         {
             failure = null;
-            if (_runs.Count == 0)
+            if (_runs.Count == 0 || plan.IsCrosstab)
             {
                 return null;
             }
@@ -4952,6 +5000,539 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 }
                 return _slotWidth == 0 ? 0 : index;
             }
+        }
+
+        private List<ResultRow>? CrosstabMaterialize(out SqlFailure? failure)
+        {
+            List<ResultRow>? roots = Qualifying(out failure);
+            if (roots is null)
+            {
+                return null;
+            }
+            BoundCrosstab xtab = plan.Crosstab!;
+            int keys = plan.Keys.Count;
+            List<AggregateSpec> aggregates = plan.Aggregates;
+            int rowAggCount = xtab.RowAggregateCount;
+            int xtabAggCount = aggregates.Count - rowAggCount;
+            _slotWidth = keys + aggregates.Count;
+
+            bool derived = plan.Sources.Count == 1 && plan.Sources[0].Subquery is not null;
+            if ((keys > 0 || plan.Tree is not null || derived) && roots.Count > 0 && aggregates.Count > 0 && FeedOrderOpen() is { } feedOpen)
+            {
+                failure = feedOpen;
+                return null;
+            }
+
+            HashSet<ColumnDescriptor>? mixedBigIntSumColumns = null;
+            foreach (AggregateSpec a in aggregates)
+            {
+                if (a.Kind == AggregateKind.Sum && a.SourceColumn is { TypeCode: NativeTypes.BigInt } col)
+                {
+                    foreach (AggregateSpec other in aggregates)
+                    {
+                        if (other.Kind is AggregateKind.Min or AggregateKind.Max && ReferenceEquals(other.SourceColumn, col))
+                        {
+                            mixedBigIntSumColumns ??= [];
+                            mixedBigIntSumColumns.Add(col);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            SortDescriptor? groupSort = (Collation as DatabaseCollation)?.Sort;
+            bool useGroupComposite = keys > 0 && groupSort is not null;
+            var groupCommons = new VarType[keys];
+            var groupGuid = new bool[keys];
+            var groupBareType = new byte?[keys];
+            var groupExtent = new TextKeyExtent[keys];
+            for (int k = 0; k < keys; k++)
+            {
+                byte? bareType = plan.Keys[k].BareField?.Column.TypeCode;
+                groupGuid[k] = bareType == NativeTypes.Guid;
+                groupBareType[k] = bareType;
+                groupExtent[k] = (plan.KeyMemoPrefix[k] || bareType is NativeTypes.Text or NativeTypes.Memo)
+                    ? TextKeyExtent.IndexedPrefix
+                    : TextKeyExtent.WholeSeekArgument;
+            }
+            List<byte[]>? groupCompositeKeys = useGroupComposite ? [] : null;
+            NativeVariant[] probe = new NativeVariant[Math.Max(keys, 1)];
+
+            var sortedGroups = new List<int>();
+            var rowStates = new List<AggregateState>();
+            var cellStates = new Dictionary<(int Group, int Bucket), AggregateState[]>();
+            var dynBuckets = new List<(NativeVariant Key, string Heading, int BucketIndex)>();
+            NativeVariant[]? fixedTextVariants = null;
+            if (xtab.PivotIn is { } fixedIn)
+            {
+                fixedTextVariants = new NativeVariant[fixedIn.Count];
+                for (int i = 0; i < fixedIn.Count; i++)
+                {
+                    if (fixedIn[i].Kind is PivotInMatchKind.Text or PivotInMatchKind.NumberOrText && fixedIn[i].TextValue is { } txt)
+                    {
+                        nint bstr = Bstrs.FromUnits(txt.Length, txt, static (dest, s) => s.AsSpan().CopyTo(dest));
+                        fixedTextVariants[i] = new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = bstr };
+                    }
+                }
+            }
+
+            SqlFailure? unprobedMixedBigInt = null;
+            try
+            {
+                foreach (ResultRow root in roots)
+                {
+                    Stand(root);
+                    for (int k = 0; k < keys; k++)
+                    {
+                        BoundExpression key = plan.Keys[k];
+                        if (!key.Evaluate(this))
+                        {
+                            ClearProbe(probe, k);
+                            failure = At(key.LastFailure!);
+                            return null;
+                        }
+                        if (plan.KeyMemoPrefix[k] && plan.KeyReferenced[k] && key.Value.Vt == (ushort)VarType.Bstr && Bstrs.Chars(key.Value.Pointer).Length > 255)
+                        {
+                            ClearProbe(probe, k);
+                            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.GroupByLongValue", "projected GROUP BY Memo longer than 255 units (qualified.md R-SORT-3 Length510)");
+                            return null;
+                        }
+                        probe[k] = Copy(key.Value);
+                    }
+
+                    byte[]? probeKeyBytes = null;
+                    if (useGroupComposite
+                        && !TryEncodeGroupCompositeKey(probe, keys, groupSort, groupCommons, groupGuid, groupBareType, groupExtent, out probeKeyBytes))
+                    {
+                        useGroupComposite = false;
+                        groupCompositeKeys = null;
+                        if (sortedGroups.Count > 1 && !TryResortGroupsRelational(sortedGroups, keys, out failure))
+                        {
+                            ClearProbe(probe, keys);
+                            return null;
+                        }
+                    }
+
+                    int lo = 0, hi = sortedGroups.Count;
+                    int group = -1;
+                    while (lo < hi)
+                    {
+                        int mid = (lo + hi) / 2;
+                        int cmp = 0;
+                        if (useGroupComposite)
+                        {
+                            cmp = IndexKeys.Compare(probeKeyBytes, groupCompositeKeys![sortedGroups[mid]]);
+                        }
+                        else
+                        {
+                            for (int k = 0; k < keys && cmp == 0; k++)
+                            {
+                                bool ok = plan.KeyMemoPrefix[k]
+                                    ? RelationalOrder.TryComparePrefix(probe[k], _slots[(sortedGroups[mid] * _slotWidth) + k], Collation, 255, out cmp)
+                                    : RelationalOrder.TryCompare(probe[k], _slots[(sortedGroups[mid] * _slotWidth) + k], Collation, out cmp);
+                                if (!ok)
+                                {
+                                    ClearProbe(probe, keys);
+                                    failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.MixedOrderTypes", "GROUP BY over values the relational order does not rank");
+                                    return null;
+                                }
+                            }
+                        }
+                        if (cmp == 0)
+                        {
+                            group = sortedGroups[mid];
+                            for (int k = 0; k < keys; k++)
+                            {
+                                bool isMemo = plan.KeyMemoPrefix[k] || plan.Keys[k].BareField?.Column.TypeCode == NativeTypes.Memo;
+                                if (plan.KeyReferenced[k] && !SameOrAdmittedSpelling(probe[k], _slots[(group * _slotWidth) + k], isMemo))
+                                {
+                                    ClearProbe(probe, keys);
+                                    failure = Spelling();
+                                    return null;
+                                }
+                            }
+                            break;
+                        }
+                        if (cmp < 0)
+                        {
+                            hi = mid;
+                        }
+                        else
+                        {
+                            lo = mid + 1;
+                        }
+                    }
+                    if (group < 0)
+                    {
+                        group = _slots.Count / Math.Max(1, _slotWidth);
+                        for (int i = 0; i < _slotWidth; i++)
+                        {
+                            _slots.Add(default);
+                        }
+                        for (int a = 0; a < rowAggCount; a++)
+                        {
+                            rowStates.Add(default);
+                        }
+                        for (int k = 0; k < keys; k++)
+                        {
+                            _slots[(group * _slotWidth) + k] = probe[k];
+                            probe[k] = default;
+                        }
+                        groupCompositeKeys?.Add(probeKeyBytes!);
+                        sortedGroups.Insert(lo, group);
+                    }
+                    ClearProbe(probe, keys);
+
+                    if (!xtab.Pivot.Evaluate(this))
+                    {
+                        failure = At(xtab.Pivot.LastFailure!);
+                        return null;
+                    }
+                    NativeVariant pivotVal = xtab.Pivot.Value;
+                    int bucketIndex;
+                    if (xtab.PivotIn is { } fixedEntries)
+                    {
+                        bucketIndex = MatchFixedPivotBucket(pivotVal, fixedEntries, fixedTextVariants!, Collation, out failure);
+                        if (failure is not null)
+                        {
+                            return null;
+                        }
+                    }
+                    else
+                    {
+                        if (!FindOrInsertDynamicPivotBucket(pivotVal, dynBuckets, out bucketIndex, out failure))
+                        {
+                            return null;
+                        }
+                    }
+
+                    for (int a = 0; a < rowAggCount; a++)
+                    {
+                        if (!Step(aggregates[a], ref CollectionsMarshal.AsSpan(rowStates)[(group * rowAggCount) + a], mixedBigIntSumColumns, ref unprobedMixedBigInt, out failure))
+                        {
+                            return null;
+                        }
+                    }
+
+                    if (bucketIndex >= 0)
+                    {
+                        if (!cellStates.TryGetValue((group, bucketIndex), out AggregateState[]? cell))
+                        {
+                            cell = new AggregateState[xtabAggCount];
+                            cellStates[(group, bucketIndex)] = cell;
+                        }
+                        for (int a = 0; a < xtabAggCount; a++)
+                        {
+                            if (!Step(aggregates[rowAggCount + a], ref cell[a], mixedBigIntSumColumns, ref unprobedMixedBigInt, out failure))
+                            {
+                                return null;
+                            }
+                        }
+                    }
+                }
+
+                if (unprobedMixedBigInt is not null)
+                {
+                    failure = unprobedMixedBigInt;
+                    return null;
+                }
+
+                List<(NativeVariant Key, string Heading, int BucketIndex)> uniqueDynBuckets = dynBuckets;
+                if (xtab.PivotIn is null && dynBuckets.Count > 1)
+                {
+                    // r-q-expr-sql/pivot-typed-collisions (rs0 seq 19-74, qualified.md:2643):
+                    // Distinct keys whose sanitized headings collide (e.g. ' 1' and '1') keep separate
+                    // aggregate buckets and collapse to the first sorted bucket rather than summing.
+                    uniqueDynBuckets = new List<(NativeVariant Key, string Heading, int BucketIndex)>(dynBuckets.Count);
+                    var seenHeadings = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach ((NativeVariant Key, string Heading, int BucketIndex) entry in dynBuckets)
+                    {
+                        if (seenHeadings.Add(entry.Heading))
+                        {
+                            uniqueDynBuckets.Add(entry);
+                        }
+                    }
+                }
+
+                int pivotCount = xtab.PivotIn?.Count ?? uniqueDynBuckets.Count;
+                int totalCols = xtab.RowHeadingCount + pivotCount;
+                if (totalCols > 255)
+                {
+                    failure = SqlFailure.Ace(SqlPhase.Open, 3205, $"Too many crosstab column headers ({totalCols}).");
+                    return null;
+                }
+
+                bool emptyFixedCollision = xtab.PivotIn is { Count: > 1 } fixedPivotList && HasDuplicateNumericFixedPivot(fixedPivotList);
+                List<ResultRow> rows;
+                if (emptyFixedCollision)
+                {
+                    // r-sql-13b/pivot-in-list-forms (qs14 seq 1117-1138):
+                    // Distinct fixed IN headings whose coerced numeric values collide (e.g. IN (1.0, 1)) emit headers with 0 rows.
+                    rows = [];
+                }
+                else
+                {
+                    int groupCount = _slots.Count / Math.Max(1, _slotWidth);
+                    for (int g = 0; g < groupCount; g++)
+                    {
+                        for (int a = 0; a < rowAggCount; a++)
+                        {
+                            _slots[(g * _slotWidth) + keys + a] = Finish(aggregates[a], ref CollectionsMarshal.AsSpan(rowStates)[(g * rowAggCount) + a], out failure);
+                            if (failure is not null)
+                            {
+                                return null;
+                            }
+                        }
+                    }
+
+                    rows = new List<ResultRow>(sortedGroups.Count);
+                    foreach (int g in sortedGroups)
+                    {
+                        rows.Add(new ResultRow(default, g, rows.Count));
+                    }
+                    if (plan.Order.Count > 0)
+                    {
+                        rows = Sorted(rows, out failure)!;
+                        if (rows is null)
+                        {
+                            return null;
+                        }
+                    }
+                }
+
+                _rowHeadingCount = xtab.RowHeadingCount;
+                _pivotWidth = pivotCount;
+                var runtimeCols = new ResultColumn[totalCols];
+                for (int i = 0; i < _rowHeadingCount; i++)
+                {
+                    runtimeCols[i] = plan.ColumnList[i];
+                }
+                for (int p = 0; p < pivotCount; p++)
+                {
+                    string heading = xtab.PivotIn is { } f ? f[p].Heading : uniqueDynBuckets[p].Heading;
+                    runtimeCols[_rowHeadingCount + p] = xtab.TransformTemplate.WithName(heading);
+                }
+                _columns = runtimeCols;
+
+                var oldConstants = _constants;
+                var oldTypes = _types;
+                var oldOpen = _open;
+                var oldReads = _reads;
+                _constants = new NativeVariant[totalCols];
+                _types = new int?[totalCols];
+                _open = new string?[totalCols];
+                _reads = new SqlFailure?[totalCols];
+                Array.Copy(oldConstants, _constants, _rowHeadingCount);
+                Array.Copy(oldTypes, _types, _rowHeadingCount);
+                Array.Copy(oldOpen, _open, _rowHeadingCount);
+                Array.Copy(oldReads, _reads, _rowHeadingCount);
+                for (int p = 0; p < pivotCount; p++)
+                {
+                    _types[_rowHeadingCount + p] = xtab.TransformTemplate.FieldType;
+                    _open[_rowHeadingCount + p] = xtab.TransformTemplate.TypeOpen;
+                }
+
+                _pivotCells = new NativeVariant[rows.Count * pivotCount];
+                Array.Fill(_pivotCells, new NativeVariant { Vt = (ushort)VarType.Null });
+
+                for (int r = 0; r < rows.Count; r++)
+                {
+                    int g = rows[r].Group;
+                    _group = g;
+                    for (int p = 0; p < pivotCount; p++)
+                    {
+                        int bucketIdx = xtab.PivotIn is not null ? p : uniqueDynBuckets[p].BucketIndex;
+                        if (!cellStates.TryGetValue((g, bucketIdx), out AggregateState[]? cell))
+                        {
+                            continue;
+                        }
+                        for (int a = 0; a < xtabAggCount; a++)
+                        {
+                            _slots[(g * _slotWidth) + keys + rowAggCount + a] = Finish(aggregates[rowAggCount + a], ref cell[a], out failure);
+                            if (failure is not null)
+                            {
+                                return null;
+                            }
+                        }
+                        if (!xtab.Transform.Evaluate(this))
+                        {
+                            failure = At(xtab.Transform.LastFailure!);
+                            return null;
+                        }
+                        NativeVariant cellVal;
+                        SqlFailure? projFailure = null;
+                        if (xtab.TransformTemplate.Origin == ColumnOrigin.Expression
+                            && TryProjectValue(xtab.Transform.Value, xtab.TransformTemplate.FieldType, plan.Context, SqlPhase.Open, out NativeVariant projected, out projFailure))
+                        {
+                            cellVal = projected;
+                        }
+                        else if (projFailure is not null)
+                        {
+                            failure = projFailure;
+                            return null;
+                        }
+                        else
+                        {
+                            cellVal = Copy(xtab.Transform.Value);
+                        }
+                        _pivotCells[(r * pivotCount) + p] = cellVal;
+                        for (int a = 0; a < xtabAggCount; a++)
+                        {
+                            SelectValues.Clear(ref CollectionsMarshal.AsSpan(_slots)[(g * _slotWidth) + keys + rowAggCount + a]);
+                        }
+                    }
+                }
+                return rows;
+            }
+            finally
+            {
+                if (fixedTextVariants is not null)
+                {
+                    for (int i = 0; i < fixedTextVariants.Length; i++)
+                    {
+                        SelectValues.Clear(ref fixedTextVariants[i]);
+                    }
+                }
+                for (int i = 0; i < dynBuckets.Count; i++)
+                {
+                    NativeVariant k = dynBuckets[i].Key;
+                    SelectValues.Clear(ref k);
+                }
+                for (int i = 0; i < rowStates.Count; i++)
+                {
+                    SelectValues.Clear(ref CollectionsMarshal.AsSpan(rowStates)[i].Value);
+                }
+                foreach (AggregateState[] cell in cellStates.Values)
+                {
+                    for (int a = 0; a < cell.Length; a++)
+                    {
+                        SelectValues.Clear(ref cell[a].Value);
+                    }
+                }
+            }
+        }
+
+        private static bool HasDuplicateNumericFixedPivot(IReadOnlyList<BoundPivotInEntry> entries)
+        {
+            var seen = new HashSet<double>();
+            foreach (BoundPivotInEntry entry in entries)
+            {
+                if (entry.Kind is PivotInMatchKind.Number or PivotInMatchKind.NumberOrText
+                    && entry.NumValue is double d
+                    && !seen.Add(d))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private bool FindOrInsertDynamicPivotBucket(
+            in NativeVariant pivotVal,
+            List<(NativeVariant Key, string Heading, int BucketIndex)> dynBuckets,
+            out int bucketIndex,
+            out SqlFailure? failure)
+        {
+            failure = null;
+            int lo = 0, hi = dynBuckets.Count;
+            while (lo < hi)
+            {
+                int mid = (lo + hi) / 2;
+                if (!RelationalOrder.TryCompare(pivotVal, dynBuckets[mid].Key, Collation, out int cmp))
+                {
+                    bucketIndex = -1;
+                    failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.MixedOrderTypes", "PIVOT over values the relational order does not rank");
+                    return false;
+                }
+                if (cmp == 0)
+                {
+                    bucketIndex = dynBuckets[mid].BucketIndex;
+                    return true;
+                }
+                if (cmp < 0)
+                {
+                    hi = mid;
+                }
+                else
+                {
+                    lo = mid + 1;
+                }
+            }
+            string heading = CrosstabHeading.FormatRuntimeValue(pivotVal, plan.Context, out _);
+            bucketIndex = dynBuckets.Count;
+            dynBuckets.Insert(lo, (Copy(pivotVal), heading, bucketIndex));
+            return true;
+        }
+
+        private static int MatchFixedPivotBucket(
+            in NativeVariant pivotVal,
+            IReadOnlyList<BoundPivotInEntry> entries,
+            NativeVariant[] textVariants,
+            TextCollation? collation,
+            out SqlFailure? failure)
+        {
+            failure = null;
+            bool isNull = pivotVal.Vt is (ushort)VarType.Null or (ushort)VarType.Empty;
+            for (int i = 0; i < entries.Count; i++)
+            {
+                BoundPivotInEntry e = entries[i];
+                switch (e.Kind)
+                {
+                    case PivotInMatchKind.Null:
+                        if (isNull)
+                        {
+                            return i;
+                        }
+                        break;
+                    case PivotInMatchKind.Boolean when !isNull:
+                        if (pivotVal.Vt == (ushort)VarType.Bool)
+                        {
+                            if (((short)pivotVal.Int64 != 0) == e.BoolValue)
+                            {
+                                return i;
+                            }
+                        }
+                        else if (RelationalOrder.Number(pivotVal, out double bd) && (bd != 0) == e.BoolValue)
+                        {
+                            return i;
+                        }
+                        break;
+                    case PivotInMatchKind.Date when !isNull:
+                        if (pivotVal.Vt == (ushort)VarType.Date && pivotVal.Double == e.DateOaValue)
+                        {
+                            return i;
+                        }
+                        break;
+                    case PivotInMatchKind.Number when !isNull:
+                        if (RelationalOrder.Number(pivotVal, out double nd) && nd == e.NumValue)
+                        {
+                            return i;
+                        }
+                        break;
+                    case PivotInMatchKind.Text when !isNull:
+                        if (pivotVal.Vt == (ushort)VarType.Bstr
+                            && RelationalOrder.TryCompare(pivotVal, textVariants[i], collation, out int tc)
+                            && tc == 0)
+                        {
+                            return i;
+                        }
+                        break;
+                    case PivotInMatchKind.NumberOrText when !isNull:
+                        if (pivotVal.Vt == (ushort)VarType.Bstr)
+                        {
+                            if (RelationalOrder.TryCompare(pivotVal, textVariants[i], collation, out int ntc) && ntc == 0)
+                            {
+                                return i;
+                            }
+                        }
+                        else if (RelationalOrder.Number(pivotVal, out double ntd) && ntd == e.NumValue)
+                        {
+                            return i;
+                        }
+                        break;
+                }
+            }
+            return -1;
         }
 
         private unsafe bool TryEncodeGroupCompositeKey(

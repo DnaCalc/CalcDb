@@ -377,10 +377,14 @@ public sealed unsafe class Wave39ComDaoIdentityAndQueryDefTests : IDisposable
         Assert.Equal(FailureKind.NotImplemented, Get(rs, "PercentPosition").Failure?.Kind);
         Assert.Null(Method(rs, "Close").Failure);
 
-        // Crosstab QueryDef.Fields and OpenRecordset("TRANSFORM ...") remain unowned CalcDb.Sql refusals.
+        // Crosstab QueryDef.Fields and OpenRecordset("TRANSFORM ...") now execute cleanly (Wave 41 Track A).
+        // T is empty after the Delete() above, so dynamic crosstab exposes 1 row-heading field ("A") and EOF=True.
         QueryDefObject qx = As<QueryDefObject>(Method(db, "CreateQueryDef", "QX", "TRANSFORM Sum(B) AS SB SELECT A FROM T GROUP BY A PIVOT ID;"));
-        Assert.Equal(FailureKind.NotImplemented, Get(qx, "Fields").Failure?.Kind);
-        Assert.Equal(FailureKind.NotImplemented, Method(db, "OpenRecordset", "TRANSFORM Sum(B) AS SB SELECT A FROM T GROUP BY A PIVOT ID;", 4).Failure?.Kind);
+        DispatchObject qxFields = As<DispatchObject>(Get(qx, "Fields"));
+        Assert.Equal(1, IntOf(Get(qxFields, "Count")));
+        SelectRecordsetObject xrs = As<SelectRecordsetObject>(Method(db, "OpenRecordset", "TRANSFORM Sum(B) AS SB SELECT A FROM T GROUP BY A PIVOT ID;", 4));
+        Assert.True(BoolOf(Get(xrs, "EOF")));
+        Assert.Null(Method(xrs, "Close").Failure);
         Assert.Null(Method(db, "Close").Failure);
     }
 }

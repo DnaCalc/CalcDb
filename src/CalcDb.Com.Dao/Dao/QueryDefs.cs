@@ -298,8 +298,7 @@ internal sealed unsafe class QueryDefObject : DaoObject
         }
 
         QueryFamily? family = EffectiveFamily;
-        if (family is QueryFamily.PassThrough or QueryFamily.DataDefinition
-            || (family == QueryFamily.Crosstab && HasZeroCrosstabParameters()))
+        if (family is QueryFamily.PassThrough or QueryFamily.DataDefinition)
         {
             InvalidatePriorParameters(priorParams, priorValuesByName);
             _parameters.Rebind([], static (_, _) => throw new InvalidOperationException("no parameters"));
@@ -310,10 +309,12 @@ internal sealed unsafe class QueryDefObject : DaoObject
         if (BoundParameters is not { } newBound)
         {
             InvalidatePriorParameters(priorParams, priorValuesByName);
-            string gap = _planFailure is { } f
+            bool deny = family == QueryFamily.Crosstab && _planFailure is { IsNotModelled: false };
+            string? gap = deny ? null : _planFailure is { } f
                 ? $"the Parameters of '{CurrentName}' whose SQL does not bind here: {f.NotModelled ?? f.Number.ToString(System.Globalization.CultureInfo.InvariantCulture)} {f.Message}"
                 : $"the Parameters of a {family?.ToString() ?? "unclassified"} query (the binder reads SELECT; W-07/actions)";
-            _parameters.Rebind([], static (_, _) => throw new InvalidOperationException("no parameters"), gap: gap);
+            (int Number, string Text)? denied = deny ? (_planFailure!.Number, _planFailure.Message) : null;
+            _parameters.Rebind([], static (_, _) => throw new InvalidOperationException("no parameters"), gap: gap, denied: denied);
             return;
         }
 
@@ -696,7 +697,7 @@ internal sealed unsafe class QueryDefObject : DaoObject
         IReadOnlyList<NativeVariant?> openValues = EffectiveParameterValues();
         if (_mode != QueryDefMode.Saved)
         {
-            if (EffectiveFamily != QueryFamily.Select)
+            if (EffectiveFamily is not (QueryFamily.Select or QueryFamily.Crosstab))
             {
                 return CallResult.Fail(Failure.NotImplemented($"QueryDef.OpenRecordset of an unsaved {EffectiveFamily?.ToString() ?? "unclassified"} query"));
             }
@@ -712,7 +713,7 @@ internal sealed unsafe class QueryDefObject : DaoObject
                     "NotModelled.QueryDefExecuteAfterParameterTypeChange",
                     "opening a QueryDef after QueryDef.SQL changed a surviving parameter's declared type is not recorded (r-cat-1/held-sql-replace)"));
             }
-            result = (EffectiveFamily == QueryFamily.Select || (EffectiveFamily == QueryFamily.Union && type is 2 or 4 && options.Value == 0 && Database.Profile.IsAce))
+            result = (EffectiveFamily is QueryFamily.Select or QueryFamily.Crosstab || (EffectiveFamily == QueryFamily.Union && type is 2 or 4 && options.Value == 0 && Database.Profile.IsAce))
                 && plan is not null && QuerySql.Render(_query!).Text is { } text
                 ? SelectRoute.Open(Database, text, type, options.Value, openValues, name: _query!.Name, queryEntry: _query!.Entry)
                 : Database.OpenSaved(_query!, type, options.Value);
@@ -806,10 +807,10 @@ internal sealed unsafe class QueryDefObject : DaoObject
             _planMade = true;
             _planGeneration = Database.SqlSchemaGeneration;
             QueryFamily? family = EffectiveFamily;
-            if (family is QueryFamily.Select or QueryFamily.Union or QueryFamily.Delete or QueryFamily.Update or QueryFamily.Append or QueryFamily.MakeTable
+            if (family is QueryFamily.Select or QueryFamily.Crosstab or QueryFamily.Union or QueryFamily.Delete or QueryFamily.Update or QueryFamily.Append or QueryFamily.MakeTable
                 && EffectiveSqlText() is { Length: > 0 } text)
             {
-                if (family is QueryFamily.Select or QueryFamily.Union)
+                if (family is QueryFamily.Select or QueryFamily.Crosstab or QueryFamily.Union)
                 {
                     _plan = BoundSelect.Prepare(text, Database.Sql, out _planFailure);
                 }
@@ -1050,19 +1051,46 @@ internal sealed unsafe class QueryDefObject : DaoObject
         }
         if (_preOpenFieldColumns is null)
         {
-            if (Plan() is { } plan && !Opened && plan.Parameters.Count == 0)
+            if (Plan() is { } plan && !Opened)
             {
-                // r-cat-1/select-star calls 6, 19, 33, 39: a non-parameterized QueryDef whose Fields was materialized before
-                // OpenRecordset keeps its pre-open/pre-DDL field metadata even across later OpenRecordset and ALTER TABLE changes.
-                _preOpenFieldColumns = [.. plan.Columns];
-                if (plan.Sources.Count == 1)
+                if (plan.IsCrosstab)
                 {
-                    var flags = new bool[plan.Columns.Count];
-                    for (int i = 0; i < flags.Length; i++)
+                    if (plan.Parameters.Count > 0)
                     {
-                        flags[i] = plan.TryColumnDataUpdatable(i, ResultKind.Dynaset, out _) == true;
+                        // r-sql-2-3/pivot-schema-lifetime, r-fix-expr-sql/pivot-dynaset-requery: parameterized
+                        // crosstab QueryDef.Fields is empty both before and after setting parameter values or opening.
+                        _preOpenFieldColumns = [];
                     }
-                    _preOpenDataUpdatable = flags;
+                    else
+                    {
+                        using SelectCursor? cursor = SelectCursor.Open(plan, Database.Sql, ResultKind.Snapshot, parameters: null, out SqlFailure? openFail);
+                        if (cursor is null)
+                        {
+                            return openFail switch
+                            {
+                                { IsNotModelled: false } => Fail(openFail.Number, openFail.Message),
+                                { NotModelled: { } code } => CallResult.Fail(Failure.NotModelled(code, openFail.Message)),
+                                _ => CallResult.Fail(Failure.NotImplemented(openFail?.Message ?? $"QueryDef.Fields of crosstab '{CurrentName}'")),
+                            };
+                        }
+                        _preOpenFieldColumns = [.. cursor.Columns];
+                        _preOpenDataUpdatable = new bool[cursor.Columns.Count];
+                    }
+                }
+                else if (plan.Parameters.Count == 0)
+                {
+                    // r-cat-1/select-star calls 6, 19, 33, 39: a non-parameterized QueryDef whose Fields was materialized before
+                    // OpenRecordset keeps its pre-open/pre-DDL field metadata even across later OpenRecordset and ALTER TABLE changes.
+                    _preOpenFieldColumns = [.. plan.Columns];
+                    if (plan.Sources.Count == 1)
+                    {
+                        var flags = new bool[plan.Columns.Count];
+                        for (int i = 0; i < flags.Length; i++)
+                        {
+                            flags[i] = plan.TryColumnDataUpdatable(i, ResultKind.Dynaset, out _) == true;
+                        }
+                        _preOpenDataUpdatable = flags;
+                    }
                 }
             }
             else if (Plan() is null && UnresolvedColumnsList() is not { Count: > 0 })
@@ -1150,8 +1178,7 @@ internal sealed unsafe class QueryDefObject : DaoObject
             return _parameters;
         }
         QueryFamily? family = EffectiveFamily;
-        if (family is QueryFamily.PassThrough or QueryFamily.DataDefinition
-            || (family == QueryFamily.Crosstab && HasZeroCrosstabParameters()))
+        if (family is QueryFamily.PassThrough or QueryFamily.DataDefinition)
         {
             return _parameters = new DefinitionCollection(DaoTypes.Parameters, "DAO.Parameters", Database, [], (c, i) => throw new InvalidOperationException("no parameters"))
             {
@@ -1162,11 +1189,13 @@ internal sealed unsafe class QueryDefObject : DaoObject
         Plan();
         if (BoundParameters is not { } parameters)
         {
+            bool deny = family == QueryFamily.Crosstab && _planFailure is { IsNotModelled: false };
             return _parameters = new DefinitionCollection(DaoTypes.Parameters, "DAO.Parameters", Database, [], (c, i) => throw new InvalidOperationException("no parameters"))
             {
                 ClosedSource = "DAO.QueryDef",
                 IsOwnerInvalid = () => Invalid,
-                Gap = _planFailure is { } f
+                Denied = deny ? (_planFailure!.Number, _planFailure.Message) : null,
+                Gap = deny ? null : _planFailure is { } f
                     ? $"the Parameters of '{CurrentName}' whose SQL does not bind here: {f.NotModelled ?? f.Number.ToString(System.Globalization.CultureInfo.InvariantCulture)} {f.Message}"
                     : $"the Parameters of a {family?.ToString() ?? "unclassified"} query (the binder reads SELECT; W-07/actions)",
             };
@@ -1186,61 +1215,6 @@ internal sealed unsafe class QueryDefObject : DaoObject
 
     /// <summary>The name a parameter is looked up by: without the brackets it was declared with (the binder's QueryParameter key).</summary>
     private static string Unbracketed(string name) => name is ['[', .., ']'] ? name[1..^1] : name;
-
-    /// <summary>
-    /// True when a crosstab query (<c>TRANSFORM ... SELECT ... PIVOT ...</c>) declares no <c>PARAMETERS</c> and its
-    /// underlying <c>SELECT</c>, transform, and pivot expressions introduce no unbound parameters
-    /// (<c>r-cat-1b/qd-sql-change-type-tracking</c> #45: <c>s2pc.Count() == 0</c>).
-    /// </summary>
-    private bool HasZeroCrosstabParameters()
-    {
-        if (EffectiveSqlText() is not { Length: > 0 } text)
-        {
-            return false;
-        }
-        QueryDefinitionCompilation compiled = QueryDefinitionCompiler.Compile(text, connect: null);
-        if (!compiled.Succeeded || compiled.Family != QueryFamily.Crosstab || compiled.Rows is not { Count: > 0 } rows)
-        {
-            return false;
-        }
-        string? tableName = null;
-        var outputs = new List<string>();
-        var groups = new List<string>();
-        string? whereExpr = null;
-        foreach (QueryRow row in rows)
-        {
-            switch (row.Attribute)
-            {
-                case QueryAttributes.Parameter:
-                    return false;
-                case QueryAttributes.Source:
-                    if (tableName is not null || string.IsNullOrEmpty(row.Name1))
-                    {
-                        return false;
-                    }
-                    tableName = row.Name1;
-                    break;
-                case QueryAttributes.Output when !string.IsNullOrEmpty(row.Expression):
-                    outputs.Add(row.Expression);
-                    break;
-                case QueryAttributes.Where when !string.IsNullOrEmpty(row.Expression):
-                    whereExpr = row.Expression;
-                    break;
-                case QueryAttributes.GroupBy when !string.IsNullOrEmpty(row.Expression):
-                    groups.Add(row.Expression);
-                    break;
-            }
-        }
-        if (tableName is null || outputs.Count == 0)
-        {
-            return false;
-        }
-        string probe = $"SELECT {string.Join(", ", outputs)} FROM [{tableName}]"
-            + (whereExpr is not null ? $" WHERE {whereExpr}" : "")
-            + (groups.Count > 0 ? $" GROUP BY {string.Join(", ", groups)}" : "");
-        using BoundSelect? plan = BoundSelect.Prepare(probe, Database.Sql, out _);
-        return plan is not null && plan.Parameters.Count == 0;
-    }
 
     /// <summary>
     /// The 14 built-ins, then the stored ones (r-cat-1/querydefs QProp: Description, Text, after Prepare). A row-returning
@@ -1474,7 +1448,7 @@ internal sealed unsafe class QueryFieldsObject : DaoObject
 
     public static CallResult Live<T>(T self, Func<T, CallResult> op, QueryDefObject query) where T : DaoObject =>
         query.Invalid ? self.Fail(3420, DaoErrors.ObjectInvalid)
-        : query.Opened && query.PreOpenFieldColumns is null && !query.HasUnresolvedColumns()
+        : query.Opened && query.PreOpenFieldColumns is null && !query.HasUnresolvedColumns() && query.Plan() is not { IsCrosstab: true, Parameters.Count: > 0 }
             ? CallResult.Fail(Failure.NotModelled("NotModelled.QueryDefFieldsAfterOpen", "QueryDef.Fields after an OpenRecordset of the QueryDef (SQL-META records it before one)"))
         : op(self);
 
@@ -1639,14 +1613,19 @@ internal sealed unsafe class QueryFieldObject : DaoObject
         Column.Origin is ColumnOrigin.Expression or ColumnOrigin.Aggregate
         && Column is { TypeRule: ColumnTypeRule.Bound, FieldType: 4 or 7 };
 
+    private bool IsRecordedCrosstabPivotColumn() =>
+        Column.IsCrosstabPivot && Column is { TypeRule: ColumnTypeRule.Bound, FieldType: 3 or 4 or 5 or 7 or 8 or 10 or 20 };
+
     private bool IsRecordedQueryField() =>
-        (Column.Origin == ColumnOrigin.BaseColumn && Column.SourceColumn is not null)
-        || IsRecordedUnionLongColumn();
+        (Column.Origin is ColumnOrigin.BaseColumn or ColumnOrigin.GroupKey && Column.SourceColumn is not null)
+        || IsRecordedUnionLongColumn()
+        || IsRecordedCrosstabPivotColumn();
 
     private bool IsRecordedQueryFieldSize() =>
         (Column.Origin is ColumnOrigin.BaseColumn or ColumnOrigin.GroupKey && Column.SourceColumn is not null)
         || IsRecordedUnionColumn()
-        || IsRecordedExpressionOrAggregate();
+        || IsRecordedExpressionOrAggregate()
+        || IsRecordedCrosstabPivotColumn();
 
     private CallResult RecordedMember(string member, Func<CallResult> op) =>
         IsRecordedQueryField()
@@ -1671,8 +1650,11 @@ internal sealed unsafe class QueryFieldObject : DaoObject
         {
             return Column.FieldType switch
             {
+                3 => Int32(2),
                 4 => Int32(4),
-                7 => Int32(8),
+                5 or 7 or 8 => Int32(8),
+                10 => Int32(255),
+                20 => Int32(16),
                 _ => CallResult.Fail(Failure.NotModelled("NotModelled.QueryFieldSize", $"QueryDef Field.Size of {Column.Origin} column {Column.Name} (type {Column.FieldType})")),
             };
         }
@@ -1691,7 +1673,8 @@ internal sealed unsafe class QueryFieldObject : DaoObject
     private CallResult DataUpdatable() => Column.Origin switch
     {
         ColumnOrigin.BaseColumn when Column.SourceColumn is not null && IsSingleTableNonDistinctSelect() => Bool(true),
-        _ when IsRecordedUnionLongColumn() => Bool(false),
+        ColumnOrigin.GroupKey when Column.SourceColumn is not null => Bool(false),
+        _ when IsRecordedUnionLongColumn() || IsRecordedCrosstabPivotColumn() => Bool(false),
         _ => CallResult.Fail(Failure.NotModelled("NotModelled.QueryFieldDataUpdatable", $"QueryDef Field.DataUpdatable of {Column.Origin} column {Column.Name} is not recorded")),
     };
 
@@ -1701,14 +1684,24 @@ internal sealed unsafe class QueryFieldObject : DaoObject
             ColumnFacts.Attributes(sc.Column, updatable: true) is int attrs
                 ? Int32(attrs)
                 : CallResult.Fail(Failure.NotModelled("NotModelled.FieldAttributes", $"QueryDef Field.Attributes of column {Column.Name}")),
+        ColumnOrigin.GroupKey when Column.SourceColumn is { } sc =>
+            ColumnFacts.Attributes(sc.Column, updatable: false) is int attrs
+                ? Int32(attrs)
+                : CallResult.Fail(Failure.NotModelled("NotModelled.FieldAttributes", $"QueryDef Field.Attributes of column {Column.Name}")),
         _ when IsRecordedUnionLongColumn() => Int32(1),
+        _ when IsRecordedCrosstabPivotColumn() => Column.FieldType switch
+        {
+            3 or 4 or 5 or 7 or 8 or 20 => Int32(1),
+            10 => Int32(2),
+            _ => CallResult.Fail(Failure.NotModelled("NotModelled.QueryFieldAttributes", $"QueryDef Field.Attributes of pivot column {Column.Name} (type {Column.FieldType})")),
+        },
         _ => CallResult.Fail(Failure.NotModelled("NotModelled.QueryFieldAttributes", $"QueryDef Field.Attributes of {Column.Origin} column {Column.Name} is not recorded")),
     };
 
     private CallResult CollatingOrder() => Column.Origin switch
     {
-        ColumnOrigin.BaseColumn when Column.SourceColumn is { } sc => Int32(ColumnFacts.CollatingOrder(sc.Column)),
-        _ when IsRecordedUnionLongColumn() => Int32(_fields.Query.Database.Header.SortOrder.Identifier),
+        ColumnOrigin.BaseColumn or ColumnOrigin.GroupKey when Column.SourceColumn is { } sc => Int32(ColumnFacts.CollatingOrder(sc.Column)),
+        _ when IsRecordedUnionLongColumn() || IsRecordedCrosstabPivotColumn() => Int32(_fields.Query.Database.Header.SortOrder.Identifier),
         _ => CallResult.Fail(Failure.NotModelled("NotModelled.QueryFieldCollatingOrder", $"QueryDef Field.CollatingOrder of {Column.Origin} column {Column.Name} is not recorded")),
     };
 
@@ -1730,11 +1723,11 @@ internal sealed unsafe class QueryFieldObject : DaoObject
 
     private CallResult BaseStored(string propName, CallResult unset)
     {
-        if (IsRecordedUnionLongColumn())
+        if (IsRecordedUnionLongColumn() || IsRecordedCrosstabPivotColumn())
         {
             return unset;
         }
-        if (Column.Origin == ColumnOrigin.BaseColumn && Column.SourceColumn is { } sc)
+        if (Column.Origin is ColumnOrigin.BaseColumn or ColumnOrigin.GroupKey && Column.SourceColumn is { } sc)
         {
             PropertyBlob? blob = BaseTableBlob(sc.TableName, out string? failure);
             if (failure is not null)
@@ -1755,7 +1748,7 @@ internal sealed unsafe class QueryFieldObject : DaoObject
         if (_properties is null)
         {
             PropertyMap? columnMap = null;
-            if (Column.Origin == ColumnOrigin.BaseColumn && Column.SourceColumn is { } sc)
+            if (Column.Origin is ColumnOrigin.BaseColumn or ColumnOrigin.GroupKey && Column.SourceColumn is { } sc)
             {
                 PropertyBlob? blob = BaseTableBlob(sc.TableName, out string? failure);
                 if (failure is not null)

@@ -224,7 +224,7 @@ internal static unsafe class SelectRoute
 
     internal static DerivedSourceSpec? BuildSubqueryDerivedSpec(BoundSelect plan, string sql)
     {
-        if (plan.Parameters.Count > 0 || plan.IsUnion || plan.Columns.Count == 0)
+        if (plan.Parameters.Count > 0 || plan.IsUnion || plan.IsCrosstab || plan.Columns.Count == 0)
         {
             return null;
         }
