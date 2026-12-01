@@ -1446,6 +1446,14 @@ public sealed unsafe partial class BoundExpression : IDisposable
             }
             return true;
         }
+        if (v.Kind == NativeKind.Text)
+        {
+            string textValue = v.Text ?? "";
+            nint ptr = Scratch(index, textValue.Length);
+            textValue.AsSpan().CopyTo(new Span<char>((void*)ptr, textValue.Length));
+            slot.Value = new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = ptr };
+            return true;
+        }
         if (v.Kind == NativeKind.Guid && v.Bytes is { Length: 16 } guidBytes)
         {
             // evidence/r-q54-excl-ddl-ix-cmd/field-meta-and-lockwait-accdb, field-meta-and-lockwait-mdb calls 136, 144, 152:

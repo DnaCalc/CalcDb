@@ -1251,14 +1251,15 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
         .Get("AllowZeroLength", (self, args) => Live(self, f => f.Stored("AllowZeroLength", Bool(false))))
         .Put("AllowZeroLength", (self, args) => { nint value = args[^1]; return Live(self, f => f.PutAllowZeroLength(value)); })
         .Get("AppendOnly", (self, args) => Live(self, f => f.OfTable(t => Bool(false))))
-        .Get("Expression", (self, args) => Live(self, f => f.OfTable(t => Text(""))))
+        .Get("Expression", (self, args) => Live(self, f => f.Stored("Expression", Text(""))))
         .Put("Expression", (self, args) => { nint value = args[^1]; return Live(self, f => f.PutExpression(value)); })
         // Field.Precision (evidence/r-q54-excl-ddl-ix-cmd/field-meta-and-lockwait-accdb, field-meta-and-lockwait-mdb,
-        // evidence/r-q53-conv-abspos-subq-loc/dao-draft-decimal-accdb, dao-draft-decimal-mdb):
-        // VT_I2 declared precision on Decimal (e.g. 18 on DECIMAL(18,4), 38 on DAO dbDecimal), VT_I2 1033 on other types
-        // with General (1033) collating order, VT_I2 0 on DAO-created non-Text columns with Neutral (1024) collating order.
+        // evidence/r-q53-conv-abspos-subq-loc/dao-draft-decimal-accdb, dao-draft-decimal-mdb,
+        // evidence/r-q59-ready-gate/calc-field-expression-accdb call 113[4], r-q-fmt-sort/calc-types-accdb call 727):
+        // VT_I2 declared precision on Decimal (e.g. 18 on DECIMAL(18,4), 38 on DAO dbDecimal), VT_I2 0 on calculated Decimal,
+        // VT_I2 1033 on other types with General (1033) collating order, VT_I2 0 on Neutral (1024) collating order.
         .Get("Precision", (self, args) => Live(self, f => f.OfTable(t => f._column.CalculatedResultType == NativeTypes.Numeric
-            ? CallResult.Fail(Failure.NotImplemented("Field.Precision of a calculated Decimal field"))
+            ? Int16(0)
             : f._column.TypeCode == NativeTypes.Numeric
                 ? Int16(f._column.NumericPrecision)
                 : ColumnFacts.CollatingOrder(f._column) == 1033
@@ -1266,7 +1267,7 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
                     : ColumnFacts.CollatingOrder(f._column) == 1024
                         ? Int16(0)
                         : CallResult.Fail(Failure.NotModelled("NotModelled.FieldPrecisionCollatingOrder", $"Field.Precision with CollatingOrder {ColumnFacts.CollatingOrder(f._column)} (only 1024 and 1033 are recorded)")))))
-        .Get("Scale", (self, args) => Live(self, f => f.OfTable(t => f._column.CalculatedResultType == NativeTypes.Numeric ? CallResult.Fail(Failure.NotImplemented("Field.Scale of a calculated Decimal field")) : f._column.TypeCode == NativeTypes.Numeric ? Int16(f._column.NumericScale) : Int16(0))))
+        .Get("Scale", (self, args) => Live(self, f => f.OfTable(t => f._column.CalculatedResultType == NativeTypes.Numeric ? Int16(0) : f._column.TypeCode == NativeTypes.Numeric ? Int16(f._column.NumericScale) : Int16(0))))
         // r-fix-cursor-dao/updatable-members-rw call 69[0..13].1: TableDef Field.DataUpdatable is False on writable open too.
         .Get("DataUpdatable", (self, args) => Live(self, f => f.OfTable(_ => Bool(false))))
         .Get("Value", (self, args) => Live(self, f => f.Fail(3219, DaoErrors.InvalidOperation, publishesErrorInfo: true)))
@@ -1590,7 +1591,13 @@ internal static class ColumnFacts
     /// </summary>
     public static int? Attributes(ColumnDescriptor column, bool updatable)
     {
-        if (column.CalculatedResultType is not null || (column.Flags & UnrecordedFlags) != 0)
+        if (column.CalculatedResultType is not null)
+        {
+            // r-q59-ready-gate/calc-field-expression-accdb call 113, r-q-fmt-sort/calc-types-accdb:
+            // TableDef calculated columns report dbVariableField (2); recordset DataUpdatable/Attributes stay refused.
+            return updatable ? null : 2;
+        }
+        if ((column.Flags & UnrecordedFlags) != 0)
         {
             return null;
         }
@@ -1608,7 +1615,7 @@ internal static class ColumnFacts
     /// dbSortNeutral 1024 (r-cat-1b/field-members-builtin: 1033 for its Text fields, 1024 for Long, Memo, Date and Yes/No;
     /// field-members-typed-each: 1033 for every family of that file).
     /// </summary>
-    public static int CollatingOrder(ColumnDescriptor column) => column.TypeCode == NativeTypes.Numeric
+    public static int CollatingOrder(ColumnDescriptor column) => column.TypeCode == NativeTypes.Numeric && column.CalculatedResultType is null
         ? column.NumericPrecision
         : (ushort)column.TypeInfo is 0 ? 1024 : (ushort)column.TypeInfo;
 
@@ -1622,17 +1629,35 @@ internal static class ColumnFacts
         return stored is null ? unset : PropertyObject.StoredValue(stored);
     }
 
-    /// <summary>Size: Text in characters (the column length in bytes, halved), Memo and OLE 0, fixed types their length.</summary>
-    public static int? Size(ColumnDescriptor column) => column.TypeCode switch
+    /// <summary>Size: calculated columns report their result type size (Text 243, Decimal 16, Memo 0, fixed sizes); stored columns read Text halved, Memo/OLE 0, fixed length.</summary>
+    public static int? Size(ColumnDescriptor column)
     {
-        NativeTypes.Text => column.Length / 2,
-        NativeTypes.Ole or NativeTypes.Memo => 0,
-        // Decimal: 16 for the ADO DDL columns (FMT1-DECIMAL, precision 1 to 28), 20 for DAO CreateField's precision 38
-        // (r-dec-read/*-daofield-*); other precisions are not observed.
-        NativeTypes.Numeric when column.CalculatedResultType is null => column.NumericPrecision is >= 1 and <= 28 ? 16 : column.NumericPrecision == 38 ? 20 : null,
-        NativeTypes.BigInt => 8,
-        NativeTypes.ExtendedDateTime => 42,
-        >= 1 and <= 9 or 15 => column.Length,
-        _ => null,
-    };
+        if (column.CalculatedResultType is byte resultType)
+        {
+            // r-q59-ready-gate/calc-field-expression-accdb call 113, r-q-fmt-sort/calc-types-accdb:
+            return resultType switch
+            {
+                NativeTypes.Boolean or NativeTypes.Byte => 1,
+                NativeTypes.Integer => 2,
+                NativeTypes.Long or NativeTypes.Single => 4,
+                NativeTypes.Currency or NativeTypes.Double or NativeTypes.DateTime => 8,
+                NativeTypes.Text => 243,
+                NativeTypes.Memo => 0,
+                NativeTypes.Numeric => 16,
+                _ => null,
+            };
+        }
+        return column.TypeCode switch
+        {
+            NativeTypes.Text => column.Length / 2,
+            NativeTypes.Ole or NativeTypes.Memo => 0,
+            // Decimal: 16 for the ADO DDL columns (FMT1-DECIMAL, precision 1 to 28), 20 for DAO CreateField's precision 38
+            // (r-dec-read/*-daofield-*); other precisions are not observed.
+            NativeTypes.Numeric => column.NumericPrecision is >= 1 and <= 28 ? 16 : column.NumericPrecision == 38 ? 20 : null,
+            NativeTypes.BigInt => 8,
+            NativeTypes.ExtendedDateTime => 42,
+            >= 1 and <= 9 or 15 => column.Length,
+            _ => null,
+        };
+    }
 }

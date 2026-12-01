@@ -1031,8 +1031,9 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         if (!RowEncoder.TryEncode(_table, encoded, _d, out byte[]? rowBytes, out string? rowFailure, allowDroppedColumns: true))
         {
             // evidence/r-q-fmt-sort/wide-accdb (calls 139, 155, 171): inserting an ordinary row (no AutoNumber, no
-            // long-value columns) exceeding MaxOrdinaryRowBytes (4,060) fails 3047 ("Record is too large.").
-            if (_table.AutoNumber == 0 && longValues.Count == 0 && MeasureEncodedRowBytes(encoded) is > RowEncoder.MaxOrdinaryRowBytes)
+            // long-value columns, no calculated columns) exceeding MaxOrdinaryRowBytes (4,060) fails 3047 ("Record is too large.").
+            if (!_table.Columns.Any(c => c.IsAutoNumber || c.TypeCode is NativeTypes.Memo or NativeTypes.Ole || ScalarCodecs.IsCalculated(c, _d.Payload))
+                && MeasureEncodedRowBytes(encoded) is > RowEncoder.MaxOrdinaryRowBytes)
             {
                 return new CompiledChange(null, $"row encoding: {rowFailure}", new MutationError(MutationError.RecordTooLarge, MutationErrorSource.Database));
             }

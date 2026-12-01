@@ -394,7 +394,8 @@ public sealed unsafe class Wave38ComDaoR58Tests : IDisposable
         Assert.Equal(FailureKind.NotModelled, Fail(Put(fc, "Expression", 123)).Kind);
         Assert.Equal("[B] & '-' & [A]", TextValue(Ok(Get(fc, "Expression"))));
 
-        // Appending a draft TableDef with a draft Expression stays cleanly refused until SchemaWriter adds Expression support.
+        // Appending a draft TableDef with a calculated Expression on field 0 (badIndex == 0) stays cleanly refused
+        // until a kept-page rollback record exists for badIndex == 0 (r-q59/calc-dependency record badIndex >= 1 -> 3859).
         Ok(Method(draftFields, "Append", fc));
         DispatchObject tds = Recover<DispatchObject>(Ok(Get(db, "TableDefs")));
         Assert.Equal(FailureKind.NotImplemented, Fail(Method(tds, "Append", draftTd)).Kind);

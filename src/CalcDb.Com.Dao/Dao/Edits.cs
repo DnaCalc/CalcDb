@@ -30,8 +30,12 @@ internal static class EditPublication
             // Cross-engine ADO transaction lock on pessimistic Edit or optimistic Update fails DAO 3260.
             return CallResult.Fail(Failure.Dao(3260, error.SourceName, $"Could not update; currently locked by user '{adoUser}' on machine '{Environment.MachineName}'."));
         }
-        return CallResult.Fail(
-            Failure.Dao(error.Number, error.SourceName, error.Describe()) with { PublishesErrorInfo = error.Source == MutationErrorSource.Field });
+        Failure failure = Failure.Dao(error.Number, error.SourceName, error.Describe()) with { PublishesErrorInfo = error.Source == MutationErrorSource.Field };
+        if (error.Number == MutationError.InvalidCalculatedExpression)
+        {
+            failure = failure with { HelpFile = null, HelpContext = -1 };
+        }
+        return CallResult.Fail(failure);
     }
 
     public static CallResult Open(MutationOpen open, string? detail) =>

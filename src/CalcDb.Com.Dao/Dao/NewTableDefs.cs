@@ -3,6 +3,7 @@ using CalcDb.Com.Com;
 using CalcDb.Com.Declarations;
 using CalcDb.Format;
 using CalcDb.Foundation;
+using CalcDb.Isam.Edit;
 
 namespace CalcDb.Com.Dao;
 
@@ -84,7 +85,7 @@ internal sealed unsafe class NewTableDefObject : DaoObject
         NewFieldObject.Create(Engine, forAttachedTable: false, isJet4: _database.Profile.Format == FileFormat.Jet4, name, type, size);
 
     /// <summary>The typed request this draft appends as: its fields in Append order, by the DAO route.</summary>
-    public CreateTableRequest? Request(out string? notWritten)
+    public CreateTableRequest? Request(out string? notWritten, IMutationRuleBinder? ruleBinder = null)
     {
         notWritten = null;
         List<NewField> fields = [];
@@ -100,7 +101,7 @@ internal sealed unsafe class NewTableDefObject : DaoObject
         List<NewIndex>? indexes = Indexes.Members.Count > 0
             ? [.. Indexes.Members.Select(ix => ix.ToNewIndex())]
             : null;
-        return new CreateTableRequest(Name, fields, SchemaRoute.Dao, Indexes: indexes);
+        return new CreateTableRequest(Name, fields, SchemaRoute.Dao, Indexes: indexes, RuleBinder: ruleBinder);
     }
 
     protected override void OnFinalRelease()
@@ -250,7 +251,7 @@ internal sealed unsafe class NewFieldObject : DaoObject
         .Put("DefaultValue", (self, args) => { nint val = args[^1]; return ForwardOrDraft(self, "DefaultValue", InvokeKind.PropertyPut, args, f => f.Keep("DefaultValue", val, v => Args.TypeOf(v) == VarType.Bstr)); })
         .Put("ValidationRule", (self, args) => { nint val = args[^1]; return ForwardOrDraft(self, "ValidationRule", InvokeKind.PropertyPut, args, f => f.Keep("ValidationRule", val, v => Args.TypeOf(v) == VarType.Bstr)); })
         .Put("ValidationText", (self, args) => { nint val = args[^1]; return ForwardOrDraft(self, "ValidationText", InvokeKind.PropertyPut, args, f => f.Keep("ValidationText", val, v => Args.TypeOf(v) == VarType.Bstr)); })
-        .Put("Expression", (self, args) => { nint val = args[^1]; return ForwardOrDraft(self, "Expression", InvokeKind.PropertyPut, args, f => f.Keep("Expression", val, v => Args.TypeOf(v) == VarType.Bstr)); })
+        .Put("Expression", (self, args) => { nint val = args[^1]; return ForwardOrDraft(self, "Expression", InvokeKind.PropertyPut, args, f => f.Keep("Expression", val, v => Args.TypeOf(v) == VarType.Bstr && (Args.Text(v)?.Length ?? 0) > 0)); })
         .Put("Required", (self, args) => { nint val = args[^1]; return ForwardOrDraft(self, "Required", InvokeKind.PropertyPut, args, f => f.SetRequired(val)); })
         .Put("AllowZeroLength", (self, args) => { nint val = args[^1]; return ForwardOrDraft(self, "AllowZeroLength", InvokeKind.PropertyPut, args, f => f.SetAllowZeroLength(val)); });
 
@@ -475,7 +476,7 @@ internal sealed unsafe class NewFieldObject : DaoObject
         }
         foreach (string key in PropertiesPut.Keys)
         {
-            if (key is not ("DefaultValue" or "ValidationRule" or "ValidationText"))
+            if (key is not ("DefaultValue" or "ValidationRule" or "ValidationText" or "Expression"))
             {
                 notWritten = $"TableDefs.Append of a field with {key} put (not written yet: W-07/native-metadata-write)";
                 return null;
@@ -484,6 +485,7 @@ internal sealed unsafe class NewFieldObject : DaoObject
         string? defaultValue = PropertiesPut.GetValueOrDefault("DefaultValue");
         string? validationRule = PropertiesPut.GetValueOrDefault("ValidationRule");
         string? validationText = PropertiesPut.GetValueOrDefault("ValidationText");
+        string? expression = PropertiesPut.GetValueOrDefault("Expression");
         if (IsAttachedDecimal)
         {
             if (AllowZeroLengthPut == true)
@@ -499,7 +501,8 @@ internal sealed unsafe class NewFieldObject : DaoObject
                 Required: RequiredPut ?? false,
                 DefaultValue: defaultValue,
                 ValidationRule: validationRule,
-                ValidationText: validationText);
+                ValidationText: validationText,
+                Expression: expression);
         }
         bool isAutoIncr = (_attributes & 16) != 0;
         if (!forAttachedTable)
@@ -528,7 +531,7 @@ internal sealed unsafe class NewFieldObject : DaoObject
                 notWritten = "attached TableDef.Fields.Append of dbBigInt is not recorded";
                 return null;
             }
-            return new NewField(Name, NewFieldType.BigInt, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText);
+            return new NewField(Name, NewFieldType.BigInt, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, Expression: expression);
         }
         if (ExtendedKind == DraftExtendedKind.DateTime2)
         {
@@ -537,36 +540,36 @@ internal sealed unsafe class NewFieldObject : DaoObject
                 notWritten = "attached TableDef.Fields.Append of dbDateTimeExtended is not recorded";
                 return null;
             }
-            return new NewField(Name, NewFieldType.DateTime2, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText);
+            return new NewField(Name, NewFieldType.DateTime2, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, Expression: expression);
         }
         switch (Type)
         {
             case DbBoolean:
-                return new NewField(Name, NewFieldType.YesNo, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText);
+                return new NewField(Name, NewFieldType.YesNo, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, Expression: expression);
             case DbByte:
-                return new NewField(Name, NewFieldType.Byte, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText);
+                return new NewField(Name, NewFieldType.Byte, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, Expression: expression);
             case DbInteger:
-                return new NewField(Name, NewFieldType.Short, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText);
+                return new NewField(Name, NewFieldType.Short, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, Expression: expression);
             case DbLong:
-                return new NewField(Name, isAutoIncr ? NewFieldType.Counter : NewFieldType.Long, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText);
+                return new NewField(Name, isAutoIncr ? NewFieldType.Counter : NewFieldType.Long, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, Expression: expression);
             case DbCurrency:
-                return new NewField(Name, NewFieldType.Currency, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText);
+                return new NewField(Name, NewFieldType.Currency, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, Expression: expression);
             case DbSingle:
-                return new NewField(Name, NewFieldType.Single, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText);
+                return new NewField(Name, NewFieldType.Single, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, Expression: expression);
             case DbDouble:
-                return new NewField(Name, NewFieldType.Double, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText);
+                return new NewField(Name, NewFieldType.Double, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, Expression: expression);
             case DbDate:
-                return new NewField(Name, NewFieldType.DateTime, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText);
+                return new NewField(Name, NewFieldType.DateTime, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, Expression: expression);
             case DbBinary:
-                return new NewField(Name, NewFieldType.VarBinary, Size: Size, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText);
+                return new NewField(Name, NewFieldType.VarBinary, Size: Size, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, Expression: expression);
             case DbText:
-                return new NewField(Name, NewFieldType.Text, Size: Size == 0 ? 255 : Size, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText);
+                return new NewField(Name, NewFieldType.Text, Size: Size == 0 ? 255 : Size, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, Expression: expression);
             case DbLongBinary:
-                return new NewField(Name, NewFieldType.Ole, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText);
+                return new NewField(Name, NewFieldType.Ole, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, Expression: expression);
             case DbMemo:
-                return new NewField(Name, NewFieldType.Memo, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText);
+                return new NewField(Name, NewFieldType.Memo, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, Expression: expression);
             case DbGUID:
-                return new NewField(Name, NewFieldType.Guid, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, AutoIncr: isAutoIncr);
+                return new NewField(Name, NewFieldType.Guid, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, AutoIncr: isAutoIncr, Expression: expression);
             default:
                 notWritten = $"{(forAttachedTable ? "Fields.Append" : "TableDefs.Append")} of a field of DAO type {Type}";
                 return null;

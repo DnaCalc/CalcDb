@@ -204,7 +204,9 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
                 || (col.ExtendedFlags & 0xC0) != 0;
             if (isTarget || isCalculated)
             {
-                failure = ExpressionFailure.Ace(ExpressionPhase.Bind, 3859, $"Calculated column '{col.Name}' cannot be referenced in a calculated column.");
+                failure = admissionOnly
+                    ? ExpressionFailure.Ace(ExpressionPhase.Bind, 3859, $"Calculated column '{col.Name}' cannot be referenced in a calculated column.")
+                    : ExpressionFailure.Ace(ExpressionPhase.Bind, 3883, "This calculated column contains an invalid expression.");
                 return null;
             }
             failure = null;

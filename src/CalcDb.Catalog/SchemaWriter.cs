@@ -1026,7 +1026,7 @@ public sealed class SchemaWriter
         {
             return new SchemaRefusal(null, $"{totalMapRows} usage-map rows ({request.AllIndexes.Count + (request.ForeignKey is not null ? 1 : 0)} index(es) and {lvalCount} LVAL column(s)) exceed single-page map capacity ({MaxSinglePageMaps})");
         }
-        (string Name, byte TypeCode)[] fieldTypes = [.. request.Fields.Select(f => (f.Name, NativeTypeOf(f.Type)))];
+        (string Name, byte TypeCode, bool IsCalculated)[] fieldTypes = [.. request.Fields.Select(f => (f.Name, NativeTypeOf(f.Type), f.Expression is not null))];
         string[] fieldNames = [.. request.Fields.Select(f => f.Name)];
         if (request.AllIndexes.Count > 0)
         {
@@ -1107,6 +1107,10 @@ public sealed class SchemaWriter
                     {
                         return new SchemaRefusal(null, $"CREATE TABLE UNIQUE index {uq.Name} on column '{request.Fields[uqIdx].Name}' declared at or before PRIMARY KEY '{request.Fields[firstPkIdx].Name}' is not recorded (evidence/r-q34-ddl-sweep/uq-*, lval-pk-uq-alltypes-*)");
                     }
+                    if (request.Fields[uqIdx].Expression is not null)
+                    {
+                        return new SchemaRefusal(null, $"UNIQUE index {uq.Name} on calculated column '{request.Fields[uqIdx].Name}' is not recorded");
+                    }
                     if (request.Fields[uqIdx].Required && request.Route != SchemaRoute.Ado)
                     {
                         return new SchemaRefusal(null, $"NOT NULL on UNIQUE column {request.Fields[uqIdx].Name} on {request.Route} route is not recorded (evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-* records ADO only)");
@@ -1184,9 +1188,16 @@ public sealed class SchemaWriter
             }
             foreach (string fkField in fk.Fields)
             {
-                if (TryMatchFieldName(fkField, fieldNames, out int fkIdx, out _) && fkIdx >= 0 && request.Fields[fkIdx].Type != NewFieldType.Long)
+                if (TryMatchFieldName(fkField, fieldNames, out int fkIdx, out _) && fkIdx >= 0)
                 {
-                    return new SchemaRefusal(null, $"FOREIGN KEY '{fk.Name}' on {request.Fields[fkIdx].Type} column '{request.Fields[fkIdx].Name}' is not recorded (evidence/r-q34-ddl-sweep/fk-* records Long columns only)");
+                    if (request.Fields[fkIdx].Expression is not null)
+                    {
+                        return new SchemaRefusal(null, $"FOREIGN KEY '{fk.Name}' on calculated column '{request.Fields[fkIdx].Name}' is not recorded");
+                    }
+                    if (request.Fields[fkIdx].Type != NewFieldType.Long)
+                    {
+                        return new SchemaRefusal(null, $"FOREIGN KEY '{fk.Name}' on {request.Fields[fkIdx].Type} column '{request.Fields[fkIdx].Name}' is not recorded (evidence/r-q34-ddl-sweep/fk-* records Long columns only)");
+                    }
                 }
             }
             if (request.AllIndexes.Count >= 1)
@@ -1436,7 +1447,7 @@ public sealed class SchemaWriter
             badIndex = i;
             if (status == CalculatedBindStatus.Disallowed)
             {
-                return new SchemaRefusal(3859, null, detail ?? $"The expression {expr} cannot be used in a calculated column.");
+                return new SchemaRefusal(3859, null, $"The expression {expr} cannot be used in a calculated column.");
             }
             return new SchemaRefusal(null, detail ?? $"calculated column '{cols[i].Name}' expression '{expr}' is not recorded");
         }
@@ -2706,8 +2717,7 @@ public sealed class SchemaWriter
         }
         if (badIdx == 1
             && request.Fields[0].Expression is null
-            && request.Fields[0].Type != NewFieldType.Memo
-            && request.Fields[0].Type != NewFieldType.Ole
+            && request.Fields[0].Type == NewFieldType.Long
             && !request.Fields[0].Required
             && !request.Fields[0].AllowZeroLength
             && request.Fields[0].DefaultValue is null
@@ -2847,7 +2857,7 @@ public sealed class SchemaWriter
         {
             return new SchemaOutcome(existingRefusal, default, _pageCount);
         }
-        if (IndexRefusal(request.Index, [.. table.Columns.Select(c => (c.Name, c.TypeCode))], allowText: true, allowExtendedCreateIndexTypes: true, route: request.Route) is { } invalid)
+        if (IndexRefusal(request.Index, [.. table.Columns.Select(c => (c.Name, c.TypeCode, c.CalculatedResultType is not null || ScalarCodecs.IsCalculated(c, _d.Payload)))], allowText: true, allowExtendedCreateIndexTypes: true, route: request.Route) is { } invalid)
         {
             return new SchemaOutcome(invalid, default, _pageCount);
         }
@@ -5327,7 +5337,9 @@ public sealed class SchemaWriter
                 return new SchemaOutcome(new SchemaRefusal(null, why), default, _pageCount);
             }
         }
-        if (table.Columns.Any(c => c.TypeCode == 0x12 || ScalarCodecs.IsCalculated(c, _d.Payload)))
+        // r-q2-fmt-sort/calc-recompute-accdb call 207: renaming a base column on a table with calculated columns succeeds
+        // while leaving dependent calculated expressions stale; renaming a calculated column itself is not recorded.
+        if (table.Columns.Any(c => c.TypeCode == 0x12) || ScalarCodecs.IsCalculated(col, _d.Payload))
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"RenameColumn on table '{entry.Name}' with complex or calculated column '{col.Name}' is not recorded"), default, _pageCount);
         }
@@ -14348,7 +14360,7 @@ public sealed class SchemaWriter
     /// <c>CREATE [UNIQUE] INDEX</c> without PRIMARY/DISALLOW NULL/IGNORE NULL), recorded option combinations (no WITH PRIMARY
     /// + DISALLOW/IGNORE NULL, no DISALLOW NULL + IGNORE NULL).
     /// </summary>
-    private SchemaRefusal? IndexRefusal(NewIndex index, IReadOnlyList<(string Name, byte TypeCode)> fields, bool allowText, bool allowExtendedCreateIndexTypes = false, SchemaRoute route = SchemaRoute.Sql)
+    private SchemaRefusal? IndexRefusal(NewIndex index, IReadOnlyList<(string Name, byte TypeCode, bool IsCalculated)> fields, bool allowText, bool allowExtendedCreateIndexTypes = false, SchemaRoute route = SchemaRoute.Sql)
     {
         bool isDao = route == SchemaRoute.Dao;
         if (!IsValidName(index.Name))
@@ -14407,6 +14419,10 @@ public sealed class SchemaWriter
                 return isDao
                     ? new SchemaRefusal(3409, fieldName)
                     : new SchemaRefusal(null, $"index {index.Name} names field {fieldName}, which the table does not have once (ACE's refusal is not recorded)");
+            }
+            if (fields[matchedIdx].IsCalculated)
+            {
+                return new SchemaRefusal(null, $"index {index.Name} on calculated column '{fieldName}' is not recorded");
             }
             byte tc = fields[matchedIdx].TypeCode;
             if (tc == NativeTypes.Long || (allowText && tc == NativeTypes.Text))

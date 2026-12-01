@@ -1858,7 +1858,16 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             return CallResult.Fail(Failure.NotImplemented("TableDefs.Append inside nested BeginTrans (depth > 1) is not recorded (qualified.md R-TXN-1 4nfc Open)"));
         }
-        if (draft.Request(out string? notWritten) is not { } request)
+        IMutationRuleBinder? ruleBinder = null;
+        foreach (NewFieldObject f in draft.Fields.Members)
+        {
+            if (f.PropertiesPut.ContainsKey("Expression"))
+            {
+                ruleBinder = _overlayRuleBinder ??= new ExpressionRuleBinder(CreateExpressionContext(ExpressionUse.Query));
+                break;
+            }
+        }
+        if (draft.Request(out string? notWritten, ruleBinder) is not { } request)
         {
             return CallResult.Fail(Failure.NotImplemented(notWritten!));
         }
@@ -1884,6 +1893,9 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 // Draft TableDefs.Append with a duplicate field fails 3191 from DAO.TableDef after writing and
                 // dropping the first field (evidence/r-q28-schema-write-open/pair-dao-*).
                 3191 => CallResult.Fail(Failure.Dao(3191, "DAO.TableDef", "Cannot define field more than once.")),
+                // Invalid or circular calculated column expression fails 3859 from DAO.TableDef with no HelpFile/HelpContext (-1)
+                // (evidence/r-q59-ready-gate/calc-field-expression-accdb call 93, r-q-fmt-sort/calc-dependency-accdb call 23).
+                3859 => CallResult.Fail(Failure.Dao(3859, "DAO.TableDef", refused.Message ?? "Invalid calculated column expression.") with { HelpFile = null, HelpContext = -1 }),
                 _ => CallResult.Fail(Failure.NotImplemented("TableDefs.Append: " + refused.NotWritten)),
             };
         }

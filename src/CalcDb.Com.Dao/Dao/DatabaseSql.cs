@@ -175,6 +175,11 @@ internal static unsafe class SelectRoute
                 return database.Fail(3008, DaoErrors.TableAlreadyOpenedExclusively(deniedRead));
             }
         }
+        if (CheckCalculatedColumns(database, plan) is { } calcRefused)
+        {
+            plan.Dispose();
+            return calcRefused;
+        }
         ReadView? snapshotView = null;
         PrivateOverlay? snapshotOverlay = null;
         SelectCursor? cursor = null;
@@ -629,6 +634,47 @@ internal static unsafe class SelectRoute
     }
 
     /// <summary>A statement failure as DatabaseObject publishes it: ACE's number and text, or the named case.</summary>
+    private static CallResult? CheckCalculatedColumns(DatabaseObject database, BoundSelect plan)
+    {
+        foreach (SourceSlot slot in plan.Sources)
+        {
+            if (slot.Table is not { } table || slot.TableName.Length == 0 || !table.Columns.Any(c => c.CalculatedResultType is not null || ScalarCodecs.IsCalculated(c, database.Format.Payload)))
+            {
+                continue;
+            }
+            CatalogEntry? entry = database.Catalog.LocalTables(database.Format)
+                .FirstOrDefault(e => CatalogRelationshipContext.NamesEqual(e.Name, slot.TableName));
+            if (entry is null || database.EditContext(entry, out _) is not { } ctx)
+            {
+                continue;
+            }
+            foreach (ColumnSemantics cs in ctx.Semantics.Columns)
+            {
+                if (cs.CalculatedStatus is CalculatedBindStatus.InvalidExpression or CalculatedBindStatus.Disallowed)
+                {
+                    if (plan.Parameters.Count > 0)
+                    {
+                        return CallResult.Fail(Failure.NotModelled(
+                            "NotModelled.SelectMissingFieldOnBrokenCalculatedTable",
+                            $"SELECT with unbound parameter(s) over table '{slot.TableName}' whose calculated column '{cs.Column.Name}' has an invalid expression (r-q59 call 117 returns 3799 vs calc-recompute-accdb call 180 returning 3883; exact boundary not probed)"));
+                    }
+                    // evidence/r-q2-fmt-sort/calc-recompute-accdb calls 180, 222, 247:
+                    // SELECT * over a table with a broken calculated column fails 3883 ("This calculated column contains an invalid expression.", DAO.Database, no HelpFile/HelpContext).
+                    return CallResult.Fail(
+                        Failure.Dao(MutationError.InvalidCalculatedExpression, "DAO.Database", "This calculated column contains an invalid expression.")
+                        with { HelpFile = null, HelpContext = -1 });
+                }
+                if (cs.CalculatedStatus == CalculatedBindStatus.NotModelled)
+                {
+                    return CallResult.Fail(Failure.NotModelled(
+                        "NotModelled.CalculatedExpression",
+                        cs.CalculatedStatusDetail ?? $"calculated column '{cs.Column.Name}' expression is not modelled"));
+                }
+            }
+        }
+        return null;
+    }
+
     private static CallResult Published(DatabaseObject database, SqlFailure failure) => failure.IsNotModelled
         ? CallResult.Fail(Failure.NotModelled(failure.NotModelled!, failure.Message))
         : database.Fail(failure.Number, failure.Message);

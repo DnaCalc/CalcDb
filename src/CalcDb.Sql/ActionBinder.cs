@@ -321,6 +321,10 @@ public sealed class BoundAction : IDisposable
         else
         {
             // r-sql-2-3/act-ins-mapping, r-def-expr-sql/sql-insert-values-forms: omitted column list maps positionally.
+            if (TargetTable.Columns.Any(c => c.CalculatedResultType is not null || (c.ExtendedFlags & 0xC0) != 0))
+            {
+                return SqlFailure.Open(SqlPhase.Bind, "NotModelled.InsertCalculatedColumn", $"INSERT without column list into table '{_syntax.TargetName}' containing calculated column(s) is not recorded");
+            }
             if (TargetTable.Columns.Count != _syntax.Values.Count)
             {
                 return SqlFailure.Ace(SqlPhase.Bind, 3346, SqlMessages.ValueFieldCountMismatch);
@@ -467,6 +471,12 @@ public sealed class BoundAction : IDisposable
                 }
                 return SqlFailure.Open(SqlPhase.Bind, "NotModelled.UnknownUpdateColumn", $"UPDATE SET target column '{a.Column}' is not a column of '{_syntax.TargetName}'");
             }
+            if (col.CalculatedResultType is not null || (col.ExtendedFlags & 0xC0) != 0)
+            {
+                // evidence/r-q59-ready-gate/calc-field-expression-accdb call 54, evidence/r-q2-fmt-sort/calc-recompute-accdb call 141:
+                // SQL UPDATE targeting a calculated column fails 3113 "Cannot update '<col>'; field not updateable."
+                return SqlFailure.Ace(SqlPhase.Bind, 3113, $"Cannot update '{col.Name}'; field not updateable.");
+            }
             if (!seen.Add(col.Ordinal))
             {
                 // r-sql-2-3/act-upd-assign: UPDATE T SET V = 1, V = 2 -> 3063 Duplicate output destination 'V'.
@@ -540,6 +550,10 @@ public sealed class BoundAction : IDisposable
             {
                 // r-def-expr-sql/sql-insert-values-forms: INSERT INTO U (ID, ID) -> 3063.
                 return SqlFailure.Ace(SqlPhase.Bind, 3063, SqlMessages.DuplicateDestination(colName));
+            }
+            if (found.CalculatedResultType is not null || (found.ExtendedFlags & 0xC0) != 0)
+            {
+                return SqlFailure.Open(SqlPhase.Bind, "NotModelled.InsertCalculatedColumn", $"INSERT targeting calculated column '{found.Name}' is not recorded");
             }
             _insertColumns.Add(found);
         }
