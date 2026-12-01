@@ -6,7 +6,11 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\CalcDb.Evidence\CalcDb.Evidence.csproj" />
-    <!-- The one format description locates ACE's clock fields in a file (calls.trace revision 8, task c4rv). -->
+    <!-- The one format description locates ACE's clock fields in a file (calls.trace revision 8, task c4rv),
+         and II-15 §14 structural verification reuses CalcDb.Format, CalcDb.Storage, CalcDb.Isam, and CalcDb.Catalog. -->
     <ProjectReference Include="..\CalcDb.Format\CalcDb.Format.csproj" />
+    <ProjectReference Include="..\CalcDb.Storage\CalcDb.Storage.csproj" />
+    <ProjectReference Include="..\CalcDb.Isam\CalcDb.Isam.csproj" />
+    <ProjectReference Include="..\CalcDb.Catalog\CalcDb.Catalog.csproj" />
   </ItemGroup>
 </Project>

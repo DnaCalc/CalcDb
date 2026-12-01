@@ -18,6 +18,9 @@ namespace CalcDb.Oracle.Runner;
 /// <item><c>show --attempt ID [--all-modules]</c> or <c>show --record FILE</c>: a compact view of a capture.</item>
 /// <item><c>inspect (--attempt ID --file NAME | --path FILE) [--table NAME] [--index-pages] [--data-pages] [--page N]</c>: the
 /// structure of a database file (<see cref="InspectCommand"/>).</item>
+/// <item><c>inspect-image (--attempt ID --file NAME | --path FILE)</c>: run II-15 §14 4-view standalone structural
+/// verification (<see cref="Corpus.NativeImageInspector.VerifyStandalone"/>) on an <c>.mdb</c>/<c>.accdb</c> file
+/// (<see cref="InspectImageCommand"/>).</item>
 /// <item><c>fixtures [--failed-only]</c>: every named fixture of <c>probes/fixtures.json</c> with the creating attempt
 /// and each creation call that returned an error (member, error code, first text argument).</item>
 /// <item><c>seal --token T</c>: seal an attempt whose runner exited before sealing it. Refused while its preparing runner
@@ -32,12 +35,12 @@ namespace CalcDb.Oracle.Runner;
 /// never retained as evidence; comparison records are appended to <c>comparisons.jsonl</c> in the store. Candidate
 /// attempts run <see cref="BatchLanes.DefaultDegree"/> at a time unless <c>--parallel N</c> says otherwise; the report is
 /// the sequential one (<see cref="BatchLanes"/>).</item>
-/// <item><c>compare-set [--set FILE] [--dirs A,B] [--deployment DIR] [--rerun] [--name NAME] [--against RUN|FILE|none] [--record]</c>:
+/// <item><c>compare-set [--set FILE] [--dirs A,B] [--deployment DIR] [--rule calls.trace|calls.structural] [--rerun] [--name NAME] [--against RUN|FILE|none] [--record]</c>:
 /// run <c>batch --compare</c> against CalcDb over the standing compare set (<c>probes/compare-set.json</c>), write the run
 /// as one line per question to <c>compare-sets/NAME.tsv</c> in the store, and diff it per question against an earlier run
 /// (default: the committed baseline <c>docs/work/compare-baseline.tsv</c>); <c>--record</c> makes this run the baseline.
 /// <c>compare-set --diff A --against B</c> diffs two written runs without running anything (<see cref="CompareSetCommand"/>).</item>
-/// <item><c>compare-stops --name RUN [--store DIR] [--by-folder] [--detail STOP]</c>: count the refusal or failure behind each
+/// <item><c>compare-stops --name RUN [--store DIR] [--rule calls.trace|calls.structural] [--by-folder] [--detail STOP]</c>: count the refusal or failure behind each
 /// non-matching question's first stop over a finished <c>compare-set</c> run (<see cref="CompareStops"/>).</item>
 /// <item><c>reduce --question FILE [--max-trials N]</c>: find a smaller question with the same defining failure as the
 /// question's latest mismatched CalcDb comparison, every candidate run fresh on ACE and on CalcDb; writes the reduction chain
@@ -47,8 +50,8 @@ namespace CalcDb.Oracle.Runner;
 /// <item><c>broker [--workers N] ... | broker --stop</c>: run or stop the oracle service broker (step 2; <see cref="BrokerCommand"/>);
 /// <c>status</c> without <c>--token</c> prints its one line, OK, DEGRADED or DOWN.</item>
 /// <item><c>ask --via broker ...</c>: ask questions of the broker (<see cref="AskCommand"/>).</item>
-/// <item><c>file-compare (--expected F --actual F | --attempts A,B | --repeats [--match REGEX])</c>: database files compared
-/// outside ACE's clock fields (calls.trace revision 8; <see cref="FileCompare"/>).</item>
+/// <item><c>file-compare (--expected F --actual F | --attempts A,B | --repeats [--match REGEX]) [--structural]</c>: database files compared
+/// outside ACE's clock fields (calls.trace revision 8) or structurally across all 4 views (<c>--structural</c>, II-15 §14; <see cref="FileCompare"/>).</item>
 /// </list>
 /// Common options: <c>--store DIR</c> (default <c>.oracle-runs</c> in the repository), <c>--worker EXE</c>.
 /// </summary>
@@ -59,7 +62,7 @@ internal static partial class Program
         Console.OutputEncoding = System.Text.Encoding.UTF8;
         if (args.Length == 0)
         {
-            Console.Error.WriteLine("usage: calcdb-oracle submit|run|status|freeze|retain|show|inspect|file-compare|batch|compare-set|compare-stops|reuse|broker|ask|fixtures|seal|prune|reduce|etw-check [options]");
+            Console.Error.WriteLine("usage: calcdb-oracle submit|run|status|freeze|retain|show|inspect|inspect-image|file-compare|batch|compare-set|compare-stops|reuse|broker|ask|fixtures|seal|prune|reduce|etw-check [options]");
             return 2;
         }
         if (args[0] == "desktop-run" && OperatingSystem.IsWindows())
@@ -83,6 +86,7 @@ internal static partial class Program
                 "retain" => Retain(store, options, evidenceDir, artifactsDir),
                 "show" => ShowAttempt(store, options),
                 "inspect" => InspectCommand.Run(store, options),
+                "inspect-image" => InspectImageCommand.Run(store, options),
                 "file-compare" => FileCompare(store, options, artifactsDir),
                 "batch" => Batch(store, options, repo, evidenceDir, artifactsDir),
                 "compare-set" => CompareSetCommand(store, options, repo, evidenceDir, artifactsDir),
@@ -213,8 +217,17 @@ internal static partial class Program
             .LastOrDefault();
     }
 
+    /// <summary>Resolve <c>--rule &lt;calls.trace|calls.structural&gt;</c> (defaulting to <see cref="Corpus.CallTraceComparison.Rule"/>).</summary>
+    internal static Corpus.ComparisonRule ResolveComparisonRule(Options options) =>
+        options.Get("rule") switch
+        {
+            null or "calls.trace" or "calls.trace@14" => Corpus.CallTraceComparison.Rule,
+            "calls.structural" or "calls.structural@1" => Corpus.CallTraceComparison.StructuralRule,
+            string other => throw new ArgumentException($"Unknown --rule '{other}'; expected calls.trace or calls.structural."),
+        };
+
     /// <summary>The verdict of a candidate attempt against the retained oracle answer, with the oracle capture it used (if any).</summary>
-    private static (Corpus.ComparisonRecord Verdict, Capture? Oracle) CompareWithOracle(JobStore store, CaptureManifest manifest, Question question, string evidenceDir)
+    private static (Corpus.ComparisonRecord Verdict, Capture? Oracle) CompareWithOracle(JobStore store, CaptureManifest manifest, Question question, string evidenceDir, Corpus.ComparisonRule rule)
     {
         string capturePath = Path.Combine(store.AttemptDirectory(manifest.AttemptId), "capture.json");
         EvidenceRecord? oracle = OracleRecord(evidenceDir, question);
@@ -225,15 +238,16 @@ internal static partial class Program
                 CaseId = question.Probe,
                 OracleCapture = oracle?.Manifest.AttemptId ?? "(none retained)",
                 CandidateCapture = manifest.AttemptId,
-                Rule = Corpus.CallTraceComparison.Rule.Key,
+                Rule = rule.Key,
                 Status = Corpus.ComparisonStatus.Missing,
             }, null);
         }
-        // Files compare by their bytes outside ACE's clock fields where both files' bytes can be found (revision 8). ACE's
-        // side comes only from retained artifacts: a verdict rests on retained observations (The Plan §2.4), never on an
-        // oracle attempt that happens to remain in a local store.
+        // Files compare by their bytes outside ACE's clock fields where both files' bytes can be found (revision 8),
+        // or structurally across II-15 §14's 4 views under calls.structural@1. ACE's side comes only from retained
+        // artifacts: a verdict rests on retained observations (The Plan §2.4), never on an oracle attempt that happens to
+        // remain in a local store.
         var retained = new ArtifactStore(Path.Combine(evidenceDir, "artifacts"), Path.Combine(store.Root, "cas"));
-        return (Corpus.CallTraceComparison.Compare(question.Probe, oracle.Manifest.AttemptId, oracle.Capture!, manifest.AttemptId, EvidenceJson.Read<Capture>(capturePath), "CalcDb.dll",
+        return (Corpus.CallTraceComparison.Compare(question.Probe, oracle.Manifest.AttemptId, oracle.Capture!, manifest.AttemptId, EvidenceJson.Read<Capture>(capturePath), "CalcDb.dll", rule,
             oracleFiles: sha => retained.Locate(sha) is { } kept ? File.ReadAllBytes(kept) : null,
             candidateFiles: AttemptFiles(store, retained, manifest.AttemptId, manifest.Artifacts)), oracle.Capture);
     }
@@ -269,13 +283,14 @@ internal static partial class Program
         }
         int parallel = BatchLanes.Degree(options, candidate);
         bool compare = options.Has("compare");
+        Corpus.ComparisonRule rule = ResolveComparisonRule(options);
         AttemptSetup setup = SetupFor(environment, repo, options);
         var ledger = new Corpus.ComparisonLedger();
         int complete = 0, incomplete = 0;
         IEnumerable<BatchRun> runs = parallel == 1
-            ? files.Select(file => RunBatchQuestion(store, options, repo, evidenceDir, environment, setup, EvidenceJson.Read<Question>(file), compare))
+            ? files.Select(file => RunBatchQuestion(store, options, repo, evidenceDir, environment, setup, EvidenceJson.Read<Question>(file), compare, rule))
             : BatchLanes.Run([.. files.Select(EvidenceJson.Read<Question>)], q => TokenOf(q, environment), parallel,
-                q => RunBatchQuestion(store, options, repo, evidenceDir, environment, setup, q, compare));
+                q => RunBatchQuestion(store, options, repo, evidenceDir, environment, setup, q, compare, rule));
         foreach (BatchRun run in runs)
         {
             (Question question, CaptureManifest manifest, string failed, _, _) = run;
@@ -322,7 +337,7 @@ internal static partial class Program
         if (compare)
         {
             // Every case stays in the denominator: incomplete candidate runs count as missing comparisons.
-            Console.WriteLine($"{Corpus.CallTraceComparison.Rule.Key}: " + string.Join(", ", ledger.Account(Corpus.CallTraceComparison.Rule.RuleId).Where(kv => kv.Value > 0).Select(kv => $"{kv.Value} {kv.Key}")) + (incomplete > 0 ? $", {incomplete} not compared (incomplete)" : ""));
+            Console.WriteLine($"{rule.Key}: " + string.Join(", ", ledger.Account(rule.RuleId).Where(kv => kv.Value > 0).Select(kv => $"{kv.Value} {kv.Key}")) + (incomplete > 0 ? $", {incomplete} not compared (incomplete)" : ""));
         }
         return incomplete == 0 ? 0 : 3;
     }
@@ -332,7 +347,7 @@ internal static partial class Program
     /// the retained oracle answer. It writes only its own job, attempt and the store's content cache, never the console
     /// or the store's ledgers, so batch lanes may run it for several questions at once.
     /// </summary>
-    private static BatchRun RunBatchQuestion(JobStore store, Options options, string repo, string evidenceDir, string environment, AttemptSetup setup, Question question, bool compare)
+    private static BatchRun RunBatchQuestion(JobStore store, Options options, string repo, string evidenceDir, string environment, AttemptSetup setup, Question question, bool compare, Corpus.ComparisonRule rule)
     {
         string token = TokenOf(question, environment);
         (JobRecord job, _) = store.SubmitOrQuery(token, question, environment);
@@ -383,7 +398,7 @@ internal static partial class Program
             }
             return new BatchRun(question, manifest, string.Join(" ", failures), null, null);
         }
-        (Corpus.ComparisonRecord verdict, Capture? oracle) = CompareWithOracle(store, manifest, question, evidenceDir);
+        (Corpus.ComparisonRecord verdict, Capture? oracle) = CompareWithOracle(store, manifest, question, evidenceDir, rule);
         if (pruneCandidate)
         {
             PruneCandidateWorkingFiles(store, manifest.AttemptId);

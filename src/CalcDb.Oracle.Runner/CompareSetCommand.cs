@@ -15,7 +15,7 @@ internal static partial class Program
     /// baseline as committed at REV, or <c>none</c>; the default is the committed baseline. <c>--diff RUN</c> diffs a written
     /// run without running anything. Batch output per question is shown with <c>--verbose</c>.
     /// </summary>
-    private static readonly string[] CompareSetOptions = ["set", "dirs", "deployment", "rerun", "name", "against", "record", "diff", "verbose", "timeout", "worker", "store", "parallel", "keep-candidate-files"];
+    private static readonly string[] CompareSetOptions = ["set", "dirs", "deployment", "rule", "rerun", "name", "against", "record", "diff", "verbose", "timeout", "worker", "store", "parallel", "keep-candidate-files"];
 
     /// <summary>
     /// Default per-attempt candidate timeout for <c>compare-set</c> (task mfmr): 90 s, giving ~2.6x headroom over the
@@ -34,6 +34,7 @@ internal static partial class Program
             Console.Error.WriteLine($"compare-set: unknown option --{unknown}; options: {string.Join(" ", CompareSetOptions.Select(o => "--" + o))} (see docs/work/oracle-runner.md)");
             return 2;
         }
+        Corpus.ComparisonRule rule = ResolveComparisonRule(options);
         string setPath = options.Get("set") ?? Path.Combine(repo, "probes", "compare-set.json");
         CompareSet.Definition? definition = File.Exists(setPath) ? EvidenceJson.Read<CompareSet.Definition>(setPath) : null;
         string runsDir = Path.Combine(store.Root, "compare-sets");
@@ -48,7 +49,7 @@ internal static partial class Program
         IReadOnlyList<string> folders = options.Get("dirs") is { } dirs
             ? dirs.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             : (definition ?? EvidenceJson.Read<CompareSet.Definition>(setPath)).Folders;
-        var environmentOptions = new List<string> { "--env", ImplementationSelection.CalcDbEnvironment, "--compare" };
+        var environmentOptions = new List<string> { "--env", ImplementationSelection.CalcDbEnvironment, "--compare", "--rule", rule.RuleId };
         foreach (string pass in new[] { "deployment", "timeout", "worker", "parallel" })
         {
             if (options.Get(pass) is { } value)
@@ -163,7 +164,7 @@ internal static partial class Program
         string head = Git(repo, "rev-parse --short=10 HEAD").Trim();
         bool dirty = Git(repo, "status --porcelain --untracked-files=no -- src Directory.Build.props global.json").Trim().Length > 0;
         DateTimeOffset at = DateTimeOffset.UtcNow;
-        var run = new CompareSet.Run(options.Get("name") ?? $"{at:yyyyMMddTHHmmssZ}-{head}{(dirty ? "-dirty" : "")}", CallTraceComparison.Rule.Key,
+        var run = new CompareSet.Run(options.Get("name") ?? $"{at:yyyyMMddTHHmmssZ}-{head}{(dirty ? "-dirty" : "")}", rule.Key,
             moduleSha, head + (dirty ? "+dirty" : ""), at, entries);
         Directory.CreateDirectory(runsDir);
         string runPath = Path.Combine(runsDir, run.Name + ".tsv");

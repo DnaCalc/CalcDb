@@ -1,0 +1,616 @@
+using System.Buffers.Binary;
+using System.Security.Cryptography;
+using CalcDb.Catalog;
+using CalcDb.Evidence;
+using CalcDb.Format;
+using CalcDb.Isam;
+using CalcDb.Oracle.Runner;
+using Xunit.Abstractions;
+
+namespace CalcDb.Corpus.Tests;
+
+/// <summary>
+/// II-15 §14 4-view structural verification (<see cref="NativeImageInspector"/>, <see cref="NativeImageComparison"/>)
+/// and <c>calls.structural@1</c> (<see cref="CallTraceComparison.StructuralRule"/>): positive controls over retained
+/// native ACE/Jet 4 fixtures and compacted/rebuilt layouts, and negative/damaged synthetic mutators covering all 4 views.
+/// </summary>
+public sealed class NativeImageComparisonTests(ITestOutputHelper output)
+{
+    private const string ChangedA2 = "de31304d60a95c2411d2e4b25133248b7e15ed83779ec6f0846af0cfd1c48a6e";
+    private const string ChangedA3 = "acf5b9df6d88086f7ae7613080b920e3ec21cfd61e85c1bf8e2f8f75e6d1bfaa";
+    private const string CompactedA2 = "a022b45d8cae0ea01dd96e2ab5b11e75312b1e29a97a642ebea31527fcf3c124";
+    private const string CompactedA3 = "e8041261426ab93ec4888266a7f54d3df4a0d0e8a11b884710e0eb3c7a11d030";
+    private const string Ado1bMain = "612dea90cd639ee52fd6abacf9033b19957eb30aa50f187b3774d50a74e33ea7";
+    private const string Ado1bMdb = "4a447e7517e51e0ed2b734fd8a20d32ab22e83f427667a4f0e8fb2ff0b544bf7";
+    private const string CatQueries = "d53c7ee6e0f16c69107e0be625e15f985312a22f5c03c74b05cb7f6744550b01";
+    private const string CatQueriesCompacted = "07064241ab3105bc00d944a5442aa0a7fea4b9bbad5c137692cbae72f5a9955c";
+    private const string CatEmpty = "ea467b4c6d6472bc6819b0ddbe535612db76cc9d6bf2bf581d08f149c3765df8";
+    private const string FmtEmpty = "c1e6c777efb0a240a6929e3d9d410e7ef32152e60cd01e620b0b0cfa71d44559";
+    private const string MdbCatEmpty = "99da59149c57559b5658a9a08625236a936808d2be0ead100da977bd3716bdb4";
+    private const string MdbFmtEmpty = "6b0a3d10ba22784f2e52995246efb394d3303b9a1019434f68a4e318aa503369";
+
+    private static readonly ArtifactStore Store = FindStore();
+
+    private static string RepoRoot()
+    {
+        for (string? dir = AppContext.BaseDirectory; dir is not null; dir = Path.GetDirectoryName(dir))
+        {
+            if (File.Exists(Path.Combine(dir, "CalcDb.slnx")))
+            {
+                return dir;
+            }
+        }
+        throw new InvalidOperationException("Repository root not found.");
+    }
+
+    private static ArtifactStore FindStore() => ArtifactStore.ForRepository(RepoRoot());
+
+    private static byte[] Bytes(string sha) => Store.ReadAll(sha);
+
+    [Theory]
+    [InlineData(FmtEmpty, "empty-accdb-1")]
+    [InlineData(CatEmpty, "empty-accdb-2")]
+    [InlineData(MdbFmtEmpty, "empty-mdb-1")]
+    [InlineData(MdbCatEmpty, "empty-mdb-2")]
+    [InlineData(ChangedA2, "changed-lval-accdb")]
+    [InlineData(CompactedA2, "compacted-lval-accdb")]
+    [InlineData(Ado1bMain, "ado-1b-main-accdb")]
+    [InlineData(Ado1bMdb, "ado-1b-mdb")]
+    [InlineData(CatQueries, "cat-1-queries-accdb")]
+    [InlineData(CatQueriesCompacted, "cat-1-queries-compacted-accdb")]
+    public void Real_native_fixtures_pass_VerifyStandalone(string sha, string label)
+    {
+        NativeImageReport report = NativeImageInspector.VerifyStandalone(Bytes(sha));
+        foreach (StructuralFinding f in report.Findings)
+        {
+            output.WriteLine($"{label}: [{f.Severity}] {f.View}/{f.Code} at {f.Path}: {f.Message}");
+        }
+        Assert.True(report.IsValid, $"{label}: {string.Join("; ", report.Findings.Select(f => $"{f.Code}@{f.Path}: {f.Message}"))}");
+    }
+
+    [Theory]
+    [InlineData(FmtEmpty, CatEmpty)]
+    [InlineData(MdbFmtEmpty, MdbCatEmpty)]
+    [InlineData(ChangedA2, ChangedA3)]
+    [InlineData(CompactedA2, CompactedA3)]
+    public void Structurally_identical_native_repeats_match_under_Compare(string firstSha, string secondSha)
+    {
+        NativeImageVerdict verdict = NativeImageComparison.Compare(Bytes(firstSha), Bytes(secondSha));
+        Assert.Equal(ComparisonStatus.Matched, verdict.Status);
+        Assert.Empty(verdict.Findings);
+    }
+
+    [Theory]
+    [InlineData(ChangedA2, FileFormat.Ace2007)]
+    [InlineData(Ado1bMdb, FileFormat.Jet4)]
+    public void Compacted_rebuilt_layout_with_different_physical_allocation_matches_original(string sourceSha, FileFormat targetFormat)
+    {
+        byte[] source = Bytes(sourceSha);
+        CompactResult compacted = DatabaseCompactor.Compact(source, new CompactRequest(targetFormat, CreationDateBits: BitConverter.DoubleToUInt64Bits(new DateTime(2026, 12, 1, 12, 0, 0, DateTimeKind.Utc).ToOADate())));
+        Assert.True(compacted.Succeeded, compacted.Detail);
+
+        // Physical bytes and page placements differ, but 4-view structural verification matches.
+        Assert.False(source.AsSpan().SequenceEqual(compacted.Image));
+        NativeImageVerdict verdict = NativeImageComparison.Compare(source, compacted.Image!);
+        foreach (StructuralFinding f in verdict.Findings)
+        {
+            output.WriteLine($"[{f.Severity}] {f.View}/{f.Code} at {f.Path}: {f.Message} (exp={f.Expected}, act={f.Actual})");
+        }
+        Assert.Equal(ComparisonStatus.Matched, verdict.Status);
+    }
+
+    [Fact]
+    public void Synthetic_mutator_a_flipped_logical_row_value_fails_multiset_comparison_and_index_key()
+    {
+        byte[] oracle = Bytes(Ado1bMdb);
+        byte[] mutated = (byte[])oracle.Clone();
+        NativeImageReport report = NativeImageInspector.VerifyStandalone(mutated);
+        Assert.True(report.IsValid);
+
+        // Locate a user table row with a Long or Integer fixed field and flip a byte in its payload.
+        InspectedTable table = report.UserTables.First(t => t.Rows.Count > 0 && t.Definition.Columns.Any(c => c.TypeCode == NativeTypes.Long && c.IsFixed));
+        ColumnDescriptor longCol = table.Definition.Columns.First(c => c.TypeCode == NativeTypes.Long && c.IsFixed);
+        InspectedRow targetRow = table.Rows[0];
+
+        FormatDescriptor d = FormatDescriptor.Jet4Family;
+        int pageOffset = (int)(targetRow.Root.Page * (long)d.PageSize);
+        SlotView slot = DataPages.CheckedSlot(mutated.AsSpan(pageOffset, d.PageSize), targetRow.Root.Row, d, out _)!.Value;
+        int fieldOffset = pageOffset + slot.Start + d.Row.FixedBase + longCol.FixedOffset;
+        mutated[fieldOffset] ^= 0x01;
+
+        NativeImageVerdict verdict = NativeImageComparison.Compare(oracle, mutated);
+        Assert.Equal(ComparisonStatus.Mismatched, verdict.Status);
+        Assert.Contains(verdict.Findings, f => f.View == StructuralView.LogicalRows && f.Code is "RowMissingInCandidate" or "RowExcessInCandidate" or "RowMultiplicityMismatch");
+    }
+
+    [Fact]
+    public void Synthetic_mutator_b_missing_index_entry_fails_VerifyStandalone_and_Compare()
+    {
+        byte[] oracle = Bytes(Ado1bMain);
+        byte[] mutated = (byte[])oracle.Clone();
+        FormatDescriptor d = FormatDescriptor.Jet4Family;
+        NativeImageReport report = NativeImageInspector.VerifyStandalone(mutated, d);
+        Assert.True(report.IsValid);
+
+        // Pick a user table with a leaf index holding >= 2 entries, remove the last entry by clearing its boundary bit
+        // and updating FreeCount so page-level framing stays valid while the entry is logically missing.
+        InspectedTable table = report.UserTables.First(t => t.Definition.PhysicalIndexes.Count > 0 && t.Rows.Count >= 2);
+        PhysicalIndex phys = table.Definition.PhysicalIndexes[0];
+        uint root = phys.RootPage;
+        int rootOffset = (int)(root * (long)d.PageSize);
+        IndexPage ip = IndexPages.Decode(mutated.AsSpan(rootOffset, d.PageSize), d, out _)!;
+        Assert.True(ip.IsLeaf && ip.Count >= 2);
+        byte[][] kept = [.. IndexPages.Entries(ip).Take(ip.Count - 1)];
+        Assert.True(IndexPages.TryWriteEntries(mutated.AsSpan(rootOffset, d.PageSize), kept, ip.PrefixLength, d, out string? fail), fail);
+
+        NativeImageReport bad = NativeImageInspector.VerifyStandalone(mutated, d);
+        Assert.False(bad.IsValid);
+        Assert.Contains(bad.Findings, f => f.View == StructuralView.BTreeIndexes && f.Code == "BTreeMissingEntry");
+
+        NativeImageVerdict cmp = NativeImageComparison.Compare(oracle, mutated, d);
+        Assert.Equal(ComparisonStatus.Mismatched, cmp.Status);
+        Assert.Contains(cmp.Findings, f => f.Code == "BTreeMissingEntry");
+    }
+
+    [Fact]
+    public void Synthetic_mutator_c_flipped_index_key_byte_fails_VerifyStandalone_with_BTreeKeyMismatch()
+    {
+        byte[] oracle = Bytes(Ado1bMain);
+        byte[] mutated = (byte[])oracle.Clone();
+        FormatDescriptor d = FormatDescriptor.Jet4Family;
+        NativeImageReport report = NativeImageInspector.VerifyStandalone(mutated, d);
+        Assert.True(report.IsValid);
+
+        InspectedTable table = report.UserTables.First(t => t.Definition.PhysicalIndexes.Count > 0 && t.Rows.Count >= 2);
+        PhysicalIndex phys = table.Definition.PhysicalIndexes[0];
+        int rootOffset = (int)(phys.RootPage * (long)d.PageSize);
+        IndexPage ip = IndexPages.Decode(mutated.AsSpan(rootOffset, d.PageSize), d, out _)!;
+        Assert.True(ip.IsLeaf && ip.Count >= 2);
+        byte[][] entries = IndexPages.Entries(ip);
+        // Flip a key byte in the first entry while preserving strict sort order or flipping a low non-order-breaking bit.
+        // Entry 0's first byte after prefix or last key byte: flip bit 0 of the byte before the 4-byte RID trailer.
+        int lastKeyByte = entries[0].Length - 5;
+        entries[0][lastKeyByte] ^= 0x01;
+        // Re-sort or ensure order stays valid if needed; check order first:
+        if (IndexKeys.Compare(entries[0], entries[1]) >= 0)
+        {
+            entries[0][lastKeyByte] ^= 0x02;
+        }
+        Assert.True(IndexPages.TryWriteEntries(mutated.AsSpan(rootOffset, d.PageSize), entries, prefixLength: 0, d, out string? fail), fail);
+
+        NativeImageReport bad = NativeImageInspector.VerifyStandalone(mutated, d);
+        Assert.False(bad.IsValid);
+        Assert.Contains(bad.Findings, f => f.View == StructuralView.BTreeIndexes && f.Code == "BTreeKeyMismatch");
+    }
+
+    [Fact]
+    public void Synthetic_mutator_d_allocation_corruption_live_page_marked_free_and_double_owned()
+    {
+        byte[] oracle = Bytes(Ado1bMain);
+        FormatDescriptor d = FormatDescriptor.Jet4Family;
+        NativeImageReport report = NativeImageInspector.VerifyStandalone(oracle, d);
+        Assert.True(report.IsValid);
+
+        // (1) Live data page marked free in Page 1 global usage map.
+        InspectedTable table = report.UserTables.First(t => t.Rows.Count > 0);
+        uint livePage = table.Rows[0].Root.Page;
+        byte[] markedFree = (byte[])oracle.Clone();
+        Assert.True(MapPages.TryInlineBit(markedFree.AsSpan(d.PageSize, d.PageSize), d.Map.GlobalFreeSlot, livePage, d, out int bitOff, out byte bitMask, out string? fail), fail);
+        markedFree[d.PageSize + bitOff] |= bitMask;
+
+        NativeImageReport freeReport = NativeImageInspector.VerifyStandalone(markedFree, d);
+        Assert.False(freeReport.IsValid);
+        Assert.Contains(freeReport.Findings, f => f.View == StructuralView.AllocationAndOpaque && f.Code == "AllocationLivePageMarkedFree");
+
+        // (2) Double-owned page claimed by two tables' OwnedMaps.
+        InspectedTable secondTable = report.UserTables.First(t => t.Definition.FirstPage != table.Definition.FirstPage);
+        byte[] doubleOwned = (byte[])oracle.Clone();
+        int secondMapOffset = (int)(secondTable.Definition.OwnedMap.Page * (long)d.PageSize);
+        Assert.True(MapPages.TryInlineBit(doubleOwned.AsSpan(secondMapOffset, d.PageSize), secondTable.Definition.OwnedMap.Row, livePage, d, out int ownOff, out byte ownMask, out string? ownFail), ownFail);
+        doubleOwned[secondMapOffset + ownOff] |= ownMask;
+
+        NativeImageReport dblReport = NativeImageInspector.VerifyStandalone(doubleOwned, d);
+        Assert.False(dblReport.IsValid);
+        Assert.Contains(dblReport.Findings, f => f.View == StructuralView.AllocationAndOpaque && f.Code == "AllocationDoubleOwnedPage");
+    }
+
+    [Fact]
+    public void Synthetic_mutator_e_dangling_lval_locator_fails_VerifyStandalone()
+    {
+        byte[] oracle = Bytes(ChangedA2);
+        byte[] mutated = (byte[])oracle.Clone();
+        FormatDescriptor d = FormatDescriptor.Jet4Family;
+        NativeImageReport report = NativeImageInspector.VerifyStandalone(mutated, d);
+        Assert.True(report.IsValid);
+
+        // Locate the chained LVAL row in ChangedA2 and point its LVAL RowLocator to an out-of-range page.
+        InspectedTable table = report.UserTables.First(t => t.Definition.Columns.Any(c => c.TypeCode is NativeTypes.Memo or NativeTypes.Ole));
+        ColumnDescriptor lvCol = table.Definition.Columns.First(c => c.TypeCode is NativeTypes.Memo or NativeTypes.Ole);
+        bool mutatedField = false;
+        foreach (InspectedRow r in table.Rows)
+        {
+            int pageOffset = (int)(r.Root.Page * (long)d.PageSize);
+            SlotView slot = DataPages.CheckedSlot(mutated.AsSpan(pageOffset, d.PageSize), r.Root.Row, d, out _)!.Value;
+            Span<byte> body = mutated.AsSpan(pageOffset + slot.Start, slot.Length);
+            if (!RowEnvelope.TryOpen(body, d, out RowEnvelope env, out _))
+            {
+                continue;
+            }
+            FieldRead fr = env.ReadField(lvCol, table.Definition.KnownFixedEnd(env.ColumnCount, d));
+            if (fr.Outcome != FieldOutcome.Bytes)
+            {
+                continue;
+            }
+            LongValuePlan? plan = LongValuePlan.Inspect(body[fr.Start..fr.End], out _);
+            if (plan is { Form: LongValueForm.SingleRow or LongValueForm.Chain })
+            {
+                // Overwrite the 4-byte locator at +4 with page 99999, slot 0.
+                new RowLocator(99999, 0).Encode(body.Slice(fr.Start + 4, 4));
+                mutatedField = true;
+                break;
+            }
+        }
+        Assert.True(mutatedField);
+
+        NativeImageReport bad = NativeImageInspector.VerifyStandalone(mutated, d);
+        Assert.False(bad.IsValid);
+        Assert.Contains(bad.Findings, f => f.View == StructuralView.AllocationAndOpaque && f.Code == "LvalDanglingLocator");
+    }
+
+    [Fact]
+    public void Synthetic_mutator_f_mutated_opaque_header_region_fails_VerifyStandalone()
+    {
+        byte[] oracle = Bytes(FmtEmpty);
+        FormatDescriptor d = FormatDescriptor.Jet4Family;
+
+        // Mutate unmasked reserved byte at 0x15 (between version byte and MaskStart 0x18).
+        byte[] badReserved = (byte[])oracle.Clone();
+        badReserved[0x15] = 0x77;
+        NativeImageReport r1 = NativeImageInspector.VerifyStandalone(badReserved, d);
+        Assert.False(r1.IsValid);
+        Assert.Contains(r1.Findings, f => f.View == StructuralView.AllocationAndOpaque && f.Code == "OpaqueHeaderReservedPrefixNonZero");
+
+        // Mutate post-mask signature byte at 0x9C ("4.0\0").
+        byte[] badSig = (byte[])oracle.Clone();
+        badSig[DatabaseHeaderEncoder.FormatStringOffset] = (byte)'X';
+        NativeImageReport r2 = NativeImageInspector.VerifyStandalone(badSig, d);
+        Assert.False(r2.IsValid);
+        Assert.Contains(r2.Findings, f => f.View == StructuralView.AllocationAndOpaque && f.Code == "OpaqueHeaderSignatureMismatch");
+
+        // Mutate Jet3 version code (0x14 = 0) -> Jet3Excluded.
+        byte[] badJet3 = (byte[])oracle.Clone();
+        badJet3[d.Header.Version.Offset] = 0;
+        NativeImageReport r3 = NativeImageInspector.VerifyStandalone(badJet3, d);
+        Assert.False(r3.IsValid);
+        Assert.Contains(r3.Findings, f => f.View == StructuralView.AllocationAndOpaque && f.Code == "OpaqueHeaderProfileRefused");
+    }
+
+    [Theory]
+    [InlineData("c875186a30d15756bfd03332da860ad60a9f6e14c470d0cf585e5617d8ae08a3", "r-cat-1b-base")]
+    [InlineData("cc095f8e207636d049b8d5e8afcff06625121cad872eca665dd1dd4e4779e86a", "r-cat-1b-idx")]
+    [InlineData("be06e19621bcda37f44443957e7765d2e0df92472ccdeca0a2b1697704944cc4", "r-cat-1b-props")]
+    [InlineData("54d09662048f566a7c2de5f0128cf3b8891a6e0452d18f60ec7a6f247b552616", "r-cat-1b-qd")]
+    [InlineData("476bf9ec945ded0309c840bdffcd19ee8d2211039e1674ac4a0b4d5590231587", "r-cat-1b-rel")]
+    [InlineData("8130651568b6327971c34d1dfa19cced7db0327f04e7705777be1295f535798c", "r-cplx-rebuild-rb-rich2-accdb")]
+    [InlineData("6d3b3e376679e9ccc7dda38b3ba75ffa32463d2f45a48ac5f43e9ff5139384fe", "r-cplx-rebuild-rb-rich2-mdb")]
+    [InlineData("e314691a5f9c8ca68bdfe73c3f1b96f7ff82fa049ab1ea16e28598d4c4481fd3", "r-cplx-rebuild-rb-bloat-accdb")]
+    [InlineData("a2a0e4a45275ec61bb66b147c54515867a546bbac9f4c4c4f1a1770091fc44e5", "r-cplx-rebuild-rb-bloat-mdb")]
+    [InlineData("52e5b58aebdf37d88325330a998618b814cb6faa1b3e7dcc57affca4a07b740c", "r-q43-lval-accdb")]
+    [InlineData("4e2bc707070cff64d5e7fd2a35a90a08be178a398dcaf68bd5089af3e5017bf5", "r-q43-lval-mdb")]
+    [InlineData("9e6d7fef54d6266aa7de8cd28de98b108ae11210d457fa77a5cf0592330e19e2", "r-q51-compact-src-accdb")]
+    [InlineData("4f376a15626af66b80cc2ee702eaf49ad0de1fe46b69bd38bd8825f696921f30", "r-q51-compact-src-mdb")]
+    [InlineData("433b610ae464f91cac0b1c0fe1b261b3db57b1e01e0177cd2045591ead422f3a", "r-sort-3-corpus-accdb")]
+    [InlineData("3e2357003d810aa2065a6ce8ab49034dae83b23885abdeeacca3619087bccc0c", "r-sort-3-corpus-mdb")]
+    [InlineData("2ec61b52fa5353786532ef390bd5b77c0b25c9d08a7911089640429ea8dde627", "r-sort-3-nums-accdb")]
+    [InlineData("e1fbbfadbb0efa0bbd5eacb402f97b7ae1477130c1a76a1d9ecfd7aace7f79d0", "r-sort-3-nums-mdb")]
+    [InlineData("2d6aaa96fc19907e35fd6f4aec902fadd895345b74eac46955089e05ec8f83f6", "r-sort-3b-locale-general-mdb")]
+    [InlineData("b3d92d52ac8e5ec84585b25d656969a06c0eda71bbdadfe9244a637a4f54c606", "r-fmt-1-accdb-bigint")]
+    [InlineData("434dad97c7467e3f184605cdf99af3b007d2a99fa8ab8f4c892c8484a8dbcad3", "r-fmt-1-accdb-calculated")]
+    [InlineData("dd114816e817de98fc5378b765bf543836b73e3d41e88b2645ef3f2de85c4a1f", "r-fmt-1-accdb-datetime2")]
+    [InlineData("3b6017b13069230351473bb73f11057788686aa038fad3195ccbd35693472b03", "r-fmt-1-accdb-decimal")]
+    [InlineData("9eb0cca7fcb3a5d6269d2225d7168b541d526732579c6e4062579c9f90663be6", "r-fmt-1-accdb-renamed-dropped")]
+    [InlineData("596d2a937dc6c99a4797b20eab39a2473973a65aa2c7e5885230c18b0c352ea0", "r-fmt-2-pres-1-world-accdb")]
+    [InlineData("0e8c663199f5d60f859bd2fee936b2235455bbbaf4cade1f9b68f9e2f093532d", "r-fmt-2-pres-1-world-mdb")]
+    [InlineData("d48d70496a9558d99a010792456ee05208f3c019d853c64818df5f513ca11a47", "r-q37-props-accdb")]
+    [InlineData("68629049f2f5b868afc17978f19153e4b68ed4dbb599e13b5ea96b8aaa04c813", "r-q37-props-mdb")]
+    [InlineData("f4232ac752cc4e2355b57df308a327468c52dc4545a1af050baaf1ed173d5f0a", "r-def-cat-txn-lksrc-accdb")]
+    [InlineData("33654d2b5a9d2a6d651965e2483f36feed41eccde4b0482c30439060cfd8fee0", "r-def-cat-txn-lksrc-mdb")]
+    public void Real_diverse_native_fixtures_pass_VerifyStandalone(string sha, string label)
+    {
+        NativeImageReport report = NativeImageInspector.VerifyStandalone(Bytes(sha));
+        foreach (StructuralFinding f in report.Findings)
+        {
+            output.WriteLine($"{label}: [{f.Severity}] {f.View}/{f.Code} at {f.Path}: {f.Message}");
+        }
+        Assert.True(report.IsValid, $"{label}: {string.Join("; ", report.Findings.Select(f => $"{f.Code}@{f.Path}: {f.Message}"))}");
+    }
+
+    [Fact]
+    public void Non_general_collation_fixture_emits_honest_unresolved_instead_of_false_fault()
+    {
+        // Non-General LCID index key ordering is outside S1-S7 scope and refuses cleanly via NotModelled.SortOrder (Unresolved), never a false Fault.
+        byte[] german = Bytes("6724a04ce9fdd8012863119d239a22aeca39032908d1091dc7811d27cfb07296");
+        NativeImageReport report = NativeImageInspector.VerifyStandalone(german);
+        Assert.DoesNotContain(report.Findings, f => f.Severity == StructuralSeverity.Fault);
+        Assert.Contains(report.Findings, f => f.Severity == StructuralSeverity.Unresolved && f.Code == "NotModelled.SortOrder");
+        Assert.False(report.IsValid);
+    }
+
+    [Theory]
+    [InlineData(FileFormat.Jet4)]
+    [InlineData(FileFormat.Ace2007)]
+    public void Synthesized_empty_databases_pass_VerifyStandalone(FileFormat format)
+    {
+        var ts = DateTime.SpecifyKind(new DateTime(2026, 12, 1), DateTimeKind.Utc);
+        NewDatabaseRequest request = format == FileFormat.Jet4 ? NewDatabaseRequest.Jet4MdbGeneral(ts) : NewDatabaseRequest.AccdbGeneral(ts);
+        byte[] bytes = NewDatabaseSynthesizer.SynthesizeImage(request);
+        NativeImageReport report = NativeImageInspector.VerifyStandalone(bytes);
+        Assert.True(report.IsValid, string.Join("; ", report.Findings.Select(f => $"{f.Code}@{f.Path}: {f.Message}")));
+    }
+
+    [Fact]
+    public void Calls_structural_rule_matches_compacted_image_while_calls_trace_mismatches()
+    {
+        Assert.Equal("calls.trace@14", CallTraceComparison.Rule.Key);
+        Assert.Equal("calls.structural@1", CallTraceComparison.StructuralRule.Key);
+
+        byte[] oracleDb = Bytes(ChangedA2);
+        CompactResult compacted = DatabaseCompactor.Compact(oracleDb, new CompactRequest(FileFormat.Ace2007, CreationDateBits: BitConverter.DoubleToUInt64Bits(new DateTime(2026, 12, 1, 12, 0, 0, DateTimeKind.Utc).ToOADate())));
+        Assert.True(compacted.Succeeded, compacted.Detail);
+        byte[] candidateDb = compacted.Image!;
+        Assert.False(oracleDb.AsSpan().SequenceEqual(candidateDb));
+
+        string oracleSha = Convert.ToHexStringLower(SHA256.HashData(oracleDb));
+        string candidateSha = Convert.ToHexStringLower(SHA256.HashData(candidateDb));
+
+        Capture oracleCapture = CaptureWithOutput("oracle", "out.accdb", oracleSha, oracleDb.Length);
+        Capture candidateCapture = CaptureWithOutput("cand", "out.accdb", candidateSha, candidateDb.Length);
+
+        ComparisonRecord strictTrace = CallTraceComparison.Compare(
+            "structural-case",
+            "oracle.a1",
+            oracleCapture,
+            "cand.a1",
+            candidateCapture,
+            candidateModule: null,
+            CallTraceComparison.Rule,
+            oracleFiles: sha => sha == oracleSha ? oracleDb : null,
+            candidateFiles: sha => sha == candidateSha ? candidateDb : null);
+
+        Assert.Equal(CallTraceComparison.Rule.Key, strictTrace.Rule);
+        Assert.Equal(ComparisonStatus.Mismatched, strictTrace.Status);
+        Assert.Equal("files", strictTrace.FirstDifference?.Kind);
+
+        ComparisonRecord structural = CallTraceComparison.Compare(
+            "structural-case",
+            "oracle.a1",
+            oracleCapture,
+            "cand.a1",
+            candidateCapture,
+            candidateModule: null,
+            CallTraceComparison.StructuralRule,
+            oracleFiles: sha => sha == oracleSha ? oracleDb : null,
+            candidateFiles: sha => sha == candidateSha ? candidateDb : null);
+
+        Assert.Equal(CallTraceComparison.StructuralRule.Key, structural.Rule);
+        Assert.Equal(ComparisonStatus.Matched, structural.Status);
+        Assert.Contains(structural.Notes, n => n.Contains(CallTraceComparison.StructuralNormalization, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Calls_structural_rule_fails_on_structural_corruption_and_call_mismatch()
+    {
+        byte[] oracleDb = Bytes(Ado1bMdb);
+        byte[] corruptedDb = (byte[])oracleDb.Clone();
+        NativeImageReport report = NativeImageInspector.VerifyStandalone(corruptedDb);
+        InspectedTable table = report.UserTables.First(t => t.Rows.Count > 0 && t.Definition.Columns.Any(c => c.TypeCode == NativeTypes.Long && c.IsFixed));
+        ColumnDescriptor longCol = table.Definition.Columns.First(c => c.TypeCode == NativeTypes.Long && c.IsFixed);
+        FormatDescriptor d = FormatDescriptor.Jet4Family;
+        int pageOffset = (int)(table.Rows[0].Root.Page * (long)d.PageSize);
+        SlotView slot = DataPages.CheckedSlot(corruptedDb.AsSpan(pageOffset, d.PageSize), table.Rows[0].Root.Row, d, out _)!.Value;
+        corruptedDb[pageOffset + slot.Start + d.Row.FixedBase + longCol.FixedOffset] ^= 0x01;
+
+        string oracleSha = Convert.ToHexStringLower(SHA256.HashData(oracleDb));
+        string corruptedSha = Convert.ToHexStringLower(SHA256.HashData(corruptedDb));
+
+        ComparisonRecord badFile = CallTraceComparison.Compare(
+            "corrupted-file-case",
+            "oracle.a1",
+            CaptureWithOutput("oracle", "db.mdb", oracleSha, oracleDb.Length),
+            "cand.a1",
+            CaptureWithOutput("cand", "db.mdb", corruptedSha, corruptedDb.Length),
+            candidateModule: null,
+            CallTraceComparison.StructuralRule,
+            oracleFiles: sha => sha == oracleSha ? oracleDb : null,
+            candidateFiles: sha => sha == corruptedSha ? corruptedDb : null);
+
+        Assert.Equal(ComparisonStatus.Mismatched, badFile.Status);
+        Assert.Equal("files", badFile.FirstDifference?.Kind);
+        Assert.Contains(badFile.Notes, n => n.Contains(CallTraceComparison.StructuralNormalization, StringComparison.Ordinal));
+
+        // Call-level error mismatch still fails even under calls.structural@1.
+        ComparisonRecord badCall = CallTraceComparison.Compare(
+            "bad-call-case",
+            "oracle.a1",
+            CaptureWithOutput("oracle", "db.mdb", oracleSha, oracleDb.Length, hresult: "0x00000000"),
+            "cand.a1",
+            CaptureWithOutput("cand", "db.mdb", oracleSha, oracleDb.Length, hresult: "0x80020009"),
+            candidateModule: null,
+            CallTraceComparison.StructuralRule,
+            oracleFiles: sha => sha == oracleSha ? oracleDb : null,
+            candidateFiles: sha => sha == oracleSha ? oracleDb : null);
+
+        Assert.Equal(ComparisonStatus.Mismatched, badCall.Status);
+        Assert.Equal("call", badCall.FirstDifference?.Kind);
+    }
+
+    [Fact]
+    public void View2_multiset_comparison_breaks_digest_collisions_by_canonical_bytes()
+    {
+        byte[] oracle = Bytes(ChangedA2);
+        byte[] mutated = (byte[])oracle.Clone();
+        NativeImageReport report = NativeImageInspector.VerifyStandalone(mutated);
+        Assert.True(report.IsValid);
+
+        // Using a constant 0 digest forces every row into the same hash bucket, exercising the §13 byte-comparison tie-breaker.
+        NativeImageVerdict same = NativeImageComparison.Compare(oracle, oracle, digest: _ => 42UL);
+        Assert.Equal(ComparisonStatus.Matched, same.Status);
+
+        InspectedTable table = report.UserTables.First(t => t.Rows.Count > 0 && t.Definition.Columns.Any(c => c.TypeCode == NativeTypes.Long && c.IsFixed));
+        ColumnDescriptor longCol = table.Definition.Columns.First(c => c.TypeCode == NativeTypes.Long && c.IsFixed);
+        FormatDescriptor d = FormatDescriptor.Jet4Family;
+        int pageOffset = (int)(table.Rows[0].Root.Page * (long)d.PageSize);
+        SlotView slot = DataPages.CheckedSlot(mutated.AsSpan(pageOffset, d.PageSize), table.Rows[0].Root.Row, d, out _)!.Value;
+        mutated[pageOffset + slot.Start + d.Row.FixedBase + longCol.FixedOffset] ^= 0x01;
+
+        NativeImageVerdict diff = NativeImageComparison.Compare(oracle, mutated, d, digest: _ => 42UL);
+        Assert.Equal(ComparisonStatus.Mismatched, diff.Status);
+        Assert.Contains(diff.Findings, f => f.View == StructuralView.LogicalRows);
+    }
+
+    [Fact]
+    public void Compare_detects_querydef_and_relation_schema_differences()
+    {
+        byte[] withQueries = Bytes(CatQueries);
+        byte[] withoutQueries = Bytes(CatEmpty);
+        NativeImageVerdict qDiff = NativeImageComparison.Compare(withQueries, withoutQueries);
+        Assert.Equal(ComparisonStatus.Mismatched, qDiff.Status);
+        Assert.Contains(qDiff.Findings, f => f.View == StructuralView.CatalogAndSchema && f.Code.StartsWith("Schema", StringComparison.Ordinal));
+
+        byte[] withRels = Bytes("476bf9ec945ded0309c840bdffcd19ee8d2211039e1674ac4a0b4d5590231587"); // r-cat-1b-rel
+        byte[] baseNoRel = Bytes("c875186a30d15756bfd03332da860ad60a9f6e14c470d0cf585e5617d8ae08a3"); // r-cat-1b-base
+        NativeImageVerdict rDiff = NativeImageComparison.Compare(withRels, baseNoRel);
+        Assert.Equal(ComparisonStatus.Mismatched, rDiff.Status);
+        Assert.Contains(rDiff.Findings, f => f.View == StructuralView.CatalogAndSchema && f.Code == "SchemaMissingRelation");
+    }
+
+    [Fact]
+    public void Failed_ddl_rollback_fixture_detects_stale_catalog_rowcount()
+    {
+        // r-cplx-rebuild-rb-rich-mdb failed DDL mid-execution; VerifyStandalone flags ACE's stale MSysObjects/MSysACEs RowCount.
+        NativeImageReport report = NativeImageInspector.VerifyStandalone(Bytes("08fa09985711660d4c8492455bd5cb5ffadc96a062b5bf2ed41a7ca6c54d6fd7"));
+        Assert.False(report.IsValid);
+        Assert.Contains(report.Findings, f => f.View == StructuralView.CatalogAndSchema && f.Code == "SchemaRowCountMismatch");
+    }
+
+    [Fact]
+    public void Cli_options_and_commands_wire_structural_rule_and_inspect_image()
+    {
+        // Program.ResolveComparisonRule
+        Assert.Equal(CallTraceComparison.Rule.Key, Oracle.Runner.Program.ResolveComparisonRule(Options.Parse([])).Key);
+        Assert.Equal(CallTraceComparison.Rule.Key, Oracle.Runner.Program.ResolveComparisonRule(Options.Parse(["--rule", "calls.trace"])).Key);
+        Assert.Equal(CallTraceComparison.StructuralRule.Key, Oracle.Runner.Program.ResolveComparisonRule(Options.Parse(["--rule", "calls.structural"])).Key);
+        Assert.Throws<ArgumentException>(() => Oracle.Runner.Program.ResolveComparisonRule(Options.Parse(["--rule", "unknown.rule"])));
+
+        byte[] source = Bytes(ChangedA2);
+        CompactResult compacted = DatabaseCompactor.Compact(source, new CompactRequest(FileFormat.Ace2007, CreationDateBits: BitConverter.DoubleToUInt64Bits(new DateTime(2026, 12, 1, 12, 0, 0, DateTimeKind.Utc).ToOADate())));
+        Assert.True(compacted.Succeeded);
+        byte[] rebuilt = compacted.Image!;
+
+        // FileCompareCommand.ShowFileVerdict with and without --structural
+        Assert.False(Oracle.Runner.Program.ShowFileVerdict("strict-clock-only", source, rebuilt, identical: false, structural: false));
+        Assert.True(Oracle.Runner.Program.ShowFileVerdict("structural", source, rebuilt, identical: false, structural: true));
+
+        // InspectImageCommand.Run on valid & damaged temp files
+        string dir = Path.Combine(Path.GetTempPath(), "calcdb-inspect-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string goodPath = Path.Combine(dir, "good.accdb");
+            string badPath = Path.Combine(dir, "bad.accdb");
+            File.WriteAllBytes(goodPath, source);
+            byte[] bad = (byte[])source.Clone();
+            bad[DatabaseHeaderEncoder.FormatStringOffset] = (byte)'Z';
+            File.WriteAllBytes(badPath, bad);
+
+            var store = new JobStore(dir);
+            Assert.Equal(0, InspectImageCommand.Run(store, Options.Parse(["--path", goodPath])));
+            Assert.Equal(1, InspectImageCommand.Run(store, Options.Parse(["--path", badPath])));
+
+            // FileCompare --expected --actual --structural vs without --structural
+            File.WriteAllBytes(Path.Combine(dir, "rebuilt.accdb"), rebuilt);
+            Assert.Equal(1, Oracle.Runner.Program.FileCompare(store, Options.Parse(["--expected", goodPath, "--actual", Path.Combine(dir, "rebuilt.accdb")]), dir));
+            Assert.Equal(0, Oracle.Runner.Program.FileCompare(store, Options.Parse(["--expected", goodPath, "--actual", Path.Combine(dir, "rebuilt.accdb"), "--structural"]), dir));
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Encrypted_and_cfbf_databases_emit_NotModelled_Encryption_Unresolved_without_false_faults()
+    {
+        // Plain control passes standalone.
+        NativeImageReport plain = NativeImageInspector.VerifyStandalone(Bytes("54628728f059907da98964f71aea686192e5959cf03db9807be92d465725c500"));
+        Assert.True(plain.IsValid);
+
+        // RC4/CryptoAPI encrypted MDB must emit NotModelled.Encryption (Unresolved) and zero Faults (no AllocationGlobalMapInvalidPage).
+        byte[] encMdb = Bytes("20f88681b4ca4259276d3c1ca6dfece582a0ec48b44f81b5fff3bb98b2c293cf");
+        NativeImageReport encReport = NativeImageInspector.VerifyStandalone(encMdb);
+        Assert.False(encReport.IsValid);
+        Assert.DoesNotContain(encReport.Findings, f => f.Severity == StructuralSeverity.Fault);
+        Assert.Contains(encReport.Findings, f => f.Severity == StructuralSeverity.Unresolved && f.Code == "NotModelled.Encryption");
+
+        NativeImageVerdict encVerdict = NativeImageComparison.Compare(encMdb, encMdb);
+        Assert.Equal(ComparisonStatus.Unresolved, encVerdict.Status);
+
+        // Password-protected encrypted MDB similarly resolves as Unresolved without false Faults.
+        byte[] pwdMdb = Bytes("c396c631ea52e500d8de33bb4281f463f89886571eb084ff1510bca217174908");
+        NativeImageReport pwdReport = NativeImageInspector.VerifyStandalone(pwdMdb);
+        Assert.False(pwdReport.IsValid);
+        Assert.DoesNotContain(pwdReport.Findings, f => f.Severity == StructuralSeverity.Fault);
+        Assert.Contains(pwdReport.Findings, f => f.Severity == StructuralSeverity.Unresolved && f.Code == "NotModelled.Encryption");
+
+        // CFBF-wrapped encrypted ACCDB magic D0 CF 11 E0 A1 B1 1A E1 emits NotModelled.Encryption (Unresolved).
+        byte[] cfbf = new byte[FormatDescriptor.Jet4Family.PageSize * 2];
+        new byte[] { 0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1 }.CopyTo(cfbf, 0);
+        NativeImageReport cfbfReport = NativeImageInspector.VerifyStandalone(cfbf);
+        Assert.False(cfbfReport.IsValid);
+        Assert.DoesNotContain(cfbfReport.Findings, f => f.Severity == StructuralSeverity.Fault);
+        Assert.Contains(cfbfReport.Findings, f => f.Severity == StructuralSeverity.Unresolved && f.Code == "NotModelled.Encryption");
+    }
+
+    [Fact]
+    public void Structural_rule_ignores_kept_read_clock_normalization_and_CompareStops_maps_Unresolved()
+    {
+        Assert.DoesNotContain(CallTraceComparison.StructuralRule.Normalizations, n => n.Name == CallTraceComparison.ClockNormalization);
+        Assert.Contains(CallTraceComparison.StructuralRule.Normalizations, n => n.Name == CallTraceComparison.StructuralNormalization);
+        Assert.Equal("(unresolved)", CompareStops.UnresolvedStop);
+    }
+
+    private static Capture CaptureWithOutput(string dir, string relPath, string sha256, long length, string hresult = "0x00000000") => new()
+    {
+        AttemptId = dir + ".a1",
+        WorkerGeneration = 1,
+        QuestionKey = "qk1-structural-test",
+        Environment = ((EnvironmentReceipt)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(EnvironmentReceipt)))
+            with { AttemptDirectory = @"C:\runs\" + dir },
+        Events =
+        [
+            new InvokeEvent { Seq = 1, ProgramPath = "0", Target = "eng", Member = "OpenDatabase", Flags = 1, Args = [], InvokeHresult = hresult },
+            new FilesEvent
+            {
+                Seq = 2,
+                ProgramPath = "1",
+                Label = "after-close",
+                Files =
+                [
+                    new FileObservation
+                    {
+                        RelativePath = relPath,
+                        Length = length,
+                        Sha256 = sha256,
+                        ArtifactRole = "output:" + relPath,
+                    },
+                ],
+            },
+        ],
+        Artifacts =
+        [
+            new ArtifactRef("output:" + relPath, "output-file", relPath, length, sha256),
+        ],
+        Execution = "ReturnedSuccess",
+        CaptureErrors = [],
+    };
+}

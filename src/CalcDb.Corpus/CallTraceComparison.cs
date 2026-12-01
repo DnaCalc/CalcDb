@@ -62,6 +62,37 @@ public static class CallTraceComparison
     /// <summary>The SHA-256 rendering of two files equal outside ACE's clock fields.</summary>
     public const string EqualOutsideClock = "(equal outside ACE clock fields)";
 
+    /// <summary>The normalization of database file images by 4-view structural verification (<see cref="StructuralRule"/>).</summary>
+    public const string StructuralNormalization = "structural-file-image";
+
+    /// <summary>The SHA-256 rendering of two database files equal under <see cref="NativeImageComparison"/>.</summary>
+    public const string EqualStructurally = "(structurally equal)";
+
+    /// <summary>
+    /// Structural trace rule (<c>calls.structural@1</c>; II-15 §14): preserves all call-level API, value, error,
+    /// and identity-graph comparisons of <see cref="Rule"/>, while judging database file-image differences by
+    /// <see cref="NativeImageComparison.Compare"/> across all 4 structural views instead of byte/page-SHA-256 identity.
+    /// </summary>
+    public static ComparisonRule StructuralRule { get; } = new()
+    {
+        RuleId = "calls.structural",
+        Revision = 1,
+        Relation = Relation.Structural,
+        Applicability = "A native question run against a candidate implementation whose database file outputs may differ in physical page allocation, row placement, or compaction layout while remaining structurally equivalent across II-15 §14's 4 views.",
+        RequirementIds = ["RQ-ORACLE-02", "RQ-PROD-04", "RQ-STORE-04", "RQ-DAO-02", "RQ-COM-01"],
+        RequiredChannels = ["hresult", "result", "excepinfo", "errorinfo", "identity", "files"],
+        Normalizations =
+        [
+            .. Rule.Normalizations.Where(n => n.Name != ClockNormalization),
+            new(StructuralNormalization,
+                "Physical page numbers, slot offsets, allocation bitmaps, and row placement can legitimately differ between equivalent database writes (II-15 §14).",
+                "Database file observations (.accdb, .mdb) whose lengths or SHA-256 hashes differ are verified standalone and compared across all 4 structural views (catalog/schema, logical row multiset, B-tree index consistency, page allocation/opaque regions) when both files' bytes are available.",
+                "Any schema mismatch, logical row multiset mismatch, B-tree key/RID/link fault, allocation double-ownership/free-conflict, dangling LVAL/overflow locator, or header invariant violation still fails.",
+                ["II-15 §14", "RQ-PROD-04", "RQ-STORE-04"]),
+        ],
+        AcceptedDifferences = Rule.AcceptedDifferences,
+    };
+
     /// <summary>The accepted difference of CalcDb's apartment-threaded ADO (owner, 2026-11-20).</summary>
     public const string AdoApartment = "ado-apartment";
 
@@ -94,14 +125,36 @@ public static class CallTraceComparison
     /// <param name="oracleFiles">The bytes of a file the oracle capture observed, by SHA-256 (revision 8); without it files compare by hash.</param>
     /// <param name="candidateFiles">The same for the candidate capture.</param>
     public static ComparisonRecord Compare(string caseId, string oracleId, Capture oracle, string candidateId, Capture candidate, string? candidateModule, int maxDifferences = 16,
+        Func<string, byte[]?>? oracleFiles = null, Func<string, byte[]?>? candidateFiles = null) =>
+        Compare(caseId, oracleId, oracle, candidateId, candidate, candidateModule, Rule, maxDifferences, oracleFiles, candidateFiles);
+
+    /// <summary>
+    /// Compare an oracle and candidate capture under an explicit <see cref="ComparisonRule"/>
+    /// (<see cref="Rule"/> for <c>calls.trace@14</c> or <see cref="StructuralRule"/> for <c>calls.structural@1</c>).
+    /// </summary>
+    public static ComparisonRecord Compare(string caseId, string oracleId, Capture oracle, string candidateId, Capture candidate, string? candidateModule, ComparisonRule rule, int maxDifferences = 16,
         Func<string, byte[]?>? oracleFiles = null, Func<string, byte[]?>? candidateFiles = null)
     {
+        bool structural;
+        if (rule.RuleId == Rule.RuleId && rule.Revision == Rule.Revision)
+        {
+            structural = false;
+        }
+        else if (rule.RuleId == StructuralRule.RuleId && rule.Revision == StructuralRule.Revision)
+        {
+            structural = true;
+        }
+        else
+        {
+            throw new ArgumentException($"Unsupported comparison rule '{rule.Key}'. Supported rules: {Rule.Key}, {StructuralRule.Key}.", nameof(rule));
+        }
+
         ComparisonRecord Result(ComparisonStatus status, List<Difference> differences, bool truncated = false, params string[] notes) => new()
         {
             CaseId = caseId,
             OracleCapture = oracleId,
             CandidateCapture = candidateId,
-            Rule = Rule.Key,
+            Rule = rule.Key,
             Status = status,
             FirstDifference = differences.FirstOrDefault(),
             Differences = differences,
@@ -124,6 +177,7 @@ public static class CallTraceComparison
         var accepted = new List<string>();
         var normalized = new List<string>();
         var blockFiles = new Dictionary<string, VerifiedFilePair>(StringComparer.OrdinalIgnoreCase);
+        bool anyUnresolvedStructural = false;
         for (int i = 0; i < Math.Min(expected.Length, actual.Length); i++)
         {
             if (expected[i] is not HandleEvent || actual[i] is not HandleEvent)
@@ -136,9 +190,19 @@ public static class CallTraceComparison
             }
             if (expected[i] is FilesEvent && actual[i] is FilesEvent)
             {
-                CompareFileBytes(expected, actual, i, expectedNodes[i], actualNodes[i], oracleFiles, candidateFiles, blockFiles, normalized);
+                if (structural)
+                {
+                    if (CompareFileBytesStructural(expected, actual, i, expectedNodes[i], actualNodes[i], oracleFiles, candidateFiles, normalized))
+                    {
+                        anyUnresolvedStructural = true;
+                    }
+                }
+                else
+                {
+                    CompareFileBytes(expected, actual, i, expectedNodes[i], actualNodes[i], oracleFiles, candidateFiles, blockFiles, normalized);
+                }
             }
-            else if (expected[i] is HandleEvent eh && actual[i] is HandleEvent ah)
+            else if (!structural && expected[i] is HandleEvent eh && actual[i] is HandleEvent ah)
             {
                 CompareKeptRead(expected, actual, i, eh, ah, expectedNodes[i], actualNodes[i], oracleFiles, candidateFiles, blockFiles, normalized);
             }
@@ -161,7 +225,10 @@ public static class CallTraceComparison
                 differences.Add(new Difference($"{expected[i].ProgramPath} {path.Path}", path.Expected, path.Actual, KindOf(expected[i])));
             }
         }
-        ComparisonStatus status = differences.Count > 0 ? ComparisonStatus.Mismatched : accepted.Count > 0 ? ComparisonStatus.AcceptedDifference : ComparisonStatus.Matched;
+        ComparisonStatus status = differences.Count > 0 ? ComparisonStatus.Mismatched
+            : anyUnresolvedStructural ? ComparisonStatus.Unresolved
+            : accepted.Count > 0 ? ComparisonStatus.AcceptedDifference
+            : ComparisonStatus.Matched;
         return Result(status, differences, truncated, [.. accepted, .. normalized]);
     }
 
@@ -267,6 +334,124 @@ public static class CallTraceComparison
                 notes.AddRange(verdict.Notes.Select(n => $"{label}: {n}"));
             }
         }
+    }
+
+    /// <summary>
+    /// File comparison for <see cref="StructuralRule"/> (<c>calls.structural@1</c>): compares database files
+    /// (<c>.accdb</c>, <c>.mdb</c>) whose lengths or SHA-256 hashes differ using <see cref="NativeImageComparison.Compare"/>.
+    /// Returns true if any file comparison was <see cref="ComparisonStatus.Unresolved"/>.
+    /// </summary>
+    private static bool CompareFileBytesStructural(
+        CaptureEvent[] expectedEvents,
+        CaptureEvent[] actualEvents,
+        int eventIndex,
+        JsonNode expected,
+        JsonNode actual,
+        Func<string, byte[]?>? oracleFiles,
+        Func<string, byte[]?>? candidateFiles,
+        List<string> notes)
+    {
+        if (expected["files"] is not JsonArray e || actual["files"] is not JsonArray a)
+        {
+            return false;
+        }
+        bool anyUnresolved = false;
+        string at = $"{expectedEvents[eventIndex].ProgramPath}";
+        for (int i = 0; i < Math.Min(e.Count, a.Count); i++)
+        {
+            if (e[i] is not JsonObject x || a[i] is not JsonObject y
+                || x["relativePath"]?.ToJsonString() != y["relativePath"]?.ToJsonString()
+                || x["relativePath"]?.GetValue<string>() is not { } relPath
+                || x["length"]?.GetValue<long>() is not { } xLength
+                || y["length"]?.GetValue<long>() is not { } yLength
+                || x["sha256"]?.GetValue<string>() is not { } xs
+                || y["sha256"]?.GetValue<string>() is not { } ys)
+            {
+                continue;
+            }
+            if (xLength == yLength && string.Equals(xs, ys, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            if (!relPath.EndsWith(".accdb", StringComparison.OrdinalIgnoreCase) && !relPath.EndsWith(".mdb", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            string label = $"{StructuralNormalization} {at} files[{i}] {relPath}";
+            byte[]? xb = Verified(oracleFiles, xs), yb = Verified(candidateFiles, ys);
+            ReadReconstructionOutcome xOutcome = xb is null ? ReadReconstructionOutcome.NoReads : ReadReconstructionOutcome.Reconstructed;
+            ReadReconstructionOutcome yOutcome = yb is null ? ReadReconstructionOutcome.NoReads : ReadReconstructionOutcome.Reconstructed;
+            if (xb is null)
+            {
+                xb = ReconstructFromReads(expectedEvents, eventIndex, relPath, xLength, xs, oracleFiles, otherFullFile: null, out xOutcome);
+            }
+            if (yb is null)
+            {
+                yb = ReconstructFromReads(actualEvents, eventIndex, relPath, yLength, ys, candidateFiles, otherFullFile: null, out yOutcome);
+            }
+            if (xLength == yLength && xb is null && yb is not null && xOutcome == ReadReconstructionOutcome.IncompleteCoverage)
+            {
+                xb = ReconstructFromReads(expectedEvents, eventIndex, relPath, xLength, xs, oracleFiles, otherFullFile: yb, out xOutcome);
+            }
+            if (xLength == yLength && yb is null && xb is not null && yOutcome == ReadReconstructionOutcome.IncompleteCoverage)
+            {
+                yb = ReconstructFromReads(actualEvents, eventIndex, relPath, yLength, ys, candidateFiles, otherFullFile: xb, out yOutcome);
+            }
+            if (xb is null || yb is null)
+            {
+                bool bothMissing = xb is null && yb is null;
+                string missing = bothMissing ? "expected and actual" : xb is null ? "expected" : "actual";
+                string? detail = DescribeReconstructionFailure(
+                    xb is null ? xOutcome : ReadReconstructionOutcome.Reconstructed,
+                    yb is null ? yOutcome : ReadReconstructionOutcome.Reconstructed,
+                    bothMissing);
+                notes.Add(detail is null
+                    ? $"{label}: the bytes of the {missing} file are not available; compared by SHA-256"
+                    : $"{label}: the bytes of the {missing} file are not available; compared by SHA-256 ({detail})");
+                continue;
+            }
+
+            NativeImageVerdict verdict = NativeImageComparison.Compare(xb, yb);
+            x.Remove("pageHashes");
+            y.Remove("pageHashes");
+            if (verdict.Matched)
+            {
+                if (xLength != yLength)
+                {
+                    x["length"] = EqualStructurally;
+                    y["length"] = EqualStructurally;
+                }
+                x["sha256"] = EqualStructurally;
+                y["sha256"] = EqualStructurally;
+                notes.Add($"{label}: matched structurally ({string.Join("; ", verdict.Notes)})");
+            }
+            else if (verdict.Status == ComparisonStatus.Unresolved)
+            {
+                anyUnresolved = true;
+                if (xLength != yLength)
+                {
+                    x["length"] = "(unresolved structural)";
+                    y["length"] = "(unresolved structural)";
+                }
+                x["sha256"] = "(unresolved structural)";
+                y["sha256"] = "(unresolved structural)";
+                notes.AddRange(verdict.Findings.Select(f => $"{label}: [{f.Severity}] {f.Code} at {f.Path}: {f.Message}"));
+            }
+            else
+            {
+                if (xLength != yLength)
+                {
+                    x["length"] = "(structural-compare)";
+                    y["length"] = "(structural-compare)";
+                }
+                StructuralFinding? ff = verdict.FirstFinding;
+                string summary = ff is null ? verdict.Status.ToString() : $"{ff.Code} at {ff.Path}: {ff.Message}";
+                x["sha256"] = $"{xs}; {summary}{(ff?.Expected is not null ? $" ({ff.Expected})" : "")}";
+                y["sha256"] = $"{ys}; {summary}{(ff?.Actual is not null ? $" ({ff.Actual})" : "")}";
+                notes.AddRange(verdict.Findings.Take(8).Select(f => $"{label}: {f.View}/{f.Code} at {f.Path}: {f.Message}"));
+            }
+        }
+        return anyUnresolved;
     }
 
     /// <summary>

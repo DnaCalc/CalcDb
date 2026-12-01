@@ -14,5 +14,6 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\src\CalcDb.Corpus\CalcDb.Corpus.csproj" />
+    <ProjectReference Include="..\..\src\CalcDb.Oracle.Runner\CalcDb.Oracle.Runner.csproj" />
   </ItemGroup>
 </Project>

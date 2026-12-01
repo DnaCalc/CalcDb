@@ -16,6 +16,7 @@ internal static class CompareStops
 {
     internal const string MissingStop = "(missing)";
     internal const string IncompleteStop = "(incomplete)";
+    internal const string UnresolvedStop = "(unresolved)";
     internal const string AttemptMissingStop = "(attempt-missing)";
     internal const string ProvenanceStop = "(provenance)";
     internal const string AceErrorStop = "(ace-error)";
@@ -326,6 +327,10 @@ internal static class CompareStops
         if (entry.Status is CompareSet.CandidateIncomplete or nameof(ComparisonStatus.EvidenceIncomplete))
         {
             return new QuestionStop(entry.Folder, entry.CaseId, entry.Status, IncompleteStop, null);
+        }
+        if (entry.Status == nameof(ComparisonStatus.Unresolved))
+        {
+            return new QuestionStop(entry.Folder, entry.CaseId, entry.Status, UnresolvedStop, null);
         }
 
         ParsedFirstDifference parsed = ParseFirstDifference(entry.First);
@@ -984,10 +989,10 @@ internal static class CompareStops
 
 internal static partial class Program
 {
-    private static readonly string[] CompareStopsOptions = ["name", "store", "by-folder", "detail"];
+    private static readonly string[] CompareStopsOptions = ["name", "store", "rule", "by-folder", "detail"];
 
     /// <summary>
-    /// <c>compare-stops --name RUN [--store DIR] [--by-folder] [--detail STOP]</c>: count the refusal or failure
+    /// <c>compare-stops --name RUN [--store DIR] [--rule calls.trace|calls.structural] [--by-folder] [--detail STOP]</c>: count the refusal or failure
     /// behind each non-matching question's first stop over a finished <c>compare-set</c> run without running any
     /// oracle or candidate. With <c>--detail STOP</c>, group the questions whose first stop is <c>STOP</c> by
     /// their EXCEPINFO/IErrorInfo description.
@@ -999,10 +1004,15 @@ internal static partial class Program
             Console.Error.WriteLine($"compare-stops: unknown option --{unknown}; options: {string.Join(" ", CompareStopsOptions.Select(o => "--" + o))} (see docs/work/oracle-runner.md)");
             return 2;
         }
+        Corpus.ComparisonRule? expectedRule = options.Has("rule") ? ResolveComparisonRule(options) : null;
         string name = options.Require("name");
         string? detailStop = options.Has("detail") ? options.Require("detail") : null;
         string runsDir = Path.Combine(store.Root, "compare-sets");
         CompareSet.Run run = ResolveRun(name, repo, runsDir) ?? throw new ArgumentException($"--name {name}: no such run.");
+        if (expectedRule is not null && !run.Rule.StartsWith(expectedRule.RuleId + "@", StringComparison.Ordinal))
+        {
+            throw new ArgumentException($"Run '{name}' uses rule '{run.Rule}', not '{expectedRule.Key}'.");
+        }
         CompareStops.Report report = CompareStops.Analyze(store, run);
         if (detailStop is not null)
         {

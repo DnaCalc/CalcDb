@@ -1,0 +1,795 @@
+using System.Buffers.Binary;
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+using CalcDb.Catalog;
+using CalcDb.Format;
+using CalcDb.Isam;
+
+namespace CalcDb.Corpus;
+
+/// <summary>
+/// Verdict of comparing two database images under II-15 §14's 4-view structural verification:
+/// View 1 (catalog &amp; schema), View 2 (normalized logical row multiset), View 3 (B-tree index consistency),
+/// and View 4 (page allocation ownership, free space, LVAL/overflow locators, and header opaque regions).
+/// </summary>
+public sealed record NativeImageVerdict(
+    ComparisonStatus Status,
+    NativeImageReport? OracleReport,
+    NativeImageReport? CandidateReport,
+    IReadOnlyList<StructuralFinding> Findings,
+    bool FindingsTruncated,
+    IReadOnlyList<string> Notes)
+{
+    public bool Matched => Status == ComparisonStatus.Matched;
+
+    public StructuralFinding? FirstFinding => Findings.Count > 0 ? Findings[0] : null;
+}
+
+/// <summary>
+/// II-15 §14 4-view structural comparator for Jet 4 MDB and ACE ACCDB database images.
+/// Normalizes away physical RIDs, page/slot placement, physical row order, and ACE clock/SID noise while
+/// strictly enforcing structural schema parity, logical row multiset parity (§13), B-tree integrity,
+/// allocation ownership, and header invariants.
+/// </summary>
+public static class NativeImageComparison
+{
+    public delegate ulong RowDigest(ReadOnlySpan<byte> encodedRow);
+
+    public static ulong Sha256Digest(ReadOnlySpan<byte> encoded) =>
+        BinaryPrimitives.ReadUInt64BigEndian(SHA256.HashData(encoded));
+
+    public static NativeImageVerdict Compare(
+        ReadOnlyMemory<byte> oracleBytes,
+        ReadOnlyMemory<byte> candidateBytes,
+        FormatDescriptor? descriptor = null,
+        int maxFindings = 64,
+        RowDigest? digest = null)
+    {
+        FormatDescriptor d = descriptor ?? FormatDescriptor.Jet4Family;
+        digest ??= Sha256Digest;
+
+        NativeImageReport oracle = NativeImageInspector.VerifyStandalone(oracleBytes, d);
+        NativeImageReport candidate = NativeImageInspector.VerifyStandalone(candidateBytes, d);
+
+        var findings = new List<StructuralFinding>();
+        bool truncated = false;
+        void AddFinding(StructuralFinding f)
+        {
+            if (findings.Count < maxFindings)
+            {
+                findings.Add(f);
+            }
+            else
+            {
+                truncated = true;
+            }
+        }
+
+        foreach (StructuralFinding f in oracle.Findings)
+        {
+            AddFinding(f with { Path = "oracle." + f.Path });
+        }
+        foreach (StructuralFinding f in candidate.Findings)
+        {
+            AddFinding(f with { Path = "candidate." + f.Path });
+        }
+
+        var notes = new List<string>();
+        if (oracle.Profile is not null && candidate.Profile is not null)
+        {
+            CompareCatalogAndSchema(oracle, candidate, d, AddFinding);
+            CompareLogicalRowMultisets(oracle, candidate, digest, AddFinding, notes);
+        }
+
+        ComparisonStatus status;
+        if (findings.Any(f => f.Severity == StructuralSeverity.Fault))
+        {
+            status = ComparisonStatus.Mismatched;
+        }
+        else if (findings.Any(f => f.Severity == StructuralSeverity.Unresolved))
+        {
+            status = ComparisonStatus.Unresolved;
+        }
+        else
+        {
+            status = ComparisonStatus.Matched;
+        }
+
+        notes.Insert(0, string.Create(
+            CultureInfo.InvariantCulture,
+            $"tables={oracle.UserTables.Count}/{candidate.UserTables.Count}, queries={oracle.Queries.Count}/{candidate.Queries.Count}, relations={oracle.Relationships.Count}/{candidate.Relationships.Count}"));
+
+        return new NativeImageVerdict(status, oracle, candidate, findings, truncated, notes);
+    }
+
+    private static void CompareCatalogAndSchema(
+        NativeImageReport oracle,
+        NativeImageReport candidate,
+        FormatDescriptor d,
+        Action<StructuralFinding> addFinding)
+    {
+        if (oracle.Profile!.IsAce != candidate.Profile!.IsAce)
+        {
+            addFinding(new StructuralFinding(
+                StructuralView.CatalogAndSchema,
+                "SchemaFormatFamilyMismatch",
+                "database.format",
+                $"Format family differs: expected {oracle.Profile.Format}, actual {candidate.Profile.Format}.",
+                Expected: oracle.Profile.Format.ToString(),
+                Actual: candidate.Profile.Format.ToString()));
+        }
+        if (oracle.SortOrder != candidate.SortOrder)
+        {
+            addFinding(new StructuralFinding(
+                StructuralView.CatalogAndSchema,
+                "SchemaDatabaseSortOrderMismatch",
+                "database.sortOrder",
+                $"Database sort order differs: expected {oracle.SortOrder}, actual {candidate.SortOrder}.",
+                Expected: oracle.SortOrder?.ToString(),
+                Actual: candidate.SortOrder?.ToString()));
+        }
+        if (oracle.CodePage != candidate.CodePage)
+        {
+            addFinding(new StructuralFinding(
+                StructuralView.CatalogAndSchema,
+                "SchemaDatabaseCodePageMismatch",
+                "database.codePage",
+                $"Database code page differs: expected {oracle.CodePage}, actual {candidate.CodePage}.",
+                Expected: oracle.CodePage?.ToString(CultureInfo.InvariantCulture),
+                Actual: candidate.CodePage?.ToString(CultureInfo.InvariantCulture)));
+        }
+
+        ComparePropertyBlobs("MSysDb.Properties", oracle.DatabaseProperties, candidate.DatabaseProperties, addFinding);
+
+        var oraclePageToName = ToSafeLookup(oracle.UserTables, t => t.Definition.FirstPage, t => t.Entry.Name);
+        var candidatePageToName = ToSafeLookup(candidate.UserTables, t => t.Definition.FirstPage, t => t.Entry.Name);
+
+        var oracleByName = ToSafeLookup(oracle.UserTables, t => t.Entry.Name, StringComparer.OrdinalIgnoreCase,
+            dup => addFinding(new StructuralFinding(StructuralView.CatalogAndSchema, "SchemaDuplicateTableName", $"oracle.table[{dup.Entry.Name}]", $"Oracle catalog contains duplicate user table name '{dup.Entry.Name}'.")));
+        var candidateByName = ToSafeLookup(candidate.UserTables, t => t.Entry.Name, StringComparer.OrdinalIgnoreCase,
+            dup => addFinding(new StructuralFinding(StructuralView.CatalogAndSchema, "SchemaDuplicateTableName", $"table[{dup.Entry.Name}]", $"Candidate catalog contains duplicate user table name '{dup.Entry.Name}'.")));
+
+        foreach (string name in oracleByName.Keys.Union(candidateByName.Keys, StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase))
+        {
+            bool hasOracle = oracleByName.TryGetValue(name, out InspectedTable? ot);
+            bool hasCandidate = candidateByName.TryGetValue(name, out InspectedTable? ct);
+            if (!hasOracle)
+            {
+                addFinding(new StructuralFinding(
+                    StructuralView.CatalogAndSchema,
+                    "SchemaExtraTable",
+                    $"table[{ct!.Entry.Name}]",
+                    $"Candidate contains extra user table '{ct.Entry.Name}'.",
+                    Expected: "(absent)",
+                    Actual: ct.Entry.Name));
+                continue;
+            }
+            if (!hasCandidate)
+            {
+                addFinding(new StructuralFinding(
+                    StructuralView.CatalogAndSchema,
+                    "SchemaMissingTable",
+                    $"table[{ot!.Entry.Name}]",
+                    $"Candidate is missing user table '{ot.Entry.Name}'.",
+                    Expected: ot.Entry.Name,
+                    Actual: "(absent)"));
+                continue;
+            }
+
+            if (!string.Equals(ot!.Entry.Name, ct!.Entry.Name, StringComparison.Ordinal))
+            {
+                addFinding(new StructuralFinding(
+                    StructuralView.CatalogAndSchema,
+                    "SchemaTableNameMismatch",
+                    $"table[{ot.Entry.Name}]",
+                    $"Table name casing differs: expected '{ot.Entry.Name}', actual '{ct.Entry.Name}'.",
+                    Expected: ot.Entry.Name,
+                    Actual: ct.Entry.Name));
+            }
+
+            CompareTableSchema(ot, ct, d, oraclePageToName, candidatePageToName, addFinding);
+            ComparePropertyBlobs($"table[{ot.Entry.Name}].Properties", ot.Properties, ct.Properties, addFinding);
+        }
+
+        CompareQueries(oracle.Queries, candidate.Queries, addFinding);
+        CompareRelationships(oracle.Relationships, candidate.Relationships, addFinding);
+    }
+
+    private static void CompareTableSchema(
+        InspectedTable ot,
+        InspectedTable ct,
+        FormatDescriptor d,
+        Dictionary<uint, string> oraclePageToName,
+        Dictionary<uint, string> candidatePageToName,
+        Action<StructuralFinding> addFinding)
+    {
+        string tablePath = $"table[{ot.Entry.Name}]";
+        TableDefinition od = ot.Definition;
+        TableDefinition cd = ct.Definition;
+
+        if (od.TableType != cd.TableType)
+        {
+            addFinding(new StructuralFinding(
+                StructuralView.CatalogAndSchema,
+                "SchemaTableTypeMismatch",
+                $"{tablePath}.TableType",
+                $"TableType differs on '{ot.Entry.Name}'.",
+                Expected: od.TableType.ToString(CultureInfo.InvariantCulture),
+                Actual: cd.TableType.ToString(CultureInfo.InvariantCulture)));
+        }
+
+        if (od.AutoNumberIncrement != cd.AutoNumberIncrement)
+        {
+            addFinding(new StructuralFinding(
+                StructuralView.CatalogAndSchema,
+                "SchemaAutoNumberIncrementMismatch",
+                $"{tablePath}.AutoNumberIncrement",
+                $"AutoNumberIncrement differs on '{ot.Entry.Name}'.",
+                Expected: od.AutoNumberIncrement.ToString(CultureInfo.InvariantCulture),
+                Actual: cd.AutoNumberIncrement.ToString(CultureInfo.InvariantCulture)));
+        }
+
+        if (od.Columns.Count != cd.Columns.Count)
+        {
+            addFinding(new StructuralFinding(
+                StructuralView.CatalogAndSchema,
+                "SchemaColumnCountMismatch",
+                $"{tablePath}.Columns",
+                $"Column count differs on '{ot.Entry.Name}': expected {od.Columns.Count}, actual {cd.Columns.Count}.",
+                Expected: od.Columns.Count.ToString(CultureInfo.InvariantCulture),
+                Actual: cd.Columns.Count.ToString(CultureInfo.InvariantCulture)));
+        }
+        else
+        {
+            for (int i = 0; i < od.Columns.Count; i++)
+            {
+                ColumnDescriptor oc = od.Columns[i];
+                ColumnDescriptor cc = cd.Columns[i];
+                string colPath = $"{tablePath}.col[{i}:{oc.Name}]";
+                string? colDiff = ColumnSignature(oc) == ColumnSignature(cc) ? null : "mismatch";
+                if (colDiff is not null)
+                {
+                    addFinding(new StructuralFinding(
+                        StructuralView.CatalogAndSchema,
+                        "SchemaColumnMismatch",
+                        colPath,
+                        $"Column definition differs at ordinal {i} of '{ot.Entry.Name}'.",
+                        Expected: ColumnSignature(oc),
+                        Actual: ColumnSignature(cc)));
+                }
+            }
+        }
+
+        // Compare logical indexes by Name (physical/logical index ordinals may differ after compaction or recreation).
+        var oIndexes = ToSafeLookup(od.LogicalIndexes, x => x.Name, StringComparer.OrdinalIgnoreCase,
+            dup => addFinding(new StructuralFinding(StructuralView.CatalogAndSchema, "SchemaDuplicateIndexName", $"oracle.{tablePath}.index[{dup.Name}]", $"Oracle table '{ot.Entry.Name}' has duplicate index name '{dup.Name}'.")));
+        var cIndexes = ToSafeLookup(cd.LogicalIndexes, x => x.Name, StringComparer.OrdinalIgnoreCase,
+            dup => addFinding(new StructuralFinding(StructuralView.CatalogAndSchema, "SchemaDuplicateIndexName", $"{tablePath}.index[{dup.Name}]", $"Candidate table '{ot.Entry.Name}' has duplicate index name '{dup.Name}'.")));
+        var oColsByPhys = ToSafeLookup(od.Columns, c => c.PhysicalNumber, c => c.Name);
+        var cColsByPhys = ToSafeLookup(cd.Columns, c => c.PhysicalNumber, c => c.Name);
+
+        foreach (string ixName in oIndexes.Keys.Union(cIndexes.Keys, StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase))
+        {
+            bool hasO = oIndexes.TryGetValue(ixName, out LogicalIndex? ol);
+            bool hasC = cIndexes.TryGetValue(ixName, out LogicalIndex? cl);
+            if (!hasO)
+            {
+                addFinding(new StructuralFinding(
+                    StructuralView.CatalogAndSchema,
+                    "SchemaExtraIndex",
+                    $"{tablePath}.index[{cl!.Name}]",
+                    $"Candidate table '{ot.Entry.Name}' has extra index '{cl.Name}'.",
+                    Expected: "(absent)",
+                    Actual: cl.Name));
+                continue;
+            }
+            if (!hasC)
+            {
+                addFinding(new StructuralFinding(
+                    StructuralView.CatalogAndSchema,
+                    "SchemaMissingIndex",
+                    $"{tablePath}.index[{ol!.Name}]",
+                    $"Candidate table '{ot.Entry.Name}' is missing index '{ol.Name}'.",
+                    Expected: ol.Name,
+                    Actual: "(absent)"));
+                continue;
+            }
+
+            PhysicalIndex? op = od.PhysicalOf(ol!);
+            PhysicalIndex? cp = cd.PhysicalOf(cl!);
+            string expSig = IndexSignature(ol!, op, oColsByPhys, oraclePageToName, d);
+            string actSig = IndexSignature(cl!, cp, cColsByPhys, candidatePageToName, d);
+            if (expSig != actSig)
+            {
+                addFinding(new StructuralFinding(
+                    StructuralView.CatalogAndSchema,
+                    "SchemaIndexMismatch",
+                    $"{tablePath}.index[{ol!.Name}]",
+                    $"Index '{ol!.Name}' on '{ot.Entry.Name}' differs structurally.",
+                    Expected: expSig,
+                    Actual: actSig));
+            }
+        }
+    }
+
+    private static string ColumnSignature(ColumnDescriptor c) =>
+        string.Create(
+            CultureInfo.InvariantCulture,
+            $"ord={c.Ordinal};name={c.Name};type={c.TypeCode};flags=0x{c.Flags:X2};ext=0x{c.ExtendedFlags:X2};fixed={c.IsFixed};auto={c.IsAutoNumber};fixOff={c.FixedOffset};varIdx={c.VariableIndex};len={c.Length};prec={c.NumericPrecision};scale={c.NumericScale};calc={c.CalculatedResultType?.ToString(CultureInfo.InvariantCulture) ?? "-"};sort={c.TextSort?.Identifier.ToString(CultureInfo.InvariantCulture) ?? "-"}/{c.TextSort?.Reserved.ToString(CultureInfo.InvariantCulture) ?? "-"}/{c.TextSort?.Version.ToString(CultureInfo.InvariantCulture) ?? "-"}");
+
+    private static string IndexSignature(
+        LogicalIndex l,
+        PhysicalIndex? p,
+        Dictionary<int, string> colsByPhys,
+        Dictionary<uint, string> pageToTableName,
+        FormatDescriptor d)
+    {
+        string relTable = l.RelatedTable == 0 ? "-" : pageToTableName.GetValueOrDefault(l.RelatedTable, $"page:{l.RelatedTable}");
+        string cols = p is null
+            ? "(none)"
+            : string.Join(",", p.Columns.Select(c => $"{colsByPhys.GetValueOrDefault(c.PhysicalNumber, $"#{c.PhysicalNumber}")}:{(c.Ascending ? "ASC" : "DESC")}:0x{c.Flags:X2}"));
+        bool unique = p?.Unique(d.IndexDescriptor) ?? false;
+        bool ignoreNulls = p?.IgnoreNulls(d.IndexDescriptor) ?? false;
+        bool required = p?.Required(d.IndexDescriptor) ?? false;
+        return string.Create(
+            CultureInfo.InvariantCulture,
+            $"name={l.Name};type={l.IndexType};unique={unique};ignoreNulls={ignoreNulls};disallowNull={required};relType={l.RelatedTableType};relTable={relTable};upd=0x{l.UpdateAction:X2};del=0x{l.DeleteAction:X2};cols=[{cols}]");
+    }
+
+    private static void CompareQueries(
+        IReadOnlyList<SavedQuery> oracle,
+        IReadOnlyList<SavedQuery> candidate,
+        Action<StructuralFinding> addFinding)
+    {
+        var oByName = ToSafeLookup(oracle, q => q.Name, StringComparer.OrdinalIgnoreCase,
+            dup => addFinding(new StructuralFinding(StructuralView.CatalogAndSchema, "SchemaDuplicateQueryDef", $"oracle.query[{dup.Name}]", $"Oracle contains duplicate QueryDef '{dup.Name}'.")));
+        var cByName = ToSafeLookup(candidate, q => q.Name, StringComparer.OrdinalIgnoreCase,
+            dup => addFinding(new StructuralFinding(StructuralView.CatalogAndSchema, "SchemaDuplicateQueryDef", $"query[{dup.Name}]", $"Candidate contains duplicate QueryDef '{dup.Name}'.")));
+
+        foreach (string name in oByName.Keys.Union(cByName.Keys, StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase))
+        {
+            bool hasO = oByName.TryGetValue(name, out SavedQuery? oq);
+            bool hasC = cByName.TryGetValue(name, out SavedQuery? cq);
+            if (!hasO)
+            {
+                addFinding(new StructuralFinding(
+                    StructuralView.CatalogAndSchema,
+                    "SchemaExtraQueryDef",
+                    $"query[{cq!.Name}]",
+                    $"Candidate contains extra QueryDef '{cq.Name}'.",
+                    Expected: "(absent)",
+                    Actual: cq.Name));
+                continue;
+            }
+            if (!hasC)
+            {
+                addFinding(new StructuralFinding(
+                    StructuralView.CatalogAndSchema,
+                    "SchemaMissingQueryDef",
+                    $"query[{oq!.Name}]",
+                    $"Candidate is missing QueryDef '{oq.Name}'.",
+                    Expected: oq.Name,
+                    Actual: "(absent)"));
+                continue;
+            }
+
+            string qPath = $"query[{oq!.Name}]";
+            if (oq.FlagClass != cq!.FlagClass)
+            {
+                addFinding(new StructuralFinding(
+                    StructuralView.CatalogAndSchema,
+                    "SchemaQueryFamilyMismatch",
+                    $"{qPath}.Family",
+                    $"QueryDef '{oq.Name}' family differs.",
+                    Expected: $"0x{oq.FlagClass:X2}",
+                    Actual: $"0x{cq.FlagClass:X2}"));
+            }
+
+            string expRows = QueryRowsSignature(oq.Rows);
+            string actRows = QueryRowsSignature(cq.Rows);
+            if (expRows != actRows)
+            {
+                addFinding(new StructuralFinding(
+                    StructuralView.CatalogAndSchema,
+                    "SchemaQueryRowsMismatch",
+                    $"{qPath}.Rows",
+                    $"QueryDef '{oq.Name}' MSysQueries definition rows differ.",
+                    Expected: expRows,
+                    Actual: actRows));
+            }
+
+            PropertyBlob? oBlob = oq.Entry.Properties is { Length: > 0 } ob ? PropertyBlob.Read(ob, out _) : null;
+            PropertyBlob? cBlob = cq.Entry.Properties is { Length: > 0 } cb ? PropertyBlob.Read(cb, out _) : null;
+            ComparePropertyBlobs($"{qPath}.Properties", oBlob, cBlob, addFinding);
+        }
+    }
+
+    private static string QueryRowsSignature(IReadOnlyList<QueryRow> rows) =>
+        string.Join(" | ", rows.Select(r => string.Create(
+            CultureInfo.InvariantCulture,
+            $"attr=0x{r.Attribute:X2};flag={r.Flag?.ToString(CultureInfo.InvariantCulture) ?? "-"};lv={r.LvExtra?.ToString(CultureInfo.InvariantCulture) ?? "-"};expr={r.Expression ?? "-"};n1={r.Name1 ?? "-"};n2={r.Name2 ?? "-"};ord={(r.Order is null ? "-" : Convert.ToHexStringLower(r.Order))}")));
+
+    private static void CompareRelationships(
+        IReadOnlyList<Relationship> oracle,
+        IReadOnlyList<Relationship> candidate,
+        Action<StructuralFinding> addFinding)
+    {
+        var oByName = ToSafeLookup(oracle, r => r.Name, StringComparer.OrdinalIgnoreCase,
+            dup => addFinding(new StructuralFinding(StructuralView.CatalogAndSchema, "SchemaDuplicateRelation", $"oracle.relation[{dup.Name}]", $"Oracle contains duplicate relationship '{dup.Name}'.")));
+        var cByName = ToSafeLookup(candidate, r => r.Name, StringComparer.OrdinalIgnoreCase,
+            dup => addFinding(new StructuralFinding(StructuralView.CatalogAndSchema, "SchemaDuplicateRelation", $"relation[{dup.Name}]", $"Candidate contains duplicate relationship '{dup.Name}'.")));
+
+        foreach (string name in oByName.Keys.Union(cByName.Keys, StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase))
+        {
+            bool hasO = oByName.TryGetValue(name, out Relationship? orRel);
+            bool hasC = cByName.TryGetValue(name, out Relationship? crRel);
+            if (!hasO)
+            {
+                addFinding(new StructuralFinding(
+                    StructuralView.CatalogAndSchema,
+                    "SchemaExtraRelation",
+                    $"relation[{crRel!.Name}]",
+                    $"Candidate contains extra relationship '{crRel.Name}'.",
+                    Expected: "(absent)",
+                    Actual: crRel.Name));
+                continue;
+            }
+            if (!hasC)
+            {
+                addFinding(new StructuralFinding(
+                    StructuralView.CatalogAndSchema,
+                    "SchemaMissingRelation",
+                    $"relation[{orRel!.Name}]",
+                    $"Candidate is missing relationship '{orRel.Name}'.",
+                    Expected: orRel.Name,
+                    Actual: "(absent)"));
+                continue;
+            }
+
+            string expSig = RelationSignature(orRel!);
+            string actSig = RelationSignature(crRel!);
+            if (expSig != actSig)
+            {
+                addFinding(new StructuralFinding(
+                    StructuralView.CatalogAndSchema,
+                    "SchemaRelationMismatch",
+                    $"relation[{orRel!.Name}]",
+                    $"Relationship '{orRel.Name}' differs.",
+                    Expected: expSig,
+                    Actual: actSig));
+            }
+        }
+    }
+
+    private static string RelationSignature(Relationship r) =>
+        string.Create(
+            CultureInfo.InvariantCulture,
+            $"name={r.Name};table={r.Table};foreign={r.ForeignTable};attrs=0x{r.Attributes:X8};cols=[{string.Join(",", r.Columns.Select(c => $"{c.Ordinal}:{c.Referenced}<-{c.Foreign}"))}]");
+
+    private static void ComparePropertyBlobs(
+        string path,
+        PropertyBlob? oracle,
+        PropertyBlob? candidate,
+        Action<StructuralFinding> addFinding)
+    {
+        if (oracle is null && candidate is null)
+        {
+            return;
+        }
+        var oMaps = ToSafeLookup(oracle?.Maps ?? [], m => (m.Kind, m.MapName));
+        var cMaps = ToSafeLookup(candidate?.Maps ?? [], m => (m.Kind, m.MapName));
+
+        foreach ((PropertySectionKind Kind, string MapName) key in oMaps.Keys.Union(cMaps.Keys).OrderBy(k => k.Kind).ThenBy(k => k.MapName, StringComparer.Ordinal))
+        {
+            bool hasO = oMaps.TryGetValue(key, out PropertyMap? om);
+            bool hasC = cMaps.TryGetValue(key, out PropertyMap? cm);
+            string mapLabel = key.MapName.Length == 0 ? $"{path}.{key.Kind}" : $"{path}.{key.Kind}[{key.MapName}]";
+            if (!hasO)
+            {
+                if (cm!.Properties.Count > 0)
+                {
+                    addFinding(new StructuralFinding(
+                        StructuralView.CatalogAndSchema,
+                        "SchemaExtraPropertyMap",
+                        mapLabel,
+                        $"Candidate has extra property map {key.Kind} '{key.MapName}' with {cm.Properties.Count} property(ies)."));
+                }
+                continue;
+            }
+            if (!hasC)
+            {
+                if (om!.Properties.Count > 0)
+                {
+                    addFinding(new StructuralFinding(
+                        StructuralView.CatalogAndSchema,
+                        "SchemaMissingPropertyMap",
+                        mapLabel,
+                        $"Candidate is missing property map {key.Kind} '{key.MapName}' with {om.Properties.Count} property(ies)."));
+                }
+                continue;
+            }
+
+            var oProps = ToSafeLookup(om!.Properties, p => p.Name, StringComparer.Ordinal,
+                dup => addFinding(new StructuralFinding(StructuralView.CatalogAndSchema, "SchemaDuplicateProperty", $"{mapLabel}.{dup.Name}", $"Oracle property map '{mapLabel}' has duplicate property '{dup.Name}'.")));
+            var cProps = ToSafeLookup(cm!.Properties, p => p.Name, StringComparer.Ordinal,
+                dup => addFinding(new StructuralFinding(StructuralView.CatalogAndSchema, "SchemaDuplicateProperty", $"{mapLabel}.{dup.Name}", $"Candidate property map '{mapLabel}' has duplicate property '{dup.Name}'.")));
+            foreach (string propName in oProps.Keys.Union(cProps.Keys, StringComparer.Ordinal).Order(StringComparer.Ordinal))
+            {
+                bool hasOp = oProps.TryGetValue(propName, out StoredProperty? op);
+                bool hasCp = cProps.TryGetValue(propName, out StoredProperty? cp);
+                string propPath = $"{mapLabel}.{propName}";
+                if (!hasOp)
+                {
+                    addFinding(new StructuralFinding(
+                        StructuralView.CatalogAndSchema,
+                        "SchemaExtraProperty",
+                        propPath,
+                        $"Candidate has extra property '{propName}'.",
+                        Expected: "(absent)",
+                        Actual: PropertySummary(cp!)));
+                    continue;
+                }
+                if (!hasCp)
+                {
+                    addFinding(new StructuralFinding(
+                        StructuralView.CatalogAndSchema,
+                        "SchemaMissingProperty",
+                        propPath,
+                        $"Candidate is missing property '{propName}'.",
+                        Expected: PropertySummary(op!),
+                        Actual: "(absent)"));
+                    continue;
+                }
+                if (op!.Flags != cp!.Flags || op.NativeType != cp.NativeType || !op.Payload.AsSpan().SequenceEqual(cp.Payload))
+                {
+                    addFinding(new StructuralFinding(
+                        StructuralView.CatalogAndSchema,
+                        "SchemaPropertyMismatch",
+                        propPath,
+                        $"Property '{propName}' differs.",
+                        Expected: PropertySummary(op),
+                        Actual: PropertySummary(cp)));
+                }
+            }
+        }
+    }
+
+    private static string PropertySummary(StoredProperty p) =>
+        $"flags=0x{p.Flags:X2};type={p.NativeType};bytes={Convert.ToHexStringLower(p.Payload)}";
+
+    private static void CompareLogicalRowMultisets(
+        NativeImageReport oracle,
+        NativeImageReport candidate,
+        RowDigest digest,
+        Action<StructuralFinding> addFinding,
+        List<string> notes)
+    {
+        var candidateByName = candidate.UserTables.ToDictionary(t => t.Entry.Name, StringComparer.OrdinalIgnoreCase);
+        foreach (InspectedTable ot in oracle.UserTables.OrderBy(t => t.Entry.Name, StringComparer.OrdinalIgnoreCase))
+        {
+            if (!candidateByName.TryGetValue(ot.Entry.Name, out InspectedTable? ct))
+            {
+                continue;
+            }
+            if (ot.Definition.Columns.Count != ct.Definition.Columns.Count
+                || !ot.Definition.Columns.Select(c => c.TypeCode).SequenceEqual(ct.Definition.Columns.Select(c => c.TypeCode)))
+            {
+                continue;
+            }
+
+            List<(ulong Digest, byte[] Bytes, InspectedRow Row)> left = BuildSortedRowKeys(ot.Rows, digest);
+            List<(ulong Digest, byte[] Bytes, InspectedRow Row)> right = BuildSortedRowKeys(ct.Rows, digest);
+
+            int i = 0, j = 0;
+            while (i < left.Count || j < right.Count)
+            {
+                int order = i >= left.Count ? 1 : j >= right.Count ? -1 : CompareKeys(left[i], right[j]);
+                int li = i, rj = j;
+                if (order <= 0)
+                {
+                    while (i < left.Count && CompareKeys(left[i], left[li]) == 0)
+                    {
+                        i++;
+                    }
+                }
+                if (order >= 0)
+                {
+                    while (j < right.Count && CompareKeys(right[j], right[rj]) == 0)
+                    {
+                        j++;
+                    }
+                }
+                int countLeft = order <= 0 ? i - li : 0;
+                int countRight = order >= 0 ? j - rj : 0;
+                if (countLeft != countRight)
+                {
+                    InspectedRow sample = order <= 0 ? left[li].Row : right[rj].Row;
+                    string renderedRow = RenderRow(ot.Definition.Columns, sample.Values);
+                    string code = order == 0 ? "RowMultiplicityMismatch"
+                        : order < 0 ? "RowMissingInCandidate"
+                        : "RowExcessInCandidate";
+                    addFinding(new StructuralFinding(
+                        StructuralView.LogicalRows,
+                        code,
+                        $"table[{ot.Entry.Name}].rows",
+                        $"Logical row multiset mismatch in '{ot.Entry.Name}' for row ({renderedRow}).",
+                        Expected: string.Create(CultureInfo.InvariantCulture, $"{countLeft} occurrence(s){(order <= 0 ? $" (first at {left[li].Row.Root})" : "")}"),
+                        Actual: string.Create(CultureInfo.InvariantCulture, $"{countRight} occurrence(s){(order >= 0 ? $" (first at {right[rj].Row.Root})" : "")}")));
+                }
+            }
+
+            notes.Add(string.Create(CultureInfo.InvariantCulture, $"table '{ot.Entry.Name}': {ot.Rows.Count}/{ct.Rows.Count} logical rows"));
+        }
+    }
+
+    private static List<(ulong Digest, byte[] Bytes, InspectedRow Row)> BuildSortedRowKeys(IReadOnlyList<InspectedRow> rows, RowDigest digest)
+    {
+        var list = new List<(ulong, byte[], InspectedRow)>(rows.Count);
+        foreach (InspectedRow r in rows)
+        {
+            byte[] encoded = EncodeCanonicalRow(r.Values);
+            list.Add((digest(encoded), encoded, r));
+        }
+        list.Sort(static (x, y) => CompareKeys(x, y));
+        return list;
+    }
+
+    private static int CompareKeys((ulong Digest, byte[] Bytes, InspectedRow Row) x, (ulong Digest, byte[] Bytes, InspectedRow Row) y)
+    {
+        int c = x.Digest.CompareTo(y.Digest);
+        return c != 0 ? c : x.Bytes.AsSpan().SequenceCompareTo(y.Bytes);
+    }
+
+    /// <summary>
+    /// Self-delimiting canonical encoding of a decoded logical row (II-15 §13): preserves exact <see cref="NativeKind"/>
+    /// tags, exact float/date bits, Decimal sign/magnitude/scale, exact UTF-16 code units, and exact binary payloads.
+    /// </summary>
+    public static byte[] EncodeCanonicalRow(IReadOnlyList<NativeValue> values)
+    {
+        using var stream = new MemoryStream();
+        Span<byte> buf = stackalloc byte[8];
+        BinaryPrimitives.WriteInt32BigEndian(buf, values.Count);
+        stream.Write(buf[..4]);
+
+        foreach (NativeValue v in values)
+        {
+            stream.WriteByte((byte)v.Kind);
+            switch (v.Kind)
+            {
+                case NativeKind.Null:
+                    break;
+                case NativeKind.Boolean:
+                    stream.WriteByte(v.Boolean ? (byte)1 : (byte)0);
+                    break;
+                case NativeKind.Byte:
+                case NativeKind.Integer:
+                case NativeKind.Long:
+                case NativeKind.Currency:
+                case NativeKind.BigInt:
+                    BinaryPrimitives.WriteInt64BigEndian(buf, v.Integer);
+                    stream.Write(buf);
+                    break;
+                case NativeKind.Single:
+                case NativeKind.Double:
+                case NativeKind.DateTime:
+                    BinaryPrimitives.WriteUInt64BigEndian(buf, v.Bits);
+                    stream.Write(buf);
+                    break;
+                case NativeKind.Decimal:
+                    stream.WriteByte(v.Boolean ? (byte)1 : (byte)0);
+                    stream.WriteByte(v.Scale);
+                    BinaryPrimitives.WriteInt64BigEndian(buf, v.Integer);
+                    stream.Write(buf);
+                    BinaryPrimitives.WriteUInt64BigEndian(buf, v.Bits);
+                    stream.Write(buf);
+                    break;
+                case NativeKind.Text:
+                    if (v.Text is null)
+                    {
+                        BinaryPrimitives.WriteInt32BigEndian(buf, -1);
+                        stream.Write(buf[..4]);
+                    }
+                    else
+                    {
+                        // Write exact UTF-16 LE code units without replacement so unpaired surrogates stay distinct (II-15 §§5, 13).
+                        BinaryPrimitives.WriteInt32BigEndian(buf, v.Text.Length * 2);
+                        stream.Write(buf[..4]);
+                        foreach (char ch in v.Text)
+                        {
+                            BinaryPrimitives.WriteUInt16LittleEndian(buf, ch);
+                            stream.Write(buf[..2]);
+                        }
+                    }
+                    break;
+                case NativeKind.ExtendedDateTime:
+                    if (v.Bytes is { Length: ExtendedDateTimeCodec.PayloadBytes } dt2Bytes && ExtendedDateTimeCodec.TryDecode(dt2Bytes, out ExtendedDateTimeValue dt2))
+                    {
+                        stream.WriteByte(1);
+                        BinaryPrimitives.WriteInt64BigEndian(buf, dt2.Days);
+                        stream.Write(buf);
+                        BinaryPrimitives.WriteInt64BigEndian(buf, dt2.Ticks100ns);
+                        stream.Write(buf);
+                    }
+                    else
+                    {
+                        stream.WriteByte(0);
+                        WriteBytes(stream, v.Bytes, buf);
+                    }
+                    break;
+                case NativeKind.Binary:
+                case NativeKind.LongBinary:
+                case NativeKind.Guid:
+                    WriteBytes(stream, v.Bytes, buf);
+                    break;
+                case NativeKind.Failed:
+                    byte[] failBytes = Encoding.UTF8.GetBytes(v.Failure ?? "");
+                    BinaryPrimitives.WriteInt32BigEndian(buf, failBytes.Length);
+                    stream.Write(buf[..4]);
+                    stream.Write(failBytes);
+                    break;
+            }
+        }
+        return stream.ToArray();
+    }
+
+    private static void WriteBytes(MemoryStream stream, byte[]? bytes, Span<byte> buf)
+    {
+        if (bytes is null)
+        {
+            BinaryPrimitives.WriteInt32BigEndian(buf, -1);
+            stream.Write(buf[..4]);
+            return;
+        }
+        BinaryPrimitives.WriteInt32BigEndian(buf, bytes.Length);
+        stream.Write(buf[..4]);
+        stream.Write(bytes);
+    }
+
+    private static Dictionary<TKey, TVal> ToSafeLookup<TSource, TKey, TVal>(
+        IEnumerable<TSource> items,
+        Func<TSource, TKey> keySelector,
+        Func<TSource, TVal> valueSelector,
+        IEqualityComparer<TKey>? comparer = null)
+        where TKey : notnull
+    {
+        var map = new Dictionary<TKey, TVal>(comparer);
+        foreach (TSource item in items)
+        {
+            map.TryAdd(keySelector(item), valueSelector(item));
+        }
+        return map;
+    }
+
+    private static Dictionary<TKey, TSource> ToSafeLookup<TSource, TKey>(
+        IEnumerable<TSource> items,
+        Func<TSource, TKey> keySelector,
+        IEqualityComparer<TKey>? comparer = null,
+        Action<TSource>? onDuplicate = null)
+        where TKey : notnull
+    {
+        var map = new Dictionary<TKey, TSource>(comparer);
+        foreach (TSource item in items)
+        {
+            if (!map.TryAdd(keySelector(item), item))
+            {
+                onDuplicate?.Invoke(item);
+            }
+        }
+        return map;
+    }
+
+    private static string RenderRow(IReadOnlyList<ColumnDescriptor> columns, NativeValue[] values)
+    {
+        var sb = new StringBuilder();
+        for (int i = 0; i < Math.Min(columns.Count, values.Length); i++)
+        {
+            if (i > 0)
+            {
+                sb.Append(", ");
+            }
+            sb.Append(columns[i].Name).Append('=').Append(values[i]);
+        }
+        return sb.ToString();
+    }
+}

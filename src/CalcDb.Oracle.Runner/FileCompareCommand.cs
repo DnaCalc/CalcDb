@@ -28,16 +28,17 @@ internal static partial class Program
     };
 
     /// <summary>
-    /// <c>file-compare (--expected F --actual F | --attempts A,B | --repeats [--match REGEX])</c>: the file verdict of
-    /// the clock normalization, with the notes it would put on a comparison. Exit 0 when everything compared is equal
-    /// outside ACE's clock fields, 1 otherwise.
+    /// <c>file-compare (--expected F --actual F | --attempts A,B | --repeats [--match REGEX]) [--structural]</c>: the file verdict of
+    /// the clock normalization (or II-15 §14 4-view structural verification with <c>--structural</c>), with the notes it would put on a comparison.
+    /// Exit 0 when everything compared matches, 1 otherwise.
     /// </summary>
-    private static int FileCompare(JobStore store, Options options, string artifactsDir)
+    internal static int FileCompare(JobStore store, Options options, string artifactsDir)
     {
         var retained = new ArtifactStore(artifactsDir, Path.Combine(store.Root, "cas"));
+        bool structural = options.Has("structural");
         if (options.Get("expected") is { } expected)
         {
-            return ShowFileVerdict(Path.GetFileName(expected), File.ReadAllBytes(expected), File.ReadAllBytes(options.Require("actual"))) ? 0 : 1;
+            return ShowFileVerdict(Path.GetFileName(expected), File.ReadAllBytes(expected), File.ReadAllBytes(options.Require("actual")), structural: structural) ? 0 : 1;
         }
         if (options.Get("attempts") is { } pair)
         {
@@ -46,7 +47,7 @@ internal static partial class Program
             {
                 throw new ArgumentException("--attempts takes two attempt ids: A,B");
             }
-            return ComparePair(store, retained, ids[0], ids[1]) is (_, 0) ? 0 : 1;
+            return ComparePair(store, retained, ids[0], ids[1], structural) is (_, 0) ? 0 : 1;
         }
         if (!options.Has("repeats"))
         {
@@ -62,20 +63,22 @@ internal static partial class Program
                 .OrderBy(a => int.Parse(AttemptNumber().Match(a).Groups[1].Value, CultureInfo.InvariantCulture))];
             for (int i = 1; i < complete.Length; i++)
             {
-                (int e, int d) = ComparePair(store, retained, complete[i - 1], complete[i]);
+                (int e, int d) = ComparePair(store, retained, complete[i - 1], complete[i], structural);
                 equal += e;
                 different += d;
             }
         }
-        Console.WriteLine($"repeats: {equal} files equal outside ACE clock fields, {different} different");
+        Console.WriteLine(structural
+            ? $"repeats: {equal} files structurally equal, {different} different"
+            : $"repeats: {equal} files equal outside ACE clock fields, {different} different");
         return different == 0 ? 0 : 1;
     }
 
     private static bool IsDatabase(ArtifactRef a) => a.Kind is "output-file" or "changed-input" or "new-file-beside-input"
         && (a.RelativePath.EndsWith(".accdb", StringComparison.OrdinalIgnoreCase) || a.RelativePath.EndsWith(".mdb", StringComparison.OrdinalIgnoreCase));
 
-    /// <summary>Every database artifact role two attempts share, compared: (equal outside the clock, different).</summary>
-    private static (int Equal, int Different) ComparePair(JobStore store, ArtifactStore retained, string first, string second)
+    /// <summary>Every database artifact role two attempts share, compared: (equal, different).</summary>
+    private static (int Equal, int Different) ComparePair(JobStore store, ArtifactStore retained, string first, string second, bool structural)
     {
         CaptureManifest a = store.GetManifest(first) ?? throw new FileNotFoundException($"No manifest for {first}.");
         CaptureManifest b = store.GetManifest(second) ?? throw new FileNotFoundException($"No manifest for {second}.");
@@ -92,19 +95,38 @@ internal static partial class Program
                 Console.WriteLine($"{first} / {second} {x.Role}: bytes not available (pruned, not retained), not compared");
                 continue;
             }
-            bool same = ShowFileVerdict($"{first} / {second} {x.Role}", xb, yb, x.Sha256 == y.Sha256);
+            bool same = ShowFileVerdict($"{first} / {second} {x.Role}", xb, yb, x.Sha256 == y.Sha256, structural);
             equal += same ? 1 : 0;
             different += same ? 0 : 1;
         }
         return (equal, different);
     }
 
-    private static bool ShowFileVerdict(string label, byte[] expected, byte[] actual, bool identical = false)
+    internal static bool ShowFileVerdict(string label, byte[] expected, byte[] actual, bool identical = false, bool structural = false)
     {
         if (identical)
         {
             Console.WriteLine($"{label}: identical");
             return true;
+        }
+        if (structural)
+        {
+            NativeImageVerdict sv = NativeImageComparison.Compare(expected, actual);
+            Console.WriteLine(sv.Matched
+                ? $"{label}: structurally equal"
+                : $"{label}: STRUCTURAL {sv.Status} ({sv.Findings.Count} finding(s))");
+            foreach (string note in sv.Notes)
+            {
+                Console.WriteLine("  " + note);
+            }
+            foreach (StructuralFinding f in sv.Findings)
+            {
+                string detail = f.Expected is not null || f.Actual is not null
+                    ? $" (expected={f.Expected ?? "-"}, actual={f.Actual ?? "-"})"
+                    : "";
+                Console.WriteLine($"  [{f.Severity}] {f.View}/{f.Code} at {f.Path}: {f.Message}{detail}");
+            }
+            return sv.Matched;
         }
         FileImageVerdict verdict = FileImageComparison.Compare(expected, actual);
         Console.WriteLine(verdict.EqualOutsideClock
