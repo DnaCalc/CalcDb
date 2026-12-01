@@ -367,15 +367,14 @@ public sealed unsafe class Wave28ComDaoAdoBehTests : IDisposable
         Assert.Equal(FailureKind.NotImplemented, asyncExec.Failure!.Kind);
 
         // Parameterless Crosstab QueryDef.Parameters.Count == 0 (r-cat-1/querydefs 7[3].7.count,
-        // r-cat-1b/qd-sql-change-type-tracking #45); Crosstab QueryDef.Fields remains NotImplemented (unowned CalcDb.Sql).
+        // r-cat-1b/qd-sql-change-type-tracking #45) and Crosstab QueryDef.Fields.Count == 6 (r-dao-1b/querydef-fields-members).
         DatabaseObject daoRich = OpenDao(Dao1bRichAccdb, readOnly: true);
         DispatchObject qdefs = Recover<DispatchObject>(Ok(Get(daoRich, "QueryDefs")));
         QueryDefObject qCross = Recover<QueryDefObject>(Ok(Get(qdefs, "Item", "QCross")));
         DispatchObject qCrossParams = Recover<DispatchObject>(Ok(Get(qCross, "Parameters")));
         Assert.Equal((short)0, Int16Value(Ok(Get(qCrossParams, "Count"))));
-        CallResult qCrossFields = Get(qCross, "Fields");
-        Assert.NotNull(qCrossFields.Failure);
-        Assert.Equal(FailureKind.NotImplemented, qCrossFields.Failure!.Kind);
+        DispatchObject qCrossFields = Recover<DispatchObject>(Ok(Get(qCross, "Fields")));
+        Assert.Equal((short)6, Int16Value(Ok(Get(qCrossFields, "Count"))));
     }
 
     private DBEngineObject OpenEngine()

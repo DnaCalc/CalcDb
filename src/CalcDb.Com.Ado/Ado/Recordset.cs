@@ -66,6 +66,7 @@ internal enum AdoSelectShape : byte
     DistinctUnordered,
     TopOrdered,
     Union,
+    Crosstab,
     Subquery,
     NoFrom,
     Join,
@@ -314,6 +315,10 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
         if (plan.IsUnion || syntax is { IsUnion: true })
         {
             return AdoSelectShape.Union;
+        }
+        if (plan.IsCrosstab || syntax is { IsCrosstab: true })
+        {
+            return AdoSelectShape.Crosstab;
         }
         if (syntax is null)
         {
@@ -4780,6 +4785,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             if (selectShape is AdoSelectShape.PlainSingleTable
                 or AdoSelectShape.GroupByUnordered
+                or AdoSelectShape.Crosstab
                 or AdoSelectShape.DistinctUnordered
                 or AdoSelectShape.TopOrdered)
             {
@@ -4824,6 +4830,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         (string name, string label) = shape switch
         {
             AdoSelectShape.Union => ("NotModelled.AdoRecordCount.Union", "UNION SELECT"),
+            AdoSelectShape.Crosstab => ("NotModelled.AdoRecordCount.Crosstab", "TRANSFORM crosstab"),
             AdoSelectShape.Subquery => ("NotModelled.AdoRecordCount.Subquery", "derived-table / subquery SELECT"),
             AdoSelectShape.NoFrom => ("NotModelled.AdoRecordCount.NoFrom", "FROM-less SELECT"),
             AdoSelectShape.Join => ("NotModelled.AdoRecordCount.Join", "joined SELECT"),

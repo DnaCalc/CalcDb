@@ -205,8 +205,8 @@ public sealed class Wave25SqlParityTests
             Assert.True(execAddGuid.Failure!.IsNotModelled);
         }
 
-        // evidence/r-q2-expr-sql/demand-ado-events-shapes (#68): TRANSFORM crosstab fails with named NotModelled.Crosstab.
         // evidence/r-cat-1b/qd-create-invalid-sql (#34): WHERE '(ID > 1;' fails 3075 with exact excerpt.
+        // evidence/r-sql-13b/pivot-parameter-positions (#142): crosstab with unknown column K fails 3070.
         using (var db = new WritableSqlFixture(EmptyAccdbSha))
         {
             Assert.True(ActionExecutor.Execute("CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY)", db).Succeeded);
@@ -217,7 +217,18 @@ public sealed class Wave25SqlParityTests
 
             Assert.Null(BoundSelect.Prepare("TRANSFORM Count(ID) SELECT ID FROM T GROUP BY ID PIVOT K", db, out SqlFailure? crossFail));
             Assert.NotNull(crossFail);
-            Assert.Equal("NotModelled.Crosstab", crossFail!.NotModelled);
+            Assert.Equal(3070, crossFail!.Number);
+
+            Assert.True(ActionExecutor.Execute("CREATE TABLE T2 (ID LONG CONSTRAINT PK_T2 PRIMARY KEY, K TEXT(10))", db).Succeeded);
+            Assert.True(ActionExecutor.Execute("INSERT INTO T2 (ID, K) VALUES (1, 'a')", db).Succeeded);
+            Assert.True(ActionExecutor.Execute("INSERT INTO T2 (ID, K) VALUES (2, 'b')", db).Succeeded);
+            using BoundSelect? crossPlan = BoundSelect.Prepare("TRANSFORM Count(ID) SELECT ID FROM T2 GROUP BY ID PIVOT K", db, out SqlFailure? okFail);
+            Assert.Null(okFail);
+            Assert.NotNull(crossPlan);
+            using SelectCursor? crossCursor = SelectCursor.Open(crossPlan!, db, ResultKind.Snapshot, null, out SqlFailure? openFail);
+            Assert.Null(openFail);
+            Assert.NotNull(crossCursor);
+            Assert.Equal(["ID", "a", "b"], crossCursor!.Columns.Select(c => c.Name).ToArray());
         }
     }
 

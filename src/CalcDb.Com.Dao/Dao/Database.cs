@@ -1140,7 +1140,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
                     "NotModelled.OpenRecordsetQueryLockEdit",
                     $"OpenRecordset of a query with LockEdit {lockEdit} (only local-table LockEdit and SELECT dynaset LockEdit 2/3 with Options=0 are recorded)"));
             }
-            if (type != 1 && trimmed.StartsWith("SELECT", StringComparison.OrdinalIgnoreCase))
+            if (type != 1 && IsDirectSelectOrCrosstabSql(trimmed))
             {
                 return SelectRoute.Open(this, name, type, options.Value, pessimistic: lockEdit != 3);
             }
@@ -1148,9 +1148,9 @@ internal sealed unsafe class DatabaseObject : DaoObject
             {
                 return OpenSaved(saved, type, options.Value);
             }
-            if (trimmed.StartsWith("TRANSFORM", StringComparison.OrdinalIgnoreCase) || Catalog.Entries.Any(e => string.Equals(e.Name, name, StringComparison.OrdinalIgnoreCase)))
+            if (Catalog.Entries.Any(e => string.Equals(e.Name, name, StringComparison.OrdinalIgnoreCase)))
             {
-                return CallResult.Fail(Failure.NotImplemented("OpenRecordset of a crosstab or a saved query MSysQueries does not list (W-06/relational-spill)"));
+                return CallResult.Fail(Failure.NotImplemented("OpenRecordset of a saved query MSysQueries does not list (W-06/relational-spill)"));
             }
             // Table-type (1) reports 3011 (r-oracle-1/failed-call-t1, r-wire/opt-openrecordset call 106,
             // r-err-1b/arg-openrs-opentable-on-sql call 7, r-cursor-1b/open-argument-shapes call 50);
@@ -1307,7 +1307,8 @@ internal sealed unsafe class DatabaseObject : DaoObject
             }
             return CallResult.Fail(Failure.NotModelled("NotModelled.OpenPassThroughConnect", $"OpenRecordset of PassThrough query '{query.Name}' with Connect '{connect}' (only ODBC;DSN=... is recorded in r-cat-1b/qd-passthrough-saved-run)"));
         }
-        if (query.Family != QueryFamily.Select && !(query.Family == QueryFamily.Union && type is 2 or 4 && options == 0 && Profile.IsAce))
+        if (query.Family is not (QueryFamily.Select or QueryFamily.Crosstab)
+            && !(query.Family == QueryFamily.Union && type is 2 or 4 && options == 0 && Profile.IsAce))
         {
             return CallResult.Fail(Failure.NotImplemented($"OpenRecordset of a saved {query.Family?.ToString() ?? "unclassified"} query (W-06/relational-spill, W-07)"));
         }
@@ -1315,6 +1316,30 @@ internal sealed unsafe class DatabaseObject : DaoObject
         return sql.Text is { } text
             ? SelectRoute.Open(this, text, type, options, name: query.Name, queryEntry: query.Entry)
             : CallResult.Fail(Failure.NotModelled("NotModelled.QuerySqlShape", $"the SQL of '{query.Name}': {sql.NotModelled}"));
+    }
+
+    private static bool IsDirectSelectOrCrosstabSql(ReadOnlySpan<char> trimmed)
+    {
+        if (trimmed.StartsWith("SELECT", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("(SELECT", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("TRANSFORM", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("(TRANSFORM", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        if (trimmed.StartsWith("PARAMETERS", StringComparison.OrdinalIgnoreCase))
+        {
+            int semi = trimmed.IndexOf(';');
+            if (semi >= 0)
+            {
+                ReadOnlySpan<char> body = trimmed[(semi + 1)..].TrimStart();
+                return body.StartsWith("SELECT", StringComparison.OrdinalIgnoreCase)
+                    || body.StartsWith("(SELECT", StringComparison.OrdinalIgnoreCase)
+                    || body.StartsWith("TRANSFORM", StringComparison.OrdinalIgnoreCase)
+                    || body.StartsWith("(TRANSFORM", StringComparison.OrdinalIgnoreCase);
+            }
+        }
+        return false;
     }
 
     private static bool TryExtractOdbcDsn(string connect, out string dsn)

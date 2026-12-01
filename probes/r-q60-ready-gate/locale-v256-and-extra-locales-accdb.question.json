@@ -1,0 +1,237 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q60-ready-gate/locale-v256-and-extra-locales-accdb",
+  "bookRefs": [
+    "R-SORT-3",
+    "R-FMT-1",
+    "R-CAT-1",
+    "II-05",
+    "II-06"
+  ],
+  "description": "ACCDB: DBEngine.CreateDatabase with Option=256 (dbVersion140 / ACE 2010 empty + table with surrogate pair) and Option=128 (dbVersion120) across Czech (0x0405 CP=1252/1250), Japanese (0x0411 CP=932/1252), Russian (0x0419 CP=1251/1252), Turkish (0x041F CP=1254/1252), Lithuanian (0x0427 CP=1257/1252), Greek (0x0408 CP=1252), and Danish (0x0406 CP=1252), reading Version, CollatingOrder, DBEngine.Errors, and keeping all page bytes of every created ACCDB.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "v256-empty.accdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 256}], "bind": "dv0"},
+    {"op": "invoke", "target": "dv0", "member": "Version", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "dv0", "member": "CollatingOrder", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "ev0"},
+    {"op": "forEachItem", "target": "ev0", "bind": "ei0", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "ei0", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei0", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "ev0"},
+    {"op": "invoke", "target": "dv0", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "dv0"},
+    {"op": "observeFiles", "label": "after-v256-empty", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pv0", "file": "work:v256-empty.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pv0", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pv0"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "v256-table.accdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 256}], "bind": "dv1"},
+    {"op": "invoke", "target": "dv1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY, K TEXT(50))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dv1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX_K ON T (K)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dv1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T VALUES (1, 'a')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dv1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T VALUES (2, '😀')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dv1", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "dv1"},
+    {"op": "observeFiles", "label": "after-v256-table", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pv1", "file": "work:v256-table.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pv1", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pv1"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "cz-1252.accdb"}, {"type": "bstr", "text": ";LANGID=0x0405;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "dcz1"},
+    {"op": "invoke", "target": "dcz1", "member": "Version", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "dcz1", "member": "CollatingOrder", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "ecz1"},
+    {"op": "forEachItem", "target": "ecz1", "bind": "eicz1", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "eicz1", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "eicz1", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "ecz1"},
+    {"op": "invoke", "target": "dcz1", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "dcz1"},
+    {"op": "observeFiles", "label": "after-cz-1252", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pcz1", "file": "work:cz-1252.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pcz1", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pcz1"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "cz-1250.accdb"}, {"type": "bstr", "text": ";LANGID=0x0405;CP=1250;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "dcz2"},
+    {"op": "invoke", "target": "dcz2", "member": "Version", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "dcz2", "member": "CollatingOrder", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "ecz2"},
+    {"op": "forEachItem", "target": "ecz2", "bind": "eicz2", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "eicz2", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "eicz2", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "ecz2"},
+    {"op": "invoke", "target": "dcz2", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "dcz2"},
+    {"op": "observeFiles", "label": "after-cz-1250", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pcz2", "file": "work:cz-1250.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pcz2", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pcz2"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "jp-932.accdb"}, {"type": "bstr", "text": ";LANGID=0x0411;CP=932;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "djp1"},
+    {"op": "invoke", "target": "djp1", "member": "Version", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "djp1", "member": "CollatingOrder", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "ejp1"},
+    {"op": "forEachItem", "target": "ejp1", "bind": "eijp1", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "eijp1", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "eijp1", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "ejp1"},
+    {"op": "invoke", "target": "djp1", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "djp1"},
+    {"op": "observeFiles", "label": "after-jp-932", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pjp1", "file": "work:jp-932.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pjp1", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pjp1"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "jp-1252.accdb"}, {"type": "bstr", "text": ";LANGID=0x0411;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "djp2"},
+    {"op": "invoke", "target": "djp2", "member": "Version", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "djp2", "member": "CollatingOrder", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "ejp2"},
+    {"op": "forEachItem", "target": "ejp2", "bind": "eijp2", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "eijp2", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "eijp2", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "ejp2"},
+    {"op": "invoke", "target": "djp2", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "djp2"},
+    {"op": "observeFiles", "label": "after-jp-1252", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pjp2", "file": "work:jp-1252.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pjp2", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pjp2"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "ru-1251.accdb"}, {"type": "bstr", "text": ";LANGID=0x0419;CP=1251;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "dru1"},
+    {"op": "invoke", "target": "dru1", "member": "Version", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "dru1", "member": "CollatingOrder", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "eru1"},
+    {"op": "forEachItem", "target": "eru1", "bind": "eiru1", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "eiru1", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "eiru1", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "eru1"},
+    {"op": "invoke", "target": "dru1", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "dru1"},
+    {"op": "observeFiles", "label": "after-ru-1251", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pru1", "file": "work:ru-1251.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pru1", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pru1"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "ru-1252.accdb"}, {"type": "bstr", "text": ";LANGID=0x0419;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "dru2"},
+    {"op": "invoke", "target": "dru2", "member": "Version", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "dru2", "member": "CollatingOrder", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "eru2"},
+    {"op": "forEachItem", "target": "eru2", "bind": "eiru2", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "eiru2", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "eiru2", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "eru2"},
+    {"op": "invoke", "target": "dru2", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "dru2"},
+    {"op": "observeFiles", "label": "after-ru-1252", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pru2", "file": "work:ru-1252.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pru2", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pru2"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "tr-1254.accdb"}, {"type": "bstr", "text": ";LANGID=0x041F;CP=1254;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "dtr1"},
+    {"op": "invoke", "target": "dtr1", "member": "Version", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "dtr1", "member": "CollatingOrder", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "etr1"},
+    {"op": "forEachItem", "target": "etr1", "bind": "eitr1", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "eitr1", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "eitr1", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "etr1"},
+    {"op": "invoke", "target": "dtr1", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "dtr1"},
+    {"op": "observeFiles", "label": "after-tr-1254", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "ptr1", "file": "work:tr-1254.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "ptr1", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "ptr1"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "tr-1252.accdb"}, {"type": "bstr", "text": ";LANGID=0x041F;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "dtr2"},
+    {"op": "invoke", "target": "dtr2", "member": "Version", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "dtr2", "member": "CollatingOrder", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "etr2"},
+    {"op": "forEachItem", "target": "etr2", "bind": "eitr2", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "eitr2", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "eitr2", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "etr2"},
+    {"op": "invoke", "target": "dtr2", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "dtr2"},
+    {"op": "observeFiles", "label": "after-tr-1252", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "ptr2", "file": "work:tr-1252.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "ptr2", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "ptr2"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "lt-1257.accdb"}, {"type": "bstr", "text": ";LANGID=0x0427;CP=1257;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "dlt1"},
+    {"op": "invoke", "target": "dlt1", "member": "Version", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "dlt1", "member": "CollatingOrder", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "elt1"},
+    {"op": "forEachItem", "target": "elt1", "bind": "eilt1", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "eilt1", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "eilt1", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "elt1"},
+    {"op": "invoke", "target": "dlt1", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "dlt1"},
+    {"op": "observeFiles", "label": "after-lt-1257", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "plt1", "file": "work:lt-1257.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "plt1", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "plt1"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "lt-1252.accdb"}, {"type": "bstr", "text": ";LANGID=0x0427;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "dlt2"},
+    {"op": "invoke", "target": "dlt2", "member": "Version", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "dlt2", "member": "CollatingOrder", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "elt2"},
+    {"op": "forEachItem", "target": "elt2", "bind": "eilt2", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "eilt2", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "eilt2", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "elt2"},
+    {"op": "invoke", "target": "dlt2", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "dlt2"},
+    {"op": "observeFiles", "label": "after-lt-1252", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "plt2", "file": "work:lt-1252.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "plt2", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "plt2"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "el-1252.accdb"}, {"type": "bstr", "text": ";LANGID=0x0408;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "del1"},
+    {"op": "invoke", "target": "del1", "member": "Version", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "del1", "member": "CollatingOrder", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "del1", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "del1"},
+    {"op": "observeFiles", "label": "after-el-1252", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pel1", "file": "work:el-1252.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pel1", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pel1"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "da-1252.accdb"}, {"type": "bstr", "text": ";LANGID=0x0406;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "dda1"},
+    {"op": "invoke", "target": "dda1", "member": "Version", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "dda1", "member": "CollatingOrder", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "dda1", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "dda1"},
+    {"op": "observeFiles", "label": "after-da-1252", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pda1", "file": "work:da-1252.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pda1", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pda1"},
+
+    {"op": "release", "target": "eng"}
+  ]
+}
