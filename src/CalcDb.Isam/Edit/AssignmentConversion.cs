@@ -242,7 +242,8 @@ public static unsafe class AssignmentConversion
         byte scale = dv.Scale;
         if (isSqlDraftDecimal38)
         {
-            // r-str-ado-act/create-ado{2,3,4}-accdb, r-ado-1b/create-{main,mdb}, r-cursor-1b/create-bulk:
+            // r-str-ado-act/create-ado2-accdb, r-str-ado-act/create-ado3-accdb, r-str-ado-act/create-ado4-accdb,
+            // r-ado-1b/create-main, r-ado-1b/create-mdb, r-cursor-1b/create-bulk:
             // SQL INSERT into Decimal(38, 0) truncates fractional digits toward zero (3.125 -> 3, -0.0001 -> -0, 1.5 -> 1).
             while (scale > column.NumericScale)
             {

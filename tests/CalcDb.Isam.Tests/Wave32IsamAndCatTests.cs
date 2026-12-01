@@ -12,7 +12,9 @@ namespace CalcDb.Isam.Tests;
 /// <summary>
 /// Wave 32 unit tests for <c>r-q57-ready-gate</c> &amp; <c>Decimal(38,0)</c> conversion parity:
 /// 1) SQL INSERT into <c>Decimal(38, 0)</c> truncates fractional scale toward zero
-///    (<c>evidence/r-str-ado-act/create-ado{2,3,4}-accdb</c>, <c>r-ado-1b/create-{main,mdb}</c>, <c>r-cursor-1b/create-bulk</c>).
+///    (<c>evidence/r-str-ado-act/create-ado2-accdb</c>, <c>r-str-ado-act/create-ado3-accdb</c>,
+///     <c>r-str-ado-act/create-ado4-accdb</c>, <c>r-ado-1b/create-main</c>, <c>r-ado-1b/create-mdb</c>,
+///     <c>r-cursor-1b/create-bulk</c>).
 /// 2) Non-<c>(38, 0)</c> Decimal columns keep rejecting extra fractional digits on non-DAO routes.
 /// </summary>
 public sealed class Wave32IsamAndCatTests
@@ -40,8 +42,9 @@ public sealed class Wave32IsamAndCatTests
     [Fact]
     public void SqlInsert_into_Decimal_38_0_truncates_fraction_toward_zero()
     {
-        // evidence/r-ado-1b/create-main, create-mdb (3.125 -> 3, -0.0001 -> -0);
-        // evidence/r-cursor-1b/create-bulk (1.5 -> 1); evidence/r-str-ado-act/create-ado{2,3,4}-accdb.
+        // evidence/r-ado-1b/create-main, r-ado-1b/create-mdb (3.125 -> 3, -0.0001 -> -0);
+        // evidence/r-cursor-1b/create-bulk (1.5 -> 1); r-str-ado-act/create-ado2-accdb,
+        // r-str-ado-act/create-ado3-accdb, r-str-ado-act/create-ado4-accdb.
         ColumnDescriptor dec38 = NumericCol(38, 0);
 
         ConversionResult c1 = AssignmentConversion.Convert(DecimalVariant(3.125m), dec38, 1033, dt2Mode: ExtendedDateTimeWriteMode.SqlInsert);
