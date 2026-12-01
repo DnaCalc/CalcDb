@@ -1,0 +1,149 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q59-ready-gate/valrule-mdb-table-and-field",
+  "bookRefs": [
+    "R-CAT-1",
+    "CAT-P",
+    "R-DAO-1",
+    "II-06",
+    "II-07"
+  ],
+  "description": "Jet 4 MDB: TableDef.ValidationRule and ValidationText put and clear on empty TE and populated TP, plus populated MDB Field.ValidationRule put, enforcement INSERTs with dbFailOnError, and clear, keeping all page bytes before and after each put, INSERT, and Close.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "main",
+      "fileName": "r-cat-1-mdb-empty.mdb",
+      "sha256": "99da59149c57559b5658a9a08625236a936808d2be0ead100da977bd3716bdb4",
+      "length": 77824,
+      "provenance": "r-cat-1.create-mdb-empty.cfd08f7225.a1 qk1-cfd08f72252d515b07316a6bd39ffcd763b2a381963ec089596450dc48b1dec3 output:r-cat-1-mdb-empty.mdb"
+    }
+  ],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg0", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg0", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg0"},
+
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db0"},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TE (ID LONG CONSTRAINT PK_TE PRIMARY KEY, B LONG, S TEXT(20))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TP (ID LONG CONSTRAINT PK_TP PRIMARY KEY, B LONG, S TEXT(20))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TP VALUES (1, Null, 'one')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TP VALUES (2, 5, 'two')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db0"},
+    {"op": "observeFiles", "label": "after-setup", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg1", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg1", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg1"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db"},
+    {"op": "invoke", "target": "db", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "tds"},
+    {"op": "invoke", "target": "tds", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "TE"}], "bind": "te"},
+
+    {"op": "invoke", "target": "te", "member": "ValidationRule", "kind": "propertyPut", "args": [{"type": "bstr", "text": "[B] >"}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "errs1"},
+    {"op": "forEachItem", "target": "errs1", "bind": "e", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "errs1"},
+    {"op": "observeFiles", "label": "after-te-trule-syntax", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg2", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg2", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg2"},
+
+    {"op": "invoke", "target": "te", "member": "ValidationRule", "kind": "propertyPut", "args": [{"type": "bstr", "text": "[B] <> [ID]"}]},
+    {"op": "invoke", "target": "te", "member": "ValidationText", "kind": "propertyPut", "args": [{"type": "bstr", "text": "B must differ"}]},
+    {"op": "observeFiles", "label": "after-te-trule-ttext", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg3", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg3", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg3"},
+
+    {"op": "invoke", "target": "te", "member": "ValidationRule", "kind": "propertyPut", "args": [{"type": "bstr", "text": ""}]},
+    {"op": "invoke", "target": "te", "member": "ValidationText", "kind": "propertyPut", "args": [{"type": "bstr", "text": ""}]},
+    {"op": "observeFiles", "label": "after-te-clear", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg4", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg4", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg4"},
+    {"op": "release", "target": "te"},
+
+    {"op": "invoke", "target": "tds", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "TP"}], "bind": "tp"},
+    {"op": "invoke", "target": "tp", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "tpf"},
+    {"op": "invoke", "target": "tpf", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "B"}], "bind": "tpb"},
+
+    {"op": "invoke", "target": "tpb", "member": "ValidationRule", "kind": "propertyPut", "args": [{"type": "bstr", "text": "[B] > 100"}]},
+    {"op": "invoke", "target": "tpb", "member": "ValidationRule", "kind": "propertyGet", "args": []},
+    {"op": "observeFiles", "label": "after-tp-frule", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg5", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg5", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg5"},
+
+    {"op": "invoke", "target": "tpb", "member": "ValidationText", "kind": "propertyPut", "args": [{"type": "bstr", "text": "B too small"}]},
+    {"op": "invoke", "target": "tp", "member": "ValidationRule", "kind": "propertyPut", "args": [{"type": "bstr", "text": "[ID] < 100"}]},
+    {"op": "invoke", "target": "tp", "member": "ValidationText", "kind": "propertyPut", "args": [{"type": "bstr", "text": "ID below 100"}]},
+    {"op": "observeFiles", "label": "after-tp-rules", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg6", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg6", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg6"},
+
+    {"op": "release", "target": "tpb"},
+    {"op": "release", "target": "tpf"},
+    {"op": "release", "target": "tp"},
+    {"op": "release", "target": "tds"},
+
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TP (ID, B, S) VALUES (10, 5, 'fail-f')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "errs2"},
+    {"op": "forEachItem", "target": "errs2", "bind": "e", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "errs2"},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TP (ID, B, S) VALUES (200, 500, 'fail-t')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "errs3"},
+    {"op": "forEachItem", "target": "errs3", "bind": "e", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "errs3"},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TP (ID, B, S) VALUES (11, 500, 'ok')"}, {"type": "i4", "value": 128}]},
+    {"op": "observeFiles", "label": "after-inserts", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg7", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg7", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg7"},
+
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db"},
+    {"op": "observeFiles", "label": "after-close", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg8", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg8", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg8"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "db2"},
+    {"op": "invoke", "target": "db2", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "tds2"},
+    {"op": "invoke", "target": "tds2", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "TP"}], "bind": "tp2"},
+    {"op": "invoke", "target": "tp2", "member": "ValidationRule", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "tp2", "member": "ValidationText", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "tp2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "tpf2"},
+    {"op": "invoke", "target": "tpf2", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "B"}], "bind": "tpb2"},
+    {"op": "invoke", "target": "tpb2", "member": "ValidationRule", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "tpb2", "member": "ValidationText", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "tpb2"},
+    {"op": "release", "target": "tpf2"},
+    {"op": "release", "target": "tp2"},
+    {"op": "release", "target": "tds2"},
+    {"op": "invoke", "target": "db2", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db2"},
+    {"op": "release", "target": "eng"}
+  ]
+}
