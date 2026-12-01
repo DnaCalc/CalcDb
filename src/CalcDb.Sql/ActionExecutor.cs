@@ -377,7 +377,7 @@ public static unsafe class ActionExecutor
         var sourceRows = new List<NativeVariant[]>();
         try
         {
-            using (SelectCursor? source = SelectCursor.Open(plan.SourceSelect!, database, ResultKind.Snapshot, nullableParams, out SqlFailure? selectFail))
+            using (SelectCursor? source = SelectCursor.Open(plan.SourceSelect!, database, ResultKind.Snapshot, nullableParams, observableColumns: null, out SqlFailure? selectFail, queryTextRoundTrip: false))
             {
                 if (source is null)
                 {
@@ -1324,19 +1324,6 @@ public static unsafe class ActionExecutor
 
         using (cursor!)
         {
-            // qualified.md (DELETE without WHERE Open): MDB is not recorded.
-            if (editContext!.Footprints is { } footprints)
-            {
-                using PagePin? page0 = footprints.File.Pin(0).Pin;
-                if (page0 is null || !DatabaseHeader.IsAccdb(page0.Bytes, footprints.Format))
-                {
-                    return ActionOutcome.Fail(SqlFailure.Open(
-                        SqlPhase.Execute,
-                        "NotModelled.DeleteAllMdb",
-                        "DELETE without WHERE on a non-ACCDB (MDB) file is not recorded (qualified.md: DELETE without WHERE Open)"));
-                }
-            }
-
             using var frame = new EditFrame(editContext!, cursor, database.Workspace) { ConflictSource = MutationErrorSource.Database };
             UpdateOutcome outcome = frame.DeleteEveryRow(out int rows);
             if (outcome.Succeeded)

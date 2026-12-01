@@ -479,13 +479,15 @@ public sealed class ActionExecutionTests
             db.Workspace.Rollback();
         }
 
-        // qualified.md (DELETE without WHERE Open): DELETE without WHERE on an MDB file is refused by name.
+        // evidence/r-q58-ready-gate/delete-all-mdb-keep-pages: DELETE without WHERE on a Jet 4 MDB runs through
+        // EditFrame.DeleteEveryRow, removes all rows, and queues data pages for page-1 release at Close.
         using (var mdb = new WritableSqlFixture(Sort3CorpusMdb))
         {
             ActionOutcome onMdb = ActionExecutor.Execute("DELETE FROM T", mdb, options: 128);
-            Assert.False(onMdb.Succeeded);
-            Assert.Equal("NotModelled.DeleteAllMdb", onMdb.Failure!.NotModelled);
-            Assert.Equal(0, onMdb.RecordsAffected);
+            Assert.True(onMdb.Succeeded, onMdb.Failure?.ToString());
+            Assert.Equal(203, onMdb.RecordsAffected);
+            Assert.Empty(mdb.ReadSelect("SELECT ID FROM T"));
+            Assert.True(mdb.Workspace.ReleasesAtClose(mdb.Cache));
         }
     }
 

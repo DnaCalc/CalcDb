@@ -1481,17 +1481,10 @@ public sealed class SchemaWriterTests
         {
             SchemaWriter w = accdb.Writer();
 
-            // SQL/ADO NOT NULL requiring a second MSysObjects.LvProp LVAL slot (in-page compaction) inside one commit
-            // stays refused before writing: both spilling-first 2-col and 3-col shapes.
-            SchemaRefusal? spillFirstTwo = w.Check(new("T", [new("aaaaaaaa", NewFieldType.Long, Required: true), new("b", NewFieldType.Long, Required: true)], SchemaRoute.Sql));
-            Assert.NotNull(spillFirstTwo);
-            Assert.Null(spillFirstTwo.Value.Error);
-            Assert.Contains("second MSysObjects.LvProp LVAL slot", spillFirstTwo.Value.NotWritten);
-
-            SchemaRefusal? threeCols = w.Check(new("T", [new("a", NewFieldType.Long, Required: true), new("b", NewFieldType.Long, Required: true), new("c", NewFieldType.Long, Required: true)], SchemaRoute.Sql));
-            Assert.NotNull(threeCols);
-            Assert.Null(threeCols.Value.Error);
-            Assert.Contains("second MSysObjects.LvProp LVAL slot", threeCols.Value.NotWritten);
+            // r-q58-ready-gate/ddl-create-table-multi-notnull-lvprop-accdb: ACCDB multi-slot NOT NULL LvProp compaction
+            // inside one commit (spilling-first 2-col and 3-col shapes) is now admitted.
+            Assert.Null(w.Check(new("T", [new("aaaaaaaa", NewFieldType.Long, Required: true), new("b", NewFieldType.Long, Required: true)], SchemaRoute.Sql)));
+            Assert.Null(w.Check(new("T", [new("a", NewFieldType.Long, Required: true), new("b", NewFieldType.Long, Required: true), new("c", NewFieldType.Long, Required: true)], SchemaRoute.Sql)));
 
             // Spilling MSysObjects.LvProp to an LVAL page alongside CREATE TABLE indexes stays refused by name.
             NewIndex[] pk = [new("PK_T", ["ID"], PrimaryKey: true)];
@@ -2988,23 +2981,11 @@ public sealed class SchemaWriterTests
         Assert.Null(session.Workspace.Rollback().Error);
         Assert.Equal(beforeTx, session.File.Snapshot());
 
-        // 2. Consuming from the session's reserved extent outside BeginStatement (recordset AddNew/Update) refuses without writing.
-        CompiledChange outsideStmtCompiled = writer.CompileInsert(sem, row, null, session.Workspace.OverlayOf(session.Cache), sessionReservedPages: reserved);
-        Assert.NotNull(outsideStmtCompiled.Change);
-        AcceptOutcome outsideStmtAccept = session.Workspace.Accept(new AcceptedRowChange(sem, RowChangeKind.Insert, null, [], [], null, outsideStmtCompiled));
-        Assert.False(outsideStmtAccept.Accepted);
-        Assert.Equal(MutationOpen.Publication, outsideStmtAccept.Open);
-        Assert.Contains("outside a SQL statement", outsideStmtAccept.Detail);
-        Assert.Equal(beforeTx, session.File.Snapshot());
-
-        // 3. Unrecorded CREATE TABLE shapes while a session reserved extent is pending (DAO, ADO, NOT NULL) refuse without writing
-        // (SQL CREATE TABLE with PK + FK while a session reserved extent is pending is now recorded in
-        // evidence/r-q54-excl-ddl-ix-cmd/second-fk-negid-and-lvalchild-accdb and second-fk-negid-and-lvalchild-mdb).
+        // 2. Unrecorded CREATE TABLE shapes while a session reserved extent is pending (DAO without Guid/props) refuse without writing
+        // (SQL/ADO CREATE TABLE including NOT NULL, BIGINT/DATETIME2, and ADO without DEFAULT are now recorded in r-q49/r-q58).
         foreach (CreateTableRequest badCreate in new CreateTableRequest[]
         {
             new("BadDao", [Long("ID")], SchemaRoute.Dao),
-            new("BadAdo", [Long("ID")], SchemaRoute.Ado),
-            new("BadNn", [Long("ID"), new("V", NewFieldType.Long, Required: true)], SchemaRoute.Sql),
         })
         {
             SchemaOutcome badOut = session.Writer().CreateTable(session.Workspace, badCreate, 3, 3);
@@ -3014,12 +2995,19 @@ public sealed class SchemaWriterTests
         }
         Assert.Equal(beforeTx, session.File.Snapshot());
 
+        // 3. Consuming from the session's reserved extent outside BeginStatement (recordset AddNew/Update, e.g. r-q23/dao-100-5-addnew1) succeeds.
+        CompiledChange outsideStmtCompiled = writer.CompileInsert(sem, row, null, session.Workspace.OverlayOf(session.Cache), sessionReservedPages: reserved);
+        Assert.NotNull(outsideStmtCompiled.Change);
+        AcceptOutcome outsideStmtAccept = session.Workspace.Accept(new AcceptedRowChange(sem, RowChangeKind.Insert, null, [], [], null, outsideStmtCompiled));
+        Assert.True(outsideStmtAccept.Accepted, outsideStmtAccept.Detail);
+        IReadOnlyList<uint> remainingReserved = session.Workspace.SessionReservedPages(session.Cache);
+
         // 4. Direct PageAllocator.Allocate refuses immediately while a session reserved extent is active or exhausted.
-        var allocator = new PageAllocator(session.Cache, D, extent, [reserved[0]]);
+        var allocator = new PageAllocator(session.Cache, D, extent, [remainingReserved[0]]);
         Assert.Null(allocator.Allocate(null, out _, out string? activeFail));
         Assert.Contains("active", activeFail);
         Assert.True(allocator.TryAllocateFromReserved(null, out uint taken, out string? fail));
-        Assert.Equal(reserved[0], taken);
+        Assert.Equal(remainingReserved[0], taken);
         Assert.Null(fail);
         Assert.Null(allocator.Allocate(null, out _, out string? exhaustedFail));
         Assert.Contains("no pages left", exhaustedFail);
@@ -3858,7 +3846,9 @@ public sealed class SchemaWriterTests
         using (var sExclChain = new Session(propPg0, exclusive: true))
         {
             byte[] before = sExclChain.File.Snapshot();
-            SchemaOutcome r = sExclChain.Writer().MutateUserProperty(sExclChain.Workspace, msysDbRow, "Database", PropertySectionKind.ObjectValues, "", "PExtra", new("PExtra", 0x01, NativeTypes.Long, BitConverter.GetBytes(1)), isAppend: true);
+            // Deleting a property on a chained MSysObjects.LvProp in an exclusive ACCDB session remains unrecorded
+            // (evidence/r-q58-ready-gate/prop-db-excl-singlerow-to-chain-accdb records Append and Value growth only).
+            SchemaOutcome r = sExclChain.Writer().MutateUserProperty(sExclChain.Workspace, msysDbRow, "Database", PropertySectionKind.ObjectValues, "", "PMemo", propertyValue: null, isAppend: false);
             Assert.False(r.Succeeded);
             Assert.False(r.PublishedAny);
             Assert.Equal(before, sExclChain.File.Snapshot());
@@ -3983,6 +3973,97 @@ public sealed class SchemaWriterTests
 
             Assert.Equal(MutationOpen.None, excl.Workspace.PublishCloseCommit(excl.Cache).Open);
             Assert.Empty(Inspector.Inspect(excl.File.Snapshot(), D).Problems);
+        }
+    }
+
+    [Fact]
+    public void R_q58_prop_db_excl_singlerow_to_chain_accdb_matches_ace_byte_exact()
+    {
+        const string card = "r-q58-ready-gate";
+        const string question = "prop-db-excl-singlerow-to-chain-accdb";
+        byte[] pg0 = Kept.ReadHandle(question, "pg0", card);
+        byte[] pg1 = Kept.ReadHandle(question, "pg1", card);
+        byte[] pg2 = Kept.ReadHandle(question, "pg2", card);
+        byte[] pg3 = Kept.ReadHandle(question, "pg3", card);
+        byte[] pg4 = Kept.ReadHandle(question, "pg4", card);
+        byte[] pg5 = Kept.ReadHandle(question, "pg5", card);
+        byte[] pg6 = Kept.ReadHandle(question, "pg6", card);
+
+        (RowId msysDbRow, uint parentId) = ReadCatalogObjectRow(pg0, "MSysDb", 2);
+
+        static byte[] Utf16Repeat(char ch, int count) =>
+            System.Text.Encoding.Unicode.GetBytes(new string(ch, count));
+
+        // 1. Step-by-step exclusive OpenDatabase(True, False): Inline -> SingleRow -> 2p Chain -> 3p Chain -> 3p Chain update.
+        using (var s1 = new Session(pg0, exclusive: true))
+        {
+            SchemaOutcome o1 = s1.Writer().MutateUserProperty(s1.Workspace, msysDbRow, "Database", PropertySectionKind.ObjectValues, "", "PBool", new("PBool", 0x00, NativeTypes.Boolean, [0xFF]), isAppend: true);
+            Assert.True(o1.Succeeded, $"{o1.Refused} {o1.Accepted}");
+            s1.Close();
+            Assert.Equal(pg1, s1.File.Snapshot());
+        }
+
+        using (var s2 = new Session(pg1, exclusive: true))
+        {
+            uint t2 = ReadObjectLvPropStamp(pg2, "MSysDb", (int)parentId);
+            SchemaOutcome o2 = s2.Writer().MutateUserProperty(s2.Workspace, msysDbRow, "Database", PropertySectionKind.ObjectValues, "", "PMemo1", new("PMemo1", 0x00, NativeTypes.Memo, Utf16Repeat('p', 1416)), isAppend: true, longValueTicks: t2);
+            Assert.True(o2.Succeeded, $"{o2.Refused} {o2.Accepted}");
+            s2.SyncExtent();
+            s2.Close();
+            Assert.Equal(pg2, s2.File.Snapshot());
+        }
+
+        using (var s3 = new Session(pg2, exclusive: true))
+        {
+            uint t3 = ReadObjectLvPropStamp(pg3, "MSysDb", (int)parentId);
+            SchemaOutcome o3 = s3.Writer().MutateUserProperty(s3.Workspace, msysDbRow, "Database", PropertySectionKind.ObjectValues, "", "PMemo2", new("PMemo2", 0x00, NativeTypes.Memo, Utf16Repeat('q', 1384)), isAppend: true, longValueTicks: t3);
+            Assert.True(o3.Succeeded, $"{o3.Refused} {o3.Accepted}");
+            s3.SyncExtent();
+            s3.Close();
+            Assert.Equal(pg3, s3.File.Snapshot());
+        }
+
+        using (var s4 = new Session(pg3, exclusive: true))
+        {
+            uint t4 = ReadObjectLvPropStamp(pg4, "MSysDb", (int)parentId);
+            SchemaOutcome o4 = s4.Writer().MutateUserProperty(s4.Workspace, msysDbRow, "Database", PropertySectionKind.ObjectValues, "", "PMemo3", new("PMemo3", 0x00, NativeTypes.Memo, Utf16Repeat('r', 2112)), isAppend: true, longValueTicks: t4);
+            Assert.True(o4.Succeeded, $"{o4.Refused} {o4.Accepted}");
+            s4.SyncExtent();
+            s4.Close();
+            Assert.Equal(pg4, s4.File.Snapshot());
+        }
+
+        using (var s5 = new Session(pg4, exclusive: true))
+        {
+            uint t5 = ReadObjectLvPropStamp(pg5, "MSysDb", (int)parentId);
+            SchemaOutcome o5 = s5.Writer().MutateUserProperty(s5.Workspace, msysDbRow, "Database", PropertySectionKind.ObjectValues, "", "PMemo2", new("PMemo2", 0x00, NativeTypes.Memo, Utf16Repeat('s', 2316)), isAppend: false, longValueTicks: t5);
+            Assert.True(o5.Succeeded, $"{o5.Refused} {o5.Accepted}");
+            s5.SyncExtent();
+            s5.Close();
+            Assert.Equal(pg5, s5.File.Snapshot());
+        }
+
+        // 2. Same-session CreateDatabase without intermediate Close: pages 42..47 stay retiredAtClose until Close(), leaving 48..50 live and 0x0E00 = 0x07.
+        byte[] decodedPg6 = HeaderMask.Decode(pg6.AsSpan(0, D.PageSize), D);
+        ulong creationDateBits = BitConverter.ToUInt64(decodedPg6.AsSpan(DatabaseHeaderEncoder.CreationDateOffset, 8));
+        byte[] createdBase = NewDatabaseSynthesizer.SynthesizeImage(
+            new NewDatabaseRequest(FileFormat.Ace2007, NewDatabaseRequest.GeneralLegacySort, NewDatabaseRequest.WesternCodePage, creationDateBits), D);
+
+        using (var s6 = new Session(createdBase, exclusive: true))
+        {
+            (RowId dbRow6, uint pid6) = ReadCatalogObjectRow(createdBase, "MSysDb", 2);
+            uint stamp42 = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(pg6.AsSpan(42 * D.PageSize + 8, 4));
+            uint stamp43 = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(pg6.AsSpan(43 * D.PageSize + 8, 4));
+            uint stamp45 = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(pg6.AsSpan(45 * D.PageSize + 8, 4));
+            Assert.True(s6.Writer().MutateUserProperty(s6.Workspace, dbRow6, "Database", PropertySectionKind.ObjectValues, "", "PBool", new("PBool", 0x00, NativeTypes.Boolean, [0xFF]), isAppend: true).Succeeded);
+            Assert.True(s6.Writer().MutateUserProperty(s6.Workspace, dbRow6, "Database", PropertySectionKind.ObjectValues, "", "PMemo1", new("PMemo1", 0x00, NativeTypes.Memo, Utf16Repeat('p', 1416)), isAppend: true, longValueTicks: stamp42).Succeeded);
+            Assert.True(s6.Writer().MutateUserProperty(s6.Workspace, dbRow6, "Database", PropertySectionKind.ObjectValues, "", "PMemo2", new("PMemo2", 0x00, NativeTypes.Memo, Utf16Repeat('q', 1384)), isAppend: true, longValueTicks: stamp43).Succeeded);
+            Assert.True(s6.Writer().MutateUserProperty(s6.Workspace, dbRow6, "Database", PropertySectionKind.ObjectValues, "", "PMemo3", new("PMemo3", 0x00, NativeTypes.Memo, Utf16Repeat('r', 2112)), isAppend: true, longValueTicks: stamp45).Succeeded);
+            uint t6 = ReadObjectLvPropStamp(pg6, "MSysDb", (int)pid6);
+            Assert.True(s6.Writer().MutateUserProperty(s6.Workspace, dbRow6, "Database", PropertySectionKind.ObjectValues, "", "PMemo2", new("PMemo2", 0x00, NativeTypes.Memo, Utf16Repeat('s', 2316)), isAppend: false, longValueTicks: t6).Succeeded);
+            s6.SyncExtent();
+            s6.Close();
+            Assert.Equal(pg6, s6.File.Snapshot());
         }
     }
 }

@@ -370,10 +370,22 @@ public sealed class DdlAlterAndDefaultReplayTests
         ExpectRefused("CREATE TABLE BadDef5 (ID LONG, A LONG DEFAULT 1 NOT NULL)", "NotModelled.DdlDefaultOrder", ActionErrorSource.Ado);
         ExpectRefused("CREATE TABLE BadDef6 (ID LONG, A DOUBLE DEFAULT .5)", "NotModelled.DdlDefaultExpr", ActionErrorSource.Ado);
         ExpectRefused("CREATE TABLE BadDef7 (ID LONG, A LONG DEFAULT - 5)", "NotModelled.DdlDefaultExpr", ActionErrorSource.Ado);
-        ExpectRefused("CREATE TABLE BadDef8 (ID LONG, A LONG DEFAULT 7)", "NotModelled.SchemaWriter", ActionErrorSource.Ado); // prior global-map activity without pending reservation (F11)
 
         // Zero bytes written by any refusal:
         Assert.Equal(snap, db.Image.Snapshot());
+
+        // Prior global-map activity without pending reservation (F11): in a fresh session without extent reservation (CREATE TABLE T with PK_T only does not reserve an extent, and DROP TABLE frees pages on Page 1),
+        // CREATE TABLE with DEFAULT still refuses honestly.
+        using (var noResDb = new WritableSqlFixture((byte[])snap.Clone()))
+        {
+            Assert.True(ActionExecutor.Execute("DROP TABLE T", noResDb).Succeeded);
+            byte[] afterDropT = noResDb.Image.Snapshot();
+            ActionOutcome badDef8 = ActionExecutor.Execute("CREATE TABLE BadDef8 (ID LONG, A LONG DEFAULT 7)", noResDb, source: ActionErrorSource.Ado);
+            Assert.False(badDef8.Succeeded);
+            Assert.True(badDef8.Failure?.IsNotModelled);
+            Assert.StartsWith("NotModelled.SchemaWriter", badDef8.Failure!.NotModelled!, StringComparison.Ordinal);
+            Assert.Equal(afterDropT, noResDb.Image.Snapshot());
+        }
 
         // F1: Rewriting UPDATE (e.g. variable-column update) on a table with dropped columns stays refused honestly without mutating pages.
         Assert.True(ActionExecutor.Execute("ALTER TABLE T DROP COLUMN D", db).Succeeded);

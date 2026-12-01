@@ -169,12 +169,9 @@ public sealed class Wave36CatSqlParityTests
             db.Image.Snapshot(),
             [(3, 16, 1), (3, 67, 1)]);
 
-        // Unowned CalcDb.Isam TransactionCoordinator blocks DML while a TableDefAppend deferred commit is pending,
-        // and ActionExecutor commits inserted row page 45 immediately (0x0c) whereas ACE keeps page 45 buffered
-        // in memory until Close (writing only the 0x0a -> 0x0b commit bump at after-insert); flushing the deferred
-        // NoOp TDEF commit first lets INSERT run on the reserved extent and Close free 46..73 (0x0d), converging
-        // 100% byte-exact on every page of after-close (including pages 0, 1, 3, 42, 43, 44, 45).
-        Assert.Equal(MutationOpen.None, db.Workspace.FlushDeferredCatalogCommit(db.Cache).Open);
+        // TransactionCoordinator auto-flushes a pending TableDefAppend deferred commit on DML entry so INSERT INTO TP
+        // runs on the reserved extent and Close frees 46..73, converging 100% byte-exact on every page of after-close
+        // (including pages 0, 1, 3, 42, 43, 44, 45).
         ActionOutcome ins = ActionExecutor.Execute("INSERT INTO TP (Req, Qty) VALUES ('ok', 7)", db, options: 128);
         Assert.True(ins.Succeeded, ins.Failure?.ToString());
 

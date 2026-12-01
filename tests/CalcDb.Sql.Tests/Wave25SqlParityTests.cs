@@ -195,8 +195,7 @@ public sealed class Wave25SqlParityTests
             Assert.Null(f1);
             Assert.NotNull(defGuid);
             ActionOutcome execDefGuid = ActionExecutor.Execute("CREATE TABLE GD (ID LONG CONSTRAINT PK_GD PRIMARY KEY, U UNIQUEIDENTIFIER DEFAULT GenGUID())", db, source: ActionErrorSource.Ado);
-            Assert.False(execDefGuid.Succeeded);
-            Assert.True(execDefGuid.Failure!.IsNotModelled);
+            Assert.True(execDefGuid.Succeeded, execDefGuid.Failure?.ToString());
 
             BoundDdl addGuid = DdlBinder.Prepare("ALTER TABLE G ADD COLUMN U2 GUID", db, out SqlFailure? f2)!;
             Assert.Null(f2);

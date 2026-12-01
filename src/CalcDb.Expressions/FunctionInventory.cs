@@ -103,6 +103,7 @@ internal enum ExprFunction : byte
     IMEStatus,
     IsMissing,
     IsObject,
+    GenGUID,
 }
 
 /// <summary>
@@ -244,6 +245,9 @@ public static class FunctionInventory
         Expr("IMEStatus", ExprFunction.IMEStatus);
         Expr("IsMissing", ExprFunction.IsMissing, StaticType.Boolean);
         Expr("IsObject", ExprFunction.IsObject, StaticType.Boolean);
+        // evidence/r-q58-ready-gate/ddl-ado-guid-default-genguid-accdb: GenGUID() is available only in DefaultValue expressions
+        // (queries continue to fail 3085 and Find fails 3072 via BoundExpression.Builder.Call).
+        Expr("GenGUID", ExprFunction.GenGUID, StaticType.Value);
 
         // Standalone ACE unknown functions (3085 in queries, 3072 in Find):
         // qualified.md "function availability"; r-expr-1b/sandbox-system-and-file-functions,
@@ -257,7 +261,7 @@ public static class FunctionInventory
             "FileLen", "FileDateTime", "GetAttr", "Command", "Command$", "Join", "Split",
             "Filter", "UBound", "Randomize", "Log10", "CurrentUser", "CurrentDb", "CLngLng", "CLngPtr",
             "ChrB", "Atan2", "Pi", "Sinh", "Sec", "Tanh", "Cot",
-            "GenGUID", "FreeFile", "EOF", "LOF", "Loc", "Seek", "FileAttr", "Spc", "Tab",
+            "FreeFile", "EOF", "LOF", "Loc", "Seek", "FileAttr", "Spc", "Tab",
             "TempVars", "SysCmd", "IsLoaded", "HyperlinkPart",
             "Error", "Error$", "Err", "Erl",
         })

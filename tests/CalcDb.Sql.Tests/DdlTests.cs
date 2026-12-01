@@ -679,12 +679,21 @@ public sealed class DdlTests
             Assert.Equal(0x409u, c.TypeInfo);
         });
 
-        // r-q34-ddl-sweep/nn-*: NOT NULL is admitted on LONG, TEXT, MEMO (not on PK/UNIQUE or unrecorded types,
-        // and not when a second LvProp LVAL slot or an index + spilling LvProp would be written in one commit).
+        // r-q34-ddl-sweep/nn-*, r-q58-ready-gate/ddl-create-table-multi-notnull-lvprop-accdb:
+        // NOT NULL is admitted on LONG, TEXT, MEMO including multi-slot SingleRow LvProp compaction
+        // (not on PK/UNIQUE, unrecorded types, or an index + spilling LvProp in one commit).
         AssertNotModelled(db, "CREATE TABLE NnDbl (a DOUBLE NOT NULL)", "NotModelled.DdlColumnNotNull");
         AssertNotModelled(db, "CREATE TABLE NnPk (a LONG NOT NULL CONSTRAINT PK_NnPk PRIMARY KEY)", "NotModelled.DdlColumnNotNull");
-        AssertNotModelled(db, "CREATE TABLE NnSpill2 (aaaaaaaa LONG NOT NULL, b LONG NOT NULL)", "NotModelled.SchemaWriter");
-        AssertNotModelled(db, "CREATE TABLE NnThree (a LONG NOT NULL, b LONG NOT NULL, c LONG NOT NULL)", "NotModelled.SchemaWriter");
+        using (var dbNnSpill = new WritableSqlFixture(EmptyAccdbSha))
+        {
+            ActionOutcome nnSpill2 = ActionExecutor.Execute("CREATE TABLE NnSpill2 (aaaaaaaa LONG NOT NULL, b LONG NOT NULL)", dbNnSpill);
+            Assert.True(nnSpill2.Succeeded, nnSpill2.Failure?.ToString());
+        }
+        using (var dbNnThree = new WritableSqlFixture(EmptyAccdbSha))
+        {
+            ActionOutcome nnThree = ActionExecutor.Execute("CREATE TABLE NnThree (a LONG NOT NULL, b LONG NOT NULL, c LONG NOT NULL)", dbNnThree);
+            Assert.True(nnThree.Succeeded, nnThree.Failure?.ToString());
+        }
         AssertNotModelled(db, "CREATE TABLE NnPkSpill (ID LONG CONSTRAINT PK_NnS PRIMARY KEY, SSSSSSSS TEXT(50) NOT NULL)", "NotModelled.SchemaWriter");
 
         // r-q28-schema-write-open/pair-sql-fe-FE, pair-sql-nfc-nfd: non-ASCII case and NFC/NFD collide under General (3380).
@@ -758,7 +767,8 @@ public sealed class DdlTests
         AssertNotModelled(db, "ALTER TABLE T ADD COLUMN g1 LONG, COLUMN g2 LONG", "NotModelled.DdlAlterTable");
         AssertNotModelled(db, "CREATE INDEX IX_DI ON T (a) WITH DISALLOW NULL IGNORE NULL", "NotModelled.DdlIndexOptions");
         AssertNotModelled(db, "CREATE INDEX IX_PI ON T (a) WITH PRIMARY IGNORE NULL", "NotModelled.DdlIndexOptions");
-        AssertNotModelled(db, "CREATE INDEX IX_3 ON T (a, b, c)", "NotModelled.DdlIndexShape");
+        // evidence/r-q58-ready-gate/ddl-create-table-multi-notnull-lvprop-accdb records 3-Long-column CREATE INDEX; 4 columns stays refused.
+        AssertNotModelled(db, "CREATE INDEX IX_4 ON T (a, b, c, e)", "NotModelled.DdlIndexShape");
         // evidence/r-q44-ddl-alter-types/ixtype-double-empty-accdb-dao: Double index succeeds; unrecorded Single refuses.
         Assert.True(ActionExecutor.Execute("CREATE INDEX IX_D ON T (d)", db).Succeeded);
         AssertNotModelled(db, "CREATE INDEX IX_S ON T (s)", "NotModelled.DdlIndexKeyType");
