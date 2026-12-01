@@ -44,6 +44,9 @@ public readonly record struct MutationError(int Number, MutationErrorSource Sour
     /// <summary>3034, CommitTrans or Rollback with no level (r-txn-1/nest-resolve-without-level).</summary>
     public const int NoTransaction = 3034;
 
+    /// <summary>3047 "Record is too large." (evidence/r-q-fmt-sort/wide-accdb, calls 139, 155, 171).</summary>
+    public const int RecordTooLarge = 3047;
+
     /// <summary>3058, a Null in a primary key or an index that disallows Nulls (editmode-unusual-transitions: AddNew, Update on F).</summary>
     public const int NullInIndex = 3058;
 
@@ -63,6 +66,9 @@ public readonly record struct MutationError(int Number, MutationErrorSource Sour
 
     /// <summary>3163, a value longer than its field (qualified.md R-FMT-2 Text grammar, Binary and OLE).</summary>
     public const int FieldTooSmall = 3163;
+
+    /// <summary>3164 "Field cannot be updated." (evidence/r-q59-ready-gate/calc-field-expression-accdb, call 48; calc-recompute-accdb, call 96).</summary>
+    public const int ReadOnlyCalculatedField = 3164;
 
     /// <summary>3167 "Record is deleted." (CUR-POS / CUR-ID: reading or deleting a deleted row).</summary>
     public const int RecordDeleted = 3167;
@@ -114,6 +120,9 @@ public readonly record struct MutationError(int Number, MutationErrorSource Sour
     /// <summary>3802, a rule whose evaluation fails (r-expr-1/mut-validation-rules: "Error evaluating  CHECK constraint. ").</summary>
     public const int RuleEvaluation = 3802;
 
+    /// <summary>3883 "This calculated column contains an invalid expression." (evidence/r-q59-ready-gate/calc-field-expression-accdb, call 97; r-cplx-rebuild/calc-schema-change).</summary>
+    public const int InvalidCalculatedExpression = 3883;
+
     /// <summary>The SCODE of the error (0x800A0000 | number).</summary>
     public int Scode => unchecked((int)0x800A0000) | Number;
 
@@ -152,6 +161,9 @@ public readonly record struct MutationError(int Number, MutationErrorSource Sour
         DecimalScaleTruncation => "Scaling of decimal value resulted in data truncation.",
         DecimalPrecisionTooSmall => "The decimal field's precision is too small to accept the numeric you attempted to add.",
         RuleEvaluation => "Error evaluating  CHECK constraint. ",
+        RecordTooLarge => "Record is too large.",
+        ReadOnlyCalculatedField => "Field cannot be updated.",
+        InvalidCalculatedExpression => "This calculated column contains an invalid expression.",
         _ => $"ACE error {Number}",
     };
 

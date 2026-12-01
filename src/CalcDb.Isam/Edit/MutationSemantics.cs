@@ -41,6 +41,30 @@ public interface IFieldDefault : IDisposable
     bool Sample(out NativeVariant value, out string? failure);
 }
 
+/// <summary>Result of binding a calculated column's stored <c>Expression</c> against its table (r-q59, calc-dependency-accdb).</summary>
+public enum CalculatedBindStatus : byte
+{
+    None,
+    Admitted,
+    /// <summary>Disallowed at DDL admission time (ACE 3859).</summary>
+    Disallowed,
+    /// <summary>Stored expression is invalid/dangling against the current table columns (ACE 3883 on open/update).</summary>
+    InvalidExpression,
+    /// <summary>Expression shape or function CalcDb does not model yet.</summary>
+    NotModelled,
+}
+
+/// <summary>A compiled calculated-column expression (II-07 §14; r-q59, calc-recompute-accdb).</summary>
+public interface ICalculatedExpression : IDisposable
+{
+    /// <summary>
+    /// Evaluate against <paramref name="candidate"/>. The returned variant may borrow from the evaluator until its
+    /// next call. Returns false when ACE raises a runtime error (<paramref name="aceErrorNumber"/>) or meets an
+    /// unmodelled case (<paramref name="notModelled"/>).
+    /// </summary>
+    bool TryEvaluate(IRecordCursor candidate, out NativeVariant value, out int? aceErrorNumber, out string? notModelled);
+}
+
 /// <summary>
 /// Binds the stored property texts of a table into its rules and defaults (II-10 §21: the expression service's
 /// adapters). Implemented above the ISAM by the expression service; null with the reason when it does not admit a text.
@@ -52,6 +76,19 @@ public interface IMutationRuleBinder
     IMutationRule? BindFieldRule(TableDefinition table, ColumnDescriptor column, string text, out string? notAdmitted);
 
     IMutationRule? BindTableRule(TableDefinition table, string text, out string? notAdmitted);
+
+    ICalculatedExpression? BindCalculated(
+        TableDefinition table,
+        ColumnDescriptor column,
+        string expressionText,
+        bool admissionOnly,
+        out CalculatedBindStatus status,
+        out string? detail)
+    {
+        status = CalculatedBindStatus.NotModelled;
+        detail = "NotModelled.CalculatedColumnBinder: IMutationRuleBinder does not implement BindCalculated";
+        return null;
+    }
 }
 
 /// <summary>A rule with its stored text (kept unchanged, trailing NUL included, II-10 §21) and its ValidationText.</summary>
@@ -112,6 +149,15 @@ public sealed class ColumnSemantics
 
     public BoundRule? Rule { get; init; }
 
+    /// <summary>The stored <c>Expression</c> text of a calculated column, or null for an ordinary column.</summary>
+    public string? CalculatedExpressionText { get; init; }
+
+    public ICalculatedExpression? Calculated { get; init; }
+
+    public CalculatedBindStatus CalculatedStatus { get; init; }
+
+    public string? CalculatedStatusDetail { get; init; }
+
     /// <summary>"Table.Field", as 3314 and 3315 name it.</summary>
     public required string QualifiedName { get; init; }
 }
@@ -149,11 +195,15 @@ public sealed class MutationSemantics : IDisposable
         CheckConstraintsOrderDisagrees = checkConstraintsOrderDisagrees;
         Indexes = indexes;
         AutoNumber = Array.Find(columns, c => c.Column.IsAutoNumber)?.Column;
+        HasCalculatedColumns = Array.Exists(columns, c => c.CalculatedExpressionText is not null || c.Column.CalculatedResultType is not null);
     }
 
     public TableDefinition Table { get; }
 
     public string TableName { get; }
+
+    /// <summary>Whether any column in the table is a calculated column.</summary>
+    public bool HasCalculatedColumns { get; }
 
     /// <summary>One entry per column, in <see cref="TableDefinition.Columns"/> order (the declaration order the paired-failure rule uses).</summary>
     public IReadOnlyList<ColumnSemantics> Columns { get; }
@@ -213,6 +263,19 @@ public sealed class MutationSemantics : IDisposable
                 IMutationRule? bound = binder.BindFieldRule(table, column, ruleText, out string? notAdmitted);
                 rule = new BoundRule(ruleText, NonEmpty(Text(map, "ValidationText")), bound, notAdmitted);
             }
+            string? calcExprText = NonEmpty(Text(map, "Expression")?.TrimEnd('\0'));
+            ICalculatedExpression? calcExpr = null;
+            CalculatedBindStatus calcStatus = CalculatedBindStatus.None;
+            string? calcDetail = null;
+            if (calcExprText is not null)
+            {
+                calcExpr = binder.BindCalculated(table, column, calcExprText, admissionOnly: false, out calcStatus, out calcDetail);
+            }
+            else if (column.CalculatedResultType is not null)
+            {
+                calcStatus = CalculatedBindStatus.NotModelled;
+                calcDetail = $"NotModelled.CalculatedExpressionMissing: calculated column '{column.Name}' has no Expression property";
+            }
             columns[i] = new ColumnSemantics
             {
                 Column = column,
@@ -223,6 +286,10 @@ public sealed class MutationSemantics : IDisposable
                 Default = @default,
                 DefaultNotAdmitted = defaultNotAdmitted,
                 Rule = rule,
+                CalculatedExpressionText = calcExprText,
+                Calculated = calcExpr,
+                CalculatedStatus = calcStatus,
+                CalculatedStatusDetail = calcDetail,
             };
         }
         PropertyMap? own = properties?.ObjectMap;
@@ -474,6 +541,7 @@ public sealed class MutationSemantics : IDisposable
         {
             c.Default?.Dispose();
             c.Rule?.Rule?.Dispose();
+            c.Calculated?.Dispose();
         }
         TableRule?.Rule?.Dispose();
         foreach (BoundCheckConstraint c in CheckConstraints)

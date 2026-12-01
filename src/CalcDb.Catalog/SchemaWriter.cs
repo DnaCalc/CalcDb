@@ -70,7 +70,8 @@ public sealed record NewField(
     bool VariableLayout = false,
     string? ValidationRule = null,
     string? ValidationText = null,
-    bool AutoIncr = false);
+    bool AutoIncr = false,
+    string? Expression = null);
 
 /// <summary>
 /// An index of a table (II-11 §28 constraint or CREATE INDEX): its name, its fields in key order, its option flags
@@ -135,7 +136,8 @@ public sealed record CreateTableRequest(
     IReadOnlyList<NewIndex>? Indexes = null,
     NewForeignKey? ForeignKey = null,
     bool IsMakeTable = false,
-    NewCheckConstraint? CheckConstraint = null)
+    NewCheckConstraint? CheckConstraint = null,
+    IMutationRuleBinder? RuleBinder = null)
 {
     public IReadOnlyList<NewIndex> AllIndexes => Indexes ?? [];
 }
@@ -294,7 +296,7 @@ public enum FieldMetadataProperty : byte
 }
 
 /// <summary>A refusal of a schema request: the DAO error ACE gives (a number), or a change this slice does not write (<see cref="NotWritten"/>).</summary>
-public readonly record struct SchemaRefusal(int? Error, string? NotWritten);
+public readonly record struct SchemaRefusal(int? Error, string? NotWritten, string? Message = null);
 
 /// <summary>
 /// A schema request's outcome: refused before any change (or after a recorded rollback commit), or accepted by the
@@ -553,9 +555,12 @@ public sealed class SchemaWriter
     /// (<c>FCMinReadVer</c>, <c>FCMinWriteVer</c>, <c>FCMinDesignVer</c> with flag <c>0x00</c>, type Text <c>0x0A</c>;
     /// evidence/r-q44-ddl-alter-types/ext-*, evidence/r-q36-publication-bytes/create-nullfix-ext-accdb).
     /// </summary>
+    private const byte Ace2010VersionCode = 3;
     private const byte Ace2016VersionCode = 5;
     private const byte Ace2019VersionCode = 6;
+    private const byte CalculatedColumnExtendedFlags = 0xC0;
     private const uint DateTime2TypeInfo = 0x00000009u;
+    private const string CalculatedMinVersion = "14.0.0000.0000";
     private const string BigIntMinVersion = "16.0.7124.1000";
     private const string DateTime2MinVersion = "16.0.12600.10000";
     private static readonly string[] FeatureMinVersionNames = ["FCMinReadVer", "FCMinWriteVer", "FCMinDesignVer"];
@@ -694,14 +699,38 @@ public sealed class SchemaWriter
         int dateTime2Count = 0;
         bool sawDateTime2BeforeBigInt = false;
         bool hasDefault = false;
+        bool hasCalculated = false;
         List<NewField> requiredFields = [];
         for (int i = 0; i < request.Fields.Count; i++)
         {
             NewField f = request.Fields[i];
+            if (f.Expression is not null)
+            {
+                if (isJet4Mdb)
+                {
+                    return new SchemaRefusal(null, $"calculated column {f.Name} in a Jet 4 MDB is not supported");
+                }
+                if (request.Route != SchemaRoute.Dao || exclusiveSession)
+                {
+                    return new SchemaRefusal(null, $"calculated column {f.Name} on {request.Route} route{(exclusiveSession ? " (exclusive session)" : "")} is not recorded (recorded for shared ACCDB DAO TableDefs.Append in r-q59)");
+                }
+                if (f.Type is not (NewFieldType.YesNo or NewFieldType.Byte or NewFieldType.Short or NewFieldType.Long
+                    or NewFieldType.Currency or NewFieldType.Single or NewFieldType.Double or NewFieldType.DateTime
+                    or NewFieldType.Text or NewFieldType.Memo or NewFieldType.Decimal))
+                {
+                    return new SchemaRefusal(null, $"calculated column {f.Name} of type {f.Type} is not recorded");
+                }
+                if (f.Required || f.AllowZeroLength || f.DefaultValue is not null || f.ValidationRule is not null
+                    || f.ValidationText is not null || f.UnicodeCompression || f.AutoIncr || f.VariableLayout)
+                {
+                    return new SchemaRefusal(null, $"calculated column {f.Name} combining Expression with Required/AllowZeroLength/DefaultValue/ValidationRule/UnicodeCompression/AutoIncr/VariableLayout is not recorded");
+                }
+                hasCalculated = true;
+            }
             if (request.Route == SchemaRoute.Dao)
             {
                 if (f.Type == NewFieldType.Binary
-                    || (f.Type == NewFieldType.Decimal && (f.Precision != 38 || f.Scale != 0)))
+                    || (f.Type == NewFieldType.Decimal && f.Expression is null && (f.Precision != 38 || f.Scale != 0)))
                 {
                     return new SchemaRefusal(null, $"DAO-appended draft {f.Type} field {f.Name}: not recorded on draft TableDefs.Append (evidence/r-q46-dao-ddl-multi/cf-* records the 13 non-Decimal types, r-q47/bi-dao-createfield-addnew-accdb records draft BigInt, r-q49/dt2-dao-createfield-addnew-accdb records draft DateTime2, r-q53-conv-abspos-subq-loc/dao-draft-decimal-* records draft Decimal(38,0))");
                 }
@@ -835,11 +864,14 @@ public sealed class SchemaWriter
                 case NewFieldType.Decimal:
                     if (request.Route == SchemaRoute.Dao)
                     {
-                        if (f.Precision != 38 || f.Scale != 0 || f.VariableLayout)
+                        if (f.Expression is null && (f.Precision != 38 || f.Scale != 0 || f.VariableLayout))
                         {
                             return new SchemaRefusal(null, $"DAO draft Decimal field {f.Name}({f.Precision}, {f.Scale}): only fixed Decimal(38, 0) from CreateField(..., 20) is recorded (evidence/r-q53-conv-abspos-subq-loc/dao-draft-decimal-*)");
                         }
-                        fixedBytes += 17;
+                        if (f.Expression is null)
+                        {
+                            fixedBytes += 17;
+                        }
                         break;
                     }
                     if (request.Route != SchemaRoute.Ado && !(request.IsMakeTable && f.VariableLayout && request.Route == SchemaRoute.Sql))
@@ -894,14 +926,20 @@ public sealed class SchemaWriter
                     }
                     break;
                 case NewFieldType.Byte:
-                    fixedBytes += 1;
+                    if (f.Expression is null)
+                    {
+                        fixedBytes += 1;
+                    }
                     break;
                 case NewFieldType.Short:
-                    fixedBytes += 2;
+                    if (f.Expression is null)
+                    {
+                        fixedBytes += 2;
+                    }
                     break;
                 case NewFieldType.Long:
                 case NewFieldType.Single:
-                    if (!f.VariableLayout)
+                    if (f.Expression is null && !f.VariableLayout)
                     {
                         fixedBytes += 4;
                     }
@@ -909,7 +947,7 @@ public sealed class SchemaWriter
                 case NewFieldType.Currency:
                 case NewFieldType.Double:
                 case NewFieldType.DateTime:
-                    if (!f.VariableLayout)
+                    if (f.Expression is null && !f.VariableLayout)
                     {
                         fixedBytes += 8;
                     }
@@ -1028,6 +1066,10 @@ public sealed class SchemaWriter
                 if (!TryMatchFieldName(pkField, fieldNames, out int pkIdx, out string? pkUndecided) || pkIdx < 0)
                 {
                     return new SchemaRefusal(null, pkUndecided ?? $"index {pk.Name} names field {pkField}, which the table does not have once");
+                }
+                if (request.Fields[pkIdx].Expression is not null)
+                {
+                    return new SchemaRefusal(null, $"PRIMARY KEY index {pk.Name} on calculated column '{request.Fields[pkIdx].Name}' is not recorded");
                 }
                 if (request.Fields[pkIdx].Required && request.Route != SchemaRoute.Ado)
                 {
@@ -1264,6 +1306,18 @@ public sealed class SchemaWriter
                 }
             }
         }
+        TableDefSpec probeSpec = Spec(request, 0);
+        if (hasCalculated)
+        {
+            if (request.RuleBinder is not { } binder)
+            {
+                return new SchemaRefusal(null, "CREATE TABLE with calculated columns requires RuleBinder to validate expressions");
+            }
+            if (ValidateCalculatedFields(request, probeSpec, binder, out _) is { } calcRefusal)
+            {
+                return calcRefusal;
+            }
+        }
         if (request.Route == SchemaRoute.Dao)
         {
             List<DaoPropertyStep> daoSteps = BuildDaoPropertySteps(request.Fields);
@@ -1297,7 +1351,6 @@ public sealed class SchemaWriter
             // Jet 4 MDB refuses BIGINT and DATETIME2 with 3001 after stepping MSysObjects/MSysACEs UniqueEntryCount +1 and 0xE02 +2.
             return new SchemaRefusal(3001, null);
         }
-        TableDefSpec probeSpec = Spec(request, 0);
         for (int i = 0; i < request.AllIndexes.Count; i++)
         {
             probeSpec = WithIndex(probeSpec, request.AllIndexes[i], new RowLocator(0, (byte)(2 + i)), 0);
@@ -1320,6 +1373,76 @@ public sealed class SchemaWriter
         return null;
     }
 
+    private SchemaRefusal? ValidateCalculatedFields(
+        CreateTableRequest request,
+        TableDefSpec probeSpec,
+        IMutationRuleBinder binder,
+        out int badIndex)
+    {
+        badIndex = -1;
+        var cols = new ColumnDescriptor[probeSpec.Columns.Count];
+        for (int i = 0; i < cols.Length; i++)
+        {
+            ColumnSpec cs = probeSpec.Columns[i];
+            cols[i] = new ColumnDescriptor
+            {
+                Ordinal = i,
+                Name = cs.Name,
+                TypeCode = cs.TypeCode,
+                PhysicalNumber = cs.PhysicalNumber,
+                VariableIndex = cs.VariableIndex,
+                ColumnId = cs.ColumnId,
+                TypeInfo = cs.TypeInfo,
+                Flags = cs.Flags,
+                ExtendedFlags = cs.ExtendedFlags,
+                FixedOffset = cs.FixedOffset,
+                Length = cs.Length,
+                IsFixed = (cs.Flags & 0x01) != 0,
+                CalculatedResultType = request.Fields[i].Expression is not null ? cs.TypeCode : null,
+            };
+        }
+        var table = new TableDefinition
+        {
+            FirstPage = 0,
+            Segments = [],
+            RowCount = 0,
+            TableType = UserTableType,
+            MaxColumns = cols.Length,
+            VariableColumns = probeSpec.VariableColumns,
+            ColumnCount = cols.Length,
+            LogicalIndexCount = 0,
+            RealIndexCount = 0,
+            OwnedMap = default,
+            FreeMap = default,
+            Columns = cols,
+        };
+        for (int i = 0; i < request.Fields.Count; i++)
+        {
+            if (request.Fields[i].Expression is not { } expr)
+            {
+                continue;
+            }
+            using ICalculatedExpression? bound = binder.BindCalculated(
+                table,
+                cols[i],
+                expr,
+                admissionOnly: true,
+                out CalculatedBindStatus status,
+                out string? detail);
+            if (status == CalculatedBindStatus.Admitted)
+            {
+                continue;
+            }
+            badIndex = i;
+            if (status == CalculatedBindStatus.Disallowed)
+            {
+                return new SchemaRefusal(3859, null, detail ?? $"The expression {expr} cannot be used in a calculated column.");
+            }
+            return new SchemaRefusal(null, detail ?? $"calculated column '{cols[i].Name}' expression '{expr}' is not recorded");
+        }
+        return null;
+    }
+
     private readonly record struct DaoPropertyStep(string[] Names, PropertyMap[] Maps, string FieldName);
 
     private static StoredProperty[] DaoPropertiesFor(NewField f)
@@ -1330,6 +1453,19 @@ public sealed class SchemaWriter
             return [];
         }
         List<StoredProperty> props = [];
+        if (f.Expression is { } calcExpr)
+        {
+            // r-q59-ready-gate/calc-field-expression-accdb (pg1 page 44): Expression (0x01, Memo), ResultType (0x01, Byte),
+            // optional AllowZeroLength (0x01, Boolean False for Text/Memo), and Required (0x01, Boolean False).
+            props.Add(new StoredProperty("Expression", 0x01, NativeTypes.Memo, System.Text.Encoding.Unicode.GetBytes(calcExpr)));
+            props.Add(new StoredProperty("ResultType", 0x01, NativeTypes.Byte, [NativeTypeOf(f.Type)]));
+            if (f.Type is NewFieldType.Text or NewFieldType.Memo)
+            {
+                props.Add(DaoFieldAllowZeroLengthFalse);
+            }
+            props.Add(DaoFieldRequired);
+            return [.. props];
+        }
         if (f.Type is NewFieldType.Text or NewFieldType.Memo)
         {
             // evidence/r-q46-dao-ddl-multi/cf-text20-*, cf-text-default-accdb, cf-memo-*, cf-multi-mixed-*, cf-attached-scalar-*:
@@ -1362,10 +1498,15 @@ public sealed class SchemaWriter
         List<string> names = baseNames is null ? [] : [.. baseNames];
         List<PropertyMap> maps = baseMaps is null ? [] : [.. baseMaps];
         List<DaoPropertyStep> steps = [];
+        bool wroteCalcMinVersion = baseMaps?.Any(m =>
+            m.Kind == PropertySectionKind.ObjectValues
+            && m.MapName.Length == 0
+            && m.Properties.Any(p => string.Equals(p.Name, "FCMinReadVer", StringComparison.Ordinal))) ?? false;
         foreach (NewField f in fields)
         {
             if (f.Type is NewFieldType.BigInt or NewFieldType.DateTime2)
             {
+                wroteCalcMinVersion = true;
                 // evidence/r-q47-bigint-expr-edges/bi-dao-createfield-addnew-accdb,
                 // evidence/r-q49-dt2-draftprops/dt2-dao-createfield-addnew-accdb:
                 // Before the extended field's own Required=False commit, ACE writes FCMinReadVer, FCMinWriteVer,
@@ -1415,6 +1556,39 @@ public sealed class SchemaWriter
                 colProps.Add(prop);
                 maps[mapIdx] = new PropertyMap(PropertySectionKind.ColumnValues, f.Name, [.. colProps]);
                 steps.Add(new DaoPropertyStep([.. names], [.. maps], f.Name));
+            }
+            if (f.Expression is not null && !wroteCalcMinVersion)
+            {
+                // r-q59-ready-gate/calc-field-expression-accdb (pg1 page 44): FCMinReadVer, FCMinWriteVer, and
+                // FCMinDesignVer = "14.0.0000.0000" are written to ObjectValues("") immediately after the first
+                // calculated column's own properties.
+                wroteCalcMinVersion = true;
+                int objIdx = maps.FindIndex(m => m.Kind == PropertySectionKind.ObjectValues && m.MapName.Length == 0);
+                List<StoredProperty> objProps = objIdx >= 0 ? [.. maps[objIdx].Properties] : [];
+                if (objIdx < 0)
+                {
+                    objIdx = maps.Count;
+                    maps.Add(new PropertyMap(PropertySectionKind.ObjectValues, "", []));
+                }
+                foreach (string propName in FeatureMinVersionNames)
+                {
+                    if (!names.Contains(propName, StringComparer.Ordinal))
+                    {
+                        names.Add(propName);
+                    }
+                    StoredProperty prop = FeatureVersionProperty(propName, CalculatedMinVersion);
+                    int existing = objProps.FindIndex(p => string.Equals(p.Name, propName, StringComparison.Ordinal));
+                    if (existing >= 0)
+                    {
+                        objProps[existing] = prop;
+                    }
+                    else
+                    {
+                        objProps.Add(prop);
+                    }
+                    maps[objIdx] = new PropertyMap(PropertySectionKind.ObjectValues, "", [.. objProps]);
+                    steps.Add(new DaoPropertyStep([.. names], [.. maps], f.Name));
+                }
             }
         }
         return steps;
@@ -1793,6 +1967,14 @@ public sealed class SchemaWriter
                 }
                 return CreateTableDaoGuidAutoIncrRollback(workspace, request, dateCreateBits, dateUpdateBits, sessionReserved, refused);
             }
+            if (refused.Error == 3859 && request.Route == SchemaRoute.Dao)
+            {
+                if (acceptsError is not null && !acceptsError(3859))
+                {
+                    return new SchemaOutcome(refused, default, _pageCount, PublishedAny: false);
+                }
+                return CreateTableDaoCalculatedRollback(workspace, request, dateCreateBits, dateUpdateBits, sessionReserved, refused);
+            }
             if ((refused.Error == 3380 && request.Route is SchemaRoute.Sql or SchemaRoute.Ado)
                 || (refused.Error == 3191 && request.IsMakeTable && request.Route == SchemaRoute.Sql))
             {
@@ -2031,12 +2213,13 @@ public sealed class SchemaWriter
                 || f.ValidationRule is not null
                 || f.ValidationText is not null
                 || f.AllowZeroLength
+                || f.Expression is not null
                 || (f.Required && f.Type != NewFieldType.Decimal));
         bool allowedWithReserved =
             (request.Route is SchemaRoute.Sql or SchemaRoute.Ado && !request.IsMakeTable)
             || (hasDefault && preparedFk is null && !hasExtendedType)
             || (request.IsMakeTable && preparedFk is null && !request.Fields.Any(f => f.Required))
-            || (request.Route == SchemaRoute.Dao && !hasExtendedType && preparedFk is null && !request.Fields.Any(f => f.Required) && request.Fields.Any(f => f.Type == NewFieldType.Guid))
+            || (request.Route == SchemaRoute.Dao && !hasExtendedType && preparedFk is null && !request.Fields.Any(f => f.Required) && request.Fields.Any(f => f.Type == NewFieldType.Guid || f.Expression is not null))
             || deferCatalogCountsAfterQueryDef;
         if (sessionReserved.Count > 0 && !allowedWithReserved)
         {
@@ -2502,6 +2685,101 @@ public sealed class SchemaWriter
                 PublishedAny: true);
         }
         return new SchemaOutcome(refused, dropStep, extent, PublishedAny: true);
+    }
+
+    private SchemaOutcome CreateTableDaoCalculatedRollback(
+        TransactionCoordinator workspace,
+        CreateTableRequest request,
+        ulong dateCreateBits,
+        ulong dateUpdateBits,
+        IReadOnlyList<uint> sessionReserved,
+        SchemaRefusal refused)
+    {
+        if (workspace.Depth > 0 || request.RuleBinder is null)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, "DAO TableDefs.Append failing 3859 outside depth 0 is not recorded"), default, _pageCount);
+        }
+        ValidateCalculatedFields(request, Spec(request, 0), request.RuleBinder, out int badIdx);
+        if (badIdx <= 0)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, "DAO TableDefs.Append failing 3859 on field 0 has no kept-page rollback record"), default, _pageCount);
+        }
+        if (badIdx == 1
+            && request.Fields[0].Expression is null
+            && request.Fields[0].Type != NewFieldType.Memo
+            && request.Fields[0].Type != NewFieldType.Ole
+            && !request.Fields[0].Required
+            && !request.Fields[0].AllowZeroLength
+            && request.Fields[0].DefaultValue is null
+            && request.Fields[0].ValidationRule is null
+            && request.AllIndexes.Count == 0)
+        {
+            return CreateTableDaoGuidAutoIncrRollback(workspace, request, dateCreateBits, dateUpdateBits, sessionReserved, refused);
+        }
+        NewField[] prefix = [.. request.Fields.Take(badIdx)];
+        if (prefix.Any(f => f.Expression is not null || f.Type is NewFieldType.Memo or NewFieldType.Ole) || request.AllIndexes.Count > 0)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"DAO TableDefs.Append failing 3859 at field index {badIdx} with calculated/LVAL/indexed prefix is not recorded"), default, _pageCount);
+        }
+        CreateTableRequest prefixRequest = request with { Fields = prefix, RuleBinder = null };
+        List<DaoPropertyStep> prefixSteps = BuildDaoPropertySteps(prefixRequest.Fields);
+        byte[]? prefixLvProp = prefixSteps.Count > 0 ? PropertyBlob.Encode(prefixSteps[^1].Names, prefixSteps[^1].Maps) : null;
+        if (prefixLvProp is { Length: > LongValuePlan.InlinePayloadMax })
+        {
+            // Run multi-step prefix creation followed by drop when prefix LvProp spills to LVAL (e.g. calc-dependency-accdb).
+            SchemaOutcome created = CreateTable(workspace, prefixRequest, dateCreateBits, dateUpdateBits);
+            if (!created.Succeeded)
+            {
+                return created;
+            }
+            ulong extentAfterCreate = Math.Max(created.ExtentPages, _cache.KnownExtentPages);
+            CatalogSnapshot? freshCatalog = CatalogBootstrap.Open(_cache, _d, extentAfterCreate, out CatalogFailure? catFail, readProperties: false);
+            if (freshCatalog is null)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"DAO TableDefs.Append failing 3859 rollback could not reopen catalog: {catFail?.Detail}"), created.Accepted, extentAfterCreate, PublishedAny: true);
+            }
+            SchemaOutcome dropped = new SchemaWriter(_cache, _d, freshCatalog, extentAfterCreate, _sortOrder, _overlay)
+                .DropTable(workspace, new DropTableRequest(request.Name, SchemaRoute.Dao));
+            return dropped.Succeeded
+                ? new SchemaOutcome(refused, dropped.Accepted, dropped.ExtentPages, PublishedAny: true)
+                : dropped;
+        }
+        bool reserveExtent = !workspace.HasGlobalMapAllocationOrReservation(_cache) && sessionReserved.Count == 0;
+        uint tdefPage = 0;
+        uint mapPage = 0;
+        RowId objectRow = default;
+        List<RowId> aceRows = [];
+        ulong extent = _pageCount;
+        AcceptOutcome createStep = workspace.AcceptSchemaChange(
+            _cache,
+            ObjectSemantics,
+            p => CompileCreateTable(
+                p,
+                prefixRequest,
+                preparedFk: null,
+                dateCreateBits,
+                dateUpdateBits,
+                prefixLvProp,
+                firstDaoStep: null,
+                out tdefPage,
+                out mapPage,
+                out objectRow,
+                out aceRows,
+                out extent,
+                sessionReserved: sessionReserved,
+                useSessionExtentReservation: reserveExtent));
+        if (!Published(createStep))
+        {
+            return new SchemaOutcome(null, createStep, _pageCount);
+        }
+        ulong published = extent;
+        AcceptOutcome dropStep = workspace.AcceptSchemaChange(
+            _cache,
+            ObjectSemantics,
+            p => CompileDropCreatedTable(p, tdefPage, mapPage, objectRow, aceRows, published));
+        return Published(dropStep)
+            ? new SchemaOutcome(refused, dropStep, extent, PublishedAny: true)
+            : new SchemaOutcome(null, dropStep, Math.Max(published, _cache.KnownExtentPages), PublishedAny: true);
     }
 
     /// <summary>
@@ -4732,9 +5010,16 @@ public sealed class SchemaWriter
         }
         bool hasColumnValuesForDropped = oldPlan is not null
             && baseMaps.Any(m => m.Kind == PropertySectionKind.ColumnValues && string.Equals(m.MapName, col.Name, StringComparison.OrdinalIgnoreCase));
+        bool hasOnlyAllowedObjectValues = oldPlan is null || baseMaps
+            .Where(m => m.Kind != PropertySectionKind.ColumnValues)
+            .All(m => m.Kind == PropertySectionKind.ObjectValues
+                && m.MapName.Length == 0
+                && m.Properties.All(p => FeatureMinVersionNames.Contains(p.Name, StringComparer.Ordinal)));
+        bool tableHasCalculated = table.Columns.Any(c => ScalarCodecs.IsCalculated(c, _d.Payload));
+        bool allowSqlCalculatedLvPropUpdate = !isDao && hasColumnValuesForDropped && hasOnlyAllowedObjectValues && tableHasCalculated && !ScalarCodecs.IsCalculated(col, _d.Payload);
         if (oldPlan is not null
-            && (baseMaps.Any(m => m.Kind != PropertySectionKind.ColumnValues)
-                || (!isDao && hasColumnValuesForDropped)))
+            && (!hasOnlyAllowedObjectValues
+                || (!isDao && hasColumnValuesForDropped && !allowSqlCalculatedLvPropUpdate)))
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE DROP COLUMN '{col.Name}' on '{entry.Name}' when MSysObjects.LvProp holds non-ColumnValues sections or a ColumnValues section for '{col.Name}' is not recorded"), default, _pageCount, PublishedAny: flushedPriorDeferred);
         }
@@ -4807,10 +5092,42 @@ public sealed class SchemaWriter
             return new SchemaOutcome(null, new AcceptOutcome(true, null, MutationOpen.None, null), _pageCount, PublishedAny: flushedPriorDeferred);
         }
 
+        (uint OldPage, byte OldSlot, byte NewSlot, byte[] FilteredBlob, byte[] NewLvPropField)? sqlLvPropUpdate = null;
+        if (allowSqlCalculatedLvPropUpdate)
+        {
+            PropertyMap[] filteredMaps = [.. baseMaps.Where(m => !(m.Kind == PropertySectionKind.ColumnValues && string.Equals(m.MapName, col.Name, StringComparison.OrdinalIgnoreCase)))];
+            if (filteredMaps.Length == 0 || oldPlan!.Form != LongValueForm.SingleRow)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE DROP COLUMN '{col.Name}' whose MSysObjects.LvProp leaves {filteredMaps.Length} section(s) from {oldPlan?.Form} is not recorded"), default, _pageCount, PublishedAny: flushedPriorDeferred);
+            }
+            byte[] filteredBlob = PropertyBlob.Encode(lvNames, filteredMaps);
+            if (filteredBlob.Length <= LongValuePlan.InlinePayloadMax || filteredBlob.Length > LongValuePlan.SingleRowPayloadMax)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE DROP COLUMN '{col.Name}' whose MSysObjects.LvProp blob becomes {filteredBlob.Length} bytes is not recorded"), default, _pageCount, PublishedAny: flushedPriorDeferred);
+            }
+            uint oldPage = oldPlan.First.Page;
+            byte oldSlot = oldPlan.First.Row;
+            byte[]? oldLvalPage = PinCopy(oldPage);
+            if (oldLvalPage is null)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"MSysObjects.LvProp LVAL page {oldPage} could not be pinned"), default, _pageCount, PublishedAny: flushedPriorDeferred);
+            }
+            int freeBytes = (int)_d.DataPage.FreeCount.Read(oldLvalPage);
+            int rowCount = (int)_d.DataPage.RowCount.Read(oldLvalPage);
+            int needed = filteredBlob.Length + _d.DataPage.SlotEntryBytes;
+            if (freeBytes < needed || rowCount >= _d.DataPage.WriterSlotLimit)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"MSysObjects.LvProp LVAL page {oldPage} lacks room ({freeBytes} B free, {needed} B needed) for ALTER TABLE DROP COLUMN"), default, _pageCount, PublishedAny: flushedPriorDeferred);
+            }
+            byte newSlot = (byte)rowCount;
+            byte[] newLvPropField = LongValuePlan.EncodeReference(LongValueForm.SingleRow, (uint)filteredBlob.Length, new RowLocator(oldPage, newSlot), 0);
+            sqlLvPropUpdate = (oldPage, oldSlot, newSlot, filteredBlob, newLvPropField);
+        }
+
         AcceptOutcome accepted = workspace.AcceptSchemaChange(
             _cache,
             ObjectSemantics,
-            p => CompileAlterDropColumn(p, entry, table, newTdefBytes, lvalMapsToDelete, dateUpdateBits));
+            p => CompileAlterDropColumn(p, entry, table, newTdefBytes, lvalMapsToDelete, dateUpdateBits, sqlLvPropUpdate));
         return new SchemaOutcome(null, accepted, _pageCount, PublishedAny: Published(accepted) || flushedPriorDeferred);
     }
 
@@ -4901,7 +5218,8 @@ public sealed class SchemaWriter
         TableDefinition table,
         byte[] newTdefBytes,
         (uint MapPage, byte OwnedSlot, byte FreeSlot)? memoMapsToDelete,
-        ulong dateUpdateBits)
+        ulong dateUpdateBits,
+        (uint OldPage, byte OldSlot, byte NewSlot, byte[] FilteredBlob, byte[] NewLvPropField)? lvPropUpdate = null)
     {
         var work = new Work(p);
         if (memoMapsToDelete is { } mm)
@@ -4915,6 +5233,24 @@ public sealed class SchemaWriter
         if (!work.Apply(new PageEdit(table.FirstPage, new WholePage(newTdefBytes), PageRole.Catalog)))
         {
             return work.NotWritten();
+        }
+        if (lvPropUpdate is { } lv)
+        {
+            if (!work.Apply(new PageEdit(lv.OldPage, new LvalAppendDelta(lv.FilteredBlob, lv.NewSlot, _d), PageRole.Data))
+                || !work.Apply(new PageEdit(lv.OldPage, new LvalDeleteDelta(lv.OldSlot, _d), PageRole.Data)))
+            {
+                return work.NotWritten();
+            }
+            if (!TryBuildObjectRowUpdateEdit(entry, lv.NewLvPropField, newFlags: null, dateUpdateBits, pageBytesOverride: default, out PageEdit objEdit, out string? objFailure))
+            {
+                work.Fail(objFailure!);
+                return work.NotWritten();
+            }
+            if (!work.Apply(objEdit))
+            {
+                return work.NotWritten();
+            }
+            return work.Change(_cache);
         }
         if (!work.SetDateUpdate(this, entry, dateUpdateBits))
         {
@@ -9478,12 +9814,16 @@ public sealed class SchemaWriter
             }
             bool daoHasBigInt = request.Fields.Any(f => f.Type == NewFieldType.BigInt);
             bool daoHasDateTime2 = request.Fields.Any(f => f.Type == NewFieldType.DateTime2);
-            if (daoHasBigInt || daoHasDateTime2)
+            bool daoHasCalculated = request.Fields.Any(f => f.Expression is not null);
+            if (daoHasBigInt || daoHasDateTime2 || daoHasCalculated)
             {
+                // evidence/r-q59-ready-gate/calc-field-expression-accdb (pg1 p0+20 -> 0x03),
                 // evidence/r-q47-bigint-expr-edges/bi-dao-createfield-addnew-accdb (p0+20 -> 0x05),
                 // evidence/r-q49-dt2-draftprops/dt2-dao-createfield-addnew-accdb (p0+20 -> 0x06):
                 // upgrade page 0 offset 20 in Commit 1 alongside TDEF + MSysObjects + MSysACEs.
-                byte requiredVersion = daoHasDateTime2 ? Ace2019VersionCode : Ace2016VersionCode;
+                byte requiredVersion = daoHasDateTime2 ? Ace2019VersionCode
+                    : daoHasBigInt ? Ace2016VersionCode
+                    : Ace2010VersionCode;
                 byte currentVersion = (byte)_d.Header.Version.Read(page0);
                 if (currentVersion < requiredVersion)
                 {
@@ -13473,6 +13813,27 @@ public sealed class SchemaWriter
                 ? (f.Type == NewFieldType.Text ? sortInfo : 0u)
                 : sortInfo;
             ushort colId = request.IsMakeTable ? (ushort)(i + 1) : (ushort)i;
+            if (f.Expression is not null)
+            {
+                // r-q59-ready-gate/calc-field-expression-accdb (pg1 page 42): calculated columns always use
+                // Flags=0x02 (variable), ExtendedFlags=0xC0, TypeInfo=0, and Length=509 (Text), 0 (Memo), or 39 (fixed/Decimal).
+                byte calcTypeCode = NativeTypeOf(f.Type);
+                ushort calcLength = f.Type switch
+                {
+                    NewFieldType.Text => 509,
+                    NewFieldType.Memo => 0,
+                    _ => 39,
+                };
+                columns.Add(new ColumnSpec(f.Name, calcTypeCode, (ushort)i, variables, colId, 0u, VariableColumnFlags, CalculatedColumnExtendedFlags, 0, calcLength));
+                variables++;
+                if (f.Type == NewFieldType.Memo)
+                {
+                    byte ownedRow = (byte)(2 + request.AllIndexes.Count + (lvalMaps.Count * 2));
+                    byte freeRow = (byte)(ownedRow + 1);
+                    lvalMaps.Add(new LvalColumnMapSpec((ushort)i, new RowLocator(mapPage, ownedRow), new RowLocator(mapPage, freeRow)));
+                }
+                continue;
+            }
             switch (f.Type)
             {
                 case NewFieldType.YesNo:

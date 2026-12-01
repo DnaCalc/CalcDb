@@ -187,6 +187,7 @@ public sealed class EditFrame : IDisposable
     private readonly CandidateRow _candidate;
     private RowId? _original;
     private NativeValue[]? _originals;
+    private NativeValue[]? _computedCalculated;
     private LockResource? _editLock;
     private bool _conflictReported;
     private GeneratedTicket? _ticket;
@@ -565,6 +566,12 @@ public sealed class EditFrame : IDisposable
         {
             return EditOutcome.Fail(MutationError.NoEdit, MutationErrorSource.Field);
         }
+        if (column.CalculatedResultType is not null
+            || _table.Semantics.Columns[column.Ordinal].CalculatedStatus != CalculatedBindStatus.None
+            || (column.ExtendedFlags & 0xC0) != 0)
+        {
+            return EditOutcome.Fail(MutationError.ReadOnlyCalculatedField, MutationErrorSource.Field);
+        }
         if (column.IsAutoNumber && Mode == EditMode.Edit)
         {
             return EditOutcome.NotModelled(MutationOpen.ConversionNotRecorded, "a put into an AutoNumber field during Edit is not recorded");
@@ -675,6 +682,73 @@ public sealed class EditFrame : IDisposable
             }
         }
 
+        if (s.HasCalculatedColumns)
+        {
+            if (ComputeCalculatedColumns(s, out NativeValue[]? calculated) is { } calcFailure)
+            {
+                return calcFailure;
+            }
+            _computedCalculated = calculated;
+        }
+        try
+        {
+            return UpdateCoreWithCalculated(s);
+        }
+        finally
+        {
+            _computedCalculated = null;
+        }
+    }
+
+    private UpdateOutcome? ComputeCalculatedColumns(MutationSemantics s, out NativeValue[]? calculated)
+    {
+        calculated = new NativeValue[_cells.Length];
+        for (int i = 0; i < s.Columns.Count; i++)
+        {
+            ColumnSemantics cs = s.Columns[i];
+            if (cs.CalculatedExpressionText is null && cs.Column.CalculatedResultType is null)
+            {
+                continue;
+            }
+            if (cs.CalculatedStatus == CalculatedBindStatus.InvalidExpression)
+            {
+                calculated = null;
+                return Fail(MutationError.InvalidCalculatedExpression);
+            }
+            if (cs.CalculatedStatus != CalculatedBindStatus.Admitted || cs.Calculated is null)
+            {
+                calculated = null;
+                return new UpdateOutcome(null, MutationOpen.ColumnType, cs.CalculatedStatusDetail ?? $"calculated column '{cs.Column.Name}' cannot be evaluated");
+            }
+            if (cs.Column.CalculatedResultType is not byte resultType)
+            {
+                calculated = null;
+                return new UpdateOutcome(null, MutationOpen.ColumnType, $"NotModelled.CalculatedResultType: calculated column '{cs.Column.Name}' has no bound ResultType");
+            }
+            if (!cs.Calculated.TryEvaluate(_candidate, out NativeVariant evalValue, out int? aceError, out string? notModelled))
+            {
+                calculated = null;
+                return new UpdateOutcome(
+                    null,
+                    MutationOpen.ColumnType,
+                    notModelled ?? $"NotModelled.CalculatedEvaluationError: calculated column '{cs.Column.Name}' failed with ACE runtime error {aceError}");
+            }
+            ConversionResult converted = AssignmentConversion.ConvertCalculated(evalValue, resultType, _table.Lcid);
+            if (!converted.Succeeded)
+            {
+                calculated = null;
+                return new UpdateOutcome(
+                    null,
+                    MutationOpen.ColumnType,
+                    $"NotModelled.CalculatedEvaluationError: converting {evalValue.Type} to ResultType {resultType} for '{cs.Column.Name}'");
+            }
+            calculated[i] = converted.Value;
+        }
+        return null;
+    }
+
+    private UpdateOutcome UpdateCoreWithCalculated(MutationSemantics s)
+    {
         // The checks of the candidate row (II-10 §21 F-91 "Scheduled field and row checks"), each class reporting its
         // first failure in declaration order. ACE's order is qualified along Required (3314), field rule
         // (3316/3317, 3802), unique index (3022) (CUR-EDIT, edit-validation-order), and on a parent-key UPDATE whose
@@ -1379,6 +1453,10 @@ public sealed class EditFrame : IDisposable
             // A change the writer cannot compile is refused by name and withdrawn (task sjws): nothing joins the change
             // set, EditMode and the buffer stay, and the ticket stays with the buffer, as after any failed Update.
             UnlockFootprint(footprint, held);
+            if (physical.Error is { } compileError)
+            {
+                return new UpdateOutcome(compileError with { Source = ConflictSource });
+            }
             return new UpdateOutcome(null, MutationOpen.Publication, physical.NotWritten);
         }
         if (allowDownwardReseedStmtLevel
@@ -2102,6 +2180,12 @@ public sealed class EditFrame : IDisposable
 
     private NativeValue CandidateValue(int ordinal)
     {
+        if (_computedCalculated is { } calc
+            && (_table.Semantics.Columns[ordinal].CalculatedExpressionText is not null
+                || _table.Semantics.Columns[ordinal].Column.CalculatedResultType is not null))
+        {
+            return calc[ordinal];
+        }
         NativeValue value = _cells[ordinal].State == CellState.Unset ? NativeValue.Null : _cells[ordinal].Value;
         // R-FMT-2 Ordinary Boolean (evidence/r-fmt-2-pres-1/bool-ladder, evidence/r-expr-locale/invoke-1031,
         // evidence/r-ado-1b/edit-update-args): an ordinary Yes/No column cannot store Null; an unset or Null
@@ -2130,7 +2214,7 @@ public sealed class EditFrame : IDisposable
     }
 
     /// <summary>Stage indexes: Required, zero-length, field rule, table rule, SQL CHECK constraint, Null in index, unique, relationship.</summary>
-    private const int RequiredStage = 0, ZeroLengthStage = 1, FieldRuleStage = 2, CheckStage = 4, UniqueStage = 6, RelationshipStage = 7;
+    private const int RequiredStage = 0, ZeroLengthStage = 1, FieldRuleStage = 2, CheckStage = 4, NullInIndexStage = 5, UniqueStage = 6, RelationshipStage = 7;
 
     /// <summary>The outcome the stages decide (see <see cref="Update"/>), or null when every check passed.</summary>
     private static UpdateOutcome? Decide(ReadOnlySpan<UpdateOutcome> stages, bool parentKeyPkCollision, bool sameZeroLengthAndFieldRuleColumn, out int winningStage)
@@ -2165,6 +2249,17 @@ public sealed class EditFrame : IDisposable
         {
             winningStage = RelationshipStage;
             return stages[RelationshipStage];
+        }
+        // evidence/r-def-cursor-dao/prov-inconsistent-referential-integrity (call 29):
+        // inserting Null into a nullable FK column that also has an IgnoreNulls = False (Disallow Null) index
+        // while Null has no matching parent fails with 3058 (Null in index) rather than 3201 (RelatedRecordRequired).
+        if (failing == 2
+            && first == NullInIndexStage
+            && stages[NullInIndexStage].Error?.Number == MutationError.NullInIndex
+            && stages[RelationshipStage].Error?.Number == MutationError.RelatedRecordRequired)
+        {
+            winningStage = NullInIndexStage;
+            return stages[NullInIndexStage];
         }
         // evidence/r-q42-field-rule-and/azl-explicit-false-accdb and azl-explicit-false-mdb (rows 23, 34, 52):
         // explicit AllowZeroLength = False (3315) beats Field.ValidationRule with ValidationText (3316) when '' on the

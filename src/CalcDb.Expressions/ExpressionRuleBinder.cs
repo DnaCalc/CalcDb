@@ -126,6 +126,52 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
         return bound is null ? null : new Rule(bound);
     }
 
+    public ICalculatedExpression? BindCalculated(
+        TableDefinition table,
+        ColumnDescriptor column,
+        string expressionText,
+        bool admissionOnly,
+        out CalculatedBindStatus status,
+        out string? detail)
+    {
+        string source = expressionText.TrimEnd('\0').Trim();
+        if (source.Length == 0)
+        {
+            status = admissionOnly ? CalculatedBindStatus.Disallowed : CalculatedBindStatus.InvalidExpression;
+            detail = $"The expression {expressionText} cannot be used in a calculated column.";
+            return null;
+        }
+        var schema = new CalculatedColumnSchema(table, column, admissionOnly);
+        BoundExpression? bound = BoundExpression.CompileCalculated(source, schema, _rule, out ExpressionFailure? failure);
+        if (bound is null)
+        {
+            if (failure is { IsNotModelled: true })
+            {
+                status = CalculatedBindStatus.NotModelled;
+                detail = failure.ToString();
+            }
+            else if (failure is { Number: 3883 })
+            {
+                status = CalculatedBindStatus.InvalidExpression;
+                detail = failure.Message;
+            }
+            else if (failure is { Number: 3859 } || admissionOnly)
+            {
+                status = CalculatedBindStatus.Disallowed;
+                detail = failure?.Message ?? $"The expression {source} cannot be used in a calculated column.";
+            }
+            else
+            {
+                status = CalculatedBindStatus.InvalidExpression;
+                detail = failure?.Message ?? "This calculated column contains an invalid expression.";
+            }
+            return null;
+        }
+        status = CalculatedBindStatus.Admitted;
+        detail = null;
+        return new CalculatedExpression(bound);
+    }
+
     /// <summary>A scope with no names: a default reads no field.</summary>
     private sealed class NoFields : ExpressionSchema
     {
@@ -134,6 +180,72 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
             failure = ExpressionFailure.Open(ExpressionPhase.Bind, "NotModelled.DefaultName", $"a default naming '{name}'");
             return null;
         }
+    }
+
+    /// <summary>
+    /// Table-column scope for calculated columns (r-q59, calc-dependency-accdb): admits non-calculated columns of the
+    /// same table by unqualified name; refuses self-references, other calculated columns, table-qualified names, and
+    /// unresolved names with 3859 at admission time or 3883 when loading an already-stored table.
+    /// </summary>
+    private sealed class CalculatedColumnSchema(TableDefinition table, ColumnDescriptor target, bool admissionOnly)
+        : ExpressionSchema(table)
+    {
+        public override ColumnBinding? Resolve(string name, out ExpressionFailure? failure)
+        {
+            if (name.Contains('.', StringComparison.Ordinal) || Find(name) is not { } col)
+            {
+                failure = admissionOnly
+                    ? ExpressionFailure.Ace(ExpressionPhase.Bind, 3859, $"Column '{name}' cannot be referenced in a calculated column.")
+                    : ExpressionFailure.Ace(ExpressionPhase.Bind, 3883, "This calculated column contains an invalid expression.");
+                return null;
+            }
+            bool isTarget = col.Ordinal == target.Ordinal || string.Equals(col.Name, target.Name, StringComparison.OrdinalIgnoreCase);
+            bool isCalculated = col.CalculatedResultType is not null
+                || (col.ExtendedFlags & 0xC0) != 0;
+            if (isTarget || isCalculated)
+            {
+                failure = ExpressionFailure.Ace(ExpressionPhase.Bind, 3859, $"Calculated column '{col.Name}' cannot be referenced in a calculated column.");
+                return null;
+            }
+            failure = null;
+            return new ColumnBinding(0, col);
+        }
+    }
+
+    private sealed class CalculatedExpression(BoundExpression bound) : ICalculatedExpression
+    {
+        private readonly CandidateSource _row = new();
+
+        public bool TryEvaluate(IRecordCursor candidate, out NativeVariant value, out int? aceErrorNumber, out string? notModelled)
+        {
+            _row.Cursor = candidate;
+            if (!bound.Evaluate(_row))
+            {
+                value = default;
+                if (bound.LastFailure is { IsNotModelled: true } open)
+                {
+                    aceErrorNumber = null;
+                    notModelled = open.ToString();
+                }
+                else if (bound.LastFailure is { Number: { } number })
+                {
+                    aceErrorNumber = number;
+                    notModelled = $"NotModelled.CalculatedEvaluationError: {bound.LastFailure.Message} (ACE {number})";
+                }
+                else
+                {
+                    aceErrorNumber = null;
+                    notModelled = "NotModelled.CalculatedEvaluationError: calculated expression evaluation failed";
+                }
+                return false;
+            }
+            value = bound.Value;
+            aceErrorNumber = null;
+            notModelled = null;
+            return true;
+        }
+
+        public void Dispose() => bound.Dispose();
     }
 
     private sealed class Default(BoundExpression bound) : IFieldDefault

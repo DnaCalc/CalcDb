@@ -205,4 +205,31 @@ public sealed class PrivateCodecTests
         Assert.False(ScalarCodecs.TryUnwrapCalculated(new byte[10], P, out _, out _));
         Assert.False(ScalarCodecs.TryDecodeCalculatedNumeric(inner.AsSpan(0, 10), P, out _, out _));
     }
+
+    [Fact]
+    public void Calculated_wrapper_and_numeric_encode_match_ACE_bytes_from_r_q59()
+    {
+        // evidence/r-q59-ready-gate/calc-field-expression-accdb pg3 page 45: C="x-6" (FF FE 78 2D 36), D=6000, E=600000000000000.
+        byte[] wrappedText = ScalarCodecs.WrapCalculated(Convert.FromHexString("FFFE782D36"), P);
+        Assert.Equal(Convert.FromHexString("00000000000000000000000000000000" + "05000000" + "FFFE782D36" + "000000"), wrappedText);
+        Assert.True(ScalarCodecs.TryUnwrapCalculated(wrappedText, P, out Range textRange, out _));
+        Assert.Equal("FFFE782D36", Convert.ToHexString(wrappedText[textRange]));
+
+        byte[] innerE = ScalarCodecs.EncodeCalculatedNumeric(new NativeDecimal(false, 600_000_000_000_000, 0), P);
+        Assert.Equal("0E000000000000000080DD62B2210200", Convert.ToHexString(innerE));
+        byte[] wrappedE = ScalarCodecs.WrapCalculated(innerE, P);
+        Assert.Equal(39, wrappedE.Length);
+        Assert.True(ScalarCodecs.TryDecodeCalculatedNumeric(innerE, P, out NativeDecimal decE, out _));
+        Assert.Equal(new NativeDecimal(false, 600_000_000_000_000, 0), decE);
+
+        // II-04 §5.6 book example round-trip: -123.45.
+        byte[] innerBook = ScalarCodecs.EncodeCalculatedNumeric(new NativeDecimal(true, 12345, 2), P);
+        Assert.Equal("0E00" + "02" + "80" + "00000000" + "3930000000000000", Convert.ToHexString(innerBook));
+
+        // Null / empty fixed wrapper (N=0 -> 23 bytes).
+        byte[] empty = ScalarCodecs.WrapCalculated([], P);
+        Assert.Equal(23, empty.Length);
+        Assert.True(ScalarCodecs.TryUnwrapCalculated(empty, P, out Range emptyRange, out _));
+        Assert.Empty(empty[emptyRange].ToArray());
+    }
 }

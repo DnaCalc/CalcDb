@@ -18,7 +18,7 @@ namespace CalcDb.Isam.Tests.Catalog;
 /// at ACE's length. The clock is the one input: the dates are read from ACE's own new MSysObjects row (they differ in
 /// every run, create-one-long a1 against a2), as the new-database tests take the creation DATE.
 /// </summary>
-public sealed class SchemaWriterTests
+public sealed partial class SchemaWriterTests
 {
     private const string EmptyAccdb = "ea467b4c6d6472bc6819b0ddbe535612db76cc9d6bf2bf581d08f149c3765df8";
     private const string EmptyMdb = "99da59149c57559b5658a9a08625236a936808d2be0ead100da977bd3716bdb4";

@@ -258,6 +258,90 @@ public static class FieldEncoder
                 return false;
         }
     }
+
+    /// <summary>
+    /// Encode a calculated column's in-row payload for <see cref="ColumnDescriptor.CalculatedResultType"/>, wrapped with
+    /// ACE's 23-byte calculated envelope (<see cref="ScalarCodecs.WrapCalculated"/>; II-04 §5.6, <c>r-q59</c> pg3).
+    /// Null fixed/scalar values encode as the 23-byte empty wrapper, while Null Text/Memo uses <see cref="EncodedField.Null"/>.
+    /// Calculated Memo columns use <see cref="CalcDb.Isam.Transactions.SameWidthWriter"/> long-value placement when non-Null.
+    /// </summary>
+    public static bool TryEncodeCalculated(in NativeValue value, ColumnDescriptor column, FormatDescriptor d, out EncodedField encoded, out string? failure)
+    {
+        encoded = default;
+        failure = null;
+        if (!ScalarCodecs.IsCalculated(column, d.Payload))
+        {
+            failure = $"field {column.Name} is not a calculated column";
+            return false;
+        }
+        if (column.CalculatedResultType is not byte type)
+        {
+            failure = "NotModelled.CalculatedResultType: the calculated column's ResultType property is not bound";
+            return false;
+        }
+        if (type == NativeTypes.Memo && value.Kind != NativeKind.Null)
+        {
+            failure = "calculated Memo long values must be encoded via long-value placement";
+            return false;
+        }
+        if (value.Kind == NativeKind.Null)
+        {
+            encoded = type is NativeTypes.Text or NativeTypes.Memo or NativeTypes.Ole or NativeTypes.Binary
+                ? EncodedField.Null
+                : EncodedField.OfBytes(ScalarCodecs.WrapCalculated([], d.Payload));
+            return true;
+        }
+        byte[]? inner;
+        switch (type, value.Kind)
+        {
+            case (NativeTypes.Boolean, NativeKind.Boolean):
+                inner = [value.Boolean ? (byte)0xFF : (byte)0x00];
+                break;
+            case (NativeTypes.Byte, NativeKind.Byte):
+                inner = [(byte)value.Integer];
+                break;
+            case (NativeTypes.Integer, NativeKind.Integer):
+                inner = new byte[2];
+                BinaryPrimitives.WriteInt16LittleEndian(inner, (short)value.Integer);
+                break;
+            case (NativeTypes.Long, NativeKind.Long):
+                inner = new byte[4];
+                BinaryPrimitives.WriteInt32LittleEndian(inner, (int)value.Integer);
+                break;
+            case (NativeTypes.Currency, NativeKind.Currency):
+                inner = new byte[8];
+                BinaryPrimitives.WriteInt64LittleEndian(inner, value.Integer);
+                break;
+            case (NativeTypes.Single, NativeKind.Single):
+                inner = new byte[4];
+                BinaryPrimitives.WriteUInt32LittleEndian(inner, (uint)value.Bits);
+                break;
+            case (NativeTypes.Double, NativeKind.Double) or (NativeTypes.DateTime, NativeKind.DateTime):
+                inner = new byte[8];
+                BinaryPrimitives.WriteUInt64LittleEndian(inner, value.Bits);
+                break;
+            case (NativeTypes.Numeric, NativeKind.Decimal):
+                inner = ScalarCodecs.EncodeCalculatedNumeric(value.Decimal, d.Payload);
+                break;
+            case (NativeTypes.Text, NativeKind.Text):
+                string text = value.Text ?? "";
+                if (text.Length > 243)
+                {
+                    failure = $"NotModelled.CalculatedTextLength: {text.Length}-char value exceeds 243-char calculated Text ceiling";
+                    return false;
+                }
+                if (!TextCodec.TryEncode(text, TextCompressionPolicy.CompressIfNotLonger, out inner, out failure))
+                {
+                    return false;
+                }
+                break;
+            default:
+                failure = $"a {value.Kind} value for calculated ResultType {type}";
+                return false;
+        }
+        encoded = EncodedField.OfBytes(ScalarCodecs.WrapCalculated(inner!, d.Payload));
+        return true;
+    }
 }
 
 /// <summary>Reads one field of a row view as a <see cref="NativeValue"/> through the format description and the cache.</summary>

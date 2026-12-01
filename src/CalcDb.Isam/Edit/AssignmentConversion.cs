@@ -126,6 +126,82 @@ public static unsafe class AssignmentConversion
     }
 
     /// <summary>
+    /// Convert the evaluated <see cref="NativeVariant"/> of a calculated column expression into the native row value for
+    /// <paramref name="resultType"/> (<see cref="ColumnDescriptor.CalculatedResultType"/>).
+    /// </summary>
+    internal static ConversionResult ConvertCalculated(in NativeVariant incoming, byte resultType, uint lcid)
+    {
+        VarType vt = incoming.Type;
+        if (vt == VarType.Null)
+        {
+            return new ConversionResult(NativeValue.Null);
+        }
+        if (vt is VarType.Empty or VarType.Error || ((ushort)vt & 0xF000) != 0)
+        {
+            return Open(MutationOpen.ConversionNotRecorded);
+        }
+        switch (resultType)
+        {
+            case NativeTypes.Numeric:
+            {
+                NativeVariant source = incoming;
+                if (!OwnedVariant.TryChangeScalar(&source, VarType.Decimal, lcid, out NativeVariant result, out _))
+                {
+                    return Open(MutationOpen.ConversionNotRecorded);
+                }
+                DecimalValue dv = OwnedVariant.ReadDecimal(result);
+                UInt128 magnitude = ((UInt128)dv.High32 << 64) | dv.Low64;
+                return new ConversionResult(NativeValue.Of(new NativeDecimal(magnitude != 0 && dv.Negative, magnitude, dv.Scale)));
+            }
+            case NativeTypes.Text or NativeTypes.Memo:
+            {
+                string text;
+                if (vt == VarType.Bstr)
+                {
+                    text = incoming.Pointer == 0 ? "" : new string(Bstrs.Chars(incoming.Pointer));
+                }
+                else if (vt == VarType.Bool)
+                {
+                    text = (short)incoming.Int64 != 0 ? "-1" : "0";
+                }
+                else
+                {
+                    NativeVariant source = incoming;
+                    using OwnedVariant? converted = OwnedVariant.ChangeType(&source, VarType.Bstr, lcid, 0, out int hr);
+                    if (converted is null || hr != 0)
+                    {
+                        return Open(MutationOpen.ConversionNotRecorded);
+                    }
+                    text = new string(Bstrs.Chars(converted.Pointer->Pointer));
+                }
+                if (resultType == NativeTypes.Text && text.Length > 243)
+                {
+                    return Open(MutationOpen.ColumnType);
+                }
+                return new ConversionResult(new NativeValue(NativeKind.Text) { Text = text });
+            }
+            case NativeTypes.Boolean:
+                return Scalar(incoming, VarType.Bool, lcid, allowDaoConversions: false);
+            case NativeTypes.Byte:
+                return Scalar(incoming, VarType.UI1, lcid, allowDaoConversions: false);
+            case NativeTypes.Integer:
+                return Scalar(incoming, VarType.I2, lcid, allowDaoConversions: false);
+            case NativeTypes.Long:
+                return Scalar(incoming, VarType.I4, lcid, allowDaoConversions: false);
+            case NativeTypes.Single:
+                return Scalar(incoming, VarType.R4, lcid, allowDaoConversions: false);
+            case NativeTypes.Double:
+                return Scalar(incoming, VarType.R8, lcid, allowDaoConversions: false);
+            case NativeTypes.Currency:
+                return Scalar(incoming, VarType.Currency, lcid, allowDaoConversions: false);
+            case NativeTypes.DateTime:
+                return Scalar(incoming, VarType.Date, lcid, allowDaoConversions: false);
+            default:
+                return Open(MutationOpen.ColumnType);
+        }
+    }
+
+    /// <summary>
     /// A one-dimensional VT_ARRAY|VT_UI1 into a Long Binary field: its bytes exactly, an empty array as Null (qualified.md
     /// R-FMT-2 "Binary and OLE (public side)": table-recordset puts of all 256 byte values and 4,000 patterned bytes read
     /// back exactly, empty arrays read back Null). Other shapes are not recorded.

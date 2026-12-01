@@ -135,6 +135,32 @@ public static class ScalarCodecs
     }
 
     /// <summary>
+    /// Encodes a calculated-column Decimal inner payload (II-04 §5.6; <c>r-q59-ready-gate/calc-field-expression-accdb</c>
+    /// pg3 page 45 column <c>E</c>): u16LE inner length (<c>width + 2</c>), scale, sign (<c>0x00</c> or <c>0x80</c>), and
+    /// 12-byte (hi32 LE + lo64 LE) or 16-byte (hi64 LE + lo64 LE) magnitude.
+    /// </summary>
+    public static byte[] EncodeCalculatedNumeric(NativeDecimal value, ScalarPayloadRules p)
+    {
+        int width = (value.Magnitude >> 96) != 0 ? 16 : 12;
+        byte[] payload = new byte[p.CalculatedNumericMagnitudeOffset + width];
+        p.CalculatedNumericLength.Write(payload, (ulong)(payload.Length - p.CalculatedNumericLength.Width));
+        p.CalculatedNumericScale.Write(payload, value.Scale);
+        p.CalculatedNumericSign.Write(payload, value.Negative ? p.NumericNegative : 0u);
+        Span<byte> m = payload.AsSpan(p.CalculatedNumericMagnitudeOffset);
+        if (width == 12)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(m, (uint)(value.Magnitude >> 64));
+            BinaryPrimitives.WriteUInt64LittleEndian(m[4..], (ulong)value.Magnitude);
+        }
+        else
+        {
+            BinaryPrimitives.WriteUInt64LittleEndian(m, (ulong)(value.Magnitude >> 64));
+            BinaryPrimitives.WriteUInt64LittleEndian(m[8..], (ulong)value.Magnitude);
+        }
+        return payload;
+    }
+
+    /// <summary>
     /// The result type of a calculated column: its ResultType property (CAT-P), a Byte holding the native type code
     /// (r-cplx-rebuild-cx-calc.accdb: C_bool 01, C_dec 10, C_text 0A), bound by <see cref="BindCalculatedResults"/>. The
     /// column's own type code is not the result type: that fixture stores C_bool under code 3 and C_dec under code 7.
@@ -184,6 +210,19 @@ public static class ScalarCodecs
         payload = p.CalculatedPayloadOffset..(p.CalculatedPayloadOffset + (int)n);
         failure = null;
         return true;
+    }
+
+    /// <summary>
+    /// Wraps <paramref name="payload"/> in ACE's calculated-column envelope (II-04 §5.6;
+    /// <c>r-q59-ready-gate/calc-field-expression-accdb</c> pg3 page 45): 16 zero prefix bytes, 32-bit little-endian
+    /// length <c>N</c>, the <c>N</c>-byte payload, and 3 zero trailer bytes.
+    /// </summary>
+    public static byte[] WrapCalculated(ReadOnlySpan<byte> payload, ScalarPayloadRules p)
+    {
+        byte[] wrapped = new byte[checked(p.CalculatedPayloadOffset + payload.Length + p.CalculatedTrailerBytes)];
+        p.CalculatedLength.Write(wrapped, (ulong)payload.Length);
+        payload.CopyTo(wrapped.AsSpan(p.CalculatedPayloadOffset));
+        return wrapped;
     }
 
     /// <summary>The canonical-text byte order of a GUID's row bytes (II-05 §4.4): the first three components reversed.</summary>

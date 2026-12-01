@@ -149,8 +149,8 @@ public sealed record ColumnDescriptor
     /// <summary>An incrementing AutoNumber column (<see cref="ColumnBlockRules.AutoNumberFlag"/>): the table's counter issues its value.</summary>
     public bool IsAutoNumber { get; init; }
 
-    /// <summary>The ordinary Boolean (type 1) keeps its value in the row mask (II-04 §2).</summary>
-    public bool IsMaskBoolean => TypeCode == NativeTypes.Boolean;
+    /// <summary>The ordinary fixed Boolean (type 1, Flags fixed) keeps its value in the row mask (II-04 §2); calculated Boolean is variable.</summary>
+    public bool IsMaskBoolean => TypeCode == NativeTypes.Boolean && IsFixed;
 }
 
 /// <summary>The native type codes the description names (II-04 §5.1).</summary>

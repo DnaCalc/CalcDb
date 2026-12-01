@@ -99,7 +99,7 @@ public sealed class PhysicalChange(PageCache file, IReadOnlyList<PageEdit> edits
 }
 
 /// <summary>A compiled change, or why this slice does not write it (the change is then accepted without a physical form).</summary>
-public readonly record struct CompiledChange(PhysicalChange? Change, string? NotWritten);
+public readonly record struct CompiledChange(PhysicalChange? Change, string? NotWritten, MutationError? Error = null);
 
 /// <summary>
 /// Append one encoded row to an existing FreeMap data page at <paramref name="expectedSlot"/> (II-03 §1.3, II-04 §2); an
@@ -721,14 +721,15 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                 {
                     return NotWritten($"a {candidate.Kind} value for the Yes/No field {c.Name}");
                 }
-                if (!NativeValue.SameStored(stored[i], candidate))
+                if (NativeValue.SameStored(stored[i], candidate))
                 {
-                    if (ScalarCodecs.IsCalculated(c, _d.Payload))
-                    {
-                        return NotWritten($"field {c.Name} is calculated: its change rewraps the row (W-05/growth-structural-closure)");
-                    }
-                    rewrite = true;
+                    continue;
                 }
+                if (ScalarCodecs.IsCalculated(c, _d.Payload))
+                {
+                    return NotWritten($"field {c.Name} is a fixed calculated column: only variable-stored calculated columns are written");
+                }
+                rewrite = true;
                 continue;
             }
             int maskByte = slot + envelope.MaskStart + (c.PhysicalNumber / 8);
@@ -752,7 +753,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                 {
                     if (c.IsFixed)
                     {
-                        return NotWritten($"field {c.Name} is calculated: its change rewraps the row (W-05/growth-structural-closure)");
+                        return NotWritten($"field {c.Name} is a fixed calculated column: only variable-stored calculated columns are written");
                     }
                     rewrite = true;
                 }
@@ -923,7 +924,22 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             NativeValue v = values[i];
             if (ScalarCodecs.IsCalculated(c, _d.Payload))
             {
-                return NotWritten($"calculated column {c.Name}: calculated-column insert is not written (W-05/growth-structural-closure)");
+                if (c.IsFixed)
+                {
+                    return NotWritten($"calculated column {c.Name}: fixed calculated-column insert is not written");
+                }
+                if (c.TypeCode == NativeTypes.Memo && c.CalculatedResultType == NativeTypes.Memo && v.Kind != NativeKind.Null)
+                {
+                    // Calculated Memo long values share LVAL / inline placement with wrapped payload.
+                }
+                else
+                {
+                    if (!FieldEncoder.TryEncodeCalculated(v, c, _d, out encoded[i], out string? calcFailure))
+                    {
+                        return NotWritten($"field {c.Name}: {calcFailure}");
+                    }
+                    continue;
+                }
             }
             if (c.TypeCode is NativeTypes.Memo or NativeTypes.Ole && v.Kind != NativeKind.Null)
             {
@@ -1014,6 +1030,12 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         }
         if (!RowEncoder.TryEncode(_table, encoded, _d, out byte[]? rowBytes, out string? rowFailure, allowDroppedColumns: true))
         {
+            // evidence/r-q-fmt-sort/wide-accdb (calls 139, 155, 171): inserting an ordinary row (no AutoNumber, no
+            // long-value columns) exceeding MaxOrdinaryRowBytes (4,060) fails 3047 ("Record is too large.").
+            if (_table.AutoNumber == 0 && longValues.Count == 0 && MeasureEncodedRowBytes(encoded) is > RowEncoder.MaxOrdinaryRowBytes)
+            {
+                return new CompiledChange(null, $"row encoding: {rowFailure}", new MutationError(MutationError.RecordTooLarge, MutationErrorSource.Database));
+            }
             return NotWritten($"row encoding: {rowFailure}");
         }
         IReadOnlyList<uint>? freePages = UsageMaps.Pages(Seen(seen), _d, _table.FreeMap, ExtentOf(seen), out TraversalFailure? freeFailure);
@@ -2087,7 +2109,21 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                 }
                 oldLongValues.Add((c, oldBytes));
             }
-            if (c.IsMaskBoolean)
+            if (ScalarCodecs.IsCalculated(c, _d.Payload)
+                && !(c.TypeCode == NativeTypes.Memo && c.CalculatedResultType == NativeTypes.Memo && v.Kind != NativeKind.Null))
+            {
+                if (c.IsFixed)
+                {
+                    failure = $"field {c.Name}: fixed calculated-column rewrite is not written";
+                    return null;
+                }
+                if (!FieldEncoder.TryEncodeCalculated(v, c, _d, out fields[i], out failure))
+                {
+                    failure = $"field {c.Name}: {failure}";
+                    return null;
+                }
+            }
+            else if (c.IsMaskBoolean)
             {
                 fields[i] = EncodedField.OfBoolean(v.Boolean);
             }
@@ -2628,6 +2664,30 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         int rawLength;
         bool isInlineCandidate;
         string? textSource = null;
+        if (ScalarCodecs.IsCalculated(c, _d.Payload))
+        {
+            if (c.TypeCode == NativeTypes.Memo && c.CalculatedResultType == NativeTypes.Memo && value.Kind == NativeKind.Text)
+            {
+                textSource = value.Text ?? "";
+                rawLength = textSource.Length * 2;
+                if (!TextCodec.TryEncode(textSource, TextCompressionPolicy.CompressIfNotLonger, out byte[]? inner, out failure))
+                {
+                    return null;
+                }
+                byte[] wrapped = ScalarCodecs.WrapCalculated(inner!, _d.Payload);
+                bool rawInline = rawLength <= LongValuePlan.InlinePayloadMax;
+                bool wrappedInline = wrapped.Length <= LongValuePlan.InlinePayloadMax;
+                if (rawInline != wrappedInline || wrapped.Length > LongValuePlan.SingleRowPayloadMax)
+                {
+                    failure = $"calculated Memo payload ({rawLength} raw / {wrapped.Length} wrapped bytes) is in an unrecorded inline-vs-LVAL or chained range";
+                    return null;
+                }
+                failure = null;
+                return new PreparedLongValue(wrapped, wrapped.Length, wrappedInline, textSource);
+            }
+            failure = $"calculated column {c.Name} long-value encoding is recorded only for Text-valued Memo";
+            return null;
+        }
         if (c.TypeCode == NativeTypes.Memo && value.Kind == NativeKind.Text)
         {
             textSource = value.Text ?? "";
@@ -2678,8 +2738,12 @@ public sealed class SameWidthWriter(TableFootprints footprints)
     /// Payload bytes to place on an LVAL page: an inline-sized Memo spilled past the 4,060-byte ordinary-row limit
     /// obeys the column's compression flag as a single-page LVAL (R-FMT-2 r-q36).
     /// </summary>
-    private static byte[] ExternalLongValuePayload(ColumnDescriptor c, PreparedLongValue prepared, bool spilled)
+    private byte[] ExternalLongValuePayload(ColumnDescriptor c, PreparedLongValue prepared, bool spilled)
     {
+        if (ScalarCodecs.IsCalculated(c, _d.Payload))
+        {
+            return prepared.Payload;
+        }
         if (spilled && c.TypeCode == NativeTypes.Memo && (c.ExtendedFlags & 0x01) == 0 && prepared.TextSource is { } text)
         {
             TextCodec.TryEncode(text, TextCompressionPolicy.Uncompressed, out byte[]? raw, out _);

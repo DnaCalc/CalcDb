@@ -465,6 +465,30 @@ public sealed unsafe partial class BoundExpression : IDisposable
         return Bind(syntax, schema, context, out failure);
     }
 
+    /// <summary>Parse and bind <paramref name="source"/> as a calculated-column expression (r-q59, calc-dependency-accdb).</summary>
+    internal static BoundExpression? CompileCalculated(ReadOnlySpan<char> source, ExpressionSchema schema, ExpressionContext context, out ExpressionFailure? failure)
+    {
+        using ExpressionSyntax syntax = ExpressionSyntax.Parse(source);
+        failure = syntax.Failure;
+        if (syntax.Root is not { } root)
+        {
+            return null;
+        }
+        var b = new Builder(schema, context.Use, context.DatabaseOrder, context.Ansi92Like, calculatedColumn: true);
+        StaticType type;
+        try
+        {
+            type = b.Bind(root, 0).Type;
+        }
+        catch (BindError e)
+        {
+            failure = e.Failure;
+            return null;
+        }
+        failure = null;
+        return new BoundExpression(b, context, type, syntax.TakeTexts());
+    }
+
     /// <summary>
     /// Evaluate on the cursor's current row as a predicate (II-10 §9: Boolean operators precede predicate acceptance):
     /// True when the value is -1, False for 0 and Null, Failed with <see cref="LastFailure"/> otherwise.
@@ -1554,7 +1578,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
     /// <summary>A bound node's result: its static type, its operand contract and the stack depth it needs.</summary>
     private readonly record struct Bound(StaticType Type, OperandContract Contract, int Depth);
 
-    private sealed class Builder(ExpressionSchema schema, ExpressionUse use, TextCollation? databaseOrder, bool ansi92Like = false)
+    private sealed class Builder(ExpressionSchema schema, ExpressionUse use, TextCollation? databaseOrder, bool ansi92Like = false, bool calculatedColumn = false)
     {
         public List<Instruction> Program { get; } = [];
 
@@ -1611,8 +1635,12 @@ public sealed unsafe partial class BoundExpression : IDisposable
                 SyntaxKind.IsNull => IsNull(node.Left!, node.Negated, node.Offset, at),
                 SyntaxKind.In => In(node, at),
                 SyntaxKind.Between => Between(node, at),
-                SyntaxKind.Subquery or SyntaxKind.Exists => BindSubquery(node, hasLeft: false, at),
-                SyntaxKind.InSubquery or SyntaxKind.QuantifiedComparison => BindSubquery(node, hasLeft: true, at),
+                SyntaxKind.Subquery or SyntaxKind.Exists => calculatedColumn
+                    ? throw Fail(3859, "Subqueries cannot be used in a calculated column.")
+                    : BindSubquery(node, hasLeft: false, at),
+                SyntaxKind.InSubquery or SyntaxKind.QuantifiedComparison => calculatedColumn
+                    ? throw Fail(3859, "Subqueries cannot be used in a calculated column.")
+                    : BindSubquery(node, hasLeft: true, at),
                 _ => throw Open("NotModelled.Star", "* outside Count(*)"),
             };
             MaxDepth = Math.Max(MaxDepth, at + Math.Max(result.Depth, 1));
@@ -1973,9 +2001,28 @@ public sealed unsafe partial class BoundExpression : IDisposable
             ? new BindError(ExpressionFailure.Ace(ExpressionPhase.Bind, 3075, ExpressionMessages.ExpressionTooComplex) with { Site = site, Subject = name })
             : Open(openName, openDetail);
 
+        private static bool IsDisallowedCalculatedFunction(string name) => name.ToUpperInvariant() switch
+        {
+            // Non-deterministic / host-state functions refused 3859 (calc-admission: Now(); calc-text-date: Date()).
+            "NOW" or "DATE" or "TIME" or "TIMER" or "RND" or "GENGUID" => true,
+            // Locale / formatting / string-conversion / calendar-arithmetic functions refused 3859
+            // (r-q59, calc-dependency-accdb, calc-types-accdb, calc-text-date-accdb: CStr, Format, DateAdd).
+            "CSTR" or "FORMAT" or "FORMAT$" or "FORMATNUMBER" or "FORMATCURRENCY" or "FORMATPERCENT"
+                or "FORMATDATETIME" or "DATEADD" or "DATEDIFF" or "DATEPART" => true,
+            _ => false,
+        };
+
         private Bound Call(SyntaxNode node, int at)
         {
+            if (calculatedColumn && IsDisallowedCalculatedFunction(node.Text!))
+            {
+                throw Fail(3859, $"Function '{node.Text}' cannot be used in a calculated column.");
+            }
             FunctionInventory.Entry entry = FunctionInventory.Resolve(node.Text!) is { } e ? e : throw Open("NotModelled.Function", $"function {node.Text} is not in CalcDb's inventory yet");
+            if (calculatedColumn && entry.Availability != FunctionAvailability.Available)
+            {
+                throw Fail(3859, $"Function '{node.Text}' cannot be used in a calculated column.");
+            }
             switch (entry.Availability)
             {
                 case FunctionAvailability.Unknown when Query:
@@ -1993,6 +2040,10 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     throw Open("NotModelled.Function", $"{node.Text}: availability in Find criteria is not recorded");
             }
             ExprFunction fn = FunctionInventory.ResolveExpressionFunction(node.Text!);
+            if (calculatedColumn && fn is ExprFunction.IMEStatus or ExprFunction.IsMissing or ExprFunction.IsObject)
+            {
+                throw Open("NotModelled.CalculatedColumnFunction", $"function '{node.Text}' in a calculated column");
+            }
             if (fn == ExprFunction.GenGUID && use != ExpressionUse.DefaultValue)
             {
                 throw Query
