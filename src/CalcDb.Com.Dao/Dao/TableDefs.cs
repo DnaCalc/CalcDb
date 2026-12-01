@@ -431,8 +431,9 @@ internal sealed unsafe class TableDefObject : DaoObject
         .Get("LastUpdated", (self, args) => Live(self, t => t.DroppedByPeer ? DroppedDate : CatalogDates.Date(t._entry.DateUpdateBits)))
         .Get("RecordCount", (self, args) => Live(self, t => t.RecordCountValue()))
         .Get("ValidationRule", (self, args) => Live(self, t => t.StoredText("ValidationRule")))
-        .Put("ValidationRule", (self, args) => { nint value = args[^1]; return Live(self, t => t.PutValidationRule(value)); })
+        .Put("ValidationRule", (self, args) => { nint value = args[^1]; return Live(self, t => t.PutValidationProperty(FieldValidationProperty.ValidationRule, value)); })
         .Get("ValidationText", (self, args) => Live(self, t => t.StoredText("ValidationText")))
+        .Put("ValidationText", (self, args) => { nint value = args[^1]; return Live(self, t => t.PutValidationProperty(FieldValidationProperty.ValidationText, value)); })
         .Get("Properties", (self, args) => Live(self, t => t.PropertiesCollection()))
         .Get("ConflictTable", (self, args) => Live(self, t => t.Fail(3032, DaoErrors.CannotPerform)))
         .Get("ReplicaFilter", (self, args) => Live(self, t => t.Fail(3032, DaoErrors.CannotPerform)))
@@ -453,6 +454,7 @@ internal sealed unsafe class TableDefObject : DaoObject
     private readonly DefinitionCollection _owner;
     private CatalogEntry _entry;
     private int? _sessionAttributesOverride;
+    private List<string>? _sessionFieldOrder;
     private DefinitionCollection? _fields;
     private DefinitionCollection? _indexes;
     private PropertiesObject? _properties;
@@ -595,7 +597,7 @@ internal sealed unsafe class TableDefObject : DaoObject
     protected override OperationTable Table => Operations;
 
     protected override Failure? ScalarArgumentRefusal(MemberDecl member, int parameter, Foundation.VarType sourceType) =>
-        member.Kind == InvokeKind.PropertyPut && member.Name is "ValidationRule" or "Name" && sourceType != Foundation.VarType.Bstr
+        member.Kind == InvokeKind.PropertyPut && member.Name is "ValidationRule" or "ValidationText" or "Name" && sourceType != Foundation.VarType.Bstr
             ? Failure.NotImplemented($"TableDef.{member.Name} put of variant type {sourceType} (not recorded)")
             : member.Kind == InvokeKind.PropertyPut && member.Name == "Attributes" && sourceType is not (Foundation.VarType.I4 or Foundation.VarType.I2)
                 ? Failure.NotImplemented($"TableDef.Attributes put of variant type {sourceType} (not recorded)")
@@ -666,6 +668,7 @@ internal sealed unsafe class TableDefObject : DaoObject
     /// <summary>ValidationRule and ValidationText: the stored value of the table's own map (CAT-P), "" when none is stored.</summary>
     private CallResult StoredText(string name)
     {
+        RebindIfRecreated();
         if (_blobFailure is not null)
         {
             return BlobFailure();
@@ -674,35 +677,44 @@ internal sealed unsafe class TableDefObject : DaoObject
         return stored is null ? Text("") : PropertyObject.StoredValue(stored);
     }
 
-    private CallResult PutValidationRule(nint valueArg)
+    private CallResult PutValidationProperty(FieldValidationProperty property, nint valueArg)
     {
+        RebindIfRecreated();
+        if (DroppedByPeer)
+        {
+            return CallResult.Fail(Failure.NotImplemented($"TableDef.{property} put on a TableDef dropped by another binding (not recorded)"));
+        }
+        if (LocallyDropped)
+        {
+            return CallResult.Fail(Failure.NotImplemented($"TableDef.{property} put on a locally dropped TableDef (not recorded)"));
+        }
         if (_owner.Database.ReadOnly)
         {
-            return CallResult.Fail(Failure.NotImplemented("TableDef.ValidationRule put on a read-only Database (not recorded)"));
+            return CallResult.Fail(Failure.NotImplemented($"TableDef.{property} put on a read-only Database (not recorded)"));
         }
         if (_owner.Database.InheritedWritable)
         {
-            return DatabaseObject.InheritedWriteRefusal("TableDef.ValidationRule put");
+            return DatabaseObject.InheritedWriteRefusal($"TableDef.{property} put");
         }
         if (IsSystem)
         {
-            return CallResult.Fail(Failure.NotImplemented("TableDef.ValidationRule put on a system table (not recorded)"));
+            return CallResult.Fail(Failure.NotImplemented($"TableDef.{property} put on a system table (not recorded)"));
         }
         if (_owner.Database.Workspace.Transactions.Depth > 0)
         {
-            return CallResult.Fail(Failure.NotImplemented("TableDef.ValidationRule put inside BeginTrans (not recorded)"));
+            return CallResult.Fail(Failure.NotImplemented($"TableDef.{property} put inside BeginTrans (not recorded)"));
         }
-        if (Definition is not { } definition || definition.RowCount > 0)
+        if (Definition is not { } definition)
         {
-            return CallResult.Fail(Failure.NotImplemented("TableDef.ValidationRule put on a populated or unreadable table (not recorded)"));
+            return CallResult.Fail(Failure.NotImplemented($"TableDef.{property} put when the TableDef cannot be read"));
         }
         Foundation.VarType vt = Args.TypeOf(valueArg);
         if (vt != Foundation.VarType.Bstr)
         {
-            return CallResult.Fail(Failure.NotImplemented($"TableDef.ValidationRule put of variant type {vt} (not recorded)"));
+            return CallResult.Fail(Failure.NotImplemented($"TableDef.{property} put of variant type {vt} (not recorded)"));
         }
         string text = Args.Text(valueArg) ?? "";
-        return CallResult.Fail(FieldValidationRuleValidator.ValidateTableRuleRefusal(text));
+        return _owner.Database.SetTableValidationProperty(this, definition, property, text);
     }
 
     /// <summary>The 12 built-ins, then the table's own stored properties (r-dao-1b/tabledef-properties-enumerated: Description, r-q51-codecs-props-compact/prop-tdf-lifecycle-accdb).</summary>
@@ -743,6 +755,7 @@ internal sealed unsafe class TableDefObject : DaoObject
                 ClosedSource = "DAO.TableDef", // 3420 after Close from the owner (r-q-wire/retain-tabledef-after-db-close call 19)
                 EmptyNameSource = "DAO.TableDef", // r-dao-1-err-1/coll-name-variants: Item("") of a TableDef's Fields
                 Membership = () => FieldsMembership(reload: true),
+                Refreshed = (_, _) => RefreshHeldFieldsFromDefinition(),
                 PreserveHeldByName = true,
                 Appender = (c, arg) => c.Database.AppendField(this, c, arg),
                 Deleter = (c, nameArg) => c.Database.DeleteField(this, c, nameArg),
@@ -752,6 +765,47 @@ internal sealed unsafe class TableDefObject : DaoObject
             };
         }
         return Object(_fields);
+    }
+
+    internal void NotifyFieldRenamed(string oldName, string newName)
+    {
+        if (_sessionFieldOrder is null)
+        {
+            return;
+        }
+        for (int i = 0; i < _sessionFieldOrder.Count; i++)
+        {
+            if (string.Equals(_sessionFieldOrder[i], oldName, StringComparison.OrdinalIgnoreCase))
+            {
+                _sessionFieldOrder[i] = newName;
+                break;
+            }
+        }
+    }
+
+    internal void RefreshHeldFieldsFromDefinition()
+    {
+        if (_fields is null || Definition is not { } d)
+        {
+            return;
+        }
+        foreach ((string _, DaoObject wrapper) in _fields.SnapshotHeld())
+        {
+            DefinitionFieldObject? field = wrapper switch
+            {
+                DefinitionFieldObject defField => defField,
+                NewFieldObject { AttachedField: { } attached } => attached,
+                _ => null,
+            };
+            if (field is not null)
+            {
+                ColumnDescriptor? match = d.Columns.FirstOrDefault(c => string.Equals(c.Name, field.Name, StringComparison.OrdinalIgnoreCase));
+                if (match is not null)
+                {
+                    field.UpdateColumn(match);
+                }
+            }
+        }
     }
 
     private (IReadOnlyList<string> Names, Func<DefinitionCollection, int, DaoObject> Make, string? Failure) FieldsMembership(bool reload)
@@ -768,8 +822,43 @@ internal sealed unsafe class TableDefObject : DaoObject
         {
             return ([], static (_, _) => throw new InvalidOperationException(), "TableDef cannot be read: " + _definitionFailure);
         }
-        IReadOnlyList<ColumnDescriptor> columns = IsSystem ? [] : d.Columns;
-        return ([.. columns.Select(c => c.Name)], (c, i) => new DefinitionFieldObject(c, this, columns[i], null, i), null);
+        if (IsSystem)
+        {
+            return ([], static (_, _) => throw new InvalidOperationException(), null);
+        }
+        // Keep the TableDef.Fields collection in its initial session order across Field.OrdinalPosition puts and
+        // Fields.Refresh() (r-dao-1b/coll-fields-ordinalposition #20-21, r-q58-ready-gate/coll-fields-ordinalposition-accdb #39-40),
+        // while reconciling appended/deleted columns and refreshing each ColumnDescriptor (including its updated ColumnId).
+        if (_sessionFieldOrder is null)
+        {
+            _sessionFieldOrder = [.. d.Columns.Select(c => c.Name)];
+        }
+        else
+        {
+            List<string> next = new(d.Columns.Count);
+            foreach (string existing in _sessionFieldOrder)
+            {
+                if (d.Columns.Any(c => string.Equals(c.Name, existing, StringComparison.OrdinalIgnoreCase)))
+                {
+                    next.Add(existing);
+                }
+            }
+            foreach (ColumnDescriptor col in d.Columns)
+            {
+                if (!next.Any(n => string.Equals(n, col.Name, StringComparison.OrdinalIgnoreCase)))
+                {
+                    next.Add(col.Name);
+                }
+            }
+            _sessionFieldOrder = next;
+        }
+        ColumnDescriptor[] ordered = new ColumnDescriptor[_sessionFieldOrder.Count];
+        for (int i = 0; i < _sessionFieldOrder.Count; i++)
+        {
+            string colName = _sessionFieldOrder[i];
+            ordered[i] = d.Columns.First(c => string.Equals(c.Name, colName, StringComparison.OrdinalIgnoreCase));
+        }
+        return ([.. ordered.Select(c => c.Name)], (c, i) => new DefinitionFieldObject(c, this, ordered[i], null, i), null);
     }
 
     private CallResult IndexesCollection()
@@ -1138,7 +1227,8 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
         .Get("Size", (self, args) => Live(self, f => f.OfTable(t => ColumnFacts.Size(f._column) is int s ? Int32(s) : CallResult.Fail(Failure.NotImplemented($"Field.Size of native type {f._column.TypeCode}")))))
         // r-q-cursor-dao/draft-setters-after-attach-txn calls 19-23: Field.Size put on an appended TableDef field fails 3219 ("Invalid operation.", DAO.Field).
         .Put("Size", (self, args) => Live(self, f => f.Fail(3219, DaoErrors.InvalidOperation)))
-        .Get("OrdinalPosition", (self, args) => Live(self, f => f.OfTable(t => Int16(f._ordinal))))
+        .Get("OrdinalPosition", (self, args) => Live(self, f => f.OfTable(t => Int16(f._column.ColumnId))))
+        .Put("OrdinalPosition", (self, args) => { nint value = args[^1]; return Live(self, f => f.PutOrdinalPosition(value)); })
         // CollectionIndex of a definition field is 0 at every ordinal, unlike a recordset field's (r-dao-1b/field-members-
         // typed-each: 14 TableDef fields; indexfield-members-each: the second field of a two-field index).
         .Get("CollectionIndex", (self, args) => Live(self, f => Int16(0)))
@@ -1204,6 +1294,8 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
 
     internal int Ordinal => _ordinal;
 
+    internal string Name => _column.Name;
+
     internal void UpdateColumn(ColumnDescriptor column) => _column = column;
 
     /// <summary>
@@ -1257,6 +1349,12 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
         {
             return sourceType != Foundation.VarType.Bstr
                 ? Failure.NotImplemented($"Field.Name put of variant type {sourceType} (not recorded)")
+                : null;
+        }
+        if (member.Name == "OrdinalPosition")
+        {
+            return sourceType is not (Foundation.VarType.I2 or Foundation.VarType.I4)
+                ? Failure.NotImplemented($"Field.OrdinalPosition put of variant type {sourceType} (not recorded)")
                 : null;
         }
         if (member.Name is not ("ValidationRule" or "ValidationText"))
@@ -1393,6 +1491,20 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
         }
         string newName = Args.Text(valueArg) ?? "";
         return _owner.Database.RenameField(t, _owner, this, _column, newName);
+    }
+
+    private CallResult PutOrdinalPosition(nint valueArg)
+    {
+        if (_table is not { } t)
+        {
+            return CallResult.Fail(Failure.NotImplemented("Field.OrdinalPosition put on an Index Field (not recorded)"));
+        }
+        Foundation.VarType vt = Args.TypeOf(valueArg);
+        if (vt is not (Foundation.VarType.I2 or Foundation.VarType.I4) || Args.Int32(valueArg, omitted: null) is not int ordinalPosition)
+        {
+            return CallResult.Fail(Failure.NotImplemented($"Field.OrdinalPosition put of variant type {vt} (not recorded)"));
+        }
+        return _owner.Database.SetFieldOrdinalPosition(t, this, _column, ordinalPosition);
     }
 
     /// <summary>

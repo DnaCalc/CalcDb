@@ -396,16 +396,20 @@ public sealed unsafe class Wave26ComDaoAdoBehTests : IDisposable
     }
 
     [Fact]
-    public void Unowned_lower_layer_stops_stay_refused_honestly()
+    public void TableDef_attributes_and_field_ordinalposition_are_wired_with_negative_refusal()
     {
-        // r-dao-1b/coll-fields-ordinalposition still lacks SchemaWriter support in unowned CalcDb.Catalog.
         // r-cat-1b/tabledef-attributes-put was enabled via Wave 36 SchemaWriter.SetTableAttributes (r-q57).
+        // r-dao-1b/coll-fields-ordinalposition was enabled via Wave 37 SchemaWriter.SetFieldOrdinalPosition (r-q58).
         DatabaseObject dbCat = OpenDao(Cat1bBaseAccdb, readOnly: false);
         TableDefObject tdU = Recover<TableDefObject>(Ok(Get(Recover<DispatchObject>(Ok(Get(dbCat, "TableDefs"))), "Item", "U")));
         Ok(Put(tdU, "Attributes", 1));
         Assert.Equal(1, Int32Value(Ok(Get(tdU, "Attributes"))));
         DispatchObject fId = FieldObj(tdU, "ID");
-        Assert.NotNull(Put(fId, "OrdinalPosition", 0).Failure);
+        Ok(Put(fId, "OrdinalPosition", 0));
+        Assert.Equal((short)0, Int16Value(Ok(Get(fId, "OrdinalPosition"))));
+        CallResult neg = Put(fId, "OrdinalPosition", -1);
+        Assert.NotNull(neg.Failure);
+        Assert.Equal(3219, neg.Failure!.Scode & 0xFFFF);
     }
 
     private void PutRawBstr(DispatchObject target, byte[] bytes)

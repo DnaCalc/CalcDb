@@ -242,19 +242,29 @@ internal static class FieldValidationRuleValidator
     }
 
     /// <summary>
-    /// DAO <c>TableDef.ValidationRule</c> put refusals recorded in
-    /// <c>evidence/r-q42-field-rule-and/edge-forms-accdb</c> and <c>evidence/r-q42-field-rule-and/edge-forms-mdb</c>
-    /// (rows 7–8: implied-subject field forms such as <c>"&lt;&gt; 'a' And &lt;&gt; 'b'"</c> and <c>"&lt;&gt; 'a'"</c>
-    /// on an empty table at depth 0 are not expanded for table-level rules and fail DAO 3320 from <c>DAO.TableDef</c>
-    /// without an <c>IErrorInfo</c>). Valid table-level rules and non-implied syntax errors remain refused by name.
+    /// Validates a DAO <c>TableDef.ValidationRule</c> put before any catalog write:
+    /// <list type="bullet">
+    /// <item>Empty or whitespace-only text stays refused by name (clearing is not recorded in
+    /// <c>evidence/r-q58-ready-gate/field-rules-and-tdef-valrule-accdb</c>).</item>
+    /// <item>Implied-subject forms (<c>"&lt;&gt; 'a' And &lt;&gt; 'b'"</c>, <c>"&lt;&gt; 'a'"</c>) fail DAO 3320 from
+    /// <c>DAO.TableDef</c> without <c>IErrorInfo</c> (<c>evidence/r-q42-field-rule-and/edge-forms-accdb</c> and
+    /// <c>edge-forms-mdb</c> rows 7–8); other syntax errors stay refused by name.</item>
+    /// <item>Expressions that parse and bind cleanly against <paramref name="table"/> proceed to
+    /// <see cref="CalcDb.Catalog.SchemaWriter.SetTableValidationProperty"/>.</item>
+    /// </list>
     /// </summary>
-    public static Failure ValidateTableRuleRefusal(string text)
+    public static Failure? ValidateTableRule(TableDefinition table, string text, ExpressionContext context)
     {
         string trimmed = text.Trim();
-        if (trimmed.Length > 0)
+        if (trimmed.Length == 0)
         {
-            using ExpressionSyntax syntax = ExpressionSyntax.Parse(trimmed);
-            if (syntax.Root is null && syntax.Failure is { Message: ExpressionMessages.MissingOperator })
+            return Failure.NotImplemented("TableDef.ValidationRule put of empty or whitespace-only text (clearing is not recorded in evidence/r-q58-ready-gate/field-rules-and-tdef-valrule-accdb)");
+        }
+
+        using ExpressionSyntax syntax = ExpressionSyntax.Parse(trimmed);
+        if (syntax.Root is null)
+        {
+            if (syntax.Failure is { Message: ExpressionMessages.MissingOperator })
             {
                 string expanded = ExpressionRuleBinder.ExpandFieldRule(trimmed, "__col__", out FieldRuleForm form);
                 if (form != FieldRuleForm.UnrecordedMultiClause && !string.Equals(expanded, trimmed, StringComparison.Ordinal))
@@ -266,8 +276,24 @@ internal static class FieldValidationRuleValidator
                     }
                 }
             }
+            return Failure.NotImplemented($"TableDef.ValidationRule put with unrecorded syntax error ({syntax.Failure?.Message}; only implied-subject missing-operator 3320 is recorded in evidence/r-q42-field-rule-and/edge-forms-accdb and edge-forms-mdb)");
         }
-        return Failure.NotImplemented("TableDef.ValidationRule put (only implied-subject missing-operator 3320 refusals on empty tables are recorded in evidence/r-q42-field-rule-and/edge-forms-accdb and edge-forms-mdb)");
+
+        using BoundExpression? bound = BoundExpression.Compile(trimmed, new ExpressionSchema(table), context, out ExpressionFailure? bindFailure);
+        if (bound is null)
+        {
+            if (bindFailure is { IsNotModelled: true })
+            {
+                return Failure.NotModelled(bindFailure.NotModelled ?? "NotModelled.ValidationRuleBind", bindFailure.Message);
+            }
+            return Failure.NotImplemented($"TableDef.ValidationRule put that fails binding ({bindFailure?.Number}: {bindFailure?.Message}; not recorded)");
+        }
+        if (bound.Fields.Count == 0 && !string.Equals(trimmed, "Null", StringComparison.OrdinalIgnoreCase))
+        {
+            return Failure.NotImplemented("TableDef.ValidationRule put of constant expression without column references (only column expressions and 'Null' are recorded)");
+        }
+
+        return null;
     }
 
     private static Failure MultipleColumnsFailure() => new(

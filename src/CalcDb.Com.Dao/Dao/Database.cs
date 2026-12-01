@@ -582,7 +582,9 @@ internal sealed unsafe class DatabaseObject : DaoObject
         if (file.GetExtent() < (ulong)header.Length || file.ReadAt(0, header).Status != TransferStatus.Complete)
         {
             file.Dispose();
-            return CallResult.Fail(Failure.NotImplemented("OpenDatabase of a file shorter than one page"));
+            // evidence/r-q-ado-misc/rebuild-repair-variants call 21, evidence/r-cplx-rebuild/negative-open-and-compact calls 27, 36:
+            // non-Access / shorter-than-one-page files fail DAO 3343 from DAO.Workspace without an IErrorInfo.
+            return workspace.Fail(3343, $"Unrecognized database format '{name}'.");
         }
         ProfileRefusal refusal = ProfileSelector.Select(header, out FileProfile? profile);
         if (profile is null)
@@ -2388,6 +2390,145 @@ internal sealed unsafe class DatabaseObject : DaoObject
     }
 
     /// <summary>
+    /// DAO <c>TableDef.ValidationRule</c> or <c>TableDef.ValidationText</c> put on a user table at depth 0
+    /// (<c>evidence/r-q58-ready-gate/field-rules-and-tdef-valrule-accdb</c>, <c>evidence/r-cat-1/field-rules</c>,
+    /// <c>evidence/r-cat-1b/tabledef-validation-text-in-error</c>, <c>evidence/r-q42-field-rule-and/edge-forms-*</c>):
+    /// validates <c>ValidationRule</c> before touching the catalog, publishes through
+    /// <see cref="SchemaWriter.SetTableValidationProperty"/>, reloads the catalog and edit contexts, and refreshes the
+    /// held <see cref="TableDefObject"/>.
+    /// </summary>
+    internal CallResult SetTableValidationProperty(
+        TableDefObject tableDef,
+        TableDefinition definition,
+        FieldValidationProperty property,
+        string textValue)
+    {
+        if (property == FieldValidationProperty.ValidationRule
+            && FieldValidationRuleValidator.ValidateTableRule(definition, textValue, CreateExpressionContext(ExpressionUse.ValidationRule)) is { } validationFailure)
+        {
+            return CallResult.Fail(validationFailure);
+        }
+        if (SharedHold(tableDef.Name) != TableHold.None)
+        {
+            return CallResult.Fail(Failure.NotImplemented($"TableDef.{property} put on '{tableDef.Name}' while a recordset of it is open (not recorded)"));
+        }
+        if (_workspace.Transactions.PeekDeferredCloseEdits(Cache).Any(e => e.Delta is WholePage or DataPageReplaceRowDelta))
+        {
+            return EditPublication.Open(MutationOpen.Publication, $"TableDef.{property} put while deferred Close edits are pending is not recorded");
+        }
+        if (OpenSchemaWriter(out string? writerFailure) is not { } writer)
+        {
+            return CallResult.Fail(Failure.NotImplemented($"TableDef.{property} put: " + writerFailure));
+        }
+        int tableId = tableDef.Entry.Id;
+        SchemaOutcome outcome = writer.SetTableValidationProperty(
+            _workspace.Transactions,
+            tableDef.Name,
+            property,
+            textValue,
+            SchemaWriter.DateBits(DateTime.Now));
+        if (outcome.PublishedAny)
+        {
+            _session.LastDeferredFieldAppendPage = null;
+            if (SchemaPublished(outcome.ExtentPages) is { } stale)
+            {
+                return CallResult.Fail(Failure.NotImplemented(stale));
+            }
+            foreach (TableDefObject held in _heldTableDefs.ToArray())
+            {
+                if (!held.Invalid && held.Entry.Id == tableId)
+                {
+                    held.Refresh();
+                }
+            }
+        }
+        if (outcome.Refused is { } refused)
+        {
+            return CallResult.Fail(Failure.NotImplemented($"TableDef.{property} put: " + refused.NotWritten));
+        }
+        AcceptOutcome accepted = outcome.Accepted;
+        return accepted.Error is { } error ? EditPublication.Published(error)
+            : accepted.Open != MutationOpen.None ? EditPublication.Open(accepted.Open, accepted.Detail)
+            : CallResult.Nothing;
+    }
+
+    /// <summary>
+    /// Attached <c>Field.OrdinalPosition = value</c> (<c>evidence/r-q58-ready-gate/coll-fields-ordinalposition-accdb</c>,
+    /// <c>evidence/r-dao-1b/coll-fields-ordinalposition</c>): rewrites the column's <c>ColumnId</c> and sorted TableDef
+    /// order in deferred-close storage via <see cref="SchemaWriter.SetFieldOrdinalPosition"/> (0 bytes written until
+    /// <c>Database.Close</c>). Clears same-workspace pending deferred catalog caches so same-session
+    /// <c>OpenRecordset</c> reads the new order immediately while <c>TableDef.Fields</c> preserves its initial session order.
+    /// </summary>
+    internal CallResult SetFieldOrdinalPosition(
+        TableDefObject tableDef,
+        DefinitionFieldObject field,
+        ColumnDescriptor column,
+        int ordinalPosition)
+    {
+        if (tableDef.DroppedByPeer)
+        {
+            return CallResult.Fail(Failure.NotImplemented("Field.OrdinalPosition put on a TableDef dropped by another binding (not recorded)"));
+        }
+        if (tableDef.LocallyDropped)
+        {
+            return CallResult.Fail(Failure.NotImplemented("Field.OrdinalPosition put on a locally dropped TableDef (not recorded)"));
+        }
+        if (ReadOnly)
+        {
+            return CallResult.Fail(Failure.NotImplemented("Field.OrdinalPosition put on a read-only Database (not recorded)"));
+        }
+        if (InheritedWritable)
+        {
+            return InheritedWriteRefusal("Field.OrdinalPosition put");
+        }
+        if (tableDef.IsSystem)
+        {
+            return CallResult.Fail(Failure.NotImplemented("Field.OrdinalPosition put on a system table (not recorded)"));
+        }
+        if (SharedHold(tableDef.Name) != TableHold.None)
+        {
+            return CallResult.Fail(Failure.NotImplemented($"Field.OrdinalPosition put on '{tableDef.Name}' while a recordset of it is open (not recorded)"));
+        }
+        if (OpenSchemaWriter(out string? writerFailure) is not { } writer)
+        {
+            return CallResult.Fail(Failure.NotImplemented("Field.OrdinalPosition put: " + writerFailure));
+        }
+        SchemaOutcome outcome = writer.SetFieldOrdinalPosition(
+            _workspace.Transactions,
+            tableDef.Name,
+            column.Name,
+            ordinalPosition,
+            SchemaWriter.DateBits(DateTime.Now));
+        if (outcome.Refused is { } refused)
+        {
+            return refused.Error == 3219
+                ? field.Fail(3219, DaoErrors.InvalidOperation)
+                : CallResult.Fail(Failure.NotImplemented("Field.OrdinalPosition put: " + refused.NotWritten));
+        }
+        AcceptOutcome accepted = outcome.Accepted;
+        if (outcome.PublishedAny)
+        {
+            _session.LastDeferredFieldAppendPage = null;
+            if (SchemaPublished(outcome.ExtentPages) is { } stale)
+            {
+                return CallResult.Fail(Failure.NotImplemented(stale));
+            }
+        }
+        else if (accepted.Accepted)
+        {
+            ClearSameWorkspacePendingDeferredCatalogCaches();
+        }
+        if (accepted.Error is not null || accepted.Open != MutationOpen.None)
+        {
+            return accepted.Error is { } error ? EditPublication.Published(error)
+                : EditPublication.Open(accepted.Open, accepted.Detail);
+        }
+        tableDef.Refresh(preserveProperties: true);
+        tableDef.RefreshHeldFieldsFromDefinition();
+        return CallResult.Nothing;
+    }
+
+    /// <summary>
     /// DAO <c>Field.ValidationRule</c> or <c>Field.ValidationText</c> put on a stored table's field (W-08, tasks 9dvt
     /// and nk97; qualified.md <c>r-q37</c>, <c>evidence/r-q42-field-rule-and/</c>): validates <c>ValidationRule</c>
     /// before touching the catalog, publishes the rewritten <c>LvProp</c> through
@@ -2479,6 +2620,10 @@ internal sealed unsafe class DatabaseObject : DaoObject
         if (SharedHold(tableDef.Name) != TableHold.None)
         {
             return CallResult.Fail(Failure.NotImplemented($"Field.{propertyLabel} put on '{tableDef.Name}' while a recordset of it is open (qualified.md r-q37 Open)"));
+        }
+        if (workspace.PeekDeferredCloseEdits(Cache).Any(e => e.Delta is WholePage or DataPageReplaceRowDelta))
+        {
+            return EditPublication.Open(MutationOpen.Publication, $"Field.{propertyLabel} put while deferred Close edits are pending is not recorded");
         }
         if (tableDef.Definition is not { } tableDefRead)
         {
@@ -2639,10 +2784,14 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 return CallResult.Fail(Failure.NotImplemented(stale));
             }
             tableDef.Refresh();
-            if (tableDef.Definition is { } updatedDef
-                && (uint)field.Ordinal < (uint)updatedDef.Columns.Count)
+            tableDef.NotifyFieldRenamed(oldColName, newName);
+            if (tableDef.Definition is { } updatedDef)
             {
-                field.UpdateColumn(updatedDef.Columns[field.Ordinal]);
+                ColumnDescriptor? updatedCol = updatedDef.Columns.FirstOrDefault(c => NamesEqual(c.Name, newName));
+                if (updatedCol is not null)
+                {
+                    field.UpdateColumn(updatedCol);
+                }
             }
             field.ClearRenamedValidationRule();
             field.InvalidateProperties();

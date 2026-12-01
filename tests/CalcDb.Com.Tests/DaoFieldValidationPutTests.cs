@@ -343,7 +343,10 @@ public sealed unsafe class DaoFieldValidationPutTests : IDisposable
             Assert.Equal(5003320, tdFail.Failure.HelpContext);
             Assert.False(tdFail.Failure.PublishesErrorInfo);
         }
-        Assert.Equal(FailureKind.NotImplemented, Put(td, "ValidationRule", "[V] > 0").Failure!.Kind);
+        // TableDef.ValidationRule valid expressions proceed through SchemaWriter.SetTableValidationProperty
+        // (evidence/r-q58-ready-gate/field-rules-and-tdef-valrule-accdb); non-implied syntax errors stay refused by name.
+        Assert.Null(Put(td, "ValidationRule", "[V] > 0").Failure);
+        Assert.Equal("[V] > 0", TextOf(Get(td, "ValidationRule")));
         Assert.Equal(FailureKind.NotImplemented, Put(td, "ValidationRule", "[V] >").Failure!.Kind);
 
         // Unclosed leading paren on implied-operand `(<> ...` fails DAO 3320

@@ -215,6 +215,7 @@ internal sealed unsafe class NewFieldObject : DaoObject
         .Get("Size", (self, args) => ForwardOrDraft(self, "Size", InvokeKind.PropertyGet, args, f => Int32(f.Size)))
         .Get("Attributes", (self, args) => ForwardOrDraft(self, "Attributes", InvokeKind.PropertyGet, args, f => Int32(f._attributes)))
         .Get("OrdinalPosition", (self, args) => ForwardOrDraft(self, "OrdinalPosition", InvokeKind.PropertyGet, args, _ => CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldOrdinalPosition", "Field.OrdinalPosition on an unappended draft Field is not recorded"))))
+        .Put("OrdinalPosition", (self, args) => ForwardOrDraft(self, "OrdinalPosition", InvokeKind.PropertyPut, args, _ => CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldOrdinalPositionPut", "Field.OrdinalPosition put on an unappended draft Field is not recorded"))))
         .Get("CollectionIndex", (self, args) => ForwardOrDraft(self, "CollectionIndex", InvokeKind.PropertyGet, args, _ => CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldCollectionIndex", "Field.CollectionIndex on an unappended draft Field is not recorded"))))
         .Get("Required", (self, args) => ForwardOrDraft(self, "Required", InvokeKind.PropertyGet, args, f => f.IsAttachedDecimal ? Bool(f.RequiredPut ?? false) : CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldRequired", "Field.Required get on an unappended non-Decimal draft Field is not recorded"))))
         .Get("AllowZeroLength", (self, args) => ForwardOrDraft(self, "AllowZeroLength", InvokeKind.PropertyGet, args, f => f.IsAttachedDecimal ? Bool(f.AllowZeroLengthPut ?? false) : CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldAllowZeroLength", "Field.AllowZeroLength get on an unappended non-Decimal draft Field is not recorded"))))
@@ -263,6 +264,9 @@ internal sealed unsafe class NewFieldObject : DaoObject
     /// <summary>True once this field has been appended to an attached TableDef's Fields collection.</summary>
     public bool IsAttached => _attachedField is not null;
 
+    /// <summary>The attached <see cref="DefinitionFieldObject"/> once appended, or null while draft.</summary>
+    internal DefinitionFieldObject? AttachedField => _attachedField;
+
     /// <summary>True when created via attached <c>TableDef.CreateField(name, 20)</c> (dbDecimal).</summary>
     public bool IsAttachedDecimal { get; }
 
@@ -305,6 +309,12 @@ internal sealed unsafe class NewFieldObject : DaoObject
         if (!IsAttached)
         {
             return null;
+        }
+        if (member.Name == "OrdinalPosition")
+        {
+            return sourceType is not (VarType.I2 or VarType.I4)
+                ? Failure.NotImplemented($"Field.OrdinalPosition put of variant type {sourceType} (not recorded)")
+                : null;
         }
         if (member.Name == "AllowZeroLength")
         {
