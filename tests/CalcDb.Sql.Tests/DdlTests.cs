@@ -1153,13 +1153,12 @@ public sealed class DdlTests
             Assert.True(ins.Succeeded, $"insert {i}: {ins.Failure}");
         }
 
-        byte[] before = db.Image.Snapshot();
-        AssertNotModelled(db, "CREATE INDEX IX_S ON T (s)", "NotModelled.SchemaAccept.Publication");
-        Assert.Equal(before, db.Image.Snapshot());
+        // W-05/growth-structural-closure: multi-leaf bulk CREATE INDEX and ALTER TABLE ADD CONSTRAINT UNIQUE now succeed.
+        Assert.True(ActionExecutor.Execute("CREATE INDEX IX_S ON T (s)", db).Succeeded);
+        Assert.True(ActionExecutor.Execute("ALTER TABLE T ADD CONSTRAINT UX_S UNIQUE (s)", db).Succeeded);
 
-        // ALTER TABLE ADD CONSTRAINT UNIQUE lowers to CreateIndex and refuses leaf overflow with 0 bytes written;
+        byte[] before = db.Image.Snapshot();
         // out-of-scope DDL forms stay refused by name (or ACE 3289 for DAO CHECK) without writing.
-        AssertNotModelled(db, "ALTER TABLE T ADD CONSTRAINT UX_S UNIQUE (s)", "NotModelled.SchemaAccept.Publication");
         // ADO DROP CONSTRAINT on PK is unrecorded (DAO PK drop is recorded in r-q44/dropcon-pk-empty-accdb-dao).
         AssertNotModelled(db, "ALTER TABLE T DROP CONSTRAINT PK_T", "NotModelled.DdlAlterTable", ActionErrorSource.Ado);
         AssertNotModelled(db, "ALTER TABLE T ADD CONSTRAINT FK_T FOREIGN KEY (id) REFERENCES T (id)", "NotModelled.DdlForeignKey");

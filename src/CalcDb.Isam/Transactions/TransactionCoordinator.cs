@@ -1329,7 +1329,8 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         if (physical.HasReservedExtent
             || physical.ReservedExtentPages.Count > 0
             || physical.ConsumedReservedPages.Count > 0
-            || physical.ReleasedAtClose.Count > 0)
+            || physical.ReleasedAtClose.Count > 0
+            || physical.AllocatedGlobalMapPages.Count > physical.ConsumedReservedPages.Count)
         {
             return true;
         }
@@ -1338,12 +1339,16 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
 
     private static bool AllocatesGlobalMapPage(PhysicalChange physical)
     {
+        if (physical.AllocatedGlobalMapPages.Count > physical.ConsumedReservedPages.Count)
+        {
+            return true;
+        }
         uint globalMapPage = FormatDescriptor.Jet4Family.Map.GlobalMapPage;
         IReadOnlyList<PageEdit> edits = physical.Edits;
         for (int i = 0; i < edits.Count; i++)
         {
             PageEdit e = edits[i];
-            if (e.Page == globalMapPage && e.Delta is BitDelta { Clear: not 0 })
+            if (e.Page == globalMapPage && (e.Delta is BitDelta { Clear: not 0 } or DataPageReplaceRowDelta or WholePage))
             {
                 return true;
             }
@@ -2490,22 +2495,15 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         {
             ReleasePublished(f);
         }
-        uint globalMapPage = FormatDescriptor.Jet4Family.Map.GlobalMapPage;
         for (int ci = 0; ci < _pending.Count; ci++)
         {
             if (_pending[ci].Physical is not { } physical)
             {
                 continue;
             }
-            IReadOnlyList<PageEdit> edits = physical.Edits;
-            for (int ei = 0; ei < edits.Count; ei++)
+            if (AllocatesGlobalMapPage(physical))
             {
-                PageEdit e = edits[ei];
-                if (e.Page == globalMapPage && e.Delta is BitDelta { Clear: not 0 })
-                {
-                    _allocatedGlobalMap.Add(physical.File);
-                    break;
-                }
+                _allocatedGlobalMap.Add(physical.File);
             }
             if (physical.ConsumedReservedPages.Count > 0)
             {
@@ -4668,6 +4666,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 return (MutationOpen.Publication, OtherWorkspaceRollbackExtentDetail);
             }
             var allocator = new PageAllocator(cache, FormatDescriptor.Jet4Family, cache.KnownExtentPages, allowPendingRollbackExtent: true);
+            HashSet<ulong> lockedMapPages = [];
             foreach (uint page in releasedPages)
             {
                 if (allocator.Free(null, page, out string? failure) is not { } free)
@@ -4675,8 +4674,11 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                     return (MutationOpen.Publication, $"the closing commit cannot free released page {page}: {failure}");
                 }
                 frees.Add(free);
+                if (lockedMapPages.Add(free.Page))
+                {
+                    footprint.Add(new LockResource(free.Page, LockPurpose.Map));
+                }
             }
-            footprint.Add(new LockResource(FormatDescriptor.Jet4Family.Map.GlobalMapPage, LockPurpose.Map));
         }
         if (_deferredCloseEdits.TryGetValue(cache, out List<PageEdit>? closeEdits) && closeEdits.Count > 0)
         {
