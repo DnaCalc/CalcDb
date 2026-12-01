@@ -1,0 +1,129 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q58-ready-gate/ddl-alter-mdb-excl-bigint-dt2",
+  "bookRefs": [
+    "R-FMT-1",
+    "R-CAT-1",
+    "R-SQL-2",
+    "II-04",
+    "II-06"
+  ],
+  "description": "Jet 4 MDB exclusive CreateDatabase(..., 64) and OpenDatabase(True, False): CREATE TABLE T followed by ALTER TABLE T ADD COLUMN V BIGINT and ALTER TABLE T ADD COLUMN DX DATETIME2 (3001 error & page-0/page-1 diffs, unblocking fmt1-mdb-bigint, fmt1-mdb-datetime2, create-nums-mdb), keeping all page bytes after each exclusive Close.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before-create", "keep": false, "pageSize": 4096},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create-eng"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "ddl-alter-mdb-excl-step.mdb"},
+      {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"},
+      {"type": "i4", "value": 64}
+    ], "bind": "db0"},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db0"},
+    {"op": "observeFiles", "label": "after-create-t-close", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg0", "file": "work:ddl-alter-mdb-excl-step.mdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg0", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg0"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "ddl-alter-mdb-excl-step.mdb"},
+      {"type": "bool", "value": true},
+      {"type": "bool", "value": false}
+    ], "bind": "db1"},
+    {"op": "invoke", "target": "db1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE T ADD COLUMN V BIGINT"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "errs1"},
+    {"op": "forEachItem", "target": "errs1", "bind": "e", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Source", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "errs1"},
+    {"op": "invoke", "target": "db1", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db1"},
+    {"op": "observeFiles", "label": "after-excl-bigint-close", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg1", "file": "work:ddl-alter-mdb-excl-step.mdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg1", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg1"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "ddl-alter-mdb-excl-step.mdb"},
+      {"type": "bool", "value": true},
+      {"type": "bool", "value": false}
+    ], "bind": "db2"},
+    {"op": "invoke", "target": "db2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE T ADD COLUMN DX DATETIME2"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "errs2"},
+    {"op": "forEachItem", "target": "errs2", "bind": "e", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Source", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "errs2"},
+    {"op": "invoke", "target": "db2", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db2"},
+    {"op": "observeFiles", "label": "after-excl-dt2-close", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg2", "file": "work:ddl-alter-mdb-excl-step.mdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg2", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg2"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "ddl-alter-mdb-excl-single.mdb"},
+      {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"},
+      {"type": "i4", "value": 64}
+    ], "bind": "dbs"},
+    {"op": "invoke", "target": "dbs", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbs", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE T ADD COLUMN V BIGINT"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "errs3"},
+    {"op": "forEachItem", "target": "errs3", "bind": "e", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Source", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "errs3"},
+    {"op": "invoke", "target": "dbs", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE T ADD COLUMN DX DATETIME2"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "errs4"},
+    {"op": "forEachItem", "target": "errs4", "bind": "e", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Source", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "errs4"},
+    {"op": "invoke", "target": "dbs", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "dbs"},
+    {"op": "observeFiles", "label": "after-create-single-close", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg3", "file": "work:ddl-alter-mdb-excl-single.mdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg3", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg3"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "ddl-alter-mdb-excl-step.mdb"},
+      {"type": "bool", "value": false},
+      {"type": "bool", "value": true}
+    ], "bind": "dbr"},
+    {"op": "invoke", "target": "dbr", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "tdsr"},
+    {"op": "invoke", "target": "tdsr", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "T"}], "bind": "tr"},
+    {"op": "invoke", "target": "tr", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "tfr"},
+    {"op": "forEachItem", "target": "tfr", "bind": "fi", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "fi", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "fi", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "fi", "member": "Size", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "tfr"},
+    {"op": "release", "target": "tr"},
+    {"op": "release", "target": "tdsr"},
+    {"op": "invoke", "target": "dbr", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "dbr"},
+    {"op": "release", "target": "eng"}
+  ]
+}

@@ -1,0 +1,77 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q58-ready-gate/ddl-create-table-multi-notnull-lvprop-accdb",
+  "bookRefs": [
+    "R-CURSOR-1",
+    "R-CAT-1",
+    "CAT-P",
+    "R-SQL-2",
+    "II-04",
+    "II-06"
+  ],
+  "description": "ACCDB SQL: CREATE TABLE C3 (A LONG NOT NULL, B LONG NOT NULL, C LONG NOT NULL, V TEXT(10)) (r-cursor-1b/create-main multi-slot LvProp inside one SQL commit), followed by CREATE UNIQUE INDEX IX_ABC ON C3 (A ASC, B DESC, C ASC), keeping all page bytes before and after each statement and Close.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "main",
+      "fileName": "r-cat-1-accdb-empty.accdb",
+      "sha256": "ea467b4c6d6472bc6819b0ddbe535612db76cc9d6bf2bf581d08f149c3765df8",
+      "length": 172032,
+      "provenance": "r-cat-1.create-accdb-empty.b0170e8e97.a1 qk1-b0170e8e97f4a900a587bc7248e12dc62914f621847a55144e7f596e8a500961 output:r-cat-1-accdb-empty.accdb"
+    }
+  ],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg0", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg0", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg0"},
+
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db"},
+
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE C3 (A LONG NOT NULL, B LONG NOT NULL, C LONG NOT NULL, V TEXT(10))"}, {"type": "i4", "value": 128}]},
+    {"op": "observeFiles", "label": "after-create-c3", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg1", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg1", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg1"},
+
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE UNIQUE INDEX IX_ABC ON C3 (A ASC, B DESC, C ASC)"}, {"type": "i4", "value": 128}]},
+    {"op": "observeFiles", "label": "after-create-ix", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg2", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg2", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg2"},
+
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db"},
+    {"op": "observeFiles", "label": "after-close", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg3", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg3", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg3"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "db2"},
+    {"op": "invoke", "target": "db2", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "tds2"},
+    {"op": "invoke", "target": "tds2", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "C3"}], "bind": "tc3"},
+    {"op": "invoke", "target": "tc3", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fc3"},
+    {"op": "forEachItem", "target": "fc3", "bind": "fi", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "fi", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "fi", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "fi", "member": "Required", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "fi", "member": "AllowZeroLength", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fc3"},
+    {"op": "release", "target": "tc3"},
+    {"op": "release", "target": "tds2"},
+    {"op": "invoke", "target": "db2", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db2"},
+    {"op": "release", "target": "eng"}
+  ]
+}

@@ -1,0 +1,83 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q58-ready-gate/maintain-accdb-mid-vs-close-pages",
+  "bookRefs": [
+    "R-SORT-3",
+    "II-03",
+    "II-04",
+    "II-05",
+    "II-07",
+    "II-15"
+  ],
+  "description": "ACCDB (r-sort-3-corpus-accdb): SELECT * INTO TB FROM T followed by unfiltered DELETE FROM T, keeping all pages (including page 1 GlobalUsageMap, page 45, TDEF pages, index pages, and data pages) before, after SELECT INTO, immediately after DELETE (while open), and after Close (r-sort-3/maintain-accdb page-45 verification).",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "main",
+      "fileName": "r-sort-3-corpus-accdb.accdb",
+      "sha256": "433b610ae464f91cac0b1c0fe1b261b3db57b1e01e0177cd2045591ead422f3a",
+      "length": 688128,
+      "provenance": "r-sort-3.create-corpus-accdb.02ec30f859.a1 qk1-02ec30f859a5a1a1149ac193b11bdf37de4238a88be8e80a3c68e8460fd47e69 output:r-sort-3-corpus-accdb.accdb"
+    }
+  ],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg0", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg0", "offset": 0, "count": 2097152, "keep": true},
+    {"op": "nativeClose", "handle": "pg0"},
+
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db"},
+
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "SELECT * INTO TB FROM T"}, {"type": "i4", "value": 128}]},
+    {"op": "observeFiles", "label": "after-select-into", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg1", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg1", "offset": 0, "count": 2097152, "keep": true},
+    {"op": "nativeClose", "handle": "pg1"},
+
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "DELETE FROM T"}, {"type": "i4", "value": 128}]},
+    {"op": "observeFiles", "label": "after-delete-open", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg2", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg2", "offset": 0, "count": 2097152, "keep": true},
+    {"op": "nativeClose", "handle": "pg2"},
+
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db"},
+    {"op": "observeFiles", "label": "after-close", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg3", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg3", "offset": 0, "count": 2097152, "keep": true},
+    {"op": "nativeClose", "handle": "pg3"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "db2"},
+    {"op": "invoke", "target": "db2", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT COUNT(*) AS C FROM T"}, {"type": "i4", "value": 4}], "bind": "r1"},
+    {"op": "invoke", "target": "r1", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "f1"},
+    {"op": "invoke", "target": "f1", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "c1"},
+    {"op": "invoke", "target": "c1", "member": "Value", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "c1"},
+    {"op": "release", "target": "f1"},
+    {"op": "invoke", "target": "r1", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "r1"},
+
+    {"op": "invoke", "target": "db2", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT COUNT(*) AS C FROM TB"}, {"type": "i4", "value": 4}], "bind": "r2"},
+    {"op": "invoke", "target": "r2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "f2"},
+    {"op": "invoke", "target": "f2", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "c2"},
+    {"op": "invoke", "target": "c2", "member": "Value", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "c2"},
+    {"op": "release", "target": "f2"},
+    {"op": "invoke", "target": "r2", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "r2"},
+
+    {"op": "invoke", "target": "db2", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db2"},
+    {"op": "release", "target": "eng"}
+  ]
+}

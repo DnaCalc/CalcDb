@@ -1,0 +1,164 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q58-ready-gate/ddl-ado-guid-default-genguid-accdb",
+  "bookRefs": [
+    "R-FMT-2",
+    "R-CAT-1",
+    "R-SQL-2",
+    "II-06",
+    "II-07"
+  ],
+  "description": "ACCDB ADO DDL: CREATE TABLE with UNIQUEIDENTIFIER/GUID DEFAULT GenGUID(), ALTER TABLE ADD COLUMN UNIQUEIDENTIFIER DEFAULT GenGUID(), ALTER COLUMN SET DEFAULT GenGUID(), and DAO INSERT omitting the GUID columns (mirroring r-q2-fmt-sort/ado-ddl-guid-accdb), keeping all page bytes before and after each statement and Close.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "main",
+      "fileName": "r-cat-1-accdb-empty.accdb",
+      "sha256": "ea467b4c6d6472bc6819b0ddbe535612db76cc9d6bf2bf581d08f149c3765df8",
+      "length": 172032,
+      "provenance": "r-cat-1.create-accdb-empty.b0170e8e97.a1 qk1-b0170e8e97f4a900a587bc7248e12dc62914f621847a55144e7f596e8a500961 output:r-cat-1-accdb-empty.accdb"
+    }
+  ],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg0", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg0", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg0"},
+
+    {"op": "create", "progId": "ADODB.Connection", "bind": "cn"},
+    {"op": "observeModules", "label": "after-cn-create"},
+    {"op": "invoke", "target": "cn", "member": "Provider", "kind": "propertyPut", "args": [{"type": "bstr", "text": "Microsoft.ACE.OLEDB.12.0"}]},
+    {"op": "invoke", "target": "cn", "member": "Mode", "kind": "propertyPut", "args": [{"type": "i4", "value": 3}]},
+    {"op": "invoke", "target": "cn", "member": "Open", "kind": "method", "args": [{"type": "inputPath", "role": "main"}]},
+
+    {"op": "invoke", "target": "cn", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE G2 (ID LONG CONSTRAINT PK_G2 PRIMARY KEY, G UNIQUEIDENTIFIER DEFAULT GenGUID())"}]},
+    {"op": "observeFiles", "label": "after-create-g2", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg1", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg1", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg1"},
+
+    {"op": "invoke", "target": "cn", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE G3 (ID LONG CONSTRAINT PK_G3 PRIMARY KEY, G GUID DEFAULT GenGUID())"}]},
+    {"op": "observeFiles", "label": "after-create-g3", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg2", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg2", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg2"},
+
+    {"op": "invoke", "target": "cn", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE G4 (ID LONG CONSTRAINT PK_G4 PRIMARY KEY, G UNIQUEIDENTIFIER)"}]},
+    {"op": "observeFiles", "label": "after-create-g4", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg3", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg3", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg3"},
+
+    {"op": "invoke", "target": "cn", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE G4 ADD COLUMN H UNIQUEIDENTIFIER DEFAULT GenGUID()"}]},
+    {"op": "observeFiles", "label": "after-alter-add-h", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg4", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg4", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg4"},
+
+    {"op": "invoke", "target": "cn", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE G4 ALTER COLUMN G SET DEFAULT GenGUID()"}]},
+    {"op": "observeFiles", "label": "after-alter-col-g", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg5", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg5", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg5"},
+
+    {"op": "invoke", "target": "cn", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "cn"},
+    {"op": "observeFiles", "label": "after-ado-close", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg6", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg6", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg6"},
+
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-dao-create"},
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db"},
+
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO G2 (ID) VALUES (1)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO G2 (ID) VALUES (2)"}, {"type": "i4", "value": 128}]},
+    {"op": "observeFiles", "label": "after-insert-g2", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg7", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg7", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg7"},
+
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO G3 (ID) VALUES (1)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO G3 (ID) VALUES (2)"}, {"type": "i4", "value": 128}]},
+    {"op": "observeFiles", "label": "after-insert-g3", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg8", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg8", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg8"},
+
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO G4 (ID) VALUES (1)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO G4 (ID) VALUES (2)"}, {"type": "i4", "value": 128}]},
+    {"op": "observeFiles", "label": "after-insert-g4", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg9", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg9", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg9"},
+
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db"},
+    {"op": "observeFiles", "label": "after-close", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg10", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg10", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg10"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "db2"},
+    {"op": "invoke", "target": "db2", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "tds2"},
+
+    {"op": "invoke", "target": "tds2", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "G2"}], "bind": "tg2"},
+    {"op": "invoke", "target": "tg2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fg2"},
+    {"op": "forEachItem", "target": "fg2", "bind": "fi", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "fi", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "fi", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "fi", "member": "Attributes", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "fi", "member": "DefaultValue", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fg2"},
+    {"op": "release", "target": "tg2"},
+
+    {"op": "invoke", "target": "tds2", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "G3"}], "bind": "tg3"},
+    {"op": "invoke", "target": "tg3", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fg3"},
+    {"op": "forEachItem", "target": "fg3", "bind": "fi", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "fi", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "fi", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "fi", "member": "Attributes", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "fi", "member": "DefaultValue", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fg3"},
+    {"op": "release", "target": "tg3"},
+
+    {"op": "invoke", "target": "tds2", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "G4"}], "bind": "tg4"},
+    {"op": "invoke", "target": "tg4", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fg4"},
+    {"op": "forEachItem", "target": "fg4", "bind": "fi", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "fi", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "fi", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "fi", "member": "Attributes", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "fi", "member": "DefaultValue", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fg4"},
+    {"op": "release", "target": "tg4"},
+    {"op": "release", "target": "tds2"},
+
+    {"op": "invoke", "target": "db2", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, G, H FROM G4 ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "rs4"},
+    {"op": "loopUntil", "target": "rs4", "member": "EOF", "maxIterations": 8, "body": [
+      {"op": "invoke", "target": "rs4", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "rf"},
+      {"op": "forEachItem", "target": "rf", "bind": "rfi", "maxItems": 4, "body": [
+        {"op": "invoke", "target": "rfi", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "rf"},
+      {"op": "invoke", "target": "rs4", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs4", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "rs4"},
+
+    {"op": "invoke", "target": "db2", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db2"},
+    {"op": "release", "target": "eng"}
+  ]
+}

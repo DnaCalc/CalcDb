@@ -1,0 +1,91 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q58-ready-gate/ddl-alter-add-dt2-existing-lvprop-accdb",
+  "bookRefs": [
+    "R-SORT-3",
+    "R-CAT-1",
+    "CAT-P",
+    "R-FMT-2",
+    "II-04",
+    "II-06"
+  ],
+  "description": "ACCDB: CREATE TABLE NU followed by DAO TableDef.CreateField('X', 20) (writing ColumnValues LvProp) and SQL ALTER TABLE NU ADD COLUMN DX DATETIME2 (merging FCMin* ObjectValues into existing MSysObjects.LvProp, unblocking r-sort-3/create-nums-accdb), keeping all page bytes before and after each step and Close.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "main",
+      "fileName": "r-cat-1-accdb-empty.accdb",
+      "sha256": "ea467b4c6d6472bc6819b0ddbe535612db76cc9d6bf2bf581d08f149c3765df8",
+      "length": 172032,
+      "provenance": "r-cat-1.create-accdb-empty.b0170e8e97.a1 qk1-b0170e8e97f4a900a587bc7248e12dc62914f621847a55144e7f596e8a500961 output:r-cat-1-accdb-empty.accdb"
+    }
+  ],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg0", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg0", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg0"},
+
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db"},
+
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE NU (ID LONG CONSTRAINT PK_NU PRIMARY KEY, B BYTE, I2 SHORT, L LONG, S SINGLE, D DOUBLE, C CURRENCY, DT DATETIME, GU GUID)"}, {"type": "i4", "value": 128}]},
+    {"op": "observeFiles", "label": "after-create-nu", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg1", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg1", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg1"},
+
+    {"op": "invoke", "target": "db", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "tdfs"},
+    {"op": "invoke", "target": "tdfs", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "NU"}], "bind": "tdf"},
+    {"op": "invoke", "target": "tdf", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "X"}, {"type": "i4", "value": 20}], "bind": "fx"},
+    {"op": "invoke", "target": "tdf", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "tfl"},
+    {"op": "invoke", "target": "tfl", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "fx"}]},
+    {"op": "release", "target": "fx"},
+    {"op": "release", "target": "tfl"},
+    {"op": "release", "target": "tdf"},
+    {"op": "release", "target": "tdfs"},
+    {"op": "observeFiles", "label": "after-append-decimal-x", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg2", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg2", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg2"},
+
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE NU ADD COLUMN DX DATETIME2"}, {"type": "i4", "value": 128}]},
+    {"op": "observeFiles", "label": "after-alter-add-dx", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg3", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg3", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg3"},
+
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db"},
+    {"op": "observeFiles", "label": "after-close", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg4", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg4", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg4"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "db2"},
+    {"op": "invoke", "target": "db2", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "tds2"},
+    {"op": "invoke", "target": "tds2", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "NU"}], "bind": "td2"},
+    {"op": "invoke", "target": "td2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl2"},
+    {"op": "forEachItem", "target": "fl2", "bind": "fi", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "fi", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "fi", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "fi", "member": "Size", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "fi", "member": "Attributes", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fl2"},
+    {"op": "release", "target": "td2"},
+    {"op": "release", "target": "tds2"},
+    {"op": "invoke", "target": "db2", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db2"},
+    {"op": "release", "target": "eng"}
+  ]
+}

@@ -1,0 +1,197 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q58-ready-gate/dao-delete-rel-and-tdef-in-txn-accdb",
+  "bookRefs": [
+    "R-DAO-1",
+    "DAO-COLL",
+    "DAO-ID",
+    "R-CAT-1",
+    "R-TXN-1",
+    "R-PRESERVE-1",
+    "II-06",
+    "II-08"
+  ],
+  "description": "ACCDB: (1) Relations.Delete('RelMain') on populated Child outside BeginTrans followed by Indexes.Delete('PK_Parent') (r-dao-1b/coll-delete-index-in-relation); (2) TableDefs.Delete inside BeginTrans with Rollback and CommitTrans (r-dao-1-err-1/id-held-rename); (3) exclusive OpenDatabase(True, False) TableDef.Name rename on Parent + CreateDatabase exclusive TableDef.Name rename (r-q-fmt-sort/rename-variants-accdb), keeping all page bytes before and after each step and Close.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "main",
+      "fileName": "r-dao-1b-rich.accdb",
+      "sha256": "3b512c8f10e3ab22e434d9d6e69435bf231a310044b20cdb1c03069c1be34e95",
+      "length": 274432,
+      "provenance": "r-dao-1b.create-rich-accdb.0ec864275e.a1 qk1-0ec864275ecb68a470ff53bfd84046834103f4b6d610dcc639017f7802c399b1 output:r-dao-1b-rich.accdb"
+    }
+  ],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg0", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg0", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg0"},
+
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+    {"op": "invoke", "target": "eng", "member": "Workspaces", "kind": "propertyGet", "args": [], "bind": "wss"},
+    {"op": "invoke", "target": "wss", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "ws"},
+    {"op": "release", "target": "wss"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db"},
+    {"op": "invoke", "target": "db", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "tds"},
+    {"op": "invoke", "target": "tds", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Parent"}], "bind": "tp"},
+    {"op": "invoke", "target": "tp", "member": "Indexes", "kind": "propertyGet", "args": [], "bind": "tpi"},
+    {"op": "invoke", "target": "db", "member": "Relations", "kind": "propertyGet", "args": [], "bind": "rels"},
+
+    {"op": "invoke", "target": "tpi", "member": "Delete", "kind": "method", "args": [{"type": "bstr", "text": "PK_Parent"}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "errs1"},
+    {"op": "forEachItem", "target": "errs1", "bind": "e", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "errs1"},
+    {"op": "observeFiles", "label": "after-fail-del-idx", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg1", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg1", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg1"},
+
+    {"op": "invoke", "target": "rels", "member": "Delete", "kind": "method", "args": [{"type": "bstr", "text": "RelMain"}]},
+    {"op": "observeFiles", "label": "after-del-relmain", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg2", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg2", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg2"},
+
+    {"op": "invoke", "target": "tpi", "member": "Delete", "kind": "method", "args": [{"type": "bstr", "text": "PK_Parent"}]},
+    {"op": "observeFiles", "label": "after-del-pk-parent", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg3", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg3", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg3"},
+
+    {"op": "release", "target": "rels"},
+    {"op": "release", "target": "tpi"},
+    {"op": "release", "target": "tp"},
+
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TDel (ID LONG CONSTRAINT PK_TDel PRIMARY KEY)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "tds", "member": "Refresh", "kind": "method", "args": []},
+    {"op": "invoke", "target": "tds", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "TDel"}], "bind": "tdel"},
+    {"op": "observeFiles", "label": "after-create-tdel", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg4", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg4", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg4"},
+
+    {"op": "invoke", "target": "ws", "member": "BeginTrans", "kind": "method", "args": []},
+    {"op": "invoke", "target": "tds", "member": "Delete", "kind": "method", "args": [{"type": "bstr", "text": "TDel"}]},
+    {"op": "invoke", "target": "tdel", "member": "Name", "kind": "propertyGet", "args": []},
+    {"op": "observeFiles", "label": "after-tdef-del-in-txn", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg5", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg5", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg5"},
+
+    {"op": "invoke", "target": "ws", "member": "Rollback", "kind": "method", "args": []},
+    {"op": "invoke", "target": "tdel", "member": "Name", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "tds", "member": "Count", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "tds", "member": "Refresh", "kind": "method", "args": []},
+    {"op": "invoke", "target": "tds", "member": "Count", "kind": "propertyGet", "args": []},
+    {"op": "observeFiles", "label": "after-tdef-del-rollback", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg6", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg6", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg6"},
+
+    {"op": "invoke", "target": "ws", "member": "BeginTrans", "kind": "method", "args": []},
+    {"op": "invoke", "target": "tds", "member": "Delete", "kind": "method", "args": [{"type": "bstr", "text": "TDel"}]},
+    {"op": "observeFiles", "label": "after-tdef-del-in-txn-2", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg7", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg7", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg7"},
+
+    {"op": "invoke", "target": "ws", "member": "CommitTrans", "kind": "method", "args": []},
+    {"op": "invoke", "target": "tds", "member": "Count", "kind": "propertyGet", "args": []},
+    {"op": "observeFiles", "label": "after-tdef-del-commit", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg8", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg8", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg8"},
+
+    {"op": "release", "target": "tdel"},
+    {"op": "release", "target": "tds"},
+    {"op": "release", "target": "ws"},
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db"},
+    {"op": "observeFiles", "label": "after-shared-close", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg9", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg9", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg9"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": true}, {"type": "bool", "value": false}], "bind": "dbe"},
+    {"op": "invoke", "target": "dbe", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "tdse"},
+    {"op": "invoke", "target": "tdse", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Parent"}], "bind": "tpe"},
+    {"op": "invoke", "target": "tpe", "member": "Name", "kind": "propertyPut", "args": [{"type": "bstr", "text": "ParentExcl"}]},
+    {"op": "release", "target": "tpe"},
+    {"op": "invoke", "target": "tdse", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Child"}], "bind": "tce"},
+    {"op": "invoke", "target": "tce", "member": "Name", "kind": "propertyPut", "args": [{"type": "bstr", "text": "ChildExcl"}]},
+    {"op": "release", "target": "tce"},
+    {"op": "release", "target": "tdse"},
+    {"op": "invoke", "target": "dbe", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "dbe"},
+    {"op": "observeFiles", "label": "after-excl-rename-close", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg10", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg10", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg10"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "excl-rename-create.accdb"},
+      {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"},
+      {"type": "i4", "value": 128}
+    ], "bind": "dbc"},
+    {"op": "invoke", "target": "dbc", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE R1 (ID LONG CONSTRAINT PK_R1 PRIMARY KEY)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbc", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE R2 (ID LONG CONSTRAINT PK_R2 PRIMARY KEY, PID LONG, CONSTRAINT FK_R2 FOREIGN KEY (PID) REFERENCES R1 (ID))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbc", "member": "CreateQueryDef", "kind": "method", "args": [{"type": "bstr", "text": "QR1"}, {"type": "bstr", "text": "SELECT * FROM R1;"}], "bind": "qd"},
+    {"op": "invoke", "target": "qd", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "qd"},
+    {"op": "invoke", "target": "dbc", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "tdsc"},
+    {"op": "invoke", "target": "tdsc", "member": "Refresh", "kind": "method", "args": []},
+    {"op": "invoke", "target": "tdsc", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "R1"}], "bind": "tr1"},
+    {"op": "invoke", "target": "tr1", "member": "Name", "kind": "propertyPut", "args": [{"type": "bstr", "text": "R1x"}]},
+    {"op": "release", "target": "tr1"},
+    {"op": "release", "target": "tdsc"},
+    {"op": "invoke", "target": "dbc", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "dbc"},
+    {"op": "observeFiles", "label": "after-create-excl-rename-close", "keep": false, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg11", "file": "work:excl-rename-create.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg11", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg11"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "dbr"},
+    {"op": "invoke", "target": "dbr", "member": "Relations", "kind": "propertyGet", "args": [], "bind": "relsr"},
+    {"op": "forEachItem", "target": "relsr", "bind": "ri", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "ri", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ri", "member": "Table", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ri", "member": "ForeignTable", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "relsr"},
+    {"op": "invoke", "target": "dbr", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "dbr"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "excl-rename-create.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "dbc2"},
+    {"op": "invoke", "target": "dbc2", "member": "Relations", "kind": "propertyGet", "args": [], "bind": "rc2"},
+    {"op": "forEachItem", "target": "rc2", "bind": "ri2", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "ri2", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ri2", "member": "Table", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ri2", "member": "ForeignTable", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "rc2"},
+    {"op": "invoke", "target": "dbc2", "member": "QueryDefs", "kind": "propertyGet", "args": [], "bind": "qc2"},
+    {"op": "forEachItem", "target": "qc2", "bind": "qi2", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "qi2", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "qi2", "member": "SQL", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "qc2"},
+    {"op": "invoke", "target": "dbc2", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "dbc2"},
+    {"op": "release", "target": "eng"}
+  ]
+}
