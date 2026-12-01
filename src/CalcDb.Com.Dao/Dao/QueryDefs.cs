@@ -56,6 +56,14 @@ internal sealed unsafe class QueryDefObject : DaoObject
         .Get("Parameters", (self, args) => Live(self, q => Object(q.ParametersCollection())))
         .Get("Fields", (self, args) => Live(self, q => q.FieldsCollection()))
         .Get("Properties", (self, args) => Live(self, q => q.PropertiesCollection()))
+        .Method("CreateProperty", (self, args) =>
+        {
+            nint name = args.Length > 0 ? args[0] : 0;
+            nint type = args.Length > 1 ? args[1] : 0;
+            nint value = args.Length > 2 ? args[2] : 0;
+            nint ddl = args.Length > 3 ? args[3] : 0;
+            return Live(self, q => PropertyObject.CreateDraft(q.Engine, q.Source, name, type, value, ddl));
+        })
         .Method("OpenRecordset", (self, args) => { nint type = args.Length > 0 ? args[0] : 0, options = args.Length > 1 ? args[1] : 0; return Live(self, q => q.OpenRecordset(type, options)); })
         .Method("Execute", (self, args) => { nint options = args.Length > 0 ? args[0] : 0; return Live(self, q => q.Execute(options)); })
         .Method("Close", (self, args) => Live(self, q => CallResult.Nothing));
@@ -1255,8 +1263,26 @@ internal sealed unsafe class QueryDefObject : DaoObject
         {
             return CallResult.Fail(Failure.NotImplemented("QueryDef.Properties when the source table's property blob cannot be read: " + inheritedFailure));
         }
-        _properties ??= new PropertiesObject(this, BuiltInProperties.WithInherited(BuiltInProperties.QueryDef, _stored, inherited));
+        if (_properties is null)
+        {
+            var host = new PropertyMutationHost(
+                Append: prop => MutateUserProperty(prop.Name, prop, isAppend: true),
+                Update: prop => MutateUserProperty(prop.Name, prop, isAppend: false),
+                Delete: name => MutateUserProperty(name, propertyValue: null, isAppend: false));
+            _properties = new PropertiesObject(this, BuiltInProperties.WithInherited(BuiltInProperties.QueryDef, _stored, inherited), host);
+        }
         return Object(_properties);
+    }
+
+    private CallResult MutateUserProperty(string propertyName, StoredProperty? propertyValue, bool isAppend)
+    {
+        CatalogEntry entry = Database.Catalog.Entries.FirstOrDefault(e => e.Id == _query!.Entry.Id) ?? _query!.Entry;
+        CallResult result = Database.MutateUserProperty(entry.Root, $"QueryDef '{CurrentName}'", PropertySectionKind.ObjectValues, "", propertyName, propertyValue, isAppend);
+        if (result.Failure is null)
+        {
+            _stored = Database.StoredProperties(entry, out _storedFailure);
+        }
+        return result;
     }
 
     protected override void OnFinalRelease()

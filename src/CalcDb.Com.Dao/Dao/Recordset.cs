@@ -1075,6 +1075,10 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         r._lockEditsChangedDuringEdit = false;
         bool wasAddNew = r._frame is { Mode: EditMode.AddNew };
         r._frame?.Discard();
+        if (wasAddNew)
+        {
+            r._explicitAutoNumberInAddNew = false;
+        }
         r._staleEditModeAfterCloneCloseAbort = false;
         if (r.UnpublishedRead(member) is { } unpublished)
         {
@@ -1171,7 +1175,15 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
 
     internal void MarkChunkAppend(int ordinal) => (_chunkAppendOrdinals ??= []).Add(ordinal);
 
-    internal void ClearChunkAppends() => _chunkAppendOrdinals?.Clear();
+    private bool _explicitAutoNumberInAddNew;
+
+    internal void MarkExplicitAutoNumberInAddNew() => _explicitAutoNumberInAddNew = true;
+
+    internal void ClearChunkAppends()
+    {
+        _chunkAppendOrdinals?.Clear();
+        _explicitAutoNumberInAddNew = false;
+    }
 
     /// <summary>
     /// LockEdits put (R-CURSOR-1 CUR-EDIT conflicts; TXN-LOCAL; r-def-cursor-dao/lockedits-put-after-open):
@@ -1589,6 +1601,10 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
                 }
             }
             Modified(mode, outcome);
+            if (mode == EditMode.AddNew)
+            {
+                Database.RecordInsertedIdentity(frame, outcome, _explicitAutoNumberInAddNew);
+            }
             CaptureSeeChangesRow();
             ClearChunkAppends();
         }
@@ -3346,6 +3362,10 @@ internal sealed unsafe class FieldObject : DaoObject
             // DISP_E_PARAMNOTFOUND) returns 0x80020004 with null EXCEPINFO strings, no IErrorInfo, and leaves
             // DBEngine.Errors untouched.
             return CallResult.Fail(new Failure(FailureKind.Ado, MutationError.MissingArgument, "", "", null, 0) { NullExcepStrings = true });
+        }
+        if (outcome.Succeeded && frame.Mode == EditMode.AddNew && column.IsAutoNumber)
+        {
+            recordset.MarkExplicitAutoNumberInAddNew();
         }
         return EditPublication.Of(outcome);
     }

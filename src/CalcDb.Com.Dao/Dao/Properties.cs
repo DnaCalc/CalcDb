@@ -402,6 +402,10 @@ internal sealed unsafe class PropertiesObject : DaoObject, IDaoEnumerableCollect
             return Fail(3265, DaoErrors.ItemNotFound);
         }
         PropertySpec target = _specs[i];
+        if (target.Inherited)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.InheritedPropertyDelete", $"Properties.Delete on inherited property '{target.Name}' of {_owner.Declaration.Name} is not recorded"));
+        }
         if (target.Stored is null)
         {
             // evidence/r-q51-codecs-props-compact/prop-errors-accdb, prop-errors-mdb calls 188, 192, 196:
@@ -706,6 +710,11 @@ internal sealed unsafe class PropertyObject : DaoObject
             }
             _draftPayload = payload;
             return CallResult.Nothing;
+        }
+
+        if (_spec!.Inherited)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.InheritedPropertyValuePut", $"Property.Value put on inherited property '{_spec.Name}' of {_owner!.Owner.Declaration.Name} is not recorded"));
         }
 
         if (_spec!.Stored is { } stored)

@@ -139,6 +139,22 @@ internal static unsafe class SelectRoute
                     return CallResult.Fail(Failure.NotImplemented($"OpenRecordset of a query type {recordsetType} with Options {options} (RecordsetOptions)"));
             }
         }
+        if (IdentitySqlParser.TryParse(sql, out string identityColumn, out bool hasAlias))
+        {
+            if (recordsetType != 4)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.IdentityRecordsetType",
+                    $"OpenRecordset of SELECT @@IDENTITY with Type={recordsetType} is not recorded (only snapshot 4 is recorded)"));
+            }
+            if (database.LastIdentityNotModelled)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.IdentityAfterExplicitAutoNumberAddNew",
+                    "SELECT @@IDENTITY after an explicit AutoNumber assignment via Recordset.AddNew is not recorded"));
+            }
+            return database.Adopt(new IdentityRecordsetObject(database, identityColumn, hasAlias, database.LastIdentity));
+        }
         SelectSyntax? syntax = SqlParser.Parse(sql, out SqlFailure? failure);
         if (syntax is null)
         {
@@ -995,6 +1011,10 @@ internal static class ActionRoute
         if (outcome.Failure is not { } failure)
         {
             recordsAffected.Apply(outcome);
+            if (outcome.LastIdentity is long id)
+            {
+                database.RecordLastIdentity((int)id);
+            }
             return CallResult.Nothing;
         }
         if (failure.IsNotModelled)

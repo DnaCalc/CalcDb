@@ -3815,7 +3815,15 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
 
     internal void MarkChunkAppend(int ordinal) => (_chunkAppendOrdinals ??= []).Add(ordinal);
 
-    internal void ClearChunkAppends() => _chunkAppendOrdinals?.Clear();
+    private bool _explicitAutoNumberInAddNew;
+
+    internal void MarkExplicitAutoNumberInAddNew() => _explicitAutoNumberInAddNew = true;
+
+    internal void ClearChunkAppends()
+    {
+        _chunkAppendOrdinals?.Clear();
+        _explicitAutoNumberInAddNew = false;
+    }
 
     private CallResult Delete()
     {
@@ -4083,6 +4091,11 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                             Database.Engine.Changes.MarkPublished([cc]);
                         }
                     }
+                    if (addUpdateRes.Failure is null)
+                    {
+                        Database.RecordInsertedIdentity(jf0, parentOutcome, _explicitAutoNumberInAddNew);
+                        Database.RecordInsertedIdentity(jf1, childOutcome, _explicitAutoNumberInAddNew);
+                    }
                 }
                 else
                 {
@@ -4100,6 +4113,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                         {
                             idleAdd.Discard();
                         }
+                        Database.RecordInsertedIdentity(activeAdd, singleOutcome, _explicitAutoNumberInAddNew);
                     }
                     else
                     {
@@ -4126,6 +4140,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                             srcReader.Position(null);
                         }
                     }
+                    _explicitAutoNumberInAddNew = false;
                 }
                 return addUpdateRes;
             }
@@ -4222,6 +4237,10 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             if (outcome.Change is { } change && Database.Workspace.Transactions.Depth == 0)
             {
                 Database.Engine.Changes.MarkPublished([change]);
+            }
+            if (mode == EditMode.AddNew)
+            {
+                Database.RecordInsertedIdentity(frame, outcome, _explicitAutoNumberInAddNew);
             }
             _editReader?.Position(null);
             if (((IExpressionRow)Cursor).Source(0) is RowReader sourceReader)
@@ -5633,6 +5652,10 @@ internal sealed unsafe class SelectFieldObject : DaoObject
         }
         if (outcome.Succeeded)
         {
+            if (frame.Mode == EditMode.AddNew && sc.Column.IsAutoNumber)
+            {
+                Recordset.MarkExplicitAutoNumberInAddNew();
+            }
             Recordset.NoteJoinAssignment(sc.SourceIndex, sc.Column, incoming);
         }
         return EditPublication.Of(outcome);

@@ -99,6 +99,40 @@ internal sealed unsafe class DatabaseObject : DaoObject
     internal int SqlSchemaGeneration { get; private set; }
 
     /// <summary>
+    /// Last AutoNumber value generated on this Database handle (<c>SELECT @@IDENTITY</c>; initially 0; updated by
+    /// <c>INSERT</c> / <c>AddNew</c>+<c>Update</c> and <c>options: 0</c> Check-consumed AutoNumber inserts, preserved
+    /// across failed <c>3022</c>/<c>CancelUpdate</c>/<c>Rollback</c>; <c>r-q-fmt-sort/auto-*</c>,
+    /// <c>r-fix-cat-txn/write-alloc-counter-rollback-readid</c>, <c>r-q31-sql-check-2/autonum-viol-dao-nofail-identity</c>).
+    /// </summary>
+    internal int LastIdentity { get; private set; }
+
+    internal bool LastIdentityNotModelled { get; private set; }
+
+    internal void RecordLastIdentity(int value)
+    {
+        LastIdentity = value;
+        LastIdentityNotModelled = false;
+    }
+
+    internal void RecordInsertedIdentity(Isam.Edit.EditFrame frame, Isam.Edit.UpdateOutcome outcome, bool explicitAutoNumberPut)
+    {
+        if (outcome.Change is { } change
+            && frame.Table.Semantics.AutoNumber is { } autoCol
+            && change.Values[autoCol.Ordinal].Kind == NativeKind.Long)
+        {
+            if (explicitAutoNumberPut)
+            {
+                LastIdentityNotModelled = true;
+            }
+            else
+            {
+                LastIdentity = (int)change.Values[autoCol.Ordinal].Integer;
+                LastIdentityNotModelled = false;
+            }
+        }
+    }
+
+    /// <summary>
     /// The RecordsAffected of this Database's Execute calls (R-SQL-2; r-sql-2-3/act-records-affected;
     /// r-def-expr-sql/ddl-counter-seed-increment; r-sql-2-3/act-ddl-columns-indexes): a successful DDL leaves it at
     /// the last successful DML count, and a failure reads 0 (SQL-ACT-FAIL) without clearing that remembered DML count.
@@ -1407,8 +1441,8 @@ internal sealed unsafe class DatabaseObject : DaoObject
         return rowCount * perRowBytes <= 3000;
     }
 
-    /// <summary>A new SELECT query recordset of this Database: kept until it closes, returned with the caller's reference.</summary>
-    public CallResult Adopt(SelectRecordsetObject recordset)
+    /// <summary>A new SELECT query or identity recordset of this Database: kept until it closes, returned with the caller's reference.</summary>
+    public CallResult Adopt<T>(T recordset) where T : DaoObject, IDatabaseRecordset
     {
         _recordsets.Add(recordset);
         CallResult result = Object(recordset);
