@@ -870,8 +870,8 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         {
             target.ReusableExtentSession = true;
         }
-        AppendDistinct(_sessionReservedExtent, cache, target.SessionReservedExtent);
-        AppendDistinct(_releaseAtClose, cache, target.ReleaseAtClose);
+        AppendDistinctUnconsumed(_sessionReservedExtent, cache, target.SessionReservedExtent);
+        AppendDistinctUnconsumed(_releaseAtClose, cache, target.ReleaseAtClose);
         if (_closeCommitRequired.Remove(cache))
         {
             target.CloseCommitRequired = true;
@@ -943,6 +943,21 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         foreach (uint page in items)
         {
             if (!target.Contains(page))
+            {
+                target.Add(page);
+            }
+        }
+    }
+
+    private static void AppendDistinctUnconsumed(Dictionary<PageCache, List<uint>> map, PageCache cache, List<uint> target)
+    {
+        if (!map.Remove(cache, out List<uint>? items))
+        {
+            return;
+        }
+        foreach (uint page in items)
+        {
+            if (!SharedSessionExtent.IsConsumed(cache, page) && !target.Contains(page))
             {
                 target.Add(page);
             }
@@ -1107,6 +1122,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                     _sessionReservedExtent.Remove(cache);
                 }
             }
+            SharedSessionExtent.Remove(cache, consumedPages);
             RemoveReleasedAtClose(cache, consumedPages);
             _pendingReservedGap.Add(cache);
             if (!_pendingRolledBackPages.TryGetValue(cache, out List<uint>? rbList))
@@ -1255,7 +1271,11 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     public IReadOnlyList<uint> SessionReservedPages(PageCache cache, bool includeSharedRollbackExtent = false)
     {
         IReadOnlyList<uint>? pages = null;
-        if (_sessionReservedExtent.TryGetValue(cache, out List<uint>? sessionPages) && sessionPages.Count > 0)
+        if (SharedSessionExtent.HasActive(cache))
+        {
+            pages = SharedSessionExtent.SnapshotRemaining(cache);
+        }
+        else if (_sessionReservedExtent.TryGetValue(cache, out List<uint>? sessionPages) && sessionPages.Count > 0)
         {
             pages = sessionPages;
         }
@@ -1303,7 +1323,11 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     {
         int offset = PendingConsumedReservedCount(file) + priorInBatch;
         IReadOnlyList<uint>? available = null;
-        if (_sessionReservedExtent.TryGetValue(file, out List<uint>? sessionAvailable) && sessionAvailable.Count > 0)
+        if (SharedSessionExtent.HasActive(file))
+        {
+            available = SharedSessionExtent.SnapshotRemaining(file);
+        }
+        else if (_sessionReservedExtent.TryGetValue(file, out List<uint>? sessionAvailable) && sessionAvailable.Count > 0)
         {
             available = sessionAvailable;
         }
@@ -1355,14 +1379,17 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     private bool HasActiveExtentReservation(PageCache cache) =>
         (_reservedExtent.Contains(cache) && !_reusableExtentSession.Contains(cache))
         || (_sessionReservedExtent.TryGetValue(cache, out List<uint>? pool) && pool.Count > 0)
+        || SharedSessionExtent.HasActive(cache)
         || _rollbackExtentPending.Contains(cache)
         || (_unpublishedReservedExtent.TryGetValue(cache, out int count) && count > 0);
 
     private bool ExhaustsSessionReservedExtent(PageCache cache, IReadOnlyList<uint> consumed, int priorInBatch = 0)
     {
         int offset = PendingConsumedReservedCount(cache) + priorInBatch;
-        return _sessionReservedExtent.TryGetValue(cache, out List<uint>? pool)
-            && pool.Count > 0
+        IReadOnlyList<uint>? pool = SharedSessionExtent.HasActive(cache)
+            ? SharedSessionExtent.SnapshotRemaining(cache)
+            : (_sessionReservedExtent.TryGetValue(cache, out List<uint>? localPool) ? localPool : null);
+        return pool is { Count: > 0 }
             && offset + consumed.Count == pool.Count
             && ValidateConsumedReservedPages(cache, consumed, priorInBatch) is null;
     }
@@ -2476,10 +2503,23 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                         sharedConsumedForCache.AddRange(phys.ConsumedReservedPages);
                     }
                 }
-                if (sharedConsumedForCache is { Count: > 0 }
-                    && !SharedRollbackExtent.TryValidateAvailable(p.Cache, sharedConsumedForCache, out string? sharedFailure))
+                if (sharedConsumedForCache is { Count: > 0 })
                 {
-                    return (MutationOpen.Publication, "shared pending rollback extent conflict: " + sharedFailure);
+                    if (SharedSessionExtent.HasActive(p.Cache))
+                    {
+                        if (!SharedSessionExtent.TryValidateAvailable(
+                            p.Cache,
+                            sharedConsumedForCache,
+                            out string? sharedSessionFailure,
+                            allowNonContiguous: AllowNonContiguousReserved(p.Cache)))
+                        {
+                            return (MutationOpen.Publication, "shared session extent conflict: " + sharedSessionFailure);
+                        }
+                    }
+                    else if (!SharedRollbackExtent.TryValidateAvailable(p.Cache, sharedConsumedForCache, out string? sharedFailure))
+                    {
+                        return (MutationOpen.Publication, "shared pending rollback extent conflict: " + sharedFailure);
+                    }
                 }
             }
             Dictionary<ulong, PageRole> roles = [];
@@ -2588,6 +2628,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             }
             if (physical.ConsumedReservedPages.Count > 0)
             {
+                SharedSessionExtent.Consume(physical.File, physical.ConsumedReservedPages);
                 SharedRollbackExtent.Consume(physical.File, physical.ConsumedReservedPages);
                 if (_sessionReservedExtent.TryGetValue(physical.File, out List<uint>? reservedPool))
                 {
@@ -2620,6 +2661,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             {
                 _reusableExtentSession.Add(physical.File);
                 _sessionReservedExtent[physical.File] = [.. physical.ReservedExtentPages];
+                SharedSessionExtent.Set(physical.File, physical.ReservedExtentPages);
             }
             if (physical.ReleasedFromPendingClose.Count > 0 && _releaseAtClose.TryGetValue(physical.File, out List<uint>? existingClose))
             {
@@ -2646,6 +2688,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             IReadOnlyList<uint> releasedAtClose = physical.ReleasedAtClose;
             if (releasedAtClose.Count > 0)
             {
+                SharedSessionExtent.UnmarkConsumed(physical.File, releasedAtClose);
                 if (!_releaseAtClose.TryGetValue(physical.File, out List<uint>? pages))
                 {
                     _releaseAtClose[physical.File] = pages = [];
@@ -2750,12 +2793,12 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         if (_statement is null
             && top.Changes.Exists(c => c.Physical is { ConsumedReservedPages.Count: > 0 } phys
                 && !_sessionReservedExtent.ContainsKey(phys.File)
-                && SharedRollbackExtent.IsActiveShared(phys.File)))
+                && (SharedSessionExtent.HasActive(phys.File) || SharedRollbackExtent.IsActiveShared(phys.File))))
         {
             return new ResolutionOutcome(
                 null,
                 MutationOpen.Publication,
-                "rolling back a BeginTrans level that consumed pages from a pending rollback extent is not recorded (cxb6: rb-pending-extent-begintrans-accdb records CommitTrans only)");
+                "rolling back a BeginTrans level that consumed pages from a peer session or pending rollback extent is not recorded (cxb6: rb-pending-extent-begintrans-accdb records CommitTrans only)");
         }
         if (_statement is not null)
         {
@@ -4776,7 +4819,9 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         {
             foreach (uint page in released)
             {
-                if ((!hasSharedState || sharedConsumed is null || !sharedConsumed.Contains(page)) && !releasedPages.Contains(page))
+                if ((!hasSharedState || sharedConsumed is null || !sharedConsumed.Contains(page))
+                    && !SharedSessionExtent.IsConsumed(cache, page)
+                    && !releasedPages.Contains(page))
                 {
                     releasedPages.Add(page);
                 }
@@ -4852,6 +4897,11 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 }
             }
         }
+        if (released is { Count: > 0 } && frees.Count == 0 && !_allocatedGlobalMap.Contains(cache) && !_closeCommitRequired.Contains(cache))
+        {
+            ClearCloseState(cache, ownedRollbackExtent);
+            return (MutationOpen.None, null);
+        }
         (MutationOpen open, string? detail) = PublishNonTransactional(
             cache,
             frees,
@@ -4862,39 +4912,45 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             allowDuringRollbackExtent: true);
         if (open == MutationOpen.None && error is null)
         {
-            _releaseAtClose.Remove(cache);
-            _allocatedGlobalMap.Remove(cache);
-            _jet4MdbRollbackPending.Remove(cache);
-            _reservedExtent.Remove(cache);
-            _reusableExtentSession.Remove(cache);
-            _sessionReservedExtent.Remove(cache);
-            _rollbackExtentPending.Remove(cache);
-            _pendingGroup2AllocatedPages.Remove(cache);
-            _closeCommitRequired.Remove(cache);
-            _deferredCloseEdits.Remove(cache);
-            _splitDeferredCloseEdits.Remove(cache);
-            foreach ((PageCache Cache, uint Page) key in _pendingDdlRollbackRowCountDeltas.Keys.Where(k => ReferenceEquals(k.Cache, cache)).ToArray())
-            {
-                _pendingDdlRollbackRowCountDeltas.Remove(key);
-            }
-            foreach ((PageCache Cache, uint Page) key in _pendingDdlRollbackUniqueEntryCounts.Keys.Where(k => ReferenceEquals(k.Cache, cache)).ToArray())
-            {
-                _pendingDdlRollbackUniqueEntryCounts.Remove(key);
-            }
-            _pendingRolledBackPages.Remove(cache);
-            _pendingReservedGap.Remove(cache);
-            _pendingRetiredChainPages.Remove(cache);
-            cache.UnregisterRollbackExtentOwner(Locker);
-            if (ownedRollbackExtent && !cache.HasPendingRollbackExtent)
-            {
-                SharedRollbackExtent.Clear(cache);
-            }
+            ClearCloseState(cache, ownedRollbackExtent);
         }
         else if (ownedRollbackExtent && _unresolved.Contains(cache))
         {
             SharedRollbackExtent.MarkBlocked(cache);
         }
         return error is { } refused ? (MutationOpen.Publication, $"the closing commit: {refused.Describe()}") : (open, detail);
+    }
+
+    private void ClearCloseState(PageCache cache, bool ownedRollbackExtent)
+    {
+        _releaseAtClose.Remove(cache);
+        _allocatedGlobalMap.Remove(cache);
+        _jet4MdbRollbackPending.Remove(cache);
+        _reservedExtent.Remove(cache);
+        _reusableExtentSession.Remove(cache);
+        _sessionReservedExtent.Remove(cache);
+        SharedSessionExtent.Clear(cache);
+        _rollbackExtentPending.Remove(cache);
+        _pendingGroup2AllocatedPages.Remove(cache);
+        _closeCommitRequired.Remove(cache);
+        _deferredCloseEdits.Remove(cache);
+        _splitDeferredCloseEdits.Remove(cache);
+        foreach ((PageCache Cache, uint Page) key in _pendingDdlRollbackRowCountDeltas.Keys.Where(k => ReferenceEquals(k.Cache, cache)).ToArray())
+        {
+            _pendingDdlRollbackRowCountDeltas.Remove(key);
+        }
+        foreach ((PageCache Cache, uint Page) key in _pendingDdlRollbackUniqueEntryCounts.Keys.Where(k => ReferenceEquals(k.Cache, cache)).ToArray())
+        {
+            _pendingDdlRollbackUniqueEntryCounts.Remove(key);
+        }
+        _pendingRolledBackPages.Remove(cache);
+        _pendingReservedGap.Remove(cache);
+        _pendingRetiredChainPages.Remove(cache);
+        cache.UnregisterRollbackExtentOwner(Locker);
+        if (ownedRollbackExtent && !cache.HasPendingRollbackExtent)
+        {
+            SharedRollbackExtent.Clear(cache);
+        }
     }
 
     internal FileParticipant EnlistFor(OperationFrame operation, PageCache cache)
