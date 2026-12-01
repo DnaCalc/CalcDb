@@ -505,8 +505,21 @@ public sealed unsafe class Wave23ComDaoAdoNearTests : IDisposable
         Assert.Equal(0, Int32Value(Ok(Get(rs, "RecordCount"))));
         Ok(Put(rs, "Filter", 0));
 
-        // Call 52: Resync(3, 1) on deleted row remains cleanly refused until non-race semantics are recorded.
-        AssertNotModelled(Method(rs, "Resync", 3, 1), "NotModelled.AdoResyncUnderlyingDeletedRow");
+        // Call 52: r-ado-1b/batch-conflict-delete #52 & r-fix-wire-ado/batch-conflict-delete-readback #52:
+        // Resync(3, 1) on an externally deleted row fails 0x80004005 ("Record is deleted.", SQLState "3167", NativeError -66585593, IidCommand).
+        CallResult resyncFail = Method(rs, "Resync", 3, 1);
+        Assert.NotNull(resyncFail.Failure);
+        Assert.Equal(FailureKind.Ado, resyncFail.Failure!.Kind);
+        Assert.Equal(unchecked((int)0x80004005), resyncFail.Failure.Scode);
+        Assert.Equal("Record is deleted.", resyncFail.Failure.Description);
+        Assert.Equal("Microsoft Access Database Engine", resyncFail.Failure.Source);
+        Assert.Equal(5003167, resyncFail.Failure.HelpContext);
+        Assert.Equal(AdoObjectBase.IidCommand, resyncFail.Failure.ErrorInfoIid);
+        DispatchObject cnErrs = Recover<DispatchObject>(Ok(Get(cn, "Errors")));
+        Assert.Equal(1, Int32Value(Ok(Get(cnErrs, "Count"))));
+        DispatchObject cnErr0 = Item(cnErrs, 0);
+        Assert.Equal("3167", TextValue(Ok(Get(cnErr0, "SQLState"))));
+        Assert.Equal(-66585593, Int32Value(Ok(Get(cnErr0, "NativeError"))));
 
         // Independent reader cn3 observes ID=1 ("c1"), ID=2 deleted, ID=3 ("c3").
         AdoRecordsetObject r3 = Recover<AdoRecordsetObject>(Ok(Method(cn3, "Execute", "SELECT ID, S FROM W WHERE ID <= 3 ORDER BY ID", Missing(), 1)));

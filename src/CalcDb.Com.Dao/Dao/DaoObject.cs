@@ -217,6 +217,14 @@ internal abstract unsafe class DaoObject : DispatchObject
         CostCounters.Current.WrappersCreated++;
     }
 
+    protected DaoObject(InterfaceDecl declaration, nint vtable, EngineState engine, string source, ConnectionPointHub connectionPoints)
+        : base(declaration, vtable, connectionPoints)
+    {
+        Engine = engine;
+        Source = source;
+        CostCounters.Current.WrappersCreated++;
+    }
+
     public EngineState Engine { get; }
 
     public string Source { get; }

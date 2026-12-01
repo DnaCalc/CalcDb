@@ -278,7 +278,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         CatalogEntry? queryEntry = null,
         object? selectFamily = null,
         object? planRef = null,
-        IReadOnlyList<NativeVariant?>? initialParameterValues = null) : base(Decl, Vtable, database.Engine, "DAO.Recordset")
+        IReadOnlyList<NativeVariant?>? initialParameterValues = null) : base(Decl, Vtable, database.Engine, "DAO.Recordset", new ConnectionPointHub())
     {
         Database = database;
         Plan = plan;
@@ -2811,13 +2811,14 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             && _isSingleTableRowSelect
             && Plan.Parameters.Count == 0
             && !_appendOnly
-            && Database.Workspace.Transactions.Depth == 0
-            && _openLevels.Length == 0
+            && Database.Workspace.Transactions.Depth == _openLevels.Length
+            && _openLevels.Length <= 1
             && _deletedRows is not { Count: > 0 }
             && _addedRows is not { Count: > 0 }
             && Database.Cache.PublishedSerial == _openPublishedSerial)
         {
-            // r-dao-1-err-1/life-recordset-querydef-release call 6; r-q-cursor-dao/life-clone-population-order calls 11, 19, 30:
+            // r-dao-1-err-1/life-recordset-querydef-release call 6; r-q-cursor-dao/life-clone-population-order calls 11, 19, 30;
+            // r-def-cursor-dao/delete-by-other-cursor-current-row calls 122-161 (depth 1):
             // non-derived writable ACCDB single-table SELECT dynaset Clone shares full-population state and Plan lifetime across the family.
             SelectCursor? cloneCursor = SelectRoute.OpenCursor(
                 Database,
@@ -3724,7 +3725,13 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
 
     private CallResult AddNew()
     {
-        if (EditPending("AddNew") is { } pending)
+        if (_isUpdatableJoin && HasPendingEdit)
+        {
+            // r-cursor-1b/option-join-addnew-delete call 83: AddNew on an updatable join dynaset after a failed Update
+            // discards the pending join edit buffer and begins a fresh AddNew.
+            DiscardPendingEdit();
+        }
+        else if (EditPending("AddNew") is { } pending)
         {
             return pending;
         }

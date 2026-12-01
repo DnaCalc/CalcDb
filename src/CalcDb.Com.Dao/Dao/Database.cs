@@ -151,7 +151,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
     public const int HiddenFromTableDefs = 0x0003_0000;
 
     private DatabaseObject(WorkspaceObject workspace, string name, bool readOnly, bool exclusive, SessionFile file, LockFile? lockFile, PageCache cache, FileProfile profile, DatabaseHeader header, ulong pageCount, CatalogSnapshot catalog, InProcessFileCoordinator? coordinator = null)
-        : base(Decl, Vtable, workspace.Engine, "DAO.Database")
+        : base(Decl, Vtable, workspace.Engine, "DAO.Database", new ConnectionPointHub())
     {
         _workspace = workspace;
         Name = name;
@@ -175,7 +175,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
     /// <c>evidence/r-q43-schema-lval-index/ro-ddl-disc-accdb</c> calls 20–29, <c>r-err-1b/lock-readonly-db-insert</c>).
     /// </summary>
     private DatabaseObject(WorkspaceObject workspace, string name, bool readOnly, bool inheritedWritable, PooledFileSession pooled)
-        : base(Decl, Vtable, workspace.Engine, "DAO.Database")
+        : base(Decl, Vtable, workspace.Engine, "DAO.Database", new ConnectionPointHub())
     {
         _workspace = workspace;
         Name = name;
@@ -1627,7 +1627,11 @@ internal sealed unsafe class DatabaseObject : DaoObject
     /// </summary>
     private (IReadOnlyList<string> Names, Func<DefinitionCollection, int, DaoObject> Make, string? Failure) TableDefsMembership()
     {
-        CatalogEntry[] tables = [.. Catalog.LocalTables(Format).Where(e => (e.Flags & HiddenFromTableDefs) == 0).OrderBy(e => e.Name, StringComparer.OrdinalIgnoreCase)];
+        // r-cat-1/names 143[6..8]: TableDefs enumerates in the database sort order ("Tä" < "Tbl" < "Té"), falling back to OrdinalIgnoreCase when Collation is absent.
+        IComparer<string> orderComparer = Collation is { } order
+            ? Comparer<string>.Create((a, b) => order.Compare(a, b))
+            : StringComparer.OrdinalIgnoreCase;
+        CatalogEntry[] tables = [.. Catalog.LocalTables(Format).Where(e => (e.Flags & HiddenFromTableDefs) == 0).OrderBy(e => e.Name, orderComparer)];
         return ([.. tables.Select(t => t.Name)], (c, i) =>
         {
             CatalogEntry entry = tables[i];

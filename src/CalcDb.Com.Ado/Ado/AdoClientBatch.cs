@@ -1003,11 +1003,10 @@ internal sealed unsafe class ClientRowBuffer
                 }
                 else
                 {
-                    // r-ado-1b/batch-conflict-delete #52 and r-fix-wire-ado/batch-conflict-delete-readback #52 both fail 3167
-                    // (ACE stale-cache race); no retained record shows S_OK on Resync(..., adResyncUnderlyingValues) for a deleted row.
-                    refusal = Failure.NotModelled(
-                        "NotModelled.AdoResyncUnderlyingDeletedRow",
-                        "Client Recordset.Resync(adResyncUnderlyingValues) on an externally deleted row is not recorded cleanly outside ACE stale-cache 3167");
+                    // r-ado-1b/batch-conflict-delete #52 and r-fix-wire-ado/batch-conflict-delete-readback #52:
+                    // client Resync(adResyncUnderlyingValues) on an externally deleted row fails with 3167
+                    // (0x80004005, "Record is deleted.", IidCommand) while preserving the local row state.
+                    errors.Add(AdoSqlErrors.RecordIsDeletedOnCommand());
                     return false;
                 }
                 continue;
