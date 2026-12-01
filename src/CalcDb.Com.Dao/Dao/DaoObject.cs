@@ -327,16 +327,19 @@ internal abstract unsafe class DaoObject : DispatchObject
 /// </summary>
 internal sealed class CollectionNames
 {
+    private readonly bool _normalizeComposed;
     private readonly Dictionary<string, int> _first;
     private readonly Dictionary<string, int>.AlternateLookup<ReadOnlySpan<char>> _byChars;
 
-    public CollectionNames(IReadOnlyList<string> names)
+    public CollectionNames(IReadOnlyList<string> names, bool normalizeComposed = true)
     {
+        _normalizeComposed = normalizeComposed;
         Count = names.Count;
         _first = new Dictionary<string, int>(names.Count, StringComparer.OrdinalIgnoreCase);
         for (int i = 0; i < names.Count; i++)
         {
-            _first.TryAdd(names[i].Normalize(System.Text.NormalizationForm.FormC), i);
+            string key = normalizeComposed ? names[i].Normalize(System.Text.NormalizationForm.FormC) : names[i];
+            _first.TryAdd(key, i);
         }
         _byChars = _first.GetAlternateLookup<ReadOnlySpan<char>>();
     }
@@ -345,7 +348,7 @@ internal sealed class CollectionNames
 
     public int? Find(ReadOnlySpan<char> name)
     {
-        if (System.Text.Ascii.IsValid(name))
+        if (!_normalizeComposed || System.Text.Ascii.IsValid(name))
         {
             return _byChars.TryGetValue(name, out int i) ? i : null;
         }

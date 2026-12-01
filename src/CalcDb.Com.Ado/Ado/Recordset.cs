@@ -2903,6 +2903,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
         if (errorEntries.Count > 0)
         {
             _activeConnection.ReplaceProviderErrors([.. errorEntries]);
+            if (outcomes.Any(o => o.ProviderError is { } pe && IsRecordIsDeletedOnCommand(pe)))
+            {
+                _activeConnection.MarkDeletedRecordCommandTable(cb.Buffer.TableName);
+            }
         }
         else if (firstRefusal is null)
         {
@@ -2949,6 +2953,11 @@ internal sealed unsafe class RecordsetObject : AdoObject
         }
         return CallResult.Nothing;
     }
+
+    private static bool IsRecordIsDeletedOnCommand(MappedProviderError err) =>
+        err.ComFailure.HelpContext == 5003167
+        && err.ComFailure.ErrorInfoIid == AdoObject.IidCommand
+        && err.ErrorEntry.NativeError == -66585593;
 
     private CallResult CancelBatch(ReadOnlySpan<nint> args)
     {
@@ -3168,6 +3177,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
             if (!ok)
             {
                 _activeConnection.ReplaceProviderErrors([.. errors.Select(e => e.ErrorEntry)]);
+                if (errors.Any(IsRecordIsDeletedOnCommand))
+                {
+                    _activeConnection.MarkDeletedRecordCommandTable(cb.Buffer.TableName);
+                }
                 if (_events.HasSinks)
                 {
                     return CallResult.Fail(Failure.NotModelled(

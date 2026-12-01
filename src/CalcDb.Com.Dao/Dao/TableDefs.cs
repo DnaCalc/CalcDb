@@ -111,7 +111,7 @@ internal sealed unsafe class DefinitionCollection : DaoObject, IDaoEnumerableCol
                     }
                 }
             }
-            (_names, _lookup, _make) = (names, new CollectionNames(names), make);
+            (_names, _lookup, _make) = (names, new CollectionNames(names, _normalizeComposed), make);
             _held.Clear(); // the ordinals change
             if (preserved is not null)
             {
@@ -175,7 +175,7 @@ internal sealed unsafe class DefinitionCollection : DaoObject, IDaoEnumerableCol
         string? itemGap = null)
     {
         _names = names;
-        _lookup = new CollectionNames(names);
+        _lookup = new CollectionNames(names, _normalizeComposed);
         _make = make;
         Gap = gap;
         CountDenied = countDenied;
@@ -194,18 +194,20 @@ internal sealed unsafe class DefinitionCollection : DaoObject, IDaoEnumerableCol
     }
 
     /// <param name="holdsDatabase">False for the Database's own TableDefs, which the Database keeps (a reference back would be a cycle).</param>
-    public DefinitionCollection(InterfaceDecl decl, string source, DatabaseObject database, IReadOnlyList<string> names, Func<DefinitionCollection, int, DaoObject> make, bool holdsDatabase = true)
-        : this(decl, Shape(decl), source, database, names, make, holdsDatabase)
+    /// <param name="normalizeComposed">True for NFC-normalized lookups (Fields, etc.); false for TableDefs, which matches ordinal case-insensitively without composing NFD names (r-cat-1/names #150).</param>
+    public DefinitionCollection(InterfaceDecl decl, string source, DatabaseObject database, IReadOnlyList<string> names, Func<DefinitionCollection, int, DaoObject> make, bool holdsDatabase = true, bool normalizeComposed = true)
+        : this(decl, Shape(decl), source, database, names, make, holdsDatabase, normalizeComposed)
     {
     }
 
-    private DefinitionCollection(InterfaceDecl decl, (nint Vtable, OperationTable Operations) shape, string source, DatabaseObject database, IReadOnlyList<string> names, Func<DefinitionCollection, int, DaoObject> make, bool holdsDatabase)
+    private DefinitionCollection(InterfaceDecl decl, (nint Vtable, OperationTable Operations) shape, string source, DatabaseObject database, IReadOnlyList<string> names, Func<DefinitionCollection, int, DaoObject> make, bool holdsDatabase, bool normalizeComposed)
         : base(decl, shape.Vtable, database.Engine, source)
     {
         _shape = shape;
         _database = database;
+        _normalizeComposed = normalizeComposed;
         _names = names;
-        _lookup = new CollectionNames(names);
+        _lookup = new CollectionNames(names, normalizeComposed);
         _make = make;
         _holdsDatabase = holdsDatabase;
         if (holdsDatabase)
@@ -215,6 +217,7 @@ internal sealed unsafe class DefinitionCollection : DaoObject, IDaoEnumerableCol
     }
 
     private readonly bool _holdsDatabase;
+    private readonly bool _normalizeComposed;
 
     /// <summary>The collection's Append (TableDefs.Append, QueryDefs.Append); null where the slice has none.</summary>
     public Func<DefinitionCollection, nint, CallResult>? Appender { get; init; }
@@ -1154,6 +1157,12 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
     internal int Ordinal => _ordinal;
 
     internal void UpdateColumn(ColumnDescriptor column) => _column = column;
+
+    /// <summary>
+    /// Held <c>Field3</c> reads <c>ValidationRule</c> as empty after <c>Field.Name</c> put until reopen
+    /// (<c>r-cat-1b/rename-field-in-validation-expr</c> #17, <c>r-q55-cat-pct/rename-col-val-bytes</c> #14 vs #45).
+    /// </summary>
+    internal void ClearRenamedValidationRule() => _validationRuleOverride = "";
 
     /// <param name="table">The TableDef of a TableDef field; null for an index field, whose further members are not yet built.</param>
     public DefinitionFieldObject(DefinitionCollection owner, TableDefObject? table, ColumnDescriptor column, IndexColumn? indexColumn, int ordinal) : base(Decl, Vtable, owner.Engine, "DAO.Field")

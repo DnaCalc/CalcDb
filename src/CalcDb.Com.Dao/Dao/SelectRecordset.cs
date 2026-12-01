@@ -1698,6 +1698,12 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return Fail(3021, DaoErrors.NoCurrentRecord);
         }
+        if (IsDeletedSingleTableCursorRow(_selectOrdinal))
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.QueryRecordsetBookmarkDeleted",
+                "Recordset.Bookmark get when the current row was deleted by a sibling clone (not recorded)"));
+        }
         return Bytes(KeysetBookmark.Encode(KeysetBookmark.FirstBase, _selectOrdinal));
     }
 
@@ -3947,6 +3953,25 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 {
                     _deletedOrdinals ??= [];
                     _deletedOrdinals.Add(_deletedCursorOrdinal);
+                }
+                if (_selectFamily is { } family)
+                {
+                    // r-def-cursor-dao/delete-by-other-cursor-current-row (#134-#144): sibling clones share
+                    // deleted-row tracking for RecordCount and MovePrevious/MoveNext without losing their own
+                    // current ordinal until moved.
+                    foreach (SelectRecordsetObject sibling in family.Live)
+                    {
+                        if (!ReferenceEquals(sibling, this) && !sibling.Closed)
+                        {
+                            sibling._deletedRows ??= [];
+                            sibling._deletedRows.Add(rowId);
+                            if (_deletedCursorOrdinal >= 0)
+                            {
+                                sibling._deletedOrdinals ??= [];
+                                sibling._deletedOrdinals.Add(_deletedCursorOrdinal);
+                            }
+                        }
+                    }
                 }
             }
             _deletedCurrent = true;

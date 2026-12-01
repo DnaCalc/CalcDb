@@ -530,6 +530,32 @@ public sealed unsafe class Wave23ComDaoAdoNearTests : IDisposable
         Assert.Equal("c3", TextValue(Ok(FieldValue(r3, "S"))));
         Ok(Method(r3, "Close"));
         Ok(Method(rs, "Close"));
+
+        // Call 74: r-ado-1b/batch-conflict-delete #74 & r-fix-wire-ado/batch-conflict-delete-readback #74:
+        // cn.Execute on W after UpdateBatch/Resync hit RecordIsDeletedOnCommand fails 0x80004005 (3167) and populates cn.Errors(),
+        // while fresh cn3.Execute succeeds (#93).
+        Ok(Method(cnErrs, "Clear"));
+        CallResult cnExecFail = Method(cn, "Execute", "SELECT ID, Code, S FROM W WHERE ID <= 4 ORDER BY ID", Missing(), 1);
+        Assert.NotNull(cnExecFail.Failure);
+        Assert.Equal(FailureKind.Ado, cnExecFail.Failure!.Kind);
+        Assert.Equal(unchecked((int)0x80004005), cnExecFail.Failure.Scode);
+        Assert.Equal("Record is deleted.", cnExecFail.Failure.Description);
+        Assert.Equal("Microsoft Access Database Engine", cnExecFail.Failure.Source);
+        Assert.Equal(5003167, cnExecFail.Failure.HelpContext);
+        Assert.Equal(AdoObjectBase.IidCommand, cnExecFail.Failure.ErrorInfoIid);
+        Assert.Equal(1, Int32Value(Ok(Get(cnErrs, "Count"))));
+        DispatchObject cnExecErr0 = Item(cnErrs, 0);
+        Assert.Equal("3167", TextValue(Ok(Get(cnExecErr0, "SQLState"))));
+        Assert.Equal(-66585593, Int32Value(Ok(Get(cnExecErr0, "NativeError"))));
+
+        // adCmdTable (2) against the same deleted command table also fails RecordIsDeletedOnCommand.
+        CallResult cnExecTableFail = Method(cn, "Execute", "W", Missing(), 2);
+        Assert.NotNull(cnExecTableFail.Failure);
+        Assert.Equal(5003167, cnExecTableFail.Failure!.HelpContext);
+
+        AdoRecordsetObject r3After = Recover<AdoRecordsetObject>(Ok(Method(cn3, "Execute", "SELECT ID, Code, S FROM W WHERE ID <= 4 ORDER BY ID", Missing(), 1)));
+        Assert.Equal(1, Int32Value(Ok(FieldValue(r3After, "ID"))));
+        Ok(Method(r3After, "Close"));
     }
 
     [Fact]

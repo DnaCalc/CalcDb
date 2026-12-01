@@ -1515,7 +1515,8 @@ internal sealed unsafe class DatabaseObject : DaoObject
         if (_tableDefs is null)
         {
             (IReadOnlyList<string> names, Func<DefinitionCollection, int, DaoObject> make, _) = TableDefsMembership();
-            _tableDefs = new DefinitionCollection(DaoTypes.TableDefs, "DAO.TableDefs", this, names, make, holdsDatabase: false)
+            // r-cat-1/names #150: TableDefs.Item("Te\u0301") (NFD) fails 3265 while TableDef.Fields.Item("Cafe\u0301") composes NFC.
+            _tableDefs = new DefinitionCollection(DaoTypes.TableDefs, "DAO.TableDefs", this, names, make, holdsDatabase: false, normalizeComposed: false)
             {
                 Appender = static (c, arg) => c.Database.AppendTableDef(c, arg),
                 Deleter = static (c, arg) => c.Database.DeleteTableDef(c, arg),
@@ -2334,6 +2335,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
             {
                 field.UpdateColumn(updatedDef.Columns[field.Ordinal]);
             }
+            field.ClearRenamedValidationRule();
             field.InvalidateProperties();
             fields.Relist(renamed: (oldColName, newName));
         }

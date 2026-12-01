@@ -701,6 +701,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
     private AdoOpenSession? _session;
     private AdoErrorsObject? _errors;
     private PropertiesObject? _properties;
+    private HashSet<string>? _deletedRecordCommandTables;
     private readonly ConnectionPoint _events;
 
     private ConnectionObject() : this(new ConnectionPoint(AdoTypes.ConnectionEventsMeta.Guid))
@@ -1763,6 +1764,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
         _connectionString = null;
         _failedOpenModeRefreshPending = false;
         _connectionStringFromFailedOpen = false;
+        _deletedRecordCommandTables?.Clear();
         ErrorsCollection.Clear();
         int closedMode = _mode == 0 ? 16 : _mode;
         _properties?.MarkStale(() => AceProperties.CreateClosed(closedMode));
@@ -2343,6 +2345,20 @@ internal sealed unsafe class ConnectionObject : AdoObject
             return CallResult.Fail(refusal!);
         }
 
+        if (route == AdoSelectRoute.ConnectionExecuteSql
+            && _deletedRecordCommandTables is { Count: > 0 }
+            && TargetsDeletedCommandTable(effectiveText, cmdType))
+        {
+            // r-ado-1b/batch-conflict-delete #74, r-fix-wire-ado/batch-conflict-delete-readback #74:
+            // after client-batch UpdateBatch/Resync on this Connection hits RecordIsDeletedOnCommand on a table,
+            // Connection.Execute against that table fails with RecordIsDeletedOnCommand while a fresh Connection succeeds.
+            rowSource.Dispose();
+            MappedProviderError deletedErr = AdoSqlErrors.RecordIsDeletedOnCommand();
+            SetProviderError(deletedErr.ErrorEntry);
+            EmitFailedExecuteComplete(noRecords, explicitCommand);
+            return CallResult.Fail(deletedErr.ComFailure);
+        }
+
         if (WriteRecordsAffected(recordsAffectedArg, 0) is { } byRefFail)
         {
             rowSource.Dispose();
@@ -2367,6 +2383,60 @@ internal sealed unsafe class ConnectionObject : AdoObject
         rs.Release();
         return result;
     }
+
+    internal void MarkDeletedRecordCommandTable(string? tableName)
+    {
+        if (!string.IsNullOrWhiteSpace(tableName))
+        {
+            _deletedRecordCommandTables ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            _deletedRecordCommandTables.Add(tableName);
+        }
+    }
+
+    private bool TargetsDeletedCommandTable(string effectiveText, int cmdType)
+    {
+        if (_deletedRecordCommandTables is not { Count: > 0 } marked)
+        {
+            return false;
+        }
+        // AdCmdTable already rewrote effectiveText to "select * from " + commandText; wrap bare table names
+        // (AdCmdTableDirect or non-SELECT AdCmdUnknown/AdCmdUnspecified) so both "W" and "[W]" parse cleanly.
+        string probe = AdoSqlText.RewriteQuestionMarkParameters(effectiveText, out _);
+        if (cmdType == AdoSqlText.AdCmdTableDirect
+            || (cmdType is AdoSqlText.AdCmdUnknown or AdoSqlText.AdCmdUnspecified && !AdoSqlText.IsSelect(probe)))
+        {
+            probe = "select * from " + effectiveText;
+        }
+        using SelectSyntax? syntax = SqlParser.Parse(probe, out _);
+        return syntax is not null && SelectTargetsAny(syntax, marked);
+    }
+
+    private static bool SelectTargetsAny(SelectSyntax syntax, HashSet<string> tables)
+    {
+        foreach (SourceSyntax src in syntax.From)
+        {
+            if (SourceTargetsAny(src, tables))
+            {
+                return true;
+            }
+        }
+        foreach (UnionArm arm in syntax.Unions)
+        {
+            if (SelectTargetsAny(arm.Select, tables))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool SourceTargetsAny(SourceSyntax source, HashSet<string> tables) => source switch
+    {
+        NamedSource ns => tables.Contains(ns.Name),
+        JoinSource js => SourceTargetsAny(js.Left, tables) || SourceTargetsAny(js.Right, tables),
+        SubquerySource sq => SelectTargetsAny(sq.Query, tables),
+        _ => false,
+    };
 
     /// <summary>
     /// Saved action query dispatch: when invoked via <c>Command.Execute</c> with too few parameters, reports ACE 3061

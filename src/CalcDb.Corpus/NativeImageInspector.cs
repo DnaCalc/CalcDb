@@ -47,7 +47,9 @@ public sealed record InspectedTable(
     bool IsSystemTable);
 
 /// <summary>Options controlling standalone 4-view verification (<see cref="NativeImageInspector.VerifyStandalone"/>).</summary>
-public sealed record NativeImageInspectionOptions(bool RequireExactTableDefRowCount = false)
+public sealed record NativeImageInspectionOptions(
+    bool RequireExactTableDefRowCount = false,
+    bool AllowDeferredGlobalFreeOnOpenDatabase = false)
 {
     public static NativeImageInspectionOptions Default { get; } = new();
 
@@ -294,6 +296,8 @@ public static class NativeImageInspector
         // Decode every local table (system and user) and run Views 1, 2, 3, and 4 on each.
         var systemTables = new List<InspectedTable>();
         var userTables = new List<InspectedTable>();
+        var liveTableOwners = new HashSet<uint>();
+        var objectFreePages = new HashSet<uint>();
 
         foreach (CatalogEntry entry in catalog.LocalTables(d))
         {
@@ -339,6 +343,7 @@ public static class NativeImageInspector
 
             PropertyBlob? tableProps = entry.Properties is { Length: > 0 } tb ? PropertyBlob.Read(tb, out _) : null;
             TableDefinition table = ScalarCodecs.BindCalculatedResults(rawTable, tableProps, d.Payload);
+            liveTableOwners.Add(table.FirstPage);
 
             foreach (StreamSegment seg in table.Segments)
             {
@@ -349,7 +354,7 @@ public static class NativeImageInspector
 
             // View 4: Verify table OwnedMap, FreeMap, and LVAL maps + data page free-space invariants.
             (HashSet<uint> tableDataOwned, Dictionary<int, HashSet<uint>> lvalOwnedByCol) = VerifyTableAndLvalMaps(
-                bytes, source, d, pageCount, table, entry.Name, pageOwnership, verifiedSlotPages, findings);
+                bytes, source, d, pageCount, table, entry.Name, pageOwnership, verifiedSlotPages, objectFreePages, findings);
 
             // View 2: Scan & decode logical rows, verify overflow & LVAL locators.
             List<InspectedRow> decodedRows = VerifyTableRowsAndLongValues(
@@ -371,7 +376,7 @@ public static class NativeImageInspector
         }
 
         // View 4: Reconcile page ownership, global free map, and all data/LVAL/map page headers.
-        ReconcileAllocationAndFreeSpace(bytes, d, pageCount, globalFreePages, pageOwnership, findings);
+        ReconcileAllocationAndFreeSpace(bytes, d, pageCount, globalFreePages, pageOwnership, liveTableOwners, objectFreePages, opts, findings, notes);
 
         return new NativeImageReport
         {
@@ -597,6 +602,7 @@ public static class NativeImageInspector
         string tableName,
         OwnershipTracker ownership,
         HashSet<uint> verifiedSlotPages,
+        HashSet<uint> objectFreePages,
         List<StructuralFinding> findings)
     {
         var ownedDataPages = new HashSet<uint>();
@@ -617,11 +623,12 @@ public static class NativeImageInspector
         IReadOnlyList<uint>? freeDataPages = ReadMapPagesAndBitmaps(
             bytes, source, d, pageCount, table.FreeMap, $"table[{tableName}].free", allowBeyondEofBits: false,
             ownership, verifiedSlotPages, trackBitmapAsOwned: true, findings);
-        if (freeDataPages is not null && dataPages is not null)
+        if (freeDataPages is not null)
         {
             foreach (uint p in freeDataPages)
             {
-                if (!ownedDataPages.Contains(p))
+                objectFreePages.Add(p);
+                if (dataPages is not null && !ownedDataPages.Contains(p))
                 {
                     findings.Add(new StructuralFinding(
                         StructuralView.AllocationAndOpaque,
@@ -670,11 +677,12 @@ public static class NativeImageInspector
             IReadOnlyList<uint>? lvalFree = ReadMapPagesAndBitmaps(
                 bytes, source, d, pageCount, lvalMap.FreeMap, $"table[{tableName}].lval[{lvalMap.PhysicalNumber}].free",
                 allowBeyondEofBits: false, ownership, verifiedSlotPages, trackBitmapAsOwned: true, findings);
-            if (lvalFree is not null && lvalOwned is not null)
+            if (lvalFree is not null)
             {
                 foreach (uint p in lvalFree)
                 {
-                    if (!lvalOwnedSet.Contains(p))
+                    objectFreePages.Add(p);
+                    if (lvalOwned is not null && !lvalOwnedSet.Contains(p))
                     {
                         findings.Add(new StructuralFinding(
                             StructuralView.AllocationAndOpaque,
@@ -1694,7 +1702,11 @@ public static class NativeImageInspector
         int pageCount,
         HashSet<uint> globalFreePages,
         OwnershipTracker ownership,
-        List<StructuralFinding> findings)
+        HashSet<uint> liveTableOwners,
+        HashSet<uint> objectFreePages,
+        NativeImageInspectionOptions options,
+        List<StructuralFinding> findings,
+        List<string> notes)
     {
         for (uint p = 0; p < (uint)pageCount; p++)
         {
@@ -1710,13 +1722,63 @@ public static class NativeImageInspector
             }
             else if (!isOwned && !isFreeInGlobal)
             {
-                findings.Add(new StructuralFinding(
-                    StructuralView.AllocationAndOpaque,
-                    "AllocationUnreachableAllocatedPage",
-                    $"page[{p}]",
-                    $"Allocated page {p} (not marked free in page-1 global usage map) is not owned by any live catalog/table/LVAL/index/map structure."));
+                if (options.AllowDeferredGlobalFreeOnOpenDatabase
+                    && TryDescribeDeferredObjectFree(bytes, d, p, liveTableOwners, objectFreePages, out string? deferredReason))
+                {
+                    // R-FMT-2 / r-q17-growth/retire-delete-au1-read-open / r-q20-delete-pages/dynaset-empty-all-asc:
+                    // While a database lock file is open, ACE clears the object's OwnedMap/FreeMap for deleted/retired
+                    // pages and defers freeing them in page-1 GlobalUsageMap until Database.Close().
+                    notes.Add($"AllocationUnreachableAllocatedPage (informational, deferred-global-free): page[{p}] ({deferredReason}) awaits Database.Close() global-map free.");
+                }
+                else
+                {
+                    findings.Add(new StructuralFinding(
+                        StructuralView.AllocationAndOpaque,
+                        "AllocationUnreachableAllocatedPage",
+                        $"page[{p}]",
+                        $"Allocated page {p} (not marked free in page-1 global usage map) is not owned by any live catalog/table/LVAL/index/map structure."));
+                }
             }
         }
+    }
+
+    private static bool TryDescribeDeferredObjectFree(
+        ReadOnlySpan<byte> bytes,
+        FormatDescriptor d,
+        uint pageNumber,
+        HashSet<uint> liveTableOwners,
+        HashSet<uint> objectFreePages,
+        out string? reason)
+    {
+        if (objectFreePages.Contains(pageNumber))
+        {
+            reason = "marked free in object FreeMap";
+            return true;
+        }
+        ReadOnlySpan<byte> page = bytes.Slice((int)(pageNumber * (long)d.PageSize), d.PageSize);
+        byte kind = page[d.DataPage.Kind.Offset];
+        if ((kind == 0x01 && !DataPages.IsLvalPage(page, d)) || kind == d.DataPage.ReleasedDataKind)
+        {
+            uint owner = (uint)d.DataPage.Owner.Read(page);
+            if (liveTableOwners.Contains(owner))
+            {
+                reason = kind == d.DataPage.ReleasedDataKind
+                    ? $"released data page (0x{kind:X2}) OwnedMap-freed by TableDef[{owner}]"
+                    : $"data page OwnedMap-freed by TableDef[{owner}]";
+                return true;
+            }
+        }
+        else if (kind is 0x03 or 0x04)
+        {
+            IndexPage? ip = IndexPages.Decode(page, d, out _);
+            if (ip is not null && liveTableOwners.Contains(ip.Owner))
+            {
+                reason = $"index page (0x{kind:X2}) OwnedMap-freed by TableDef[{ip.Owner}]";
+                return true;
+            }
+        }
+        reason = null;
+        return false;
     }
 
     private static void VerifyDataPageHeaderAndSlots(
