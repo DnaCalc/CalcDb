@@ -125,10 +125,10 @@ internal sealed unsafe class NewIndexObject : DaoObject
             Descending: descending);
     }
 
-    public void Attach(DefinitionCollection owner, TableDefinition table, LogicalIndex logical)
+    public void Attach(TableDefObject tableDef, DefinitionCollection owner, TableDefinition table, LogicalIndex logical)
     {
         _attachedOwner = owner;
-        _attachedIndex = new IndexObject(owner, table, logical);
+        _attachedIndex = new IndexObject(tableDef, owner, table, logical);
         _refreshedAfterAttach = false;
     }
 

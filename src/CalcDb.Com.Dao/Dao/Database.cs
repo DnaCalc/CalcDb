@@ -106,6 +106,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
     /// </summary>
     private RecordsAffectedState _recordsAffected;
     private CatalogSnapshot? _overlayCatalog;
+    private CatalogSnapshot? _pendingDeferredCatalog;
     private IReadOnlyList<Relationship>? _overlayRelationships;
     private Dictionary<int, TableEditContext>? _overlayEditContexts;
     private CatalogRelationshipContext? _overlayRelationshipContext;
@@ -117,9 +118,74 @@ internal sealed unsafe class DatabaseObject : DaoObject
     private ulong OverlayExtentPages =>
         PageAllocator.ExtentOf(Cache, PageCount, _workspace.Transactions.OverlayOf(Cache));
 
+    private PrivateOverlay? BuildPendingDeferredReadOverlay()
+    {
+        List<PageEdit> edits = [];
+        foreach (PageEdit edit in _workspace.Transactions.PeekDeferredCloseEdits(Cache))
+        {
+            if (edit.Delta is not NoOpPageDelta)
+            {
+                edits.Add(edit);
+            }
+        }
+        if (_workspace.Transactions.TryPeekDeferredCatalogCommit(Cache, out DeferredCatalogCommit? pending)
+            && pending is { Kind: DeferredCatalogCommitKind.TableDefAppend, PendingTableDefPage: null })
+        {
+            foreach (PageEdit edit in pending.Edits)
+            {
+                if (edit.Delta is not NoOpPageDelta)
+                {
+                    edits.Add(edit);
+                }
+            }
+        }
+        if (edits.Count == 0)
+        {
+            return null;
+        }
+        PrivateOverlay overlay = Cache.CreateTransientOverlay(_workspace.Transactions.Locker);
+        try
+        {
+            foreach (PageEdit edit in edits)
+            {
+                if (!overlay.Edit(edit.Page, edit.Delta).Succeeded)
+                {
+                    overlay.Dispose();
+                    return null;
+                }
+            }
+            return overlay;
+        }
+        catch
+        {
+            overlay.Dispose();
+            return null;
+        }
+    }
+
+    private void ClearPendingDeferredCatalogCache()
+    {
+        _pendingDeferredCatalog = null;
+        _sql?.Forget();
+        SqlSchemaGeneration++;
+    }
+
+    private void ClearSameWorkspacePendingDeferredCatalogCaches()
+    {
+        ClearPendingDeferredCatalogCache();
+        foreach (DatabaseObject peer in Engine.Sessions)
+        {
+            if (!ReferenceEquals(peer, this) && !peer.Closed && ReferenceEquals(peer._pooled, _pooled) && ReferenceEquals(peer._workspace, _workspace))
+            {
+                peer.ClearPendingDeferredCatalogCache();
+            }
+        }
+    }
+
     private void ClearOverlaySchemaCache()
     {
         _overlayCatalog = null;
+        _pendingDeferredCatalog = null;
         _overlayRelationships = null;
         if (_overlayEditContexts is not null)
         {
@@ -322,6 +388,21 @@ internal sealed unsafe class DatabaseObject : DaoObject
                     out _,
                     readProperties: true,
                     overlay: _workspace.Transactions.OverlayOf(Cache)) ?? _session.Catalog;
+            }
+            if (_pendingDeferredCatalog is not null)
+            {
+                return _pendingDeferredCatalog;
+            }
+            using PrivateOverlay? pendingOverlay = BuildPendingDeferredReadOverlay();
+            if (pendingOverlay is not null)
+            {
+                return _pendingDeferredCatalog ??= CatalogBootstrap.Open(
+                    Cache,
+                    Format,
+                    PageCount,
+                    out _,
+                    readProperties: true,
+                    overlay: pendingOverlay) ?? _session.Catalog;
             }
             return _session.Catalog;
         }
@@ -875,7 +956,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
     internal CallResult? PendingDeferredTableDefRefusal(string name, string operation, bool allowFieldAppendFlush = false)
     {
         if (_workspace.Transactions.TryPeekDeferredCatalogCommit(Cache, out DeferredCatalogCommit? pending)
-            && pending is { Kind: DeferredCatalogCommitKind.TableDefAppend })
+            && pending is { Kind: DeferredCatalogCommitKind.TableDefAppend, PendingTableDefPage: not null })
         {
             if (allowFieldAppendFlush
                 && !Exclusive
@@ -883,6 +964,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 && _session.LastDeferredFieldAppendPage == pending.PendingTableDefPage)
             {
                 _session.LastDeferredFieldAppendPage = null;
+                ClearSameWorkspacePendingDeferredCatalogCaches();
                 _workspace.Transactions.FlushDeferredCatalogCommitIfAny(Cache);
                 return null;
             }
@@ -904,11 +986,17 @@ internal sealed unsafe class DatabaseObject : DaoObject
         if (_workspace.Transactions.TryPeekDeferredCatalogCommit(Cache, out DeferredCatalogCommit? pending)
             && pending is { Kind: DeferredCatalogCommitKind.TableDefAppend })
         {
+            bool reloadCatalog = pending.PendingTableDefPage is null;
             _session.LastDeferredFieldAppendPage = null;
+            ClearSameWorkspacePendingDeferredCatalogCaches();
             (MutationOpen open, string? detail) = _workspace.Transactions.FlushDeferredCatalogCommitIfAny(Cache);
             if (open != MutationOpen.None)
             {
                 return EditPublication.Open(open, detail);
+            }
+            if (reloadCatalog && SchemaPublished(PageCount) is { } stale)
+            {
+                return CallResult.Fail(Failure.NotImplemented(stale));
             }
         }
         return null;
@@ -1490,11 +1578,18 @@ internal sealed unsafe class DatabaseObject : DaoObject
     /// <summary>A catalog table's decoded TableDef, read through the cache (null with the reason when it cannot be read).</summary>
     public TableDefinition? Definition(CatalogEntry entry, out string? failure)
     {
-        if (!HasActiveOverlaySchema)
+        if (HasActiveOverlaySchema)
         {
-            return _session.Definition(entry, out failure);
+            return DefinitionFromSource(entry, new PageSource(Cache, _workspace.Transactions.OverlayOf(Cache)), out failure);
         }
-        var source = new PageSource(Cache, _workspace.Transactions.OverlayOf(Cache));
+        using PrivateOverlay? pendingOverlay = BuildPendingDeferredReadOverlay();
+        return pendingOverlay is not null
+            ? DefinitionFromSource(entry, new PageSource(Cache, pendingOverlay), out failure)
+            : _session.Definition(entry, out failure);
+    }
+
+    private TableDefinition? DefinitionFromSource(CatalogEntry entry, PageSource source, out string? failure)
+    {
         TableDefSegmentView? view = TableDefSegmentView.Open((uint)entry.Id, p =>
         {
             using PagePin? pin = source.Pin(p).Pin;
@@ -1721,6 +1816,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
             }
             return refused.Error switch
             {
+                3001 => CallResult.Fail(Failure.Dao(3001, "DAO.TableDef", DaoErrors.InvalidArgument)),
                 3010 => tableDefs.Fail(3010, DaoErrors.TableExists(request.Name)),
                 // Invalid table names (including empty "") fail 3125 from DAO.TableDefs (r-cat-1/names, r-q15-ddl-open/empty-name-append).
                 3125 => tableDefs.Fail(3125, DaoErrors.InvalidName(request.Name)),
@@ -1854,8 +1950,10 @@ internal sealed unsafe class DatabaseObject : DaoObject
     }
 
     /// <summary>
-    /// Attached <c>TableDef.Fields.Delete(Name)</c> (<c>evidence/r-q52-ddl-make-domain/dao-idx-errors-*</c> call 377):
-    /// refuses deleting a field that participates in any index with 3280 from <c>DAO.Fields</c>.
+    /// Attached <c>TableDef.Fields.Delete(Name)</c> (<c>evidence/r-q52-ddl-make-domain/dao-idx-errors-*</c> call 377;
+    /// <c>evidence/r-fix-cursor-dao/coll-delete-field-unindexed</c>; <c>evidence/r-q57-ready-gate/dao-fields-delete-unindexed-accdb</c>):
+    /// checks relationship participation (3303), then delegates to <see cref="SchemaWriter.AlterDropColumn"/> on the
+    /// DAO route, mapping 3265 and 3280 from <c>DAO.Fields</c> and relisting <paramref name="fields"/>.
     /// </summary>
     internal CallResult DeleteField(TableDefObject tableDef, DefinitionCollection fields, nint nameArg)
     {
@@ -1879,36 +1977,87 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             return CallResult.Fail(Failure.NotImplemented("TableDef.Fields.Delete on a system table (not recorded)"));
         }
-        if (_workspace.Transactions.Depth > 0)
+        TransactionCoordinator workspace = _workspace.Transactions;
+        if (workspace.Depth > 0)
         {
             return CallResult.Fail(Failure.NotImplemented("TableDef.Fields.Delete inside a transaction is not recorded"));
         }
+        if (SharedHold(tableDef.Name) != TableHold.None)
+        {
+            return CallResult.Fail(Failure.NotImplemented($"TableDef.Fields.Delete on '{tableDef.Name}' while a recordset of it is open is not recorded"));
+        }
+        ColumnDescriptor? targetCol = null;
         if (tableDef.Definition is { } def)
         {
-            ColumnDescriptor? col = def.Columns.FirstOrDefault(c => string.Equals(c.Name, fieldName, StringComparison.OrdinalIgnoreCase));
-            if (col is null)
+            targetCol = def.Columns.FirstOrDefault(c => string.Equals(c.Name, fieldName, StringComparison.OrdinalIgnoreCase));
+            if (targetCol is not null)
             {
-                // r-dao-1b/coll-delete-field-indexed call 27: missing field -> 3265 from DAO.Fields.
-                return fields.Fail(3265, DaoErrors.ItemNotFound);
-            }
-            // r-dao-1b/coll-delete-field-indexed calls 43, 51: relationship check precedes index check -> 3303 from DAO.Fields.
-            var rels = Relationships(out string? relFailure);
-            if (relFailure is not null)
-            {
-                return CallResult.Fail(Failure.NotImplemented("TableDef.Fields.Delete could not read MSysRelationships: " + relFailure));
-            }
-            if (rels is not null && rels.Any(r =>
-                (string.Equals(r.Table, tableDef.Name, StringComparison.OrdinalIgnoreCase) && r.Columns.Any(c => string.Equals(c.Referenced, col.Name, StringComparison.OrdinalIgnoreCase)))
-                || (string.Equals(r.ForeignTable, tableDef.Name, StringComparison.OrdinalIgnoreCase) && r.Columns.Any(c => string.Equals(c.Foreign, col.Name, StringComparison.OrdinalIgnoreCase)))))
-            {
-                return fields.Fail(3303, DaoErrors.CannotDeleteFieldInRelation);
-            }
-            if (def.PhysicalIndexes.Any(p => p.Columns.Any(ic => ic.PhysicalNumber == col.PhysicalNumber)))
-            {
-                return fields.Fail(3280, DaoErrors.CannotDeleteIndexedField);
+                // r-dao-1b/coll-delete-field-indexed calls 43, 51: relationship check precedes index check -> 3303 from DAO.Fields.
+                var rels = Relationships(out string? relFailure);
+                if (relFailure is not null)
+                {
+                    return CallResult.Fail(Failure.NotImplemented("TableDef.Fields.Delete could not read MSysRelationships: " + relFailure));
+                }
+                if (rels is not null && rels.Any(r =>
+                    (string.Equals(r.Table, tableDef.Name, StringComparison.OrdinalIgnoreCase) && r.Columns.Any(c => string.Equals(c.Referenced, targetCol.Name, StringComparison.OrdinalIgnoreCase)))
+                    || (string.Equals(r.ForeignTable, tableDef.Name, StringComparison.OrdinalIgnoreCase) && r.Columns.Any(c => string.Equals(c.Foreign, targetCol.Name, StringComparison.OrdinalIgnoreCase)))))
+                {
+                    return fields.Fail(3303, DaoErrors.CannotDeleteFieldInRelation);
+                }
             }
         }
-        return CallResult.Fail(Failure.NotModelled("NotModelled.DaoFieldsDelete", $"TableDef.Fields.Delete('{fieldName}') on a non-indexed, non-relationship column is not recorded"));
+        if (OpenSchemaWriter(out string? writerFailure) is not { } writer)
+        {
+            return CallResult.Fail(Failure.NotImplemented("Fields.Delete: " + writerFailure));
+        }
+        SchemaOutcome outcome = writer.AlterDropColumn(
+            workspace,
+            new AlterDropColumnRequest(tableDef.Name, fieldName, SchemaRoute.Dao),
+            SchemaWriter.DateBits(DateTime.Now));
+        if (outcome.Refused is { } refused)
+        {
+            if (outcome.PublishedAny && SchemaPublished(outcome.ExtentPages) is { } staleRefused)
+            {
+                return CallResult.Fail(Failure.NotImplemented(staleRefused));
+            }
+            if (refused.Error is null && tableDef.Definition is { } mdbDef)
+            {
+                if (targetCol is null)
+                {
+                    return fields.Fail(3265, DaoErrors.ItemNotFound);
+                }
+                if (mdbDef.PhysicalIndexes.Any(p => p.Columns.Any(ic => ic.PhysicalNumber == targetCol.PhysicalNumber)))
+                {
+                    return fields.Fail(3280, DaoErrors.CannotDeleteIndexedField);
+                }
+            }
+            return refused.Error switch
+            {
+                3265 => fields.Fail(3265, DaoErrors.ItemNotFound),
+                3280 => fields.Fail(3280, DaoErrors.CannotDeleteIndexedField),
+                _ => CallResult.Fail(Failure.NotImplemented("Fields.Delete: " + refused.NotWritten)),
+            };
+        }
+        AcceptOutcome accepted = outcome.Accepted;
+        if (outcome.PublishedAny)
+        {
+            _session.LastDeferredFieldAppendPage = null;
+            if (SchemaPublished(outcome.ExtentPages) is { } stale)
+            {
+                return CallResult.Fail(Failure.NotImplemented(stale));
+            }
+        }
+        else if (accepted.Accepted)
+        {
+            ClearSameWorkspacePendingDeferredCatalogCaches();
+        }
+        if (accepted.Error is not null || accepted.Open != MutationOpen.None)
+        {
+            return accepted.Error is { } error ? EditPublication.Published(error)
+                : EditPublication.Open(accepted.Open, accepted.Detail);
+        }
+        fields.Relist();
+        return CallResult.Nothing;
     }
 
     /// <summary>
@@ -1997,7 +2146,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
             if (tableDef.Definition is { } updatedDef
                 && updatedDef.LogicalIndexes.FirstOrDefault(li => string.Equals(li.Name, newIndex.Name, StringComparison.OrdinalIgnoreCase)) is { } addedLogical)
             {
-                index.Attach(indexes, updatedDef, addedLogical);
+                index.Attach(tableDef, indexes, updatedDef, addedLogical);
                 indexes.RegisterHeld(addedLogical.Name, index);
             }
         }
@@ -2076,6 +2225,166 @@ internal sealed unsafe class DatabaseObject : DaoObject
         return accepted.Error is { } error ? EditPublication.Published(error)
             : accepted.Open != MutationOpen.None ? EditPublication.Open(accepted.Open, accepted.Detail)
             : CallResult.Nothing;
+    }
+
+    /// <summary>
+    /// Attached <c>Index.Name = newName</c> (<c>r-cat-1b/index-rename</c>,
+    /// <c>evidence/r-q57-ready-gate/rename-index-and-tdef-attrs-accdb</c>): renames the logical index via
+    /// <see cref="SchemaWriter.RenameIndex"/>, refreshes the held TableDef and Index wrappers through the pending
+    /// deferred-close read overlay, and relists <paramref name="indexes"/> in General sort order.
+    /// </summary>
+    internal CallResult RenameIndex(
+        TableDefObject tableDef,
+        DefinitionCollection indexes,
+        IndexObject index,
+        LogicalIndex logical,
+        string newName)
+    {
+        if (tableDef.DroppedByPeer)
+        {
+            return CallResult.Fail(Failure.NotImplemented("Index.Name put on a TableDef dropped by another binding (not recorded)"));
+        }
+        if (tableDef.LocallyDropped)
+        {
+            return CallResult.Fail(Failure.NotImplemented("Index.Name put on a locally dropped TableDef (not recorded)"));
+        }
+        if (ReadOnly)
+        {
+            return CallResult.Fail(Failure.NotImplemented("Index.Name put on a read-only Database (not recorded)"));
+        }
+        if (InheritedWritable)
+        {
+            return InheritedWriteRefusal("Index.Name put");
+        }
+        if (tableDef.IsSystem)
+        {
+            return CallResult.Fail(Failure.NotImplemented("Index.Name put on a system table (not recorded)"));
+        }
+        if (SharedHold(tableDef.Name) != TableHold.None)
+        {
+            return CallResult.Fail(Failure.NotImplemented($"Index.Name put on '{tableDef.Name}' while a recordset of it is open (not recorded)"));
+        }
+        if (OpenSchemaWriter(out string? writerFailure) is not { } writer)
+        {
+            return CallResult.Fail(Failure.NotImplemented("Index.Name put: " + writerFailure));
+        }
+        TransactionCoordinator workspace = _workspace.Transactions;
+        string oldName = logical.Name;
+        SchemaOutcome outcome = writer.RenameIndex(
+            workspace,
+            new RenameIndexRequest(tableDef.Name, oldName, newName, SchemaRoute.Dao),
+            SchemaWriter.DateBits(DateTime.Now));
+        if (outcome.Refused is { } refused)
+        {
+            if (outcome.PublishedAny && SchemaPublished(outcome.ExtentPages) is { } staleRefused)
+            {
+                return CallResult.Fail(Failure.NotImplemented(staleRefused));
+            }
+            return refused.Error switch
+            {
+                3125 => index.Fail(3125, DaoErrors.InvalidName(newName)),
+                3265 => index.Fail(3265, DaoErrors.ItemNotFound),
+                3284 => index.Fail(3284, DaoErrors.IndexExists),
+                _ => CallResult.Fail(Failure.NotImplemented("Index.Name put: " + refused.NotWritten)),
+            };
+        }
+        AcceptOutcome accepted = outcome.Accepted;
+        if (outcome.PublishedAny)
+        {
+            _session.LastDeferredFieldAppendPage = null;
+            if (SchemaPublished(outcome.ExtentPages) is { } stale)
+            {
+                return CallResult.Fail(Failure.NotImplemented(stale));
+            }
+        }
+        else if (accepted.Accepted)
+        {
+            ClearSameWorkspacePendingDeferredCatalogCaches();
+        }
+        if (accepted.Error is not null || accepted.Open != MutationOpen.None)
+        {
+            return accepted.Error is { } error ? EditPublication.Published(error)
+                : EditPublication.Open(accepted.Open, accepted.Detail);
+        }
+        tableDef.Refresh(preserveProperties: true);
+        if (tableDef.Definition is { } updatedDef
+            && updatedDef.LogicalIndexes.FirstOrDefault(li => NamesEqual(li.Name, newName)) is { } updatedLogical)
+        {
+            index.Rebind(updatedDef, updatedLogical);
+        }
+        indexes.Relist(renamed: (oldName, newName));
+        return CallResult.Nothing;
+    }
+
+    /// <summary>
+    /// Attached <c>_TableDef.Attributes = value</c> (<c>r-cat-1b/tabledef-attributes-put</c>,
+    /// <c>evidence/r-q57-ready-gate/rename-index-and-tdef-attrs-accdb</c>): sets <c>MSysObjects.Flags</c> and
+    /// <c>DateUpdate</c> in deferred-close storage via <see cref="SchemaWriter.SetTableAttributes"/>; the held wrapper
+    /// reads the requested attribute value until <c>TableDefs.Refresh</c> reloads the effective <c>MSysObjects.Flags</c>.
+    /// </summary>
+    internal CallResult SetTableAttributes(TableDefObject tableDef, int attributes)
+    {
+        if (tableDef.DroppedByPeer)
+        {
+            return CallResult.Fail(Failure.NotImplemented("TableDef.Attributes put on a TableDef dropped by another binding (not recorded)"));
+        }
+        if (tableDef.LocallyDropped)
+        {
+            return CallResult.Fail(Failure.NotImplemented("TableDef.Attributes put on a locally dropped TableDef (not recorded)"));
+        }
+        if (ReadOnly)
+        {
+            return CallResult.Fail(Failure.NotImplemented("TableDef.Attributes put on a read-only Database (not recorded)"));
+        }
+        if (InheritedWritable)
+        {
+            return InheritedWriteRefusal("TableDef.Attributes put");
+        }
+        if (tableDef.IsSystem)
+        {
+            return CallResult.Fail(Failure.NotImplemented("TableDef.Attributes put on a system table (not recorded)"));
+        }
+        if (SharedHold(tableDef.Name) != TableHold.None)
+        {
+            return CallResult.Fail(Failure.NotImplemented($"TableDef.Attributes put on '{tableDef.Name}' while a recordset of it is open (not recorded)"));
+        }
+        if (OpenSchemaWriter(out string? writerFailure) is not { } writer)
+        {
+            return CallResult.Fail(Failure.NotImplemented("TableDef.Attributes put: " + writerFailure));
+        }
+        TransactionCoordinator workspace = _workspace.Transactions;
+        SchemaOutcome outcome = writer.SetTableAttributes(
+            workspace,
+            new SetTableAttributesRequest(tableDef.Name, attributes, SchemaRoute.Dao),
+            SchemaWriter.DateBits(DateTime.Now));
+        if (outcome.Refused is { } refused)
+        {
+            if (outcome.PublishedAny && SchemaPublished(outcome.ExtentPages) is { } staleRefused)
+            {
+                return CallResult.Fail(Failure.NotImplemented(staleRefused));
+            }
+            return CallResult.Fail(Failure.NotImplemented("TableDef.Attributes put: " + refused.NotWritten));
+        }
+        AcceptOutcome accepted = outcome.Accepted;
+        if (outcome.PublishedAny)
+        {
+            _session.LastDeferredFieldAppendPage = null;
+            if (SchemaPublished(outcome.ExtentPages) is { } stale)
+            {
+                return CallResult.Fail(Failure.NotImplemented(stale));
+            }
+        }
+        else if (accepted.Accepted)
+        {
+            ClearSameWorkspacePendingDeferredCatalogCaches();
+        }
+        if (accepted.Error is not null || accepted.Open != MutationOpen.None)
+        {
+            return accepted.Error is { } error ? EditPublication.Published(error)
+                : EditPublication.Open(accepted.Open, accepted.Detail);
+        }
+        tableDef.SetSessionAttributes(attributes);
+        return CallResult.Nothing;
     }
 
     /// <summary>
@@ -2484,6 +2793,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
     /// </summary>
     private void OnPeerCatalogReloaded(IReadOnlySet<int> dropped)
     {
+        _pendingDeferredCatalog = null;
         _queries = null;
         _queriesFailure = null;
         _sql?.Forget();
@@ -2558,6 +2868,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
 
     private void OnCatalogReloaded()
     {
+        _pendingDeferredCatalog = null;
         _queries = null;
         _queriesFailure = null;
         // _tableDefs is intentionally not relisted here: SQL DDL (CREATE/DROP TABLE via Database.Execute) leaves a

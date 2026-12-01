@@ -420,7 +420,8 @@ internal sealed unsafe class TableDefObject : DaoObject
     private static readonly OperationTable Operations = new OperationTable(Decl)
         .Get("Name", (self, args) => Live(self, t => Text(t._entry.Name)))
         .Put("Name", (self, args) => { nint value = args[^1]; return Live(self, t => t.PutName(value)); })
-        .Get("Attributes", (self, args) => Live(self, t => Int32(t._entry.Flags)))
+        .Get("Attributes", (self, args) => Live(self, t => Int32(t._sessionAttributesOverride ?? t._entry.Flags)))
+        .Put("Attributes", (self, args) => { nint value = args[^1]; return Live(self, t => t.PutAttributes(value)); })
         .Get("Connect", (self, args) => Live(self, t => Text("")))
         .Get("SourceTableName", (self, args) => Live(self, t => Text("")))
         .Get("Updatable", (self, args) => Live(self, t => t._owner.Database.InheritedWritable
@@ -451,6 +452,7 @@ internal sealed unsafe class TableDefObject : DaoObject
 
     private readonly DefinitionCollection _owner;
     private CatalogEntry _entry;
+    private int? _sessionAttributesOverride;
     private DefinitionCollection? _fields;
     private DefinitionCollection? _indexes;
     private PropertiesObject? _properties;
@@ -533,12 +535,22 @@ internal sealed unsafe class TableDefObject : DaoObject
         {
             return;
         }
-        if (CurrentLocalTableEntry() is { } updated && updated.Id != _entry.Id)
+        if (CurrentLocalTableEntry() is { } updated)
         {
-            _owner.Database.InvalidateTableDefRowCount(_entry.Id);
-            Refresh();
-            _fields?.Relist();
-            _indexes?.Relist();
+            if (updated.Id != _entry.Id)
+            {
+                _owner.Database.InvalidateTableDefRowCount(_entry.Id);
+                Refresh();
+                _sessionAttributesOverride = null;
+                _fields?.Relist();
+                _indexes?.Relist();
+            }
+            else
+            {
+                _entry = updated;
+                _sessionAttributesOverride = null;
+                Definition = _owner.Database.Definition(_entry, out _definitionFailure);
+            }
         }
         else
         {
@@ -585,13 +597,28 @@ internal sealed unsafe class TableDefObject : DaoObject
     protected override Failure? ScalarArgumentRefusal(MemberDecl member, int parameter, Foundation.VarType sourceType) =>
         member.Kind == InvokeKind.PropertyPut && member.Name is "ValidationRule" or "Name" && sourceType != Foundation.VarType.Bstr
             ? Failure.NotImplemented($"TableDef.{member.Name} put of variant type {sourceType} (not recorded)")
-            : null;
+            : member.Kind == InvokeKind.PropertyPut && member.Name == "Attributes" && sourceType is not (Foundation.VarType.I4 or Foundation.VarType.I2)
+                ? Failure.NotImplemented($"TableDef.Attributes put of variant type {sourceType} (not recorded)")
+                : null;
 
     /// <summary>Update this TableDef's cached catalog entry after an in-place rename and reload its definition and blob.</summary>
     internal void UpdateRenamedEntry(CatalogEntry entry)
     {
         _entry = entry;
+        _sessionAttributesOverride = null;
         Refresh();
+    }
+
+    internal void SetSessionAttributes(int attributes) => _sessionAttributesOverride = attributes;
+
+    private CallResult PutAttributes(nint valueArg)
+    {
+        Foundation.VarType vt = Args.TypeOf(valueArg);
+        if (vt is not (Foundation.VarType.I4 or Foundation.VarType.I2) || Args.Int32(valueArg, omitted: null) is not { } attributes)
+        {
+            return CallResult.Fail(Failure.NotImplemented($"TableDef.Attributes put of variant type {vt} (not recorded)"));
+        }
+        return _owner.Database.SetTableAttributes(this, attributes);
     }
 
     private CallResult PutName(nint valueArg)
@@ -822,7 +849,7 @@ internal sealed unsafe class TableDefObject : DaoObject
                 }
             }
         }
-        return ([.. listed.Select(i => i.Name)], (c, i) => new IndexObject(c, d, listed[i]), null);
+        return ([.. listed.Select(i => i.Name)], (c, i) => new IndexObject(this, c, d, listed[i]), null);
     }
 
     /// <summary>
@@ -950,6 +977,7 @@ internal sealed unsafe class IndexObject : DaoObject
     private static readonly nint Vtable = DualEntries.Build(Decl);
     private static readonly OperationTable Operations = new OperationTable(Decl)
         .Get("Name", (self, args) => Live(self, x => Text(x._logical.Name)))
+        .Put("Name", (self, args) => { nint value = args[^1]; return Live(self, x => x.PutName(value)); })
         .Get("Primary", (self, args) => Live(self, x => Bool(x._logical.IndexType == x.Rules.PrimaryKeyType)))
         .Put("Primary", (self, args) => Live(self, x => x.Fail(3268, DaoErrors.CannotSetOnceInCollection)))
         .Get("Foreign", (self, args) => Live(self, x => Bool(x._logical.IndexType == x.Rules.ForeignKeyType)))
@@ -966,6 +994,7 @@ internal sealed unsafe class IndexObject : DaoObject
         .Get("Properties", (self, args) => Live(self, x => Object(x._properties ??= new PropertiesObject(x, BuiltInProperties.Index))))
         .Method("CreateField", (self, args) => { nint name = args.Length > 0 ? args[0] : 0; return Live(self, x => NewIndexFieldObject.Create(x.Engine, name)); });
 
+    private readonly TableDefObject _tableDef;
     private readonly DefinitionCollection _owner;
     private TableDefinition _table;
     private LogicalIndex _logical;
@@ -975,6 +1004,22 @@ internal sealed unsafe class IndexObject : DaoObject
     private bool _deleted;
 
     public override bool Invalid => _deleted || _owner.Invalid;
+
+    protected override Failure? ScalarArgumentRefusal(MemberDecl member, int parameter, Foundation.VarType sourceType) =>
+        member.Kind == InvokeKind.PropertyPut && member.Name == "Name" && sourceType != Foundation.VarType.Bstr
+            ? Failure.NotImplemented($"Index.Name put of variant type {sourceType} (not recorded)")
+            : null;
+
+    private CallResult PutName(nint valueArg)
+    {
+        Foundation.VarType vt = Args.TypeOf(valueArg);
+        if (vt != Foundation.VarType.Bstr)
+        {
+            return CallResult.Fail(Failure.NotImplemented($"Index.Name put of variant type {vt} (not recorded)"));
+        }
+        string newName = Args.Text(valueArg) ?? "";
+        return _owner.Database.RenameIndex(_tableDef, _owner, this, _logical, newName);
+    }
 
     internal void Rebind(TableDefinition table, LogicalIndex logical)
     {
@@ -1017,12 +1062,14 @@ internal sealed unsafe class IndexObject : DaoObject
         }
     }
 
-    public IndexObject(DefinitionCollection owner, TableDefinition table, LogicalIndex logical) : base(Decl, Vtable, owner.Engine, "DAO.Index")
+    public IndexObject(TableDefObject tableDef, DefinitionCollection owner, TableDefinition table, LogicalIndex logical) : base(Decl, Vtable, owner.Engine, "DAO.Index")
     {
+        _tableDef = tableDef;
         _owner = owner;
         _table = table;
         _logical = logical;
         _physical = table.PhysicalOf(logical)!;
+        tableDef.AddRef();
         owner.AddRef();
     }
 
@@ -1062,6 +1109,7 @@ internal sealed unsafe class IndexObject : DaoObject
         _properties?.Release();
         _owner.Released(this);
         _owner.Release();
+        _tableDef.Release();
     }
 }
 

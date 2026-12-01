@@ -398,10 +398,12 @@ public sealed unsafe class Wave26ComDaoAdoBehTests : IDisposable
     [Fact]
     public void Unowned_lower_layer_stops_stay_refused_honestly()
     {
-        // r-cat-1b/tabledef-attributes-put and r-dao-1b/coll-fields-ordinalposition lack SchemaWriter support in unowned CalcDb.Catalog.
+        // r-dao-1b/coll-fields-ordinalposition still lacks SchemaWriter support in unowned CalcDb.Catalog.
+        // r-cat-1b/tabledef-attributes-put was enabled via Wave 36 SchemaWriter.SetTableAttributes (r-q57).
         DatabaseObject dbCat = OpenDao(Cat1bBaseAccdb, readOnly: false);
         TableDefObject tdU = Recover<TableDefObject>(Ok(Get(Recover<DispatchObject>(Ok(Get(dbCat, "TableDefs"))), "Item", "U")));
-        Assert.NotNull(Put(tdU, "Attributes", 1).Failure);
+        Ok(Put(tdU, "Attributes", 1));
+        Assert.Equal(1, Int32Value(Ok(Get(tdU, "Attributes"))));
         DispatchObject fId = FieldObj(tdU, "ID");
         Assert.NotNull(Put(fId, "OrdinalPosition", 0).Failure);
     }
