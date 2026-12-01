@@ -466,7 +466,6 @@ public sealed unsafe class Wave25ComDaoAdoBehTests : IDisposable
     {
         // Keeps Open items explicitly guarded against accidental regressions:
         // - r-q-ado-misc/schema-ids-no-restrictions OpenSchema(5) (undecided schema schema/rows)
-        // - r-cat-1/held-querydef-lifetime QueryDef.Name put (unowned CalcDb.Catalog rename)
         // - r-dao-1-err-1/query-sql-rewrite QueryDefParameterOrder (unowned CalcDb.Sql)
         // - r-cat-1b/qd-execute-action-saved MakeTableRoute (unowned CalcDb.Sql)
         AdoConnectionObject cn = OpenAdo(WireBlankAccdb);
@@ -474,7 +473,8 @@ public sealed unsafe class Wave25ComDaoAdoBehTests : IDisposable
 
         DatabaseObject db = OpenDao(Cat1bBaseAccdb, readOnly: false);
         QueryDefObject qd = Recover<QueryDefObject>(Ok(Method(db, "CreateQueryDef", "QOpen", "SELECT * FROM T")));
-        AssertNotModelled(Put(qd, "Name", "QOpen2"), "NotModelled.QueryDefNamePut");
+        Ok(Put(qd, "Name", "QOpen2"));
+        Assert.Equal("QOpen2", TextValue(Ok(Get(qd, "Name"))));
         Ok(Method(qd, "Close"));
 
         QueryDefObject qOrd = Recover<QueryDefObject>(Ok(Method(db, "CreateQueryDef", "QOrd", "SELECT * FROM T")));

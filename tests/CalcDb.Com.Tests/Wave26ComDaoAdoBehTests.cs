@@ -119,17 +119,23 @@ public sealed unsafe class Wave26ComDaoAdoBehTests : IDisposable
         Ok(Method(rs2, "Close"));
         Ok(Method(db, "Close"));
 
-        // r-cat-1b/rename-query-dependent-query (#4..#10): DAO CreateQueryDef (Flags=0) nested query expands cleanly;
-        // saved QueryDef.Name put remains unowned in CalcDb.Catalog.
+        // r-cat-1b/rename-query-dependent-query (#4..#27): DAO CreateQueryDef (Flags=0) nested query expands cleanly;
+        // renaming QBase -> QBase2 succeeds without rewriting QNest, so opening QNest fails 3078 (DAO.Database).
         DatabaseObject dbRename = OpenDao(Cat1bBaseAccdb, readOnly: false);
         QueryDefObject qBase = Recover<QueryDefObject>(Ok(Method(dbRename, "CreateQueryDef", "QBase", "SELECT ID, B FROM T;")));
-        Ok(Method(dbRename, "CreateQueryDef", "QNest", "SELECT B FROM QBase;"));
+        QueryDefObject qNest = Recover<QueryDefObject>(Ok(Method(dbRename, "CreateQueryDef", "QNest", "SELECT B FROM QBase;")));
         SelectRecordsetObject rn0 = Recover<SelectRecordsetObject>(Ok(Method(dbRename, "OpenRecordset", "SELECT * FROM QNest", 4)));
         Assert.Equal(1, Int16Value(Ok(Get(Recover<DispatchObject>(Ok(Get(rn0, "Fields"))), "Count"))));
         Assert.Equal(10, Int32Value(Ok(FieldValue(rn0, "B"))));
         Ok(Method(rn0, "Close"));
-        CallResult renameRefusal = Put(qBase, "Name", "QBase2");
-        Assert.NotNull(renameRefusal.Failure);
+        Ok(Put(qBase, "Name", "QBase2"));
+        Assert.Equal("QBase2", TextValue(Ok(Get(qBase, "Name"))));
+        Assert.Equal("SELECT B\r\nFROM QBase;\r\n", TextValue(Ok(Get(qNest, "SQL"))));
+        CallResult brokenNest = Method(dbRename, "OpenRecordset", "SELECT * FROM QNest", 4);
+        Assert.NotNull(brokenNest.Failure);
+        Assert.Equal(FailureKind.Dao, brokenNest.Failure!.Kind);
+        Assert.Equal(3078, brokenNest.Failure.Number);
+        Assert.Equal("DAO.Database", brokenNest.Failure.Source);
     }
 
     [Fact]

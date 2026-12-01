@@ -1095,11 +1095,13 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
         .Get("SourceField", (self, args) => Live(self, f => f.OfTable(t => Text(f._column.Name))))
         .Get("CollatingOrder", (self, args) => Live(self, f => f.OfTable(t => Int32(ColumnFacts.CollatingOrder(f._column)))))
         .Get("DefaultValue", (self, args) => Live(self, f => f.Stored("DefaultValue", Text(""))))
+        .Put("DefaultValue", (self, args) => { nint value = args[^1]; return Live(self, f => f.PutDefaultValue(value)); })
         .Get("ValidationRule", (self, args) => Live(self, f => f.GetValidationRule()))
         .Put("ValidationRule", (self, args) => { nint value = args[^1]; return Live(self, f => f.PutValidationProperty(FieldValidationProperty.ValidationRule, value)); })
         .Get("ValidationText", (self, args) => Live(self, f => f.Stored("ValidationText", Text(""))))
         .Put("ValidationText", (self, args) => { nint value = args[^1]; return Live(self, f => f.PutValidationProperty(FieldValidationProperty.ValidationText, value)); })
         .Get("Required", (self, args) => Live(self, f => f.Stored("Required", Bool(false))))
+        .Put("Required", (self, args) => { nint value = args[^1]; return Live(self, f => f.PutRequired(value)); })
         .Get("AllowZeroLength", (self, args) => Live(self, f => f.Stored("AllowZeroLength", Bool(false))))
         .Put("AllowZeroLength", (self, args) => { nint value = args[^1]; return Live(self, f => f.PutAllowZeroLength(value)); })
         .Get("AppendOnly", (self, args) => Live(self, f => f.OfTable(t => Bool(false))))
@@ -1177,6 +1179,18 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
         {
             return sourceType != Foundation.VarType.Bool
                 ? Failure.NotImplemented($"Field.AllowZeroLength put of variant type {sourceType} (not recorded)")
+                : null;
+        }
+        if (member.Name == "Required")
+        {
+            return sourceType != Foundation.VarType.Bool
+                ? Failure.NotImplemented($"Field.Required put of variant type {sourceType} (not recorded)")
+                : null;
+        }
+        if (member.Name == "DefaultValue")
+        {
+            return sourceType != Foundation.VarType.Bstr
+                ? Failure.NotImplemented($"Field.DefaultValue put of variant type {sourceType} (not recorded)")
                 : null;
         }
         if (member.Name == "Name")
@@ -1276,6 +1290,28 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
         }
         bool allow = Args.Bool(valueArg, omitted: false)!.Value;
         return _owner.Database.SetFieldAllowZeroLength(t, this, _column, allow);
+    });
+
+    private CallResult PutRequired(nint valueArg) => OfTable(t =>
+    {
+        Foundation.VarType vt = Args.TypeOf(valueArg);
+        if (vt != Foundation.VarType.Bool)
+        {
+            return CallResult.Fail(Failure.NotImplemented($"Field.Required put of variant type {vt} (not recorded)"));
+        }
+        bool required = Args.Bool(valueArg, omitted: false)!.Value;
+        return _owner.Database.SetFieldMetadata(t, this, _column, FieldMetadataProperty.Required, required: required, defaultValue: null);
+    });
+
+    private CallResult PutDefaultValue(nint valueArg) => OfTable(t =>
+    {
+        Foundation.VarType vt = Args.TypeOf(valueArg);
+        if (vt != Foundation.VarType.Bstr)
+        {
+            return CallResult.Fail(Failure.NotImplemented($"Field.DefaultValue put of variant type {vt} (not recorded)"));
+        }
+        string text = Args.Text(valueArg) ?? "";
+        return _owner.Database.SetFieldMetadata(t, this, _column, FieldMetadataProperty.DefaultValue, required: null, defaultValue: text);
     });
 
     internal void InvalidateProperties()

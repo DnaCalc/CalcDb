@@ -761,6 +761,8 @@ internal sealed unsafe class PropertyObject : DaoObject
             : result;
     }
 
+    private const byte DaoDecimalType = 20;
+
     /// <summary>Encode a COM VARIANT to an MR2 <see cref="StoredProperty"/> payload for <paramref name="daoType"/>.</summary>
     private static bool TryEncodePropertyValue(short daoType, nint arg, out byte[]? payload, out Failure? failure)
     {
@@ -950,6 +952,21 @@ internal sealed unsafe class PropertyObject : DaoObject
                 return false;
             }
 
+            case DaoDecimalType:
+                // evidence/r-q57-ready-gate/prop-decimal-codec-accdb, r-dao-1b/property-append-all-types #159:
+                // encode VT_R8/VT_BSTR/VT_I4/VT_CY/VT_DECIMAL as the 16-byte Windows tagDEC
+                // [0e 00][scale][sign][Hi32 LE][Lo32 LE][Mid32 LE], which matches NativeVariant bytes 0..15.
+                using (OwnedVariant? decVar = OwnedVariant.ChangeType(Args.Cell(arg), VarType.Decimal, SessionLocale.Lcid, out _))
+                {
+                    if (decVar is not null)
+                    {
+                        payload = new ReadOnlySpan<byte>(decVar.Pointer, 16).ToArray();
+                        return true;
+                    }
+                }
+                failure = Failure.Dao(3421, "DAO.Property", DaoErrors.ConversionError);
+                return false;
+
             default:
                 failure = Failure.NotModelled("NotModelled.PropertyEncodeType", $"encoding DAO user property of type {daoType} is not recorded");
                 return false;
@@ -959,6 +976,16 @@ internal sealed unsafe class PropertyObject : DaoObject
     /// <summary>A stored property's value (CAT-P), typed by its native type code, which is also its DAO type.</summary>
     public static CallResult StoredValue(StoredProperty stored)
     {
+        if (stored.NativeType == DaoDecimalType)
+        {
+            if (stored.Payload.Length != 16)
+            {
+                return CallResult.Fail(Failure.NotModelled("NotModelled.PropertyPayload", $"a Decimal property payload of {stored.Payload.Length} bytes"));
+            }
+            // evidence/r-q57-ready-gate/prop-decimal-codec-accdb, r-dao-1b/property-append-all-types #161-169:
+            // ACE stores the 16-byte tagDEC payload on disk, while Property.Value get returns VT_DECIMAL 0.
+            return CallResult.Of(OwnedVariant.Adopt(new NativeVariant { Vt = (ushort)VarType.Decimal }));
+        }
         PropertyValue v = PropertyBlob.Decode(stored);
         if (v.Failure is { } failure)
         {

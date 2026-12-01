@@ -378,7 +378,7 @@ public sealed unsafe class DaoCreateQueryDefTests : IDisposable
         Assert.Equal(3075, badExpr.Failure!.Scode & 0xFFFF);
         Assert.Equal("DAO.QueryDefs", badExpr.Failure.Source);
 
-        // Out-of-stretch refusals: saved QueryDef.Name/Connect put, ReturnsRecords = False, undecided SQL shapes.
+        // Exclusive-session CreateDatabase leaves QueryDef.Name put refused by unowned SchemaWriter.RenameQueryDef; Connect put, ReturnsRecords = False, undecided SQL shapes refuse by name.
         CallResult namePut = Put(qSpace, "Name", "QRenamed");
         Assert.Equal(unchecked((int)0x80004001), namePut.Failure!.Scode);
 

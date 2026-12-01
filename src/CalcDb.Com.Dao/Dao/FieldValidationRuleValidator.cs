@@ -1,6 +1,7 @@
 using CalcDb.Com.Com;
 using CalcDb.Expressions;
 using CalcDb.Format;
+using CalcDb.Foundation;
 using CalcDb.Values.Scalar;
 
 namespace CalcDb.Com.Dao;
@@ -152,6 +153,92 @@ internal static class FieldValidationRuleValidator
         }
 
         return null;
+    }
+
+    /// <summary>
+    /// Validates the expression text of a DAO <c>Field.DefaultValue</c> put before any catalog write
+    /// (<c>evidence/r-cat-1/field-rules</c> calls 26–35, <c>evidence/r-cat-1b/field-defaultvalue-inputs-text</c>,
+    /// <c>evidence/r-q56-dao-ddl-props/field-default-required-put-accdb</c>).
+    /// </summary>
+    public static Failure? ValidateDefaultValue(string tableName, ColumnDescriptor column, string text, ExpressionContext context)
+    {
+        if (text.Length == 0)
+        {
+            return null;
+        }
+        string trimmed = text.Trim();
+        if (trimmed.Length == 0)
+        {
+            // evidence/r-cat-1b/field-defaultvalue-inputs-text call 41 (" "): 3320 from DAO.Field, no IErrorInfo.
+            return Failure.Dao(3320, "DAO.Field", SyntaxErrorDescription);
+        }
+
+        string source = trimmed[0] == '=' ? trimmed[1..].TrimStart() : trimmed;
+        if (source.Length == 0)
+        {
+            return Failure.Dao(3320, "DAO.Field", SyntaxErrorDescription);
+        }
+
+        using ExpressionSyntax syntax = ExpressionSyntax.Parse(source);
+        if (syntax.Root is null)
+        {
+            if (syntax.Failure is { IsNotModelled: true } open)
+            {
+                return Failure.NotModelled(open.NotModelled ?? "NotModelled.DefaultValueSyntax", open.Message);
+            }
+            if (syntax.Failure is { Message: ExpressionMessages.MissingOperator })
+            {
+                return Failure.Dao(3320, "DAO.Field", SyntaxErrorDescription);
+            }
+            return Failure.NotImplemented($"Field.DefaultValue put with unrecorded syntax error ({syntax.Failure?.Message}; qualified.md r-cat-1/r-cat-1b)");
+        }
+
+        // Unquoted bare names on a Text column (e.g. "abc", 255x'd') are stored as text defaults in ACE
+        // (evidence/r-cat-1b/field-defaultvalue-inputs-text calls 11, 61; r-q56-dao-ddl-props/field-default-required-put-accdb).
+        if (column.TypeCode == NativeTypes.Text && syntax.Root.Kind == SyntaxKind.Name)
+        {
+            return null;
+        }
+
+        // Date() is intentionally omitted from FunctionInventory pending host-clock replay design, but DefaultValue metadata
+        // write admits "Date()" cleanly (evidence/r-cat-1b/field-defaultvalue-inputs-text call 46).
+        if (syntax.Root is { Kind: SyntaxKind.Call, Items.Count: 0 }
+            && string.Equals(syntax.Root.Text, "Date", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        using BoundExpression? bound = BoundExpression.Compile(source, EmptySchema.Instance, context, out ExpressionFailure? bindFailure);
+        if (bound is null)
+        {
+            if (bindFailure is { IsNotModelled: true })
+            {
+                return Failure.NotModelled(bindFailure.NotModelled ?? "NotModelled.DefaultValueBind", bindFailure.Message);
+            }
+            if (bindFailure is { Phase: ExpressionPhase.Parse })
+            {
+                return bindFailure.Message == ExpressionMessages.MissingOperator
+                    ? Failure.Dao(3320, "DAO.Field", SyntaxErrorDescription)
+                    : Failure.NotImplemented($"Field.DefaultValue put with unrecorded syntax error ({bindFailure.Message}; qualified.md r-cat-1/r-cat-1b)");
+            }
+            if (bindFailure is { Phase: ExpressionPhase.Bind, Number: 3072, Message: ExpressionMessages.UnknownFunction }
+                && FindFirstUnknownFunction(syntax.Root) is { } unknownFunction)
+            {
+                // evidence/r-cat-1/field-rules calls 31-35: 3388 from DAO.Field, no IErrorInfo.
+                return Failure.Dao(
+                    3388,
+                    "DAO.Field",
+                    $"Unknown function '{unknownFunction}' in validation expression or default value on '{tableName}.{column.Name}'.");
+            }
+            return Failure.NotImplemented($"Field.DefaultValue put that fails binding ({bindFailure?.Number}: {bindFailure?.Message}; not recorded)");
+        }
+
+        return null;
+    }
+
+    private sealed class EmptySchema : ExpressionSchema
+    {
+        public static readonly EmptySchema Instance = new();
     }
 
     /// <summary>

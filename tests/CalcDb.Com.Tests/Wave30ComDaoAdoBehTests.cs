@@ -16,7 +16,7 @@ namespace CalcDb.Com.Tests;
 /// Wave 30 COM DAO/ADO behavioral parity tests covering:
 /// <list type="bullet">
 /// <item><c>r-cursor-1b/edit-pending-ops</c> (#961-#976): <c>AddNew</c> + <c>BeginTrans</c> + <c>Rollback</c> discards buffer, sets <c>EditMode = 0</c>, leaves <c>Field.Value</c> returning <c>VT_NULL</c>, and fails <c>CancelUpdate</c> <c>3020</c>; <c>MoveNext</c> clears the post-<c>AddNew</c> null state per the <c>#690</c> navigation rule.</item>
-/// <item><c>r-dao-1b/property-append-all-types</c> (#148, #159): <c>CreateProperty(..., 16 /*dbBigInt*/, ...)</c> and <c>Property.Type = 16</c> fail <c>3035</c> (<c>0x800A0BDB</c>) from <c>DAO.Property</c> with <c>helpFile = null</c>, <c>helpContext = 0xFFFFFFFF</c> (<c>-1</c>), and no <c>IErrorInfo</c>; <c>dbDecimal</c> (<c>20</c>) stays <c>NotModelled.PropertyEncodeType</c>.</item>
+/// <item><c>r-dao-1b/property-append-all-types</c> (#148, #159): <c>CreateProperty(..., 16 /*dbBigInt*/, ...)</c> and <c>Property.Type = 16</c> fail <c>3035</c> (<c>0x800A0BDB</c>) from <c>DAO.Property</c> with <c>helpFile = null</c>, <c>helpContext = 0xFFFFFFFF</c> (<c>-1</c>), and no <c>IErrorInfo</c>; <c>dbDecimal</c> (<c>20</c>) encodes 16-byte <c>tagDEC</c> and reads back <c>VT_DECIMAL 0</c>.</item>
 /// <item><c>r-fix-wire-ado/ado-write-values-text-binary</c> (#948-#1029, #1204-#1245) &amp; <c>r-ado-1b/fields-assign-conversion</c> (#183): oversized 256-byte <c>UI1[]</c> <c>3163</c> + <c>Update()</c> <c>Provider</c> <c>0x80040E21</c>; hex <c>VT_BSTR "AB"</c> into <c>FBin</c>/<c>FOle</c> decodes to <c>0xAB</c>; odd-byte hex-prefix BSTR <c>410042</c> into <c>FBin</c> stores <c>VT_NULL</c>; non-hex/odd-hex BSTRs fail <c>Provider</c> <c>0x80040E21</c>.</item>
 /// </list>
 /// </summary>
@@ -137,8 +137,17 @@ public sealed unsafe class Wave30ComDaoAdoBehTests : IDisposable
         Assert.Equal(unchecked((int)0xFFFFFFFF), typeFail.HelpContext);
         Assert.False(typeFail.PublishesErrorInfo);
 
-        // #159 dbDecimal (20) stays NotModelled.PropertyEncodeType until CalcDb.Format implements it.
-        AssertNotModelled(Method(db, "CreateProperty", "AP_decimal", 20, 1.25), "NotModelled.PropertyEncodeType");
+        // #159 dbDecimal (20) encodes tagDEC and reads VT_DECIMAL 0 (Wave 32).
+        DispatchObject apDecimal = Recover<DispatchObject>(Ok(Method(db, "CreateProperty", "AP_decimal", 20, 1.25)));
+        Assert.Equal((short)20, Int16Value(Ok(Get(apDecimal, "Type"))));
+        CallResult decVal = Ok(Get(apDecimal, "Value"));
+        NativeVariant* decPtr = decVal.Value!.Pointer;
+        Assert.Equal((ushort)VarType.Decimal, decPtr->Vt);
+        Assert.Equal(0, decPtr->Reserved1);
+        Assert.Equal(0, decPtr->Reserved2);
+        Assert.Equal(0, decPtr->Reserved3);
+        Assert.Equal(0L, decPtr->Int64);
+        decVal.ReleaseUntaken();
     }
 
     [Fact]

@@ -16,9 +16,9 @@ namespace CalcDb.Com.Tests;
 /// <list type="bullet">
 /// <item><c>r-cursor-1b/edit-pending-ops</c> (#661-#698): <c>AddNew</c> + <c>Move(0)</c> discards buffer, sets <c>EditMode = 0</c>, returns <c>VT_NULL</c> on <c>Field.Value</c> until next move/edit, while <c>Edit</c> + <c>Move(0)</c> and <c>AddNew</c> + <c>MoveNext</c> read stored row values.</item>
 /// <item><c>r-def-cursor-dao/prov-join-field-change</c> (#22-#24) &amp; <c>prov-inconsistent-referential-integrity</c> (#11-#13, #55-#57, #70-#73): consistent join <c>Update</c> with unmatched FK fails <c>3101</c> (<c>0x800A0C1D</c>), while <c>dbInconsistent</c> (16) <c>Edit</c> + <c>Update</c> keeps <c>3201</c>.</item>
-/// <item><c>r-dao-1b/property-append-all-types</c> (#137) &amp; <c>r-cat-1/create-accdb-properties</c> (#98) &amp; <c>r-cat-1/properties</c> (#6[27].2): <c>dbGUID</c> (15) user properties accept GUID BSTRs, read back as <c>"{guid {...}}"</c>, and refuse <c>VT_ARRAY|VT_UI1</c> with <c>3421</c>; <c>dbDecimal</c> (20) stays <c>NotModelled.PropertyEncodeType</c>.</item>
+/// <item><c>r-dao-1b/property-append-all-types</c> (#137, #159) &amp; <c>r-cat-1/create-accdb-properties</c> (#98) &amp; <c>r-cat-1/properties</c> (#6[27].2): <c>dbGUID</c> (15) user properties accept GUID BSTRs, read back as <c>"{guid {...}}"</c>, and refuse <c>VT_ARRAY|VT_UI1</c> with <c>3421</c>; <c>dbDecimal</c> (20) encodes 16-byte <c>tagDEC</c> and reads back <c>VT_DECIMAL 0</c>.</item>
 /// <item><c>r-fix-wire-ado/create-fdec-dao-put</c> (#134, #137[6].1, #142, #156[1].2, #173[1].2): <c>DECIMAL(18,4)</c> and <c>DECIMAL(28,0)</c> <c>Field.Size</c> returns <c>16</c> on both <c>TableDef</c> and <c>SelectRecordset</c> fields (while <c>Decimal(38)</c> stays <c>20</c>).</item>
-/// <item>Unowned Catalog/Format/SchemaWriter guards: <c>NotModelled.QueryDefNamePut</c> (<c>r-cat-1/held-querydef-lifetime</c>), <c>NotImplemented.Field3.DefaultValue</c> (<c>r-cat-1b/field-defaultvalue-inputs-text</c>), <c>NotImplemented.Field3.Required</c> (<c>r-cat-1/field-rules</c>).</item>
+/// <item>Exclusive-session Catalog/SchemaWriter guards: shared-session <c>QueryDef.Name</c>, <c>Field3.DefaultValue</c>, and <c>Field3.Required</c> succeed; exclusive-session <c>TableDef.Name</c> (<c>r-q-fmt-sort/rename-variants-accdb</c>) and <c>Field.DefaultValue</c> (<c>r-cursor-1/create-edit</c>) remain cleanly refused.</item>
 /// </list>
 /// </summary>
 public sealed unsafe class Wave29ComDaoAdoBehTests : IDisposable
@@ -212,8 +212,20 @@ public sealed unsafe class Wave29ComDaoAdoBehTests : IDisposable
         Assert.Equal("DAO.Property", guidBytesFail.Source);
         Assert.False(guidBytesFail.PublishesErrorInfo);
 
-        // dbDecimal (20) user-property LvProp payload is unqualified in CalcDb.Format -> stays NotModelled.PropertyEncodeType.
-        AssertNotModelled(Method(dbRich, "CreateProperty", "AP_decimal", 20, 1.25), "NotModelled.PropertyEncodeType");
+        // 4. r-dao-1b/property-append-all-types #159..169: dbDecimal (20) user property encodes tagDEC and reads VT_DECIMAL 0.
+        DispatchObject apDecimal = Recover<DispatchObject>(Ok(Method(dbRich, "CreateProperty", "AP_decimal", 20, 1.25)));
+        Assert.Equal((short)20, Int16Value(Ok(Get(apDecimal, "Type"))));
+        CallResult decValBefore = Ok(Get(apDecimal, "Value"));
+        NativeVariant* decPtrBefore = decValBefore.Value!.Pointer;
+        Assert.Equal((ushort)VarType.Decimal, decPtrBefore->Vt);
+        Assert.Equal(0, decPtrBefore->Reserved1);
+        Assert.Equal(0, decPtrBefore->Reserved2);
+        Assert.Equal(0, decPtrBefore->Reserved3);
+        Assert.Equal(0L, decPtrBefore->Int64);
+        decValBefore.ReleaseUntaken();
+        DispatchObject richProps = Recover<DispatchObject>(Ok(Get(dbRich, "Properties")));
+        Ok(Method(richProps, "Append", apDecimal));
+        Assert.Equal((short)20, Int16Value(Ok(Get(Item(richProps, "AP_decimal"), "Type"))));
     }
 
     [Fact]
@@ -259,21 +271,36 @@ public sealed unsafe class Wave29ComDaoAdoBehTests : IDisposable
     [Fact]
     public void Unowned_Catalog_SchemaWriter_stops_remain_refused_cleanly()
     {
-        // Persisted QueryDef.Name put (r-cat-1/held-querydef-lifetime #10) and persisted Field DefaultValue/Required puts
-        // (r-cat-1b/field-defaultvalue-inputs-text #11, r-cat-1/field-rules #9) require unowned CalcDb.Catalog SchemaWriter support.
+        // Shared-session QueryDef.Name, Field3.DefaultValue, and Field3.Required are wired in Wave 32;
+        // exclusive-session TableDef.Name (r-q-fmt-sort/rename-variants-accdb #41) and exclusive-session
+        // Field3.DefaultValue (r-cursor-1/create-edit #12) still refuse cleanly in unowned CalcDb.Catalog.
         DatabaseObject dbB = OpenDao(Cat1bBaseAccdb, readOnly: false);
         DispatchObject qd = Recover<DispatchObject>(Ok(Method(dbB, "CreateQueryDef", "QOpen", "SELECT * FROM T")));
-        AssertNotModelled(Put(qd, "Name", "QOpenRenamed"), "NotModelled.QueryDefNamePut");
+        Ok(Put(qd, "Name", "QOpenRenamed"));
+        Assert.Equal("QOpenRenamed", TextValue(Ok(Get(qd, "Name"))));
         DispatchObject td = Item(Recover<DispatchObject>(Ok(Get(dbB, "TableDefs"))), "T");
         DispatchObject fA = Item(Recover<DispatchObject>(Ok(Get(td, "Fields"))), "A");
-        Failure defFail = Fail(Put(fA, "DefaultValue", "abc"));
-        Assert.Equal(FailureKind.NotImplemented, defFail.Kind);
-        Assert.Contains("Field3.DefaultValue", defFail.Description, StringComparison.Ordinal);
+        Ok(Put(fA, "DefaultValue", "abc"));
+        Assert.Equal("abc", TextValue(Ok(Get(fA, "DefaultValue"))));
 
         DispatchObject fB = Item(Recover<DispatchObject>(Ok(Get(td, "Fields"))), "B");
-        Failure reqFail = Fail(Put(fB, "Required", true));
-        Assert.Equal(FailureKind.NotImplemented, reqFail.Kind);
-        Assert.Contains("Field3.Required", reqFail.Description, StringComparison.Ordinal);
+        Ok(Put(fB, "Required", true));
+        Assert.True(BoolValue(Ok(Get(fB, "Required"))));
+
+        string exclPath = Path.Combine(Path.GetTempPath(), $"calcdb-w32-excl-{Guid.NewGuid():N}.accdb");
+        _files.Add(exclPath);
+        DBEngineObject eng = OpenEngine();
+        DatabaseObject dbExcl = Recover<DatabaseObject>(Ok(Method(eng, "CreateDatabase", exclPath, ";LANGID=0x0409;CP=1252;COUNTRY=0;")));
+        _databases.Add(dbExcl);
+        Ok(Method(dbExcl, "Execute", "CREATE TABLE ET (ID LONG CONSTRAINT PK_ET PRIMARY KEY, A TEXT(10))"));
+        DispatchObject etd = Item(Recover<DispatchObject>(Ok(Get(dbExcl, "TableDefs"))), "ET");
+        Failure renameFail = Fail(Put(etd, "Name", "ETRenamed"));
+        Assert.Equal(FailureKind.NotImplemented, renameFail.Kind);
+        Assert.Contains("TableDef.Name", renameFail.Description, StringComparison.Ordinal);
+        DispatchObject efA = Item(Recover<DispatchObject>(Ok(Get(etd, "Fields"))), "A");
+        Failure defFail = Fail(Put(efA, "DefaultValue", "abc"));
+        Assert.Equal(FailureKind.NotImplemented, defFail.Kind);
+        Assert.Contains("Field.DefaultValue", defFail.Description, StringComparison.Ordinal);
     }
 
     private DBEngineObject OpenEngine()

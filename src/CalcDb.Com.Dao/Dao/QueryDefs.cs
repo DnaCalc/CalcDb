@@ -215,6 +215,14 @@ internal sealed unsafe class QueryDefObject : DaoObject
     /// so the collection keeps its COM identity, surviving held <c>Parameter</c> objects keep their identity, old
     /// <c>Type</c>, and old <c>Value</c>, and removed <c>Parameter</c> objects become permanently invalid (3420).
     /// </summary>
+    internal void ApplyRename(SavedQuery updated)
+    {
+        _query = updated;
+        _stored = _database.StoredProperties(updated.Entry, out _storedFailure);
+        _properties?.Release();
+        _properties = null;
+    }
+
     public void ApplySavedSqlUpdate(SavedQuery updated, string verbatimSql)
     {
         _sessionTypeOverride ??= _query?.Family is { } oldFamily ? (int)oldFamily : null;
@@ -425,7 +433,11 @@ internal sealed unsafe class QueryDefObject : DaoObject
         }
         if (_mode == QueryDefMode.Saved)
         {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.QueryDefNamePut", "QueryDef.Name put on a saved QueryDef (not in stretch 1 of W-07/saved-definition)"));
+            if (!TryReadText(value, out string newName))
+            {
+                return Fail(3421, DaoErrors.ConversionError);
+            }
+            return _database.RenameQueryDef(this, _query!, newName);
         }
         if (!TryReadText(value, out string text))
         {

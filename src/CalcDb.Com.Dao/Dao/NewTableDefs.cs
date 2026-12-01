@@ -246,10 +246,10 @@ internal sealed unsafe class NewFieldObject : DaoObject
         })
         .Put("Type", (self, args) => ((NewFieldObject)self).SetType(args[^1]))
         .Put("Attributes", (self, args) => ((NewFieldObject)self).SetAttributes(args[^1]))
-        .Put("DefaultValue", (self, args) => ((NewFieldObject)self).Keep("DefaultValue", args[^1], v => Args.TypeOf(v) == VarType.Bstr))
+        .Put("DefaultValue", (self, args) => { nint val = args[^1]; return ForwardOrDraft(self, "DefaultValue", InvokeKind.PropertyPut, args, f => f.Keep("DefaultValue", val, v => Args.TypeOf(v) == VarType.Bstr)); })
         .Put("ValidationRule", (self, args) => { nint val = args[^1]; return ForwardOrDraft(self, "ValidationRule", InvokeKind.PropertyPut, args, f => f.Keep("ValidationRule", val, v => Args.TypeOf(v) == VarType.Bstr)); })
         .Put("ValidationText", (self, args) => { nint val = args[^1]; return ForwardOrDraft(self, "ValidationText", InvokeKind.PropertyPut, args, f => f.Keep("ValidationText", val, v => Args.TypeOf(v) == VarType.Bstr)); })
-        .Put("Required", (self, args) => ((NewFieldObject)self).SetRequired(args[^1]))
+        .Put("Required", (self, args) => { nint val = args[^1]; return ForwardOrDraft(self, "Required", InvokeKind.PropertyPut, args, f => f.SetRequired(val)); })
         .Put("AllowZeroLength", (self, args) => { nint val = args[^1]; return ForwardOrDraft(self, "AllowZeroLength", InvokeKind.PropertyPut, args, f => f.SetAllowZeroLength(val)); });
 
     private int _attributes;
@@ -310,6 +310,18 @@ internal sealed unsafe class NewFieldObject : DaoObject
         {
             return sourceType != VarType.Bool
                 ? Failure.NotImplemented($"Field.AllowZeroLength put of variant type {sourceType} (not recorded)")
+                : null;
+        }
+        if (member.Name == "Required")
+        {
+            return sourceType != VarType.Bool
+                ? Failure.NotImplemented($"Field.Required put of variant type {sourceType} (not recorded)")
+                : null;
+        }
+        if (member.Name == "DefaultValue")
+        {
+            return sourceType != VarType.Bstr
+                ? Failure.NotImplemented($"Field.DefaultValue put of variant type {sourceType} (not recorded)")
                 : null;
         }
         if (member.Name is "ValidationRule" or "ValidationText")

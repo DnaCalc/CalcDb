@@ -2101,48 +2101,85 @@ internal sealed unsafe class DatabaseObject : DaoObject
         bool allowZeroLength) =>
         SetFieldPropertyCore(tableDef, field, column, FieldValidationProperty.AllowZeroLength, textValue: null, allowZeroLength);
 
-    private CallResult SetFieldPropertyCore(
+    /// <summary>
+    /// DAO <c>Field.Required</c> or <c>Field.DefaultValue</c> put on an attached table's field (W-08;
+    /// <c>evidence/r-q56-dao-ddl-props/field-default-required-put-accdb</c>, <c>evidence/r-cat-1/field-rules</c>,
+    /// <c>evidence/r-cat-1b/field-defaultvalue-inputs-text</c>, <c>evidence/r-q-cursor-dao/draft-setters-after-attach-txn</c>):
+    /// validates <c>DefaultValue</c> before touching the catalog, publishes through
+    /// <see cref="SchemaWriter.SetFieldMetadata"/>, reloads the catalog and edit contexts, and refreshes the held
+    /// <see cref="TableDefObject"/> and <see cref="DefinitionFieldObject"/>.
+    /// </summary>
+    internal CallResult SetFieldMetadata(
         TableDefObject tableDef,
         DefinitionFieldObject field,
         ColumnDescriptor column,
-        FieldValidationProperty property,
-        string? textValue,
-        bool? allowZeroLength)
+        FieldMetadataProperty property,
+        bool? required,
+        string? defaultValue)
     {
-        if (ReadOnly)
+        string propertyLabel = property.ToString();
+        if (PrecheckFieldLvPropWrite(tableDef, propertyLabel, out TransactionCoordinator workspace, out _) is { } precheck)
         {
-            return CallResult.Fail(Failure.NotImplemented($"Field.{property} put on a read-only Database (qualified.md r-q37 Open)"));
+            return precheck;
         }
-        if (InheritedWritable)
-        {
-            return InheritedWriteRefusal($"Field.{property} put");
-        }
-        TransactionCoordinator workspace = _workspace.Transactions;
-        if (workspace.Depth > 0)
-        {
-            return CallResult.Fail(Failure.NotImplemented($"Field.{property} put inside a transaction (qualified.md r-q37 Open)"));
-        }
-        if (SharedHold(tableDef.Name) != TableHold.None)
-        {
-            return CallResult.Fail(Failure.NotImplemented($"Field.{property} put on '{tableDef.Name}' while a recordset of it is open (qualified.md r-q37 Open)"));
-        }
-        if (tableDef.Definition is not { } def)
-        {
-            return CallResult.Fail(Failure.NotImplemented($"Field.{property} put when the TableDef cannot be read"));
-        }
-        if (property == FieldValidationProperty.ValidationRule
-            && FieldValidationRuleValidator.Validate(tableDef.Name, def, column, textValue!, CreateExpressionContext(ExpressionUse.ValidationRule)) is { } validationFailure)
+        if (property == FieldMetadataProperty.DefaultValue
+            && FieldValidationRuleValidator.ValidateDefaultValue(tableDef.Name, column, defaultValue!, CreateExpressionContext(ExpressionUse.DefaultValue)) is { } validationFailure)
         {
             return CallResult.Fail(validationFailure);
         }
         if (OpenSchemaWriter(out string? writerFailure) is not { } writer)
         {
-            return CallResult.Fail(Failure.NotImplemented($"Field.{property} put: " + writerFailure));
+            return CallResult.Fail(Failure.NotImplemented($"Field.{propertyLabel} put: " + writerFailure));
         }
-        ulong nowBits = SchemaWriter.DateBits(DateTime.Now);
-        SchemaOutcome outcome = property == FieldValidationProperty.AllowZeroLength
-            ? writer.SetFieldAllowZeroLength(workspace, tableDef.Name, column.Name, allowZeroLength!.Value, nowBits)
-            : writer.SetFieldValidationProperty(workspace, tableDef.Name, column.Name, property, textValue!, nowBits);
+        SchemaOutcome outcome = writer.SetFieldMetadata(
+            workspace,
+            tableDef.Name,
+            column.Name,
+            property,
+            required,
+            defaultValue,
+            SchemaWriter.DateBits(DateTime.Now));
+        return CompleteFieldLvPropOutcome(tableDef, field, propertyLabel, outcome);
+    }
+
+    private CallResult? PrecheckFieldLvPropWrite(
+        TableDefObject tableDef,
+        string propertyLabel,
+        out TransactionCoordinator workspace,
+        out TableDefinition? def)
+    {
+        workspace = _workspace.Transactions;
+        def = null;
+        if (ReadOnly)
+        {
+            return CallResult.Fail(Failure.NotImplemented($"Field.{propertyLabel} put on a read-only Database (qualified.md r-q37 Open)"));
+        }
+        if (InheritedWritable)
+        {
+            return InheritedWriteRefusal($"Field.{propertyLabel} put");
+        }
+        if (workspace.Depth > 0)
+        {
+            return CallResult.Fail(Failure.NotImplemented($"Field.{propertyLabel} put inside a transaction (qualified.md r-q37 Open)"));
+        }
+        if (SharedHold(tableDef.Name) != TableHold.None)
+        {
+            return CallResult.Fail(Failure.NotImplemented($"Field.{propertyLabel} put on '{tableDef.Name}' while a recordset of it is open (qualified.md r-q37 Open)"));
+        }
+        if (tableDef.Definition is not { } tableDefRead)
+        {
+            return CallResult.Fail(Failure.NotImplemented($"Field.{propertyLabel} put when the TableDef cannot be read"));
+        }
+        def = tableDefRead;
+        return null;
+    }
+
+    private CallResult CompleteFieldLvPropOutcome(
+        TableDefObject tableDef,
+        DefinitionFieldObject field,
+        string propertyLabel,
+        SchemaOutcome outcome)
+    {
         if (outcome.PublishedAny)
         {
             if (SchemaPublished(outcome.ExtentPages) is { } stale)
@@ -2154,12 +2191,41 @@ internal sealed unsafe class DatabaseObject : DaoObject
         }
         if (outcome.Refused is { } refused)
         {
-            return CallResult.Fail(Failure.NotImplemented($"Field.{property} put: " + refused.NotWritten));
+            return CallResult.Fail(Failure.NotImplemented($"Field.{propertyLabel} put: " + refused.NotWritten));
         }
         AcceptOutcome accepted = outcome.Accepted;
         return accepted.Error is { } error ? EditPublication.Published(error)
             : accepted.Open != MutationOpen.None ? EditPublication.Open(accepted.Open, accepted.Detail)
             : CallResult.Nothing;
+    }
+
+    private CallResult SetFieldPropertyCore(
+        TableDefObject tableDef,
+        DefinitionFieldObject field,
+        ColumnDescriptor column,
+        FieldValidationProperty property,
+        string? textValue,
+        bool? allowZeroLength)
+    {
+        string propertyLabel = property.ToString();
+        if (PrecheckFieldLvPropWrite(tableDef, propertyLabel, out TransactionCoordinator workspace, out TableDefinition? def) is { } precheck)
+        {
+            return precheck;
+        }
+        if (property == FieldValidationProperty.ValidationRule
+            && FieldValidationRuleValidator.Validate(tableDef.Name, def!, column, textValue!, CreateExpressionContext(ExpressionUse.ValidationRule)) is { } validationFailure)
+        {
+            return CallResult.Fail(validationFailure);
+        }
+        if (OpenSchemaWriter(out string? writerFailure) is not { } writer)
+        {
+            return CallResult.Fail(Failure.NotImplemented($"Field.{propertyLabel} put: " + writerFailure));
+        }
+        ulong nowBits = SchemaWriter.DateBits(DateTime.Now);
+        SchemaOutcome outcome = property == FieldValidationProperty.AllowZeroLength
+            ? writer.SetFieldAllowZeroLength(workspace, tableDef.Name, column.Name, allowZeroLength!.Value, nowBits)
+            : writer.SetFieldValidationProperty(workspace, tableDef.Name, column.Name, property, textValue!, nowBits);
+        return CompleteFieldLvPropOutcome(tableDef, field, propertyLabel, outcome);
     }
 
     /// <summary>
@@ -2806,6 +2872,97 @@ internal sealed unsafe class DatabaseObject : DaoObject
         SqlSchemaGeneration++;
         queryDef.ApplySavedSqlUpdate(updatedQuery, sql);
         _queryDefs?.Relist();
+        return CallResult.Nothing;
+    }
+
+    /// <summary>
+    /// DAO <c>QueryDef.Name</c> put on a saved query (R-CAT-1 CAT-Q, W-07;
+    /// <c>evidence/r-q56-dao-ddl-props/rename-qd-bytes-accdb</c>,
+    /// <c>evidence/r-cat-1/held-querydef-lifetime</c>,
+    /// <c>evidence/r-cat-1b/rename-query-dependent-query</c>): renames the MSysObjects row through
+    /// <see cref="SchemaWriter.RenameQueryDef"/>, preserves held <see cref="QueryDefObject"/> identity and
+    /// <c>QueryDefs</c> ordinal order, and leaves dependent query SQL text unmodified.
+    /// </summary>
+    internal CallResult RenameQueryDef(QueryDefObject queryDef, SavedQuery existing, string newName)
+    {
+        if (ReadOnly)
+        {
+            return CallResult.Fail(Failure.NotImplemented("QueryDef.Name put on a read-only Database (ACE's refusal is not recorded)"));
+        }
+        if (InheritedWritable)
+        {
+            return InheritedWriteRefusal("QueryDef.Name put");
+        }
+        TransactionCoordinator workspace = _workspace.Transactions;
+        if (workspace.Depth > 0)
+        {
+            return CallResult.Fail(Failure.NotImplemented("QueryDef.Name put inside BeginTrans is not recorded (qualified.md R-CAT-1 CAT-Q r-q39)"));
+        }
+        if (OpenSchemaWriter(out string? writerFailure) is not { } writer)
+        {
+            return CallResult.Fail(Failure.NotImplemented("QueryDef.Name put: " + writerFailure));
+        }
+        if (SchemaWriter.IsValidName(newName)
+            && newName.Length <= 64
+            && !SchemaWriter.TablesContainerNamesEqual(existing.Name, newName)
+            && !Catalog.Entries.Any(e => e.ParentId == Catalog.TablesContainer && SchemaWriter.TablesContainerNamesEqual(e.Name, newName))
+            && FlushPendingDeferredQueryDefForSchemaWrite() is { } deferredOpen)
+        {
+            return deferredOpen;
+        }
+
+        ulong nowBits = SchemaWriter.DateBits(DateTime.Now);
+        SchemaOutcome outcome = writer.RenameQueryDef(
+            workspace,
+            new RenameQueryDefRequest(existing.Name, newName, SchemaRoute.Dao),
+            nowBits);
+        if (outcome.Refused is { } refused)
+        {
+            if (outcome.PublishedAny && SchemaPublished(outcome.ExtentPages) is { } staleRefused)
+            {
+                return CallResult.Fail(Failure.NotImplemented(staleRefused));
+            }
+            return CallResult.Fail(Failure.NotImplemented("QueryDef.Name put: " + refused.NotWritten));
+        }
+        AcceptOutcome accepted = outcome.Accepted;
+        if (outcome.PublishedAny && SchemaPublished(outcome.ExtentPages) is { } stale)
+        {
+            return CallResult.Fail(Failure.NotImplemented(stale));
+        }
+        if (accepted.Error is { } error)
+        {
+            return EditPublication.Published(error);
+        }
+        if (accepted.Open != MutationOpen.None)
+        {
+            return EditPublication.Open(accepted.Open, accepted.Detail);
+        }
+        Engine.IdleCalledForDeferredQueryDef = false;
+
+        if (Queries?.Queries.FirstOrDefault(q => q.Entry.Id == existing.Entry.Id) is not { } updatedQuery)
+        {
+            return CallResult.Fail(Failure.NotImplemented("QueryDef.Name put published the query, but it could not be read back from MSysQueries: " + _queriesFailure));
+        }
+
+        if (_queryOrder is not null)
+        {
+            for (int i = 0; i < _queryOrder.Count; i++)
+            {
+                if (string.Equals(_queryOrder[i], existing.Name, StringComparison.OrdinalIgnoreCase))
+                {
+                    _queryOrder[i] = updatedQuery.Name;
+                    break;
+                }
+            }
+        }
+
+        if (_queryDefs?.FindHeld(existing.Name) is QueryDefObject held && !ReferenceEquals(held, queryDef))
+        {
+            held.ApplyRename(updatedQuery);
+        }
+        queryDef.ApplyRename(updatedQuery);
+        SqlSchemaGeneration++;
+        _queryDefs?.Relist(renamed: (existing.Name, updatedQuery.Name));
         return CallResult.Nothing;
     }
 
