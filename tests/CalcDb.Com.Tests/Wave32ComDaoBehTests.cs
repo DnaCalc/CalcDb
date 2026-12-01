@@ -263,11 +263,14 @@ public sealed unsafe class Wave32ComDaoBehTests : IDisposable
         Assert.False(fnErr.PublishesErrorInfo);
         Assert.Equal("", TextValue(Ok(Get(fb, "DefaultValue"))));
 
-        // Uninventoried function names (e.g. "NoSuchFunction" in r-cat-1/field-rules #31) stay cleanly refused
-        // as NotModelled.Function until unowned CalcDb.Expressions FunctionInventory inventories them.
-        Failure uninventoriedFn = Fail(Put(fb, "DefaultValue", "NoSuchFunction()"));
-        Assert.Equal(FailureKind.NotModelled, uninventoriedFn.Kind);
-        Assert.Contains("NotModelled.Function", uninventoriedFn.Description, StringComparison.Ordinal);
+        // Uninventoried unknown function names (e.g. "NoSuchFunction" in r-cat-1/field-rules #31)
+        // evaluate via FunctionInventory.Unknown to DAO 3388 on DefaultValue put.
+        Failure unknownFn = Fail(Put(fb, "DefaultValue", "NoSuchFunction()"));
+        Assert.Equal(FailureKind.Dao, unknownFn.Kind);
+        Assert.Equal(3388, unknownFn.Number);
+        Assert.Equal("DAO.Field", unknownFn.Source);
+        Assert.Equal("Unknown function 'NoSuchFunction' in validation expression or default value on 'T.B'.", unknownFn.Description);
+        Assert.False(unknownFn.PublishesErrorInfo);
         Assert.Equal("", TextValue(Ok(Get(fb, "DefaultValue"))));
 
         AssertDaoError(Method(dbRules, "Execute", "INSERT INTO T (ID, A) VALUES (9, 'z')", 128), 3314, "DAO.Database", expectedIErrorInfo: false);
