@@ -1250,6 +1250,7 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
         .Put("AllowZeroLength", (self, args) => { nint value = args[^1]; return Live(self, f => f.PutAllowZeroLength(value)); })
         .Get("AppendOnly", (self, args) => Live(self, f => f.OfTable(t => Bool(false))))
         .Get("Expression", (self, args) => Live(self, f => f.OfTable(t => Text(""))))
+        .Put("Expression", (self, args) => { nint value = args[^1]; return Live(self, f => f.PutExpression(value)); })
         // Field.Precision (evidence/r-q54-excl-ddl-ix-cmd/field-meta-and-lockwait-accdb, field-meta-and-lockwait-mdb,
         // evidence/r-q53-conv-abspos-subq-loc/dao-draft-decimal-accdb, dao-draft-decimal-mdb):
         // VT_I2 declared precision on Decimal (e.g. 18 on DECIMAL(18,4), 38 on DAO dbDecimal), VT_I2 1033 on other types
@@ -1345,6 +1346,12 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
                 ? Failure.NotImplemented($"Field.DefaultValue put of variant type {sourceType} (not recorded)")
                 : null;
         }
+        if (member.Name == "Expression")
+        {
+            return sourceType != Foundation.VarType.Bstr
+                ? Failure.NotImplemented($"Field.Expression put of variant type {sourceType} (not recorded)")
+                : null;
+        }
         if (member.Name == "Name")
         {
             return sourceType != Foundation.VarType.Bstr
@@ -1408,6 +1415,16 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
     {
         _validationRuleRead = true;
         return _validationRuleOverride is not null ? Text(_validationRuleOverride) : ColumnFacts.Stored(t.Blob, _column, "ValidationRule", Text(""));
+    });
+
+    private CallResult PutExpression(nint valueArg) => OfTable(_ =>
+    {
+        Foundation.VarType vt = Args.TypeOf(valueArg);
+        if (vt != Foundation.VarType.Bstr)
+        {
+            return CallResult.Fail(Failure.NotImplemented($"Field.Expression put of variant type {vt} (not recorded)"));
+        }
+        return Fail(3191, DaoErrors.CannotDefineFieldMoreThanOnce);
     });
 
     /// <summary>

@@ -169,6 +169,9 @@ internal static class DaoErrors
     /// <summary>3281 (r-q52-ddl-make-domain/dao-idx-errors-*: Indexes.Delete of a PK or FK index used in a relationship).</summary>
     public const string CannotDeleteIndexInUse = "Cannot delete this index or table. It is either the current index or is used in a relationship.";
 
+    /// <summary>3191 (r-q28-schema-write-open/pair-dao-*, r-q59-ready-gate/calc-field-expression-accdb #65).</summary>
+    public const string CannotDefineFieldMoreThanOnce = "Cannot define field more than once.";
+
     /// <summary>3283 (r-q52-ddl-make-domain/dao-idx-errors-*: Indexes.Append of a second Primary key).</summary>
     public const string PrimaryKeyExists = "Primary key already exists.";
 

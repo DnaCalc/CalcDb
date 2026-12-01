@@ -344,10 +344,20 @@ public sealed unsafe class DaoFieldValidationPutTests : IDisposable
             Assert.False(tdFail.Failure.PublishesErrorInfo);
         }
         // TableDef.ValidationRule valid expressions proceed through SchemaWriter.SetTableValidationProperty
-        // (evidence/r-q58-ready-gate/field-rules-and-tdef-valrule-accdb); non-implied syntax errors stay refused by name.
+        // (evidence/r-q58-ready-gate/field-rules-and-tdef-valrule-accdb); missing-operator syntax errors
+        // (`[V] >` / `[B] >`: evidence/r-q59-ready-gate/valrule-clear-and-field-edges-accdb #20,
+        // valrule-mdb-table-and-field #20) fail DAO 3320 from DAO.TableDef without IErrorInfo; unrecorded syntax
+        // shapes stay refused by name.
         Assert.Null(Put(td, "ValidationRule", "[V] > 0").Failure);
         Assert.Equal("[V] > 0", TextOf(Get(td, "ValidationRule")));
-        Assert.Equal(FailureKind.NotImplemented, Put(td, "ValidationRule", "[V] >").Failure!.Kind);
+        CallResult tdMissingOp = Put(td, "ValidationRule", "[V] >");
+        Assert.Equal(unchecked((int)0x800A0CF8), tdMissingOp.Failure!.Scode);
+        Assert.Equal("DAO.TableDef", tdMissingOp.Failure.Source);
+        Assert.Equal(FieldValidationRuleValidator.SyntaxErrorDescription, tdMissingOp.Failure.Description);
+        Assert.Equal("jeterr40.chm", tdMissingOp.Failure.HelpFile);
+        Assert.Equal(5003320, tdMissingOp.Failure.HelpContext);
+        Assert.False(tdMissingOp.Failure.PublishesErrorInfo);
+        Assert.Equal(FailureKind.NotImplemented, Put(td, "ValidationRule", "[V] > (1").Failure!.Kind);
 
         // Unclosed leading paren on implied-operand `(<> ...` fails DAO 3320
         // (evidence/r-q42-field-rule-and/put-refusals-accdb row 58, put-refusals-mdb row 58);

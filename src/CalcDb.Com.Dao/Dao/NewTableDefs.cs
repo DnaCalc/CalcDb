@@ -226,7 +226,7 @@ internal sealed unsafe class NewFieldObject : DaoObject
         .Get("ValidationRule", (self, args) => ForwardOrDraft(self, "ValidationRule", InvokeKind.PropertyGet, args, _ => CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldValidationRuleGet", "Field.ValidationRule get on an unappended draft Field is not recorded"))))
         .Get("ValidationText", (self, args) => ForwardOrDraft(self, "ValidationText", InvokeKind.PropertyGet, args, _ => CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldValidationTextGet", "Field.ValidationText get on an unappended draft Field is not recorded"))))
         .Get("AppendOnly", (self, args) => ForwardOrDraft(self, "AppendOnly", InvokeKind.PropertyGet, args, _ => CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldAppendOnly", "Field.AppendOnly on an unappended draft Field is not recorded"))))
-        .Get("Expression", (self, args) => ForwardOrDraft(self, "Expression", InvokeKind.PropertyGet, args, _ => CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldExpression", "Field.Expression on an unappended draft Field is not recorded"))))
+        .Get("Expression", (self, args) => ForwardOrDraft(self, "Expression", InvokeKind.PropertyGet, args, f => f.PropertiesPut.TryGetValue("Expression", out string? expr) ? Text(expr) : CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldExpression", "Field.Expression on an unappended draft Field is not recorded"))))
         .Get("Scale", (self, args) => ForwardOrDraft(self, "Scale", InvokeKind.PropertyGet, args, _ => CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldScale", "Field.Scale on an unappended draft Field is not recorded"))))
         .Get("DataUpdatable", (self, args) => ForwardOrDraft(self, "DataUpdatable", InvokeKind.PropertyGet, args, _ => CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldDataUpdatable", "Field.DataUpdatable on an unappended draft Field is not recorded"))))
         .Get("Value", (self, args) => ForwardOrDraft(self, "Value", InvokeKind.PropertyGet, args, f => f.Fail(3219, DaoErrors.InvalidOperation, publishesErrorInfo: true)))
@@ -250,6 +250,7 @@ internal sealed unsafe class NewFieldObject : DaoObject
         .Put("DefaultValue", (self, args) => { nint val = args[^1]; return ForwardOrDraft(self, "DefaultValue", InvokeKind.PropertyPut, args, f => f.Keep("DefaultValue", val, v => Args.TypeOf(v) == VarType.Bstr)); })
         .Put("ValidationRule", (self, args) => { nint val = args[^1]; return ForwardOrDraft(self, "ValidationRule", InvokeKind.PropertyPut, args, f => f.Keep("ValidationRule", val, v => Args.TypeOf(v) == VarType.Bstr)); })
         .Put("ValidationText", (self, args) => { nint val = args[^1]; return ForwardOrDraft(self, "ValidationText", InvokeKind.PropertyPut, args, f => f.Keep("ValidationText", val, v => Args.TypeOf(v) == VarType.Bstr)); })
+        .Put("Expression", (self, args) => { nint val = args[^1]; return ForwardOrDraft(self, "Expression", InvokeKind.PropertyPut, args, f => f.Keep("Expression", val, v => Args.TypeOf(v) == VarType.Bstr)); })
         .Put("Required", (self, args) => { nint val = args[^1]; return ForwardOrDraft(self, "Required", InvokeKind.PropertyPut, args, f => f.SetRequired(val)); })
         .Put("AllowZeroLength", (self, args) => { nint val = args[^1]; return ForwardOrDraft(self, "AllowZeroLength", InvokeKind.PropertyPut, args, f => f.SetAllowZeroLength(val)); });
 
@@ -332,6 +333,12 @@ internal sealed unsafe class NewFieldObject : DaoObject
         {
             return sourceType != VarType.Bstr
                 ? Failure.NotImplemented($"Field.DefaultValue put of variant type {sourceType} (not recorded)")
+                : null;
+        }
+        if (member.Name == "Expression")
+        {
+            return sourceType != VarType.Bstr
+                ? Failure.NotImplemented($"Field.Expression put of variant type {sourceType} (not recorded)")
                 : null;
         }
         if (member.Name is "ValidationRule" or "ValidationText")

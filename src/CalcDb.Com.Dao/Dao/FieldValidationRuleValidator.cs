@@ -255,10 +255,14 @@ internal static class FieldValidationRuleValidator
     /// </summary>
     public static Failure? ValidateTableRule(TableDefinition table, string text, ExpressionContext context)
     {
+        if (text.Length == 0)
+        {
+            return null;
+        }
         string trimmed = text.Trim();
         if (trimmed.Length == 0)
         {
-            return Failure.NotImplemented("TableDef.ValidationRule put of empty or whitespace-only text (clearing is not recorded in evidence/r-q58-ready-gate/field-rules-and-tdef-valrule-accdb)");
+            return Failure.NotImplemented("TableDef.ValidationRule put of whitespace-only text (clearing of non-empty whitespace is not recorded in evidence/r-q59-ready-gate/valrule-clear-and-field-edges-accdb)");
         }
 
         using ExpressionSyntax syntax = ExpressionSyntax.Parse(trimmed);
@@ -266,17 +270,12 @@ internal static class FieldValidationRuleValidator
         {
             if (syntax.Failure is { Message: ExpressionMessages.MissingOperator })
             {
-                string expanded = ExpressionRuleBinder.ExpandFieldRule(trimmed, "__col__", out FieldRuleForm form);
-                if (form != FieldRuleForm.UnrecordedMultiClause && !string.Equals(expanded, trimmed, StringComparison.Ordinal))
-                {
-                    using ExpressionSyntax expandedSyntax = ExpressionSyntax.Parse(expanded);
-                    if (expandedSyntax.Root is not null)
-                    {
-                        return Failure.Dao(3320, "DAO.TableDef", SyntaxErrorDescription);
-                    }
-                }
+                // evidence/r-q42-field-rule-and/edge-forms-accdb & edge-forms-mdb rows 7-8 (implied subject) and
+                // evidence/r-q59-ready-gate/valrule-clear-and-field-edges-accdb & valrule-mdb-table-and-field call 20 (`[B] >`):
+                // missing-operator syntax errors on TableDef.ValidationRule fail DAO 3320 from DAO.TableDef without IErrorInfo.
+                return Failure.Dao(3320, "DAO.TableDef", SyntaxErrorDescription);
             }
-            return Failure.NotImplemented($"TableDef.ValidationRule put with unrecorded syntax error ({syntax.Failure?.Message}; only implied-subject missing-operator 3320 is recorded in evidence/r-q42-field-rule-and/edge-forms-accdb and edge-forms-mdb)");
+            return Failure.NotImplemented($"TableDef.ValidationRule put with unrecorded syntax error ({syntax.Failure?.Message}; only missing-operator 3320 is recorded in evidence/r-q42-field-rule-and/edge-forms-accdb, edge-forms-mdb, evidence/r-q59-ready-gate/valrule-clear-and-field-edges-accdb, and valrule-mdb-table-and-field)");
         }
 
         using BoundExpression? bound = BoundExpression.Compile(trimmed, new ExpressionSchema(table), context, out ExpressionFailure? bindFailure);

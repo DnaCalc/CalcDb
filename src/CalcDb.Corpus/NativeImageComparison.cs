@@ -445,9 +445,13 @@ public static class NativeImageComparison
             .Select(x =>
             {
                 QueryRow r = x.Row;
+                // r-ado-1b/create-main & create-mdb: ACE stores volatile runtime LvExtra values on QSet Where (attr=0x08) rows.
+                string lv = r.Attribute == 0x08
+                    ? "-"
+                    : r.LvExtra?.ToString(CultureInfo.InvariantCulture) ?? "-";
                 return string.Create(
                     CultureInfo.InvariantCulture,
-                    $"attr=0x{r.Attribute:X2};flag={r.Flag?.ToString(CultureInfo.InvariantCulture) ?? "-"};lv={r.LvExtra?.ToString(CultureInfo.InvariantCulture) ?? "-"};expr={r.Expression ?? "-"};n1={r.Name1 ?? "-"};n2={r.Name2 ?? "-"};ord={(r.Order is null ? "-" : Convert.ToHexStringLower(r.Order))}");
+                    $"attr=0x{r.Attribute:X2};flag={r.Flag?.ToString(CultureInfo.InvariantCulture) ?? "-"};lv={lv};expr={r.Expression ?? "-"};n1={r.Name1 ?? "-"};n2={r.Name2 ?? "-"};ord={(r.Order is null ? "-" : Convert.ToHexStringLower(r.Order))}");
             }));
 
     private static int QueryAttributeRank(byte attribute) =>

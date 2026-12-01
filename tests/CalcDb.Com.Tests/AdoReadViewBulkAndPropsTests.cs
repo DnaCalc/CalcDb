@@ -1227,6 +1227,23 @@ public sealed unsafe class AdoReadViewBulkAndPropsTests
             Release(aggF);
             Assert.Null(Call(aggRs, "Close").Failure);
             Release(aggRs);
+
+            // Client cursor (CursorLocation=3) rounds Avg(N) VT_DECIMAL down to column NumericScale=10
+            // (evidence/r-fix-wire-ado/fields-meta-decimal-expressions #282: 1.0416333333 scale 10).
+            nint cliAggRs = New(OwnRecordset);
+            Assert.Null(Put(cliAggRs, "CursorLocation", 3).Failure);
+            Assert.Null(Call(cliAggRs, "Open", "SELECT Avg(N) AS A FROM K", new Dispatch(cn), 3, 1, 1).Failure);
+            nint cliAggF = (nint)Get(cliAggRs, "Fields")!;
+            AssertFieldMeta(cliAggF, "A", expectedType: 131, expectedSize: 19, expectedPrec: 28, expectedScale: 10, expectedAttr: 114);
+            nint fCliAvg = (nint)Get(cliAggF, "Item", "A")!;
+            decimal cliAvgVal = Convert.ToDecimal(Get(fCliAvg, "Value"));
+            Assert.Equal(1.0416333333m, cliAvgVal);
+            Assert.Equal(10, DecimalValue.FromDecimal(cliAvgVal).Scale);
+            Assert.Equal(19, Get(fCliAvg, "ActualSize"));
+            Release(fCliAvg);
+            Release(cliAggF);
+            Assert.Null(Call(cliAggRs, "Close").Failure);
+            Release(cliAggRs);
         }
         finally
         {

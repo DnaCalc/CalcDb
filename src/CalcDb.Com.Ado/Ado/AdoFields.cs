@@ -453,7 +453,22 @@ internal static unsafe class AdoFieldValues
                 }
                 return v.Pointer == 0 ? OwnedVariant.FromText("") : OwnedVariant.FromText(Bstrs.Chars(v.Pointer));
             case VarType.Decimal:
-                return OwnedVariant.Adopt(v);
+            {
+                OwnedVariant adopted = OwnedVariant.Adopt(v);
+                if (isClientCursor && desc.AdoType == 131 && desc.NumericScale <= 28)
+                {
+                    DecimalValue dv = adopted.AsDecimal();
+                    if (dv.Scale > desc.NumericScale)
+                    {
+                        // r-fix-wire-ado/fields-meta-decimal-expressions #282 (x7c Avg(N)): client CursorLocation=3
+                        // rounds VT_DECIMAL values whose runtime scale exceeds column NumericScale down to NumericScale.
+                        decimal rounded = decimal.Round(dv.ToDecimal(), desc.NumericScale, MidpointRounding.AwayFromZero);
+                        adopted.Dispose();
+                        return OwnedVariant.FromDecimal(DecimalValue.FromDecimal(rounded));
+                    }
+                }
+                return adopted;
+            }
             case VarType.Array | VarType.UI1:
             {
                 if (desc.AdoType is not (204 or 205))
