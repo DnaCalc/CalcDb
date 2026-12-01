@@ -2370,7 +2370,7 @@ public sealed class SchemaWriter
                 commitMode: aliasBurstCommit ? CommitMode.LazyBurst : CommitMode.Immediate);
             return new SchemaOutcome(null, aliasAccepted, _pageCount, PublishedAny: Published(aliasAccepted));
         }
-        if (!BuildIndexLeaf(table, request.Index, out byte[] leafBytes, out uint entryCount, out uint uniqueEntryCount, out bool duplicateUnique, out bool duplicateMemoUnique, out bool nullInDisallowOrPrimary, out string? buildFailure))
+        if (!BuildIndexLeaf(table, request.Index, out byte[] leafBytes, out List<byte[]>? sortedEntries, out uint entryCount, out uint uniqueEntryCount, out bool duplicateUnique, out bool duplicateMemoUnique, out bool nullInDisallowOrPrimary, out string? buildFailure))
         {
             if (duplicateMemoUnique)
             {
@@ -2538,7 +2538,7 @@ public sealed class SchemaWriter
         AcceptOutcome accepted = workspace.AcceptSchemaChange(
             _cache,
             ObjectSemantics,
-            p => CompileCreateIndex(p, entry, table, request.Index, leafBytes, entryCount, uniqueEntryCount, dateUpdateBits, sessionReserved, useSessionExtentReservation, out extent),
+            p => CompileCreateIndex(p, entry, table, request.Index, leafBytes, sortedEntries, entryCount, uniqueEntryCount, dateUpdateBits, sessionReserved, useSessionExtentReservation, out extent),
             commitMode: daoBurstCommit ? CommitMode.LazyBurst : CommitMode.Immediate);
         return new SchemaOutcome(null, accepted, accepted.Accepted ? extent : _pageCount, PublishedAny: Published(accepted));
     }
@@ -3680,13 +3680,21 @@ public sealed class SchemaWriter
                 return work.NotWritten();
             }
         }
+        if (allocator.NewlyReservedExtentPages.Count > 0)
+        {
+            reservedExtentPages.AddRange(allocator.NewlyReservedExtentPages);
+            releasedAtClose.AddRange(allocator.NewlyReservedExtentPages);
+        }
         extent = PageAllocator.ExtentOf(_cache, Math.Max(_pageCount, allocator.ExtentPages), p.Overlay);
+        bool unreservedAlloc = allocator.AllocatedCount > allocator.ConsumedReservedPages.Count;
         return work.Change(
             _cache,
             releasedAtClose,
             hasReservedExtent: reservedExtentPages.Count > 0,
             reservedExtentPages: reservedExtentPages,
-            consumedReservedPages: allocator.ConsumedReservedPages);
+            consumedReservedPages: allocator.ConsumedReservedPages,
+            allocatedGlobalMapPages: unreservedAlloc ? [.. allocator.AllocatedPages] : null,
+            baseExtentPages: unreservedAlloc ? Math.Max(_pageCount, allocator.ExtentPages) : 0);
     }
 
     /// <summary>
@@ -4199,13 +4207,21 @@ public sealed class SchemaWriter
         {
             return work.NotWritten();
         }
+        if (allocator.NewlyReservedExtentPages.Count > 0)
+        {
+            reservedExtentPages.AddRange(allocator.NewlyReservedExtentPages);
+            releasedAtClose.AddRange(allocator.NewlyReservedExtentPages);
+        }
         extent = PageAllocator.ExtentOf(_cache, Math.Max(_pageCount, allocator.ExtentPages), p.Overlay);
+        bool unreservedAlloc = allocator.AllocatedCount > allocator.ConsumedReservedPages.Count;
         return work.Change(
             _cache,
             releasedAtClose,
             hasReservedExtent: reservedExtentPages.Count > 0,
             reservedExtentPages: reservedExtentPages,
-            consumedReservedPages: allocator.ConsumedReservedPages);
+            consumedReservedPages: allocator.ConsumedReservedPages,
+            allocatedGlobalMapPages: unreservedAlloc ? [.. allocator.AllocatedPages] : null,
+            baseExtentPages: unreservedAlloc ? Math.Max(_pageCount, allocator.ExtentPages) : 0);
     }
 
     private CompiledChange CompileAlterModifyColumn(
@@ -4264,13 +4280,21 @@ public sealed class SchemaWriter
         {
             return work.NotWritten();
         }
+        if (allocator.NewlyReservedExtentPages.Count > 0)
+        {
+            reservedExtentPages.AddRange(allocator.NewlyReservedExtentPages);
+            releasedAtClose.AddRange(allocator.NewlyReservedExtentPages);
+        }
         extent = PageAllocator.ExtentOf(_cache, Math.Max(_pageCount, allocator.ExtentPages), p.Overlay);
+        bool unreservedAlloc = allocator.AllocatedCount > allocator.ConsumedReservedPages.Count;
         return work.Change(
             _cache,
             releasedAtClose,
             hasReservedExtent: reservedExtentPages.Count > 0,
             reservedExtentPages: reservedExtentPages,
-            consumedReservedPages: allocator.ConsumedReservedPages);
+            consumedReservedPages: allocator.ConsumedReservedPages,
+            allocatedGlobalMapPages: unreservedAlloc ? [.. allocator.AllocatedPages] : null,
+            baseExtentPages: unreservedAlloc ? Math.Max(_pageCount, allocator.ExtentPages) : 0);
     }
 
     /// <summary>
@@ -4680,13 +4704,21 @@ public sealed class SchemaWriter
                 }
             }
         }
+        if (allocator.NewlyReservedExtentPages.Count > 0)
+        {
+            reservedExtentPages.AddRange(allocator.NewlyReservedExtentPages);
+            releasedAtClose.AddRange(allocator.NewlyReservedExtentPages);
+        }
         extent = PageAllocator.ExtentOf(_cache, Math.Max(_pageCount, allocator.ExtentPages), p.Overlay);
+        bool unreservedAlloc = allocator.AllocatedCount > allocator.ConsumedReservedPages.Count;
         return work.Change(
             _cache,
             releasedAtClose,
             hasReservedExtent: reservedExtentPages.Count > 0,
             reservedExtentPages: reservedExtentPages,
-            consumedReservedPages: allocator.ConsumedReservedPages);
+            consumedReservedPages: allocator.ConsumedReservedPages,
+            allocatedGlobalMapPages: unreservedAlloc ? [.. allocator.AllocatedPages] : null,
+            baseExtentPages: unreservedAlloc ? Math.Max(_pageCount, allocator.ExtentPages) : 0);
     }
 
     /// <summary>
@@ -6437,13 +6469,21 @@ public sealed class SchemaWriter
         {
             return work.NotWritten();
         }
+        if (allocator.NewlyReservedExtentPages.Count > 0)
+        {
+            reservedExtentPages.AddRange(allocator.NewlyReservedExtentPages);
+            releasedAtClose.AddRange(allocator.NewlyReservedExtentPages);
+        }
         extent = PageAllocator.ExtentOf(_cache, Math.Max(_pageCount, allocator.ExtentPages), p.Overlay);
+        bool unreservedAlloc = allocator.AllocatedCount > allocator.ConsumedReservedPages.Count;
         return work.Change(
             _cache,
             releasedAtClose,
             hasReservedExtent: reservedExtentPages.Count > 0,
             reservedExtentPages: reservedExtentPages,
-            consumedReservedPages: allocator.ConsumedReservedPages);
+            consumedReservedPages: allocator.ConsumedReservedPages,
+            allocatedGlobalMapPages: unreservedAlloc ? [.. allocator.AllocatedPages] : null,
+            baseExtentPages: unreservedAlloc ? Math.Max(_pageCount, allocator.ExtentPages) : 0);
     }
 
     /// <summary>
@@ -6852,13 +6892,21 @@ public sealed class SchemaWriter
         {
             return work.NotWritten();
         }
+        if (allocator.NewlyReservedExtentPages.Count > 0)
+        {
+            reservedExtentPages.AddRange(allocator.NewlyReservedExtentPages);
+            releasedAtClose.AddRange(allocator.NewlyReservedExtentPages);
+        }
         extent = PageAllocator.ExtentOf(_cache, Math.Max(_pageCount, allocator.ExtentPages), p.Overlay);
+        bool unreservedAlloc = allocator.AllocatedCount > allocator.ConsumedReservedPages.Count;
         return work.Change(
             _cache,
             releasedAtClose,
             hasReservedExtent: reservedExtentPages.Count > 0,
             reservedExtentPages: reservedExtentPages,
-            consumedReservedPages: allocator.ConsumedReservedPages);
+            consumedReservedPages: allocator.ConsumedReservedPages,
+            allocatedGlobalMapPages: unreservedAlloc ? [.. allocator.AllocatedPages] : null,
+            baseExtentPages: unreservedAlloc ? Math.Max(_pageCount, allocator.ExtentPages) : 0);
     }
 
     /// <summary>
@@ -8003,7 +8051,7 @@ public sealed class SchemaWriter
             }
         }
 
-        if (captureForExtent && allocator.AllocatedCount > 0)
+        if (captureForExtent && allocator.AllocatedCount > 0 && CanReserveWithinBlock(allocator, firstFreeBefore, globalMapBefore))
         {
             List<PageEdit> reserveEdits = [];
             List<uint> reserved = [];
@@ -8023,13 +8071,21 @@ public sealed class SchemaWriter
             releasedAtClose.AddRange(reserved);
         }
 
+        if (allocator.NewlyReservedExtentPages.Count > 0)
+        {
+            reservedExtentPages.AddRange(allocator.NewlyReservedExtentPages);
+            releasedAtClose.AddRange(allocator.NewlyReservedExtentPages);
+        }
         extent = PageAllocator.ExtentOf(_cache, Math.Max(_pageCount, allocator.ExtentPages), p.Overlay);
+        bool unreservedAlloc = allocator.AllocatedCount > allocator.ConsumedReservedPages.Count;
         return work.Change(
             _cache,
             releasedAtClose,
             hasReservedExtent: reservedExtentPages.Count > 0,
             reservedExtentPages: reservedExtentPages,
-            consumedReservedPages: allocator.ConsumedReservedPages);
+            consumedReservedPages: allocator.ConsumedReservedPages,
+            allocatedGlobalMapPages: unreservedAlloc ? [.. allocator.AllocatedPages] : null,
+            baseExtentPages: unreservedAlloc ? Math.Max(_pageCount, allocator.ExtentPages) : 0);
     }
 
     /// <summary>MSysObjects as the change set names the table a catalog change writes (no rules: it has no property blob).</summary>
@@ -8347,7 +8403,7 @@ public sealed class SchemaWriter
             }
         }
         List<uint> reservedExtentPages = [];
-        if (captureForExtent && allocator.AllocatedCount > 0)
+        if (captureForExtent && allocator.AllocatedCount > 0 && CanReserveWithinBlock(allocator, firstFreeBefore, globalMapBefore))
         {
             List<PageEdit> reserveEdits = [];
             List<uint> reserved = [];
@@ -10700,7 +10756,7 @@ public sealed class SchemaWriter
         }
         List<uint> releasedAtClose = [];
         List<uint> reservedExtentPages = [];
-        if (captureForExtent && allocator.AllocatedCount > 0)
+        if (captureForExtent && allocator.AllocatedCount > 0 && CanReserveWithinBlock(allocator, firstFreeBefore, globalMapBefore))
         {
             List<PageEdit> reserveEdits = [];
             List<uint> reserved = [];
@@ -10719,13 +10775,21 @@ public sealed class SchemaWriter
             reservedExtentPages.AddRange(reserved);
             releasedAtClose.AddRange(reserved);
         }
+        if (allocator.NewlyReservedExtentPages.Count > 0)
+        {
+            reservedExtentPages.AddRange(allocator.NewlyReservedExtentPages);
+            releasedAtClose.AddRange(allocator.NewlyReservedExtentPages);
+        }
         extent = PageAllocator.ExtentOf(_cache, Math.Max(_pageCount, allocator.ExtentPages), p.Overlay);
+        bool unreservedAlloc = allocator.AllocatedCount > allocator.ConsumedReservedPages.Count;
         return work.Change(
             _cache,
             releasedAtClose,
             hasReservedExtent: reservedExtentPages.Count > 0,
             reservedExtentPages: reservedExtentPages,
-            consumedReservedPages: allocator.ConsumedReservedPages);
+            consumedReservedPages: allocator.ConsumedReservedPages,
+            allocatedGlobalMapPages: unreservedAlloc ? [.. allocator.AllocatedPages] : null,
+            baseExtentPages: unreservedAlloc ? Math.Max(_pageCount, allocator.ExtentPages) : 0);
     }
 
     /// <summary>
@@ -10823,11 +10887,6 @@ public sealed class SchemaWriter
             {
                 return false;
             }
-            if (allocatedLeaf >= InlineMapPageLimit)
-            {
-                work.Fail($"allocated FOREIGN KEY index leaf page {allocatedLeaf} exceeds single-page inline map range (< {InlineMapPageLimit})");
-                return false;
-            }
             fkLeaf = allocatedLeaf;
         }
 
@@ -10877,11 +10936,6 @@ public sealed class SchemaWriter
             {
                 return false;
             }
-            if (allocatedTrailing >= InlineMapPageLimit)
-            {
-                work.Fail($"allocated index leaf page {allocatedTrailing} exceeds single-page inline map range (< {InlineMapPageLimit})");
-                return false;
-            }
             trailingLeaf = allocatedTrailing;
             childSpecAfterFk = WithIndex(childSpecAfterFk, trailingIndex, new RowLocator(childMapPage, trailingMapSlot), trailingLeaf);
         }
@@ -10901,7 +10955,7 @@ public sealed class SchemaWriter
         if (prepared.SharedChildPhysicalNumber is null)
         {
             byte[] fkLeafBytes = prepared.PopulatedChildLeafBytes ?? EmptyLeaf(childTdefPage);
-            if (!work.Apply(new PageEdit(childMapPage, new DataPageAppendDelta(MapDeclaration.EncodeInline(0, [fkLeaf], _d), childMapSlot, _d), PageRole.Map))
+            if (!ApplyOwnedMapDeclaration(work, allocator, childMapPage, childMapSlot, [fkLeaf])
                 || !work.Apply(new PageEdit(fkLeaf, new WholePage(fkLeafBytes), PageRole.Index)))
             {
                 return false;
@@ -10909,7 +10963,7 @@ public sealed class SchemaWriter
         }
         if (trailingIndex is not null)
         {
-            if (!work.Apply(new PageEdit(childMapPage, new DataPageAppendDelta(MapDeclaration.EncodeInline(0, [trailingLeaf], _d), trailingMapSlot, _d), PageRole.Map))
+            if (!ApplyOwnedMapDeclaration(work, allocator, childMapPage, trailingMapSlot, [trailingLeaf])
                 || !work.Apply(new PageEdit(trailingLeaf, new WholePage(EmptyLeaf(childTdefPage)), PageRole.Index)))
             {
                 return false;
@@ -11052,6 +11106,7 @@ public sealed class SchemaWriter
         TableDefinition table,
         NewIndex index,
         byte[] leafBytes,
+        List<byte[]>? sortedEntries,
         uint entryCount,
         uint uniqueEntryCount,
         ulong dateUpdateBits,
@@ -11132,19 +11187,33 @@ public sealed class SchemaWriter
         {
             return NotWritten(captureFailure);
         }
-        if (work.Allocate(allocator) is not { } leaf)
+
+        uint rootPage;
+        List<uint> ownedIndexPages = [];
+        if (sortedEntries is null)
         {
-            return work.NotWritten();
+            if (work.Allocate(allocator) is not { } leaf)
+            {
+                return work.NotWritten();
+            }
+            rootPage = leaf;
+            ownedIndexPages.Add(leaf);
+            if (!work.Apply(new PageEdit(leaf, new WholePage(leafBytes), PageRole.Index)))
+            {
+                return work.NotWritten();
+            }
         }
-        if (leaf >= InlineMapPageLimit)
+        else
         {
-            return NotWritten($"allocated index leaf page {leaf} exceeds single-page inline map range (< {InlineMapPageLimit})");
+            if (!BuildAndApplyMultiLeafIndexTree(work, allocator, table.FirstPage, index.Name, sortedEntries, ownedIndexPages, out rootPage))
+            {
+                return work.NotWritten();
+            }
         }
         byte[] tdef = new byte[_d.PageSize];
-        TableDefEncoder.Encode(tdef, WithIndex(spec, index, new RowLocator(table.OwnedMap.Page, mapSlot), leaf, entryCount, uniqueEntryCount), _d);
-        if (!work.Apply(new PageEdit(table.OwnedMap.Page, new DataPageAppendDelta(MapDeclaration.EncodeInline(0, [leaf], _d), mapSlot, _d), PageRole.Map))
-            || !work.Apply(new PageEdit(table.FirstPage, new WholePage(tdef), PageRole.Catalog))
-            || !work.Apply(new PageEdit(leaf, new WholePage(leafBytes), PageRole.Index)))
+        TableDefEncoder.Encode(tdef, WithIndex(spec, index, new RowLocator(table.OwnedMap.Page, mapSlot), rootPage, entryCount, uniqueEntryCount), _d);
+        if (!ApplyOwnedMapDeclaration(work, allocator, table.OwnedMap.Page, mapSlot, ownedIndexPages)
+            || !work.Apply(new PageEdit(table.FirstPage, new WholePage(tdef), PageRole.Catalog)))
         {
             return work.NotWritten();
         }
@@ -11154,7 +11223,7 @@ public sealed class SchemaWriter
         }
         List<uint> releasedAtClose = [];
         List<uint> reservedExtentPages = [];
-        if (captureForExtent && allocator.AllocatedCount > 0)
+        if (captureForExtent && allocator.AllocatedCount > 0 && CanReserveWithinBlock(allocator, firstFreeBefore, globalMapBefore))
         {
             List<PageEdit> reserveEdits = [];
             List<uint> reserved = [];
@@ -11173,13 +11242,274 @@ public sealed class SchemaWriter
             reservedExtentPages.AddRange(reserved);
             releasedAtClose.AddRange(reserved);
         }
+        if (allocator.NewlyReservedExtentPages.Count > 0)
+        {
+            reservedExtentPages.AddRange(allocator.NewlyReservedExtentPages);
+            releasedAtClose.AddRange(allocator.NewlyReservedExtentPages);
+        }
         extent = PageAllocator.ExtentOf(_cache, Math.Max(_pageCount, allocator.ExtentPages), p.Overlay);
+        bool unreservedAlloc = allocator.AllocatedCount > allocator.ConsumedReservedPages.Count;
         return work.Change(
             _cache,
             releasedAtClose,
             hasReservedExtent: reservedExtentPages.Count > 0,
             reservedExtentPages: reservedExtentPages,
-            consumedReservedPages: allocator.ConsumedReservedPages);
+            consumedReservedPages: allocator.ConsumedReservedPages,
+            allocatedGlobalMapPages: unreservedAlloc ? [.. allocator.AllocatedPages] : null,
+            baseExtentPages: unreservedAlloc ? Math.Max(_pageCount, allocator.ExtentPages) : 0);
+    }
+
+    private bool BuildAndApplyMultiLeafIndexTree(
+        Work work,
+        PageAllocator allocator,
+        uint tableFirstPage,
+        string indexName,
+        List<byte[]> sortedEntries,
+        List<uint> ownedIndexPages,
+        out uint rootPage)
+    {
+        rootPage = 0;
+        int area = _d.IndexPage.EntryAreaBytes;
+        List<(int Start, int Count, int Prefix)> leafSlices = [];
+        int idx = 0;
+        while (idx < sortedEntries.Count)
+        {
+            int start = idx;
+            int common = Math.Max(0, sortedEntries[start].Length - 4);
+            int rawSum = sortedEntries[start].Length;
+            idx++;
+            while (idx < sortedEntries.Count)
+            {
+                int keyCap = Math.Max(0, sortedEntries[idx].Length - 4);
+                int nextCommon = Math.Min(common, Math.Min(keyCap, sortedEntries[start].AsSpan(0, common).CommonPrefixLength(sortedEntries[idx])));
+                int nextRawSum = rawSum + sortedEntries[idx].Length;
+                int count = idx - start + 1;
+                int used = nextRawSum - ((count - 1) * nextCommon);
+                if (used > area)
+                {
+                    break;
+                }
+                common = nextCommon;
+                rawSum = nextRawSum;
+                idx++;
+            }
+            int sliceCount = idx - start;
+            leafSlices.Add((start, sliceCount, sliceCount <= 1 ? 0 : common));
+        }
+
+        uint[] leafPages = new uint[leafSlices.Count];
+        for (int k = 0; k < leafSlices.Count; k++)
+        {
+            if (work.Allocate(allocator) is not { } allocated)
+            {
+                return false;
+            }
+            leafPages[k] = allocated;
+            ownedIndexPages.Add(allocated);
+        }
+
+        List<(uint Page, byte[] MaxEntry)> currentLevel = new(leafSlices.Count);
+        for (int k = 0; k < leafSlices.Count; k++)
+        {
+            (int start, int count, int prefix) = leafSlices[k];
+            List<byte[]> slice = sortedEntries.GetRange(start, count);
+            byte[] pageBytes = new byte[_d.PageSize];
+            IndexPages.InitializeLeaf(pageBytes, tableFirstPage, _d);
+            IndexPages.SetPeers(pageBytes, k > 0 ? leafPages[k - 1] : 0, k + 1 < leafSlices.Count ? leafPages[k + 1] : 0, _d);
+            if (!IndexPages.TryWriteEntries(pageBytes, slice, prefix, _d, out string? leafFail))
+            {
+                work.Fail($"{indexName}: leaf {k}: {leafFail}");
+                return false;
+            }
+            if (!work.Apply(new PageEdit(leafPages[k], new WholePage(pageBytes), PageRole.Index)))
+            {
+                return false;
+            }
+            currentLevel.Add((leafPages[k], slice[^1]));
+        }
+
+        int level = 1;
+        while (currentLevel.Count > 1)
+        {
+            int singleCost = 0;
+            for (int k = 0; k < currentLevel.Count - 1; k++)
+            {
+                singleCost += currentLevel[k].MaxEntry.Length + 4;
+            }
+            if (singleCost <= area)
+            {
+                if (work.Allocate(allocator) is not { } allocatedRoot)
+                {
+                    return false;
+                }
+                rootPage = allocatedRoot;
+                ownedIndexPages.Add(rootPage);
+                List<byte[]> rootEntries = new(currentLevel.Count - 1);
+                for (int k = 0; k < currentLevel.Count - 1; k++)
+                {
+                    rootEntries.Add(IndexPages.InteriorEntry(currentLevel[k].MaxEntry, currentLevel[k].Page));
+                }
+                byte[] rootBytes = new byte[_d.PageSize];
+                IndexPages.InitializeLeaf(rootBytes, tableFirstPage, _d);
+                if (!IndexPages.TryMakeInterior(rootBytes, rootEntries, currentLevel[^1].Page, level, _d, out string? rootFail))
+                {
+                    work.Fail($"{indexName}: root interior level {level}: {rootFail}");
+                    return false;
+                }
+                return work.Apply(new PageEdit(rootPage, new WholePage(rootBytes), PageRole.Index));
+            }
+
+            List<(int Start, int Count)> intGroups = [];
+            int pos = 0;
+            while (pos < currentLevel.Count)
+            {
+                int gStart = pos;
+                int used = 0;
+                pos++;
+                while (pos < currentLevel.Count)
+                {
+                    int nextSepBytes = currentLevel[pos - 1].MaxEntry.Length + 4;
+                    if (used + nextSepBytes > area)
+                    {
+                        break;
+                    }
+                    used += nextSepBytes;
+                    pos++;
+                }
+                int gCount = pos - gStart;
+                if (currentLevel.Count - pos == 1 && gCount >= 3)
+                {
+                    pos--;
+                    gCount--;
+                }
+                intGroups.Add((gStart, gCount));
+            }
+
+            uint[] levelPages = new uint[intGroups.Count];
+            for (int g = 0; g < intGroups.Count; g++)
+            {
+                if (work.Allocate(allocator) is not { } intPage)
+                {
+                    return false;
+                }
+                levelPages[g] = intPage;
+                ownedIndexPages.Add(intPage);
+            }
+
+            List<(uint Page, byte[] MaxEntry)> nextLevel = new(intGroups.Count);
+            for (int g = 0; g < intGroups.Count; g++)
+            {
+                (int gStart, int gCount) = intGroups[g];
+                List<byte[]> nodeEntries = new(Math.Max(0, gCount - 1));
+                for (int k = 0; k < gCount - 1; k++)
+                {
+                    var child = currentLevel[gStart + k];
+                    nodeEntries.Add(IndexPages.InteriorEntry(child.MaxEntry, child.Page));
+                }
+                uint tailChild = currentLevel[gStart + gCount - 1].Page;
+                byte[] nodeBytes = new byte[_d.PageSize];
+                IndexPages.InitializeLeaf(nodeBytes, tableFirstPage, _d);
+                if (!IndexPages.TryMakeInterior(nodeBytes, nodeEntries, tailChild, level, _d, out string? nodeFail))
+                {
+                    work.Fail($"{indexName}: interior level {level}: {nodeFail}");
+                    return false;
+                }
+                IndexPages.SetPeers(nodeBytes, g > 0 ? levelPages[g - 1] : 0, g + 1 < intGroups.Count ? levelPages[g + 1] : 0, _d);
+                if (!work.Apply(new PageEdit(levelPages[g], new WholePage(nodeBytes), PageRole.Index)))
+                {
+                    return false;
+                }
+                nextLevel.Add((levelPages[g], currentLevel[gStart + gCount - 1].MaxEntry));
+            }
+            currentLevel = nextLevel;
+            level++;
+        }
+
+        if (currentLevel.Count == 1)
+        {
+            rootPage = currentLevel[0].Page;
+            return true;
+        }
+        work.Fail($"{indexName}: multi-leaf index produced no root page");
+        return false;
+    }
+
+    private bool ApplyOwnedMapDeclaration(Work work, PageAllocator allocator, uint mapPage, byte mapSlot, List<uint> ownedPages)
+    {
+        ownedPages.Sort();
+        if (ownedPages.Count == 0)
+        {
+            return work.Apply(new PageEdit(mapPage, new DataPageAppendDelta(MapDeclaration.EncodeInline(0, [], _d), mapSlot, _d), PageRole.Map));
+        }
+        uint minPage = ownedPages[0];
+        uint maxPage = ownedPages[^1];
+        if (maxPage < InlineMapPageLimit)
+        {
+            return work.Apply(new PageEdit(mapPage, new DataPageAppendDelta(MapDeclaration.EncodeInline(0, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(ownedPages), _d), mapSlot, _d), PageRole.Map));
+        }
+        uint rebased = minPage & ~7u;
+        if (maxPage - rebased < InlineMapPageLimit)
+        {
+            return work.Apply(new PageEdit(mapPage, new DataPageAppendDelta(MapDeclaration.EncodeInline(rebased, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(ownedPages), _d), mapSlot, _d), PageRole.Map));
+        }
+        MapRules m = _d.Map;
+        long perBitmap = (long)(_d.PageSize - m.BitmapPageBodyOffset) * 8;
+        var byBlock = new SortedDictionary<int, byte[]>();
+        int maxBlock = 0;
+        foreach (uint pg in ownedPages)
+        {
+            int block = (int)(pg / perBitmap);
+            if (block > maxBlock)
+            {
+                maxBlock = block;
+            }
+            if (!byBlock.TryGetValue(block, out byte[]? bmpBytes))
+            {
+                bmpBytes = new byte[_d.PageSize];
+                bmpBytes[0] = 0x05;
+                bmpBytes[1] = 0x01;
+                byBlock[block] = bmpBytes;
+            }
+            long within = pg % perBitmap;
+            bmpBytes[m.BitmapPageBodyOffset + (int)(within / 8)] |= (byte)(1 << (int)(within % 8));
+        }
+        int pointerCount = Math.Max(17, maxBlock + 1);
+        byte[] refDecl = new byte[m.ReferencePointersOffset + (pointerCount * m.ReferencePointerBytes)];
+        m.Type.Write(refDecl, 1);
+        foreach ((int block, byte[] bmpBytes) in byBlock)
+        {
+            if (work.Allocate(allocator) is not { } bmpPage)
+            {
+                return false;
+            }
+            if (!work.Apply(new PageEdit(bmpPage, new WholePage(bmpBytes), PageRole.Map)))
+            {
+                return false;
+            }
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(refDecl.AsSpan(m.ReferencePointersOffset + (block * 4), 4), bmpPage);
+        }
+        return work.Apply(new PageEdit(mapPage, new DataPageAppendDelta(refDecl, mapSlot, _d), PageRole.Map));
+    }
+
+    private bool CanReserveWithinBlock(PageAllocator allocator, uint firstFreeBefore, ReadOnlySpan<byte> globalMapBefore)
+    {
+        if (allocator.PromotedOrExtendedGlobalMap || globalMapBefore.Length != _d.PageSize)
+        {
+            return false;
+        }
+        uint blockEnd = ((firstFreeBefore / 8) * 8) + 32;
+        if (globalMapBefore[_d.DataPage.Kind.Offset] != 0x05 && blockEnd > InlineMapPageLimit)
+        {
+            return false;
+        }
+        foreach (uint pg in allocator.AllocatedPages)
+        {
+            if (pg >= blockEnd)
+            {
+                return false;
+            }
+        }
+        return true;
     }
 
     /// <summary>
@@ -11199,7 +11529,42 @@ public sealed class SchemaWriter
         out bool nullInDisallowOrPrimary,
         out string? failure)
     {
+        if (!BuildIndexLeaf(
+            table,
+            index,
+            out leafBytes,
+            out List<byte[]>? sortedEntries,
+            out entryCount,
+            out uniqueEntryCount,
+            out duplicateUnique,
+            out duplicateMemoUnique,
+            out nullInDisallowOrPrimary,
+            out failure))
+        {
+            return false;
+        }
+        if (sortedEntries is not null)
+        {
+            failure = $"{index.Name}: existing rows exceed one compressed index leaf page (multi-leaf FOREIGN KEY index creation is not recorded)";
+            return false;
+        }
+        return true;
+    }
+
+    private bool BuildIndexLeaf(
+        TableDefinition table,
+        NewIndex index,
+        out byte[] leafBytes,
+        out List<byte[]>? sortedEntries,
+        out uint entryCount,
+        out uint uniqueEntryCount,
+        out bool duplicateUnique,
+        out bool duplicateMemoUnique,
+        out bool nullInDisallowOrPrimary,
+        out string? failure)
+    {
         leafBytes = EmptyLeaf(table.FirstPage);
+        sortedEntries = null;
         entryCount = 0;
         uniqueEntryCount = 0;
         duplicateUnique = false;
@@ -11232,6 +11597,7 @@ public sealed class SchemaWriter
         uint scannedRows = 0;
         int nullKeyRows = 0;
         string? deferredDuplicateFailure = null;
+        List<byte[]>? overflowEntries = null;
         var leafSource = new PageSource(_cache, _overlay);
         foreach (RowView row in RowResolver.Scan(leafSource, _d, table, _pageCount, scanFailures))
         {
@@ -11347,10 +11713,18 @@ public sealed class SchemaWriter
                     return false;
                 }
                 byte[] entryBytes = IndexEntryInsert.EncodeEntry(key, row.Root);
-                if (!IndexEntryInsert.TryApply(leafBytes, entryBytes, _d, out string? leafFailure, allowRecompress: false))
+                if (overflowEntries is not null)
                 {
-                    failure = $"{index.Name}: existing rows exceed one uncompressed index leaf page (recompression or multi-leaf CREATE INDEX is not recorded): {leafFailure}";
-                    return false;
+                    overflowEntries.Add(entryBytes);
+                }
+                else if (!IndexEntryInsert.TryApply(leafBytes, entryBytes, _d, out _, allowRecompress: false))
+                {
+                    if (IndexPages.Decode(leafBytes, _d, out string? existingFailure) is not { } existingLeaf)
+                    {
+                        failure = $"{index.Name}: {existingFailure}";
+                        return false;
+                    }
+                    overflowEntries = [.. IndexPages.Entries(existingLeaf), entryBytes];
                 }
                 entryCount++;
             }
@@ -11383,6 +11757,29 @@ public sealed class SchemaWriter
             return false;
         }
         uniqueEntryCount = (uint)seenKeys.Count;
+        if (overflowEntries is not null)
+        {
+            overflowEntries.Sort((a, b) => IndexKeys.Compare(a, b));
+            int common = overflowEntries.Count <= 1 ? 0 : Math.Min(IndexPages.CommonPrefix(overflowEntries), overflowEntries.Min(e => Math.Max(0, e.Length - 4)));
+            int used = 0;
+            for (int i = 0; i < overflowEntries.Count; i++)
+            {
+                used += i == 0 ? overflowEntries[i].Length : overflowEntries[i].Length - common;
+            }
+            if (used <= _d.IndexPage.EntryAreaBytes)
+            {
+                leafBytes = EmptyLeaf(table.FirstPage);
+                if (!IndexPages.TryWriteEntries(leafBytes, overflowEntries, common, _d, out string? compressedFail))
+                {
+                    failure = $"{index.Name}: {compressedFail}";
+                    return false;
+                }
+            }
+            else
+            {
+                sortedEntries = overflowEntries;
+            }
+        }
         return true;
     }
 
@@ -11405,6 +11802,36 @@ public sealed class SchemaWriter
             pos += t.NameLengthBytes + System.Text.Encoding.Unicode.GetByteCount(log.Name);
         }
         return pos;
+    }
+
+    private IReadOnlyList<uint>? ReadMapPagesForDrop(RowLocator map, out string? failure)
+    {
+        var source = new PageSource(_cache, _overlay);
+        if (UsageMaps.Pages(source, _d, map, _pageCount, out TraversalFailure? travFail) is not { } pages)
+        {
+            failure = travFail?.Predicate ?? "usage map could not be read";
+            return null;
+        }
+        using PagePin? pin = source.Pin(map.Page).Pin;
+        if (pin is not null && DataPages.CheckedSlot(pin.Bytes, map.Row, _d, out _) is { } slotView)
+        {
+            MapDeclaration? decl = MapDeclaration.Decode(pin.Bytes.Slice(slotView.Start, slotView.Length), _d, out _);
+            if (decl is { IsInline: false })
+            {
+                List<uint> all = [.. pages];
+                foreach (uint bmp in decl.BitmapPages)
+                {
+                    if (bmp != 0)
+                    {
+                        all.Add(bmp);
+                    }
+                }
+                failure = null;
+                return all;
+            }
+        }
+        failure = null;
+        return pages;
     }
 
     private CompiledChange CompileDropTable(FileParticipant p, CatalogEntry entry, TableDefinition table, bool inSameTxn = false)
@@ -11439,7 +11866,7 @@ public sealed class SchemaWriter
             }
         }
 
-        if (MapPages.InlinePages(mapPage, table.OwnedMap.Row, _d, out string? dataMapFail) is not { } dataPages)
+        if (ReadMapPagesForDrop(table.OwnedMap, out string? dataMapFail) is not { } dataPages)
         {
             return NotWritten($"{entry.Name}'s OwnedMap: {dataMapFail}");
         }
@@ -11454,7 +11881,7 @@ public sealed class SchemaWriter
             {
                 return NotWritten($"{entry.Name}'s index {pi.Number} map is on page {pi.OwnedMap.Page}, expected {mapPageNumber}");
             }
-            if (MapPages.InlinePages(mapPage, pi.OwnedMap.Row, _d, out string? idxMapFail) is not { } idxPages)
+            if (ReadMapPagesForDrop(pi.OwnedMap, out string? idxMapFail) is not { } idxPages)
             {
                 return NotWritten($"{entry.Name}'s index {pi.Number} OwnedMap: {idxMapFail}");
             }
@@ -11481,7 +11908,7 @@ public sealed class SchemaWriter
             {
                 return NotWritten($"{entry.Name}'s LVAL column {lv.PhysicalNumber} maps are not on map page {mapPageNumber}");
             }
-            if (MapPages.InlinePages(mapPage, lv.OwnedMap.Row, _d, out string? lvMapFail) is not { } lvPages)
+            if (ReadMapPagesForDrop(lv.OwnedMap, out string? lvMapFail) is not { } lvPages)
             {
                 return NotWritten($"{entry.Name}'s LVAL column {lv.PhysicalNumber} OwnedMap: {lvMapFail}");
             }
@@ -12707,9 +13134,32 @@ public sealed class SchemaWriter
                 }
                 return reserved;
             }
-            if (allocator.Allocate(participant.Overlay, out PageEdit mapEdit, out _failure) is not { } page || !Apply(mapEdit))
+            List<PageEdit> mapEdits = [];
+            if (allocator.HadSessionReservedPages)
+            {
+                if (!allocator.TryAllocateNextExtent(participant.Overlay, mapEdits, out uint nextPage, out _failure))
+                {
+                    return null;
+                }
+                foreach (PageEdit mapEdit in mapEdits)
+                {
+                    if (!Apply(mapEdit))
+                    {
+                        return null;
+                    }
+                }
+                return nextPage;
+            }
+            if (!allocator.TryAllocate(participant.Overlay, mapEdits, out uint page, out _failure))
             {
                 return null;
+            }
+            foreach (PageEdit mapEdit in mapEdits)
+            {
+                if (!Apply(mapEdit))
+                {
+                    return null;
+                }
             }
             return page;
         }
@@ -12828,9 +13278,13 @@ public sealed class SchemaWriter
             IReadOnlyList<uint>? consumedReservedPages = null,
             IReadOnlyList<uint>? releasedFromPendingClose = null,
             bool replacesPendingRetiredChain = false,
-            IReadOnlyList<uint>? nextPendingRetiredChainPages = null) =>
+            IReadOnlyList<uint>? nextPendingRetiredChainPages = null,
+            IReadOnlyList<uint>? allocatedGlobalMapPages = null,
+            ulong baseExtentPages = 0) =>
             new(new PhysicalChange(cache, _edits, _footprint)
             {
+                AllocatedGlobalMapPages = allocatedGlobalMapPages ?? [],
+                BaseExtentPages = baseExtentPages,
                 ReleasedAtClose = releasedAtClose ?? [],
                 HasReservedExtent = hasReservedExtent,
                 ReservedExtentPages = reservedExtentPages ?? [],
