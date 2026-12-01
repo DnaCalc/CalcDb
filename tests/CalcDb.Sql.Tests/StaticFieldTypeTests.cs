@@ -489,6 +489,26 @@ public sealed class StaticFieldTypeTests
     }
 
     /// <summary>
+    /// W-06 (agg-types): <c>r-q2-expr-sql/fold-many-FG</c> calls 19, 23[0].1[0..3] and
+    /// <c>r-par-1/fold-double-many-groups</c> calls 5, 7, 55, 57: grouping by a Double aggregate column (<c>s</c>)
+    /// from a derived subquery preserves its name (<c>s</c>) and binds as Double (Type 7, Size 8), and Min/Max of a
+    /// Long GroupKey column (<c>g</c>) from a derived subquery bind as Long (Type 4, Size 4).
+    /// </summary>
+    [Fact]
+    public void Min_and_Max_over_derived_Long_GroupKey_bind_as_Long()
+    {
+        using BoundSelect plan = Prepare("SELECT s, Count(*) AS n, Min(g) AS lo, Max(g) AS hi FROM (SELECT L AS g, Sum(D) AS s FROM T GROUP BY L) GROUP BY s");
+        Assert.Equal(4, plan.Columns.Count);
+        Assert.Equal("s", plan.Columns[0].Name);
+        Assert.Equal(7, plan.Columns[0].FieldType);
+        Assert.Equal(8, plan.Columns[0].Size);
+        Assert.Equal(4, plan.Columns[2].FieldType);
+        Assert.Equal(4, plan.Columns[2].Size);
+        Assert.Equal(4, plan.Columns[3].FieldType);
+        Assert.Equal(4, plan.Columns[3].Size);
+    }
+
+    /// <summary>
     /// PAR-FOLD: Avg(Currency) rounds its Double quotient to Currency exactly, half to even (r-par-1/fold-currency-avg-minmax
     /// call 25: 307445734561825.875; call 85: 0.0003 / 2 in Double reads 0.0001).
     /// </summary>

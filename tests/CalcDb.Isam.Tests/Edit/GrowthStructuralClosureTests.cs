@@ -539,4 +539,59 @@ public sealed class GrowthStructuralClosureTests
         }
         Assert.Equal(totalRows, sortedCount);
     }
+
+    /// <summary>
+    /// R-SORT-3 (<c>evidence/r-q-fmt-sort/memo-prefix-accdb</c> calls 89-206): a single-column unique index on an ASCII
+    /// Memo column compares only the first 255 UTF-16 units (<c>m</c> x 254 + <c>x</c>/<c>y</c> both insert; <c>m</c> x 255
+    /// + <c>y</c> collides 3022 against <c>m</c> x 255 + <c>x</c>; <c>y</c> + <c>m</c> x 255 inserts). Non-ASCII
+    /// values over 255 units stay refused as <see cref="MutationOpen.UniqueIndex"/>.
+    /// </summary>
+    [Fact]
+    public void Unique_Memo_index_compares_255_unit_ASCII_prefix_and_refuses_wide_over_255()
+    {
+        using var db = new TestDb();
+        db.CreateTable(
+            "MB",
+            [new NewField("ID", NewFieldType.Long), new NewField("M", NewFieldType.Memo)],
+            [new NewIndex("PK_MB", ["ID"], PrimaryKey: true)]);
+        db.CreateIndex("MB", new NewIndex("UX_M", ["M"], Unique: true, PrimaryKey: false));
+
+        (EditFrame frame, TableCursor cursor, TableDefinition table) = db.OpenTable("MB");
+        using (frame)
+        using (cursor)
+        {
+            static void InsertOk(EditFrame frame, TableDefinition table, int id, string memo)
+            {
+                Assert.True(frame.AddNew().Succeeded);
+                Assert.True(frame.Assign(Col(table, "ID"), I4(id)).Succeeded);
+                AssignText(frame, Col(table, "M"), memo);
+                UpdateOutcome u = frame.Update();
+                Assert.True(u.Succeeded, u.Detail ?? u.Error?.Describe() ?? u.Open.ToString());
+            }
+
+            string m254 = new('m', 254);
+            string m255 = new('m', 255);
+            InsertOk(frame, table, 3, m254 + "x");
+            InsertOk(frame, table, 4, m254 + "y");
+            InsertOk(frame, table, 5, m255 + "x");
+
+            Assert.True(frame.AddNew().Succeeded);
+            Assert.True(frame.Assign(Col(table, "ID"), I4(6)).Succeeded);
+            AssignText(frame, Col(table, "M"), m255 + "y");
+            UpdateOutcome dup = frame.Update();
+            Assert.False(dup.Succeeded);
+            Assert.Equal(MutationError.Duplicate, dup.Error?.Number);
+            Assert.True(frame.CancelUpdate().Succeeded);
+
+            InsertOk(frame, table, 15, "y" + m255);
+
+            Assert.True(frame.AddNew().Succeeded);
+            Assert.True(frame.Assign(Col(table, "ID"), I4(16)).Succeeded);
+            AssignText(frame, Col(table, "M"), "\u00E9" + m255);
+            UpdateOutcome wideOpen = frame.Update();
+            Assert.False(wideOpen.Succeeded);
+            Assert.Equal(MutationOpen.UniqueIndex, wideOpen.Open);
+            Assert.True(frame.CancelUpdate().Succeeded);
+        }
+    }
 }

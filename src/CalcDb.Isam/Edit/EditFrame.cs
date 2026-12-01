@@ -3007,10 +3007,11 @@ public sealed class StoredUniqueProbe(PageCache cache, FormatDescriptor d, Table
 {
     public UniqueAnswer Probe(IndexCheck index, ReadOnlySpan<NativeValue> key, RowId? self, TransactionCoordinator workspace)
     {
+        bool singleAscending = index.Columns.Count == 1 && index.Physical.Columns.Count == 1 && index.Physical.Columns[0].Ascending;
         var keys = new SeekKey[key.Length];
         for (int i = 0; i < key.Length; i++)
         {
-            if (KeyOf(key[i]) is not { } k)
+            if (KeyOf(key[i], index.Columns[i], singleAscending) is not { } k)
             {
                 return UniqueAnswer.NotModelled;
             }
@@ -3039,11 +3040,18 @@ public sealed class StoredUniqueProbe(PageCache cache, FormatDescriptor d, Table
         return UniqueAnswer.Free;
     }
 
-    /// <summary>A Seek key of the candidate's value: Text up to the 255 units an entry keeps; Null is skipped by the caller.</summary>
-    private static KeyValue? KeyOf(in NativeValue v) => v.Kind switch
+    /// <summary>
+    /// A Seek key of the candidate's value: Text up to the 255 units an entry keeps; Null is skipped by the caller.
+    /// Single-column ascending ASCII Memo values longer than 255 units compare on their 255-unit prefix
+    /// (evidence/r-q-fmt-sort/memo-prefix-accdb calls 89-206; wide characters, descending, and compound Memo keys stay open).
+    /// </summary>
+    private static KeyValue? KeyOf(in NativeValue v, ColumnDescriptor column, bool singleAscending) => v.Kind switch
     {
         NativeKind.Null => null,
-        NativeKind.Text when v.Text is not { Length: <= 255 } => null,
+        NativeKind.Text when v.Text is not { Length: <= 255 } =>
+            singleAscending && column.TypeCode == NativeTypes.Memo && System.Text.Ascii.IsValid(v.Text)
+                ? KeyValue.OfText(v.Text.AsMemory(0, 255))
+                : null,
         _ => EntryKeys.ValueOf(v),
     };
 }

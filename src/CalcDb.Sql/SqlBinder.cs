@@ -4494,11 +4494,26 @@ public sealed class BoundSelect : IDisposable
                     // admit non-subquery GROUP BY expressions; projected static-type check runs only if the key is projected in SELECT.
                     StaticTypeResult st = StaticTypeOf(k.Syntax.Root!, null);
                     bool knownProjected = st.FieldType is int ft and (3 or 4 or 10) && st.InnerMatchesDao && !key.UsesSlots;
+                    if (!knownProjected
+                        && key.BareSlot is int derivedSlot
+                        && derivedSlot >= DerivedSlot0
+                        && derivedSlot < ParameterSlot0
+                        && bound.SourceList.Count == 1
+                        && bound.SourceList[0].Subquery is { } derivedSubq)
+                    {
+                        ResultColumn inner = derivedSubq.Columns[derivedSlot - DerivedSlot0];
+                        // r-q2-expr-sql/fold-many-FG calls 19, 23[0].1[0]: grouping by and projecting a Double aggregate from a derived subquery (Type 7, Size 8).
+                        if (inner.TypeRule == ColumnTypeRule.Bound && inner.FieldType == 7 && inner.Origin == ColumnOrigin.Aggregate)
+                        {
+                            st = new StaticTypeResult(OperandKind.Double, 7, true);
+                            knownProjected = true;
+                        }
+                    }
                     bound.Keys.Add(key);
                     bound.KeyMemoPrefix.Add(false);
                     bound.KeyReferenced.Add(false);
                     keys.Add(k.Syntax.Root!);
-                    keyTypes.Add((knownProjected ? (st.FieldType switch { 3 => VarType.I2, 4 => VarType.I4, _ => VarType.Bstr }) : VarType.Empty, StaticType.Value));
+                    keyTypes.Add((knownProjected ? (st.FieldType switch { 3 => VarType.I2, 4 => VarType.I4, 7 => VarType.R8, _ => VarType.Bstr }) : VarType.Empty, StaticType.Value));
                     keyFieldTypes.Add(null);
                     keyStaticTypes.Add(knownProjected ? st : default);
                 }
@@ -4578,9 +4593,22 @@ public sealed class BoundSelect : IDisposable
                             column.TypeRule = ColumnTypeRule.Bound;
                             column.FieldType = ft;
                             column.TypeOpen = null;
-                            column.Size = ft switch { 3 => 2, 4 => 4, 10 => 0, _ => null };
+                            column.Size = ft switch { 3 => 2, 4 => 4, 7 => 8, 10 => 0, _ => null };
                             column.SourceTable = "";
                             column.SourceField = "";
+                            if (bound.Keys[slot].BareSlot is int keyDerivedSlot
+                                && keyDerivedSlot >= DerivedSlot0
+                                && keyDerivedSlot < ParameterSlot0
+                                && bound.SourceList.Count == 1
+                                && bound.SourceList[0].Subquery is { } keySubq)
+                            {
+                                column.Origin = ColumnOrigin.GroupKey;
+                                column.IsGroupExpressionKey = false;
+                                if (item.Alias is null)
+                                {
+                                    column = Renamed(column, keySubq.Columns[keyDerivedSlot - DerivedSlot0].Name);
+                                }
+                            }
                         }
                     }
                     else if (slot < OuterSlot0)
@@ -5066,7 +5094,8 @@ public sealed class BoundSelect : IDisposable
                     // r-par-1/fold-double-large-var, fold-double-routes-var-minmax: Var/VarP/StDev/StDevP over a Double derived column
                     // (floatingInput: true so FeedOrderOpen refuses derived ORDER BY whose ACE feed order is unrecorded).
                     (AggregateKind.Var or AggregateKind.VarP or AggregateKind.StDev or AggregateKind.StDevP, 7) => (VarType.R8, 7, true),
-                    (AggregateKind.Min or AggregateKind.Max, 4) when inner.Origin is ColumnOrigin.BaseColumn or ColumnOrigin.Aggregate => (VarType.I4, 4, false),
+                    // r-q2-expr-sql/fold-many-FG calls 19, 23[0].1[2..3]: Min/Max over a Long GroupKey column from a derived subquery returns Long (Type 4).
+                    (AggregateKind.Min or AggregateKind.Max, 4) when inner.Origin is ColumnOrigin.BaseColumn or ColumnOrigin.Aggregate or ColumnOrigin.GroupKey => (VarType.I4, 4, false),
                     _ => null,
                 };
             }
