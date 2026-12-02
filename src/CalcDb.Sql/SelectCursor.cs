@@ -1665,6 +1665,14 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
 
         public Prepared? Run(out SqlFailure? failure)
         {
+            if (plan.Predicate == SelectPredicate.DistinctRow && (plan.Sources.Count != 1 || plan.Sources[0].Subquery is not null || plan.Grouped))
+            {
+                // qualified.md R-SQL-3 SQL-DR-01..05: single-table DISTINCTROW never merges equal rows (r-sql-2-3/dr-long-values,
+                // r-def-cursor-dao/prov-distinct-distinctrow-plain); joined/grouped/subquery DISTINCTROW deduplication stays open
+                // at execution/cursor open while binding remains available for QueryDef.Parameters()/Fields() (r-cat-1/querydefs 7[7]).
+                failure = SqlFailure.Open(SqlPhase.Bind, "NotModelled.DistinctRow", "DISTINCTROW over joins, derived tables, or grouped queries (R-SQL-3 SQL-DR)");
+                return null;
+            }
             int n = plan.ColumnList.Count;
             _constants = new NativeVariant[n];
             _types = new int?[n];

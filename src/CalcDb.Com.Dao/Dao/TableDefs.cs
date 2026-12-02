@@ -220,6 +220,7 @@ internal sealed unsafe class DefinitionCollection : DaoObject, IDaoEnumerableCol
 
     private readonly bool _holdsDatabase;
     private readonly bool _normalizeComposed;
+    private int _activeEnumerators;
 
     /// <summary>The collection's Append (TableDefs.Append, QueryDefs.Append); null where the slice has none.</summary>
     public Func<DefinitionCollection, nint, CallResult>? Appender { get; init; }
@@ -317,7 +318,7 @@ internal sealed unsafe class DefinitionCollection : DaoObject, IDaoEnumerableCol
     private CallResult Refresh()
     {
         IReadOnlyList<(string Name, DaoObject Wrapper)> held = Refreshed is null ? [] : SnapshotHeld();
-        if (Relist(appendNew: AppendNewOnRelist) is { } fail)
+        if (Relist(appendNew: AppendNewOnRelist && _activeEnumerators > 0) is { } fail)
         {
             return CallResult.Fail(Failure.NotImplemented(fail));
         }
@@ -380,8 +381,16 @@ internal sealed unsafe class DefinitionCollection : DaoObject, IDaoEnumerableCol
     bool IDaoEnumerableCollection.IsEnumInvalid => Invalid;
     string IDaoEnumerableCollection.EnumClosedSource => !Database.Closed && OwnerInvalidSource is { } owner ? owner : ClosedSource ?? Source;
     int IDaoEnumerableCollection.EnumCount => _names.Count;
-    void IDaoEnumerableCollection.AddRefCollection() => AddRef();
-    void IDaoEnumerableCollection.ReleaseCollection() => Release();
+    void IDaoEnumerableCollection.AddRefCollection()
+    {
+        _activeEnumerators++;
+        AddRef();
+    }
+    void IDaoEnumerableCollection.ReleaseCollection()
+    {
+        _activeEnumerators--;
+        Release();
+    }
 
     nint IDaoEnumerableCollection.EnumDispatchAt(int index)
     {

@@ -2052,12 +2052,6 @@ public sealed class BoundSelect : IDisposable
                 return joinFailure;
             }
             bool grouped = syntax.IsCrosstab || syntax.GroupBy.Count > 0 || Expressions().Any(f => Walk(f.Syntax.Root!).Any(n => AggregateOf(n) is not null));
-            if (syntax.Predicate == SelectPredicate.DistinctRow && (bound.SourceList.Count != 1 || bound.SourceList[0].Subquery is not null || grouped))
-            {
-                // qualified.md R-SQL-3 SQL-DR-01..05: single-table DISTINCTROW never merges equal rows (r-sql-2-3/dr-long-values,
-                // r-def-cursor-dao/prov-distinct-distinctrow-plain); joined/grouped/subquery DISTINCTROW deduplication stays open.
-                return Open("NotModelled.DistinctRow", "DISTINCTROW over joins, derived tables, or grouped queries (R-SQL-3 SQL-DR)");
-            }
             if (syntax.Where is { } where)
             {
                 if (Walk(where.Syntax.Root!).Any(n => AggregateOf(n) is not null))
