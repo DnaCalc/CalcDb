@@ -2285,7 +2285,7 @@ public sealed class SchemaWriter
         AcceptOutcome accepted = workspace.AcceptSchemaChange(
             _cache,
             ObjectSemantics,
-            p => CompileCreateTable(p, compileRequest, preparedFk, dateCreateBits, dateUpdateBits, initialLvProp: null, firstDaoStep: daoSteps.Count > 0 ? daoSteps[0] : null, out tdefPage, out _, out objectRow, out _, out extent, absorbedDeferred, sessionReserved, useSessionExtentReservation, deferCatalogCounts: deferCatalogCounts, allowNonContiguousReserved: workspace.AllowNonContiguousReserved(_cache) && (allowSharedRollbackExtent || (!request.IsMakeTable && !exclusiveSession && (workspace.Depth == 0 ? request.Route is SchemaRoute.Sql or SchemaRoute.Ado : request.Route == SchemaRoute.Dao))), allowSharedLvalPage: exclusiveSession, deferAcesCounts: deferAcesCounts, reusableExtentSession: workspace.Depth == 0 && !exclusiveSession && workspace.HasReusableExtentSession(_cache)),
+            p => CompileCreateTable(p, compileRequest, preparedFk, dateCreateBits, dateUpdateBits, initialLvProp: null, firstDaoStep: daoSteps.Count > 0 ? daoSteps[0] : null, out tdefPage, out _, out objectRow, out _, out extent, absorbedDeferred, sessionReserved, useSessionExtentReservation, deferCatalogCounts: deferCatalogCounts, allowNonContiguousReserved: workspace.AllowNonContiguousReserved(_cache) && (allowSharedRollbackExtent || (!request.IsMakeTable && !exclusiveSession && (workspace.Depth == 0 ? request.Route is SchemaRoute.Sql or SchemaRoute.Ado : request.Route == SchemaRoute.Dao))), allowSharedLvalPage: exclusiveSession, deferAcesCounts: deferAcesCounts, reusableExtentSession: workspace.Depth == 0 && !exclusiveSession && workspace.HasReusableExtentSession(_cache), allowPastExtentGap: !exclusiveSession),
             allowPendingDeferredKind: absorbedDeferred?.Kind,
             baseExtentPages: _pageCount);
         if (!accepted.Accepted)
@@ -9958,7 +9958,8 @@ public sealed class SchemaWriter
         bool allowNonContiguousReserved = false,
         bool allowSharedLvalPage = false,
         bool? deferAcesCounts = null,
-        bool reusableExtentSession = false)
+        bool reusableExtentSession = false,
+        bool allowPastExtentGap = false)
     {
         tdefPage = 0;
         mapPage = 0;
@@ -9977,7 +9978,19 @@ public sealed class SchemaWriter
             }
         }
         bool hasDefault = request.Route == SchemaRoute.Ado && request.Fields.Any(f => f.DefaultValue is not null);
-        var allocator = new PageAllocator(_cache, _d, _pageCount, sessionReserved, allowNonContiguousReserved: hasDefault || preparedFk is not null || allowNonContiguousReserved, reusableExtentSession: reusableExtentSession);
+        // r-q62-ready-gate/cross-session-refresh-cache-idle8-accdb (dcc762e017.a1 call 136 M_Dao2): on Jet 4 MDB, an
+        // in-process peer session (M_Ado2) can extend the file past this session's still-reserved page-1 extent block;
+        // reuse of those already-zeroed interior reserved pages remains valid inside the extended file.
+        bool allowInteriorReserved = reusableExtentSession && IsJet4Mdb(PinCopy(0) ?? []);
+        var allocator = new PageAllocator(
+            _cache,
+            _d,
+            _pageCount,
+            sessionReserved,
+            allowNonContiguousReserved: hasDefault || preparedFk is not null || allowNonContiguousReserved,
+            reusableExtentSession: reusableExtentSession,
+            allowInteriorReserved: allowInteriorReserved,
+            allowPastExtentGap: allowPastExtentGap);
         uint firstFreeBefore = 0;
         byte[] globalMapBefore = [];
         bool captureForExtent = useSessionExtentReservation && !allocator.HasSessionReservedPages;
@@ -9985,10 +9998,6 @@ public sealed class SchemaWriter
         {
             return NotWritten(captureFailure);
         }
-        // r-q62-ready-gate/cross-session-refresh-cache-idle8-accdb (dcc762e017.a1 call 136 M_Dao2): on Jet 4 MDB, an
-        // in-process peer session (M_Ado2) can extend the file past this session's still-reserved page-1 extent block;
-        // reuse of those already-zeroed interior reserved pages remains valid inside the extended file.
-        bool allowInteriorReserved = reusableExtentSession && IsJet4Mdb(PinCopy(0) ?? []);
         if (work.Allocate(allocator, allowInteriorReserved: allowInteriorReserved) is not { } allocatedTdef
             || work.Allocate(allocator, allowInteriorReserved: allowInteriorReserved) is not { } allocatedMap)
         {
@@ -10021,7 +10030,7 @@ public sealed class SchemaWriter
         List<uint> tdefPageNumbers = [tdefPage];
         for (int i = 1; i < tdefPageCount; i++)
         {
-            if (work.Allocate(allocator) is not { } contPage)
+            if (work.Allocate(allocator, allowInteriorReserved: allowInteriorReserved) is not { } contPage)
             {
                 return work.NotWritten();
             }
