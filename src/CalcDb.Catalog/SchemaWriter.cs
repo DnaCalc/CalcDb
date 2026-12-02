@@ -663,9 +663,15 @@ public sealed class SchemaWriter
             && request.Fields.Count == 2
             && request.Fields[0].Type == NewFieldType.Counter
             && request.Fields[1].Type == NewFieldType.Text;
-        if (exclusiveSession && request.Route == SchemaRoute.Dao && !isExcl1Long && !isExclCounterText)
+        bool isExclGuidAutoIncr = !isJet4Mdb
+            && request.Fields.Count == 2
+            && request.Fields[0].Type == NewFieldType.Long
+            && request.Fields[1] is { Type: NewFieldType.Guid, AutoIncr: true };
+        bool isExclCalculated = !isJet4Mdb
+            && request.Fields.Any(f => f.Expression is not null);
+        if (exclusiveSession && request.Route == SchemaRoute.Dao && !isExcl1Long && !isExclCounterText && !isExclGuidAutoIncr && !isExclCalculated)
         {
-            return new SchemaRefusal(null, $"DAO TableDefs.Append with {request.Fields.Count} field(s) (first {request.Fields[0].Type}) in an exclusive session is not recorded (evidence/r-q41-create-session-counter/ddl-tabledefs-append-* records 1 Long field; r-q57-ready-gate/tdef-append-excl-counter-accdb records ACCDB Counter + Text)");
+            return new SchemaRefusal(null, $"DAO TableDefs.Append with {request.Fields.Count} field(s) (first {request.Fields[0].Type}) in an exclusive session is not recorded (evidence/r-q41-create-session-counter/ddl-tabledefs-append-* records 1 Long field; r-q57-ready-gate/tdef-append-excl-counter-accdb records ACCDB Counter + Text; r-q61 records ACCDB calculated and GUID AutoIncr 3001)");
         }
         for (int i = 1; i < request.Fields.Count; i++)
         {
@@ -710,9 +716,9 @@ public sealed class SchemaWriter
                 {
                     return new SchemaRefusal(null, $"calculated column {f.Name} in a Jet 4 MDB is not supported");
                 }
-                if (request.Route != SchemaRoute.Dao || exclusiveSession)
+                if (request.Route != SchemaRoute.Dao)
                 {
-                    return new SchemaRefusal(null, $"calculated column {f.Name} on {request.Route} route{(exclusiveSession ? " (exclusive session)" : "")} is not recorded (recorded for shared ACCDB DAO TableDefs.Append in r-q59)");
+                    return new SchemaRefusal(null, $"calculated column {f.Name} on {request.Route} route is not recorded (recorded for ACCDB DAO TableDefs.Append in r-q59 and exclusive r-q61)");
                 }
                 if (f.Type is not (NewFieldType.YesNo or NewFieldType.Byte or NewFieldType.Short or NewFieldType.Long
                     or NewFieldType.Currency or NewFieldType.Single or NewFieldType.Double or NewFieldType.DateTime
@@ -904,7 +910,7 @@ public sealed class SchemaWriter
                 case NewFieldType.Guid:
                     if (f.AutoIncr)
                     {
-                        if (request.Route == SchemaRoute.Dao && !isJet4Mdb && !exclusiveSession
+                        if (request.Route == SchemaRoute.Dao && !isJet4Mdb
                             && request.Fields.Count == 2 && i == 1
                             && request.Fields[0].Type == NewFieldType.Long && !request.Fields[0].AutoIncr
                             && !request.Fields[0].Required && !request.Fields[0].AllowZeroLength
@@ -913,11 +919,11 @@ public sealed class SchemaWriter
                             && f.DefaultValue is null && f.ValidationRule is null && f.ValidationText is null
                             && request.AllIndexes.Count == 0 && request.ForeignKey is null)
                         {
-                            // r-q57-ready-gate/tdef-append-guid-autoincr-accdb: fails 3001 after writing and dropping Fields[0]
-                            // and reserving the 32-page session extent on page 1.
+                            // r-q57-ready-gate/tdef-append-guid-autoincr-accdb (shared), r-q61-ready-gate/excl-guid-autoincr-3001-and-ddl-null-indexes-accdb (exclusive):
+                            // fails 3001 after writing and dropping Fields[0].
                             return new SchemaRefusal(3001, null);
                         }
-                        return new SchemaRefusal(null, $"GUID AutoIncr field {f.Name} on {request.Route} is recorded only as second field after Long in shared ACCDB DAO TableDefs.Append (r-q57-ready-gate/tdef-append-guid-autoincr-accdb)");
+                        return new SchemaRefusal(null, $"GUID AutoIncr field {f.Name} on {request.Route} is recorded only as second field after Long in ACCDB DAO TableDefs.Append (r-q57, r-q61)");
                     }
                     if (request.Route == SchemaRoute.Dao)
                     {
@@ -1337,7 +1343,8 @@ public sealed class SchemaWriter
                 return daoLvRefusal;
             }
         }
-        if (exclusiveSession && request.Route == SchemaRoute.Dao && !isExclCounterText)
+        if (exclusiveSession && request.Route == SchemaRoute.Dao && !isExclCounterText
+            && request.Fields[0].Type != NewFieldType.Counter && request.Fields[0].Expression is null)
         {
             byte[] firstBlob = PropertyBlob.Encode([new PropertyMap(PropertySectionKind.ColumnValues, request.Fields[0].Name, [DaoFieldRequired])]);
             if (firstBlob.Length > LongValuePlan.InlinePayloadMax)
@@ -2226,12 +2233,18 @@ public sealed class SchemaWriter
                 || f.AllowZeroLength
                 || f.Expression is not null
                 || (f.Required && f.Type != NewFieldType.Decimal));
-        bool deferAcesCounts = deferCatalogCountsAfterQueryDef || daoHasPreAppendProps;
+        bool deferCatalogCountsAfterDaoWithReserved = request.Route == SchemaRoute.Dao
+            && !exclusiveSession
+            && workspace.Depth == 0
+            && sessionReserved.Count > 0
+            && !deferCatalogCountsAfterQueryDef;
+        bool deferCatalogCounts = deferCatalogCountsAfterQueryDef || deferCatalogCountsAfterDaoWithReserved;
+        bool deferAcesCounts = deferCatalogCountsAfterQueryDef || daoHasPreAppendProps || deferCatalogCountsAfterDaoWithReserved;
         bool allowedWithReserved =
             (request.Route is SchemaRoute.Sql or SchemaRoute.Ado && !request.IsMakeTable)
             || (hasDefault && preparedFk is null && !hasExtendedType)
             || (request.IsMakeTable && preparedFk is null && !request.Fields.Any(f => f.Required))
-            || (request.Route == SchemaRoute.Dao && !hasExtendedType && preparedFk is null && !request.Fields.Any(f => f.Required) && request.Fields.Any(f => f.Type == NewFieldType.Guid || f.Expression is not null))
+            || (request.Route == SchemaRoute.Dao && !hasExtendedType && preparedFk is null && request.AllIndexes.Count == 0 && !request.Fields.Any(f => f.Required))
             || deferCatalogCountsAfterQueryDef;
         if (sessionReserved.Count > 0 && !allowedWithReserved)
         {
@@ -2270,6 +2283,7 @@ public sealed class SchemaWriter
                         || preparedFk is not null
                         || (!exclusiveSession
                             && (request.AllIndexes.Count == 0
+                                || request.AllIndexes.All(i => i.PrimaryKey)
                                 || request.Fields.Any(f => f.Required || f.Type == NewFieldType.Guid)
                                 || (request.Route == SchemaRoute.Sql && IsJet4Mdb(PinCopy(0) ?? []))
                                 || workspace.ReleasesAtClose(_cache)))))
@@ -2287,7 +2301,7 @@ public sealed class SchemaWriter
         AcceptOutcome accepted = workspace.AcceptSchemaChange(
             _cache,
             ObjectSemantics,
-            p => CompileCreateTable(p, compileRequest, preparedFk, dateCreateBits, dateUpdateBits, initialLvProp: null, firstDaoStep: daoSteps.Count > 0 ? daoSteps[0] : null, out tdefPage, out _, out objectRow, out _, out extent, absorbedDeferred, sessionReserved, useSessionExtentReservation, deferCatalogCounts: deferCatalogCountsAfterQueryDef, allowNonContiguousReserved: workspace.AllowNonContiguousReserved(_cache) && (allowSharedRollbackExtent || (workspace.Depth == 0 && request.Route is SchemaRoute.Sql or SchemaRoute.Ado && !request.IsMakeTable && !exclusiveSession)), allowSharedLvalPage: exclusiveSession, deferAcesCounts: deferAcesCounts),
+            p => CompileCreateTable(p, compileRequest, preparedFk, dateCreateBits, dateUpdateBits, initialLvProp: null, firstDaoStep: daoSteps.Count > 0 ? daoSteps[0] : null, out tdefPage, out _, out objectRow, out _, out extent, absorbedDeferred, sessionReserved, useSessionExtentReservation, deferCatalogCounts: deferCatalogCounts, allowNonContiguousReserved: workspace.AllowNonContiguousReserved(_cache) && (allowSharedRollbackExtent || (!request.IsMakeTable && !exclusiveSession && (workspace.Depth == 0 ? request.Route is SchemaRoute.Sql or SchemaRoute.Ado : request.Route == SchemaRoute.Dao))), allowSharedLvalPage: exclusiveSession, deferAcesCounts: deferAcesCounts),
             allowPendingDeferredKind: absorbedDeferred?.Kind,
             baseExtentPages: _pageCount);
         if (!accepted.Accepted)
@@ -2296,7 +2310,7 @@ public sealed class SchemaWriter
         }
         if (workspace.Depth > 0)
         {
-            workspace.RecordTxnCreatedTable(_cache, request.Name);
+            workspace.RecordTxnCreatedTable(_cache, request.Name, isDao: request.Route == SchemaRoute.Dao);
         }
         bool publishedFirst = Published(accepted);
         if (request.Route != SchemaRoute.Dao || (!publishedFirst && workspace.Depth == 0))
@@ -2376,7 +2390,7 @@ public sealed class SchemaWriter
         }
         List<PageEdit> deferredTdefEdits = [new PageEdit(tdefPage, NoOpPageDelta.Instance, PageRole.Catalog)];
         List<LockResource> deferredTdefFootprint = [new LockResource(tdefPage, LockPurpose.TableDef)];
-        if (deferCatalogCountsAfterQueryDef)
+        if (deferCatalogCounts)
         {
             TableDefinition objectsDef = _catalog.ObjectTable;
             int[] objIdxIncrements = [.. objectsDef.PhysicalIndexes.Select(i => i.Number)];
@@ -2660,7 +2674,9 @@ public sealed class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"DAO TableDefs.Append with GUID AutoIncr field '{request.Fields[0].Name}' LvProp ({firstLvProp.Length} bytes) exceeds inline payload limit"), default, _pageCount);
         }
-        bool reserveExtent = !workspace.HasGlobalMapAllocationOrReservation(_cache) && sessionReserved.Count == 0;
+        bool reserveExtent = !workspace.IsExclusiveSession(_cache)
+            && !workspace.HasGlobalMapAllocationOrReservation(_cache)
+            && sessionReserved.Count == 0;
         ulong extent = _pageCount;
         uint tdefPage = 0;
         uint mapPage = 0;
@@ -2723,9 +2739,60 @@ public sealed class SchemaWriter
             return new SchemaOutcome(new SchemaRefusal(null, "DAO TableDefs.Append failing 3859 outside depth 0 is not recorded"), default, _pageCount);
         }
         ValidateCalculatedFields(request, Spec(request, 0), request.RuleBinder, out int badIdx);
-        if (badIdx <= 0)
+        if (badIdx < 0)
         {
-            return new SchemaOutcome(new SchemaRefusal(null, "DAO TableDefs.Append failing 3859 on field 0 has no kept-page rollback record"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, "DAO TableDefs.Append failing 3859 has no failing calculated field index"), default, _pageCount);
+        }
+        if (badIdx == 0)
+        {
+            if (!workspace.IsExclusiveSession(_cache) || request.AllIndexes.Count > 0 || request.ForeignKey is not null)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, "DAO TableDefs.Append failing 3859 on field 0 in a shared/indexed/FK session has no kept-page rollback record"), default, _pageCount);
+            }
+            // evidence/r-q61-ready-gate/calc-excl-and-eval-errors-accdb (2cc45b2b5b.a1, calc-excl-bad0.accdb and CDbad0b):
+            // exclusive field-0 3859 writes a 0-field TableDef + Map with LvProp=null (+1) and immediately drops it
+            // without queueing ReleasedAtClose (+1 drop -> +2 total commits on 0xE00, 0 at Close).
+            bool hadPriorGlobalMap = workspace.HasGlobalMapAllocationOrReservation(_cache);
+            CreateTableRequest zeroField = request with { Fields = [], RuleBinder = null };
+            uint zTdef = 0;
+            uint zMap = 0;
+            RowId zObj = default;
+            List<RowId> zAces = [];
+            ulong zExtent = _pageCount;
+            AcceptOutcome zCreate = workspace.AcceptSchemaChange(
+                _cache,
+                ObjectSemantics,
+                p => CompileCreateTable(
+                    p,
+                    zeroField,
+                    preparedFk: null,
+                    dateCreateBits,
+                    dateUpdateBits,
+                    initialLvProp: null,
+                    firstDaoStep: null,
+                    out zTdef,
+                    out zMap,
+                    out zObj,
+                    out zAces,
+                    out zExtent,
+                    sessionReserved: sessionReserved,
+                    useSessionExtentReservation: false));
+            if (!Published(zCreate))
+            {
+                return new SchemaOutcome(null, zCreate, _pageCount);
+            }
+            ulong zPublished = zExtent;
+            AcceptOutcome zDrop = workspace.AcceptSchemaChange(
+                _cache,
+                ObjectSemantics,
+                p => CompileDropCreatedTable(p, zTdef, zMap, zObj, zAces, zPublished, queueReleasedAtClose: false));
+            if (Published(zDrop) && !hadPriorGlobalMap)
+            {
+                workspace.ClearAllocatedGlobalMapForImmediateDrop(_cache);
+            }
+            return Published(zDrop)
+                ? new SchemaOutcome(refused, zDrop, zExtent, PublishedAny: true)
+                : new SchemaOutcome(null, zDrop, Math.Max(zPublished, _cache.KnownExtentPages), PublishedAny: true);
         }
         if (badIdx == 1
             && request.Fields[0].Expression is null
@@ -2766,7 +2833,9 @@ public sealed class SchemaWriter
                 ? new SchemaOutcome(refused, dropped.Accepted, dropped.ExtentPages, PublishedAny: true)
                 : dropped;
         }
-        bool reserveExtent = !workspace.HasGlobalMapAllocationOrReservation(_cache) && sessionReserved.Count == 0;
+        bool reserveExtent = !workspace.IsExclusiveSession(_cache)
+            && !workspace.HasGlobalMapAllocationOrReservation(_cache)
+            && sessionReserved.Count == 0;
         uint tdefPage = 0;
         uint mapPage = 0;
         RowId objectRow = default;
@@ -3091,6 +3160,44 @@ public sealed class SchemaWriter
                         return new SchemaOutcome(new SchemaRefusal(errNum, null), default, _pageCount, PublishedAny: false);
                     }
                     return new SchemaOutcome(new SchemaRefusal(errNum, null), default, _pageCount, PublishedAny: false);
+                }
+            }
+            else if ((duplicateUnique || nullInDisallowOrPrimary)
+                && request.Route is SchemaRoute.Sql or SchemaRoute.Dao
+                && workspace.IsExclusiveSession(_cache)
+                && !isJet4Mdb)
+            {
+                // evidence/r-q61-ready-gate/excl-guid-autoincr-3001-and-ddl-null-indexes-accdb (d4ec3b6579.a1):
+                // In an exclusive ACCDB session, 3022 / 3058 after prior global-map activity (UX1) leaves 0 bytes
+                // changed (UX_Dup, IX_X2); without prior global-map activity, 3058 writes two page-0 counter commits (+2).
+                int errNum = nullInDisallowOrPrimary ? 3058 : 3022;
+                if (acceptsError is not null && !acceptsError(errNum))
+                {
+                    return new SchemaOutcome(new SchemaRefusal(errNum, null), default, _pageCount, PublishedAny: false);
+                }
+                if (workspace.HasGlobalMapAllocationOrReservation(_cache))
+                {
+                    return new SchemaOutcome(new SchemaRefusal(errNum, null), default, _pageCount, PublishedAny: false);
+                }
+                if (nullInDisallowOrPrimary)
+                {
+                    for (int step = 0; step < 2; step++)
+                    {
+                        (MutationOpen counterOpen, string? counterDetail) = workspace.PublishCounterCommit(_cache);
+                        if (counterOpen != MutationOpen.None)
+                        {
+                            return new SchemaOutcome(
+                                null,
+                                new AcceptOutcome(
+                                    false,
+                                    null,
+                                    counterOpen,
+                                    $"exclusive CREATE INDEX 3058 rollback: page-0 counter commit {step + 1} of 2 failed: {counterDetail ?? counterOpen.ToString()}"),
+                                _pageCount,
+                                PublishedAny: step > 0);
+                        }
+                    }
+                    return new SchemaOutcome(new SchemaRefusal(errNum, null), default, _pageCount, PublishedAny: true);
                 }
             }
             return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, buildFailure), _pageCount);
@@ -5337,7 +5444,10 @@ public sealed class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"RenameColumn on {request.Route} route is not recorded (only DAO Field.Name put is recorded)"), default, _pageCount);
         }
-        if (workspace.HasDeferredDeleteCounts(_cache) || workspace.TryPeekDeferredCatalogCommit(_cache, out _) || HasPendingCatalogCloseEdits(workspace))
+        DeferredCatalogCommit? priorDeferred = null;
+        if (workspace.HasDeferredDeleteCounts(_cache)
+            || (workspace.TryPeekDeferredCatalogCommit(_cache, out priorDeferred) && priorDeferred!.Kind != DeferredCatalogCommitKind.TableDefAppend)
+            || HasPendingCatalogCloseEdits(workspace))
         {
             return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, "RenameColumn while deferred catalog/delete counts are pending is not recorded"), _pageCount);
         }
@@ -5491,7 +5601,13 @@ public sealed class SchemaWriter
                 dateUpdateBits,
                 sessionReserved,
                 useSessionExtentReservation,
-                out extent));
+                priorDeferred,
+                out extent),
+            allowPendingDeferredKind: priorDeferred?.Kind);
+        if (priorDeferred is not null && Published(accepted))
+        {
+            workspace.ClearDeferredCatalogCommit(_cache);
+        }
         return new SchemaOutcome(null, accepted, accepted.Accepted ? extent : _pageCount, PublishedAny: Published(accepted));
     }
 
@@ -5508,10 +5624,21 @@ public sealed class SchemaWriter
         ulong dateUpdateBits,
         IReadOnlyList<uint> sessionReserved,
         bool useSessionExtentReservation,
+        DeferredCatalogCommit? absorbedDeferred,
         out ulong extent)
     {
         extent = _pageCount;
         var work = new Work(p);
+        if (absorbedDeferred is not null)
+        {
+            foreach (PageEdit edit in absorbedDeferred.Edits)
+            {
+                if (!work.Apply(edit))
+                {
+                    return work.NotWritten();
+                }
+            }
+        }
         var allocator = new PageAllocator(_cache, _d, _pageCount, sessionReserved);
         List<uint> releasedAtClose = [];
         List<uint> reservedExtentPages = [];
@@ -5607,11 +5734,16 @@ public sealed class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"RenameTable on {request.Route} route is not recorded (only DAO TableDef.Name put is recorded)"), default, _pageCount);
         }
-        if (workspace.HasDeferredDeleteCounts(_cache) || workspace.TryPeekDeferredCatalogCommit(_cache, out _) || HasPendingCatalogCloseEdits(workspace))
+        DeferredCatalogCommit? priorDeferred = null;
+        if (workspace.HasDeferredDeleteCounts(_cache)
+            || (workspace.TryPeekDeferredCatalogCommit(_cache, out priorDeferred) && priorDeferred!.Kind != DeferredCatalogCommitKind.TableDefAppend)
+            || HasPendingCatalogCloseEdits(workspace))
         {
             return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, "RenameTable while deferred catalog/delete counts are pending is not recorded"), _pageCount);
         }
-        if (FindTable(request.Table) is not { } entry || entry.Type != TableObjectType || (entry.Flags & unchecked((int)0x80000002)) != 0)
+        CatalogEntry? entry = FindTable(request.Table);
+        bool isLinkedTable = entry?.Type == (short)6;
+        if (entry is null || (!isLinkedTable && entry.Type != TableObjectType) || (entry.Flags & unchecked((int)0x80000002)) != 0)
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"RenameTable on '{request.Table}' (missing, system, or linked table) is not recorded"), default, _pageCount);
         }
@@ -5623,21 +5755,24 @@ public sealed class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"RenameTable '{entry.Name}' -> '{request.NewName}' to an existing/same table name is not recorded (error number not probed in r-q55)"), default, _pageCount);
         }
-        if (!TryReadTableLvProp(entry, out _, out _, out List<PropertyMap> lvMaps, out SchemaRefusal? lvRefusal))
+        if (!isLinkedTable)
         {
-            return new SchemaOutcome(lvRefusal, default, _pageCount);
-        }
-        if (lvMaps.Any(m => m.Kind == PropertySectionKind.ObjectValues && m.Properties.Any(p => string.Equals(p.Name, "CheckConstraints", StringComparison.Ordinal))))
-        {
-            return new SchemaOutcome(new SchemaRefusal(null, $"RenameTable on '{entry.Name}' with CheckConstraints is not recorded"), default, _pageCount);
-        }
-        if (Table(entry, out string? tableFail) is not { } table)
-        {
-            return new SchemaOutcome(new SchemaRefusal(null, tableFail), default, _pageCount);
-        }
-        if (table.Columns.Any(c => c.TypeCode == 0x12 || ScalarCodecs.IsCalculated(c, _d.Payload)))
-        {
-            return new SchemaOutcome(new SchemaRefusal(null, $"RenameTable on '{entry.Name}' with complex columns is not recorded"), default, _pageCount);
+            if (!TryReadTableLvProp(entry, out _, out _, out List<PropertyMap> lvMaps, out SchemaRefusal? lvRefusal))
+            {
+                return new SchemaOutcome(lvRefusal, default, _pageCount);
+            }
+            if (lvMaps.Any(m => m.Kind == PropertySectionKind.ObjectValues && m.Properties.Any(p => string.Equals(p.Name, "CheckConstraints", StringComparison.Ordinal))))
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"RenameTable on '{entry.Name}' with CheckConstraints is not recorded"), default, _pageCount);
+            }
+            if (Table(entry, out string? tableFail) is not { } table)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, tableFail), default, _pageCount);
+            }
+            if (table.Columns.Any(c => c.TypeCode == 0x12 || ScalarCodecs.IsCalculated(c, _d.Payload)))
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"RenameTable on '{entry.Name}' with complex columns is not recorded"), default, _pageCount);
+            }
         }
         if (SystemTable(_d.Catalog.RelationshipTableName, out string? relTableFail) is not { } relTable)
         {
@@ -5662,7 +5797,12 @@ public sealed class SchemaWriter
         AcceptOutcome accepted = workspace.AcceptSchemaChange(
             _cache,
             ObjectSemantics,
-            p => CompileRenameObjectRow(p, entry, request.NewName, relTable, relUpdates, dateUpdateBits));
+            p => CompileRenameObjectRow(p, entry, request.NewName, relTable, relUpdates, dateUpdateBits, priorDeferred),
+            allowPendingDeferredKind: priorDeferred?.Kind);
+        if (priorDeferred is not null && Published(accepted))
+        {
+            workspace.ClearDeferredCatalogCommit(_cache);
+        }
         return new SchemaOutcome(null, accepted, _pageCount, PublishedAny: Published(accepted));
     }
 
@@ -5721,9 +5861,20 @@ public sealed class SchemaWriter
         string newName,
         TableDefinition? relTable,
         IReadOnlyList<(RowId Root, bool RenameObj, bool RenameRefObj)> relUpdates,
-        ulong dateUpdateBits)
+        ulong dateUpdateBits,
+        DeferredCatalogCommit? absorbedDeferred = null)
     {
         var work = new Work(p);
+        if (absorbedDeferred is not null)
+        {
+            foreach (PageEdit edit in absorbedDeferred.Edits)
+            {
+                if (!work.Apply(edit))
+                {
+                    return work.NotWritten();
+                }
+            }
+        }
         TableDefinition objects = _catalog.ObjectTable;
         int objNameOrd = Ordinal(objects, "Name");
         int objDateOrd = Ordinal(objects, "DateUpdate");
@@ -10128,7 +10279,8 @@ public sealed class SchemaWriter
         uint mapPage,
         RowId objectRow,
         IReadOnlyList<RowId> aceRows,
-        ulong currentExtent)
+        ulong currentExtent,
+        bool queueReleasedAtClose = true)
     {
         var work = new Work(p);
         if (SystemTable("MSysACEs", out string? acesFailure) is not { } aces)
@@ -10147,12 +10299,16 @@ public sealed class SchemaWriter
             }
         }
         var allocator = new PageAllocator(_cache, _d, currentExtent);
-        uint[] releasedAtClose = [tdefPage, mapPage];
-        foreach (uint freed in releasedAtClose)
+        uint[] freedPages = [tdefPage, mapPage];
+        foreach (uint freed in freedPages)
         {
-            if (allocator.Free(p.Overlay, freed, out string? freeFailure) is null)
+            if (allocator.Free(p.Overlay, freed, out string? freeFailure) is not { } freeEdit)
             {
                 return NotWritten(freeFailure);
+            }
+            if (!queueReleasedAtClose && !work.Apply(freeEdit))
+            {
+                return work.NotWritten();
             }
         }
         if (!work.Apply(new PageEdit(mapPage, new DataPageDeleteDelta(0, _d), PageRole.Map))
@@ -10161,7 +10317,7 @@ public sealed class SchemaWriter
         {
             return work.NotWritten();
         }
-        return work.Change(_cache, releasedAtClose);
+        return work.Change(_cache, queueReleasedAtClose ? freedPages : null);
     }
 
     /// <summary>

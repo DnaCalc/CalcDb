@@ -232,4 +232,38 @@ public sealed class PrivateCodecTests
         Assert.True(ScalarCodecs.TryUnwrapCalculated(empty, P, out Range emptyRange, out _));
         Assert.Empty(empty[emptyRange].ToArray());
     }
+
+    [Fact]
+    public void Calculated_eval_error_structs_encode_decode_and_stay_disjoint_from_39_byte_wrapped_values()
+    {
+        // evidence/r-q61-ready-gate/calc-excl-and-eval-errors-accdb (2cc45b2b5b.a1) calc-eval.accdb pages 47-48:
+        // errors 6 (Overflow), 11 (Division by zero), 13 (Type mismatch) are 39-byte inline u32 + 35 zero bytes.
+        foreach (int code in new[] { 6, 11, 13 })
+        {
+            byte[] encoded = ScalarCodecs.EncodeCalculatedError(code, P);
+            Assert.Equal(ScalarCodecs.CalculatedErrorStructBytes, encoded.Length);
+            Assert.Equal(39, encoded.Length);
+            Assert.Equal((byte)code, encoded[0]);
+            Assert.True(encoded.AsSpan(1).IndexOfAnyExcept((byte)0) < 0);
+            Assert.True(ScalarCodecs.TryDecodeCalculatedError(encoded, P, out int decoded));
+            Assert.Equal(code, decoded);
+            Assert.False(ScalarCodecs.TryUnwrapCalculated(encoded, P, out _, out _));
+        }
+
+        // Valid 39-byte calculated Decimal (-123.45, 16-byte inner payload -> wrapped length 39) is NOT an error struct.
+        byte[] inner = Convert.FromHexString("0E00" + "02" + "80" + "00000000" + "3930000000000000");
+        byte[] valid39 = ScalarCodecs.WrapCalculated(inner, P);
+        Assert.Equal(39, valid39.Length);
+        Assert.False(ScalarCodecs.TryDecodeCalculatedError(valid39, P, out _));
+
+        // Wrong length, non-zero trailing byte, or unknown error code is rejected.
+        Assert.False(ScalarCodecs.TryDecodeCalculatedError(new byte[38], P, out _));
+        byte[] dirty = ScalarCodecs.EncodeCalculatedError(6, P);
+        dirty[20] = 1;
+        Assert.False(ScalarCodecs.TryDecodeCalculatedError(dirty, P, out _));
+        byte[] unknown = new byte[39];
+        unknown[0] = 99;
+        Assert.False(ScalarCodecs.TryDecodeCalculatedError(unknown, P, out _));
+        Assert.Throws<ArgumentOutOfRangeException>(() => ScalarCodecs.EncodeCalculatedError(99, P));
+    }
 }

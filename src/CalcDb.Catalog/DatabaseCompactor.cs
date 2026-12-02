@@ -142,12 +142,15 @@ public static class DatabaseCompactor
         DatabaseHeaderEncoder.DeriveSidKeystream(decodedSrcHeader, srcSidKeystream);
 
         TextSortOrder targetSort = request.TargetSortOrder ?? srcHeader.SortOrder;
-        ushort targetCodePage = request.TargetCodePage ?? (srcCodePage == 0 ? NewDatabaseRequest.WesternCodePage : srcCodePage);
-        if (!NewDatabaseRequest.IsSupportedSortOrder(targetSort) || targetCodePage != NewDatabaseRequest.WesternCodePage)
+        ushort requestedCodePage = request.TargetCodePage
+            ?? (request.TargetSortOrder is not null && NewDatabaseRequest.TryGetNativeCodePage(targetSort, out ushort nativeCp)
+                ? nativeCp
+                : (srcCodePage == 0 ? NewDatabaseRequest.WesternCodePage : srcCodePage));
+        if (!NewDatabaseRequest.TryResolveCompactTargetCodePage(targetSort, requestedCodePage, out ushort targetCodePage))
         {
             return CompactResult.Fail(
                 CompactFailureKind.SortOrderNotModelled,
-                $"CompactDatabase target sort order {targetSort} CP {targetCodePage} is not recorded",
+                $"CompactDatabase target sort order {targetSort} CP {requestedCodePage} is not recorded",
                 "NotModelled.SortOrder");
         }
 

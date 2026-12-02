@@ -40,6 +40,12 @@ public enum NativeKind
     /// </summary>
     ExtendedDateTime,
 
+    /// <summary>
+    /// An inline runtime evaluation error stored in a calculated column (<c>6</c> Overflow, <c>11</c> Division by zero,
+    /// <c>13</c> Type mismatch; <c>r-q61-ready-gate/calc-excl-and-eval-errors-accdb</c> pages 47–48). Error code is in <see cref="NativeValue.Integer"/>.
+    /// </summary>
+    CalculatedError,
+
     /// <summary>A failure to read this field: the value is never a partial or lossy one.</summary>
     Failed,
 }
@@ -68,6 +74,8 @@ public readonly record struct NativeValue(NativeKind Kind)
     public static NativeValue Of(NativeDecimal value) => new(NativeKind.Decimal) { Boolean = value.Negative, Integer = (long)(ulong)(value.Magnitude >> 64), Bits = (ulong)value.Magnitude, Scale = value.Scale };
 
     public static NativeValue Null { get; } = new(NativeKind.Null);
+
+    public static NativeValue OfCalculatedError(int aceError) => new(NativeKind.CalculatedError) { Integer = aceError };
 
     public static NativeValue Fail(string why) => new(NativeKind.Failed) { Failure = why };
 
@@ -278,6 +286,16 @@ public static class FieldEncoder
         {
             failure = "NotModelled.CalculatedResultType: the calculated column's ResultType property is not bound";
             return false;
+        }
+        if (value.Kind == NativeKind.CalculatedError)
+        {
+            if (type is NativeTypes.Memo or NativeTypes.Ole)
+            {
+                failure = "NotModelled.CalculatedEvaluationError: calculated Memo/Ole runtime error encoding is not recorded";
+                return false;
+            }
+            encoded = EncodedField.OfBytes(ScalarCodecs.EncodeCalculatedError((int)value.Integer, d.Payload));
+            return true;
         }
         if (type == NativeTypes.Memo && value.Kind != NativeKind.Null)
         {
@@ -537,6 +555,11 @@ public static class FieldDecoder
                 return NativeValue.Fail(lvFailure!);
             }
             bytes = content;
+        }
+        if (column.TypeCode is not (NativeTypes.Memo or NativeTypes.Ole)
+            && ScalarCodecs.TryDecodeCalculatedError(bytes, d.Payload, out int calcError))
+        {
+            return NativeValue.OfCalculatedError(calcError);
         }
         if (!ScalarCodecs.TryUnwrapCalculated(bytes, d.Payload, out Range at, out string? failure))
         {

@@ -129,8 +129,12 @@ public static unsafe class AssignmentConversion
     /// Convert the evaluated <see cref="NativeVariant"/> of a calculated column expression into the native row value for
     /// <paramref name="resultType"/> (<see cref="ColumnDescriptor.CalculatedResultType"/>).
     /// </summary>
-    internal static ConversionResult ConvertCalculated(in NativeVariant incoming, byte resultType, uint lcid)
+    internal static ConversionResult ConvertCalculated(in NativeVariant incoming, byte resultType, uint lcid) =>
+        ConvertCalculated(incoming, resultType, lcid, out _);
+
+    internal static ConversionResult ConvertCalculated(in NativeVariant incoming, byte resultType, uint lcid, out int? aceRuntimeError)
     {
+        aceRuntimeError = null;
         VarType vt = incoming.Type;
         if (vt == VarType.Null)
         {
@@ -140,16 +144,19 @@ public static unsafe class AssignmentConversion
         {
             return Open(MutationOpen.ConversionNotRecorded);
         }
+        int hr = 0;
+        ConversionResult result;
         switch (resultType)
         {
             case NativeTypes.Numeric:
             {
                 NativeVariant source = incoming;
-                if (!OwnedVariant.TryChangeScalar(&source, VarType.Decimal, lcid, out NativeVariant result, out _))
+                if (!OwnedVariant.TryChangeScalar(&source, VarType.Decimal, lcid, out NativeVariant decVariant, out hr))
                 {
-                    return Open(MutationOpen.ConversionNotRecorded);
+                    result = Open(MutationOpen.ConversionNotRecorded);
+                    break;
                 }
-                DecimalValue dv = OwnedVariant.ReadDecimal(result);
+                DecimalValue dv = OwnedVariant.ReadDecimal(decVariant);
                 UInt128 magnitude = ((UInt128)dv.High32 << 64) | dv.Low64;
                 return new ConversionResult(NativeValue.Of(new NativeDecimal(magnitude != 0 && dv.Negative, magnitude, dv.Scale)));
             }
@@ -167,10 +174,11 @@ public static unsafe class AssignmentConversion
                 else
                 {
                     NativeVariant source = incoming;
-                    using OwnedVariant? converted = OwnedVariant.ChangeType(&source, VarType.Bstr, lcid, 0, out int hr);
+                    using OwnedVariant? converted = OwnedVariant.ChangeType(&source, VarType.Bstr, lcid, 0, out hr);
                     if (converted is null || hr != 0)
                     {
-                        return Open(MutationOpen.ConversionNotRecorded);
+                        result = Open(MutationOpen.ConversionNotRecorded);
+                        break;
                     }
                     text = new string(Bstrs.Chars(converted.Pointer->Pointer));
                 }
@@ -181,24 +189,42 @@ public static unsafe class AssignmentConversion
                 return new ConversionResult(new NativeValue(NativeKind.Text) { Text = text });
             }
             case NativeTypes.Boolean:
-                return Scalar(incoming, VarType.Bool, lcid, allowDaoConversions: false);
+                result = Scalar(incoming, VarType.Bool, lcid, allowDaoConversions: false, out hr);
+                break;
             case NativeTypes.Byte:
-                return Scalar(incoming, VarType.UI1, lcid, allowDaoConversions: false);
+                result = Scalar(incoming, VarType.UI1, lcid, allowDaoConversions: false, out hr);
+                break;
             case NativeTypes.Integer:
-                return Scalar(incoming, VarType.I2, lcid, allowDaoConversions: false);
+                result = Scalar(incoming, VarType.I2, lcid, allowDaoConversions: false, out hr);
+                break;
             case NativeTypes.Long:
-                return Scalar(incoming, VarType.I4, lcid, allowDaoConversions: false);
+                result = Scalar(incoming, VarType.I4, lcid, allowDaoConversions: false, out hr);
+                break;
             case NativeTypes.Single:
-                return Scalar(incoming, VarType.R4, lcid, allowDaoConversions: false);
+                result = Scalar(incoming, VarType.R4, lcid, allowDaoConversions: false, out hr);
+                break;
             case NativeTypes.Double:
-                return Scalar(incoming, VarType.R8, lcid, allowDaoConversions: false);
+                result = Scalar(incoming, VarType.R8, lcid, allowDaoConversions: false, out hr);
+                break;
             case NativeTypes.Currency:
-                return Scalar(incoming, VarType.Currency, lcid, allowDaoConversions: false);
+                result = Scalar(incoming, VarType.Currency, lcid, allowDaoConversions: false, out hr);
+                break;
             case NativeTypes.DateTime:
-                return Scalar(incoming, VarType.Date, lcid, allowDaoConversions: false);
+                result = Scalar(incoming, VarType.Date, lcid, allowDaoConversions: false, out hr);
+                break;
             default:
                 return Open(MutationOpen.ColumnType);
         }
+        if (!result.Succeeded)
+        {
+            aceRuntimeError = hr switch
+            {
+                DispOverflow => 6,
+                DispTypeMismatch => 13,
+                _ => null,
+            };
+        }
+        return result;
     }
 
     /// <summary>
@@ -396,10 +422,13 @@ public static unsafe class AssignmentConversion
         return new ConversionResult(new NativeValue(NativeKind.BigInt) { Integer = result.Int64, Bits = (ulong)result.Int64 });
     }
 
-    private static ConversionResult Scalar(in NativeVariant incoming, VarType target, uint lcid, bool allowDaoConversions)
+    private static ConversionResult Scalar(in NativeVariant incoming, VarType target, uint lcid, bool allowDaoConversions) =>
+        Scalar(incoming, target, lcid, allowDaoConversions, out _);
+
+    private static ConversionResult Scalar(in NativeVariant incoming, VarType target, uint lcid, bool allowDaoConversions, out int hr)
     {
         NativeVariant source = incoming;
-        OwnedVariant.TryChangeScalar(&source, target, lcid, out NativeVariant result, out int hr);
+        OwnedVariant.TryChangeScalar(&source, target, lcid, out NativeVariant result, out hr);
         // A text that does not convert is 3421 from DAO.Field for Double, Currency, Bit, Date/Time (r-expr-locale)
         // and on DAO puts for Byte, Integer, Long and Single (evidence/r-q53-conv-abspos-subq-loc/conv-dao-scalars-accdb, conv-dao-scalars-mdb).
         if (hr == DispOverflow || (hr == DispTypeMismatch && incoming.Type == VarType.Bstr

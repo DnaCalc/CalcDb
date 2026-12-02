@@ -725,17 +725,34 @@ public sealed class EditFrame : IDisposable
                 calculated = null;
                 return new UpdateOutcome(null, MutationOpen.ColumnType, $"NotModelled.CalculatedResultType: calculated column '{cs.Column.Name}' has no bound ResultType");
             }
+            bool allowsInlineError = cs.Column.TypeCode is not (NativeTypes.Memo or NativeTypes.Ole);
             if (!cs.Calculated.TryEvaluate(_candidate, out NativeVariant evalValue, out int? aceError, out string? notModelled))
             {
+                int? inlineError = aceError switch
+                {
+                    6 or 11 or 13 => aceError,
+                    3464 => 13,
+                    _ => null,
+                };
+                if (allowsInlineError && inlineError is { } errCode)
+                {
+                    calculated[i] = NativeValue.OfCalculatedError(errCode);
+                    continue;
+                }
                 calculated = null;
                 return new UpdateOutcome(
                     null,
                     MutationOpen.ColumnType,
                     notModelled ?? $"NotModelled.CalculatedEvaluationError: calculated column '{cs.Column.Name}' failed with ACE runtime error {aceError}");
             }
-            ConversionResult converted = AssignmentConversion.ConvertCalculated(evalValue, resultType, _table.Lcid);
+            ConversionResult converted = AssignmentConversion.ConvertCalculated(evalValue, resultType, _table.Lcid, out int? convError);
             if (!converted.Succeeded)
             {
+                if (allowsInlineError && convError is 6 or 11 or 13)
+                {
+                    calculated[i] = NativeValue.OfCalculatedError(convError.Value);
+                    continue;
+                }
                 calculated = null;
                 return new UpdateOutcome(
                     null,

@@ -299,4 +299,103 @@ public sealed class CompactDatabaseReplayTests
         }
         return dir;
     }
+
+    private const string R61SrcGenAccdbSha = "7d752481c2a7b9370550cbb3373f9a192dec2e587b2fa967a3708f769f8be323";
+    private const string R61SrcGenMdbSha = "28f3fa34d6409df1d06737ad032779d9182984946b61e9ba612067c10a297129";
+    private const string R61De128AccdbSha = "8a3bd12a493b1aea0d4588a9e16a64ad525507f5233b55069be6caa1d9064151";
+    private const string R61Sv128AccdbSha = "9ed6b6ff8073e52da1b94200bc0a24e130fe70645ff384bac756f33de972e115";
+    private const string R61Cz1250AccdbSha = "fed959b499f92eeb2f1f164e92b03612ea649099a576fbaf0be8f2c3b69c719d";
+    private const string R61Jp932AccdbSha = "f842f6718bc556626a0da5b645919914e4fd6dc8ad8a53cda92deea55aad8f36";
+    private const string R61De64MdbSha = "50cf3d01d5640b4f476433770bbcc28335e50190535988dd462179cddd9530df";
+
+    private static readonly Lazy<Dictionary<string, byte[]>> R61CompactReads = new(() =>
+    {
+        string path = Path.Combine(
+            RepoRoot(),
+            @"evidence\r-q61-ready-gate\compact-locales-and-sortorder-accdb-mdb\r-q61-ready-gate.compact-locales-and-sortorder-accdb-mdb.384812b39c.a1.json");
+        EvidenceRecord record = EvidenceJson.Read<EvidenceRecord>(path);
+        var map = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+        foreach (HandleEvent e in record.Capture!.Events.OfType<HandleEvent>())
+        {
+            if (e.Op == "read" && e.Bytes is { Length: > 0 } && e.BytesSha256 is { Length: > 0 })
+            {
+                map.TryAdd(e.BytesSha256, Convert.FromHexString(e.Bytes));
+            }
+        }
+        return map;
+    });
+
+    [Theory]
+    [InlineData("de-128.accdb", R61SrcGenAccdbSha, R61De128AccdbSha, FileFormat.Ace2007, 0x0407, 1252)]
+    [InlineData("sv-128.accdb", R61SrcGenAccdbSha, R61Sv128AccdbSha, FileFormat.Ace2007, 0x041D, 1252)]
+    [InlineData("cz-1250-128.accdb", R61SrcGenAccdbSha, R61Cz1250AccdbSha, FileFormat.Ace2007, 0x0405, 1250)]
+    [InlineData("cz-1252-128.accdb", R61SrcGenAccdbSha, "5fd28436f85f60dd2ddee0a2d5f27ebf5b370fcd83bd7cca28b0ce51c5d16e80", FileFormat.Ace2007, 0x0405, 1252)]
+    [InlineData("jp-932-128.accdb", R61SrcGenAccdbSha, R61Jp932AccdbSha, FileFormat.Ace2007, 0x0411, 932)]
+    [InlineData("jp-1252-128.accdb", R61SrcGenAccdbSha, "be08d72aa6640ffc1bb5daebf5c08d5483e44e266dca2022802ba0bb0fff0f76", FileFormat.Ace2007, 0x0411, 1252)]
+    [InlineData("de-to-sv-128.accdb", R61De128AccdbSha, "9fcd20a864fd507e37d781e3c4ea0bb47c0cf5b4d16c3b4d444776caef372925", FileFormat.Ace2007, 0x041D, 1252)]
+    [InlineData("sv-to-cz-128.accdb", R61Sv128AccdbSha, "b8e6ed1309770a1291bd0c4c66189653448348f04e098c6dcdc180f8bde22624", FileFormat.Ace2007, 0x0405, 1250)]
+    [InlineData("cz-to-jp-128.accdb", R61Cz1250AccdbSha, "f96ff8e6581883e631cafa95f59746ff8d259564c3809ec828be1442f949ea83", FileFormat.Ace2007, 0x0411, 932)]
+    [InlineData("jp-to-gen-128.accdb", R61Jp932AccdbSha, "07adfda14fd7f44c9c2532d3b466094b344c0827a9478e29d1dee694b7a1a5ad", FileFormat.Ace2007, 0x0409, 1252)]
+    [InlineData("de-64.mdb", R61SrcGenMdbSha, R61De64MdbSha, FileFormat.Jet4, 0x0407, 1252)]
+    [InlineData("sv-64.mdb", R61SrcGenMdbSha, "79c5581bb9ecfaf3af453b1ed571a482b6870a56beff2fd3a994577b3a162250", FileFormat.Jet4, 0x041D, 1252)]
+    [InlineData("cz-1250-64.mdb", R61SrcGenMdbSha, "e4efc438a9896c9017b20e244643bbd1e2cc9c0d521e35053b6f5af2d1ef20b6", FileFormat.Jet4, 0x0405, 1250)]
+    [InlineData("jp-932-64.mdb", R61SrcGenMdbSha, "eff28b97e4a4b2732ec247faf9a1f22d9edae721309419345801c58ebc6a73ee", FileFormat.Jet4, 0x0411, 932)]
+    [InlineData("accdb-to-de-64.mdb", R61SrcGenAccdbSha, "87972f9861c9959ee6732cd7dcb2355dc23c593200d30abfb7ad42c9b0bbccc5", FileFormat.Jet4, 0x0407, 1252)]
+    [InlineData("mdb-de-to-sv-128.accdb", R61De64MdbSha, "42b83194b0c6b9c0e578c4a0cba59a277d4c08912a94dccac755d66f4eeda120", FileFormat.Ace2007, 0x041D, 1252)]
+    [InlineData("de-short-128.accdb", R61SrcGenAccdbSha, "2cc4ff6e250205c8fd5658179b4dee6facee19582f30feabd70282bb499b1004", FileFormat.Ace2007, 0x0407, 0)]
+    [InlineData("de-preserve-128.accdb", R61De128AccdbSha, "c3454fd6f3904e7e9537f35849956d67745e5e9a4bcbfe644f3b6254cd1a7697", FileFormat.Ace2007, 0, 0)]
+    public void Compact_matches_r_q61_384812b39c_locales_chains_and_cross_format_byte_for_byte(
+        string caseName,
+        string sourceSha,
+        string expectedSha,
+        FileFormat targetFormat,
+        ushort targetSortId,
+        ushort targetCodePage)
+    {
+        byte[] sourceBytes = R61CompactReads.Value[sourceSha];
+        byte[] expectedDst = R61CompactReads.Value[expectedSha];
+
+        byte[] decodedDstPage0 = HeaderMask.Decode(expectedDst.AsSpan(0, D.PageSize), D);
+        ulong dstCreationDateBits = BinaryPrimitives.ReadUInt64LittleEndian(decodedDstPage0.AsSpan(DatabaseHeaderEncoder.CreationDateOffset, 8));
+
+        var request = new CompactRequest(
+            TargetFormat: targetFormat,
+            TargetSortOrder: targetSortId == 0 ? null : new TextSortOrder(targetSortId, 0, 0),
+            TargetCodePage: targetCodePage == 0 ? null : targetCodePage,
+            CreationDateBits: dstCreationDateBits);
+
+        CompactResult result = DatabaseCompactor.Compact(sourceBytes, request, D);
+        Assert.True(result.Succeeded, $"{caseName}: {result.FailureKind} {result.NotModelledTag} {result.Detail}");
+        Assert.NotNull(result.Image);
+
+        InspectionReport report = Inspector.Inspect(result.Image!, D);
+        Assert.Equal(ProfileRefusal.None, report.Refusal);
+        Assert.Empty(report.Problems);
+
+        byte[] comparable = NormalizeCloseClockTicks(expectedDst, dstCreationDateBits, targetFormat, maxDeltaMs: 100.0);
+        AssertByteExact(comparable, result.Image!, caseName);
+    }
+
+    [Fact]
+    public void TryEncodeLocaleTextKey_matches_r_q61_384812b39c_Czech_Japanese_German_Swedish_tokens_and_refuses_unrecorded()
+    {
+        Span<byte> buf = stackalloc byte[64];
+
+        // Czech: 'č' -> 4E 03, 'ch' -> 58 03; 'Ch' and 'ř' refused.
+        Assert.True(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.CzechSort, "č", true, buf, out int czLen));
+        Assert.Equal([0x7F, 0x4E, 0x03, 0x01, 0x00], buf[..czLen].ToArray());
+        Assert.True(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.CzechSort, "ch", true, buf, out int czChLen));
+        Assert.Equal([0x7F, 0x58, 0x03, 0x01, 0x00], buf[..czChLen].ToArray());
+        Assert.False(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.CzechSort, "Ch", true, buf, out _));
+        Assert.False(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.CzechSort, "ř", true, buf, out _));
+
+        // Japanese: '亜' primary 81 08, GeneralLegacy chars allowed; other kanji like '漢' refused.
+        Assert.True(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.JapaneseSort, "亜", true, buf, out int jpLen));
+        Assert.Equal([0x7F, 0x81, 0x08, 0x01, 0x00], buf[..jpLen].ToArray());
+        Assert.False(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.JapaneseSort, "漢", true, buf, out _));
+
+        // German & Swedish admit the recorded non-native test tokens ('å', 'č', 'ß', 'あ', 'ア', '亜').
+        Assert.True(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.GermanSort, "亜", true, buf, out _));
+        Assert.True(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.SwedishSort, "亜", true, buf, out _));
+    }
 }

@@ -191,23 +191,24 @@ public sealed class CalculatedColumnMutationTests
                 UpdateOutcome upd1 = editFrame.Update();
                 Assert.True(upd1.Succeeded, $"{upd1.Error} {upd1.Detail}");
 
-                // Assigning A = 3_000_000 overflows [A] * 1000 (Long) -> refuses by name without writing.
+                // Assigning A = 3_000_000 overflows [A] * 1000 (Long) -> writes ACE 39-byte inline error 6 (Overflow)
+                // per evidence/r-q61-ready-gate/calc-excl-and-eval-errors-accdb (2cc45b2b5b.a1, calc-eval.accdb pages 47-48).
                 Assert.Equal(MoveOutcome.Moved, read1.MoveFirst());
                 var ovfFrame = new EditFrame(ctx, read1, session.Workspace);
                 Assert.True(ovfFrame.Edit().Succeeded);
                 Assert.True(ovfFrame.Assign(aCol, I4(3_000_000)).Succeeded);
                 UpdateOutcome ovf = ovfFrame.Update();
-                Assert.False(ovf.Succeeded);
-                Assert.Equal(MutationOpen.ColumnType, ovf.Open);
-                Assert.Contains("NotModelled.CalculatedEvaluationError", ovf.Detail);
-                ovfFrame.CancelUpdate();
+                Assert.True(ovf.Succeeded, $"{ovf.Error} {ovf.Detail}");
 
                 session.Close();
                 using var read2 = TableCursor.Open(session.Cache, D, table, session.Pages, 1, out _)!;
                 Assert.Equal(MoveOutcome.Moved, read2.MoveFirst());
-                Assert.Equal("x-6", read2.Read(cCol).Value.Text);
-                Assert.Equal(6000L, read2.Read(dCol).Value.Integer);
-                Assert.Equal(new NativeDecimal(false, 600_000_000_000_000, 0), read2.Read(eCol).Value.Decimal);
+                Assert.Equal("x-3000000", read2.Read(cCol).Value.Text);
+                FieldResult dErr = read2.Read(dCol);
+                Assert.Null(dErr.Failure);
+                Assert.Equal(NativeKind.CalculatedError, dErr.Value.Kind);
+                Assert.Equal(6L, dErr.Value.Integer);
+                Assert.Equal(new NativeDecimal(false, UInt128.Parse("300000000000000000000"), 0), read2.Read(eCol).Value.Decimal);
             }
             finally
             {
@@ -384,5 +385,103 @@ public sealed class CalculatedColumnMutationTests
             Assert.False(refused.Succeeded);
             Assert.Equal(MutationError.NullInIndex, refused.Error?.Number);
         }
+    }
+
+    [Fact]
+    public void Calculated_runtime_eval_errors_6_11_13_write_exact_inline_structs_and_round_trip()
+    {
+        // evidence/r-q61-ready-gate/calc-excl-and-eval-errors-accdb (2cc45b2b5b.a1) calc-eval.accdb pages 47-48:
+        // INSERT with Overflow (6), Div0 (11), TypeMismatch (13) succeeds and writes exact 39-byte inline structs.
+        byte[] empty = ArtifactStore.ForRepository(ReplayFixture.Root()).ReadAll(EmptyAccdb);
+        using var session = new MemorySession(empty);
+        ExpressionRuleBinder binder = MakeBinder();
+
+        SchemaOutcome created = session.Writer().CreateTable(
+            session.Workspace,
+            new CreateTableRequest(
+                "CTErr",
+                [
+                    new NewField("ID", NewFieldType.Long),
+                    new NewField("A", NewFieldType.Long),
+                    new NewField("B", NewFieldType.Text, Size: 20),
+                    new NewField("COvf", NewFieldType.Long, Expression: "[A] * 1000"),
+                    new NewField("CDiv", NewFieldType.Double, Expression: "100 / [A]"),
+                    new NewField("CType", NewFieldType.Long, Expression: "[B] * 2"),
+                ],
+                SchemaRoute.Dao,
+                RuleBinder: binder),
+            dateCreateBits: 0x40E6A2B93C4A6224UL,
+            dateUpdateBits: 0x40E6A2B93C4A6224UL);
+        Assert.True(created.Succeeded, $"{created.Refused} {created.Accepted}");
+        session.Close();
+
+        (TableDefinition table, _, TableEditContext ctx, MutationSemantics sem) = session.OpenTable("CTErr", binder);
+        using (sem)
+        using (var cursor = TableCursor.Open(session.Cache, D, table, session.Pages, 1, out _))
+        {
+            var cleanup = new List<OwnedVariant>();
+            try
+            {
+                var frame = new EditFrame(ctx, cursor!, session.Workspace);
+
+                // Row 1: Overflow (A = 3_000_000 -> [A] * 1000 = error 6), B = "12" (valid -> 24), CDiv = 100 / 3_000_000.
+                Assert.True(frame.AddNew().Succeeded);
+                Assert.True(frame.Assign(table.Columns[0], I4(1)).Succeeded);
+                Assert.True(frame.Assign(table.Columns[1], I4(3_000_000)).Succeeded);
+                Assert.True(frame.Assign(table.Columns[2], Bstr("12", cleanup)).Succeeded);
+                UpdateOutcome r1 = frame.Update();
+                Assert.True(r1.Succeeded, $"{r1.Error} {r1.Open} {r1.Detail}");
+
+                // Row 2: Div0 (A = 0 -> 100 / 0 = error 11) + TypeMismatch (B = "not-a-num" -> "not-a-num" * 2 = error 13).
+                Assert.True(frame.AddNew().Succeeded);
+                Assert.True(frame.Assign(table.Columns[0], I4(2)).Succeeded);
+                Assert.True(frame.Assign(table.Columns[1], I4(0)).Succeeded);
+                Assert.True(frame.Assign(table.Columns[2], Bstr("not-a-num", cleanup)).Succeeded);
+                UpdateOutcome r2 = frame.Update();
+                Assert.True(r2.Succeeded, $"{r2.Error} {r2.Open} {r2.Detail}");
+
+                session.Close();
+
+                using var read = TableCursor.Open(session.Cache, D, table, session.Pages, 1, out _)!;
+                Assert.Equal(MoveOutcome.Moved, read.MoveFirst());
+                FieldResult r1Ovf = read.Read(table.Columns[3]);
+                Assert.Equal(NativeKind.CalculatedError, r1Ovf.Value.Kind);
+                Assert.Equal(6L, r1Ovf.Value.Integer);
+                Assert.Equal(24L, read.Read(table.Columns[5]).Value.Integer);
+
+                Assert.Equal(MoveOutcome.Moved, read.MoveNext());
+                FieldResult r2Div = read.Read(table.Columns[4]);
+                Assert.Equal(NativeKind.CalculatedError, r2Div.Value.Kind);
+                Assert.Equal(11L, r2Div.Value.Integer);
+                FieldResult r2Type = read.Read(table.Columns[5]);
+                Assert.Equal(NativeKind.CalculatedError, r2Type.Value.Kind);
+                Assert.Equal(13L, r2Type.Value.Integer);
+
+                // Verify the exact 39-byte inline structs appear on disk bytes after Commit.
+                byte[] disk = session.File.Snapshot();
+                Assert.True(ContainsSequence(disk, ScalarCodecs.EncodeCalculatedError(6, D.Payload)));
+                Assert.True(ContainsSequence(disk, ScalarCodecs.EncodeCalculatedError(11, D.Payload)));
+                Assert.True(ContainsSequence(disk, ScalarCodecs.EncodeCalculatedError(13, D.Payload)));
+            }
+            finally
+            {
+                foreach (OwnedVariant o in cleanup)
+                {
+                    o.Dispose();
+                }
+            }
+        }
+    }
+
+    private static bool ContainsSequence(byte[] haystack, byte[] needle)
+    {
+        for (int i = 0; i <= haystack.Length - needle.Length; i++)
+        {
+            if (haystack.AsSpan(i, needle.Length).SequenceEqual(needle))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 }

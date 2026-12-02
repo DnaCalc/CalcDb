@@ -62,6 +62,8 @@ public sealed class GrowthStructuralClosureTests
             SchemaOutcome outcome = NewSchemaWriter().CreateTable(Workspace, new CreateTableRequest(name, fields, SchemaRoute.Sql, indexes), 1, 1);
             Assert.True(outcome.Succeeded, $"{outcome.Refused} {outcome.Accepted}");
             Pages = outcome.ExtentPages;
+            Assert.Equal(MutationOpen.None, Workspace.PublishCloseCommit(Cache).Open);
+            SyncExtent();
         }
 
         public void CreateIndex(string table, NewIndex index)
@@ -69,6 +71,8 @@ public sealed class GrowthStructuralClosureTests
             SchemaOutcome outcome = NewSchemaWriter().CreateIndex(Workspace, new CreateIndexRequest(table, index, SchemaRoute.Sql), 2);
             Assert.True(outcome.Succeeded, $"{outcome.Refused} {outcome.Accepted}");
             Pages = outcome.ExtentPages;
+            Assert.Equal(MutationOpen.None, Workspace.PublishCloseCommit(Cache).Open);
+            SyncExtent();
         }
 
         public TableDefinition LoadTable(string name)

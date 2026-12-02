@@ -212,6 +212,43 @@ public static class ScalarCodecs
         return true;
     }
 
+    /// <summary>Total byte length of ACE's inline calculated-column runtime error struct (<c>r-q61-ready-gate/calc-excl-and-eval-errors-accdb</c> pages 47–48).</summary>
+    public const int CalculatedErrorStructBytes = 39;
+
+    /// <summary>
+    /// Decodes ACE's 39-byte calculated runtime error struct: 32-bit little-endian error code at bytes 0..3 followed by
+    /// 35 zero bytes. Recorded error codes are <c>6</c> (Overflow), <c>11</c> (Division by zero), and <c>13</c> (Type mismatch).
+    /// Disjoint from any 39-byte wrapped value because bytes 0..3 are nonzero and bytes 16..19 (<see cref="ScalarPayloadRules.CalculatedLength"/>) are zero.
+    /// </summary>
+    public static bool TryDecodeCalculatedError(ReadOnlySpan<byte> bytes, ScalarPayloadRules p, out int aceError)
+    {
+        aceError = 0;
+        if (bytes.Length != CalculatedErrorStructBytes
+            || bytes[4..].IndexOfAnyExcept((byte)0) >= 0)
+        {
+            return false;
+        }
+        int code = BinaryPrimitives.ReadInt32LittleEndian(bytes);
+        if (code is not (6 or 11 or 13))
+        {
+            return false;
+        }
+        aceError = code;
+        return true;
+    }
+
+    /// <summary>Encodes ACE's 39-byte inline calculated-column runtime error struct (u32 LE error code + 35 zero bytes).</summary>
+    public static byte[] EncodeCalculatedError(int aceError, ScalarPayloadRules p)
+    {
+        if (aceError is not (6 or 11 or 13))
+        {
+            throw new ArgumentOutOfRangeException(nameof(aceError), aceError, "Only recorded calculated runtime errors (6, 11, 13) are supported.");
+        }
+        byte[] bytes = new byte[CalculatedErrorStructBytes];
+        BinaryPrimitives.WriteInt32LittleEndian(bytes, aceError);
+        return bytes;
+    }
+
     /// <summary>
     /// Wraps <paramref name="payload"/> in ACE's calculated-column envelope (II-04 §5.6;
     /// <c>r-q59-ready-gate/calc-field-expression-accdb</c> pg3 page 45): 16 zero prefix bytes, 32-bit little-endian

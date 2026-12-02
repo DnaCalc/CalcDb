@@ -64,9 +64,35 @@ public sealed record NewDatabaseRequest(
 
     public const ushort WesternCodePage = 1252;
 
-    /// <summary>Whether <paramref name="order"/> is one of the recorded compaction sort orders (<c>0x0409</c>, <c>0x040A</c>, <c>0x041D</c>, <c>0x0407</c>).</summary>
+    /// <summary>Whether <paramref name="order"/> is one of the recorded creation sort orders (<c>0x0409</c>, <c>0x040A</c>, <c>0x041D</c>, <c>0x0407</c>).</summary>
     public static bool IsSupportedSortOrder(TextSortOrder order) =>
         order == GeneralLegacySort || order == SpanishSort || order == SwedishSort || order == GermanSort;
+
+    /// <summary>
+    /// Resolves a requested <c>CompactDatabase</c> target sort order and ANSI code page to the page-0 code page
+    /// ACE writes (<c>evidence/r-q51-codecs-props-compact/</c>, <c>evidence/r-q61-ready-gate/compact-locales-and-sortorder-accdb-mdb</c>:
+    /// Czech writes 1250 even when ;CP=1252 is supplied, and Japanese writes 932 even when ;CP=1252 is supplied).
+    /// </summary>
+    public static bool TryResolveCompactTargetCodePage(TextSortOrder order, ushort requestedCodePage, out ushort writtenCodePage)
+    {
+        if (IsSupportedSortOrder(order) && requestedCodePage == WesternCodePage)
+        {
+            writtenCodePage = WesternCodePage;
+            return true;
+        }
+        if (order == CzechSort && requestedCodePage is 1250 or WesternCodePage)
+        {
+            writtenCodePage = 1250;
+            return true;
+        }
+        if (order == JapaneseSort && requestedCodePage is 932 or WesternCodePage)
+        {
+            writtenCodePage = 932;
+            return true;
+        }
+        writtenCodePage = 0;
+        return false;
+    }
 
     /// <summary>Native ANSI code page recorded in page 0 offset <c>0x003C</c> for a recorded ACCDB creation locale.</summary>
     public static bool TryGetNativeCodePage(TextSortOrder order, out ushort codePage)
@@ -572,7 +598,7 @@ public static class NewDatabaseSynthesizer
         {
             foreach (char c in trimmed)
             {
-                if (c >= 0x80 && c is not ('ä' or 'Ä' or 'ö' or 'Ö' or 'ü' or 'Ü' or 'ß'))
+                if (c >= 0x80 && c is not ('ä' or 'Ä' or 'ö' or 'Ö' or 'ü' or 'Ü' or 'ß' or 'å' or 'č' or 'あ' or 'ア' or '亜'))
                 {
                     return false;
                 }
@@ -614,6 +640,7 @@ public static class NewDatabaseSynthesizer
         if (sortOrder == NewDatabaseRequest.SwedishSort)
         {
             bool hasSwedishSpecial = false;
+            bool hasNonAsciiGeneral = false;
             foreach (char c in trimmed)
             {
                 if (c is 'å' or 'Å' or 'ä' or 'Ä' or 'ö' or 'Ö')
@@ -625,6 +652,11 @@ public static class NewDatabaseSynthesizer
                     // Swedish Traditional (1053/0) tailors W with V; no retained kept-page record decides Swedish 'w'/'W' weight bytes.
                     return false;
                 }
+                else if (c is 'č' or 'ß' or 'あ' or 'ア' or '亜')
+                {
+                    // r-q61-ready-gate/compact-locales-and-sortorder-accdb-mdb (384812b39c.a1 sv-128 P44): non-Swedish tokens encode with GeneralLegacy.
+                    hasNonAsciiGeneral = true;
+                }
                 else if (c >= 0x80)
                 {
                     return false;
@@ -634,15 +666,31 @@ public static class NewDatabaseSynthesizer
             {
                 return IndexKeys.TryWriteField(destination, new FieldKeyCodec(NativeTypes.Text, SortDescriptors.GeneralLegacy), ascending, KeyValue.OfText(trimmed.ToArray()), out written);
             }
+            if (hasNonAsciiGeneral)
+            {
+                return false;
+            }
             return TryEncodePrimaryWithOverrides(trimmed, sortOrder, ascending, destination, out written);
         }
 
         if (sortOrder == NewDatabaseRequest.CzechSort)
         {
-            bool hasCh = false;
+            bool hasOverride = false;
+            bool hasNonAsciiGeneral = false;
             for (int i = 0; i < trimmed.Length; i++)
             {
                 char c = trimmed[i];
+                if (c is 'č' or 'ä' or 'ö')
+                {
+                    hasOverride = true;
+                    continue;
+                }
+                if (c is 'å' or 'ß' or 'あ' or 'ア' or '亜')
+                {
+                    // r-q61-ready-gate/compact-locales-and-sortorder-accdb-mdb (384812b39c.a1 cz-1250-128 P44): non-Czech tokens encode with GeneralLegacy.
+                    hasNonAsciiGeneral = true;
+                    continue;
+                }
                 if (c >= 0x80)
                 {
                     return false;
@@ -653,12 +701,47 @@ public static class NewDatabaseSynthesizer
                     {
                         return false; // Only lowercase 'ch' (0x58 0x03) is recorded in r-q60-ready-gate/locale-v256-and-extra-locales-accdb p7.
                     }
-                    hasCh = true;
+                    hasOverride = true;
                 }
             }
-            if (!hasCh)
+            if (!hasOverride)
             {
                 return IndexKeys.TryWriteField(destination, new FieldKeyCodec(NativeTypes.Text, SortDescriptors.GeneralLegacy), ascending, KeyValue.OfText(trimmed.ToArray()), out written);
+            }
+            if (hasNonAsciiGeneral)
+            {
+                return false;
+            }
+            return TryEncodePrimaryWithOverrides(trimmed, sortOrder, ascending, destination, out written);
+        }
+
+        if (sortOrder == NewDatabaseRequest.JapaneseSort)
+        {
+            bool hasKanjiOverride = false;
+            bool hasNonAsciiGeneral = false;
+            foreach (char c in trimmed)
+            {
+                if (c == '亜')
+                {
+                    hasKanjiOverride = true;
+                }
+                else if (c is 'ä' or 'ö' or 'å' or 'č' or 'ß' or 'あ' or 'ア')
+                {
+                    // r-q61-ready-gate/compact-locales-and-sortorder-accdb-mdb (384812b39c.a1 jp-932-128 P44): Kana and European tokens encode with GeneralLegacy.
+                    hasNonAsciiGeneral = true;
+                }
+                else if (c >= 0x80)
+                {
+                    return false;
+                }
+            }
+            if (!hasKanjiOverride)
+            {
+                return IndexKeys.TryWriteField(destination, new FieldKeyCodec(NativeTypes.Text, SortDescriptors.GeneralLegacy), ascending, KeyValue.OfText(trimmed.ToArray()), out written);
+            }
+            if (hasNonAsciiGeneral)
+            {
+                return false;
             }
             return TryEncodePrimaryWithOverrides(trimmed, sortOrder, ascending, destination, out written);
         }
@@ -705,8 +788,7 @@ public static class NewDatabaseSynthesizer
             return TryEncodePrimaryWithOverrides(trimmed, sortOrder, ascending, destination, out written);
         }
 
-        if (sortOrder == NewDatabaseRequest.JapaneseSort
-            || sortOrder == NewDatabaseRequest.RussianSort
+        if (sortOrder == NewDatabaseRequest.RussianSort
             || sortOrder == NewDatabaseRequest.GreekSort
             || sortOrder == NewDatabaseRequest.DanishSort)
         {
@@ -744,8 +826,12 @@ public static class NewDatabaseSynthesizer
         bool isSpanish = sortOrder == NewDatabaseRequest.SpanishSort;
         bool isSwedish = sortOrder == NewDatabaseRequest.SwedishSort;
         bool isCzech = sortOrder == NewDatabaseRequest.CzechSort;
+        bool isJapanese = sortOrder == NewDatabaseRequest.JapaneseSort;
         bool isTurkish = sortOrder == NewDatabaseRequest.TurkishSort;
         bool isLithuanian = sortOrder == NewDatabaseRequest.LithuanianSort;
+        Span<byte> secondary = trimmed.Length <= 255 ? stackalloc byte[255] : new byte[trimmed.Length];
+        int secLen = 0;
+        int lastNonPlaceholder = -1;
 
         for (int i = 0; i < trimmed.Length; i++)
         {
@@ -756,6 +842,7 @@ public static class NewDatabaseSynthesizer
                 if (p + 2 > destination.Length) return false;
                 destination[p++] = 0x4E;
                 destination[p++] = 0x04;
+                secondary[secLen++] = 0x02;
                 i++;
                 continue;
             }
@@ -765,7 +852,35 @@ public static class NewDatabaseSynthesizer
                 if (p + 2 > destination.Length) return false;
                 destination[p++] = 0x58;
                 destination[p++] = 0x03;
+                secondary[secLen++] = 0x02;
                 i++;
+                continue;
+            }
+            if (isCzech && c == 'č')
+            {
+                // r-q61-ready-gate/compact-locales-and-sortorder-accdb-mdb (384812b39c.a1 cz-1250-128 P44): 'č' -> 4E 03.
+                if (p + 2 > destination.Length) return false;
+                destination[p++] = 0x4E;
+                destination[p++] = 0x03;
+                secondary[secLen++] = 0x02;
+                continue;
+            }
+            if (isCzech && c is 'ä' or 'ö')
+            {
+                // r-q61-ready-gate/compact-locales-and-sortorder-accdb-mdb (384812b39c.a1 cz-1250-128 P44): 'ä' -> 4A (sec 05), 'ö' -> 64 (sec 05).
+                if (p + 1 > destination.Length) return false;
+                destination[p++] = c == 'ä' ? (byte)0x4A : (byte)0x64;
+                lastNonPlaceholder = secLen;
+                secondary[secLen++] = 0x05;
+                continue;
+            }
+            if (isJapanese && c == '亜')
+            {
+                // r-q61-ready-gate/compact-locales-and-sortorder-accdb-mdb (384812b39c.a1 jp-932-128 P44): '亜' -> 81 08.
+                if (p + 2 > destination.Length) return false;
+                destination[p++] = 0x81;
+                destination[p++] = 0x08;
+                secondary[secLen++] = 0x02;
                 continue;
             }
             if (isTurkish && c == 'I')
@@ -774,6 +889,7 @@ public static class NewDatabaseSynthesizer
                 if (p + 2 > destination.Length) return false;
                 destination[p++] = 0x58;
                 destination[p++] = 0x06;
+                secondary[secLen++] = 0x02;
                 continue;
             }
             if (isLithuanian && c == 'y')
@@ -782,6 +898,7 @@ public static class NewDatabaseSynthesizer
                 if (p + 2 > destination.Length) return false;
                 destination[p++] = 0x5A;
                 destination[p++] = 0x02;
+                secondary[secLen++] = 0x02;
                 continue;
             }
             if (isSwedish && c is 'å' or 'Å')
@@ -790,6 +907,7 @@ public static class NewDatabaseSynthesizer
                 if (p + 2 > destination.Length) return false;
                 destination[p++] = 0x79;
                 destination[p++] = 0x05;
+                secondary[secLen++] = 0x02;
                 continue;
             }
             if (isSwedish && c is 'ä' or 'Ä')
@@ -798,6 +916,7 @@ public static class NewDatabaseSynthesizer
                 if (p + 2 > destination.Length) return false;
                 destination[p++] = 0x79;
                 destination[p++] = 0x07;
+                secondary[secLen++] = 0x02;
                 continue;
             }
             if (isSwedish && c is 'ö' or 'Ö')
@@ -806,6 +925,7 @@ public static class NewDatabaseSynthesizer
                 if (p + 2 > destination.Length) return false;
                 destination[p++] = 0x79;
                 destination[p++] = 0x08;
+                secondary[secLen++] = 0x02;
                 continue;
             }
             if (c == ' ')
@@ -815,6 +935,7 @@ public static class NewDatabaseSynthesizer
                 if (p + 2 > destination.Length) return false;
                 destination[p++] = 0x07;
                 destination[p++] = 0x02;
+                secondary[secLen++] = 0x02;
                 continue;
             }
             // Encode single ASCII character through GeneralLegacy and extract its primary bytes between marker 0x7F and level terminator 0x01 0x00.
@@ -831,14 +952,21 @@ public static class NewDatabaseSynthesizer
             }
             unitBuf.Slice(1, primaryLen).CopyTo(destination[p..]);
             p += primaryLen;
+            secondary[secLen++] = 0x02;
         }
 
-        int trailerBytes = ascending ? 2 : 3;
+        int usedSec = lastNonPlaceholder >= 0 ? lastNonPlaceholder + 1 : 0;
+        int trailerBytes = 1 + usedSec + 1 + (ascending ? 0 : 1);
         if (p + trailerBytes > destination.Length)
         {
             return false;
         }
         destination[p++] = 0x01;
+        if (usedSec > 0)
+        {
+            secondary[..usedSec].CopyTo(destination[p..]);
+            p += usedSec;
+        }
         destination[p++] = 0x00;
         if (!ascending)
         {

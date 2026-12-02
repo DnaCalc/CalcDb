@@ -249,6 +249,8 @@ public sealed class ExplicitFrame
 
     internal Dictionary<PageCache, HashSet<string>>? TxnCreatedTables { get; set; }
 
+    internal HashSet<PageCache>? DaoCreatedTableCaches { get; private set; }
+
     internal bool HasAnySchemaChanges => SchemaChangedCaches is { Count: > 0 };
 
     internal bool HasSchemaChangesFor(PageCache cache) => SchemaChangedCaches is not null && SchemaChangedCaches.Contains(cache);
@@ -276,7 +278,7 @@ public sealed class ExplicitFrame
         SchemaCatalogAllocCounts[cache] = SchemaCatalogAllocCounts.GetValueOrDefault(cache) + 1;
     }
 
-    internal void RecordTxnCreatedTable(PageCache cache, string tableName)
+    internal void RecordTxnCreatedTable(PageCache cache, string tableName, bool isDao = false)
     {
         TxnCreatedTables ??= new Dictionary<PageCache, HashSet<string>>(ReferenceEqualityComparer.Instance);
         if (!TxnCreatedTables.TryGetValue(cache, out HashSet<string>? names))
@@ -284,7 +286,15 @@ public sealed class ExplicitFrame
             TxnCreatedTables[cache] = names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         }
         names.Add(tableName);
+        if (isDao)
+        {
+            DaoCreatedTableCaches ??= new HashSet<PageCache>(ReferenceEqualityComparer.Instance);
+            DaoCreatedTableCaches.Add(cache);
+        }
     }
+
+    internal bool HasDaoCreatedTableFor(PageCache cache) =>
+        DaoCreatedTableCaches is not null && DaoCreatedTableCaches.Contains(cache);
 
     internal bool IsTxnCreatedTable(PageCache cache, string tableName) =>
         TxnCreatedTables is not null
@@ -1373,6 +1383,9 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         || HasActiveExtentReservation(cache)
         || (_unpublishedGlobalMapActivity.TryGetValue(cache, out int count) && count > 0);
 
+    /// <summary>Clear the unreturned global-map flag after an immediate rollback freed every page it allocated.</summary>
+    public void ClearAllocatedGlobalMapForImmediateDrop(PageCache cache) => _allocatedGlobalMap.Remove(cache);
+
     /// <summary>Whether this session has taken a reusable 32-page page-1 extent on <paramref name="cache"/> (even if its current block is exhausted).</summary>
     public bool HasReusableExtentSession(PageCache cache) => _reusableExtentSession.Contains(cache);
 
@@ -1510,11 +1523,11 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     }
 
     /// <summary>Record a table created inside the active explicit transaction so a same-transaction DROP TABLE is recognized (4nfc).</summary>
-    public void RecordTxnCreatedTable(PageCache cache, string tableName)
+    public void RecordTxnCreatedTable(PageCache cache, string tableName, bool isDao = false)
     {
         if (_frames.Count > 0)
         {
-            _frames[^1].RecordTxnCreatedTable(cache, tableName);
+            _frames[^1].RecordTxnCreatedTable(cache, tableName, isDao);
         }
     }
 
@@ -1905,6 +1918,36 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 }
             }
         }
+        if (_pendingRolledBackPages.Count > 0 && top.HasAnySchemaChanges && Publisher is not null)
+        {
+            FormatDescriptor dRbFree = FormatDescriptor.Jet4Family;
+            foreach ((PageCache rbCache, List<uint> rbPages) in _pendingRolledBackPages.ToArray())
+            {
+                if (rbPages.Count == 0 || !_participants.TryGetValue(rbCache, out FileParticipant? p))
+                {
+                    continue;
+                }
+                var freeAllocator = new PageAllocator(rbCache, dRbFree, rbCache.KnownExtentPages);
+                bool allFreed = true;
+                foreach (uint rbPg in rbPages)
+                {
+                    if (freeAllocator.Free(p.Overlay, rbPg, out string? freeFail) is not { } freeEdit)
+                    {
+                        return new ResolutionOutcome(null, MutationOpen.Publication, $"CommitTrans could not free pending rolled-back page {rbPg}: {freeFail}", resolved);
+                    }
+                    EditResult freeRes = p.Edit(freeEdit.Page, freeEdit.Delta);
+                    if (!freeRes.Succeeded)
+                    {
+                        return new ResolutionOutcome(null, MutationOpen.Publication, $"CommitTrans could not apply free on page {freeEdit.Page}: {freeRes.Failure} {freeRes.Detail}", resolved);
+                    }
+                    _sideEffectRoles[(rbCache, freeEdit.Page)] = PageRole.Map;
+                }
+                if (allFreed)
+                {
+                    _pendingRolledBackPages.Remove(rbCache);
+                }
+            }
+        }
         if (_pendingDdlRollbackRowCountDeltas.Count > 0 || _pendingDdlRollbackUniqueEntryCounts.Count > 0)
         {
             FormatDescriptor dCarry = FormatDescriptor.Jet4Family;
@@ -1922,6 +1965,34 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                     }
                     _pendingDdlRollbackRowCountDeltas.Remove(key);
                     _pendingDdlRollbackUniqueEntryCounts.Remove(key);
+                }
+            }
+        }
+        if (_deferredCloseEdits.Count > 0 && top.HasAnySchemaChanges && Publisher is not null)
+        {
+            foreach ((PageCache dCache, List<PageEdit> closeEdits) in _deferredCloseEdits.ToArray())
+            {
+                if (_splitDeferredCloseEdits.Contains(dCache)
+                    || !_participants.TryGetValue(dCache, out FileParticipant? p))
+                {
+                    continue;
+                }
+                for (int i = closeEdits.Count - 1; i >= 0; i--)
+                {
+                    PageEdit ce = closeEdits[i];
+                    if (ce.Role == PageRole.Catalog && ce.Delta is not WholePage and not DataPageReplaceRowDelta && p.Overlay.ChangedPages.Contains(ce.Page))
+                    {
+                        EditResult foldEdited = p.Edit(ce.Page, ce.Delta);
+                        if (!foldEdited.Succeeded)
+                        {
+                            return new ResolutionOutcome(null, MutationOpen.Publication, $"page {ce.Page} could not fold deferred close count edit into CommitTrans: {foldEdited.Failure} {foldEdited.Detail}", resolved);
+                        }
+                        closeEdits.RemoveAt(i);
+                    }
+                }
+                if (closeEdits.Count == 0)
+                {
+                    _deferredCloseEdits.Remove(dCache);
                 }
             }
         }
@@ -2945,6 +3016,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             return new ResolutionOutcome(null, MutationOpen.Publication, "rolling back a transactional DDL level that also consumed AutoNumbers is not recorded (4nfc)", top.Changes.Count);
         }
         List<(PageCache Cache, List<PageEdit> ReserveEdits, List<uint> ReservedPages, List<PageEdit> CatalogCountEdits, bool SplitClose)>? ddlRollbackPlans = null;
+        List<PageCache>? daoReservedRollbackCounterCaches = null;
         if (top.HasAnySchemaChanges && Publisher is not null && write is null)
         {
             FormatDescriptor dRb = FormatDescriptor.Jet4Family;
@@ -3050,6 +3122,10 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                     if (txnConsumedReserved.Count > 0 || uniqueCarry.Count > 0)
                     {
                         RecordReservedPageRollback(p.Cache, txnConsumedReserved, uniqueCarry);
+                        if (txnConsumedReserved.Count > 0 && !IsExclusive(p.Cache) && top.HasDaoCreatedTableFor(p.Cache) && HasCommitCounterHeader(p.Cache))
+                        {
+                            (daoReservedRollbackCounterCaches ??= []).Add(p.Cache);
+                        }
                     }
                 }
             }
@@ -3117,6 +3193,27 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 if (splitClose && countEdits.Count > 0 && reservedPages.Count > 0)
                 {
                     _splitDeferredCloseEdits.Add(rbCache);
+                }
+            }
+        }
+        if (daoReservedRollbackCounterCaches is { Count: > 0 })
+        {
+            foreach (PageCache counterCache in daoReservedRollbackCounterCaches)
+            {
+                (MutationOpen rbOpen, string? rbDetail) = PublishNonTransactional(
+                    counterCache,
+                    [],
+                    [],
+                    CommitMode.Immediate,
+                    MutationErrorSource.Workspace,
+                    out MutationError? rbError);
+                if (rbError is not null)
+                {
+                    return new ResolutionOutcome(rbError, ResolvedChanges: top.Changes.Count);
+                }
+                if (rbOpen != MutationOpen.None)
+                {
+                    return new ResolutionOutcome(null, rbOpen, rbDetail, top.Changes.Count);
                 }
             }
         }

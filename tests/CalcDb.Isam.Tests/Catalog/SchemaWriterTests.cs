@@ -2981,11 +2981,11 @@ public sealed partial class SchemaWriterTests
         Assert.Null(session.Workspace.Rollback().Error);
         Assert.Equal(beforeTx, session.File.Snapshot());
 
-        // 2. Unrecorded CREATE TABLE shapes while a session reserved extent is pending (DAO without Guid/props) refuse without writing
-        // (SQL/ADO CREATE TABLE including NOT NULL, BIGINT/DATETIME2, and ADO without DEFAULT are now recorded in r-q49/r-q58).
+        // 2. Unrecorded CREATE TABLE shapes while a session reserved extent is pending (DAO with draft indexes) refuse without writing
+        // (SQL/ADO CREATE TABLE including NOT NULL, BIGINT/DATETIME2, ADO without DEFAULT, and simple DAO without indexes/Required are now recorded in r-q49/r-q58/r-q61).
         foreach (CreateTableRequest badCreate in new CreateTableRequest[]
         {
-            new("BadDao", [Long("ID")], SchemaRoute.Dao),
+            new("BadDaoIdx", [Long("ID")], SchemaRoute.Dao, [new("PK", ["ID"], PrimaryKey: true)]),
         })
         {
             SchemaOutcome badOut = session.Writer().CreateTable(session.Workspace, badCreate, 3, 3);
@@ -3321,7 +3321,7 @@ public sealed partial class SchemaWriterTests
                     NativeValue.Null,
                     m is null ? NativeValue.Null : new(NativeKind.Text) { Text = m },
                 ];
-                CompiledChange ins = writer.CompileInsert(sem, row, null, session.Workspace.OverlayOf(session.Cache));
+                CompiledChange ins = writer.CompileInsert(sem, row, null, session.Workspace.OverlayOf(session.Cache), sessionReservedPages: session.Workspace.SessionReservedPages(session.Cache));
                 Assert.NotNull(ins.Change);
                 using StatementScope stmt = session.Workspace.BeginStatement();
                 AcceptOutcome acc = session.Workspace.Accept(new AcceptedRowChange(sem, RowChangeKind.Insert, null, [], [], null, ins));
