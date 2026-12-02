@@ -2,6 +2,9 @@ using CalcDb.Com.Com;
 using CalcDb.Expressions;
 using CalcDb.Format;
 using CalcDb.Foundation;
+using CalcDb.Isam;
+using CalcDb.Isam.Edit;
+using CalcDb.Values;
 using CalcDb.Values.Scalar;
 
 namespace CalcDb.Com.Dao;
@@ -200,15 +203,29 @@ internal static class FieldValidationRuleValidator
             return null;
         }
 
-        // Date() is intentionally omitted from FunctionInventory pending host-clock replay design, but DefaultValue metadata
-        // write admits "Date()" cleanly (evidence/r-cat-1b/field-defaultvalue-inputs-text call 46).
+        // Date(), Now(), and Time() are omitted from FunctionInventory pending host-clock replay design,
+        // but DefaultValue metadata write admits them on DateTime/Text/Memo fields
+        // (evidence/r-cat-1b/field-defaultvalue-inputs-text #46;
+        // evidence/r-q63-ready-gate/edit-publication-remaining-accdb-mdb c7b9842800.a1 calls 251..255).
         if (syntax.Root is { Kind: SyntaxKind.Call, Items.Count: 0 }
-            && string.Equals(syntax.Root.Text, "Date", StringComparison.OrdinalIgnoreCase))
+            && (string.Equals(syntax.Root.Text, "Date", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(syntax.Root.Text, "Now", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(syntax.Root.Text, "Time", StringComparison.OrdinalIgnoreCase))
+            && column.TypeCode is NativeTypes.DateTime or NativeTypes.Text or NativeTypes.Memo)
         {
             return null;
         }
 
-        using BoundExpression? bound = BoundExpression.Compile(source, EmptySchema.Instance, context, out ExpressionFailure? bindFailure);
+        // Evaluate using an isolated ExpressionContext copy so Rnd() default validation never mutates session RNG state.
+        var evalContext = new ExpressionContext(
+            context.Lcid,
+            context.Compare,
+            context.DatabaseOrder,
+            context.Use,
+            context.TextOrder,
+            context.Ansi92Like);
+
+        using BoundExpression? bound = BoundExpression.Compile(source, EmptySchema.Instance, evalContext, out ExpressionFailure? bindFailure);
         if (bound is null)
         {
             if (bindFailure is { IsNotModelled: true })
@@ -233,12 +250,84 @@ internal static class FieldValidationRuleValidator
             return Failure.NotImplemented($"Field.DefaultValue put that fails binding ({bindFailure?.Number}: {bindFailure?.Message}; not recorded)");
         }
 
-        return null;
+        if (!bound.Evaluate(EmptyRow.Instance))
+        {
+            ExpressionFailure? evalFail = bound.LastFailure;
+            if (evalFail is { IsNotModelled: true })
+            {
+                return Failure.NotModelled(evalFail.NotModelled ?? "NotModelled.DefaultValueEval", evalFail.Message);
+            }
+            // evidence/r-q63-ready-gate/edit-publication-remaining-accdb-mdb c7b9842800.a1 call 262 ("1/0"):
+            // VBA runtime division by zero fails DAO 11 (0x800A000B) from DAO.Field with no help file, HelpContext -1, no IErrorInfo.
+            if (evalFail is { Number: AceError.DivisionByZero })
+            {
+                return Failure.Dao(AceError.DivisionByZero, "DAO.Field", evalFail.Message);
+            }
+            if (evalFail is { Number: 13 })
+            {
+                return Failure.Dao(13, "DAO.Field", evalFail.Message);
+            }
+            return Failure.NotImplemented($"Field.DefaultValue put evaluation failure ({evalFail?.Number}: {evalFail?.Message}; not recorded)");
+        }
+
+        NativeVariant evaluated = bound.Value;
+        if (evaluated.Vt == (ushort)VarType.Null)
+        {
+            return null;
+        }
+
+        if (column.TypeCode is NativeTypes.Text or NativeTypes.Memo)
+        {
+            if (evaluated.Vt is (ushort)VarType.Bstr or (ushort)VarType.Bool)
+            {
+                return null;
+            }
+            unsafe
+            {
+                NativeVariant sourceVar = evaluated;
+                using OwnedVariant? converted = OwnedVariant.ChangeType(&sourceVar, VarType.Bstr, evalContext.Lcid, 0, out int hr);
+                if (converted is not null && hr == 0)
+                {
+                    return null;
+                }
+                if (hr == unchecked((int)0x80020005))
+                {
+                    return Failure.Dao(13, "DAO.Field", "Type mismatch");
+                }
+                return Failure.NotImplemented($"Field.DefaultValue put conversion to text failed (0x{hr:X8}; not recorded)");
+            }
+        }
+
+        ConversionResult conv = AssignmentConversion.Convert(in evaluated, column, evalContext.Lcid, allowDaoConversions: true);
+        if (conv.Succeeded)
+        {
+            return null;
+        }
+        // evidence/r-q63-ready-gate/edit-publication-remaining-accdb-mdb c7b9842800.a1 call 261 ("\"abc\"" on LONG):
+        // type conversion failure maps to VBA runtime error 13 (0x800A000D, "Type mismatch") from DAO.Field with no IErrorInfo.
+        if (conv.Error is { Number: MutationError.Conversion })
+        {
+            return Failure.Dao(13, "DAO.Field", "Type mismatch");
+        }
+        if (conv.Error is { } mutErr)
+        {
+            return Failure.NotImplemented($"Field.DefaultValue put conversion error {mutErr.Number} ({mutErr.Describe()}; not recorded)");
+        }
+        return Failure.NotImplemented($"Field.DefaultValue put conversion not recorded ({conv.Open})");
     }
 
     private sealed class EmptySchema : ExpressionSchema
     {
         public static readonly EmptySchema Instance = new();
+    }
+
+    private sealed class EmptyRow : IExpressionRow
+    {
+        public static readonly EmptyRow Instance = new();
+
+        public IRecordCursor? Source(int source) => null;
+
+        public NativeVariant Slot(int slot) => default;
     }
 
     /// <summary>
