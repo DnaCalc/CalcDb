@@ -1,0 +1,229 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q63-ready-gate/linked-tabledef-metadata-and-delete-accdb",
+  "bookRefs": [
+    "R-CAT-1",
+    "R-DAO-1",
+    "R-LINK-1",
+    "LINK-META",
+    "II-06",
+    "W-07"
+  ],
+  "description": "ACCDB linked TableDef lifecycle, metadata reflection, RefreshLink, and delete probe: creates q63-link-host.accdb with local LocT, attaches LK1 (CreateTableDef 4-arg), LK2 (2-step Connect/SourceTableName puts), and LK_ExplicitAttr (Attributes=dbAttachedTable=1073741824) against r-enc-link-src.accdb, tests bad-table (3011) and bad-file (3024) Append errors, reads full Field/Index metadata and FieldSize (3267), tests linked Fields.Append/Indexes.Append (3057) and local RefreshLink/Connect puts, tests RefreshLink onto r-enc-link-src2.accdb and missing SourceTableName (3011), deletes linked LK2 vs local LocT and missing (3265), accesses deleted held TableDef (3420), keeps full catalog/TDEF pages before and after every step and Close, and reopens read-only to verify.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "src",
+      "fileName": "r-enc-link-src.accdb",
+      "sha256": "e330c1b86c6cd50bfe15b1e93e15289b6edf463786508db9df099f8f8d9c8866",
+      "length": 200704,
+      "provenance": "r-enc-link.create-src.e2051a5d14.a1 qk1-e2051a5d1410d11115c1f38deeaec3cd9d29052a40b8686c358fcfdd6b07bc17 output:r-enc-link-src.accdb"
+    },
+    {
+      "role": "src2",
+      "fileName": "r-enc-link-src2.accdb",
+      "sha256": "22617e6d3fcb9adb6b73303b1b33aae01aaffa41fedf7e70bce9b444ff2c8ac0",
+      "length": 200704,
+      "provenance": "r-enc-link.create-src2.6c54142794.a1 qk1-6c5414279415b4257fbbc2169b3b6ab4407d9fd225d53edaa966724bcfa7ae41 output:r-enc-link-src2.accdb"
+    }
+  ],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "q63-link-host.accdb"},
+      {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"},
+      {"type": "i4", "value": 128}
+    ], "bind": "db0"},
+    {"op": "invoke", "target": "db0", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db0"},
+    {"op": "observeFiles", "label": "after-host-init", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg0", "file": "work:q63-link-host.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pg0"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q63-link-host.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db"},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE LocT (ID LONG CONSTRAINT PK_Loc PRIMARY KEY, Name TEXT(20))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO LocT VALUES (1, 'local')"}, {"type": "i4", "value": 128}]},
+    {"op": "observeFiles", "label": "after-local-table", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg1", "file": "work:q63-link-host.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg1", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pg1"},
+
+    {"op": "invoke", "target": "db", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "tds"},
+    {"op": "invoke", "target": "db", "member": "CreateTableDef", "kind": "method", "args": [
+      {"type": "bstr", "text": "LK1"},
+      {"type": "i4", "value": 0},
+      {"type": "bstr", "text": "SRC"},
+      {"type": "bstr", "text": ";DATABASE=inputs\\r-enc-link-src.accdb"}
+    ], "bind": "lk1"},
+    {"op": "invoke", "target": "lk1", "member": "Attributes", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "lk1", "member": "Connect", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "lk1", "member": "SourceTableName", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "tds", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "lk1"}]},
+    {"op": "observeFiles", "label": "after-append-lk1", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg2", "file": "work:q63-link-host.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg2", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pg2"},
+
+    {"op": "invoke", "target": "db", "member": "CreateTableDef", "kind": "method", "args": [{"type": "bstr", "text": "LK2"}], "bind": "lk2"},
+    {"op": "invoke", "target": "lk2", "member": "Connect", "kind": "propertyPut", "args": [{"type": "bstr", "text": ";DATABASE=inputs\\r-enc-link-src.accdb"}]},
+    {"op": "invoke", "target": "lk2", "member": "SourceTableName", "kind": "propertyPut", "args": [{"type": "bstr", "text": "SRC"}]},
+    {"op": "invoke", "target": "lk2", "member": "Attributes", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "tds", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "lk2"}]},
+    {"op": "observeFiles", "label": "after-append-lk2", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg3", "file": "work:q63-link-host.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg3", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pg3"},
+
+    {"op": "invoke", "target": "db", "member": "CreateTableDef", "kind": "method", "args": [
+      {"type": "bstr", "text": "LK_ExplicitAttr"},
+      {"type": "i4", "value": 1073741824},
+      {"type": "bstr", "text": "SRC"},
+      {"type": "bstr", "text": ";DATABASE=inputs\\r-enc-link-src.accdb"}
+    ], "bind": "lk3"},
+    {"op": "invoke", "target": "tds", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "lk3"}]},
+    {"op": "release", "target": "lk3"},
+    {"op": "observeFiles", "label": "after-append-lk3", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg4", "file": "work:q63-link-host.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg4", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pg4"},
+
+    {"op": "invoke", "target": "db", "member": "CreateTableDef", "kind": "method", "args": [
+      {"type": "bstr", "text": "LK_BadTbl"},
+      {"type": "i4", "value": 0},
+      {"type": "bstr", "text": "NoSuchTable"},
+      {"type": "bstr", "text": ";DATABASE=inputs\\r-enc-link-src.accdb"}
+    ], "bind": "lk_bt"},
+    {"op": "invoke", "target": "tds", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "lk_bt"}]},
+    {"op": "release", "target": "lk_bt"},
+
+    {"op": "invoke", "target": "db", "member": "CreateTableDef", "kind": "method", "args": [
+      {"type": "bstr", "text": "LK_BadDb"},
+      {"type": "i4", "value": 0},
+      {"type": "bstr", "text": "SRC"},
+      {"type": "bstr", "text": ";DATABASE=inputs\\missing-src.accdb"}
+    ], "bind": "lk_bd"},
+    {"op": "invoke", "target": "tds", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "lk_bd"}]},
+    {"op": "release", "target": "lk_bd"},
+
+    {"op": "invoke", "target": "lk1", "member": "Name", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "lk1", "member": "Attributes", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "lk1", "member": "Connect", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "lk1", "member": "SourceTableName", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "lk1", "member": "Updatable", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "lk1", "member": "RecordCount", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "lk1", "member": "ValidationRule", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "lk1", "member": "ValidationText", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "lk1", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "lk1f"},
+    {"op": "invoke", "target": "lk1f", "member": "Count", "kind": "propertyGet", "args": []},
+    {"op": "forEachItem", "target": "lk1f", "bind": "f", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Attributes", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "SourceTable", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "SourceField", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "FieldSize", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "invoke", "target": "lk1", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "Extra"}, {"type": "i4", "value": 4}], "bind": "f_ext"},
+    {"op": "invoke", "target": "lk1f", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "f_ext"}]},
+    {"op": "release", "target": "f_ext"},
+    {"op": "release", "target": "lk1f"},
+    {"op": "invoke", "target": "lk1", "member": "Indexes", "kind": "propertyGet", "args": [], "bind": "lk1ix"},
+    {"op": "invoke", "target": "lk1ix", "member": "Count", "kind": "propertyGet", "args": []},
+    {"op": "forEachItem", "target": "lk1ix", "bind": "ix", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "ix", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Primary", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Unique", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Required", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "ixf"},
+      {"op": "invoke", "target": "ixf", "member": "Count", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "ixf"}
+    ]},
+    {"op": "invoke", "target": "lk1", "member": "CreateIndex", "kind": "method", "args": [{"type": "bstr", "text": "IX_Bad"}], "bind": "ix_bad"},
+    {"op": "invoke", "target": "ix_bad", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "V"}], "bind": "ix_bad_f"},
+    {"op": "invoke", "target": "ix_bad", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "ix_bad_fc"},
+    {"op": "invoke", "target": "ix_bad_fc", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "ix_bad_f"}]},
+    {"op": "invoke", "target": "lk1ix", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "ix_bad"}]},
+    {"op": "release", "target": "ix_bad_fc"}, {"op": "release", "target": "ix_bad_f"}, {"op": "release", "target": "ix_bad"},
+    {"op": "release", "target": "lk1ix"},
+
+    {"op": "invoke", "target": "tds", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "LocT"}], "bind": "loc"},
+    {"op": "invoke", "target": "loc", "member": "Connect", "kind": "propertyPut", "args": [{"type": "bstr", "text": ";DATABASE=inputs\\r-enc-link-src.accdb"}]},
+    {"op": "invoke", "target": "loc", "member": "SourceTableName", "kind": "propertyPut", "args": [{"type": "bstr", "text": "SRC"}]},
+    {"op": "invoke", "target": "loc", "member": "RefreshLink", "kind": "method", "args": []},
+    {"op": "release", "target": "loc"},
+
+    {"op": "invoke", "target": "lk1", "member": "Connect", "kind": "propertyPut", "args": [{"type": "bstr", "text": ";DATABASE=inputs\\r-enc-link-src2.accdb"}]},
+    {"op": "invoke", "target": "lk1", "member": "RefreshLink", "kind": "method", "args": []},
+    {"op": "observeFiles", "label": "after-refresh-lk1", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg5", "file": "work:q63-link-host.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg5", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pg5"},
+    {"op": "invoke", "target": "lk1", "member": "Connect", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "lk1", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "lk1f2"},
+    {"op": "invoke", "target": "lk1f2", "member": "Count", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "lk1f2"},
+    {"op": "release", "target": "lk1"},
+
+    {"op": "invoke", "target": "lk2", "member": "SourceTableName", "kind": "propertyPut", "args": [{"type": "bstr", "text": "NoSuchSource"}]},
+    {"op": "invoke", "target": "lk2", "member": "RefreshLink", "kind": "method", "args": []},
+    {"op": "invoke", "target": "lk2", "member": "SourceTableName", "kind": "propertyGet", "args": []},
+
+    {"op": "invoke", "target": "tds", "member": "Delete", "kind": "method", "args": [{"type": "bstr", "text": "LK2"}]},
+    {"op": "observeFiles", "label": "after-delete-lk2", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg6", "file": "work:q63-link-host.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg6", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pg6"},
+    {"op": "invoke", "target": "lk2", "member": "Name", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "lk2", "member": "Connect", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "lk2"},
+
+    {"op": "invoke", "target": "tds", "member": "Delete", "kind": "method", "args": [{"type": "bstr", "text": "LocT"}]},
+    {"op": "observeFiles", "label": "after-delete-loct", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg7", "file": "work:q63-link-host.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg7", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pg7"},
+
+    {"op": "invoke", "target": "tds", "member": "Delete", "kind": "method", "args": [{"type": "bstr", "text": "NoSuchTable"}]},
+    {"op": "release", "target": "tds"},
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db"},
+    {"op": "observeFiles", "label": "after-close", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg8", "file": "work:q63-link-host.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg8", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pg8"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q63-link-host.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "dbro"},
+    {"op": "invoke", "target": "dbro", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "tdr"},
+    {"op": "invoke", "target": "tdr", "member": "Count", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "tdr", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "LK1"}], "bind": "rlk1"},
+    {"op": "invoke", "target": "rlk1", "member": "Connect", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rlk1", "member": "SourceTableName", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rlk1", "member": "Attributes", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "rlk1"}, {"op": "release", "target": "tdr"},
+    {"op": "invoke", "target": "dbro", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, V FROM LK1 ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "rs_lk"},
+    {"op": "loopUntil", "target": "rs_lk", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rs_lk", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "forEachItem", "target": "fl", "bind": "f", "maxItems": 2, "body": [{"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}]},
+      {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_lk", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_lk", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_lk"},
+    {"op": "invoke", "target": "dbro", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "dbro"},
+
+    {"op": "release", "target": "eng"},
+    {"op": "observeFiles", "label": "after-all", "keep": true, "pageSize": 4096}
+  ]
+}
