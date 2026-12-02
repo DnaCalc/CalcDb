@@ -541,15 +541,25 @@ public sealed unsafe class Wave41CalcColsAndDdlErrorsComTests : IDisposable
         Ok(Put(fb, "Required", true));
         Ok(Put(fb, "Name", "B2"));
 
-        // Call 45-58: BeginTrans -> draft TableDefs.Append(Sb) after prior published global-map activity awaits SchemaWriter (Track B);
-        // in a clean transaction session, draft TableDefs.Append(Sb) -> Rollback and TableDefs.Append(Sc) -> CommitTrans succeed.
+        // Call 45-87: BeginTrans -> draft TableDefs.Append(Sb) -> Rollback (0 extra bytes) and TableDefs.Append(Sc) -> CommitTrans
+        // (evidence/r-q61-ready-gate/dao-draft-setters-after-attach-txn-accdb 0ce50534c5.a1).
         Ok(Method(ws, "BeginTrans"));
         DispatchObject sb = Recover<DispatchObject>(Ok(Method(db, "CreateTableDef", "Sb")));
         DispatchObject sbf = Recover<DispatchObject>(Ok(Get(sb, "Fields")));
         Ok(Method(sbf, "Append", Recover<DispatchObject>(Ok(Method(sb, "CreateField", "F1", 4)))));
-        Failure sbAfterGrowth = Fail(Method(tds, "Append", sb));
-        Assert.Contains("prior published global-map activity", sbAfterGrowth.Description);
+        Ok(Method(tds, "Append", sb));
         Ok(Method(ws, "Rollback"));
+        Ok(Method(tds, "Refresh"));
+        AssertDaoError(Get(tds, "Item", "Sb"), 3265, "DAO.TableDefs", expectedIErrorInfo: false);
+
+        Ok(Method(ws, "BeginTrans"));
+        DispatchObject sc = Recover<DispatchObject>(Ok(Method(db, "CreateTableDef", "Sc")));
+        DispatchObject scf = Recover<DispatchObject>(Ok(Get(sc, "Fields")));
+        Ok(Method(scf, "Append", Recover<DispatchObject>(Ok(Method(sc, "CreateField", "F1", 4)))));
+        Ok(Method(tds, "Append", sc));
+        Ok(Method(ws, "CommitTrans"));
+        Ok(Method(tds, "Refresh"));
+        _ = Item(tds, "Sc");
 
         // Call 66-76: BeginTrans -> sa.CreateField("Cx", 4) -> saf.Append(cx) -> Rollback -> saf.Refresh.
         Ok(Method(ws, "BeginTrans"));
@@ -592,7 +602,7 @@ public sealed unsafe class Wave41CalcColsAndDdlErrorsComTests : IDisposable
         AssertDaoError(Put(fb, "Type", 4), 3420, "DAO.Field", expectedIErrorInfo: false);
         AssertDaoError(Put(fb, "Attributes", 16), 3420, "DAO.Field", expectedIErrorInfo: false);
 
-        // Reopen read-only: verify persisted Sa2/B2 (Size=10, Required=True) and rolled-back Sb/Cx.
+        // Reopen read-only: verify persisted Sa2/B2 (Size=10, Required=True), committed Sc, and rolled-back Sb/Cx.
         DatabaseObject dbr = OpenDaoPath(path, readOnly: true);
         DispatchObject tdsr = Recover<DispatchObject>(Ok(Get(dbr, "TableDefs")));
         DispatchObject sar = Item(tdsr, "Sa2");
@@ -600,10 +610,11 @@ public sealed unsafe class Wave41CalcColsAndDdlErrorsComTests : IDisposable
         Assert.Equal("B2", TextValue(Ok(Get(fbr, "Name"))));
         Assert.Equal(10, Int32Value(Ok(Get(fbr, "Size"))));
         Assert.True(BoolValue(Ok(Get(fbr, "Required"))));
+        _ = Item(tdsr, "Sc");
         AssertDaoError(Get(tdsr, "Item", "Sb"), 3265, "DAO.TableDefs", expectedIErrorInfo: false);
         Ok(Method(dbr, "Close"));
 
-        // Call 174: attached linked TableDef.Fields.Append fails 3057 (DAO.Fields, no IErrorInfo).
+        // Call 174 + 178: attached linked TableDef.Fields.Append fails 3057; attached linked TableDef.Name put renames cleanly (0ce50534c5.a1).
         string linkedPath = CopyFixture(LinkedAccdb, ".accdb");
         DatabaseObject dbLnk = OpenDaoPath(linkedPath, readOnly: false);
         string linkedTableName = dbLnk.Catalog.Entries.First(e => e.Type == 6).Name;
@@ -618,7 +629,15 @@ public sealed unsafe class Wave41CalcColsAndDdlErrorsComTests : IDisposable
         Assert.Equal(FailureKind.NotModelled, Fail(Get(tdLinked, "Connect")).Kind);
         Assert.Equal(FailureKind.NotImplemented, Fail(Get(linkedFields, "Count")).Kind);
         Assert.Equal(FailureKind.NotModelled, Fail(Method(tdsLnk, "Delete", linkedTableName)).Kind);
+        Ok(Put(tdLinked, "Name", "LnkRenamed"));
+        Assert.Equal("LnkRenamed", TextValue(Ok(Get(tdLinked, "Name"))));
         Ok(Method(dbLnk, "Close"));
+
+        DatabaseObject dbLnkRo = OpenDaoPath(linkedPath, readOnly: true);
+        DispatchObject tdsLnkRo = Recover<DispatchObject>(Ok(Get(dbLnkRo, "TableDefs")));
+        _ = Item(tdsLnkRo, "LnkRenamed");
+        AssertDaoError(Get(tdsLnkRo, "Item", linkedTableName), 3265, "DAO.TableDefs", expectedIErrorInfo: false);
+        Ok(Method(dbLnkRo, "Close"));
     }
 
     private DBEngineObject OpenEngine()
@@ -817,5 +836,222 @@ public sealed unsafe class Wave41CalcColsAndDdlErrorsComTests : IDisposable
         Assert.Equal(number, result.Failure.Number);
         Assert.Equal(expectedSource, result.Failure.Source);
         Assert.Equal(expectedIErrorInfo, result.Failure.PublishesErrorInfo);
+    }
+
+    [Fact]
+    public void R_q61_exclusive_calculated_3859_and_runtime_eval_errors_match_2cc45b2b5b()
+    {
+        // evidence/r-q61-ready-gate/calc-excl-and-eval-errors-accdb (2cc45b2b5b.a1 calls 19, 93, 183..297):
+        DBEngineObject eng = OpenEngine();
+
+        // 1. Exclusive CreateDatabase(..., 128) calculated badIdx == 0 -> 3859 rollback (42p -> 44p = 180224B).
+        string bad0Path = Path.Combine(Path.GetTempPath(), $"calcdb-q61-bad0-{Guid.NewGuid():N}.accdb");
+        _files.Add(bad0Path);
+        DatabaseObject dbBad0 = Recover<DatabaseObject>(Ok(Method(eng, "CreateDatabase", bad0Path, ";LANGID=0x0409;CP=1252;COUNTRY=0", 128)));
+        _databases.Add(dbBad0);
+        DispatchObject td0 = Recover<DispatchObject>(Ok(Method(dbBad0, "CreateTableDef", "CDbad0")));
+        DispatchObject flds0 = Recover<DispatchObject>(Ok(Get(td0, "Fields")));
+        DispatchObject fc0 = Recover<DispatchObject>(Ok(Method(td0, "CreateField", "C", 10, 255)));
+        Ok(Put(fc0, "Expression", "CStr(1)"));
+        Ok(Method(flds0, "Append", fc0));
+        Ok(Method(flds0, "Append", Recover<DispatchObject>(Ok(Method(td0, "CreateField", "A", 4)))));
+        CallResult bad0Fail = Method(Recover<DispatchObject>(Ok(Get(dbBad0, "TableDefs"))), "Append", td0);
+        AssertDaoError(bad0Fail, 3859, "DAO.TableDef", expectedIErrorInfo: false);
+        Assert.Null(bad0Fail.Failure!.HelpFile);
+        Assert.Equal(-1, bad0Fail.Failure.HelpContext);
+        Ok(Method(dbBad0, "Close"));
+        Assert.Equal(180224L, new FileInfo(bad0Path).Length);
+
+        // 2. Exclusive OpenDatabase(..., true, false) calculated badIdx == 1 -> 3859 rollback.
+        string bad1Path = Path.Combine(Path.GetTempPath(), $"calcdb-q61-bad1-{Guid.NewGuid():N}.accdb");
+        _files.Add(bad1Path);
+        DatabaseObject dbBad1Setup = Recover<DatabaseObject>(Ok(Method(eng, "CreateDatabase", bad1Path, ";LANGID=0x0409;CP=1252;COUNTRY=0", 128)));
+        Ok(Method(dbBad1Setup, "Close"));
+        DatabaseObject dbBad1 = Recover<DatabaseObject>(Ok(Method(eng, "OpenDatabase", bad1Path, true, false)));
+        _databases.Add(dbBad1);
+        DispatchObject td1 = Recover<DispatchObject>(Ok(Method(dbBad1, "CreateTableDef", "CDbad1")));
+        DispatchObject flds1 = Recover<DispatchObject>(Ok(Get(td1, "Fields")));
+        Ok(Method(flds1, "Append", Recover<DispatchObject>(Ok(Method(td1, "CreateField", "A", 4)))));
+        DispatchObject fc1 = Recover<DispatchObject>(Ok(Method(td1, "CreateField", "C", 10, 255)));
+        Ok(Put(fc1, "Expression", "CStr(1)"));
+        Ok(Method(flds1, "Append", fc1));
+        CallResult bad1Fail = Method(Recover<DispatchObject>(Ok(Get(dbBad1, "TableDefs"))), "Append", td1);
+        AssertDaoError(bad1Fail, 3859, "DAO.TableDef", expectedIErrorInfo: false);
+        Ok(Method(dbBad1, "Close"));
+
+        // 3. calc-eval: INSERT overflow (6), type mismatch (13), div0 (11) with 128 & 0, and SELECT/table Field.Value readback.
+        string evalPath = Path.Combine(Path.GetTempPath(), $"calcdb-q61-eval-{Guid.NewGuid():N}.accdb");
+        _files.Add(evalPath);
+        DatabaseObject dbEvSetup = Recover<DatabaseObject>(Ok(Method(eng, "CreateDatabase", evalPath, ";LANGID=0x0409;CP=1252;COUNTRY=0", 128)));
+        DispatchObject evTds = Recover<DispatchObject>(Ok(Get(dbEvSetup, "TableDefs")));
+        DispatchObject ctsimp = Recover<DispatchObject>(Ok(Method(dbEvSetup, "CreateTableDef", "CTSimp")));
+        DispatchObject tsf = Recover<DispatchObject>(Ok(Get(ctsimp, "Fields")));
+        Ok(Method(tsf, "Append", Recover<DispatchObject>(Ok(Method(ctsimp, "CreateField", "ID", 4)))));
+        Ok(Method(tsf, "Append", Recover<DispatchObject>(Ok(Method(ctsimp, "CreateField", "A", 4)))));
+        DispatchObject fsc = Recover<DispatchObject>(Ok(Method(ctsimp, "CreateField", "COvf", 4)));
+        Ok(Put(fsc, "Expression", "[A] * 1000000"));
+        Ok(Method(tsf, "Append", fsc));
+        Ok(Method(evTds, "Append", ctsimp));
+
+        DispatchObject ctmix = Recover<DispatchObject>(Ok(Method(dbEvSetup, "CreateTableDef", "CTMix")));
+        DispatchObject tmf = Recover<DispatchObject>(Ok(Get(ctmix, "Fields")));
+        Ok(Method(tmf, "Append", Recover<DispatchObject>(Ok(Method(ctmix, "CreateField", "ID", 4)))));
+        Ok(Method(tmf, "Append", Recover<DispatchObject>(Ok(Method(ctmix, "CreateField", "A", 4)))));
+        Ok(Method(tmf, "Append", Recover<DispatchObject>(Ok(Method(ctmix, "CreateField", "B", 10, 20)))));
+        DispatchObject fmtm = Recover<DispatchObject>(Ok(Method(ctmix, "CreateField", "CTm", 4)));
+        Ok(Put(fmtm, "Expression", "[B] * 2"));
+        Ok(Method(tmf, "Append", fmtm));
+        DispatchObject fmdiv = Recover<DispatchObject>(Ok(Method(ctmix, "CreateField", "CDiv", 7)));
+        Ok(Put(fmdiv, "Expression", "[A] / [B]"));
+        Ok(Method(tmf, "Append", fmdiv));
+        Ok(Method(evTds, "Append", ctmix));
+        Ok(Method(dbEvSetup, "Close"));
+
+        DatabaseObject dbEv = OpenDaoPath(evalPath, readOnly: false);
+        Ok(Method(dbEv, "Execute", "INSERT INTO CTSimp (ID, A) VALUES (1, 5)", 128));
+        Ok(Method(dbEv, "Execute", "INSERT INTO CTSimp (ID, A) VALUES (2, 3000000)", 128));
+        Ok(Method(dbEv, "Execute", "INSERT INTO CTSimp (ID, A) VALUES (3, 3000000)", 0));
+        Ok(Method(dbEv, "Execute", "INSERT INTO CTMix (ID, A, B) VALUES (1, 6, '3')", 128));
+        Ok(Method(dbEv, "Execute", "INSERT INTO CTMix (ID, A, B) VALUES (2, 6, 'abc')", 128));
+        Ok(Method(dbEv, "Execute", "INSERT INTO CTMix (ID, A, B) VALUES (3, 6, '0')", 128));
+        Ok(Method(dbEv, "Execute", "INSERT INTO CTMix (ID, A, B) VALUES (4, 6, 'abc')", 0));
+        Ok(Method(dbEv, "Close"));
+
+        DatabaseObject dbRo = OpenDaoPath(evalPath, readOnly: true);
+        DispatchObject rss = Recover<DispatchObject>(Ok(Method(dbRo, "OpenRecordset", "SELECT ID, A, COvf FROM CTSimp ORDER BY ID", 4)));
+        Assert.Equal(5000000, Int32Value(Ok(Get(FieldObj(rss, "COvf"), "Value"))));
+        Ok(Method(rss, "MoveNext"));
+        CallResult ovfRead = Get(FieldObj(rss, "COvf"), "Value");
+        AssertDaoError(ovfRead, 6, "DAO.Field", expectedIErrorInfo: true);
+        Assert.Equal("Overflow", ovfRead.Failure!.Description);
+        Assert.Null(ovfRead.Failure.HelpFile);
+        Assert.Equal(-1, ovfRead.Failure.HelpContext);
+        Ok(Method(rss, "Close"));
+
+        DispatchObject rsm = Recover<DispatchObject>(Ok(Method(dbRo, "OpenRecordset", "SELECT ID, A, B, CTm, CDiv FROM CTMix ORDER BY ID", 4)));
+        Assert.Equal(6, Int32Value(Ok(Get(FieldObj(rsm, "CTm"), "Value"))));
+        Ok(Method(rsm, "MoveNext"));
+        CallResult tmRead = Get(FieldObj(rsm, "CTm"), "Value");
+        AssertDaoError(tmRead, 13, "DAO.Field", expectedIErrorInfo: true);
+        Assert.Equal("Type mismatch", tmRead.Failure!.Description);
+        Assert.Null(tmRead.Failure.HelpFile);
+        Assert.Equal(-1, tmRead.Failure.HelpContext);
+        CallResult tmDivRead = Get(FieldObj(rsm, "CDiv"), "Value");
+        AssertDaoError(tmDivRead, 13, "DAO.Field", expectedIErrorInfo: true);
+        Ok(Method(rsm, "MoveNext"));
+        Assert.Equal(0, Int32Value(Ok(Get(FieldObj(rsm, "CTm"), "Value"))));
+        CallResult div0Read = Get(FieldObj(rsm, "CDiv"), "Value");
+        AssertDaoError(div0Read, 11, "DAO.Field", expectedIErrorInfo: true);
+        Assert.Equal("Division by zero", div0Read.Failure!.Description);
+        Assert.Null(div0Read.Failure.HelpFile);
+        Assert.Equal(-1, div0Read.Failure.HelpContext);
+        Ok(Method(rsm, "Close"));
+
+        // Direct table cursor Field.Value also surfaces stored runtime evaluation errors.
+        DispatchObject tblRs = Recover<DispatchObject>(Ok(Method(dbRo, "OpenRecordset", "CTMix")));
+        Ok(Method(tblRs, "MoveNext"));
+        CallResult tblTm = Get(FieldObj(tblRs, "CTm"), "Value");
+        AssertDaoError(tblTm, 13, "DAO.Field", expectedIErrorInfo: true);
+        Assert.Equal("Type mismatch", tblTm.Failure!.Description);
+        Ok(Method(tblRs, "Close"));
+        Ok(Method(dbRo, "Close"));
+    }
+
+    [Fact]
+    public void R_q61_exclusive_guid_autoincr_3001_and_ddl_null_indexes_match_d4ec3b6579()
+    {
+        // evidence/r-q61-ready-gate/excl-guid-autoincr-3001-and-ddl-null-indexes-accdb (d4ec3b6579.a1):
+        DBEngineObject eng = OpenEngine();
+        string path = Path.Combine(Path.GetTempPath(), $"calcdb-q61-excl-{Guid.NewGuid():N}.accdb");
+        _files.Add(path);
+        DatabaseObject db = Recover<DatabaseObject>(Ok(Method(eng, "CreateDatabase", path, ";LANGID=0x0409;CP=1252;COUNTRY=0", 128)));
+        _databases.Add(db);
+
+        DispatchObject tds = Recover<DispatchObject>(Ok(Get(db, "TableDefs")));
+        DispatchObject td = Recover<DispatchObject>(Ok(Method(db, "CreateTableDef", "GAuto")));
+        DispatchObject flds = Recover<DispatchObject>(Ok(Get(td, "Fields")));
+        Ok(Method(flds, "Append", Recover<DispatchObject>(Ok(Method(td, "CreateField", "ID", 4)))));
+        DispatchObject fGuid = Recover<DispatchObject>(Ok(Method(td, "CreateField", "G", 15)));
+        Ok(Put(fGuid, "Attributes", 16));
+        Ok(Method(flds, "Append", fGuid));
+        CallResult guidFail = Method(tds, "Append", td);
+        AssertDaoError(guidFail, 3001, "DAO.TableDef", expectedIErrorInfo: false);
+        Assert.Equal(DaoErrors.InvalidArgument, guidFail.Failure!.Description);
+
+        // DDL UNIQUE index over multiple NULLs + '' succeeds; second '' fails 3022; DISALLOW NULL over NULL fails 3058.
+        Ok(Method(db, "Execute", "CREATE TABLE TU (ID LONG, K TEXT(20))", 128));
+        Ok(Method(db, "Execute", "INSERT INTO TU VALUES (1, NULL)", 128));
+        Ok(Method(db, "Execute", "INSERT INTO TU VALUES (2, NULL)", 128));
+        Ok(Method(db, "Execute", "INSERT INTO TU VALUES (3, '')", 128));
+        Ok(Method(db, "Execute", "INSERT INTO TU VALUES (4, 'a')", 128));
+        Ok(Method(db, "Execute", "CREATE UNIQUE INDEX UX1 ON TU (K)", 128));
+
+        CallResult dupInsert = Method(db, "Execute", "INSERT INTO TU VALUES (5, '')", 128);
+        AssertDaoError(dupInsert, 3022, "DAO.Database", expectedIErrorInfo: false);
+
+        CallResult disFail = Method(db, "Execute", "CREATE INDEX IX_Dis ON TU (K) WITH DISALLOW NULL", 128);
+        AssertDaoError(disFail, 3058, "DAO.Database", expectedIErrorInfo: false);
+
+        Ok(Method(db, "Execute", "CREATE TABLE TU2 (ID LONG, K TEXT(20))", 128));
+        Ok(Method(db, "Execute", "INSERT INTO TU2 VALUES (1, '')", 128));
+        Ok(Method(db, "Execute", "INSERT INTO TU2 VALUES (2, '')", 128));
+        CallResult uxDup = Method(db, "Execute", "CREATE UNIQUE INDEX UX_Dup ON TU2 (K)", 128);
+        AssertDaoError(uxDup, 3022, "DAO.Database", expectedIErrorInfo: false);
+
+        Ok(Method(db, "Close"));
+        Assert.True(new FileInfo(path).Length > 172032L);
+    }
+
+    [Fact]
+    public void R_q61_properties_append_mixed_ddl_dml_and_ado_schema_sort_order()
+    {
+        // 1. evidence/r-q61-ready-gate/edit-publication-and-ado-txn-edges-accdb (478e34a475.a1):
+        // Database.Properties.Append, TableDef.Properties.Append, and mixed DDL+DML page flushing.
+        string path = CopyFixture(Cat1EmptyAccdb, ".accdb");
+        DatabaseObject db = OpenDaoPath(path, readOnly: false);
+        Ok(Method(db, "Execute", "CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY, V TEXT(20))", 128));
+
+        DispatchObject dbProps = Recover<DispatchObject>(Ok(Get(db, "Properties")));
+        DispatchObject pDb = Recover<DispatchObject>(Ok(Method(db, "CreateProperty", "CalcDbProbe", 10, "value of a user property")));
+        Ok(Method(dbProps, "Append", pDb));
+
+        DispatchObject tds = Recover<DispatchObject>(Ok(Get(db, "TableDefs")));
+        DispatchObject tdT = Item(tds, "T");
+        DispatchObject tdProps = Recover<DispatchObject>(Ok(Get(tdT, "Properties")));
+        DispatchObject pTd = Recover<DispatchObject>(Ok(Method(tdT, "CreateProperty", "Description", 10, "table description")));
+        Ok(Method(tdProps, "Append", pTd));
+
+        Ok(Method(db, "Execute", "CREATE TABLE MixedT (ID LONG CONSTRAINT PK_M PRIMARY KEY, S TEXT(20))", 128));
+        Ok(Method(db, "Execute", "INSERT INTO MixedT VALUES (1, 'row1')", 128));
+        Ok(Method(db, "Close"));
+
+        DatabaseObject dbRo = OpenDaoPath(path, readOnly: true);
+        Assert.Equal("value of a user property", TextValue(Ok(Get(Item(Recover<DispatchObject>(Ok(Get(dbRo, "Properties"))), "CalcDbProbe"), "Value"))));
+        DispatchObject tdTRo = Item(Recover<DispatchObject>(Ok(Get(dbRo, "TableDefs"))), "T");
+        Assert.Equal("table description", TextValue(Ok(Get(Item(Recover<DispatchObject>(Ok(Get(tdTRo, "Properties"))), "Description"), "Value"))));
+        DispatchObject rsMixed = Recover<DispatchObject>(Ok(Method(dbRo, "OpenRecordset", "SELECT S FROM MixedT WHERE ID = 1", 4)));
+        Assert.Equal("row1", TextValue(Ok(Get(FieldObj(rsMixed, "S"), "Value"))));
+        Ok(Method(rsMixed, "Close"));
+        Ok(Method(dbRo, "Close"));
+
+        // 2. Track A handoff: ComSqlDatabase.SchemaSortOrder exposes Header.SortOrder on ADODB.Connection DDL
+        //    (1033/1 General v1 vs 1033/0 General v0 differs on P7V1 ä/á and P9V1 d/đ; 3380 on Fé/Fe\u0301).
+        string v1Path = CopyFixture(Cat1EmptyAccdb, ".accdb");
+        byte[] v1Bytes = File.ReadAllBytes(v1Path);
+        v1Bytes[CalcDb.Format.FormatDescriptor.Jet4Family.Header.SortVersion.Offset] ^= 1;
+        File.WriteAllBytes(v1Path, v1Bytes);
+
+        var adoBinding = new HostBinding(unchecked((uint)(0xAD04_1000 + Interlocked.Increment(ref s_nextIdentity))), Standalone: true, 0, 0, 0, 0, 0);
+        nint connPtr;
+        Assert.Equal(HResults.S_OK, CalcDb.Com.Ado.ConnectionObject.Create(adoBinding, 0, ComIids.IDispatch, &connPtr));
+        _held.Add(connPtr);
+        var conn = ComObject.Recover<CalcDb.Com.Ado.ConnectionObject>(connPtr);
+        Ok(Method(conn, "Open", $"Provider=Microsoft.ACE.OLEDB.12.0;Data Source={v1Path};", "", "", -1));
+        Ok(Method(conn, "Execute", "CREATE TABLE P7V1 ([\u00E4] LONG, [\u00E1] TEXT(10))", null, 129));
+        Ok(Method(conn, "Execute", "CREATE TABLE P9V1 (d LONG, [\u0111] TEXT(10))", null, 129));
+        CallResult v1Dup = Method(conn, "Execute", "CREATE TABLE P6V1 ([F\u00E9] LONG, [Fe\u0301] TEXT(10))", null, 129);
+        Assert.NotNull(v1Dup.Failure);
+        Assert.Contains("already exists in table 'P6V1'", v1Dup.Failure!.Description);
+        Ok(Method(conn, "Close"));
     }
 }

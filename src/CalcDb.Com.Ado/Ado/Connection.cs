@@ -338,6 +338,8 @@ internal sealed class AdoOpenSession : ISqlSessionHost
 
     public DatabaseHeader Header => _shared.Core.Header;
 
+    public TextSortOrder SortOrder => Header.SortOrder;
+
     public CatalogSnapshot Catalog => _shared.Core.Catalog;
 
     public ulong PageCount => _shared.Core.PageCount;

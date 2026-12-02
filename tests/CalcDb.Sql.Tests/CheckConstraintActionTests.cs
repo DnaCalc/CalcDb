@@ -72,6 +72,9 @@ public sealed class CheckConstraintActionTests
             Assert.True(ActionExecutor.Execute("CREATE TABLE Src (ID LONG CONSTRAINT PKS PRIMARY KEY, V LONG)", db, options: 128).Succeeded);
             Assert.True(ActionExecutor.Execute("INSERT INTO Src (ID, V) VALUES (1, 10)", db, options: 128).Succeeded);
             Assert.True(ActionExecutor.Execute("INSERT INTO Src (ID, V) VALUES (2, -1)", db, options: 128).Succeeded);
+            // Close the setup session (matching r-q31-sql-check-2/multi-ins-dao-fail's cn0.Close()) so CREATE TABLE T's
+            // active 32-page session extent is released before the multi-row INSERT ... SELECT rollback runs.
+            Assert.Equal(MutationOpen.None, db.Workspace.PublishCloseCommit(db.Cache).Open);
 
             TableDefinition tDef = db.Table("T")!;
             uint page0Before = ReadPage0CommitCounter(db);
@@ -172,6 +175,9 @@ public sealed class CheckConstraintActionTests
             Assert.True(ActionExecutor.Execute("CREATE TABLE Src (ID LONG, V LONG)", db, options: 128).Succeeded);
             Assert.True(ActionExecutor.Execute("INSERT INTO Src (ID, V) VALUES (1, 10)", db, options: 128).Succeeded);
             Assert.True(ActionExecutor.Execute("INSERT INTO Src (ID, V) VALUES (2, -1)", db, options: 128).Succeeded);
+            // Close the setup session (matching r-q31-sql-check-2/multi-ins-dao-fail's cn0.Close()) so CREATE TABLE T's
+            // active 32-page session extent is released before the multi-row INSERT ... SELECT rollback runs.
+            Assert.Equal(MutationOpen.None, db.Workspace.PublishCloseCommit(db.Cache).Open);
 
             TableDefinition tDef = db.Table("T")!;
             byte[] beforeRefused = db.Image.Snapshot();

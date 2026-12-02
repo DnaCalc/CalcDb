@@ -1091,7 +1091,6 @@ public sealed partial class SchemaWriterTests
             ("d", "\u0111"),
             ("a", "a\u0218"),
             ("a", "\uD83D\uDE00"),
-            ("\u0192", "\u0191"),
             ("\u00B5", "\u039C"),
         ];
         foreach ((string first, string second) in undecidedPairs)
@@ -1106,37 +1105,37 @@ public sealed partial class SchemaWriterTests
                 Assert.False(string.IsNullOrEmpty(refused.Value.NotWritten));
             }
         }
-        // Only General 1033/0 is admitted; General 1033/1 and non-General sort orders refuse non-identical pairs.
+        // b3dde04c73.a1 #17, #137: ƒ / Ƒ is admitted under General (1033/0 and 1033/1).
+        Assert.Equal(FieldNameClash.None, SchemaWriter.FieldNameClashOf(["\u0192"], "\u0191", general, out _));
+        Assert.Null(w.Check(new("P8", [Long("\u0192"), Long("\u0191")], SchemaRoute.Sql)));
+
+        // General 1033/1 is admitted (b3dde04c73.a1 #10-22); unrecorded non-General sort orders refuse non-identical pairs.
         TextSortOrder generalV1 = new(TextSortOrder.GeneralIdentifier, 0, 1);
         Assert.Equal(FieldNameClash.Duplicate, SchemaWriter.FieldNameClashOf(["a"], "a", generalV1, out _));
-        Assert.Equal(FieldNameClash.Undecided, SchemaWriter.FieldNameClashOf(["a"], "b", generalV1, out string? v1Why));
-        Assert.Contains("1033/0", v1Why);
+        Assert.Equal(FieldNameClash.None, SchemaWriter.FieldNameClashOf(["a"], "b", generalV1, out _));
         TextSortOrder french = new(1036, 0, 0);
         Assert.Equal(FieldNameClash.Duplicate, SchemaWriter.FieldNameClashOf(["a"], "a", french, out _));
         Assert.Equal(FieldNameClash.Undecided, SchemaWriter.FieldNameClashOf(["a"], "b", french, out string? nonGeneralWhy));
-        Assert.Contains("1033/0", nonGeneralWhy);
+        Assert.Contains("is not recorded", nonGeneralWhy);
         Assert.Equal(FieldNameClash.Undecided, SchemaWriter.FieldNameClashOf(["a"], "b", null, out _));
     }
 
     [Fact]
-    public void SchemaWriter_index_column_lookup_refuses_ordinal_vs_general_disagreement_by_name()
+    public void SchemaWriter_index_column_lookup_admits_recorded_pairs_and_refuses_unrecorded_pairs_by_name()
     {
         byte[] fixture = Fixture();
         using var session = new Session(fixture);
 
-        // Inline PK referencing "ae" on a table with column "æ" disagrees between FormC+OrdinalIgnoreCase and General 1033/0.
-        SchemaRefusal? pkRefused = session.Writer().Check(
-            new("T", [Long("\u00e6")], SchemaRoute.Sql, [new("PK_T", ["ae"], PrimaryKey: true)]));
-        Assert.NotNull(pkRefused);
-        Assert.Null(pkRefused.Value.Error);
-        Assert.NotNull(pkRefused.Value.NotWritten);
+        // b3dde04c73.a1 #20-21, #135-136: index column lookup matches FieldNameLookupClashOf (e.g. "ae" on "æ", "ß" on "ss").
+        Assert.Null(session.Writer().Check(
+            new("T", [Long("\u00e6")], SchemaRoute.Sql, [new("PK_T", ["ae"], PrimaryKey: true)])));
 
-        // Separate CREATE INDEX referencing "ae" on a table with column "æ" refuses by name and writes zero bytes.
-        session.Create(new("T", [Long("\u00e6")], SchemaRoute.Sql), 1, 1);
+        // Unrecorded pair ("µ" vs "Μ") stays refused by name and writes zero bytes.
+        session.Create(new("T", [Long("\u00B5")], SchemaRoute.Sql), 1, 1);
         byte[] snapshot = session.File.Snapshot();
         SchemaOutcome ixOutcome = session.Writer().CreateIndex(
             session.Workspace,
-            new("T", new("IX_T", ["ae"], PrimaryKey: false), SchemaRoute.Sql),
+            new("T", new("IX_T", ["\u039C"], PrimaryKey: false), SchemaRoute.Sql),
             2);
         Assert.False(ixOutcome.Succeeded);
         Assert.False(ixOutcome.PublishedAny);

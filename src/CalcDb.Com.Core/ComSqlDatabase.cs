@@ -44,6 +44,8 @@ public interface ISqlSessionHost
     IReadOnlyList<Relationship>? Relationships(out string? failure);
 
     bool IsTableInUse(string tableName);
+
+    TextSortOrder? SortOrder => null;
 }
 
 /// <summary>
@@ -61,6 +63,8 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase
     public void Forget() => _tables.Clear();
 
     public ExpressionContext Context { get; } = host.CreateExpressionContext(ExpressionUse.Query);
+
+    public TextSortOrder? SchemaSortOrder => host.SortOrder;
 
     public TableDefinition? Table(string name)
     {

@@ -430,7 +430,7 @@ internal sealed unsafe class TableDefObject : DaoObject
     private static readonly nint Vtable = DualEntries.Build(Decl);
     private static readonly OperationTable Operations = new OperationTable(Decl)
         .Get("Name", (self, args) => Live(self, t => Text(t._entry.Name)))
-        .Put("Name", (self, args) => { nint value = args[^1]; return Live(self, t => t.IsLinked ? t.LinkedNotModelled("TableDef.Name put") : t.PutName(value)); })
+        .Put("Name", (self, args) => { nint value = args[^1]; return Live(self, t => t.PutName(value)); })
         .Get("Attributes", (self, args) => Live(self, t => t.IsLinked ? t.LinkedNotModelled("TableDef.Attributes") : Int32(t._sessionAttributesOverride ?? t._entry.Flags)))
         .Put("Attributes", (self, args) => { nint value = args[^1]; return Live(self, t => t.IsLinked ? t.LinkedNotModelled("TableDef.Attributes put") : t.PutAttributes(value)); })
         .Get("Connect", (self, args) => Live(self, t => t.IsLinked ? t.LinkedNotModelled("TableDef.Connect") : Text("")))

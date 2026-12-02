@@ -519,7 +519,7 @@ internal sealed unsafe class DBEngineObject : DaoObject
         }
 
         // 4. Parse DstLocale (optional arg 2).
-        if (ParseCompactDstLocale(args.Length > 2 ? args[2] : 0, out TextSortOrder? dstSortOrder) is { } dstLocaleFail)
+        if (ParseCompactDstLocale(args.Length > 2 ? args[2] : 0, out TextSortOrder? dstSortOrder, out ushort? dstCodePage) is { } dstLocaleFail)
         {
             return dstLocaleFail;
         }
@@ -648,7 +648,7 @@ internal sealed unsafe class DBEngineObject : DaoObject
         var compactRequest = new CompactRequest(
             TargetFormat: targetFormat,
             TargetSortOrder: dstSortOrder,
-            TargetCodePage: dstSortOrder is not null ? NewDatabaseRequest.WesternCodePage : null,
+            TargetCodePage: dstCodePage,
             CreationDateBits: 0,
             WorkingDirectory: Environment.CurrentDirectory);
 
@@ -703,9 +703,10 @@ internal sealed unsafe class DBEngineObject : DaoObject
         return CallResult.Nothing;
     }
 
-    private CallResult? ParseCompactDstLocale(nint arg, out TextSortOrder? sortOrder)
+    private CallResult? ParseCompactDstLocale(nint arg, out TextSortOrder? sortOrder, out ushort? dstCodePage)
     {
         sortOrder = null;
+        dstCodePage = null;
         if (arg == 0)
         {
             return null;
@@ -788,28 +789,28 @@ internal sealed unsafe class DBEngineObject : DaoObject
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.CompactLocale", $"CompactDatabase DstLocale '{locale}' without LANGID is not recorded"));
         }
-        if (codePage is not (null or 1252) || country is not (null or 0))
+        if (country is not (null or 0))
         {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.CompactLocale", $"CompactDatabase DstLocale '{locale}' uses unrecorded CP/COUNTRY"));
+            return CallResult.Fail(Failure.NotModelled("NotModelled.CompactLocale", $"CompactDatabase DstLocale '{locale}' uses unrecorded COUNTRY"));
         }
 
-        sortOrder = langId switch
+        // evidence/r-q51-codecs-props-compact/compact-*, evidence/r-q61-ready-gate/compact-locales-and-sortorder-accdb-mdb (384812b39c.a1):
+        (TextSortOrder? matchedSort, ushort? matchedCp) = (langId, codePage, country) switch
         {
-            0x0409 => NewDatabaseRequest.GeneralLegacySort,
-            0x040A => NewDatabaseRequest.SpanishSort,
-            0x041D => NewDatabaseRequest.SwedishSort,
-            0x0407 => NewDatabaseRequest.GermanSort,
-            _ => null,
+            (0x0409, null or 1252, null or 0) => (NewDatabaseRequest.GeneralLegacySort, (ushort?)NewDatabaseRequest.WesternCodePage),
+            (0x040A, 1252, 0) => (NewDatabaseRequest.SpanishSort, (ushort?)NewDatabaseRequest.WesternCodePage),
+            (0x041D, 1252, 0) => (NewDatabaseRequest.SwedishSort, (ushort?)NewDatabaseRequest.WesternCodePage),
+            (0x0407, 1252, 0) or (0x0407, null, null) => (NewDatabaseRequest.GermanSort, (ushort?)NewDatabaseRequest.WesternCodePage),
+            (0x0405, 1250 or 1252, 0) => (NewDatabaseRequest.CzechSort, (ushort?)codePage.Value),
+            (0x0411, 932 or 1252, 0) => (NewDatabaseRequest.JapaneseSort, (ushort?)codePage.Value),
+            _ => ((TextSortOrder?)null, (ushort?)null),
         };
-        if (sortOrder is null)
+        if (matchedSort is null)
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.CompactLocale", $"CompactDatabase DstLocale '{locale}' (LANGID 0x{langId:X4}) is not recorded"));
         }
-        // Non-General locales are recorded on CompactDatabase only with full ';LANGID=0x....;CP=1252;COUNTRY=0'.
-        if (langId != 0x0409 && (codePage != 1252 || country != 0))
-        {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.CompactLocale", $"CompactDatabase non-General DstLocale '{locale}' requires ';LANGID=0x....;CP=1252;COUNTRY=0'"));
-        }
+        sortOrder = matchedSort;
+        dstCodePage = matchedCp;
         return null;
     }
 

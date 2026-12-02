@@ -3419,6 +3419,16 @@ internal sealed unsafe class FieldObject : DaoObject
         {
             return CallResult.Fail(Failure.NotImplemented($"Field.Value when the row cannot be read: {read.Failure} {read.Detail}"));
         }
+        if (read.Value.Kind == NativeKind.CalculatedError)
+        {
+            return read.Value.Integer switch
+            {
+                6 => FieldFailure(6, "Overflow"),
+                11 => FieldFailure(11, "Division by zero"),
+                13 => FieldFailure(13, "Type mismatch"),
+                _ => CallResult.Fail(Failure.NotModelled("NotModelled.CalculatedError", $"calculated error {read.Value.Integer} is not recorded")),
+            };
+        }
         if (Scalar(read.Value) is { } scalar)
         {
             return scalar;

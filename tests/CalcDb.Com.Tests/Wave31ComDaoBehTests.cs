@@ -210,11 +210,14 @@ public sealed unsafe class Wave31ComDaoBehTests : IDisposable
         DispatchObject f2 = Recover<DispatchObject>(Ok(Method(liveTd, "CreateField", "Tmp2", 10, 20)));
         DispatchObject liveFs = Recover<DispatchObject>(Ok(Get(liveTd, "Fields")));
         Ok(Method(liveFs, "Append", f2));
-        Assert.Equal(FailureKind.NotModelled, Fail(Put(f2, "Name", "Col2")).Kind);
-        Ok(Method(db, "Execute", "INSERT INTO DraftF (Col1, Tmp2) VALUES (1, 'x')"));
+        // Pre-Close Field.Name put succeeds immediately (r-q61 dao-draft-setters-after-attach-txn);
+        // then flush via Execute and rename again via NewFieldObject wrapper.
+        Ok(Put(f2, "Name", "Mid2"));
+        Assert.Equal("Mid2", TextValue(Ok(Get(f2, "Name"))));
+        Ok(Method(db, "Execute", "INSERT INTO DraftF (Col1, Mid2) VALUES (1, 'x')"));
         Ok(Put(f2, "Name", "Col2"));
         Assert.Equal("Col2", TextValue(Ok(Get(f2, "Name"))));
-        AssertDaoError(Get(liveFs, "Item", "Tmp2"), 3265, "DAO.Fields");
+        AssertDaoError(Get(liveFs, "Item", "Mid2"), 3265, "DAO.Fields");
         DispatchObject col2 = Item(liveFs, "Col2");
         Assert.Equal("Col2", TextValue(Ok(Get(col2, "Name"))));
     }

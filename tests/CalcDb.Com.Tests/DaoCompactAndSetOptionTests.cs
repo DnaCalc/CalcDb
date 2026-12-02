@@ -629,9 +629,9 @@ public sealed unsafe class DaoCompactAndSetOptionTests : IDisposable
         Refused(Method(eng, "CompactDatabase", pwdMdb, dstPwd, "", 0, ";pwd=secret"), "NotModelled.CompactPassword");
         Assert.False(File.Exists(dstPwd));
 
-        // Unrecorded partial DstLocale and missing-LANGID DstLocale stay refused by name (Finding #9).
+        // Unrecorded partial DstLocale and missing-LANGID DstLocale stay refused by name (384812b39c.a1 covers ;LANGID=0x0407).
         Refused(Method(eng, "CompactDatabase", srcAccdb, TempPath("out-badcp.accdb"), ";CP=932"), "NotModelled.CompactLocale");
-        Refused(Method(eng, "CompactDatabase", srcAccdb, TempPath("out-partloc.accdb"), ";LANGID=0x0407"), "NotModelled.CompactLocale");
+        Refused(Method(eng, "CompactDatabase", srcAccdb, TempPath("out-partloc.accdb"), ";LANGID=0x040A"), "NotModelled.CompactLocale");
 
         // 3001: ACCDB encrypt/decrypt option bits (2, 4, 130, 132).
         foreach (int badOpt in new[] { 2, 4, 130, 132 })
@@ -659,6 +659,89 @@ public sealed unsafe class DaoCompactAndSetOptionTests : IDisposable
         string dst3818Calc = TempPath("out-3818-calc.mdb");
         Fails(Method(eng, "CompactDatabase", calcFixture, dst3818Calc, DbLangGeneral, DbVersion40), 3818, "DAO.DbEngine", errorInfo: false);
         Assert.False(File.Exists(dst3818Calc));
+    }
+
+    [Fact]
+    public void R_q61_compact_locales_short_and_cross_format_match_384812b39c()
+    {
+        // evidence/r-q61-ready-gate/compact-locales-and-sortorder-accdb-mdb (384812b39c.a1 calls 45..130):
+        // German (0x0407), Swedish (0x041D), Czech (0x0405 CP 1250/1252 -> 1250), Japanese (0x0411 CP 932/1252 -> 932),
+        // cross-locale chains, Jet 4 MDB (64), ACCDB <-> MDB, short ';LANGID=0x0407', and '' preserve source locale.
+        DBEngineObject eng = Engine();
+        string srcAccdb = TempPath("src-gen-q61.accdb");
+        DatabaseObject dba = Recover<DatabaseObject>(Ok(Method(eng, "CreateDatabase", srcAccdb, DbLangGeneral, DbVersion120)));
+        Ok(Method(dba, "Execute", "CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY, K TEXT(40))", 128));
+        Ok(Method(dba, "Execute", "CREATE INDEX IX_K ON T (K)", 128));
+        foreach ((int id, string val) in new (int, string)[] { (1, "a"), (2, "\u00e4"), (3, "č"), (4, "ch"), (5, "ß"), (6, "あ"), (7, "1") })
+        {
+            Ok(Method(dba, "Execute", $"INSERT INTO T VALUES ({id}, '{val}')", 128));
+        }
+        Ok(Method(dba, "Execute", "INSERT INTO T VALUES (8, NULL)", 128));
+        Ok(Method(dba, "Close"));
+
+        string srcMdb = TempPath("src-gen-q61.mdb");
+        DatabaseObject dbm = Recover<DatabaseObject>(Ok(Method(eng, "CreateDatabase", srcMdb, DbLangGeneral, DbVersion40)));
+        Ok(Method(dbm, "Execute", "CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY, K TEXT(40))", 128));
+        Ok(Method(dbm, "Execute", "CREATE INDEX IX_K ON T (K)", 128));
+        Ok(Method(dbm, "Execute", "INSERT INTO T VALUES (1, 'a')", 128));
+        Ok(Method(dbm, "Execute", "INSERT INTO T VALUES (2, NULL)", 128));
+        Ok(Method(dbm, "Close"));
+
+        string cz1250 = TempPath("cz-1250.accdb");
+        Ok(Method(eng, "CompactDatabase", srcAccdb, cz1250, ";LANGID=0x0405;CP=1250;COUNTRY=0", DbVersion120));
+        AssertInspectorClean(cz1250, FileFormat.Ace2007, 1029);
+
+        string cz1252 = TempPath("cz-1252.accdb");
+        Ok(Method(eng, "CompactDatabase", srcAccdb, cz1252, ";LANGID=0x0405;CP=1252;COUNTRY=0", DbVersion120));
+        AssertInspectorClean(cz1252, FileFormat.Ace2007, 1029);
+        Assert.Equal(1250, ReadPage0CodePage(cz1252));
+
+        string jp932 = TempPath("jp-932.accdb");
+        Ok(Method(eng, "CompactDatabase", srcAccdb, jp932, ";LANGID=0x0411;CP=932;COUNTRY=0", DbVersion120));
+        AssertInspectorClean(jp932, FileFormat.Ace2007, 1041);
+        Assert.Equal(932, ReadPage0CodePage(jp932));
+
+        string jp1252 = TempPath("jp-1252.accdb");
+        Ok(Method(eng, "CompactDatabase", srcAccdb, jp1252, ";LANGID=0x0411;CP=1252;COUNTRY=0", DbVersion120));
+        AssertInspectorClean(jp1252, FileFormat.Ace2007, 1041);
+        Assert.Equal(932, ReadPage0CodePage(jp1252));
+
+        // Cross-locale chain: cz1250 -> jp932 -> general
+        string jpToGen = TempPath("jp-to-gen.accdb");
+        Ok(Method(eng, "CompactDatabase", jp932, jpToGen, DbLangGeneral, DbVersion120));
+        AssertInspectorClean(jpToGen, FileFormat.Ace2007, 1033);
+
+        // Short German DstLocale (call 125) and empty-locale preservation (call 130)
+        string deShort = TempPath("de-short.accdb");
+        Ok(Method(eng, "CompactDatabase", srcAccdb, deShort, ";LANGID=0x0407", DbVersion120));
+        AssertInspectorClean(deShort, FileFormat.Ace2007, 1031);
+
+        string dePreserve = TempPath("de-preserve.accdb");
+        Ok(Method(eng, "CompactDatabase", deShort, dePreserve, "", DbVersion120));
+        AssertInspectorClean(dePreserve, FileFormat.Ace2007, 1031);
+
+        // Jet 4 MDB (64) & ACCDB <-> MDB cross-format
+        string czMdb = TempPath("cz-1250.mdb");
+        Ok(Method(eng, "CompactDatabase", srcMdb, czMdb, ";LANGID=0x0405;CP=1250;COUNTRY=0", DbVersion40));
+        AssertInspectorClean(czMdb, FileFormat.Jet4, 1029);
+
+        string jpMdb = TempPath("jp-932.mdb");
+        Ok(Method(eng, "CompactDatabase", srcMdb, jpMdb, ";LANGID=0x0411;CP=932;COUNTRY=0", DbVersion40));
+        AssertInspectorClean(jpMdb, FileFormat.Jet4, 1041);
+
+        string accdbToDeMdb = TempPath("accdb-to-de.mdb");
+        Ok(Method(eng, "CompactDatabase", srcAccdb, accdbToDeMdb, DbLangGerman, DbVersion40));
+        AssertInspectorClean(accdbToDeMdb, FileFormat.Jet4, 1031);
+
+        string mdbDeToSvAccdb = TempPath("mdb-de-to-sv.accdb");
+        Ok(Method(eng, "CompactDatabase", accdbToDeMdb, mdbDeToSvAccdb, DbLangSwedish, DbVersion120));
+        AssertInspectorClean(mdbDeToSvAccdb, FileFormat.Ace2007, 1053);
+    }
+
+    private static ushort ReadPage0CodePage(string path)
+    {
+        byte[] decoded = HeaderMask.Decode(File.ReadAllBytes(path).AsSpan(0, 4096), FormatDescriptor.Jet4Family);
+        return System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(decoded.AsSpan(DatabaseHeaderEncoder.CodePageOffset));
     }
 
     private static void AssertInspectorClean(string path, FileFormat expectedFormat, ushort expectedSortId)

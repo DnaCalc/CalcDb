@@ -5872,6 +5872,12 @@ internal sealed unsafe class SelectFieldObject : DaoObject
                     return CallResult.Fail(Failure.NotModelled("NotModelled.SelectDeletedRowExpression", $"Field.Value of {column.Origin} column {column.Name} on a deleted row (not recorded)"));
                 }
             }
+            if (fromCollect
+                && failure.Number is 6 or 11 or 13
+                && recordset.Cursor.Columns[ordinal] is { Origin: ColumnOrigin.BaseColumn, SourceColumn.Column: { CalculatedResultType: not null } })
+            {
+                return CallResult.Fail(Failure.NotModelled("NotModelled.CollectCalculatedError", $"Recordset.Collect on calculated error {failure.Number} (not recorded)"));
+            }
             return CallResult.Fail(Failure.Dao(failure.Number, "DAO.Field", failure.Message) with { PublishesErrorInfo = true });
         }
         ResultColumn readColumn = recordset.Cursor.Columns[ordinal];

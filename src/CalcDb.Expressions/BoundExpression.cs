@@ -1464,6 +1464,17 @@ public sealed unsafe partial class BoundExpression : IDisposable
             slot.Value = new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = ptr };
             return true;
         }
+        if (v.Kind == NativeKind.CalculatedError)
+        {
+            LastFailure = v.Integer switch
+            {
+                AceError.Overflow => ExpressionFailure.Ace(ExpressionPhase.Evaluate, AceError.Overflow, "Overflow"),
+                AceError.DivisionByZero => ExpressionFailure.Ace(ExpressionPhase.Evaluate, AceError.DivisionByZero, "Division by zero"),
+                13 => ExpressionFailure.Ace(ExpressionPhase.Evaluate, 13, "Type mismatch"),
+                _ => ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.CalculatedError", $"field {column.Name} stores unrecorded calculated error {v.Integer}"),
+            };
+            return false;
+        }
         slot.Value = v.Kind switch
         {
             NativeKind.Null => new NativeVariant { Vt = (ushort)VarType.Null },

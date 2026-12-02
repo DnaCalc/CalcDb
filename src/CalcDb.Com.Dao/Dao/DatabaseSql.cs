@@ -65,15 +65,15 @@ internal enum TableHold : byte
 /// The open DAO Database as the SQL layer sees it (II-11 §1: SQL is a client of native storage; W-06/parser-binder-scan):
 /// delegates to the shared <see cref="ComSqlDatabase"/> implementation over <see cref="DatabaseObject"/>.
 /// </summary>
-internal sealed class DatabaseSql(DatabaseObject database) : ComSqlDatabase(new Host(database)), ISqlSchemaDatabase
+internal sealed class DatabaseSql(DatabaseObject database) : ComSqlDatabase(new Host(database))
 {
-    TextSortOrder? ISqlSchemaDatabase.SchemaSortOrder => database.Header.SortOrder;
-
     private sealed class Host(DatabaseObject database) : ISqlSessionHost
     {
         public CatalogSnapshot Catalog => database.Catalog;
 
         public FormatDescriptor Format => database.Format;
+
+        public TextSortOrder SortOrder => database.Header.SortOrder;
 
         public PageCache Cache => database.Cache;
 

@@ -88,27 +88,6 @@ public sealed record NewIndex(
     IReadOnlyList<bool>? Descending = null,
     bool IsGeneratedName = false);
 
-/// <summary>How a new table's field name compares with the fields before it, as far as the records decide (R-CAT-1 CAT-B).</summary>
-public enum FieldNameClash : byte
-{
-    /// <summary>Distinct from every earlier field.</summary>
-    None,
-
-    /// <summary>
-    /// The name of an earlier field, exactly or up to the case of ASCII letters: SQL CREATE TABLE fails 3380
-    /// (evidence/r-def-expr-sql/ddl-column-clauses Cc20 <c>A, A</c> and Cc21 <c>A, a</c>; evidence/r-cat-1/names C2
-    /// <c>a, A</c>), attached <c>TableDef.Fields.Append</c> fails 3191
-    /// (evidence/r-q-cat-txn-lock/cat-b-names-fields-indexes-relations <c>Aa, aA</c>).
-    /// </summary>
-    Duplicate,
-
-    /// <summary>
-    /// Possibly the name of an earlier field under a comparison no record decides for the fields of a new table:
-    /// see <see cref="SchemaWriter.FieldNameClashOf"/>.
-    /// </summary>
-    Undecided,
-}
-
 /// <summary>
 /// A named FOREIGN KEY / DAO Relation descriptor (II-11 §28; evidence/r-q34-ddl-sweep/fk-*, alt-fk-*;
 /// evidence/r-q46-dao-ddl-multi/rel-*; evidence/r-q47-bigint-expr-edges/rel-*): its name, child column name(s),
@@ -1055,13 +1034,13 @@ public sealed class SchemaWriter
             if (!pk.PrimaryKey || pk.Unique || pk.DisallowNull || pk.IgnoreNull
                 || pk.Fields.Count is < 1 or > 2 || (pk.Descending is not null && pk.Descending.Any(d => d)))
             {
-                return new SchemaRefusal(null, "CREATE TABLE with first index other than one SQL/ADO PRIMARY KEY constraint on 1-2 ascending Long or Counter columns (r-q11 create-primary-key, r-q34-ddl-sweep/pk-*, fk-table-2col-accdb-dao)");
+                return new SchemaRefusal(null, "CREATE TABLE with first index other than one SQL/ADO PRIMARY KEY constraint on 1-2 ascending Long, Counter, or (Text, Long) columns (r-q11, r-q34, r-q61 NP3)");
             }
             if (pk.Fields.Count > 1 && (request.AllIndexes.Count > 1 || firstLvalIdx >= 0 || request.ForeignKey is not null))
             {
                 return new SchemaRefusal(null, "CREATE TABLE combining a 2-column PRIMARY KEY with UNIQUE, FOREIGN KEY, or Memo/Ole columns is not recorded (evidence/r-q34-ddl-sweep/fk-table-2col-accdb-dao records a standalone 2-column PRIMARY KEY)");
             }
-            if (IndexRefusal(pk, fieldTypes, allowText: false) is { } pkRefused)
+            if (IndexRefusal(pk, fieldTypes, allowText: pk.Fields.Count == 2) is { } pkRefused)
             {
                 return pkRefused;
             }
@@ -1080,6 +1059,10 @@ public sealed class SchemaWriter
                 if (request.Fields[pkIdx].Required && request.Route != SchemaRoute.Ado)
                 {
                     return new SchemaRefusal(null, $"NOT NULL on primary key column {request.Fields[pkIdx].Name} on {request.Route} route is not recorded (evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-* records ADO only)");
+                }
+                if (request.Fields[pkIdx].UnicodeCompression)
+                {
+                    return new SchemaRefusal(null, $"WITH COMPRESSION on PRIMARY KEY column {request.Fields[pkIdx].Name} is not recorded");
                 }
                 if (firstPkIdx < 0)
                 {
@@ -1138,7 +1121,7 @@ public sealed class SchemaWriter
                 {
                     return new SchemaRefusal(null, $"CREATE TABLE with multiple indexes under sort order {_sortOrder}: logical index name sort order is recorded only for General Legacy (1033/0) (FMT1-INDEX-ENUM)");
                 }
-                switch (FieldNameLookupClashOf(pk.Name, uq.Name, _sortOrder, out string? idxNameUndecided))
+                switch (FieldNameComparison.ConstraintNameLookupClashOf(pk.Name, uq.Name, _sortOrder, out string? idxNameUndecided))
                 {
                     case FieldNameClash.Duplicate:
                         return new SchemaRefusal(null, $"CREATE TABLE index {uq.Name} clashes with index {pk.Name}: duplicate constraint names in CREATE TABLE are not recorded");
@@ -1210,7 +1193,7 @@ public sealed class SchemaWriter
             {
                 foreach (NewIndex existingIdx in request.AllIndexes)
                 {
-                    switch (FieldNameLookupClashOf(existingIdx.Name, fk.Name, _sortOrder, out string? fkIdxUndecided))
+                    switch (FieldNameComparison.ConstraintNameLookupClashOf(existingIdx.Name, fk.Name, _sortOrder, out string? fkIdxUndecided))
                     {
                         case FieldNameClash.Duplicate:
                             return new SchemaRefusal(null, $"CREATE TABLE FOREIGN KEY '{fk.Name}' clashes with index '{existingIdx.Name}': duplicate constraint names in CREATE TABLE are not recorded");
@@ -2156,7 +2139,7 @@ public sealed class SchemaWriter
             }
             else
             {
-            if (!exclusiveSession)
+            if (!exclusiveSession || request.Fields.Any(f => f.Expression is not null))
             {
                 // evidence/r-q-cursor-dao/draft-correct-after-failure, evidence/r-cat-1/names:
                 // flush a pending shared-session TableDefAppend deferred commit before a subsequent validated DAO TableDefs.Append.
@@ -2283,7 +2266,8 @@ public sealed class SchemaWriter
                         || preparedFk is not null
                         || (!exclusiveSession
                             && (request.AllIndexes.Count == 0
-                                || request.AllIndexes.All(i => i.PrimaryKey)
+                                || (request.AllIndexes.All(i => i.PrimaryKey)
+                                    && _catalog.LocalTables(_d).All(e => (e.Flags & unchecked((int)0x80000002)) != 0 || e.Name.StartsWith("MSys", StringComparison.OrdinalIgnoreCase)))
                                 || request.Fields.Any(f => f.Required || f.Type == NewFieldType.Guid)
                                 || (request.Route == SchemaRoute.Sql && IsJet4Mdb(PinCopy(0) ?? []))
                                 || workspace.ReleasesAtClose(_cache)))))
@@ -2301,7 +2285,7 @@ public sealed class SchemaWriter
         AcceptOutcome accepted = workspace.AcceptSchemaChange(
             _cache,
             ObjectSemantics,
-            p => CompileCreateTable(p, compileRequest, preparedFk, dateCreateBits, dateUpdateBits, initialLvProp: null, firstDaoStep: daoSteps.Count > 0 ? daoSteps[0] : null, out tdefPage, out _, out objectRow, out _, out extent, absorbedDeferred, sessionReserved, useSessionExtentReservation, deferCatalogCounts: deferCatalogCounts, allowNonContiguousReserved: workspace.AllowNonContiguousReserved(_cache) && (allowSharedRollbackExtent || (!request.IsMakeTable && !exclusiveSession && (workspace.Depth == 0 ? request.Route is SchemaRoute.Sql or SchemaRoute.Ado : request.Route == SchemaRoute.Dao))), allowSharedLvalPage: exclusiveSession, deferAcesCounts: deferAcesCounts),
+            p => CompileCreateTable(p, compileRequest, preparedFk, dateCreateBits, dateUpdateBits, initialLvProp: null, firstDaoStep: daoSteps.Count > 0 ? daoSteps[0] : null, out tdefPage, out _, out objectRow, out _, out extent, absorbedDeferred, sessionReserved, useSessionExtentReservation, deferCatalogCounts: deferCatalogCounts, allowNonContiguousReserved: workspace.AllowNonContiguousReserved(_cache) && (allowSharedRollbackExtent || (!request.IsMakeTable && !exclusiveSession && (workspace.Depth == 0 ? request.Route is SchemaRoute.Sql or SchemaRoute.Ado : request.Route == SchemaRoute.Dao))), allowSharedLvalPage: exclusiveSession, deferAcesCounts: deferAcesCounts, reusableExtentSession: workspace.Depth == 0 && !exclusiveSession && workspace.HasReusableExtentSession(_cache)),
             allowPendingDeferredKind: absorbedDeferred?.Kind,
             baseExtentPages: _pageCount);
         if (!accepted.Accepted)
@@ -2738,6 +2722,10 @@ public sealed class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, "DAO TableDefs.Append failing 3859 outside depth 0 is not recorded"), default, _pageCount);
         }
+        if (workspace.TryPeekDeferredCatalogCommit(_cache, out _))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, "DAO TableDefs.Append failing 3859 while a deferred catalog commit is pending is not recorded (2cc45b2b5b.a1)"), default, _pageCount);
+        }
         ValidateCalculatedFields(request, Spec(request, 0), request.RuleBinder, out int badIdx);
         if (badIdx < 0)
         {
@@ -2949,7 +2937,7 @@ public sealed class SchemaWriter
         {
             return new SchemaOutcome(invalid, default, _pageCount);
         }
-        if (isJet4Mdb && index.Fields.Count == 3)
+        if (isJet4Mdb && index.Fields.Count == 3 && index.Unique)
         {
             return new SchemaOutcome(new SchemaRefusal(null, "3-column SQL UNIQUE Long CREATE INDEX on Jet 4 MDB is not recorded (evidence/r-q58-ready-gate/ddl-create-table-multi-notnull-lvprop-accdb records ACCDB only)"), default, _pageCount);
         }
@@ -2975,7 +2963,9 @@ public sealed class SchemaWriter
                     {
                         isAccdbOnlyExtendedKeyType = true;
                     }
-                    if (tc == NativeTypes.Double && (index.IgnoreNull || index.Fields.Count == 2))
+                    if (tc == NativeTypes.Double
+                        && (index.IgnoreNull
+                            || (index.Fields.Count == 2 && index.Descending is { Count: 2 } && index.Descending[0] && !index.Descending[1])))
                     {
                         hasDoubleIgnoreNullOrMixedLongDouble = true;
                     }
@@ -3199,6 +3189,14 @@ public sealed class SchemaWriter
                     }
                     return new SchemaOutcome(new SchemaRefusal(errNum, null), default, _pageCount, PublishedAny: true);
                 }
+                return new SchemaOutcome(
+                    null,
+                    new AcceptOutcome(
+                        false,
+                        null,
+                        MutationOpen.Publication,
+                        $"{index.Name}: exclusive CREATE UNIQUE INDEX 3022 without prior global-map activity is not recorded (d4ec3b6579.a1 records UX_Dup after UX1)"),
+                    _pageCount);
             }
             return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, buildFailure), _pageCount);
         }
@@ -3239,7 +3237,7 @@ public sealed class SchemaWriter
         AcceptOutcome accepted = workspace.AcceptSchemaChange(
             _cache,
             ObjectSemantics,
-            p => CompileCreateIndex(p, entry, table, index, leafBytes, sortedEntries, entryCount, uniqueEntryCount, dateUpdateBits, sessionReserved, useSessionExtentReservation, out extent, absorbRolledBack),
+            p => CompileCreateIndex(p, entry, table, index, leafBytes, sortedEntries, entryCount, uniqueEntryCount, dateUpdateBits, sessionReserved, useSessionExtentReservation, out extent, absorbRolledBack, reusableExtentSession: workspace.Depth == 0 && !workspace.IsExclusiveSession(_cache) && workspace.HasReusableExtentSession(_cache)),
             commitMode: daoBurstCommit ? CommitMode.LazyBurst : CommitMode.Immediate);
         if (Published(accepted) && absorbRolledBack.Count > 0)
         {
@@ -3638,7 +3636,7 @@ public sealed class SchemaWriter
         Relationship? targetRel = null;
         foreach (Relationship rel in existingRelationships)
         {
-            switch (FieldNameLookupClashOf(rel.Name, request.Name, _sortOrder, out string? nameUndecided))
+            switch (FieldNameComparison.ConstraintNameLookupClashOf(rel.Name, request.Name, _sortOrder, out string? nameUndecided))
             {
                 case FieldNameClash.Duplicate:
                     targetRel = rel;
@@ -3779,7 +3777,7 @@ public sealed class SchemaWriter
                 LogicalIndexSpec li = childSpec.LogicalIndexes[i];
                 if (li.IndexType == _d.IndexDescriptor.ForeignKeyType
                     && li.RelatedTableType == ChildRelatedTableType
-                    && FieldNameLookupClashOf(li.Name, targetRel.Name, _sortOrder, out _) == FieldNameClash.Duplicate)
+                    && FieldNameComparison.ConstraintNameLookupClashOf(li.Name, targetRel.Name, _sortOrder, out _) == FieldNameClash.Duplicate)
                 {
                     childFkIdx = i;
                     break;
@@ -5989,7 +5987,7 @@ public sealed class SchemaWriter
             {
                 continue;
             }
-            switch (FieldNameLookupClashOf(li.Name, request.IndexName, _sortOrder, out string? idxUndecided))
+            switch (FieldNameComparison.ConstraintNameLookupClashOf(li.Name, request.IndexName, _sortOrder, out string? idxUndecided))
             {
                 case FieldNameClash.Duplicate:
                     targetIdx = i;
@@ -6009,7 +6007,7 @@ public sealed class SchemaWriter
         for (int i = 0; i < spec.LogicalIndexes.Count; i++)
         {
             LogicalIndexSpec li = spec.LogicalIndexes[i];
-            switch (FieldNameLookupClashOf(li.Name, request.NewName, _sortOrder, out string? dupUndecided))
+            switch (FieldNameComparison.ConstraintNameLookupClashOf(li.Name, request.NewName, _sortOrder, out string? dupUndecided))
             {
                 case FieldNameClash.Duplicate when i != targetIdx:
                     // evidence/r-q57-ready-gate/rename-index-and-tdef-attrs-accdb: renaming ixDesc -> ixMulti fails 3284 with 0 bytes written.
@@ -6521,7 +6519,7 @@ public sealed class SchemaWriter
             {
                 continue;
             }
-            switch (FieldNameLookupClashOf(li.Name, request.IndexName, _sortOrder, out string? idxUndecided))
+            switch (FieldNameComparison.ConstraintNameLookupClashOf(li.Name, request.IndexName, _sortOrder, out string? idxUndecided))
             {
                 case FieldNameClash.Duplicate:
                     logicalIdx = i;
@@ -6672,7 +6670,7 @@ public sealed class SchemaWriter
             {
                 continue;
             }
-            FieldNameClash conClash = FieldNameLookupClashOf(c.Name, constraintName, _sortOrder, out string? conUndecided);
+            FieldNameClash conClash = FieldNameComparison.ConstraintNameLookupClashOf(c.Name, constraintName, _sortOrder, out string? conUndecided);
             if (conClash == FieldNameClash.Undecided)
             {
                 failure = conUndecided ?? $"undecided constraint name comparison for '{c.Name}'";
@@ -6703,7 +6701,7 @@ public sealed class SchemaWriter
         }
         foreach (Relationship rel in relationships)
         {
-            FieldNameClash clash = FieldNameLookupClashOf(rel.Name, relationName, _sortOrder, out string? undecided);
+            FieldNameClash clash = FieldNameComparison.ConstraintNameLookupClashOf(rel.Name, relationName, _sortOrder, out string? undecided);
             if (clash == FieldNameClash.Undecided)
             {
                 failure = undecided ?? $"undecided relationship name comparison for '{rel.Name}'";
@@ -6770,7 +6768,7 @@ public sealed class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE DROP CONSTRAINT '{request.ConstraintName}' on '{entry.Name}' with {pairs.Count} CHECK constraints is not recorded (only dropping a sole CHECK constraint is recorded: evidence/r-q44-ddl-alter-types/dropcon-check-*-ado)"), default, _pageCount);
         }
-        switch (FieldNameLookupClashOf(pairs[0].Name, request.ConstraintName, _sortOrder, out string? nameUndecided))
+        switch (FieldNameComparison.ConstraintNameLookupClashOf(pairs[0].Name, request.ConstraintName, _sortOrder, out string? nameUndecided))
         {
             case FieldNameClash.Duplicate:
                 break;
@@ -6790,7 +6788,7 @@ public sealed class SchemaWriter
             r[0].Kind == NativeKind.Long && (int)r[0].Integer == CheckConstraintCatalog.RecordedParentId
             && r[2].Kind == NativeKind.Integer && r[2].Integer == CheckConstraintCatalog.ObjectType
             && r[1].Kind == NativeKind.Text && r[1].Text is { } n
-            && FieldNameLookupClashOf(n, pairs[0].Name, _sortOrder, out _) == FieldNameClash.Duplicate
+            && FieldNameComparison.ConstraintNameLookupClashOf(n, pairs[0].Name, _sortOrder, out _) == FieldNameClash.Duplicate
             && r[3].Kind == NativeKind.Text && r[3].Text is { } fn
             && FieldNameLookupClashOf(fn.TrimEnd('\0'), entry.Name, _sortOrder, out _) == FieldNameClash.Duplicate);
         if (checkRow is null)
@@ -7056,7 +7054,7 @@ public sealed class SchemaWriter
         }
         foreach (Relationship rel in existingRelationships)
         {
-            switch (FieldNameLookupClashOf(rel.Name, name, _sortOrder, out string? undecided))
+            switch (FieldNameComparison.ConstraintNameLookupClashOf(rel.Name, name, _sortOrder, out string? undecided))
             {
                 case FieldNameClash.Duplicate:
                     isDuplicate = true;
@@ -9924,7 +9922,8 @@ public sealed class SchemaWriter
         bool deferCatalogCounts = false,
         bool allowNonContiguousReserved = false,
         bool allowSharedLvalPage = false,
-        bool? deferAcesCounts = null)
+        bool? deferAcesCounts = null,
+        bool reusableExtentSession = false)
     {
         tdefPage = 0;
         mapPage = 0;
@@ -9943,7 +9942,7 @@ public sealed class SchemaWriter
             }
         }
         bool hasDefault = request.Route == SchemaRoute.Ado && request.Fields.Any(f => f.DefaultValue is not null);
-        var allocator = new PageAllocator(_cache, _d, _pageCount, sessionReserved, allowNonContiguousReserved: hasDefault || preparedFk is not null || allowNonContiguousReserved);
+        var allocator = new PageAllocator(_cache, _d, _pageCount, sessionReserved, allowNonContiguousReserved: hasDefault || preparedFk is not null || allowNonContiguousReserved, reusableExtentSession: reusableExtentSession);
         uint firstFreeBefore = 0;
         byte[] globalMapBefore = [];
         bool captureForExtent = useSessionExtentReservation && !allocator.HasSessionReservedPages;
@@ -10232,6 +10231,11 @@ public sealed class SchemaWriter
             }
             reservedExtentPages.AddRange(reserved);
             releasedAtClose.AddRange(reserved);
+        }
+        if (allocator.NewlyReservedExtentPages.Count > 0)
+        {
+            reservedExtentPages.AddRange(allocator.NewlyReservedExtentPages);
+            releasedAtClose.AddRange(allocator.NewlyReservedExtentPages);
         }
         extent = PageAllocator.ExtentOf(_cache, Math.Max(extent, allocator.ExtentPages), p.Overlay);
         return work.Change(
@@ -11378,7 +11382,7 @@ public sealed class SchemaWriter
                     }
                     if (existingNameVal.Kind == NativeKind.Text && existingNameVal.Text is { } existingName)
                     {
-                        switch (FieldNameLookupClashOf(existingName, constraintName, _sortOrder, out string? nameUndecided))
+                        switch (FieldNameComparison.ConstraintNameLookupClashOf(existingName, constraintName, _sortOrder, out string? nameUndecided))
                         {
                             case FieldNameClash.Duplicate:
                                 return new SchemaRefusal(null, $"CHECK constraint '{constraintName}' clashes with existing constraint '{existingName}' in MSysObjects (duplicate CHECK constraint refusal bytes are not recorded)");
@@ -11506,7 +11510,7 @@ public sealed class SchemaWriter
                         }
                         foreach ((string existingPairName, _) in existingPairs)
                         {
-                            switch (FieldNameLookupClashOf(existingPairName, constraintName, _sortOrder, out string? pairUndecided))
+                            switch (FieldNameComparison.ConstraintNameLookupClashOf(existingPairName, constraintName, _sortOrder, out string? pairUndecided))
                             {
                                 case FieldNameClash.Duplicate:
                                     return new SchemaRefusal(null, $"CHECK constraint '{constraintName}' clashes with existing CheckConstraints entry '{existingPairName}'");
@@ -12044,7 +12048,7 @@ public sealed class SchemaWriter
         }
         foreach (Relationship rel in existingRelationships)
         {
-            switch (FieldNameLookupClashOf(rel.Name, fk.Name, _sortOrder, out string? relNameUndecided))
+            switch (FieldNameComparison.ConstraintNameLookupClashOf(rel.Name, fk.Name, _sortOrder, out string? relNameUndecided))
             {
                 case FieldNameClash.Duplicate:
                     return isDao
@@ -12103,7 +12107,7 @@ public sealed class SchemaWriter
                     }
                     if (existingNameVal.Kind == NativeKind.Text && existingNameVal.Text is { } existingName)
                     {
-                        switch (FieldNameLookupClashOf(existingName, fk.Name, _sortOrder, out string? nameUndecided))
+                        switch (FieldNameComparison.ConstraintNameLookupClashOf(existingName, fk.Name, _sortOrder, out string? nameUndecided))
                         {
                             case FieldNameClash.Duplicate:
                                 return isDao
@@ -12428,7 +12432,7 @@ public sealed class SchemaWriter
                     {
                         return new SchemaRefusal(null, $"child table '{childTableName}' logical indexes '{childTable.LogicalIndexes[i - 1].Name}' and '{li.Name}' are not in General Legacy (1033/0) name order");
                     }
-                    switch (FieldNameLookupClashOf(li.Name, fk.Name, _sortOrder, out string? clashUndecided))
+                    switch (FieldNameComparison.ConstraintNameLookupClashOf(li.Name, fk.Name, _sortOrder, out string? clashUndecided))
                     {
                         case FieldNameClash.Duplicate:
                             return new SchemaRefusal(null, $"FOREIGN KEY '{fk.Name}' clashes with existing logical index '{li.Name}' on '{childTableName}'");
@@ -12457,7 +12461,7 @@ public sealed class SchemaWriter
                     {
                         return new SchemaRefusal(null, $"child table '{childTableName}' logical indexes '{childTable.LogicalIndexes[i - 1].Name}' and '{li.Name}' are not in General Legacy (1033/0) name order");
                     }
-                    switch (FieldNameLookupClashOf(li.Name, fk.Name, _sortOrder, out string? clashUndecided))
+                    switch (FieldNameComparison.ConstraintNameLookupClashOf(li.Name, fk.Name, _sortOrder, out string? clashUndecided))
                     {
                         case FieldNameClash.Duplicate:
                             return new SchemaRefusal(null, $"DAO Relation '{fk.Name}' clashes with existing logical index '{li.Name}' on '{childTableName}'");
@@ -13125,7 +13129,8 @@ public sealed class SchemaWriter
         IReadOnlyList<uint> sessionReserved,
         bool useSessionExtentReservation,
         out ulong extent,
-        IReadOnlyList<uint>? absorbRolledBack = null)
+        IReadOnlyList<uint>? absorbRolledBack = null,
+        bool reusableExtentSession = false)
     {
         extent = _pageCount;
         var work = new Work(p);
@@ -13204,7 +13209,7 @@ public sealed class SchemaWriter
         {
             return NotWritten($"{entry.Name}'s TableDef with index {index.Name} needs {encodedLen} bytes, exceeding one single-page TableDef ({maxSinglePage} bytes; multi-page TableDef is not recorded)");
         }
-        var allocator = new PageAllocator(_cache, _d, _pageCount, sessionReserved);
+        var allocator = new PageAllocator(_cache, _d, _pageCount, sessionReserved, reusableExtentSession: reusableExtentSession);
         if (absorbRolledBack is { Count: > 0 })
         {
             foreach (uint rbPage in absorbRolledBack)
@@ -13711,7 +13716,10 @@ public sealed class SchemaWriter
                             || (keyCols[0].TypeCode == NativeTypes.Text && keySpecs[0].Ascending)
                             || (index.Unique && keyCols[0].TypeCode == NativeTypes.Long && keySpecs[0].Ascending)))
                         || (keyCols.Length == 2
-                            && keyCols.All(c => c.TypeCode is NativeTypes.Long or NativeTypes.Text));
+                            && keyCols.All(c => c.TypeCode is NativeTypes.Long or NativeTypes.Text))
+                        || (nullKeyRows == 0 && !index.Unique && keySpecs.All(k => k.Ascending)
+                            && ((keyCols.Length == 2 && keyCols[0].TypeCode == NativeTypes.Double && keyCols[1].TypeCode == NativeTypes.Text)
+                                || (keyCols.Length == 3 && keyCols[0].TypeCode == NativeTypes.Text && keyCols[1].TypeCode == NativeTypes.Long && keyCols[2].TypeCode == NativeTypes.Double)));
                     if (!recordedNull)
                     {
                         failure = $"{index.Name}: existing Null row in non-IGNORE NULL index: bulk-built UniqueEntryCount for {(nullKeyRows > 0 ? "multiple" : keyCols.Length != 1 ? "multi-column" : !keySpecs[0].Ascending ? $"DESC 0x{keyCols[0].TypeCode:X2}" : index.Unique ? $"UNIQUE 0x{keyCols[0].TypeCode:X2}" : $"0x{keyCols[0].TypeCode:X2}")} Null keys is not recorded";
@@ -14644,18 +14652,18 @@ public sealed class SchemaWriter
         {
             return new SchemaRefusal(null, $"index {index.Name} combines DISALLOW NULL and IGNORE NULL (not recorded in r-q21-ddl-types)");
         }
-        if (index.Fields.Count is < 1 or > 3
-            || (index.Fields.Count == 3
-                && (!index.Unique
-                    || index.PrimaryKey
-                    || index.DisallowNull
-                    || index.IgnoreNull
-                    || route != SchemaRoute.Sql
-                    || index.Fields.Any(fn => fields.FirstOrDefault(f => FieldNameLookupClashOf(f.Name, fn, _sortOrder, out _) == FieldNameClash.Duplicate).TypeCode != NativeTypes.Long))))
+        bool allAsc = index.Descending is null || index.Descending.All(d => !d);
+        bool sqlNonUniqueAsc = route == SchemaRoute.Sql
+            && !index.Unique
+            && !index.PrimaryKey
+            && !index.DisallowNull
+            && !index.IgnoreNull
+            && allAsc;
+        if (index.Fields.Count is < 1 or > 3)
         {
             return isDao && index.Fields.Count == 0
                 ? new SchemaRefusal(3264, null)
-                : new SchemaRefusal(null, $"index {index.Name} of {index.Fields.Count} fields (r-q11/r-q21 record 1–2 field indexes; r-q58 records 3-column SQL UNIQUE Long index)");
+                : new SchemaRefusal(null, $"index {index.Name} of {index.Fields.Count} fields (r-q11/r-q21 record 1–2 field indexes; r-q58/r-q61 record supported 3-column SQL indexes)");
         }
         if (index.Descending is not null && index.Descending.Count != index.Fields.Count)
         {
@@ -14663,6 +14671,7 @@ public sealed class SchemaWriter
         }
         string[] fieldNames = [.. fields.Select(f => f.Name)];
         List<string> seen = [];
+        var matchedFields = new (string Name, byte TypeCode, bool IsCalculated)[index.Fields.Count];
         for (int i = 0; i < index.Fields.Count; i++)
         {
             string fieldName = index.Fields[i];
@@ -14687,11 +14696,32 @@ public sealed class SchemaWriter
                     ? new SchemaRefusal(3409, fieldName)
                     : new SchemaRefusal(null, $"index {index.Name} names field {fieldName}, which the table does not have once (ACE's refusal is not recorded)");
             }
-            if (fields[matchedIdx].IsCalculated)
+            matchedFields[i] = fields[matchedIdx];
+        }
+        bool allowed3ColUniqueLong = index.Fields.Count == 3
+            && index.Unique
+            && !index.PrimaryKey
+            && !index.DisallowNull
+            && !index.IgnoreNull
+            && route == SchemaRoute.Sql
+            && matchedFields.All(f => f.TypeCode == NativeTypes.Long);
+        bool allowed3ColTextLongDouble = index.Fields.Count == 3
+            && sqlNonUniqueAsc
+            && matchedFields[0].TypeCode == NativeTypes.Text
+            && matchedFields[1].TypeCode == NativeTypes.Long
+            && matchedFields[2].TypeCode == NativeTypes.Double;
+        if (index.Fields.Count == 3 && !allowed3ColUniqueLong && !allowed3ColTextLongDouble)
+        {
+            return new SchemaRefusal(null, $"index {index.Name} of {index.Fields.Count} fields (r-q11/r-q21 record 1–2 field indexes; r-q58/r-q61 record supported 3-column SQL indexes)");
+        }
+        for (int i = 0; i < matchedFields.Length; i++)
+        {
+            string fieldName = index.Fields[i];
+            if (matchedFields[i].IsCalculated)
             {
                 return new SchemaRefusal(null, $"index {index.Name} on calculated column '{fieldName}' is not recorded");
             }
-            byte tc = fields[matchedIdx].TypeCode;
+            byte tc = matchedFields[i].TypeCode;
             if (tc == NativeTypes.Long || (allowText && tc == NativeTypes.Text))
             {
                 continue;
@@ -14702,11 +14732,15 @@ public sealed class SchemaWriter
                 bool allowedDoubleIgnoreNull = tc == NativeTypes.Double && index.IgnoreNull && !index.PrimaryKey && !index.Unique && !index.DisallowNull && index.Fields.Count == 1;
                 bool allowedMixedLongDouble = tc == NativeTypes.Double && index.Fields.Count == 2 && !index.PrimaryKey && !index.Unique && !index.DisallowNull && !index.IgnoreNull
                     && index.Descending is { Count: 2 } && index.Descending[0] && !index.Descending[1]
-                    && fields.FirstOrDefault(f => FieldNameLookupClashOf(f.Name, index.Fields[0], _sortOrder, out _) == FieldNameClash.Duplicate).TypeCode == NativeTypes.Long
-                    && fields.FirstOrDefault(f => FieldNameLookupClashOf(f.Name, index.Fields[1], _sortOrder, out _) == FieldNameClash.Duplicate).TypeCode == NativeTypes.Double;
-                if (!allowedMixedLongDouble && (index.Fields.Count != 1 || index.PrimaryKey || index.DisallowNull || (index.IgnoreNull && !allowedDoubleIgnoreNull)))
+                    && matchedFields[0].TypeCode == NativeTypes.Long
+                    && matchedFields[1].TypeCode == NativeTypes.Double;
+                bool allowedDoubleTextAsc = tc == NativeTypes.Double && index.Fields.Count == 2 && sqlNonUniqueAsc
+                    && matchedFields[0].TypeCode == NativeTypes.Double
+                    && matchedFields[1].TypeCode == NativeTypes.Text;
+                if (!allowedMixedLongDouble && !allowedDoubleTextAsc && !(tc == NativeTypes.Double && allowed3ColTextLongDouble)
+                    && (index.Fields.Count != 1 || index.PrimaryKey || index.DisallowNull || (index.IgnoreNull && !allowedDoubleIgnoreNull)))
                 {
-                    return new SchemaRefusal(null, $"index {index.Name} on field {fieldName} (0x{tc:X2}) with multi-column or PRIMARY/DISALLOW NULL/IGNORE NULL options is not recorded (r-q44/r-q47/r-q49/r-q51/r-q59 record supported options only)");
+                    return new SchemaRefusal(null, $"index {index.Name} on field {fieldName} (0x{tc:X2}) with multi-column or PRIMARY/DISALLOW NULL/IGNORE NULL options is not recorded (r-q44/r-q47/r-q49/r-q51/r-q59/r-q61 record supported options only)");
                 }
                 bool desc = index.Descending is not null && index.Descending[i];
                 if (tc == NativeTypes.Memo && desc)
@@ -14808,268 +14842,25 @@ public sealed class SchemaWriter
     }
 
     /// <summary>
-    /// Field-name comparison for routes beyond <c>CREATE TABLE</c> column lists (constraints, <c>CREATE INDEX</c>,
-    /// <c>ALTER TABLE</c>, <see cref="IndexRefusal"/>), where no <c>pair-*</c> record establishes whether ACE uses
-    /// General (<c>1033/0</c>) or ordinal case-insensitive comparison: returns <see cref="FieldNameClash.Duplicate"/>
-    /// or <see cref="FieldNameClash.None"/> only when <c>FormC + OrdinalIgnoreCase</c> and
-    /// <see cref="FieldNameClashOf"/> agree, and <see cref="FieldNameClash.Undecided"/> by name whenever
-    /// <see cref="FieldNameClashOf"/> is undecided or the two comparisons disagree.
+    /// Column lookup comparison for constraints, <c>CREATE INDEX</c>, <c>ALTER TABLE</c>, and <see cref="IndexRefusal"/>:
+    /// delegates to <see cref="FieldNameComparison.FieldNameLookupClashOf"/>.
     /// </summary>
     public static FieldNameClash FieldNameLookupClashOf(
         string existing,
         string candidate,
         TextSortOrder? sortOrder,
-        out string? undecided)
-    {
-        FieldNameClash general = FieldNameClashOf([existing], candidate, sortOrder, out undecided);
-        if (general == FieldNameClash.Undecided)
-        {
-            return FieldNameClash.Undecided;
-        }
-        bool ordinalCi = string.Equals(
-            existing.Normalize(System.Text.NormalizationForm.FormC),
-            candidate.Normalize(System.Text.NormalizationForm.FormC),
-            StringComparison.OrdinalIgnoreCase);
-        bool generalMatch = general == FieldNameClash.Duplicate;
-        if (ordinalCi != generalMatch)
-        {
-            undecided = $"field name '{candidate}' against '{existing}': FormC/OrdinalIgnoreCase and General (1033/0) sort order disagree (no record covers this route beyond CREATE TABLE)";
-            return FieldNameClash.Undecided;
-        }
-        return generalMatch ? FieldNameClash.Duplicate : FieldNameClash.None;
-    }
+        out string? undecided) =>
+        FieldNameComparison.FieldNameLookupClashOf(existing, candidate, sortOrder, out undecided);
 
     /// <summary>
-    /// The one field-name rule of a new table (R-CAT-1 CAT-B; evidence/r-q28-schema-write-open/pair-*), for the SQL
-    /// binder and this writer alike: compares <paramref name="name"/> with the <paramref name="earlier"/> fields using
-    /// the engine's General Legacy (<c>1033/0</c>) sort-order comparison (<see cref="TextOrder.Compare"/> with
-    /// <see cref="SortDescriptors.For"/>). Under <c>1033/0</c>: exact, ASCII-case (<c>Aa/aA</c>), non-ASCII case
-    /// (<c>Fé/FÉ</c>), canonical NFC/NFD (<c>Fé/Fe&#x301;</c>), and General ligature/expansion pairs (<c>æ/ae</c>,
-    /// <c>ß/ss</c>) collide as <see cref="FieldNameClash.Duplicate"/>; <c>e/é</c>, <c>Tä/Té</c>, and <c>o/ø</c> stay
-    /// distinct (<see cref="FieldNameClash.None"/>). Pairs no record decides stay <see cref="FieldNameClash.Undecided"/>
-    /// by name: sort orders other than <c>1033/0</c> (including <c>1033/1</c>), code points whose General key is empty
-    /// (ignored characters and surrogates), pairs where <c>FormC + OrdinalIgnoreCase</c> and General (<c>1033/0</c>)
-    /// disagree (such as <c>ƒ/Ƒ</c> and <c>µ/Μ</c>), full/half-width or hiragana/katakana pairs, trailing-space
-    /// differences, two distinct diacritics on the same base (<c>ä/á</c>), and non-Latin-1 same-length letter pairs
-    /// (<c>d/đ</c>).
+    /// Shared table field-name collision rule: delegates to <see cref="FieldNameComparison.FieldNameClashOf"/>.
     /// </summary>
     public static FieldNameClash FieldNameClashOf(
         IEnumerable<string> earlier,
         string name,
         TextSortOrder? sortOrder,
-        out string? undecided)
-    {
-        undecided = null;
-        bool isGeneralLegacy = sortOrder is { Identifier: TextSortOrder.GeneralIdentifier, Reserved: 0, Version: 0 };
-        SortDescriptor? sort = isGeneralLegacy ? SortDescriptors.For(sortOrder!.Value, out _) : null;
-        if (sort is null)
-        {
-            string? firstEarlier = null;
-            foreach (string e in earlier)
-            {
-                if (string.Equals(e, name, StringComparison.Ordinal))
-                {
-                    return FieldNameClash.Duplicate;
-                }
-                firstEarlier ??= e;
-            }
-            if (firstEarlier is null)
-            {
-                return FieldNameClash.None;
-            }
-            undecided = $"fields {firstEarlier} and {name} under sort order {sortOrder?.ToString() ?? "unknown"}: field-name comparison is recorded for General Legacy sort order (1033/0) only (evidence/r-q28-schema-write-open/pair-*)";
-            return FieldNameClash.Undecided;
-        }
-
-        string? possible = null;
-        string? possibleReason = null;
-        bool nameHasEmptyKey = HasEmptyGeneralKeyChar(sort, name);
-        string nameFormC = name.Normalize(System.Text.NormalizationForm.FormC);
-        bool nameIsAscii = IsAsciiOnly(name);
-        bool nameHasNonLatin1 = HasNonLatin1(nameFormC);
-        foreach (string e in earlier)
-        {
-            if (string.Equals(e, name, StringComparison.Ordinal))
-            {
-                return FieldNameClash.Duplicate;
-            }
-            if (nameHasEmptyKey || HasEmptyGeneralKeyChar(sort, e))
-            {
-                if (possible is null)
-                {
-                    possible = e;
-                    possibleReason = "code point with empty General (1033/0) sort key or surrogate: whether ACE ignores or distinguishes it in field names is not recorded (evidence/r-q28-schema-write-open/pair-* Open)";
-                }
-                continue;
-            }
-            if ((HasWidthOrKana(e) || HasWidthOrKana(name))
-                && TextOrder.Compare(sort, FoldWidthAndKana(e), FoldWidthAndKana(name)) == 0)
-            {
-                if (possible is null)
-                {
-                    possible = e;
-                    possibleReason = "width or kana pair: whether ACE takes full/half-width or hiragana/katakana pairs for one field name is not recorded (evidence/r-q28-schema-write-open/pair-* Open)";
-                }
-                continue;
-            }
-            string eFormC = e.Normalize(System.Text.NormalizationForm.FormC);
-            bool generalEqual = TextOrder.Compare(sort, e, name) == 0;
-            bool ordinalCiEqual = string.Equals(eFormC, nameFormC, StringComparison.OrdinalIgnoreCase);
-            if (ordinalCiEqual && !generalEqual)
-            {
-                if (possible is null)
-                {
-                    possible = e;
-                    possibleReason = "ordinal case-insensitive and General (1033/0) sort order disagree: whether ACE takes them for one field name is not recorded (evidence/r-q28-schema-write-open/pair-* Open)";
-                }
-                continue;
-            }
-            if (generalEqual)
-            {
-                if (TrailingSpaces(e) != TrailingSpaces(name))
-                {
-                    if (possible is null)
-                    {
-                        possible = e;
-                        possibleReason = "trailing-space difference: whether ACE trims trailing spaces when comparing field names is not recorded (evidence/r-q28-schema-write-open/pair-* Open)";
-                    }
-                    continue;
-                }
-                return FieldNameClash.Duplicate;
-            }
-            if (!nameIsAscii && !IsAsciiOnly(e)
-                && string.Equals(StripNonSpacingMarks(e), StripNonSpacingMarks(name), StringComparison.OrdinalIgnoreCase))
-            {
-                if (possible is null)
-                {
-                    possible = e;
-                    possibleReason = "two distinct diacritic forms of the same base letter: whether ACE takes them for one field name is not recorded (evidence/r-q28-schema-write-open/pair-* Open)";
-                }
-                continue;
-            }
-            if ((nameHasNonLatin1 || HasNonLatin1(eFormC))
-                && SameLengthMatchingAsciiPositions(eFormC, nameFormC))
-            {
-                if (possible is null)
-                {
-                    possible = e;
-                    possibleReason = "non-Latin-1 letter pair: only Latin-1 distinct pairs (e/é, Tä/Té, o/ø) are recorded (evidence/r-q28-schema-write-open/pair-* Open)";
-                }
-                continue;
-            }
-        }
-        if (possible is null)
-        {
-            return FieldNameClash.None;
-        }
-        undecided = $"fields {possible} and {name}: {possibleReason}";
-        return FieldNameClash.Undecided;
-    }
-
-    private static bool HasEmptyGeneralKeyChar(SortDescriptor sort, string value)
-    {
-        foreach (char ch in value)
-        {
-            if (char.IsSurrogate(ch) || sort.ClassOf(ch) == TextRecordClass.Ignored)
-            {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static bool IsAsciiOnly(string value)
-    {
-        foreach (char ch in value)
-        {
-            if (!char.IsAscii(ch))
-            {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    private static bool HasNonLatin1(string value)
-    {
-        foreach (char ch in value)
-        {
-            if (ch > '\u00FF')
-            {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static bool SameLengthMatchingAsciiPositions(string ca, string cb)
-    {
-        if (ca.Length != cb.Length)
-        {
-            return false;
-        }
-        for (int i = 0; i < ca.Length; i++)
-        {
-            char x = ca[i];
-            char y = cb[i];
-            if (char.IsAscii(x) && char.IsAscii(y) && x != y
-                && !(char.IsAsciiLetter(x) && char.IsAsciiLetter(y) && (x | 0x20) == (y | 0x20)))
-            {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    private static string StripNonSpacingMarks(string value)
-    {
-        string decomposed = value.Normalize(System.Text.NormalizationForm.FormD);
-        System.Text.StringBuilder sb = new(decomposed.Length);
-        foreach (char ch in decomposed)
-        {
-            if (System.Globalization.CharUnicodeInfo.GetUnicodeCategory(ch) != System.Globalization.UnicodeCategory.NonSpacingMark)
-            {
-                sb.Append(ch);
-            }
-        }
-        return sb.ToString();
-    }
-
-    private static bool HasWidthOrKana(string value)
-    {
-        foreach (char ch in value)
-        {
-            if (ch == '\u3000'
-                || (ch is >= '\u3040' and <= '\u30FF')
-                || (ch is >= '\u31F0' and <= '\u31FF')
-                || (ch is >= '\uFF00' and <= '\uFFEF'))
-            {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static string FoldWidthAndKana(string value)
-    {
-        string normalized = value.Normalize(System.Text.NormalizationForm.FormKC);
-        System.Text.StringBuilder sb = new(normalized.Length);
-        foreach (char ch in normalized)
-        {
-            sb.Append(ch is (>= '\u30A1' and <= '\u30F6') or '\u30FD' or '\u30FE' ? (char)(ch - 0x60) : ch);
-        }
-        return sb.ToString();
-    }
-
-    private static int TrailingSpaces(string value)
-    {
-        int count = 0;
-        for (int i = value.Length - 1; i >= 0 && value[i] == ' '; i--)
-        {
-            count++;
-        }
-        return count;
-    }
+        out string? undecided) =>
+        FieldNameComparison.FieldNameClashOf(earlier, name, sortOrder, out undecided);
 
     private TableDefinition? Table(CatalogEntry entry, out string? failure)
     {

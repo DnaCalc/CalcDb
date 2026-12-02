@@ -953,27 +953,25 @@ public sealed class DdlTests
             }
         }
 
-        // 2. b3dde04c73.a1 ACCDB index shapes supported through ActionExecutor (FR 2-col, NP1, NP2, NP4, NP8, NU4, NI8, UQ2)
-        // plus DdlBinder admission for recorded shapes awaiting Track B Phase 2 SchemaWriter updates (IX_FKN3, IX_FDK, PK_NP3).
-        using (var db = new WritableSqlFixture((byte[])accdbFixture.Clone()))
+        // 2. b3dde04c73.a1 ACCDB & Jet 4 MDB field-name lookup + index shapes through ActionExecutor
+        // (P10 + IX_L1..L3, FR + IX_FKN + IX_FKNd + IX_FKN3 + IX_FDK, NP3 2-col Text+Long PK, NP1..8, NU4, NI8, UQ2).
+        foreach (byte[] fixtureBytes in new[] { accdbFixture, ArtifactStore.ForRepository(SqlFixture.Root()).ReadAll(EmptyMdbSha) })
         {
+            using var db = new WritableSqlFixture((byte[])fixtureBytes.Clone());
             Assert.True(ActionExecutor.Execute("CREATE TABLE P10 (ID LONG CONSTRAINT PK_P10 PRIMARY KEY, Aa LONG, F\u00E9 LONG, ss LONG)", db).Succeeded);
             Assert.True(ActionExecutor.Execute("CREATE INDEX IX_L1 ON P10 (aa)", db).Succeeded);
-            Assert.NotNull(DdlBinder.Prepare("CREATE INDEX IX_L2 ON P10 (Fe\u0301)", db, out SqlFailure? l2Fail));
-            Assert.Null(l2Fail);
-            Assert.NotNull(DdlBinder.Prepare("CREATE INDEX IX_L3 ON P10 (\u00DF)", db, out SqlFailure? l3Fail));
-            Assert.Null(l3Fail);
+            Assert.True(ActionExecutor.Execute("CREATE INDEX IX_L2 ON P10 (Fe\u0301)", db).Succeeded);
+            Assert.True(ActionExecutor.Execute("CREATE INDEX IX_L3 ON P10 (\u00DF)", db).Succeeded);
 
             Assert.True(ActionExecutor.Execute("CREATE TABLE FR (ID LONG CONSTRAINT PK_FR PRIMARY KEY, K TEXT(20), N LONG, D DOUBLE)", db).Succeeded);
+            Assert.True(ActionExecutor.Execute("INSERT INTO FR VALUES (1, 'a', 10, 1.5)", db).Succeeded);
+            Assert.True(ActionExecutor.Execute("INSERT INTO FR VALUES (2, NULL, NULL, NULL)", db).Succeeded);
             Assert.True(ActionExecutor.Execute("CREATE INDEX IX_FKN ON FR (K, N)", db).Succeeded);
             Assert.True(ActionExecutor.Execute("CREATE INDEX IX_FKNd ON FR (K, N DESC)", db).Succeeded);
-            Assert.NotNull(DdlBinder.Prepare("CREATE INDEX IX_FKN3 ON FR (K, N, D)", db, out SqlFailure? fkn3Fail));
-            Assert.Null(fkn3Fail);
-            Assert.NotNull(DdlBinder.Prepare("CREATE INDEX IX_FDK ON FR (D, K)", db, out SqlFailure? fdkFail));
-            Assert.Null(fdkFail);
+            Assert.True(ActionExecutor.Execute("CREATE INDEX IX_FKN3 ON FR (K, N, D)", db).Succeeded);
+            Assert.True(ActionExecutor.Execute("CREATE INDEX IX_FDK ON FR (D, K)", db).Succeeded);
 
-            Assert.NotNull(DdlBinder.Prepare("CREATE TABLE NP3 (K TEXT(20), N LONG, CONSTRAINT PK_NP3 PRIMARY KEY (K, N))", db, out SqlFailure? np3Fail));
-            Assert.Null(np3Fail);
+            Assert.True(ActionExecutor.Execute("CREATE TABLE NP3 (K TEXT(20), N LONG, CONSTRAINT PK_NP3 PRIMARY KEY (K, N))", db).Succeeded);
             Assert.True(ActionExecutor.Execute("CREATE TABLE NP1 (K TEXT(20), N LONG)", db).Succeeded);
             Assert.True(ActionExecutor.Execute("CREATE UNIQUE INDEX UX1 ON NP1 (K, N)", db).Succeeded);
             Assert.True(ActionExecutor.Execute("CREATE TABLE NP2 (K TEXT(20), N LONG)", db).Succeeded);
@@ -981,8 +979,10 @@ public sealed class DdlTests
             Assert.True(ActionExecutor.Execute("CREATE TABLE NP4 (K TEXT(20), N LONG)", db).Succeeded);
             Assert.True(ActionExecutor.Execute("CREATE UNIQUE INDEX UX4 ON NP4 (K, N) WITH DISALLOW NULL", db).Succeeded);
             Assert.True(ActionExecutor.Execute("CREATE TABLE NP8 (K TEXT(20), N LONG)", db).Succeeded);
-            Assert.True(ActionExecutor.Execute("CREATE INDEX IX8 ON NP8 (K, N) WITH IGNORE NULL", db).Succeeded);
-            Assert.True(ActionExecutor.Execute("CREATE TABLE NU4 (ID LONG CONSTRAINT PK_NU4 PRIMARY KEY, K TEXT(20))", db).Succeeded);
+            ActionOutcome ix8 = ActionExecutor.Execute("CREATE INDEX IX8 ON NP8 (K, N) WITH IGNORE NULL", db);
+            Assert.True(ix8.Succeeded, ix8.Failure?.ToString());
+            ActionOutcome nu4 = ActionExecutor.Execute("CREATE TABLE NU4 (ID LONG CONSTRAINT PK_NU4 PRIMARY KEY, K TEXT(20))", db);
+            Assert.True(nu4.Succeeded, nu4.Failure?.ToString());
             Assert.True(ActionExecutor.Execute("CREATE UNIQUE INDEX IX_NU4 ON NU4 (K DESC) WITH IGNORE NULL", db).Succeeded);
             Assert.True(ActionExecutor.Execute("CREATE TABLE NI8 (ID LONG CONSTRAINT PK_NI8 PRIMARY KEY, K TEXT(20))", db).Succeeded);
             Assert.True(ActionExecutor.Execute("CREATE INDEX IX_NI8 ON NI8 (K) WITH DISALLOW NULL", db).Succeeded);

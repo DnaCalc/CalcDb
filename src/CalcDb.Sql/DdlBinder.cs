@@ -140,421 +140,9 @@ public static class DdlBinder
         };
     }
 
-    private static bool IsRecordedExtraLocale(TextSortOrder order) =>
-        order is { Reserved: 0, Version: 0 }
-        && order.Identifier is 1029 or 1030 or 1032 or 1034 or 1041 or 1049 or 1053 or 1055 or 1063;
-
-    private static bool IsAsciiOnly(string value)
-    {
-        foreach (char ch in value)
-        {
-            if (!char.IsAscii(ch))
-            {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    private static bool IsTurkishICaseConflict(string a, string b) =>
-        (a.Contains('i') || a.Contains('I') || b.Contains('i') || b.Contains('I'))
-        && !string.Equals(a, b, StringComparison.Ordinal)
-        && string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
-
-    private static bool IsRecordedAsciiPairClash(string existing, string candidate, TextSortOrder sortOrder, out bool undecided)
-    {
-        undecided = false;
-        if (TrailingSpaces(existing) != TrailingSpaces(candidate))
-        {
-            if (string.Equals(existing.TrimEnd(' '), candidate.TrimEnd(' '), StringComparison.OrdinalIgnoreCase))
-            {
-                undecided = true;
-            }
-            return false;
-        }
-        if (sortOrder.Identifier == 1055 && IsTurkishICaseConflict(existing, candidate))
-        {
-            undecided = true;
-            return false;
-        }
-        return string.Equals(existing, candidate, StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static int TrailingSpaces(string value)
-    {
-        int count = 0;
-        for (int i = value.Length - 1; i >= 0 && value[i] == ' '; i--)
-        {
-            count++;
-        }
-        return count;
-    }
-
-    private static bool HasEmptyGeneralKeyChar(SortDescriptor sort, string value)
-    {
-        foreach (char ch in value)
-        {
-            if (char.IsSurrogate(ch) || sort.ClassOf(ch) == TextRecordClass.Ignored)
-            {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static bool HasNonLatin1(string value)
-    {
-        foreach (char ch in value)
-        {
-            if (ch > '\u00FF')
-            {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static bool SameLengthMatchingAsciiPositions(string ca, string cb)
-    {
-        if (ca.Length != cb.Length)
-        {
-            return false;
-        }
-        for (int i = 0; i < ca.Length; i++)
-        {
-            char x = ca[i];
-            char y = cb[i];
-            if (char.IsAscii(x) && char.IsAscii(y) && x != y
-                && !(char.IsAsciiLetter(x) && char.IsAsciiLetter(y) && (x | 0x20) == (y | 0x20)))
-            {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    private static string StripNonSpacingMarks(string value)
-    {
-        string decomposed = value.Normalize(NormalizationForm.FormD);
-        var sb = new StringBuilder(decomposed.Length);
-        foreach (char ch in decomposed)
-        {
-            if (System.Globalization.CharUnicodeInfo.GetUnicodeCategory(ch) != System.Globalization.UnicodeCategory.NonSpacingMark)
-            {
-                sb.Append(ch);
-            }
-        }
-        return sb.ToString();
-    }
-
-    private static bool HasWidthOrKana(string value)
-    {
-        foreach (char ch in value)
-        {
-            if (ch == '\u3000'
-                || (ch is >= '\u3040' and <= '\u30FF')
-                || (ch is >= '\u31F0' and <= '\u31FF')
-                || (ch is >= '\uFF00' and <= '\uFFEF'))
-            {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static string FoldWidthAndKana(string value)
-    {
-        string normalized = value.Normalize(NormalizationForm.FormKC);
-        var sb = new StringBuilder(normalized.Length);
-        foreach (char ch in normalized)
-        {
-            sb.Append(ch is (>= '\u30A1' and <= '\u30F6') or '\u30FD' or '\u30FE' ? (char)(ch - 0x60) : ch);
-        }
-        return sb.ToString();
-    }
-
-    private static bool IsUnorderedPair(string a, string b, string first, string second) =>
-        (string.Equals(a, first, StringComparison.OrdinalIgnoreCase) && string.Equals(b, second, StringComparison.OrdinalIgnoreCase))
-        || (string.Equals(a, second, StringComparison.OrdinalIgnoreCase) && string.Equals(b, first, StringComparison.OrdinalIgnoreCase));
-
-    /// <summary>
-    /// Field-name comparison for SQL DDL across General Legacy (<c>1033/0</c> ACCDB/Jet 4 MDB), General (<c>1033/1</c>
-    /// ACE 2010), German (<c>0x0407</c>), and recorded extra locales (<c>0x0405</c>, <c>0x0406</c>, <c>0x0408</c>,
-    /// <c>0x040A</c>, <c>0x0411</c>, <c>0x0419</c>, <c>0x041D</c>, <c>0x041F</c>, <c>0x0427</c>): extends
-    /// <see cref="SchemaWriter.FieldNameClashOf"/> with <c>r-q61-ready-gate/ddl-field-name-pair-and-index-shape-accdb-mdb</c>
-    /// (<c>b3dde04c73.a1</c>) and <c>r-q60-ready-gate/locale-v256-and-extra-locales-accdb</c>.
-    /// </summary>
-    private static FieldNameClash DdlFieldNameClashOf(
-        IEnumerable<string> earlier,
-        string name,
-        TextSortOrder? sortOrder,
-        out string? undecided)
-    {
-        undecided = null;
-        if (sortOrder is not { Reserved: 0 } so)
-        {
-            return ExactOrUndecided(earlier, name, sortOrder, out undecided);
-        }
-        if (so.Identifier == TextSortOrder.GeneralIdentifier && so.Version is 0 or 1
-            && SortDescriptors.For(so, out _) is { } sort)
-        {
-            string? possible = null;
-            string? possibleReason = null;
-            string nameFormC = name.Normalize(NormalizationForm.FormC);
-            bool nameHasEmptyKey = HasEmptyGeneralKeyChar(sort, nameFormC);
-            bool nameIsAscii = IsAsciiOnly(name);
-            bool nameHasNonLatin1 = HasNonLatin1(nameFormC);
-            foreach (string e in earlier)
-            {
-                if (string.Equals(e, name, StringComparison.Ordinal))
-                {
-                    return FieldNameClash.Duplicate;
-                }
-                string eFormC = e.Normalize(NormalizationForm.FormC);
-                if (nameHasEmptyKey || HasEmptyGeneralKeyChar(sort, eFormC))
-                {
-                    if (possible is null)
-                    {
-                        possible = e;
-                        possibleReason = "code point with empty General sort key or surrogate: whether ACE ignores or distinguishes it in field names is not recorded";
-                    }
-                    continue;
-                }
-                if ((HasWidthOrKana(e) || HasWidthOrKana(name))
-                    && TextOrder.Compare(sort, FoldWidthAndKana(e), FoldWidthAndKana(name)) == 0)
-                {
-                    if (possible is null)
-                    {
-                        possible = e;
-                        possibleReason = "width or kana pair: whether ACE takes full/half-width or hiragana/katakana pairs for one field name is not recorded";
-                    }
-                    continue;
-                }
-                bool generalEqual = TextOrder.Compare(sort, e, name) == 0;
-                if (generalEqual)
-                {
-                    if (TrailingSpaces(e) != TrailingSpaces(name))
-                    {
-                        if (possible is null)
-                        {
-                            possible = e;
-                            possibleReason = "trailing-space difference: whether ACE trims trailing spaces when comparing field names is not recorded";
-                        }
-                        continue;
-                    }
-                    return FieldNameClash.Duplicate;
-                }
-                bool ordinalCiEqual = string.Equals(eFormC, nameFormC, StringComparison.OrdinalIgnoreCase);
-                if (ordinalCiEqual)
-                {
-                    // b3dde04c73.a1 #17, #137: ƒ / Ƒ admitted under General (1033/1) and Jet 4 MDB (1033/0).
-                    if (IsUnorderedPair(eFormC, nameFormC, "\u0192", "\u0191"))
-                    {
-                        continue;
-                    }
-                    if (possible is null)
-                    {
-                        possible = e;
-                        possibleReason = "ordinal case-insensitive and General sort order disagree: whether ACE takes them for one field name is not recorded";
-                    }
-                    continue;
-                }
-                if (!nameIsAscii && !IsAsciiOnly(e)
-                    && string.Equals(StripNonSpacingMarks(e), StripNonSpacingMarks(name), StringComparison.OrdinalIgnoreCase))
-                {
-                    // b3dde04c73.a1 #16: ä / á admitted under General (1033/1).
-                    if (so.Version == 1 && IsUnorderedPair(eFormC, nameFormC, "\u00e4", "\u00e1"))
-                    {
-                        continue;
-                    }
-                    if (possible is null)
-                    {
-                        possible = e;
-                        possibleReason = "two distinct diacritic forms of the same base letter: whether ACE takes them for one field name is not recorded";
-                    }
-                    continue;
-                }
-                if ((nameHasNonLatin1 || HasNonLatin1(eFormC))
-                    && SameLengthMatchingAsciiPositions(eFormC, nameFormC))
-                {
-                    // b3dde04c73.a1 #18: d / đ admitted under General (1033/1).
-                    if (so.Version == 1 && IsUnorderedPair(eFormC, nameFormC, "d", "\u0111"))
-                    {
-                        continue;
-                    }
-                    if (possible is null)
-                    {
-                        possible = e;
-                        possibleReason = "non-Latin-1 letter pair: not recorded beyond d/đ";
-                    }
-                    continue;
-                }
-            }
-            if (possible is null)
-            {
-                return FieldNameClash.None;
-            }
-            undecided = $"fields {possible} and {name}: {possibleReason}";
-            return FieldNameClash.Undecided;
-        }
-        if (so is { Identifier: 1031, Version: 0 })
-        {
-            string nameFormC = name.Normalize(NormalizationForm.FormC);
-            bool nameAscii = IsAsciiOnly(name);
-            string? possible = null;
-            string? possibleReason = null;
-            foreach (string e in earlier)
-            {
-                if (string.Equals(e, name, StringComparison.Ordinal))
-                {
-                    return FieldNameClash.Duplicate;
-                }
-                if (nameAscii && IsAsciiOnly(e))
-                {
-                    if (IsRecordedAsciiPairClash(e, name, so, out bool asciiUndecided))
-                    {
-                        return FieldNameClash.Duplicate;
-                    }
-                    if (asciiUndecided && possible is null)
-                    {
-                        possible = e;
-                        possibleReason = "trailing-space difference under German sort order (0x0407)";
-                    }
-                    continue;
-                }
-                string eFormC = e.Normalize(NormalizationForm.FormC);
-                // b3dde04c73.a1 #30-32: German (0x0407) admits a/ä and ae/ä, refuses ss/ß (3380).
-                if (IsUnorderedPair(eFormC, nameFormC, "ss", "\u00df")
-                    || IsUnorderedPair(eFormC, nameFormC, "SS", "\u00df"))
-                {
-                    return FieldNameClash.Duplicate;
-                }
-                if (IsUnorderedPair(eFormC, nameFormC, "a", "\u00e4")
-                    || IsUnorderedPair(eFormC, nameFormC, "ae", "\u00e4"))
-                {
-                    continue;
-                }
-                if (possible is null)
-                {
-                    possible = e;
-                    possibleReason = $"German sort order (0x0407) non-ASCII field-name pair '{e}' vs '{name}' is not recorded";
-                }
-            }
-            if (possible is null)
-            {
-                return FieldNameClash.None;
-            }
-            undecided = $"fields {possible} and {name}: {possibleReason}";
-            return FieldNameClash.Undecided;
-        }
-        if (IsRecordedExtraLocale(so))
-        {
-            bool nameAscii = IsAsciiOnly(name);
-            string? possible = null;
-            string? possibleReason = null;
-            foreach (string e in earlier)
-            {
-                if (string.Equals(e, name, StringComparison.Ordinal))
-                {
-                    return FieldNameClash.Duplicate;
-                }
-                if (nameAscii && IsAsciiOnly(e))
-                {
-                    if (IsRecordedAsciiPairClash(e, name, so, out bool asciiUndecided))
-                    {
-                        return FieldNameClash.Duplicate;
-                    }
-                    if (asciiUndecided && possible is null)
-                    {
-                        possible = e;
-                        possibleReason = $"ASCII casing/spacing edge under sort order {so}";
-                    }
-                    continue;
-                }
-                if (possible is null)
-                {
-                    possible = e;
-                    possibleReason = $"non-ASCII field-name pair under sort order {so} is not recorded";
-                }
-            }
-            if (possible is null)
-            {
-                return FieldNameClash.None;
-            }
-            undecided = $"fields {possible} and {name}: {possibleReason}";
-            return FieldNameClash.Undecided;
-        }
-        return ExactOrUndecided(earlier, name, sortOrder, out undecided);
-
-        static FieldNameClash ExactOrUndecided(IEnumerable<string> list, string candidate, TextSortOrder? so, out string? why)
-        {
-            why = null;
-            string? first = null;
-            foreach (string item in list)
-            {
-                if (string.Equals(item, candidate, StringComparison.Ordinal))
-                {
-                    return FieldNameClash.Duplicate;
-                }
-                first ??= item;
-            }
-            if (first is null)
-            {
-                return FieldNameClash.None;
-            }
-            why = $"fields {first} and {candidate} under sort order {so?.ToString() ?? "unknown"}: field-name comparison is not recorded";
-            return FieldNameClash.Undecided;
-        }
-    }
-
-    /// <summary>
-    /// Column lookup comparison for constraints, CREATE INDEX, and ALTER TABLE (b3dde04c73.a1 #19-22, #133-136:
-    /// <c>P10 (ID, Aa, Fé, ss)</c> + <c>IX_L1 (aa)</c>, <c>IX_L2 (Fe\u0301)</c>, <c>IX_L3 (ß)</c> follow
-    /// <see cref="DdlFieldNameClashOf"/>).
-    /// </summary>
-    private static FieldNameClash DdlFieldNameLookupClashOf(
-        string existing,
-        string candidate,
-        TextSortOrder? sortOrder,
-        out string? undecided) =>
-        DdlFieldNameClashOf([existing], candidate, sortOrder, out undecided);
-
-    /// <summary>
-    /// Constraint/index name collision comparison in CREATE TABLE / ALTER TABLE: extends ASCII comparisons across
-    /// recorded locales while preserving <see cref="SchemaWriter.FieldNameLookupClashOf"/> on unrecorded non-ASCII
-    /// constraint-name pairs (e.g. <c>[ae]</c> vs <c>[æ]</c> in <c>UqUndecided</c>).
-    /// </summary>
-    private static FieldNameClash DdlConstraintNameLookupClashOf(
-        string existing,
-        string candidate,
-        TextSortOrder? sortOrder,
-        out string? undecided)
-    {
-        if (string.Equals(existing, candidate, StringComparison.Ordinal))
-        {
-            undecided = null;
-            return FieldNameClash.Duplicate;
-        }
-        if (sortOrder is { Reserved: 0 } so && IsAsciiOnly(existing) && IsAsciiOnly(candidate)
-            && ((so.Identifier == TextSortOrder.GeneralIdentifier && so.Version is 0 or 1)
-                || (so is { Identifier: 1031, Version: 0 })
-                || IsRecordedExtraLocale(so)))
-        {
-            bool clash = IsRecordedAsciiPairClash(existing, candidate, so, out bool asciiUndecided);
-            if (asciiUndecided)
-            {
-                undecided = $"constraint/index name '{candidate}' against '{existing}' under sort order {so}: casing or trailing-space edge is not recorded";
-                return FieldNameClash.Undecided;
-            }
-            undecided = null;
-            return clash ? FieldNameClash.Duplicate : FieldNameClash.None;
-        }
-        return SchemaWriter.FieldNameLookupClashOf(existing, candidate, sortOrder, out undecided);
-    }
-
     /// <summary>
     /// Resolve <paramref name="candidate"/> against <paramref name="available"/> using
-    /// <see cref="DdlFieldNameLookupClashOf"/>.
+    /// <see cref="FieldNameComparison.FieldNameLookupClashOf"/>.
     /// </summary>
     private static bool TryResolveFieldName(
         string candidate,
@@ -567,7 +155,7 @@ public static class DdlBinder
         undecided = null;
         for (int i = 0; i < available.Count; i++)
         {
-            switch (DdlFieldNameLookupClashOf(available[i], candidate, sortOrder, out string? why))
+            switch (FieldNameComparison.FieldNameLookupClashOf(available[i], candidate, sortOrder, out string? why))
             {
                 case FieldNameClash.Undecided:
                     undecided = BindOpen("NotModelled.DdlFieldNamePair", why!);
@@ -667,10 +255,10 @@ public static class DdlBinder
             {
                 return Fail(BindAce(3125, SqlMessages.InvalidObjectName(col.Name)), out failure);
             }
-            // The one field-name rule (DdlFieldNameClashOf): r-def-expr-sql/ddl-column-clauses Cc20/Cc21,
+            // The one field-name rule (FieldNameComparison.FieldNameClashOf): r-def-expr-sql/ddl-column-clauses Cc20/Cc21,
             // r-q28-schema-write-open/pair-sql-*, and r-q61-ready-gate/ddl-field-name-pair-and-index-shape-accdb-mdb
             // -> 3380 using the duplicate column's spelling; a pair no record decides is refused by name.
-            switch (DdlFieldNameClashOf(colNames, col.Name, sortOrder, out string? undecided))
+            switch (FieldNameComparison.FieldNameClashOf(colNames, col.Name, sortOrder, out string? undecided))
             {
                 case FieldNameClash.Duplicate:
                     return Fail(BindAce(3380, SqlMessages.FieldAlreadyExists(col.Name, stmt.TableName)), out failure);
@@ -1088,7 +676,7 @@ public static class DdlBinder
                 {
                     return Fail(BindOpen("NotModelled.DdlLvalWithInlineConstraint", "table-level UNIQUE constraint alongside Memo/LongBinary columns is not recorded (evidence/r-q34-ddl-sweep/lval-pk-uq-alltypes-* records inline constraints only)"), out failure);
                 }
-                switch (DdlConstraintNameLookupClashOf(pkName, uqName, sortOrder, out string? clashUndecided))
+                switch (FieldNameComparison.ConstraintNameLookupClashOf(pkName, uqName, sortOrder, out string? clashUndecided))
                 {
                     case FieldNameClash.Duplicate:
                         return Fail(BindOpen("NotModelled.DdlUniqueConstraint", $"UNIQUE constraint '{uqName}' clashes with PRIMARY KEY '{pkName}' (duplicate constraint names in CREATE TABLE are not recorded)"), out failure);
@@ -1166,7 +754,7 @@ public static class DdlBinder
                 }
                 foreach (string pkColName in indexes[0].Fields)
                 {
-                    switch (DdlFieldNameLookupClashOf(pkColName, fkCol.Name, sortOrder, out string? pkFkUndecided))
+                    switch (FieldNameComparison.FieldNameLookupClashOf(pkColName, fkCol.Name, sortOrder, out string? pkFkUndecided))
                     {
                         case FieldNameClash.Duplicate:
                             return Fail(BindOpen("NotModelled.DdlForeignKey", $"CREATE TABLE FOREIGN KEY '{fkName}' overlaps child PRIMARY KEY column '{pkColName}' (1-to-1 / PK-overlapping FOREIGN KEY is not recorded in evidence/r-q34-ddl-sweep/fk-*)"), out failure);
@@ -1176,7 +764,7 @@ public static class DdlBinder
                 }
                 fkBoundCols.Add(fkCol.Name);
             }
-            switch (DdlConstraintNameLookupClashOf(indexes[0].Name, fkName, sortOrder, out string? fkClashUndecided))
+            switch (FieldNameComparison.ConstraintNameLookupClashOf(indexes[0].Name, fkName, sortOrder, out string? fkClashUndecided))
             {
                 case FieldNameClash.Duplicate:
                     return Fail(BindOpen("NotModelled.DdlForeignKey", $"FOREIGN KEY '{fkName}' clashes with PRIMARY KEY '{indexes[0].Name}' (duplicate constraint names in CREATE TABLE are not recorded)"), out failure);
@@ -1658,7 +1246,7 @@ public static class DdlBinder
             bool allMatch = true;
             for (int i = 0; i < cols.Count; i++)
             {
-                switch (DdlFieldNameLookupClashOf(c[i], cols[i], sortOrder, out string? why))
+                switch (FieldNameComparison.FieldNameLookupClashOf(c[i], cols[i], sortOrder, out string? why))
                 {
                     case FieldNameClash.Undecided:
                         undecided = BindOpen("NotModelled.DdlFieldNamePair", why!);
@@ -2308,7 +1896,7 @@ public static class DdlBinder
                     }
                     foreach (LogicalIndex existingIdx in table.LogicalIndexes)
                     {
-                        switch (DdlConstraintNameLookupClashOf(existingIdx.Name, tc.Name, sortOrder, out string? clashUndecided))
+                        switch (FieldNameComparison.ConstraintNameLookupClashOf(existingIdx.Name, tc.Name, sortOrder, out string? clashUndecided))
                         {
                             case FieldNameClash.Duplicate:
                                 return BindOpen("NotModelled.DdlDuplicateConstraintName", $"constraint '{tc.Name}' clashes with existing index '{existingIdx.Name}' on table '{stmt.TableName}'");
@@ -2371,7 +1959,7 @@ public static class DdlBinder
                 string constraintName = tc.Name ?? SchemaWriter.GenerateUnnamedPrimaryKeyIndexName();
                 foreach (LogicalIndex existingIdx in table.LogicalIndexes)
                 {
-                    switch (DdlConstraintNameLookupClashOf(existingIdx.Name, constraintName, sortOrder, out string? clashUndecided))
+                    switch (FieldNameComparison.ConstraintNameLookupClashOf(existingIdx.Name, constraintName, sortOrder, out string? clashUndecided))
                     {
                         case FieldNameClash.Duplicate:
                             return BindOpen("NotModelled.DdlDuplicateConstraintName", $"constraint '{constraintName}' clashes with existing index '{existingIdx.Name}' on table '{stmt.TableName}'");

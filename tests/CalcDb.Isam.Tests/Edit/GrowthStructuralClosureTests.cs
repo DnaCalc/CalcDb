@@ -62,6 +62,8 @@ public sealed class GrowthStructuralClosureTests
             SchemaOutcome outcome = NewSchemaWriter().CreateTable(Workspace, new CreateTableRequest(name, fields, SchemaRoute.Sql, indexes), 1, 1);
             Assert.True(outcome.Succeeded, $"{outcome.Refused} {outcome.Accepted}");
             Pages = outcome.ExtentPages;
+            // Close setup DDL session so its 32-page session extent does not block the later !InStatement DAO EditFrame loop
+            // (taking a 2nd 32-page extent outside a SQL statement is unrecorded in TransactionCoordinator.cs:4476).
             Assert.Equal(MutationOpen.None, Workspace.PublishCloseCommit(Cache).Open);
             SyncExtent();
         }
@@ -71,6 +73,7 @@ public sealed class GrowthStructuralClosureTests
             SchemaOutcome outcome = NewSchemaWriter().CreateIndex(Workspace, new CreateIndexRequest(table, index, SchemaRoute.Sql), 2);
             Assert.True(outcome.Succeeded, $"{outcome.Refused} {outcome.Accepted}");
             Pages = outcome.ExtentPages;
+            // Close setup DDL session before the multi-row DAO EditFrame insert loop (see CreateTable above).
             Assert.Equal(MutationOpen.None, Workspace.PublishCloseCommit(Cache).Open);
             SyncExtent();
         }

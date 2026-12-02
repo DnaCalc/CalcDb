@@ -2871,7 +2871,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 foreach (ColumnDescriptor existingCol in existingDef.Columns)
                 {
                     if (!NamesEqual(existingCol.Name, oldColName)
-                        && SchemaWriter.FieldNameLookupClashOf(existingCol.Name, newName, Header.SortOrder, out _) == FieldNameClash.Duplicate)
+                        && FieldNameComparison.FieldNameLookupClashOf(existingCol.Name, newName, Header.SortOrder, out _) == FieldNameClash.Duplicate)
                     {
                         // r-q60-ready-gate/rename-variants-and-enum-mutation-accdb call 91: fb.Name("ID") -> DAO 3191 from DAO.Field.
                         return CallResult.Fail(Failure.Dao(3191, "DAO.Field", DaoErrors.CannotDefineFieldMoreThanOnce));
@@ -2971,6 +2971,9 @@ internal sealed unsafe class DatabaseObject : DaoObject
             return CallResult.Fail(Failure.NotImplemented($"TableDef.Name put on '{tableDef.Name}' while a recordset of it is open (not recorded)"));
         }
         string oldName = tableDef.Name;
+        IEnumerable<CatalogEntry> tablesContainerEntries = Catalog.TablesContainer is int container
+            ? Catalog.Entries.Where(e => e.ParentId == container && (e.Type == Format.Catalog.LocalTableType || e.Type is 4 or 6))
+            : [];
         if (sharedAceDepth0)
         {
             if (newName.Length > 0 && !SchemaWriter.IsValidName(newName))
@@ -2979,7 +2982,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 return CallResult.Fail(Failure.Dao(3125, "DAO.TableDef", DaoErrors.InvalidName(newName)));
             }
             if (!SchemaWriter.TablesContainerNamesEqual(oldName, newName)
-                && Catalog.LocalTables(Format).Any(e => SchemaWriter.TablesContainerNamesEqual(e.Name, newName)))
+                && tablesContainerEntries.Any(e => SchemaWriter.TablesContainerNamesEqual(e.Name, newName)))
             {
                 // r-q60-ready-gate/rename-variants-and-enum-mutation-accdb call 50: r4.Name("R3_Renamed") -> DAO 3010 from DAO.TableDef.
                 return CallResult.Fail(Failure.Dao(3010, "DAO.TableDef", DaoErrors.TableExists(newName)));
@@ -2995,7 +2998,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
             && SchemaWriter.IsValidName(newName)
             && newName.Length <= 64
             && !NamesEqual(oldName, newName)
-            && !Catalog.LocalTables(Format).Any(e => NamesEqual(e.Name, newName)))
+            && !tablesContainerEntries.Any(e => NamesEqual(e.Name, newName)))
         {
             if (FlushPendingDeferredQueryDefForSchemaWrite() is { } deferredOpen)
             {
@@ -3030,7 +3033,10 @@ internal sealed unsafe class DatabaseObject : DaoObject
             {
                 return CallResult.Fail(Failure.NotImplemented(stale));
             }
-            CatalogEntry? updatedEntry = Catalog.LocalTables(Format).FirstOrDefault(e => e.Id == tableId);
+            CatalogEntry? updatedEntry = (Catalog.TablesContainer is int refreshedContainer
+                ? Catalog.Entries.Where(e => e.ParentId == refreshedContainer && (e.Type == Format.Catalog.LocalTableType || e.Type is 4 or 6))
+                : Enumerable.Empty<CatalogEntry>())
+                .FirstOrDefault(e => e.Id == tableId);
             foreach (TableDefObject held in _heldTableDefs.ToArray())
             {
                 if (!held.Invalid && held.Entry.Id == tableId)
