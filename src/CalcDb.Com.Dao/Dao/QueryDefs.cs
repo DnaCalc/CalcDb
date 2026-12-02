@@ -94,6 +94,7 @@ internal sealed unsafe class QueryDefObject : DaoObject
     private bool[] _unusableTextParameter = [];
     private int _sqlGeneration;
     private int _planGeneration = -1;
+    private int _catalogEpoch;
     private int? _temporaryMaxRecords;
     private bool _released;
 
@@ -124,6 +125,7 @@ internal sealed unsafe class QueryDefObject : DaoObject
             database.AddRef();
         }
         _stored = database.StoredProperties(query.Entry, out _storedFailure);
+        _catalogEpoch = database.ExternalCatalogEpoch;
     }
 
     public QueryDefObject(DefinitionCollection owner, SavedQuery query)
@@ -152,6 +154,8 @@ internal sealed unsafe class QueryDefObject : DaoObject
     public int? SessionTypeOverride => _sessionTypeOverride;
 
     internal int SqlGeneration => _sqlGeneration;
+
+    internal int CatalogEpoch => _catalogEpoch;
 
     internal string SavedName => CurrentName;
 
@@ -200,6 +204,7 @@ internal sealed unsafe class QueryDefObject : DaoObject
         _query = saved;
         _sessionTypeOverride = 0;
         _savedSqlOverride = null;
+        _catalogEpoch = _database.ExternalCatalogEpoch;
         _stored = _database.StoredProperties(saved.Entry, out _storedFailure);
         _properties?.Release();
         _properties = null;
@@ -233,11 +238,31 @@ internal sealed unsafe class QueryDefObject : DaoObject
         _properties = null;
     }
 
+    /// <summary>
+    /// Refresh this held QueryDef wrapper after <c>QueryDefs.Refresh()</c> following an external catalog change
+    /// (<c>r-q62-ready-gate/cross-session-refresh-cache-idle8-accdb</c> calls 65-68;
+    /// <c>r-q2-cat-txn-lock/read-schema-held-querydef-late</c> calls 16-24, 44-52): keeps COM identity while
+    /// replacing the underlying saved query definition and clearing any stale session SQL/type overrides.
+    /// </summary>
+    internal void RebindAfterRefresh(SavedQuery updated, int catalogEpoch)
+    {
+        _query = updated;
+        _savedSqlOverride = null;
+        _sessionTypeOverride = null;
+        _catalogEpoch = catalogEpoch;
+        _stored = _database.StoredProperties(updated.Entry, out _storedFailure);
+        _properties?.Release();
+        _properties = null;
+        Opened = false;
+        ResetPlan();
+    }
+
     public void ApplySavedSqlUpdate(SavedQuery updated, string verbatimSql)
     {
         _sessionTypeOverride ??= _query?.Family is { } oldFamily ? (int)oldFamily : null;
         _query = updated;
         _savedSqlOverride = verbatimSql;
+        _catalogEpoch = _database.ExternalCatalogEpoch;
         _stored = _database.StoredProperties(updated.Entry, out _storedFailure);
         _properties?.Release();
         _properties = null;
@@ -1708,7 +1733,7 @@ internal sealed unsafe class QueryFieldObject : DaoObject
 
     private CallResult OriginText(string? value, string member) => Column.Origin switch
     {
-        ColumnOrigin.BaseColumn or ColumnOrigin.GroupKey or ColumnOrigin.Expression or ColumnOrigin.Aggregate when value is not null => Text(value),
+        ColumnOrigin.BaseColumn or ColumnOrigin.GroupKey or ColumnOrigin.Expression or ColumnOrigin.Aggregate or ColumnOrigin.DerivedColumn when value is not null => Text(value),
         _ when IsRecordedUnionColumn() => Text(""),
         _ => CallResult.Fail(Failure.NotModelled("NotModelled.QueryFieldSource", $"QueryDef Field.{member} of {Column.Origin} column {Column.Name} is not recorded")),
     };

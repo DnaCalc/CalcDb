@@ -561,11 +561,13 @@ public sealed unsafe class Wave23ComDaoAdoNearTests : IDisposable
     [Fact]
     public void Open_unowned_or_charter_excluded_subcases_stay_cleanly_refused()
     {
-        // 1. r-def-cursor-dao/pos-query-top & r-fix-cursor-dao/pos-query-sources-rw (unowned CalcDb.Sql SelectCursor tie ambiguity)
+        // 1. r-def-cursor-dao/pos-query-top (resolved in Wave 44 Track A by SelectCursor reverse tie-break <= 15):
+        // SELECT TOP 4 ID, N FROM T ORDER BY N yields 5 tied rows with ID == 4 at MoveLast.
         DatabaseObject dao = OpenDao(DefCursorMainAccdb, readOnly: false);
         SelectRecordsetObject top4 = Recover<SelectRecordsetObject>(Ok(Method(dao, "OpenRecordset", "SELECT TOP 4 ID, N FROM T ORDER BY N", 2)));
         Ok(Method(top4, "MoveLast"));
-        AssertNotModelled(FieldValue(top4, "ID"), "NotModelled.RowOrder");
+        Assert.Equal(4, Int32Value(Ok(FieldValue(top4, "ID"))));
+        Assert.Equal(5, Int32Value(Ok(Get(top4, "RecordCount"))));
         Ok(Method(top4, "Close"));
 
         // 2. r-dao-1-err-1/create-workspace-route call 41 (unowned CalcDb.Catalog NewDatabaseSynthesizer unsupported locale)

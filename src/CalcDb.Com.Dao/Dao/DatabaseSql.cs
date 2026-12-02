@@ -797,10 +797,19 @@ internal static class ActionRoute
                 && database.Sql.Table(drop.TableNames[0]) is null;
             if (!isMissingDropTable && database.HasPendingExternalCatalogWrites())
             {
-                preParsed?.Dispose();
-                return CallResult.Fail(Failure.NotModelled(
-                    "NotModelled.CrossSessionDdlStaleCatalog",
-                    "DDL on a DAO Database whose catalog pages were modified by another in-process session without DBEngine.Idle(dbRefreshCache) is not recorded"));
+                if (database.Profile.Format == FileFormat.Jet4)
+                {
+                    // r-q62-ready-gate/cross-session-refresh-cache-idle8-accdb calls 114-126: on Jet 4 MDB, DAO DDL after
+                    // an in-process ADO DDL refreshes external catalog writes immediately without DBEngine.Idle(8).
+                    database.RefreshFromDisk();
+                }
+                else
+                {
+                    preParsed?.Dispose();
+                    return CallResult.Fail(Failure.NotModelled(
+                        "NotModelled.CrossSessionDdlStaleCatalog",
+                        "DDL on a DAO Database whose catalog pages were modified by another in-process session without DBEngine.Idle(dbRefreshCache) is not recorded"));
+                }
             }
             if (!database.ReadOnly && database.FlushPendingDeferredTableDefForExecute() is { } ddlDeferredOpen)
             {

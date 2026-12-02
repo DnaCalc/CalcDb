@@ -493,15 +493,20 @@ public sealed unsafe class AdoExecuteAndRecordsetTests
         nint cn = OpenAceConnection(dbPath);
         try
         {
-            // r-q54-excl-ddl-ix-cmd/ado-openschema-accdb, r-q54-excl-ddl-ix-cmd/ado-openschema-mdb: OpenSchema(20) opens adSchemaTables; unbuilt schema 5 and async Execute remain refused by name.
+            // r-q62-ready-gate/ado-async-and-open-schema-edges-accdb: OpenSchema(5) and Connection.Execute SELECT with adAsyncExecute (17) are built; Recordset.Open async remains refused.
             Outcome schemaTables = Call(cn, "OpenSchema", 20);
             Assert.Null(schemaTables.Failure);
             nint rsSchema = (nint)schemaTables.Value!;
             Assert.Equal(1, Get(rsSchema, "State"));
             Assert.Null(Call(rsSchema, "Close").Failure);
             Release(rsSchema);
-            Assert.Equal(HResults.E_NOTIMPL, Call(cn, "OpenSchema", 5).Failure!.Value.Scode);
-            Assert.Equal(HResults.E_NOTIMPL, Call(cn, "Execute", "SELECT 1", Missing, 17).Failure!.Value.Scode); // adCmdText | adAsyncExecute
+            nint rsSchema5 = (nint)Call(cn, "OpenSchema", 5).Value!;
+            Assert.Equal(1, Get(rsSchema5, "State"));
+            Assert.Null(Call(rsSchema5, "Close").Failure);
+            Release(rsSchema5);
+            nint rsAsyncSelect = (nint)Call(cn, "Execute", "SELECT 1", Missing, 17).Value!; // adCmdText | adAsyncExecute
+            Assert.Null(Call(rsAsyncSelect, "Close").Failure);
+            Release(rsAsyncSelect);
 
             nint rs = New(OwnRecordset);
             Assert.Equal(HResults.E_NOTIMPL, Call(rs, "Open", "SELECT ID FROM K", new Dispatch(cn), 0, 1, 17).Failure!.Value.Scode);

@@ -295,7 +295,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     public static SelectCursor? Open(BoundSelect plan, ISqlDatabase database, ResultKind kind, IReadOnlyList<NativeVariant?>? parameters, out SqlFailure? failure, bool derived = false) =>
         Open(plan, database, kind, parameters, observableColumns: null, out failure, derived);
 
-    internal static SelectCursor? Open(BoundSelect plan, ISqlDatabase database, ResultKind kind, IReadOnlyList<NativeVariant?>? parameters, bool[]? observableColumns, out SqlFailure? failure, bool derived = false, bool queryTextRoundTrip = true)
+    public static SelectCursor? Open(BoundSelect plan, ISqlDatabase database, ResultKind kind, IReadOnlyList<NativeVariant?>? parameters, CancellationToken cancellationToken, out SqlFailure? failure, bool derived = false) =>
+        Open(plan, database, kind, parameters, observableColumns: null, out failure, derived, queryTextRoundTrip: true, cancellationToken: cancellationToken);
+
+    internal static SelectCursor? Open(BoundSelect plan, ISqlDatabase database, ResultKind kind, IReadOnlyList<NativeVariant?>? parameters, bool[]? observableColumns, out SqlFailure? failure, bool derived = false, bool queryTextRoundTrip = true, CancellationToken cancellationToken = default)
     {
         if (plan.WithOwnerAccess && !plan.IsCrosstab)
         {
@@ -377,7 +380,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             reader.QueryTextRoundTrip = queryTextRoundTrip;
             readers[s] = reader;
         }
-        var preparing = new Preparer(plan, readers, kind, values, database, observableColumns, outerValues: [], isSubquery: false, derived);
+        var preparing = new Preparer(plan, readers, kind, values, database, observableColumns, outerValues: [], isSubquery: false, derived, cancellationToken);
         Prepared? prepared = preparing.Run(out failure);
         if (prepared is null)
         {
@@ -1566,7 +1569,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         bool[]? observableColumns,
         NativeVariant[] outerValues,
         bool isSubquery,
-        bool derived) : IExpressionRow
+        bool derived,
+        CancellationToken cancellationToken = default) : IExpressionRow
     {
         private readonly List<NativeVariant> _slots = [];
         private readonly List<NativeVariant> _derivedSlots = [];
@@ -3174,12 +3178,22 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         /// <summary>Whether a row passes the WHERE; null with the failure when the WHERE fails on it.</summary>
         private bool? Where(ResultRow row, out SqlFailure? failure)
         {
+            if (plan.Where is null)
+            {
+                failure = null;
+                return true;
+            }
+            Stand(row);
+            return WhereCurrent(out failure);
+        }
+
+        private bool? WhereCurrent(out SqlFailure? failure)
+        {
             failure = null;
             if (plan.Where is not { } where)
             {
                 return true;
             }
-            Stand(row);
             // r-q2-wire/feff-compare-copy #22: WHERE reads raw stored Text without QueryTextRoundTrip.
             foreach (RowReader? r in readers)
             {
@@ -3759,12 +3773,20 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
 
         private List<ResultRow>? Materialize(out SqlFailure? failure)
         {
-            List<ResultRow>? roots = Qualifying(out failure);
-            if (roots is null)
+            List<ResultRow>? rows;
+            if (plan.Grouped && plan.Keys.Count == 0 && plan.Tree is { } crossTree && plan.TwoTable is null && IsPureCrossTree(crossTree))
             {
-                return null;
+                rows = StreamingCrossGroups(crossTree, out failure);
             }
-            List<ResultRow>? rows = plan.Grouped ? Groups(roots, out failure) : roots;
+            else
+            {
+                List<ResultRow>? roots = Qualifying(out failure);
+                if (roots is null)
+                {
+                    return null;
+                }
+                rows = plan.Grouped ? Groups(roots, out failure) : roots;
+            }
             if (rows is null)
             {
                 return null;
@@ -4024,7 +4046,26 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             int[] order = [.. Enumerable.Range(0, rows.Count)];
             bool refused = false;
             TryBuildCompositeOrderKeys(rows.Count, k);
-            (int ties, string? tieOpen) = TieRule(rows.Count);
+            (int ties, bool useAceAllEqualQuicksort, string? tieOpen) = TieRule(rows.Count);
+            if (useAceAllEqualQuicksort)
+            {
+                bool allEqual = true;
+                for (int i = 1; i < rows.Count; i++)
+                {
+                    if (CompareKeys(0, i, k, ref refused) != 0 || refused)
+                    {
+                        allEqual = false;
+                        break;
+                    }
+                }
+                if (allEqual && !refused)
+                {
+                    ApplyAceSnapshotAllEqualSort(order);
+                    _ordered = order;
+                    return [.. order.Select(i => rows[i])];
+                }
+                tieOpen = "a snapshot or forward-only sort of >= 16 rows with distinct ORDER BY keys uses an unidentified multi-level quicksort tie permutation";
+            }
             Array.Sort(order, (x, y) =>
             {
                 int c = CompareKeys(x, y, k, ref refused);
@@ -4454,33 +4495,145 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         /// The order of tied rows over <paramref name="count"/> rows in storage order: 1 storage order, -1 its reverse, with
         /// null; or the reason no rule decides it (the sort then keeps storage order and records the tied runs).
         /// </summary>
-        private (int Ties, string? Open) TieRule(int count)
+        private (int Ties, bool UseAceAllEqualQuicksort, string? Open) TieRule(int count)
         {
             if (plan.IsUnion || plan.Tree is not null)
             {
-                return (1, "the order of tied joined or union rows is not recorded");
+                return (1, false, "the order of tied joined or union rows is not recorded");
             }
-            if (plan.Grouped || plan.Predicate != SelectPredicate.All)
+            if (plan.Predicate != SelectPredicate.All)
             {
-                return (1, "the order of tied groups or DISTINCT rows is not recorded");
+                return (1, false, "the order of tied DISTINCT rows is not recorded");
+            }
+            if (plan.Order.Any(o => o.MemoPrefix))
+            {
+                // r-sql-13b/memo-order-scope & r-sort-3b/memo-order-sql: Memo ORDER BY keys do not follow the
+                // <= 15 reverse tie rule (-1) observed on Text/Numeric keys.
+                return (1, false, "the order of tied rows under a Memo ORDER BY key is not recorded");
             }
             bool descending = plan.Order[0].Descending;
             bool mixed = plan.Order.Any(o => o.Descending != descending);
+            if (plan.Grouped)
+            {
+                // evidence/r-par-1/order-join-ties-top-and-group-ties (061eb7d967.a1) calls g11..g14 (TOP + GROUP BY)
+                // vs r-sql-13b/memo-distinct-scope (GROUP BY without TOP): only TOP-sliced <= 15 groups reverse (-1).
+                return plan.Top is not null && !mixed && count <= 15
+                    ? (-1, false, null)
+                    : (1, false, "the order of tied groups is not recorded");
+            }
+            // evidence/r-q62-ready-gate/roworder-snapshot-ties-and-top-accdb (3366f553c4.a1) and r-def-cursor-dao/pos-query-top:
+            // TOP queries and unindexed single-column ORDER BY dynasets use Snapshot tie order (reverse for <= 15,
+            // ACE quicksort tie permutation for >= 16 all-equal).
+            bool snapshotTieOrder = kind == ResultKind.Snapshot
+                || (plan.Top is not null && kind == ResultKind.Dynaset)
+                || (kind == ResultKind.Dynaset && !derived && IsUnindexedSingleColumnOrder());
+            if (snapshotTieOrder)
+            {
+                return count <= 15
+                    ? (-1, false, null)
+                    : (1, true, null);
+            }
+            if (kind == ResultKind.ForwardOnly)
+            {
+                if (mixed)
+                {
+                    return (1, false, "a forward-only result's tie order under keys of mixed directions is not recorded");
+                }
+                return count <= 15
+                    ? (-1, false, null)
+                    : (1, true, null);
+            }
             return kind switch
             {
                 // evidence/r-cursor-1b/sort-expression-forms calls 24, 50, 180 and filter-expression-forms call 219:
                 // a derived Filter/Sort dynaset of <= 9 rows lists ORDER BY ties in reverse storage order (-1) for ASC, DESC, and mixed directions.
-                ResultKind.Dynaset when derived && count <= 9 => (-1, null),
-                ResultKind.Dynaset when derived => (1, "a derived dynaset of more than 9 rows' tie order is not recorded"),
-                ResultKind.Dynaset when mixed => (1, "a dynaset's tie order under keys of mixed directions is not recorded"),
-                ResultKind.Dynaset => (DynasetTieSign(descending), null),
-                ResultKind.Snapshot when count <= 9 => (-1, null),
-                ResultKind.Snapshot => (1, "a snapshot of more than 9 rows lists ties in a permutation not identified"),
-                // evidence/r-cursor-1b/filter-derived-types calls 76[3..4].0, 176[3..4].0 (derived forward-only):
-                // forward-only ORDER BY DESC on <= 9 rows lists ties in reverse storage order (-1).
-                ResultKind.ForwardOnly when !mixed && descending && count <= 9 => (-1, null),
-                _ => (1, "a forward-only result's tie order is not recorded"),
+                ResultKind.Dynaset when derived && count <= 9 => (-1, false, null),
+                ResultKind.Dynaset when derived => (1, false, "a derived dynaset of more than 9 rows' tie order is not recorded"),
+                ResultKind.Dynaset when mixed => (1, false, "a dynaset's tie order under keys of mixed directions is not recorded"),
+                ResultKind.Dynaset => (DynasetTieSign(descending), false, null),
+                _ => (1, false, "a forward-only result's tie order is not recorded"),
             };
+        }
+
+        private bool IsUnindexedSingleColumnOrder()
+        {
+            if (plan.Order.Count != 1
+                || plan.Sources.Count != 1
+                || plan.Sources[0].Subquery is not null
+                || plan.Where is not null
+                || plan.Order[0].Program.BareField is not { Column: var orderCol })
+            {
+                return false;
+            }
+            TableDefinition table = plan.Sources[0].Table;
+            IndexDescriptorRules idxRules = FormatDescriptor.Jet4Family.IndexDescriptor;
+            foreach (LogicalIndex li in table.LogicalIndexes)
+            {
+                if (li.PhysicalNumber < 0 || li.PhysicalNumber >= table.PhysicalIndexes.Count)
+                {
+                    continue;
+                }
+                PhysicalIndex pi = table.PhysicalIndexes[li.PhysicalNumber];
+                if (pi.Columns.Count == 1
+                    && pi.Columns[0].PhysicalNumber == orderCol.PhysicalNumber
+                    && !pi.IgnoreNulls(idxRules))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// ACE 16 Snapshot/ForwardOnly in-place tie-break permutation for N >= 16 all-equal rows
+        /// (evidence/r-q62-ready-gate/roworder-snapshot-ties-and-top-accdb (3366f553c4.a1): T16, T16U, T20, T50):
+        /// cutoffs of <= 15 reverse via InsertionGE; >= 16 partitions permute [lo, mid-1, mid, mid+1, hi] as
+        /// [3,0,2,4,1], park pivot at hi, meet at i, swap back, reverse subranges, and recurse on [lo..i] and [i+1..hi].
+        /// </summary>
+        private static void ApplyAceSnapshotAllEqualSort(int[] order)
+        {
+            Sort(0, order.Length - 1);
+
+            void Sort(int lo, int hi)
+            {
+                if (lo >= hi)
+                {
+                    return;
+                }
+                int len = hi - lo + 1;
+                if (len <= 15)
+                {
+                    Array.Reverse(order, lo, len);
+                    return;
+                }
+                int mid = lo + ((hi - lo) / 2);
+                int a0 = order[lo], a1 = order[mid - 1], a2 = order[mid], a3 = order[mid + 1], a4 = order[hi];
+                order[lo] = a3;
+                order[mid - 1] = a0;
+                order[mid] = a2;
+                order[mid + 1] = a4;
+                order[hi] = a1;
+
+                (order[mid], order[hi]) = (order[hi], order[mid]);
+                int i = lo;
+                int j = hi - 1;
+                while (i < j)
+                {
+                    i++;
+                    j--;
+                }
+                (order[i], order[hi]) = (order[hi], order[i]);
+                if (i > lo)
+                {
+                    Array.Reverse(order, lo, i - lo + 1);
+                }
+                if (hi > i + 1)
+                {
+                    Array.Reverse(order, i + 1, hi - (i + 1) + 1);
+                }
+                Sort(lo, i);
+                Sort(i + 1, hi);
+            }
         }
 
         /// <summary>
@@ -4637,9 +4790,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             {
                 end++;
             }
-            // SQL-TOP: the order of ties inside the kept rows is unexplained, whatever the recordset type's tie rule.
-            _runs.RemoveAll(r => r.Start < end);
-            Runs(_ordered![..end], k, "TOP over tied ORDER BY keys: the order of ties inside the kept rows is unexplained (SQL-TOP)");
+            // SQL-TOP: evidence/r-q62-ready-gate/roworder-snapshot-ties-and-top-accdb (3366f553c4.a1) and
+            // r-def-cursor-dao/pos-query-top show TOP N WITH TIES uses Snapshot tie order (<= 15 reverse;
+            // >= 16 all-equal quicksort permutation), even for Dynaset; any remaining undecided runs from
+            // Sorted (joins, unions, DISTINCT, > 15 multi-key) stay recorded on 0..end only.
             _runs.RemoveAll(r => r.Start >= end);
             return rows.GetRange(0, end);
         }
@@ -4828,22 +4982,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             // When SUM(B) co-occurs with MIN(B) or MAX(B) over a BIGINT column, ACE overflows (6) at OpenRecordset
             // on 64-bit extreme rows (long.MinValue, long.MinValue + 1, long.MaxValue), succeeds for |v| <= 2147483648,
             // and leaves intermediate magnitudes (2^31, 2^63-1) unprobed.
-            HashSet<ColumnDescriptor>? mixedBigIntSumColumns = null;
-            foreach (AggregateSpec a in aggregates)
-            {
-                if (a.Kind == AggregateKind.Sum && a.SourceColumn is { TypeCode: NativeTypes.BigInt } col)
-                {
-                    foreach (AggregateSpec other in aggregates)
-                    {
-                        if (other.Kind is AggregateKind.Min or AggregateKind.Max && ReferenceEquals(other.SourceColumn, col))
-                        {
-                            mixedBigIntSumColumns ??= [];
-                            mixedBigIntSumColumns.Add(col);
-                            break;
-                        }
-                    }
-                }
-            }
+            HashSet<ColumnDescriptor>? mixedBigIntSumColumns = FindMixedBigIntSumColumns(aggregates);
             SortDescriptor? groupSort = (Collation as DatabaseCollation)?.Sort;
             bool useGroupComposite = keys > 0 && groupSort is not null;
             var groupCommons = new VarType[keys];
@@ -5025,6 +5164,169 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
         }
 
+        private static bool IsPureCrossTree(SourceNode node) =>
+            node is TableNode || (node is CrossNode cross && cross.Items.All(IsPureCrossTree));
+
+        private static void CollectCrossSlots(SourceNode node, List<int> slots)
+        {
+            if (node is TableNode t)
+            {
+                slots.Add(t.Slots[0]);
+            }
+            else if (node is CrossNode cross)
+            {
+                foreach (SourceNode item in cross.Items)
+                {
+                    CollectCrossSlots(item, slots);
+                }
+            }
+        }
+
+        private static HashSet<ColumnDescriptor>? FindMixedBigIntSumColumns(List<AggregateSpec> aggregates)
+        {
+            HashSet<ColumnDescriptor>? mixedBigIntSumColumns = null;
+            foreach (AggregateSpec a in aggregates)
+            {
+                if (a.Kind == AggregateKind.Sum && a.SourceColumn is { TypeCode: NativeTypes.BigInt } col)
+                {
+                    foreach (AggregateSpec other in aggregates)
+                    {
+                        if (other.Kind is AggregateKind.Min or AggregateKind.Max && ReferenceEquals(other.SourceColumn, col))
+                        {
+                            mixedBigIntSumColumns ??= [];
+                            mixedBigIntSumColumns.Add(col);
+                            break;
+                        }
+                    }
+                }
+            }
+            return mixedBigIntSumColumns;
+        }
+
+        /// <summary>
+        /// Evaluates ungrouped aggregates (<c>GROUP BY</c>-less) over a pure cross-product <see cref="CrossNode"/> without
+        /// materializing <c>PairBudget</c>-limited <see cref="RowId"/> tuple lists (b4f49df021.a1 call 124).
+        /// </summary>
+        private List<ResultRow>? StreamingCrossGroups(SourceNode tree, out SqlFailure? failure)
+        {
+            var slots = new List<int>(readers.Length);
+            CollectCrossSlots(tree, slots);
+            var tableRows = new List<RowId>[slots.Count];
+            for (int i = 0; i < slots.Count; i++)
+            {
+                if (ScanAll(slots[i], out failure) is not { } scanned)
+                {
+                    return null;
+                }
+                if (scanned.Count == 0)
+                {
+                    return Groups([], out failure);
+                }
+                tableRows[i] = scanned;
+            }
+            if (FeedOrderOpen() is { } feedOpen)
+            {
+                failure = feedOpen;
+                return null;
+            }
+            List<AggregateSpec> aggregates = plan.Aggregates;
+            _slotWidth = aggregates.Count;
+            for (int a = 0; a < _slotWidth; a++)
+            {
+                _slots.Add(default);
+            }
+            var states = new AggregateState[aggregates.Count];
+            HashSet<ColumnDescriptor>? mixedBigIntSumColumns = FindMixedBigIntSumColumns(aggregates);
+            SqlFailure? unprobedMixedBigInt = null;
+
+            for (int i = 0; i < slots.Count; i++)
+            {
+                int slot = slots[i];
+                _nullExtended[slot] = false;
+                readers[slot]!.Position(tableRows[i][0]);
+            }
+            int[] idx = new int[slots.Count];
+            int steps = 0;
+            try
+            {
+                while (true)
+                {
+                    if ((++steps & 4095) == 0 && cancellationToken.IsCancellationRequested)
+                    {
+                        failure = SqlFailure.Open(SqlPhase.Open, "OperationCanceled", "query execution was canceled");
+                        return null;
+                    }
+                    if (WhereCurrent(out failure) is not bool keep)
+                    {
+                        return null;
+                    }
+                    if (keep)
+                    {
+                        for (int a = 0; a < aggregates.Count; a++)
+                        {
+                            if (!Step(aggregates[a], ref states[a], mixedBigIntSumColumns, ref unprobedMixedBigInt, out failure))
+                            {
+                                return null;
+                            }
+                        }
+                    }
+                    int p = slots.Count - 1;
+                    while (p >= 0)
+                    {
+                        if (++idx[p] < tableRows[p].Count)
+                        {
+                            readers[slots[p]]!.Position(tableRows[p][idx[p]]);
+                            break;
+                        }
+                        idx[p] = 0;
+                        readers[slots[p]]!.Position(tableRows[p][0]);
+                        p--;
+                    }
+                    if (p < 0)
+                    {
+                        break;
+                    }
+                }
+                if (unprobedMixedBigInt is not null)
+                {
+                    failure = unprobedMixedBigInt;
+                    return null;
+                }
+                for (int a = 0; a < aggregates.Count; a++)
+                {
+                    _slots[a] = Finish(aggregates[a], ref states[a], out failure);
+                    if (failure is not null)
+                    {
+                        return null;
+                    }
+                }
+                var rows = new List<ResultRow>(1);
+                if (plan.Having is { } having)
+                {
+                    _group = 0;
+                    RowTest t = having.Test(this);
+                    if (t == RowTest.Failed)
+                    {
+                        failure = At(having.LastFailure!);
+                        return null;
+                    }
+                    if (t == RowTest.NoMatch)
+                    {
+                        return rows;
+                    }
+                }
+                rows.Add(new ResultRow(default, 0, 0));
+                return rows;
+            }
+            finally
+            {
+                for (int a = 0; a < states.Length; a++)
+                {
+                    SelectValues.Clear(ref states[a].Value);
+                }
+            }
+        }
+
         private List<ResultRow>? CrosstabMaterialize(out SqlFailure? failure)
         {
             List<ResultRow>? roots = Qualifying(out failure);
@@ -5046,22 +5348,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 return null;
             }
 
-            HashSet<ColumnDescriptor>? mixedBigIntSumColumns = null;
-            foreach (AggregateSpec a in aggregates)
-            {
-                if (a.Kind == AggregateKind.Sum && a.SourceColumn is { TypeCode: NativeTypes.BigInt } col)
-                {
-                    foreach (AggregateSpec other in aggregates)
-                    {
-                        if (other.Kind is AggregateKind.Min or AggregateKind.Max && ReferenceEquals(other.SourceColumn, col))
-                        {
-                            mixedBigIntSumColumns ??= [];
-                            mixedBigIntSumColumns.Add(col);
-                            break;
-                        }
-                    }
-                }
-            }
+            HashSet<ColumnDescriptor>? mixedBigIntSumColumns = FindMixedBigIntSumColumns(aggregates);
 
             SortDescriptor? groupSort = (Collation as DatabaseCollation)?.Sort;
             bool useGroupComposite = keys > 0 && groupSort is not null;
