@@ -1,0 +1,330 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q61-ready-gate/compact-locales-and-sortorder-accdb-mdb",
+  "bookRefs": [
+    "R-SORT-3",
+    "SORT-CHECK",
+    "R-CAT-1",
+    "II-05",
+    "II-06"
+  ],
+  "description": "ACCDB and Jet 4 MDB: DBEngine.CompactDatabase converting from General (0x0409) into and between German (0x0407), Swedish (0x041D), Czech (0x0405 CP=1250/1252), and Japanese (0x0411 CP=932/1252) locales, plus partial locale string ';LANGID=0x0407' and omitted/empty locale preservation, reading Version, CollatingOrder, DBEngine.Errors, ORDER BY K, and keeping all page bytes of sources and every compacted output.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "src-gen.accdb"},
+      {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"},
+      {"type": "i4", "value": 128}
+    ], "bind": "dba"},
+    {"op": "invoke", "target": "dba", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY, K TEXT(40))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dba", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX_K ON T (K)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dba", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T VALUES (1, 'a')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dba", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T VALUES (2, 'ä')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dba", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T VALUES (3, 'ö')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dba", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T VALUES (4, 'å')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dba", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T VALUES (5, 'č')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dba", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T VALUES (6, 'ch')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dba", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T VALUES (7, 'ß')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dba", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T VALUES (8, 'あ')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dba", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T VALUES (9, 'ア')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dba", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T VALUES (10, '亜')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dba", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T VALUES (11, '1')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dba", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T VALUES (12, NULL)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dba", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "dba"},
+    {"op": "observeFiles", "label": "after-src-accdb", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pga", "file": "work:src-gen.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pga", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pga"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "src-gen.mdb"},
+      {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"},
+      {"type": "i4", "value": 64}
+    ], "bind": "dbm"},
+    {"op": "invoke", "target": "dbm", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY, K TEXT(40))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbm", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX_K ON T (K)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbm", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T VALUES (1, 'a')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbm", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T VALUES (2, 'ä')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbm", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T VALUES (3, 'ö')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbm", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T VALUES (4, 'å')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbm", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T VALUES (5, 'č')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbm", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T VALUES (6, 'ch')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbm", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T VALUES (7, 'ß')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbm", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T VALUES (8, 'あ')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbm", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T VALUES (9, 'ア')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbm", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T VALUES (10, '亜')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbm", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T VALUES (11, '1')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbm", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T VALUES (12, NULL)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbm", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "dbm"},
+    {"op": "observeFiles", "label": "after-src-mdb", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgm", "file": "work:src-gen.mdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgm", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pgm"},
+
+    {"op": "invoke", "target": "eng", "member": "CompactDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "src-gen.accdb"},
+      {"type": "outputPath", "fileName": "de-128.accdb"},
+      {"type": "bstr", "text": ";LANGID=0x0407;CP=1252;COUNTRY=0"},
+      {"type": "i4", "value": 128}
+    ]},
+    {"op": "observeFiles", "label": "after-de-128", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgde1", "file": "work:de-128.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgde1", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pgde1"},
+
+    {"op": "invoke", "target": "eng", "member": "CompactDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "src-gen.accdb"},
+      {"type": "outputPath", "fileName": "sv-128.accdb"},
+      {"type": "bstr", "text": ";LANGID=0x041D;CP=1252;COUNTRY=0"},
+      {"type": "i4", "value": 128}
+    ]},
+    {"op": "observeFiles", "label": "after-sv-128", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgsv1", "file": "work:sv-128.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgsv1", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pgsv1"},
+
+    {"op": "invoke", "target": "eng", "member": "CompactDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "src-gen.accdb"},
+      {"type": "outputPath", "fileName": "cz-1250-128.accdb"},
+      {"type": "bstr", "text": ";LANGID=0x0405;CP=1250;COUNTRY=0"},
+      {"type": "i4", "value": 128}
+    ]},
+    {"op": "observeFiles", "label": "after-cz-1250-128", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgcz1", "file": "work:cz-1250-128.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgcz1", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pgcz1"},
+
+    {"op": "invoke", "target": "eng", "member": "CompactDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "src-gen.accdb"},
+      {"type": "outputPath", "fileName": "cz-1252-128.accdb"},
+      {"type": "bstr", "text": ";LANGID=0x0405;CP=1252;COUNTRY=0"},
+      {"type": "i4", "value": 128}
+    ]},
+    {"op": "observeFiles", "label": "after-cz-1252-128", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgcz2", "file": "work:cz-1252-128.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgcz2", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pgcz2"},
+
+    {"op": "invoke", "target": "eng", "member": "CompactDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "src-gen.accdb"},
+      {"type": "outputPath", "fileName": "jp-932-128.accdb"},
+      {"type": "bstr", "text": ";LANGID=0x0411;CP=932;COUNTRY=0"},
+      {"type": "i4", "value": 128}
+    ]},
+    {"op": "observeFiles", "label": "after-jp-932-128", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgjp1", "file": "work:jp-932-128.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgjp1", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pgjp1"},
+
+    {"op": "invoke", "target": "eng", "member": "CompactDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "src-gen.accdb"},
+      {"type": "outputPath", "fileName": "jp-1252-128.accdb"},
+      {"type": "bstr", "text": ";LANGID=0x0411;CP=1252;COUNTRY=0"},
+      {"type": "i4", "value": 128}
+    ]},
+    {"op": "observeFiles", "label": "after-jp-1252-128", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgjp2", "file": "work:jp-1252-128.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgjp2", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pgjp2"},
+
+    {"op": "invoke", "target": "eng", "member": "CompactDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "de-128.accdb"},
+      {"type": "outputPath", "fileName": "de-to-sv-128.accdb"},
+      {"type": "bstr", "text": ";LANGID=0x041D;CP=1252;COUNTRY=0"},
+      {"type": "i4", "value": 128}
+    ]},
+    {"op": "observeFiles", "label": "after-de-to-sv-128", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgx1", "file": "work:de-to-sv-128.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgx1", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pgx1"},
+
+    {"op": "invoke", "target": "eng", "member": "CompactDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "sv-128.accdb"},
+      {"type": "outputPath", "fileName": "sv-to-cz-128.accdb"},
+      {"type": "bstr", "text": ";LANGID=0x0405;CP=1250;COUNTRY=0"},
+      {"type": "i4", "value": 128}
+    ]},
+    {"op": "observeFiles", "label": "after-sv-to-cz-128", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgx2", "file": "work:sv-to-cz-128.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgx2", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pgx2"},
+
+    {"op": "invoke", "target": "eng", "member": "CompactDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "cz-1250-128.accdb"},
+      {"type": "outputPath", "fileName": "cz-to-jp-128.accdb"},
+      {"type": "bstr", "text": ";LANGID=0x0411;CP=932;COUNTRY=0"},
+      {"type": "i4", "value": 128}
+    ]},
+    {"op": "observeFiles", "label": "after-cz-to-jp-128", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgx3", "file": "work:cz-to-jp-128.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgx3", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pgx3"},
+
+    {"op": "invoke", "target": "eng", "member": "CompactDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "jp-932-128.accdb"},
+      {"type": "outputPath", "fileName": "jp-to-gen-128.accdb"},
+      {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"},
+      {"type": "i4", "value": 128}
+    ]},
+    {"op": "observeFiles", "label": "after-jp-to-gen-128", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgx4", "file": "work:jp-to-gen-128.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgx4", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pgx4"},
+
+    {"op": "invoke", "target": "eng", "member": "CompactDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "src-gen.mdb"},
+      {"type": "outputPath", "fileName": "de-64.mdb"},
+      {"type": "bstr", "text": ";LANGID=0x0407;CP=1252;COUNTRY=0"},
+      {"type": "i4", "value": 64}
+    ]},
+    {"op": "observeFiles", "label": "after-de-64-mdb", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgm1", "file": "work:de-64.mdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgm1", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pgm1"},
+
+    {"op": "invoke", "target": "eng", "member": "CompactDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "src-gen.mdb"},
+      {"type": "outputPath", "fileName": "sv-64.mdb"},
+      {"type": "bstr", "text": ";LANGID=0x041D;CP=1252;COUNTRY=0"},
+      {"type": "i4", "value": 64}
+    ]},
+    {"op": "observeFiles", "label": "after-sv-64-mdb", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgm2", "file": "work:sv-64.mdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgm2", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pgm2"},
+
+    {"op": "invoke", "target": "eng", "member": "CompactDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "src-gen.mdb"},
+      {"type": "outputPath", "fileName": "cz-1250-64.mdb"},
+      {"type": "bstr", "text": ";LANGID=0x0405;CP=1250;COUNTRY=0"},
+      {"type": "i4", "value": 64}
+    ]},
+    {"op": "observeFiles", "label": "after-cz-1250-64-mdb", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgm3", "file": "work:cz-1250-64.mdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgm3", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pgm3"},
+
+    {"op": "invoke", "target": "eng", "member": "CompactDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "src-gen.mdb"},
+      {"type": "outputPath", "fileName": "jp-932-64.mdb"},
+      {"type": "bstr", "text": ";LANGID=0x0411;CP=932;COUNTRY=0"},
+      {"type": "i4", "value": 64}
+    ]},
+    {"op": "observeFiles", "label": "after-jp-932-64-mdb", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgm4", "file": "work:jp-932-64.mdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgm4", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pgm4"},
+
+    {"op": "invoke", "target": "eng", "member": "CompactDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "src-gen.accdb"},
+      {"type": "outputPath", "fileName": "accdb-to-de-64.mdb"},
+      {"type": "bstr", "text": ";LANGID=0x0407;CP=1252;COUNTRY=0"},
+      {"type": "i4", "value": 64}
+    ]},
+    {"op": "observeFiles", "label": "after-accdb-to-de-64", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgx5", "file": "work:accdb-to-de-64.mdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgx5", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pgx5"},
+
+    {"op": "invoke", "target": "eng", "member": "CompactDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "de-64.mdb"},
+      {"type": "outputPath", "fileName": "mdb-de-to-sv-128.accdb"},
+      {"type": "bstr", "text": ";LANGID=0x041D;CP=1252;COUNTRY=0"},
+      {"type": "i4", "value": 128}
+    ]},
+    {"op": "observeFiles", "label": "after-mdb-de-to-sv-128", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgx6", "file": "work:mdb-de-to-sv-128.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgx6", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pgx6"},
+
+    {"op": "invoke", "target": "eng", "member": "CompactDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "src-gen.accdb"},
+      {"type": "outputPath", "fileName": "de-short-128.accdb"},
+      {"type": "bstr", "text": ";LANGID=0x0407"},
+      {"type": "i4", "value": 128}
+    ]},
+    {"op": "observeFiles", "label": "after-de-short-128", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgx7", "file": "work:de-short-128.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgx7", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pgx7"},
+
+    {"op": "invoke", "target": "eng", "member": "CompactDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "de-128.accdb"},
+      {"type": "outputPath", "fileName": "de-preserve-128.accdb"},
+      {"type": "bstr", "text": ""},
+      {"type": "i4", "value": 128}
+    ]},
+    {"op": "observeFiles", "label": "after-de-preserve-128", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgx8", "file": "work:de-preserve-128.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgx8", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pgx8"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "de-128.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "rde"},
+    {"op": "invoke", "target": "rde", "member": "Version", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rde", "member": "CollatingOrder", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rde", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T ORDER BY K, ID"}, {"type": "i4", "value": 4}], "bind": "rsde"},
+    {"op": "loopUntil", "target": "rsde", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rsde", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "rsdef"},
+      {"op": "forEachItem", "target": "rsdef", "bind": "rsdefi", "maxItems": 2, "body": [
+        {"op": "invoke", "target": "rsdefi", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "rsdef"},
+      {"op": "invoke", "target": "rsde", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsde", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "rsde"},
+    {"op": "invoke", "target": "rde", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "rde"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "cz-1250-128.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "rcz"},
+    {"op": "invoke", "target": "rcz", "member": "Version", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rcz", "member": "CollatingOrder", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rcz", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T ORDER BY K, ID"}, {"type": "i4", "value": 4}], "bind": "rscz"},
+    {"op": "loopUntil", "target": "rscz", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rscz", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "rsczf"},
+      {"op": "forEachItem", "target": "rsczf", "bind": "rsczfi", "maxItems": 2, "body": [
+        {"op": "invoke", "target": "rsczfi", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "rsczf"},
+      {"op": "invoke", "target": "rscz", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rscz", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "rscz"},
+    {"op": "invoke", "target": "rcz", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "rcz"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "jp-932-128.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "rjp"},
+    {"op": "invoke", "target": "rjp", "member": "Version", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rjp", "member": "CollatingOrder", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rjp", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T ORDER BY K, ID"}, {"type": "i4", "value": 4}], "bind": "rsjp"},
+    {"op": "loopUntil", "target": "rsjp", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rsjp", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "rsjpf"},
+      {"op": "forEachItem", "target": "rsjpf", "bind": "rsjpfi", "maxItems": 2, "body": [
+        {"op": "invoke", "target": "rsjpfi", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "rsjpf"},
+      {"op": "invoke", "target": "rsjp", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsjp", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "rsjp"},
+    {"op": "invoke", "target": "rjp", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "rjp"},
+
+    {"op": "release", "target": "eng"}
+  ]
+}
