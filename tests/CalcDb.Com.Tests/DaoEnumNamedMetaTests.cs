@@ -196,7 +196,7 @@ public sealed unsafe class DaoEnumNamedMetaTests : IDisposable
         }
     }
 
-    private static (List<string> Names, int SkipHr) WalkAndProbeEnum(nint collection)
+    private static (List<string> Names, int SkipHr) WalkAndProbeEnum(nint collection, Action<int>? onItem = null)
     {
         RawInvokeResult enumRes = InvokeRaw(collection, -4, (ushort)InvokeKind.Method);
         Assert.Equal(0, enumRes.HResult);
@@ -227,6 +227,7 @@ public sealed unsafe class DaoEnumNamedMetaTests : IDisposable
                 NativeVariant nameVar = nameRes.Result;
                 FreeVar(ref nameVar);
                 FreeVar(ref item);
+                onItem?.Invoke(names.Count - 1);
             }
             // Reset -> Next(1) -> Skip(1) -> Clone (r-q2-cursor-dao/enum-dao-child-collections, enum-dao-top-level-collections).
             Assert.Equal(0, ((delegate* unmanaged<nint, int>)(*(nint**)pEnum)[5])(pEnum));
@@ -348,13 +349,25 @@ public sealed unsafe class DaoEnumNamedMetaTests : IDisposable
             FreeVar(ref vRf1);
         }
 
-        // Refresh() appends newly created table Rf1 at the end (after T), rather than re-sorting before Sm.
-        Assert.Equal(0, InvokeRaw(tds, GetDispId(tds, "Refresh"), (ushort)InvokeKind.Method).HResult);
-        Assert.Equal(beforeCount + 1, (short)InvokeRaw(tds, GetDispId(tds, "Count"), (ushort)InvokeKind.PropertyGet).Result.Int64);
-        (List<string> afterNames, _) = WalkAndProbeEnum(tds);
+        // Refresh() while an enumerator is active appends newly created table Rf1 at the end (after T),
+        // rather than re-sorting before Sm (r-q2-cursor-dao/enum-refresh-during-walk call 12);
+        // once the enumerator is released, a fresh Refresh() re-sorts alphabetically (r-q60-ready-gate call 113).
+        (List<string> afterNames, _) = WalkAndProbeEnum(tds, onItem: index =>
+        {
+            if (index == 0)
+            {
+                Assert.Equal(0, InvokeRaw(tds, GetDispId(tds, "Refresh"), (ushort)InvokeKind.Method).HResult);
+                Assert.Equal(beforeCount + 1, (short)InvokeRaw(tds, GetDispId(tds, "Count"), (ushort)InvokeKind.PropertyGet).Result.Int64);
+            }
+        });
         Assert.Equal("Rf1", afterNames[^1]);
         Assert.True(afterNames.IndexOf("Sm") < afterNames.IndexOf("T"));
         Assert.True(afterNames.IndexOf("T") < afterNames.IndexOf("Rf1"));
+
+        Assert.Equal(0, InvokeRaw(tds, GetDispId(tds, "Refresh"), (ushort)InvokeKind.Method).HResult);
+        (List<string> resortedNames, _) = WalkAndProbeEnum(tds);
+        Assert.True(resortedNames.IndexOf("Rf1") < resortedNames.IndexOf("Sm"));
+        Assert.True(resortedNames.IndexOf("Sm") < resortedNames.IndexOf("T"));
 
         // SQL DROP TABLE leaves TableDefs Count unchanged until Refresh().
         ExecSql(db, "DROP TABLE Rf1");
@@ -613,6 +626,233 @@ public sealed unsafe class DaoEnumNamedMetaTests : IDisposable
             FreeVar(ref vSql);
             FreeVar(ref vN);
             FreeVar(ref vNope);
+        }
+    }
+
+    [Fact]
+    public void TableDefs_forEachItem_and_enum_mutation_with_append_delete_drop_and_rename_errors()
+    {
+        // evidence/r-q60-ready-gate/rename-variants-and-enum-mutation-accdb:
+        // calls 50..98 (TableDef/QueryDef/Field rename error codes), 106..132 (forEachItem + _NewEnum during mutations).
+        nint eng = CreateEngine(FreshBinding(16004));
+        nint db0 = CreateDatabase(eng, "r-q60-walk-rename.accdb");
+        ExecSql(db0, "CREATE TABLE R3 (ID LONG CONSTRAINT PK_R3 PRIMARY KEY, B TEXT(20))");
+        ExecSql(db0, "CREATE TABLE R4 (ID LONG CONSTRAINT PK_R4 PRIMARY KEY, C LONG)");
+        ExecSql(db0, "CREATE TABLE ZDelA (ID LONG)");
+        ExecSql(db0, "CREATE TABLE ZDelB (ID LONG)");
+        ExecSql(db0, "CREATE TABLE ZDelC (ID LONG)");
+        NativeVariant vQName = BstrVar("QR3");
+        NativeVariant vQSql = BstrVar("SELECT ID, B FROM R3");
+        NativeVariant vDbPath = BstrVar(Path.Combine(_dir, "r-q60-walk-rename.accdb"));
+        try
+        {
+            RawInvokeResult qCreated = InvokeRaw(db0, GetDispId(db0, "CreateQueryDef"), (ushort)InvokeKind.Method, vQName, vQSql);
+            Assert.Equal(0, qCreated.HResult);
+            Marshal.Release(qCreated.Result.Pointer);
+            Assert.Equal(0, InvokeRaw(db0, GetDispId(db0, "Close"), (ushort)InvokeKind.Method).HResult);
+
+            // Reopen shared (non-exclusive) so rename error mapping and TableDefs walk run on a shared ACCDB session.
+            nint db = InvokeRaw(eng, GetDispId(eng, "OpenDatabase"), (ushort)InvokeKind.Method, vDbPath, BoolVar(false), BoolVar(false)).Result.Pointer;
+            _held.Add(db);
+            nint tds = InvokeRaw(db, GetDispId(db, "TableDefs"), (ushort)InvokeKind.PropertyGet).Result.Pointer;
+            _held.Add(tds);
+
+            string ItemName(int idx)
+            {
+                nint td = InvokeRaw(tds, GetDispId(tds, "Item"), (ushort)InvokeKind.PropertyGet, I4Var(idx)).Result.Pointer;
+                RawInvokeResult nm = InvokeRaw(td, GetDispId(td, "Name"), (ushort)InvokeKind.PropertyGet);
+                Assert.Equal(0, nm.HResult);
+                string s = Marshal.PtrToStringBSTR(nm.Result.Pointer);
+                NativeVariant nv = nm.Result;
+                FreeVar(ref nv);
+                Marshal.Release(td);
+                return s;
+            }
+
+            nint GetByName(nint coll, string name)
+            {
+                NativeVariant vn = BstrVar(name);
+                try
+                {
+                    RawInvokeResult r = InvokeRaw(coll, GetDispId(coll, "Item"), (ushort)InvokeKind.PropertyGet, vn);
+                    Assert.Equal(0, r.HResult);
+                    return r.Result.Pointer;
+                }
+                finally
+                {
+                    FreeVar(ref vn);
+                }
+            }
+
+            RawInvokeResult PutString(nint obj, string prop, string value)
+            {
+                NativeVariant vv = BstrVar(value);
+                try
+                {
+                    return InvokeRaw(obj, GetDispId(obj, prop), (ushort)InvokeKind.PropertyPut, vv);
+                }
+                finally
+                {
+                    FreeVar(ref vv);
+                }
+            }
+
+            // Rename error codes (calls 50, 54, 60, 75, 91, 95).
+            nint r4 = GetByName(tds, "R4");
+            _held.Add(r4);
+            RawInvokeResult dupTable = PutString(r4, "Name", "R3");
+            Assert.Equal(unchecked((int)0x80020009), dupTable.HResult);
+            Assert.Equal(unchecked((int)0x800A0BC2), dupTable.Scode); // DAO 3010
+            Assert.Equal("DAO.TableDef", dupTable.Source);
+
+            RawInvokeResult badTable = PutString(r4, "Name", "Bad.Name");
+            Assert.Equal(unchecked((int)0x80020009), badTable.HResult);
+            Assert.Equal(unchecked((int)0x800A0C35), badTable.Scode); // DAO 3125
+            Assert.Equal("DAO.TableDef", badTable.Source);
+
+            nint ms = GetByName(tds, "MSysObjects");
+            _held.Add(ms);
+            RawInvokeResult sysTable = PutString(ms, "Name", "MSysX");
+            Assert.Equal(unchecked((int)0x80020009), sysTable.HResult);
+            Assert.Equal(unchecked((int)0x800A0BD9), sysTable.Scode); // DAO 3033
+            Assert.Equal("DAO.TableDef", sysTable.Source);
+
+            nint qds = InvokeRaw(db, GetDispId(db, "QueryDefs"), (ushort)InvokeKind.PropertyGet).Result.Pointer;
+            _held.Add(qds);
+            nint qd = GetByName(qds, "QR3");
+            _held.Add(qd);
+            RawInvokeResult badQuery = PutString(qd, "Name", "Bad.Query");
+            Assert.Equal(unchecked((int)0x80020009), badQuery.HResult);
+            Assert.Equal(unchecked((int)0x800A0C35), badQuery.Scode); // DAO 3125
+            Assert.Equal("DAO.QueryDef", badQuery.Source);
+
+            nint r3 = GetByName(tds, "R3");
+            _held.Add(r3);
+            nint r3Fields = InvokeRaw(r3, GetDispId(r3, "Fields"), (ushort)InvokeKind.PropertyGet).Result.Pointer;
+            _held.Add(r3Fields);
+            nint fb = GetByName(r3Fields, "B");
+            _held.Add(fb);
+            RawInvokeResult dupField = PutString(fb, "Name", "ID");
+            Assert.Equal(unchecked((int)0x80020009), dupField.HResult);
+            Assert.Equal(unchecked((int)0x800A0C77), dupField.Scode); // DAO 3191
+            Assert.Equal("DAO.Field", dupField.Source);
+
+            RawInvokeResult badField = PutString(fb, "Name", "Bad.Col");
+            Assert.Equal(unchecked((int)0x80020009), badField.HResult);
+            Assert.Equal(unchecked((int)0x800A0C35), badField.Scode); // DAO 3125
+            Assert.Equal("DAO.Field", badField.Source);
+
+            // Call 107: forEachItem appends TApp at the tail (Count grows, original tail ZDelA..ZDelC remain at indices < initialCount, duplicate Append fails 3010).
+            Assert.Equal(0, InvokeRaw(tds, GetDispId(tds, "Refresh"), (ushort)InvokeKind.Method).HResult);
+            int initialCount = (short)InvokeRaw(tds, GetDispId(tds, "Count"), (ushort)InvokeKind.PropertyGet).Result.Int64;
+            List<string> appendWalkNames = [];
+            for (int i = 0; i < initialCount; i++)
+            {
+                appendWalkNames.Add(ItemName(i));
+                NativeVariant vTApp = BstrVar("TApp");
+                NativeVariant vIdCol = BstrVar("ID");
+                try
+                {
+                    nint ta = InvokeRaw(db, GetDispId(db, "CreateTableDef"), (ushort)InvokeKind.Method, vTApp).Result.Pointer;
+                    nint taId = InvokeRaw(ta, GetDispId(ta, "CreateField"), (ushort)InvokeKind.Method, vIdCol, I4Var(4)).Result.Pointer;
+                    nint taf = InvokeRaw(ta, GetDispId(ta, "Fields"), (ushort)InvokeKind.PropertyGet).Result.Pointer;
+                    Assert.Equal(0, InvokeRaw(taf, GetDispId(taf, "Append"), (ushort)InvokeKind.Method, new NativeVariant { Vt = (ushort)VarType.Dispatch, Pointer = taId }).HResult);
+                    RawInvokeResult appRes = InvokeRaw(tds, GetDispId(tds, "Append"), (ushort)InvokeKind.Method, new NativeVariant { Vt = (ushort)VarType.Dispatch, Pointer = ta });
+                    if (i == 0)
+                    {
+                        Assert.Equal(0, appRes.HResult);
+                        Assert.Equal(initialCount + 1, (short)InvokeRaw(tds, GetDispId(tds, "Count"), (ushort)InvokeKind.PropertyGet).Result.Int64);
+                    }
+                    else
+                    {
+                        Assert.Equal(unchecked((int)0x80020009), appRes.HResult);
+                        Assert.Equal(unchecked((int)0x800A0BC2), appRes.Scode); // DAO 3010
+                        Assert.Equal("DAO.TableDefs", appRes.Source);
+                    }
+                    Marshal.Release(taId);
+                    Marshal.Release(taf);
+                    Marshal.Release(ta);
+                }
+                finally
+                {
+                    FreeVar(ref vTApp);
+                    FreeVar(ref vIdCol);
+                }
+            }
+            Assert.Equal(["ZDelA", "ZDelB", "ZDelC"], appendWalkNames[^3..]);
+            Assert.DoesNotContain("TApp", appendWalkNames);
+
+            // Call 113 + 114: Refresh re-sorts TApp alphabetically; TableDefs.Delete("ZDelA") succeeds and tail index throws 3265.
+            Assert.Equal(0, InvokeRaw(tds, GetDispId(tds, "Refresh"), (ushort)InvokeKind.Method).HResult);
+            int afterAppendCount = (short)InvokeRaw(tds, GetDispId(tds, "Count"), (ushort)InvokeKind.PropertyGet).Result.Int64;
+            Assert.Equal(initialCount + 1, afterAppendCount);
+            List<string> deleteWalkNames = [];
+            for (int i = 0; i < afterAppendCount; i++)
+            {
+                if (i == afterAppendCount - 1)
+                {
+                    RawInvokeResult tailErr = InvokeRaw(tds, GetDispId(tds, "Item"), (ushort)InvokeKind.PropertyGet, I4Var(i));
+                    Assert.Equal(unchecked((int)0x80020009), tailErr.HResult);
+                    Assert.Equal(unchecked((int)0x800A0CC1), tailErr.Scode); // DAO 3265
+                    Assert.Equal("DAO.TableDefs", tailErr.Source);
+                    break;
+                }
+                deleteWalkNames.Add(ItemName(i));
+                if (i == 0)
+                {
+                    NativeVariant vDelA = BstrVar("ZDelA");
+                    try
+                    {
+                        Assert.Equal(0, InvokeRaw(tds, GetDispId(tds, "Delete"), (ushort)InvokeKind.Method, vDelA).HResult);
+                    }
+                    finally
+                    {
+                        FreeVar(ref vDelA);
+                    }
+                }
+            }
+            Assert.Equal(["TApp", "ZDelB", "ZDelC"], deleteWalkNames[^3..]);
+
+            // Call 121: SQL DROP TABLE leaves TableDefs cached (Count and Item(i) unchanged) until Refresh().
+            Assert.Equal(0, InvokeRaw(tds, GetDispId(tds, "Refresh"), (ushort)InvokeKind.Method).HResult);
+            int beforeDropCount = (short)InvokeRaw(tds, GetDispId(tds, "Count"), (ushort)InvokeKind.PropertyGet).Result.Int64;
+            List<string> dropWalkNames = [];
+            for (int i = 0; i < beforeDropCount; i++)
+            {
+                dropWalkNames.Add(ItemName(i));
+                if (i == 0)
+                {
+                    ExecSql(db, "DROP TABLE ZDelB");
+                }
+                Assert.Equal(beforeDropCount, (short)InvokeRaw(tds, GetDispId(tds, "Count"), (ushort)InvokeKind.PropertyGet).Result.Int64);
+            }
+            Assert.Equal(["TApp", "ZDelB", "ZDelC"], dropWalkNames[^3..]);
+
+            // Call 129: _NewEnum stops cleanly with S_FALSE after TableDefs.Delete("ZDelC").
+            Assert.Equal(0, InvokeRaw(tds, GetDispId(tds, "Refresh"), (ushort)InvokeKind.Method).HResult);
+            (List<string> enumWalkNames, _) = WalkAndProbeEnum(tds, onItem: index =>
+            {
+                if (index == 0)
+                {
+                    NativeVariant vDelC = BstrVar("ZDelC");
+                    try
+                    {
+                        Assert.Equal(0, InvokeRaw(tds, GetDispId(tds, "Delete"), (ushort)InvokeKind.Method, vDelC).HResult);
+                    }
+                    finally
+                    {
+                        FreeVar(ref vDelC);
+                    }
+                }
+            });
+            Assert.Equal("TApp", enumWalkNames[^1]);
+            Assert.DoesNotContain("ZDelC", enumWalkNames);
+        }
+        finally
+        {
+            FreeVar(ref vQName);
+            FreeVar(ref vQSql);
+            FreeVar(ref vDbPath);
         }
     }
 }

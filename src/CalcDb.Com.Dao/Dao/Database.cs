@@ -1713,10 +1713,6 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             return InheritedWriteRefusal("DAO.TableDefs.Delete");
         }
-        if (PendingDeferredTableDefRefusal("NotModelled.DeleteTableDefWithPendingDeferredTableDef", "TableDefs.Delete") is { } deferredRefusal)
-        {
-            return deferredRefusal;
-        }
         CatalogEntry? entry = Catalog.LocalTables(Format).FirstOrDefault(e => (e.Flags & HiddenFromTableDefs) == 0 && NamesEqual(e.Name, name));
         if (entry is null)
         {
@@ -1730,11 +1726,22 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.TableDefsDeleteInUse", $"DAO.TableDefs.Delete('{entry.Name}') while the table is held open by a Recordset (not recorded)"));
         }
+        TransactionCoordinator workspace = _workspace.Transactions;
+        if (workspace.Depth == 0)
+        {
+            if (FlushPendingDeferredTableDefForExecute() is { } deferredFlush)
+            {
+                return deferredFlush;
+            }
+        }
+        else if (PendingDeferredTableDefRefusal("NotModelled.DeleteTableDefWithPendingDeferredTableDef", "TableDefs.Delete") is { } deferredRefusal)
+        {
+            return deferredRefusal;
+        }
         if (OpenSchemaWriter(out string? writerFailure) is not { } writer)
         {
             return CallResult.Fail(Failure.NotImplemented("TableDefs.Delete: " + writerFailure));
         }
-        TransactionCoordinator workspace = _workspace.Transactions;
         SchemaOutcome outcome = writer.DropTable(workspace, new DropTableRequest(entry.Name, SchemaRoute.Dao));
         if (outcome.Refused is { } refused)
         {
@@ -1752,12 +1759,12 @@ internal sealed unsafe class DatabaseObject : DaoObject
             {
                 return CallResult.Fail(Failure.NotImplemented(stale));
             }
-            tableDefs.Relist();
+            tableDefs.Relist(appendNew: true);
         }
         else if (workspace.Depth > 0 && accepted.Accepted)
         {
             ClearSameWorkspaceOverlaySchemaCaches();
-            tableDefs.Relist();
+            tableDefs.Relist(appendNew: true);
         }
         if (accepted.Error is { } error)
         {
@@ -1907,12 +1914,12 @@ internal sealed unsafe class DatabaseObject : DaoObject
             {
                 return CallResult.Fail(Failure.NotImplemented(stale));
             }
-            tableDefs.Relist();
+            tableDefs.Relist(appendNew: true);
         }
         else if (workspace.Depth > 0 && accepted.Accepted)
         {
             ClearSameWorkspaceOverlaySchemaCaches();
-            tableDefs.Relist();
+            tableDefs.Relist(appendNew: true);
         }
         if (accepted.Error is not null || accepted.Open != MutationOpen.None)
         {
@@ -2819,12 +2826,32 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             return CallResult.Fail(Failure.NotImplemented($"Field.Name put on '{tableDef.Name}' while a recordset of it is open (not recorded)"));
         }
+        TransactionCoordinator workspace = _workspace.Transactions;
+        string oldColName = column.Name;
+        if (Profile.IsAce && workspace.Depth == 0 && !workspace.IsExclusiveSession(Cache))
+        {
+            if (newName.Length > 0 && !SchemaWriter.IsValidName(newName))
+            {
+                // r-q60-ready-gate/rename-variants-and-enum-mutation-accdb call 95: fb.Name("Bad.Col") -> DAO 3125 from DAO.Field.
+                return CallResult.Fail(Failure.Dao(3125, "DAO.Field", DaoErrors.InvalidName(newName)));
+            }
+            if (tableDef.Definition is { } existingDef)
+            {
+                foreach (ColumnDescriptor existingCol in existingDef.Columns)
+                {
+                    if (!NamesEqual(existingCol.Name, oldColName)
+                        && SchemaWriter.FieldNameLookupClashOf(existingCol.Name, newName, Header.SortOrder, out _) == FieldNameClash.Duplicate)
+                    {
+                        // r-q60-ready-gate/rename-variants-and-enum-mutation-accdb call 91: fb.Name("ID") -> DAO 3191 from DAO.Field.
+                        return CallResult.Fail(Failure.Dao(3191, "DAO.Field", DaoErrors.CannotDefineFieldMoreThanOnce));
+                    }
+                }
+            }
+        }
         if (OpenSchemaWriter(out string? writerFailure) is not { } writer)
         {
             return CallResult.Fail(Failure.NotImplemented("Field.Name put: " + writerFailure));
         }
-        TransactionCoordinator workspace = _workspace.Transactions;
-        string oldColName = column.Name;
         if (tableDef.Definition is { } preDef
             && !preDef.Columns.Any(c => c.TypeCode == 0x12)
             && SchemaWriter.IsValidName(newName)
@@ -2899,20 +2926,38 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             return InheritedWriteRefusal("TableDef.Name put");
         }
+        TransactionCoordinator workspace = _workspace.Transactions;
+        bool sharedAceDepth0 = Profile.IsAce && workspace.Depth == 0 && !workspace.IsExclusiveSession(Cache);
         if (tableDef.IsSystem)
         {
-            return CallResult.Fail(Failure.NotImplemented("TableDef.Name put on a system table (not recorded)"));
+            return sharedAceDepth0
+                // r-q60-ready-gate/rename-variants-and-enum-mutation-accdb call 60: ms.Name("MSysX") -> DAO 3033 from DAO.TableDef.
+                ? CallResult.Fail(Failure.Dao(3033, "DAO.TableDef", DaoErrors.NoPermissions(tableDef.Name)))
+                : CallResult.Fail(Failure.NotImplemented("TableDef.Name put on a system table (not recorded)"));
         }
         if (SharedHold(tableDef.Name) != TableHold.None)
         {
             return CallResult.Fail(Failure.NotImplemented($"TableDef.Name put on '{tableDef.Name}' while a recordset of it is open (not recorded)"));
         }
+        string oldName = tableDef.Name;
+        if (sharedAceDepth0)
+        {
+            if (newName.Length > 0 && !SchemaWriter.IsValidName(newName))
+            {
+                // r-q60-ready-gate/rename-variants-and-enum-mutation-accdb call 54: r4.Name("Bad.Name") -> DAO 3125 from DAO.TableDef.
+                return CallResult.Fail(Failure.Dao(3125, "DAO.TableDef", DaoErrors.InvalidName(newName)));
+            }
+            if (!SchemaWriter.TablesContainerNamesEqual(oldName, newName)
+                && Catalog.LocalTables(Format).Any(e => SchemaWriter.TablesContainerNamesEqual(e.Name, newName)))
+            {
+                // r-q60-ready-gate/rename-variants-and-enum-mutation-accdb call 50: r4.Name("R3_Renamed") -> DAO 3010 from DAO.TableDef.
+                return CallResult.Fail(Failure.Dao(3010, "DAO.TableDef", DaoErrors.TableExists(newName)));
+            }
+        }
         if (OpenSchemaWriter(out string? writerFailure) is not { } writer)
         {
             return CallResult.Fail(Failure.NotImplemented("TableDef.Name put: " + writerFailure));
         }
-        TransactionCoordinator workspace = _workspace.Transactions;
-        string oldName = tableDef.Name;
         int tableId = tableDef.Entry.Id;
         if (tableDef.Definition is { } preTableDef
             && !preTableDef.Columns.Any(c => c.TypeCode == 0x12)
@@ -3434,6 +3479,11 @@ internal sealed unsafe class DatabaseObject : DaoObject
         if (workspace.Depth > 0)
         {
             return CallResult.Fail(Failure.NotImplemented("QueryDef.Name put inside BeginTrans is not recorded (qualified.md R-CAT-1 CAT-Q r-q39)"));
+        }
+        if (Profile.IsAce && !workspace.IsExclusiveSession(Cache) && newName.Length > 0 && !SchemaWriter.IsValidName(newName))
+        {
+            // r-q60-ready-gate/rename-variants-and-enum-mutation-accdb call 75: qd.Name("Bad.Query") -> DAO 3125 from DAO.QueryDef.
+            return CallResult.Fail(Failure.Dao(3125, "DAO.QueryDef", DaoErrors.InvalidName(newName)));
         }
         if (OpenSchemaWriter(out string? writerFailure) is not { } writer)
         {

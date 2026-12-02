@@ -115,6 +115,23 @@ public sealed unsafe class DaoSelectMetadataTests : IDisposable
         AssertNotModelled(result, "NotModelled.DistinctRow");
     }
 
+    [Fact]
+    public void QueryDef_DistinctRow_over_join_binds_Parameters_and_Fields_matching_r_cat_1_querydefs()
+    {
+        // evidence/r-cat-1/querydefs calls 7[7].0..7[7].11 (QDistinctRow): QueryDef.Parameters().Count and Fields() bind
+        // DISTINCTROW over an INNER JOIN even though SelectCursor.Open refuses execution at NotModelled.DistinctRow.
+        DatabaseObject db = Open(Sql23Sel, readOnly: false);
+        QueryDefObject qd = Recover<QueryDefObject>(Ok(Method(db, "CreateQueryDef", "", "SELECT DISTINCTROW A.Label FROM A INNER JOIN B ON A.Label = B.Label")));
+        DispatchObject parameters = Object<DispatchObject>(qd, "Parameters");
+        Assert.Equal(0, Int16Value(Ok(Get(parameters, "Count"))));
+        DispatchObject fields = Object<DispatchObject>(qd, "Fields");
+        Assert.Equal(1, Int16Value(Ok(Get(fields, "Count"))));
+        DispatchObject field0 = Object<DispatchObject>(fields, "Item", 0);
+        Assert.Equal("Label", TextValue(Ok(Get(field0, "Name"))));
+        Assert.Equal("A", TextValue(Ok(Get(field0, "SourceTable"))));
+        Assert.Equal("Label", TextValue(Ok(Get(field0, "SourceField"))));
+    }
+
     [Theory]
     // r-cursor-1b/open-argument-shapes, r-def-cursor-dao/pos-query-*, prov-alias-fields-metadata
     [InlineData(Cursor1bMain, "SELECT * FROM F", 2)]

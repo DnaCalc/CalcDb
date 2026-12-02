@@ -144,6 +144,10 @@ internal static class DaoErrors
     /// <summary>3035 (r-wire/getrows-numrows-args: GetRows(Int32.MaxValue)).</summary>
     public const string SystemResourceExceeded = "System resource exceeded.";
 
+    /// <summary>3033 (r-q60-ready-gate/rename-variants-and-enum-mutation-accdb call 60: TableDef.Name put on MSysObjects).</summary>
+    public static string NoPermissions(string name) =>
+        $"You do not have the necessary permissions to use the '{name}' object. Have your system administrator or the person who created this object establish the appropriate permissions for you.";
+
     /// <summary>3008 (r-q50-jk44-ddl-vis/dao-opt-deny-append-*: open table with dbDenyWrite / dbDenyRead).</summary>
     public static string TableAlreadyOpenedExclusively(string table) =>
         $"The table '{table}' is already opened exclusively by another user, or it is already open through the user interface and cannot be manipulated programmatically.";
