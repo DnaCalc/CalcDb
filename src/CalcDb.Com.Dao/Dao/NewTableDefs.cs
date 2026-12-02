@@ -20,29 +20,46 @@ internal sealed unsafe class NewTableDefObject : DaoObject
     private static readonly InterfaceDecl Decl = DaoTypes.TableDef;
     private static readonly nint Vtable = DualEntries.Build(Decl);
     private static readonly OperationTable Operations = new OperationTable(Decl)
-        .Get("Name", (self, args) => Live(self, t => Text(t.Name)))
+        .Get("Name", (self, args) => ForwardOrDraft(self, "Name", InvokeKind.PropertyGet, args, t => Text(t.Name)))
         // A draft's Name put is kept and read back (draft-tabledef-field: Name = "D1x", then "D1x"); a name is checked at Append.
-        .Put("Name", (self, args) => { nint value = args[^1]; return Live(self, t => { t.Name = Args.Text(value) ?? ""; return CallResult.Nothing; }); })
-        .Method("CreateField", (self, args) => { nint name = args.Length > 0 ? args[0] : 0, type = args.Length > 1 ? args[1] : 0, size = args.Length > 2 ? args[2] : 0; return Live(self, t => t.CreateField(name, type, size)); })
-        .Method("CreateIndex", (self, args) => { nint name = args.Length > 0 ? args[0] : 0; return Live(self, t => NewIndexObject.Create(t.Engine, name)); })
+        .Put("Name", (self, args) => { nint value = args[^1]; return ForwardOrDraft(self, "Name", InvokeKind.PropertyPut, args, t => { t.Name = Args.Text(value) ?? ""; return CallResult.Nothing; }); })
+        .Get("Attributes", (self, args) => ForwardOrDraft(self, "Attributes", InvokeKind.PropertyGet, args, _ => CallResult.Fail(Failure.NotImplemented("Draft TableDef.Attributes get is not recorded"))))
+        .Put("Attributes", (self, args) => ForwardOrDraft(self, "Attributes", InvokeKind.PropertyPut, args, _ => CallResult.Fail(Failure.NotImplemented("Draft TableDef.Attributes put is not recorded"))))
+        .Get("Connect", (self, args) => ForwardOrDraft(self, "Connect", InvokeKind.PropertyGet, args, t => Text(t._connect)))
+        .Put("Connect", (self, args) => { nint value = args[^1]; return ForwardOrDraft(self, "Connect", InvokeKind.PropertyPut, args, t => { t._connect = Args.Text(value) ?? ""; return CallResult.Nothing; }); })
+        .Get("SourceTableName", (self, args) => ForwardOrDraft(self, "SourceTableName", InvokeKind.PropertyGet, args, t => Text(t._sourceTableName)))
+        .Put("SourceTableName", (self, args) => { nint value = args[^1]; return ForwardOrDraft(self, "SourceTableName", InvokeKind.PropertyPut, args, t => { t._sourceTableName = Args.Text(value) ?? ""; return CallResult.Nothing; }); })
+        .Get("Updatable", (self, args) => ForwardOrDraft(self, "Updatable", InvokeKind.PropertyGet, args, _ => CallResult.Fail(Failure.NotImplemented("Draft TableDef.Updatable get is not recorded"))))
+        .Get("RecordCount", (self, args) => ForwardOrDraft(self, "RecordCount", InvokeKind.PropertyGet, args, _ => CallResult.Fail(Failure.NotImplemented("Draft TableDef.RecordCount get is not recorded"))))
+        .Get("ValidationRule", (self, args) => ForwardOrDraft(self, "ValidationRule", InvokeKind.PropertyGet, args, _ => CallResult.Fail(Failure.NotImplemented("Draft TableDef.ValidationRule get is not recorded"))))
+        .Put("ValidationRule", (self, args) => ForwardOrDraft(self, "ValidationRule", InvokeKind.PropertyPut, args, _ => CallResult.Fail(Failure.NotImplemented("Draft TableDef.ValidationRule put is not recorded"))))
+        .Get("ValidationText", (self, args) => ForwardOrDraft(self, "ValidationText", InvokeKind.PropertyGet, args, _ => CallResult.Fail(Failure.NotImplemented("Draft TableDef.ValidationText get is not recorded"))))
+        .Put("ValidationText", (self, args) => ForwardOrDraft(self, "ValidationText", InvokeKind.PropertyPut, args, _ => CallResult.Fail(Failure.NotImplemented("Draft TableDef.ValidationText put is not recorded"))))
+        .Get("ConflictTable", (self, args) => ForwardOrDraft(self, "ConflictTable", InvokeKind.PropertyGet, args, _ => CallResult.Fail(Failure.NotImplemented("Draft TableDef.ConflictTable get is not recorded"))))
+        .Get("ReplicaFilter", (self, args) => ForwardOrDraft(self, "ReplicaFilter", InvokeKind.PropertyGet, args, _ => CallResult.Fail(Failure.NotImplemented("Draft TableDef.ReplicaFilter get is not recorded"))))
+        .Method("CreateField", (self, args) => { nint name = args.Length > 0 ? args[0] : 0, type = args.Length > 1 ? args[1] : 0, size = args.Length > 2 ? args[2] : 0; return ForwardOrDraft(self, "CreateField", InvokeKind.Method, args, t => t.CreateField(name, type, size)); })
+        .Method("CreateIndex", (self, args) => { nint name = args.Length > 0 ? args[0] : 0; return ForwardOrDraft(self, "CreateIndex", InvokeKind.Method, args, t => NewIndexObject.Create(t.Engine, name)); })
         .Method("CreateProperty", (self, args) =>
         {
             nint name = args.Length > 0 ? args[0] : 0;
             nint type = args.Length > 1 ? args[1] : 0;
             nint value = args.Length > 2 ? args[2] : 0;
             nint ddl = args.Length > 3 ? args[3] : 0;
-            return Live(self, t => PropertyObject.CreateDraft(t.Engine, t.Source, name, type, value, ddl));
+            return ForwardOrDraft(self, "CreateProperty", InvokeKind.Method, args, t => PropertyObject.CreateDraft(t.Engine, t.Source, name, type, value, ddl));
         })
-        .Get("Properties", (self, args) => Live(self, t => Object(t._properties ??= new PropertiesObject(t, BuiltInProperties.TableDef, new PropertyMutationHost(null, null, null, DetachedAppendErrorSource: "DAO.Properties")))))
-        .Get("Fields", (self, args) => Live(self, t => Object(t.Fields)))
-        .Get("Indexes", (self, args) => Live(self, t => Object(t.Indexes)))
-        .Get("DateCreated", (self, args) => Live(self, t => t._appendedDateBits is { } bits ? CatalogDates.Date(bits) : t.Fail(3219, DaoErrors.InvalidOperation)))
-        .Get("LastUpdated", (self, args) => Live(self, t => t._appendedDateBits is { } bits ? CatalogDates.Date(bits) : t.Fail(3219, DaoErrors.InvalidOperation)))
-        .Method("OpenRecordset", static (self, args) => CallResult.Fail(Failure.NotModelled("NotModelled.DraftTableDefOpenRecordset", "TableDef.OpenRecordset on a draft (unappended) TableDef is not recorded")));
+        .Get("Properties", (self, args) => ForwardOrDraft(self, "Properties", InvokeKind.PropertyGet, args, t => Object(t._properties ??= new PropertiesObject(t, BuiltInProperties.TableDef, new PropertyMutationHost(null, null, null, DetachedAppendErrorSource: "DAO.Properties")))))
+        .Get("Fields", (self, args) => ForwardOrDraft(self, "Fields", InvokeKind.PropertyGet, args, t => Object(t.Fields)))
+        .Get("Indexes", (self, args) => ForwardOrDraft(self, "Indexes", InvokeKind.PropertyGet, args, t => Object(t.Indexes)))
+        .Get("DateCreated", (self, args) => ForwardOrDraft(self, "DateCreated", InvokeKind.PropertyGet, args, t => t._appendedDateBits is { } bits ? CatalogDates.Date(bits) : t.Fail(3219, DaoErrors.InvalidOperation)))
+        .Get("LastUpdated", (self, args) => ForwardOrDraft(self, "LastUpdated", InvokeKind.PropertyGet, args, t => t._appendedDateBits is { } bits ? CatalogDates.Date(bits) : t.Fail(3219, DaoErrors.InvalidOperation)))
+        .Method("OpenRecordset", static (self, args) => ForwardOrDraft(self, "OpenRecordset", InvokeKind.Method, args, _ => CallResult.Fail(Failure.NotModelled("NotModelled.DraftTableDefOpenRecordset", "TableDef.OpenRecordset on a draft (unappended) TableDef is not recorded"))));
 
     private readonly DatabaseObject _database;
     private PropertiesObject? _properties;
     private ulong? _appendedDateBits;
+    private TableDefObject? _attachedTableDef;
+    private string _connect = "";
+    private string _sourceTableName = "";
 
     public NewTableDefObject(DatabaseObject database, string name) : base(Decl, Vtable, database.Engine, "DAO.TableDef")
     {
@@ -55,9 +72,50 @@ internal sealed unsafe class NewTableDefObject : DaoObject
 
     public string Name { get; private set; }
 
+    public string Connect => _connect;
+
+    public string SourceTableName => _sourceTableName;
+
     public DateTime Created { get; }
 
+    internal TableDefObject? AttachedTableDef => _attachedTableDef;
+
     internal void MarkAppended(ulong dateBits) => _appendedDateBits = dateBits;
+
+    internal void Attach(TableDefObject attachedTable)
+    {
+        attachedTable.AddRef();
+        _attachedTableDef = attachedTable;
+        if (attachedTable.Definition is { } attachedDef)
+        {
+            if (Fields.Members.Count > 0 && attachedTable.EnsureFieldsCollection() is { } attachedFields)
+            {
+                for (int i = 0; i < Fields.Members.Count; i++)
+                {
+                    NewFieldObject df = Fields.Members[i];
+                    ColumnDescriptor? col = i < attachedDef.Columns.Count && string.Equals(attachedDef.Columns[i].Name, df.Name, StringComparison.OrdinalIgnoreCase)
+                        ? attachedDef.Columns[i]
+                        : attachedDef.Columns.FirstOrDefault(c => string.Equals(c.Name, df.Name, StringComparison.OrdinalIgnoreCase));
+                    if (col is not null)
+                    {
+                        df.Attach(attachedTable, attachedFields, col, i);
+                        attachedFields.RegisterHeld(col.Name, df);
+                    }
+                }
+            }
+            if (Indexes.Members.Count > 0 && attachedTable.EnsureIndexesCollection() is { } attachedIndexes)
+            {
+                foreach (NewIndexObject dx in Indexes.Members)
+                {
+                    if (attachedDef.LogicalIndexes.FirstOrDefault(li => string.Equals(li.Name, dx.Name, StringComparison.OrdinalIgnoreCase)) is { } logical)
+                    {
+                        dx.Attach(attachedTable, attachedIndexes, attachedDef, logical);
+                        attachedIndexes.RegisterHeld(logical.Name, dx);
+                    }
+                }
+            }
+        }
+    }
 
     /// <summary>The draft's Fields: one collection object for the draft's life (the collection keeps the draft alive while held).</summary>
     public NewFieldsObject Fields { get; }
@@ -65,14 +123,28 @@ internal sealed unsafe class NewTableDefObject : DaoObject
     /// <summary>The draft's Indexes: one collection object for the draft's life (<c>r-q52-ddl-make-domain/dao-idx-empty-*</c>).</summary>
     public NewIndexesObject Indexes { get; }
 
-    public override bool Invalid => _database.Closed;
+    public override bool Invalid => _attachedTableDef?.Invalid ?? _database.Closed;
 
     protected override OperationTable Table => Operations;
 
-    private static CallResult Live(ComObject self, Func<NewTableDefObject, CallResult> op)
+    protected override Failure? ScalarArgumentRefusal(MemberDecl member, int parameter, VarType sourceType) =>
+        _attachedTableDef is not null
+        && member.Kind == InvokeKind.PropertyPut
+        && member.Name is "ValidationRule" or "ValidationText" or "Name"
+        && sourceType != VarType.Bstr
+            ? Failure.NotImplemented($"TableDef.{member.Name} put of variant type {sourceType} (not recorded)")
+            : _attachedTableDef is not null && member.Kind == InvokeKind.PropertyPut && member.Name == "Attributes" && sourceType is not (VarType.I4 or VarType.I2)
+                ? Failure.NotImplemented($"TableDef.Attributes put of variant type {sourceType} (not recorded)")
+                : null;
+
+    private static CallResult ForwardOrDraft(ComObject self, string memberName, InvokeKind kind, ReadOnlySpan<nint> args, Func<NewTableDefObject, CallResult> draftOp)
     {
         var t = (NewTableDefObject)self;
-        return t._database.Closed ? t.Fail(3420, DaoErrors.ObjectInvalid) : op(t);
+        if (t._attachedTableDef is { } attached)
+        {
+            return attached.Run(Decl.Member(memberName, kind), args);
+        }
+        return t._database.Closed ? t.Fail(3420, DaoErrors.ObjectInvalid) : draftOp(t);
     }
 
     /// <summary>
@@ -109,22 +181,28 @@ internal sealed unsafe class NewTableDefObject : DaoObject
         _properties?.Release();
         Fields.Release();
         Indexes.Release();
+        _attachedTableDef?.Release();
+        _attachedTableDef = null;
     }
 }
 
 /// <summary>
 /// The Fields of a draft TableDef (r-dao-1-err-1/draft-tabledef-field): Append keeps the field object; appending the same
 /// object twice is 3367 from DAO.Fields, while another object of the same name is accepted (the record appends two
-/// fields named "A"); Count counts them.
+/// fields named "A"); Count counts them. Once the draft TableDef is appended (<c>NewTableDefObject.AttachedTableDef</c>),
+/// forwards Count, Item, Append, Delete, Refresh, and enumeration to the attached collection.
 /// </summary>
 internal sealed unsafe class NewFieldsObject : DaoObject
 {
     private static readonly InterfaceDecl Decl = DaoTypes.Fields;
     private static readonly nint Vtable = DualEntries.Build(Decl);
     private static readonly OperationTable Operations = new OperationTable(Decl)
-        .Get("Count", (self, args) => Live(self, c => Int16(c._members.Count)))
-        .Method("Append", (self, args) => { nint field = args[0]; return Live(self, c => c.Append(field)); })
-        .Method("Refresh", (self, args) => Live(self, c => CallResult.Nothing));
+        .Get("Count", (self, args) => ForwardOrDraft(self, "Count", InvokeKind.PropertyGet, args, c => Int16(c._members.Count)))
+        .Get("Item", (self, args) => ForwardOrDraft(self, "Item", InvokeKind.PropertyGet, args, _ => CallResult.Fail(Failure.NotImplemented("Draft TableDef.Fields.Item is not recorded"))))
+        .Method("Append", (self, args) => { nint field = args[0]; return ForwardOrDraft(self, "Append", InvokeKind.Method, args, c => c.Append(field)); })
+        .Method("Delete", (self, args) => ForwardOrDraft(self, "Delete", InvokeKind.Method, args, _ => CallResult.Fail(Failure.NotImplemented("Draft TableDef.Fields.Delete is not recorded"))))
+        .Method("Refresh", (self, args) => ForwardOrDraft(self, "Refresh", InvokeKind.Method, args, _ => CallResult.Nothing))
+        .Method("_NewEnum", (self, args) => ForwardOrDraft(self, "_NewEnum", InvokeKind.Method, args, _ => CallResult.Fail(Failure.NotImplemented("Draft TableDef.Fields._NewEnum is not recorded"))));
 
     private readonly NewTableDefObject _table;
     private readonly List<NewFieldObject> _members = [];
@@ -137,10 +215,14 @@ internal sealed unsafe class NewFieldsObject : DaoObject
 
     protected override OperationTable Table => Operations;
 
-    private static CallResult Live(ComObject self, Func<NewFieldsObject, CallResult> op)
+    private static CallResult ForwardOrDraft(ComObject self, string memberName, InvokeKind kind, ReadOnlySpan<nint> args, Func<NewFieldsObject, CallResult> draftOp)
     {
         var c = (NewFieldsObject)self;
-        return c.Invalid ? c.Fail(3420, DaoErrors.ObjectInvalid) : op(c);
+        if (c._table.AttachedTableDef is { } attached && attached.EnsureFieldsCollection() is { } attachedFields)
+        {
+            return attachedFields.Run(Decl.Member(memberName, kind), args);
+        }
+        return c.Invalid ? c.Fail(3420, DaoErrors.ObjectInvalid) : draftOp(c);
     }
 
     /// <summary>
@@ -214,6 +296,8 @@ internal sealed unsafe class NewFieldObject : DaoObject
         .Put("Name", (self, args) => { nint value = args[^1]; return ForwardOrDraft(self, "Name", InvokeKind.PropertyPut, args, f => f.PutDraftName(value)); })
         .Get("Type", (self, args) => ForwardOrDraft(self, "Type", InvokeKind.PropertyGet, args, f => Int16(f.Type)))
         .Get("Size", (self, args) => ForwardOrDraft(self, "Size", InvokeKind.PropertyGet, args, f => Int32(f.Size)))
+        // r-q61-ready-gate/dao-draft-setters-after-attach-txn-accdb call 35: Field.Size put on an attached field returns 3219 ("Invalid operation.", DAO.Field).
+        .Put("Size", (self, args) => { nint val = args[^1]; return ForwardOrDraft(self, "Size", InvokeKind.PropertyPut, args, f => f.SetSize(val)); })
         .Get("Attributes", (self, args) => ForwardOrDraft(self, "Attributes", InvokeKind.PropertyGet, args, f => Int32(f._attributes)))
         .Get("OrdinalPosition", (self, args) => ForwardOrDraft(self, "OrdinalPosition", InvokeKind.PropertyGet, args, _ => CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldOrdinalPosition", "Field.OrdinalPosition on an unappended draft Field is not recorded"))))
         .Put("OrdinalPosition", (self, args) => ForwardOrDraft(self, "OrdinalPosition", InvokeKind.PropertyPut, args, _ => CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldOrdinalPositionPut", "Field.OrdinalPosition put on an unappended draft Field is not recorded"))))
@@ -246,8 +330,8 @@ internal sealed unsafe class NewFieldObject : DaoObject
             nint ddl = args.Length > 3 ? args[3] : 0;
             return ForwardOrDraft(self, "CreateProperty", InvokeKind.Method, args, f => PropertyObject.CreateDraft(f.Engine, f.Source, name, type, value, ddl));
         })
-        .Put("Type", (self, args) => ((NewFieldObject)self).SetType(args[^1]))
-        .Put("Attributes", (self, args) => ((NewFieldObject)self).SetAttributes(args[^1]))
+        .Put("Type", (self, args) => { nint val = args[^1]; return ForwardOrDraft(self, "Type", InvokeKind.PropertyPut, args, f => f.SetType(val)); })
+        .Put("Attributes", (self, args) => { nint val = args[^1]; return ForwardOrDraft(self, "Attributes", InvokeKind.PropertyPut, args, f => f.SetAttributes(val)); })
         .Put("DefaultValue", (self, args) => { nint val = args[^1]; return ForwardOrDraft(self, "DefaultValue", InvokeKind.PropertyPut, args, f => f.Keep("DefaultValue", val, v => Args.TypeOf(v) == VarType.Bstr)); })
         .Put("ValidationRule", (self, args) => { nint val = args[^1]; return ForwardOrDraft(self, "ValidationRule", InvokeKind.PropertyPut, args, f => f.Keep("ValidationRule", val, v => Args.TypeOf(v) == VarType.Bstr)); })
         .Put("ValidationText", (self, args) => { nint val = args[^1]; return ForwardOrDraft(self, "ValidationText", InvokeKind.PropertyPut, args, f => f.Keep("ValidationText", val, v => Args.TypeOf(v) == VarType.Bstr)); })
@@ -284,7 +368,7 @@ internal sealed unsafe class NewFieldObject : DaoObject
     /// <summary>Other property puts kept for Append (DefaultValue, ValidationRule, ValidationText), by name.</summary>
     public Dictionary<string, string> PropertiesPut { get; } = [];
 
-    public override bool Invalid => _attachedOwner is { } owner && owner.Database.Closed;
+    public override bool Invalid => _attachedOwner is { } owner && owner.Invalid;
 
     private static CallResult ForwardOrDraft(ComObject self, string memberName, InvokeKind kind, ReadOnlySpan<nint> args, Func<NewFieldObject, CallResult> draftOp)
     {
@@ -585,10 +669,6 @@ internal sealed unsafe class NewFieldObject : DaoObject
 
     private CallResult SetType(nint value)
     {
-        if (IsAttached)
-        {
-            return Fail(3219, DaoErrors.InvalidOperation);
-        }
         if (Args.Int32(value, null) is not (DbLong or DbText) and var type)
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldType", $"a draft field's Type put of {type?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "a value that is not a number"} (dbText is recorded)"));
@@ -597,12 +677,11 @@ internal sealed unsafe class NewFieldObject : DaoObject
         return CallResult.Nothing;
     }
 
+    private CallResult SetSize(nint value) =>
+        CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldSizePut", "Field.Size put on an unappended draft Field is not recorded"));
+
     private CallResult SetAttributes(nint value)
     {
-        if (IsAttached)
-        {
-            return Fail(3219, DaoErrors.InvalidOperation);
-        }
         if (Args.Int32(value, null) != 16)
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldProperty", $"a draft field's Attributes put of a value other than dbAutoIncrField (16) is not recorded"));

@@ -206,6 +206,9 @@ internal static class DaoErrors
     /// <summary>3303 (r-dao-1b/coll-delete-field-indexed: TableDef.Fields.Delete of a field participating in a relationship).</summary>
     public const string CannotDeleteFieldInRelation = "Cannot delete this field. It is part of one or more relationships.";
 
+    /// <summary>3057 (r-q61-ready-gate/dao-draft-setters-after-attach-txn-accdb call 174: attached TableDef.Fields.Append on a linked table).</summary>
+    public const string NotSupportedOnLinkedTables = "Operation not supported on linked tables.";
+
     /// <summary>3151 (r-cat-1b/qd-passthrough-saved-run: OpenRecordset on a saved PassThrough QueryDef with an unavailable ODBC DSN).</summary>
     public static string OdbcConnectionFailed(string dsn) => $"ODBC--connection to '{dsn}' failed.";
 }

@@ -1719,6 +1719,11 @@ internal sealed unsafe class DatabaseObject : DaoObject
         CatalogEntry? entry = Catalog.LocalTables(Format).FirstOrDefault(e => (e.Flags & HiddenFromTableDefs) == 0 && NamesEqual(e.Name, name));
         if (entry is null)
         {
+            if (Catalog.TablesContainer is int container
+                && Catalog.Entries.Any(e => e.ParentId == container && e.Type is 4 or 6 && (e.Flags & HiddenFromTableDefs) == 0 && NamesEqual(e.Name, name)))
+            {
+                return CallResult.Fail(Failure.NotModelled("NotModelled.LinkedTableDefDelete", $"DAO.TableDefs.Delete('{name}') on a linked table is not modelled (Track B)"));
+            }
             return CallResult.Fail(Failure.NotModelled("NotModelled.TableDefsDeleteLocallyDropped", $"DAO.TableDefs.Delete('{name}') after the table was already dropped via SQL before Refresh (not recorded)"));
         }
         if ((entry.Flags & TableDefObject.SystemObjectFlag) != 0)
@@ -1798,11 +1803,16 @@ internal sealed unsafe class DatabaseObject : DaoObject
         IComparer<string> orderComparer = Collation is { } order
             ? Comparer<string>.Create((a, b) => order.Compare(a, b))
             : StringComparer.OrdinalIgnoreCase;
-        CatalogEntry[] tables = [.. Catalog.LocalTables(Format).Where(e => (e.Flags & HiddenFromTableDefs) == 0).OrderBy(e => e.Name, orderComparer)];
+        IEnumerable<CatalogEntry> raw = Catalog.TablesContainer is int container
+            ? Catalog.Entries.Where(e => e.ParentId == container && (e.Type == Format.Catalog.LocalTableType || e.Type is 4 or 6))
+            : Catalog.LocalTables(Format);
+        CatalogEntry[] tables = [.. raw.Where(e => (e.Flags & HiddenFromTableDefs) == 0).OrderBy(e => e.Name, orderComparer)];
         return ([.. tables.Select(t => t.Name)], (c, i) =>
         {
             CatalogEntry entry = tables[i];
-            CatalogEntry? live = Catalog.LocalTables(Format).FirstOrDefault(e => e.Id == entry.Id && NamesEqual(e.Name, entry.Name));
+            CatalogEntry? live = Catalog.TablesContainer is int liveContainer
+                ? Catalog.Entries.FirstOrDefault(e => e.ParentId == liveContainer && (e.Type == Format.Catalog.LocalTableType || e.Type is 4 or 6) && e.Id == entry.Id && NamesEqual(e.Name, entry.Name))
+                : Catalog.LocalTables(Format).FirstOrDefault(e => e.Id == entry.Id && NamesEqual(e.Name, entry.Name));
             return new TableDefObject(c, live ?? entry);
         }, null);
     }
@@ -1841,6 +1851,10 @@ internal sealed unsafe class DatabaseObject : DaoObject
         if (Args.ObjectOf<NewTableDefObject>(arg) is not { } draft)
         {
             return CallResult.Fail(Failure.NotImplemented("TableDefs.Append of an argument that is not a CalcDb draft TableDef"));
+        }
+        if (draft.Connect.Length > 0 || draft.SourceTableName.Length > 0)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.LinkedTableDefAppend", "TableDefs.Append of a linked TableDef (Connect/SourceTableName) requires SchemaWriter support (Track B)"));
         }
         bool validName = SchemaWriter.IsValidName(draft.Name);
         if (draft.Fields.Members.Count == 0)
@@ -1929,6 +1943,14 @@ internal sealed unsafe class DatabaseObject : DaoObject
             return accepted.Error is { } error ? EditPublication.Published(error)
                 : EditPublication.Open(accepted.Open, accepted.Detail);
         }
+        if (((workspace.Depth == 0 && outcome.PublishedAny) || (workspace.Depth > 0 && accepted.Accepted))
+            && Catalog.LocalTables(Format).FirstOrDefault(e => NamesEqual(e.Name, request.Name)) is { } addedEntry)
+        {
+            var attachedTable = new TableDefObject(tableDefs, addedEntry);
+            tableDefs.RegisterHeld(addedEntry.Name, attachedTable);
+            draft.Attach(attachedTable);
+            attachedTable.Release();
+        }
         draft.MarkAppended(appendBits);
         return CallResult.Nothing;
     }
@@ -1950,6 +1972,12 @@ internal sealed unsafe class DatabaseObject : DaoObject
         if (field.IsAttached || field.AppendedTo is not null)
         {
             return fields.Fail(3367, DaoErrors.AlreadyInCollection);
+        }
+        if (tableDef.IsLinked)
+        {
+            // r-q61-ready-gate/dao-draft-setters-after-attach-txn-accdb call 174:
+            // attached TableDef.Fields.Append on a linked table fails 3057 from DAO.Fields without IErrorInfo.
+            return fields.Fail(3057, DaoErrors.NotSupportedOnLinkedTables);
         }
         // Another binding of the file dropped the table: 3078 from DAO.TableDef (r-q47-bigint-expr-edges/mh-held-tdf-after-drop-* call 85).
         if (tableDef.DroppedByPeer)
@@ -2967,10 +2995,20 @@ internal sealed unsafe class DatabaseObject : DaoObject
             && SchemaWriter.IsValidName(newName)
             && newName.Length <= 64
             && !NamesEqual(oldName, newName)
-            && !Catalog.LocalTables(Format).Any(e => NamesEqual(e.Name, newName))
-            && FlushPendingDeferredQueryDefForSchemaWrite() is { } deferredOpen)
+            && !Catalog.LocalTables(Format).Any(e => NamesEqual(e.Name, newName)))
         {
-            return deferredOpen;
+            if (FlushPendingDeferredQueryDefForSchemaWrite() is { } deferredOpen)
+            {
+                return deferredOpen;
+            }
+            // evidence/r-q61-ready-gate/dao-draft-setters-after-attach-txn-accdb calls 24-31:
+            // TableDef.Name put immediately after TableDefs.Append flushes the pending deferred catalog count.
+            if (workspace.Depth == 0
+                && !preTableDef.Columns.Any(c => ScalarCodecs.IsCalculated(c, Format.Payload))
+                && FlushPendingDeferredTableDefForExecute() is { } deferredTableOpen)
+            {
+                return deferredTableOpen;
+            }
         }
         SchemaOutcome outcome = writer.RenameTable(
             workspace,

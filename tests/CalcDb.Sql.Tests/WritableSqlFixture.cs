@@ -90,6 +90,8 @@ internal sealed class WritableSqlFixture : ISqlSchemaDatabase, IPublicationTarge
 
     public ulong PageCount => PageAllocator.ExtentOf(_cache, Math.Max(_pageCount, _image.PageCount), Workspace.OverlayOf(_cache));
 
+    public TextSortOrder? SchemaSortOrder => _sortOrder;
+
     public SchemaWriter? OpenSchemaWriter(out string? failure)
     {
         failure = null;

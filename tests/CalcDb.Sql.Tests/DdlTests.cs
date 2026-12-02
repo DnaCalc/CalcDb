@@ -861,45 +861,134 @@ public sealed class DdlTests
             AssertAsAce(kept, fixture, db.Image.Snapshot());
         }
 
-        // Unrecorded pairs stay refused by name (NotModelled.DdlFieldNamePair) without throwing:
-        // full/half-width, hiragana/katakana, trailing-space differences, OrdinalIgnoreCase-vs-General disagreements
-        // (ƒ/Ƒ, µ/Μ), two distinct diacritics on one base (ä/á), non-Latin-1 same-length (d/đ), General-ignored
-        // code points (U+0218), surrogates, and sort orders other than 1033/0 (including 1033/1).
+        // Recorded General pairs beyond FormC/OrdinalIgnoreCase-vs-General (b3dde04c73.a1 #16, #17, #18, #137):
+        // ƒ/Ƒ is recorded on both General Legacy (1033/0, #137) and General (1033/1, #17); ä/á and d/đ are recorded only
+        // on General (1033/1, #16/#18), so they stay refused under 1033/0 and bind cleanly under 1033/1.
+        // Unrecorded pairs (full/half-width, hiragana/katakana, trailing-space differences, µ/Μ, General-ignored
+        // code points U+0218, surrogates, and unrecorded sort orders such as French 1036) stay refused by name.
         using (var db = new WritableSqlFixture((byte[])fixture.Clone()))
         {
             AssertNotModelled(db, "CREATE TABLE W ([A] LONG, [\uFF21] LONG)", "NotModelled.DdlFieldNamePair");
             AssertNotModelled(db, "CREATE TABLE K ([\u3042] LONG, [\u30A2] LONG)", "NotModelled.DdlFieldNamePair");
             AssertNotModelled(db, "CREATE TABLE S ([a] LONG, [a ] LONG)", "NotModelled.DdlFieldNamePair");
-            AssertNotModelled(db, "CREATE TABLE F1 ([\u0192] LONG, [\u0191] LONG)", "NotModelled.DdlFieldNamePair");
+            Assert.NotNull(DdlBinder.Prepare("CREATE TABLE F1 ([\u0192] LONG, [\u0191] LONG)", db, out SqlFailure? f1Fail));
+            Assert.Null(f1Fail);
             AssertNotModelled(db, "CREATE TABLE F2 ([\u00B5] LONG, [\u039C] LONG)", "NotModelled.DdlFieldNamePair");
             AssertNotModelled(db, "CREATE TABLE D1 ([\u00e4] LONG, [\u00e1] LONG)", "NotModelled.DdlFieldNamePair");
             AssertNotModelled(db, "CREATE TABLE D2 ([d] LONG, [\u0111] LONG)", "NotModelled.DdlFieldNamePair");
             AssertNotModelled(db, "CREATE TABLE I1 ([a] LONG, [a\u0218] LONG)", "NotModelled.DdlFieldNamePair");
             AssertNotModelled(db, "CREATE TABLE S1 ([a] LONG, [\uD83D\uDE00] LONG)", "NotModelled.DdlFieldNamePair");
 
-            // Constraint, CREATE INDEX, and ALTER TABLE column lookups refuse where FormC+OrdinalIgnoreCase and
-            // General 1033/0 disagree (e.g. æ vs ae).
-            AssertNotModelled(db, "CREATE TABLE P1 ([\u00e6] LONG, CONSTRAINT PK_P1 PRIMARY KEY (ae))", "NotModelled.DdlFieldNamePair");
-            AssertNotModelled(db, "CREATE TABLE U1 ([\u00e6] LONG, CONSTRAINT UQ_U1 UNIQUE (ae))", "NotModelled.DdlFieldNamePair");
-            AssertNotModelled(db, "CREATE TABLE FkS ([\u00e6] LONG CONSTRAINT PK_FkS PRIMARY KEY, b LONG, CONSTRAINT FK_S FOREIGN KEY (b) REFERENCES FkS (ae))", "NotModelled.DdlFieldNamePair");
+            // b3dde04c73.a1 #19-22, #133-136: constraint/CREATE INDEX/ALTER TABLE column lookups follow collation
+            // equality (ss/ß, Fé/Fe\u0301, ae/æ) in DdlBinder; SchemaWriter still checks its own lookup until Track B Phase 2.
+            Assert.NotNull(DdlBinder.Prepare("CREATE TABLE P1 ([\u00e6] LONG, CONSTRAINT PK_P1 PRIMARY KEY (ae))", db, out _));
+            Assert.NotNull(DdlBinder.Prepare("CREATE TABLE U1 (id LONG CONSTRAINT PK_U1 PRIMARY KEY, [\u00e6] LONG, CONSTRAINT UQ_U1 UNIQUE (ae))", db, out _));
+            Assert.True(ActionExecutor.Execute("CREATE TABLE FkTarget ([\u00e6] LONG CONSTRAINT PK_FkT PRIMARY KEY)", db).Succeeded);
+            Assert.NotNull(DdlBinder.Prepare("CREATE TABLE FkS (id LONG CONSTRAINT PK_FkS PRIMARY KEY, b LONG, CONSTRAINT FK_S FOREIGN KEY (b) REFERENCES FkTarget (ae))", db, out _));
             Assert.True(ActionExecutor.Execute("CREATE TABLE Ae ([\u00e6] LONG)", db).Succeeded);
-            AssertNotModelled(db, "CREATE INDEX IX_Ae ON Ae (ae)", "NotModelled.DdlFieldNamePair");
-            AssertNotModelled(db, "ALTER TABLE Ae ADD COLUMN ae LONG", "NotModelled.DdlFieldNamePair");
-            AssertNotModelled(db, "ALTER TABLE Ae ADD CONSTRAINT UQ_Ae UNIQUE (ae)", "NotModelled.DdlFieldNamePair");
-            AssertNotModelled(db, "ALTER TABLE Ae ALTER COLUMN ae TEXT(10)", "NotModelled.DdlFieldNamePair");
-            AssertNotModelled(db, "ALTER TABLE Ae DROP COLUMN ae", "NotModelled.DdlFieldNamePair");
+            Assert.NotNull(DdlBinder.Prepare("CREATE INDEX IX_Ae ON Ae (ae)", db, out _));
+            Assert.Null(DdlBinder.Prepare("ALTER TABLE Ae ADD COLUMN ae LONG", db, out SqlFailure? alterAddFail));
+            Assert.Equal(3380, alterAddFail?.Number);
+            Assert.NotNull(DdlBinder.Prepare("ALTER TABLE Ae ADD CONSTRAINT UQ_Ae UNIQUE (ae)", db, out _));
+            Assert.NotNull(DdlBinder.Prepare("ALTER TABLE Ae ALTER COLUMN ae TEXT(10)", db, out _));
+            Assert.NotNull(DdlBinder.Prepare("ALTER TABLE Ae DROP COLUMN ae", db, out _));
+
+            // Constraint-name vs constraint-name non-ASCII pair [ae] vs [æ] stays undecided.
+            AssertNotModelled(db, "CREATE TABLE UqCmp (id LONG CONSTRAINT [ae] PRIMARY KEY, s TEXT(10) CONSTRAINT [\u00e6] UNIQUE)", "NotModelled.DdlFieldNamePair");
 
             var nonGeneral = new AlternateSortDatabase(db, 1036u, null);
             Assert.Null(DdlBinder.Prepare("CREATE TABLE Same ([a] LONG, [a] LONG)", nonGeneral, out SqlFailure? sameFail));
             Assert.Equal(3380, sameFail?.Number);
             AssertNotModelled(nonGeneral, "CREATE TABLE Diff ([a] LONG, [b] LONG)", "NotModelled.DdlFieldNamePair");
 
-            CalcDb.Values.Scalar.TextCollation? generalV1 = CalcDb.Expressions.DatabaseCollation.For(new TextSortOrder(TextSortOrder.GeneralIdentifier, 0, 1));
-            Assert.NotNull(generalV1);
-            var v1Db = new AlternateSortDatabase(db, 1033u, generalV1);
+            // b3dde04c73.a1 #10-22: General 1033/1 ACCDB binds field names and collation clashes (3380 for Aa/aA, ae/æ,
+            // ss/ß, Fé/Fe\u0301; distinct pairs e/é, o/ø, ä/á, ƒ/Ƒ, d/đ and ASCII names admitted).
+            var v1Db = new SchemaSortOrderDatabase(db, TextSortOrder.GeneralIdentifier, version: 1);
             Assert.Null(DdlBinder.Prepare("CREATE TABLE SameV1 ([a] LONG, [a] LONG)", v1Db, out SqlFailure? sameV1Fail));
             Assert.Equal(3380, sameV1Fail?.Number);
-            AssertNotModelled(v1Db, "CREATE TABLE DiffV1 ([a] LONG, [b] LONG)", "NotModelled.DdlFieldNamePair");
+            Assert.NotNull(DdlBinder.Prepare("CREATE TABLE DiffV1 ([a] LONG, [b] LONG)", v1Db, out SqlFailure? diffV1Fail));
+            Assert.Null(diffV1Fail);
+            Assert.Null(DdlBinder.Prepare("CREATE TABLE P4V1 (ae LONG, [\u00E6] TEXT(10))", v1Db, out SqlFailure? p4V1Fail));
+            Assert.Equal(3380, p4V1Fail?.Number);
+            Assert.Null(DdlBinder.Prepare("CREATE TABLE P5V1 (ss LONG, [\u00DF] TEXT(10))", v1Db, out SqlFailure? p5V1Fail));
+            Assert.Equal(3380, p5V1Fail?.Number);
+            Assert.Null(DdlBinder.Prepare("CREATE TABLE P6V1 (F\u00E9 LONG, [Fe\u0301] TEXT(10))", v1Db, out SqlFailure? p6V1Fail));
+            Assert.Equal(3380, p6V1Fail?.Number);
+            Assert.NotNull(DdlBinder.Prepare("CREATE TABLE P7V1 (\u00E4 LONG, \u00E1 TEXT(10))", v1Db, out SqlFailure? p7V1Fail));
+            Assert.Null(p7V1Fail);
+            Assert.NotNull(DdlBinder.Prepare("CREATE TABLE P8V1 (\u0192 LONG, \u0191 TEXT(10))", v1Db, out SqlFailure? p8V1Fail));
+            Assert.Null(p8V1Fail);
+            Assert.NotNull(DdlBinder.Prepare("CREATE TABLE P9V1 (d LONG, \u0111 TEXT(10))", v1Db, out SqlFailure? p9V1Fail));
+            Assert.Null(p9V1Fail);
+        }
+    }
+
+    [Fact]
+    public void R_q61_ddl_binder_locale_field_pairs_and_multi_column_index_shapes()
+    {
+        byte[] accdbFixture = ArtifactStore.ForRepository(SqlFixture.Root()).ReadAll(EmptyAccdbSha);
+
+        // 1. German (0x0407) & 9 extra ACCDB locales bind ASCII tables + German recorded field-name pairs (b3dde04c73.a1 #30-32,
+        // r-sort-3b/locale-*, r-q-fmt-sort/locale-extra-accdb).
+        using (var baseDb = new WritableSqlFixture((byte[])accdbFixture.Clone()))
+        {
+            var deDb = new SchemaSortOrderDatabase(baseDb, 0x0407);
+            Assert.NotNull(DdlBinder.Prepare("CREATE TABLE PDE1 (a LONG, [\u00E4] TEXT(10))", deDb, out SqlFailure? f1));
+            Assert.Null(f1);
+            Assert.NotNull(DdlBinder.Prepare("CREATE TABLE PDE2 (ae LONG, [\u00E4] TEXT(10))", deDb, out SqlFailure? f2));
+            Assert.Null(f2);
+            Assert.Null(DdlBinder.Prepare("CREATE TABLE PDE3 (ss LONG, [\u00DF] TEXT(10))", deDb, out SqlFailure? f3));
+            Assert.Equal(3380, f3?.Number);
+            Assert.NotNull(DdlBinder.Prepare("CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY, K TEXT(40))", deDb, out SqlFailure? fAscii));
+            Assert.Null(fAscii);
+            AssertNotModelled(deDb, "CREATE TABLE TUnk (o LONG, [\u00F8] TEXT(10))", "NotModelled.DdlFieldNamePair");
+
+            foreach (ushort lcid in new ushort[] { 0x0405, 0x0406, 0x0408, 0x040A, 0x0411, 0x0419, 0x041D, 0x041F, 0x0427 })
+            {
+                var locDb = new SchemaSortOrderDatabase(baseDb, lcid);
+                Assert.NotNull(DdlBinder.Prepare("CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY, K TEXT(255))", locDb, out SqlFailure? fOk));
+                Assert.Null(fOk);
+                Assert.Null(DdlBinder.Prepare("CREATE TABLE TDup (K LONG, k TEXT(10))", locDb, out SqlFailure? fDup));
+                Assert.Equal(3380, fDup?.Number);
+            }
+        }
+
+        // 2. b3dde04c73.a1 ACCDB index shapes supported through ActionExecutor (FR 2-col, NP1, NP2, NP4, NP8, NU4, NI8, UQ2)
+        // plus DdlBinder admission for recorded shapes awaiting Track B Phase 2 SchemaWriter updates (IX_FKN3, IX_FDK, PK_NP3).
+        using (var db = new WritableSqlFixture((byte[])accdbFixture.Clone()))
+        {
+            Assert.True(ActionExecutor.Execute("CREATE TABLE P10 (ID LONG CONSTRAINT PK_P10 PRIMARY KEY, Aa LONG, F\u00E9 LONG, ss LONG)", db).Succeeded);
+            Assert.True(ActionExecutor.Execute("CREATE INDEX IX_L1 ON P10 (aa)", db).Succeeded);
+            Assert.NotNull(DdlBinder.Prepare("CREATE INDEX IX_L2 ON P10 (Fe\u0301)", db, out SqlFailure? l2Fail));
+            Assert.Null(l2Fail);
+            Assert.NotNull(DdlBinder.Prepare("CREATE INDEX IX_L3 ON P10 (\u00DF)", db, out SqlFailure? l3Fail));
+            Assert.Null(l3Fail);
+
+            Assert.True(ActionExecutor.Execute("CREATE TABLE FR (ID LONG CONSTRAINT PK_FR PRIMARY KEY, K TEXT(20), N LONG, D DOUBLE)", db).Succeeded);
+            Assert.True(ActionExecutor.Execute("CREATE INDEX IX_FKN ON FR (K, N)", db).Succeeded);
+            Assert.True(ActionExecutor.Execute("CREATE INDEX IX_FKNd ON FR (K, N DESC)", db).Succeeded);
+            Assert.NotNull(DdlBinder.Prepare("CREATE INDEX IX_FKN3 ON FR (K, N, D)", db, out SqlFailure? fkn3Fail));
+            Assert.Null(fkn3Fail);
+            Assert.NotNull(DdlBinder.Prepare("CREATE INDEX IX_FDK ON FR (D, K)", db, out SqlFailure? fdkFail));
+            Assert.Null(fdkFail);
+
+            Assert.NotNull(DdlBinder.Prepare("CREATE TABLE NP3 (K TEXT(20), N LONG, CONSTRAINT PK_NP3 PRIMARY KEY (K, N))", db, out SqlFailure? np3Fail));
+            Assert.Null(np3Fail);
+            Assert.True(ActionExecutor.Execute("CREATE TABLE NP1 (K TEXT(20), N LONG)", db).Succeeded);
+            Assert.True(ActionExecutor.Execute("CREATE UNIQUE INDEX UX1 ON NP1 (K, N)", db).Succeeded);
+            Assert.True(ActionExecutor.Execute("CREATE TABLE NP2 (K TEXT(20), N LONG)", db).Succeeded);
+            Assert.True(ActionExecutor.Execute("CREATE UNIQUE INDEX UX2 ON NP2 (K, N) WITH IGNORE NULL", db).Succeeded);
+            Assert.True(ActionExecutor.Execute("CREATE TABLE NP4 (K TEXT(20), N LONG)", db).Succeeded);
+            Assert.True(ActionExecutor.Execute("CREATE UNIQUE INDEX UX4 ON NP4 (K, N) WITH DISALLOW NULL", db).Succeeded);
+            Assert.True(ActionExecutor.Execute("CREATE TABLE NP8 (K TEXT(20), N LONG)", db).Succeeded);
+            Assert.True(ActionExecutor.Execute("CREATE INDEX IX8 ON NP8 (K, N) WITH IGNORE NULL", db).Succeeded);
+            Assert.True(ActionExecutor.Execute("CREATE TABLE NU4 (ID LONG CONSTRAINT PK_NU4 PRIMARY KEY, K TEXT(20))", db).Succeeded);
+            Assert.True(ActionExecutor.Execute("CREATE UNIQUE INDEX IX_NU4 ON NU4 (K DESC) WITH IGNORE NULL", db).Succeeded);
+            Assert.True(ActionExecutor.Execute("CREATE TABLE NI8 (ID LONG CONSTRAINT PK_NI8 PRIMARY KEY, K TEXT(20))", db).Succeeded);
+            Assert.True(ActionExecutor.Execute("CREATE INDEX IX_NI8 ON NI8 (K) WITH DISALLOW NULL", db).Succeeded);
+            Assert.True(ActionExecutor.Execute("CREATE TABLE UQ2 (ID LONG CONSTRAINT PK_UQ2 PRIMARY KEY, K TEXT(40))", db).Succeeded);
+            Assert.True(ActionExecutor.Execute("CREATE UNIQUE INDEX UX_K ON UQ2 (K)", db).Succeeded);
+            Assert.True(ActionExecutor.Execute("CREATE UNIQUE INDEX UX_KD ON UQ2 (K DESC)", db).Succeeded);
         }
     }
 
@@ -1873,6 +1962,30 @@ public sealed class DdlTests
         // and pure-numeric CREATE INDEX names stay refused.
         AssertAceError(db, "CREATE TABLE 0_t (A LONG)", 3290);
         AssertNotModelled(db, "CREATE INDEX 123 ON T (A)", "NotModelled.DdlCreateIndexSyntax");
+    }
+
+    private sealed class SchemaSortOrderDatabase(WritableSqlFixture inner, ushort lcid, sbyte version = 0) : ISqlSchemaDatabase
+    {
+        public CalcDb.Values.Scalar.ExpressionContext Context => inner.Context;
+        public CalcDb.Format.TextSortOrder? SchemaSortOrder { get; } = new(lcid, 0, version);
+        public bool ReadOnly => inner.ReadOnly;
+        public CalcDb.Isam.Transactions.TransactionCoordinator Workspace => inner.Workspace;
+        public ulong PageCount => inner.PageCount;
+        public TableDefinition? Table(string name) => inner.Table(name);
+        public bool IsQuery(string name) => inner.IsQuery(name);
+        public CalcDb.Isam.RowReader? OpenRows(TableDefinition table, out string? failure) => inner.OpenRows(table, out failure);
+        public CalcDb.Isam.IndexNavigator? OpenIndex(TableDefinition table, PhysicalIndex index, out string? failure) => inner.OpenIndex(table, index, out failure);
+        public CalcDb.Isam.Edit.TableEditContext? EditContext(string tableName, out string? failure) => inner.EditContext(tableName, out failure);
+        public CalcDb.Isam.TableCursor? OpenCursor(TableDefinition table, out string? failure) => inner.OpenCursor(table, out failure);
+        public SchemaWriter? OpenSchemaWriter(out string? failure) => inner.OpenSchemaWriter(out failure);
+        public void OnSchemaPublished(ulong extentPages) => inner.OnSchemaPublished(extentPages);
+        public ulong NowDateBits() => inner.NowDateBits();
+        public bool IsLinkedTable(string name) => inner.IsLinkedTable(name);
+        public bool IsTableInRelationship(string tableName) => inner.IsTableInRelationship(tableName);
+        public bool IsColumnInRelationship(string tableName, string columnName) => inner.IsColumnInRelationship(tableName, columnName);
+        public bool IsIndexInRelationship(string tableName, string indexName) => inner.IsIndexInRelationship(tableName, indexName);
+        public bool HasRelationshipNamed(string tableName, string constraintName) => inner.HasRelationshipNamed(tableName, constraintName);
+        public bool IsTableInUse(string tableName) => inner.IsTableInUse(tableName);
     }
 
     private sealed class LockedTableDatabase(WritableSqlFixture inner, string lockedTable) : ISqlSchemaDatabase
