@@ -997,18 +997,20 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     }
 
     /// <summary>
-    /// PercentPosition put on a single-table SELECT dynaset (2) (r-fix-cursor-dao/arg-percentposition-150-readback):
-    /// trunc(percent * count / 100) over the populated RecordCount; values in 0..count clamp to count - 1, outside (and NaN)
-    /// fail 3001 leaving the cursor unchanged. Non-numeric fails 3421; other cursor types/shapes refuse by name.
+    /// PercentPosition put on a single-table SELECT dynaset (2) or snapshot (4)
+    /// (r-fix-cursor-dao/arg-percentposition-150-readback,
+    /// evidence/r-q63-ready-gate/percent-position-table-and-index-accdb-mdb 57a61528a5.a1 calls 160, 187):
+    /// trunc(percent * count / 100) over the current/known RecordCount; values in 0..count clamp to count - 1, outside
+    /// (and NaN) fail 3001 leaving the cursor unchanged. Non-numeric fails 3421; other cursor types/shapes refuse by name.
     /// </summary>
     private CallResult SetPercentPosition(nint value)
     {
-        if (!_isSingleTableRowSelect || _appendOnly || RecordsetType != 2 || (_options & 256) != 0
+        if (!_isSingleTableRowSelect || _appendOnly || RecordsetType is not (2 or 4) || (_options & 256) != 0
             || _deletedRows is { Count: > 0 } || _addedRows is { Count: > 0 })
         {
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.QueryRecordsetPercentPosition",
-                "Recordset.PercentPosition put on this SELECT recordset shape, cursor type, or state (only single-table dynaset is recorded)"));
+                "Recordset.PercentPosition put on this SELECT recordset shape, cursor type, or state (only single-table dynaset or snapshot is recorded)"));
         }
         if (!OwnedVariant.TryChangeScalar(Args.Cell(value), VarType.R4, SessionLocale.Lcid, out NativeVariant changed, out _))
         {
@@ -1018,7 +1020,11 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return Fail(3021, DaoErrors.NoCurrentRecord);
         }
-        long count = Cursor.RecordCount;
+        EnsureFamilyPopulation();
+        if (!Cursor.TryRecordCount(out long count, out string? openName, out string? openDetail))
+        {
+            return CallResult.Fail(Failure.NotModelled(openName!, "PercentPosition put: " + openDetail));
+        }
         if (count <= 0)
         {
             return Fail(3021, DaoErrors.NoCurrentRecord);

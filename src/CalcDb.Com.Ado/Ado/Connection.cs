@@ -93,13 +93,13 @@ internal sealed class ConnectionText
         raw.Length >= 2 && (raw[0] == '"' || raw[0] == '\'') && raw[^1] == raw[0] ? raw[1..^1] : raw;
 
     /// <summary>
-    /// The occurrences of <paramref name="key"/>: exact spelling, and whether another spelling of it in another case
-    /// is present (only the exact spelling was asked; a case variant is an open question, not a match).
+    /// The occurrences of <paramref name="key"/> (case-insensitive key match per
+    /// evidence/r-q63-ready-gate/ado-batch-and-cursor-visibility-accdb d02599cf7d.a1 calls 24..27 <c>provider=</c>).
     /// </summary>
     public ConnectionKey[] Named(string key, out bool caseVariant)
     {
-        caseVariant = Keys.Any(k => k.HasEquals && !string.Equals(k.Key, key, StringComparison.Ordinal) && string.Equals(k.Key, key, StringComparison.OrdinalIgnoreCase));
-        return [.. Keys.Where(k => k.HasEquals && string.Equals(k.Key, key, StringComparison.Ordinal))];
+        caseVariant = false;
+        return [.. Keys.Where(k => k.HasEquals && string.Equals(k.Key, key, StringComparison.OrdinalIgnoreCase))];
     }
 }
 
@@ -1177,6 +1177,10 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 ? NotImplemented("Connection.Provider = the pinned provider again (not asked)")
                 : Fail(AdoErrors.ProviderDifferent);
         }
+        if (!string.Equals(Unquoted(_providerProperty ?? ""), Unquoted(name), StringComparison.OrdinalIgnoreCase))
+        {
+            _properties = null;
+        }
         _providerProperty = name;
         return CallResult.Nothing;
     }
@@ -1414,8 +1418,12 @@ internal sealed unsafe class ConnectionObject : AdoObject
         {
             return Fail(AdoErrors.ObjectOpen);
         }
-        string? openText = args[0] == 0 ? null : Args.Text(args[0]);
-        if (args[0] != 0 && openText is null)
+        bool hasConnArg = args[0] != 0 && !TypedCall.IsMissing(Args.Cell(args[0]));
+        bool hasUserArg = args[1] != 0 && !TypedCall.IsMissing(Args.Cell(args[1]));
+        bool hasPasswordArg = args[2] != 0 && !TypedCall.IsMissing(Args.Cell(args[2]));
+        bool hasOptionsArg = args[3] != 0 && !TypedCall.IsMissing(Args.Cell(args[3]));
+        string? openText = !hasConnArg ? null : Args.Text(args[0]);
+        if (hasConnArg && openText is null)
         {
             return NotImplemented("Connection.Open with a ConnectionString that is not text");
         }
@@ -1427,9 +1435,39 @@ internal sealed unsafe class ConnectionObject : AdoObject
         if (effective.Route == ProviderRoute.Persistence)
         {
             // r-str-ado-act/ado-persist #60-63: Provider="MSPersist"; Open() -> State=1, Provider="MSPersist.1".
-            if (args[1] != 0 || args[2] != 0 || (args[3] != 0 && AdoArgs.Int32(args[3]) != -1))
+            // r-q63-ready-gate/ado-batch-and-cursor-visibility-accdb d02599cf7d.a1 calls 55..57: Options=16 -> State=2 (connecting).
+            int persistOptions = !hasOptionsArg ? -1 : (AdoArgs.Int32(args[3]) ?? int.MinValue);
+            if (hasUserArg || hasPasswordArg || persistOptions is not (-1 or 16))
             {
                 return NotImplemented("Connection.Open of MSPersist with UserID, Password, or non-default Options (not recorded)");
+            }
+            if (persistOptions == 16)
+            {
+                var persistRequest = new AsyncOpenRequest(
+                    openText,
+                    null,
+                    null,
+                    persistOptions,
+                    effective,
+                    openText ?? _connectionString ?? "",
+                    _connectionString,
+                    _connectionStringFromFailedOpen,
+                    _mode,
+                    PropsModeModified: false,
+                    PropsModeValue: 16,
+                    LockingModeExplicit: false,
+                    PropsDataSource: null,
+                    new Dictionary<string, OwnedVariant>(StringComparer.Ordinal));
+                EmitWillConnect(persistRequest);
+                _asyncConnect = new AsyncConnectOperation(
+                    persistRequest,
+                    Task.FromResult(new AsyncOpenOutcome
+                    {
+                        Kind = AsyncOpenOutcomeKind.Success,
+                        IsAce = false,
+                        DataSource = "",
+                    }));
+                return CallResult.Nothing;
             }
             _isPersistenceOpen = true;
             _pinned = new EffectiveProvider(ProviderRoute.Persistence, "MSPersist.1", "MSPersist open");
@@ -1442,17 +1480,13 @@ internal sealed unsafe class ConnectionObject : AdoObject
         {
             return NotImplemented("Connection.Open: " + effective.Why);
         }
-        if (openText is not null && string.IsNullOrWhiteSpace(openText))
+        if (openText is not null && openText.Length == 0)
         {
-            return NotImplemented("Connection.Open with an empty or whitespace ConnectionString argument (not asked)");
-        }
-        if (openText is null && _connectionString is not null && _connectionString.Length > 0 && string.IsNullOrWhiteSpace(_connectionString))
-        {
-            return NotImplemented("Connection.Open with a whitespace-only ConnectionString property (not asked)");
+            return NotImplemented("Connection.Open with an empty ConnectionString argument (not asked)");
         }
 
-        string? userArg = args[1] == 0 ? null : Args.Text(args[1]);
-        if (args[1] != 0 && userArg is null)
+        string? userArg = !hasUserArg ? null : Args.Text(args[1]);
+        if (hasUserArg && userArg is null)
         {
             if (!TryComposePreOpenConnectionStringIfUnset(effective.Name))
             {
@@ -1462,8 +1496,8 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 HResultTypeMismatch, ProviderSource, "Type mismatch.", "", ProviderHelpContext, "", HResultTypeMismatch));
             return CallResult.Fail(ProviderFailure(HResultTypeMismatch, "Type mismatch.", Decl.Iid));
         }
-        string? passwordArg = args[2] == 0 ? null : Args.Text(args[2]);
-        if (args[2] != 0 && passwordArg is null)
+        string? passwordArg = !hasPasswordArg ? null : Args.Text(args[2]);
+        if (hasPasswordArg && passwordArg is null)
         {
             if (!TryComposePreOpenConnectionStringIfUnset(effective.Name))
             {
@@ -1475,7 +1509,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
         }
 
         int options = -1;
-        if (args[3] != 0)
+        if (hasOptionsArg)
         {
             if (AdoArgs.Int32(args[3]) is not int parsedOptions)
             {
@@ -1493,7 +1527,14 @@ internal sealed unsafe class ConnectionObject : AdoObject
             ErrorsCollection.Clear();
             return CallResult.Nothing;
         }
-        if (options is not (-1 or 16))
+        if (options == 32)
+        {
+            // r-q63-ready-gate/ado-batch-and-cursor-visibility-accdb d02599cf7d.a1 calls 41..43:
+            // Open(..., Options=32) succeeds without opening (State=0, subsequent Close fails 0x800A0E78).
+            ErrorsCollection.Clear();
+            return CallResult.Nothing;
+        }
+        if (options is not (-1 or 0 or 16))
         {
             return NotImplemented($"Connection.Open with Options={options} (not asked)");
         }
@@ -1581,6 +1622,23 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 if (!isAsync)
                 {
                     EmitWillConnect(request);
+                }
+                if (request.Effective.Route == ProviderRoute.Persistence)
+                {
+                    _isPersistenceOpen = true;
+                    _pinned = new EffectiveProvider(ProviderRoute.Persistence, "MSPersist.1", "MSPersist open");
+                    _failedOpenModeRefreshPending = false;
+                    _connectionStringFromFailedOpen = false;
+                    ErrorsCollection.Clear();
+                    if (isAsync)
+                    {
+                        _pendingConnectComplete = true;
+                    }
+                    else
+                    {
+                        AdoEvents.ConnectComplete(_events, null, AdoEventStatus.Ok, this);
+                    }
+                    return CallResult.Nothing;
                 }
                 _session = new AdoOpenSession(
                     outcome.Shared!,
@@ -1670,10 +1728,16 @@ internal sealed unsafe class ConnectionObject : AdoObject
                         SetInitValue(initValues, "Data Source", OwnedVariant.FromText(key.Key));
                         continue;
                     }
+                    // r-q63-ready-gate/ado-batch-and-cursor-visibility-accdb d02599cf7d.a1 call 31:
+                    // extra standalone token without '=' alongside key=value pairs (e.g. ";bogusflag") is ignored.
+                    if (parsed.Keys.Any(static k => k.HasEquals))
+                    {
+                        continue;
+                    }
                     DisposeValues(initValues);
                     return new AsyncOpenOutcome { Kind = AsyncOpenOutcomeKind.Refusal, Refusal = Failure.NotImplemented("Connection.Open with a connection string fragment without '=' (not asked)") };
                 }
-                if (string.Equals(key.Key, "Provider", StringComparison.Ordinal))
+                if (string.Equals(key.Key, "Provider", StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
                 }
@@ -1766,6 +1830,11 @@ internal sealed unsafe class ConnectionObject : AdoObject
                     csDataSource = null;
                     SetInitValue(initValues, "Data Source", OwnedVariant.FromText(request.PropsDataSource));
                 }
+                else if (request.OpenText is not null && PathsEqual(csDataSource, request.PropsDataSource))
+                {
+                    // r-q63-ready-gate/ado-batch-and-cursor-visibility-accdb d02599cf7d.a1 calls 49..53:
+                    // Properties("Data Source") = fullpath + Open("...;Data Source=work\...") for the same file opens cleanly.
+                }
                 else
                 {
                     DisposeValues(initValues);
@@ -1777,6 +1846,21 @@ internal sealed unsafe class ConnectionObject : AdoObject
             if (string.IsNullOrEmpty(dataSource))
             {
                 DisposeValues(initValues);
+                if (request.SourceText.Length > 0 && string.IsNullOrWhiteSpace(request.SourceText))
+                {
+                    // r-q63-ready-gate/ado-batch-and-cursor-visibility-accdb d02599cf7d.a1 calls 21, 23:
+                    // Open("   ") and ConnectionString="   "; Open() fail ACE 3055 (0x80004005, "Not a valid file name.").
+                    return new AsyncOpenOutcome
+                    {
+                        Kind = AsyncOpenOutcomeKind.FailAce,
+                        PersistSecurityInfo = persistSecurityInfo,
+                        Scode = HResultFail,
+                        Description = "Not a valid file name.",
+                        HelpContext = 5003055,
+                        SqlState = "3055",
+                        NativeError = 0,
+                    };
+                }
                 return new AsyncOpenOutcome
                 {
                     Kind = AsyncOpenOutcomeKind.FailProvider,
@@ -1788,13 +1872,9 @@ internal sealed unsafe class ConnectionObject : AdoObject
 
             string userId = request.UserArg ?? ReadText(initValues["User ID"]);
             string password = request.PasswordArg ?? ReadText(initValues["Password"]);
-            if (!string.IsNullOrEmpty(userId) && !string.Equals(userId, "Admin", StringComparison.Ordinal))
+            if (!string.IsNullOrEmpty(userId) && !string.Equals(userId, "Admin", StringComparison.OrdinalIgnoreCase))
             {
                 DisposeValues(initValues);
-                if (string.Equals(userId, "Admin", StringComparison.OrdinalIgnoreCase))
-                {
-                    return new AsyncOpenOutcome { Kind = AsyncOpenOutcomeKind.Refusal, Refusal = Failure.NotImplemented($"Connection.Open with User ID='{userId}' (case variant of Admin not asked)") };
-                }
                 return new AsyncOpenOutcome
                 {
                     Kind = AsyncOpenOutcomeKind.FailAce,
@@ -2069,6 +2149,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
         {
             // r-str-ado-act/ado-persist #77: Close() on open MSPersist connection succeeds and resets State to 0.
             _isPersistenceOpen = false;
+            _pinned = null;
             ErrorsCollection.Clear();
             return CallResult.Nothing;
         }
@@ -2080,6 +2161,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
         }
         CallResult closing = _session.CloseSession();
         _session = null;
+        _pinned = null;
         _connectionString = null;
         _failedOpenModeRefreshPending = false;
         _connectionStringFromFailedOpen = false;
@@ -3475,6 +3557,18 @@ internal sealed unsafe class ConnectionObject : AdoObject
             $"Jet OLEDB:Bypass UserInfo Validation={FormatBool(init, "Jet OLEDB:Bypass UserInfo Validation")};" +
             $"Jet OLEDB:Limited DB Caching={FormatBool(init, "Jet OLEDB:Limited DB Caching")};" +
             $"Jet OLEDB:Bypass ChoiceField Validation={FormatBool(init, "Jet OLEDB:Bypass ChoiceField Validation")};"));
+    }
+
+    private static bool PathsEqual(string a, string b)
+    {
+        try
+        {
+            return string.Equals(Path.GetFullPath(a), Path.GetFullPath(b), StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+        }
     }
 
     private static bool TryParseMode(string raw, out int mode)
