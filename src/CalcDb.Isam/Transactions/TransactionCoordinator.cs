@@ -1968,7 +1968,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 }
             }
         }
-        if (_deferredCloseEdits.Count > 0 && top.HasAnySchemaChanges && Publisher is not null)
+        if (_deferredCloseEdits.Count > 0 && Publisher is not null)
         {
             foreach ((PageCache dCache, List<PageEdit> closeEdits) in _deferredCloseEdits.ToArray())
             {
@@ -1980,7 +1980,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 for (int i = closeEdits.Count - 1; i >= 0; i--)
                 {
                     PageEdit ce = closeEdits[i];
-                    if (ce.Role == PageRole.Catalog && ce.Delta is not WholePage and not DataPageReplaceRowDelta && p.Overlay.ChangedPages.Contains(ce.Page))
+                    if (ce.Role == PageRole.Catalog && ce.Delta is not WholePage and not DataPageReplaceRowDelta and not TableDefCounterSnapshotDelta && p.Overlay.ChangedPages.Contains(ce.Page))
                     {
                         EditResult foldEdited = p.Edit(ce.Page, ce.Delta);
                         if (!foldEdited.Succeeded)
@@ -3017,6 +3017,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         }
         List<(PageCache Cache, List<PageEdit> ReserveEdits, List<uint> ReservedPages, List<PageEdit> CatalogCountEdits, bool SplitClose)>? ddlRollbackPlans = null;
         List<PageCache>? daoReservedRollbackCounterCaches = null;
+        (PageCache File, uint TableDefPage, TableDefCounterSnapshotDelta Snapshot)? depth1NonAutoCloseEdit = null;
         if (top.HasAnySchemaChanges && Publisher is not null && write is null)
         {
             FormatDescriptor dRb = FormatDescriptor.Jet4Family;
@@ -3130,6 +3131,13 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 }
             }
         }
+        else if (!top.HasAnySchemaChanges && Publisher is not null && write is null && top.Changes.Count > 0)
+        {
+            if (TryPlanNonAutoInsertCounters(top, out PageCache? nonAutoFile, out uint nonAutoTdefPage, out TableDefCounterSnapshotDelta? nonAutoSnap))
+            {
+                depth1NonAutoCloseEdit = (nonAutoFile!, nonAutoTdefPage, nonAutoSnap!);
+            }
+        }
         foreach (EditFrame e in _edits.ToArray())
         {
             e.DropForRollback();
@@ -3217,6 +3225,11 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 }
             }
         }
+        if (depth1NonAutoCloseEdit is { } deferredNonAuto)
+        {
+            AppendDeferredCloseEdits(deferredNonAuto.File, [new PageEdit(deferredNonAuto.TableDefPage, deferredNonAuto.Snapshot, PageRole.Catalog)]);
+            _splitDeferredCloseEdits.Add(deferredNonAuto.File);
+        }
         top.RestoreExplicitCounters();
         return new ResolutionOutcome(ResolvedChanges: top.Changes.Count);
     }
@@ -3231,6 +3244,78 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     /// level 1 is empty and level 2 is a single SQL <c>INSERT ... SELECT</c> into one ACCDB unit-increment AutoNumber
     /// table with no reseed or unrecorded mark; every other inner level returns null.
     /// </summary>
+    private bool TryPlanNonAutoInsertCounters(
+        ExplicitFrame frame,
+        out PageCache? file,
+        out uint tableDefPage,
+        out TableDefCounterSnapshotDelta? snapshot)
+    {
+        file = null;
+        tableDefPage = 0;
+        snapshot = null;
+        if (frame.Changes.Count == 0
+            || frame.ConsumedAutoNumbers is { Count: > 0 }
+            || frame.StatementTableDefPages is { Count: > 0 }
+            || frame.RolledBackGlobalMapAllocations is { Count: > 0 }
+            || frame.RolledBackNonAutoCloseCommits is { Count: > 0 })
+        {
+            return false;
+        }
+        PageCache? nonAutoFile = null;
+        uint? nonAutoTdefPage = null;
+        bool hasInsert = false;
+        foreach (AcceptedRowChange change in frame.Changes)
+        {
+            if (change.Physical is not { } physical || AllocatesGlobalMapPage(physical))
+            {
+                return false;
+            }
+            if (nonAutoFile is null)
+            {
+                nonAutoFile = physical.File;
+            }
+            else if (!ReferenceEquals(physical.File, nonAutoFile))
+            {
+                return false;
+            }
+            if (change.Kind is not (RowChangeKind.Insert or RowChangeKind.Modify) || change.Table.AutoNumber is not null)
+            {
+                return false;
+            }
+            uint tdefPage = change.Table.Table.FirstPage;
+            if (nonAutoTdefPage is null)
+            {
+                nonAutoTdefPage = tdefPage;
+            }
+            else if (nonAutoTdefPage.Value != tdefPage)
+            {
+                return false;
+            }
+            if (change.Kind == RowChangeKind.Insert)
+            {
+                hasInsert = true;
+            }
+        }
+        if (!hasInsert
+            || nonAutoFile is null
+            || nonAutoTdefPage is not uint targetTdefPage
+            || !HasCommitCounterHeader(nonAutoFile)
+            || !_participants.TryGetValue(nonAutoFile, out FileParticipant? nonAutoParticipant))
+        {
+            return false;
+        }
+        FormatDescriptor dNonAuto = FormatDescriptor.Jet4Family;
+        using PagePin? pinNonAuto = nonAutoParticipant.Overlay.Pin(targetTdefPage).Pin;
+        if (pinNonAuto is not null && TableDefCounterSnapshotDelta.Capture(pinNonAuto.Bytes, dNonAuto) is { } snapNonAuto)
+        {
+            file = nonAutoFile;
+            tableDefPage = targetTdefPage;
+            snapshot = snapNonAuto;
+            return true;
+        }
+        return false;
+    }
+
     private StatementCounters? PlanNestedRollbackCounters(ExplicitFrame top)
     {
         if (Publisher is null
@@ -3241,69 +3326,13 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             return null;
         }
         ExplicitFrame outer = _frames[0];
-        if (top.ConsumedAutoNumbers is not { Count: > 0 }
-            && outer.ConsumedAutoNumbers is not { Count: > 0 }
-            && outer.RolledBackGlobalMapAllocations is not { Count: > 0 }
-            && top.StatementTableDefPages is not { Count: > 0 }
+        if (outer.ConsumedAutoNumbers is not { Count: > 0 }
             && outer.StatementTableDefPages is not { Count: > 0 }
-            && top.RolledBackGlobalMapAllocations is not { Count: > 0 }
-            && top.RolledBackNonAutoCloseCommits is not { Count: > 0 }
-            && outer.RolledBackNonAutoCloseCommits is not { Count: > 0 })
+            && outer.RolledBackGlobalMapAllocations is not { Count: > 0 }
+            && outer.RolledBackNonAutoCloseCommits is not { Count: > 0 }
+            && TryPlanNonAutoInsertCounters(top, out PageCache? nonAutoFile, out uint targetTdefPage, out TableDefCounterSnapshotDelta? snapNonAuto))
         {
-            PageCache? nonAutoFile = null;
-            uint? nonAutoTdefPage = null;
-            bool hasInsert = false;
-            bool validNonAuto = true;
-            foreach (AcceptedRowChange change in top.Changes)
-            {
-                if (change.Physical is not { } physical || AllocatesGlobalMapPage(physical))
-                {
-                    validNonAuto = false;
-                    break;
-                }
-                if (nonAutoFile is null)
-                {
-                    nonAutoFile = physical.File;
-                }
-                else if (!ReferenceEquals(physical.File, nonAutoFile))
-                {
-                    validNonAuto = false;
-                    break;
-                }
-                if (change.Kind is not (RowChangeKind.Insert or RowChangeKind.Modify) || change.Table.AutoNumber is not null)
-                {
-                    validNonAuto = false;
-                    break;
-                }
-                uint tdefPage = change.Table.Table.FirstPage;
-                if (nonAutoTdefPage is null)
-                {
-                    nonAutoTdefPage = tdefPage;
-                }
-                else if (nonAutoTdefPage.Value != tdefPage)
-                {
-                    validNonAuto = false;
-                    break;
-                }
-                if (change.Kind == RowChangeKind.Insert)
-                {
-                    hasInsert = true;
-                }
-            }
-            if (validNonAuto
-                && hasInsert
-                && nonAutoFile is not null
-                && nonAutoTdefPage is uint targetTdefPage
-                && HasCommitCounterHeader(nonAutoFile)
-                && _participants.TryGetValue(nonAutoFile, out FileParticipant? nonAutoParticipant))
-            {
-                FormatDescriptor dNonAuto = FormatDescriptor.Jet4Family;
-                using PagePin? pinNonAuto = nonAutoParticipant.Overlay.Pin(targetTdefPage).Pin;
-                if (pinNonAuto is not null && TableDefCounterSnapshotDelta.Capture(pinNonAuto.Bytes, dNonAuto) is { } snapNonAuto)
-                {
-                    return new StatementCounters(nonAutoFile, [(targetTdefPage, snapNonAuto)], TookPage: false, HasAutoNumberTarget: false);
-                }
-            }
+            return new StatementCounters(nonAutoFile!, [(targetTdefPage, snapNonAuto!)], TookPage: false, HasAutoNumberTarget: false);
         }
         if (top.StatementCount != 1
             || top.HasNonInsertSelectWork
@@ -4473,10 +4502,6 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                     {
                         return new AcceptOutcome(false, null, MutationOpen.Publication, "taking a second session page-1 extent reservation inside BeginTrans is not recorded (r-q54-excl-ddl-ix-cmd/second-32page-extent-accdb)");
                     }
-                    if (!InStatement)
-                    {
-                        return new AcceptOutcome(false, null, MutationOpen.Publication, "taking a second session page-1 extent reservation outside a SQL statement is not recorded (r-q54-excl-ddl-ix-cmd/second-32page-extent-accdb)");
-                    }
                     if (HasActiveExtentReservation(physical.File) && !exhaustsPriorBlock)
                     {
                         return new AcceptOutcome(false, null, MutationOpen.Publication, "taking a second session page-1 extent reservation while unused reserved pages remain is not recorded (r-q54-excl-ddl-ix-cmd/second-32page-extent-accdb)");
@@ -4994,6 +5019,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 }
             }
         }
+        bool wroteSplitDeferred = false;
         if (_deferredCloseEdits.TryGetValue(cache, out List<PageEdit>? closeEdits) && closeEdits.Count > 0)
         {
             if ((_splitDeferredCloseEdits.Contains(cache)
@@ -5031,6 +5057,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 }
                 _deferredCloseEdits.Remove(cache);
                 _splitDeferredCloseEdits.Remove(cache);
+                wroteSplitDeferred = true;
             }
             else
             {
@@ -5045,6 +5072,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 }
             }
         }
+        bool hadExtraCloseCommit = _closeCommitRequired.Contains(cache) && !wroteSplitDeferred && frees.Count > 0;
         if (released is { Count: > 0 } && frees.Count == 0 && !_allocatedGlobalMap.Contains(cache) && !_closeCommitRequired.Contains(cache))
         {
             ClearCloseState(cache, ownedRollbackExtent);
@@ -5058,6 +5086,17 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             MutationErrorSource.Workspace,
             out MutationError? error,
             allowDuringRollbackExtent: true);
+        if (open == MutationOpen.None && error is null && hadExtraCloseCommit)
+        {
+            (open, detail) = PublishNonTransactional(
+                cache,
+                [],
+                [],
+                CommitMode.Immediate,
+                MutationErrorSource.Workspace,
+                out error,
+                allowDuringRollbackExtent: true);
+        }
         if (open == MutationOpen.None && error is null)
         {
             ClearCloseState(cache, ownedRollbackExtent);

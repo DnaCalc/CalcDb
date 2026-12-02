@@ -254,7 +254,12 @@ public sealed class MutationSemantics : IDisposable
             string? defaultNotAdmitted = null;
             if (!string.IsNullOrEmpty(defaultText))
             {
-                @default = binder.BindDefault(table, column, defaultText, out defaultNotAdmitted);
+                string defaultExpr = defaultText.TrimStart();
+                if (defaultExpr.StartsWith('='))
+                {
+                    defaultExpr = defaultExpr[1..];
+                }
+                @default = binder.BindDefault(table, column, defaultExpr, out defaultNotAdmitted);
             }
             string? ruleText = Text(map, "ValidationRule");
             BoundRule? rule = null;

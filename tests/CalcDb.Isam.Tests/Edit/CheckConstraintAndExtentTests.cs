@@ -171,6 +171,98 @@ public sealed unsafe class CheckConstraintAndExtentTests
     }
 
     [Fact]
+    public void Non_statement_depth0_accept_takes_second_32page_extent_while_explicit_transaction_refuses()
+    {
+        // evidence/r-q63-ready-gate/edit-publication-remaining-accdb-mdb (c7b9842800.a1.json Parts A/B):
+        // !InStatement (CommitMode.LazyBurst) at Depth == 0 may take a second 32-page page-1 reservation and
+        // release unused tail at Close; InExplicitTransaction remains refused.
+        using var file = new MemoryDatabaseFile([.. NativeFixtures.Read(EmptyAccdb)], D.PageSize);
+        var cache = new PageCache(file, file.Incarnation, D.PageSize, 256);
+        cache.NoteExtent(file.PageCount);
+        var target = new SingleFileTarget(cache, file);
+        using var ws = new TransactionCoordinator(new LockerId(1)) { Publisher = target, Clock = static () => TimeSpan.Zero };
+        var dummySemantics = DummySemantics(cache, file.PageCount);
+
+        // Exhaust block 1 (42..71 = 30 pages) via DDL-style statements.
+        Assert.True(PublishAllocatedPages(ws, cache, dummySemantics, pagesToAllocate: 3, reserveExtent: true).Accepted);
+        for (int i = 0; i < 9; i++)
+        {
+            Assert.True(PublishAllocatedPages(ws, cache, dummySemantics, pagesToAllocate: 3, reserveExtent: false).Accepted);
+        }
+        Assert.Empty(ws.SessionReservedPages(cache));
+        Assert.True(ws.HasReusableExtentSession(cache));
+
+        AcceptOutcome BuildNonStatementReserve(int pagesToAlloc)
+        {
+            IReadOnlyList<uint> sessionReserved = ws.SessionReservedPages(cache);
+            return ws.AcceptBatch(apply =>
+            {
+                PrivateOverlay? overlay = ws.OverlayOf(cache);
+                var allocator = new PageAllocator(cache, D, cache.KnownExtentPages, sessionReserved);
+                List<PageEdit> edits = [];
+                List<LockResource> footprint = [];
+                for (int i = 0; i < pagesToAlloc; i++)
+                {
+                    uint allocatedPage;
+                    if (allocator.HasSessionReservedPages)
+                    {
+                        if (!allocator.TryAllocateFromReserved(overlay, out allocatedPage, out string? fail))
+                        {
+                            return new AcceptOutcome(false, null, MutationOpen.Publication, fail);
+                        }
+                    }
+                    else
+                    {
+                        List<PageEdit> extEdits = [];
+                        if (!allocator.TryAllocateNextExtent(overlay, extEdits, out allocatedPage, out string? fail))
+                        {
+                            return new AcceptOutcome(false, null, MutationOpen.Publication, fail);
+                        }
+                        edits.AddRange(extEdits);
+                        footprint.Add(new LockResource(D.Map.GlobalMapPage, LockPurpose.Map));
+                    }
+                    edits.Add(new PageEdit(allocatedPage, new WholePage(new byte[D.PageSize]), PageRole.Data));
+                    footprint.Add(new LockResource(allocatedPage, LockPurpose.DataPage));
+                }
+                var change = new AcceptedRowChange(
+                    dummySemantics,
+                    RowChangeKind.Insert,
+                    null,
+                    [],
+                    [],
+                    null,
+                    new CompiledChange(new PhysicalChange(cache, edits, footprint)
+                    {
+                        HasReservedExtent = allocator.NewlyReservedExtentPages.Count > 0,
+                        ReservedExtentPages = [.. allocator.NewlyReservedExtentPages],
+                        ConsumedReservedPages = [.. allocator.ConsumedReservedPages],
+                        ReleasedAtClose = [.. allocator.NewlyReservedExtentPages],
+                    }, null));
+                return apply(change);
+            });
+        }
+
+        // Inside BeginTrans, taking a second 32-page reservation stays refused.
+        Assert.Null(ws.BeginTrans());
+        AcceptOutcome insideTxn = BuildNonStatementReserve(1);
+        Assert.False(insideTxn.Accepted);
+        Assert.Equal(MutationOpen.Publication, insideTxn.Open);
+        Assert.True(ws.Rollback().Succeeded);
+
+        // Outside InStatement (Depth == 0), taking block 2 (pages 72..77 = 6 pages, reserving 78..103) succeeds.
+        AcceptOutcome outsideStmt = BuildNonStatementReserve(6);
+        Assert.True(outsideStmt.Accepted && outsideStmt.Open == MutationOpen.None, outsideStmt.Detail);
+        Assert.Equal(26, ws.SessionReservedPages(cache).Count);
+
+        (MutationOpen closeOpen, string? closeDetail) = ws.PublishCloseCommit(cache);
+        Assert.Equal(MutationOpen.None, closeOpen);
+        Assert.Null(closeDetail);
+        byte[] p1AfterClose = file.Snapshot()[(D.PageSize)..(2 * D.PageSize)];
+        // Pages 72..77 allocated (bits 0..5 of byte 4041 = 0, bits 6..7 free = 0xC0), 80..103 = ff ff ff.
+        Assert.Equal([0x00, 0x00, 0x00, 0x00, 0xC0, 0xFF, 0xFF, 0xFF], p1AfterClose[4037..4045]);
+    }
+
+    [Fact]
     public void AssignmentConversion_dao_mode_maps_empty_null_bool_decimal_guid_and_missing_while_preserving_default()
     {
         // evidence/r-q53-conv-abspos-subq-loc/conv-dao-scalars-accdb, conv-dao-scalars-mdb

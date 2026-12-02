@@ -1,0 +1,1449 @@
+using CalcDb.Format;
+using CalcDb.Isam;
+using CalcDb.Isam.Edit;
+using CalcDb.Isam.Transactions;
+using CalcDb.Storage;
+
+namespace CalcDb.Catalog;
+
+public sealed partial class SchemaWriter
+{
+    private const short AttachedTableObjectType = 6;
+    private const int HiddenComplexTableFlags = unchecked((int)0x8000000A);
+    private const int VersionHistoryComplexTypeFlags = unchecked((int)0x80000003);
+    private const int ComplexTypeTextObjectId = 37;
+    private const int ComplexTypeAttachmentObjectId = 39;
+    private const byte ComplexColumnFlags = 0x07;
+    private const byte ComplexHiddenExtendedFlags = 0x20;
+    private const byte FlatFkScalarColumnFlags = 0x06;
+    private const byte FlatSecondaryIndexFlags = 0x88;
+
+    private static readonly StoredProperty DaoAppendOnlyTrue = new("AppendOnly", 0x01, NativeTypes.Boolean, [0x01, 0x00, 0x00, 0x00]);
+
+    /// <summary>
+    /// Append an Access attached/linked table (<c>dbAttachedTable = 6</c>, <c>Database = fullPath</c>,
+    /// <c>ForeignName = sourceTable</c>, <c>Connect = NULL</c>) to <c>MSysObjects</c> and <c>MSysACEs</c>
+    /// (evidence/r-q63-ready-gate/linked-tabledef-metadata-and-delete-accdb).
+    /// </summary>
+    public SchemaOutcome CreateLinkedTable(
+        TransactionCoordinator workspace,
+        CreateLinkedTableRequest request,
+        ulong dateCreateBits,
+        ulong dateUpdateBits)
+    {
+        if (FileRefusal(allowJet4Mdb: false) is { } file)
+        {
+            return new SchemaOutcome(file, default, _pageCount);
+        }
+        if (workspace.Depth > 0)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, "DAO TableDefs.Append for a linked table inside BeginTrans is not recorded"), default, _pageCount);
+        }
+        if (request.Route != SchemaRoute.Dao)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"CreateLinkedTable on {request.Route} route is not recorded"), default, _pageCount);
+        }
+        if (request.Connect is not null)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, "CreateLinkedTable with non-null MSysObjects.Connect (e.g. ODBC) is not recorded"), default, _pageCount);
+        }
+        if (!IsValidName(request.Name))
+        {
+            return new SchemaOutcome(new SchemaRefusal(3125, null), default, _pageCount);
+        }
+        if (FindTable(request.Name) is not null)
+        {
+            return new SchemaOutcome(new SchemaRefusal(3010, null), default, _pageCount);
+        }
+        if (string.IsNullOrWhiteSpace(request.ForeignName) || string.IsNullOrWhiteSpace(request.DatabasePath))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, "CreateLinkedTable requires non-empty ForeignName and DatabasePath"), default, _pageCount);
+        }
+        if (workspace.HasDeferredDeleteCounts(_cache))
+        {
+            return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, "CreateLinkedTable while deferred Delete counts are pending is not recorded"), _pageCount);
+        }
+        if (SystemTable("MSysACEs", out string? acesFailure) is not { } aces)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, acesFailure), default, _pageCount);
+        }
+        if (AllocateNextNegativeObjectId() is not { } linkId)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, "no negative Int32 MSysObjects.Id remains available for a linked table"), default, _pageCount);
+        }
+
+        IReadOnlyList<uint> sessionReserved = workspace.SessionReservedPages(_cache);
+        ulong extent = _pageCount;
+        AcceptOutcome accepted = workspace.AcceptSchemaChange(
+            _cache,
+            ObjectSemantics,
+            p => CompileCreateLinkedTable(p, aces, linkId, request.Name, request.ForeignName, request.DatabasePath, dateCreateBits, dateUpdateBits, sessionReserved, out extent));
+        return new SchemaOutcome(null, accepted, extent, PublishedAny: Published(accepted));
+    }
+
+    /// <summary>
+    /// Refresh an existing Access attached/linked table (<c>TableDef.RefreshLink</c>), writing a new
+    /// <c>MSysObjects</c> (<c>Id = next free negative Int32</c>) + 2 <c>MSysACEs</c> rows with the updated
+    /// <c>Database</c> path and deleting the prior rows (evidence/r-q63-ready-gate/linked-tabledef-metadata-and-delete-accdb).
+    /// </summary>
+    public SchemaOutcome RefreshLink(
+        TransactionCoordinator workspace,
+        RefreshLinkedTableRequest request,
+        ulong dateCreateBits,
+        ulong dateUpdateBits)
+    {
+        if (FileRefusal(allowJet4Mdb: false) is { } file)
+        {
+            return new SchemaOutcome(file, default, _pageCount);
+        }
+        if (workspace.Depth > 0)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, "DAO TableDef.RefreshLink inside BeginTrans is not recorded"), default, _pageCount);
+        }
+        if (request.Route != SchemaRoute.Dao)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"RefreshLink on {request.Route} route is not recorded"), default, _pageCount);
+        }
+        if (request.Connect is not null)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, "RefreshLink with non-null MSysObjects.Connect (e.g. ODBC) is not recorded"), default, _pageCount);
+        }
+        if (string.IsNullOrWhiteSpace(request.DatabasePath))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, "RefreshLink requires a non-empty DatabasePath"), default, _pageCount);
+        }
+        if (FindTable(request.Table) is not { } entry)
+        {
+            return new SchemaOutcome(new SchemaRefusal(3265, null), default, _pageCount);
+        }
+        if (entry.Type != AttachedTableObjectType)
+        {
+            // evidence/r-q63-ready-gate/linked-tabledef-metadata-and-delete-accdb (call 79 loc.RefreshLink):
+            // calling RefreshLink on a local table fails 3219 (Invalid operation).
+            return new SchemaOutcome(new SchemaRefusal(3219, null), default, _pageCount);
+        }
+        if (string.IsNullOrWhiteSpace(entry.ForeignName))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"linked table '{entry.Name}' has no ForeignName in MSysObjects"), default, _pageCount);
+        }
+        if (workspace.HasDeferredDeleteCounts(_cache))
+        {
+            return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, "RefreshLink while deferred Delete counts are pending is not recorded"), _pageCount);
+        }
+        if (SystemTable("MSysACEs", out string? acesFailure) is not { } aces)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, acesFailure), default, _pageCount);
+        }
+        if (AllocateNextNegativeObjectId() is not { } newLinkId)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, "no negative Int32 MSysObjects.Id remains available for RefreshLink"), default, _pageCount);
+        }
+
+        IReadOnlyList<uint> sessionReserved = workspace.SessionReservedPages(_cache);
+        ulong extent = _pageCount;
+        AcceptOutcome accepted = workspace.AcceptSchemaChange(
+            _cache,
+            ObjectSemantics,
+            p => CompileRefreshLinkedTable(p, aces, entry, newLinkId, request.DatabasePath, dateCreateBits, dateUpdateBits, sessionReserved, out extent));
+        return new SchemaOutcome(null, accepted, extent, PublishedAny: Published(accepted));
+    }
+
+    private SchemaOutcome DropLinkedTable(
+        TransactionCoordinator workspace,
+        CatalogEntry entry,
+        DropTableRequest request,
+        bool isJet4Mdb)
+    {
+        if (isJet4Mdb)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, "DROP/Delete of a linked table in Jet 4 MDB is not recorded"), default, _pageCount);
+        }
+        if (workspace.Depth > 0)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, "DROP/Delete of a linked table inside BeginTrans is not recorded"), default, _pageCount);
+        }
+        if (request.Route != SchemaRoute.Dao)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"Delete of linked table '{entry.Name}' on {request.Route} route is not recorded"), default, _pageCount);
+        }
+        if (workspace.IsExclusiveSession(_cache) || workspace.TryPeekDeferredCatalogCommit(_cache, out _))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, "Delete of a linked table in an exclusive session or with pending deferred commits is not recorded"), default, _pageCount);
+        }
+        if (RelationshipCatalog.Read(_cache, _d, _catalog, _pageCount, out string? relReadFailure, _overlay) is { } existingRels)
+        {
+            foreach (Relationship rel in existingRels)
+            {
+                if (CatalogRelationshipContext.NamesEqual(rel.Table, entry.Name)
+                    || CatalogRelationshipContext.NamesEqual(rel.ForeignTable, entry.Name))
+                {
+                    return new SchemaOutcome(new SchemaRefusal(null, $"Delete of linked table '{entry.Name}', which participates in relationship '{rel.Name}', is not recorded"), default, _pageCount);
+                }
+            }
+        }
+        else
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"Delete of linked table '{entry.Name}': MSysRelationships could not be read: {relReadFailure}"), default, _pageCount);
+        }
+        if (SystemTable("MSysACEs", out string? acesFailure) is not { } aces)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, acesFailure), default, _pageCount);
+        }
+
+        AcceptOutcome accepted = workspace.AcceptSchemaChange(
+            _cache,
+            ObjectSemantics,
+            p => CompileDropLinkedTable(p, entry, aces));
+        return new SchemaOutcome(null, accepted, _pageCount, PublishedAny: Published(accepted));
+    }
+
+    private int? AllocateNextNegativeObjectId()
+    {
+        HashSet<int> usedIds = [.. _catalog.Entries.Select(e => e.Id)];
+        int id = int.MinValue;
+        while (usedIds.Contains(id))
+        {
+            if (id == -1)
+            {
+                return null;
+            }
+            id++;
+        }
+        return id;
+    }
+
+    private CompiledChange CompileCreateLinkedTable(
+        FileParticipant p,
+        TableDefinition aces,
+        int linkId,
+        string name,
+        string foreignName,
+        string databasePath,
+        ulong dateCreateBits,
+        ulong dateUpdateBits,
+        IReadOnlyList<uint> sessionReserved,
+        out ulong extent)
+    {
+        extent = _pageCount;
+        var work = new Work(p);
+        var allocator = new PageAllocator(_cache, _d, _pageCount, sessionReserved);
+        if (PinCopy(0) is not { } page0)
+        {
+            return NotWritten("page 0 could not be read for the SID keystream");
+        }
+        byte[] keystream = DefaultAdminSecurity.Keystream(page0, _d);
+        if (!InsertLinkedObjectAndAces(work, allocator, aces, keystream, linkId, _catalog.TablesContainer!.Value, name, foreignName, databasePath, dateCreateBits, dateUpdateBits))
+        {
+            return work.NotWritten();
+        }
+        extent = PageAllocator.ExtentOf(_cache, Math.Max(_pageCount, allocator.ExtentPages), p.Overlay);
+        bool unreservedAlloc = allocator.AllocatedCount > allocator.ConsumedReservedPages.Count;
+        return work.Change(
+            _cache,
+            consumedReservedPages: allocator.ConsumedReservedPages,
+            allocatedGlobalMapPages: unreservedAlloc ? [.. allocator.AllocatedPages] : null,
+            baseExtentPages: unreservedAlloc ? extent : 0);
+    }
+
+    private CompiledChange CompileRefreshLinkedTable(
+        FileParticipant p,
+        TableDefinition aces,
+        CatalogEntry entry,
+        int newLinkId,
+        string newDatabasePath,
+        ulong dateCreateBits,
+        ulong dateUpdateBits,
+        IReadOnlyList<uint> sessionReserved,
+        out ulong extent)
+    {
+        extent = _pageCount;
+        var work = new Work(p);
+        var allocator = new PageAllocator(_cache, _d, _pageCount, sessionReserved);
+        if (PinCopy(0) is not { } page0)
+        {
+            return NotWritten("page 0 could not be read for the SID keystream");
+        }
+        byte[] keystream = DefaultAdminSecurity.Keystream(page0, _d);
+        List<uint> releasedAtClose = [];
+        if (!DeleteLinkedObjectAndAces(work, aces, entry, releasedAtClose))
+        {
+            return work.NotWritten();
+        }
+        if (!InsertLinkedObjectAndAces(work, allocator, aces, keystream, newLinkId, entry.ParentId, entry.Name, entry.ForeignName!, newDatabasePath, dateCreateBits, dateUpdateBits))
+        {
+            return work.NotWritten();
+        }
+        extent = PageAllocator.ExtentOf(_cache, Math.Max(_pageCount, allocator.ExtentPages), p.Overlay);
+        bool unreservedAlloc = allocator.AllocatedCount > allocator.ConsumedReservedPages.Count;
+        return work.Change(
+            _cache,
+            releasedAtClose,
+            consumedReservedPages: allocator.ConsumedReservedPages,
+            allocatedGlobalMapPages: unreservedAlloc ? [.. allocator.AllocatedPages] : null,
+            baseExtentPages: unreservedAlloc ? extent : 0);
+    }
+
+    private CompiledChange CompileDropLinkedTable(FileParticipant p, CatalogEntry entry, TableDefinition aces)
+    {
+        var work = new Work(p);
+        List<uint> releasedAtClose = [];
+        if (!DeleteLinkedObjectAndAces(work, aces, entry, releasedAtClose))
+        {
+            return work.NotWritten();
+        }
+        return work.Change(_cache, releasedAtClose);
+    }
+
+    private bool DeleteLinkedObjectAndAces(Work work, TableDefinition aces, CatalogEntry entry, List<uint> releasedAtClose)
+    {
+        IReadOnlyList<SystemRow>? aceRows = SystemTables.Read(_cache, _d, _catalog, _pageCount, "MSysACEs", [("ObjectId", NativeTypes.Long)], out string? readFailure, _overlay);
+        if (aceRows is null)
+        {
+            work.Fail("MSysACEs: " + readFailure);
+            return false;
+        }
+        if (!work.Delete(this, _catalog.ObjectTable, entry.Root, catalogDelete: true, releasedAtClose: releasedAtClose))
+        {
+            return false;
+        }
+        foreach (SystemRow ace in aceRows.Where(r => r[0].Kind == NativeKind.Long && r[0].Integer == entry.Id))
+        {
+            if (!work.Delete(this, aces, ace.Root, releasedAtClose: releasedAtClose))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private bool InsertLinkedObjectAndAces(
+        Work work,
+        PageAllocator allocator,
+        TableDefinition aces,
+        byte[] keystream,
+        int linkId,
+        int parentId,
+        string name,
+        string foreignName,
+        string databasePath,
+        ulong dateCreateBits,
+        ulong dateUpdateBits)
+    {
+        TableDefinition objects = _catalog.ObjectTable;
+        NativeValue[] row = new NativeValue[objects.Columns.Count];
+        Array.Fill(row, NativeValue.Null);
+        Set(objects, row, "Id", Long(linkId));
+        Set(objects, row, "ParentId", Long(parentId));
+        Set(objects, row, "Name", new NativeValue(NativeKind.Text) { Text = name });
+        Set(objects, row, "Type", new NativeValue(NativeKind.Integer) { Integer = AttachedTableObjectType });
+        Set(objects, row, "Flags", Long(NewTableFlags));
+        Set(objects, row, "DateCreate", new NativeValue(NativeKind.DateTime) { Bits = dateCreateBits });
+        Set(objects, row, "DateUpdate", new NativeValue(NativeKind.DateTime) { Bits = dateUpdateBits });
+        Set(objects, row, "Owner", new NativeValue(NativeKind.Binary) { Bytes = DefaultAdminSecurity.Mask(DefaultAdminSecurity.Admin, keystream) });
+        Set(objects, row, "Database", new NativeValue(NativeKind.Text) { Text = databasePath });
+        Set(objects, row, "ForeignName", new NativeValue(NativeKind.Text) { Text = foreignName });
+        if (!work.Insert(this, objects, row, out _, extent: allocator.ExtentPages, externalAllocator: allocator))
+        {
+            return false;
+        }
+
+        foreach ((byte[] sid, int acm) in DefaultAdminSecurity.NewTableAces)
+        {
+            NativeValue[] ace = new NativeValue[aces.Columns.Count];
+            Array.Fill(ace, NativeValue.Null);
+            Set(aces, ace, "ObjectId", Long(linkId));
+            Set(aces, ace, "SID", new NativeValue(NativeKind.Binary) { Bytes = DefaultAdminSecurity.Mask(sid, keystream) });
+            Set(aces, ace, "ACM", Long(acm));
+            Set(aces, ace, "FInheritable", new NativeValue(NativeKind.Boolean) { Boolean = false });
+            if (!work.Insert(this, aces, ace, out _, extent: allocator.ExtentPages, externalAllocator: allocator))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // -------------------------------------------------------------------------
+    // Complex columns (dbComplexText=109, dbAttachment=101) and Memo AppendOnly
+    // -------------------------------------------------------------------------
+
+    private SchemaOutcome AddComplexOrAppendOnlyField(
+        TransactionCoordinator workspace,
+        CatalogEntry entry,
+        TableDefinition table,
+        NewField f,
+        SchemaRoute route,
+        ulong dateUpdateBits,
+        Guid? flatGuidOverride = null,
+        Guid? vhGuidOverride = null,
+        Guid? vhTypeGuidOverride = null,
+        Guid? vhModifiedGuidOverride = null)
+    {
+        if (FileRefusal(allowJet4Mdb: false) is { } file)
+        {
+            return new SchemaOutcome(file, default, _pageCount);
+        }
+        if (workspace.Depth > 0 || workspace.IsExclusiveSession(_cache) || route != SchemaRoute.Dao)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"adding complex or AppendOnly field '{f.Name}' inside BeginTrans, exclusive session, or on {route} is not recorded"), default, _pageCount);
+        }
+        if (workspace.HasDeferredDeleteCounts(_cache))
+        {
+            return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, "adding complex/AppendOnly field while deferred delete commits are pending is not recorded"), _pageCount);
+        }
+        if (workspace.TryPeekDeferredCatalogCommit(_cache, out DeferredCatalogCommit? priorAddDeferred)
+            && priorAddDeferred!.Kind != DeferredCatalogCommitKind.TableDefAppend)
+        {
+            return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, $"adding complex/AppendOnly field while deferred catalog commit ({priorAddDeferred.Kind}) is pending is not recorded"), _pageCount);
+        }
+        if (f.Required || f.AllowZeroLength || f.UnicodeCompression || f.Expression is not null)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"adding complex/AppendOnly field '{f.Name}' with Required/AllowZeroLength/UnicodeCompression/Expression is not recorded"), default, _pageCount);
+        }
+        if (f.Type is not (NewFieldType.ComplexText or NewFieldType.Attachment) && !(f.Type == NewFieldType.Memo && f.AppendOnly))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"AppendOnly on {f.Type} field '{f.Name}' is not recorded (only Memo supports AppendOnly)"), default, _pageCount);
+        }
+        if (!TryValidateAppendSchemaState(entry, table, out TableDefSpec? baseSpec) || baseSpec is null)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"table '{entry.Name}' TableDef cannot be updated cleanly for complex/AppendOnly append"), default, _pageCount);
+        }
+        if (SystemTable("MSysComplexColumns", out string? complexColsFail) is not { } complexColsTable)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, complexColsFail), default, _pageCount);
+        }
+        if (SystemTable("MSysACEs", out string? acesFail) is not { } acesTable)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, acesFail), default, _pageCount);
+        }
+
+        IReadOnlyList<SystemRow>? existingComplexRows = SystemTables.Read(
+            _cache,
+            _d,
+            _catalog,
+            _pageCount,
+            "MSysComplexColumns",
+            [("ComplexID", NativeTypes.Long), ("ComplexTypeObjectID", NativeTypes.Long), ("ConceptualTableID", NativeTypes.Long), ("FlatTableID", NativeTypes.Long), ("ColumnName", NativeTypes.Text)],
+            out string? ccReadFail,
+            _overlay);
+        if (existingComplexRows is null)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, "MSysComplexColumns: " + ccReadFail), default, _pageCount);
+        }
+
+        if (f.Type is NewFieldType.ComplexText or NewFieldType.Attachment)
+        {
+            int nextComplexId = existingComplexRows.Count == 0 ? 1 : existingComplexRows.Max(r => (int)r[0].Integer) + 1;
+            string guid32 = (flatGuidOverride ?? Guid.NewGuid()).ToString("N").ToUpperInvariant();
+            IReadOnlyList<uint> sessionReserved = workspace.SessionReservedPages(_cache);
+            ulong extent = _pageCount;
+            DeferredCatalogCommitKind? allowedPendingKind =
+                workspace.TryPeekDeferredCatalogCommit(_cache, out DeferredCatalogCommit? priorDeferred)
+                && priorDeferred!.Kind == DeferredCatalogCommitKind.TableDefAppend
+                    ? DeferredCatalogCommitKind.TableDefAppend
+                    : null;
+            AcceptOutcome outcome = workspace.AcceptSchemaChange(
+                _cache,
+                ObjectSemantics,
+                p => CompileAppendComplexField(p, entry, table, baseSpec, f, complexColsTable, acesTable, nextComplexId, guid32, dateUpdateBits, sessionReserved, out extent),
+                allowPendingDeferredKind: allowedPendingKind);
+            return new SchemaOutcome(null, outcome, extent, PublishedAny: Published(outcome));
+        }
+
+        // Memo with AppendOnly = true pre-append: first attach Memo to T, then create or reuse VersionHistory!
+        return SetOrAppendMemoAppendOnly(
+            workspace,
+            entry,
+            table,
+            baseSpec,
+            f.Name,
+            isNewMemoColumn: true,
+            complexColsTable,
+            acesTable,
+            existingComplexRows,
+            dateUpdateBits,
+            vhGuidOverride,
+            vhTypeGuidOverride,
+            vhModifiedGuidOverride,
+            flatGuidOverride);
+    }
+
+    public SchemaOutcome SetFieldAppendOnly(
+        TransactionCoordinator workspace,
+        string tableName,
+        string columnName,
+        bool appendOnly,
+        ulong dateUpdateBits,
+        uint? longValueTicks = null,
+        Guid? vhGuidOverride = null,
+        Guid? vhTypeGuidOverride = null,
+        Guid? vhModifiedGuidOverride = null,
+        Guid? flatGuidOverride = null)
+    {
+        if (FileRefusal(allowJet4Mdb: false) is { } file)
+        {
+            return new SchemaOutcome(file, default, _pageCount);
+        }
+        if (!appendOnly)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, "clearing Field.AppendOnly (False) is not recorded"), default, _pageCount);
+        }
+        if (workspace.Depth > 0 || workspace.IsExclusiveSession(_cache))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, "setting Field.AppendOnly inside BeginTrans or an exclusive session is not recorded"), default, _pageCount);
+        }
+        if (workspace.HasDeferredDeleteCounts(_cache))
+        {
+            return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, "setting Field.AppendOnly while deferred delete commits are pending is not recorded"), _pageCount);
+        }
+        if (workspace.TryPeekDeferredCatalogCommit(_cache, out DeferredCatalogCommit? priorAoDeferred)
+            && priorAoDeferred!.Kind != DeferredCatalogCommitKind.TableDefAppend)
+        {
+            return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, $"setting Field.AppendOnly while deferred catalog commit ({priorAoDeferred.Kind}) is pending is not recorded"), _pageCount);
+        }
+        if (FindTable(tableName) is not { } entry)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"setting Field.AppendOnly on missing table '{tableName}'"), default, _pageCount);
+        }
+        if (Table(entry, out string? tableFailure) is not { } table)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, tableFailure), default, _pageCount);
+        }
+        if (!TryMatchFieldName(columnName, [.. table.Columns.Select(c => c.Name)], out int colIdx, out string? colUndecided) || colIdx < 0)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, colUndecided ?? $"setting Field.AppendOnly on missing column '{tableName}.{columnName}'"), default, _pageCount);
+        }
+        ColumnDescriptor col = table.Columns[colIdx];
+        if (col.TypeCode != NativeTypes.Memo || col.CalculatedResultType is not null)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"setting Field.AppendOnly on non-Memo column '{entry.Name}.{col.Name}' (0x{col.TypeCode:X2}) is not recorded"), default, _pageCount);
+        }
+        if (!TryValidateAppendSchemaState(entry, table, out TableDefSpec? baseSpec) || baseSpec is null)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"table '{entry.Name}' TableDef cannot be updated cleanly for AppendOnly"), default, _pageCount);
+        }
+        if (SystemTable("MSysComplexColumns", out string? complexColsFail) is not { } complexColsTable)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, complexColsFail), default, _pageCount);
+        }
+        if (SystemTable("MSysACEs", out string? acesFail) is not { } acesTable)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, acesFail), default, _pageCount);
+        }
+        IReadOnlyList<SystemRow>? existingComplexRows = SystemTables.Read(
+            _cache,
+            _d,
+            _catalog,
+            _pageCount,
+            "MSysComplexColumns",
+            [("ComplexID", NativeTypes.Long), ("ComplexTypeObjectID", NativeTypes.Long), ("ConceptualTableID", NativeTypes.Long), ("FlatTableID", NativeTypes.Long), ("ColumnName", NativeTypes.Text)],
+            out string? ccReadFail,
+            _overlay);
+        if (existingComplexRows is null)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, "MSysComplexColumns: " + ccReadFail), default, _pageCount);
+        }
+
+        return SetOrAppendMemoAppendOnly(
+            workspace,
+            entry,
+            table,
+            baseSpec,
+            col.Name,
+            isNewMemoColumn: false,
+            complexColsTable,
+            acesTable,
+            existingComplexRows,
+            dateUpdateBits,
+            vhGuidOverride,
+            vhTypeGuidOverride,
+            vhModifiedGuidOverride,
+            flatGuidOverride);
+    }
+
+    private bool TryValidateAppendSchemaState(CatalogEntry entry, TableDefinition table, out TableDefSpec? spec)
+    {
+        spec = null;
+        if (TableDefEncoder.SpecOf(table, out _) is not { } s)
+        {
+            return false;
+        }
+        byte[] reencoded = new byte[_d.PageSize];
+        TableDefEncoder.Encode(reencoded, s, _d);
+        if (PinCopy(table.FirstPage) is not { } storedTdef || !storedTdef.AsSpan().SequenceEqual(reencoded))
+        {
+            return false;
+        }
+        if (table.MaxColumns != table.Columns.Count)
+        {
+            return false;
+        }
+        spec = s;
+        return true;
+    }
+
+    private SchemaOutcome SetOrAppendMemoAppendOnly(
+        TransactionCoordinator workspace,
+        CatalogEntry entry,
+        TableDefinition table,
+        TableDefSpec baseSpec,
+        string memoName,
+        bool isNewMemoColumn,
+        TableDefinition complexColsTable,
+        TableDefinition acesTable,
+        IReadOnlyList<SystemRow> existingComplexRows,
+        ulong dateUpdateBits,
+        Guid? vhGuidOverride,
+        Guid? vhTypeGuidOverride,
+        Guid? vhModifiedGuidOverride,
+        Guid? flatGuidOverride)
+    {
+        SystemRow? existingVhRow = existingComplexRows.FirstOrDefault(r =>
+            r[2].Kind == NativeKind.Long
+            && r[2].Integer == entry.Id
+            && r[4].Kind == NativeKind.Text
+            && r[4].Text is { } cname
+            && cname.StartsWith("VersionHistory_", StringComparison.Ordinal));
+
+        CatalogEntry? vhTypeEntry = null;
+        TableDefinition? vhTypeTable = null;
+        CatalogEntry? vhFlatEntry = null;
+        TableDefinition? vhFlatTable = null;
+        if (existingVhRow is not null)
+        {
+            int vhTypeId = (int)existingVhRow[1].Integer;
+            int vhFlatId = (int)existingVhRow[3].Integer;
+            vhTypeEntry = _catalog.Entries.FirstOrDefault(e => e.Id == vhTypeId);
+            vhFlatEntry = _catalog.Entries.FirstOrDefault(e => e.Id == vhFlatId);
+            if (vhTypeEntry is null || vhFlatEntry is null
+                || Table(vhTypeEntry, out _) is not { } vt
+                || Table(vhFlatEntry, out _) is not { } vf)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"existing VersionHistory tables for '{entry.Name}' could not be opened"), default, _pageCount);
+            }
+            vhTypeTable = vt;
+            vhFlatTable = vf;
+        }
+
+        if (TryLoadEditableTableLvProp(entry, out List<string> baseNames, out List<PropertyMap> baseMaps) is { } lvFail)
+        {
+            return lvFail;
+        }
+
+        int nextComplexId = existingComplexRows.Count == 0 ? 1 : existingComplexRows.Max(r => (int)r[0].Integer) + 1;
+        string vhGuid36 = (vhGuidOverride ?? Guid.NewGuid()).ToString("D").ToUpperInvariant();
+        string vhTypeGuid32 = (vhTypeGuidOverride ?? Guid.NewGuid()).ToString("N").ToUpperInvariant();
+        string vhModifiedGuid36 = (vhModifiedGuidOverride ?? Guid.NewGuid()).ToString("D").ToUpperInvariant();
+        string flatGuid32 = (flatGuidOverride ?? Guid.NewGuid()).ToString("N").ToUpperInvariant();
+
+        IReadOnlyList<uint> sessionReserved = workspace.SessionReservedPages(_cache);
+        ulong extent = _pageCount;
+        DeferredCatalogCommitKind? allowedPendingKind =
+            workspace.TryPeekDeferredCatalogCommit(_cache, out DeferredCatalogCommit? priorDeferred)
+            && priorDeferred!.Kind == DeferredCatalogCommitKind.TableDefAppend
+                ? DeferredCatalogCommitKind.TableDefAppend
+                : null;
+        AcceptOutcome outcome = workspace.AcceptSchemaChange(
+            _cache,
+            ObjectSemantics,
+            p => CompileMemoAppendOnly(
+                p,
+                entry,
+                table,
+                baseSpec,
+                memoName,
+                isNewMemoColumn,
+                baseNames,
+                baseMaps,
+                complexColsTable,
+                acesTable,
+                nextComplexId,
+                existingVhRow is not null,
+                vhTypeEntry,
+                vhTypeTable,
+                vhFlatEntry,
+                vhFlatTable,
+                vhGuid36,
+                vhTypeGuid32,
+                vhModifiedGuid36,
+                flatGuid32,
+                dateUpdateBits,
+                sessionReserved,
+                out extent),
+            allowPendingDeferredKind: allowedPendingKind);
+        return new SchemaOutcome(null, outcome, extent, PublishedAny: Published(outcome));
+    }
+
+    private CompiledChange CompileAppendComplexField(
+        FileParticipant p,
+        CatalogEntry entry,
+        TableDefinition table,
+        TableDefSpec baseSpec,
+        NewField f,
+        TableDefinition complexColsTable,
+        TableDefinition acesTable,
+        int complexId,
+        string guid32,
+        ulong dateUpdateBits,
+        IReadOnlyList<uint> sessionReserved,
+        out ulong extent)
+    {
+        extent = _pageCount;
+        var work = new Work(p);
+        var allocator = new PageAllocator(_cache, _d, _pageCount, sessionReserved);
+        if (PinCopy(0) is not { } page0)
+        {
+            return NotWritten("page 0 could not be read for the SID keystream");
+        }
+        byte[] keystream = DefaultAdminSecurity.Keystream(page0, _d);
+        uint sortInfo = SortTypeInfo();
+
+        string flatName = Truncate64($"f_{guid32}_{f.Name}");
+        bool isAttachment = f.Type == NewFieldType.Attachment;
+        if (!TryBuildComplexFlatTable(
+            work,
+            p.Overlay,
+            allocator,
+            acesTable,
+            keystream,
+            flatName,
+            entry.Name,
+            f.Name,
+            isAttachment,
+            sortInfo,
+            dateUpdateBits,
+            out uint flatTdefPage))
+        {
+            return work.NotWritten();
+        }
+
+        // Insert MSysComplexColumns row (ComplexTypeObjectID = 37 for Text, 39 for Attachment).
+        int complexTypeObjectId = isAttachment ? ComplexTypeAttachmentObjectId : ComplexTypeTextObjectId;
+        if (!InsertMSysComplexColumnsRow(work, allocator, complexColsTable, complexTypeObjectId, (int)flatTdefPage, entry.Id, complexId, f.Name))
+        {
+            return work.NotWritten();
+        }
+
+        // Allocate T's index leaf, update T's map page, and rewrite T's TableDef with the 0x12 column + index.
+        if (table.FreeMap.Page != table.OwnedMap.Page || PinCopy(table.OwnedMap.Page) is not { } tMapPage)
+        {
+            return NotWritten($"{entry.Name}'s maps are not on one readable map page");
+        }
+        byte[] tMapDry = tMapPage.ToArray();
+        if (work.Allocate(allocator) is not { } tLeafPage)
+        {
+            return work.NotWritten();
+        }
+        byte[] tIdxMap = MapDeclaration.EncodeInline(0, [tLeafPage], _d);
+        if (!DataPages.TryAppendRow(tMapDry, tIdxMap, _d, out byte tIdxSlot, out string? mapFail))
+        {
+            return NotWritten($"{entry.Name} map page append failed: {mapFail}");
+        }
+        if (!work.Apply(new PageEdit(table.OwnedMap.Page, new DataPageAppendDelta(tIdxMap, tIdxSlot, _d), PageRole.Map))
+            || !work.Apply(new PageEdit(tLeafPage, new WholePage(EmptyLeaf(table.FirstPage)), PageRole.Index)))
+        {
+            return work.NotWritten();
+        }
+
+        ushort nextColNum = (ushort)table.Columns.Count;
+        ushort nextColId = NextUserColumnId(table);
+        ushort fixedEnd = FixedEndOf(table);
+        var newCol = new ColumnSpec(f.Name, NativeTypes.Complex, nextColNum, baseSpec.VariableColumns, nextColId, (uint)complexId, ComplexColumnFlags, 0x00, fixedEnd, 4);
+
+        uint physNum = (uint)baseSpec.PhysicalIndexes.Count;
+        uint logNum = (uint)baseSpec.LogicalIndexes.Count;
+        string idxName = Truncate64($"{f.Name}_{guid32}");
+        var newPhys = new PhysicalIndexSpec([new(nextColNum, true, AscendingColumnFlags)], new RowLocator(table.OwnedMap.Page, tIdxSlot), tLeafPage, PrimaryKeyIndexFlags);
+        var newLog = new LogicalIndexSpec(idxName, logNum, physNum, 0x00);
+
+        TableDefSpec updatedSpec = baseSpec with
+        {
+            MaxColumns = (ushort)(baseSpec.Columns.Count + 1),
+            Columns = SortColumnsForTableDef([.. baseSpec.Columns, newCol]),
+            PhysicalIndexes = [.. baseSpec.PhysicalIndexes, newPhys],
+            LogicalIndexes = [.. baseSpec.LogicalIndexes, newLog],
+        };
+        if (!WriteTableDefAndUpdateDate(work, allocator, entry, table.FirstPage, updatedSpec, dateUpdateBits))
+        {
+            return work.NotWritten();
+        }
+        extent = PageAllocator.ExtentOf(_cache, Math.Max(_pageCount, allocator.ExtentPages), p.Overlay);
+        bool unreservedAlloc = allocator.AllocatedCount > allocator.ConsumedReservedPages.Count;
+        return work.Change(
+            _cache,
+            consumedReservedPages: allocator.ConsumedReservedPages,
+            allocatedGlobalMapPages: unreservedAlloc ? [.. allocator.AllocatedPages] : null,
+            baseExtentPages: unreservedAlloc ? extent : 0);
+    }
+
+    private CompiledChange CompileMemoAppendOnly(
+        FileParticipant p,
+        CatalogEntry entry,
+        TableDefinition table,
+        TableDefSpec baseSpec,
+        string memoName,
+        bool isNewMemoColumn,
+        List<string> baseNames,
+        List<PropertyMap> baseMaps,
+        TableDefinition complexColsTable,
+        TableDefinition acesTable,
+        int complexId,
+        bool vhExists,
+        CatalogEntry? existingVhTypeEntry,
+        TableDefinition? existingVhTypeTable,
+        CatalogEntry? existingVhFlatEntry,
+        TableDefinition? existingVhFlatTable,
+        string vhGuid36,
+        string vhTypeGuid32,
+        string vhModifiedGuid36,
+        string flatGuid32,
+        ulong dateUpdateBits,
+        IReadOnlyList<uint> sessionReserved,
+        out ulong extent)
+    {
+        extent = _pageCount;
+        var work = new Work(p);
+        var allocator = new PageAllocator(_cache, _d, _pageCount, sessionReserved);
+        if (PinCopy(0) is not { } page0)
+        {
+            return NotWritten("page 0 could not be read for the SID keystream");
+        }
+        byte[] keystream = DefaultAdminSecurity.Keystream(page0, _d);
+
+        TableDefSpec currentSpec = baseSpec;
+        if (table.FreeMap.Page != table.OwnedMap.Page || PinCopy(table.OwnedMap.Page) is not { } tMapBytes)
+        {
+            return NotWritten($"{entry.Name}'s maps are not on one readable map page");
+        }
+        byte[] tMapDry = tMapBytes.ToArray();
+
+        // 1. If AppendOnly is set pre-append on a brand new Memo field, append the Memo column onto T first.
+        if (isNewMemoColumn)
+        {
+            if (!TryAppendLvalColumnToTableDef(work, allocator, tMapDry, table.OwnedMap.Page, currentSpec, memoName, nextColId: NextUserColumnId(currentSpec), colIdExplicit: null, out currentSpec, out string? addMemoFail))
+            {
+                return NotWritten(addMemoFail);
+            }
+        }
+
+        // 2. Create MSysComplexTypeVH_* and f_*_VersionHistory_* if not yet created for T, or append Memo column to existing ones.
+        if (!vhExists)
+        {
+            string modifiedColName = $"Modified_{vhModifiedGuid36}";
+            string vhTypeName = Truncate64($"MSysComplexTypeVH_{vhTypeGuid32}");
+            if (!CreateVersionHistoryTypeTable(work, allocator, acesTable, keystream, vhTypeName, modifiedColName, memoName, dateUpdateBits, out uint vhTypePage))
+            {
+                return work.NotWritten();
+            }
+            string vhColBase = $"VersionHistory_{vhGuid36}";
+            string vhFlatName = Truncate64($"f_{flatGuid32}_{vhColBase}");
+            if (!CreateVersionHistoryFlatTable(work, allocator, acesTable, keystream, vhFlatName, entry.Name, vhColBase, modifiedColName, memoName, dateUpdateBits, out uint vhFlatPage))
+            {
+                return work.NotWritten();
+            }
+            if (!InsertMSysComplexColumnsRow(work, allocator, complexColsTable, (int)vhTypePage, (int)vhFlatPage, entry.Id, complexId, vhColBase))
+            {
+                return work.NotWritten();
+            }
+
+            // Add hidden fVersionHistory_<GUID36> (0x12, ColId=0, ExtFlags=0x20) + index on T.
+            if (work.Allocate(allocator) is not { } tVhLeaf)
+            {
+                return work.NotWritten();
+            }
+            byte[] tVhIdxMap = MapDeclaration.EncodeInline(0, [tVhLeaf], _d);
+            if (!DataPages.TryAppendRow(tMapDry, tVhIdxMap, _d, out byte tVhSlot, out string? slotFail))
+            {
+                return NotWritten($"{entry.Name} VersionHistory map append failed: {slotFail}");
+            }
+            if (!work.Apply(new PageEdit(table.OwnedMap.Page, new DataPageAppendDelta(tVhIdxMap, tVhSlot, _d), PageRole.Map))
+                || !work.Apply(new PageEdit(tVhLeaf, new WholePage(EmptyLeaf(table.FirstPage)), PageRole.Index)))
+            {
+                return work.NotWritten();
+            }
+
+            ushort vhColNum = (ushort)currentSpec.Columns.Count;
+            ushort vhFixedEnd = FixedEndOf(currentSpec);
+            var vhCol = new ColumnSpec(vhColBase, NativeTypes.Complex, vhColNum, currentSpec.VariableColumns, 0, (uint)complexId, ComplexColumnFlags, ComplexHiddenExtendedFlags, vhFixedEnd, 4);
+            string vhIdxName = $"VersionHistory_{vhGuid36[..Math.Min(16, vhGuid36.Length)]}_{flatGuid32}";
+            var vhPhys = new PhysicalIndexSpec([new(vhColNum, true, AscendingColumnFlags)], new RowLocator(table.OwnedMap.Page, tVhSlot), tVhLeaf, PrimaryKeyIndexFlags);
+            var vhLog = new LogicalIndexSpec(Truncate64(vhIdxName), (uint)currentSpec.LogicalIndexes.Count, (uint)currentSpec.PhysicalIndexes.Count, 0x00);
+
+            currentSpec = currentSpec with
+            {
+                MaxColumns = (ushort)(currentSpec.Columns.Count + 1),
+                Columns = SortColumnsForTableDef([.. currentSpec.Columns, vhCol]),
+                PhysicalIndexes = [.. currentSpec.PhysicalIndexes, vhPhys],
+                LogicalIndexes = [.. currentSpec.LogicalIndexes, vhLog],
+            };
+        }
+        else
+        {
+            if (!AppendMemoToExistingVersionHistoryTable(work, allocator, existingVhTypeEntry!, existingVhTypeTable!, memoName, colIdExplicit: null, dateUpdateBits)
+                || !AppendMemoToExistingVersionHistoryTable(work, allocator, existingVhFlatEntry!, existingVhFlatTable!, memoName, colIdExplicit: 1, dateUpdateBits))
+            {
+                return work.NotWritten();
+            }
+        }
+
+        // 3. Rewrite T's TableDef if we added the Memo column and/or fVersionHistory_<GUID36>.
+        if (currentSpec != baseSpec)
+        {
+            byte[] tdefBytes = new byte[_d.PageSize];
+            TableDefEncoder.Encode(tdefBytes, currentSpec, _d);
+            if (!work.Apply(new PageEdit(table.FirstPage, new WholePage(tdefBytes), PageRole.Catalog)))
+            {
+                return work.NotWritten();
+            }
+        }
+
+        // 4. Update T's MSysObjects.LvProp with AllowZeroLength=False, Required=False, AppendOnly=True on memoName
+        //    and AppendOnly=True on ObjectValues("") (complex-fields-and-column-history-accdb page 58).
+        UpdateAppendOnlyPropertyMaps(baseNames, baseMaps, memoName, isNewMemoColumn);
+        List<uint> releasedAtClose = [];
+        if (!ApplyObjectProperties(
+            work,
+            p.Overlay,
+            allocator,
+            entry.Root,
+            [.. baseMaps],
+            dateUpdateBits,
+            releasedAtClose,
+            explicitNames: baseNames,
+            allowSharedLvalPage: true))
+        {
+            return work.NotWritten();
+        }
+        extent = PageAllocator.ExtentOf(_cache, Math.Max(_pageCount, allocator.ExtentPages), p.Overlay);
+        bool unreservedAlloc = allocator.AllocatedCount > allocator.ConsumedReservedPages.Count;
+        return work.Change(
+            _cache,
+            releasedAtClose,
+            consumedReservedPages: allocator.ConsumedReservedPages,
+            allocatedGlobalMapPages: unreservedAlloc ? [.. allocator.AllocatedPages] : null,
+            baseExtentPages: unreservedAlloc ? extent : 0);
+    }
+
+    private bool TryBuildComplexFlatTable(
+        Work work,
+        PrivateOverlay overlay,
+        PageAllocator allocator,
+        TableDefinition acesTable,
+        byte[] keystream,
+        string flatTableName,
+        string hostTableName,
+        string columnName,
+        bool isAttachment,
+        uint sortInfo,
+        ulong dateUpdateBits,
+        out uint flatTdefPage)
+    {
+        flatTdefPage = 0;
+        if (work.Allocate(allocator) is not { } tdefPage
+            || work.Allocate(allocator) is not { } mapPage
+            || work.Allocate(allocator) is not { } leaf0
+            || work.Allocate(allocator) is not { } leaf1
+            || work.Allocate(allocator) is not { } leaf2)
+        {
+            return false;
+        }
+        flatTdefPage = tdefPage;
+
+        string idColName = $"_{columnName}";
+        string fkColName = $"{hostTableName}_{columnName}";
+        TableDefSpec flatSpec;
+        uint[][] mapRows;
+        string lvPropColName;
+        if (!isAttachment)
+        {
+            flatSpec = new TableDefSpec(
+                TableType: UserTableType,
+                RowCount: 0,
+                AutoNumber: 0,
+                MaxColumns: 3,
+                VariableColumns: 3,
+                OwnedMap: new RowLocator(mapPage, 0),
+                FreeMap: new RowLocator(mapPage, 1),
+                Columns:
+                [
+                    new(idColName, NativeTypes.Long, 2, 2, 0, 0, VariableColumnFlags, 0x08, 0, 4),
+                    new(fkColName, NativeTypes.Long, 1, 1, 0, 0, FlatFkScalarColumnFlags, 0x04, 4, 4),
+                    new("Value", NativeTypes.Text, 0, 0, 0, sortInfo, VariableColumnFlags, 0x00, 0, 510),
+                ],
+                PhysicalIndexes:
+                [
+                    new([new(1, true, AscendingColumnFlags)], new RowLocator(mapPage, 2), leaf0, PrimaryKeyIndexFlags),
+                    new([new(2, true, AscendingColumnFlags)], new RowLocator(mapPage, 3), leaf1, FlatSecondaryIndexFlags),
+                    new([new(2, true, AscendingColumnFlags), new(0, true, AscendingColumnFlags)], new RowLocator(mapPage, 4), leaf2, PrimaryKeyIndexFlags),
+                ],
+                LogicalIndexes:
+                [
+                    new(idColName, 1, 1, 0x00),
+                    new("IdxFKPrimaryScalar", 2, 2, 0x00),
+                    new("MSysComplexPKIndex", 0, 0, 0x01),
+                ],
+                LvalColumnMaps: []);
+            mapRows = [[], [], [leaf0], [leaf1], [leaf2]];
+            lvPropColName = "Value";
+        }
+        else
+        {
+            flatSpec = new TableDefSpec(
+                TableType: UserTableType,
+                RowCount: 0,
+                AutoNumber: 0,
+                MaxColumns: 8,
+                VariableColumns: 6,
+                OwnedMap: new RowLocator(mapPage, 0),
+                FreeMap: new RowLocator(mapPage, 1),
+                Columns:
+                [
+                    new(idColName, NativeTypes.Long, 7, 5, 0, 0, VariableColumnFlags, 0x08, 0, 4),
+                    new("FileData", NativeTypes.Ole, 0, 0, 0, sortInfo, VariableColumnFlags, 0x10, 0, 0),
+                    new("FileFlags", NativeTypes.Long, 1, 1, 0, sortInfo, FixedColumnFlags, 0x10, 0, 4),
+                    new("FileName", NativeTypes.Text, 2, 1, 0, sortInfo, VariableColumnFlags, 0x10, 0, 510),
+                    new("FileTimeStamp", NativeTypes.DateTime, 3, 2, 0, sortInfo, FixedColumnFlags, 0x10, 4, 8),
+                    new("FileType", NativeTypes.Text, 4, 2, 0, sortInfo, VariableColumnFlags, 0x10, 0, 510),
+                    new("FileURL", NativeTypes.Memo, 5, 3, 0, sortInfo, VariableColumnFlags, 0x10, 0, 0),
+                    new(fkColName, NativeTypes.Long, 6, 4, 0, 0, FlatFkScalarColumnFlags, 0x04, 0, 4),
+                ],
+                PhysicalIndexes:
+                [
+                    new([new(6, true, AscendingColumnFlags)], new RowLocator(mapPage, 6), leaf0, PrimaryKeyIndexFlags),
+                    new([new(7, true, AscendingColumnFlags)], new RowLocator(mapPage, 7), leaf1, FlatSecondaryIndexFlags),
+                    new([new(7, true, AscendingColumnFlags), new(2, true, AscendingColumnFlags)], new RowLocator(mapPage, 8), leaf2, PrimaryKeyIndexFlags),
+                ],
+                LogicalIndexes:
+                [
+                    new(idColName, 1, 1, 0x00),
+                    new("IdxFKPrimaryScalar", 2, 2, 0x00),
+                    new("MSysComplexPKIndex", 0, 0, 0x01),
+                ],
+                LvalColumnMaps:
+                [
+                    new(0, new RowLocator(mapPage, 2), new RowLocator(mapPage, 3)),
+                    new(5, new RowLocator(mapPage, 4), new RowLocator(mapPage, 5)),
+                ]);
+            mapRows = [[], [], [], [], [], [], [leaf0], [leaf1], [leaf2]];
+            lvPropColName = "FileData";
+        }
+
+        byte[] tdefBytes = new byte[_d.PageSize];
+        TableDefEncoder.Encode(tdefBytes, flatSpec, _d);
+        byte[] mapBytes = new byte[_d.PageSize];
+        MapPages.Initialize(mapBytes, mapRows, _d);
+
+        if (!work.Apply(new PageEdit(tdefPage, new WholePage(tdefBytes), PageRole.Catalog))
+            || !work.Apply(new PageEdit(mapPage, new WholePage(mapBytes), PageRole.Map))
+            || !work.Apply(new PageEdit(leaf0, new WholePage(EmptyLeaf(tdefPage)), PageRole.Index))
+            || !work.Apply(new PageEdit(leaf1, new WholePage(EmptyLeaf(tdefPage)), PageRole.Index))
+            || !work.Apply(new PageEdit(leaf2, new WholePage(EmptyLeaf(tdefPage)), PageRole.Index)))
+        {
+            return false;
+        }
+
+        if (!InsertHiddenTableCatalogRows(work, allocator, acesTable, keystream, tdefPage, flatTableName, HiddenComplexTableFlags, dateUpdateBits, out RowId objRow))
+        {
+            return false;
+        }
+
+        List<uint> unusedReleased = [];
+        return ApplyObjectProperties(
+            work,
+            overlay,
+            allocator,
+            objRow,
+            [new PropertyMap(PropertySectionKind.ColumnValues, lvPropColName, [DaoFieldRequired])],
+            dateUpdateBits,
+            unusedReleased,
+            explicitNames: ["Required"],
+            allowSharedLvalPage: true);
+    }
+
+    private bool CreateVersionHistoryTypeTable(
+        Work work,
+        PageAllocator allocator,
+        TableDefinition acesTable,
+        byte[] keystream,
+        string vhTypeName,
+        string modifiedColName,
+        string memoName,
+        ulong dateUpdateBits,
+        out uint vhTypePage)
+    {
+        vhTypePage = 0;
+        if (work.Allocate(allocator) is not { } tdefPage
+            || work.Allocate(allocator) is not { } mapPage)
+        {
+            return false;
+        }
+        vhTypePage = tdefPage;
+
+        TableDefSpec spec = new(
+            TableType: UserTableType,
+            RowCount: 0,
+            AutoNumber: 0,
+            MaxColumns: 2,
+            VariableColumns: 2,
+            OwnedMap: new RowLocator(mapPage, 0),
+            FreeMap: new RowLocator(mapPage, 1),
+            Columns:
+            [
+                new(modifiedColName, NativeTypes.DateTime, 0, 0, 0, 0, VariableColumnFlags, 0x00, 0, 8),
+                new(memoName, NativeTypes.Memo, 1, 1, 1, 0, VariableColumnFlags, 0x00, 0, 0),
+            ],
+            PhysicalIndexes: [],
+            LogicalIndexes: [],
+            LvalColumnMaps: [new(1, new RowLocator(mapPage, 2), new RowLocator(mapPage, 3))]);
+
+        byte[] tdefBytes = new byte[_d.PageSize];
+        TableDefEncoder.Encode(tdefBytes, spec, _d);
+        byte[] mapBytes = new byte[_d.PageSize];
+        MapPages.Initialize(mapBytes, [[], [], [], []], _d);
+
+        if (!work.Apply(new PageEdit(tdefPage, new WholePage(tdefBytes), PageRole.Catalog))
+            || !work.Apply(new PageEdit(mapPage, new WholePage(mapBytes), PageRole.Map)))
+        {
+            return false;
+        }
+        return InsertHiddenTableCatalogRows(work, allocator, acesTable, keystream, tdefPage, vhTypeName, VersionHistoryComplexTypeFlags, dateUpdateBits, out _);
+    }
+
+    private bool CreateVersionHistoryFlatTable(
+        Work work,
+        PageAllocator allocator,
+        TableDefinition acesTable,
+        byte[] keystream,
+        string vhFlatName,
+        string hostTableName,
+        string vhColBase,
+        string modifiedColName,
+        string memoName,
+        ulong dateUpdateBits,
+        out uint vhFlatPage)
+    {
+        vhFlatPage = 0;
+        if (work.Allocate(allocator) is not { } tdefPage
+            || work.Allocate(allocator) is not { } mapPage
+            || work.Allocate(allocator) is not { } leaf0
+            || work.Allocate(allocator) is not { } leaf1)
+        {
+            return false;
+        }
+        vhFlatPage = tdefPage;
+
+        string idColName = $"h_{vhColBase}";
+        string fkColName = $"{hostTableName}_{vhColBase}";
+        TableDefSpec spec = new(
+            TableType: UserTableType,
+            RowCount: 0,
+            AutoNumber: 0,
+            MaxColumns: 4,
+            VariableColumns: 4,
+            OwnedMap: new RowLocator(mapPage, 0),
+            FreeMap: new RowLocator(mapPage, 1),
+            Columns:
+            [
+                new(idColName, NativeTypes.Long, 3, 3, 0, 0, VariableColumnFlags, 0x08, 8, 4),
+                new(modifiedColName, NativeTypes.DateTime, 0, 0, 0, 0, VariableColumnFlags, 0x00, 0, 8),
+                new(memoName, NativeTypes.Memo, 1, 1, 1, 0, VariableColumnFlags, 0x00, 0, 0),
+                new(fkColName, NativeTypes.Long, 2, 2, 2, 0, FlatFkScalarColumnFlags, 0x04, 4, 4),
+            ],
+            PhysicalIndexes:
+            [
+                new([new(2, true, AscendingColumnFlags)], new RowLocator(mapPage, 4), leaf0, PrimaryKeyIndexFlags),
+                new([new(3, true, AscendingColumnFlags)], new RowLocator(mapPage, 5), leaf1, FlatSecondaryIndexFlags),
+            ],
+            LogicalIndexes:
+            [
+                new(idColName, 1, 1, 0x00),
+                new("MSysComplexPKIndex", 0, 0, 0x01),
+            ],
+            LvalColumnMaps: [new(1, new RowLocator(mapPage, 2), new RowLocator(mapPage, 3))]);
+
+        byte[] tdefBytes = new byte[_d.PageSize];
+        TableDefEncoder.Encode(tdefBytes, spec, _d);
+        byte[] mapBytes = new byte[_d.PageSize];
+        MapPages.Initialize(mapBytes, [[], [], [], [], [leaf0], [leaf1]], _d);
+
+        if (!work.Apply(new PageEdit(tdefPage, new WholePage(tdefBytes), PageRole.Catalog))
+            || !work.Apply(new PageEdit(mapPage, new WholePage(mapBytes), PageRole.Map))
+            || !work.Apply(new PageEdit(leaf0, new WholePage(EmptyLeaf(tdefPage)), PageRole.Index))
+            || !work.Apply(new PageEdit(leaf1, new WholePage(EmptyLeaf(tdefPage)), PageRole.Index)))
+        {
+            return false;
+        }
+        return InsertHiddenTableCatalogRows(work, allocator, acesTable, keystream, tdefPage, vhFlatName, HiddenComplexTableFlags, dateUpdateBits, out _);
+    }
+
+    private bool AppendMemoToExistingVersionHistoryTable(
+        Work work,
+        PageAllocator allocator,
+        CatalogEntry tableEntry,
+        TableDefinition def,
+        string memoName,
+        ushort? colIdExplicit,
+        ulong dateUpdateBits)
+    {
+        if (TableDefEncoder.SpecOf(def, out string? specFail) is not { } spec)
+        {
+            work.Fail($"{tableEntry.Name}: {specFail}");
+            return false;
+        }
+        if (def.FreeMap.Page != def.OwnedMap.Page || PinCopy(def.OwnedMap.Page) is not { } mapPage)
+        {
+            work.Fail($"{tableEntry.Name}'s maps are not on one map page");
+            return false;
+        }
+        byte[] mapDry = mapPage.ToArray();
+        ushort nextColId = colIdExplicit ?? (ushort)(spec.Columns.Max(c => c.ColumnId) + 1);
+        if (!TryAppendLvalColumnToTableDef(work, allocator, mapDry, def.OwnedMap.Page, spec, memoName, nextColId, colIdExplicit, out TableDefSpec updatedSpec, out string? fail))
+        {
+            work.Fail(fail!);
+            return false;
+        }
+        return WriteTableDefAndUpdateDate(work, allocator, tableEntry, def.FirstPage, updatedSpec, dateUpdateBits);
+    }
+
+    private bool TryAppendLvalColumnToTableDef(
+        Work work,
+        PageAllocator allocator,
+        byte[] mapDry,
+        uint mapPageNumber,
+        TableDefSpec spec,
+        string columnName,
+        ushort nextColId,
+        ushort? colIdExplicit,
+        out TableDefSpec updatedSpec,
+        out string? failure)
+    {
+        updatedSpec = spec;
+        failure = null;
+        byte[] emptyInlineMap = MapDeclaration.EncodeInline(0, [], _d);
+        if (!DataPages.TryAppendRow(mapDry, emptyInlineMap, _d, out byte ownedSlot, out failure)
+            || !DataPages.TryAppendRow(mapDry, emptyInlineMap, _d, out byte freeSlot, out failure))
+        {
+            return false;
+        }
+        if (!work.Apply(new PageEdit(mapPageNumber, new DataPageAppendDelta(emptyInlineMap, ownedSlot, _d), PageRole.Map))
+            || !work.Apply(new PageEdit(mapPageNumber, new DataPageAppendDelta(emptyInlineMap, freeSlot, _d), PageRole.Map)))
+        {
+            failure = "map page edit failed";
+            return false;
+        }
+        ushort nextColNum = (ushort)spec.Columns.Count;
+        ushort colId = colIdExplicit ?? nextColId;
+        var memoCol = new ColumnSpec(columnName, NativeTypes.Memo, nextColNum, spec.VariableColumns, colId, 0, VariableColumnFlags, 0x00, 0, 0);
+        updatedSpec = spec with
+        {
+            MaxColumns = (ushort)(spec.Columns.Count + 1),
+            VariableColumns = (ushort)(spec.VariableColumns + 1),
+            Columns = SortColumnsForTableDef([.. spec.Columns, memoCol]),
+            LvalColumnMaps = [.. spec.LvalColumnMaps, new LvalColumnMapSpec(nextColNum, new RowLocator(mapPageNumber, ownedSlot), new RowLocator(mapPageNumber, freeSlot))],
+        };
+        return true;
+    }
+
+    private bool InsertHiddenTableCatalogRows(
+        Work work,
+        PageAllocator allocator,
+        TableDefinition acesTable,
+        byte[] keystream,
+        uint tdefPage,
+        string tableName,
+        int flags,
+        ulong dateUpdateBits,
+        out RowId objectRow)
+    {
+        TableDefinition objects = _catalog.ObjectTable;
+        NativeValue[] row = new NativeValue[objects.Columns.Count];
+        Array.Fill(row, NativeValue.Null);
+        Set(objects, row, "Id", Long((int)tdefPage));
+        Set(objects, row, "ParentId", Long(_catalog.TablesContainer!.Value));
+        Set(objects, row, "Name", new NativeValue(NativeKind.Text) { Text = tableName });
+        Set(objects, row, "Type", new NativeValue(NativeKind.Integer) { Integer = TableObjectType });
+        Set(objects, row, "Flags", Long(flags));
+        Set(objects, row, "DateCreate", new NativeValue(NativeKind.DateTime) { Bits = dateUpdateBits });
+        Set(objects, row, "DateUpdate", new NativeValue(NativeKind.DateTime) { Bits = dateUpdateBits });
+        Set(objects, row, "Owner", new NativeValue(NativeKind.Binary) { Bytes = DefaultAdminSecurity.Mask(DefaultAdminSecurity.Admin, keystream) });
+        if (!work.Insert(this, objects, row, out objectRow, extent: allocator.ExtentPages, externalAllocator: allocator))
+        {
+            return false;
+        }
+        foreach ((byte[] sid, int acm) in DefaultAdminSecurity.NewTableAces)
+        {
+            NativeValue[] ace = new NativeValue[acesTable.Columns.Count];
+            Array.Fill(ace, NativeValue.Null);
+            Set(acesTable, ace, "ObjectId", Long((int)tdefPage));
+            Set(acesTable, ace, "SID", new NativeValue(NativeKind.Binary) { Bytes = DefaultAdminSecurity.Mask(sid, keystream) });
+            Set(acesTable, ace, "ACM", Long(acm));
+            Set(acesTable, ace, "FInheritable", new NativeValue(NativeKind.Boolean) { Boolean = false });
+            if (!work.Insert(this, acesTable, ace, out _, extent: allocator.ExtentPages, externalAllocator: allocator))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private bool InsertMSysComplexColumnsRow(
+        Work work,
+        PageAllocator allocator,
+        TableDefinition complexColsTable,
+        int complexTypeObjectId,
+        int flatTableId,
+        int conceptualTableId,
+        int complexId,
+        string columnName)
+    {
+        NativeValue[] ccRow = new NativeValue[complexColsTable.Columns.Count];
+        Array.Fill(ccRow, NativeValue.Null);
+        Set(complexColsTable, ccRow, "ComplexTypeObjectID", Long(complexTypeObjectId));
+        Set(complexColsTable, ccRow, "FlatTableID", Long(flatTableId));
+        Set(complexColsTable, ccRow, "ConceptualTableID", Long(conceptualTableId));
+        Set(complexColsTable, ccRow, "ComplexID", Long(complexId));
+        Set(complexColsTable, ccRow, "ColumnName", new NativeValue(NativeKind.Text) { Text = columnName });
+        return work.Insert(this, complexColsTable, ccRow, out _, extent: allocator.ExtentPages, externalAllocator: allocator);
+    }
+
+    private bool WriteTableDefAndUpdateDate(
+        Work work,
+        PageAllocator allocator,
+        CatalogEntry entry,
+        uint tdefPage,
+        TableDefSpec updatedSpec,
+        ulong dateUpdateBits)
+    {
+        byte[] newTdefBytes = new byte[_d.PageSize];
+        TableDefEncoder.Encode(newTdefBytes, updatedSpec, _d);
+        return work.Apply(new PageEdit(tdefPage, new WholePage(newTdefBytes), PageRole.Catalog))
+            && work.SetDateUpdate(this, entry, dateUpdateBits, allocator.ExtentPages);
+    }
+
+    private static void UpdateAppendOnlyPropertyMaps(List<string> names, List<PropertyMap> maps, string memoName, bool appendOnlyFirst)
+    {
+        foreach (string n in new[] { "AllowZeroLength", "Required", "AppendOnly" })
+        {
+            if (!names.Contains(n, StringComparer.Ordinal))
+            {
+                names.Add(n);
+            }
+        }
+        int colIdx = maps.FindIndex(m => m.Kind == PropertySectionKind.ColumnValues && string.Equals(m.MapName, memoName, StringComparison.Ordinal));
+        List<StoredProperty> colProps = colIdx >= 0 ? [.. maps[colIdx].Properties] : [];
+        if (appendOnlyFirst)
+        {
+            SetOrAddProp(colProps, DaoAppendOnlyTrue);
+            SetOrAddProp(colProps, DaoFieldAllowZeroLengthFalse);
+            SetOrAddProp(colProps, DaoFieldRequired);
+        }
+        else
+        {
+            SetOrAddProp(colProps, DaoFieldAllowZeroLengthFalse);
+            SetOrAddProp(colProps, DaoFieldRequired);
+            SetOrAddProp(colProps, DaoAppendOnlyTrue);
+        }
+        if (colIdx >= 0)
+        {
+            maps[colIdx] = new PropertyMap(PropertySectionKind.ColumnValues, memoName, colProps);
+        }
+        else
+        {
+            maps.Add(new PropertyMap(PropertySectionKind.ColumnValues, memoName, colProps));
+        }
+
+        int objIdx = maps.FindIndex(m => m.Kind == PropertySectionKind.ObjectValues && m.MapName.Length == 0);
+        List<StoredProperty> objProps = objIdx >= 0 ? [.. maps[objIdx].Properties] : [];
+        SetOrAddProp(objProps, DaoAppendOnlyTrue);
+        var objMap = new PropertyMap(PropertySectionKind.ObjectValues, "", objProps);
+        if (objIdx >= 0)
+        {
+            maps[objIdx] = objMap;
+        }
+        else
+        {
+            int insertAt = colIdx >= 0 ? colIdx + 1 : maps.Count;
+            maps.Insert(insertAt, objMap);
+        }
+    }
+
+    private static void SetOrAddProp(List<StoredProperty> props, StoredProperty prop)
+    {
+        int i = props.FindIndex(p => string.Equals(p.Name, prop.Name, StringComparison.Ordinal));
+        if (i >= 0)
+        {
+            props[i] = prop;
+        }
+        else
+        {
+            props.Add(prop);
+        }
+    }
+
+    private static IReadOnlyList<ColumnSpec> SortColumnsForTableDef(List<ColumnSpec> columns)
+    {
+        columns.Sort(static (a, b) =>
+        {
+            int c = a.ColumnId.CompareTo(b.ColumnId);
+            return c != 0 ? c : a.PhysicalNumber.CompareTo(b.PhysicalNumber);
+        });
+        return columns;
+    }
+
+    private uint SortTypeInfo() =>
+        (uint)_sortOrder.Identifier | ((uint)_sortOrder.Reserved << 16) | ((uint)(byte)_sortOrder.Version << 24);
+
+    private static ushort NextUserColumnId(TableDefinition table)
+    {
+        int max = -1;
+        foreach (ColumnDescriptor c in table.Columns)
+        {
+            if (c.TypeCode != NativeTypes.Complex || (c.ExtendedFlags & ComplexHiddenExtendedFlags) == 0)
+            {
+                max = Math.Max(max, c.ColumnId);
+            }
+        }
+        return (ushort)(max + 1);
+    }
+
+    private static ushort NextUserColumnId(TableDefSpec spec)
+    {
+        int max = -1;
+        foreach (ColumnSpec c in spec.Columns)
+        {
+            if (c.TypeCode != NativeTypes.Complex || (c.ExtendedFlags & ComplexHiddenExtendedFlags) == 0)
+            {
+                max = Math.Max(max, c.ColumnId);
+            }
+        }
+        return (ushort)(max + 1);
+    }
+
+    private static ushort FixedEndOf(TableDefinition table)
+    {
+        int fixedEnd = 0;
+        foreach (ColumnDescriptor c in table.Columns)
+        {
+            if (c.IsFixed && c.TypeCode != NativeTypes.Boolean)
+            {
+                fixedEnd = Math.Max(fixedEnd, c.FixedOffset + c.Length);
+            }
+        }
+        return (ushort)fixedEnd;
+    }
+
+    private static ushort FixedEndOf(TableDefSpec spec)
+    {
+        int fixedEnd = 0;
+        foreach (ColumnSpec c in spec.Columns)
+        {
+            if ((c.Flags & 0x01) != 0 && c.TypeCode != NativeTypes.Boolean)
+            {
+                fixedEnd = Math.Max(fixedEnd, c.FixedOffset + c.Length);
+            }
+        }
+        return (ushort)fixedEnd;
+    }
+
+    private static string Truncate64(string name) => name.Length <= 64 ? name : name[..64];
+}

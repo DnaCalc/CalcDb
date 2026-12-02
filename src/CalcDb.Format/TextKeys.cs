@@ -309,6 +309,9 @@ internal static class TextKeys
             : EncodeGeneral(sort, units, ascending, dest);
     }
 
+    internal static int EncodeLocale(TextSortOrder localeOrder, ReadOnlySpan<char> units, bool ascending, Span<byte> dest) =>
+        EncodeGeneral(SortDescriptors.GeneralLegacy, units, ascending, dest, localeOrder);
+
     /// <summary>Stack scratch up to this many bytes; a longer Seek argument rents it, so no BSTR length overflows the stack.</summary>
     private const int StackScratchBytes = 8192;
 
@@ -318,7 +321,7 @@ internal static class TextKeys
     /// a positional section), 01 and the positional entries; then 00. Descending complements that whole payload and
     /// appends an uncomplemented 00.
     /// </summary>
-    private static int EncodeGeneral(SortDescriptor sort, ReadOnlySpan<char> units, bool ascending, Span<byte> dest)
+    private static int EncodeGeneral(SortDescriptor sort, ReadOnlySpan<char> units, bool ascending, Span<byte> dest, TextSortOrder? localeOrder = null)
     {
         int secondaryBytes = units.Length * SecondaryPerUnit(sort), positionalBytes = units.Length * (3 + sort.MaxUnprintableBytes);
         int scratchBytes = secondaryBytes + units.Length + positionalBytes;
@@ -326,7 +329,7 @@ internal static class TextKeys
         Span<byte> scratch = rented is null ? stackalloc byte[scratchBytes] : rented.AsSpan(0, scratchBytes);
         try
         {
-            return EncodeGeneral(sort, units, ascending, dest, scratch[..secondaryBytes], scratch.Slice(secondaryBytes, units.Length), scratch[(secondaryBytes + units.Length)..]);
+            return EncodeGeneral(sort, units, ascending, dest, scratch[..secondaryBytes], scratch.Slice(secondaryBytes, units.Length), scratch[(secondaryBytes + units.Length)..], localeOrder);
         }
         finally
         {
@@ -337,7 +340,7 @@ internal static class TextKeys
         }
     }
 
-    private static int EncodeGeneral(SortDescriptor sort, ReadOnlySpan<char> units, bool ascending, Span<byte> dest, Span<byte> secondary, Span<byte> flags, Span<byte> positional)
+    private static int EncodeGeneral(SortDescriptor sort, ReadOnlySpan<char> units, bool ascending, Span<byte> dest, Span<byte> secondary, Span<byte> flags, Span<byte> positional, TextSortOrder? localeOrder = null)
     {
         int p = 0, s = 0, f = 0, u = 0;
 
@@ -350,8 +353,24 @@ internal static class TextKeys
         bool lastKana = false;
         byte lastKanaFlag = 0;
         bool kanaLevel = false;
-        foreach (char c in units)
+        for (int idx = 0; idx < units.Length; idx++)
         {
+            char c = units[idx];
+            if (localeOrder is { } loc && LocaleTextKeys.TryGetOverride(loc, units, idx, out LocaleTextKeys.OverrideWeight ov))
+            {
+                lastPrimary = p;
+                lastPrimaryLength = ov.PrimaryLength;
+                lastKana = false;
+                dest[p++] = ov.Primary0;
+                if (ov.PrimaryLength > 1)
+                {
+                    dest[p++] = ov.Primary1;
+                }
+                secondary[s++] = ov.Secondary;
+                offset++;
+                idx += ov.AdvanceChars - 1;
+                continue;
+            }
             if (sort.Family == TextSortFamily.GeneralLegacy && c is ProlongedMark or HalfwidthProlongedMark)
             {
                 // R-SORT-3 SORT-DERIVE (b999; qualified.md "SORT-CHECK key bytes (b999)"; r-sort-3c, r-sort-3d): the mark
@@ -395,13 +414,16 @@ internal static class TextKeys
             switch (r.Class)
             {
                 case TextRecordClass.Simple:
-                    sort.Payload(r.InlineStart, r.InlineLength).CopyTo(dest[p..]);
+                    ReadOnlySpan<byte> inline = sort.Payload(r.InlineStart, r.InlineLength);
+                    inline.CopyTo(dest[p..]);
                     p += r.InlineLength;
-                    // General – Legacy writes one placeholder per primary byte (R-SORT-3 SORT-CHECK, b999: Æé, æé, Œé, ße and
-                    // ĳé keep two before é's 0E in ACE's entries, r-sort-3c/create-accdb and create-mdb, both 1033/0);
-                    // trailing placeholders are removed later, so an expansion with no accent after it is unchanged.
-                    // General (1033/1) writes one: its two-byte é record is one weight (r-sort-3/create-version-256).
-                    int placeholders = sort.Family == TextSortFamily.GeneralLegacy ? r.InlineLength : 1;
+                    // General – Legacy writes one placeholder per primary letter in an expansion (Æé, æé, Œé, ße, ĳé keep two
+                    // before é's 0E, r-sort-3c/create-accdb), whereas 2-byte single punctuation/symbol weights such as '_' (2B 03,
+                    // first byte < 0x4A) write one placeholder (r-q63-ready-gate 0185fad55b.a1 TBig P53/P54).
+                    // General (1033/1) always writes one (r-sort-3/create-version-256).
+                    int placeholders = sort.Family == TextSortFamily.GeneralLegacy && inline.Length >= 2 && inline[0] >= 0x4A
+                        ? r.InlineLength
+                        : 1;
                     secondary.Slice(s, placeholders).Fill(Placeholder);
                     s += placeholders;
                     offset++;
@@ -449,6 +471,12 @@ internal static class TextKeys
         }
 
         dest[p++] = Level;
+        if (localeOrder is { Identifier: LocaleTextKeys.FrenchId } && s > 1)
+        {
+            // r-q63-ready-gate/sort-non-general-collation-keys-accdb (0185fad55b.a1 fr-040C P53/P54): French reverses
+            // the secondary stream before trimming trailing 0x02 placeholders.
+            secondary[..s].Reverse();
+        }
         while (s > 0 && secondary[s - 1] <= Placeholder)
         {
             s--;

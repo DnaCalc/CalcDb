@@ -115,6 +115,7 @@ public sealed class PositionState<T> where T : struct
 {
     private IOrderedSource<T> _source;
     private T? _deletedAnchor;
+    private bool _deletedAnchorAtSuccessor;
     private T? _invalidAnchor;
 
     public PositionState(IOrderedSource<T> source, bool forwardOnly)
@@ -145,6 +146,9 @@ public sealed class PositionState<T> where T : struct
     /// <summary>The occurrence held when this cursor deleted its own current row (<see cref="PositionTag.Deleted"/>), or null.</summary>
     public T? DeletedAnchor => Tag == PositionTag.Deleted ? _deletedAnchor : null;
 
+    /// <summary>True when <see cref="DeletedAnchor"/> was already stepped onto its index successor by a deleted-row PercentPosition check.</summary>
+    internal bool DeletedAnchorAtSuccessor => Tag == PositionTag.Deleted && _deletedAnchorAtSuccessor;
+
     /// <summary>The occurrence held when a sibling deleted the current row (<see cref="PositionTag.DeletedBySibling"/>), or null.</summary>
     public T? DeletedBySiblingAnchor => Tag == PositionTag.DeletedBySibling ? _deletedAnchor : null;
 
@@ -165,8 +169,22 @@ public sealed class PositionState<T> where T : struct
         if (Tag == PositionTag.At && Current is { } at)
         {
             _deletedAnchor = at;
+            _deletedAnchorAtSuccessor = false;
             Current = null;
             Tag = PositionTag.Deleted;
+        }
+    }
+
+    /// <summary>
+    /// Advance the deleted anchor after an indexed <c>PercentPosition</c> probe internally stepped onto the successor
+    /// index entry while remaining logically deleted (r-def-cursor-dao/mdb-pos-table #117-#129, r-q63-ready-gate/percent-position #67-#69).
+    /// </summary>
+    internal void AdvanceDeletedAnchor(T next)
+    {
+        if (Tag == PositionTag.Deleted)
+        {
+            _deletedAnchor = next;
+            _deletedAnchorAtSuccessor = true;
         }
     }
 
@@ -429,9 +447,14 @@ public sealed class PositionState<T> where T : struct
         T? next = Tag switch
         {
             PositionTag.Before or PositionTag.SeekMissBefore or PositionTag.Requeried => _source.Next(null),
-            PositionTag.Deleted or PositionTag.DeletedBySibling when _deletedAnchor is { } a => _source.NextAfterDeleted(a),
+            PositionTag.Deleted when _deletedAnchor is { } a => _deletedAnchorAtSuccessor ? _source.Next(a) : _source.NextAfterDeleted(a),
+            PositionTag.DeletedBySibling when _deletedAnchor is { } a => _source.NextAfterDeleted(a),
             _ => _source.Next(Current),
         };
+        if (Tag is PositionTag.Deleted or PositionTag.DeletedBySibling)
+        {
+            _deletedAnchorAtSuccessor = false;
+        }
         return Step(next, PositionTag.After);
     }
 

@@ -14,6 +14,15 @@ public sealed record CatalogEntry(int Id, int ParentId, string Name, short Type,
     public ulong? DateCreateBits { get; init; }
 
     public ulong? DateUpdateBits { get; init; }
+
+    /// <summary>The stored MSysObjects.Connect string for attached/linked objects (Type == 6), null when absent or local.</summary>
+    public string? Connect { get; init; }
+
+    /// <summary>The resolved backing database path stored in MSysObjects.Database for Access attached tables (Type == 6).</summary>
+    public string? Database { get; init; }
+
+    /// <summary>The source object name stored in MSysObjects.ForeignName for attached/linked tables (Type == 6).</summary>
+    public string? ForeignName { get; init; }
 }
 
 /// <summary>A lookup result that never resolves ambiguity silently (II-06 §1).</summary>
@@ -66,6 +75,10 @@ public sealed class CatalogSnapshot
     /// <summary>The local tables (type 1) in the Tables container.</summary>
     public IEnumerable<CatalogEntry> LocalTables(FormatDescriptor d) =>
         TablesContainer is int container ? Entries.Where(e => e.ParentId == container && e.Type == d.Catalog.LocalTableType) : [];
+
+    /// <summary>The attached (linked) tables (type 6) in the Tables container.</summary>
+    public IEnumerable<CatalogEntry> AttachedTables() =>
+        TablesContainer is int container ? Entries.Where(e => e.ParentId == container && e.Type == 6) : [];
 
     private static Lookup Result(List<CatalogEntry>? found) => found switch
     {
@@ -142,6 +155,9 @@ public static class CatalogBootstrap
         ColumnDescriptor? lvProp = objectTable.Columns.SingleOrDefault(c => c.Name == "LvProp");
         ColumnDescriptor? dateCreate = objectTable.Columns.SingleOrDefault(c => c.Name == "DateCreate" && c.TypeCode == NativeTypes.DateTime);
         ColumnDescriptor? dateUpdate = objectTable.Columns.SingleOrDefault(c => c.Name == "DateUpdate" && c.TypeCode == NativeTypes.DateTime);
+        ColumnDescriptor? connectCol = objectTable.Columns.SingleOrDefault(c => c.Name == "Connect" && c.TypeCode == NativeTypes.Memo);
+        ColumnDescriptor? databaseCol = objectTable.Columns.SingleOrDefault(c => c.Name == "Database" && c.TypeCode == NativeTypes.Memo);
+        ColumnDescriptor? foreignNameCol = objectTable.Columns.SingleOrDefault(c => c.Name == "ForeignName" && c.TypeCode == NativeTypes.Text);
         var entries = new List<CatalogEntry>();
         var failures = new List<TraversalFailure>();
         foreach (RowView row in RowResolver.Scan(source, d, objectTable, pageCount, failures))
@@ -166,6 +182,42 @@ public static class CatalogBootstrap
                     failure = $"object table row {row.Root} LvProp: {failedProps.Failure}";
                     return null;
                 }
+                string? connect = null;
+                string? database = null;
+                string? foreignName = null;
+                if ((short)type.Integer == 6)
+                {
+                    if (connectCol is not null)
+                    {
+                        NativeValue v = FieldDecoder.Read(row, objectTable, connectCol, source, d);
+                        if (v.Kind == NativeKind.Failed)
+                        {
+                            failure = $"object table row {row.Root} Connect: {v.Failure}";
+                            return null;
+                        }
+                        connect = v.Kind == NativeKind.Text ? v.Text : null;
+                    }
+                    if (databaseCol is not null)
+                    {
+                        NativeValue v = FieldDecoder.Read(row, objectTable, databaseCol, source, d);
+                        if (v.Kind == NativeKind.Failed)
+                        {
+                            failure = $"object table row {row.Root} Database: {v.Failure}";
+                            return null;
+                        }
+                        database = v.Kind == NativeKind.Text ? v.Text : null;
+                    }
+                    if (foreignNameCol is not null)
+                    {
+                        NativeValue v = FieldDecoder.Read(row, objectTable, foreignNameCol, source, d);
+                        if (v.Kind == NativeKind.Failed)
+                        {
+                            failure = $"object table row {row.Root} ForeignName: {v.Failure}";
+                            return null;
+                        }
+                        foreignName = v.Kind == NativeKind.Text ? v.Text : null;
+                    }
+                }
                 NativeValue? created = dateCreate is null ? null : FieldDecoder.Read(row, objectTable, dateCreate, source, d);
                 NativeValue? updated = dateUpdate is null ? null : FieldDecoder.Read(row, objectTable, dateUpdate, source, d);
                 entries.Add(new CatalogEntry((int)id.Integer, (int)parent.Integer, name.Text ?? "", (short)type.Integer, (int)flags.Integer, row.Root)
@@ -173,6 +225,9 @@ public static class CatalogBootstrap
                     Properties = props?.Bytes,
                     DateCreateBits = created is { Kind: NativeKind.DateTime } c ? c.Bits : null,
                     DateUpdateBits = updated is { Kind: NativeKind.DateTime } u ? u.Bits : null,
+                    Connect = connect,
+                    Database = database,
+                    ForeignName = foreignName,
                 });
             }
         }

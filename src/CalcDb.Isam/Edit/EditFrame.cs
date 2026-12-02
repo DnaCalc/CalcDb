@@ -664,10 +664,6 @@ public sealed class EditFrame : IDisposable
         }
         if (Mode == EditMode.AddNew && _cursor is PopulationCursor pop)
         {
-            if (_workspace.Depth > 1 && _workspace.Depth <= TransactionCoordinator.MaxWriteDepth)
-            {
-                return new UpdateOutcome(null, MutationOpen.DynasetKeysetPopulation, "AddNew+Update on a dynaset inside a nested BeginTrans is not recorded (R-CURSOR-1 CUR-POP Open)");
-            }
             if (pop.IsPartiallyPopulated)
             {
                 return new UpdateOutcome(null, MutationOpen.DynasetKeysetPopulation, $"AddNew+Update on a partially populated dynaset (RecordCount {pop.RecordCount}, incomplete) is not recorded (R-CURSOR-1 CUR-POP Open)");

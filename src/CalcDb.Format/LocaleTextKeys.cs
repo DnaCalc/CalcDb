@@ -1,0 +1,302 @@
+namespace CalcDb.Format;
+
+/// <summary>
+/// Text index-key weight encoding for recorded non-General sort orders over the <see cref="SortDescriptors.GeneralLegacy"/>
+/// base table (II-05 §4–5; R-SORT-3): Spanish 0x040A, German 0x0407, French 0x040C, Czech 0x0405, Swedish 0x041D,
+/// Japanese 0x0411, plus the single-token locales recorded in <c>r-q60</c> and <c>r-q62</c>. Unrecorded locales or
+/// unrecorded non-ASCII characters return <c>false</c> so callers fail closed as <c>NotModelled.SortOrder</c>.
+/// </summary>
+public static class LocaleTextKeys
+{
+    public const ushort SpanishId = 1034;     // 0x040A
+    public const ushort SwedishId = 1053;     // 0x041D
+    public const ushort GermanId = 1031;      // 0x0407
+    public const ushort CzechId = 1029;       // 0x0405
+    public const ushort DanishId = 1030;      // 0x0406
+    public const ushort GreekId = 1032;       // 0x0408
+    public const ushort JapaneseId = 1041;    // 0x0411
+    public const ushort RussianId = 1049;     // 0x0419
+    public const ushort TurkishId = 1055;     // 0x041F
+    public const ushort LithuanianId = 1063;  // 0x0427
+    public const ushort UkEnglishId = 2057;   // 0x0809
+    public const ushort EstonianId = 1061;    // 0x0425
+    public const ushort LatvianId = 1062;     // 0x0426
+    public const ushort NorwegianId = 1044;   // 0x0414
+    public const ushort FinnishId = 1035;     // 0x040B
+    public const ushort IcelandicId = 1039;   // 0x040F
+    public const ushort PolishId = 1045;      // 0x0415
+    public const ushort HungarianId = 1038;   // 0x040E
+    public const ushort FrenchId = 1036;      // 0x040C
+    public const ushort DutchId = 1043;       // 0x0413
+    public const ushort InvalidId = 0xFFFF;
+
+    internal readonly record struct OverrideWeight(byte Primary0, byte Primary1, byte PrimaryLength, byte Secondary, int AdvanceChars);
+
+    /// <summary>Whether <paramref name="order"/> is one of the recorded version-0 non-General sort orders.</summary>
+    public static bool IsSupported(TextSortOrder order) =>
+        order.Reserved == 0 && order.Version == 0 && order.Identifier is
+            GermanId or FrenchId or SwedishId or CzechId or JapaneseId or SpanishId or
+            TurkishId or LithuanianId or HungarianId or RussianId or GreekId or DanishId or
+            NorwegianId or DutchId or UkEnglishId or EstonianId or LatvianId or FinnishId or
+            IcelandicId or PolishId or InvalidId;
+
+    /// <summary>Upper bound on payload bytes (excluding field marker) for <paramref name="units"/> key units.</summary>
+    public static int MaxPayloadBytes(int units = TextKeys.MaxIndexedUnits) =>
+        TextKeys.MaxPayloadBytes(SortDescriptors.GeneralLegacy, units);
+
+    /// <summary>Upper bound on full field bytes (marker + payload) for <paramref name="units"/> key units.</summary>
+    public static int MaxFieldBytesFor(int units) => 1 + MaxPayloadBytes(units);
+
+    /// <summary>
+    /// Write marker + payload for <paramref name="value"/> under <paramref name="order"/> into <paramref name="destination"/>.
+    /// Returns <c>false</c> if <paramref name="order"/> or any character/digraph in the value is not recorded.
+    /// </summary>
+    public static bool TryEncodeField(
+        TextSortOrder order,
+        KeyValue value,
+        bool ascending,
+        Span<byte> destination,
+        out int written,
+        TextKeyExtent extent = TextKeyExtent.IndexedPrefix)
+    {
+        written = 0;
+        if (value.Kind == KeyValueKind.Null)
+        {
+            if (destination.Length < 1)
+            {
+                return false;
+            }
+            destination[0] = ascending ? (byte)0x00 : (byte)0xFF;
+            written = 1;
+            return true;
+        }
+        if (value.Kind != KeyValueKind.Text)
+        {
+            return false;
+        }
+        return TryEncode(order, value.Text.Span, ascending, destination, out written, extent);
+    }
+
+    /// <summary>
+    /// Write marker (0x7F/0x80) + collation payload for non-null <paramref name="text"/> under <paramref name="order"/>.
+    /// </summary>
+    public static bool TryEncode(
+        TextSortOrder order,
+        ReadOnlySpan<char> text,
+        bool ascending,
+        Span<byte> destination,
+        out int written,
+        TextKeyExtent extent = TextKeyExtent.IndexedPrefix)
+    {
+        written = 0;
+        if (SortDescriptors.For(order, out _) is { } general)
+        {
+            return IndexKeys.TryWriteField(destination, new FieldKeyCodec(NativeTypes.Text, general), ascending, KeyValue.OfText(text.ToArray()), out written, extent);
+        }
+        if (!IsSupported(order))
+        {
+            return false;
+        }
+
+        ReadOnlySpan<char> units = TextKeys.KeyUnits(text, extent);
+        if (!ValidateAndCheck(order, units))
+        {
+            return false;
+        }
+
+        int needed = 1 + MaxPayloadBytes(units.Length);
+        if (destination.Length >= needed)
+        {
+            destination[0] = ascending ? (byte)0x7F : (byte)0x80;
+            int payloadLen = TextKeys.EncodeLocale(order, units, ascending, destination[1..]);
+            written = 1 + payloadLen;
+            return true;
+        }
+
+        byte[]? rented = needed > 8192 ? System.Buffers.ArrayPool<byte>.Shared.Rent(needed) : null;
+        Span<byte> scratch = rented is null ? stackalloc byte[needed] : rented.AsSpan(0, needed);
+        try
+        {
+            scratch[0] = ascending ? (byte)0x7F : (byte)0x80;
+            int actualLen = 1 + TextKeys.EncodeLocale(order, units, ascending, scratch[1..]);
+            if (actualLen > destination.Length)
+            {
+                return false;
+            }
+            scratch[..actualLen].CopyTo(destination);
+            written = actualLen;
+            return true;
+        }
+        finally
+        {
+            if (rented is not null)
+            {
+                System.Buffers.ArrayPool<byte>.Shared.Return(rented);
+            }
+        }
+    }
+
+    private static bool IsRecordedExtendedRepertoire(char c) =>
+        c is 'ä' or 'Ä' or 'ö' or 'Ö' or 'ü' or 'Ü' or 'ß' or 'é' or 'É' or 'è' or 'ç' or 'č' or 'Č' or 'ř' or 'š' or 'ñ' or 'å' or 'あ' or 'ア' or 'ｱ' or '亜';
+
+    private static bool ValidateAndCheck(TextSortOrder order, ReadOnlySpan<char> units)
+    {
+        ushort id = order.Identifier;
+        bool isFullLocale = id is GermanId or FrenchId or SwedishId or CzechId or JapaneseId or SpanishId;
+        if (isFullLocale)
+        {
+            foreach (char c in units)
+            {
+                if (c >= 0x80 && !IsRecordedExtendedRepertoire(c))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        // r-q60 / r-q62 single-token and ASCII-only locales keep strict refusal guards for unrecorded sequences.
+        bool refuseAa = id is DanishId or NorwegianId;
+        bool refuseIj = id == DutchId;
+        for (int i = 0; i < units.Length; i++)
+        {
+            char c = units[i];
+            if (c >= 0x80)
+            {
+                return false;
+            }
+            if (id == LithuanianId && c == 'Y')
+            {
+                return false;
+            }
+            if (id == HungarianId && i + 1 < units.Length)
+            {
+                char u1 = char.ToUpperInvariant(c);
+                char u2 = char.ToUpperInvariant(units[i + 1]);
+                if ((c is 't' or 'T') && units[i + 1] == 'y')
+                {
+                    i++;
+                    continue;
+                }
+                if ((u1 == 'T' && u2 == 'Y')
+                    || (u1 == 'C' && u2 == 'S')
+                    || (u1 == 'D' && u2 == 'Z')
+                    || (u1 == 'G' && u2 == 'Y')
+                    || (u1 == 'L' && u2 == 'Y')
+                    || (u1 == 'N' && u2 == 'Y')
+                    || (u1 == 'S' && u2 == 'Z')
+                    || (u1 == 'Z' && u2 == 'S'))
+                {
+                    return false;
+                }
+            }
+            if (refuseAa && i + 1 < units.Length && (c is 'a' or 'A') && (units[i + 1] is 'a' or 'A'))
+            {
+                return false;
+            }
+            if (refuseIj && i + 1 < units.Length && (c is 'i' or 'I') && (units[i + 1] is 'j' or 'J'))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    internal static bool TryGetOverride(TextSortOrder order, ReadOnlySpan<char> units, int index, out OverrideWeight weight)
+    {
+        char c = units[index];
+        ushort id = order.Identifier;
+
+        if (id == SwedishId)
+        {
+            // r-q53-conv-abspos-subq-loc/createdb-swedish-041d-*, r-q63-ready-gate/sort-non-general-collation-keys-accdb (sv-041D):
+            // w/W -> 71 (sec 03), ü/Ü -> 76 (sec 7B), å/Å -> 79 05, ä/Ä -> 79 07, ö/Ö -> 79 08.
+            switch (c)
+            {
+                case 'w' or 'W': weight = new OverrideWeight(0x71, 0x00, 1, 0x03, 1); return true;
+                case 'ü' or 'Ü': weight = new OverrideWeight(0x76, 0x00, 1, 0x7B, 1); return true;
+                case 'å' or 'Å': weight = new OverrideWeight(0x79, 0x05, 2, 0x02, 1); return true;
+                case 'ä' or 'Ä': weight = new OverrideWeight(0x79, 0x07, 2, 0x02, 1); return true;
+                case 'ö' or 'Ö': weight = new OverrideWeight(0x79, 0x08, 2, 0x02, 1); return true;
+            }
+        }
+        else if (id == CzechId)
+        {
+            // r-q60-ready-gate, r-q61-ready-gate (384812b39c.a1 cz-1250-128), r-q63-ready-gate (0185fad55b.a1 cz-0405):
+            // ch/Ch/CH -> 58 03, č/Č -> 4E 03, ř -> 6A 04, š -> 6C 07, ä/ö/ü -> GeneralLegacy primary with sec 0x05.
+            if ((c is 'c' or 'C') && index + 1 < units.Length && (units[index + 1] is 'h' or 'H'))
+            {
+                weight = new OverrideWeight(0x58, 0x03, 2, 0x02, 2);
+                return true;
+            }
+            switch (c)
+            {
+                case 'č' or 'Č': weight = new OverrideWeight(0x4E, 0x03, 2, 0x02, 1); return true;
+                case 'ř': weight = new OverrideWeight(0x6A, 0x04, 2, 0x02, 1); return true;
+                case 'š': weight = new OverrideWeight(0x6C, 0x07, 2, 0x02, 1); return true;
+                case 'ä' or 'Ä': weight = new OverrideWeight(0x4A, 0x00, 1, 0x05, 1); return true;
+                case 'ö' or 'Ö': weight = new OverrideWeight(0x64, 0x00, 1, 0x05, 1); return true;
+                case 'ü' or 'Ü': weight = new OverrideWeight(0x6F, 0x00, 1, 0x05, 1); return true;
+            }
+        }
+        else if (id == SpanishId)
+        {
+            // r-q51-codecs-props-compact/locale-create-spanish-*, r-q63-ready-gate (0185fad55b.a1 es-040A):
+            // ch/Ch/CH -> 4E 04, ll/Ll -> 5F 04, ñ -> 63 04.
+            if ((c is 'c' or 'C') && index + 1 < units.Length && (units[index + 1] is 'h' or 'H'))
+            {
+                weight = new OverrideWeight(0x4E, 0x04, 2, 0x02, 2);
+                return true;
+            }
+            if ((c is 'l' or 'L') && index + 1 < units.Length && (units[index + 1] is 'l' or 'L'))
+            {
+                weight = new OverrideWeight(0x5F, 0x04, 2, 0x02, 2);
+                return true;
+            }
+            if (c == 'ñ')
+            {
+                weight = new OverrideWeight(0x63, 0x04, 2, 0x02, 1);
+                return true;
+            }
+        }
+        else if (id == JapaneseId)
+        {
+            // r-q61-ready-gate (384812b39c.a1 jp-932-128), r-q63-ready-gate (0185fad55b.a1 jp-0411): 亜 -> 81 08.
+            if (c == '亜')
+            {
+                weight = new OverrideWeight(0x81, 0x08, 2, 0x02, 1);
+                return true;
+            }
+        }
+        else if (id == TurkishId)
+        {
+            // r-q60-ready-gate: 'I' -> 58 06 ('i' stays 59).
+            if (c == 'I')
+            {
+                weight = new OverrideWeight(0x58, 0x06, 2, 0x02, 1);
+                return true;
+            }
+        }
+        else if (id == LithuanianId)
+        {
+            // r-q60-ready-gate: 'y' -> 5A 02.
+            if (c == 'y')
+            {
+                weight = new OverrideWeight(0x5A, 0x02, 2, 0x02, 1);
+                return true;
+            }
+        }
+        else if (id == HungarianId)
+        {
+            // r-q62-ready-gate: 'ty'/'Ty' -> 6E 06.
+            if ((c is 't' or 'T') && index + 1 < units.Length && units[index + 1] == 'y')
+            {
+                weight = new OverrideWeight(0x6E, 0x06, 2, 0x02, 2);
+                return true;
+            }
+        }
+
+        weight = default;
+        return false;
+    }
+}

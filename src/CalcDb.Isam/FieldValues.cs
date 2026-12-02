@@ -119,6 +119,7 @@ public static class FieldEncoder
         int? expectedWidth = column.TypeCode switch
         {
             NativeTypes.Binary => column.IsFixed && column.Length > 0 ? column.Length : null,
+            NativeTypes.Complex => column.IsFixed ? 4 : null,
             NativeTypes.BigInt => column.IsFixed ? 8 : null,
             NativeTypes.ExtendedDateTime => column.IsFixed ? d.Payload.ExtendedBytes : null,
             _ => NativeTypes.FixedWidth(column.TypeCode),
@@ -137,6 +138,7 @@ public static class FieldEncoder
                 BinaryPrimitives.WriteInt16LittleEndian(bytes, (short)value.Integer);
                 return true;
             case (NativeTypes.Long, NativeKind.Long):
+            case (NativeTypes.Complex, NativeKind.Long):
                 BinaryPrimitives.WriteInt32LittleEndian(bytes, (int)value.Integer);
                 return true;
             case (NativeTypes.Currency, NativeKind.Currency):
@@ -256,6 +258,14 @@ public static class FieldEncoder
                 return true;
             case (NativeTypes.Guid, NativeKind.Guid) when value.Bytes is { Length: 16 } guid:
                 bytes = guid.ToArray();
+                return true;
+            case (NativeTypes.Long, NativeKind.Long):
+                bytes = new byte[4];
+                BinaryPrimitives.WriteInt32LittleEndian(bytes, (int)value.Integer);
+                return true;
+            case (NativeTypes.DateTime, NativeKind.DateTime):
+                bytes = new byte[8];
+                BinaryPrimitives.WriteUInt64LittleEndian(bytes, value.Bits);
                 return true;
             case (NativeTypes.BigInt, NativeKind.BigInt):
                 bytes = new byte[8];
@@ -602,6 +612,10 @@ public static class FieldDecoder
                 return new NativeValue(NativeKind.Integer) { Integer = BinaryPrimitives.ReadInt16LittleEndian(bytes), Bits = BinaryPrimitives.ReadUInt16LittleEndian(bytes) };
             case NativeTypes.Long:
                 return new NativeValue(NativeKind.Long) { Integer = BinaryPrimitives.ReadInt32LittleEndian(bytes), Bits = BinaryPrimitives.ReadUInt32LittleEndian(bytes) };
+            case NativeTypes.Complex:
+                return bytes.Length == 4
+                    ? new NativeValue(NativeKind.Long) { Integer = BinaryPrimitives.ReadInt32LittleEndian(bytes), Bits = BinaryPrimitives.ReadUInt32LittleEndian(bytes) }
+                    : NativeValue.Fail($"a Complex FK payload of {bytes.Length} bytes, not 4");
             case NativeTypes.Currency:
                 return new NativeValue(NativeKind.Currency) { Integer = BinaryPrimitives.ReadInt64LittleEndian(bytes), Bits = BinaryPrimitives.ReadUInt64LittleEndian(bytes) };
             case NativeTypes.Single:

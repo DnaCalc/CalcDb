@@ -1133,7 +1133,7 @@ public static class DatabaseCompactor
             var free = new List<uint>();
             foreach (uint p in OwnedPages)
             {
-                if (!_chainedPages.Contains(p) && DataPageHasFreeSpace(pages[(int)p], d))
+                if (!_chainedPages.Contains(p) && LvalPageHasFreeSpace(pages[(int)p], d))
                 {
                     free.Add(p);
                 }
@@ -1145,11 +1145,27 @@ public static class DatabaseCompactor
     private static void InitializeLvalPage(Span<byte> page, FormatDescriptor d) =>
         DataPages.InitializeLval(page, stamp: 0, d);
 
-    private static bool DataPageHasFreeSpace(ReadOnlySpan<byte> page, FormatDescriptor d)
+    private static bool LvalPageHasFreeSpace(ReadOnlySpan<byte> page, FormatDescriptor d)
     {
         int free = (int)d.DataPage.FreeCount.Read(page);
         int count = (int)d.DataPage.RowCount.Read(page);
         return free >= 32 && count < 255;
+    }
+
+    private static bool SystemDataPageHasFreeSpace(ReadOnlySpan<byte> page, FormatDescriptor d)
+    {
+        int free = (int)d.DataPage.FreeCount.Read(page);
+        int count = (int)d.DataPage.RowCount.Read(page);
+        return free >= 32 && count < 255;
+    }
+
+    // R-FMT-2 / RowWriter.FreeMapJoinsAbove (2040 B) & r-q63-ready-gate 0185fad55b.a1 TBig P48 (p50=80 out, p51=2432 in):
+    // user-table data pages built during compaction join FreeMap only when free space exceeds 2,040 bytes.
+    private static bool DataPageHasFreeSpace(ReadOnlySpan<byte> page, FormatDescriptor d)
+    {
+        int free = (int)d.DataPage.FreeCount.Read(page);
+        int count = (int)d.DataPage.RowCount.Read(page);
+        return free > 2040 && count < 255;
     }
 
     // -------------------------------------------------------------------------
@@ -1372,32 +1388,65 @@ public static class DatabaseCompactor
             return;
         }
 
-        // Pack entries across one or more leaf pages (prefix 0; leaf fits up to EntryAreaBytes = 3616 B).
+        // Pack entries across one or more leaf pages (leaf fits up to EntryAreaBytes = 3616 B).
+        // When an insertion overflows with prefix=0, ACE compresses with CommonPrefix: if it then fits,
+        // packing continues under that prefix; otherwise the full leaf is finalized with CommonPrefix(current)
+        // and a new leaf starts at prefix=0 (non-overflowing final leaf stays prefix=0; 0185fad55b fr-040C P53/P54/P55).
         int maxArea = d.IndexPage.EntryAreaBytes;
-        var leafGroups = new List<List<byte[]>>();
+        var leafGroups = new List<(List<byte[]> Entries, int Prefix)>();
         var current = new List<byte[]>();
-        int used = 0;
+        int rawSum = 0;
+        int currentPrefix = 0;
         foreach (byte[] entry in sortedEntries)
         {
-            if (current.Count > 0 && used + entry.Length > maxArea)
+            if (current.Count == 0)
             {
-                leafGroups.Add(current);
-                current = [];
-                used = 0;
+                current.Add(entry);
+                rawSum = entry.Length;
+                currentPrefix = 0;
+                continue;
             }
-            current.Add(entry);
-            used += entry.Length;
+
+            int nextPrefix = currentPrefix > 0
+                ? Math.Min(currentPrefix, current[0].AsSpan(0, currentPrefix).CommonPrefixLength(entry))
+                : 0;
+            int usedWithEntry = rawSum + entry.Length - nextPrefix * current.Count;
+            if (usedWithEntry <= maxArea)
+            {
+                current.Add(entry);
+                rawSum += entry.Length;
+                currentPrefix = nextPrefix;
+                continue;
+            }
+
+            if (currentPrefix == 0)
+            {
+                int commonAll = Math.Min(IndexPages.CommonPrefix(current), current[0].AsSpan().CommonPrefixLength(entry));
+                if (commonAll > 0 && rawSum + entry.Length - commonAll * current.Count <= maxArea)
+                {
+                    current.Add(entry);
+                    rawSum += entry.Length;
+                    currentPrefix = commonAll;
+                    continue;
+                }
+                currentPrefix = IndexPages.CommonPrefix(current);
+            }
+
+            leafGroups.Add((current, currentPrefix));
+            current = [entry];
+            rawSum = entry.Length;
+            currentPrefix = 0;
         }
         if (current.Count > 0)
         {
-            leafGroups.Add(current);
+            leafGroups.Add((current, currentPrefix));
         }
 
         if (leafGroups.Count == 1)
         {
             uint leaf = fixedSingleRootPage ?? AllocatePage(pages, d);
             IndexPages.InitializeLeaf(pages[(int)leaf], ownerTdefPage, d);
-            if (!IndexPages.TryWriteEntries(pages[(int)leaf], leafGroups[0], 0, d, out string? fail))
+            if (!IndexPages.TryWriteEntries(pages[(int)leaf], leafGroups[0].Entries, leafGroups[0].Prefix, d, out string? fail))
             {
                 throw new InvalidOperationException($"Single-leaf index write failed: {fail}");
             }
@@ -1407,18 +1456,20 @@ public static class DatabaseCompactor
             return;
         }
 
-        // Multi-leaf index: allocate leaves, link peers, then build interior levels up to a single root.
+        // Multi-leaf index: allocate root before leaves when dynamic (0185fad55b P52 root, P53.. leaves),
+        // then allocate/write leaves, link peers, and build interior levels up to the root.
+        uint? rootSlot = fixedSingleRootPage ?? AllocatePage(pages, d);
         var levelChildren = new List<(uint Page, byte[] MaxEntry)>(leafGroups.Count);
         for (int i = 0; i < leafGroups.Count; i++)
         {
             uint lp = AllocatePage(pages, d);
             IndexPages.InitializeLeaf(pages[(int)lp], ownerTdefPage, d);
-            if (!IndexPages.TryWriteEntries(pages[(int)lp], leafGroups[i], 0, d, out string? fail))
+            if (!IndexPages.TryWriteEntries(pages[(int)lp], leafGroups[i].Entries, leafGroups[i].Prefix, d, out string? fail))
             {
                 throw new InvalidOperationException($"Multi-leaf index write failed: {fail}");
             }
             owned.Add(lp);
-            levelChildren.Add((lp, leafGroups[i][^1]));
+            levelChildren.Add((lp, leafGroups[i].Entries[^1]));
         }
         for (int i = 0; i < levelChildren.Count; i++)
         {
@@ -1465,7 +1516,7 @@ public static class DatabaseCompactor
                 idx++;
 
                 bool isFinalRoot = start == 0 && idx == levelChildren.Count;
-                uint intPage = isFinalRoot && fixedSingleRootPage is { } fixedRoot
+                uint intPage = isFinalRoot && rootSlot is { } fixedRoot
                     ? fixedRoot
                     : AllocatePage(pages, d);
                 IndexPages.InitializeLeaf(pages[(int)intPage], ownerTdefPage, d);
@@ -1631,7 +1682,7 @@ public static class DatabaseCompactor
         BuildIndexBTreeFromEntries([.. entries.Select(e => e.Full)], ownerTdefPage: 4, pages, d, out _, out uint[] ixOwned, fixedSingleRootPage: 12);
 
         LvalColumnWriter exprLval = lvalWriters.Values.Single();
-        List<uint> dataFree = [.. dataPages.Where(p => DataPageHasFreeSpace(pages[(int)p], d))];
+        List<uint> dataFree = [.. dataPages.Where(p => SystemDataPageHasFreeSpace(pages[(int)p], d))];
         if (!TryWriteFlexibleUsageMapPage(pages[11], [dataPages.ToArray(), dataFree.ToArray(), exprLval.OwnedPages.ToArray(), exprLval.FreePages(pages, d).ToArray(), ixOwned], pages, d, out string? mapFail))
         {
             return CompactResult.Fail(CompactFailureKind.NotModelled, mapFail!, "NotModelled.CompactUsageMap");
@@ -1730,7 +1781,7 @@ public static class DatabaseCompactor
             BuildIndexBTreeFromEntries([.. entries.Select(e => e.Full)], ownerTdefPage: 5, pages, d, out _, out ixOwnedAll[ixIdx], fixedSingleRootPage: rootPages[ixIdx]);
         }
 
-        List<uint> dataFree = [.. dataPages.Where(p => DataPageHasFreeSpace(pages[(int)p], d))];
+        List<uint> dataFree = [.. dataPages.Where(p => SystemDataPageHasFreeSpace(pages[(int)p], d))];
         if (!TryWriteFlexibleUsageMapPage(pages[13], [dataPages.ToArray(), dataFree.ToArray(), ixOwnedAll[0], ixOwnedAll[1], ixOwnedAll[2]], pages, d, out string? mapFail))
         {
             return CompactResult.Fail(CompactFailureKind.NotModelled, mapFail!, "NotModelled.CompactUsageMap");
@@ -1846,7 +1897,7 @@ public static class DatabaseCompactor
             }
         }
 
-        List<uint> dataFree = [.. dataPages.Where(p => DataPageHasFreeSpace(pages[(int)p], d))];
+        List<uint> dataFree = [.. dataPages.Where(p => SystemDataPageHasFreeSpace(pages[(int)p], d))];
         if (!TryWriteFlexibleUsageMapPage(pages[19], [dataPages.ToArray(), dataFree.ToArray(), ixOwnedAll[0], ixOwnedAll[1], ixOwnedAll[2]], pages, d, out string? mapFail))
         {
             return CompactResult.Fail(CompactFailureKind.NotModelled, mapFail!, "NotModelled.CompactUsageMap");
@@ -2294,7 +2345,7 @@ public static class DatabaseCompactor
         entries.Sort(static (a, b) => IndexKeys.Compare(a, b));
         BuildIndexBTreeFromEntries(entries, ownerTdefPage: 3, pages, d, out _, out uint[] ixOwned, fixedSingleRootPage: 10);
 
-        List<uint> dataFree = [.. dataPages.Where(p => DataPageHasFreeSpace(pages[(int)p], d))];
+        List<uint> dataFree = [.. dataPages.Where(p => SystemDataPageHasFreeSpace(pages[(int)p], d))];
         if (!TryWriteFlexibleUsageMapPage(pages[9], [dataPages.ToArray(), dataFree.ToArray(), ixOwned], pages, d, out string? mapFail))
         {
             return CompactResult.Fail(CompactFailureKind.NotModelled, mapFail!, "NotModelled.CompactUsageMap");
@@ -2423,7 +2474,7 @@ public static class DatabaseCompactor
         BuildIndexBTreeFromEntries(idEntries, ownerTdefPage: 2, pages, d, out _, out uint[] ix1Owned, fixedSingleRootPage: 8);
 
         // UsageMap page 6: [dataOwned, dataFree, 7 x (lvalOwned, lvalFree) in OwnedMap.Row order, ix0Owned, ix1Owned].
-        List<uint> dataFree = [.. dataPages.Where(p => DataPageHasFreeSpace(pages[(int)p], d))];
+        List<uint> dataFree = [.. dataPages.Where(p => SystemDataPageHasFreeSpace(pages[(int)p], d))];
         var slots = new List<uint[]>(18) { dataPages.ToArray(), dataFree.ToArray() };
         foreach (LvalColumnMapSpec lvalMap in lvalMapsBySlot)
         {

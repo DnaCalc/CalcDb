@@ -170,6 +170,7 @@ public static class NativeTypes
     public const byte Memo = 12;
     public const byte Guid = 15;
     public const byte Numeric = 16;
+    public const byte Complex = 18;
     public const byte BigInt = 19;
     public const byte ExtendedDateTime = 20;
 
@@ -320,24 +321,31 @@ public static class TableDefDecoder
                 return null;
             }
             List<LvalColumnMapSpec> longValueMaps = ReadLongValueMaps(stream, columns, position);
-            var descriptors = raw.Select((r, ordinal) => new ColumnDescriptor
+            var descriptors = raw.Select((r, ordinal) =>
             {
-                Ordinal = ordinal,
-                Name = names[r.Index],
-                TypeCode = (byte)c.Type.Read(r.Block),
-                PhysicalNumber = (int)c.Number.Read(r.Block),
-                VariableIndex = (int)c.VariableIndex.Read(r.Block),
-                ColumnId = (int)c.ColumnId.Read(r.Block),
-                TypeInfo = (uint)c.TypeInfo.Read(r.Block),
-                Flags = (byte)c.Flags.Read(r.Block),
-                ExtendedFlags = (byte)c.ExtendedFlags.Read(r.Block),
-                FixedOffset = (int)c.FixedOffset.Read(r.Block),
-                Length = (int)c.Length.Read(r.Block),
-                IsFixed = ((byte)c.Flags.Read(r.Block) & c.FixedFlag) != 0,
-                IsAutoNumber = ((byte)c.Flags.Read(r.Block) & c.AutoNumberFlag) != 0,
-                TextSort = (byte)c.Type.Read(r.Block) is NativeTypes.Text or NativeTypes.Memo ? TextSortOrder.Read(r.Block, c) : null,
-                NumericPrecision = (byte)c.Type.Read(r.Block) == NativeTypes.Numeric ? (byte)c.NumericPrecision.Read(r.Block) : (byte)0,
-                NumericScale = (byte)c.Type.Read(r.Block) == NativeTypes.Numeric ? (byte)c.NumericScale.Read(r.Block) : (byte)0,
+                byte typeCode = (byte)c.Type.Read(r.Block);
+                byte flags = (byte)c.Flags.Read(r.Block);
+                return new ColumnDescriptor
+                {
+                    Ordinal = ordinal,
+                    Name = names[r.Index],
+                    TypeCode = typeCode,
+                    PhysicalNumber = (int)c.Number.Read(r.Block),
+                    VariableIndex = (int)c.VariableIndex.Read(r.Block),
+                    ColumnId = (int)c.ColumnId.Read(r.Block),
+                    TypeInfo = (uint)c.TypeInfo.Read(r.Block),
+                    Flags = flags,
+                    ExtendedFlags = (byte)c.ExtendedFlags.Read(r.Block),
+                    FixedOffset = (int)c.FixedOffset.Read(r.Block),
+                    Length = (int)c.Length.Read(r.Block),
+                    IsFixed = (flags & c.FixedFlag) != 0,
+                    // Complex FK columns (0x12, e.g. dbComplexText/dbAttachment/VersionHistory) set AutoNumberFlag (0x04) in TDEF
+                    // column flags without incrementing the table's AutoNumber counter (complex-fields-and-column-history-accdb page 42).
+                    IsAutoNumber = typeCode != NativeTypes.Complex && (flags & c.AutoNumberFlag) != 0,
+                    TextSort = typeCode is NativeTypes.Text or NativeTypes.Memo ? TextSortOrder.Read(r.Block, c) : null,
+                    NumericPrecision = typeCode == NativeTypes.Numeric ? (byte)c.NumericPrecision.Read(r.Block) : (byte)0,
+                    NumericScale = typeCode == NativeTypes.Numeric ? (byte)c.NumericScale.Read(r.Block) : (byte)0,
+                };
             }).ToList();
             return new TableDefinition
             {

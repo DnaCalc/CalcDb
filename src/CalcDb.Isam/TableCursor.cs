@@ -647,7 +647,16 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
                 KeyCodecRefusal refusal = KeyCodecRefusal.TypeNotEncoded;
                 codecs[i] = keyColumns[i] is { } column ? IndexKeys.CodecFor(column, out refusal, physical.Columns[i].Ascending) : null;
                 refusals[i] = refusal;
-                keyBytes += codecs[i]?.MaxFieldBytes ?? 0;
+                if (codecs[i] is { } codec)
+                {
+                    keyBytes += codec.MaxFieldBytes;
+                }
+                else if (refusal == KeyCodecRefusal.SortOrderNotModelled
+                    && keyColumns[i]?.TextSort is { } textSort
+                    && LocaleTextKeys.IsSupported(textSort))
+                {
+                    keyBytes += LocaleTextKeys.MaxFieldBytesFor(255);
+                }
             }
         }
         IOrderedSource<TableOccurrence> order = navigator is null ? new StorageOrder(_scan) : new IndexOrder(navigator);
@@ -706,21 +715,32 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
         int needed = 0;
         for (int i = 0; i < keys.Length; i++)
         {
-            if (_keyCodecs[i] is not { } codec)
+            if (_keyCodecs[i] is { } codec)
             {
-                if (_keyRefusals[i] == KeyCodecRefusal.SortOrderNotModelled)
+                needed += keys[i].Value.Kind switch
                 {
-                    CostCounters.Current.SortOrderTextSeekRefusals++;
-                    return IndexRefusal.SortOrderNotModelled;
-                }
+                    KeyValueKind.Text => codec.MaxFieldBytesFor(keys[i].Value.Text.Length),
+                    KeyValueKind.Bytes => IndexKeys.ChunkedFieldBytes(Math.Max(keys[i].Value.Bytes.Length, 1)),
+                    _ => codec.MaxFieldBytes,
+                };
+            }
+            else if (_keyRefusals[i] == KeyCodecRefusal.SortOrderNotModelled
+                && _keyColumns[i]?.TextSort is { } textSort
+                && LocaleTextKeys.IsSupported(textSort))
+            {
+                needed += keys[i].Value.Kind == KeyValueKind.Text
+                    ? LocaleTextKeys.MaxFieldBytesFor(keys[i].Value.Text.Length)
+                    : 1;
+            }
+            else if (_keyRefusals[i] == KeyCodecRefusal.SortOrderNotModelled)
+            {
+                CostCounters.Current.SortOrderTextSeekRefusals++;
+                return IndexRefusal.SortOrderNotModelled;
+            }
+            else
+            {
                 return IndexRefusal.KeyNotEncodable;
             }
-            needed += keys[i].Value.Kind switch
-            {
-                KeyValueKind.Text => codec.MaxFieldBytesFor(keys[i].Value.Text.Length),
-                KeyValueKind.Bytes => IndexKeys.ChunkedFieldBytes(Math.Max(keys[i].Value.Bytes.Length, 1)),
-                _ => codec.MaxFieldBytes,
-            };
         }
         if (_keyScratch.Length < needed)
         {
@@ -732,9 +752,26 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
         for (int i = 0; i < keys.Length; i++)
         {
             // CUR-SEEK: a Text argument is encoded whole, not cut to the 255 units an entry keeps (TextKeyExtent).
-            if (!IndexKeys.TryWriteField(buffer[length..], _keyCodecs[i]!.Value, index.Index.Columns[i].Ascending, keys[i].Value, out int written, TextKeyExtent.WholeSeekArgument))
+            int written;
+            if (_keyCodecs[i] is { } codec)
             {
-                return IndexRefusal.KeyNotEncodable;
+                if (!IndexKeys.TryWriteField(buffer[length..], codec, index.Index.Columns[i].Ascending, keys[i].Value, out written, TextKeyExtent.WholeSeekArgument))
+                {
+                    return IndexRefusal.KeyNotEncodable;
+                }
+            }
+            else
+            {
+                TextSortOrder textSort = _keyColumns[i]!.TextSort!.Value;
+                if (keys[i].Value.Kind is not (KeyValueKind.Null or KeyValueKind.Text))
+                {
+                    return IndexRefusal.KeyNotEncodable;
+                }
+                if (!LocaleTextKeys.TryEncodeField(textSort, keys[i].Value, index.Index.Columns[i].Ascending, buffer[length..], out written, TextKeyExtent.WholeSeekArgument))
+                {
+                    CostCounters.Current.SortOrderTextSeekRefusals++;
+                    return IndexRefusal.SortOrderNotModelled;
+                }
             }
             length += written;
             if (keys[i].InexactAbove)
@@ -826,22 +863,52 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
         {
             return 0f;
         }
-        if (_position.Tag == PositionTag.Deleted && _position.DeletedAnchor is { } deleted && _index is not null)
+        if (_position.Tag == PositionTag.Deleted && _position.DeletedAnchor is { } deleted && _index is { } deletedIndex)
         {
-            // r-def-cursor-dao/mdb-pos-table (#117, #136): under an index on a non-empty table, deleting the first row
-            // reports 0; deleting the last row fails 3021 ("No current record."). Intermediate deleted rows, storage
-            // order, and deleting the sole remaining row are not recorded and stay NotObserved.
-            bool hasPrev = _order.PreviousBeforeDeleted(deleted) is not null;
-            bool hasNext = _order.NextAfterDeleted(deleted) is not null;
-            if (!hasPrev && hasNext)
+            // r-def-cursor-dao/mdb-pos-table (#117, #126, #129, #136) and
+            // r-q63-ready-gate/percent-position-table-and-index-accdb-mdb (#67-#70, #253-#254):
+            // under an index, PercentPosition on a deleted row resolves to the successor index entry's ordinal
+            // (0 on the deleted first row; (nextOrdinal - 1) / RecordCount on an intermediate deleted row), failing
+            // 3021 ("No current record.") when deleting the last row (hasPrev && !hasNext); peeking the successor
+            // also shifts the underlying B-tree cursor forward to that successor before the next MoveNext.
+            TableOccurrence next;
+            if (_position.DeletedAnchorAtSuccessor)
             {
-                return 0f;
+                next = deleted;
             }
-            if (hasPrev && !hasNext)
+            else
             {
-                failure = CursorFailure.NoCurrentRecord;
+                bool hasPrev = _order is IndexOrder idxOrder
+                    ? idxOrder.HasPreviousBeforeDeleted(deleted)
+                    : _order.PreviousBeforeDeleted(deleted) is not null;
+                TableOccurrence? nextOcc = _order.NextAfterDeleted(deleted);
+                if (nextOcc is not { } n)
+                {
+                    if (hasPrev)
+                    {
+                        failure = CursorFailure.NoCurrentRecord;
+                        return null;
+                    }
+                    failure = CursorFailure.NotObserved;
+                    return null;
+                }
+                _position.AdvanceDeletedAnchor(n);
+                if (!hasPrev)
+                {
+                    return 0f;
+                }
+                next = n;
+            }
+            if (!deletedIndex.TryGetLeafPosition(next.Root, next.Entry, out int dLeafOrd, out int dEntryOrd, out int dLeafCount, out int dLeaves))
+            {
+                failure = deletedIndex.LastFailure is not null ? CursorFailure.Storage : CursorFailure.NotObserved;
                 return null;
             }
+            if (dLeaves > 1)
+            {
+                return (float)(100.0 * (dLeafOrd + ((double)Math.Max(dEntryOrd - 1, 0) / dLeafCount)) / dLeaves);
+            }
+            return (float)(100.0 * Math.Max(dEntryOrd - 1, 0) / RecordCount);
         }
         if (_position.Current is not { } current)
         {
@@ -1111,9 +1178,15 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
                 : index.First());
 
         public TableOccurrence? PreviousBeforeDeleted(TableOccurrence deleted) =>
-            Finish(deleted.Entry is { } e
+            Finish(PeekPreviousBeforeDeleted(deleted));
+
+        public bool HasPreviousBeforeDeleted(TableOccurrence deleted) =>
+            PeekPreviousBeforeDeleted(deleted) is not null;
+
+        private IndexPosition? PeekPreviousBeforeDeleted(TableOccurrence deleted) =>
+            deleted.Entry is { } e
                 ? (_hasCurrentKey ? index.PreviousBeforeMovedOrDeleted(e, _currentKey.AsSpan(0, _currentKeyLen)) : index.BeforeDeleted(e))
-                : index.Last());
+                : index.Last();
     }
 }
 

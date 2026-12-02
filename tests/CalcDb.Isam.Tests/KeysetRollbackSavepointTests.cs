@@ -381,16 +381,18 @@ public sealed class KeysetRollbackSavepointTests
     [Fact]
     public void Unrecorded_dynaset_AddNew_cases_refuse_by_name_before_accepting()
     {
-        // 1. AddNew+Update inside nested BeginTrans (Depth == 2).
+        // 1. AddNew+Update inside nested BeginTrans (Depth == 2) now succeeds per
+        // evidence/r-q63-ready-gate/edit-publication-remaining-accdb-mdb/r-q63-ready-gate.edit-publication-remaining-accdb-mdb.c7b9842800.a1.json
+        // (calls #323-#325: rc0.AddNew/Value/Update inside Depth == 2).
         using (var rig = new DynasetRig(QMain))
         {
             (EditFrame frame, PopulationCursor rs, TableDefinition big) = rig.OpenDynaset("Big");
             Assert.Null(rig.Ws.BeginTrans());
             Assert.Null(rig.Ws.BeginTrans());
             UpdateOutcome nested = InsertId(frame, big, 9001);
-            Assert.False(nested.Succeeded);
-            Assert.Equal(MutationOpen.DynasetKeysetPopulation, nested.Open);
-            Assert.Equal(1, rs.RecordCount);
+            Assert.True(nested.Succeeded, nested.Detail);
+            Assert.True(rig.Ws.Rollback().Succeeded);
+            Assert.True(rig.Ws.CommitTrans().Succeeded);
         }
 
         // 2. AddNew+Update after partial population (RecordCount 501, incomplete).

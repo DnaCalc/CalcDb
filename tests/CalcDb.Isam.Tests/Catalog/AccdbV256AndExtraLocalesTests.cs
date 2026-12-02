@@ -135,9 +135,10 @@ public sealed class AccdbV256AndExtraLocalesTests
             new NewDatabaseRequest(FileFormat.Ace2007, NewDatabaseRequest.GeneralSort, 1252, ts), D));
 
         // Unrecorded characters/casings in TryEncodeLocaleTextKey.
+        // Czech "Ch"/"ch" and "ř" were recorded in r-q63-ready-gate/sort-non-general-collation-keys-accdb (0185fad55b.a1);
+        // other unrecorded Czech characters such as "ž" remain refused.
         Span<byte> buf = stackalloc byte[256];
-        Assert.False(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.CzechSort, "Chata", true, buf, out _));
-        Assert.False(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.CzechSort, "ř", true, buf, out _));
+        Assert.False(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.CzechSort, "ž", true, buf, out _));
         Assert.False(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.TurkishSort, "İ", true, buf, out _));
         Assert.False(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.LithuanianSort, "Y", true, buf, out _));
         Assert.False(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.DanishSort, "aa", true, buf, out _));

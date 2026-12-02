@@ -43,6 +43,8 @@ public enum NewFieldType : byte
     Decimal,
     BigInt,
     DateTime2,
+    ComplexText,
+    Attachment,
 }
 
 /// <summary>
@@ -71,7 +73,8 @@ public sealed record NewField(
     string? ValidationRule = null,
     string? ValidationText = null,
     bool AutoIncr = false,
-    string? Expression = null);
+    string? Expression = null,
+    bool AppendOnly = false);
 
 /// <summary>
 /// An index of a table (II-11 §28 constraint or CREATE INDEX): its name, its fields in key order, its option flags
@@ -128,10 +131,38 @@ public sealed record CreateIndexRequest(string Table, NewIndex Index, SchemaRout
 public sealed record DropTableRequest(string Table, SchemaRoute Route);
 
 /// <summary>
+/// A typed DAO attached/linked table (<c>dbAttachedTable = 6</c>) append request
+/// (evidence/r-q63-ready-gate/linked-tabledef-metadata-and-delete-accdb).
+/// </summary>
+public sealed record CreateLinkedTableRequest(
+    string Name,
+    string ForeignName,
+    string DatabasePath,
+    string? Connect = null,
+    SchemaRoute Route = SchemaRoute.Dao);
+
+/// <summary>
+/// A typed DAO <c>TableDef.RefreshLink</c> request on an attached/linked table
+/// (evidence/r-q63-ready-gate/linked-tabledef-metadata-and-delete-accdb).
+/// </summary>
+public sealed record RefreshLinkedTableRequest(
+    string Table,
+    string DatabasePath,
+    string? Connect = null,
+    SchemaRoute Route = SchemaRoute.Dao);
+
+/// <summary>
 /// A typed attached <c>TableDef.CreateField</c> + <c>Fields.Append</c> request
 /// (W-07 / R-CAT-1, R-DAO-1; evidence/r-q46-dao-ddl-multi/cf-attached-scalar-*, cf-attached-decimal-*).
 /// </summary>
-public sealed record AddFieldRequest(string Table, NewField Field, SchemaRoute Route);
+public sealed record AddFieldRequest(
+    string Table,
+    NewField Field,
+    SchemaRoute Route,
+    Guid? ComplexFlatGuid = null,
+    Guid? VhGuid = null,
+    Guid? VhTypeGuid = null,
+    Guid? VhModifiedGuid = null);
 
 /// <summary>
 /// A typed <c>ALTER TABLE ... ADD CONSTRAINT ... CHECK (...)</c> request (II-11 §28;
@@ -272,6 +303,7 @@ public enum FieldMetadataProperty : byte
 {
     Required,
     DefaultValue,
+    AppendOnly,
 }
 
 /// <summary>A refusal of a schema request: the DAO error ACE gives (a number), or a change this slice does not write (<see cref="NotWritten"/>).</summary>
@@ -296,7 +328,7 @@ public readonly record struct SchemaOutcome(SchemaRefusal? Refused, AcceptOutcom
 /// the record it was read from (evidence/r-q11-ddl-closure, evidence/r-q21-ddl-types, evidence/r-q26-column-order,
 /// evidence/r-q28-schema-write-open); what no record decides is refused by name.
 /// </summary>
-public sealed class SchemaWriter
+public sealed partial class SchemaWriter
 {
     /// <summary>A user table's TableDef type byte (evidence/r-q11-ddl-closure: <c>4E</c> at page 42 offset 40).</summary>
     public const byte UserTableType = 0x4E;
@@ -7475,6 +7507,10 @@ public sealed class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"DROP TABLE of {request.Table}, which the catalog does not list (ACE's refusal is not recorded)"), default, _pageCount);
         }
+        if (entry.Type == AttachedTableObjectType)
+        {
+            return DropLinkedTable(workspace, entry, request, isJet4Mdb);
+        }
         bool isSameTxnCreated = workspace.Depth == 1 && workspace.IsTxnCreatedTable(_cache, entry.Name);
         if (workspace.Depth == 1 && !isSameTxnCreated && (request.Route != SchemaRoute.Dao || isJet4Mdb))
         {
@@ -7624,9 +7660,23 @@ public sealed class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"attached DAO Fields.Append with UnicodeCompression on '{f.Name}' is not recorded"), default, _pageCount);
         }
+        if (f.Type is NewFieldType.ComplexText or NewFieldType.Attachment || f.AppendOnly)
+        {
+            return AddComplexOrAppendOnlyField(
+                workspace,
+                entry,
+                table,
+                f,
+                request.Route,
+                dateUpdateBits,
+                request.ComplexFlatGuid,
+                request.VhGuid,
+                request.VhTypeGuid,
+                request.VhModifiedGuid);
+        }
         if (f.Type is not (NewFieldType.Long or NewFieldType.Text or NewFieldType.Memo or NewFieldType.Decimal))
         {
-            return new SchemaOutcome(new SchemaRefusal(null, $"attached DAO Fields.Append of {f.Type} field '{f.Name}' is not recorded (only Long, Text, Memo, and Decimal(38,0) are recorded in evidence/r-q46-dao-ddl-multi/cf-attached-* and r-dao-1b/coll-append-field-existing-rows)"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, $"attached DAO Fields.Append of {f.Type} field '{f.Name}' is not recorded (only Long, Text, Memo, Decimal(38,0), ComplexText(109), and Attachment(101) are recorded in evidence/r-q46-dao-ddl-multi/cf-attached-*, r-dao-1b/coll-append-field-existing-rows, and r-q63-ready-gate/complex-fields-and-column-history-accdb)"), default, _pageCount);
         }
         if (f.Required && f.Type != NewFieldType.Long)
         {
@@ -7661,21 +7711,32 @@ public sealed class SchemaWriter
         }
         for (int i = 0; i < table.Columns.Count; i++)
         {
-            if (table.Columns[i].ColumnId != i || table.Columns[i].PhysicalNumber != i)
+            ColumnDescriptor existing = table.Columns[i];
+            if (existing.TypeCode == NativeTypes.Complex && (existing.ExtendedFlags & 0x20) != 0)
             {
-                return new SchemaOutcome(new SchemaRefusal(null, $"attached DAO Fields.Append on '{entry.Name}' with non-contiguous column numbering (column {i}: col={table.Columns[i].ColumnId}, phys={table.Columns[i].PhysicalNumber}) is not recorded"), default, _pageCount);
+                continue;
+            }
+            if (existing.PhysicalNumber >= table.Columns.Count)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"attached DAO Fields.Append on '{entry.Name}' with non-contiguous column numbering (column {i}: col={existing.ColumnId}, phys={existing.PhysicalNumber}) is not recorded"), default, _pageCount);
             }
         }
 
         int fixedEnd = 0;
+        int maxUserColId = -1;
         foreach (ColumnDescriptor existingCol in table.Columns)
         {
+            if (existingCol.TypeCode != NativeTypes.Complex || (existingCol.ExtendedFlags & 0x20) == 0)
+            {
+                maxUserColId = Math.Max(maxUserColId, existingCol.ColumnId);
+            }
             if (existingCol.IsFixed && existingCol.TypeCode != NativeTypes.Boolean)
             {
                 fixedEnd = Math.Max(fixedEnd, existingCol.FixedOffset + existingCol.Length);
             }
         }
         ushort nextColNum = (ushort)table.Columns.Count;
+        ushort nextColId = (ushort)(maxUserColId + 1);
         ushort variables = spec.VariableColumns;
         uint sortInfo = (uint)_sortOrder.Identifier | ((uint)_sortOrder.Reserved << 16) | ((uint)(byte)_sortOrder.Version << 24);
         uint typeInfo = f.Type switch
@@ -7690,55 +7751,55 @@ public sealed class SchemaWriter
         switch (f.Type)
         {
             case NewFieldType.YesNo:
-                newCol = new ColumnSpec(f.Name, NativeTypes.Boolean, nextColNum, variables, nextColNum, typeInfo, FixedColumnFlags, 0x00, 0, 1);
+                newCol = new ColumnSpec(f.Name, NativeTypes.Boolean, nextColNum, variables, nextColId, typeInfo, FixedColumnFlags, 0x00, 0, 1);
                 break;
             case NewFieldType.Byte:
                 addedFixedBytes = 1;
-                newCol = new ColumnSpec(f.Name, NativeTypes.Byte, nextColNum, variables, nextColNum, typeInfo, FixedColumnFlags, 0x00, (ushort)fixedEnd, 1);
+                newCol = new ColumnSpec(f.Name, NativeTypes.Byte, nextColNum, variables, nextColId, typeInfo, FixedColumnFlags, 0x00, (ushort)fixedEnd, 1);
                 break;
             case NewFieldType.Short:
                 addedFixedBytes = 2;
-                newCol = new ColumnSpec(f.Name, NativeTypes.Integer, nextColNum, variables, nextColNum, typeInfo, FixedColumnFlags, 0x00, (ushort)fixedEnd, 2);
+                newCol = new ColumnSpec(f.Name, NativeTypes.Integer, nextColNum, variables, nextColId, typeInfo, FixedColumnFlags, 0x00, (ushort)fixedEnd, 2);
                 break;
             case NewFieldType.Long:
                 addedFixedBytes = 4;
-                newCol = new ColumnSpec(f.Name, NativeTypes.Long, nextColNum, variables, nextColNum, typeInfo, FixedColumnFlags, 0x00, (ushort)fixedEnd, 4);
+                newCol = new ColumnSpec(f.Name, NativeTypes.Long, nextColNum, variables, nextColId, typeInfo, FixedColumnFlags, 0x00, (ushort)fixedEnd, 4);
                 break;
             case NewFieldType.Currency:
                 addedFixedBytes = 8;
-                newCol = new ColumnSpec(f.Name, NativeTypes.Currency, nextColNum, variables, nextColNum, typeInfo, FixedColumnFlags, 0x00, (ushort)fixedEnd, 8);
+                newCol = new ColumnSpec(f.Name, NativeTypes.Currency, nextColNum, variables, nextColId, typeInfo, FixedColumnFlags, 0x00, (ushort)fixedEnd, 8);
                 break;
             case NewFieldType.Single:
                 addedFixedBytes = 4;
-                newCol = new ColumnSpec(f.Name, NativeTypes.Single, nextColNum, variables, nextColNum, typeInfo, FixedColumnFlags, 0x00, (ushort)fixedEnd, 4);
+                newCol = new ColumnSpec(f.Name, NativeTypes.Single, nextColNum, variables, nextColId, typeInfo, FixedColumnFlags, 0x00, (ushort)fixedEnd, 4);
                 break;
             case NewFieldType.Double:
                 addedFixedBytes = 8;
-                newCol = new ColumnSpec(f.Name, NativeTypes.Double, nextColNum, variables, nextColNum, typeInfo, FixedColumnFlags, 0x00, (ushort)fixedEnd, 8);
+                newCol = new ColumnSpec(f.Name, NativeTypes.Double, nextColNum, variables, nextColId, typeInfo, FixedColumnFlags, 0x00, (ushort)fixedEnd, 8);
                 break;
             case NewFieldType.DateTime:
                 addedFixedBytes = 8;
-                newCol = new ColumnSpec(f.Name, NativeTypes.DateTime, nextColNum, variables, nextColNum, typeInfo, FixedColumnFlags, 0x00, (ushort)fixedEnd, 8);
+                newCol = new ColumnSpec(f.Name, NativeTypes.DateTime, nextColNum, variables, nextColId, typeInfo, FixedColumnFlags, 0x00, (ushort)fixedEnd, 8);
                 break;
             case NewFieldType.Guid:
                 addedFixedBytes = 16;
-                newCol = new ColumnSpec(f.Name, NativeTypes.Guid, nextColNum, variables, nextColNum, typeInfo, FixedColumnFlags, 0x00, (ushort)fixedEnd, 16);
+                newCol = new ColumnSpec(f.Name, NativeTypes.Guid, nextColNum, variables, nextColId, typeInfo, FixedColumnFlags, 0x00, (ushort)fixedEnd, 16);
                 break;
             case NewFieldType.Decimal:
                 addedFixedBytes = 17;
-                newCol = new ColumnSpec(f.Name, NativeTypes.Numeric, nextColNum, variables, nextColNum, typeInfo, FixedColumnFlags, 0x00, (ushort)fixedEnd, 17);
+                newCol = new ColumnSpec(f.Name, NativeTypes.Numeric, nextColNum, variables, nextColId, typeInfo, FixedColumnFlags, 0x00, (ushort)fixedEnd, 17);
                 break;
             case NewFieldType.VarBinary:
-                newCol = new ColumnSpec(f.Name, NativeTypes.Binary, nextColNum, variables, nextColNum, typeInfo, VariableColumnFlags, 0x00, 0, (ushort)f.Size);
+                newCol = new ColumnSpec(f.Name, NativeTypes.Binary, nextColNum, variables, nextColId, typeInfo, VariableColumnFlags, 0x00, 0, (ushort)f.Size);
                 variables++;
                 break;
             case NewFieldType.Text:
-                newCol = new ColumnSpec(f.Name, NativeTypes.Text, nextColNum, variables, nextColNum, typeInfo, VariableColumnFlags, 0x00, 0, (ushort)(f.Size * 2));
+                newCol = new ColumnSpec(f.Name, NativeTypes.Text, nextColNum, variables, nextColId, typeInfo, VariableColumnFlags, 0x00, 0, (ushort)(f.Size * 2));
                 variables++;
                 break;
             case NewFieldType.Ole:
             case NewFieldType.Memo:
-                newCol = new ColumnSpec(f.Name, f.Type == NewFieldType.Memo ? NativeTypes.Memo : NativeTypes.Ole, nextColNum, variables, nextColNum, typeInfo, VariableColumnFlags, 0x00, 0, 0);
+                newCol = new ColumnSpec(f.Name, f.Type == NewFieldType.Memo ? NativeTypes.Memo : NativeTypes.Ole, nextColNum, variables, nextColId, typeInfo, VariableColumnFlags, 0x00, 0, 0);
                 variables++;
                 break;
             default:
@@ -8265,6 +8326,14 @@ public sealed class SchemaWriter
         if (property == FieldMetadataProperty.Required && !required.HasValue)
         {
             return new SchemaOutcome(new SchemaRefusal(null, "SetFieldMetadata(Required) requires a boolean value"), default, _pageCount);
+        }
+        if (property == FieldMetadataProperty.AppendOnly)
+        {
+            if (!required.HasValue)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, "SetFieldMetadata(AppendOnly) requires a boolean value"), default, _pageCount);
+            }
+            return SetFieldAppendOnly(workspace, tableName, columnName, required.Value, dateUpdateBits, longValueTicks);
         }
         if (property == FieldMetadataProperty.DefaultValue && defaultValue is null)
         {

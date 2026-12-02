@@ -299,7 +299,16 @@ public sealed class PropertyBlob
         switch (p.NativeType)
         {
             case NativeTypes.Boolean:
-                return b.Length == 1 ? new(p.NativeType, 0, 0, b[0] != 0, null, null, null) : Fail($"a Boolean payload of {b.Length} bytes");
+                if (b.Length == 1)
+                {
+                    return new(p.NativeType, 0, 0, b[0] != 0, null, null, null);
+                }
+                if (b.Length == 4)
+                {
+                    // AppendOnly in ACCDB MR2 blobs stores a 4-byte LE Boolean (complex-fields-and-column-history-accdb page 58).
+                    return new(p.NativeType, 0, 0, BinaryPrimitives.ReadInt32LittleEndian(b) != 0, null, null, null);
+                }
+                return Fail($"a Boolean payload of {b.Length} bytes");
             case NativeTypes.Byte or NativeTypes.Integer or NativeTypes.Long:
             {
                 int width = NativeTypes.FixedWidth(p.NativeType)!.Value;

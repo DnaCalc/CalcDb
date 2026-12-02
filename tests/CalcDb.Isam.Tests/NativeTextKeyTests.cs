@@ -323,9 +323,17 @@ public sealed class NativeTextKeyTests(ITestOutputHelper output)
                     Assert.Null(SortDescriptors.Family(first.TextSort!.Value, out _));
                     TableCursor cursor = TableCursor.Open(db.Cache, D, table, db.PageCount, 1, out _)!;
                     Assert.Equal(IndexRefusal.None, cursor.SetIndex(logical.Name));
+                    // 1029 (Czech), 1053 (Swedish), 1041 (Japanese), 1031 (German) now encode recorded ASCII/locale
+                    // tokens via LocaleTextKeys (r-q63 0185fad55b), while unrecorded tokens (e.g. U+6F22) and
+                    // unmodelled orders (2057, 1049) still refuse with SortOrderNotModelled.
+                    string refusedSeekToken = LocaleTextKeys.IsSupported(first.TextSort!.Value) ? "\u6F22" : "a";
+                    if (LocaleTextKeys.IsSupported(first.TextSort!.Value))
+                    {
+                        Assert.Equal(IndexRefusal.None, cursor.Seek(SeekOperator.GreaterOrEqual, [new SeekKey(KeyValue.OfText("a".AsMemory()))], out _));
+                    }
                     RowToken? before = cursor.Current;
                     long counted = CalcDb.Foundation.Diagnostics.CostCounters.Current.SortOrderTextSeekRefusals;
-                    Assert.Equal(IndexRefusal.SortOrderNotModelled, cursor.Seek(SeekOperator.Equal, [new SeekKey(KeyValue.OfText("a".AsMemory()))], out bool found));
+                    Assert.Equal(IndexRefusal.SortOrderNotModelled, cursor.Seek(SeekOperator.Equal, [new SeekKey(KeyValue.OfText(refusedSeekToken.AsMemory()))], out bool found));
                     Assert.False(found);
                     Assert.Equal(counted + 1, CalcDb.Foundation.Diagnostics.CostCounters.Current.SortOrderTextSeekRefusals);
                     Assert.Equal(before, cursor.Current);
