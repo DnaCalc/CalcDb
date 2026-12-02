@@ -1,0 +1,756 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q62-ready-gate/roworder-snapshot-ties-and-top-accdb",
+  "bookRefs": [
+    "R-SQL-1",
+    "R-SORT-3",
+    "R-CURSOR-1",
+    "CUR-POS",
+    "CUR-POP",
+    "SQL-TOP"
+  ],
+  "description": "ACCDB row-order ties & TOP probe: creates tables with 9, 10, 11, 12 (sequential + scrambled), 13, 14, 15, 16, 20, 50 tied rows (PK on ID, IX_K on K, inserted in sequential ID order 1..N except T12S), unindexed 10/16-row controls (T10U, T16U, heap T10H), and TTop (12 rows with ties crossing TOP 5). Keeps full pages before/after DDL+inserts+Close, then opens read-only and reads SELECT ID FROM ... ORDER BY K [DESC] across Snapshot (4), ForwardOnly (8), and Dynaset (2), plus SELECT TOP 5 ID, K on T10, T16, TTop.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "q62-roworder-ties.accdb"},
+      {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"},
+      {"type": "i4", "value": 128}
+    ], "bind": "dbw"},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Seq (n LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Seq VALUES (0)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Seq VALUES (1)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Seq VALUES (2)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Seq VALUES (3)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Seq VALUES (4)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Seq VALUES (5)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Seq VALUES (6)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Seq VALUES (7)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Seq VALUES (8)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Seq VALUES (9)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE T9 (ID LONG CONSTRAINT PK_T9 PRIMARY KEY, K TEXT(10))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T9 (ID, K) SELECT n + 1, 'a' FROM Seq WHERE n < 9"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX_K9 ON T9 (K)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE T10 (ID LONG CONSTRAINT PK_T10 PRIMARY KEY, K TEXT(10))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T10 (ID, K) SELECT n + 1, 'a' FROM Seq"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX_K10 ON T10 (K)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE T10U (ID LONG CONSTRAINT PK_T10U PRIMARY KEY, K TEXT(10))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T10U (ID, K) SELECT n + 1, 'a' FROM Seq"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE T10H (ID LONG, K TEXT(10))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T10H (ID, K) SELECT n + 1, 'a' FROM Seq"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE T11 (ID LONG CONSTRAINT PK_T11 PRIMARY KEY, K TEXT(10))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T11 VALUES (1, 'a')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T11 VALUES (2, 'a')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T11 VALUES (3, 'a')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T11 VALUES (4, 'a')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T11 VALUES (5, 'a')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T11 VALUES (6, 'a')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T11 VALUES (7, 'a')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T11 VALUES (8, 'a')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T11 VALUES (9, 'a')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T11 VALUES (10, 'a')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T11 VALUES (11, 'a')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX_K11 ON T11 (K)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE T12 (ID LONG CONSTRAINT PK_T12 PRIMARY KEY, K TEXT(10))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T12 (ID, K) SELECT ID, K FROM T11"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T12 VALUES (12, 'a')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX_K12 ON T12 (K)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE T13 (ID LONG CONSTRAINT PK_T13 PRIMARY KEY, K TEXT(10))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T13 (ID, K) SELECT ID, K FROM T12"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T13 VALUES (13, 'a')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX_K13 ON T13 (K)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE T14 (ID LONG CONSTRAINT PK_T14 PRIMARY KEY, K TEXT(10))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T14 (ID, K) SELECT ID, K FROM T13"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T14 VALUES (14, 'a')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX_K14 ON T14 (K)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE T15 (ID LONG CONSTRAINT PK_T15 PRIMARY KEY, K TEXT(10))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T15 (ID, K) SELECT ID, K FROM T14"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T15 VALUES (15, 'a')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX_K15 ON T15 (K)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE T12S (ID LONG CONSTRAINT PK_T12S PRIMARY KEY, K TEXT(10))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T12S VALUES (7, 'a')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T12S VALUES (2, 'a')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T12S VALUES (11, 'a')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T12S VALUES (4, 'a')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T12S VALUES (9, 'a')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T12S VALUES (1, 'a')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T12S VALUES (12, 'a')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T12S VALUES (5, 'a')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T12S VALUES (8, 'a')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T12S VALUES (3, 'a')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T12S VALUES (10, 'a')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T12S VALUES (6, 'a')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX_K12S ON T12S (K)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE T16 (ID LONG CONSTRAINT PK_T16 PRIMARY KEY, K TEXT(10))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T16 (ID, K) SELECT ID, K FROM T15"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T16 VALUES (16, 'a')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX_K16 ON T16 (K)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE T16U (ID LONG CONSTRAINT PK_T16U PRIMARY KEY, K TEXT(10))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T16U (ID, K) SELECT ID, K FROM T16"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE T20 (ID LONG CONSTRAINT PK_T20 PRIMARY KEY, K TEXT(10))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T20 (ID, K) SELECT ID, K FROM T16"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T20 VALUES (17, 'a')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T20 VALUES (18, 'a')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T20 VALUES (19, 'a')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T20 VALUES (20, 'a')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX_K20 ON T20 (K)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE T50 (ID LONG CONSTRAINT PK_T50 PRIMARY KEY, K TEXT(10))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T50 (ID, K) SELECT ID, K FROM T20"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T50 (ID, K) SELECT ID + 20, K FROM T20"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T50 (ID, K) SELECT ID + 40, K FROM T10"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX_K50 ON T50 (K)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TTop (ID LONG CONSTRAINT PK_TTop PRIMARY KEY, K TEXT(10))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TTop VALUES (1, 'a')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TTop VALUES (2, 'b')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TTop VALUES (3, 'b')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TTop VALUES (4, 'b')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TTop VALUES (5, 'b')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TTop VALUES (6, 'b')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TTop VALUES (7, 'b')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TTop VALUES (8, 'b')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TTop VALUES (9, 'c')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TTop VALUES (10, 'c')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TTop VALUES (11, 'd')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TTop VALUES (12, 'e')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX_KTop ON TTop (K)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "dbw", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "dbw"},
+    {"op": "observeFiles", "label": "after-create-close", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgw", "file": "work:q62-roworder-ties.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgw", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pgw"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "q62-roworder-ties.accdb"},
+      {"type": "bool", "value": false},
+      {"type": "bool", "value": true}
+    ], "bind": "db"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T9 ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "rs_t9_asc_s"},
+    {"op": "loopUntil", "target": "rs_t9_asc_s", "member": "EOF", "maxIterations": 12, "body": [
+      {"op": "invoke", "target": "rs_t9_asc_s", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t9_asc_s", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t9_asc_s", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t9_asc_s"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T9 ORDER BY K DESC"}, {"type": "i4", "value": 4}], "bind": "rs_t9_desc_s"},
+    {"op": "loopUntil", "target": "rs_t9_desc_s", "member": "EOF", "maxIterations": 12, "body": [
+      {"op": "invoke", "target": "rs_t9_desc_s", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t9_desc_s", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t9_desc_s", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t9_desc_s"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T10 ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "rs_t10_asc_s"},
+    {"op": "loopUntil", "target": "rs_t10_asc_s", "member": "EOF", "maxIterations": 12, "body": [
+      {"op": "invoke", "target": "rs_t10_asc_s", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t10_asc_s", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t10_asc_s", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t10_asc_s"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T10 ORDER BY K DESC"}, {"type": "i4", "value": 4}], "bind": "rs_t10_desc_s"},
+    {"op": "loopUntil", "target": "rs_t10_desc_s", "member": "EOF", "maxIterations": 12, "body": [
+      {"op": "invoke", "target": "rs_t10_desc_s", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t10_desc_s", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t10_desc_s", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t10_desc_s"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T10 ORDER BY K"}, {"type": "i4", "value": 8}], "bind": "rs_t10_asc_f"},
+    {"op": "loopUntil", "target": "rs_t10_asc_f", "member": "EOF", "maxIterations": 12, "body": [
+      {"op": "invoke", "target": "rs_t10_asc_f", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t10_asc_f", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t10_asc_f", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t10_asc_f"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T10 ORDER BY K DESC"}, {"type": "i4", "value": 8}], "bind": "rs_t10_desc_f"},
+    {"op": "loopUntil", "target": "rs_t10_desc_f", "member": "EOF", "maxIterations": 12, "body": [
+      {"op": "invoke", "target": "rs_t10_desc_f", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t10_desc_f", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t10_desc_f", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t10_desc_f"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T10 ORDER BY K"}, {"type": "i4", "value": 2}], "bind": "rs_t10_asc_d"},
+    {"op": "loopUntil", "target": "rs_t10_asc_d", "member": "EOF", "maxIterations": 12, "body": [
+      {"op": "invoke", "target": "rs_t10_asc_d", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t10_asc_d", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t10_asc_d", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t10_asc_d"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T10 ORDER BY K DESC"}, {"type": "i4", "value": 2}], "bind": "rs_t10_desc_d"},
+    {"op": "loopUntil", "target": "rs_t10_desc_d", "member": "EOF", "maxIterations": 12, "body": [
+      {"op": "invoke", "target": "rs_t10_desc_d", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t10_desc_d", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t10_desc_d", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t10_desc_d"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T10U ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "rs_t10u_asc_s"},
+    {"op": "loopUntil", "target": "rs_t10u_asc_s", "member": "EOF", "maxIterations": 12, "body": [
+      {"op": "invoke", "target": "rs_t10u_asc_s", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t10u_asc_s", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t10u_asc_s", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t10u_asc_s"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T10U ORDER BY K"}, {"type": "i4", "value": 2}], "bind": "rs_t10u_asc_d"},
+    {"op": "loopUntil", "target": "rs_t10u_asc_d", "member": "EOF", "maxIterations": 12, "body": [
+      {"op": "invoke", "target": "rs_t10u_asc_d", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t10u_asc_d", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t10u_asc_d", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t10u_asc_d"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T10H ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "rs_t10h_asc_s"},
+    {"op": "loopUntil", "target": "rs_t10h_asc_s", "member": "EOF", "maxIterations": 12, "body": [
+      {"op": "invoke", "target": "rs_t10h_asc_s", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t10h_asc_s", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t10h_asc_s", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t10h_asc_s"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T11 ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "rs_t11_asc_s"},
+    {"op": "loopUntil", "target": "rs_t11_asc_s", "member": "EOF", "maxIterations": 14, "body": [
+      {"op": "invoke", "target": "rs_t11_asc_s", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t11_asc_s", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t11_asc_s", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t11_asc_s"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T11 ORDER BY K DESC"}, {"type": "i4", "value": 4}], "bind": "rs_t11_desc_s"},
+    {"op": "loopUntil", "target": "rs_t11_desc_s", "member": "EOF", "maxIterations": 14, "body": [
+      {"op": "invoke", "target": "rs_t11_desc_s", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t11_desc_s", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t11_desc_s", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t11_desc_s"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T11 ORDER BY K"}, {"type": "i4", "value": 8}], "bind": "rs_t11_asc_f"},
+    {"op": "loopUntil", "target": "rs_t11_asc_f", "member": "EOF", "maxIterations": 14, "body": [
+      {"op": "invoke", "target": "rs_t11_asc_f", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t11_asc_f", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t11_asc_f", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t11_asc_f"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T11 ORDER BY K"}, {"type": "i4", "value": 2}], "bind": "rs_t11_asc_d"},
+    {"op": "loopUntil", "target": "rs_t11_asc_d", "member": "EOF", "maxIterations": 14, "body": [
+      {"op": "invoke", "target": "rs_t11_asc_d", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t11_asc_d", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t11_asc_d", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t11_asc_d"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T12 ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "rs_t12_asc_s"},
+    {"op": "loopUntil", "target": "rs_t12_asc_s", "member": "EOF", "maxIterations": 14, "body": [
+      {"op": "invoke", "target": "rs_t12_asc_s", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t12_asc_s", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t12_asc_s", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t12_asc_s"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T12 ORDER BY K DESC"}, {"type": "i4", "value": 4}], "bind": "rs_t12_desc_s"},
+    {"op": "loopUntil", "target": "rs_t12_desc_s", "member": "EOF", "maxIterations": 14, "body": [
+      {"op": "invoke", "target": "rs_t12_desc_s", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t12_desc_s", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t12_desc_s", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t12_desc_s"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T12 ORDER BY K"}, {"type": "i4", "value": 8}], "bind": "rs_t12_asc_f"},
+    {"op": "loopUntil", "target": "rs_t12_asc_f", "member": "EOF", "maxIterations": 14, "body": [
+      {"op": "invoke", "target": "rs_t12_asc_f", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t12_asc_f", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t12_asc_f", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t12_asc_f"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T12 ORDER BY K"}, {"type": "i4", "value": 2}], "bind": "rs_t12_asc_d"},
+    {"op": "loopUntil", "target": "rs_t12_asc_d", "member": "EOF", "maxIterations": 14, "body": [
+      {"op": "invoke", "target": "rs_t12_asc_d", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t12_asc_d", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t12_asc_d", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t12_asc_d"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T12S ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "rs_t12s_asc_s"},
+    {"op": "loopUntil", "target": "rs_t12s_asc_s", "member": "EOF", "maxIterations": 14, "body": [
+      {"op": "invoke", "target": "rs_t12s_asc_s", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t12s_asc_s", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t12s_asc_s", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t12s_asc_s"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T12S ORDER BY K"}, {"type": "i4", "value": 2}], "bind": "rs_t12s_asc_d"},
+    {"op": "loopUntil", "target": "rs_t12s_asc_d", "member": "EOF", "maxIterations": 14, "body": [
+      {"op": "invoke", "target": "rs_t12s_asc_d", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t12s_asc_d", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t12s_asc_d", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t12s_asc_d"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T13 ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "rs_t13_asc_s"},
+    {"op": "loopUntil", "target": "rs_t13_asc_s", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rs_t13_asc_s", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t13_asc_s", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t13_asc_s", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t13_asc_s"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T13 ORDER BY K DESC"}, {"type": "i4", "value": 4}], "bind": "rs_t13_desc_s"},
+    {"op": "loopUntil", "target": "rs_t13_desc_s", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rs_t13_desc_s", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t13_desc_s", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t13_desc_s", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t13_desc_s"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T13 ORDER BY K"}, {"type": "i4", "value": 8}], "bind": "rs_t13_asc_f"},
+    {"op": "loopUntil", "target": "rs_t13_asc_f", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rs_t13_asc_f", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t13_asc_f", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t13_asc_f", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t13_asc_f"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T13 ORDER BY K"}, {"type": "i4", "value": 2}], "bind": "rs_t13_asc_d"},
+    {"op": "loopUntil", "target": "rs_t13_asc_d", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rs_t13_asc_d", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t13_asc_d", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t13_asc_d", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t13_asc_d"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T14 ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "rs_t14_asc_s"},
+    {"op": "loopUntil", "target": "rs_t14_asc_s", "member": "EOF", "maxIterations": 18, "body": [
+      {"op": "invoke", "target": "rs_t14_asc_s", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t14_asc_s", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t14_asc_s", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t14_asc_s"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T14 ORDER BY K DESC"}, {"type": "i4", "value": 4}], "bind": "rs_t14_desc_s"},
+    {"op": "loopUntil", "target": "rs_t14_desc_s", "member": "EOF", "maxIterations": 18, "body": [
+      {"op": "invoke", "target": "rs_t14_desc_s", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t14_desc_s", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t14_desc_s", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t14_desc_s"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T14 ORDER BY K"}, {"type": "i4", "value": 8}], "bind": "rs_t14_asc_f"},
+    {"op": "loopUntil", "target": "rs_t14_asc_f", "member": "EOF", "maxIterations": 18, "body": [
+      {"op": "invoke", "target": "rs_t14_asc_f", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t14_asc_f", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t14_asc_f", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t14_asc_f"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T14 ORDER BY K"}, {"type": "i4", "value": 2}], "bind": "rs_t14_asc_d"},
+    {"op": "loopUntil", "target": "rs_t14_asc_d", "member": "EOF", "maxIterations": 18, "body": [
+      {"op": "invoke", "target": "rs_t14_asc_d", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t14_asc_d", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t14_asc_d", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t14_asc_d"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T15 ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "rs_t15_asc_s"},
+    {"op": "loopUntil", "target": "rs_t15_asc_s", "member": "EOF", "maxIterations": 18, "body": [
+      {"op": "invoke", "target": "rs_t15_asc_s", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t15_asc_s", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t15_asc_s", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t15_asc_s"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T15 ORDER BY K DESC"}, {"type": "i4", "value": 4}], "bind": "rs_t15_desc_s"},
+    {"op": "loopUntil", "target": "rs_t15_desc_s", "member": "EOF", "maxIterations": 18, "body": [
+      {"op": "invoke", "target": "rs_t15_desc_s", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t15_desc_s", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t15_desc_s", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t15_desc_s"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T15 ORDER BY K"}, {"type": "i4", "value": 8}], "bind": "rs_t15_asc_f"},
+    {"op": "loopUntil", "target": "rs_t15_asc_f", "member": "EOF", "maxIterations": 18, "body": [
+      {"op": "invoke", "target": "rs_t15_asc_f", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t15_asc_f", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t15_asc_f", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t15_asc_f"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T15 ORDER BY K"}, {"type": "i4", "value": 2}], "bind": "rs_t15_asc_d"},
+    {"op": "loopUntil", "target": "rs_t15_asc_d", "member": "EOF", "maxIterations": 18, "body": [
+      {"op": "invoke", "target": "rs_t15_asc_d", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t15_asc_d", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t15_asc_d", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t15_asc_d"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T16 ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "rs_t16_asc_s"},
+    {"op": "loopUntil", "target": "rs_t16_asc_s", "member": "EOF", "maxIterations": 20, "body": [
+      {"op": "invoke", "target": "rs_t16_asc_s", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t16_asc_s", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t16_asc_s", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t16_asc_s"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T16 ORDER BY K DESC"}, {"type": "i4", "value": 4}], "bind": "rs_t16_desc_s"},
+    {"op": "loopUntil", "target": "rs_t16_desc_s", "member": "EOF", "maxIterations": 20, "body": [
+      {"op": "invoke", "target": "rs_t16_desc_s", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t16_desc_s", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t16_desc_s", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t16_desc_s"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T16 ORDER BY K"}, {"type": "i4", "value": 8}], "bind": "rs_t16_asc_f"},
+    {"op": "loopUntil", "target": "rs_t16_asc_f", "member": "EOF", "maxIterations": 20, "body": [
+      {"op": "invoke", "target": "rs_t16_asc_f", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t16_asc_f", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t16_asc_f", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t16_asc_f"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T16 ORDER BY K DESC"}, {"type": "i4", "value": 8}], "bind": "rs_t16_desc_f"},
+    {"op": "loopUntil", "target": "rs_t16_desc_f", "member": "EOF", "maxIterations": 20, "body": [
+      {"op": "invoke", "target": "rs_t16_desc_f", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t16_desc_f", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t16_desc_f", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t16_desc_f"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T16 ORDER BY K"}, {"type": "i4", "value": 2}], "bind": "rs_t16_asc_d"},
+    {"op": "loopUntil", "target": "rs_t16_asc_d", "member": "EOF", "maxIterations": 20, "body": [
+      {"op": "invoke", "target": "rs_t16_asc_d", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t16_asc_d", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t16_asc_d", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t16_asc_d"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T16 ORDER BY K DESC"}, {"type": "i4", "value": 2}], "bind": "rs_t16_desc_d"},
+    {"op": "loopUntil", "target": "rs_t16_desc_d", "member": "EOF", "maxIterations": 20, "body": [
+      {"op": "invoke", "target": "rs_t16_desc_d", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t16_desc_d", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t16_desc_d", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t16_desc_d"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T16U ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "rs_t16u_asc_s"},
+    {"op": "loopUntil", "target": "rs_t16u_asc_s", "member": "EOF", "maxIterations": 20, "body": [
+      {"op": "invoke", "target": "rs_t16u_asc_s", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t16u_asc_s", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t16u_asc_s", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t16u_asc_s"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T20 ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "rs_t20_asc_s"},
+    {"op": "loopUntil", "target": "rs_t20_asc_s", "member": "EOF", "maxIterations": 24, "body": [
+      {"op": "invoke", "target": "rs_t20_asc_s", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t20_asc_s", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t20_asc_s", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t20_asc_s"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T20 ORDER BY K DESC"}, {"type": "i4", "value": 4}], "bind": "rs_t20_desc_s"},
+    {"op": "loopUntil", "target": "rs_t20_desc_s", "member": "EOF", "maxIterations": 24, "body": [
+      {"op": "invoke", "target": "rs_t20_desc_s", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t20_desc_s", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t20_desc_s", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t20_desc_s"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T20 ORDER BY K"}, {"type": "i4", "value": 8}], "bind": "rs_t20_asc_f"},
+    {"op": "loopUntil", "target": "rs_t20_asc_f", "member": "EOF", "maxIterations": 24, "body": [
+      {"op": "invoke", "target": "rs_t20_asc_f", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t20_asc_f", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t20_asc_f", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t20_asc_f"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T20 ORDER BY K"}, {"type": "i4", "value": 2}], "bind": "rs_t20_asc_d"},
+    {"op": "loopUntil", "target": "rs_t20_asc_d", "member": "EOF", "maxIterations": 24, "body": [
+      {"op": "invoke", "target": "rs_t20_asc_d", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t20_asc_d", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t20_asc_d", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t20_asc_d"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T50 ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "rs_t50_asc_s"},
+    {"op": "loopUntil", "target": "rs_t50_asc_s", "member": "EOF", "maxIterations": 55, "body": [
+      {"op": "invoke", "target": "rs_t50_asc_s", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t50_asc_s", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t50_asc_s", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t50_asc_s"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T50 ORDER BY K DESC"}, {"type": "i4", "value": 4}], "bind": "rs_t50_desc_s"},
+    {"op": "loopUntil", "target": "rs_t50_desc_s", "member": "EOF", "maxIterations": 55, "body": [
+      {"op": "invoke", "target": "rs_t50_desc_s", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t50_desc_s", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t50_desc_s", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t50_desc_s"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T50 ORDER BY K"}, {"type": "i4", "value": 8}], "bind": "rs_t50_asc_f"},
+    {"op": "loopUntil", "target": "rs_t50_asc_f", "member": "EOF", "maxIterations": 55, "body": [
+      {"op": "invoke", "target": "rs_t50_asc_f", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t50_asc_f", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t50_asc_f", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t50_asc_f"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T50 ORDER BY K"}, {"type": "i4", "value": 2}], "bind": "rs_t50_asc_d"},
+    {"op": "loopUntil", "target": "rs_t50_asc_d", "member": "EOF", "maxIterations": 55, "body": [
+      {"op": "invoke", "target": "rs_t50_asc_d", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rs_t50_asc_d", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_t50_asc_d", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs_t50_asc_d"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT TOP 5 ID, K FROM T10 ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "top_t10_asc_s"},
+    {"op": "loopUntil", "target": "top_t10_asc_s", "member": "EOF", "maxIterations": 14, "body": [
+      {"op": "invoke", "target": "top_t10_asc_s", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "top_t10_asc_s", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "top_t10_asc_s", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "top_t10_asc_s"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT TOP 5 ID, K FROM T10 ORDER BY K DESC"}, {"type": "i4", "value": 4}], "bind": "top_t10_desc_s"},
+    {"op": "loopUntil", "target": "top_t10_desc_s", "member": "EOF", "maxIterations": 14, "body": [
+      {"op": "invoke", "target": "top_t10_desc_s", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "top_t10_desc_s", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "top_t10_desc_s", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "top_t10_desc_s"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT TOP 5 ID, K FROM T10 ORDER BY K"}, {"type": "i4", "value": 8}], "bind": "top_t10_asc_f"},
+    {"op": "loopUntil", "target": "top_t10_asc_f", "member": "EOF", "maxIterations": 14, "body": [
+      {"op": "invoke", "target": "top_t10_asc_f", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "top_t10_asc_f", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "top_t10_asc_f", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "top_t10_asc_f"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT TOP 5 ID, K FROM T10 ORDER BY K"}, {"type": "i4", "value": 2}], "bind": "top_t10_asc_d"},
+    {"op": "loopUntil", "target": "top_t10_asc_d", "member": "EOF", "maxIterations": 14, "body": [
+      {"op": "invoke", "target": "top_t10_asc_d", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "top_t10_asc_d", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "top_t10_asc_d", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "top_t10_asc_d"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT TOP 5 ID, K FROM T16 ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "top_t16_asc_s"},
+    {"op": "loopUntil", "target": "top_t16_asc_s", "member": "EOF", "maxIterations": 20, "body": [
+      {"op": "invoke", "target": "top_t16_asc_s", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "top_t16_asc_s", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "top_t16_asc_s", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "top_t16_asc_s"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT TOP 5 ID, K FROM T16 ORDER BY K DESC"}, {"type": "i4", "value": 4}], "bind": "top_t16_desc_s"},
+    {"op": "loopUntil", "target": "top_t16_desc_s", "member": "EOF", "maxIterations": 20, "body": [
+      {"op": "invoke", "target": "top_t16_desc_s", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "f0"},
+      {"op": "invoke", "target": "f0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "f0"}, {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "top_t16_desc_s", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "top_t16_desc_s", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "top_t16_desc_s"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT TOP 5 ID, K FROM TTop ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "top_ttop_asc_s"},
+    {"op": "invoke", "target": "top_ttop_asc_s", "member": "MoveLast", "kind": "method", "args": []},
+    {"op": "invoke", "target": "top_ttop_asc_s", "member": "RecordCount", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "top_ttop_asc_s", "member": "MoveFirst", "kind": "method", "args": []},
+    {"op": "loopUntil", "target": "top_ttop_asc_s", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "top_ttop_asc_s", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "forEachItem", "target": "fl", "bind": "f", "maxItems": 2, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "top_ttop_asc_s", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "top_ttop_asc_s", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "top_ttop_asc_s"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT TOP 5 ID, K FROM TTop ORDER BY K DESC"}, {"type": "i4", "value": 4}], "bind": "top_ttop_desc_s"},
+    {"op": "invoke", "target": "top_ttop_desc_s", "member": "MoveLast", "kind": "method", "args": []},
+    {"op": "invoke", "target": "top_ttop_desc_s", "member": "RecordCount", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "top_ttop_desc_s", "member": "MoveFirst", "kind": "method", "args": []},
+    {"op": "loopUntil", "target": "top_ttop_desc_s", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "top_ttop_desc_s", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "forEachItem", "target": "fl", "bind": "f", "maxItems": 2, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "top_ttop_desc_s", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "top_ttop_desc_s", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "top_ttop_desc_s"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT TOP 5 ID, K FROM TTop ORDER BY K"}, {"type": "i4", "value": 8}], "bind": "top_ttop_asc_f"},
+    {"op": "loopUntil", "target": "top_ttop_asc_f", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "top_ttop_asc_f", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "forEachItem", "target": "fl", "bind": "f", "maxItems": 2, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "top_ttop_asc_f", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "top_ttop_asc_f", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "top_ttop_asc_f"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT TOP 5 ID, K FROM TTop ORDER BY K"}, {"type": "i4", "value": 2}], "bind": "top_ttop_asc_d"},
+    {"op": "invoke", "target": "top_ttop_asc_d", "member": "MoveLast", "kind": "method", "args": []},
+    {"op": "invoke", "target": "top_ttop_asc_d", "member": "RecordCount", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "top_ttop_asc_d", "member": "MoveFirst", "kind": "method", "args": []},
+    {"op": "loopUntil", "target": "top_ttop_asc_d", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "top_ttop_asc_d", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "forEachItem", "target": "fl", "bind": "f", "maxItems": 2, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "top_ttop_asc_d", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "top_ttop_asc_d", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "top_ttop_asc_d"},
+
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db"},
+    {"op": "release", "target": "eng"},
+    {"op": "observeFiles", "label": "after-close", "keep": true, "pageSize": 4096}
+  ]
+}

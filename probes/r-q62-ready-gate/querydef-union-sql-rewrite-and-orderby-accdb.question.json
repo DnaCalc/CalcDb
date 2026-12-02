@@ -1,0 +1,192 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q62-ready-gate/querydef-union-sql-rewrite-and-orderby-accdb",
+  "bookRefs": [
+    "R-CAT-1",
+    "CAT-Q",
+    "CAT-V",
+    "II-06",
+    "W-07"
+  ],
+  "description": "ACCDB QueryDef gaps with kept pages before/after every mutation and Close: (a) QueryDef.SQL rewrites involving UNION/UNION ALL (Select -> Union -> UnionAll -> Select as in qd-sql-change-type-tracking #84, and Union -> Delete -> UnionAll+OrderBy), reading Type/SQL/ReturnsRecords/Updatable/Fields after each put; (b) CreateQueryDef multi-term ORDER BY variants (1-term DESC, 2-term ASC/ASC with PARAMETERS as in order-variants #5, 2-term ASC/DESC, 2-term DESC/DESC, 3-term ASC/DESC/ASC, and UNION with 2-term ORDER BY), then Close and read-only reopen verification.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "main",
+      "fileName": "r-cat-1b-base.accdb",
+      "sha256": "c875186a30d15756bfd03332da860ad60a9f6e14c470d0cf585e5617d8ae08a3",
+      "length": 221184,
+      "provenance": "r-cat-1b.create-base.a1bfa3fb28.a1 qk1-a1bfa3fb28c46982675dd3b0f6fee66e4f6b4ad4062147bf84f2b7bf04e7cbf1 output:r-cat-1b-base.accdb"
+    }
+  ],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg0", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg0", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg0"},
+
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db"},
+
+    {"op": "invoke", "target": "db", "member": "CreateQueryDef", "kind": "method", "args": [{"type": "bstr", "text": "QRew"}, {"type": "bstr", "text": "SELECT ID, A FROM T;"}], "bind": "qr"},
+    {"op": "observeFiles", "label": "after-qrew-init", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg1", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg1", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg1"},
+
+    {"op": "invoke", "target": "qr", "member": "SQL", "kind": "propertyPut", "args": [{"type": "bstr", "text": "SELECT ID, A FROM T UNION SELECT ID, A FROM W;"}]},
+    {"op": "invoke", "target": "qr", "member": "Type", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "qr", "member": "SQL", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "qr", "member": "ReturnsRecords", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "qr", "member": "Updatable", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "qr", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "f1"},
+    {"op": "invoke", "target": "f1", "member": "Count", "kind": "propertyGet", "args": []},
+    {"op": "forEachItem", "target": "f1", "bind": "f1i", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "f1i", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f1i", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f1i", "member": "Size", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "f1"},
+    {"op": "observeFiles", "label": "after-qrew-union", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg2", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg2", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg2"},
+
+    {"op": "invoke", "target": "qr", "member": "SQL", "kind": "propertyPut", "args": [{"type": "bstr", "text": "SELECT ID, A FROM T UNION ALL SELECT ID, A FROM W;"}]},
+    {"op": "invoke", "target": "qr", "member": "Type", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "qr", "member": "SQL", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "qr", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "f2"},
+    {"op": "invoke", "target": "f2", "member": "Count", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "f2"},
+    {"op": "observeFiles", "label": "after-qrew-union-all", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg3", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg3", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg3"},
+
+    {"op": "invoke", "target": "qr", "member": "SQL", "kind": "propertyPut", "args": [{"type": "bstr", "text": "SELECT ID, A, B * 2 AS Twice FROM T WHERE B > 5 ORDER BY ID;"}]},
+    {"op": "invoke", "target": "qr", "member": "Type", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "qr", "member": "SQL", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "qr", "member": "ReturnsRecords", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "qr", "member": "Updatable", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "qr", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "f3"},
+    {"op": "invoke", "target": "f3", "member": "Count", "kind": "propertyGet", "args": []},
+    {"op": "forEachItem", "target": "f3", "bind": "f3i", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "f3i", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f3i", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f3i", "member": "Size", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "f3"},
+    {"op": "release", "target": "qr"},
+    {"op": "observeFiles", "label": "after-qrew-back-select", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg4", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg4", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg4"},
+
+    {"op": "invoke", "target": "db", "member": "CreateQueryDef", "kind": "method", "args": [{"type": "bstr", "text": "QUnionInit"}, {"type": "bstr", "text": "SELECT ID, A FROM T UNION SELECT ID, A FROM W;"}], "bind": "qu"},
+    {"op": "observeFiles", "label": "after-qu-init", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg5", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg5", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg5"},
+
+    {"op": "invoke", "target": "qu", "member": "SQL", "kind": "propertyPut", "args": [{"type": "bstr", "text": "DELETE FROM W WHERE ID > 100;"}]},
+    {"op": "invoke", "target": "qu", "member": "Type", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "qu", "member": "ReturnsRecords", "kind": "propertyGet", "args": []},
+    {"op": "observeFiles", "label": "after-qu-delete", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg6", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg6", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg6"},
+
+    {"op": "invoke", "target": "qu", "member": "SQL", "kind": "propertyPut", "args": [{"type": "bstr", "text": "SELECT ID, A FROM T UNION ALL SELECT ID, A FROM W ORDER BY A DESC, ID ASC;"}]},
+    {"op": "invoke", "target": "qu", "member": "Type", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "qu", "member": "SQL", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "qu"},
+    {"op": "observeFiles", "label": "after-qu-union-ord", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg7", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg7", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg7"},
+
+    {"op": "invoke", "target": "db", "member": "CreateQueryDef", "kind": "method", "args": [{"type": "bstr", "text": "QOrd1D"}, {"type": "bstr", "text": "SELECT ID, A FROM T ORDER BY A DESC;"}], "bind": "qo1"},
+    {"op": "release", "target": "qo1"},
+    {"op": "observeFiles", "label": "after-qord1d", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg8", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg8", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg8"},
+
+    {"op": "invoke", "target": "db", "member": "CreateQueryDef", "kind": "method", "args": [{"type": "bstr", "text": "QOrdA"}, {"type": "bstr", "text": "PARAMETERS p1 Long, p2 Text ( 10 ); SELECT A, B FROM T WHERE B = p1 AND A = p2 ORDER BY A, B;"}], "bind": "qoa"},
+    {"op": "invoke", "target": "qoa", "member": "Parameters", "kind": "propertyGet", "args": [], "bind": "qoap"},
+    {"op": "forEachItem", "target": "qoap", "bind": "qoapi", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "qoapi", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "qoapi", "member": "Type", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "qoap"},
+    {"op": "release", "target": "qoa"},
+    {"op": "observeFiles", "label": "after-qorda", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg9", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg9", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg9"},
+
+    {"op": "invoke", "target": "db", "member": "CreateQueryDef", "kind": "method", "args": [{"type": "bstr", "text": "QOrdB"}, {"type": "bstr", "text": "PARAMETERS p2 Text ( 10 ), p1 Long; SELECT B, A FROM T WHERE B = p1 AND A = p2 ORDER BY B, A;"}], "bind": "qob"},
+    {"op": "release", "target": "qob"},
+    {"op": "observeFiles", "label": "after-qordb", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg10", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg10", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg10"},
+
+    {"op": "invoke", "target": "db", "member": "CreateQueryDef", "kind": "method", "args": [{"type": "bstr", "text": "QOrdAD"}, {"type": "bstr", "text": "SELECT A, B FROM T ORDER BY A ASC, B DESC;"}], "bind": "qoad"},
+    {"op": "release", "target": "qoad"},
+    {"op": "observeFiles", "label": "after-qordad", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg11", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg11", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg11"},
+
+    {"op": "invoke", "target": "db", "member": "CreateQueryDef", "kind": "method", "args": [{"type": "bstr", "text": "QOrdDD"}, {"type": "bstr", "text": "SELECT A, B FROM T ORDER BY A DESC, B DESC;"}], "bind": "qodd"},
+    {"op": "release", "target": "qodd"},
+    {"op": "observeFiles", "label": "after-qorddd", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg12", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg12", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg12"},
+
+    {"op": "invoke", "target": "db", "member": "CreateQueryDef", "kind": "method", "args": [{"type": "bstr", "text": "QOrd3"}, {"type": "bstr", "text": "SELECT ID, A, B FROM T ORDER BY A ASC, B DESC, ID ASC;"}], "bind": "qo3"},
+    {"op": "release", "target": "qo3"},
+    {"op": "observeFiles", "label": "after-qord3", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg13", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg13", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg13"},
+
+    {"op": "invoke", "target": "db", "member": "CreateQueryDef", "kind": "method", "args": [{"type": "bstr", "text": "QUnionOrd"}, {"type": "bstr", "text": "SELECT ID, A FROM T UNION SELECT ID, A FROM W ORDER BY A DESC, ID ASC;"}], "bind": "quo"},
+    {"op": "release", "target": "quo"},
+    {"op": "observeFiles", "label": "after-qunionord", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg14", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg14", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg14"},
+
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db"},
+    {"op": "observeFiles", "label": "after-close", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg15", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg15", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg15"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "dbro"},
+    {"op": "invoke", "target": "dbro", "member": "QueryDefs", "kind": "propertyGet", "args": [], "bind": "qdfs"},
+    {"op": "forEachItem", "target": "qdfs", "bind": "qdi", "maxItems": 32, "body": [
+      {"op": "invoke", "target": "qdi", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "qdi", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "qdi", "member": "SQL", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "qdfs"},
+    {"op": "invoke", "target": "dbro", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "dbro"},
+    {"op": "release", "target": "eng"}
+  ]
+}
