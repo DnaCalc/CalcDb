@@ -2271,7 +2271,7 @@ public sealed class SchemaWriter
                         || (!exclusiveSession
                             && (request.AllIndexes.Count == 0
                                 || request.Fields.Any(f => f.Required || f.Type == NewFieldType.Guid)
-                                || IsJet4Mdb(PinCopy(0) ?? [])
+                                || (request.Route == SchemaRoute.Sql && IsJet4Mdb(PinCopy(0) ?? []))
                                 || workspace.ReleasesAtClose(_cache)))))
                 || daoHasPreAppendProps
                 || deferCatalogCountsAfterQueryDef);

@@ -88,6 +88,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
     private QueryCatalog? _queries;
     private string? _queriesFailure;
     private List<string>? _queryOrder;
+    private HashSet<string>? _pendingTxnDeletedQueries;
     private readonly Dictionary<int, int> _sessionQueryTypeOverrides = [];
     private readonly Dictionary<int, string> _sessionSavedSqlOverrides = [];
     private readonly List<TableDefObject> _heldTableDefs = [];
@@ -221,6 +222,8 @@ internal sealed unsafe class DatabaseObject : DaoObject
         _overlayCatalog = null;
         _pendingDeferredCatalog = null;
         _overlayRelationships = null;
+        _queries = null;
+        _queriesFailure = null;
         if (_overlayEditContexts is not null)
         {
             foreach (TableEditContext ctx in _overlayEditContexts.Values)
@@ -3160,7 +3163,8 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             if (_queries is null && _queriesFailure is null)
             {
-                QueryCatalog? read = QueryCatalog.Read(Cache, Format, Catalog, PageCount, out _queriesFailure);
+                ulong extent = HasActiveOverlaySchema ? OverlayExtentPages : PageCount;
+                QueryCatalog? read = QueryCatalog.Read(Cache, Format, Catalog, extent, out _queriesFailure);
                 if (read is not null
                     && _workspace.Transactions.TryPeekDeferredCatalogCommit(Cache, out DeferredCatalogCommit? pending)
                     && pending is { Kind: DeferredCatalogCommitKind.QueryDef, PendingQueryObjectId: int pendingId, PendingQueryFlags: int pendingFlags })
@@ -3573,9 +3577,9 @@ internal sealed unsafe class DatabaseObject : DaoObject
             return InheritedWriteRefusal("QueryDefs.Delete");
         }
         TransactionCoordinator workspace = _workspace.Transactions;
-        if (workspace.Depth > 0)
+        if (workspace.Depth > 1)
         {
-            return CallResult.Fail(Failure.NotImplemented("QueryDefs.Delete inside BeginTrans is not recorded (qualified.md R-CAT-1 CAT-Q r-q39)"));
+            return CallResult.Fail(Failure.NotImplemented("QueryDefs.Delete inside nested BeginTrans (depth > 1) is not recorded"));
         }
         CatalogEntry? entry = Catalog.Entries.FirstOrDefault(e =>
             e.Type == this.Format.Catalog.QueryObjectType
@@ -3603,9 +3607,16 @@ internal sealed unsafe class DatabaseObject : DaoObject
             };
         }
         AcceptOutcome accepted = outcome.Accepted;
-        if (outcome.PublishedAny && SchemaPublished(outcome.ExtentPages) is { } stale)
+        if (workspace.Depth == 0 && outcome.PublishedAny)
         {
-            return CallResult.Fail(Failure.NotImplemented(stale));
+            if (SchemaPublished(outcome.ExtentPages) is { } stale)
+            {
+                return CallResult.Fail(Failure.NotImplemented(stale));
+            }
+        }
+        else if (workspace.Depth > 0 && accepted.Accepted)
+        {
+            ClearSameWorkspaceOverlaySchemaCaches();
         }
         if (accepted.Error is { } error)
         {
@@ -3624,7 +3635,14 @@ internal sealed unsafe class DatabaseObject : DaoObject
         _sessionQueryTypeOverrides.Remove(deletedObjectId);
         _sessionSavedSqlOverrides.Remove(deletedObjectId);
         SqlSchemaGeneration++;
-        _queryOrder?.RemoveAll(n => string.Equals(n, entry.Name, StringComparison.OrdinalIgnoreCase));
+        if (workspace.Depth == 0)
+        {
+            _queryOrder?.RemoveAll(n => string.Equals(n, entry.Name, StringComparison.OrdinalIgnoreCase));
+        }
+        else
+        {
+            (_pendingTxnDeletedQueries ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase)).Add(entry.Name);
+        }
         queryDefs.Relist();
         return CallResult.Nothing;
     }
@@ -4192,6 +4210,10 @@ internal sealed unsafe class DatabaseObject : DaoObject
     /// <summary>A Rollback of <paramref name="level"/> of this Database's Workspace reaches each of its recordsets (TXN-CLOSE).</summary>
     public void RolledBack(Isam.Transactions.ExplicitFrame level, bool outermost)
     {
+        if (outermost)
+        {
+            _pendingTxnDeletedQueries?.Clear();
+        }
         ClearOverlaySchemaCache();
         foreach (IDatabaseRecordset r in _recordsets.ToArray())
         {
@@ -4202,6 +4224,11 @@ internal sealed unsafe class DatabaseObject : DaoObject
     /// <summary>A CommitTrans of <paramref name="level"/> of this Database's Workspace reaches each of its recordsets.</summary>
     public void Committed(Isam.Transactions.ExplicitFrame level, bool outermost, bool hadOverlay, bool hadSchemaChanges = false)
     {
+        if (outermost && _pendingTxnDeletedQueries is { Count: > 0 } deletedQueries)
+        {
+            _queryOrder?.RemoveAll(n => deletedQueries.Contains(n));
+            deletedQueries.Clear();
+        }
         ClearOverlaySchemaCache();
         if (outermost && hadSchemaChanges)
         {

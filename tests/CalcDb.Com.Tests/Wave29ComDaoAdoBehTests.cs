@@ -164,14 +164,32 @@ public sealed unsafe class Wave29ComDaoAdoBehTests : IDisposable
             errorInfo: false,
             "The Microsoft Access database engine cannot find a record in the table 'PA' with key matching field(s) 'PID'.");
         Ok(Method(rsConsAdd, "CancelUpdate"));
+
+        // 2b. Explicit dbConsistent (32) Call 70..73: AddNew omitting CH.ID (Null PK) with unmatched CH.PID = 99 -> Update still fails 3101 (before 3058).
+        Ok(Method(rsConsAdd, "AddNew"));
+        Ok(Put(Item(fldsAdd, "PID"), "Value", 99));
+        Ok(Put(Item(fldsAdd, "W"), "Value", "orphan"));
+        AssertDaoError(
+            Method(rsConsAdd, "Update"),
+            3101,
+            "DAO.Recordset",
+            errorInfo: false,
+            "The Microsoft Access database engine cannot find a record in the table 'PA' with key matching field(s) 'PID'.");
+        Ok(Method(rsConsAdd, "CancelUpdate"));
         Ok(Method(rsConsAdd, "Close"));
 
-        // 3. dbInconsistent (16): Edit CH.PID = 99 -> Update still fails 3201 (0x800A0C81).
+        // 3. dbInconsistent (16): Edit CH.PID = 99 -> Update fails 3201 (0x800A0C81); Call 26..29 AddNew omitting CH.ID with CH.PID = 99 -> Update fails 3058.
         SelectRecordsetObject rsInc = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset", sql, 2, 16)));
-        DispatchObject pidInc = Item(Recover<DispatchObject>(Ok(Get(rsInc, "Fields"))), "PID");
+        DispatchObject fldsInc = Recover<DispatchObject>(Ok(Get(rsInc, "Fields")));
+        DispatchObject pidInc = Item(fldsInc, "PID");
         Ok(Method(rsInc, "Edit"));
         Ok(Put(pidInc, "Value", 99));
         AssertDaoError(Method(rsInc, "Update"), 3201, "DAO.Recordset", errorInfo: false);
+        Ok(Method(rsInc, "CancelUpdate"));
+        Ok(Method(rsInc, "AddNew"));
+        Ok(Put(pidInc, "Value", 99));
+        Ok(Put(Item(fldsInc, "W"), "Value", "orphan"));
+        AssertDaoError(Method(rsInc, "Update"), 3058, "DAO.Recordset", errorInfo: false);
         Ok(Method(rsInc, "CancelUpdate"));
         Ok(Method(rsInc, "Close"));
     }

@@ -89,14 +89,18 @@ public sealed unsafe class Wave32ComDaoBehTests : IDisposable
         Assert.Same(qd, lkNew);
         Assert.Equal("SELECT A\r\nFROM T;\r\n", TextValue(Ok(Get(lkNew, "SQL"))));
 
-        // QOne in Cat1AccdbQueries shares LvProp page 55 with another object, so unowned DeleteQueryDef remains refused cleanly.
-        Failure sharedPageDelete = Fail(Method(qdfs, "Delete", "QOneRenamed"));
-        Assert.Equal(FailureKind.NotModelled, sharedPageDelete.Kind);
-        Assert.Contains("NotModelled.Edit.Publication", sharedPageDelete.Description, StringComparison.Ordinal);
+        // QOne in Cat1AccdbQueries shares LvProp page 55 with another object; DeleteQueryDef now updates the
+        // shared page (r-q60-ready-gate/querydef-delete-shared-lvprop-accdb) and invalidates qd + qf0 with 3420.
+        Ok(Method(qdfs, "Delete", "QOneRenamed"));
+        AssertDaoError(Get(qd, "Name"), 3420, "DAO.QueryDef", expectedIErrorInfo: false);
+        AssertDaoError(Get(qd, "SQL"), 3420, "DAO.QueryDef", expectedIErrorInfo: false);
+        AssertDaoError(Get(qf0, "Name"), 3420, "DAO.Field", expectedIErrorInfo: false);
+        AssertDaoError(Method(qd, "OpenRecordset", 4), 3420, "DAO.QueryDef", expectedIErrorInfo: false);
         Ok(Method(db, "Close"));
 
         DatabaseObject reopened = OpenDaoPath(path, readOnly: true);
-        Assert.Equal("SELECT A\r\nFROM T;\r\n", TextValue(Ok(Get(Item(Recover<DispatchObject>(Ok(Get(reopened, "QueryDefs"))), "QOneRenamed"), "SQL"))));
+        DispatchObject reopenedQdfs = Recover<DispatchObject>(Ok(Get(reopened, "QueryDefs")));
+        AssertDaoError(Get(reopenedQdfs, "Item", "QOneRenamed"), 3265, "DAO.QueryDefs", expectedIErrorInfo: false);
         Ok(Method(reopened, "Close"));
 
         // On an empty ACCDB where MSysObjects.LvProp is not shared, rename + Delete invalidates held QueryDef and Field with 3420.

@@ -433,13 +433,15 @@ public sealed unsafe class DaoCreateDatabaseTests : IDisposable
     {
         DBEngineObject eng = Engine();
         Refused(Method(eng, "CreateDatabase", TempPath("m2.accdb"), DbLangGeneral, 192), "NotModelled.CreateJet4Mdb");
-        Refused(Method(eng, "CreateDatabase", TempPath("m3.accdb"), DbLangGeneral, 256), "NotModelled.CreateAce2010");
+        Refused(Method(eng, "CreateDatabase", TempPath("m3a.accdb"), DbLangGeneral, (short)256), "NotModelled.CreateDatabaseArgumentType");
+        Refused(Method(eng, "CreateDatabase", TempPath("m3b.accdb"), ";LANGID=0x0407;CP=1252;COUNTRY=0", 256), "NotModelled.CreateLocale");
         Refused(Method(eng, "CreateDatabase", TempPath("m4.accdb"), DbLangGeneral + ";pwd=secret", DbVersion120), "NotModelled.DatabasePassword");
         Refused(Method(eng, "CreateDatabase", TempPath("m4b.mdb"), DbLangGeneral + ";pwd=secret", 64), "NotModelled.DatabasePassword");
-        // Unrecorded locale (Japanese 0x0411) stays refused by name; Spanish (0x040A), Swedish (0x041D), and German (0x0407)
-        // are recorded in r-q51-codecs-props-compact and r-q53-conv-abspos-subq-loc and succeed below.
-        Refused(Method(eng, "CreateDatabase", TempPath("m5.accdb"), ";LANGID=0x0411;CP=1252;COUNTRY=0", DbVersion120), "NotModelled.CreateLocale");
+        // Unrecorded locale (French 0x040C) and Jet 4 MDB 0x0411 stay refused by name; ACCDB extra locales and
+        // Spanish/Swedish/German are recorded in r-q51, r-q53, and r-q60-ready-gate and succeed below.
+        Refused(Method(eng, "CreateDatabase", TempPath("m5.accdb"), ";LANGID=0x040C;CP=1252;COUNTRY=0", DbVersion120), "NotModelled.CreateLocale");
         Refused(Method(eng, "CreateDatabase", TempPath("m5b.mdb"), ";LANGID=0x0411;CP=1252;COUNTRY=0", 64), "NotModelled.CreateLocale");
+        Refused(Method(eng, "CreateDatabase", TempPath("m5f.accdb"), ";LANGID=0x0408;CP=1253;COUNTRY=0", DbVersion120), "NotModelled.CreateLocale");
         // Non-General locales are recorded only with full ';LANGID=0x....;CP=1252;COUNTRY=0' spelling.
         Refused(Method(eng, "CreateDatabase", TempPath("m5e.accdb"), ";LANGID=0x0407", DbVersion120), "NotModelled.CreateLocale");
         // Partial dbLangGeneral spellings are recorded for ACCDB only, not Jet 4 MDB (r-q38-mdb-new-image).
@@ -485,6 +487,48 @@ public sealed unsafe class DaoCreateDatabaseTests : IDisposable
         Assert.Empty(report.Problems);
         Assert.Equal(expectedFormat, report.Profile!.Format);
         Assert.Equal((ushort)expectedCollatingOrder, report.Header!.SortOrder.Identifier);
+    }
+
+    [Theory]
+    [InlineData(";LANGID=0x0409;CP=1252;COUNTRY=0", 256, 1033, 1252, "14.0", FileFormat.Ace2010)]
+    [InlineData(";LANGID=0x0405;CP=1250;COUNTRY=0", 128, 1029, 1250, "12.0", FileFormat.Ace2007)]
+    [InlineData(";LANGID=0x0405;CP=1252;COUNTRY=0", 128, 1029, 1250, "12.0", FileFormat.Ace2007)]
+    [InlineData(";LANGID=0x0411;CP=932;COUNTRY=0", 128, 1041, 932, "12.0", FileFormat.Ace2007)]
+    [InlineData(";LANGID=0x0411;CP=1252;COUNTRY=0", 128, 1041, 932, "12.0", FileFormat.Ace2007)]
+    [InlineData(";LANGID=0x0419;CP=1251;COUNTRY=0", 128, 1049, 1251, "12.0", FileFormat.Ace2007)]
+    [InlineData(";LANGID=0x0419;CP=1252;COUNTRY=0", 128, 1049, 1251, "12.0", FileFormat.Ace2007)]
+    [InlineData(";LANGID=0x041F;CP=1254;COUNTRY=0", 128, 1055, 1254, "12.0", FileFormat.Ace2007)]
+    [InlineData(";LANGID=0x041F;CP=1252;COUNTRY=0", 128, 1055, 1254, "12.0", FileFormat.Ace2007)]
+    [InlineData(";LANGID=0x0427;CP=1257;COUNTRY=0", 128, 1063, 1257, "12.0", FileFormat.Ace2007)]
+    [InlineData(";LANGID=0x0427;CP=1252;COUNTRY=0", 128, 1063, 1257, "12.0", FileFormat.Ace2007)]
+    [InlineData(";LANGID=0x0408;CP=1252;COUNTRY=0", 128, 1032, 1253, "12.0", FileFormat.Ace2007)]
+    [InlineData(";LANGID=0x0406;CP=1252;COUNTRY=0", 128, 1030, 1252, "12.0", FileFormat.Ace2007)]
+    public void CreateDatabase_supports_recorded_Ace2010_and_extra_ACCDB_locales(
+        string locale,
+        int option,
+        int expectedCollatingOrder,
+        ushort expectedCodePage,
+        string expectedVersion,
+        FileFormat expectedFormat)
+    {
+        // evidence/r-q60-ready-gate/locale-v256-and-extra-locales-accdb
+        DBEngineObject eng = Engine();
+        string path = TempPath($"r60-{expectedCollatingOrder}-{expectedCodePage}-{option}-{Guid.NewGuid():N}.accdb");
+        DatabaseObject db = Recover<DatabaseObject>(Ok(Method(eng, "CreateDatabase", path, locale, option)));
+        Assert.Equal(expectedVersion, Text(Get(db, "Version")));
+        Assert.Equal((VarType.I4, (long)expectedCollatingOrder), Scalar(Get(db, "CollatingOrder")));
+        Ok(Method(db, "Close"));
+
+        byte[] bytes = File.ReadAllBytes(path);
+        Assert.Equal(42 * 4096, bytes.Length);
+        InspectionReport report = Inspector.Inspect(bytes);
+        Assert.Equal(ProfileRefusal.None, report.Refusal);
+        Assert.Empty(report.Problems);
+        Assert.Equal(expectedFormat, report.Profile!.Format);
+        Assert.Equal((ushort)expectedCollatingOrder, report.Header!.SortOrder.Identifier);
+        byte[] decodedPage0 = HeaderMask.Decode(bytes.AsSpan(0, 4096), FormatDescriptor.Jet4Family);
+        ushort actualCodePage = System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(decodedPage0.AsSpan(0x003C, 2));
+        Assert.Equal(expectedCodePage, actualCodePage);
     }
 
     [Fact]

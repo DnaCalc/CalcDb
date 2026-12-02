@@ -4015,6 +4015,53 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         return Fail(3101, $"The Microsoft Access database engine cannot find a record in the table '{parentTable}' with key matching field(s) '{childKeyName}'.");
     }
 
+    private bool HasMatchingJoinParentRow(EditFrame childFrame)
+    {
+        if (_joinKeys is not { } jk
+            || Plan.Sources.Count < 2
+            || Plan.Sources[0].Table is not { } parentTable
+            || Plan.Sources[_joinChildSource].Table is not { } childTable)
+        {
+            return true;
+        }
+        ColumnDescriptor? parentKeyCol = parentTable.Columns
+            .FirstOrDefault(c => string.Equals(c.Name, jk.LeftColumn, StringComparison.OrdinalIgnoreCase));
+        ColumnDescriptor? childKeyCol = childTable.Columns
+            .FirstOrDefault(c => string.Equals(c.Name, jk.RightColumn, StringComparison.OrdinalIgnoreCase));
+        PhysicalIndex? parentPhys = parentKeyCol is null
+            ? null
+            : parentTable.PhysicalIndexes.FirstOrDefault(pi =>
+                pi.Columns.Count == 1
+                && pi.Columns[0].PhysicalNumber == parentKeyCol.PhysicalNumber
+                && (pi.Flags & 0x01) != 0
+                && (pi.Flags & 0x02) == 0);
+        LogicalIndex? parentIdx = parentPhys is null
+            ? null
+            : parentTable.LogicalIndexes.FirstOrDefault(ix => ix.PhysicalNumber == parentPhys.Number);
+        if (parentKeyCol is null || childKeyCol is null || parentIdx is null)
+        {
+            return true;
+        }
+        FieldResult keyRead = childFrame.Read(childKeyCol);
+        if (!keyRead.Succeeded || keyRead.Value.Kind == NativeKind.Null)
+        {
+            return false;
+        }
+        if (EntryKeys.ValueOf(keyRead.Value) is not { } keyVal)
+        {
+            return true;
+        }
+        PrivateOverlay? overlay = Database.Workspace.Transactions.OverlayOf(Database.Cache);
+        var source = new PageSource(Database.Cache, overlay);
+        ulong extent = PageAllocator.ExtentOf(Database.Cache, Database.PageCount, overlay);
+        using TableCursor? cursor = TableCursor.Open(source, Database.Format, parentTable, extent, 0, out TraversalFailure? _);
+        if (cursor is null || cursor.SetIndex(parentIdx.Name) != IndexRefusal.None)
+        {
+            return true;
+        }
+        return cursor.Seek(SeekOperator.Equal, [new SeekKey(keyVal)], out bool found) != IndexRefusal.None || found;
+    }
+
     private CallResult Update(nint typeArg, nint forceArg)
     {
         if (Args.Int32(typeArg, omitted: 1) is not 1 || Args.Bool(forceArg, omitted: false) is not false)
@@ -4073,7 +4120,9 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                     {
                         stmt.Abort();
                         RestoreJoinAddParentFrame(jf0);
-                        if ((_options & 16) == 0 && childOutcome.Error is { Number: MutationError.RelatedRecordRequired })
+                        if ((_options & 16) == 0
+                            && (childOutcome.Error is { Number: MutationError.RelatedRecordRequired }
+                                || (childOutcome.Error is { Number: MutationError.NullInIndex } && !HasMatchingJoinParentRow(jf1))))
                         {
                             return JoinMissingParentError();
                         }
@@ -4122,7 +4171,9 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                     }
                     else
                     {
-                        if ((_options & 16) == 0 && singleOutcome.Error is { Number: MutationError.RelatedRecordRequired })
+                        if ((_options & 16) == 0
+                            && (singleOutcome.Error is { Number: MutationError.RelatedRecordRequired }
+                                || (singleOutcome.Error is { Number: MutationError.NullInIndex } && !_joinAddParentDirty && _joinAddChildDirty && !HasMatchingJoinParentRow(activeAdd))))
                         {
                             return JoinMissingParentError();
                         }

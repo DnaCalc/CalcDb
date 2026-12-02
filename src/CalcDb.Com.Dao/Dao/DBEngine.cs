@@ -1585,7 +1585,7 @@ internal sealed unsafe class WorkspaceObject : DaoObject
             return CallResult.Fail(Failure.NotImplemented("CreateDatabase with a non-text Locale argument"));
         }
 
-        if (ValidateCreateLocale(locale, out TextSortOrder sortOrder, out bool hasCodePage, out bool hasCountry) is { } localeFailure)
+        if (ValidateCreateLocale(locale, out TextSortOrder sortOrder, out int? parsedCodePage, out bool hasCountry) is { } localeFailure)
         {
             return localeFailure;
         }
@@ -1595,27 +1595,41 @@ internal sealed unsafe class WorkspaceObject : DaoObject
             return optionFailure;
         }
 
+        bool hasCodePage = parsedCodePage is not null;
+
         // Jet 4 MDB General is recorded only with ';LANGID=0x0409;CP=1252;COUNTRY=0' (eng-general-full, ws-general-full,
         // r-fmt-1/create-mdb-empty, r-cat-1/create-mdb-empty, r-cat-1/create-accdb-ext-v40) and ';LANGID=0x0409'
-        // (eng-langid-only). Partial spellings such as ';LANGID=0x0409;CP=1252' are recorded for ACCDB General only.
-        // Non-General locales (Spanish 0x040A, Swedish 0x041D, German 0x0407) are recorded only with the full
-        // ';LANGID=0x....;CP=1252;COUNTRY=0' spelling (r-q51/locale-create-spanish-*, r-q53/createdb-{swedish-041d,german-0407}-*).
+        // (eng-langid-only). Partial spellings such as ';LANGID=0x0409;CP=1252' are recorded for ACCDB 2007 General only.
+        // Non-General locales are recorded only with full ';LANGID=0x....;CP=...;COUNTRY=0' spelling
+        // (r-q51, r-q53, and r-q60-ready-gate/locale-v256-and-extra-locales-accdb).
         if (sortOrder != NewDatabaseRequest.GeneralLegacySort && !(hasCodePage && hasCountry))
         {
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.CreateLocale",
-                $"CreateDatabase with locale '{locale}': non-General locales are recorded only with ';LANGID=0x....;CP=1252;COUNTRY=0'"));
+                $"CreateDatabase with locale '{locale}': non-General locales are recorded only with ';LANGID=0x....;CP=...;COUNTRY=0'"));
         }
-        if (format == FileFormat.Jet4 && hasCodePage != hasCountry)
+        if (format == FileFormat.Ace2010 && (sortOrder != NewDatabaseRequest.GeneralLegacySort || !hasCodePage || !hasCountry))
         {
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.CreateLocale",
-                $"CreateDatabase with Jet 4 MDB locale '{locale}': only ';LANGID=0x0409;CP=1252;COUNTRY=0' and ';LANGID=0x0409' are recorded"));
+                $"CreateDatabase with ACE 2010 (option 256) locale '{locale}': only ';LANGID=0x0409;CP=1252;COUNTRY=0' is recorded"));
+        }
+        if (format == FileFormat.Jet4
+            && (!NewDatabaseRequest.IsSupportedSortOrder(sortOrder)
+                || (parsedCodePage is not null && parsedCodePage != NewDatabaseRequest.WesternCodePage)
+                || hasCodePage != hasCountry))
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.CreateLocale",
+                $"CreateDatabase with Jet 4 MDB locale '{locale}': only recorded Western locales (0x0409 full or ';LANGID=0x0409', and 0x040A/0x041D/0x0407 full CP=1252) are implemented"));
         }
 
-        NewDatabaseRequest request = format == FileFormat.Jet4
-            ? NewDatabaseRequest.Jet4Mdb(sortOrder)
-            : NewDatabaseRequest.Accdb(sortOrder);
+        NewDatabaseRequest request = format switch
+        {
+            FileFormat.Jet4 => NewDatabaseRequest.Jet4Mdb(sortOrder),
+            FileFormat.Ace2010 => NewDatabaseRequest.Accdb2010(),
+            _ => NewDatabaseRequest.Accdb(sortOrder),
+        };
         CallResult result = DatabaseObject.Create(this, name, request, out DatabaseObject? database);
         if (database is not null)
         {
@@ -1635,10 +1649,10 @@ internal sealed unsafe class WorkspaceObject : DaoObject
         return arg != 0 && Args.TypeOf(arg) == VarType.Bstr ? "" : null;
     }
 
-    private CallResult? ValidateCreateLocale(string locale, out TextSortOrder sortOrder, out bool hasCodePage, out bool hasCountry)
+    private CallResult? ValidateCreateLocale(string locale, out TextSortOrder sortOrder, out int? codePage, out bool hasCountry)
     {
         sortOrder = NewDatabaseRequest.GeneralLegacySort;
-        hasCodePage = false;
+        codePage = null;
         hasCountry = false;
 
         // r-sort-3/create-locale-spellings: "" -> 3001, missing leading ';' -> 3170.
@@ -1652,7 +1666,6 @@ internal sealed unsafe class WorkspaceObject : DaoObject
         }
 
         int? langId = null;
-        int? codePage = null;
         int? country = null;
 
         foreach (string token in locale.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
@@ -1703,25 +1716,31 @@ internal sealed unsafe class WorkspaceObject : DaoObject
             // r-sort-3/create-locale-spellings: ;LANGID=0x0000;CP=1252;COUNTRY=0 -> 3228.
             return Fail(3228, DaoErrors.CollatingSequenceNotSupported);
         }
-        if ((codePage is null or 1252) && (country is null or 0))
+        if (country is null or 0)
         {
-            TextSortOrder? matched = langId switch
+            TextSortOrder? matched = (langId, codePage) switch
             {
-                0x0409 => NewDatabaseRequest.GeneralLegacySort,
-                0x040A => NewDatabaseRequest.SpanishSort,   // r-q51-codecs-props-compact/locale-create-spanish-accdb, locale-create-spanish-mdb
-                0x041D => NewDatabaseRequest.SwedishSort,   // r-q53-conv-abspos-subq-loc/createdb-swedish-041d-accdb, createdb-swedish-041d-mdb
-                0x0407 => NewDatabaseRequest.GermanSort,    // r-q53-conv-abspos-subq-loc/createdb-german-0407-accdb, createdb-german-0407-mdb
+                (0x0409, null or 1252) => NewDatabaseRequest.GeneralLegacySort,
+                (0x040A, null or 1252) => NewDatabaseRequest.SpanishSort,    // r-q51-codecs-props-compact/locale-create-spanish-accdb, locale-create-spanish-mdb
+                (0x041D, null or 1252) => NewDatabaseRequest.SwedishSort,    // r-q53-conv-abspos-subq-loc/createdb-swedish-041d-accdb, createdb-swedish-041d-mdb
+                (0x0407, null or 1252) => NewDatabaseRequest.GermanSort,     // r-q53-conv-abspos-subq-loc/createdb-german-0407-accdb, createdb-german-0407-mdb
+                (0x0405, 1250 or 1252) => NewDatabaseRequest.CzechSort,      // r-q60-ready-gate/locale-v256-and-extra-locales-accdb
+                (0x0406, 1252) => NewDatabaseRequest.DanishSort,             // r-q60-ready-gate/locale-v256-and-extra-locales-accdb
+                (0x0408, 1252) => NewDatabaseRequest.GreekSort,              // r-q60-ready-gate/locale-v256-and-extra-locales-accdb
+                (0x0411, 932 or 1252) => NewDatabaseRequest.JapaneseSort,    // r-q60-ready-gate/locale-v256-and-extra-locales-accdb
+                (0x0419, 1251 or 1252) => NewDatabaseRequest.RussianSort,    // r-q60-ready-gate/locale-v256-and-extra-locales-accdb
+                (0x041F, 1254 or 1252) => NewDatabaseRequest.TurkishSort,    // r-q60-ready-gate/locale-v256-and-extra-locales-accdb
+                (0x0427, 1257 or 1252) => NewDatabaseRequest.LithuanianSort, // r-q60-ready-gate/locale-v256-and-extra-locales-accdb
                 _ => null,
             };
             if (matched is { } resolved)
             {
                 sortOrder = resolved;
-                hasCodePage = codePage is not null;
                 hasCountry = country is not null;
                 return null;
             }
         }
-        return CallResult.Fail(Failure.NotModelled("NotModelled.CreateLocale", $"CreateDatabase with locale '{locale}': only recorded Western locales (0x0409, 0x040A, 0x041D, 0x0407; CP 1252; COUNTRY 0) are implemented"));
+        return CallResult.Fail(Failure.NotModelled("NotModelled.CreateLocale", $"CreateDatabase with locale '{locale}': unrecorded LANGID/CP/COUNTRY combination"));
     }
 
     internal static bool TryParseLocaleNumber(string value, out int number)
@@ -1762,6 +1781,13 @@ internal sealed unsafe class WorkspaceObject : DaoObject
             case 128:
                 format = FileFormat.Ace2007;
                 return null; // dbVersion120 (Ace2007)
+            case 256 when vt == VarType.I4:
+                format = FileFormat.Ace2010;
+                return null; // dbVersion140 (ACE 2010; r-q60-ready-gate/locale-v256-and-extra-locales-accdb)
+            case 256:
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.CreateDatabaseArgumentType",
+                    $"CreateDatabase Option 256 with {vt} argument (only VT_I4 256 is recorded for ACCDB 2010)"));
             case 64 when vt == VarType.I4:
                 format = FileFormat.Jet4;
                 return null; // dbVersion40 (Jet 4 MDB; r-q38-mdb-new-image)
@@ -1778,11 +1804,7 @@ internal sealed unsafe class WorkspaceObject : DaoObject
             case 192:
                 return CallResult.Fail(Failure.NotModelled(
                     "NotModelled.CreateJet4Mdb",
-                    "CreateDatabase option 192 (dbVersion40 | dbVersion120): only option 64 (Jet 4 MDB) and option 128/omitted (ACCDB 2007) are implemented"));
-            case 256:
-                return CallResult.Fail(Failure.NotModelled(
-                    "NotModelled.CreateAce2010",
-                    "CreateDatabase option 256 (ACE 2010): only option 64 (Jet 4 MDB) and option 128/omitted (ACCDB 2007) are implemented"));
+                    "CreateDatabase option 192 (dbVersion40 | dbVersion120): only option 64 (Jet 4 MDB), option 128/omitted (ACCDB 2007), and option 256 (ACE 2010) are implemented"));
             case null:
                 return CallResult.Fail(Failure.NotModelled("NotModelled.CreateOption", "CreateDatabase with a non-integer Option argument"));
             default:
@@ -1793,7 +1815,7 @@ internal sealed unsafe class WorkspaceObject : DaoObject
                 }
                 return CallResult.Fail(Failure.NotModelled(
                     "NotModelled.CreateOption",
-                    $"CreateDatabase option {option}: only dbVersion40 (64) and dbVersion120 (128 or omitted) are implemented"));
+                    $"CreateDatabase option {option}: only dbVersion40 (64), dbVersion120 (128 or omitted), and dbVersion140 (256) are implemented"));
         }
     }
 

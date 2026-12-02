@@ -623,6 +623,22 @@ public sealed unsafe class DaoCreateQueryDefTests : IDisposable
         Assert.Equal(3265, delTable.Failure!.Scode & 0xFFFF);
         Assert.Equal("DAO.QueryDefs", delTable.Failure.Source);
 
+        // Depth-1 BeginTrans allows Delete and restores on Rollback + Refresh; nested BeginTrans (Depth > 1) still refuses.
+        Assert.Null(Method(eng, "BeginTrans").Failure);
+        Assert.Null(Method(qdfs2, "Delete", "Q1").Failure);
+        Assert.Equal(0, IntOf(Get(qdfs2, "Count")));
+        Assert.Null(Method(eng, "Rollback").Failure);
+        Assert.Null(Method(qdfs2, "Refresh").Failure);
+        Assert.Equal(1, IntOf(Get(qdfs2, "Count")));
+
+        Assert.Null(Method(eng, "BeginTrans").Failure);
+        Assert.Null(Method(eng, "BeginTrans").Failure);
+        CallResult delInTxn = Method(qdfs2, "Delete", "Q1");
+        Assert.Equal(unchecked((int)0x80004001), delInTxn.Failure!.Scode);
+        Assert.Null(Method(eng, "Rollback").Failure);
+        Assert.Null(Method(eng, "Rollback").Failure);
+        Assert.Equal(1, IntOf(Get(qdfs2, "Count")));
+
         // Capture held QueryDef, Fields, Field, Parameters, Parameter, Properties before Delete (r-cat-1/held-querydef-lifetime).
         QueryDefObject heldQd = Recover<QueryDefObject>(Get(qdfs2, "Item", "Q1"));
         DispatchObject heldFields = Recover<DispatchObject>(Get(heldQd, "Fields"));
@@ -630,13 +646,6 @@ public sealed unsafe class DaoCreateQueryDefTests : IDisposable
         DispatchObject heldParams = Recover<DispatchObject>(Get(heldQd, "Parameters"));
         ParameterObject heldParam = Recover<ParameterObject>(Get(heldParams, "Item", 0));
         DispatchObject heldProps = Recover<DispatchObject>(Get(heldQd, "Properties"));
-
-        // BeginTrans refuses Delete without deleting.
-        Assert.Null(Method(eng, "BeginTrans").Failure);
-        CallResult delInTxn = Method(qdfs2, "Delete", "Q1");
-        Assert.Equal(unchecked((int)0x80004001), delInTxn.Failure!.Scode);
-        Assert.Null(Method(eng, "Rollback").Failure);
-        Assert.Equal(1, IntOf(Get(qdfs2, "Count")));
 
         // Delete Q1.
         Assert.Null(Method(qdfs2, "Delete", "Q1").Failure);

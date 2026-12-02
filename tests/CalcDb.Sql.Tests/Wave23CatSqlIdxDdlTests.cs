@@ -191,9 +191,10 @@ public sealed class Wave23CatSqlIdxDdlTests
     }
 
     [Fact]
-    public void CreateIndex_dao_ole_field_refuses_3409_and_memo_stays_unrecorded()
+    public void CreateIndex_dao_ole_field_refuses_3409_and_memo_succeeds()
     {
-        // evidence/r-q-cursor-dao/index-nonindexable-types call #31 (ixs.Append(IxDaoO) -> 3409) and call #47 (IxDaoMm -> open).
+        // evidence/r-q-cursor-dao/index-nonindexable-types call #31 (ixs.Append(IxDaoO) -> 3409) and
+        // evidence/r-q60-ready-gate/dao-indexes-flags-and-nonindexable-accdb (IxDaoMemo succeeds).
         using var db = new WritableSqlFixture(RqCursorDaoMainSha);
         byte[] startBytes = db.Image.Snapshot();
         SchemaWriter writer = db.OpenSchemaWriter(out string? err)!;
@@ -211,10 +212,11 @@ public sealed class Wave23CatSqlIdxDdlTests
             db.Workspace,
             new CreateIndexRequest("Ob", new NewIndex("IxDaoMm", ["Mm"], PrimaryKey: false), SchemaRoute.Dao),
             db.NowDateBits());
-        Assert.NotNull(memoOutcome.Refused);
-        Assert.Null(memoOutcome.Refused.Value.Error);
-        Assert.False(memoOutcome.PublishedAny);
-        Assert.Equal(startBytes, db.Image.Snapshot());
+        Assert.True(memoOutcome.Succeeded, memoOutcome.Refused?.NotWritten ?? memoOutcome.Accepted.Detail);
+        Assert.True(memoOutcome.PublishedAny);
+        db.OnSchemaPublished(memoOutcome.ExtentPages);
+        TableDefinition ob = db.Table("Ob")!;
+        Assert.Contains(ob.LogicalIndexes, ix => ix.Name == "IxDaoMm");
     }
 
     [Fact]

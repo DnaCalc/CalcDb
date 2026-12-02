@@ -390,38 +390,44 @@ public sealed class QueryDefBytesReplayTests
             Assert.NotNull(txnPut.Refused);
             Assert.Contains("BeginTrans", txnPut.Refused.Value.NotWritten, StringComparison.Ordinal);
 
-            // Delete inside BeginTrans refuses without writing.
+            // Delete inside nested BeginTrans (Depth > 1) refuses without writing; depth-1 Rollback reverts 0 disk bytes.
+            Assert.Null(db.Workspace.BeginTrans());
+            SchemaOutcome nestedDel = db.OpenSchemaWriter(out _)!.DeleteQueryDef(db.Workspace, "Q1", out _);
+            Assert.NotNull(nestedDel.Refused);
+            Assert.Contains("Depth > 1", nestedDel.Refused.Value.NotWritten, StringComparison.Ordinal);
+            db.Workspace.Rollback();
             SchemaOutcome txnDel = db.OpenSchemaWriter(out _)!.DeleteQueryDef(db.Workspace, "Q1", out _);
-            Assert.NotNull(txnDel.Refused);
-            Assert.Contains("BeginTrans", txnDel.Refused.Value.NotWritten, StringComparison.Ordinal);
+            Assert.True(txnDel.Succeeded, txnDel.Refused?.NotWritten ?? txnDel.Accepted.Detail);
             db.Workspace.Rollback();
             AssertImageEqual("txn-refusals-no-bytes", afterQ1, db.Image.Snapshot());
         }
 
-        // 2. Delete of a query sharing its LvProp LVAL page refuses without writing (r-q39 Open).
+        // 2. Delete of a query sharing its LvProp LVAL page succeeds (r-q60-ready-gate/querydef-delete-shared-lvprop-accdb).
         byte[] twoQueriesClosed = ReadSnapshots("two-queries-accdb")["pg3"];
         using (var db = new WritableSqlFixture(twoQueriesClosed))
         {
             SchemaOutcome sharedDel = db.OpenSchemaWriter(out _)!.DeleteQueryDef(db.Workspace, "Q1", out _);
-            Assert.False(sharedDel.Succeeded);
-            Assert.Contains("shares MSysObjects.LvProp", sharedDel.Accepted.Detail ?? sharedDel.Refused?.NotWritten, StringComparison.Ordinal);
-            AssertImageEqual("delete-shared-lvprop-refused", twoQueriesClosed, db.Image.Snapshot());
+            Assert.True(sharedDel.Succeeded, sharedDel.Refused?.NotWritten ?? sharedDel.Accepted.Detail);
+            CatalogSnapshot cat = CatalogBootstrap.Open(db.Cache, D, sharedDel.ExtentPages, out _)!;
+            Assert.DoesNotContain(cat.Entries, e => e.Name == "Q1");
+            Assert.Contains(cat.Entries, e => e.Name == "Q2");
         }
 
-        // 3. Delete and SQL put on a query owning an external Expression LVAL page refuse without writing (r-q39 Open).
+        // 3. Delete on a query owning an external Expression LVAL page succeeds (r-q60), while SQL put replacing
+        // external Expression LVAL remains refused without writing.
         byte[] longExprClosed = ReadSnapshots("expr-len-33-accdb")["pg2"];
         using (var db = new WritableSqlFixture(longExprClosed))
         {
-            SchemaOutcome exprDel = db.OpenSchemaWriter(out _)!.DeleteQueryDef(db.Workspace, "Q1", out _);
-            Assert.False(exprDel.Succeeded);
-            Assert.Contains("external LVAL Expression", exprDel.Accepted.Detail ?? exprDel.Refused?.NotWritten, StringComparison.Ordinal);
-            AssertImageEqual("delete-expr-lval-refused", longExprClosed, db.Image.Snapshot());
-
             QueryDefinitionCompilation shortSql = QueryDefinitionCompiler.Compile("SELECT ID FROM T");
             SchemaOutcome exprPut = db.OpenSchemaWriter(out _)!.UpdateQueryDefSql(db.Workspace, new UpdateQueryDefSqlRequest("Q1", shortSql.Family, shortSql.Rows!), 0);
             Assert.False(exprPut.Succeeded);
             Assert.Contains("external LVAL Expression", exprPut.Accepted.Detail ?? exprPut.Refused?.NotWritten, StringComparison.Ordinal);
             AssertImageEqual("sql-put-replace-expr-lval-refused", longExprClosed, db.Image.Snapshot());
+
+            SchemaOutcome exprDel = db.OpenSchemaWriter(out _)!.DeleteQueryDef(db.Workspace, "Q1", out _);
+            Assert.True(exprDel.Succeeded, exprDel.Refused?.NotWritten ?? exprDel.Accepted.Detail);
+            CatalogSnapshot cat = CatalogBootstrap.Open(db.Cache, D, exprDel.ExtentPages, out _)!;
+            Assert.DoesNotContain(cat.Entries, e => e.Name == "Q1");
         }
 
         // 4. SQL put from a UNION query refuses without writing.
