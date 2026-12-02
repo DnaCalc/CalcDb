@@ -2953,9 +2953,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
         }
         if (_effectiveLockType == 1)
         {
-            // r-q48-ado-batch-edits/batch-update-scopes-args-accdb #122, #155: read-only ACCDB (3,3,1) and (2,3,1)
-            // with omitted/AffectAll fail 0x800A0CB3; other read-only cursors or non-default AffectRecords are unrecorded.
-            if (!_isMdb && affect == 3 && ((_effectiveCursorLocation == 3 && _effectiveCursorType == 3) || (_effectiveCursorLocation == 2 && _effectiveCursorType == 3)))
+            // r-q48-ado-batch-edits/batch-update-scopes-args-accdb #122, #155;
+            // evidence/r-q63-ready-gate/ado-batch-and-cursor-visibility-accdb d02599cf7d.a1 call 204:
+            // read-only ACCDB (3,3,1) and (2,3,1) with omitted/AffectCurrent(1)/AffectAll(3) fail 0x800A0CB3.
+            if (!_isMdb && affect is 1 or 3 && ((_effectiveCursorLocation == 3 && _effectiveCursorType == 3) || (_effectiveCursorLocation == 2 && _effectiveCursorType == 3)))
             {
                 return FailAdo(AdoErrors.UpdatingNotSupported);
             }
@@ -2963,9 +2964,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
         }
         if (_effectiveLockType == 3)
         {
-            // r-q48-ado-batch-edits/batch-update-scopes-args-accdb #133, #144: ACCDB optimistic (3,3,3) and (2,1,3)
-            // UpdateBatch(omitted/3) succeed as no-op.
-            if (!_isMdb && affect == 3 && ((_effectiveCursorLocation == 3 && _effectiveCursorType == 3) || (_effectiveCursorLocation == 2 && _effectiveCursorType == 1)))
+            // r-q48-ado-batch-edits/batch-update-scopes-args-accdb #133, #144;
+            // evidence/r-q63-ready-gate/ado-batch-and-cursor-visibility-accdb d02599cf7d.a1 call 210:
+            // ACCDB optimistic (3,3,3) and (2,1,3) UpdateBatch(omitted/1/3) succeed as no-op.
+            if (!_isMdb && affect is 1 or 3 && ((_effectiveCursorLocation == 3 && _effectiveCursorType == 3) || (_effectiveCursorLocation == 2 && _effectiveCursorType == 1)))
             {
                 return CallResult.Nothing;
             }
@@ -3404,8 +3406,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
         int? resync = AdoArgs.Int32(args[1]);
         if (!IsClientCursor && _openedCommandType != AdoSqlText.AdCmdTableDirect)
         {
-            // r-ado-1b/values-keyset-conflict #69: Resync(1, 1) on updatable server keyset (1, 3) -> 0x800A0CB3.
-            if (affect == 1 && resync == 1
+            // r-ado-1b/values-keyset-conflict #69: Resync(1, 1);
+            // evidence/r-q63-ready-gate/ado-batch-and-cursor-visibility-accdb d02599cf7d.a1 call 144: Resync(1, 2)
+            // on updatable server keyset (1, 3) -> 0x800A0CB3.
+            if (affect == 1 && resync is 1 or 2
                 && _effectiveCursorType == 1 && _effectiveLockType == 3
                 && _rows is KeysetRowSource { IsUpdatable: true })
             {
