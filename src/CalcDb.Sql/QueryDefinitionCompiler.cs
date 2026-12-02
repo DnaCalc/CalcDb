@@ -204,10 +204,6 @@ public static class QueryDefinitionCompiler
         {
             return paramRefusal;
         }
-        if (ValidateOrderBy(select.OrderBy) is { } orderRefusal)
-        {
-            return orderRefusal;
-        }
 
         string src = select.Source;
         bool isBareStar = select.Items is [{ Star: true, StarSource: null }];
@@ -415,10 +411,6 @@ public static class QueryDefinitionCompiler
         {
             return Open("NotModelled.QueryDefUnionParameters", "CreateQueryDef of UNION with PARAMETERS (undecided in r-q39)");
         }
-        if (select.UnionOrderBy.Count > 0)
-        {
-            return Open("NotModelled.QueryDefUnionOrderBy", "CreateQueryDef of UNION with ORDER BY (undecided in r-q39)");
-        }
         if (select.Unions.Count is < 1 or > 2)
         {
             return Open("NotModelled.QueryDefMultiUnion", $"CreateQueryDef of a {select.Unions.Count + 1}-arm UNION (only 2-arm and 3-arm UNIONs are recorded in r-q39 and r-cat-1/create-accdb-queries)");
@@ -439,10 +431,12 @@ public static class QueryDefinitionCompiler
             }
         }
 
-        // r-q39-querydef-bytes/union-accdb & union-all-accdb, r-cat-1/create-accdb-queries #52 (QUnion3):
-        // [0x00, 0xFF, 0x05(Name2="X7YZ_____1", Expr=arms[0..N-2]+" "), 0x01(Flag=9), 0x05(Name2="X7YZ_____2", Expr=lastArm), 0x03(Flag=3|1)].
+        // r-q39-querydef-bytes/union-accdb & union-all-accdb, r-cat-1/create-accdb-queries #52 (QUnion3),
+        // r-q62-ready-gate/querydef-union-sql-rewrite-and-orderby-accdb (083e1da065.a1):
+        // [0x00, 0xFF, 0x05(Name2="X7YZ_____1", Expr=arms[0..N-2]+" "), 0x01(Flag=9), 0x05(Name2="X7YZ_____2", Expr=lastArm), 0x03(Flag=3|1), 0x0B(OrderBy)*].
+        string src = select.Source;
         var firstArms = new StringBuilder();
-        firstArms.Append(select.Source[select.ArmStart..select.ArmEnd].Trim());
+        firstArms.Append(src[select.ArmStart..select.ArmEnd].Trim());
         for (int i = 0; i < select.Unions.Count - 1; i++)
         {
             UnionArm mid = select.Unions[i];
@@ -451,12 +445,19 @@ public static class QueryDefinitionCompiler
         }
         firstArms.Append(' ');
         UnionArm last = select.Unions[^1];
-        string armLast = last.Select.Source[last.Select.ArmStart..last.Select.ArmEnd].Trim();
+        int lastEnd = select.UnionOrderBy.Count > 0 && last.Select.OrderByStart is int orderStart
+            ? orderStart
+            : last.Select.ArmEnd;
+        string armLast = last.Select.Source[last.Select.ArmStart..lastEnd].Trim();
         var b = new RowBuilder();
         b.Add(QueryAttributes.Source, name2: "X7YZ_____1", expression: firstArms.ToString());
         b.Add(QueryAttributes.Type, flag: TypeUnion);
         b.Add(QueryAttributes.Source, name2: "X7YZ_____2", expression: armLast);
         b.Add(QueryAttributes.Options, flag: last.All ? OptionUnionAll : OptionUnionDistinct);
+        foreach (OrderItem order in select.UnionOrderBy)
+        {
+            b.Add(QueryAttributes.OrderBy, name1: order.Descending ? "d" : null, expression: order.Expression.Text(src));
+        }
         return QueryDefinitionCompilation.Ok(QueryFamily.Union, b.Build());
     }
 
@@ -706,19 +707,6 @@ public static class QueryDefinitionCompiler
             default:
                 return Open("NotModelled.QueryDefSource", "CreateQueryDef with an unrecorded FROM source shape");
         }
-    }
-
-    private static QueryDefinitionCompilation? ValidateOrderBy(IReadOnlyList<OrderItem> orderBy)
-    {
-        // Only single ASC (r-cat-1/querydefs QOneOrdered, r-cat-1b/qd-view-select) and two-term DESC, ASC
-        // (r-q39-querydef-bytes/select-where-order-accdb/mdb, r-cat-1/querydefs QOrder) are recorded and rendered by QuerySql.
-        return orderBy.Count switch
-        {
-            0 => null,
-            1 when !orderBy[0].Descending => null,
-            2 when orderBy[0].Descending && !orderBy[1].Descending => null,
-            _ => Open("NotModelled.QueryDefOrderByShape", "CreateQueryDef with an ORDER BY shape other than single ASC or two-term DESC, ASC (not recorded in r-q39 / QuerySql)"),
-        };
     }
 
     private static QueryDefinitionCompilation? ValidateParameters(IReadOnlyList<ParameterDeclaration> parameters)

@@ -2285,7 +2285,7 @@ public sealed class SchemaWriter
         AcceptOutcome accepted = workspace.AcceptSchemaChange(
             _cache,
             ObjectSemantics,
-            p => CompileCreateTable(p, compileRequest, preparedFk, dateCreateBits, dateUpdateBits, initialLvProp: null, firstDaoStep: daoSteps.Count > 0 ? daoSteps[0] : null, out tdefPage, out _, out objectRow, out _, out extent, absorbedDeferred, sessionReserved, useSessionExtentReservation, deferCatalogCounts: deferCatalogCounts, allowNonContiguousReserved: workspace.AllowNonContiguousReserved(_cache) && (allowSharedRollbackExtent || (!request.IsMakeTable && !exclusiveSession && (workspace.Depth == 0 ? request.Route is SchemaRoute.Sql or SchemaRoute.Ado : request.Route == SchemaRoute.Dao))), allowSharedLvalPage: exclusiveSession, deferAcesCounts: deferAcesCounts, reusableExtentSession: workspace.Depth == 0 && !exclusiveSession && workspace.HasReusableExtentSession(_cache)),
+            p => CompileCreateTable(p, compileRequest, preparedFk, dateCreateBits, dateUpdateBits, initialLvProp: null, firstDaoStep: daoSteps.Count > 0 ? daoSteps[0] : null, out tdefPage, out _, out objectRow, out _, out extent, absorbedDeferred, sessionReserved, useSessionExtentReservation, deferCatalogCounts: deferCatalogCounts, allowNonContiguousReserved: workspace.AllowNonContiguousReserved(_cache) && (allowSharedRollbackExtent || (!request.IsMakeTable && !exclusiveSession && (workspace.Depth == 0 ? request.Route is SchemaRoute.Sql or SchemaRoute.Ado : request.Route == SchemaRoute.Dao))), allowSharedLvalPage: exclusiveSession, deferAcesCounts: deferAcesCounts, reusableExtentSession: workspace.Depth == 0 && !exclusiveSession && workspace.HasReusableExtentSession(_cache), allowPastExtentGap: !exclusiveSession),
             allowPendingDeferredKind: absorbedDeferred?.Kind,
             baseExtentPages: _pageCount);
         if (!accepted.Accepted)
@@ -2944,7 +2944,6 @@ public sealed class SchemaWriter
         bool isExtendedKeyType = false;
         bool isAccdbOnlyExtendedKeyType = false;
         bool hasNonMemoExtendedKeyType = false;
-        bool hasDoubleIgnoreNullOrMixedLongDouble = false;
         string[] tableColNames = [.. table.Columns.Select(c => c.Name)];
         foreach (string fieldName in index.Fields)
         {
@@ -2963,12 +2962,6 @@ public sealed class SchemaWriter
                     {
                         isAccdbOnlyExtendedKeyType = true;
                     }
-                    if (tc == NativeTypes.Double
-                        && (index.IgnoreNull
-                            || (index.Fields.Count == 2 && index.Descending is { Count: 2 } && index.Descending[0] && !index.Descending[1])))
-                    {
-                        hasDoubleIgnoreNullOrMixedLongDouble = true;
-                    }
                 }
             }
         }
@@ -2980,10 +2973,6 @@ public sealed class SchemaWriter
         if (isAccdbOnlyExtendedKeyType && isJet4Mdb)
         {
             return new SchemaOutcome(new SchemaRefusal(null, "CREATE INDEX on BigInt or DateTime2 on Jet 4 MDB is not valid (ACCDB-only types)"), default, _pageCount);
-        }
-        if (hasDoubleIgnoreNullOrMixedLongDouble && isJet4Mdb)
-        {
-            return new SchemaOutcome(new SchemaRefusal(null, "CREATE INDEX with Double WITH IGNORE NULL or 2-column (Long DESC, Double ASC) on Jet 4 MDB is not recorded (evidence/r-q59-ready-gate/ddl-index-keytype-and-fk-accdb records ACCDB only)"), default, _pageCount);
         }
         if (table.LongValueMaps.Count > 0 && request.Route == SchemaRoute.Ado)
         {
@@ -3572,6 +3561,14 @@ public sealed class SchemaWriter
         IReadOnlyList<uint> sessionReserved = workspace.SessionReservedPages(_cache);
         bool useExtentReservation = workspace.Depth == 0 && !workspace.IsExclusiveSession(_cache) && !workspace.HasGlobalMapActivity(_cache);
         IReadOnlyList<PageEdit> deferredCloseEdits = isDao ? workspace.PeekDeferredCloseEdits(_cache) : [];
+        DeferredCatalogCommitKind? allowedNoOpTableDef =
+            isDao
+            && workspace.Depth == 0
+            && workspace.TryPeekDeferredCatalogCommit(_cache, out DeferredCatalogCommit? priorTableDef)
+            && priorTableDef!.Kind == DeferredCatalogCommitKind.TableDefAppend
+            && priorTableDef.Edits.All(e => e.Delta is NoOpPageDelta)
+                ? DeferredCatalogCommitKind.TableDefAppend
+                : null;
         ulong extent = _pageCount;
         AcceptOutcome accepted = workspace.AcceptSchemaChange(
             _cache,
@@ -3588,8 +3585,13 @@ public sealed class SchemaWriter
                 useExtentReservation,
                 deferredCloseEdits,
                 out extent),
+            allowPendingDeferredKind: allowedNoOpTableDef,
             baseExtentPages: _pageCount);
         bool publishedMain = workspace.Depth == 0 && Published(accepted);
+        if (publishedMain && allowedNoOpTableDef is not null)
+        {
+            workspace.ClearDeferredCatalogCommit(_cache);
+        }
         if (publishedMain && isDao && deferredCloseEdits.Count > 0)
         {
             workspace.ClearDeferredCloseEdits(_cache);
@@ -5434,10 +5436,7 @@ public sealed class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, "RenameColumn inside BeginTrans is not recorded"), default, _pageCount);
         }
-        if (workspace.IsExclusiveSession(_cache))
-        {
-            return new SchemaOutcome(new SchemaRefusal(null, "RenameColumn in an exclusive session is not recorded"), default, _pageCount);
-        }
+        // Exclusive-session RenameColumn is recorded by evidence/r-q2-fmt-sort/calc-recompute-accdb call 207 (CD2.Fields("A").Name = "A2").
         if (request.Route != SchemaRoute.Dao)
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"RenameColumn on {request.Route} route is not recorded (only DAO Field.Name put is recorded)"), default, _pageCount);
@@ -8255,7 +8254,7 @@ public sealed class SchemaWriter
         ulong dateUpdateBits = 0,
         uint? longValueTicks = null)
     {
-        if (FileRefusal(allowJet4Mdb: false) is { } file)
+        if (FileRefusal(allowJet4Mdb: true) is { } file)
         {
             return new SchemaOutcome(file, default, _pageCount);
         }
@@ -8289,7 +8288,7 @@ public sealed class SchemaWriter
             textForNullCheck: defaultValue,
             allowNonEmptyTable: true,
             allowTextOnly: false,
-            allowJet4Mdb: false,
+            allowJet4Mdb: true,
             dateUpdateBits,
             longValueTicks,
             allowExclusiveExtentReservation: property == FieldMetadataProperty.DefaultValue,
@@ -8321,7 +8320,8 @@ public sealed class SchemaWriter
                 FieldValidationProperty.ValidationText => new StoredProperty("ValidationText", 0x01, NativeTypes.Text, System.Text.Encoding.Unicode.GetBytes(value!)),
                 _ => new StoredProperty("AllowZeroLength", 0x01, NativeTypes.Boolean, [allowZeroLength!.Value ? (byte)0xFF : (byte)0x00]),
             };
-        bool allowNonEmpty = property is FieldValidationProperty.ValidationRule or FieldValidationProperty.ValidationText;
+        bool allowNonEmpty = property is FieldValidationProperty.ValidationRule or FieldValidationProperty.ValidationText
+            || (property == FieldValidationProperty.AllowZeroLength && allowZeroLength == true);
         return SetFieldColumnPropertyCore(
             workspace,
             tableName,
@@ -8396,10 +8396,10 @@ public sealed class SchemaWriter
                     _pageCount);
             }
         }
-        else if (column.CalculatedResultType is not null || column.IsAutoNumber || column.TypeCode is not (NativeTypes.Long or NativeTypes.Text))
+        else if (column.CalculatedResultType is not null || column.IsAutoNumber || column.TypeCode is not (NativeTypes.Long or NativeTypes.Text or NativeTypes.Integer or NativeTypes.Double))
         {
             return new SchemaOutcome(
-                new SchemaRefusal(null, $"setting Field.{propertyLabel} on column '{column.Name}' (native type 0x{column.TypeCode:X2}{(column.IsAutoNumber ? ", AutoNumber" : "")}{(column.CalculatedResultType is not null ? ", calculated" : "")}) is not recorded: evidence/r-q37-valrule-put records non-AutoNumber Long and Text columns"),
+                new SchemaRefusal(null, $"setting Field.{propertyLabel} on column '{column.Name}' (native type 0x{column.TypeCode:X2}{(column.IsAutoNumber ? ", AutoNumber" : "")}{(column.CalculatedResultType is not null ? ", calculated" : "")}) is not recorded: evidence/r-q37-valrule-put & r-q62-ready-gate/dao-rich-tables-and-mdb-props-gaps record non-AutoNumber Long, Integer, Double, and Text columns"),
                 default,
                 _pageCount);
         }
@@ -8569,6 +8569,12 @@ public sealed class SchemaWriter
         bool useSessionExtentReservation = (!workspace.IsExclusiveSession(_cache) || allowExclusiveExtentReservation)
             && !workspace.HasGlobalMapActivity(_cache);
         bool allowTwoPageChain = !isJet4Mdb;
+        DeferredCatalogCommitKind? allowedPendingKind =
+            workspace.TryPeekDeferredCatalogCommit(_cache, out DeferredCatalogCommit? priorDeferred)
+            && priorDeferred!.Kind == DeferredCatalogCommitKind.TableDefAppend
+            && !workspace.IsExclusiveSession(_cache)
+                ? DeferredCatalogCommitKind.TableDefAppend
+                : null;
         ulong extent = _pageCount;
         AcceptOutcome accepted = workspace.AcceptSchemaChange(
             _cache,
@@ -8583,7 +8589,8 @@ public sealed class SchemaWriter
                 useSessionExtentReservation,
                 allowTwoPageChain,
                 longValueTicks,
-                out extent));
+                out extent),
+            allowPendingDeferredKind: allowedPendingKind);
         return new SchemaOutcome(null, accepted, accepted.Accepted ? extent : _pageCount, PublishedAny: Published(accepted));
     }
 
@@ -8835,7 +8842,6 @@ public sealed class SchemaWriter
                         && tid == (int)pendingPage)
                     || (isJet4Mdb && priorDeferred.Edits.All(e => e.Delta is NoOpPageDelta)));
             bool canAbsorbQueryDef = priorDeferred.Kind == DeferredCatalogCommitKind.QueryDef
-                && !isJet4Mdb
                 && sectionKind == PropertySectionKind.ObjectValues
                 && isAppend
                 && (!workspace.IsExclusiveSession(_cache) || string.Equals(objectLabel, "Database", StringComparison.Ordinal));
@@ -9217,14 +9223,11 @@ public sealed class SchemaWriter
             ? pf
             : entry.Flags;
         int existingFamilyFlags = currentFlags & 0xF0;
-        if (existingFamilyFlags == (int)QueryFamily.Union || request.Family == QueryFamily.Union)
-        {
-            return new SchemaOutcome(new SchemaRefusal(null, "DAO QueryDef.SQL put to or from a UNION query is not recorded (qualified.md R-CAT-1 CAT-Q r-q39)"), default, _pageCount);
-        }
         if (existingFamilyFlags == (int)QueryFamily.PassThrough || request.Family == QueryFamily.PassThrough)
         {
             return new SchemaOutcome(new SchemaRefusal(null, "DAO QueryDef.SQL put to or from a pass-through query is not recorded (qualified.md R-CAT-1 CAT-Q r-q39)"), default, _pageCount);
         }
+        bool toUnion = request.Family == QueryFamily.Union;
         if (request.Rows.Count < 3
             || request.Rows[0].Attribute != QueryAttributes.Start
             || request.Rows[1].Attribute != QueryAttributes.End)
@@ -9242,7 +9245,7 @@ public sealed class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, queriesFailure), default, _pageCount);
         }
-        if (workspace.HasDeferredDeleteCounts(_cache))
+        if (!toUnion && workspace.HasDeferredDeleteCounts(_cache))
         {
             return new SchemaOutcome(
                 null,
@@ -9256,13 +9259,14 @@ public sealed class SchemaWriter
 
         TableDefinition objects = _catalog.ObjectTable;
         int flagsFixedOffset = objects.Columns[Ordinal(objects, "Flags")].FixedOffset;
+        int newFlags = (currentFlags & ~0xF0) | ((int)request.Family & 0xF0);
         int deletedClauseCount = 0;
         int insertedClauseCount = request.Rows.Count - 2;
         ulong extent = _pageCount;
         AcceptOutcome accepted = workspace.AcceptSchemaChange(
             _cache,
             ObjectSemantics,
-            p => CompileUpdateQueryDefSql(p, entry, request, queries, dateUpdateBits, priorQueryDeferred, out deletedClauseCount, out extent),
+            p => CompileUpdateQueryDefSql(p, entry, request, queries, dateUpdateBits, priorQueryDeferred, flagsFixedOffset, currentFlags, newFlags, toUnion, out deletedClauseCount, out extent),
             allowPendingDeferredKind: DeferredCatalogCommitKind.QueryDef);
         if (!accepted.Accepted)
         {
@@ -9278,6 +9282,27 @@ public sealed class SchemaWriter
             workspace.ClearDeferredCatalogCommit(_cache);
         }
 
+        if (toUnion)
+        {
+            // r-q62-ready-gate/querydef-union-sql-rewrite-and-orderby-accdb (083e1da065.a1):
+            // rewriting to UNION commits MSysQueries TDEF counts + MSysObjects.Flags=0x80 immediately in Commit 1
+            // and steps page-0 0xE02 +2 total via PublishCounterCommit (leaving no DeferredCatalogCommit).
+            (MutationOpen counterOpen, string? counterDetail) = workspace.PublishCounterCommit(_cache);
+            if (counterOpen != MutationOpen.None)
+            {
+                return new SchemaOutcome(
+                    null,
+                    accepted with
+                    {
+                        Open = counterOpen,
+                        Detail = $"DAO QueryDef.SQL put to UNION on '{request.Name}': Commit 2 failed after Commit 1 was published: {counterDetail}",
+                    },
+                    Math.Max(extent, _cache.KnownExtentPages),
+                    PublishedAny: true);
+            }
+            return new SchemaOutcome(null, accepted, extent, PublishedAny: true);
+        }
+
         int netRowDelta = insertedClauseCount - deletedClauseCount;
         int[] queryIndexIncrements = queries.PhysicalIndexes.Count > 0
             ? [.. Enumerable.Repeat(queries.PhysicalIndexes[0].Number, insertedClauseCount)]
@@ -9290,7 +9315,6 @@ public sealed class SchemaWriter
         [
             new LockResource(queries.FirstPage, LockPurpose.TableDef),
         ];
-        int newFlags = (currentFlags & ~0xF0) | ((int)request.Family & 0xF0);
         if (newFlags != currentFlags)
         {
             deferredEdits.Add(new PageEdit(entry.Root.Page, new ObjectFlagsDelta(entry.Root.Row, flagsFixedOffset, newFlags, _d), PageRole.Data));
@@ -9401,6 +9425,10 @@ public sealed class SchemaWriter
         TableDefinition queries,
         ulong dateUpdateBits,
         DeferredCatalogCommit? priorDeferred,
+        int flagsFixedOffset,
+        int currentFlags,
+        int newFlags,
+        bool toUnion,
         out int deletedClauseCount,
         out ulong extent)
     {
@@ -9470,11 +9498,18 @@ public sealed class SchemaWriter
         {
             return work.NotWritten();
         }
+        if (toUnion && newFlags != currentFlags)
+        {
+            if (!work.Apply(new PageEdit(entry.Root.Page, new ObjectFlagsDelta(entry.Root.Row, flagsFixedOffset, newFlags, _d), PageRole.Data)))
+            {
+                return work.NotWritten();
+            }
+        }
 
         List<uint> releasedAtClose = [];
         foreach (ExistingQueryRow oldClause in clauseRows)
         {
-            if (!work.Delete(this, queries, oldClause.Root, extent: _pageCount, deferTableDefCounts: true, catalogDelete: true, releasedAtClose: releasedAtClose))
+            if (!work.Delete(this, queries, oldClause.Root, extent: _pageCount, deferTableDefCounts: !toUnion, catalogDelete: true, releasedAtClose: releasedAtClose))
             {
                 return work.NotWritten();
             }
@@ -9489,7 +9524,7 @@ public sealed class SchemaWriter
         for (int i = 2; i < request.Rows.Count; i++)
         {
             NativeValue[] qRow = BuildQueryRowValues(queries, entry.Id, request.Rows[i]);
-            if (!work.Insert(this, queries, qRow, out _, extent: allocator.ExtentPages, externalAllocator: allocator, deferTableDefCountUpdate: true))
+            if (!work.Insert(this, queries, qRow, out _, extent: allocator.ExtentPages, externalAllocator: allocator, deferTableDefCountUpdate: !toUnion))
             {
                 return work.NotWritten();
             }
@@ -9923,7 +9958,8 @@ public sealed class SchemaWriter
         bool allowNonContiguousReserved = false,
         bool allowSharedLvalPage = false,
         bool? deferAcesCounts = null,
-        bool reusableExtentSession = false)
+        bool reusableExtentSession = false,
+        bool allowPastExtentGap = false)
     {
         tdefPage = 0;
         mapPage = 0;
@@ -9942,7 +9978,19 @@ public sealed class SchemaWriter
             }
         }
         bool hasDefault = request.Route == SchemaRoute.Ado && request.Fields.Any(f => f.DefaultValue is not null);
-        var allocator = new PageAllocator(_cache, _d, _pageCount, sessionReserved, allowNonContiguousReserved: hasDefault || preparedFk is not null || allowNonContiguousReserved, reusableExtentSession: reusableExtentSession);
+        // r-q62-ready-gate/cross-session-refresh-cache-idle8-accdb (dcc762e017.a1 call 136 M_Dao2): on Jet 4 MDB, an
+        // in-process peer session (M_Ado2) can extend the file past this session's still-reserved page-1 extent block;
+        // reuse of those already-zeroed interior reserved pages remains valid inside the extended file.
+        bool allowInteriorReserved = reusableExtentSession && IsJet4Mdb(PinCopy(0) ?? []);
+        var allocator = new PageAllocator(
+            _cache,
+            _d,
+            _pageCount,
+            sessionReserved,
+            allowNonContiguousReserved: hasDefault || preparedFk is not null || allowNonContiguousReserved,
+            reusableExtentSession: reusableExtentSession,
+            allowInteriorReserved: allowInteriorReserved,
+            allowPastExtentGap: allowPastExtentGap);
         uint firstFreeBefore = 0;
         byte[] globalMapBefore = [];
         bool captureForExtent = useSessionExtentReservation && !allocator.HasSessionReservedPages;
@@ -9950,7 +9998,8 @@ public sealed class SchemaWriter
         {
             return NotWritten(captureFailure);
         }
-        if (work.Allocate(allocator) is not { } allocatedTdef || work.Allocate(allocator) is not { } allocatedMap)
+        if (work.Allocate(allocator, allowInteriorReserved: allowInteriorReserved) is not { } allocatedTdef
+            || work.Allocate(allocator, allowInteriorReserved: allowInteriorReserved) is not { } allocatedMap)
         {
             return work.NotWritten();
         }
@@ -9965,7 +10014,7 @@ public sealed class SchemaWriter
         List<uint> leaves = [];
         for (int i = 0; i < initialIndexCount; i++)
         {
-            if (work.Allocate(allocator) is not { } leaf)
+            if (work.Allocate(allocator, allowInteriorReserved: allowInteriorReserved) is not { } leaf)
             {
                 return work.NotWritten();
             }
@@ -9981,7 +10030,7 @@ public sealed class SchemaWriter
         List<uint> tdefPageNumbers = [tdefPage];
         for (int i = 1; i < tdefPageCount; i++)
         {
-            if (work.Allocate(allocator) is not { } contPage)
+            if (work.Allocate(allocator, allowInteriorReserved: allowInteriorReserved) is not { } contPage)
             {
                 return work.NotWritten();
             }
@@ -14998,11 +15047,11 @@ public sealed class SchemaWriter
             return true;
         }
 
-        public uint? Allocate(PageAllocator allocator, bool skipFirstFree = false)
+        public uint? Allocate(PageAllocator allocator, bool skipFirstFree = false, bool allowInteriorReserved = false)
         {
             if (allocator.HasSessionReservedPages)
             {
-                if (!allocator.TryAllocateFromReserved(participant.Overlay, out uint reserved, out _failure))
+                if (!allocator.TryAllocateFromReserved(participant.Overlay, out uint reserved, out _failure, allowInteriorReserved))
                 {
                     return null;
                 }

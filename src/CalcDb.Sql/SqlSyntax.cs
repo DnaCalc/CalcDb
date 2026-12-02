@@ -121,6 +121,8 @@ public sealed class SelectSyntax : IDisposable
 
     internal int ArmEnd { get; set; }
 
+    internal int? OrderByStart { get; set; }
+
     internal bool ParenthesizedArm { get; set; }
 
     internal bool IsTableArm { get; set; }
@@ -1641,8 +1643,10 @@ public static class SqlParser
                 }
                 statement.Having = having;
             }
+            int beforeOrderBy = _p;
             if (TakeWord("ORDER"))
             {
+                statement.OrderByStart = beforeOrderBy;
                 if (!TakeWord("BY"))
                 {
                     return Open("NotModelled.SqlSyntax", "ORDER without BY (ACE's answer not recorded)");
