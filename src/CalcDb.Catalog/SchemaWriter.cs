@@ -5436,10 +5436,7 @@ public sealed class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, "RenameColumn inside BeginTrans is not recorded"), default, _pageCount);
         }
-        if (workspace.IsExclusiveSession(_cache))
-        {
-            return new SchemaOutcome(new SchemaRefusal(null, "RenameColumn in an exclusive session is not recorded"), default, _pageCount);
-        }
+        // Exclusive-session RenameColumn is recorded by evidence/r-q2-fmt-sort/calc-recompute-accdb call 207 (CD2.Fields("A").Name = "A2").
         if (request.Route != SchemaRoute.Dao)
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"RenameColumn on {request.Route} route is not recorded (only DAO Field.Name put is recorded)"), default, _pageCount);
@@ -9988,7 +9985,12 @@ public sealed class SchemaWriter
         {
             return NotWritten(captureFailure);
         }
-        if (work.Allocate(allocator) is not { } allocatedTdef || work.Allocate(allocator) is not { } allocatedMap)
+        // r-q62-ready-gate/cross-session-refresh-cache-idle8-accdb (dcc762e017.a1 call 136 M_Dao2): on Jet 4 MDB, an
+        // in-process peer session (M_Ado2) can extend the file past this session's still-reserved page-1 extent block;
+        // reuse of those already-zeroed interior reserved pages remains valid inside the extended file.
+        bool allowInteriorReserved = reusableExtentSession && IsJet4Mdb(PinCopy(0) ?? []);
+        if (work.Allocate(allocator, allowInteriorReserved: allowInteriorReserved) is not { } allocatedTdef
+            || work.Allocate(allocator, allowInteriorReserved: allowInteriorReserved) is not { } allocatedMap)
         {
             return work.NotWritten();
         }
@@ -10003,7 +10005,7 @@ public sealed class SchemaWriter
         List<uint> leaves = [];
         for (int i = 0; i < initialIndexCount; i++)
         {
-            if (work.Allocate(allocator) is not { } leaf)
+            if (work.Allocate(allocator, allowInteriorReserved: allowInteriorReserved) is not { } leaf)
             {
                 return work.NotWritten();
             }
@@ -15036,11 +15038,11 @@ public sealed class SchemaWriter
             return true;
         }
 
-        public uint? Allocate(PageAllocator allocator, bool skipFirstFree = false)
+        public uint? Allocate(PageAllocator allocator, bool skipFirstFree = false, bool allowInteriorReserved = false)
         {
             if (allocator.HasSessionReservedPages)
             {
-                if (!allocator.TryAllocateFromReserved(participant.Overlay, out uint reserved, out _failure))
+                if (!allocator.TryAllocateFromReserved(participant.Overlay, out uint reserved, out _failure, allowInteriorReserved))
                 {
                     return null;
                 }

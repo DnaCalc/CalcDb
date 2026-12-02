@@ -570,11 +570,12 @@ public sealed unsafe class DaoCreateQueryDefTests : IDisposable
         Assert.Equal("DAO.Parameter", stillDead.Failure.Source);
         Assert.Equal(2, IntOf(Get(ps1, "Count")));
 
-        // Refusals: UNION and >32-char Expression LVAL refuse 0x80004001 without altering SQL.
+        // SELECT <-> UNION ALL rewrite succeeds (r-q62-ready-gate/querydef-union-sql-rewrite-and-orderby-accdb 083e1da065.a1),
+        // then restore SQL before checking the >32-char Expression LVAL refusal (0x80004001 without altering SQL).
         string beforeRefusal = TextOf(Get(q1, "SQL"));
-        CallResult unionRefusal = Put(q1, "SQL", "SELECT ID FROM T UNION ALL SELECT V FROM T");
-        Assert.Equal(unchecked((int)0x80004001), unionRefusal.Failure!.Scode);
-        Assert.Equal(beforeRefusal, TextOf(Get(q1, "SQL")));
+        Assert.Null(Put(q1, "SQL", "SELECT ID FROM T UNION ALL SELECT V FROM T").Failure);
+        Assert.Equal("SELECT ID FROM T UNION ALL SELECT V FROM T", TextOf(Get(q1, "SQL")));
+        Assert.Null(Put(q1, "SQL", beforeRefusal).Failure);
 
         CallResult lvalRefusal = Put(q1, "SQL", "SELECT ID FROM T WHERE W = '" + new string('a', 40) + "'");
         Assert.Equal(unchecked((int)0x80004001), lvalRefusal.Failure!.Scode);

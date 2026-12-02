@@ -1664,8 +1664,9 @@ internal sealed unsafe class WorkspaceObject : DaoObject
 
         // r-sort-3/create-locale-spellings: "" -> 3001, missing leading ';' -> 3170.
         // r-q62-ready-gate/create-locale-remaining-and-lu-accdb (3cdb3850c2.a1): bare ';' -> 3424,
-        // empty token between/around ';' -> 3001, unparsed LANGID -> 3001, unknown keys (FOO=bar) /
-        // arbitrary numeric CP / COUNTRY=1 accepted cleanly, decimal LANGID (1033) & 0xFFFF supported.
+        // consecutive ';;' or empty middle token -> 3001 (while a single trailing ';' after parameters is valid),
+        // unparsed LANGID -> 3001, unknown keys (FOO=bar) / arbitrary numeric CP / COUNTRY=1 accepted cleanly,
+        // decimal LANGID (1033) & 0xFFFF supported.
         if (locale.Length == 0)
         {
             return Fail(3001, DaoErrors.InvalidArgument);
@@ -1682,7 +1683,11 @@ internal sealed unsafe class WorkspaceObject : DaoObject
         int? langId = null;
         int? country = null;
 
-        foreach (string rawToken in locale[1..].Split(';'))
+        ReadOnlySpan<char> trimmedTail = locale.AsSpan(1).TrimEnd();
+        string body = trimmedTail.EndsWith(";", StringComparison.Ordinal)
+            ? trimmedTail[..^1].ToString()
+            : trimmedTail.ToString();
+        foreach (string rawToken in body.Split(';'))
         {
             string token = rawToken.Trim();
             if (token.Length == 0)

@@ -414,6 +414,15 @@ internal sealed class AdoOpenSession : ISqlSessionHost
     public void SqlSchemaPublished(ulong extentPages) =>
         _shared.Core.SqlSchemaPublished(extentPages, _shared.IsTableHeldByAnyServerCursor, onCatalogReloaded: _shared.InvalidateAllSql);
 
+    /// <summary>
+    /// Refresh clean cached pages modified on disk by another in-process session and reload the catalog snapshot
+    /// (used for Jet 4 MDB cross-session DDL without explicit cache-refresh; <c>r-q62-ready-gate/cross-session-refresh-cache-idle8-accdb</c> calls 120-131).
+    /// </summary>
+    public string? RefreshFromDisk() =>
+        _shared.Core.RefreshExternallyModifiedPages(filterPages: null)
+            ? _shared.Core.ReloadCatalogFromCache(_shared.IsTableHeldByAnyServerCursor, onCatalogReloaded: _shared.InvalidateAllSql)
+            : null;
+
     public void RegisterRecordset(RecordsetObject recordset)
     {
         if (!_openRecordsets.Contains(recordset))
@@ -3044,9 +3053,19 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 && session.Sql.Table(drop.TableNames[0]) is null;
             if (!isMissingDropTable && session.Core.HasPendingExternalCatalogWrites())
             {
-                return CallResult.Fail(Failure.NotModelled(
-                    "NotModelled.CrossSessionDdlStaleCatalog",
-                    "DDL on an ADO Connection whose catalog pages were modified by another in-process session is not recorded"));
+                if (session.Profile.Format == FileFormat.Jet4)
+                {
+                    if (session.RefreshFromDisk() is { } refreshFailure)
+                    {
+                        return NotImplemented("Connection.Execute after a catalog change whose catalog cannot be read: " + refreshFailure);
+                    }
+                }
+                else
+                {
+                    return CallResult.Fail(Failure.NotModelled(
+                        "NotModelled.CrossSessionDdlStaleCatalog",
+                        "DDL on an ADO Connection whose catalog pages were modified by another in-process session is not recorded"));
+                }
             }
             session.Core.RefreshBeforeWrite(allPages: false);
         }
