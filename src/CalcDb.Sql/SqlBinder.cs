@@ -821,6 +821,114 @@ public sealed class BoundSelect : IDisposable
     public TopClause? Top => _syntax.Top;
 
     /// <summary>
+    /// Child <see cref="BoundSelect"/> plans owned by this statement (UNION arms, FROM derived tables, and embedded
+    /// subqueries), used when checking table-level rules across nested query scopes.
+    /// </summary>
+    public IEnumerable<BoundSelect> ChildSelects()
+    {
+        if (Arms is not null)
+        {
+            foreach (BoundSelect arm in Arms)
+            {
+                yield return arm;
+            }
+        }
+        foreach (SourceSlot slot in SourceList)
+        {
+            if (slot.Subquery is not null)
+            {
+                yield return slot.Subquery;
+            }
+        }
+        foreach (BoundSubquery sub in Subqueries)
+        {
+            yield return sub.Plan;
+        }
+    }
+
+    /// <summary>
+    /// Whether <paramref name="column"/> from source slot <paramref name="sourceIndex"/> is referenced anywhere in this
+    /// query's SELECT list, WHERE, GROUP BY, HAVING, aggregates, ORDER BY, JOIN ON, crosstab expressions, or outer
+    /// subquery bindings (<c>r-q61-ready-gate/calc-excl-and-eval-errors-accdb</c> call 157 vs 147/152).
+    /// </summary>
+    public bool ReferencesSourceColumn(int sourceIndex, ColumnDescriptor column)
+    {
+        static bool ExprUses(BoundExpression? expr, int slotIndex, ColumnDescriptor col)
+        {
+            if (expr is null)
+            {
+                return false;
+            }
+            foreach (ColumnBinding binding in expr.Fields)
+            {
+                if (binding.Source == slotIndex && binding.Column.Ordinal == col.Ordinal)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+        static bool TreeUses(SourceNode? node, int slotIndex, ColumnDescriptor col) => node switch
+        {
+            JoinNode j => TreeUses(j.Left, slotIndex, col) || TreeUses(j.Right, slotIndex, col) || ExprUses(j.On, slotIndex, col),
+            CrossNode c => c.Items.Exists(item => TreeUses(item, slotIndex, col)),
+            _ => false,
+        };
+        foreach (ResultColumn rc in ColumnList)
+        {
+            if ((rc.SourceColumn is { } sc && sc.SourceIndex == sourceIndex && sc.Column.Ordinal == column.Ordinal)
+                || ExprUses(rc.Program, sourceIndex, column))
+            {
+                return true;
+            }
+        }
+        if (ExprUses(Where, sourceIndex, column) || ExprUses(Having, sourceIndex, column))
+        {
+            return true;
+        }
+        foreach (BoundExpression key in Keys)
+        {
+            if (ExprUses(key, sourceIndex, column))
+            {
+                return true;
+            }
+        }
+        foreach (AggregateSpec agg in Aggregates)
+        {
+            if (ExprUses(agg.Argument, sourceIndex, column))
+            {
+                return true;
+            }
+        }
+        foreach (OrderKey ok in Order)
+        {
+            if (ExprUses(ok.Program, sourceIndex, column))
+            {
+                return true;
+            }
+        }
+        if (TreeUses(Tree, sourceIndex, column))
+        {
+            return true;
+        }
+        if (Crosstab is { } xt && (ExprUses(xt.Transform, sourceIndex, column) || ExprUses(xt.Pivot, sourceIndex, column)))
+        {
+            return true;
+        }
+        foreach (BoundSubquery sub in Subqueries)
+        {
+            foreach (OuterBinding ob in sub.OuterBindings)
+            {
+                if (ExprUses(ob.Expression, sourceIndex, column))
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
     /// Whether a <paramref name="kind"/> cursor over this SELECT is updatable by query shape alone (assuming a writable
     /// database and no read-only open option such as <c>dbReadOnly</c> or <c>dbForwardOnly</c>), per qualified.md
     /// R-CURSOR-1 CUR-PROV and R-SQL-3 SQL-DR-01..05; returns <c>null</c> with a <c>NotModelled.*</c> name in
@@ -3182,6 +3290,8 @@ public sealed class BoundSelect : IDisposable
                     column.FieldType = innerCol.FieldType;
                     column.TypeOpen = innerCol.TypeOpen;
                     column.Size = innerCol.Size;
+                    column.DecimalPrecision = innerCol.DecimalPrecision;
+                    column.DecimalScale = innerCol.DecimalScale;
                     if (innerCol.Origin == ColumnOrigin.Union)
                     {
                         // r-sql-1/eq-cross-type, r-sql-1/union-error-order: a column from a derived UNION table has SourceTable = "" and SourceField = "".

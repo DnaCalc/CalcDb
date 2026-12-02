@@ -19,6 +19,7 @@ public sealed unsafe class AdoImmediateEditTests
 {
     // Retained ArtifactStore fixtures for the evidence families tested below.
     private const string Ado1bMainFixture = "612dea90cd639ee52fd6abacf9033b19957eb30aa50f187b3774d50a74e33ea7";     // r-ado-1b-main.accdb
+    private const string Ado4Fixture = "98b792c86d8ea840c1028fd0a067ef6b9917e4dfbeb18ee78cb1acb4309cf310";         // r-str-ado-act-ado4-accdb.accdb
     private const string Ado5Fixture = "f0e5a1384126593d7cd78696de7102db28c8d805a628e7789fe3b9ec4fa81cb3";          // r-fix-wire-ado-ado5.accdb
     private const string OledbV2AccdbFixture = "3616122cce29bd4b057713e17102cbcde53bad9f8f4f28fb479849313e87615e";  // r-oledb-odbc-v2-accdb.accdb
     private const string AdoMiscMainFixture = "8ce44b486c3496e0903cdeae890bbe83fc1709ca82f353ca7c0175c34a91fbea";   // r-q-ado-misc-main.accdb
@@ -54,6 +55,7 @@ public sealed unsafe class AdoImmediateEditTests
         string dbTxnScope = CopyFixture(store, Ado1bMainFixture, tempDir, "r-ado-1b-txn-scope.accdb");
         string dbTxnHeld = CopyFixture(store, OledbV2AccdbFixture, tempDir, "r-oledb-odbc-txn-held.accdb");
         string dbTxnRelease = CopyFixture(store, Ado1bMainFixture, tempDir, "r-ado-1b-txn-release.accdb");
+        string dbTxnRelated = CopyFixture(store, Ado4Fixture, tempDir, "r-str-ado-act-ado4-accdb.accdb");
         string dbGuardrails = CopyFixture(store, Ado1bMainFixture, tempDir, "r-ado-1b-guardrails.accdb");
 
         Exception? failure = null;
@@ -72,6 +74,7 @@ public sealed unsafe class AdoImmediateEditTests
                 ValuesKeysetConflictAndWitness(dbConflict, dbWitness);
                 ErrorsByRouteAndLockTimeout(dbErrorsRoute, dbLockTimeout);
                 TransactionsNestingScopeHeldRowsAndRelease(dbTxnNest, dbTxnScope, dbTxnHeld, dbTxnRelease);
+                NestedTxnRelatedTableCloseAndImplicitRollback(dbTxnRelated);
                 NamedRefusalsAndReviewGuardrails(dbGuardrails);
 
                 // ACT-ADO-SCOPE: never load system ADO or ACE.
@@ -1164,6 +1167,61 @@ public sealed unsafe class AdoImmediateEditTests
         {
             Assert.Null(Call(cnRo, "Close").Failure);
             Release(cnRo);
+        }
+    }
+
+    private static void NestedTxnRelatedTableCloseAndImplicitRollback(string dbPath)
+    {
+        // evidence/r-q61-ready-gate/edit-publication-and-ado-txn-edges-accdb (478e34a475.a1 Part c calls 146-204)
+        // and evidence/r-str-ado-act/ado-txn (eb75f1792d.a1 calls 11-24) on related table K (FK_J_K).
+        nint cn = OpenAceConnection(dbPath);
+        try
+        {
+            Assert.Equal(1, Call(cn, "BeginTrans").Value);
+            Assert.Null(Call(cn, "Execute", "UPDATE K SET T = 't1' WHERE Code = 'a1'", Missing, 129).Failure);
+            Assert.Equal(2, Call(cn, "BeginTrans").Value);
+            Assert.Null(Call(cn, "Execute", "UPDATE K SET T = 't2' WHERE Code = 'a1'", Missing, 129).Failure);
+            Assert.Null(Call(cn, "RollbackTrans").Failure);
+            Assert.Null(Call(cn, "CommitTrans").Failure);
+
+            // At depth 0 CommitTrans / RollbackTrans fail 0x8004D00E (eb75f1792d.a1 calls 23-24).
+            AssertError(Call(cn, "CommitTrans"), unchecked((int)0x8004D00E));
+            AssertError(Call(cn, "RollbackTrans"), unchecked((int)0x8004D00E));
+
+            // Call 178-185: open txn with uncommitted UPDATE -> explicit Close fails 0x800A0CAE; Release rolls back implicitly.
+            Assert.Equal(1, Call(cn, "BeginTrans").Value);
+            Assert.Null(Call(cn, "Execute", "UPDATE K SET T = 't3' WHERE Code = 'a1'", Missing, 129).Failure);
+            AssertError(
+                Call(cn, "Close"),
+                unchecked((int)0x800A0CAE),
+                expectedSource: "ADODB.Connection",
+                expectedHelpContext: 1240647,
+                expectedInfoGuid: new Guid("00001550-0000-0010-8000-00AA006D2EA4"),
+                expectedDescription: "Connection object cannot be explicitly closed while in a transaction.");
+        }
+        finally
+        {
+            Release(cn);
+        }
+
+        // Reopen Mode=1 and verify committed 't1' persisted and uncommitted 't3' rolled back on Release (478e34a475.a1 calls 198-204).
+        nint cn2 = OpenAceConnection(dbPath, mode: 1);
+        try
+        {
+            nint rs = (nint)Call(cn2, "Execute", "SELECT T FROM K WHERE Code = 'a1'", Missing, 1).Value!;
+            nint flds = (nint)Get(rs, "Fields")!;
+            nint fld = (nint)Get(flds, "Item", 0)!;
+            Assert.False((bool)Get(rs, "EOF")!);
+            Assert.Equal("t1", Get(fld, "Value"));
+            Release(fld);
+            Release(flds);
+            Assert.Null(Call(rs, "Close").Failure);
+            Release(rs);
+        }
+        finally
+        {
+            Assert.Null(Call(cn2, "Close").Failure);
+            Release(cn2);
         }
     }
 }

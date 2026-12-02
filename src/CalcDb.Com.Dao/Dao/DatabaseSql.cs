@@ -65,8 +65,10 @@ internal enum TableHold : byte
 /// The open DAO Database as the SQL layer sees it (II-11 §1: SQL is a client of native storage; W-06/parser-binder-scan):
 /// delegates to the shared <see cref="ComSqlDatabase"/> implementation over <see cref="DatabaseObject"/>.
 /// </summary>
-internal sealed class DatabaseSql(DatabaseObject database) : ComSqlDatabase(new Host(database))
+internal sealed class DatabaseSql(DatabaseObject database) : ComSqlDatabase(new Host(database)), ISqlSchemaDatabase
 {
+    TextSortOrder? ISqlSchemaDatabase.SchemaSortOrder => database.Header.SortOrder;
+
     private sealed class Host(DatabaseObject database) : ISqlSessionHost
     {
         public CatalogSnapshot Catalog => database.Catalog;
@@ -175,7 +177,7 @@ internal static unsafe class SelectRoute
                 return database.Fail(3008, DaoErrors.TableAlreadyOpenedExclusively(deniedRead));
             }
         }
-        if (CheckCalculatedColumns(database, plan) is { } calcRefused)
+        if (CheckCalculatedColumns(database, plan, values) is { } calcRefused)
         {
             plan.Dispose();
             return calcRefused;
@@ -634,7 +636,23 @@ internal static unsafe class SelectRoute
     }
 
     /// <summary>A statement failure as DatabaseObject publishes it: ACE's number and text, or the named case.</summary>
-    private static CallResult? CheckCalculatedColumns(DatabaseObject database, BoundSelect plan)
+    private static CallResult? CheckCalculatedColumns(DatabaseObject database, BoundSelect plan, IReadOnlyList<NativeVariant?>? values)
+    {
+        bool hasUnboundParameters = false;
+        for (int i = 0; i < plan.Parameters.Count; i++)
+        {
+            bool absent = values is null || i >= values.Count || values[i] is null
+                || (plan.Parameters[i].DaoType == 20 && values[i]!.Value.Vt == (ushort)VarType.Decimal);
+            if (absent)
+            {
+                hasUnboundParameters = true;
+                break;
+            }
+        }
+        return CheckCalculatedColumnsCore(database, plan, hasUnboundParameters, ruleBinder: null);
+    }
+
+    private static CallResult? CheckCalculatedColumnsCore(DatabaseObject database, BoundSelect plan, bool hasUnboundParameters, ExpressionRuleBinder? ruleBinder)
     {
         foreach (SourceSlot slot in plan.Sources)
         {
@@ -652,24 +670,54 @@ internal static unsafe class SelectRoute
             {
                 if (cs.CalculatedStatus is CalculatedBindStatus.InvalidExpression or CalculatedBindStatus.Disallowed)
                 {
+                    // evidence/r-q61-ready-gate/calc-excl-and-eval-errors-accdb (2cc45b2b5b.a1 calls 161, 166, 171, 176)
+                    // and r-q59/calc-field-expression-accdb (#117): any unbound field/parameter on a table whose
+                    // calculated column references a missing field raises 3799 naming the broken calculated column's
+                    // missing field even when the broken calculated column itself is omitted from SELECT.
+                    if (hasUnboundParameters)
+                    {
+                        ruleBinder ??= new ExpressionRuleBinder(database.CreateExpressionContext(ExpressionUse.Query));
+                        if (cs.CalculatedExpressionText is { } exprText
+                            && ruleBinder.FindMissingCalculatedField(table, cs.Column, exprText) is { } missingField)
+                        {
+                            return database.Fail(3799, $"Could not find field '{missingField}'.");
+                        }
+                        return CallResult.Fail(Failure.NotModelled(
+                            "NotModelled.SelectMissingFieldOnBrokenCalculatedTable",
+                            $"SELECT with unbound parameter(s) over table '{slot.TableName}' whose calculated column '{cs.Column.Name}' has an invalid expression"));
+                    }
                     if (plan.Parameters.Count > 0)
                     {
                         return CallResult.Fail(Failure.NotModelled(
-                            "NotModelled.SelectMissingFieldOnBrokenCalculatedTable",
-                            $"SELECT with unbound parameter(s) over table '{slot.TableName}' whose calculated column '{cs.Column.Name}' has an invalid expression (r-q59 call 117 returns 3799 vs calc-recompute-accdb call 180 returning 3883; exact boundary not probed)"));
+                            "NotModelled.ParameterizedSelectOnBrokenCalculatedTable",
+                            $"SELECT with bound parameters over table '{slot.TableName}' whose calculated column '{cs.Column.Name}' has an invalid expression is not recorded"));
                     }
-                    // evidence/r-q2-fmt-sort/calc-recompute-accdb calls 180, 222, 247:
-                    // SELECT * over a table with a broken calculated column fails 3883 ("This calculated column contains an invalid expression.", DAO.Database, no HelpFile/HelpContext).
+                    // evidence/r-q61-ready-gate/calc-excl-and-eval-errors-accdb (call 157 vs 147, 152) and
+                    // evidence/r-q2-fmt-sort/calc-recompute-accdb (calls 180, 222, 247): when there are no unbound
+                    // parameters, omitting broken calculated column C succeeds; selecting/referencing C raises 3883
+                    // ("This calculated column contains an invalid expression.", DAO.Database, no HelpFile/HelpContext).
+                    if (!plan.ReferencesSourceColumn(slot.Index, cs.Column))
+                    {
+                        continue;
+                    }
                     return CallResult.Fail(
                         Failure.Dao(MutationError.InvalidCalculatedExpression, "DAO.Database", "This calculated column contains an invalid expression.")
                         with { HelpFile = null, HelpContext = -1 });
                 }
-                if (cs.CalculatedStatus == CalculatedBindStatus.NotModelled)
+                if (cs.CalculatedStatus == CalculatedBindStatus.NotModelled
+                    && (hasUnboundParameters || plan.ReferencesSourceColumn(slot.Index, cs.Column)))
                 {
                     return CallResult.Fail(Failure.NotModelled(
                         "NotModelled.CalculatedExpression",
                         cs.CalculatedStatusDetail ?? $"calculated column '{cs.Column.Name}' expression is not modelled"));
                 }
+            }
+        }
+        foreach (BoundSelect child in plan.ChildSelects())
+        {
+            if (CheckCalculatedColumnsCore(database, child, hasUnboundParameters, ruleBinder) is { } childRefused)
+            {
+                return childRefused;
             }
         }
         return null;

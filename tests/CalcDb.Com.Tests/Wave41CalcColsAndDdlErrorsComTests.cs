@@ -28,6 +28,7 @@ public sealed unsafe class Wave41CalcColsAndDdlErrorsComTests : IDisposable
 {
     private const string Cat1EmptyAccdb = "ea467b4c6d6472bc6819b0ddbe535612db76cc9d6bf2bf581d08f149c3765df8"; // r-cat-1-accdb-empty.accdb
     private const string DefCursorDaoMainAccdb = "e6c0d23cc00a646991cc7c6cabd74305f2bc15ce8267745527e686ac13dd8dc0"; // r-def-cursor-dao-main.accdb
+    private const string LinkedAccdb = "71871f1208eafe91bc87a34e249585fe670567ff3718d44f829471df00e2e70e"; // r-enc-link-linked.accdb
 
     private static int s_nextIdentity;
     private readonly HostBinding _daoBinding = new(unchecked((uint)(0xDA04_1000 + Interlocked.Increment(ref s_nextIdentity))), Standalone: true, 0, 0, 0, 0, 0);
@@ -180,11 +181,92 @@ public sealed unsafe class Wave41CalcColsAndDdlErrorsComTests : IDisposable
         Assert.Equal("[A] + 0.25", TextValue(Ok(Get(fe, "Expression"))));
         Assert.Equal((byte)16, ByteValue(Ok(Get(Item(Recover<DispatchObject>(Ok(Get(fe, "Properties"))), "ResultType"), "Value"))));
 
-        // SELECT projecting missing column A on broken calculated table stays explicitly refused (3799 vs 3883 boundary).
+        // r-q59 call 117: SELECT projecting dropped column A on broken calculated table raises 3799 ("Could not find field 'A'.").
         CallResult selMissing = Method(dbr, "OpenRecordset", "SELECT ID, A, B, C, D, E FROM CD ORDER BY ID", 4);
-        Assert.Equal(FailureKind.NotModelled, Fail(selMissing).Kind);
+        AssertDaoError(selMissing, 3799, "DAO.Database", expectedIErrorInfo: false);
+        Assert.Equal("Could not find field 'A'.", selMissing.Failure!.Description);
+        Assert.Equal("jeterr40.chm", selMissing.Failure.HelpFile);
+        Assert.Equal(5003799, selMissing.Failure.HelpContext);
 
         Ok(Method(dbr, "Close"));
+    }
+
+    [Fact]
+    public void R_q61_broken_calculated_column_select_3799_vs_3883_precedence()
+    {
+        // evidence/r-q61-ready-gate/calc-excl-and-eval-errors-accdb (2cc45b2b5b.a1 calls 118-180).
+        string path = CopyFixture(Cat1EmptyAccdb, ".accdb");
+        DatabaseObject db = OpenDaoPath(path, readOnly: false);
+        DispatchObject tds = Recover<DispatchObject>(Ok(Get(db, "TableDefs")));
+        DispatchObject td = Recover<DispatchObject>(Ok(Method(db, "CreateTableDef", "CD")));
+        DispatchObject fields = Recover<DispatchObject>(Ok(Get(td, "Fields")));
+        DispatchObject fId = Recover<DispatchObject>(Ok(Method(td, "CreateField", "ID", 4)));
+        DispatchObject fA = Recover<DispatchObject>(Ok(Method(td, "CreateField", "A", 4)));
+        DispatchObject fB = Recover<DispatchObject>(Ok(Method(td, "CreateField", "B", 10, 20)));
+        DispatchObject fC = Recover<DispatchObject>(Ok(Method(td, "CreateField", "C", 10, 255)));
+        Ok(Put(fC, "Expression", "[B] & ':' & [A]"));
+        Ok(Method(fields, "Append", fId));
+        Ok(Method(fields, "Append", fA));
+        Ok(Method(fields, "Append", fB));
+        Ok(Method(fields, "Append", fC));
+        Ok(Method(tds, "Append", td));
+
+        Ok(Method(db, "Execute", "INSERT INTO CD (ID, A, B) VALUES (1, 5, 'x')", 128));
+        Ok(Put(fA, "Name", "A2"));
+        Ok(Method(db, "Close"));
+
+        DatabaseObject dbr = OpenDaoPath(path, readOnly: true);
+
+        // Call 147 & 152: SELECT * and SELECT naming broken C raise 3883 (HelpFile=null, HelpContext=-1).
+        CallResult rsStar = Method(dbr, "OpenRecordset", "SELECT * FROM CD ORDER BY ID", 4);
+        AssertDaoError(rsStar, 3883, "DAO.Database", expectedIErrorInfo: false);
+        Assert.Equal("This calculated column contains an invalid expression.", rsStar.Failure!.Description);
+        Assert.Null(rsStar.Failure.HelpFile);
+        Assert.Equal(-1, rsStar.Failure.HelpContext);
+
+        CallResult rsWithC = Method(dbr, "OpenRecordset", "SELECT ID, A2, B, C FROM CD ORDER BY ID", 4);
+        AssertDaoError(rsWithC, 3883, "DAO.Database", expectedIErrorInfo: false);
+        Assert.Equal("This calculated column contains an invalid expression.", rsWithC.Failure!.Description);
+        Assert.Null(rsWithC.Failure.HelpFile);
+        Assert.Equal(-1, rsWithC.Failure.HelpContext);
+
+        // Call 157: SELECT omitting C and naming only existing fields succeeds.
+        SelectRecordsetObject rsNoC = Recover<SelectRecordsetObject>(Ok(Method(dbr, "OpenRecordset", "SELECT ID, A2, B FROM CD ORDER BY ID", 4)));
+        Assert.False(BoolValue(Ok(Get(rsNoC, "EOF"))));
+        DispatchObject rsNoCFields = Recover<DispatchObject>(Ok(Get(rsNoC, "Fields")));
+        Assert.Equal((short)3, Int16Value(Ok(Get(rsNoCFields, "Count"))));
+        Assert.Equal(1, Int32Value(Ok(Get(Item(rsNoCFields, 0), "Value"))));
+        Assert.Equal(5, Int32Value(Ok(Get(Item(rsNoCFields, 1), "Value"))));
+        Assert.Equal("x", TextValue(Ok(Get(Item(rsNoCFields, 2), "Value"))));
+        Ok(Method(rsNoC, "Close"));
+
+        // Calls 161, 166, 171, 176: any unbound field/parameter on table with missing calc dependency raises 3799 ("Could not find field 'A'.").
+        foreach (string sql in new[]
+        {
+            "SELECT ID, A FROM CD ORDER BY ID",
+            "SELECT ID, A, C FROM CD ORDER BY ID",
+            "SELECT ID, [P_Missing] FROM CD",
+            "SELECT ID, [P_Missing], C FROM CD",
+        })
+        {
+            CallResult fail3799 = Method(dbr, "OpenRecordset", sql, 4);
+            AssertDaoError(fail3799, 3799, "DAO.Database", expectedIErrorInfo: false);
+            Assert.Equal("Could not find field 'A'.", fail3799.Failure!.Description);
+            Assert.Equal("jeterr40.chm", fail3799.Failure.HelpFile);
+            Assert.Equal(5003799, fail3799.Failure.HelpContext);
+        }
+
+        Ok(Method(dbr, "Close"));
+
+        // Bound-parameter query over a broken calculated table is distinct from unbound parameters (not recorded).
+        DatabaseObject dbRw = OpenDaoPath(path, readOnly: false);
+        DispatchObject qdParam = Recover<DispatchObject>(Ok(Method(dbRw, "CreateQueryDef", "", "PARAMETERS P LONG; SELECT ID, A2, B FROM CD WHERE ID = [P]")));
+        DispatchObject qdParams = Recover<DispatchObject>(Ok(Get(qdParam, "Parameters")));
+        Ok(Put(Item(qdParams, "P"), "Value", 1));
+        Failure boundFail = Fail(Method(qdParam, "OpenRecordset", 4));
+        Assert.Equal(FailureKind.NotModelled, boundFail.Kind);
+        Assert.Contains("NotModelled.ParameterizedSelectOnBrokenCalculatedTable", boundFail.Description);
+        Ok(Method(dbRw, "Close"));
     }
 
     [Fact]
@@ -415,6 +497,128 @@ public sealed unsafe class Wave41CalcColsAndDdlErrorsComTests : IDisposable
         Ok(Method(rs, "CancelUpdate"));
         Ok(Method(rs, "Close"));
         Ok(Method(dbRel, "Close"));
+    }
+
+    [Fact]
+    public void R_q61_dao_draft_setters_after_attach_txn_and_linked_fields_append_3057()
+    {
+        // evidence/r-q61-ready-gate/dao-draft-setters-after-attach-txn-accdb (0ce50534c5.a1):
+        // draft TableDef/Fields/Field objects attached via TableDefs.Append remain live for setters/txn,
+        // attached Field.Size put returns 3219, and attached linked TableDef.Fields.Append returns 3057.
+        string path = CopyFixture(Cat1EmptyAccdb, ".accdb");
+        DBEngineObject eng = OpenEngine();
+        DispatchObject wss = Recover<DispatchObject>(Ok(Get(eng, "Workspaces")));
+        DispatchObject ws = Item(wss, 0);
+        DatabaseObject db = Recover<DatabaseObject>(Ok(Method(ws, "OpenDatabase", path, false, false)));
+        _databases.Add(db);
+
+        Ok(Method(db, "Execute", "CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY, N LONG)", 128));
+        Ok(Method(db, "Execute", "CREATE TABLE PA (ID LONG CONSTRAINT PK_PA PRIMARY KEY)", 128));
+        Ok(Method(db, "Execute", "CREATE TABLE CH (CID LONG CONSTRAINT PK_CH PRIMARY KEY, PID LONG)", 128));
+
+        DispatchObject tds = Recover<DispatchObject>(Ok(Get(db, "TableDefs")));
+        DispatchObject sa = Recover<DispatchObject>(Ok(Method(db, "CreateTableDef", "Sa")));
+        DispatchObject saf = Recover<DispatchObject>(Ok(Get(sa, "Fields")));
+        DispatchObject fa = Recover<DispatchObject>(Ok(Method(sa, "CreateField", "A", 4)));
+        Ok(Method(saf, "Append", fa));
+        DispatchObject fb = Recover<DispatchObject>(Ok(Method(sa, "CreateField", "B", 10, 10)));
+        Ok(Method(saf, "Append", fb));
+        Ok(Method(tds, "Append", sa));
+
+        // Call 29-30: draft TableDef.Name put after TableDefs.Append renames the persisted table.
+        Ok(Put(sa, "Name", "Sa2"));
+        Assert.Equal("Sa2", TextValue(Ok(Get(sa, "Name"))));
+
+        // Call 35: attached draft Field.Size/Type/Attributes puts return 3219 (DAO.Field, no IErrorInfo) live
+        // and 3420 after Database.Close() when forwarded to DefinitionFieldObject.
+        CallResult sizeFail = Put(fb, "Size", 20);
+        AssertDaoError(sizeFail, 3219, "DAO.Field", expectedIErrorInfo: false);
+        Assert.Equal(DaoErrors.InvalidOperation, sizeFail.Failure!.Description);
+        AssertDaoError(Put(fb, "Type", 4), 3219, "DAO.Field", expectedIErrorInfo: false);
+        AssertDaoError(Put(fb, "Attributes", 16), 3219, "DAO.Field", expectedIErrorInfo: false);
+
+        // Call 39-40: attached draft Field.Required & Field.Name puts persist on the attached table.
+        Ok(Put(fb, "Required", true));
+        Ok(Put(fb, "Name", "B2"));
+
+        // Call 45-58: BeginTrans -> draft TableDefs.Append(Sb) after prior published global-map activity awaits SchemaWriter (Track B);
+        // in a clean transaction session, draft TableDefs.Append(Sb) -> Rollback and TableDefs.Append(Sc) -> CommitTrans succeed.
+        Ok(Method(ws, "BeginTrans"));
+        DispatchObject sb = Recover<DispatchObject>(Ok(Method(db, "CreateTableDef", "Sb")));
+        DispatchObject sbf = Recover<DispatchObject>(Ok(Get(sb, "Fields")));
+        Ok(Method(sbf, "Append", Recover<DispatchObject>(Ok(Method(sb, "CreateField", "F1", 4)))));
+        Failure sbAfterGrowth = Fail(Method(tds, "Append", sb));
+        Assert.Contains("prior published global-map activity", sbAfterGrowth.Description);
+        Ok(Method(ws, "Rollback"));
+
+        // Call 66-76: BeginTrans -> sa.CreateField("Cx", 4) -> saf.Append(cx) -> Rollback -> saf.Refresh.
+        Ok(Method(ws, "BeginTrans"));
+        DispatchObject cx = Recover<DispatchObject>(Ok(Method(sa, "CreateField", "Cx", 4)));
+        Ok(Method(saf, "Append", cx));
+        Assert.Equal((short)3, Int16Value(Ok(Get(saf, "Count"))));
+        Ok(Method(ws, "Rollback"));
+        Ok(Method(saf, "Refresh"));
+        Assert.Equal((short)2, Int16Value(Ok(Get(saf, "Count"))));
+
+        // Call 96-137: empty TableDef (3264), invalid TableDef name (3125), empty Index (3264), empty Relation (3366).
+        DispatchObject dr1 = Recover<DispatchObject>(Ok(Method(db, "CreateTableDef", "Dr1")));
+        AssertDaoError(Method(tds, "Append", dr1), 3264, "DAO.TableDefs", expectedIErrorInfo: false);
+        DispatchObject dr2 = Recover<DispatchObject>(Ok(Method(db, "CreateTableDef", "Dr2")));
+        DispatchObject d2f = Recover<DispatchObject>(Ok(Get(dr2, "Fields")));
+        Ok(Method(d2f, "Append", Recover<DispatchObject>(Ok(Method(dr2, "CreateField", "F1", 4)))));
+        Ok(Put(dr2, "Name", "bad!name"));
+        AssertDaoError(Method(tds, "Append", dr2), 3125, "DAO.TableDefs", expectedIErrorInfo: false);
+        Ok(Put(dr2, "Name", "Dr2"));
+        Ok(Method(tds, "Append", dr2));
+
+        DispatchObject tt = Item(tds, "T");
+        DispatchObject tix = Recover<DispatchObject>(Ok(Get(tt, "Indexes")));
+        DispatchObject ix = Recover<DispatchObject>(Ok(Method(tt, "CreateIndex", "IxDraft")));
+        AssertDaoError(Method(tix, "Append", ix), 3264, "DAO.Indexes", expectedIErrorInfo: false);
+
+        DispatchObject rels = Recover<DispatchObject>(Ok(Get(db, "Relations")));
+        DispatchObject rl = Recover<DispatchObject>(Ok(Method(db, "CreateRelation", "RelDraft", "PA", "CH", 0)));
+        AssertDaoError(Method(rels, "Append", rl), 3366, "DAO.Relations", expectedIErrorInfo: false);
+
+        // Linked draft TableDefs.Append awaits SchemaWriter support (Track B) rather than misreporting 3264.
+        DispatchObject lnkDraft = Recover<DispatchObject>(Ok(Method(db, "CreateTableDef", "Lnk1")));
+        Ok(Put(lnkDraft, "Connect", ";DATABASE=inputs\\r-enc-link-src.accdb"));
+        Ok(Put(lnkDraft, "SourceTableName", "SRC"));
+        Failure lnkFail = Fail(Method(tds, "Append", lnkDraft));
+        Assert.Equal(FailureKind.NotModelled, lnkFail.Kind);
+        Assert.Contains("NotModelled.LinkedTableDefAppend", lnkFail.Description);
+
+        Ok(Method(db, "Close"));
+        AssertDaoError(Put(fb, "Type", 4), 3420, "DAO.Field", expectedIErrorInfo: false);
+        AssertDaoError(Put(fb, "Attributes", 16), 3420, "DAO.Field", expectedIErrorInfo: false);
+
+        // Reopen read-only: verify persisted Sa2/B2 (Size=10, Required=True) and rolled-back Sb/Cx.
+        DatabaseObject dbr = OpenDaoPath(path, readOnly: true);
+        DispatchObject tdsr = Recover<DispatchObject>(Ok(Get(dbr, "TableDefs")));
+        DispatchObject sar = Item(tdsr, "Sa2");
+        DispatchObject fbr = FieldObj(sar, "B2");
+        Assert.Equal("B2", TextValue(Ok(Get(fbr, "Name"))));
+        Assert.Equal(10, Int32Value(Ok(Get(fbr, "Size"))));
+        Assert.True(BoolValue(Ok(Get(fbr, "Required"))));
+        AssertDaoError(Get(tdsr, "Item", "Sb"), 3265, "DAO.TableDefs", expectedIErrorInfo: false);
+        Ok(Method(dbr, "Close"));
+
+        // Call 174: attached linked TableDef.Fields.Append fails 3057 (DAO.Fields, no IErrorInfo).
+        string linkedPath = CopyFixture(LinkedAccdb, ".accdb");
+        DatabaseObject dbLnk = OpenDaoPath(linkedPath, readOnly: false);
+        string linkedTableName = dbLnk.Catalog.Entries.First(e => e.Type == 6).Name;
+        DispatchObject tdsLnk = Recover<DispatchObject>(Ok(Get(dbLnk, "TableDefs")));
+        DispatchObject tdLinked = Item(tdsLnk, linkedTableName);
+        DispatchObject linkedFields = Recover<DispatchObject>(Ok(Get(tdLinked, "Fields")));
+        DispatchObject extraField = Recover<DispatchObject>(Ok(Method(tdLinked, "CreateField", "Extra", 4)));
+        CallResult linkedAppendFail = Method(linkedFields, "Append", extraField);
+        AssertDaoError(linkedAppendFail, 3057, "DAO.Fields", expectedIErrorInfo: false);
+        Assert.Equal(DaoErrors.NotSupportedOnLinkedTables, linkedAppendFail.Failure!.Description);
+        // Unmodelled linked TableDef metadata reads/deletes refuse cleanly rather than returning fabricated "" / 0.
+        Assert.Equal(FailureKind.NotModelled, Fail(Get(tdLinked, "Connect")).Kind);
+        Assert.Equal(FailureKind.NotImplemented, Fail(Get(linkedFields, "Count")).Kind);
+        Assert.Equal(FailureKind.NotModelled, Fail(Method(tdsLnk, "Delete", linkedTableName)).Kind);
+        Ok(Method(dbLnk, "Close"));
     }
 
     private DBEngineObject OpenEngine()

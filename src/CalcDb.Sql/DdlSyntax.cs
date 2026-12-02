@@ -388,7 +388,8 @@ public static class DdlParser
                 return null;
             }
             bool hasNonDigit = !startsDigit;
-            while (q < s.Length && (char.IsLetterOrDigit(s[q]) || s[q] == '_'))
+            while (q < s.Length && (char.IsLetterOrDigit(s[q]) || s[q] == '_'
+                || System.Globalization.CharUnicodeInfo.GetUnicodeCategory(s[q]) is System.Globalization.UnicodeCategory.NonSpacingMark or System.Globalization.UnicodeCategory.SpacingCombiningMark))
             {
                 if (!char.IsAsciiDigit(s[q]))
                 {

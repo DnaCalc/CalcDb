@@ -5,6 +5,8 @@ using CalcDb.Expressions;
 using CalcDb.Format;
 using CalcDb.Foundation;
 using CalcDb.Isam;
+using CalcDb.Isam.Edit;
+using CalcDb.Isam.Transactions;
 using CalcDb.Values;
 using CalcDb.Values.Scalar;
 
@@ -305,6 +307,19 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         if (plan.ParametersFailure is not null)
         {
             failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.ParameterDeclarations", "an open of a statement declaring one parameter with two types (3060 at Parameters)");
+            return null;
+        }
+        if (!derived && database is ISqlActionDatabase actionDb && actionDb.Workspace.Depth > TransactionCoordinator.MaxWriteDepth)
+        {
+            // evidence/r-txn-1/nest-exhaustion (e3caea9337.a1 call 30 vs 38): db.OpenRecordset(SELECT ... ORDER BY ID, 4)
+            // fails 3003 ("Could not start transaction; too many transactions already nested.") above MaxWriteDepth (5)
+            // and succeeds once rolled back to depth 5.
+            if (kind == ResultKind.Snapshot && plan.Order.Count > 0)
+            {
+                failure = SqlFailure.Ace(SqlPhase.Open, MutationError.TooManyTransactions, new MutationError(MutationError.TooManyTransactions, MutationErrorSource.Database).Describe());
+                return null;
+            }
+            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.NestedTransactionSelect", $"SELECT {kind} open at transaction depth {actionDb.Workspace.Depth} (> {TransactionCoordinator.MaxWriteDepth}) is not recorded");
             return null;
         }
         int missing = 0;

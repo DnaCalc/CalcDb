@@ -27,6 +27,7 @@ public sealed unsafe class DaoMembersAndQueryDefTests : IDisposable
     private const string RichAccdb = "3b512c8f10e3ab22e434d9d6e69435bf231a310044b20cdb1c03069c1be34e95"; // r-dao-1b-rich.accdb
     private const string RichMdb = "c0c012762114c7d6a0ab6369e1ffac46cea8718f22c86152dce1f8ba3c3a7c75";   // r-dao-1b-rich-mdb.mdb
     private const string QdAccdb = "54d09662048f566a7c2de5f0128cf3b8891a6e0452d18f60ec7a6f247b552616";   // r-cat-1b-qd.accdb
+    private const string Cat1QueriesAccdb = "d53c7ee6e0f16c69107e0be625e15f985312a22f5c03c74b05cb7f6744550b01"; // r-cat-1-accdb-queries.accdb
 
     private readonly List<string> _files = [];
     private readonly List<nint> _cells = [];
@@ -520,5 +521,23 @@ public sealed unsafe class DaoMembersAndQueryDefTests : IDisposable
         Assert.Equal((VarType.I4, 2L), Scalar(Get(qsel2, "MaxRecords")));
         Assert.Equal((VarType.Bool, -1L), Scalar(Get(qsel2, "ReturnsRecords")));
         Ok(Method(db2, "Close"));
+    }
+
+    [Fact]
+    public void QueryDef_QNested_derived_column_Field_Size_matches_r_cat_1_querydefs()
+    {
+        // evidence/r-cat-1/querydefs call 7[13].10[0].2: QNested ("SELECT B FROM QBase;") exposes Field "B" with Type=4, Size=4.
+        DatabaseObject db = Open(Cat1QueriesAccdb, ".accdb", readOnly: true);
+        DaoObject qds = Recover<DaoObject>(Get(db, "QueryDefs"));
+        QueryDefObject qnested = Recover<QueryDefObject>(Get(qds, "Item", "QNested"));
+        QueryFieldsObject qnf = Recover<QueryFieldsObject>(Get(qnested, "Fields"));
+        Assert.Equal((VarType.I2, 1L), Scalar(Get(qnf, "Count")));
+
+        QueryFieldObject fB = Recover<QueryFieldObject>(Get(qnf, "Item", 0));
+        Assert.Equal("B", Text(Get(fB, "Name")));
+        Assert.Equal((VarType.I2, 4L), Scalar(Get(fB, "Type")));
+        Assert.Equal((VarType.I4, 4L), Scalar(Get(fB, "Size")));
+
+        Ok(Method(db, "Close"));
     }
 }

@@ -181,9 +181,12 @@ internal sealed unsafe class NewIndexesObject : DaoObject
     private static readonly InterfaceDecl Decl = DaoTypes.Indexes;
     private static readonly nint Vtable = DualEntries.Build(Decl);
     private static readonly OperationTable Operations = new OperationTable(Decl)
-        .Get("Count", (self, args) => Live(self, c => Int16(c._members.Count)))
-        .Method("Append", (self, args) => { nint index = args[0]; return Live(self, c => c.Append(index)); })
-        .Method("Refresh", (self, args) => Live(self, c => CallResult.Nothing));
+        .Get("Count", (self, args) => ForwardOrDraft(self, "Count", InvokeKind.PropertyGet, args, c => Int16(c._members.Count)))
+        .Get("Item", (self, args) => ForwardOrDraft(self, "Item", InvokeKind.PropertyGet, args, _ => CallResult.Fail(Failure.NotImplemented("Draft TableDef.Indexes.Item is not recorded"))))
+        .Method("Append", (self, args) => { nint index = args[0]; return ForwardOrDraft(self, "Append", InvokeKind.Method, args, c => c.Append(index)); })
+        .Method("Delete", (self, args) => ForwardOrDraft(self, "Delete", InvokeKind.Method, args, _ => CallResult.Fail(Failure.NotImplemented("Draft TableDef.Indexes.Delete is not recorded"))))
+        .Method("Refresh", (self, args) => ForwardOrDraft(self, "Refresh", InvokeKind.Method, args, _ => CallResult.Nothing))
+        .Method("_NewEnum", (self, args) => ForwardOrDraft(self, "_NewEnum", InvokeKind.Method, args, _ => CallResult.Fail(Failure.NotImplemented("Draft TableDef.Indexes._NewEnum is not recorded"))));
 
     private readonly NewTableDefObject _table;
     private readonly List<NewIndexObject> _members = [];
@@ -196,10 +199,14 @@ internal sealed unsafe class NewIndexesObject : DaoObject
 
     protected override OperationTable Table => Operations;
 
-    private static CallResult Live(ComObject self, Func<NewIndexesObject, CallResult> op)
+    private static CallResult ForwardOrDraft(ComObject self, string memberName, InvokeKind kind, ReadOnlySpan<nint> args, Func<NewIndexesObject, CallResult> draftOp)
     {
         var c = (NewIndexesObject)self;
-        return c.Invalid ? c.Fail(3420, DaoErrors.ObjectInvalid) : op(c);
+        if (c._table.AttachedTableDef is { } attached && attached.EnsureIndexesCollection() is { } attachedIndexes)
+        {
+            return attachedIndexes.Run(Decl.Member(memberName, kind), args);
+        }
+        return c.Invalid ? c.Fail(3420, DaoErrors.ObjectInvalid) : draftOp(c);
     }
 
     private CallResult Append(nint arg)
