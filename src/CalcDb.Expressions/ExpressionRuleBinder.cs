@@ -172,6 +172,24 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
         return new CalculatedExpression(bound);
     }
 
+    /// <summary>
+    /// Returns the first unqualified missing field name referenced by a broken calculated-column expression
+    /// (<c>r-q61-ready-gate/calc-excl-and-eval-errors-accdb</c> calls 161, 166, 171, 176; <c>r-q59</c> #117), or null
+    /// when the expression has no missing field.
+    /// </summary>
+    public string? FindMissingCalculatedField(TableDefinition table, ColumnDescriptor column, string expressionText)
+    {
+        string source = expressionText.TrimEnd('\0').Trim();
+        if (source.Length == 0)
+        {
+            return null;
+        }
+        var schema = new CalculatedColumnSchema(table, column, admissionOnly: false);
+        BoundExpression? bound = BoundExpression.CompileCalculated(source, schema, _rule, out _);
+        bound?.Dispose();
+        return schema.FirstMissingField;
+    }
+
     /// <summary>A scope with no names: a default reads no field.</summary>
     private sealed class NoFields : ExpressionSchema
     {
@@ -190,10 +208,16 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
     private sealed class CalculatedColumnSchema(TableDefinition table, ColumnDescriptor target, bool admissionOnly)
         : ExpressionSchema(table)
     {
+        public string? FirstMissingField { get; private set; }
+
         public override ColumnBinding? Resolve(string name, out ExpressionFailure? failure)
         {
             if (name.Contains('.', StringComparison.Ordinal) || Find(name) is not { } col)
             {
+                if (!name.Contains('.', StringComparison.Ordinal) && FirstMissingField is null)
+                {
+                    FirstMissingField = name;
+                }
                 failure = admissionOnly
                     ? ExpressionFailure.Ace(ExpressionPhase.Bind, 3859, $"Column '{name}' cannot be referenced in a calculated column.")
                     : ExpressionFailure.Ace(ExpressionPhase.Bind, 3883, "This calculated column contains an invalid expression.");
