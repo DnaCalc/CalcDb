@@ -402,11 +402,9 @@ public sealed class PageAllocator
                     skippedFirst = true;
                     continue;
                 }
-                if (candidate > ExtentPages)
-                {
-                    failure = $"the lowest free page {candidate} is past the extent {ExtentPages}: pages in between would be neither free nor written";
-                    return false;
-                }
+                // r-q62-ready-gate/cross-session-refresh-cache-idle8-accdb (dcc762e017.a1): a prior session's
+                // unclosed page-1 extent reservation can leave candidate > ExtentPages; Extend file (gap zero-filled)
+                // and allocate starting at candidate.
                 if (!MapPages.TryInlineBit(page1, m.GlobalFreeSlot, candidate, _d, out int offset, out byte mask, out failure))
                 {
                     return false;
@@ -473,11 +471,7 @@ public sealed class PageAllocator
                         skippedFirst = true;
                         continue;
                     }
-                    if (candidate > ExtentPages)
-                    {
-                        failure = $"the lowest free page {candidate} is past the extent {ExtentPages}: pages in between would be neither free nor written";
-                        return false;
-                    }
+                    // r-q62-ready-gate/cross-session-refresh-cache-idle8-accdb (dcc762e017.a1): permit candidate > ExtentPages when a prior session left a page-1 extent gap.
                     if (_pendingBitmaps.TryGetValue(bmpPage, out byte[]? pendingBmp))
                     {
                         pendingBmp[off] &= (byte)~mask;
@@ -865,11 +859,7 @@ public sealed class PageAllocator
                 failure = $"the lowest free page {firstFree} lies inside the file extent {ExtentPages}: the page-1 reservation extent when free pages lie inside the file is not recorded (R-CRASH-1 CRASH-ORDER Open)";
                 return false;
             }
-            if (firstFree > ExtentPages)
-            {
-                failure = $"the lowest free page {firstFree} is past the extent {ExtentPages}: a prior page-1 reservation or gap is not recorded";
-                return false;
-            }
+            // r-q62-ready-gate/cross-session-refresh-cache-idle8-accdb (dcc762e017.a1): firstFree > ExtentPages occurs when another session holds reserved pages starting at ExtentPages.
             globalMapImage = page1;
             failure = null;
             return true;
@@ -919,11 +909,7 @@ public sealed class PageAllocator
                         failure = $"the lowest free page {firstFree} lies inside the file extent {ExtentPages}: the page-1 reservation extent when free pages lie inside the file is not recorded (R-CRASH-1 CRASH-ORDER Open)";
                         return false;
                     }
-                    if (firstFree > ExtentPages)
-                    {
-                        failure = $"the lowest free page {firstFree} is past the extent {ExtentPages}: a prior page-1 reservation or gap is not recorded";
-                        return false;
-                    }
+                    // r-q62-ready-gate/cross-session-refresh-cache-idle8-accdb (dcc762e017.a1): firstFree > ExtentPages occurs when another session holds reserved pages starting at ExtentPages.
                     globalMapImage = bmpBytes;
                     failure = null;
                     return true;

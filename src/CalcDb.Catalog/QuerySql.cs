@@ -70,16 +70,26 @@ public static class QuerySql
     {
         QueryRow[] fragments = [.. q.Role(QueryAttributes.Source)];
         if (fragments is not [{ Name2: "X7YZ_____1", Expression: { } first }, { Name2: "X7YZ_____2", Expression: { } second }]
-            || q.Rows.Any(r => r.Attribute is not (QueryAttributes.Start or QueryAttributes.End or QueryAttributes.Type or QueryAttributes.Source or QueryAttributes.Options)))
+            || q.Rows.Any(r => r.Attribute is not (QueryAttributes.Start or QueryAttributes.End or QueryAttributes.Type or QueryAttributes.Source or QueryAttributes.Options or QueryAttributes.OrderBy)))
         {
-            return RenderedSql.Refuse("a UNION whose rows are not exactly the two fragment slots and its options");
+            return RenderedSql.Refuse("a UNION whose rows are not exactly the two fragment slots, options, and ORDER BY");
         }
         short options = Options(q, out string? optionFailure);
         if (optionFailure is not null || (options & ~(Star | Distinct)) != 0)
         {
             return RenderedSql.Refuse(optionFailure ?? $"UNION option bits 0x{options:X4}");
         }
-        return RenderedSql.Of(first.TrimEnd(' ') + ((options & Distinct) != 0 ? " UNION " : " UNION ALL ") + second + ";" + Line);
+        bool hasOrderBy = q.Role(QueryAttributes.OrderBy).Any();
+        var sql = new StringBuilder();
+        sql.Append(first.TrimEnd(' '))
+            .Append((options & Distinct) != 0 ? " UNION " : " UNION ALL ")
+            .Append(hasOrderBy ? second.TrimEnd(' ') : second);
+        if (OrderBy(q, sql) is { } orderFailure)
+        {
+            return RenderedSql.Refuse(orderFailure);
+        }
+        sql.Append(';').Append(Line);
+        return RenderedSql.Of(sql.ToString());
     }
 
     private static RenderedSql Statement(SavedQuery q, QueryFamily family)
@@ -420,16 +430,12 @@ public static class QuerySql
             {
                 return "an ORDER BY row other than an expression with an optional descending mark";
             }
-            bool last = i == terms.Length - 1;
-            if (descending && last)
+            sql.Append(t.Expression).Append(descending ? " DESC" : "");
+            if (i < terms.Length - 1)
             {
-                return "a descending last ORDER BY term (its spelling is not observed)";
+                // r-q62-ready-gate/querydef-union-sql-rewrite-and-orderby-accdb (083e1da065.a1): DESC adds a space before ',', ASC does not.
+                sql.Append(descending ? " , " : ", ");
             }
-            if (!descending && !last)
-            {
-                return "an ascending ORDER BY term before another (its separator is not observed)";
-            }
-            sql.Append(t.Expression).Append(descending ? " DESC , " : "");
         }
         return null;
     }
