@@ -3002,7 +3002,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             {
                 return false;
             }
-            if (target.End != _d.PageSize)
+            if (!catalogDelete && target.End != _d.PageSize)
             {
                 failure = $"single-row LVAL slot {loc.Row} on page {loc.Page} is not the top row (end {target.End} != {_d.PageSize}): deleting a non-top single LVAL row is not recorded (R-FMT-2 LV form selection and Overflow / deletion Open)";
                 return false;

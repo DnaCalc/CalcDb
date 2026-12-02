@@ -29,6 +29,9 @@ public sealed record NewDatabaseRequest(
     /// <summary>General - Legacy sort order (<c>1033, 0, 0</c>) for <c>dbLangGeneral</c> Jet 4 MDB and ACCDB 2007 databases.</summary>
     public static TextSortOrder GeneralLegacySort { get; } = new(1033, 0, 0);
 
+    /// <summary>General sort order (<c>1033, 0, 1</c>) used by ACE 2010 (<c>dbVersion140</c>, <c>r-q60-ready-gate/locale-v256-and-extra-locales-accdb</c>).</summary>
+    public static TextSortOrder GeneralSort { get; } = new(1033, 0, 1);
+
     /// <summary>Spanish Traditional sort order (<c>1034, 0, 0</c>, <c>0x040A</c>; <c>r-q51-codecs-props-compact/locale-create-spanish-*</c>).</summary>
     public static TextSortOrder SpanishSort { get; } = new(1034, 0, 0);
 
@@ -38,18 +41,85 @@ public sealed record NewDatabaseRequest(
     /// <summary>German sort order (<c>1031, 0, 0</c>, <c>0x0407</c>; <c>r-q53-conv-abspos-subq-loc/createdb-german-0407-*</c>).</summary>
     public static TextSortOrder GermanSort { get; } = new(1031, 0, 0);
 
+    /// <summary>Czech sort order (<c>1029, 0, 0</c>, <c>0x0405</c>, CP 1250; <c>r-q60-ready-gate/locale-v256-and-extra-locales-accdb</c>).</summary>
+    public static TextSortOrder CzechSort { get; } = new(1029, 0, 0);
+
+    /// <summary>Danish sort order (<c>1030, 0, 0</c>, <c>0x0406</c>, CP 1252; <c>r-q60-ready-gate/locale-v256-and-extra-locales-accdb</c>).</summary>
+    public static TextSortOrder DanishSort { get; } = new(1030, 0, 0);
+
+    /// <summary>Greek sort order (<c>1032, 0, 0</c>, <c>0x0408</c>, CP 1253; <c>r-q60-ready-gate/locale-v256-and-extra-locales-accdb</c>).</summary>
+    public static TextSortOrder GreekSort { get; } = new(1032, 0, 0);
+
+    /// <summary>Japanese sort order (<c>1041, 0, 0</c>, <c>0x0411</c>, CP 932; <c>r-q60-ready-gate/locale-v256-and-extra-locales-accdb</c>).</summary>
+    public static TextSortOrder JapaneseSort { get; } = new(1041, 0, 0);
+
+    /// <summary>Russian sort order (<c>1049, 0, 0</c>, <c>0x0419</c>, CP 1251; <c>r-q60-ready-gate/locale-v256-and-extra-locales-accdb</c>).</summary>
+    public static TextSortOrder RussianSort { get; } = new(1049, 0, 0);
+
+    /// <summary>Turkish sort order (<c>1055, 0, 0</c>, <c>0x041F</c>, CP 1254; <c>r-q60-ready-gate/locale-v256-and-extra-locales-accdb</c>).</summary>
+    public static TextSortOrder TurkishSort { get; } = new(1055, 0, 0);
+
+    /// <summary>Lithuanian sort order (<c>1063, 0, 0</c>, <c>0x0427</c>, CP 1257; <c>r-q60-ready-gate/locale-v256-and-extra-locales-accdb</c>).</summary>
+    public static TextSortOrder LithuanianSort { get; } = new(1063, 0, 0);
+
     public const ushort WesternCodePage = 1252;
 
-    /// <summary>Whether <paramref name="order"/> is one of the recorded creation/compaction sort orders (<c>0x0409</c>, <c>0x040A</c>, <c>0x041D</c>, <c>0x0407</c>).</summary>
+    /// <summary>Whether <paramref name="order"/> is one of the recorded compaction sort orders (<c>0x0409</c>, <c>0x040A</c>, <c>0x041D</c>, <c>0x0407</c>).</summary>
     public static bool IsSupportedSortOrder(TextSortOrder order) =>
         order == GeneralLegacySort || order == SpanishSort || order == SwedishSort || order == GermanSort;
 
-    /// <summary>Create an ACCDB 2007 (<c>dbVersion120</c>) request for a recorded sort order and local timestamp.</summary>
-    public static NewDatabaseRequest Accdb(TextSortOrder sortOrder, ushort codePage = WesternCodePage, DateTime? localTimestamp = null)
+    /// <summary>Native ANSI code page recorded in page 0 offset <c>0x003C</c> for a recorded ACCDB creation locale.</summary>
+    public static bool TryGetNativeCodePage(TextSortOrder order, out ushort codePage)
+    {
+        if (order == GeneralLegacySort || order == GeneralSort || order == SpanishSort
+            || order == SwedishSort || order == GermanSort || order == DanishSort)
+        {
+            codePage = WesternCodePage;
+            return true;
+        }
+        if (order == CzechSort) { codePage = 1250; return true; }
+        if (order == JapaneseSort) { codePage = 932; return true; }
+        if (order == RussianSort) { codePage = 1251; return true; }
+        if (order == GreekSort) { codePage = 1253; return true; }
+        if (order == TurkishSort) { codePage = 1254; return true; }
+        if (order == LithuanianSort) { codePage = 1257; return true; }
+        codePage = 0;
+        return false;
+    }
+
+    /// <summary>Whether <paramref name="format"/>, <paramref name="order"/>, and <paramref name="codePage"/> form a recorded creation tuple.</summary>
+    public static bool IsSupportedCreateRequest(FileFormat format, TextSortOrder order, ushort codePage)
+    {
+        if (format == FileFormat.Ace2010)
+        {
+            return order == GeneralSort && codePage == WesternCodePage;
+        }
+        if (format == FileFormat.Jet4)
+        {
+            return IsSupportedSortOrder(order) && codePage == WesternCodePage;
+        }
+        if (format == FileFormat.Ace2007)
+        {
+            return order != GeneralSort && TryGetNativeCodePage(order, out ushort nativeCp) && codePage == nativeCp;
+        }
+        return false;
+    }
+
+    /// <summary>Create an ACCDB 2007 (<c>dbVersion120</c>) request for a recorded sort order and local timestamp (pass <c>0</c> codePage to select the locale's native ANSI code page).</summary>
+    public static NewDatabaseRequest Accdb(TextSortOrder sortOrder, ushort codePage = 0, DateTime? localTimestamp = null)
     {
         DateTime ts = localTimestamp ?? DateTime.Now;
         ulong oaBits = BitConverter.DoubleToUInt64Bits(ts.ToOADate());
-        return new NewDatabaseRequest(FileFormat.Ace2007, sortOrder, codePage, oaBits);
+        ushort resolvedCp = codePage != 0 ? codePage : (TryGetNativeCodePage(sortOrder, out ushort nativeCp) ? nativeCp : WesternCodePage);
+        return new NewDatabaseRequest(FileFormat.Ace2007, sortOrder, resolvedCp, oaBits);
+    }
+
+    /// <summary>Create an ACCDB 2010 (<c>dbVersion140</c>, option 256, <c>r-q60-ready-gate/locale-v256-and-extra-locales-accdb</c>) request for the given local timestamp.</summary>
+    public static NewDatabaseRequest Accdb2010(DateTime? localTimestamp = null)
+    {
+        DateTime ts = localTimestamp ?? DateTime.Now;
+        ulong oaBits = BitConverter.DoubleToUInt64Bits(ts.ToOADate());
+        return new NewDatabaseRequest(FileFormat.Ace2010, GeneralSort, WesternCodePage, oaBits);
     }
 
     /// <summary>Create a Jet 4 MDB (<c>dbVersion40</c>, option 64) request for a recorded sort order and local timestamp.</summary>
@@ -202,16 +272,16 @@ public static class NewDatabaseSynthesizer
         return image;
     }
 
-    /// <summary>Synthesize all pages of an empty Jet 4 MDB (19 pages) or ACE 2007 ACCDB (42 pages) database.</summary>
+    /// <summary>Synthesize all pages of an empty Jet 4 MDB (19 pages) or ACE 2007/2010 ACCDB (42 pages) database.</summary>
     public static byte[][] SynthesizePages(NewDatabaseRequest request, FormatDescriptor? descriptor = null)
     {
-        if (request.Format is not (FileFormat.Ace2007 or FileFormat.Jet4))
+        if (request.Format is not (FileFormat.Ace2007 or FileFormat.Ace2010 or FileFormat.Jet4))
         {
-            throw new NotSupportedException($"NewDatabaseSynthesizer currently supports {FileFormat.Jet4} and {FileFormat.Ace2007}, not {request.Format}.");
+            throw new NotSupportedException($"NewDatabaseSynthesizer currently supports {FileFormat.Jet4}, {FileFormat.Ace2007}, and {FileFormat.Ace2010}, not {request.Format}.");
         }
-        if (!NewDatabaseRequest.IsSupportedSortOrder(request.SortOrder) || request.CodePage != NewDatabaseRequest.WesternCodePage)
+        if (!NewDatabaseRequest.IsSupportedCreateRequest(request.Format, request.SortOrder, request.CodePage))
         {
-            throw new NotSupportedException($"NewDatabaseSynthesizer currently supports recorded Western locales (0x0409, 0x040A, 0x041D, 0x0407, CP 1252), not {request.SortOrder} CP {request.CodePage}.");
+            throw new NotSupportedException($"NewDatabaseSynthesizer does not have a retained creation record for {request.Format} {request.SortOrder} CP {request.CodePage}.");
         }
 
         FormatDescriptor d = descriptor ?? FormatDescriptor.Jet4Family;
@@ -445,7 +515,8 @@ public static class NewDatabaseSynthesizer
         IndexPages.InitializeLeaf(page, owner: 2, d);
 
         var entries = new List<byte[]>(objects.Length);
-        byte[] scratch = new byte[IndexKeys.MaxFieldBytes + 1 + SortDescriptors.GeneralLegacy.MaxPayloadBytes + d.IndexPage.LeafTrailerBytes];
+        int maxTextPayload = Math.Max(SortDescriptors.GeneralLegacy.MaxPayloadBytes, SortDescriptors.General.MaxPayloadBytes);
+        byte[] scratch = new byte[IndexKeys.MaxFieldBytes + 1 + maxTextPayload + d.IndexPage.LeafTrailerBytes];
         for (int slot = 0; slot < objects.Length; slot++)
         {
             ObjectSeed row = objects[slot];
@@ -470,11 +541,15 @@ public static class NewDatabaseSynthesizer
 
     /// <summary>
     /// Encodes a non-null Text/Memo index key field (direction marker + payload) for the General family
-    /// (<c>1033/0, 1033/1, 1033/-1</c>) and the three recorded non-General Western locales:
+    /// (<c>1033/0, 1033/1, 1033/-1</c>) and the recorded non-General locales:
     /// <list type="bullet">
     ///   <item>German (<c>1031/0</c>, <c>r-q53-conv-abspos-subq-loc/createdb-german-0407-*</c>, <c>qualified.md</c> R-SORT-3): identical to General Legacy on ASCII and recorded German letters (<c>ä/Ä, ö/Ö, ü/Ü, ß</c>).</item>
     ///   <item>Spanish Traditional (<c>1034/0</c>, <c>r-q51-codecs-props-compact/locale-create-spanish-*</c>, <c>compact-dstlocale-spanish-*</c>): General Legacy weights with the recorded <c>ch</c> digraph weight <c>0x4E 0x04</c> (refuses unrecorded Spanish-special <c>ll</c>/<c>ñ</c> or non-ASCII characters).</item>
     ///   <item>Swedish/Finnish (<c>1053/0</c>, <c>r-q53-conv-abspos-subq-loc/createdb-swedish-041d-*</c>): General Legacy weights with the recorded Swedish primary weights <c>å/Å -> 0x79 0x05</c>, <c>ä/Ä -> 0x79 0x07</c>, <c>ö/Ö -> 0x79 0x08</c> (refuses other non-ASCII characters).</item>
+    ///   <item>Czech (<c>1029/0</c>, <c>r-q60-ready-gate/locale-v256-and-extra-locales-accdb</c> p7): General Legacy ASCII with <c>ch -> 0x58 0x03</c>; refuses unrecorded <c>Ch</c>/<c>CH</c> and non-ASCII.</item>
+    ///   <item>Turkish (<c>1055/0</c>, <c>r-q60-ready-gate/locale-v256-and-extra-locales-accdb</c> p7): General Legacy ASCII with <c>I -> 0x58 0x06</c> (<c>i</c> stays <c>0x59</c>); refuses non-ASCII.</item>
+    ///   <item>Lithuanian (<c>1063/0</c>, <c>r-q60-ready-gate/locale-v256-and-extra-locales-accdb</c> p7): General Legacy ASCII with <c>y -> 0x5A 0x02</c>; refuses unrecorded <c>Y</c> and non-ASCII.</item>
+    ///   <item>Japanese (<c>1041/0</c>), Russian (<c>1049/0</c>), Greek (<c>1032/0</c>), Danish (<c>1030/0</c>) (<c>r-q60-ready-gate/locale-v256-and-extra-locales-accdb</c> p7): General Legacy on recorded ASCII; refuses non-ASCII and unrecorded Danish <c>aa</c>.</item>
     /// </list>
     /// </summary>
     public static bool TryEncodeLocaleTextKey(TextSortOrder sortOrder, ReadOnlySpan<char> text, bool ascending, Span<byte> destination, out int written)
@@ -533,7 +608,7 @@ public static class NewDatabaseSynthesizer
             {
                 return IndexKeys.TryWriteField(destination, new FieldKeyCodec(NativeTypes.Text, SortDescriptors.GeneralLegacy), ascending, KeyValue.OfText(trimmed.ToArray()), out written);
             }
-            return TryEncodePrimaryWithOverrides(trimmed, ascending, isSpanish: true, destination, out written);
+            return TryEncodePrimaryWithOverrides(trimmed, sortOrder, ascending, destination, out written);
         }
 
         if (sortOrder == NewDatabaseRequest.SwedishSort)
@@ -559,13 +634,102 @@ public static class NewDatabaseSynthesizer
             {
                 return IndexKeys.TryWriteField(destination, new FieldKeyCodec(NativeTypes.Text, SortDescriptors.GeneralLegacy), ascending, KeyValue.OfText(trimmed.ToArray()), out written);
             }
-            return TryEncodePrimaryWithOverrides(trimmed, ascending, isSpanish: false, destination, out written);
+            return TryEncodePrimaryWithOverrides(trimmed, sortOrder, ascending, destination, out written);
+        }
+
+        if (sortOrder == NewDatabaseRequest.CzechSort)
+        {
+            bool hasCh = false;
+            for (int i = 0; i < trimmed.Length; i++)
+            {
+                char c = trimmed[i];
+                if (c >= 0x80)
+                {
+                    return false;
+                }
+                if (i + 1 < trimmed.Length && (c is 'c' or 'C') && (trimmed[i + 1] is 'h' or 'H'))
+                {
+                    if (c != 'c' || trimmed[i + 1] != 'h')
+                    {
+                        return false; // Only lowercase 'ch' (0x58 0x03) is recorded in r-q60-ready-gate/locale-v256-and-extra-locales-accdb p7.
+                    }
+                    hasCh = true;
+                }
+            }
+            if (!hasCh)
+            {
+                return IndexKeys.TryWriteField(destination, new FieldKeyCodec(NativeTypes.Text, SortDescriptors.GeneralLegacy), ascending, KeyValue.OfText(trimmed.ToArray()), out written);
+            }
+            return TryEncodePrimaryWithOverrides(trimmed, sortOrder, ascending, destination, out written);
+        }
+
+        if (sortOrder == NewDatabaseRequest.TurkishSort)
+        {
+            bool hasCapitalI = false;
+            foreach (char c in trimmed)
+            {
+                if (c >= 0x80)
+                {
+                    return false;
+                }
+                if (c == 'I')
+                {
+                    hasCapitalI = true;
+                }
+            }
+            if (!hasCapitalI)
+            {
+                return IndexKeys.TryWriteField(destination, new FieldKeyCodec(NativeTypes.Text, SortDescriptors.GeneralLegacy), ascending, KeyValue.OfText(trimmed.ToArray()), out written);
+            }
+            return TryEncodePrimaryWithOverrides(trimmed, sortOrder, ascending, destination, out written);
+        }
+
+        if (sortOrder == NewDatabaseRequest.LithuanianSort)
+        {
+            bool hasLowerY = false;
+            foreach (char c in trimmed)
+            {
+                if (c >= 0x80 || c == 'Y')
+                {
+                    return false;
+                }
+                if (c == 'y')
+                {
+                    hasLowerY = true;
+                }
+            }
+            if (!hasLowerY)
+            {
+                return IndexKeys.TryWriteField(destination, new FieldKeyCodec(NativeTypes.Text, SortDescriptors.GeneralLegacy), ascending, KeyValue.OfText(trimmed.ToArray()), out written);
+            }
+            return TryEncodePrimaryWithOverrides(trimmed, sortOrder, ascending, destination, out written);
+        }
+
+        if (sortOrder == NewDatabaseRequest.JapaneseSort
+            || sortOrder == NewDatabaseRequest.RussianSort
+            || sortOrder == NewDatabaseRequest.GreekSort
+            || sortOrder == NewDatabaseRequest.DanishSort)
+        {
+            bool isDanish = sortOrder == NewDatabaseRequest.DanishSort;
+            for (int i = 0; i < trimmed.Length; i++)
+            {
+                char c = trimmed[i];
+                if (c >= 0x80)
+                {
+                    return false;
+                }
+                if (isDanish && i + 1 < trimmed.Length && (c is 'a' or 'A') && (trimmed[i + 1] is 'a' or 'A'))
+                {
+                    return false; // Danish 'aa' digraph weight bytes are not retained in any kept-page record.
+                }
+            }
+            return IndexKeys.TryWriteField(destination, new FieldKeyCodec(NativeTypes.Text, SortDescriptors.GeneralLegacy), ascending, KeyValue.OfText(trimmed.ToArray()), out written);
         }
 
         return false;
     }
 
-    private static bool TryEncodePrimaryWithOverrides(ReadOnlySpan<char> trimmed, bool ascending, bool isSpanish, Span<byte> destination, out int written)
+    private static bool TryEncodePrimaryWithOverrides(ReadOnlySpan<char> trimmed, TextSortOrder sortOrder, bool ascending, Span<byte> destination, out int written)
     {
         written = 0;
         if (destination.Length < 4)
@@ -577,6 +741,11 @@ public static class NewDatabaseSynthesizer
         destination[p++] = ascending ? (byte)0x7F : (byte)0x80;
         Span<byte> unitBuf = stackalloc byte[32];
         char[] single = new char[1];
+        bool isSpanish = sortOrder == NewDatabaseRequest.SpanishSort;
+        bool isSwedish = sortOrder == NewDatabaseRequest.SwedishSort;
+        bool isCzech = sortOrder == NewDatabaseRequest.CzechSort;
+        bool isTurkish = sortOrder == NewDatabaseRequest.TurkishSort;
+        bool isLithuanian = sortOrder == NewDatabaseRequest.LithuanianSort;
 
         for (int i = 0; i < trimmed.Length; i++)
         {
@@ -590,7 +759,32 @@ public static class NewDatabaseSynthesizer
                 i++;
                 continue;
             }
-            if (!isSpanish && c is 'å' or 'Å')
+            if (isCzech && c == 'c' && i + 1 < trimmed.Length && trimmed[i + 1] == 'h')
+            {
+                // r-q60-ready-gate/locale-v256-and-extra-locales-accdb (after-cz-1250/1252 p7): 'ch' -> 58 03.
+                if (p + 2 > destination.Length) return false;
+                destination[p++] = 0x58;
+                destination[p++] = 0x03;
+                i++;
+                continue;
+            }
+            if (isTurkish && c == 'I')
+            {
+                // r-q60-ready-gate/locale-v256-and-extra-locales-accdb (after-tr-1254/1252 p7): 'I' -> 58 06 ('i' stays 59).
+                if (p + 2 > destination.Length) return false;
+                destination[p++] = 0x58;
+                destination[p++] = 0x06;
+                continue;
+            }
+            if (isLithuanian && c == 'y')
+            {
+                // r-q60-ready-gate/locale-v256-and-extra-locales-accdb (after-lt-1257/1252 p7): 'y' -> 5A 02.
+                if (p + 2 > destination.Length) return false;
+                destination[p++] = 0x5A;
+                destination[p++] = 0x02;
+                continue;
+            }
+            if (isSwedish && c is 'å' or 'Å')
             {
                 // r-q53-conv-abspos-subq-loc/createdb-swedish-041d-accdb p45: 'å' -> 79 05.
                 if (p + 2 > destination.Length) return false;
@@ -598,7 +792,7 @@ public static class NewDatabaseSynthesizer
                 destination[p++] = 0x05;
                 continue;
             }
-            if (!isSpanish && c is 'ä' or 'Ä')
+            if (isSwedish && c is 'ä' or 'Ä')
             {
                 // r-q53-conv-abspos-subq-loc/createdb-swedish-041d-accdb p45: 'ä' -> 79 07.
                 if (p + 2 > destination.Length) return false;
@@ -606,7 +800,7 @@ public static class NewDatabaseSynthesizer
                 destination[p++] = 0x07;
                 continue;
             }
-            if (!isSpanish && c is 'ö' or 'Ö')
+            if (isSwedish && c is 'ö' or 'Ö')
             {
                 // r-q53-conv-abspos-subq-loc/createdb-swedish-041d-accdb p45: 'ö' -> 79 08.
                 if (p + 2 > destination.Length) return false;

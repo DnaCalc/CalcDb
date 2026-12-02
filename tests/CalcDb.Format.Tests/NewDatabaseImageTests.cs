@@ -82,11 +82,22 @@ public sealed class NewDatabaseImageTests
         Assert.Equal((byte)0x02, (byte)(ownerBytes[0] ^ sidKeystream[0]));
         Assert.Equal((byte)0x03, (byte)(ownerBytes[1] ^ sidKeystream[1]));
 
+        Span<byte> page2010 = stackalloc byte[D.PageSize];
+        Span<byte> k2010 = stackalloc byte[2];
+        var v256Order = new TextSortOrder(1033, 0, 1);
+        DatabaseHeaderEncoder.Encode(page2010, FileFormat.Ace2010, v256Order, codePage: 1252, creationDateBits, D, k2010);
+        DatabaseHeader decoded2010 = DatabaseHeader.Decode(page2010, D);
+        Assert.Equal(3u, D.Header.Version.Read(page2010));
+        Assert.Equal((byte)0x01, page2010[D.Header.Version.Offset + 1]);
+        Assert.Equal(v256Order, decoded2010.SortOrder);
+        byte[] decodedRaw2010 = HeaderMask.Decode(page2010, D);
+        Assert.Equal((ushort)1252, BinaryPrimitives.ReadUInt16LittleEndian(decodedRaw2010.AsSpan(DatabaseHeaderEncoder.CodePageOffset, 2)));
+
         Assert.Throws<NotSupportedException>(() =>
         {
             Span<byte> p = stackalloc byte[D.PageSize];
             Span<byte> k = stackalloc byte[2];
-            DatabaseHeaderEncoder.Encode(p, FileFormat.Ace2010, general, codePage: 1252, creationDateBits, D, k);
+            DatabaseHeaderEncoder.Encode(p, FileFormat.Ace2016, general, codePage: 1252, creationDateBits, D, k);
         });
     }
 

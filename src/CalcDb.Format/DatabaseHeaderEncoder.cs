@@ -81,9 +81,9 @@ public static class DatabaseHeaderEncoder
         FormatDescriptor d,
         Span<byte> sidKeystream)
     {
-        if (format is not (FileFormat.Jet4 or FileFormat.Ace2007))
+        if (format is not (FileFormat.Jet4 or FileFormat.Ace2007 or FileFormat.Ace2010))
         {
-            throw new NotSupportedException($"DatabaseHeaderEncoder supports {FileFormat.Jet4} and {FileFormat.Ace2007}, not {format}.");
+            throw new NotSupportedException($"DatabaseHeaderEncoder supports {FileFormat.Jet4}, {FileFormat.Ace2007}, and {FileFormat.Ace2010}, not {format}.");
         }
         if (page.Length != d.PageSize)
         {
@@ -100,7 +100,19 @@ public static class DatabaseHeaderEncoder
         h.MagicBytes.CopyTo(page);
         ReadOnlySpan<byte> signature = format == FileFormat.Jet4 ? h.JetSignature : h.AceSignature;
         signature.CopyTo(page[h.SignatureOffset..]);
-        h.Version.Write(page, format == FileFormat.Jet4 ? 1u : 2u);
+        uint versionCode = format switch
+        {
+            FileFormat.Jet4 => 1u,
+            FileFormat.Ace2007 => 2u,
+            FileFormat.Ace2010 => 3u,
+            _ => throw new NotSupportedException($"Unsupported format {format}."),
+        };
+        h.Version.Write(page, versionCode);
+        if (format == FileFormat.Ace2010)
+        {
+            // r-q60-ready-gate/locale-v256-and-extra-locales-accdb (v256-empty p0+0x14): 03 01 00 00.
+            page[h.Version.Offset + 1] = 0x01;
+        }
 
         // Decoded contents of masked region [0x0018..0x0098)
         foreach ((int offset, byte value) in UnconfirmedHeaderVersionBytes)

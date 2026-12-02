@@ -90,7 +90,7 @@ public sealed class Jet4NewDatabaseSynthesizerTests
     public void SynthesizeImage_refuses_unsupported_format()
     {
         var request = new NewDatabaseRequest(
-            FileFormat.Ace2010,
+            FileFormat.Ace2016,
             NewDatabaseRequest.GeneralLegacySort,
             NewDatabaseRequest.WesternCodePage,
             BitConverter.DoubleToUInt64Bits(new DateTime(2027, 1, 1).ToOADate()));
