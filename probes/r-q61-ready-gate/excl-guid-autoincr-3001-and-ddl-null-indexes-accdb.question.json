@@ -1,0 +1,221 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q61-ready-gate/excl-guid-autoincr-3001-and-ddl-null-indexes-accdb",
+  "bookRefs": [
+    "R-CAT-1",
+    "R-FMT-2",
+    "R-DAO-1",
+    "R-SORT-3",
+    "II-05",
+    "II-06"
+  ],
+  "description": "ACCDB exclusive sessions (CreateDatabase(..., 128) and OpenDatabase(true, false)): (1) TableDefs.Append of dbGUID(15) + dbAutoIncrField(16) -> 3001 across CreateDatabase and exclusive OpenDatabase; (2) CREATE UNIQUE INDEX over existing nulls (3022), CREATE INDEX ... WITH PRIMARY over existing nulls (3058), and CREATE INDEX ... WITH DISALLOW NULL over existing nulls (3058), both across step-by-step exclusive OpenDatabase sessions and inside a single CreateDatabase session, keeping all page bytes before and after each step and Close.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "excl-guid-create.accdb"},
+      {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"},
+      {"type": "i4", "value": 128}
+    ], "bind": "db1"},
+    {"op": "invoke", "target": "db1", "member": "CreateTableDef", "kind": "method", "args": [{"type": "bstr", "text": "AG"}], "bind": "t1"},
+    {"op": "invoke", "target": "t1", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl1"},
+    {"op": "invoke", "target": "t1", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "ID"}, {"type": "i4", "value": 4}], "bind": "f1i"},
+    {"op": "invoke", "target": "fl1", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "f1i"}]},
+    {"op": "invoke", "target": "t1", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "G"}, {"type": "i4", "value": 15}], "bind": "f1g"},
+    {"op": "invoke", "target": "f1g", "member": "Attributes", "kind": "propertyPut", "args": [{"type": "i4", "value": 16}]},
+    {"op": "invoke", "target": "fl1", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "f1g"}]},
+    {"op": "invoke", "target": "db1", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "tds1"},
+    {"op": "invoke", "target": "tds1", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "t1"}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e1"},
+    {"op": "forEachItem", "target": "e1", "bind": "ei1", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "ei1", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei1", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "e1"},
+    {"op": "release", "target": "tds1"},
+    {"op": "release", "target": "f1g"},
+    {"op": "release", "target": "f1i"},
+    {"op": "release", "target": "fl1"},
+    {"op": "release", "target": "t1"},
+    {"op": "invoke", "target": "db1", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db1"},
+    {"op": "observeFiles", "label": "after-create-guid-3001", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg1", "file": "work:excl-guid-create.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg1", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg1"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "excl-guid-reopen.accdb"},
+      {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"},
+      {"type": "i4", "value": 128}
+    ], "bind": "db2a"},
+    {"op": "invoke", "target": "db2a", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db2a"},
+    {"op": "observeFiles", "label": "before-excl-guid-reopen", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg2a", "file": "work:excl-guid-reopen.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg2a", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg2a"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "excl-guid-reopen.accdb"},
+      {"type": "bool", "value": true},
+      {"type": "bool", "value": false}
+    ], "bind": "db2b"},
+    {"op": "invoke", "target": "db2b", "member": "CreateTableDef", "kind": "method", "args": [{"type": "bstr", "text": "AG"}], "bind": "t2"},
+    {"op": "invoke", "target": "t2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl2"},
+    {"op": "invoke", "target": "t2", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "ID"}, {"type": "i4", "value": 4}], "bind": "f2i"},
+    {"op": "invoke", "target": "fl2", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "f2i"}]},
+    {"op": "invoke", "target": "t2", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "G"}, {"type": "i4", "value": 15}], "bind": "f2g"},
+    {"op": "invoke", "target": "f2g", "member": "Attributes", "kind": "propertyPut", "args": [{"type": "i4", "value": 16}]},
+    {"op": "invoke", "target": "fl2", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "f2g"}]},
+    {"op": "invoke", "target": "db2b", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "tds2"},
+    {"op": "invoke", "target": "tds2", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "t2"}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e2"},
+    {"op": "forEachItem", "target": "e2", "bind": "ei2", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "ei2", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei2", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "e2"},
+    {"op": "release", "target": "tds2"},
+    {"op": "release", "target": "f2g"},
+    {"op": "release", "target": "f2i"},
+    {"op": "release", "target": "fl2"},
+    {"op": "release", "target": "t2"},
+    {"op": "invoke", "target": "db2b", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db2b"},
+    {"op": "observeFiles", "label": "after-excl-guid-reopen-3001", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg2b", "file": "work:excl-guid-reopen.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg2b", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg2b"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "excl-null-idx.accdb"},
+      {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"},
+      {"type": "i4", "value": 128}
+    ], "bind": "db3"},
+    {"op": "invoke", "target": "db3", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE X (ID LONG CONSTRAINT PK_X PRIMARY KEY, K TEXT(20), N LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db3", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE X_Dup (ID LONG CONSTRAINT PK_XD PRIMARY KEY, K TEXT(20), N LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db3", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE X2 (K TEXT(20), N LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db3", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO X VALUES (1, NULL, NULL)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db3", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO X VALUES (2, NULL, 1)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db3", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO X VALUES (3, '', NULL)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db3", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO X VALUES (4, NULL, NULL)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db3", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO X_Dup VALUES (1, NULL, NULL)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db3", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO X_Dup VALUES (2, NULL, 1)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db3", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO X_Dup VALUES (3, '', NULL)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db3", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO X_Dup VALUES (4, '', 2)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db3", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO X2 VALUES (NULL, NULL)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db3", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO X2 VALUES (NULL, 1)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db3", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO X2 VALUES ('', NULL)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db3", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO X2 VALUES (NULL, NULL)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db3", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db3"},
+    {"op": "observeFiles", "label": "after-null-setup-close", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg3a", "file": "work:excl-null-idx.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg3a", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg3a"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "excl-null-idx.accdb"},
+      {"type": "bool", "value": true},
+      {"type": "bool", "value": false}
+    ], "bind": "db3u"},
+    {"op": "invoke", "target": "db3u", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE UNIQUE INDEX UX1 ON X (K)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db3u", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE UNIQUE INDEX UX_Dup ON X_Dup (K)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e3u"},
+    {"op": "forEachItem", "target": "e3u", "bind": "ei3u", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "ei3u", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei3u", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "e3u"},
+    {"op": "invoke", "target": "db3u", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db3u"},
+    {"op": "observeFiles", "label": "after-excl-ux1-3022", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg3u", "file": "work:excl-null-idx.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg3u", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg3u"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "excl-null-idx.accdb"},
+      {"type": "bool", "value": true},
+      {"type": "bool", "value": false}
+    ], "bind": "db3p"},
+    {"op": "invoke", "target": "db3p", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX_X2 ON X2 (K) WITH PRIMARY"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e3p"},
+    {"op": "forEachItem", "target": "e3p", "bind": "ei3p", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "ei3p", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei3p", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "e3p"},
+    {"op": "invoke", "target": "db3p", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db3p"},
+    {"op": "observeFiles", "label": "after-excl-primary-3058", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg3p", "file": "work:excl-null-idx.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg3p", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg3p"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "excl-null-idx.accdb"},
+      {"type": "bool", "value": true},
+      {"type": "bool", "value": false}
+    ], "bind": "db3d"},
+    {"op": "invoke", "target": "db3d", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX4 ON X (K) WITH DISALLOW NULL"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e3d"},
+    {"op": "forEachItem", "target": "e3d", "bind": "ei3d", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "ei3d", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei3d", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "e3d"},
+    {"op": "invoke", "target": "db3d", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db3d"},
+    {"op": "observeFiles", "label": "after-excl-disallow-3058", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg3d", "file": "work:excl-null-idx.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg3d", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg3d"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "excl-null-single.accdb"},
+      {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"},
+      {"type": "i4", "value": 128}
+    ], "bind": "db4"},
+    {"op": "invoke", "target": "db4", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE X (ID LONG CONSTRAINT PK_X PRIMARY KEY, K TEXT(20), N LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db4", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE X2 (K TEXT(20), N LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db4", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO X VALUES (1, NULL, NULL)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db4", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO X VALUES (4, NULL, NULL)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db4", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO X2 VALUES (NULL, NULL)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db4", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE UNIQUE INDEX UX1 ON X (K)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e4u"},
+    {"op": "forEachItem", "target": "e4u", "bind": "ei4u", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "ei4u", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei4u", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "e4u"},
+    {"op": "invoke", "target": "db4", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX_X2 ON X2 (K) WITH PRIMARY"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e4p"},
+    {"op": "forEachItem", "target": "e4p", "bind": "ei4p", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "ei4p", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei4p", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "e4p"},
+    {"op": "invoke", "target": "db4", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db4"},
+    {"op": "observeFiles", "label": "after-create-null-single", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg4", "file": "work:excl-null-single.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg4", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pg4"},
+    {"op": "release", "target": "eng"}
+  ]
+}

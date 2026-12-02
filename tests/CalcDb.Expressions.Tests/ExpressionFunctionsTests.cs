@@ -786,4 +786,131 @@ public sealed class ExpressionFunctionsTests
 
         AssertBindAce("NoSuchFunction()", 3085);
     }
+
+    [Fact]
+    public void Decimal_38_0_base_column_shifts_low32_to_mid32_in_expressions_while_scaled_and_calculated_stay_unshifted()
+    {
+        // evidence/r-dec-read/accdb-daofield-sql-literal (#74, #77, #85, #116) & evidence/r-ado-1b/param-decimal-scale (#70):
+        // Non-calculated DECIMAL(38,0) base column loads Lo32=0, Mid32=(uint)Low64, High32=value.High32, Scale=0, sign preserved.
+        ColumnDescriptor base38_0 = new()
+        {
+            Ordinal = 0,
+            Name = "N",
+            TypeCode = NativeTypes.Numeric,
+            PhysicalNumber = 0,
+            VariableIndex = 0,
+            ColumnId = 0,
+            TypeInfo = 0,
+            Flags = 0x02,
+            ExtendedFlags = 0,
+            FixedOffset = 0,
+            IsFixed = true,
+            Length = 17,
+            NumericPrecision = 38,
+            NumericScale = 0,
+            CalculatedResultType = null,
+        };
+        ColumnDescriptor calc38_0 = base38_0 with
+        {
+            Ordinal = 1,
+            Name = "CalcN",
+            PhysicalNumber = 1,
+            ColumnId = 1,
+            CalculatedResultType = NativeTypes.Numeric,
+        };
+        ColumnDescriptor scaled18_2 = base38_0 with
+        {
+            Ordinal = 2,
+            Name = "ScaledN",
+            PhysicalNumber = 2,
+            ColumnId = 2,
+            NumericPrecision = 18,
+            NumericScale = 2,
+        };
+
+        (NativeDecimal Stored, string ExpectedText, string? ExpectedEqLiteral)[] baseCases =
+        [
+            (new NativeDecimal(false, 3, 0), "12884901888", "12884901888"),
+            (new NativeDecimal(false, 7, 0), "30064771072", "30064771072"),
+            (new NativeDecimal(false, 1UL << 32, 0), "0", "0"),
+            (new NativeDecimal(false, (1UL << 32) + 5, 0), "21474836480", "21474836480"),
+            (new NativeDecimal(false, ((UInt128)1 << 64) + 5, 0), "18446744095184388096", "18446744095184388096"),
+            (new NativeDecimal(false, UInt128.MaxValue >> 32, 0), "79228162514264337589248983040", null),
+            (new NativeDecimal(true, 7, 0), "-30064771072", "-30064771072"),
+        ];
+
+        var schema = new MultiColumnSchema([base38_0, calc38_0, scaled18_2]);
+        using BoundExpression cstrN = BoundExpression.Compile("CStr(N)", schema, QueryContext, out ExpressionFailure? f1)!;
+        Assert.Null(f1);
+        using BoundExpression bareCalc = BoundExpression.Compile("CStr(CalcN)", schema, QueryContext, out ExpressionFailure? f2)!;
+        Assert.Null(f2);
+        using BoundExpression bareScaled = BoundExpression.Compile("CStr(ScaledN)", schema, QueryContext, out ExpressionFailure? f3)!;
+        Assert.Null(f3);
+
+        foreach ((NativeDecimal stored, string expectedText, string? expectedEqLiteral) in baseCases)
+        {
+            var row = new SingleCursorRow(new DecimalStubCursor(stored));
+            Assert.True(cstrN.Evaluate(row), cstrN.LastFailure?.ToString());
+            Assert.Equal(expectedText, Bstrs.Chars(cstrN.Value.Pointer).ToString());
+            if (expectedEqLiteral is not null)
+            {
+                using BoundExpression eq = BoundExpression.Compile($"N = {expectedEqLiteral}", schema, QueryContext, out ExpressionFailure? fEq)!;
+                Assert.Null(fEq);
+                Assert.True(eq.Evaluate(row), eq.LastFailure?.ToString());
+                Assert.Equal((ushort)VarType.I2, eq.Value.Vt);
+                Assert.Equal(-1, (short)eq.Value.Int64);
+            }
+        }
+
+        // CalculatedResultType != null and NumericScale != 0 remain unshifted.
+        var unshiftedRow = new SingleCursorRow(new DecimalStubCursor(new NativeDecimal(false, 1234, 2)));
+        Assert.True(bareCalc.Evaluate(unshiftedRow), bareCalc.LastFailure?.ToString());
+        Assert.Equal("12.34", Bstrs.Chars(bareCalc.Value.Pointer).ToString());
+        Assert.True(bareScaled.Evaluate(unshiftedRow), bareScaled.LastFailure?.ToString());
+        Assert.Equal("12.34", Bstrs.Chars(bareScaled.Value.Pointer).ToString());
+    }
+
+    private sealed class MultiColumnSchema(IReadOnlyList<ColumnDescriptor> columns) : ExpressionSchema
+    {
+        public override ColumnBinding? Resolve(string name, out ExpressionFailure? failure)
+        {
+            foreach (ColumnDescriptor column in columns)
+            {
+                if (string.Equals(column.Name, name, StringComparison.OrdinalIgnoreCase))
+                {
+                    failure = null;
+                    return new ColumnBinding(0, column);
+                }
+            }
+            failure = ExpressionFailure.Ace(ExpressionPhase.Bind, 3070, ExpressionMessages.UnknownName(name));
+            return null;
+        }
+    }
+
+    private sealed class SingleCursorRow(CalcDb.Isam.IRecordCursor cursor) : IExpressionRow
+    {
+        public CalcDb.Isam.IRecordCursor? Source(int source) => source == 0 ? cursor : null;
+
+        public NativeVariant Slot(int slot) => default;
+    }
+
+    private sealed class DecimalStubCursor(NativeDecimal value) : CalcDb.Isam.IRecordCursor
+    {
+        public TableDefinition Table => throw new NotSupportedException();
+        public bool Bof => false;
+        public bool Eof => false;
+        public bool NoMatch => false;
+        public long RecordCount => 1;
+        public CalcDb.Isam.MoveOutcome MoveFirst() => throw new NotSupportedException();
+        public CalcDb.Isam.MoveOutcome MoveLast() => throw new NotSupportedException();
+        public CalcDb.Isam.MoveOutcome MoveNext() => throw new NotSupportedException();
+        public CalcDb.Isam.MoveOutcome MovePrevious() => throw new NotSupportedException();
+        public CalcDb.Isam.MoveOutcome Move(long rows) => throw new NotSupportedException();
+        public byte[]? GetBookmark(out CalcDb.Isam.CursorFailure? failure) => throw new NotSupportedException();
+        public CalcDb.Isam.CursorFailure? SetBookmark(ReadOnlySpan<byte> bookmark) => throw new NotSupportedException();
+        public CalcDb.Isam.FieldResult Read(ColumnDescriptor column) =>
+            CalcDb.Isam.FieldResult.Of(CalcDb.Isam.NativeValue.Of(value));
+        public CalcDb.Isam.TextFieldRead ReadText(ColumnDescriptor column) => throw new NotSupportedException();
+        public void Dispose() { }
+    }
 }

@@ -310,15 +310,25 @@ public sealed unsafe class Wave31ComDaoBehTests : IDisposable
         DispatchObject ti = Item(tdfs, "TI");
         DispatchObject fa = FieldObj(ti, "A");
 
-        Assert.Equal(FailureKind.NotImplemented, Fail(Put(fa, "Name", "B")).Kind);
+        // Duplicate/invalid Field/TableDef names and system TableDef rename are recorded in r-q60-ready-gate/rename-variants-and-enum-mutation-accdb:
+        Failure dupFieldFail = Fail(Put(fa, "Name", "B"));
+        Assert.Equal(FailureKind.Dao, dupFieldFail.Kind);
+        Assert.Equal(unchecked((int)0x800A0C77), dupFieldFail.Scode); // DAO 3191 (call 91)
+        Assert.Equal("DAO.Field", dupFieldFail.Source);
         Assert.Equal(FailureKind.NotImplemented, Fail(Put(fa, "Name", "")).Kind);
         Assert.Equal(FailureKind.NotImplemented, Fail(Put(fa, "Name", DBNull.Value)).Kind);
         Assert.Equal(FailureKind.NotImplemented, Fail(Put(fa, "Name", 42)).Kind);
 
-        Assert.Equal(FailureKind.NotImplemented, Fail(Put(ti, "Name", "MSysObjects")).Kind);
+        Failure dupTableFail = Fail(Put(ti, "Name", "MSysObjects"));
+        Assert.Equal(FailureKind.Dao, dupTableFail.Kind);
+        Assert.Equal(unchecked((int)0x800A0BC2), dupTableFail.Scode); // DAO 3010 (call 50)
+        Assert.Equal("DAO.TableDef", dupTableFail.Source);
         Assert.Equal(FailureKind.NotImplemented, Fail(Put(ti, "Name", "")).Kind);
         Assert.Equal(FailureKind.NotImplemented, Fail(Put(ti, "Name", DBNull.Value)).Kind);
-        Assert.Equal(FailureKind.NotImplemented, Fail(Put(Item(tdfs, "MSysObjects"), "Name", "M2")).Kind);
+        Failure sysTableFail = Fail(Put(Item(tdfs, "MSysObjects"), "Name", "M2"));
+        Assert.Equal(FailureKind.Dao, sysTableFail.Kind);
+        Assert.Equal(unchecked((int)0x800A0BD9), sysTableFail.Scode); // DAO 3033 (call 60)
+        Assert.Equal("DAO.TableDef", sysTableFail.Source);
 
         // Index field Name put (_table is null)
         DispatchObject ixs = Recover<DispatchObject>(Ok(Get(ti, "Indexes")));

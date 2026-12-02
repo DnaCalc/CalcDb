@@ -23,27 +23,29 @@ public sealed unsafe class Wave29ParityTests
     [Fact]
     public void Precision38_decimal_evaluates_in_where_parameter_and_expressions_while_bare_dao_read_stays_named()
     {
-        // evidence/r-ado-1b/param-decimal-scale #29..#69: T.N is DECIMAL(38, 0) storing 3, 0, 0, Null...
-        // WHERE N = [__ado_p1] evaluates VT_DECIMAL cleanly against adapted Decimal parameter values;
-        // evidence/r-dec-read/accdb-daofield-sql-literal #73/#74: CStr(N) / CDbl(N) succeed while non-Null bare
-        // SelectCursor.Read keeps NotModelled.FieldType for DAO 3000 mapping (Null row reads VT_NULL).
+        // evidence/r-ado-1b/param-decimal-scale #29..#70: T.N is DECIMAL(38, 0) storing raw 3, 0, 0, Null;
+        // DAO CreateField DECIMAL(38, 0) projects raw Low32=3 into Mid32 (3 << 32 = 12884901888) in expressions
+        // (evidence/r-dec-read/accdb-daofield-sql-literal #74/#77/#85/#116), so WHERE N = 3 returns EOF (#70).
+        // Bare SelectCursor.Read keeps NotModelled.FieldType for DAO 3000 mapping (Null row reads VT_NULL).
         var db = new SqlFixture(Ado1bMainSha);
 
         using (BoundSelect plan = Prepare(db, "SELECT ID FROM T WHERE N = [__ado_p1] ORDER BY ID"))
         {
             Assert.Equal([], ReadParamInts(db, plan, new NativeVariant { Vt = (ushort)VarType.R8, Double = 3.125 }));
-            Assert.Equal([1], ReadParamInts(db, plan, new NativeVariant { Vt = (ushort)VarType.I4, Int64 = 3 }));
+            Assert.Equal([], ReadParamInts(db, plan, new NativeVariant { Vt = (ushort)VarType.I4, Int64 = 3 }));
             decimal dec3 = 3m;
-            Assert.Equal([1], ReadParamInts(db, plan, DecimalVar(dec3)));
+            Assert.Equal([], ReadParamInts(db, plan, DecimalVar(dec3)));
+            decimal decShifted = 12884901888m;
+            Assert.Equal([1], ReadParamInts(db, plan, DecimalVar(decShifted)));
             decimal dec3125 = 3.125m;
             Assert.Equal([], ReadParamInts(db, plan, DecimalVar(dec3125)));
         }
 
-        // CStr(N) and CDbl(N) over DECIMAL(38, 0) evaluate without NotModelled.FieldType.
+        // CStr(N) and CDbl(N) over DECIMAL(38, 0) evaluate without NotModelled.FieldType, preserving -0.
         using var writableAdo = new WritableSqlFixture(Ado1bMainSha);
         var exprRows = writableAdo.ReadSelect("SELECT ID, CStr(N) AS SN, CDbl(N) AS DN FROM T WHERE N IS NOT NULL ORDER BY ID");
         Assert.Equal(3, exprRows.Count);
-        Assert.Equal(["1", "3", "3"], [exprRows[0][0].Integer!, exprRows[0][1].Text!, exprRows[0][2].Display!]);
+        Assert.Equal(["1", "12884901888", "12884901888"], [exprRows[0][0].Integer!, exprRows[0][1].Text!, exprRows[0][2].Display!]);
         Assert.Equal(["2", "0", "0"], [exprRows[1][0].Integer!, exprRows[1][1].Text!, exprRows[1][2].Display!]);
         Assert.Equal(["3", "0", "-0"], [exprRows[2][0].Integer!, exprRows[2][1].Text!, exprRows[2][2].Display!]);
 

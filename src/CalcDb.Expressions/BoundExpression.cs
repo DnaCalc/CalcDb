@@ -1489,15 +1489,31 @@ public sealed unsafe partial class BoundExpression : IDisposable
     }
 
     /// <summary>
-    /// A Decimal field as VT_DECIMAL (r-ORACLE-1 OR-WIRE; W-04/private-codecs; r-ado-1b/param-decimal-scale #29;
-    /// r-dec-read/accdb-daofield-sql-literal #73/#116): precision-38 columns evaluate as VT_DECIMAL in expressions
-    /// whenever the value fits Automation DECIMAL's 96 bits and scale 28 (SelectCursor.Read keeps bare DAO reads at
+    /// A Decimal field as VT_DECIMAL (r-ORACLE-1 OR-WIRE; W-04/private-codecs; r-ado-1b/param-decimal-scale #29/#70;
+    /// r-dec-read/accdb-daofield-sql-literal #73/#74/#85/#116): precision-38 base columns (DAO CreateField Decimal,
+    /// Precision=38, Scale=0) project their stored Lo32 word into Mid32 with Scale=0 in expressions whenever the
+    /// stored value fits Automation DECIMAL's 96 bits and scale 28 (SelectCursor.Read keeps bare DAO reads at
     /// NotModelled.FieldType -> 3000; values outside 96-bit/scale-28 give Empty, which the load names).
     /// </summary>
-    private static NativeVariant Decimal(NativeDecimal value, ColumnDescriptor column) =>
-        !value.FitsAutomation
-            ? default
-            : OwnedVariant.DecimalCell(new DecimalValue(value.Scale, value.Negative, value.High32, value.Low64));
+    private static NativeVariant Decimal(NativeDecimal value, ColumnDescriptor column)
+    {
+        if (!value.FitsAutomation)
+        {
+            return default;
+        }
+        if (column is { CalculatedResultType: null, NumericPrecision: 38, NumericScale: 0 })
+        {
+            // r-dec-read/accdb-daofield-sql-literal #74/#77/#85/#116, r-ado-1b/param-decimal-scale #70:
+            // DAO CreateField DECIMAL(38,0) stores 4x32-bit words where w1=High32 and w3=(uint)Low64;
+            // ACE expressions evaluate Lo32=0, Mid32=(uint)Low64, High32=value.High32, Scale=0 (sign preserved).
+            return OwnedVariant.DecimalCell(new DecimalValue(
+                0,
+                value.Negative,
+                value.High32,
+                (value.Low64 & 0xFFFF_FFFFUL) << 32));
+        }
+        return OwnedVariant.DecimalCell(new DecimalValue(value.Scale, value.Negative, value.High32, value.Low64));
+    }
 
     /// <summary>
     /// The scratch of a field load, laid out as a BSTR (a 4-byte length prefix, the units, a NUL) and sized for

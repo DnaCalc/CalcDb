@@ -1,0 +1,462 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q61-ready-gate/calc-excl-and-eval-errors-accdb",
+  "bookRefs": [
+    "R-FMT-1",
+    "R-FMT-2",
+    "R-CAT-1",
+    "R-DAO-1",
+    "II-04",
+    "II-06"
+  ],
+  "description": "ACCDB: (1) Exclusive-session CreateDatabase(..., 128) calculated column TableDefs.Append (CT, CDbad badIndex==1 and badIndex==0 -> 3859 across CreateDatabase and OpenDatabase(true, false)); (2) broken calculated SELECT discriminator (r-q59 #117 3799 vs 3883 across SELECT *, SELECT C, SELECT valid-only, SELECT missing A with/without C, and SELECT unbound param); (3) runtime calculated evaluation errors (overflow and text->numeric type mismatch / div-by-zero on INSERT with dbFailOnError and options=0), keeping all page bytes before/after each mutation and Close.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "calc-excl-empty.accdb"},
+      {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"},
+      {"type": "i4", "value": 128}
+    ], "bind": "dbe0"},
+    {"op": "invoke", "target": "dbe0", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "dbe0"},
+    {"op": "observeFiles", "label": "after-create-empty", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pge0", "file": "work:calc-excl-empty.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pge0", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pge0"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "calc-excl-bad0.accdb"},
+      {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"},
+      {"type": "i4", "value": 128}
+    ], "bind": "db0"},
+    {"op": "invoke", "target": "db0", "member": "CreateTableDef", "kind": "method", "args": [{"type": "bstr", "text": "CDbad0"}], "bind": "tb0"},
+    {"op": "invoke", "target": "tb0", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl0"},
+    {"op": "invoke", "target": "tb0", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "C"}, {"type": "i4", "value": 10}, {"type": "i4", "value": 255}], "bind": "fb0c"},
+    {"op": "invoke", "target": "fb0c", "member": "Expression", "kind": "propertyPut", "args": [{"type": "bstr", "text": "CStr(1)"}]},
+    {"op": "invoke", "target": "fl0", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "fb0c"}]},
+    {"op": "invoke", "target": "tb0", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "A"}, {"type": "i4", "value": 4}], "bind": "fb0a"},
+    {"op": "invoke", "target": "fl0", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "fb0a"}]},
+    {"op": "invoke", "target": "db0", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "tds0"},
+    {"op": "invoke", "target": "tds0", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "tb0"}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "err0"},
+    {"op": "forEachItem", "target": "err0", "bind": "ei0", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "ei0", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei0", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "err0"},
+    {"op": "release", "target": "tds0"},
+    {"op": "release", "target": "fb0a"},
+    {"op": "release", "target": "fb0c"},
+    {"op": "release", "target": "fl0"},
+    {"op": "release", "target": "tb0"},
+    {"op": "invoke", "target": "db0", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db0"},
+    {"op": "observeFiles", "label": "after-create-cdbad0-3859", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgb0", "file": "work:calc-excl-bad0.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgb0", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pgb0"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "calc-excl.accdb"},
+      {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"},
+      {"type": "i4", "value": 128}
+    ], "bind": "dbc"},
+    {"op": "invoke", "target": "dbc", "member": "CreateTableDef", "kind": "method", "args": [{"type": "bstr", "text": "CT"}], "bind": "tc"},
+    {"op": "invoke", "target": "tc", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "flc"},
+    {"op": "invoke", "target": "tc", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "ID"}, {"type": "i4", "value": 4}], "bind": "fci"},
+    {"op": "invoke", "target": "flc", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "fci"}]},
+    {"op": "invoke", "target": "tc", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "A"}, {"type": "i4", "value": 4}], "bind": "fca"},
+    {"op": "invoke", "target": "flc", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "fca"}]},
+    {"op": "invoke", "target": "tc", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "B"}, {"type": "i4", "value": 10}, {"type": "i4", "value": 20}], "bind": "fcb"},
+    {"op": "invoke", "target": "flc", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "fcb"}]},
+    {"op": "invoke", "target": "tc", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "C"}, {"type": "i4", "value": 10}, {"type": "i4", "value": 255}], "bind": "fcc"},
+    {"op": "invoke", "target": "fcc", "member": "Expression", "kind": "propertyPut", "args": [{"type": "bstr", "text": "[B] & '-' & [A]"}]},
+    {"op": "invoke", "target": "flc", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "fcc"}]},
+    {"op": "invoke", "target": "tc", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "D"}, {"type": "i4", "value": 4}], "bind": "fcd"},
+    {"op": "invoke", "target": "fcd", "member": "Expression", "kind": "propertyPut", "args": [{"type": "bstr", "text": "[A] * 1000"}]},
+    {"op": "invoke", "target": "flc", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "fcd"}]},
+    {"op": "invoke", "target": "tc", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "E"}, {"type": "i4", "value": 20}], "bind": "fce"},
+    {"op": "invoke", "target": "fce", "member": "Expression", "kind": "propertyPut", "args": [{"type": "bstr", "text": "[A] * 100000000000000"}]},
+    {"op": "invoke", "target": "flc", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "fce"}]},
+    {"op": "invoke", "target": "dbc", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "tdsc"},
+    {"op": "invoke", "target": "tdsc", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "tc"}]},
+    {"op": "release", "target": "tdsc"},
+    {"op": "release", "target": "fce"},
+    {"op": "release", "target": "fcd"},
+    {"op": "release", "target": "fcc"},
+    {"op": "release", "target": "fcb"},
+    {"op": "release", "target": "fca"},
+    {"op": "release", "target": "fci"},
+    {"op": "release", "target": "flc"},
+    {"op": "release", "target": "tc"},
+    {"op": "invoke", "target": "dbc", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "dbc"},
+    {"op": "observeFiles", "label": "after-create-ct-close", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgc0", "file": "work:calc-excl.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgc0", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pgc0"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "calc-excl.accdb"},
+      {"type": "bool", "value": true},
+      {"type": "bool", "value": false}
+    ], "bind": "dbe1"},
+    {"op": "invoke", "target": "dbe1", "member": "CreateTableDef", "kind": "method", "args": [{"type": "bstr", "text": "CDbad1"}], "bind": "tb1"},
+    {"op": "invoke", "target": "tb1", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl1"},
+    {"op": "invoke", "target": "tb1", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "A"}, {"type": "i4", "value": 4}], "bind": "fb1a"},
+    {"op": "invoke", "target": "fl1", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "fb1a"}]},
+    {"op": "invoke", "target": "tb1", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "C"}, {"type": "i4", "value": 10}, {"type": "i4", "value": 255}], "bind": "fb1c"},
+    {"op": "invoke", "target": "fb1c", "member": "Expression", "kind": "propertyPut", "args": [{"type": "bstr", "text": "CStr([A])"}]},
+    {"op": "invoke", "target": "fl1", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "fb1c"}]},
+    {"op": "invoke", "target": "dbe1", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "tds1"},
+    {"op": "invoke", "target": "tds1", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "tb1"}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "err1"},
+    {"op": "forEachItem", "target": "err1", "bind": "ei1", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "ei1", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei1", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "err1"},
+    {"op": "release", "target": "tds1"},
+    {"op": "release", "target": "fb1c"},
+    {"op": "release", "target": "fb1a"},
+    {"op": "release", "target": "fl1"},
+    {"op": "release", "target": "tb1"},
+    {"op": "invoke", "target": "dbe1", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "dbe1"},
+    {"op": "observeFiles", "label": "after-excl-cdbad1-3859", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgc1", "file": "work:calc-excl.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgc1", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pgc1"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "calc-excl.accdb"},
+      {"type": "bool", "value": true},
+      {"type": "bool", "value": false}
+    ], "bind": "dbe2"},
+    {"op": "invoke", "target": "dbe2", "member": "CreateTableDef", "kind": "method", "args": [{"type": "bstr", "text": "CDbad0b"}], "bind": "tb2"},
+    {"op": "invoke", "target": "tb2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl2"},
+    {"op": "invoke", "target": "tb2", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "C"}, {"type": "i4", "value": 10}, {"type": "i4", "value": 255}], "bind": "fb2c"},
+    {"op": "invoke", "target": "fb2c", "member": "Expression", "kind": "propertyPut", "args": [{"type": "bstr", "text": "CStr(1)"}]},
+    {"op": "invoke", "target": "fl2", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "fb2c"}]},
+    {"op": "invoke", "target": "tb2", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "A"}, {"type": "i4", "value": 4}], "bind": "fb2a"},
+    {"op": "invoke", "target": "fl2", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "fb2a"}]},
+    {"op": "invoke", "target": "dbe2", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "tds2"},
+    {"op": "invoke", "target": "tds2", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "tb2"}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "err2"},
+    {"op": "forEachItem", "target": "err2", "bind": "ei2", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "ei2", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ei2", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "err2"},
+    {"op": "release", "target": "tds2"},
+    {"op": "release", "target": "fb2a"},
+    {"op": "release", "target": "fb2c"},
+    {"op": "release", "target": "fl2"},
+    {"op": "release", "target": "tb2"},
+    {"op": "invoke", "target": "dbe2", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "dbe2"},
+    {"op": "observeFiles", "label": "after-excl-cdbad0-3859", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgc2", "file": "work:calc-excl.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgc2", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pgc2"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "calc-disc.accdb"},
+      {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"},
+      {"type": "i4", "value": 128}
+    ], "bind": "dbd"},
+    {"op": "invoke", "target": "dbd", "member": "CreateTableDef", "kind": "method", "args": [{"type": "bstr", "text": "CD"}], "bind": "td"},
+    {"op": "invoke", "target": "td", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fld"},
+    {"op": "invoke", "target": "td", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "ID"}, {"type": "i4", "value": 4}], "bind": "fdi"},
+    {"op": "invoke", "target": "fld", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "fdi"}]},
+    {"op": "invoke", "target": "td", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "A"}, {"type": "i4", "value": 4}], "bind": "fda"},
+    {"op": "invoke", "target": "fld", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "fda"}]},
+    {"op": "invoke", "target": "td", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "B"}, {"type": "i4", "value": 10}, {"type": "i4", "value": 20}], "bind": "fdb"},
+    {"op": "invoke", "target": "fld", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "fdb"}]},
+    {"op": "invoke", "target": "td", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "C"}, {"type": "i4", "value": 10}, {"type": "i4", "value": 255}], "bind": "fdc"},
+    {"op": "invoke", "target": "fdc", "member": "Expression", "kind": "propertyPut", "args": [{"type": "bstr", "text": "[B] & ':' & [A]"}]},
+    {"op": "invoke", "target": "fld", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "fdc"}]},
+    {"op": "invoke", "target": "dbd", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "tdsd"},
+    {"op": "invoke", "target": "tdsd", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "td"}]},
+    {"op": "invoke", "target": "dbd", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO CD (ID, A, B) VALUES (1, 5, 'x')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "fda", "member": "Name", "kind": "propertyPut", "args": [{"type": "bstr", "text": "A2"}]},
+    {"op": "release", "target": "tdsd"},
+    {"op": "release", "target": "fdc"},
+    {"op": "release", "target": "fdb"},
+    {"op": "release", "target": "fda"},
+    {"op": "release", "target": "fdi"},
+    {"op": "release", "target": "fld"},
+    {"op": "release", "target": "td"},
+    {"op": "invoke", "target": "dbd", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "dbd"},
+    {"op": "observeFiles", "label": "after-disc-close", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgd0", "file": "work:calc-disc.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgd0", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pgd0"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "calc-disc.accdb"},
+      {"type": "bool", "value": false},
+      {"type": "bool", "value": true}
+    ], "bind": "dbdr"},
+
+    {"op": "invoke", "target": "dbdr", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT * FROM CD ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "rs_star"},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "es1"},
+    {"op": "forEachItem", "target": "es1", "bind": "esi1", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "esi1", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "esi1", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "es1"},
+    {"op": "release", "target": "rs_star"},
+
+    {"op": "invoke", "target": "dbdr", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, A2, B, C FROM CD ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "rs_c"},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "es2"},
+    {"op": "forEachItem", "target": "es2", "bind": "esi2", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "esi2", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "esi2", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "es2"},
+    {"op": "release", "target": "rs_c"},
+
+    {"op": "invoke", "target": "dbdr", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, A2, B FROM CD ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "rs_noc"},
+    {"op": "loopUntil", "target": "rs_noc", "member": "EOF", "maxIterations": 4, "body": [
+      {"op": "invoke", "target": "rs_noc", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "rsnf"},
+      {"op": "forEachItem", "target": "rsnf", "bind": "rsnfi", "maxItems": 4, "body": [
+        {"op": "invoke", "target": "rsnfi", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "rsnf"},
+      {"op": "invoke", "target": "rs_noc", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs_noc", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "rs_noc"},
+
+    {"op": "invoke", "target": "dbdr", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, A FROM CD ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "rs_missa"},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "es4"},
+    {"op": "forEachItem", "target": "es4", "bind": "esi4", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "esi4", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "esi4", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "es4"},
+    {"op": "release", "target": "rs_missa"},
+
+    {"op": "invoke", "target": "dbdr", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, A, C FROM CD ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "rs_missac"},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "es5"},
+    {"op": "forEachItem", "target": "es5", "bind": "esi5", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "esi5", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "esi5", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "es5"},
+    {"op": "release", "target": "rs_missac"},
+
+    {"op": "invoke", "target": "dbdr", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, [P_Missing] FROM CD"}, {"type": "i4", "value": 4}], "bind": "rs_pm"},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "es6"},
+    {"op": "forEachItem", "target": "es6", "bind": "esi6", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "esi6", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "esi6", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "es6"},
+    {"op": "release", "target": "rs_pm"},
+
+    {"op": "invoke", "target": "dbdr", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, [P_Missing], C FROM CD"}, {"type": "i4", "value": 4}], "bind": "rs_pmc"},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "es7"},
+    {"op": "forEachItem", "target": "es7", "bind": "esi7", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "esi7", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "esi7", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "es7"},
+    {"op": "release", "target": "rs_pmc"},
+
+    {"op": "invoke", "target": "dbdr", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "dbdr"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "calc-eval.accdb"},
+      {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"},
+      {"type": "i4", "value": 128}
+    ], "bind": "dbev0"},
+    {"op": "invoke", "target": "dbev0", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "tdsev0"},
+
+    {"op": "invoke", "target": "dbev0", "member": "CreateTableDef", "kind": "method", "args": [{"type": "bstr", "text": "CTSimp"}], "bind": "ts"},
+    {"op": "invoke", "target": "ts", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fls"},
+    {"op": "invoke", "target": "ts", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "ID"}, {"type": "i4", "value": 4}], "bind": "fsi"},
+    {"op": "invoke", "target": "fls", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "fsi"}]},
+    {"op": "invoke", "target": "ts", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "A"}, {"type": "i4", "value": 4}], "bind": "fsa"},
+    {"op": "invoke", "target": "fls", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "fsa"}]},
+    {"op": "invoke", "target": "ts", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "COvf"}, {"type": "i4", "value": 4}], "bind": "fsc"},
+    {"op": "invoke", "target": "fsc", "member": "Expression", "kind": "propertyPut", "args": [{"type": "bstr", "text": "[A] * 1000000"}]},
+    {"op": "invoke", "target": "fls", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "fsc"}]},
+    {"op": "invoke", "target": "tdsev0", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "ts"}]},
+    {"op": "release", "target": "fsc"},
+    {"op": "release", "target": "fsa"},
+    {"op": "release", "target": "fsi"},
+    {"op": "release", "target": "fls"},
+    {"op": "release", "target": "ts"},
+
+    {"op": "invoke", "target": "dbev0", "member": "CreateTableDef", "kind": "method", "args": [{"type": "bstr", "text": "CTMix"}], "bind": "tm"},
+    {"op": "invoke", "target": "tm", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "flm"},
+    {"op": "invoke", "target": "tm", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "ID"}, {"type": "i4", "value": 4}], "bind": "fmi"},
+    {"op": "invoke", "target": "flm", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "fmi"}]},
+    {"op": "invoke", "target": "tm", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "A"}, {"type": "i4", "value": 4}], "bind": "fma"},
+    {"op": "invoke", "target": "flm", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "fma"}]},
+    {"op": "invoke", "target": "tm", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "B"}, {"type": "i4", "value": 10}, {"type": "i4", "value": 20}], "bind": "fmb"},
+    {"op": "invoke", "target": "flm", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "fmb"}]},
+    {"op": "invoke", "target": "tm", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "CTm"}, {"type": "i4", "value": 4}], "bind": "fmtm"},
+    {"op": "invoke", "target": "fmtm", "member": "Expression", "kind": "propertyPut", "args": [{"type": "bstr", "text": "[B] * 2"}]},
+    {"op": "invoke", "target": "flm", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "fmtm"}]},
+    {"op": "invoke", "target": "tm", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "CDiv"}, {"type": "i4", "value": 7}], "bind": "fmdiv"},
+    {"op": "invoke", "target": "fmdiv", "member": "Expression", "kind": "propertyPut", "args": [{"type": "bstr", "text": "[A] / [B]"}]},
+    {"op": "invoke", "target": "flm", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "fmdiv"}]},
+    {"op": "invoke", "target": "tdsev0", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "tm"}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "eevm"},
+    {"op": "forEachItem", "target": "eevm", "bind": "eem", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "eem", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "eem", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "eevm"},
+    {"op": "release", "target": "fmdiv"},
+    {"op": "release", "target": "fmtm"},
+    {"op": "release", "target": "fmb"},
+    {"op": "release", "target": "fma"},
+    {"op": "release", "target": "fmi"},
+    {"op": "release", "target": "flm"},
+    {"op": "release", "target": "tm"},
+    {"op": "release", "target": "tdsev0"},
+    {"op": "invoke", "target": "dbev0", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "dbev0"},
+    {"op": "observeFiles", "label": "after-eval-setup-close", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgev0", "file": "work:calc-eval.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgev0", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pgev0"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "calc-eval.accdb"},
+      {"type": "bool", "value": false},
+      {"type": "bool", "value": false}
+    ], "bind": "dbev"},
+
+    {"op": "invoke", "target": "dbev", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO CTSimp (ID, A) VALUES (1, 5)"}, {"type": "i4", "value": 128}]},
+    {"op": "observeFiles", "label": "after-simp-ok", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgev1", "file": "work:calc-eval.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgev1", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pgev1"},
+
+    {"op": "invoke", "target": "dbev", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO CTSimp (ID, A) VALUES (2, 3000000)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "eev1"},
+    {"op": "forEachItem", "target": "eev1", "bind": "ee1", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "ee1", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ee1", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "eev1"},
+    {"op": "observeFiles", "label": "after-simp-ovf-128", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgev2", "file": "work:calc-eval.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgev2", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pgev2"},
+
+    {"op": "invoke", "target": "dbev", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO CTSimp (ID, A) VALUES (3, 3000000)"}, {"type": "i4", "value": 0}]},
+    {"op": "invoke", "target": "dbev", "member": "RecordsAffected", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "eev2"},
+    {"op": "forEachItem", "target": "eev2", "bind": "ee2", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "ee2", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ee2", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "eev2"},
+    {"op": "observeFiles", "label": "after-simp-ovf-0", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgev3", "file": "work:calc-eval.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgev3", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pgev3"},
+
+    {"op": "invoke", "target": "dbev", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO CTMix (ID, A, B) VALUES (1, 6, '3')"}, {"type": "i4", "value": 128}]},
+    {"op": "observeFiles", "label": "after-mix-ok", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgev4", "file": "work:calc-eval.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgev4", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pgev4"},
+
+    {"op": "invoke", "target": "dbev", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO CTMix (ID, A, B) VALUES (2, 6, 'abc')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "eev3"},
+    {"op": "forEachItem", "target": "eev3", "bind": "ee3", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "ee3", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ee3", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "eev3"},
+    {"op": "observeFiles", "label": "after-mix-tm-128", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgev5", "file": "work:calc-eval.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgev5", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pgev5"},
+
+    {"op": "invoke", "target": "dbev", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO CTMix (ID, A, B) VALUES (3, 6, '0')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "eev4"},
+    {"op": "forEachItem", "target": "eev4", "bind": "ee4", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "ee4", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ee4", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "eev4"},
+    {"op": "observeFiles", "label": "after-mix-div0-128", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgev6", "file": "work:calc-eval.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgev6", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pgev6"},
+
+    {"op": "invoke", "target": "dbev", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO CTMix (ID, A, B) VALUES (4, 6, 'abc')"}, {"type": "i4", "value": 0}]},
+    {"op": "invoke", "target": "dbev", "member": "RecordsAffected", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "eev5"},
+    {"op": "forEachItem", "target": "eev5", "bind": "ee5", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "ee5", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ee5", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "eev5"},
+    {"op": "observeFiles", "label": "after-mix-tm-0", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgev7", "file": "work:calc-eval.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgev7", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pgev7"},
+
+    {"op": "invoke", "target": "dbev", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "dbev"},
+    {"op": "observeFiles", "label": "after-eval-close", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgev8", "file": "work:calc-eval.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgev8", "offset": 0, "count": 1048576, "keep": true},
+    {"op": "nativeClose", "handle": "pgev8"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "calc-eval.accdb"},
+      {"type": "bool", "value": false},
+      {"type": "bool", "value": true}
+    ], "bind": "dbevr"},
+    {"op": "invoke", "target": "dbevr", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, A, COvf FROM CTSimp ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "rss"},
+    {"op": "loopUntil", "target": "rss", "member": "EOF", "maxIterations": 8, "body": [
+      {"op": "invoke", "target": "rss", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "rssf"},
+      {"op": "forEachItem", "target": "rssf", "bind": "rssfi", "maxItems": 4, "body": [
+        {"op": "invoke", "target": "rssfi", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "rssf"},
+      {"op": "invoke", "target": "rss", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rss", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "rss"},
+    {"op": "invoke", "target": "dbevr", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, A, B, CTm, CDiv FROM CTMix ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "rsm"},
+    {"op": "loopUntil", "target": "rsm", "member": "EOF", "maxIterations": 8, "body": [
+      {"op": "invoke", "target": "rsm", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "rsmf"},
+      {"op": "forEachItem", "target": "rsmf", "bind": "rsmfi", "maxItems": 6, "body": [
+        {"op": "invoke", "target": "rsmfi", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "rsmf"},
+      {"op": "invoke", "target": "rsm", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsm", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "rsm"},
+    {"op": "invoke", "target": "dbevr", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "dbevr"},
+    {"op": "release", "target": "eng"}
+  ]
+}
