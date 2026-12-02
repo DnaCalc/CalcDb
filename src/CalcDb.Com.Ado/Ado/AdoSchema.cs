@@ -9,11 +9,15 @@ using CalcDb.Values.Scalar;
 namespace CalcDb.Com.Ado;
 
 /// <summary>
-/// <c>Connection.OpenSchema</c> rowset builders for <c>adSchemaTables(20)</c>, <c>adSchemaColumns(4)</c>,
+/// <c>Connection.OpenSchema</c> rowset builders for <c>adSchemaCheckConstraints(5)</c>,
+/// <c>adSchemaConstraintColumnUsage(6)</c>, <c>adSchemaKeyColumnUsage(8)</c>,
+/// <c>adSchemaReferentialConstraints(9)</c>, <c>adSchemaTableConstraints(10)</c>,
+/// <c>adSchemaTablesInfo(19)</c>, <c>adSchemaTables(20)</c>, <c>adSchemaColumns(4)</c>,
 /// <c>adSchemaIndexes(12)</c>, <c>adSchemaProcedures(16)</c>, <c>adSchemaProviderTypes(22)</c>,
 /// <c>adSchemaViews(23)</c>, <c>adSchemaForeignKeys(27)</c>, <c>adSchemaPrimaryKeys(28)</c>,
 /// <c>adSchemaDBInfoKeywords(30)</c>, and <c>adSchemaDBInfoLiterals(31)</c>
-/// (W-09; R-ADO-1 ADO-SCHEMA, R-OLEDB-1 OLE-BUFFER; evidence/r-q54-excl-ddl-ix-cmd/ado-openschema-accdb,
+/// (W-09; R-ADO-1 ADO-SCHEMA, R-OLEDB-1 OLE-BUFFER; evidence/r-q62-ready-gate/ado-async-and-open-schema-edges-accdb,
+/// evidence/r-q54-excl-ddl-ix-cmd/ado-openschema-accdb,
 /// evidence/r-q54-excl-ddl-ix-cmd/ado-openschema-mdb, evidence/r-str-ado-act/ado-schema,
 /// evidence/r-oledb-odbc/schema-tables, evidence/r-oledb-odbc/schema-columns,
 /// evidence/r-oledb-odbc/schema-keys-indexes, evidence/r-oledb-odbc/schema-procedures-views,
@@ -22,8 +26,14 @@ namespace CalcDb.Com.Ado;
 internal static class AdoSchema
 {
     public const int AdSchemaColumns = 4;
+    public const int AdSchemaCheckConstraints = 5;
+    public const int AdSchemaConstraintColumnUsage = 6;
+    public const int AdSchemaKeyColumnUsage = 8;
+    public const int AdSchemaReferentialConstraints = 9;
+    public const int AdSchemaTableConstraints = 10;
     public const int AdSchemaIndexes = 12;
     public const int AdSchemaProcedures = 16;
+    public const int AdSchemaTablesInfo = 19;
     public const int AdSchemaTables = 20;
     public const int AdSchemaProviderTypes = 22;
     public const int AdSchemaViews = 23;
@@ -44,18 +54,23 @@ internal static class AdoSchema
 
     /// <summary>
     /// Build a materialized <see cref="MemoryRowSource"/> for one of the implemented schema rowsets,
-    /// or return null with a named refusal for other ACE-supported schemas (5, 6, 8, 9, 10, 19)
-    /// or unrecorded catalog shapes inside the implemented schemas.
+    /// or return null with a named refusal for unrecorded catalog shapes inside the implemented schemas.
     /// </summary>
     public static MemoryRowSource? TryBuild(AdoOpenSession session, int schemaId, out Failure? refusal)
     {
         refusal = null;
         return schemaId switch
         {
-            AdSchemaTables => BuildTables(session, out refusal),
             AdSchemaColumns => BuildColumns(session, out refusal),
+            AdSchemaCheckConstraints => BuildCheckConstraints(session, out refusal),
+            AdSchemaConstraintColumnUsage => BuildConstraintColumnUsage(session, out refusal),
+            AdSchemaKeyColumnUsage => BuildKeyColumnUsage(session, out refusal),
+            AdSchemaReferentialConstraints => BuildReferentialConstraints(session, out refusal),
+            AdSchemaTableConstraints => BuildTableConstraints(session, out refusal),
             AdSchemaIndexes => BuildIndexes(session, out refusal),
             AdSchemaProcedures => BuildProcedures(session, out refusal),
+            AdSchemaTablesInfo => BuildTablesInfo(session, out refusal),
+            AdSchemaTables => BuildTables(session, out refusal),
             AdSchemaProviderTypes => BuildProviderTypes(),
             AdSchemaViews => BuildViews(session, out refusal),
             AdSchemaPrimaryKeys => BuildPrimaryKeys(session),
@@ -70,7 +85,7 @@ internal static class AdoSchema
     {
         refusal = Failure.NotModelled(
             "NotModelled.AdoOpenSchemaType",
-            $"Connection.OpenSchema({schemaId}) is not implemented in this slice (only 4, 12, 16, 20, 22, 23, 27, 28, 30, 31 are built)");
+            $"Connection.OpenSchema({schemaId}) is not implemented in this slice");
         return null;
     }
 
@@ -1246,5 +1261,458 @@ internal static class AdoSchema
             ]);
         }
         return MemoryRowSource.FromRows(DbInfoLiteralsColumns, rows);
+    }
+
+    // -------------------------------------------------------------------------
+    // 11. adSchemaCheckConstraints (5) — 5 columns (evidence/r-q62-ready-gate/ado-async-and-open-schema-edges-accdb #67..78)
+    // -------------------------------------------------------------------------
+
+    private static readonly AdoFieldDescriptor[] CheckConstraintsColumns =
+    [
+        ColWStr("CONSTRAINT_CATALOG"),
+        ColWStr("CONSTRAINT_SCHEMA"),
+        ColWStr("CONSTRAINT_NAME"),
+        ColWStr("CHECK_CLAUSE"),
+        ColWStr("DESCRIPTION"),
+    ];
+
+    private static bool TryReadAdmittedCheckConstraints(
+        AdoOpenSession session,
+        out IReadOnlyList<CheckConstraintCatalogEntry>? checks,
+        out Failure? refusal)
+    {
+        refusal = null;
+        checks = session.CheckConstraints(out string? checkFailure);
+        if (checks is null)
+        {
+            refusal = Failure.NotModelled(
+                "NotModelled.AdoOpenSchemaCheckConstraints",
+                checkFailure ?? "MSysObjects CHECK constraints could not be read");
+            return false;
+        }
+        foreach (CheckConstraintCatalogEntry check in checks)
+        {
+            if (check.NotAdmitted is not null)
+            {
+                refusal = Failure.NotModelled(
+                    "NotModelled.AdoOpenSchemaCheckConstraints",
+                    check.NotAdmitted);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static bool IsSupportedSchemaRelationship(Relationship rel, string schemaName, out Failure? refusal)
+    {
+        if ((rel.Attributes & (2 | 256 | 4096 | 0x2000)) != 0)
+        {
+            refusal = Failure.NotModelled(
+                "NotModelled.AdoOpenSchemaForeignKeyAttributes",
+                $"{schemaName} for relationship '{rel.Name}' with attributes 0x{rel.Attributes:X} is not recorded");
+            return false;
+        }
+        refusal = null;
+        return true;
+    }
+
+    private static MemoryRowSource? BuildCheckConstraints(AdoOpenSession session, out Failure? refusal)
+    {
+        if (!TryReadAdmittedCheckConstraints(session, out IReadOnlyList<CheckConstraintCatalogEntry>? checks, out refusal))
+        {
+            return null;
+        }
+        var sorted = new List<CheckConstraintCatalogEntry>(checks!);
+        sorted.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name));
+
+        var rows = new List<MemoryCell[]>(sorted.Count);
+        foreach (CheckConstraintCatalogEntry c in sorted)
+        {
+            rows.Add(
+            [
+                CellNull(),
+                CellNull(),
+                CellText(c.Name),
+                CellText(c.Expression),
+                CellNull(),
+            ]);
+        }
+        return MemoryRowSource.FromRows(CheckConstraintsColumns, rows);
+    }
+
+    private readonly record struct ConstraintColumnUsageItem(
+        string TableName,
+        string ColumnName,
+        string ConstraintName,
+        int Ordinal);
+
+    private static IEnumerable<(string TableName, string ConstraintName, string ConstraintType, TableDefinition Def, PhysicalIndex Phys)>
+        EnumerateTableConstraintIndexes(AdoOpenSession session)
+    {
+        IndexDescriptorRules ixRules = session.Format.IndexDescriptor;
+        foreach (CatalogEntry entry in GetUserTables(session))
+        {
+            if (session.Definition(entry, out _) is not { } def)
+            {
+                continue;
+            }
+            var physByNum = def.PhysicalIndexes.ToDictionary(static p => p.Number);
+            foreach (LogicalIndex logical in def.LogicalIndexes)
+            {
+                if (logical.Name.StartsWith('.'))
+                {
+                    continue;
+                }
+                if (!physByNum.TryGetValue(logical.PhysicalNumber, out PhysicalIndex? phys))
+                {
+                    continue;
+                }
+                if (logical.IndexType == ixRules.PrimaryKeyType)
+                {
+                    yield return (entry.Name, logical.Name, "PRIMARY KEY", def, phys);
+                }
+                else if (phys.Unique(ixRules))
+                {
+                    yield return (entry.Name, logical.Name, "UNIQUE", def, phys);
+                }
+            }
+        }
+    }
+
+    private static bool TryCollectConstraintColumnUsages(
+        AdoOpenSession session,
+        string schemaName,
+        out List<ConstraintColumnUsageItem> items,
+        out Failure? refusal)
+    {
+        refusal = null;
+        items = [];
+
+        foreach ((string tableName, string constraintName, _, TableDefinition def, PhysicalIndex phys) in EnumerateTableConstraintIndexes(session))
+        {
+            var colByPhys = def.Columns.ToDictionary(static c => c.PhysicalNumber);
+            for (int k = 0; k < phys.Columns.Count; k++)
+            {
+                string colName = colByPhys.TryGetValue(phys.Columns[k].PhysicalNumber, out ColumnDescriptor? cd) ? cd.Name : "";
+                items.Add(new ConstraintColumnUsageItem(tableName, colName, constraintName, k + 1));
+            }
+        }
+
+        if (session.Relationships(out _) is { } rels)
+        {
+            foreach (Relationship rel in rels)
+            {
+                if (!IsSupportedSchemaRelationship(rel, schemaName, out refusal))
+                {
+                    return false;
+                }
+                for (int k = 0; k < rel.Columns.Count; k++)
+                {
+                    items.Add(new ConstraintColumnUsageItem(rel.ForeignTable, rel.Columns[k].Foreign, rel.Name, k + 1));
+                }
+            }
+        }
+
+        return true;
+    }
+
+    // -------------------------------------------------------------------------
+    // 12. adSchemaConstraintColumnUsage (6) — 9 columns (evidence/r-q62-ready-gate/ado-async-and-open-schema-edges-accdb #79..87)
+    // -------------------------------------------------------------------------
+
+    private static readonly AdoFieldDescriptor[] ConstraintColumnUsageColumns =
+    [
+        ColWStr("TABLE_CATALOG"),
+        ColWStr("TABLE_SCHEMA"),
+        ColWStr("TABLE_NAME"),
+        ColWStr("COLUMN_NAME"),
+        ColGuid("COLUMN_GUID"),
+        ColUInt("COLUMN_PROPID"),
+        ColWStr("CONSTRAINT_CATALOG"),
+        ColWStr("CONSTRAINT_SCHEMA"),
+        ColWStr("CONSTRAINT_NAME"),
+    ];
+
+    private static MemoryRowSource? BuildConstraintColumnUsage(AdoOpenSession session, out Failure? refusal)
+    {
+        if (!TryCollectConstraintColumnUsages(session, "adSchemaConstraintColumnUsage", out List<ConstraintColumnUsageItem> items, out refusal))
+        {
+            return null;
+        }
+        items.Sort((a, b) =>
+        {
+            int cmp = StringComparer.OrdinalIgnoreCase.Compare(a.TableName, b.TableName);
+            if (cmp != 0) return cmp;
+            cmp = StringComparer.OrdinalIgnoreCase.Compare(a.ColumnName, b.ColumnName);
+            if (cmp != 0) return cmp;
+            cmp = StringComparer.OrdinalIgnoreCase.Compare(a.ConstraintName, b.ConstraintName);
+            return cmp != 0 ? cmp : a.Ordinal.CompareTo(b.Ordinal);
+        });
+
+        var rows = new List<MemoryCell[]>(items.Count);
+        foreach (ConstraintColumnUsageItem item in items)
+        {
+            rows.Add(
+            [
+                CellNull(),
+                CellNull(),
+                CellText(item.TableName),
+                CellText(item.ColumnName),
+                CellNull(),
+                CellNull(),
+                CellNull(),
+                CellNull(),
+                CellText(item.ConstraintName),
+            ]);
+        }
+        return MemoryRowSource.FromRows(ConstraintColumnUsageColumns, rows);
+    }
+
+    // -------------------------------------------------------------------------
+    // 13. adSchemaKeyColumnUsage (8) — 10 columns (evidence/r-q62-ready-gate/ado-async-and-open-schema-edges-accdb #88..96)
+    // -------------------------------------------------------------------------
+
+    private static readonly AdoFieldDescriptor[] KeyColumnUsageColumns =
+    [
+        ColWStr("CONSTRAINT_CATALOG"),
+        ColWStr("CONSTRAINT_SCHEMA"),
+        ColWStr("CONSTRAINT_NAME"),
+        ColWStr("TABLE_CATALOG"),
+        ColWStr("TABLE_SCHEMA"),
+        ColWStr("TABLE_NAME"),
+        ColWStr("COLUMN_NAME"),
+        ColGuid("COLUMN_GUID"),
+        ColUInt("COLUMN_PROPID"),
+        ColUInt("ORDINAL_POSITION"),
+    ];
+
+    private static MemoryRowSource? BuildKeyColumnUsage(AdoOpenSession session, out Failure? refusal)
+    {
+        if (!TryCollectConstraintColumnUsages(session, "adSchemaKeyColumnUsage", out List<ConstraintColumnUsageItem> items, out refusal))
+        {
+            return null;
+        }
+        items.Sort((a, b) =>
+        {
+            int cmp = StringComparer.OrdinalIgnoreCase.Compare(a.ConstraintName, b.ConstraintName);
+            if (cmp != 0) return cmp;
+            cmp = StringComparer.OrdinalIgnoreCase.Compare(a.TableName, b.TableName);
+            if (cmp != 0) return cmp;
+            cmp = StringComparer.OrdinalIgnoreCase.Compare(a.ColumnName, b.ColumnName);
+            return cmp != 0 ? cmp : a.Ordinal.CompareTo(b.Ordinal);
+        });
+
+        var rows = new List<MemoryCell[]>(items.Count);
+        foreach (ConstraintColumnUsageItem item in items)
+        {
+            rows.Add(
+            [
+                CellNull(),
+                CellNull(),
+                CellText(item.ConstraintName),
+                CellNull(),
+                CellNull(),
+                CellText(item.TableName),
+                CellText(item.ColumnName),
+                CellNull(),
+                CellNull(),
+                CellDouble(item.Ordinal),
+            ]);
+        }
+        return MemoryRowSource.FromRows(KeyColumnUsageColumns, rows);
+    }
+
+    // -------------------------------------------------------------------------
+    // 14. adSchemaReferentialConstraints (9) — 10 columns (evidence/r-q62-ready-gate/ado-async-and-open-schema-edges-accdb #97..105)
+    // -------------------------------------------------------------------------
+
+    private static readonly AdoFieldDescriptor[] ReferentialConstraintsColumns =
+    [
+        ColWStr("CONSTRAINT_CATALOG"),
+        ColWStr("CONSTRAINT_SCHEMA"),
+        ColWStr("CONSTRAINT_NAME"),
+        ColWStr("UNIQUE_CONSTRAINT_CATALOG"),
+        ColWStr("UNIQUE_CONSTRAINT_SCHEMA"),
+        ColWStr("UNIQUE_CONSTRAINT_NAME"),
+        ColWStr("MATCH_OPTION"),
+        ColWStr("UPDATE_RULE"),
+        ColWStr("DELETE_RULE"),
+        ColWStr("DESCRIPTION"),
+    ];
+
+    private static MemoryRowSource? BuildReferentialConstraints(AdoOpenSession session, out Failure? refusal)
+    {
+        refusal = null;
+        var items = new List<(string Name, MemoryCell[] Row)>();
+        if (session.Relationships(out _) is { } rels)
+        {
+            foreach (Relationship rel in rels)
+            {
+                if (!IsSupportedSchemaRelationship(rel, "adSchemaReferentialConstraints", out refusal))
+                {
+                    return null;
+                }
+                items.Add((rel.Name,
+                [
+                    CellNull(),
+                    CellNull(),
+                    CellText(rel.Name),
+                    CellNull(),
+                    CellNull(),
+                    CellText(rel.Name),
+                    CellText("FULL"),
+                    CellText("NO ACTION"),
+                    CellText("NO ACTION"),
+                    CellNull(),
+                ]));
+            }
+        }
+        items.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name));
+        var rows = new List<MemoryCell[]>(items.Count);
+        foreach (var item in items)
+        {
+            rows.Add(item.Row);
+        }
+        return MemoryRowSource.FromRows(ReferentialConstraintsColumns, rows);
+    }
+
+    // -------------------------------------------------------------------------
+    // 15. adSchemaTableConstraints (10) — 10 columns (evidence/r-q62-ready-gate/ado-async-and-open-schema-edges-accdb #106..114)
+    // -------------------------------------------------------------------------
+
+    private static readonly AdoFieldDescriptor[] TableConstraintsColumns =
+    [
+        ColWStr("CONSTRAINT_CATALOG"),
+        ColWStr("CONSTRAINT_SCHEMA"),
+        ColWStr("CONSTRAINT_NAME"),
+        ColWStr("TABLE_CATALOG"),
+        ColWStr("TABLE_SCHEMA"),
+        ColWStr("TABLE_NAME"),
+        ColWStr("CONSTRAINT_TYPE"),
+        ColBool("IS_DEFERRABLE"),
+        ColBool("INITIALLY_DEFERRED"),
+        ColWStr("DESCRIPTION"),
+    ];
+
+    private static MemoryRowSource? BuildTableConstraints(AdoOpenSession session, out Failure? refusal)
+    {
+        if (!TryReadAdmittedCheckConstraints(session, out IReadOnlyList<CheckConstraintCatalogEntry>? checks, out refusal))
+        {
+            return null;
+        }
+        var items = new List<(string ConstraintName, string TableName, string ConstraintType)>();
+        foreach (CheckConstraintCatalogEntry check in checks!)
+        {
+            // ACE emits literal trailing NUL on CHECK rows (b4f49df021.a1 call 112[0]: "CHECK\u0000").
+            items.Add((check.Name, check.TableName, "CHECK\0"));
+        }
+
+        if (session.Relationships(out _) is { } rels)
+        {
+            foreach (Relationship rel in rels)
+            {
+                if (!IsSupportedSchemaRelationship(rel, "adSchemaTableConstraints", out refusal))
+                {
+                    return null;
+                }
+                items.Add((rel.Name, rel.ForeignTable, "FOREIGN KEY"));
+            }
+        }
+
+        foreach ((string tableName, string constraintName, string constraintType, _, _) in EnumerateTableConstraintIndexes(session))
+        {
+            items.Add((constraintName, tableName, constraintType));
+        }
+
+        items.Sort((a, b) =>
+        {
+            int cmp = StringComparer.OrdinalIgnoreCase.Compare(a.ConstraintName, b.ConstraintName);
+            if (cmp != 0) return cmp;
+            cmp = StringComparer.OrdinalIgnoreCase.Compare(a.TableName, b.TableName);
+            return cmp != 0 ? cmp : StringComparer.OrdinalIgnoreCase.Compare(a.ConstraintType, b.ConstraintType);
+        });
+
+        var rows = new List<MemoryCell[]>(items.Count);
+        foreach (var item in items)
+        {
+            rows.Add(
+            [
+                CellNull(),
+                CellNull(),
+                CellText(item.ConstraintName),
+                CellNull(),
+                CellNull(),
+                CellText(item.TableName),
+                CellText(item.ConstraintType),
+                CellBool(false),
+                CellBool(false),
+                CellNull(),
+            ]);
+        }
+        return MemoryRowSource.FromRows(TableConstraintsColumns, rows);
+    }
+
+    // -------------------------------------------------------------------------
+    // 16. adSchemaTablesInfo (19) — 4 columns (evidence/r-q62-ready-gate/ado-async-and-open-schema-edges-accdb #115..123)
+    // -------------------------------------------------------------------------
+
+    private static readonly AdoFieldDescriptor[] TablesInfoColumns =
+    [
+        ColWStr("TABLE_CATALOG"),
+        ColWStr("TABLE_SCHEMA"),
+        ColWStr("TABLE_NAME"),
+        ColUBig("CARDINALITY"),
+    ];
+
+    private static MemoryRowSource? BuildTablesInfo(AdoOpenSession session, out Failure? refusal)
+    {
+        refusal = null;
+        var entries = new List<(string Name, uint RowCount)>();
+        if (session.Catalog.TablesContainer is int container)
+        {
+            foreach (CatalogEntry entry in session.Catalog.Entries)
+            {
+                if (entry.ParentId != container)
+                {
+                    continue;
+                }
+                if (entry.Type == session.Format.Catalog.LocalTableType)
+                {
+                    if ((entry.Flags & 0x00030000) == 0x00030000)
+                    {
+                        continue;
+                    }
+                    if (session.Definition(entry, out string? defErr) is not { } def)
+                    {
+                        refusal = Failure.NotModelled(
+                            "NotModelled.AdoOpenSchemaTablesInfo",
+                            defErr ?? $"adSchemaTablesInfo could not read definition for '{entry.Name}'");
+                        return null;
+                    }
+                    entries.Add((entry.Name, def.RowCount));
+                }
+                else if (entry.Type is 4 or 6)
+                {
+                    refusal = Failure.NotModelled(
+                        "NotModelled.AdoOpenSchemaLinkedTablesInfo",
+                        $"adSchemaTablesInfo for linked table '{entry.Name}' (Type={entry.Type}) is not recorded");
+                    return null;
+                }
+            }
+        }
+
+        entries.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name));
+        var rows = new List<MemoryCell[]>(entries.Count);
+        foreach ((string name, uint rowCount) in entries)
+        {
+            rows.Add(
+            [
+                CellNull(),
+                CellNull(),
+                CellText(name),
+                CellDecimalUInt(rowCount),
+            ]);
+        }
+        return MemoryRowSource.FromRows(TablesInfoColumns, rows);
     }
 }

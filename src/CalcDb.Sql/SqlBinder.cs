@@ -3298,6 +3298,12 @@ public sealed class BoundSelect : IDisposable
                         column.SourceTable = "";
                         column.SourceField = "";
                     }
+                    else
+                    {
+                        // r-cat-1/querydefs (7[13].10[0].3 QNested): non-union derived/saved-query columns propagate inner SourceTable/SourceField like Star.
+                        column.SourceTable = innerCol.SourceTable;
+                        column.SourceField = innerCol.SourceField;
+                    }
                 }
                 else
                 {

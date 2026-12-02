@@ -99,6 +99,9 @@ internal sealed unsafe class DatabaseObject : DaoObject
     /// <summary>Monotonically increases whenever tables or saved queries change on this handle so held QueryDefs re-plan against the new schema (r-cat-1/nested-querydef).</summary>
     internal int SqlSchemaGeneration { get; private set; }
 
+    /// <summary>Monotonically increases on external/peer catalog reloads so <c>QueryDefs.Refresh()</c> rebinds stale held QueryDef wrappers while keeping them stale across <c>Idle(8)</c> alone.</summary>
+    internal int ExternalCatalogEpoch { get; private set; }
+
     /// <summary>
     /// Last AutoNumber value generated on this Database handle (<c>SELECT @@IDENTITY</c>; initially 0; updated by
     /// <c>INSERT</c> / <c>AddNew</c>+<c>Update</c> and <c>options: 0</c> Check-consumed AutoNumber inserts, preserved
@@ -950,6 +953,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
     {
         if (_session.RefreshExternallyModifiedPages(filterPages: null))
         {
+            ExternalCatalogEpoch++;
             CatalogSnapshot before = _session.Catalog;
             _session.ReloadCatalogFromCache(IsTableHeld, () => OnSharedCatalogReloaded(before));
             _sql?.Forget();
@@ -992,20 +996,21 @@ internal sealed unsafe class DatabaseObject : DaoObject
     /// For shared ACCDB <c>TableDef.Fields.Append</c> followed by a SELECT snapshot <c>OpenRecordset</c>
     /// (<c>r-dao-1b/coll-append-field-existing-rows</c> call 24), flush the deferred TableDef write cleanly.
     /// </summary>
-    internal CallResult? PendingDeferredTableDefRefusal(string name, string operation, bool allowFieldAppendFlush = false)
+    internal CallResult? PendingDeferredTableDefRefusal(string name, string operation, bool allowFieldAppendFlush = false, bool allowTableAppendOpenFlush = false)
     {
         if (_workspace.Transactions.TryPeekDeferredCatalogCommit(Cache, out DeferredCatalogCommit? pending)
             && pending is { Kind: DeferredCatalogCommitKind.TableDefAppend, PendingTableDefPage: not null })
         {
-            if (allowFieldAppendFlush
-                && !Exclusive
-                && Profile.IsAce
-                && _session.LastDeferredFieldAppendPage == pending.PendingTableDefPage)
+            if ((allowFieldAppendFlush
+                    && !Exclusive
+                    && Profile.IsAce
+                    && _session.LastDeferredFieldAppendPage == pending.PendingTableDefPage)
+                || (allowTableAppendOpenFlush && Profile.IsAce))
             {
                 _session.LastDeferredFieldAppendPage = null;
                 ClearSameWorkspacePendingDeferredCatalogCaches();
-                _workspace.Transactions.FlushDeferredCatalogCommitIfAny(Cache);
-                return null;
+                (MutationOpen open, string? detail) = _workspace.Transactions.FlushDeferredCatalogCommitIfAny(Cache);
+                return open != MutationOpen.None ? EditPublication.Open(open, detail) : null;
             }
             return CallResult.Fail(Failure.NotModelled(
                 name,
@@ -1052,7 +1057,11 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             return Fail(3420, DaoErrors.ObjectInvalid);
         }
-        if (PendingDeferredTableDefRefusal("NotModelled.OpenRecordsetWithPendingDeferredTableDef", "OpenRecordset", allowFieldAppendFlush: args.Length > 1 && Args.Int32(args[1], omitted: null) == 4 && Args.Text(args[0]) is { } openSql && openSql.TrimStart().StartsWith("SELECT", StringComparison.OrdinalIgnoreCase)) is { } deferredRefusal)
+        if (PendingDeferredTableDefRefusal(
+                "NotModelled.OpenRecordsetWithPendingDeferredTableDef",
+                "OpenRecordset",
+                allowFieldAppendFlush: args.Length > 1 && Args.Int32(args[1], omitted: null) == 4 && Args.Text(args[0]) is { } openSql && openSql.TrimStart().StartsWith("SELECT", StringComparison.OrdinalIgnoreCase),
+                allowTableAppendOpenFlush: args.Length > 1 && Args.Int32(args[1], omitted: null) == 1 && !string.IsNullOrWhiteSpace(Args.Text(args[0])) && !Args.Text(args[0])!.TrimStart().StartsWith("SELECT", StringComparison.OrdinalIgnoreCase)) is { } deferredRefusal)
         {
             return deferredRefusal;
         }
@@ -3105,6 +3114,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
     /// </summary>
     private void OnPeerCatalogReloaded(IReadOnlySet<int> dropped)
     {
+        ExternalCatalogEpoch++;
         _pendingDeferredCatalog = null;
         _queries = null;
         _queriesFailure = null;
@@ -3253,6 +3263,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 Deleter = static (c, arg) => c.Database.DeleteQueryDef(c, arg),
                 Membership = QueryDefsMembership,
                 PreserveHeldByName = true,
+                Refreshed = static (c, held) => c.Database.QueryDefsRefreshed(held),
                 ClosedSource = "DAO.Database",
                 ObjectIndexFailure = (3421, DaoErrors.ConversionError), // r-q-cursor-dao/errorder-dispatch-ordinal-by-collection call 18
             };
@@ -3274,6 +3285,31 @@ internal sealed unsafe class DatabaseObject : DaoObject
             }
         }
         return _queryDefs;
+    }
+
+    private void QueryDefsRefreshed(IReadOnlyList<(string Name, DaoObject Wrapper)> held)
+    {
+        if (Queries is not { } catalog)
+        {
+            return;
+        }
+        foreach ((_, DaoObject wrapper) in held)
+        {
+            if (wrapper is QueryDefObject qd
+                && qd.Mode == QueryDefMode.Saved
+                && qd.CatalogEpoch != ExternalCatalogEpoch
+                && catalog.Queries.FirstOrDefault(q => NamesEqual(q.Name, qd.SavedName)) is { } current)
+            {
+                if (qd.ObjectId is int oldId)
+                {
+                    _sessionSavedSqlOverrides.Remove(oldId);
+                    _sessionQueryTypeOverrides.Remove(oldId);
+                }
+                _sessionSavedSqlOverrides.Remove(current.Entry.Id);
+                _sessionQueryTypeOverrides.Remove(current.Entry.Id);
+                qd.RebindAfterRefresh(current, ExternalCatalogEpoch);
+            }
+        }
     }
 
     internal void ForgetPendingQueryDef(int objectId, QueryDefObject qd)

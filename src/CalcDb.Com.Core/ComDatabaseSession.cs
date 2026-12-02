@@ -44,6 +44,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
     private ExpressionRuleBinder? _ruleBinder;
     private CalcDb.Expressions.DatabaseCollation? _collation;
     private bool _collationMade;
+    private DateTime _lastObservedDiskWriteUtc;
 
     public ComDatabaseSession(
         SessionFile file,
@@ -70,6 +71,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
         Exclusive = exclusive;
         _ownerLabel = ownerLabel;
         _onEditContextCreated = onEditContextCreated;
+        _lastObservedDiskWriteUtc = file.LastLocalWriteUtc;
     }
 
     /// <summary>Page number of the pending deferred TableDef commit created by <c>TableDef.Fields.Append</c>, if any (shared across pooled handles; r-dao-1b/coll-append-field-existing-rows).</summary>
@@ -236,19 +238,72 @@ public sealed class ComDatabaseSession : IPublicationTarget
 
     /// <summary>
     /// Refresh clean cached pages written to disk by other in-process sessions (targeted pages when
-    /// <paramref name="filterPages"/> is given, or all externally modified pages when null).
+    /// <paramref name="filterPages"/> is given, or all externally modified pages when null, including uncoordinated
+    /// OS-level writes when <see cref="DBEngine.Idle(8)"/> / <c>dbRefreshCache</c> runs;
+    /// <c>r-q62-ready-gate/cross-session-refresh-cache-idle8-accdb</c>).
     /// </summary>
     public bool RefreshExternallyModifiedPages(IReadOnlyCollection<ulong>? filterPages = null)
     {
-        if (_fileCoordinator is not { } coordinator)
+        ulong[] modified = [];
+        ulong diskExtent = _extentPages;
+        if (_fileCoordinator is { } coordinator)
         {
-            return false;
+            modified = coordinator.TakeExternallyModifiedPages(this, filterPages, out ulong coordExtent);
+            if (coordExtent > diskExtent)
+            {
+                diskExtent = coordExtent;
+            }
         }
-        ulong[] modified = coordinator.TakeExternallyModifiedPages(this, filterPages, out ulong diskExtent);
+
+        bool externalOsWrite = false;
+        if (filterPages is null && _file is { } file && !Exclusive)
+        {
+            ulong fileExtentPages = file.GetExtent() / (ulong)Format.PageSize;
+            if (fileExtentPages > diskExtent)
+            {
+                diskExtent = fileExtentPages;
+                externalOsWrite = true;
+            }
+
+            DateTime diskWriteUtc = default;
+            try
+            {
+                if (file.FullPath.Length > 0)
+                {
+                    diskWriteUtc = File.GetLastWriteTimeUtc(file.FullPath);
+                }
+            }
+            catch (IOException)
+            {
+            }
+
+            DateTime knownLocal = file.LastLocalWriteUtc;
+            if (diskWriteUtc > knownLocal && diskWriteUtc > _lastObservedDiskWriteUtc)
+            {
+                _lastObservedDiskWriteUtc = diskWriteUtc;
+                externalOsWrite = true;
+            }
+            else if (knownLocal > _lastObservedDiskWriteUtc)
+            {
+                _lastObservedDiskWriteUtc = knownLocal;
+            }
+
+            if (!externalOsWrite && !ContainsPage(modified, 0UL) && DiskPage0Differs(file))
+            {
+                externalOsWrite = true;
+            }
+        }
+
         if (diskExtent > _extentPages)
         {
             _extentPages = diskExtent;
             Cache.NoteExtent(diskExtent);
+        }
+
+        if (externalOsWrite)
+        {
+            Cache.RefreshFromFile(pages: null);
+            return true;
         }
         if (modified.Length == 0)
         {
@@ -256,6 +311,30 @@ public sealed class ComDatabaseSession : IPublicationTarget
         }
         Cache.RefreshFromFile(modified);
         return true;
+    }
+
+    private static bool ContainsPage(ulong[] pages, ulong target)
+    {
+        for (int i = 0; i < pages.Length; i++)
+        {
+            if (pages[i] == target)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private bool DiskPage0Differs(SessionFile file)
+    {
+        byte[] diskPage0 = new byte[Format.PageSize];
+        TransferReceipt receipt = file.ReadAt(0, diskPage0);
+        if (receipt.Status != TransferStatus.Complete || receipt.ProvenPrefixBytes < (ulong)Format.PageSize)
+        {
+            return false;
+        }
+        using PagePin? cached0 = Cache.Pin(0).Pin;
+        return cached0 is not null && !cached0.Bytes.SequenceEqual(diskPage0);
     }
 
     /// <summary>

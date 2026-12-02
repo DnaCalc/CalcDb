@@ -160,20 +160,102 @@ public sealed class IndexedLikeAndDerivedSortTests(ITestOutputHelper output)
         Assert.Equal([8, 6, 5, 1, 2, 3, 7, 4], ReadIds(db, "SELECT ID FROM F ORDER BY D", ResultKind.Dynaset, derived: true));
         Assert.Equal([1, 2, 3, 5, 4, 6, 7, 8], ReadIds(db, "SELECT ID FROM F ORDER BY N ASC, N DESC", ResultKind.Dynaset, derived: true));
 
-        // Unrecorded forward-only ascending and mixed-direction ties stay refused by name (NotModelled.RowOrder).
-        AssertRowOrderRefused(db, "SELECT ID FROM F ORDER BY N", ResultKind.ForwardOnly);
+        // evidence/r-q62-ready-gate/roworder-snapshot-ties-and-top-accdb (3366f553c4.a1):
+        // ForwardOnly <= 15 rows (ASC & DESC) reverses ties in storage order (-1); mixed directions stay refused.
+        Assert.Equal([1, 2, 3, 5, 4, 6, 7, 8], ReadIds(db, "SELECT ID FROM F ORDER BY N", ResultKind.ForwardOnly));
         AssertRowOrderRefused(db, "SELECT ID FROM F ORDER BY N ASC, N DESC", ResultKind.ForwardOnly);
 
-        // > 9 rows on Snapshot, ForwardOnly DESC, and derived Dynaset stay refused by name (NotModelled.RowOrder).
+        // <= 15 rows on Snapshot and ForwardOnly reverse ties (-1); derived Dynaset > 9 rows stays refused by name (NotModelled.RowOrder).
         using var big = new WritableSqlFixture(EmptyAccdbSha);
         Assert.True(ActionExecutor.Execute("CREATE TABLE Big (ID LONG CONSTRAINT PK_B PRIMARY KEY, N LONG)", big).Succeeded);
         for (int i = 1; i <= 10; i++)
         {
             Assert.True(ActionExecutor.Execute($"INSERT INTO Big (ID, N) VALUES ({i}, 1)", big).Succeeded);
         }
-        AssertRowOrderRefused(big, "SELECT ID FROM Big ORDER BY N DESC", ResultKind.Snapshot);
-        AssertRowOrderRefused(big, "SELECT ID FROM Big ORDER BY N DESC", ResultKind.ForwardOnly);
+        Assert.Equal([10, 9, 8, 7, 6, 5, 4, 3, 2, 1], ReadIds(big, "SELECT ID FROM Big ORDER BY N DESC", ResultKind.Snapshot));
+        Assert.Equal([10, 9, 8, 7, 6, 5, 4, 3, 2, 1], ReadIds(big, "SELECT ID FROM Big ORDER BY N DESC", ResultKind.ForwardOnly));
         AssertRowOrderRefused(big, "SELECT ID FROM Big ORDER BY N", ResultKind.Dynaset, derived: true);
+    }
+
+    [Fact]
+    public void R_q62_roworder_threshold_16_all_equal_quicksort_unindexed_dynaset_and_top_with_ties_match_ace16()
+    {
+        // evidence/r-q62-ready-gate/roworder-snapshot-ties-and-top-accdb (3366f553c4.a1):
+        using var db = new WritableSqlFixture(EmptyAccdbSha);
+        Assert.True(ActionExecutor.Execute("CREATE TABLE T12S (ID LONG CONSTRAINT PK_T12S PRIMARY KEY, K TEXT(10))", db).Succeeded);
+        int[] scrambled = [7, 2, 11, 4, 9, 1, 12, 5, 8, 3, 10, 6];
+        foreach (int id in scrambled)
+        {
+            Assert.True(ActionExecutor.Execute($"INSERT INTO T12S VALUES ({id}, 'a')", db).Succeeded);
+        }
+        Assert.True(ActionExecutor.Execute("CREATE INDEX IX_K12S ON T12S (K)", db).Succeeded);
+        Assert.Equal(scrambled, ReadIds(db, "SELECT ID FROM T12S ORDER BY K", ResultKind.Dynaset));
+        Assert.Equal([6, 10, 3, 8, 5, 12, 1, 9, 4, 11, 2, 7], ReadIds(db, "SELECT ID FROM T12S ORDER BY K", ResultKind.Snapshot));
+
+        Assert.True(ActionExecutor.Execute("CREATE TABLE T15 (ID LONG CONSTRAINT PK_T15 PRIMARY KEY, K TEXT(10))", db).Succeeded);
+        Assert.True(ActionExecutor.Execute("CREATE TABLE T16 (ID LONG CONSTRAINT PK_T16 PRIMARY KEY, K TEXT(10))", db).Succeeded);
+        Assert.True(ActionExecutor.Execute("CREATE TABLE T16U (ID LONG CONSTRAINT PK_T16U PRIMARY KEY, K TEXT(10))", db).Succeeded);
+        Assert.True(ActionExecutor.Execute("CREATE TABLE T20 (ID LONG CONSTRAINT PK_T20 PRIMARY KEY, K TEXT(10))", db).Succeeded);
+        Assert.True(ActionExecutor.Execute("CREATE TABLE T50 (ID LONG CONSTRAINT PK_T50 PRIMARY KEY, K TEXT(10))", db).Succeeded);
+        for (int i = 1; i <= 50; i++)
+        {
+            if (i <= 15) Assert.True(ActionExecutor.Execute($"INSERT INTO T15 VALUES ({i}, 'a')", db).Succeeded);
+            if (i <= 16) Assert.True(ActionExecutor.Execute($"INSERT INTO T16 VALUES ({i}, 'a')", db).Succeeded);
+            if (i <= 16) Assert.True(ActionExecutor.Execute($"INSERT INTO T16U VALUES ({i}, 'a')", db).Succeeded);
+            if (i <= 20) Assert.True(ActionExecutor.Execute($"INSERT INTO T20 VALUES ({i}, 'a')", db).Succeeded);
+            Assert.True(ActionExecutor.Execute($"INSERT INTO T50 VALUES ({i}, 'a')", db).Succeeded);
+        }
+        Assert.True(ActionExecutor.Execute("CREATE INDEX IX_K15 ON T15 (K)", db).Succeeded);
+        Assert.True(ActionExecutor.Execute("CREATE INDEX IX_K16 ON T16 (K)", db).Succeeded);
+        Assert.True(ActionExecutor.Execute("CREATE INDEX IX_K20 ON T20 (K)", db).Succeeded);
+        Assert.True(ActionExecutor.Execute("CREATE INDEX IX_K50 ON T50 (K)", db).Succeeded);
+
+        // N = 15 reverses in Snapshot & ForwardOnly.
+        Assert.Equal(Enumerable.Range(1, 15).Reverse().ToArray(), ReadIds(db, "SELECT ID FROM T15 ORDER BY K", ResultKind.Snapshot));
+        Assert.Equal(Enumerable.Range(1, 15).Reverse().ToArray(), ReadIds(db, "SELECT ID FROM T15 ORDER BY K DESC", ResultKind.ForwardOnly));
+
+        // N = 16, 20, 50 deterministic ACE 16 quicksort tie permutation across Snapshot, ForwardOnly, Unindexed Dynaset, and TOP WITH TIES.
+        int[] expected16 = [9, 2, 3, 4, 5, 6, 1, 8, 16, 10, 11, 12, 13, 14, 15, 7];
+        Assert.Equal(expected16, ReadIds(db, "SELECT ID FROM T16 ORDER BY K", ResultKind.Snapshot));
+        Assert.Equal(expected16, ReadIds(db, "SELECT ID FROM T16 ORDER BY K DESC", ResultKind.Snapshot));
+        Assert.Equal(expected16, ReadIds(db, "SELECT ID FROM T16 ORDER BY K", ResultKind.ForwardOnly));
+        Assert.Equal(expected16, ReadIds(db, "SELECT ID FROM T16 ORDER BY K DESC", ResultKind.ForwardOnly));
+        Assert.Equal(expected16, ReadIds(db, "SELECT ID FROM T16U ORDER BY K", ResultKind.Dynaset));
+        Assert.Equal(expected16, ReadIds(db, "SELECT TOP 5 ID, K FROM T16 ORDER BY K", ResultKind.Snapshot));
+        Assert.Equal(Enumerable.Range(1, 16).ToArray(), ReadIds(db, "SELECT ID FROM T16 ORDER BY K", ResultKind.Dynaset));
+
+        int[] expected20 = [11, 2, 3, 4, 5, 6, 7, 8, 1, 10, 20, 12, 13, 14, 15, 16, 17, 18, 19, 9];
+        Assert.Equal(expected20, ReadIds(db, "SELECT ID FROM T20 ORDER BY K", ResultKind.Snapshot));
+        Assert.Equal(expected20, ReadIds(db, "SELECT ID FROM T20 ORDER BY K", ResultKind.ForwardOnly));
+
+        int[] expected50 =
+        [
+            12, 1, 23, 22, 21, 20, 19, 18, 17, 16, 15, 25, 13, 26, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 14,
+            37, 49, 48, 47, 46, 45, 44, 43, 42, 41, 40, 24, 38, 50, 36, 35, 34, 33, 32, 31, 30, 29, 28, 27, 39,
+        ];
+        Assert.Equal(expected50, ReadIds(db, "SELECT ID FROM T50 ORDER BY K", ResultKind.Snapshot));
+        Assert.Equal(expected50, ReadIds(db, "SELECT ID FROM T50 ORDER BY K DESC", ResultKind.Snapshot));
+        Assert.Equal(expected50, ReadIds(db, "SELECT ID FROM T50 ORDER BY K", ResultKind.ForwardOnly));
+
+        // TTop (1='a', 2..8='b', 9..10='c', 11='d', 12='e'): TOP 5 uses Snapshot tie order even on indexed Dynaset.
+        Assert.True(ActionExecutor.Execute("CREATE TABLE TTop (ID LONG CONSTRAINT PK_TTop PRIMARY KEY, K TEXT(10))", db).Succeeded);
+        string[] ttopKeys = ["a", "b", "b", "b", "b", "b", "b", "b", "c", "c", "d", "e"];
+        for (int i = 0; i < ttopKeys.Length; i++)
+        {
+            Assert.True(ActionExecutor.Execute($"INSERT INTO TTop VALUES ({i + 1}, '{ttopKeys[i]}')", db).Succeeded);
+        }
+        Assert.True(ActionExecutor.Execute("CREATE INDEX IX_KTop ON TTop (K)", db).Succeeded);
+        Assert.Equal([1, 8, 7, 6, 5, 4, 3, 2], ReadIds(db, "SELECT TOP 5 ID, K FROM TTop ORDER BY K", ResultKind.Snapshot));
+        Assert.Equal([1, 8, 7, 6, 5, 4, 3, 2], ReadIds(db, "SELECT TOP 5 ID, K FROM TTop ORDER BY K", ResultKind.ForwardOnly));
+        Assert.Equal([1, 8, 7, 6, 5, 4, 3, 2], ReadIds(db, "SELECT TOP 5 ID, K FROM TTop ORDER BY K", ResultKind.Dynaset));
+        Assert.Equal([12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2], ReadIds(db, "SELECT TOP 5 ID, K FROM TTop ORDER BY K DESC", ResultKind.Snapshot));
+
+        // r-def-cursor-dao/pos-query-top: full replay now completes with zero mismatches and zero NotModelled.RowOrder.
+        var topReplay = new SelectReplayTests.Replay("r-def-cursor-dao/pos-query-top/r-def-cursor-dao.pos-query-top.45772e47e3.a1.json");
+        topReplay.Run();
+        Assert.Empty(topReplay.Mismatches);
+        Assert.True(topReplay.Matched > 0);
+        Assert.DoesNotContain(topReplay.Open, o => o.Contains("NotModelled.RowOrder", StringComparison.Ordinal));
     }
 
     [Fact]

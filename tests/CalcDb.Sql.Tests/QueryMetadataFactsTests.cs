@@ -177,6 +177,16 @@ public sealed class QueryMetadataFactsTests(ITestOutputHelper output)
             Assert.Equal("NotModelled.FieldDataUpdatable.ColumnOrigin", duOpen);
         }
 
+        // r-cat-1/querydefs call 7[13].10[0].3 (QNested: SELECT B FROM QBase): non-union derived column keeps inner SourceTable/SourceField.
+        using (BoundSelect derivedBase = Prepare("SELECT Name FROM (SELECT Name FROM P) AS Q"))
+        {
+            ResultColumn col = Assert.Single(derivedBase.Columns);
+            Assert.Equal(ColumnOrigin.DerivedColumn, col.Origin);
+            Assert.Null(col.SourceColumn);
+            Assert.Equal("P", col.SourceTable);
+            Assert.Equal("Name", col.SourceField);
+        }
+
         using (BoundSelect param = Prepare("PARAMETERS pVal Long; SELECT pVal AS OutVal FROM P"))
         {
             ResultColumn col = Assert.Single(param.Columns);

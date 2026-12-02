@@ -184,7 +184,8 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
         out Failure? refusal,
         out AdoFieldDescriptor[]? failedOpenColumns,
         IReadOnlyList<AdoCommandParam>? commandParameters = null,
-        bool commandPrepared = false)
+        bool commandPrepared = false,
+        CancellationToken cancellationToken = default)
     {
         providerError = null;
         refusal = null;
@@ -231,7 +232,7 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
         SelectCursor? cursor;
         try
         {
-            cursor = SelectCursor.Open(plan, session.Sql, ResultKind.Snapshot, boundParams, out failure);
+            cursor = SelectCursor.Open(plan, session.Sql, ResultKind.Snapshot, boundParams, cancellationToken, out failure);
         }
         finally
         {
@@ -1246,77 +1247,77 @@ internal sealed unsafe class RecordsetObject : AdoObject
     private static readonly OperationTable Operations = BuildOperations();
 
     private static OperationTable BuildOperations() => new OperationTable(Decl)
-        .Get("State", (self, args) => Int32(((RecordsetObject)self).IsOpen ? 1 : 0))
-        .Get("CursorType", (self, args) => Int32(((RecordsetObject)self).CurrentCursorType))
-        .Put("CursorType", (self, args) => ((RecordsetObject)self).PutCursorType(args[0]))
-        .Get("LockType", (self, args) => Int32(((RecordsetObject)self).CurrentLockType))
-        .Put("LockType", (self, args) => ((RecordsetObject)self).PutLockType(args[0]))
-        .Get("CursorLocation", (self, args) => Int32(((RecordsetObject)self).CurrentCursorLocation))
-        .Put("CursorLocation", (self, args) => ((RecordsetObject)self).PutCursorLocation(args[0]))
-        .Get("MaxRecords", (self, args) => Int32(((RecordsetObject)self)._maxRecords))
-        .Put("MaxRecords", (self, args) => ((RecordsetObject)self).PutMaxRecords(args[0]))
-        .Get("CacheSize", (self, args) => Int32(((RecordsetObject)self)._cacheSize))
-        .Put("CacheSize", (self, args) => ((RecordsetObject)self).PutCacheSize(args[0]))
-        .Get("PageSize", (self, args) => Int32(((RecordsetObject)self)._pageSize))
-        .Put("PageSize", (self, args) => ((RecordsetObject)self).PutPageSize(args[0]))
-        .Get("PageCount", (self, args) => ((RecordsetObject)self).GetPageCount())
-        .Get("AbsolutePage", (self, args) => ((RecordsetObject)self).GetAbsolutePage())
-        .Put("AbsolutePage", (self, args) => ((RecordsetObject)self).PutAbsolutePage(args[0]))
-        .Get("Source", (self, args) => ((RecordsetObject)self).GetSource())
-        .Put("Source", (self, args) => ((RecordsetObject)self).PutSource(args[0]))
-        .PutRef("Source", (self, args) => ((RecordsetObject)self).PutSourceRef(args[0]))
-        .Get("ActiveConnection", (self, args) => ((RecordsetObject)self).GetActiveConnection())
-        .PutRef("ActiveConnection", (self, args) => ((RecordsetObject)self).PutActiveConnectionRef(args[0]))
-        .Put("ActiveConnection", (self, args) => ((RecordsetObject)self).PutActiveConnection(args[0]))
-        .Get("Properties", (self, args) => ((RecordsetObject)self).GetProperties())
-        .Get("Fields", (self, args) => Object(((RecordsetObject)self).FieldsCollection))
+        .Get("State", (self, args) => ((RecordsetObject)self).GetState())
+        .Get("CursorType", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? Int32(((RecordsetObject)self).CurrentCursorType))
+        .Put("CursorType", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).PutCursorType(args[0]))
+        .Get("LockType", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? Int32(((RecordsetObject)self).CurrentLockType))
+        .Put("LockType", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).PutLockType(args[0]))
+        .Get("CursorLocation", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? Int32(((RecordsetObject)self).CurrentCursorLocation))
+        .Put("CursorLocation", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).PutCursorLocation(args[0]))
+        .Get("MaxRecords", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? Int32(((RecordsetObject)self)._maxRecords))
+        .Put("MaxRecords", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).PutMaxRecords(args[0]))
+        .Get("CacheSize", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? Int32(((RecordsetObject)self)._cacheSize))
+        .Put("CacheSize", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).PutCacheSize(args[0]))
+        .Get("PageSize", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? Int32(((RecordsetObject)self)._pageSize))
+        .Put("PageSize", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).PutPageSize(args[0]))
+        .Get("PageCount", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).GetPageCount())
+        .Get("AbsolutePage", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).GetAbsolutePage())
+        .Put("AbsolutePage", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).PutAbsolutePage(args[0]))
+        .Get("Source", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).GetSource())
+        .Put("Source", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).PutSource(args[0]))
+        .PutRef("Source", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).PutSourceRef(args[0]))
+        .Get("ActiveConnection", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).GetActiveConnection())
+        .PutRef("ActiveConnection", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).PutActiveConnectionRef(args[0]))
+        .Put("ActiveConnection", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).PutActiveConnection(args[0]))
+        .Get("Properties", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).GetProperties())
+        .Get("Fields", (self, args) => ((RecordsetObject)self).GetFields())
         .Get("BOF", (self, args) => ((RecordsetObject)self).GetBof())
         .Get("EOF", (self, args) => ((RecordsetObject)self).GetEof())
         .Get("RecordCount", (self, args) => ((RecordsetObject)self).GetRecordCount())
-        .Get("AbsolutePosition", (self, args) => ((RecordsetObject)self).GetAbsolutePosition())
-        .Put("AbsolutePosition", (self, args) => ((RecordsetObject)self).PutAbsolutePosition(args[0]))
-        .Get("Bookmark", (self, args) => ((RecordsetObject)self).GetBookmark())
-        .Put("Bookmark", (self, args) => ((RecordsetObject)self).PutBookmark(args[0]))
-        .Method("CompareBookmarks", (self, args) => ((RecordsetObject)self).CompareBookmarks(args[0], args[1]))
-        .Get("EditMode", (self, args) => ((RecordsetObject)self).GetEditMode())
-        .Get("Status", (self, args) => ((RecordsetObject)self).GetStatus())
-        .Get("MarshalOptions", (self, args) => Int32(((RecordsetObject)self)._marshalOptions))
-        .Put("MarshalOptions", (self, args) => ((RecordsetObject)self).PutMarshalOptions(args[0]))
+        .Get("AbsolutePosition", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).GetAbsolutePosition())
+        .Put("AbsolutePosition", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).PutAbsolutePosition(args[0]))
+        .Get("Bookmark", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).GetBookmark())
+        .Put("Bookmark", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).PutBookmark(args[0]))
+        .Method("CompareBookmarks", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).CompareBookmarks(args[0], args[1]))
+        .Get("EditMode", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).GetEditMode())
+        .Get("Status", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).GetStatus())
+        .Get("MarshalOptions", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? Int32(((RecordsetObject)self)._marshalOptions))
+        .Put("MarshalOptions", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).PutMarshalOptions(args[0]))
         .Get("Collect", (self, args) => NotImplemented("Recordset.Collect (not recorded for ADO)"))
         .Put("Collect", (self, args) => NotImplemented("Recordset.Collect (not recorded for ADO)"))
-        .Method("Supports", (self, args) => ((RecordsetObject)self).Supports(args[0]))
-        .Method("Open", (self, args) => ((RecordsetObject)self).Open(args))
+        .Method("Supports", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).Supports(args[0]))
+        .Method("Open", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).Open(args))
         .Method("Close", (self, args) => ((RecordsetObject)self).Close())
-        .Method("MoveFirst", (self, args) => ((RecordsetObject)self).MoveFirst())
-        .Method("MoveLast", (self, args) => ((RecordsetObject)self).MoveLast())
-        .Method("MoveNext", (self, args) => ((RecordsetObject)self).MoveNext())
-        .Method("MovePrevious", (self, args) => ((RecordsetObject)self).MovePrevious())
-        .Method("Move", (self, args) => ((RecordsetObject)self).Move(args[0], args.Length > 1 ? args[1] : 0))
-        .Method("NextRecordset", (self, args) => ((RecordsetObject)self).NextRecordset())
+        .Method("MoveFirst", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).MoveFirst())
+        .Method("MoveLast", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).MoveLast())
+        .Method("MoveNext", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).MoveNext())
+        .Method("MovePrevious", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).MovePrevious())
+        .Method("Move", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).Move(args[0], args.Length > 1 ? args[1] : 0))
+        .Method("NextRecordset", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).NextRecordset())
         // Server keyset immediate editing (W-09/immediate-edit) and client batch/optimistic editing (W-09/edit-client-batch).
-        .Method("AddNew", (self, args) => ((RecordsetObject)self).AddNew(args))
-        .Method("Update", (self, args) => ((RecordsetObject)self).Update(args))
-        .Method("Delete", (self, args) => ((RecordsetObject)self).Delete(args))
-        .Method("CancelUpdate", (self, args) => ((RecordsetObject)self).CancelUpdate())
-        .Method("UpdateBatch", (self, args) => ((RecordsetObject)self).UpdateBatch(args))
-        .Method("CancelBatch", (self, args) => ((RecordsetObject)self).CancelBatch(args))
-        .Method("Resync", (self, args) => ((RecordsetObject)self).Resync(args))
-        .Method("_xResync", (self, args) => ((RecordsetObject)self).Resync(args))
-        .Method("Requery", (self, args) => ((RecordsetObject)self).Requery(args))
-        .Method("Seek", (self, args) => ((RecordsetObject)self).OpenOrRefuse("Recordset.Seek (belongs to a later stretch)"))
-        .Get("Index", (self, args) => ((RecordsetObject)self).OpenOrRefuse("Recordset.Index get (belongs to a later stretch)"))
-        .Put("Index", (self, args) => ((RecordsetObject)self).OpenOrRefuse("Recordset.Index put (belongs to a later stretch)"))
-        .Method("Clone", (self, args) => ((RecordsetObject)self).Clone(args))
-        .Method("_xClone", (self, args) => ((RecordsetObject)self).Clone(args))
-        .Get("Filter", (self, args) => ((RecordsetObject)self).GetFilter())
-        .Put("Filter", (self, args) => ((RecordsetObject)self).PutFilter(args[0]))
-        .Get("Sort", (self, args) => ((RecordsetObject)self).GetSort())
-        .Put("Sort", (self, args) => ((RecordsetObject)self).PutSort(args[0]))
-        .Method("Find", (self, args) => ((RecordsetObject)self).Find(args))
-        .Method("GetRows", (self, args) => AdoBulk.GetRows((RecordsetObject)self, args))
-        .Method("GetString", (self, args) => AdoBulk.GetString((RecordsetObject)self, args))
-        .Method("Save", (self, args) => ((RecordsetObject)self).Save(args))
-        .Method("_xSave", (self, args) => ((RecordsetObject)self).Save(args));
+        .Method("AddNew", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).AddNew(args))
+        .Method("Update", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).Update(args))
+        .Method("Delete", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).Delete(args))
+        .Method("CancelUpdate", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).CancelUpdate())
+        .Method("UpdateBatch", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).UpdateBatch(args))
+        .Method("CancelBatch", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).CancelBatch(args))
+        .Method("Resync", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).Resync(args))
+        .Method("_xResync", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).Resync(args))
+        .Method("Requery", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).Requery(args))
+        .Method("Seek", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).OpenOrRefuse("Recordset.Seek (belongs to a later stretch)"))
+        .Get("Index", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).OpenOrRefuse("Recordset.Index get (belongs to a later stretch)"))
+        .Put("Index", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).OpenOrRefuse("Recordset.Index put (belongs to a later stretch)"))
+        .Method("Clone", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).Clone(args))
+        .Method("_xClone", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).Clone(args))
+        .Get("Filter", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).GetFilter())
+        .Put("Filter", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).PutFilter(args[0]))
+        .Get("Sort", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).GetSort())
+        .Put("Sort", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).PutSort(args[0]))
+        .Method("Find", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).Find(args))
+        .Method("GetRows", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? AdoBulk.GetRows((RecordsetObject)self, args))
+        .Method("GetString", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? AdoBulk.GetString((RecordsetObject)self, args))
+        .Method("Save", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).Save(args))
+        .Method("_xSave", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).Save(args));
 
     private int _requestedCursorType;     // adOpenForwardOnly (0)
     private int _requestedLockType = 1;   // adLockReadOnly (1)
@@ -1391,6 +1392,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
     private int _nextServerStaticBookmark;
     private string? _lastSavedFilePath;
     private int _lastSavedFormat;
+    private AsyncExecuteOperation? _asyncExecute;
 
     private RecordsetObject() : this(new ConnectionPoint(AdoTypes.RecordsetEventsMeta.Guid))
     {
@@ -1660,26 +1662,163 @@ internal sealed unsafe class RecordsetObject : AdoObject
         return rs;
     }
 
-    /// <summary>Create an open read-only Recordset returned by <c>Connection.Execute</c> for a SELECT (r-fix-wire-ado/ado-execute-results-rows, r-ado-1b/conn-cursorlocation-inherit #56-62).</summary>
-    public static RecordsetObject? CreateOpenForExecute(
+    internal sealed record AsyncExecuteOutcome(
+        IAdoRowSource? RowSource,
+        MappedProviderError? ProviderError,
+        Failure? Refusal,
+        bool Canceled);
+
+    internal sealed class AsyncExecuteOperation(
+        ConnectionObject connection,
+        AdoOpenSession session,
+        AdoSelectContext selectContext,
+        AdoFieldDescriptor[] fallbackColumns,
+        CancellationTokenSource cts)
+    {
+        public ConnectionObject Connection { get; } = connection;
+        public AdoOpenSession Session { get; } = session;
+        public AdoSelectContext SelectContext { get; } = selectContext;
+        public AdoFieldDescriptor[] FallbackColumns { get; } = fallbackColumns;
+        public CancellationTokenSource Cts { get; } = cts;
+        public long StartTimestamp { get; } = System.Diagnostics.Stopwatch.GetTimestamp();
+        public Task<AsyncExecuteOutcome> Task { get; set; } = null!;
+        public RecordsetObject Recordset { get; set; } = null!;
+        public bool IsCanceled { get; set; }
+        public bool Resolved { get; set; }
+    }
+
+    internal static RecordsetObject CreatePendingForAsyncExecute(
         ConnectionObject connection,
         string sourceText,
+        AsyncExecuteOperation op)
+    {
+        int loc = op.SelectContext.CursorLocation;
+        var rs = new RecordsetObject();
+        rs.SetActiveConnectionInternal(connection);
+        rs._source = sourceText;
+        rs._cursorLocation = loc;
+        rs._requestedCursorType = loc == 3 ? 3 : 0;
+        rs._requestedLockType = 1;
+        rs._isMdb = op.SelectContext.IsMdb;
+        rs._openedFromExecute = true;
+        rs._asyncExecute = op;
+        op.Recordset = rs;
+        return rs;
+    }
+
+    private static double ElapsedMs(long startTimestamp) =>
+        (System.Diagnostics.Stopwatch.GetTimestamp() - startTimestamp) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+
+    internal bool TryPollAsyncExecute(out bool stillExecuting, out Failure? failure)
+    {
+        stillExecuting = false;
+        failure = null;
+        if (_asyncExecute is not { } op)
+        {
+            return true;
+        }
+        if (op.Resolved)
+        {
+            _asyncExecute = null;
+            return true;
+        }
+        if (!op.Task.IsCompleted || (!op.IsCanceled && ElapsedMs(op.StartTimestamp) < 25.0))
+        {
+            stillExecuting = true;
+            return false;
+        }
+
+        AsyncExecuteOutcome outcome = op.Task.GetAwaiter().GetResult();
+        op.Resolved = true;
+        _asyncExecute = null;
+        op.Connection.ClearAsyncExecuteIfSame(op);
+        op.Cts.Dispose();
+
+        if (op.IsCanceled || outcome.Canceled)
+        {
+            outcome.RowSource?.Dispose();
+            MemoryRowSource empty = MemoryRowSource.FromRows(op.FallbackColumns, []);
+            return InstallForExecuteRows(empty, op.SelectContext, isCanceledEmpty: true, out failure);
+        }
+        if (outcome.RowSource is null)
+        {
+            if (outcome.ProviderError is { } err)
+            {
+                op.Connection.SetProviderError(err.ErrorEntry);
+                failure = err.ComFailure;
+            }
+            else
+            {
+                failure = outcome.Refusal!;
+            }
+            return false;
+        }
+
+        return InstallForExecuteRows(outcome.RowSource, op.SelectContext, isCanceledEmpty: false, out failure);
+    }
+
+    internal void CancelAsyncExecute(out Failure? failure)
+    {
+        failure = null;
+        if (_asyncExecute is not { } op)
+        {
+            return;
+        }
+        op.IsCanceled = true;
+        op.Cts.Cancel();
+        op.Task.GetAwaiter().GetResult();
+        TryPollAsyncExecute(out _, out failure);
+    }
+
+    private CallResult GetState()
+    {
+        if (!TryPollAsyncExecute(out bool stillExecuting, out Failure? failure))
+        {
+            return stillExecuting ? Int32(4) : CallResult.Fail(failure!);
+        }
+        return Int32(IsOpen ? 1 : 0);
+    }
+
+    private CallResult GetFields()
+    {
+        if (!TryPollAsyncExecute(out bool stillExecuting, out Failure? failure))
+        {
+            return stillExecuting
+                ? NotImplemented("Recordset.Fields while adAsyncExecute is still in progress")
+                : CallResult.Fail(failure!);
+        }
+        return Object(FieldsCollection);
+    }
+
+    private CallResult? EnsureReadyForRead()
+    {
+        if (!TryPollAsyncExecute(out bool stillExecuting, out Failure? failure))
+        {
+            return stillExecuting
+                ? NotImplemented("reading Recordset member while adAsyncExecute is still in progress")
+                : CallResult.Fail(failure!);
+        }
+        return null;
+    }
+
+    private bool InstallForExecuteRows(
         IAdoRowSource rowSource,
         AdoSelectContext selectContext,
+        bool isCanceledEmpty,
         out Failure? refusal)
     {
         refusal = null;
-        int loc = connection.CursorLocationValue;
+        int loc = selectContext.CursorLocation;
         bool isClient = loc == 3;
-        AdoSelectContext? openedSelect = rowSource is SelectRowSource srs
+        AdoSelectContext? openedSelect = !isCanceledEmpty && rowSource is SelectRowSource srs
             ? srs.Context
-            : rowSource is ClientBatchRowSource { Buffer.IsLiveBinaryGuard: true }
+            : !isCanceledEmpty && rowSource is ClientBatchRowSource { Buffer.IsLiveBinaryGuard: true }
                 ? selectContext
                 : null;
         AdoRecordCountSource rcSource = ClassifyRecordCountSource(rowSource);
         AdoSelectShape selectShape = rowSource is SelectRowSource srsShape ? srsShape.Shape : AdoSelectShape.PlainSingleTable;
-        bool openedFromSavedQuery = rowSource is KeysetRowSource { IsSavedQuery: true }
-            || openedSelect is { Route: AdoSelectRoute.SavedQuery };
+        bool openedFromSavedQuery = !isCanceledEmpty && (rowSource is KeysetRowSource { IsSavedQuery: true }
+            || openedSelect is { Route: AdoSelectRoute.SavedQuery });
         bool openedFromCommand = selectContext.Route == AdoSelectRoute.CommandExecuteSql;
         IAdoRowSource activeRows = rowSource;
         if (isClient && rowSource is not MemoryRowSource)
@@ -1688,18 +1827,11 @@ internal sealed unsafe class RecordsetObject : AdoObject
             rowSource.Dispose();
             if (snapshot is null)
             {
-                return null;
+                return false;
             }
             activeRows = snapshot;
         }
-
-        var rs = new RecordsetObject();
-        rs.SetActiveConnectionInternal(connection);
-        rs._source = sourceText;
-        rs._cursorLocation = loc;
-        rs._requestedCursorType = isClient ? 3 : 0;
-        rs._requestedLockType = 1;
-        rs.InstallOpenRows(
+        InstallOpenRows(
             activeRows,
             effectiveCursorType: isClient ? 3 : 0,
             effectiveLockType: 1,
@@ -1715,7 +1847,25 @@ internal sealed unsafe class RecordsetObject : AdoObject
             openedFromCommand: openedFromCommand,
             recordCountSource: rcSource,
             selectShape: selectShape);
-        return rs;
+        return true;
+    }
+
+    /// <summary>Create an open read-only Recordset returned by <c>Connection.Execute</c> for a SELECT (r-fix-wire-ado/ado-execute-results-rows, r-ado-1b/conn-cursorlocation-inherit #56-62).</summary>
+    public static RecordsetObject? CreateOpenForExecute(
+        ConnectionObject connection,
+        string sourceText,
+        IAdoRowSource rowSource,
+        AdoSelectContext selectContext,
+        out Failure? refusal)
+    {
+        int loc = connection.CursorLocationValue;
+        var rs = new RecordsetObject();
+        rs.SetActiveConnectionInternal(connection);
+        rs._source = sourceText;
+        rs._cursorLocation = loc;
+        rs._requestedCursorType = loc == 3 ? 3 : 0;
+        rs._requestedLockType = 1;
+        return rs.InstallForExecuteRows(rowSource, selectContext with { CursorLocation = loc }, isCanceledEmpty: false, out refusal) ? rs : null;
     }
 
     /// <summary>
@@ -4517,6 +4667,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
 
     private CallResult GetBof()
     {
+        if (EnsureReadyForRead() is { } asyncRes)
+        {
+            return asyncRes;
+        }
         if (!IsOpen)
         {
             return FailAdo(AdoErrors.ObjectClosed);
@@ -4527,6 +4681,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
 
     private CallResult GetEof()
     {
+        if (EnsureReadyForRead() is { } asyncRes)
+        {
+            return asyncRes;
+        }
         if (!IsOpen)
         {
             return FailAdo(AdoErrors.ObjectClosed);
@@ -4537,6 +4695,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
 
     private CallResult GetRecordCount()
     {
+        if (EnsureReadyForRead() is { } asyncRes)
+        {
+            return asyncRes;
+        }
         if (!IsOpen)
         {
             return FailAdo(AdoErrors.ObjectClosed);
@@ -5925,7 +6087,8 @@ internal sealed unsafe class RecordsetObject : AdoObject
         bool preferClientBatch = false,
         bool clientBatchOptimistic = false,
         IReadOnlyList<AdoCommandParam>? commandParameters = null,
-        bool commandPrepared = false) =>
+        bool commandPrepared = false,
+        CancellationToken cancellationToken = default) =>
         OpenRowSource(
             session,
             originalSource,
@@ -5942,7 +6105,8 @@ internal sealed unsafe class RecordsetObject : AdoObject
             preferClientBatch,
             clientBatchOptimistic,
             commandParameters,
-            commandPrepared);
+            commandPrepared,
+            cancellationToken);
 
     private static IAdoRowSource? OpenRowSource(
         AdoOpenSession session,
@@ -5960,7 +6124,8 @@ internal sealed unsafe class RecordsetObject : AdoObject
         bool preferClientBatch = false,
         bool clientBatchOptimistic = false,
         IReadOnlyList<AdoCommandParam>? commandParameters = null,
-        bool commandPrepared = false)
+        bool commandPrepared = false,
+        CancellationToken cancellationToken = default)
     {
         providerError = null;
         refusal = null;
@@ -6006,7 +6171,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             try
             {
                 IReadOnlyList<AdoCommandParam>? effectiveParams = commandParameters ?? execLiteralArgs;
-                return OpenSavedQuery(session, queryName, selectContext, preferKeyset, updatableKeyset, lockPessimistic, preferClientBatch, clientBatchOptimistic, out providerError, out refusal, out failedOpenColumns, effectiveParams, commandPrepared);
+                return OpenSavedQuery(session, queryName, selectContext, preferKeyset, updatableKeyset, lockPessimistic, preferClientBatch, clientBatchOptimistic, out providerError, out refusal, out failedOpenColumns, effectiveParams, commandPrepared, cancellationToken);
             }
             finally
             {
@@ -6019,7 +6184,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             // r-ado-1b/rs-source-kinds #31, #111: adCmdTable rewrites Source to "select * from <name>"; works on tables and saved queries.
             if (session.FindSavedQuery(originalSource) is { } savedFromTable)
             {
-                return OpenSavedQueryDirect(session, savedFromTable, selectContext, preferKeyset, updatableKeyset, lockPessimistic, preferClientBatch, clientBatchOptimistic, out providerError, out refusal, out failedOpenColumns, commandParameters);
+                return OpenSavedQueryDirect(session, savedFromTable, selectContext, preferKeyset, updatableKeyset, lockPessimistic, preferClientBatch, clientBatchOptimistic, out providerError, out refusal, out failedOpenColumns, commandParameters, commandPrepared, cancellationToken);
             }
             if (session.Sql.Table(originalSource) is not null)
             {
@@ -6032,7 +6197,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
                     ? KeysetRowSource.TryOpenTable(session, originalSource, updatableKeyset, lockPessimistic, out providerError, out refusal)
                     : TableRowSource.Open(session, originalSource, out providerError, out refusal);
             }
-            IAdoRowSource? tableSel = OpenSelectOrKeyset(session, effectiveSource, isSavedQuery: false, selectContext, preferKeyset, updatableKeyset, lockPessimistic, preferClientBatch, clientBatchOptimistic, out providerError, out refusal, out failedOpenColumns, commandParameters);
+            IAdoRowSource? tableSel = OpenSelectOrKeyset(session, effectiveSource, isSavedQuery: false, selectContext, preferKeyset, updatableKeyset, lockPessimistic, preferClientBatch, clientBatchOptimistic, out providerError, out refusal, out failedOpenColumns, commandParameters, commandPrepared, cancellationToken);
             if (tableSel is null && providerError is { ErrorEntry.HelpContext: 5003131 })
             {
                 recordPrepareErrorOnFields = true;
@@ -6064,7 +6229,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             }
             if (session.FindSavedQuery(effectiveSource) is { } saved)
             {
-                IAdoRowSource? savedRows = OpenSavedQueryDirect(session, saved, selectContext, preferKeyset, updatableKeyset, lockPessimistic, preferClientBatch, clientBatchOptimistic, out providerError, out refusal, out failedOpenColumns, commandParameters);
+                IAdoRowSource? savedRows = OpenSavedQueryDirect(session, saved, selectContext, preferKeyset, updatableKeyset, lockPessimistic, preferClientBatch, clientBatchOptimistic, out providerError, out refusal, out failedOpenColumns, commandParameters, commandPrepared, cancellationToken);
                 // r-ado-1b/rs-source-kinds #143: parameterized saved query opened under adCmdUnknown fails 3129 (not 3061).
                 if (savedRows is null && providerError is { ComFailure.Scode: AdoObject.HResultParamNotOptional })
                 {
@@ -6098,7 +6263,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             return null;
         }
 
-        IAdoRowSource? rs = OpenSelectOrKeyset(session, effectiveSource, isSavedQuery: false, selectContext, preferKeyset, updatableKeyset, lockPessimistic, preferClientBatch, clientBatchOptimistic, out providerError, out refusal, out failedOpenColumns, commandParameters);
+        IAdoRowSource? rs = OpenSelectOrKeyset(session, effectiveSource, isSavedQuery: false, selectContext, preferKeyset, updatableKeyset, lockPessimistic, preferClientBatch, clientBatchOptimistic, out providerError, out refusal, out failedOpenColumns, commandParameters, commandPrepared, cancellationToken);
         if (rs is null && providerError is { ErrorEntry.HelpContext: 5003129 or 5003131 or 5003141 or 5003142 })
         {
             recordPrepareErrorOnFields = true;
@@ -6120,7 +6285,8 @@ internal sealed unsafe class RecordsetObject : AdoObject
         out Failure? refusal,
         out AdoFieldDescriptor[]? failedOpenColumns,
         IReadOnlyList<AdoCommandParam>? commandParameters = null,
-        bool commandPrepared = false)
+        bool commandPrepared = false,
+        CancellationToken cancellationToken = default)
     {
         failedOpenColumns = null;
         bool hasCommandParams = commandParameters is { Count: > 0 } || (!isSavedQuery && sql.Contains('?'));
@@ -6147,7 +6313,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             }
         }
         AdoSelectContext effectiveContext = isSavedQuery ? selectContext with { Route = AdoSelectRoute.SavedQuery } : selectContext;
-        return SelectRowSource.Open(session, sql, isSavedQuery, effectiveContext, out providerError, out refusal, out failedOpenColumns, commandParameters, commandPrepared);
+        return SelectRowSource.Open(session, sql, isSavedQuery, effectiveContext, out providerError, out refusal, out failedOpenColumns, commandParameters, commandPrepared, cancellationToken);
     }
 
     private static IAdoRowSource? OpenSavedQuery(
@@ -6163,7 +6329,8 @@ internal sealed unsafe class RecordsetObject : AdoObject
         out Failure? refusal,
         out AdoFieldDescriptor[]? failedOpenColumns,
         IReadOnlyList<AdoCommandParam>? commandParameters = null,
-        bool commandPrepared = false)
+        bool commandPrepared = false,
+        CancellationToken cancellationToken = default)
     {
         providerError = null;
         refusal = null;
@@ -6179,7 +6346,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             providerError = AdoSqlErrors.TableOrQueryNotFound(queryName);
             return null;
         }
-        return OpenSavedQueryDirect(session, saved, selectContext, preferKeyset, updatableKeyset, lockPessimistic, preferClientBatch, clientBatchOptimistic, out providerError, out refusal, out failedOpenColumns, commandParameters, commandPrepared);
+        return OpenSavedQueryDirect(session, saved, selectContext, preferKeyset, updatableKeyset, lockPessimistic, preferClientBatch, clientBatchOptimistic, out providerError, out refusal, out failedOpenColumns, commandParameters, commandPrepared, cancellationToken);
     }
 
     private static IAdoRowSource? OpenSavedQueryDirect(
@@ -6195,7 +6362,8 @@ internal sealed unsafe class RecordsetObject : AdoObject
         out Failure? refusal,
         out AdoFieldDescriptor[]? failedOpenColumns,
         IReadOnlyList<AdoCommandParam>? commandParameters = null,
-        bool commandPrepared = false)
+        bool commandPrepared = false,
+        CancellationToken cancellationToken = default)
     {
         providerError = null;
         refusal = null;
@@ -6211,7 +6379,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             refusal = Failure.NotModelled("NotModelled.QuerySqlShape", $"the SQL of '{saved.Name}': {rendered.NotModelled}");
             return null;
         }
-        return OpenSelectOrKeyset(session, sql, isSavedQuery: true, selectContext, preferKeyset, updatableKeyset, lockPessimistic, preferClientBatch, clientBatchOptimistic, out providerError, out refusal, out failedOpenColumns, commandParameters, commandPrepared);
+        return OpenSelectOrKeyset(session, sql, isSavedQuery: true, selectContext, preferKeyset, updatableKeyset, lockPessimistic, preferClientBatch, clientBatchOptimistic, out providerError, out refusal, out failedOpenColumns, commandParameters, commandPrepared, cancellationToken);
     }
 
     /// <summary>
@@ -6429,6 +6597,20 @@ internal sealed unsafe class RecordsetObject : AdoObject
 
     private CallResult Close()
     {
+        if (_asyncExecute is not null)
+        {
+            if (!TryPollAsyncExecute(out bool stillExecuting, out Failure? asyncFail))
+            {
+                if (stillExecuting)
+                {
+                    CancelAsyncExecute(out asyncFail);
+                }
+                if (asyncFail is not null)
+                {
+                    return CallResult.Fail(asyncFail);
+                }
+            }
+        }
         if (!IsOpen)
         {
             return FailAdo(AdoErrors.ObjectClosed);
@@ -7624,6 +7806,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
 
     protected override void OnFinalRelease()
     {
+        CancelAsyncExecute(out _);
         DisposeOpenRows();
         _properties?.Invalidate();
         _properties?.Release();
