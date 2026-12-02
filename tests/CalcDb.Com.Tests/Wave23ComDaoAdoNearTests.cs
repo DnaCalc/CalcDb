@@ -570,8 +570,12 @@ public sealed unsafe class Wave23ComDaoAdoNearTests : IDisposable
         Assert.Equal(5, Int32Value(Ok(Get(top4, "RecordCount"))));
         Ok(Method(top4, "Close"));
 
-        // 2. r-dao-1-err-1/create-workspace-route call 41 (unowned CalcDb.Catalog NewDatabaseSynthesizer unsupported locale)
-        AssertNotModelled(Method(OpenEngine(), "CreateDatabase", TempPath(".accdb"), ";LANGID=0xFFFF;CP=1;COUNTRY=0"), "NotModelled.CreateLocale");
+        // 2. r-q62-ready-gate/create-locale-remaining-and-lu-accdb (bad-ffff-cp1): 0xFFFF sentinel now succeeds with
+        // CollatingOrder=65279; unrecorded Italian 0x0410 stays cleanly refused by name.
+        DatabaseObject ffffDb = Recover<DatabaseObject>(Ok(Method(OpenEngine(), "CreateDatabase", TempPath(".accdb"), ";LANGID=0xFFFF;CP=1;COUNTRY=0")));
+        Assert.Equal(65279, Int32Value(Ok(Get(ffffDb, "CollatingOrder"))));
+        Ok(Method(ffffDb, "Close"));
+        AssertNotModelled(Method(OpenEngine(), "CreateDatabase", TempPath(".accdb"), ";LANGID=0x0410;CP=1252;COUNTRY=0"), "NotModelled.CreateLocale");
 
         // 3. r-ado-1b/conn-cs-bare-path call 7 (charter-excluded omitted/MSDASQL provider)
         nint caPtr;

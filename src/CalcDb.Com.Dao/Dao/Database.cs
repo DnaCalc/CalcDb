@@ -404,7 +404,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
     /// and is refused rather than guessed.
     /// </summary>
     private CallResult CollatingOrder() => Header.SortOrder.Reserved == 0
-        ? Int32(Header.SortOrder.Identifier)
+        ? Int32(Header.SortOrder == NewDatabaseRequest.InvalidLocaleSort ? 65279 : Header.SortOrder.Identifier)
         : CallResult.Fail(Failure.NotImplemented($"Database.CollatingOrder of sort descriptor {Header.SortOrder} with byte +2 = {Header.SortOrder.Reserved} (not observed)"));
 
     /// <summary>
@@ -3457,7 +3457,8 @@ internal sealed unsafe class DatabaseObject : DaoObject
     /// <summary>
     /// QueryDef.SQL put on a saved QueryDef (W-07/saved-definition, stretch 2; qualified.md R-CAT-1 CAT-Q r-q39;
     /// evidence/r-q39-querydef-bytes/sql-put-accdb, sql-put-mdb, sql-put-type-change-accdb;
-    /// r-cat-1/held-sql-replace, r-dao-1-err-1/query-sql-rewrite, r-cat-1b/qd-sql-change-type-tracking).
+    /// r-cat-1/held-sql-replace, r-dao-1-err-1/query-sql-rewrite, r-cat-1b/qd-sql-change-type-tracking,
+    /// r-q62-ready-gate/querydef-union-sql-rewrite-and-orderby-accdb).
     /// </summary>
     internal CallResult UpdateQueryDefSql(QueryDefObject queryDef, SavedQuery existing, string sql)
     {
@@ -3477,10 +3478,6 @@ internal sealed unsafe class DatabaseObject : DaoObject
         if (existing.Family == QueryFamily.PassThrough)
         {
             return CallResult.Fail(Failure.NotImplemented("QueryDef.SQL put: DAO QueryDef.SQL put to or from a pass-through query is not recorded (qualified.md R-CAT-1 CAT-Q r-q39)"));
-        }
-        if (existing.Family == QueryFamily.Union)
-        {
-            return CallResult.Fail(Failure.NotImplemented("QueryDef.SQL put: DAO QueryDef.SQL put to or from a UNION query is not recorded (qualified.md R-CAT-1 CAT-Q r-q39)"));
         }
         QueryDefinitionCompilation compiled = QueryDefinitionCompiler.Compile(sql, connect: null);
         if (!compiled.Succeeded)

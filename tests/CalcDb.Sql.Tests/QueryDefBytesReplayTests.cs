@@ -366,6 +366,19 @@ public sealed class QueryDefBytesReplayTests
     {
         // 1. SQL put introducing an external LVAL Expression (> 32 UTF-16 units) refuses without writing (r-q39 Open).
         byte[] afterQ1 = ReadSnapshots("sql-put-accdb")["pg1"];
+        // 1b. SQL put to UNION succeeds (r-q62-ready-gate/querydef-union-sql-rewrite-and-orderby-accdb 083e1da065.a1).
+        using (var udb = new WritableSqlFixture(afterQ1))
+        {
+            QueryDefinitionCompilation unionSql = QueryDefinitionCompiler.Compile("SELECT ID FROM T UNION SELECT V FROM T");
+            Assert.True(unionSql.Succeeded);
+            SchemaOutcome unionRes = udb.OpenSchemaWriter(out _)!.UpdateQueryDefSql(udb.Workspace, new UpdateQueryDefSqlRequest("Q1", unionSql.Family, unionSql.Rows!), 0);
+            Assert.True(unionRes.Succeeded, unionRes.Refused?.NotWritten ?? unionRes.Accepted.Detail);
+            udb.OnSchemaPublished(unionRes.ExtentPages);
+            CatalogSnapshot catAfterUnion = CatalogBootstrap.Open(udb.Cache, D, udb.PageCount, out _)!;
+            SavedQuery qAfterUnion = QueryCatalog.Read(udb.Cache, D, catAfterUnion, udb.PageCount, out _)!.Queries.Single(q => q.Name == "Q1");
+            Assert.Equal("SELECT ID FROM T UNION SELECT V FROM T;\r\n", QuerySql.Render(qAfterUnion).Text);
+        }
+
         using (var db = new WritableSqlFixture(afterQ1))
         {
             QueryDefinitionCompilation longExpr = QueryDefinitionCompiler.Compile("SELECT ID FROM T WHERE W = 'aaaaaaaaaaaaaaaaaaaaaaaaaaa'");
@@ -374,14 +387,6 @@ public sealed class QueryDefBytesReplayTests
             Assert.NotNull(res.Refused);
             Assert.Contains("LVAL Expression", res.Refused.Value.NotWritten, StringComparison.Ordinal);
             AssertImageEqual("sql-put-long-expr-refused", afterQ1, db.Image.Snapshot());
-
-            // SQL put to UNION refuses without writing.
-            QueryDefinitionCompilation unionSql = QueryDefinitionCompiler.Compile("SELECT ID FROM T UNION SELECT V FROM T");
-            Assert.True(unionSql.Succeeded);
-            SchemaOutcome unionRes = db.OpenSchemaWriter(out _)!.UpdateQueryDefSql(db.Workspace, new UpdateQueryDefSqlRequest("Q1", unionSql.Family, unionSql.Rows!), 0);
-            Assert.NotNull(unionRes.Refused);
-            Assert.Contains("UNION", unionRes.Refused.Value.NotWritten, StringComparison.Ordinal);
-            AssertImageEqual("sql-put-union-refused", afterQ1, db.Image.Snapshot());
 
             // SQL put inside BeginTrans refuses without writing.
             Assert.Null(db.Workspace.BeginTrans());
@@ -430,15 +435,23 @@ public sealed class QueryDefBytesReplayTests
             Assert.DoesNotContain(cat.Entries, e => e.Name == "Q1");
         }
 
-        // 4. SQL put from a UNION query refuses without writing.
+        // 4. SQL put from a UNION query to SELECT and back to UNION ... ORDER BY succeeds (083e1da065.a1).
         byte[] unionClosed = ReadSnapshots("union-accdb")["pg2"];
         using (var db = new WritableSqlFixture(unionClosed))
         {
             QueryDefinitionCompilation shortSql = QueryDefinitionCompiler.Compile("SELECT ID FROM T");
             SchemaOutcome fromUnion = db.OpenSchemaWriter(out _)!.UpdateQueryDefSql(db.Workspace, new UpdateQueryDefSqlRequest("QUnion", shortSql.Family, shortSql.Rows!), 0);
-            Assert.NotNull(fromUnion.Refused);
-            Assert.Contains("UNION", fromUnion.Refused.Value.NotWritten, StringComparison.Ordinal);
-            AssertImageEqual("sql-put-from-union-refused", unionClosed, db.Image.Snapshot());
+            Assert.True(fromUnion.Succeeded, fromUnion.Refused?.NotWritten ?? fromUnion.Accepted.Detail);
+            db.OnSchemaPublished(fromUnion.ExtentPages);
+
+            QueryDefinitionCompilation backUnionOrd = QueryDefinitionCompiler.Compile("SELECT ID, A FROM T UNION ALL SELECT ID, A FROM W ORDER BY A DESC, ID ASC;");
+            Assert.True(backUnionOrd.Succeeded, backUnionOrd.Failure?.ToString());
+            SchemaOutcome toUnion = db.OpenSchemaWriter(out _)!.UpdateQueryDefSql(db.Workspace, new UpdateQueryDefSqlRequest("QUnion", backUnionOrd.Family, backUnionOrd.Rows!), 0);
+            Assert.True(toUnion.Succeeded, toUnion.Refused?.NotWritten ?? toUnion.Accepted.Detail);
+            db.OnSchemaPublished(toUnion.ExtentPages);
+            CatalogSnapshot cat = CatalogBootstrap.Open(db.Cache, D, db.PageCount, out _)!;
+            SavedQuery q = QueryCatalog.Read(db.Cache, D, cat, db.PageCount, out _)!.Queries.Single(x => x.Name == "QUnion");
+            Assert.Equal("SELECT ID, A FROM T UNION ALL SELECT ID, A FROM W\r\nORDER BY A DESC , ID;\r\n", QuerySql.Render(q).Text);
         }
     }
 
@@ -454,8 +467,6 @@ public sealed class QueryDefBytesReplayTests
     [InlineData("TRANSFORM Count(ID) SELECT V FROM T GROUP BY V PIVOT W IN ('a','b')", "NotModelled.QueryDefPivotIn")]
     [InlineData("SELECT ID FROM T UNION SELECT ID FROM T UNION SELECT ID FROM T UNION SELECT ID FROM T", "NotModelled.QueryDefMultiUnion")]
     [InlineData("DROP TABLE T", "NotModelled.QueryDefDdlStatement")]
-    [InlineData("SELECT ID FROM T ORDER BY ID DESC", "NotModelled.QueryDefOrderByShape")]
-    [InlineData("SELECT ID, V FROM T ORDER BY ID, V", "NotModelled.QueryDefOrderByShape")]
     [InlineData("SELECT [A] AS [My Col] FROM T", "NotModelled.QueryDefDelimitedIdentifier")]
     [InlineData("SELECT ID FROM [My Table]", "NotModelled.QueryDefDelimitedIdentifier")]
     [InlineData("SELECT * FROM T WHERE ID > 1 ORDER BY ID", "NotModelled.QueryDefStarWithClauses")]
@@ -499,6 +510,12 @@ public sealed class QueryDefBytesReplayTests
             ("QTopPct", "SELECT TOP 50 PERCENT ID FROM T ORDER BY ID;", "SELECT TOP 50 PERCENT ID\r\nFROM T\r\nORDER BY ID;\r\n"),
             ("QUnicode", "SELECT ID AS [Bä€] FROM T WHERE A <> 'Bä€ \U0001D11E';", "SELECT ID AS Bä€\r\nFROM T\r\nWHERE A <> 'Bä€ \U0001D11E';\r\n"),
             ("QParamTypes", "PARAMETERS pId Short, pName Text ( 10 ); SELECT ID, A FROM T WHERE ID = pId OR A = pName;", "PARAMETERS pId Short, pName Text ( 10 );\r\nSELECT ID, A\r\nFROM T\r\nWHERE ID = pId OR A = pName;\r\n"),
+            // r-q62-ready-gate/querydef-union-sql-rewrite-and-orderby-accdb (083e1da065.a1): single DESC, ASC+ASC, ASC+DESC, DESC+DESC, 3-term ORDER BY.
+            ("QOrd1D", "SELECT ID, A FROM T ORDER BY A DESC;", "SELECT ID, A\r\nFROM T\r\nORDER BY A DESC;\r\n"),
+            ("QOrdA", "SELECT A, B FROM T ORDER BY A, B;", "SELECT A, B\r\nFROM T\r\nORDER BY A, B;\r\n"),
+            ("QOrdAD", "SELECT A, B FROM T ORDER BY A ASC, B DESC;", "SELECT A, B\r\nFROM T\r\nORDER BY A, B DESC;\r\n"),
+            ("QOrdDD", "SELECT A, B FROM T ORDER BY A DESC, B DESC;", "SELECT A, B\r\nFROM T\r\nORDER BY A DESC , B DESC;\r\n"),
+            ("QOrd3", "SELECT ID, A, B FROM T ORDER BY A ASC, B DESC, ID ASC;", "SELECT ID, A, B\r\nFROM T\r\nORDER BY A, B DESC , ID;\r\n"),
         ];
         foreach ((string name, string sql, string expected) in cases)
         {
@@ -520,6 +537,12 @@ public sealed class QueryDefBytesReplayTests
             r => Assert.Equal((QueryAttributes.Source, "X7YZ_____2", "SELECT ID, V FROM U"), (r.Attribute, r.Name2, r.Expression)),
             r => Assert.Equal((QueryAttributes.Options, (short?)1), (r.Attribute, r.Flag)));
         AssertSavedQueryRoundTrip(emptyAccdb, "QUnion3", union3, "SELECT ID, A FROM T UNION SELECT ID, A FROM W UNION ALL SELECT ID, V FROM U;\r\n");
+
+        // r-q62-ready-gate/querydef-union-sql-rewrite-and-orderby-accdb (083e1da065.a1): UNION with ORDER BY compiles & round-trips cleanly.
+        QueryDefinitionCompilation unionOrd = QueryDefinitionCompiler.Compile("SELECT ID, A FROM T UNION SELECT ID, A FROM W ORDER BY A DESC, ID ASC;");
+        Assert.True(unionOrd.Succeeded, unionOrd.Failure?.ToString());
+        Assert.Equal(QueryFamily.Union, unionOrd.Family);
+        AssertSavedQueryRoundTrip(emptyAccdb, "QUnionOrd", unionOrd, "SELECT ID, A FROM T UNION SELECT ID, A FROM W\r\nORDER BY A DESC , ID;\r\n");
 
         // r-cat-1b/create-qd (QParamUpd): DAO CreateQueryDef of parameterized UPDATE.
         QueryDefinitionCompilation paramUpd = QueryDefinitionCompiler.Compile("PARAMETERS pId Long, pV Long; UPDATE T SET V = pV WHERE ID = pId;");
