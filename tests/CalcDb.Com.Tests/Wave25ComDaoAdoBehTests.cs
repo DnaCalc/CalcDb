@@ -463,11 +463,11 @@ public sealed unsafe class Wave25ComDaoAdoBehTests : IDisposable
     [Fact]
     public void Unowned_and_undecided_items_remain_refused_cleanly()
     {
-        // Keeps Open items explicitly guarded against accidental regressions:
-        // - r-q-ado-misc/schema-ids-no-restrictions OpenSchema(5) (undecided schema schema/rows)
-        // - r-dao-1-err-1/query-sql-rewrite QueryDefParameterOrder is resolved in CalcDb.Sql Wave 38.
+        // r-q62-ready-gate/ado-async-and-open-schema-edges-accdb: OpenSchema(5) (adSchemaCheckConstraints) is built.
         AdoConnectionObject cn = OpenAdo(WireBlankAccdb);
-        AssertNotModelled(Method(cn, "OpenSchema", 5), "NotModelled.AdoOpenSchemaType");
+        AdoRecordsetObject s5 = Recover<AdoRecordsetObject>(Ok(Method(cn, "OpenSchema", 5)));
+        Assert.Equal(1, Int32Value(Ok(Get(s5, "State"))));
+        Ok(Method(s5, "Close"));
 
         DatabaseObject db = OpenDao(Cat1bBaseAccdb, readOnly: false);
         QueryDefObject qd = Recover<QueryDefObject>(Ok(Method(db, "CreateQueryDef", "QOpen", "SELECT * FROM T")));

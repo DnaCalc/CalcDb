@@ -933,11 +933,9 @@ public sealed unsafe class AdoEventsTests
         {
             Assert.Null(Put(cn, "Provider", Ace).Failure);
             Assert.Null(Put(cn, "ConnectionString", $"Provider={Ace};Data Source={dbPath}").Failure);
-            // adAsyncConnect (16) refused by name
-            AssertError(Call(cn, "Open", Missing, Missing, Missing, 16), HResults.E_NOTIMPL);
             Assert.Null(Call(cn, "Open").Failure);
-            // adAsyncExecute (16) refused by name
-            AssertError(Call(cn, "Execute", "SELECT ID FROM K", Missing, 16), HResults.E_NOTIMPL);
+            // adAsyncExecute (16) on action SQL remains refused by name; row-returning SELECT async options are tested separately.
+            AssertError(Call(cn, "Execute", "UPDATE K SET S = S WHERE ID = -1", Missing, 16), HResults.E_NOTIMPL);
 
             nint rs = New(OwnRecordset);
             try

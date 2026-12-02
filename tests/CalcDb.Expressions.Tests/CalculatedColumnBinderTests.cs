@@ -134,6 +134,39 @@ public sealed class CalculatedColumnBinderTests
         Assert.Equal(CalculatedBindStatus.InvalidExpression, sBroken);
     }
 
+    [Fact]
+    public void BindCalculated_folds_overflow_widening_for_target_conversion()
+    {
+        // r-q2-fmt-sort/calc-magnitudes-accdb call 324[2].1[4].0: [A] * 100000 with A = -2147483647 on CTCur
+        // widens VT_I4 * VT_I4 -> VT_R8 so AssignmentConversion.ConvertCalculated can produce VT_CY -214748364700000.
+        var binder = new ExpressionRuleBinder(Context);
+        (TableDefinition table, ColumnDescriptor a, _, _, ColumnDescriptor calcD, _) = BuildTable();
+        ColumnDescriptor calcCur = new()
+        {
+            Ordinal = calcD.Ordinal,
+            Name = "CCur",
+            TypeCode = NativeTypes.Currency,
+            PhysicalNumber = calcD.PhysicalNumber,
+            VariableIndex = calcD.VariableIndex,
+            ColumnId = calcD.ColumnId,
+            TypeInfo = 0,
+            Flags = 0x02,
+            ExtendedFlags = 0xC0,
+            FixedOffset = 0,
+            IsFixed = false,
+            Length = 39,
+            CalculatedResultType = NativeTypes.Currency,
+        };
+        using ICalculatedExpression expr = binder.BindCalculated(table, calcCur, "[A] * 100000", admissionOnly: false, out CalculatedBindStatus status, out _)!;
+        Assert.Equal(CalculatedBindStatus.Admitted, status);
+        var row = new ArrayCursor(table);
+        row.Set(a.Ordinal, new NativeValue(NativeKind.Long) { Integer = -2147483647, Bits = unchecked((ulong)(uint)(-2147483647)) });
+        Assert.True(expr.TryEvaluate(row, out NativeVariant v, out int? aceError, out string? openReason), openReason);
+        Assert.Null(aceError);
+        Assert.Equal((ushort)VarType.R8, v.Vt);
+        Assert.Equal(-214748364700000.0, v.Double);
+    }
+
     private sealed class ArrayCursor(TableDefinition table) : IRecordCursor
     {
         private readonly NativeValue[] _values = [.. Enumerable.Repeat(NativeValue.Null, table.Columns.Count)];

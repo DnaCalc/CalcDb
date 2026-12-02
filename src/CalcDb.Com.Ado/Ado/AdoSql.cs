@@ -980,17 +980,48 @@ internal static class AdoSqlText
     /// Split an ADO Options integer into its command-type part and execution flags.
     /// Returns false with <paramref name="refusal"/> for async options, stream/record options, or unrecorded option bits.
     /// </summary>
-    public static bool TryDecodeOptions(int options, string member, bool allowNoRecords, out int cmdType, out bool noRecords, out Failure? refusal, bool allowCmdFile = false)
+    public static bool TryDecodeOptions(
+        int options,
+        string member,
+        bool allowNoRecords,
+        out int cmdType,
+        out bool noRecords,
+        out Failure? refusal,
+        bool allowCmdFile = false,
+        bool allowAsyncExecute = false)
+    {
+        bool isAsync;
+        return TryDecodeOptions(options, member, allowNoRecords, out cmdType, out noRecords, out isAsync, out refusal, allowCmdFile, allowAsyncExecute);
+    }
+
+    public static bool TryDecodeOptions(
+        int options,
+        string member,
+        bool allowNoRecords,
+        out int cmdType,
+        out bool noRecords,
+        out bool isAsyncExecute,
+        out Failure? refusal,
+        bool allowCmdFile = false,
+        bool allowAsyncExecute = false)
     {
         cmdType = AdCmdUnspecified;
         noRecords = false;
+        isAsyncExecute = false;
         refusal = null;
 
         if (options == AdCmdUnspecified)
         {
             return true;
         }
-        if ((options & AsyncMask) != 0)
+        int nonExecAsync = options & (AdAsyncFetch | AdAsyncFetchNonBlocking);
+        if (nonExecAsync != 0)
+        {
+            refusal = Failure.NotImplemented($"{member} with async options (0x{options:X})");
+            return false;
+        }
+        isAsyncExecute = (options & AdAsyncExecute) != 0;
+        if (isAsyncExecute && !allowAsyncExecute)
         {
             refusal = Failure.NotImplemented($"{member} with async options (0x{options:X})");
             return false;
@@ -1012,8 +1043,13 @@ internal static class AdoSqlText
             refusal = Failure.NotImplemented($"{member} with adExecuteNoRecords (0x{options:X})");
             return false;
         }
+        if (isAsyncExecute && noRecords)
+        {
+            refusal = Failure.NotImplemented($"{member} with adAsyncExecute | adExecuteNoRecords (0x{options:X})");
+            return false;
+        }
 
-        int commandBits = options & ~AdExecuteNoRecords;
+        int commandBits = options & ~(AdExecuteNoRecords | AdAsyncExecute);
         if (commandBits is 0 or AdCmdText or AdCmdTable or AdCmdStoredProc or AdCmdUnknown or AdCmdTableDirect
             || (allowCmdFile && commandBits == AdCmdFile))
         {

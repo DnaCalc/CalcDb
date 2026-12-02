@@ -91,6 +91,9 @@ internal static class AdoErrors
 
     /// <summary>0x800A0E7D: Command.ActiveConnection set to a fresh, never opened Connection (r-ado-1b/param-connection-change).</summary>
     public static readonly AdoError NeedsSession = ConnectionCannotBeUsed.WithText("Requested operation requires an OLE DB Session object, which is not supported by the current provider.");
+
+    /// <summary>0x800A0E81: operation invoked on a Connection while adAsyncConnect is still connecting (b4f49df021.a1 call 57).</summary>
+    public static readonly AdoError CannotPerformWhileConnecting = new(0x0E81, 1240662, "Operation cannot be performed while connecting asynchronously.");
 }
 
 /// <summary>

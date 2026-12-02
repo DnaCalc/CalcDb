@@ -268,7 +268,6 @@ public sealed class Wave23CatSqlIdxDdlTests
 
     public static TheoryData<string, string, string[]> RowOrderSnapshotStopCases() => new()
     {
-        { "r-sort-3b/mix-order-b", Sort3bMixSha, ["SELECT ID FROM MB ORDER BY K, V1", "SELECT ID FROM MB ORDER BY V1, K", "SELECT ID FROM MB ORDER BY K DESC, V1", "SELECT ID FROM MB ORDER BY K, V1 DESC", "SELECT ID FROM MB ORDER BY K DESC, V1 DESC"] },
         { "r-sort-3b/mix-order-c", Sort3bMixSha, ["SELECT ID FROM MC ORDER BY K, V1", "SELECT ID FROM MC ORDER BY V1, K", "SELECT ID FROM MC ORDER BY K DESC, V1", "SELECT ID FROM MC ORDER BY K, V1 DESC", "SELECT ID FROM MC ORDER BY K DESC, V1 DESC"] },
         { "r-sort-3b/mix-order-d", Sort3bMixSha, ["SELECT ID FROM MD ORDER BY K, V1", "SELECT ID FROM MD ORDER BY V1, K", "SELECT ID FROM MD ORDER BY K DESC, V1", "SELECT ID FROM MD ORDER BY K, V1 DESC", "SELECT ID FROM MD ORDER BY K DESC, V1 DESC"] },
         { "r-sort-3b/mix-order-n", Sort3bMixSha, ["SELECT ID FROM MN ORDER BY K, V1", "SELECT ID FROM MN ORDER BY V1, K", "SELECT ID FROM MN ORDER BY K DESC, V1", "SELECT ID FROM MN ORDER BY K, V1 DESC", "SELECT ID FROM MN ORDER BY K DESC, V1 DESC"] },
@@ -284,6 +283,17 @@ public sealed class Wave23CatSqlIdxDdlTests
         { "r-q3-sql/ties-t200", Rq3SqlMainSha, ["SELECT ID, K FROM T200 ORDER BY K", "SELECT ID, K FROM T200 ORDER BY K DESC"] },
         { "r-q3-sql/ties-t1000", Rq3SqlMainSha, ["SELECT ID, K FROM T1000 ORDER BY K", "SELECT ID, K FROM T1000 ORDER BY K DESC"] },
     };
+
+    [Fact]
+    public void Mix_order_b_15_row_snapshot_ties_replay_zero_mismatches()
+    {
+        // r-sort-3b/mix-order-b has 15 rows (<= 15 threshold from r-q62 roworder-snapshot-ties-and-top-accdb 3366f553c4.a1).
+        var replay = new SelectReplayTests.Replay("r-sort-3b/mix-order-b/r-sort-3b.mix-order-b.d15681ab36.a1.json");
+        replay.Run();
+        Assert.Empty(replay.Mismatches);
+        Assert.True(replay.Matched > 0);
+        Assert.DoesNotContain(replay.Open, o => o.Contains("NotModelled.RowOrder", StringComparison.Ordinal));
+    }
 
     [Theory]
     [MemberData(nameof(RowOrderSnapshotStopCases))]

@@ -31,6 +31,7 @@ public sealed class SessionFile : IPositionedFile
         private readonly bool _registered;
         private WindowsFile _handle;
         private int _refs = 1;
+        private DateTime _lastLocalWriteUtc;
 
         private SharedBacking(string fullPath, WindowsFile handle, bool registered)
         {
@@ -39,11 +40,37 @@ public sealed class SessionFile : IPositionedFile
             _registered = registered;
             Incarnation = handle.Incarnation;
             Identity = handle.Identity;
+            _lastLocalWriteUtc = ReadLastWriteUtc(fullPath);
         }
+
+        public string FullPath => _fullPath;
 
         public ulong Incarnation { get; }
 
         public FileIdentity Identity { get; }
+
+        public DateTime LastLocalWriteUtc
+        {
+            get
+            {
+                lock (_ioGate)
+                {
+                    return _lastLocalWriteUtc;
+                }
+            }
+        }
+
+        private static DateTime ReadLastWriteUtc(string path)
+        {
+            try
+            {
+                return path.Length > 0 ? File.GetLastWriteTimeUtc(path) : default;
+            }
+            catch (IOException)
+            {
+                return default;
+            }
+        }
 
         public bool Writable
         {
@@ -193,7 +220,16 @@ public sealed class SessionFile : IPositionedFile
         {
             lock (_ioGate)
             {
-                return _handle.WriteAt(offset, buffer, cancellation);
+                TransferReceipt receipt = _handle.WriteAt(offset, buffer, cancellation);
+                if (receipt.Status == TransferStatus.Complete)
+                {
+                    DateTime utc = ReadLastWriteUtc(_fullPath);
+                    if (utc > _lastLocalWriteUtc)
+                    {
+                        _lastLocalWriteUtc = utc;
+                    }
+                }
+                return receipt;
             }
         }
 
@@ -201,7 +237,13 @@ public sealed class SessionFile : IPositionedFile
         {
             lock (_ioGate)
             {
-                return _handle.Flush();
+                FileOperationResult result = _handle.Flush();
+                DateTime utc = ReadLastWriteUtc(_fullPath);
+                if (utc > _lastLocalWriteUtc)
+                {
+                    _lastLocalWriteUtc = utc;
+                }
+                return result;
             }
         }
 
@@ -306,6 +348,12 @@ public sealed class SessionFile : IPositionedFile
 
     /// <summary>The path of the session's spill file, once <see cref="CreateCache"/> chose it (the file exists from the first spill).</summary>
     public string? SpillPath => _spill?.Path;
+
+    /// <summary>The canonical OS path of the backing database file.</summary>
+    public string FullPath => _backing.FullPath;
+
+    /// <summary>The last UTC timestamp observed immediately after a local write or flush through this backing.</summary>
+    public DateTime LastLocalWriteUtc => _backing.LastLocalWriteUtc;
 
     /// <summary>The session's own incarnation: the first handle's, kept across the reopen (the cache's images stay valid).</summary>
     public ulong Incarnation { get; }

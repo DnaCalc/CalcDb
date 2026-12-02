@@ -142,7 +142,10 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
             return null;
         }
         var schema = new CalculatedColumnSchema(table, column, admissionOnly);
-        BoundExpression? bound = BoundExpression.CompileCalculated(source, schema, _rule, out ExpressionFailure? failure);
+        // r-q2-fmt-sort/calc-magnitudes-accdb (324[2].1[4].0): I4 * I4 widening (VT_I4 -> VT_R8) reaches the target
+        // calculated-column conversion (CTCur [A] * 100000 -> VT_CY -214748364700000; CTLong still overflows 6 in
+        // AssignmentConversion.ConvertCalculated).
+        BoundExpression? bound = BoundExpression.CompileCalculated(source, schema, _rule.Folding, out ExpressionFailure? failure);
         if (bound is null)
         {
             if (failure is { IsNotModelled: true })

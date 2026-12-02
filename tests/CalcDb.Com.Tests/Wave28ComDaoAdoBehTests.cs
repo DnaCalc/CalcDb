@@ -354,9 +354,13 @@ public sealed unsafe class Wave28ComDaoAdoBehTests : IDisposable
         Assert.Equal(0, Int32Value(Ok(Get(rtd, "State"))));
         Assert.Equal(0, Int32Value(Ok(Get(Recover<DispatchObject>(Ok(Get(cn, "Errors"))), "Count"))));
 
-        // Open guards: unowned/undecided deliverables stay cleanly refused.
-        AssertNotModelled(Method(cn, "OpenSchema", 6), "NotModelled.AdoOpenSchemaType");
-        AssertNotModelled(Method(cn, "OpenSchema", 19), "NotModelled.AdoOpenSchemaType");
+        // r-q62-ready-gate/ado-async-and-open-schema-edges-accdb: OpenSchema(6) and OpenSchema(19) are now built.
+        AdoRecordsetObject rsSchema6 = Recover<AdoRecordsetObject>(Ok(Method(cn, "OpenSchema", 6)));
+        Assert.Equal(1, Int32Value(Ok(Get(rsSchema6, "State"))));
+        Ok(Method(rsSchema6, "Close"));
+        AdoRecordsetObject rsSchema19 = Recover<AdoRecordsetObject>(Ok(Method(cn, "OpenSchema", 19)));
+        Assert.Equal(1, Int32Value(Ok(Get(rsSchema19, "State"))));
+        Ok(Method(rsSchema19, "Close"));
 
         AdoRecordsetObject rsKwGuard = Recover<AdoRecordsetObject>(Ok(Method(cn, "OpenSchema", 30)));
         AssertNotModelled(Get(Item(Recover<DispatchObject>(Ok(Get(rsKwGuard, "Fields"))), 0), "ActualSize"), "NotModelled.AdoFieldActualSizeExtendedType");
