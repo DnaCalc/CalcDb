@@ -163,6 +163,10 @@ public static class LocaleTextKeys
             char c = units[i];
             if (c >= 0x80)
             {
+                if (id == LithuanianId && c is 'ą' or 'č' or 'š')
+                {
+                    continue;
+                }
                 return false;
             }
             if (id == LithuanianId && c == 'Y')
@@ -280,10 +284,12 @@ public static class LocaleTextKeys
         else if (id == LithuanianId)
         {
             // r-q60-ready-gate: 'y' -> 5A 02.
-            if (c == 'y')
+            // r-q65-ready-gate/lithuanian-collation-like-order-and-czech-compact-accdb (61637487c6.a1 q65-lt.accdb p46):
+            // 'ą' -> 4A (sec 0F), while 'č' (4D sec 14) and 'š' (6B sec 14) follow GeneralLegacy.
+            switch (c)
             {
-                weight = new OverrideWeight(0x5A, 0x02, 2, 0x02, 1);
-                return true;
+                case 'y': weight = new OverrideWeight(0x5A, 0x02, 2, 0x02, 1); return true;
+                case 'ą': weight = new OverrideWeight(0x4A, 0x00, 1, 0x0F, 1); return true;
             }
         }
         else if (id == HungarianId)

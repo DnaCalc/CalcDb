@@ -497,7 +497,9 @@ public sealed partial class SchemaWriter
         bool isDoubleQuoted = trimmed.Length >= 2 && trimmed[0] == '"' && trimmed[^1] == '"';
         if (isSingleQuoted || isDoubleQuoted)
         {
-            if (type == NewFieldType.Text)
+            // evidence/r-q65-ready-gate/schemawriter-mdb-props-and-validation-accdb-mdb (4b4dd3ec69.a1 call 147 BadDef3):
+            // quoted string DEFAULT is valid on both Text and Memo columns.
+            if (type is NewFieldType.Text or NewFieldType.Memo)
             {
                 return DefaultValueCheckKind.Valid;
             }
@@ -675,15 +677,22 @@ public sealed partial class SchemaWriter
             && request.Fields.Count == 2
             && request.Fields[0].Type == NewFieldType.Counter
             && request.Fields[1].Type == NewFieldType.Text;
-        // evidence/r-q64-ready-gate/schema-accept-publication-and-legacy-pages-accdb-mdb (897d2eb44b.a1 calls 63-86 TP):
-        // exclusive ACCDB TableDefs.Append starting with Counter plus Text/Long columns and draft field properties.
+        // evidence/r-q64-ready-gate/schema-accept-publication-and-legacy-pages-accdb-mdb (897d2eb44b.a1 calls 63-86 TP)
+        // and r-q65-ready-gate/percent-position-small-and-outer-rollback-accdb (6f38ad30ea.a1 calls 308-332 MDef):
+        // exclusive ACCDB TableDefs.Append starting with Counter or Long plus non-indexed Text/Long/Memo/DateTime columns
+        // and draft field properties.
         bool isExclCounterScalarProps = !isJet4Mdb
             && request.Fields.Count >= 2
-            && request.Fields[0].Type == NewFieldType.Counter
+            && request.Fields[0].Type is NewFieldType.Counter or NewFieldType.Long
             && request.AllIndexes.Count == 0
             && request.ForeignKey is null
             && request.CheckConstraint is null
-            && request.Fields.Skip(1).All(f => f.Expression is null && f.Type is NewFieldType.Text or NewFieldType.Long);
+            && request.Fields.Skip(1).All(f =>
+                f.Expression is null
+                && !f.AutoIncr
+                && (request.Fields[0].Type == NewFieldType.Counter
+                    ? f.Type is NewFieldType.Text or NewFieldType.Long or NewFieldType.Memo or NewFieldType.DateTime
+                    : f.Type is NewFieldType.Memo or NewFieldType.DateTime or NewFieldType.Text));
         bool isExclGuidAutoIncr = !isJet4Mdb
             && request.Fields.Count == 2
             && request.Fields[0].Type == NewFieldType.Long
@@ -4085,26 +4094,26 @@ public sealed partial class SchemaWriter
                     return new SchemaOutcome(new SchemaRefusal(3001, null), rollbackStep, _pageCount, PublishedAny: true);
                 }
             }
-            if (isJet4Mdb || request.Route != SchemaRoute.Sql || table.RowCount > 0 || f.Required || f.DefaultValue is not null)
+            if (isJet4Mdb || request.Route != SchemaRoute.Sql || (f.Type != NewFieldType.BigInt && table.RowCount > 0) || f.Required || f.DefaultValue is not null)
             {
-                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN {f.Type} on {(isJet4Mdb ? "Jet 4 MDB" : "ACCDB")} {request.Route} (rows={table.RowCount}, required={f.Required}, default={f.DefaultValue is not null}) is not recorded (evidence/r-q44-ddl-alter-types/ext-*-alter-accdb-dao records empty ACCDB SQL without NOT NULL/DEFAULT)"), default, _pageCount);
+                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN {f.Type} on {(isJet4Mdb ? "Jet 4 MDB" : "ACCDB")} {request.Route} (rows={table.RowCount}, required={f.Required}, default={f.DefaultValue is not null}) is not recorded (evidence/r-q44-ddl-alter-types/ext-*-alter-accdb-dao, r-q65-ready-gate/schemawriter-mdb-props-and-validation-accdb-mdb)"), default, _pageCount);
             }
         }
         else if (isMemo)
         {
-            if (f.Required
-                || f.DefaultValue is not null
-                || (request.Route == SchemaRoute.Sql && table.RowCount > 0)
-                || (request.Route == SchemaRoute.Ado && table.RowCount == 0))
+            if (f.Required || f.DefaultValue is not null)
             {
-                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN MEMO on {(isJet4Mdb ? "Jet 4 MDB" : "ACCDB")} {request.Route} (rows={table.RowCount}, required={f.Required}, default={f.DefaultValue is not null}) is not recorded (evidence/r-q44-ddl-alter-types/add-memo-empty-accdb-dao, r-q54-excl-ddl-ix-cmd/excl-alter-add-drop-accdb, r-q54-excl-ddl-ix-cmd/excl-alter-add-drop-mdb record empty SQL MEMO; r-q54-excl-ddl-ix-cmd/ado-alter-add-text-nodef-accdb, r-q54-excl-ddl-ix-cmd/ado-alter-add-text-nodef-mdb record populated ADO MEMO)"), default, _pageCount);
+                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN MEMO on {(isJet4Mdb ? "Jet 4 MDB" : "ACCDB")} {request.Route} (rows={table.RowCount}, required={f.Required}, default={f.DefaultValue is not null}) is not recorded (evidence/r-q44-ddl-alter-types/add-memo-empty-accdb-dao, r-q54-excl-ddl-ix-cmd/excl-alter-add-drop-*, r-q65-ready-gate/schemawriter-mdb-props-and-validation-accdb-mdb)"), default, _pageCount);
             }
         }
         else if (f.Type == NewFieldType.DateTime)
         {
-            if (request.Route != SchemaRoute.Ado || f.Required || f.DefaultValue is null)
+            bool admittedDateTime =
+                (request.Route == SchemaRoute.Ado && !f.Required && f.DefaultValue is not null)
+                || (request.Route == SchemaRoute.Sql && !f.Required && f.DefaultValue is null);
+            if (!admittedDateTime)
             {
-                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN DATETIME on {(isJet4Mdb ? "Jet 4 MDB" : "ACCDB")} {request.Route} (required={f.Required}, default={f.DefaultValue is not null}) is not recorded (evidence/r-q49-dt2-draftprops/ddl-default-alter-ado-accdb, ddl-default-alter-ado-mdb record ADO nullable DATETIME DEFAULT only)"), default, _pageCount);
+                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN DATETIME on {(isJet4Mdb ? "Jet 4 MDB" : "ACCDB")} {request.Route} (required={f.Required}, default={f.DefaultValue is not null}) is not recorded (evidence/r-q49-dt2-draftprops/ddl-default-alter-ado-*, r-q65-ready-gate/schemawriter-mdb-props-and-validation-accdb-mdb)"), default, _pageCount);
             }
         }
         else if (f.Type == NewFieldType.Decimal)
@@ -4148,7 +4157,7 @@ public sealed partial class SchemaWriter
             bool admittedRequired =
                 (f.Type == NewFieldType.Long && request.Route == SchemaRoute.Sql && f.DefaultValue is null && (!isJet4Mdb || table.RowCount == 0))
                 || (f.Type == NewFieldType.Long && request.Route == SchemaRoute.Ado && f.DefaultValue is not null)
-                || (f.Type == NewFieldType.Text && table.RowCount == 0 && f.DefaultValue is null);
+                || (f.Type == NewFieldType.Text && f.DefaultValue is null && ((!isJet4Mdb && request.Route == SchemaRoute.Sql) || table.RowCount == 0));
             if (!admittedRequired)
             {
                 return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN '{f.Name}' {f.Type} NOT NULL on {(isJet4Mdb ? "Jet 4 MDB" : "ACCDB")} {request.Route} (rows={table.RowCount}, default={f.DefaultValue is not null}) is not recorded (recorded: SQL Long NOT NULL, empty SQL/ADO Text NOT NULL, ADO Long NOT NULL DEFAULT)"), default, _pageCount);
@@ -4357,7 +4366,7 @@ public sealed partial class SchemaWriter
                     return new SchemaOutcome(new SchemaRefusal(null, $"table '{entry.Name}' MSysObjects.LvProp already holds a ColumnValues section for '{f.Name}'"), default, _pageCount);
                 }
                 propSteps = BuildSqlAdoPropertySteps([f], baseNames, baseMaps);
-                if (propSteps.Count > 1 && oldPlan is not { Form: LongValueForm.SingleRow })
+                if (propSteps.Count > 1 && oldPlan is not (null or { Form: LongValueForm.SingleRow }))
                 {
                     return new SchemaOutcome(
                         new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN '{f.Name}' combining NOT NULL and DEFAULT on '{entry.Name}' when MSysObjects.LvProp is not already SingleRow LVAL is not recorded (evidence/r-q49-dt2-draftprops/ddl-default-alter-ado-accdb, ddl-default-alter-ado-mdb)"),
@@ -4653,20 +4662,19 @@ public sealed partial class SchemaWriter
 
         if (request.Kind == AlterColumnKind.SetRequired)
         {
-            if (isJet4Mdb || request.Route != SchemaRoute.Sql || table.RowCount > 0 || ColumnIsIndexed(table, col) || col.TypeCode != NativeTypes.Long)
+            if (request.Route != SchemaRoute.Sql || ColumnIsIndexed(table, col) || col.TypeCode != NativeTypes.Long)
             {
-                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN '{col.Name}' NOT NULL on {(isJet4Mdb ? "Jet 4 MDB" : "ACCDB")} {request.Route} (rows={table.RowCount}, type=0x{col.TypeCode:X2}) is not recorded (evidence/r-q44-ddl-alter-types/alt-notnull-toggle-accdb-dao records empty ACCDB Long)"), default, _pageCount);
+                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN '{col.Name}' NOT NULL on {(isJet4Mdb ? "Jet 4 MDB" : "ACCDB")} {request.Route} (rows={table.RowCount}, type=0x{col.TypeCode:X2}) is not recorded (evidence/r-q44-ddl-alter-types/alt-notnull-toggle-accdb-dao, r-q65-ready-gate/schemawriter-mdb-props-and-validation-accdb-mdb)"), default, _pageCount);
             }
-            if (!TryReadTableLvProp(entry, out LongValuePlan? reqOldPlan, out _, out _, out SchemaRefusal? reqLvRefusal))
+            if (!TryReadTableLvProp(entry, out LongValuePlan? reqOldPlan, out List<string> reqNames, out List<PropertyMap> reqMaps, out SchemaRefusal? reqLvRefusal))
             {
                 return new SchemaOutcome(reqLvRefusal, default, _pageCount);
             }
-            if (reqOldPlan is not null)
+            if (reqOldPlan is { Form: LongValueForm.Chain } || (isJet4Mdb && reqOldPlan is not null))
             {
-                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN '{col.Name}' NOT NULL on '{entry.Name}' with existing MSysObjects.LvProp is not recorded"), default, _pageCount);
+                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN '{col.Name}' NOT NULL on '{entry.Name}' with {(isJet4Mdb ? "existing Jet 4 MDB" : "chained")} MSysObjects.LvProp is not recorded"), default, _pageCount);
             }
-            PropertyMap[] reqMaps = [new PropertyMap(PropertySectionKind.ColumnValues, col.Name, [SqlFieldRequired])];
-            string[] reqNames = [SqlFieldRequired.Name];
+            UpsertColumnProperty(reqNames, reqMaps, col.Name, SqlFieldRequired);
             if (TryFlushPendingQueryDef(workspace, out bool reqFlushedQd, out SchemaOutcome? reqQdFail))
             {
                 return reqQdFail!.Value;
@@ -4675,7 +4683,7 @@ public sealed partial class SchemaWriter
             AcceptOutcome reqAccepted = workspace.AcceptSchemaChange(
                 _cache,
                 ObjectSemantics,
-                p => CompileAlterColumnLvPropOnly(p, entry.Root, reqNames, reqMaps, dateUpdateBits, workspace.SessionReservedPages(_cache), !workspace.HasGlobalMapActivity(_cache), out reqExtent));
+                p => CompileAlterColumnLvPropOnly(p, entry.Root, reqNames, [.. reqMaps], dateUpdateBits, workspace.SessionReservedPages(_cache), !workspace.HasGlobalMapActivity(_cache), out reqExtent));
             return new SchemaOutcome(null, reqAccepted, reqAccepted.Accepted ? reqExtent : _pageCount, PublishedAny: Published(reqAccepted) || reqFlushedQd);
         }
 
@@ -4771,7 +4779,8 @@ public sealed partial class SchemaWriter
         }
         bool admittedTransition =
             (col.TypeCode == NativeTypes.Long && targetType == NewFieldType.Double && !isJet4Mdb && request.Route == SchemaRoute.Sql && request.DefaultValue is null)
-            || (col.TypeCode == NativeTypes.Double && targetType == NewFieldType.Text && !isJet4Mdb && request.Route == SchemaRoute.Sql && request.DefaultValue is null)
+            || (col.TypeCode == NativeTypes.Double && targetType == NewFieldType.Text && request.Route == SchemaRoute.Sql && request.DefaultValue is null)
+            || (col.TypeCode == NativeTypes.Text && targetType == NewFieldType.Long && !isJet4Mdb && request.Route == SchemaRoute.Sql && request.DefaultValue is null)
             || (col.TypeCode == NativeTypes.Long && targetType == NewFieldType.Text && request.DefaultValue is null
                 && ((!isJet4Mdb && (request.Route == SchemaRoute.Sql || (request.Route == SchemaRoute.Ado && table.RowCount == 0))) || (isJet4Mdb && request.Route == SchemaRoute.Sql)))
             || (col.TypeCode == NativeTypes.Text && targetType == NewFieldType.Text && request.DefaultValue is null
@@ -4820,11 +4829,10 @@ public sealed partial class SchemaWriter
         else if (modOldPlan is not null)
         {
             bool preserveExistingTableLvProp =
-                !isJet4Mdb
-                && request.Route == SchemaRoute.Sql
-                && col.TypeCode == NativeTypes.Long
-                && targetType == NewFieldType.Text
-                && !existingModMaps.Any(m => m.Kind == PropertySectionKind.ColumnValues && string.Equals(m.MapName, col.Name, StringComparison.OrdinalIgnoreCase));
+                request.Route == SchemaRoute.Sql
+                && ((col.TypeCode == NativeTypes.Long && targetType == NewFieldType.Text)
+                    || (col.TypeCode == NativeTypes.Double && targetType == NewFieldType.Text)
+                    || (!isJet4Mdb && col.TypeCode == NativeTypes.Text && targetType == NewFieldType.Long));
             if (!preserveExistingTableLvProp)
             {
                 return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN '{col.Name}' type/size change without DEFAULT on '{entry.Name}' with existing MSysObjects.LvProp is not recorded"), default, _pageCount);
@@ -4846,11 +4854,11 @@ public sealed partial class SchemaWriter
         uint sortInfo = (uint)_sortOrder.Identifier | ((uint)_sortOrder.Reserved << 16) | ((uint)(byte)_sortOrder.Version << 24);
         ColumnSpec oldColSpec = spec.Columns[colIdx];
         ColumnSpec newColSpec;
-        if (targetType == NewFieldType.Double)
+        if (targetType is NewFieldType.Double or NewFieldType.Long)
         {
             if (spec.MaxColumns != spec.Columns.Count)
             {
-                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN '{col.Name}' to fixed Double when MaxColumns ({spec.MaxColumns}) != Columns.Count ({spec.Columns.Count}) is not recorded"), default, _pageCount);
+                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN '{col.Name}' to fixed {targetType} when MaxColumns ({spec.MaxColumns}) != Columns.Count ({spec.Columns.Count}) is not recorded"), default, _pageCount);
             }
             int fixedEnd = 0;
             foreach (ColumnDescriptor existingCol in table.Columns)
@@ -4860,19 +4868,20 @@ public sealed partial class SchemaWriter
                     fixedEnd = Math.Max(fixedEnd, existingCol.FixedOffset + existingCol.Length);
                 }
             }
-            if (fixedEnd + 8 > ushort.MaxValue)
+            ushort targetLength = targetType == NewFieldType.Double ? (ushort)8 : (ushort)4;
+            if (fixedEnd + targetLength > ushort.MaxValue)
             {
-                return new SchemaOutcome(new SchemaRefusal(null, $"fixed column bytes ({fixedEnd + 8}) exceed 16-bit FixedOffset range"), default, _pageCount);
+                return new SchemaOutcome(new SchemaRefusal(null, $"fixed column bytes ({fixedEnd + targetLength}) exceed 16-bit FixedOffset range"), default, _pageCount);
             }
             newColSpec = oldColSpec with
             {
-                TypeCode = NativeTypes.Double,
+                TypeCode = targetType == NewFieldType.Double ? NativeTypes.Double : NativeTypes.Long,
                 PhysicalNumber = newPhys,
                 VariableIndex = spec.VariableColumns,
                 TypeInfo = sortInfo,
                 Flags = FixedColumnFlags,
                 FixedOffset = (ushort)fixedEnd,
-                Length = 8,
+                Length = targetLength,
             };
         }
         else
@@ -7075,6 +7084,19 @@ public sealed partial class SchemaWriter
             encoded = EncodedField.OfBytes(bytes);
             return true;
         }
+        if (targetType == NewFieldType.Long && oldVal.Kind == NativeKind.Text)
+        {
+            string text = oldVal.Text ?? "";
+            if (!int.TryParse(text, System.Globalization.NumberStyles.AllowLeadingSign, System.Globalization.CultureInfo.InvariantCulture, out int intVal))
+            {
+                failure = $"converting Text value '{text}' to Long is not recorded";
+                return false;
+            }
+            byte[] bytes = new byte[4];
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(bytes, intVal);
+            encoded = EncodedField.OfBytes(bytes);
+            return true;
+        }
         if (targetType == NewFieldType.Text)
         {
             string? text = null;
@@ -7090,16 +7112,12 @@ public sealed partial class SchemaWriter
             else if (oldVal.Kind == NativeKind.Double)
             {
                 double d = BitConverter.UInt64BitsToDouble(oldVal.Bits);
-                if (!double.IsFinite(d)
-                    || (double.IsNegative(d) && d == 0.0)
-                    || Math.Truncate(d) != d
-                    || d < int.MinValue
-                    || d > int.MaxValue)
+                if (!double.IsFinite(d) || (double.IsNegative(d) && d == 0.0))
                 {
-                    failure = $"converting Double value {d:R} to Text is not recorded (evidence/r-q44-ddl-alter-types/alt-long-double-text-rows-accdb-dao records exact Int32 integers 10 and -5 only)";
+                    failure = $"converting Double value {d:R} to Text is not recorded (evidence/r-q44-ddl-alter-types/alt-long-double-text-rows-accdb-dao, r-q65-ready-gate/schemawriter-mdb-props-and-validation-accdb-mdb)";
                     return false;
                 }
-                text = ((int)d).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                text = d.ToString("G15", System.Globalization.CultureInfo.InvariantCulture);
                 if (text.Length > targetSize)
                 {
                     failure = $"converted Double value '{text}' exceeds target Text({targetSize}) length (truncation on Double->Text is not recorded)";
@@ -8811,10 +8829,6 @@ public sealed partial class SchemaWriter
         if (workspace.Depth > 0)
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"mutating user property '{propertyName}' on {objectLabel} inside BeginTrans is not recorded (evidence/r-q51-codecs-props-compact/prop-db-lifecycle-accdb)"), default, _pageCount);
-        }
-        if (isJet4Mdb && workspace.IsExclusiveSession(_cache))
-        {
-            return new SchemaOutcome(new SchemaRefusal(null, $"mutating user property '{propertyName}' on {objectLabel} in an exclusive Jet 4 MDB session is not recorded (evidence/r-q56-dao-ddl-props/prop-db-exclusive-accdb, prop-tdef-exclusive-accdb record ACCDB)"), default, _pageCount);
         }
 
         TableDefinition objects = _catalog.ObjectTable;

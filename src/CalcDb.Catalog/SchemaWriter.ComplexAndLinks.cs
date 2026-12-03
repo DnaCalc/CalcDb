@@ -19,6 +19,7 @@ public sealed partial class SchemaWriter
     private const byte FlatSecondaryIndexFlags = 0x88;
 
     private static readonly StoredProperty DaoAppendOnlyTrue = new("AppendOnly", 0x01, NativeTypes.Boolean, [0x01, 0x00, 0x00, 0x00]);
+    private static readonly StoredProperty DaoAppendOnlyFalse = new("AppendOnly", 0x01, NativeTypes.Boolean, [0x00, 0x00, 0x00, 0x00]);
 
     /// <summary>
     /// Append an Access attached/linked table (<c>dbAttachedTable = 6</c>, <c>Database = fullPath</c>,
@@ -162,7 +163,7 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, "DROP/Delete of a linked table inside BeginTrans is not recorded"), default, _pageCount);
         }
-        if (request.Route != SchemaRoute.Dao)
+        if (request.Route is not (SchemaRoute.Dao or SchemaRoute.Sql))
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"Delete of linked table '{entry.Name}' on {request.Route} route is not recorded"), default, _pageCount);
         }
@@ -484,10 +485,6 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(file, default, _pageCount);
         }
-        if (!appendOnly)
-        {
-            return new SchemaOutcome(new SchemaRefusal(null, "clearing Field.AppendOnly (False) is not recorded"), default, _pageCount);
-        }
         if (workspace.Depth > 0 || workspace.IsExclusiveSession(_cache))
         {
             return new SchemaOutcome(new SchemaRefusal(null, "setting Field.AppendOnly inside BeginTrans or an exclusive session is not recorded"), default, _pageCount);
@@ -544,6 +541,19 @@ public sealed partial class SchemaWriter
             return new SchemaOutcome(new SchemaRefusal(null, "MSysComplexColumns: " + ccReadFail), default, _pageCount);
         }
 
+        if (!appendOnly)
+        {
+            return ClearMemoAppendOnly(
+                workspace,
+                entry,
+                table,
+                baseSpec,
+                col.Name,
+                complexColsTable,
+                existingComplexRows,
+                dateUpdateBits);
+        }
+
         return SetOrAppendMemoAppendOnly(
             workspace,
             entry,
@@ -568,9 +578,7 @@ public sealed partial class SchemaWriter
         {
             return false;
         }
-        byte[] reencoded = new byte[_d.PageSize];
-        TableDefEncoder.Encode(reencoded, s, _d);
-        if (PinCopy(table.FirstPage) is not { } storedTdef || !storedTdef.AsSpan().SequenceEqual(reencoded))
+        if (PinCopy(table.FirstPage) is not { } storedTdef || !LiveTableDefMatchesStored(storedTdef, s))
         {
             return false;
         }
@@ -674,6 +682,482 @@ public sealed partial class SchemaWriter
         return new SchemaOutcome(null, outcome, extent, PublishedAny: Published(outcome));
     }
 
+    /// <summary>
+    /// Clear <c>Field.AppendOnly = False</c> on a Memo column (R-COMPLEX-1,
+    /// <c>evidence/r-q65-ready-gate/complex-fields-bookmark-and-appendonly-edges-accdb/18c6720253.a1.json</c>
+    /// <c>q65-hist.accdb</c> <c>after-hist-updates-false-close</c>): when no other Memo column uses
+    /// VersionHistory, removes the hidden <c>VersionHistory_&lt;GUID&gt;</c> column/index/map slot from the host
+    /// table (preserving <c>MaxColumns</c>), deletes the <c>MSysComplexColumns</c> row, drops
+    /// <c>MSysComplexTypeVH_*</c> and <c>f_*_VersionHistory_*</c> (dropping the Memo column prior to
+    /// <see cref="DroppedTableDefKind"/> <c>0x08</c> and keeping <c>MSysACEs</c> rows intact), frees all owned
+    /// pages on Page 1, and updates <c>MSysObjects.LvProp</c> (<c>AppendOnly = False</c>, clearing
+    /// <c>ObjectValues("")</c> <c>AppendOnly</c> and shrinking to inline if <= 64 bytes).
+    /// </summary>
+    private SchemaOutcome ClearMemoAppendOnly(
+        TransactionCoordinator workspace,
+        CatalogEntry entry,
+        TableDefinition table,
+        TableDefSpec baseSpec,
+        string memoName,
+        TableDefinition complexColsTable,
+        IReadOnlyList<SystemRow> existingComplexRows,
+        ulong dateUpdateBits)
+    {
+        if (TryLoadEditableTableLvProp(entry, out List<string> baseNames, out List<PropertyMap> baseMaps) is { } lvFail)
+        {
+            return lvFail;
+        }
+        if (!TryBuildClearedAppendOnlyProperties(baseNames, baseMaps, memoName, out List<string> nextNames, out List<PropertyMap> nextMaps, out string? propFail))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, propFail), default, _pageCount);
+        }
+
+        SystemRow[] tableComplexRows =
+        [
+            .. existingComplexRows.Where(r => r[2].Kind == NativeKind.Long && r[2].Integer == entry.Id),
+        ];
+        SystemRow? existingVhRow = tableComplexRows.FirstOrDefault(r =>
+            r[4].Kind == NativeKind.Text
+            && r[4].Text is { } cname
+            && cname.StartsWith("VersionHistory_", StringComparison.Ordinal));
+        if (existingVhRow is null)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"clearing Field.AppendOnly (False) on '{entry.Name}.{memoName}' without a VersionHistory entry is not recorded"), default, _pageCount);
+        }
+        if (tableComplexRows.Length > 1)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"clearing Field.AppendOnly (False) on '{entry.Name}' with multiple MSysComplexColumns entries ({tableComplexRows.Length}) is not recorded"), default, _pageCount);
+        }
+
+        int vhTypeId = (int)existingVhRow[1].Integer;
+        int vhFlatId = (int)existingVhRow[3].Integer;
+        string vhColName = existingVhRow[4].Text!;
+        CatalogEntry? vhTypeEntry = _catalog.Entries.FirstOrDefault(e => e.Id == vhTypeId);
+        CatalogEntry? vhFlatEntry = _catalog.Entries.FirstOrDefault(e => e.Id == vhFlatId);
+        if (vhTypeEntry is null || vhFlatEntry is null
+            || Table(vhTypeEntry, out _) is not { } vhTypeTable
+            || Table(vhFlatEntry, out _) is not { } vhFlatTable
+            || TableDefEncoder.SpecOf(vhTypeTable, out _) is not { } vhTypeSpec
+            || TableDefEncoder.SpecOf(vhFlatTable, out _) is not { } vhFlatSpec)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"existing VersionHistory tables for '{entry.Name}' could not be opened cleanly"), default, _pageCount);
+        }
+        if (vhTypeTable.Columns.Count != 2 || vhFlatTable.Columns.Count != 4
+            || vhTypeTable.Columns.All(c => !string.Equals(c.Name, memoName, StringComparison.OrdinalIgnoreCase))
+            || vhFlatTable.Columns.All(c => !string.Equals(c.Name, memoName, StringComparison.OrdinalIgnoreCase)))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"clearing Field.AppendOnly (False) while other AppendOnly Memo columns share VersionHistory on '{entry.Name}' is not recorded"), default, _pageCount);
+        }
+
+        int vhColSpecIdx = -1;
+        for (int i = 0; i < baseSpec.Columns.Count; i++)
+        {
+            ColumnSpec c = baseSpec.Columns[i];
+            if (c.TypeCode == NativeTypes.Complex && string.Equals(c.Name, vhColName, StringComparison.OrdinalIgnoreCase))
+            {
+                vhColSpecIdx = i;
+                break;
+            }
+        }
+        if (vhColSpecIdx < 0)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"hidden column '{vhColName}' not found in '{entry.Name}' TableDef"), default, _pageCount);
+        }
+        ushort vhPhysColNum = baseSpec.Columns[vhColSpecIdx].PhysicalNumber;
+        int vhPhysIdx = -1;
+        for (int i = 0; i < baseSpec.PhysicalIndexes.Count; i++)
+        {
+            PhysicalIndexSpec pi = baseSpec.PhysicalIndexes[i];
+            if (pi.Columns.Count == 1 && pi.Columns[0].PhysicalNumber == vhPhysColNum)
+            {
+                vhPhysIdx = i;
+                break;
+            }
+        }
+        int vhLogIdx = baseSpec.LogicalIndexes.Count - 1;
+        if (vhPhysIdx != baseSpec.PhysicalIndexes.Count - 1
+            || vhLogIdx < 0
+            || baseSpec.LogicalIndexes[vhLogIdx].PhysicalNumber != (uint)vhPhysIdx)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"clearing Field.AppendOnly (False) when '{vhColName}' is not the trailing index on '{entry.Name}' is not recorded"), default, _pageCount);
+        }
+        PhysicalIndexSpec vhPhys = baseSpec.PhysicalIndexes[vhPhysIdx];
+        if (vhPhys.OwnedMap.Page != table.OwnedMap.Page)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"'{entry.Name}' VersionHistory index map page {vhPhys.OwnedMap.Page} != {table.OwnedMap.Page}"), default, _pageCount);
+        }
+        if (ReadMapPagesForDrop(vhPhys.OwnedMap, out string? vhPagesFail) is not { } vhIdxPages)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"'{entry.Name}' VersionHistory OwnedMap: {vhPagesFail}"), default, _pageCount);
+        }
+        string? flatDropFail = null;
+        if (!TryBuildBackingDropPlan(vhTypeEntry, vhTypeTable, vhTypeSpec, memoName, out BackingDropPlan? vhTypePlan, out string? typeDropFail)
+            || !TryBuildBackingDropPlan(vhFlatEntry, vhFlatTable, vhFlatSpec, memoName, out BackingDropPlan? vhFlatPlan, out flatDropFail))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, typeDropFail ?? flatDropFail), default, _pageCount);
+        }
+
+        IReadOnlyList<uint> sessionReserved = workspace.SessionReservedPages(_cache);
+        ulong extent = _pageCount;
+        DeferredCatalogCommitKind? allowedPendingKind =
+            workspace.TryPeekDeferredCatalogCommit(_cache, out DeferredCatalogCommit? priorDeferred)
+            && priorDeferred!.Kind == DeferredCatalogCommitKind.TableDefAppend
+                ? DeferredCatalogCommitKind.TableDefAppend
+                : null;
+        AcceptOutcome outcome = workspace.AcceptSchemaChange(
+            _cache,
+            ObjectSemantics,
+            p => CompileClearMemoAppendOnly(
+                p,
+                entry,
+                table,
+                baseSpec,
+                vhColSpecIdx,
+                vhPhysIdx,
+                vhLogIdx,
+                vhIdxPages,
+                existingVhRow.Root,
+                complexColsTable,
+                vhTypePlan!,
+                vhFlatPlan!,
+                nextNames,
+                nextMaps,
+                dateUpdateBits,
+                sessionReserved,
+                out extent),
+            allowPendingDeferredKind: allowedPendingKind);
+        return new SchemaOutcome(null, outcome, extent, PublishedAny: Published(outcome));
+    }
+
+    private sealed record BackingDropPlan(
+        CatalogEntry Entry,
+        uint FirstPage,
+        uint MapPage,
+        byte[] DroppedTableDefBytes,
+        IReadOnlyList<uint> ReleasedPages,
+        IReadOnlyList<byte> SecondaryOwnedSlots,
+        IReadOnlyList<byte> SecondaryFreeSlots);
+
+    private bool TryBuildBackingDropPlan(
+        CatalogEntry entry,
+        TableDefinition table,
+        TableDefSpec spec,
+        string memoName,
+        out BackingDropPlan? plan,
+        out string? failure)
+    {
+        plan = null;
+        failure = null;
+        uint mapPage = table.OwnedMap.Page;
+        if (table.FreeMap.Page != mapPage || table.OwnedMap.Row != 0 || table.FreeMap.Row != 1)
+        {
+            failure = $"{entry.Name} map layout is not on a single map page with OwnedMap=0, FreeMap=1";
+            return false;
+        }
+        int colIdx = -1;
+        for (int i = 0; i < spec.Columns.Count; i++)
+        {
+            if (string.Equals(spec.Columns[i].Name, memoName, StringComparison.OrdinalIgnoreCase))
+            {
+                colIdx = i;
+                break;
+            }
+        }
+        if (colIdx < 0)
+        {
+            failure = $"{entry.Name} does not contain column '{memoName}'";
+            return false;
+        }
+        ColumnSpec droppedCol = spec.Columns[colIdx];
+        List<ColumnSpec> nextCols = [.. spec.Columns];
+        nextCols.RemoveAt(colIdx);
+        List<LvalColumnMapSpec> nextLvalMaps = [.. spec.LvalColumnMaps.Where(m => m.PhysicalNumber != droppedCol.PhysicalNumber)];
+        TableDefSpec droppedSpec = spec with
+        {
+            Columns = nextCols,
+            LvalColumnMaps = nextLvalMaps,
+        };
+        byte[]? priorBackingPage = PinCopy(table.FirstPage);
+        byte[] tdefBytes = priorBackingPage is not null
+            ? EncodeTableDefPreservingTail(droppedSpec, priorBackingPage)
+            : EncodeTableDefPreservingTail(droppedSpec, []);
+        tdefBytes[_d.DataPage.Kind.Offset] = DroppedTableDefKind;
+
+        List<uint> released = [table.FirstPage, mapPage];
+        HashSet<uint> seen = [table.FirstPage, mapPage];
+        void AddRange(IReadOnlyList<uint> pages)
+        {
+            foreach (uint pg in pages)
+            {
+                if (seen.Add(pg))
+                {
+                    released.Add(pg);
+                }
+            }
+        }
+        if (ReadMapPagesForDrop(table.OwnedMap, out string? dataFail) is not { } dataPages)
+        {
+            failure = $"{entry.Name} OwnedMap: {dataFail}";
+            return false;
+        }
+        AddRange(dataPages);
+
+        List<byte> secOwned = [];
+        List<byte> secFree = [];
+        foreach (PhysicalIndex pi in table.PhysicalIndexes)
+        {
+            if (pi.OwnedMap.Page != mapPage)
+            {
+                failure = $"{entry.Name} index {pi.Number} map page {pi.OwnedMap.Page} != {mapPage}";
+                return false;
+            }
+            if (ReadMapPagesForDrop(pi.OwnedMap, out string? idxFail) is not { } idxPages)
+            {
+                failure = $"{entry.Name} index {pi.Number} OwnedMap: {idxFail}";
+                return false;
+            }
+            AddRange(idxPages);
+            secOwned.Add(pi.OwnedMap.Row);
+        }
+        foreach (LvalColumnMapSpec lv in table.LongValueMaps)
+        {
+            if (lv.OwnedMap.Page != mapPage || lv.FreeMap.Page != mapPage)
+            {
+                failure = $"{entry.Name} LVAL column {lv.PhysicalNumber} map page mismatch";
+                return false;
+            }
+            if (ReadMapPagesForDrop(lv.OwnedMap, out string? lvFail) is not { } lvPages)
+            {
+                failure = $"{entry.Name} LVAL column {lv.PhysicalNumber} OwnedMap: {lvFail}";
+                return false;
+            }
+            AddRange(lvPages);
+            secOwned.Add(lv.OwnedMap.Row);
+            secFree.Add(lv.FreeMap.Row);
+        }
+        secOwned.Sort();
+        secFree.Sort();
+
+        plan = new BackingDropPlan(entry, table.FirstPage, mapPage, tdefBytes, released, secOwned, secFree);
+        return true;
+    }
+
+    private static bool TryBuildClearedAppendOnlyProperties(
+        List<string> baseNames,
+        List<PropertyMap> baseMaps,
+        string memoName,
+        out List<string> nextNames,
+        out List<PropertyMap> nextMaps,
+        out string? failure)
+    {
+        nextNames = [];
+        nextMaps = [];
+        failure = null;
+
+        int colIdx = baseMaps.FindIndex(m => m.Kind == PropertySectionKind.ColumnValues && string.Equals(m.MapName, memoName, StringComparison.OrdinalIgnoreCase));
+        if (colIdx < 0)
+        {
+            failure = $"clearing Field.AppendOnly (False) when column '{memoName}' has no AppendOnly property is not recorded";
+            return false;
+        }
+        StoredProperty? aoProp = baseMaps[colIdx].Properties.FirstOrDefault(p => string.Equals(p.Name, "AppendOnly", StringComparison.Ordinal));
+        if (aoProp is null || aoProp.Payload.Length != 4 || aoProp.Payload[0] == 0)
+        {
+            failure = $"clearing Field.AppendOnly (False) when column '{memoName}' AppendOnly is not True is not recorded";
+            return false;
+        }
+
+        foreach (PropertyMap m in baseMaps)
+        {
+            if (m.Kind == PropertySectionKind.ObjectValues && m.MapName.Length == 0)
+            {
+                List<StoredProperty> filteredObj = [.. m.Properties.Where(p => !string.Equals(p.Name, "AppendOnly", StringComparison.Ordinal))];
+                if (filteredObj.Count > 0)
+                {
+                    nextMaps.Add(m with { Properties = filteredObj });
+                }
+            }
+            else if (m.Kind == PropertySectionKind.ColumnValues && string.Equals(m.MapName, memoName, StringComparison.OrdinalIgnoreCase))
+            {
+                bool onlyDefaultAppendOnlyTriple = m.Properties.All(p =>
+                    string.Equals(p.Name, "AppendOnly", StringComparison.Ordinal)
+                    || (string.Equals(p.Name, "AllowZeroLength", StringComparison.Ordinal) && p.Payload is [0, 0, 0, 0])
+                    || (string.Equals(p.Name, "Required", StringComparison.Ordinal) && p.Payload is [0, 0, 0, 0]));
+                List<StoredProperty> colProps = onlyDefaultAppendOnlyTriple
+                    ? [DaoAppendOnlyFalse]
+                    : [.. m.Properties.Select(p => string.Equals(p.Name, "AppendOnly", StringComparison.Ordinal) ? DaoAppendOnlyFalse : p)];
+                nextMaps.Add(new PropertyMap(PropertySectionKind.ColumnValues, m.MapName, colProps));
+            }
+            else
+            {
+                nextMaps.Add(m);
+            }
+        }
+
+        HashSet<string> usedNames = new(StringComparer.Ordinal);
+        foreach (PropertyMap m in nextMaps)
+        {
+            foreach (StoredProperty p in m.Properties)
+            {
+                usedNames.Add(p.Name);
+            }
+        }
+        foreach (string n in baseNames)
+        {
+            if (usedNames.Contains(n))
+            {
+                nextNames.Add(n);
+            }
+        }
+        if (usedNames.Contains("AppendOnly") && !nextNames.Contains("AppendOnly", StringComparer.Ordinal))
+        {
+            nextNames.Add("AppendOnly");
+        }
+        return true;
+    }
+
+    private CompiledChange CompileClearMemoAppendOnly(
+        FileParticipant p,
+        CatalogEntry entry,
+        TableDefinition table,
+        TableDefSpec baseSpec,
+        int vhColSpecIdx,
+        int vhPhysIdx,
+        int vhLogIdx,
+        IReadOnlyList<uint> vhIdxPages,
+        RowId complexColsRow,
+        TableDefinition complexColsTable,
+        BackingDropPlan vhTypePlan,
+        BackingDropPlan vhFlatPlan,
+        List<string> nextNames,
+        List<PropertyMap> nextMaps,
+        ulong dateUpdateBits,
+        IReadOnlyList<uint> sessionReserved,
+        out ulong extent)
+    {
+        extent = _pageCount;
+        var work = new Work(p);
+        var allocator = new PageAllocator(_cache, _d, _pageCount, sessionReserved);
+        List<uint> releasedAtClose = [];
+
+        // 1. Remove VersionHistory_<GUID> column, index, and map slot from host table T (preserving MaxColumns).
+        PhysicalIndexSpec vhPhys = baseSpec.PhysicalIndexes[vhPhysIdx];
+        foreach (uint pg in vhIdxPages)
+        {
+            if (allocator.Free(p.Overlay, pg, out string? freeFail) is null)
+            {
+                return NotWritten(freeFail);
+            }
+            if (!ApplyMapBit(work, p.Overlay, vhPhys.OwnedMap, pg, member: false, out _))
+            {
+                return work.NotWritten();
+            }
+            releasedAtClose.Add(pg);
+        }
+        if (!work.Apply(new PageEdit(table.OwnedMap.Page, new DataPageDeleteDelta(vhPhys.OwnedMap.Row, _d), PageRole.Map)))
+        {
+            return work.NotWritten();
+        }
+        List<ColumnSpec> nextCols = [.. baseSpec.Columns];
+        nextCols.RemoveAt(vhColSpecIdx);
+        List<PhysicalIndexSpec> nextPhys = [.. baseSpec.PhysicalIndexes];
+        nextPhys.RemoveAt(vhPhysIdx);
+        List<LogicalIndexSpec> nextLog = [.. baseSpec.LogicalIndexes];
+        nextLog.RemoveAt(vhLogIdx);
+        byte[]? storedHPage = PinCopy(table.FirstPage);
+        // ACE tears down VersionHistory in two TableDef rewrites on the live page: drop the VersionHistory
+        // physical/logical index first, then drop the hidden VersionHistory_<GUID> column, preserving tail bytes
+        // beyond (end + 8) after each shrink (18c6720253.a1 pgh1 -> pgh2 page 42).
+        TableDefSpec indexDroppedSpec = baseSpec with
+        {
+            PhysicalIndexes = nextPhys,
+            LogicalIndexes = nextLog,
+        };
+        byte[] midTdefBytes = storedHPage is not null
+            ? EncodeTableDefPreservingTail(indexDroppedSpec, storedHPage)
+            : EncodeTableDefPreservingTail(indexDroppedSpec, []);
+        TableDefSpec updatedHSpec = indexDroppedSpec with
+        {
+            Columns = nextCols,
+        };
+        byte[] hTdefBytes = EncodeTableDefPreservingTail(updatedHSpec, midTdefBytes);
+        if (!work.Apply(new PageEdit(table.FirstPage, new WholePage(hTdefBytes), PageRole.Catalog)))
+        {
+            return work.NotWritten();
+        }
+
+        // 2. Delete the MSysComplexColumns row and drop MSysComplexTypeVH_* and f_*_VersionHistory_* without deleting MSysACEs.
+        if (!work.Delete(this, complexColsTable, complexColsRow, releasedAtClose: releasedAtClose)
+            || !DropVersionHistoryBackingTable(work, p.Overlay, allocator, releasedAtClose, vhTypePlan)
+            || !DropVersionHistoryBackingTable(work, p.Overlay, allocator, releasedAtClose, vhFlatPlan))
+        {
+            return work.NotWritten();
+        }
+
+        // 3. Rewrite host table's MSysObjects.LvProp (AppendOnly = False; allow shrinking SingleRow LVAL back to inline).
+        if (!ApplyObjectProperties(
+            work,
+            p.Overlay,
+            allocator,
+            entry.Root,
+            [.. nextMaps],
+            dateUpdateBits,
+            releasedAtClose,
+            explicitNames: nextNames,
+            allowShrinkToInline: true,
+            allowSharedLvalPage: true))
+        {
+            return work.NotWritten();
+        }
+        extent = PageAllocator.ExtentOf(_cache, Math.Max(_pageCount, allocator.ExtentPages), p.Overlay);
+        bool unreservedAlloc = allocator.AllocatedCount > allocator.ConsumedReservedPages.Count;
+        return work.Change(
+            _cache,
+            releasedAtClose,
+            consumedReservedPages: allocator.ConsumedReservedPages,
+            allocatedGlobalMapPages: unreservedAlloc ? [.. allocator.AllocatedPages] : null,
+            baseExtentPages: unreservedAlloc ? extent : 0);
+    }
+
+    private bool DropVersionHistoryBackingTable(
+        Work work,
+        PrivateOverlay overlay,
+        PageAllocator allocator,
+        List<uint> releasedAtClose,
+        BackingDropPlan plan)
+    {
+        if (!work.Delete(this, _catalog.ObjectTable, plan.Entry.Root, catalogDelete: true, releasedAtClose: releasedAtClose))
+        {
+            return false;
+        }
+        foreach (uint freed in plan.ReleasedPages)
+        {
+            if (allocator.Free(overlay, freed, out string? freeFail) is null)
+            {
+                work.Fail(freeFail!);
+                return false;
+            }
+            releasedAtClose.Add(freed);
+        }
+        foreach (byte slot in plan.SecondaryOwnedSlots)
+        {
+            if (!work.Apply(new PageEdit(plan.MapPage, new DataPageDeleteDelta(slot, _d), PageRole.Map)))
+            {
+                return false;
+            }
+        }
+        foreach (byte slot in plan.SecondaryFreeSlots)
+        {
+            if (!work.Apply(new PageEdit(plan.MapPage, new DataPageDeleteDelta(slot, _d), PageRole.Map)))
+            {
+                return false;
+            }
+        }
+        return work.Apply(new PageEdit(plan.MapPage, new DataPageDeleteDelta(0, _d), PageRole.Map))
+            && work.Apply(new PageEdit(plan.MapPage, new DataPageDeleteDelta(1, _d), PageRole.Map))
+            && work.Apply(new PageEdit(plan.FirstPage, new WholePage(plan.DroppedTableDefBytes), PageRole.Catalog));
+    }
+
     private CompiledChange CompileAppendComplexField(
         FileParticipant p,
         CatalogEntry entry,
@@ -753,7 +1237,7 @@ public sealed partial class SchemaWriter
         uint physNum = (uint)baseSpec.PhysicalIndexes.Count;
         uint logNum = (uint)baseSpec.LogicalIndexes.Count;
         string idxName = Truncate64($"{f.Name}_{guid32}");
-        var newPhys = new PhysicalIndexSpec([new(nextColNum, true, AscendingColumnFlags)], new RowLocator(table.OwnedMap.Page, tIdxSlot), tLeafPage, PrimaryKeyIndexFlags);
+        var newPhys = new PhysicalIndexSpec([new(nextColNum, true, AscendingColumnFlags)], new RowLocator(table.OwnedMap.Page, tIdxSlot), tLeafPage, PrimaryKeyIndexFlags, ExtendedFlags: 0x02);
         var newLog = new LogicalIndexSpec(idxName, logNum, physNum, 0x00);
 
         TableDefSpec updatedSpec = baseSpec with
@@ -866,7 +1350,7 @@ public sealed partial class SchemaWriter
             ushort vhFixedEnd = FixedEndOf(currentSpec);
             var vhCol = new ColumnSpec(vhColBase, NativeTypes.Complex, vhColNum, currentSpec.VariableColumns, 0, (uint)complexId, ComplexColumnFlags, ComplexHiddenExtendedFlags, vhFixedEnd, 4);
             string vhIdxName = $"VersionHistory_{vhGuid36[..Math.Min(16, vhGuid36.Length)]}_{flatGuid32}";
-            var vhPhys = new PhysicalIndexSpec([new(vhColNum, true, AscendingColumnFlags)], new RowLocator(table.OwnedMap.Page, tVhSlot), tVhLeaf, PrimaryKeyIndexFlags);
+            var vhPhys = new PhysicalIndexSpec([new(vhColNum, true, AscendingColumnFlags)], new RowLocator(table.OwnedMap.Page, tVhSlot), tVhLeaf, PrimaryKeyIndexFlags, ExtendedFlags: 0x02);
             var vhLog = new LogicalIndexSpec(Truncate64(vhIdxName), (uint)currentSpec.LogicalIndexes.Count, (uint)currentSpec.PhysicalIndexes.Count, 0x00);
 
             currentSpec = currentSpec with

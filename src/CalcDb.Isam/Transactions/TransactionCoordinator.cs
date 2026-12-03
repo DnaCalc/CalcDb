@@ -233,6 +233,8 @@ public sealed class ExplicitFrame
 
     internal HashSet<PageCache>? RolledBackNonAutoCloseCommits { get; set; }
 
+    internal Dictionary<PageCache, HashSet<uint>>? RolledBackNonAutoTableDefPages { get; set; }
+
     internal Dictionary<AutoNumberCounter, long>? InitialExplicitCounters { get; private set; }
 
     internal (AutoNumberCounter Counter, long Value)? PendingCounterReseed { get; set; }
@@ -678,6 +680,12 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     /// </summary>
     public static readonly TimeSpan ObservedNewBurstMin = TimeSpan.FromSeconds(1);
 
+    /// <summary>
+    /// The shortest pause observed after an automatic Delete to start a new burst and flush prior deletions: 650 ms
+    /// (<c>evidence/r-q65-ready-gate/edit-publication-counter-and-rules-accdb-mdb</c>, <c>q65-burst-del.accdb</c> calls 274-304).
+    /// </summary>
+    public static readonly TimeSpan ObservedDeleteNewBurstMin = TimeSpan.FromMilliseconds(650);
+
     private sealed class TableAcceptedIndex
     {
         public int TotalCount;
@@ -768,6 +776,9 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
 
     /// <summary>Whether the active statement's current transaction level already accepted at least one row change.</summary>
     internal bool HasStatementAcceptedChanges => _frames.Count > 0 && _frames[^1].Changes.Count > 0;
+
+    /// <summary>Whether the active statement's current transaction level already consumed at least one AutoNumber ticket.</summary>
+    internal bool HasStatementConsumedAutoNumbers => _frames.Count > 0 && _frames[^1].ConsumedAutoNumbers is { Count: > 0 };
 
     /// <summary>Whether the active statement's current transaction level already accepted a downward explicit AutoNumber reseed.</summary>
     internal bool HasStatementDownwardReseed => _frames.Count > 0 && _frames[^1].ConsumedAutoNumbers?.Values.Any(m => m.Reseed) == true;
@@ -1824,6 +1835,18 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             {
                 parent.RolledBackNonAutoCloseCommits ??= [];
                 parent.RolledBackNonAutoCloseCommits.UnionWith(nonAutoClose);
+                if (top.RolledBackNonAutoTableDefPages is { Count: > 0 } nonAutoPages)
+                {
+                    parent.RolledBackNonAutoTableDefPages ??= [];
+                    foreach ((PageCache c, HashSet<uint> tpages) in nonAutoPages)
+                    {
+                        if (!parent.RolledBackNonAutoTableDefPages.TryGetValue(c, out HashSet<uint>? dest))
+                        {
+                            parent.RolledBackNonAutoTableDefPages[c] = dest = [];
+                        }
+                        dest.UnionWith(tpages);
+                    }
+                }
             }
             foreach (FileParticipant p in _participants.Values)
             {
@@ -2096,7 +2119,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     /// evidence/r-q41-create-session-counter). Unsupported headers and synthetic caches without a database header
     /// leave page 0 untouched.
     /// </summary>
-    private (MutationOpen Open, string? Detail) DecideCommitCounter(PageCache cache, CommitMode mode, out bool incrementPage0, out bool trackLazyBurst)
+    private (MutationOpen Open, string? Detail) DecideCommitCounter(PageCache cache, CommitMode mode, out bool incrementPage0, out bool trackLazyBurst, bool isDelete = false)
     {
         incrementPage0 = false;
         trackLazyBurst = false;
@@ -2122,7 +2145,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 {
                     incrementPage0 = false;
                 }
-                else if (elapsed >= ObservedNewBurstMin)
+                else if (elapsed >= (isDelete ? ObservedDeleteNewBurstMin : ObservedNewBurstMin))
                 {
                     incrementPage0 = true;
                 }
@@ -2576,7 +2599,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     /// native effect leaves the set as it was; one that stops after an effect keeps the attempt as resolution owner
     /// (the cache restricts admission) and is named.
     /// </summary>
-    private (MutationOpen Open, string? Detail) Publish(bool forceFlush, CommitMode mode, bool keepBurstWindow = false, bool skipCommitCounter = false)
+    private (MutationOpen Open, string? Detail) Publish(bool forceFlush, CommitMode mode, bool keepBurstWindow = false, bool skipCommitCounter = false, bool isDelete = false)
     {
         if (_unwrittenPendingCount > 0 && _pending.Find(c => c.Physical is null) is { } unwritten)
         {
@@ -2598,7 +2621,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             bool trackLazyBurst = false;
             if (!skipCommitCounter)
             {
-                (MutationOpen counterOpen, string? counterDetail) = DecideCommitCounter(p.Cache, mode, out incrementPage0, out trackLazyBurst);
+                (MutationOpen counterOpen, string? counterDetail) = DecideCommitCounter(p.Cache, mode, out incrementPage0, out trackLazyBurst, isDelete);
                 if (counterOpen != MutationOpen.None)
                 {
                     return (counterOpen, counterDetail);
@@ -2903,12 +2926,15 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 "Rollback without CancelUpdate after a CHECK-refused recordset AddNew inside BeginTrans is not recorded (qualified.md R-CAT-1 II-07 Open)");
         }
         ExplicitFrame top = _frames[^1];
-        if (_statement is null && top.Level == 1 && top.RolledBackNonAutoCloseCommits is { Count: > 0 })
+        if (_statement is null
+            && top.Level == 1
+            && top.RolledBackNonAutoCloseCommits is { Count: > 0 }
+            && (top.HasAnySchemaChanges || top.HasConsumedAutoNumbers))
         {
             return new ResolutionOutcome(
                 null,
                 MutationOpen.Publication,
-                "outer Rollback after an inner Rollback on a non-AutoNumber table is not recorded (r-q50/dao-edit-buf-nested-partial)");
+                "outer Rollback after an inner Rollback on a non-AutoNumber table with schema changes or AutoNumbers is not recorded (r-q65/6f38ad30ea.a1)");
         }
         if (_statement is null
             && top.Changes.Exists(c => c.Physical is { ConsumedReservedPages.Count: > 0 } phys
@@ -2983,6 +3009,15 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 {
                     _frames[^1].RolledBackNonAutoCloseCommits ??= [];
                     _frames[^1].RolledBackNonAutoCloseCommits!.Add(nestedCounters.File);
+                    _frames[^1].RolledBackNonAutoTableDefPages ??= [];
+                    if (!_frames[^1].RolledBackNonAutoTableDefPages!.TryGetValue(nestedCounters.File, out HashSet<uint>? tdefPages))
+                    {
+                        _frames[^1].RolledBackNonAutoTableDefPages![nestedCounters.File] = tdefPages = [];
+                    }
+                    foreach ((uint tdefPage, _) in nestedCounters.Snapshots)
+                    {
+                        tdefPages.Add(tdefPage);
+                    }
                 }
             }
             else
@@ -3018,6 +3053,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         List<(PageCache Cache, List<PageEdit> ReserveEdits, List<uint> ReservedPages, List<PageEdit> CatalogCountEdits, bool SplitClose)>? ddlRollbackPlans = null;
         List<PageCache>? daoReservedRollbackCounterCaches = null;
         (PageCache File, uint TableDefPage, TableDefCounterSnapshotDelta Snapshot)? depth1NonAutoCloseEdit = null;
+        List<(PageCache File, List<PageEdit> Edits)>? outerNonAutoCloseEdits = null;
         if (top.HasAnySchemaChanges && Publisher is not null && write is null)
         {
             FormatDescriptor dRb = FormatDescriptor.Jet4Family;
@@ -3131,17 +3167,50 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 }
             }
         }
-        else if (!top.HasAnySchemaChanges && Publisher is not null && write is null && top.Changes.Count > 0)
+        else if (!top.HasAnySchemaChanges && Publisher is not null && write is null)
         {
-            // Only defer reached TableDef counts on depth-1 non-AutoNumber rollback when the session already holds
-            // pending close-commit state (e.g. a created table / 32-page extent reservation in
-            // evidence/r-q63-ready-gate/edit-publication-remaining-accdb-mdb); an opened existing DB with no
-            // close-commit must not flush reached counts or bump 0xE02 at Close
-            // (evidence/r-q-cursor-dao/index-distinctcount-dml, evidence/r-def-cursor-dao/addnew-landing-by-index-and-type).
-            if (TryPlanNonAutoInsertCounters(top, out PageCache? nonAutoFile, out uint nonAutoTdefPage, out TableDefCounterSnapshotDelta? nonAutoSnap)
-                && NeedsCloseCommit(nonAutoFile!))
+            if (top.RolledBackNonAutoCloseCommits is { Count: > 0 } outerNonAutoClose)
             {
-                depth1NonAutoCloseEdit = (nonAutoFile!, nonAutoTdefPage, nonAutoSnap!);
+                // evidence/r-q65-ready-gate/percent-position-small-and-outer-rollback-accdb (6f38ad30ea.a1 calls 248-304):
+                // outer Rollback after an inner Rollback on a non-AutoNumber table defers level 1's reached TableDef
+                // counters and requires the extra Close commit (+2 total on 0xE02 at Close).
+                FormatDescriptor dOuterNonAuto = FormatDescriptor.Jet4Family;
+                foreach (PageCache nonAutoCache in outerNonAutoClose)
+                {
+                    if (!HasCommitCounterHeader(nonAutoCache)
+                        || !_participants.TryGetValue(nonAutoCache, out FileParticipant? nonAutoPart)
+                        || top.RolledBackNonAutoTableDefPages is null
+                        || !top.RolledBackNonAutoTableDefPages.TryGetValue(nonAutoCache, out HashSet<uint>? tpages))
+                    {
+                        continue;
+                    }
+                    List<PageEdit> edits = [];
+                    foreach (uint tpage in tpages)
+                    {
+                        using PagePin? tpin = nonAutoPart.Overlay.Pin(tpage).Pin;
+                        if (tpin is not null && TableDefCounterSnapshotDelta.Capture(tpin.Bytes, dOuterNonAuto) is { } tsnap)
+                        {
+                            edits.Add(new PageEdit(tpage, tsnap, PageRole.Catalog));
+                        }
+                    }
+                    if (edits.Count > 0)
+                    {
+                        (outerNonAutoCloseEdits ??= []).Add((nonAutoCache, edits));
+                    }
+                }
+            }
+            else if (top.Changes.Count > 0)
+            {
+                // Only defer reached TableDef counts on depth-1 non-AutoNumber rollback when the session already holds
+                // pending close-commit state (e.g. a created table / 32-page extent reservation in
+                // evidence/r-q63-ready-gate/edit-publication-remaining-accdb-mdb); an opened existing DB with no
+                // close-commit must not flush reached counts or bump 0xE02 at Close
+                // (evidence/r-q-cursor-dao/index-distinctcount-dml, evidence/r-def-cursor-dao/addnew-landing-by-index-and-type).
+                if (TryPlanNonAutoInsertCounters(top, out PageCache? nonAutoFile, out uint nonAutoTdefPage, out TableDefCounterSnapshotDelta? nonAutoSnap)
+                    && NeedsCloseCommit(nonAutoFile!))
+                {
+                    depth1NonAutoCloseEdit = (nonAutoFile!, nonAutoTdefPage, nonAutoSnap!);
+                }
             }
         }
         foreach (EditFrame e in _edits.ToArray())
@@ -3235,6 +3304,14 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         {
             AppendDeferredCloseEdits(deferredNonAuto.File, [new PageEdit(deferredNonAuto.TableDefPage, deferredNonAuto.Snapshot, PageRole.Catalog)]);
             _splitDeferredCloseEdits.Add(deferredNonAuto.File);
+        }
+        if (outerNonAutoCloseEdits is { Count: > 0 })
+        {
+            foreach ((PageCache nonAutoFile, List<PageEdit> edits) in outerNonAutoCloseEdits)
+            {
+                AppendDeferredCloseEdits(nonAutoFile, edits);
+                _closeCommitRequired.Add(nonAutoFile);
+            }
         }
         top.RestoreExplicitCounters();
         return new ResolutionOutcome(ResolvedChanges: top.Changes.Count);
@@ -4594,6 +4671,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             return result;
         }
         int acceptedCount;
+        bool isDelete;
         if (op.DeferredSingle is { } single)
         {
             op.DeferredSingle = null;
@@ -4614,22 +4692,26 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             }
             op.Complete(single);
             acceptedCount = 1;
+            isDelete = single.Kind == RowChangeKind.Delete;
         }
         else if (accepted is not null)
         {
             op.CompleteBatch(accepted);
             acceptedCount = accepted.Count;
+            isDelete = accepted.Count > 0 && accepted.All(static c => c.Kind == RowChangeKind.Delete);
         }
         else if (op.PromotedSingle is { } promoted)
         {
             op.PromotedSingle = null;
             op.Complete(promoted);
             acceptedCount = 1;
+            isDelete = promoted.Kind == RowChangeKind.Delete;
         }
         else
         {
             op.Complete(null);
             acceptedCount = 0;
+            isDelete = false;
         }
         if (_statement is not null && _frames.Count == 0)
         {
@@ -4640,8 +4722,9 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             return new AcceptOutcome(true);
         }
         // A recordset's automatic operation: lazy burst (qualified.md the page-0 counter: recordset edits gather into one
-        // lazy commit per burst, evidence/r-q8-header-counter two-deletes-*ms-apart).
-        (MutationOpen open, string? detail) = Publish(forceFlush: false, CommitMode.LazyBurst);
+        // lazy commit per burst, evidence/r-q8-header-counter two-deletes-*ms-apart; Delete > 500 ms starts a new burst by 650 ms,
+        // evidence/r-q65-ready-gate/edit-publication-counter-and-rules-accdb-mdb q65-burst-del.accdb calls 274-304).
+        (MutationOpen open, string? detail) = Publish(forceFlush: false, CommitMode.LazyBurst, isDelete: isDelete);
         return new AcceptOutcome(true, null, open, detail);
     }
 

@@ -423,11 +423,7 @@ public static class RowEncoder
             return false;
         }
         int newFixedEnd = Math.Max(oldFixedAreaEnd, newTable.KnownFixedEnd(newC, d));
-        if (oldV > 0 && newFixedEnd > oldFixedAreaEnd)
-        {
-            failure = $"ALTER COLUMN row rewrite extending fixed storage ({oldFixedAreaEnd} -> {newFixedEnd}) on a row with {oldV} existing variable column(s) is not recorded";
-            return false;
-        }
+        int varShift = oldV > 0 && newFixedEnd > oldFixedAreaEnd ? newFixedEnd - oldFixedAreaEnd : 0;
 
         // Preserve ACE's reused scratch buffer: overwrite only [0..oldBody.Length), leaving bytes past oldBody.Length
         // from earlier rows in the same scan intact (alt-long-double-text-rows-accdb-dao after-ddl-1 slot 1).
@@ -478,9 +474,13 @@ public static class RowEncoder
             for (int j = 0; j < oldV; j++)
             {
                 int off = oldEnvelope.MaskStart - 4 - (2 * j);
-                starts[j] = oldBody[off] | (oldBody[off + 1] << 8);
+                starts[j] = (oldBody[off] | (oldBody[off + 1] << 8)) + varShift;
             }
-            int pos = oldV > 0 ? oldVarEnd : newFixedEnd;
+            if (varShift > 0)
+            {
+                oldBody.Slice(oldFixedAreaEnd, oldVarEnd - oldFixedAreaEnd).CopyTo(workBuffer.Slice(newFixedEnd));
+            }
+            int pos = oldV > 0 ? oldVarEnd + varShift : newFixedEnd;
             int newVarBytes = !newColumn.IsFixed && !newValue.IsNull ? (newValue.Bytes?.Length ?? 0) : 0;
             long eod = (long)pos + newVarBytes;
             long trailerLen = 4L + (2L * newV);

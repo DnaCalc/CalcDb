@@ -244,6 +244,7 @@ public sealed class PositionState<T> where T : struct
     {
         NoMatch = false;
         _deletedAnchor = null;
+        _deletedAnchorAtSuccessor = false;
         _invalidAnchor = null;
         Current = null;
         Tag = PositionTag.RolledBackNoCurrent;

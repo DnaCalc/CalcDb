@@ -98,6 +98,7 @@ public sealed record FormatDescriptor
             RowCount = new("jet4.tdef.row_count", "TableDef stream", 16, 4, ByteOrder.Little, "Table row count.", Reference + "; II-04 §1.2"),
             AutoNumber = new("jet4.tdef.autonumber", "TableDef stream", 20, 4, ByteOrder.Little, "AutoNumber-related counter (no consumption rule implied).", Reference + "; II-04 §1.2"),
             AutoNumberIncrement = new("jet4.tdef.autonumber_increment", "TableDef stream", 24, 4, ByteOrder.Little, "Signed 32-bit AutoNumber increment (default 1; seed - increment is stored at offset 20).", "W-07/native-metadata-write; evidence/r-q21-ddl-types: col-counter, col-autoincrement, col-counter-seed-inc, col-counter-seed-inc-ado, col-counter-100-7, col-counter-neg-inc"),
+            ComplexAutoNumber = new("jet4.tdef.complex_autonumber", "TableDef stream", 28, 4, ByteOrder.Little, "Complex/VersionHistory row counter at offset 28 (0 on plain tables; advances per complex/versioned row).", "W-07/R-COMPLEX-1; evidence/r-q65-ready-gate/complex-fields-bookmark-and-appendonly-edges-accdb 18c6720253.a1 pgc2/pgh1/pgh2 page 42"),
             TableType = new("jet4.tdef.table_type", "TableDef stream", 40, 1, ByteOrder.Little, "Table type byte.", Reference + "; II-04 §1.2"),
             MaxColumns = new("jet4.tdef.max_columns", "TableDef stream", 41, 2, ByteOrder.Little, "Historical maximum column count.", Reference + "; II-04 §1.3"),
             VariableColumns = new("jet4.tdef.variable_columns", "TableDef stream", 43, 2, ByteOrder.Little, "Historical variable column count.", Reference + "; II-04 §1.3"),
@@ -194,6 +195,7 @@ public sealed record FormatDescriptor
             OwnedMap = new("jet4.index.owned_map", "physical index descriptor", 34, 4, ByteOrder.Little, "Index-owned map declaration: u8 row then u24LE page.", "S-JACK-INDEX-PIN; II-05 §1.2"),
             RootPage = new("jet4.index.root_page", "physical index descriptor", 38, 4, ByteOrder.Little, "Root page number.", "S-JACK-INDEX-PIN; II-05 §1.2"),
             Flags = new("jet4.index.flags", "physical index descriptor", 46, 1, ByteOrder.Little, "Index flags: 01 unique, 02 ignore nulls, 08 required, 80 preserved.", "S-JACK-INDEX-PIN; II-05 §1.2"),
+            ExtendedFlags = new("jet4.index.extended_flags", "physical index descriptor", 47, 1, ByteOrder.Little, "Physical index extended flags at offset 47 (0x02 on complex/VersionHistory indexes; evidence/r-q65-ready-gate 18c6720253.a1 pgc1/pgh1 page 42).", "W-07/R-COMPLEX-1; evidence/r-q65-ready-gate 18c6720253.a1"),
             UniqueFlag = 0x01,
             IgnoreNullsFlag = 0x02,
             RequiredFlag = 0x08,
@@ -316,6 +318,7 @@ public sealed record TableDefRules
     public required FieldRule RowCount { get; init; }
     public required FieldRule AutoNumber { get; init; }
     public required FieldRule AutoNumberIncrement { get; init; }
+    public required FieldRule ComplexAutoNumber { get; init; }
     public required FieldRule TableType { get; init; }
     public required FieldRule MaxColumns { get; init; }
     public required FieldRule VariableColumns { get; init; }
@@ -332,7 +335,7 @@ public sealed record TableDefRules
 
     public required int NameLengthBytes { get; init; }
 
-    public IEnumerable<FieldRule> Rules => [NextPage, DefinitionLength, RowCount, AutoNumber, AutoNumberIncrement, TableType, MaxColumns, VariableColumns, ColumnCount, LogicalIndexCount, RealIndexCount, OwnedMap, FreeMap];
+    public IEnumerable<FieldRule> Rules => [NextPage, DefinitionLength, RowCount, AutoNumber, AutoNumberIncrement, ComplexAutoNumber, TableType, MaxColumns, VariableColumns, ColumnCount, LogicalIndexCount, RealIndexCount, OwnedMap, FreeMap];
 }
 
 /// <summary>
@@ -354,6 +357,7 @@ public sealed record IndexDescriptorRules
     public required FieldRule OwnedMap { get; init; }
     public required FieldRule RootPage { get; init; }
     public required FieldRule Flags { get; init; }
+    public required FieldRule ExtendedFlags { get; init; }
     public required byte UniqueFlag { get; init; }
     public required byte IgnoreNullsFlag { get; init; }
     public required byte RequiredFlag { get; init; }
@@ -369,7 +373,7 @@ public sealed record IndexDescriptorRules
     public required byte PrimaryKeyType { get; init; }
     public required byte ForeignKeyType { get; init; }
 
-    public IEnumerable<FieldRule> Rules => [ColumnNumber, ColumnFlags, OwnedMap, RootPage, Flags, EntryCount, UniqueEntryCount, LogicalNumber, PhysicalNumber, RelatedTableType, RelatedIndex, RelatedTable, IndexType];
+    public IEnumerable<FieldRule> Rules => [ColumnNumber, ColumnFlags, OwnedMap, RootPage, Flags, ExtendedFlags, EntryCount, UniqueEntryCount, LogicalNumber, PhysicalNumber, RelatedTableType, RelatedIndex, RelatedTable, IndexType];
 }
 
 /// <summary>The 25-byte column-definition block (II-04 §1.3).</summary>

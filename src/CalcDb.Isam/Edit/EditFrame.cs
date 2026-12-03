@@ -436,7 +436,9 @@ public sealed class EditFrame : IDisposable
                 // record shows AddNew meeting one.
                 return EditOutcome.NotModelled(MutationOpen.Default, $"the default of {c.QualifiedName} failed: {failure}");
             }
-            ConversionResult converted = AssignmentConversion.Convert(sampled, c.Column, _table.Lcid);
+            // evidence/r-q65-ready-gate/percent-position-small-and-outer-rollback-accdb (6f38ad30ea.a1 calls 359-384 MDef):
+            // DefaultValue coercion uses DAO conversion rules (Date()/Now()/Time()/Rnd() -> Memo/Text).
+            ConversionResult converted = AssignmentConversion.Convert(sampled, c.Column, _table.Lcid, allowDaoConversions: true);
             if (!converted.Succeeded)
             {
                 return EditOutcome.NotModelled(MutationOpen.Default, $"the default of {c.QualifiedName} does not convert to the field ({converted.Error?.Number}, {converted.Open})");
@@ -989,12 +991,16 @@ public sealed class EditFrame : IDisposable
                         // Jet 4 MDB statement Rollback 3022 side effects are recorded without an AutoNumber column on
                         // existing or new pages (noan-dup-row2-mdb-existing, noan-dup-row2-mdb-newpage), with an
                         // explicit unit-increment AutoNumber on existing or new pages (cxb6: rb-exp-an-existing-mdb,
-                        // rb-exp-an-newpage-mdb), and with a generated unit-increment AutoNumber taking a new page
-                        // (ins-dup-fail-mdb); MDB with a generated AutoNumber on an existing page remains Open.
+                        // rb-exp-an-newpage-mdb), with a generated unit-increment AutoNumber taking a new page
+                        // (ins-dup-fail-mdb), and for a single-row autocommit dbFailOnError statement whose generated
+                        // unit-increment AutoNumber consumes its ticket on an existing page (r-q65-ready-gate/
+                        // edit-publication-counter-and-rules-accdb-mdb q65-counter-idx.mdb calls 105-138).
                         bool allowJet4MdbSideEffect = _workspace.InAutocommitFailOnErrorStatementLevel
                             && (s.AutoNumber is null
                                 || (reseedRefuseAuto && _table.Counter is { Increment: 1 })
-                                || (_workspace.HasStatementGlobalMapAllocation(refuseWriter.File) && _table.Counter is { Increment: 1 }));
+                                || (_table.Counter is { Increment: 1 }
+                                    && (_workspace.HasStatementGlobalMapAllocation(refuseWriter.File)
+                                        || (!_workspace.HasStatementAcceptedChanges && !_workspace.HasStatementConsumedAutoNumbers))));
                         (open, detail) = _workspace.RecordStatementSideEffect(
                             refuseWriter.File,
                             sideCompiled.Edits,
@@ -1649,7 +1655,11 @@ public sealed class EditFrame : IDisposable
             updatedCursor.OnRowUpdated();
         }
         int? insertedOrdinal = null;
-        if (mode == EditMode.AddNew && _workspace.Depth <= 1 && accepted.Open == MutationOpen.None && change.Inserted is { } insertedRow && _cursor is IMutableCursor mutable)
+        if (mode == EditMode.AddNew
+            && (_workspace.Depth <= 1 || (_workspace.Depth == 2 && _table.Semantics.AutoNumber is null && _cursor is not PopulationCursor { IsMdbFile: true }))
+            && accepted.Open == MutationOpen.None
+            && change.Inserted is { } insertedRow
+            && _cursor is IMutableCursor mutable)
         {
             insertedOrdinal = mutable.OnRowInserted(insertedRow);
         }
@@ -2281,6 +2291,10 @@ public sealed class EditFrame : IDisposable
 
     private EditOutcome Check(BoundRule rule, string owner, MutationErrorSource source)
     {
+        if (rule.MissingField is { } missingField)
+        {
+            return EditOutcome.Fail(MutationError.MissingField, source, missingField);
+        }
         if (rule.Rule is null)
         {
             return EditOutcome.NotModelled(MutationOpen.Rule, $"the rule '{rule.Quoted}' of {owner}: {rule.NotAdmitted}");

@@ -23,7 +23,8 @@ public sealed record PhysicalIndexSpec(
     uint RootPage,
     byte Flags,
     uint EntryCount = 0,
-    uint UniqueEntryCount = 0);
+    uint UniqueEntryCount = 0,
+    byte ExtendedFlags = 0);
 
 /// <summary>Logical index specification for <see cref="TableDefEncoder.Encode"/> (bytes [21..23) default to 0x04/0x04 on non-FK indexes; FK indexes write 0x00/0x00 or 0x00/0x01 for ON DELETE CASCADE; evidence/r-q34-ddl-sweep/fk-*).</summary>
 public sealed record LogicalIndexSpec(
@@ -58,7 +59,8 @@ public sealed record TableDefSpec(
     IReadOnlyList<PhysicalIndexSpec> PhysicalIndexes,
     IReadOnlyList<LogicalIndexSpec> LogicalIndexes,
     IReadOnlyList<LvalColumnMapSpec> LvalColumnMaps,
-    int AutoNumberIncrement = 1);
+    int AutoNumberIncrement = 1,
+    uint ComplexAutoNumber = 0);
 
 /// <summary>
 /// Single-page TableDef emitter (II-04 §§1.2–1.3, II-05 §§1.1–1.3, W-07/new-database-image). Writes every defined field
@@ -224,6 +226,7 @@ public static class TableDefEncoder
         // Signed int32LE AutoNumber increment at TableDef header [24..28) (evidence/r-q21-ddl-types:
         // col-counter = 1, col-counter-seed-inc = 5, col-counter-100-7 = 7, col-counter-neg-inc = -2).
         t.AutoNumberIncrement.Write(page, unchecked((uint)spec.AutoNumberIncrement));
+        t.ComplexAutoNumber.Write(page, spec.ComplexAutoNumber);
         t.TableType.Write(page, spec.TableType);
         t.MaxColumns.Write(page, spec.MaxColumns);
         t.VariableColumns.Write(page, spec.VariableColumns);
@@ -290,6 +293,7 @@ public static class TableDefEncoder
             ix.OwnedMap.Write(block, phys.OwnedMap.ToWord());
             ix.RootPage.Write(block, phys.RootPage);
             ix.Flags.Write(block, phys.Flags);
+            ix.ExtendedFlags.Write(block, phys.ExtendedFlags);
             pos += ix.PhysicalBlockBytes;
         }
 
@@ -355,10 +359,11 @@ public static class TableDefEncoder
             OwnedMap: t.OwnedMap,
             FreeMap: t.FreeMap,
             Columns: [.. t.Columns.Select(c => new ColumnSpec(c.Name, c.TypeCode, (ushort)c.PhysicalNumber, (ushort)c.VariableIndex, (ushort)c.ColumnId, c.TypeInfo, c.Flags, c.ExtendedFlags, (ushort)c.FixedOffset, (ushort)c.Length))],
-            PhysicalIndexes: [.. t.PhysicalIndexes.Select(p => new PhysicalIndexSpec(p.Columns, p.OwnedMap, p.RootPage, p.Flags, p.EntryCount, p.UniqueEntryCount))],
+            PhysicalIndexes: [.. t.PhysicalIndexes.Select(p => new PhysicalIndexSpec(p.Columns, p.OwnedMap, p.RootPage, p.Flags, p.EntryCount, p.UniqueEntryCount, p.ExtendedFlags))],
             LogicalIndexes: [.. t.LogicalIndexes.Select(l => new LogicalIndexSpec(l.Name, (uint)l.Number, (uint)l.PhysicalNumber, l.IndexType, l.RelatedTableType, l.RelatedIndex, l.RelatedTable, l.UpdateAction, l.DeleteAction))],
             LvalColumnMaps: [.. t.LongValueMaps],
-            AutoNumberIncrement: t.AutoNumberIncrement);
+            AutoNumberIncrement: t.AutoNumberIncrement,
+            ComplexAutoNumber: t.ComplexAutoNumber);
     }
 
     private static int WriteName(Span<byte> page, int pos, string name, int lengthBytes)

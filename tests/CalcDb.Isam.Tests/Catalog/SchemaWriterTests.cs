@@ -640,7 +640,7 @@ public sealed partial class SchemaWriterTests
         CatalogSnapshot catV = CatalogBootstrap.Open(session.Cache, D, session.Pages, out _)!;
         uint vPage = (uint)catV.Entries.Single(e => e.Name == "V").Id;
         byte[] patched = session.File.Snapshot();
-        patched[(int)(vPage * D.PageSize) + 0x1C] = 0x01; // reserved header byte outside modelled TableDef fields
+        patched[(int)(vPage * D.PageSize) + 0x20] = 0x01; // reserved header byte outside modelled TableDef fields ([0x20..0x28); 0x1C..0x1F is ComplexAutoNumber per 18c6720253.a1)
         using var patchedSession = new Session(patched);
         SchemaOutcome unmodelledIdx = patchedSession.Writer().CreateIndex(patchedSession.Workspace, new("V", new("IX_V", ["n"], PrimaryKey: false), SchemaRoute.Sql), 2);
         Assert.False(unmodelledIdx.Succeeded);
@@ -3906,10 +3906,11 @@ public sealed partial class SchemaWriterTests
         Assert.False(idxExclMdb.Succeeded);
         Assert.False(idxExclMdb.PublishedAny);
         RowId mdbRow = ReadCatalogObjectRow(mdbBefore, "MSysDb", 2).Root;
+        // r-q65-ready-gate/schemawriter-mdb-props-and-validation-accdb-mdb (4b4dd3ec69.a1 calls 8-22, q65-mdb-base.mdb):
+        // exclusive Jet 4 MDB Properties.Append on Database & TableDef is valid and writes LvProp bytes.
         SchemaOutcome propExclMdb = mdbExcl.Writer().MutateUserProperty(mdbExcl.Workspace, mdbRow, "Database", PropertySectionKind.ObjectValues, "", "P", new("P", 0x01, NativeTypes.Long, BitConverter.GetBytes(1)), isAppend: true);
-        Assert.False(propExclMdb.Succeeded);
-        Assert.False(propExclMdb.PublishedAny);
-        Assert.Equal(mdbBefore, mdbExcl.File.Snapshot());
+        Assert.True(propExclMdb.Succeeded);
+        Assert.True(propExclMdb.PublishedAny);
     }
 
     [Fact]

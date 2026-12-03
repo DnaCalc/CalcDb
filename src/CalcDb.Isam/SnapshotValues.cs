@@ -29,9 +29,12 @@ namespace CalcDb.Isam;
 /// </summary>
 internal sealed class SnapshotValues(PageCache cache) : IDisposable
 {
+    private readonly PageSource? _pages;
     private readonly List<ReadView> _views = [];
     private OccurrenceState[] _states = new OccurrenceState[4];
     private int _stamped;
+
+    public SnapshotValues(PageSource pages) : this(pages.Cache) => _pages = pages;
 
     /// <summary>The values of rows populated alone that no view shows as populated, by ordinal.</summary>
     private Dictionary<int, FieldResult[]>? _copies;
@@ -65,6 +68,19 @@ internal sealed class SnapshotValues(PageCache cache) : IDisposable
         if (populated > _states.Length)
         {
             Array.Resize(ref _states, Math.Max(populated, _states.Length * 2));
+        }
+        if (_pages?.Overlay is not null)
+        {
+            // Rows populated while an overlay (unpublished Workspace edits / BeginTrans) is active snapshot those values
+            // as of population time so later mutations or Rollback in the Workspace do not leak back (r-q65-ready-gate/
+            // edit-publication-counter-and-rules-accdb-mdb, q65-unpub.accdb calls 153-200).
+            for (int i = _stamped; i < populated; i++)
+            {
+                _states[i] = new OccurrenceState { Serial = serial, View = -1 };
+                (_copies ??= [])[i] = row.CopyRow(store[i]);
+            }
+            _stamped = populated;
+            return;
         }
         int view = _views.Count > 0 && _views[^1].Serial == serial ? _views.Count - 1
             : _views.Count == 0 || populated - _stamped > 1 ? Register(serial)
@@ -154,13 +170,13 @@ internal sealed class SnapshotValues(PageCache cache) : IDisposable
         {
             return Undecided(FindPopulation);
         }
-        if (state.Serial == now)
-        {
-            return row.Read(root, column);
-        }
         if (_copies is { } copies && copies.TryGetValue(ordinal, out FieldResult[]? copy))
         {
             return copy[column.Ordinal];
+        }
+        if (state.Serial == now && _pages?.Overlay is null)
+        {
+            return row.Read(root, column);
         }
         return state.View >= 0 ? row.Read(root, column, _views[state.View]) : Undecided(NoView);
     }
@@ -173,13 +189,13 @@ internal sealed class SnapshotValues(PageCache cache) : IDisposable
         {
             return new TextFieldRead(Undecided(FindPopulation));
         }
-        if (state.Serial == now)
-        {
-            return row.ReadText(root, column);
-        }
         if (_copies is { } copies && copies.TryGetValue(ordinal, out FieldResult[]? copy))
         {
             return new TextFieldRead(copy[column.Ordinal]);
+        }
+        if (state.Serial == now && _pages?.Overlay is null)
+        {
+            return row.ReadText(root, column);
         }
         return state.View >= 0 ? row.ReadText(root, column, _views[state.View]) : new TextFieldRead(Undecided(NoView));
     }

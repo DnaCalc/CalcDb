@@ -908,7 +908,7 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
             {
                 return (float)(100.0 * (dLeafOrd + ((double)Math.Max(dEntryOrd - 1, 0) / dLeafCount)) / dLeaves);
             }
-            return (float)(100.0 * Math.Max(dEntryOrd - 1, 0) / RecordCount);
+            return SingleLeafPercentPosition(dEntryOrd, dLeafCount, RecordCount);
         }
         if (_position.Current is not { } current)
         {
@@ -928,7 +928,7 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
                 // multi-leaf indexed scale is 100 * (k + max(r - 1, 0) / l) / N_leaves.
                 return (float)(100.0 * (leafOrdinal + ((double)Math.Max(entryOrdinal - 1, 0) / leafEntryCount)) / leafCount);
             }
-            return (float)(100.0 * Math.Max(entryOrdinal - 1, 0) / RecordCount);
+            return SingleLeafPercentPosition(entryOrdinal, leafEntryCount, RecordCount);
         }
         ScanNavigator scan = _scan.Navigator;
         if (scan.PagePosition(current.Root, out _) is not (int page, int rank, int live))
@@ -937,6 +937,19 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
             return null;
         }
         return (float)(100.0 * ((double)page * live + rank) / ((double)scan.PageCount * live));
+    }
+
+    // R-CURSOR-1 CUR-POP (evidence/r-q65-ready-gate/percent-position-small-and-outer-rollback-accdb 6f38ad30ea.a1 S3-S10,
+    // r-q63-ready-gate/percent-position-table-and-index-accdb-mdb rst_s): on a single-leaf index, ACE 16 maps 0-based
+    // entryOrdinal through 24-bit fixed point (entryOrdinal * 0xFFFFFF / N_leaf) * N_leaf / 0xFFFFFF before dividing by RecordCount.
+    private static float SingleLeafPercentPosition(int entryOrdinal, int leafEntryCount, long recordCount)
+    {
+        if (leafEntryCount <= 0 || recordCount <= 0 || entryOrdinal <= 0)
+        {
+            return 0f;
+        }
+        int rank = (int)((((long)entryOrdinal * 0xFFFFFFL) / leafEntryCount) * leafEntryCount / 0xFFFFFFL);
+        return (float)(100.0 * rank / recordCount);
     }
 
     /// <summary>
@@ -1335,7 +1348,7 @@ internal sealed class PopulationFamily : IDisposable
         // Forward-only populates only the rows it reaches (CUR-POP, r-cursor-1/pop-count-forwardonly: 1 at open, 2 after
         // one MoveNext); dynaset and snapshot add their 500-occurrence first-move chunk.
         _store = new OccurrenceStore<RowId>(source, firstMoveChunk: forwardOnly ? 1 : 500);
-        _snapshot = snapshot ? new SnapshotValues(pages.Cache) : null;
+        _snapshot = snapshot ? new SnapshotValues(pages) : null;
         if (!snapshot && !forwardOnly && pages.Coordinator is { } coordinator)
         {
             _coordinator = coordinator;
@@ -1500,7 +1513,7 @@ internal sealed class PopulationFamily : IDisposable
             SetRollback(frame, PopulationRollbackKind.NoChange, null);
             return;
         }
-        if (frame.Level > 1)
+        if (frame.Level > 1 && !(frame.Level == 2 && sp.HadAddNew && !IsMdbFile() && !_table.Columns.Any(static c => c.IsAutoNumber)))
         {
             SetRollback(frame, PopulationRollbackKind.Unrecorded, $"keyset population rollback at nested transaction level {frame.Level} (not recorded; R-CURSOR-1 CUR-POP Open)");
             return;
@@ -1626,11 +1639,6 @@ internal sealed class PopulationFamily : IDisposable
             return false;
         }
         PageSource pages = newSource ?? _pages;
-        if (_isSnapshot && (pages.Overlay is not null || pages.IsDynamic))
-        {
-            failure = new TraversalFailure("NotModelled.Edit.UnpublishedRows: a snapshot over this Workspace's unpublished changes", null);
-            return false;
-        }
         ulong extent = Math.Max(pageCount ?? _pageCount, pages.Cache.KnownExtentPages);
         IOrderedSource<RowId>? newScanSource = OpenSource(pages, _d, _table, extent, _forwardOnly, _isSnapshot, _appendOnly, _databaseOrder, out failure);
         if (newScanSource is null)
@@ -1673,7 +1681,7 @@ internal sealed class PopulationFamily : IDisposable
             _snapshotRequeried = true;
         }
         _snapshot?.Dispose();
-        _snapshot = _isSnapshot ? new SnapshotValues(pages.Cache) : null;
+        _snapshot = _isSnapshot ? new SnapshotValues(pages) : null;
 
         bool callerIsRoot = ReferenceEquals(caller, _root);
         foreach (PopulationCursor member in _members)
@@ -2008,13 +2016,6 @@ public sealed class PopulationCursor : IRecordCursor, IRowPositioned, IMutableCu
     /// </summary>
     public static PopulationCursor? Open(PageSource cache, FormatDescriptor d, TableDefinition table, ulong pageCount, bool forwardOnly, out TraversalFailure? failure, uint? bookmarkBase = KeysetBookmark.FirstBase, bool snapshot = false, bool appendOnly = false, IComparer<string>? databaseOrder = null)
     {
-        if (snapshot && (cache.Overlay is not null || cache.IsDynamic))
-        {
-            // A snapshot fixes its values at a publication serial (SnapshotValues); a Workspace's later private revisions
-            // are not publications, and no record shows a snapshot over a Workspace's own unpublished rows.
-            failure = new TraversalFailure("NotModelled.Edit.UnpublishedRows: a snapshot over this Workspace's unpublished changes", null);
-            return null;
-        }
         IOrderedSource<RowId>? source = PopulationFamily.OpenSource(cache, d, table, pageCount, forwardOnly, snapshot, appendOnly, databaseOrder, out failure);
         if (source is null)
         {

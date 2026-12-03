@@ -194,7 +194,7 @@ public sealed record IndexColumn(int PhysicalNumber, bool Ascending, byte Flags)
 /// A physical index (II-05 §1.2): one tree with its ordered columns, owner map, root page and flags. Logical indexes
 /// name it by <see cref="Number"/>; two logical indexes can share one tree.
 /// </summary>
-public sealed record PhysicalIndex(int Number, IReadOnlyList<IndexColumn> Columns, RowLocator OwnedMap, uint RootPage, byte Flags, uint UniqueEntryCount, uint EntryCount = 0)
+public sealed record PhysicalIndex(int Number, IReadOnlyList<IndexColumn> Columns, RowLocator OwnedMap, uint RootPage, byte Flags, uint UniqueEntryCount, uint EntryCount = 0, byte ExtendedFlags = 0)
 {
     public bool Unique(IndexDescriptorRules r) => (Flags & r.UniqueFlag) != 0;
 
@@ -225,6 +225,13 @@ public sealed record TableDefinition
     /// col-autoincrement, col-counter-seed-inc, col-counter-seed-inc-ado, col-counter-100-7, col-counter-neg-inc).
     /// </summary>
     public int AutoNumberIncrement { get; init; } = 1;
+
+    /// <summary>
+    /// The complex/VersionHistory counter at TDEF offset 28 (<c>0</c> on plain tables; advances per complex row
+    /// and is preserved when <c>AppendOnly</c> toggles back to <c>False</c>;
+    /// <c>evidence/r-q65-ready-gate/complex-fields-bookmark-and-appendonly-edges-accdb</c> <c>18c6720253.a1</c> page 42).
+    /// </summary>
+    public uint ComplexAutoNumber { get; init; }
 
     public required byte TableType { get; init; }
     public required int MaxColumns { get; init; }
@@ -354,6 +361,7 @@ public static class TableDefDecoder
                 RowCount = (uint)stream.Read(t.RowCount),
                 AutoNumber = (uint)stream.Read(t.AutoNumber),
                 AutoNumberIncrement = unchecked((int)(uint)stream.Read(t.AutoNumberIncrement)),
+                ComplexAutoNumber = (uint)stream.Read(t.ComplexAutoNumber),
                 TableType = (byte)stream.Read(t.TableType),
                 MaxColumns = (int)stream.Read(t.MaxColumns),
                 VariableColumns = (int)stream.Read(t.VariableColumns),
@@ -461,7 +469,7 @@ public static class TableDefDecoder
                     columns.Add(new IndexColumn(number, (flags & r.AscendingFlag) != 0, flags));
                 }
             }
-            physical.Add(new PhysicalIndex(i, columns, RowLocator.FromWord((uint)r.OwnedMap.Read(block)), (uint)r.RootPage.Read(block), (byte)r.Flags.Read(block), (uint)r.UniqueEntryCount.Read(counter), (uint)r.EntryCount.Read(counter)));
+            physical.Add(new PhysicalIndex(i, columns, RowLocator.FromWord((uint)r.OwnedMap.Read(block)), (uint)r.RootPage.Read(block), (byte)r.Flags.Read(block), (uint)r.UniqueEntryCount.Read(counter), (uint)r.EntryCount.Read(counter), (byte)r.ExtendedFlags.Read(block)));
             position += r.PhysicalBlockBytes;
         }
         var raw = new List<byte[]>(logicalIndexes);

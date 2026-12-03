@@ -32,8 +32,12 @@ internal sealed class ReplayFixture : IPublicationTarget, IDisposable
     private readonly Dictionary<string, TableEditContext> _contexts = new(StringComparer.OrdinalIgnoreCase);
 
     public ReplayFixture(string sha256)
+        : this(ArtifactStore.ForRepository(Root()).ReadAll(sha256))
     {
-        byte[] file = ArtifactStore.ForRepository(Root()).ReadAll(sha256);
+    }
+
+    public ReplayFixture(byte[] file)
+    {
         _image = new MemoryDatabaseFile(file, D.PageSize);
         _cache = new PageCache(_image, _image.Incarnation, D.PageSize, 256);
         _catalog = CatalogBootstrap.Open(_cache, D, _image.PageCount, out _, readProperties: true)!;

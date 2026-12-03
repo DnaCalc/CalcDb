@@ -233,12 +233,13 @@ public sealed class PercentPositionTests
         Assert.Equal(0f, rs.PercentPosition(out CursorFailure? firstFail));
         Assert.Null(firstFail);
 
-        // Intermediate deleted row (r-q63-ready-gate/percent-position-table-and-index-accdb-mdb #67-68, #253-254):
+        // Intermediate deleted row (r-q63-ready-gate/percent-position-table-and-index-accdb-mdb #67-68, #253-254;
+        // r-q65-ready-gate/percent-position-small-and-outer-rollback-accdb 6f38ad30ea.a1 S6):
         // after MoveFirst->Delete->PercentPosition (which stepped anchor onto ID=2), Move(2) lands on ID=4; deleting
-        // it leaves 6 live rows [2,3,5,6,7,8] with successor ID=5 at ordinal 2 -> 100 * (2 - 1) / 6 = 16.666666f.
+        // it leaves 6 live rows [2,3,5,6,7,8] with successor ID=5 at 0-based ordinal 2 -> S6 0xFFFFFF step = 2 -> 100 * 2 / 6 = 33.333332f.
         Assert.Equal(MoveOutcome.Moved, rs.Move(2));
         Assert.True(frame.Delete().Succeeded);
-        Assert.Equal(16.666666f, rs.PercentPosition(out CursorFailure? midFail));
+        Assert.Equal(33.333332f, rs.PercentPosition(out CursorFailure? midFail));
         Assert.Null(midFail);
 
         // #136: MoveLast -> Delete -> PercentPosition fails NoCurrentRecord (3021).

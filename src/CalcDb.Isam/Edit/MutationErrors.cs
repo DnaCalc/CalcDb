@@ -120,6 +120,9 @@ public readonly record struct MutationError(int Number, MutationErrorSource Sour
     /// <summary>3802, a rule whose evaluation fails (r-expr-1/mut-validation-rules: "Error evaluating  CHECK constraint. ").</summary>
     public const int RuleEvaluation = 3802;
 
+    /// <summary>3799 "Could not find field '{Argument}'." when a renamed column leaves TableDef.ValidationRule stale (evidence/r-q65-ready-gate/edit-publication-counter-and-rules-accdb-mdb, q65-rename-rule.accdb calls 250-254).</summary>
+    public const int MissingField = 3799;
+
     /// <summary>3883 "This calculated column contains an invalid expression." (evidence/r-q59-ready-gate/calc-field-expression-accdb, call 97; r-cplx-rebuild/calc-schema-change).</summary>
     public const int InvalidCalculatedExpression = 3883;
 
@@ -161,6 +164,7 @@ public readonly record struct MutationError(int Number, MutationErrorSource Sour
         DecimalScaleTruncation => "Scaling of decimal value resulted in data truncation.",
         DecimalPrecisionTooSmall => "The decimal field's precision is too small to accept the numeric you attempted to add.",
         RuleEvaluation => "Error evaluating  CHECK constraint. ",
+        MissingField => $"Could not find field '{Argument}'.",
         RecordTooLarge => "Record is too large.",
         ReadOnlyCalculatedField => "Field cannot be updated.",
         InvalidCalculatedExpression => "This calculated column contains an invalid expression.",

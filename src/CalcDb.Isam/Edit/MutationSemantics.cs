@@ -77,6 +77,12 @@ public interface IMutationRuleBinder
 
     IMutationRule? BindTableRule(TableDefinition table, string text, out string? notAdmitted);
 
+    IMutationRule? BindTableRule(TableDefinition table, string text, out string? notAdmitted, out string? missingField)
+    {
+        missingField = null;
+        return BindTableRule(table, text, out notAdmitted);
+    }
+
     ICalculatedExpression? BindCalculated(
         TableDefinition table,
         ColumnDescriptor column,
@@ -92,7 +98,7 @@ public interface IMutationRuleBinder
 }
 
 /// <summary>A rule with its stored text (kept unchanged, trailing NUL included, II-10 §21) and its ValidationText.</summary>
-public sealed record BoundRule(string StoredText, string? ValidationText, IMutationRule? Rule, string? NotAdmitted)
+public sealed record BoundRule(string StoredText, string? ValidationText, IMutationRule? Rule, string? NotAdmitted, string? MissingField = null)
 {
     /// <summary>The rule text as a 3317 message quotes it: the stored text without its trailing NUL.</summary>
     public string Quoted => StoredText.TrimEnd('\0');
@@ -310,8 +316,8 @@ public sealed class MutationSemantics : IDisposable
         BoundRule? tableRule = null;
         if (!string.IsNullOrEmpty(tableRuleText?.TrimEnd('\0')))
         {
-            IMutationRule? bound = binder.BindTableRule(table, tableRuleText, out string? notAdmitted);
-            tableRule = new BoundRule(tableRuleText, NonEmpty(Text(own, "ValidationText")), bound, notAdmitted);
+            IMutationRule? bound = binder.BindTableRule(table, tableRuleText, out string? notAdmitted, out string? missingField);
+            tableRule = new BoundRule(tableRuleText, NonEmpty(Text(own, "ValidationText")), bound, notAdmitted, missingField);
         }
         (BoundCheckConstraint[] checkConstraints, string? checkConstraintsNotAdmitted, bool checkConstraintsOrderDisagrees) =
             CompileCheckConstraints(tableName, table, own, binder, catalogCheckConstraints);

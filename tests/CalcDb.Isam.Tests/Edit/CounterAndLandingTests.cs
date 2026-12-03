@@ -1960,7 +1960,9 @@ public sealed class CounterAndLandingTests
         Assert.Equal(initial, rig.File.Image.Snapshot()[D.Header.CommitCounter.Offset]);
         Assert.False(rig.A.NeedsCloseCommit(rig.File.Cache));
 
-        // Single-table non-AutoNumber inner Rollback followed by outer Rollback must refuse by name.
+        // Single-table non-AutoNumber inner Rollback followed by outer Rollback succeeds and defers level 1's reached
+        // TableDef counts plus an extra closing commit (+2 total on 0xE02 at Close; r-q65/6f38ad30ea.a1 calls 248-304).
+        byte beforeOuter = rig.File.Image.Snapshot()[D.Header.CommitCounter.Offset];
         Assert.Null(rig.A.BeginTrans());
         Assert.Null(rig.A.BeginTrans());
         Assert.True(frameR.AddNew().Succeeded);
@@ -1970,8 +1972,12 @@ public sealed class CounterAndLandingTests
         Assert.True(frameR.Update().Succeeded);
         Assert.True(rig.A.Rollback().Succeeded);
         ResolutionOutcome outerRb = rig.A.Rollback();
-        Assert.False(outerRb.Succeeded);
-        Assert.Equal(MutationOpen.Publication, outerRb.Open);
+        Assert.True(outerRb.Succeeded);
+        Assert.Equal(beforeOuter, rig.File.Image.Snapshot()[D.Header.CommitCounter.Offset]);
+        Assert.True(rig.A.NeedsCloseCommit(rig.File.Cache));
+        (MutationOpen closeOpen, _) = rig.A.PublishCloseCommit(rig.File.Cache);
+        Assert.Equal(MutationOpen.None, closeOpen);
+        Assert.Equal(beforeOuter + 2, rig.File.Image.Snapshot()[D.Header.CommitCounter.Offset]);
     }
 
     private sealed class NullDefaultBinder : IMutationRuleBinder

@@ -138,7 +138,7 @@ public sealed class DynamicPageSourceTests
     }
 
     [Fact]
-    public void PopulationCursor_family_follows_dynamic_PageSource_and_snapshot_refuses_dynamic_PageSource()
+    public void PopulationCursor_family_follows_dynamic_PageSource_and_snapshot_tracks_overlay()
     {
         using var file = new ReplayFixture(EditFixture);
         using var ws = new TransactionCoordinator(new LockerId(1)) { Publisher = file, Scheduler = new CountingScheduler(), Clock = static () => TimeSpan.Zero };
@@ -148,18 +148,8 @@ public sealed class DynamicPageSourceTests
 
         var dynamicSource = new PageSource(file.Cache, ws);
 
-        // Snapshot refuses dynamic PageSource at Open and Requery.
-        PopulationCursor? badSnap = PopulationCursor.Open(dynamicSource, D, g, pages, forwardOnly: false, out TraversalFailure? snapFailure, snapshot: true);
-        Assert.Null(badSnap);
-        Assert.NotNull(snapFailure);
-        Assert.StartsWith("NotModelled.Edit.UnpublishedRows", snapFailure!.Predicate, StringComparison.Ordinal);
-
-        using PopulationCursor okSnap = PopulationCursor.Open(file.Cache, D, g, pages, forwardOnly: false, out _, snapshot: true)!;
-        Assert.False(okSnap.Requery(out TraversalFailure? requerySnapFailure, dynamicSource));
-        Assert.NotNull(requerySnapFailure);
-        Assert.StartsWith("NotModelled.Edit.UnpublishedRows", requerySnapFailure!.Predicate, StringComparison.Ordinal);
-
-        // Dynaset opened directly on dynamic PageSource; clone inherits it; Requery to committed source rebinds cleanly.
+        // Snapshot opened or requeried over dynamic PageSource reads in-txn overlay edits and preserves them across Rollback
+        // (evidence/r-q65-ready-gate/edit-publication-counter-and-rules-accdb-mdb q65-unpub.accdb calls 153-200).
         using PopulationCursor dyn = PopulationCursor.Open(dynamicSource, D, g, pages, forwardOnly: false, out _)!;
         using PopulationCursor clone = dyn.Clone()!;
         using var frame = new EditFrame(gCtx, dyn, ws);
@@ -174,6 +164,26 @@ public sealed class DynamicPageSourceTests
 
         Assert.Equal(55, dyn.Read(nCol).Value.Integer);
         Assert.Equal(55, clone.Read(nCol).Value.Integer);
+
+        using PopulationCursor snapOnOpen = PopulationCursor.Open(dynamicSource, D, g, pages, forwardOnly: false, out _, snapshot: true)!;
+        Assert.Equal(55, snapOnOpen.Read(nCol).Value.Integer);
+
+        using PopulationCursor snapRequeried = PopulationCursor.Open(file.Cache, D, g, pages, forwardOnly: false, out _, snapshot: true)!;
+        Assert.Equal(1, snapRequeried.Read(nCol).Value.Integer);
+        Assert.True(snapRequeried.Requery(out _, dynamicSource));
+        Assert.Equal(55, snapRequeried.Read(nCol).Value.Integer);
+
+        // Mutating further or rolling back in the Workspace keeps Snapshot's populated value intact.
+        Assert.True(ws.Rollback().Succeeded);
+        Assert.Equal(55, snapOnOpen.Read(nCol).Value.Integer);
+        Assert.Equal(55, snapRequeried.Read(nCol).Value.Integer);
+
+        // Dynaset sees committed 1 after Rollback; start a new BeginTrans edit to test Requery + CommitTrans.
+        Assert.True(ws.BeginTrans() is null);
+        Assert.True(frame.Edit().Succeeded);
+        Assert.True(frame.Assign(nCol, I4(55)).Succeeded);
+        Assert.True(frame.Update().Succeeded);
+        Assert.Equal(55, dyn.Read(nCol).Value.Integer);
 
         // Requery onto committed source rebinds the family's RowBindings back to committed pages.
         Assert.True(dyn.Requery(out _, new PageSource(file.Cache)));
