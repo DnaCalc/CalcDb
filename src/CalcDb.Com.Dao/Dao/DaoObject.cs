@@ -158,6 +158,13 @@ internal static class DaoErrors
     /// <summary>3164 (r-q50-jk44-ddl-vis/dao-opt-join-seechanges-*: join key field put under dbConsistent).</summary>
     public const string FieldCannotBeUpdated = "Field cannot be updated.";
 
+    /// <summary>3262 (r-q67-ready-gate/ado-fields-meta-and-read-frozen-accdb, 407ca4cf1d.a1 calls 47/52/57/62): DDL on a table locked by another handle/session.</summary>
+    public static string TableLockedByUser(string table, string user, string machine) =>
+        $"Could not lock table '{table}'; currently in use by user '{user}' on machine '{machine}'.";
+
+    /// <summary>3624 (r-q67-ready-gate/ado-fields-meta-and-read-frozen-accdb, 407ca4cf1d.a1 call 15): reading a record locked by another user.</summary>
+    public const string RecordLockedRead = "Could not read the record; currently locked by another user.";
+
     /// <summary>3022 (r-q52-ddl-make-domain/dao-idx-errors-*, r-q54-excl-ddl-ix-cmd/ix-unique-dup-3022-bytes-*).</summary>
     public const string DuplicateKey = "The changes you requested to the table were not successful because they would create duplicate values in the index, primary key, or relationship. Change the data in the field or fields that contain duplicate data, remove the index, or redefine the index to permit duplicate entries and try again.";
 

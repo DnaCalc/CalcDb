@@ -622,13 +622,25 @@ public sealed unsafe class Wave22ComAdoDaoTests : IDisposable
         Assert.Equal(FailureKind.NotModelled, nowOpen.Failure!.Kind);
         Assert.StartsWith("NotModelled.Function:", nowOpen.Failure.Description);
 
-        // Calls 83 & 100: SELECT CDec(L) AS x1 FROM T WHERE ID = 1 -> stays cleanly refused in unowned CalcDb.Expressions.
+        // r-q67-ready-gate/ado-fields-meta-and-read-frozen-accdb (407ca4cf1d.a1 calls 54-59) & r-ado-1b calls 83/100:
+        // SELECT CDec(L) AS x1 FROM T WHERE ID = 1 -> 0x80040E14 (3075, helpContext 5003950, State=0, Fields.Count=0).
         foreach ((int loc, int cur) in new[] { (2, 0), (3, 3) })
         {
             AdoRecordsetObject x2 = CreateAdoRecordset();
             Ok(Put(x2, "CursorLocation", loc));
             CallResult fail = Method(x2, "Open", "SELECT CDec(L) AS x1 FROM T WHERE ID = 1", cn, cur, 1, 1);
             Assert.NotNull(fail.Failure);
+            Assert.Equal(FailureKind.Ado, fail.Failure!.Kind);
+            Assert.Equal(unchecked((int)0x80040E14), fail.Failure.Scode);
+            Assert.Equal(5003950, fail.Failure.HelpContext);
+            Assert.Equal("Microsoft Access Database Engine", fail.Failure.Source);
+            Assert.Equal("Wrong number of arguments used with function in query expression 'CDec(L'.", fail.Failure.Description);
+            Assert.Equal(0, Int32Value(Ok(Get(x2, "State"))));
+            DispatchObject x2Fields = Recover<DispatchObject>(Ok(Get(x2, "Fields")));
+            Assert.Equal(0, Int32Value(Ok(Get(x2Fields, "Count"))));
+            CallResult closeFail = Method(x2, "Close");
+            Assert.NotNull(closeFail.Failure);
+            Assert.Equal(unchecked((int)0x800A0E78), closeFail.Failure!.Scode);
         }
     }
 

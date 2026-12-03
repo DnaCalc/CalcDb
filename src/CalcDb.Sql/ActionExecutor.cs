@@ -124,7 +124,9 @@ public static unsafe class ActionExecutor
         int options = 0,
         IReadOnlyList<NativeVariant?>? parameters = null,
         ActionErrorSource source = ActionErrorSource.Database,
-        Func<SqlFailure, bool>? acceptsFailure = null)
+        Func<SqlFailure, bool>? acceptsFailure = null,
+        bool abortOnSuccess = false,
+        CancellationToken cancellationToken = default)
     {
         string normalized = sql;
         if (!SqlParser.NormalizeSource(ref normalized, out SqlFailure? normFail))
@@ -133,7 +135,9 @@ public static unsafe class ActionExecutor
         }
         if (DdlParser.IsDdlLeadingKeyword(normalized))
         {
-            return DdlExecutor.Execute(normalized, database, options, source, acceptsFailure);
+            return abortOnSuccess
+                ? ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.AdoRecordsetOpenAction", "Action SQL in Recordset.Open (only the failing case is recorded in r-ado-1b/errors-by-route #49-50)"))
+                : DdlExecutor.Execute(normalized, database, options, source, acceptsFailure);
         }
         if (source is ActionErrorSource.Database or ActionErrorSource.Ado)
         {
@@ -149,6 +153,10 @@ public static unsafe class ActionExecutor
         }
         if (ActionParser.IsMakeTable(normalized))
         {
+            if (abortOnSuccess)
+            {
+                return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.AdoRecordsetOpenAction", "Action SQL in Recordset.Open (only the failing case is recorded in r-ado-1b/errors-by-route #49-50)"));
+            }
             if (source is not (ActionErrorSource.Database or ActionErrorSource.Ado or ActionErrorSource.QueryDef))
             {
                 return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.MakeTableRoute", $"SELECT ... INTO via {source} is not recorded"));
@@ -165,7 +173,7 @@ public static unsafe class ActionExecutor
         }
         using (plan)
         {
-            return Execute(plan, database, options, parameters, source, acceptsFailure);
+            return Execute(plan, database, options, parameters, source, acceptsFailure, abortOnSuccess, cancellationToken);
         }
     }
 
@@ -176,7 +184,9 @@ public static unsafe class ActionExecutor
         int options = 0,
         IReadOnlyList<NativeVariant?>? parameters = null,
         ActionErrorSource source = ActionErrorSource.Database,
-        Func<SqlFailure, bool>? acceptsFailure = null)
+        Func<SqlFailure, bool>? acceptsFailure = null,
+        bool abortOnSuccess = false,
+        CancellationToken cancellationToken = default)
     {
         bool validPassThrough = (options & DbSqlPassThrough) != 0 && source == ActionErrorSource.Database;
         int checkOptions = validPassThrough ? (options & ~DbSqlPassThrough) : options;
@@ -263,6 +273,11 @@ public static unsafe class ActionExecutor
                 ClearAll(paramValues);
             }
         }
+        if (abortOnSuccess && plan.Kind != ActionKind.InsertValues)
+        {
+            ClearAll(paramValues);
+            return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.AdoRecordsetOpenAction", "Action SQL in Recordset.Open (only the failing case is recorded in r-ado-1b/errors-by-route #49-50)"));
+        }
         int externalDepth = database.Workspace.Depth;
         // R-TXN-1 TXN-STMT (task sjws): the statement publishes once, at its end, what it changed, also the rows before a
         // failure; inside a BeginTrans level its changes join the level. When a failure is unmodelled or the caller
@@ -272,12 +287,22 @@ public static unsafe class ActionExecutor
         {
             ActionOutcome outcome = plan.Kind switch
             {
-                ActionKind.InsertValues => ExecuteInsertValues(plan, database, failOnError, paramValues, source, isInsertValues: true),
+                ActionKind.InsertValues => ExecuteInsertValues(plan, database, failOnError, paramValues, source, isInsertValues: true, abortOnSuccess: abortOnSuccess),
                 ActionKind.InsertSelect => ExecuteInsertSelect(plan, database, failOnError, paramValues, source, acceptsFailure),
                 ActionKind.Update => ExecuteUpdate(plan, database, failOnError, paramValues, source),
                 ActionKind.Delete => ExecuteDelete(plan, database, failOnError, paramValues, acceptsFailure),
                 _ => ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.ActionKind", plan.Kind.ToString())),
             };
+            if (abortOnSuccess)
+            {
+                statement.Abort();
+                return outcome.Failure is { } probeFail && !probeFail.IsNotModelled
+                    ? outcome
+                    : ActionOutcome.Fail(SqlFailure.Open(
+                        SqlPhase.Execute,
+                        "NotModelled.AdoRecordsetOpenAction",
+                        "Action SQL in Recordset.Open (only the failing case is recorded in r-ado-1b/errors-by-route #49-50)"));
+            }
             if (outcome.Failure is { } fail)
             {
                 if (!CallerAcceptsFailure(fail, acceptsFailure))
@@ -297,6 +322,11 @@ public static unsafe class ActionExecutor
                     }
                     return outcome;
                 }
+            }
+            if (cancellationToken.IsCancellationRequested)
+            {
+                statement.Abort();
+                return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.Canceled", "Operation canceled."));
             }
             ResolutionOutcome published = statement.Complete();
             return !published.Succeeded
@@ -556,11 +586,17 @@ public static unsafe class ActionExecutor
         bool failOnError,
         NativeVariant[] paramValues,
         ActionErrorSource errorSource,
-        bool isInsertValues)
+        bool isInsertValues,
+        bool abortOnSuccess = false)
     {
         if (!OpenTarget(plan, database, out TableEditContext? editContext, out TableCursor? cursor, out SqlFailure? openFailure))
         {
             return ActionOutcome.Fail(openFailure!);
+        }
+        if (abortOnSuccess && editContext!.Semantics.HasCheckConstraints)
+        {
+            cursor!.Dispose();
+            return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.AdoRecordsetOpenAction", "Action SQL in Recordset.Open (only the failing case is recorded in r-ado-1b/errors-by-route #49-50)"));
         }
         bool allowMdbCheckInsert = isInsertValues && errorSource is ActionErrorSource.Ado or ActionErrorSource.Database;
         bool allowDaoExplicitAutoCheckViol = false;
@@ -649,6 +685,13 @@ public static unsafe class ActionExecutor
 
                 long? beforeCounter = editContext!.Counter?.Last;
                 SqlFailure? rowFail = InsertOneRow(frame, plan.InsertColumns, converted, failOnError, out bool inserted);
+                if (abortOnSuccess
+                    && beforeCounter.HasValue
+                    && editContext.Counter is { Increment: 1 } abortCtr
+                    && abortCtr.Last != beforeCounter.Value)
+                {
+                    abortCtr.Reseed(beforeCounter.Value);
+                }
                 if (rowFail is not null)
                 {
                     if (rowFail.IsNotModelled

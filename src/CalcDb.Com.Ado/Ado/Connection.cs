@@ -717,13 +717,70 @@ internal sealed unsafe class ConnectionObject : AdoObject
     private bool _failedOpenModeRefreshPending;
     private bool _connectionStringFromFailedOpen;
     private bool _isPersistenceOpen;
+    internal interface IConnectionAsyncOperation
+    {
+        bool TryPoll(out bool stillExecuting, out Failure? failure);
+        void Cancel(out Failure? failure);
+    }
+
+    private sealed record AsyncActionOutcome(ActionOutcome Outcome, bool Canceled);
+
+    private sealed class AsyncActionOperation(
+        ConnectionObject connection,
+        AdoOpenSession session,
+        string effectiveSql,
+        TableEditContext? editContext,
+        CancellationTokenSource cts) : IConnectionAsyncOperation
+    {
+        public long StartTimestamp { get; } = System.Diagnostics.Stopwatch.GetTimestamp();
+        public CancellationTokenSource Cts { get; } = cts;
+        public Task<AsyncActionOutcome> Task { get; set; } = null!;
+        public bool IsCanceled { get; set; }
+        public bool Resolved { get; set; }
+
+        public bool TryPoll(out bool stillExecuting, out Failure? failure)
+        {
+            stillExecuting = false;
+            failure = null;
+            if (Resolved)
+            {
+                connection.ClearAsyncExecuteIfSame(this);
+                return true;
+            }
+            if (!Task.IsCompleted || (!IsCanceled && ElapsedMs(StartTimestamp) < 80.0))
+            {
+                stillExecuting = true;
+                return false;
+            }
+            AsyncActionOutcome result = Task.GetAwaiter().GetResult();
+            Resolved = true;
+            connection.ClearAsyncExecuteIfSame(this);
+            Cts.Dispose();
+            if (IsCanceled || result.Canceled)
+            {
+                connection.ClearErrors();
+                return true;
+            }
+            return connection.ApplyAsyncActionOutcome(session, effectiveSql, editContext, result.Outcome, out failure);
+        }
+
+        public void Cancel(out Failure? failure)
+        {
+            IsCanceled = true;
+            Cts.Cancel();
+            Task.GetAwaiter().GetResult();
+            TryPoll(out _, out failure);
+        }
+    }
+
     private AdoOpenSession? _session;
     private AdoErrorsObject? _errors;
     private PropertiesObject? _properties;
     private HashSet<string>? _deletedRecordCommandTables;
     private readonly ConnectionPoint _events;
     private AsyncConnectOperation? _asyncConnect;
-    private RecordsetObject.AsyncExecuteOperation? _asyncExecute;
+    private IConnectionAsyncOperation? _asyncExecute;
+    private int _activeAsyncRecordsets;
     private bool _pendingConnectComplete;
 
     private ConnectionObject() : this(new ConnectionPoint(AdoTypes.ConnectionEventsMeta.Guid))
@@ -751,7 +808,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
 
     internal AdoErrorObject? FirstErrorObject => _errors?.FirstErrorObject;
 
-    internal void ClearAsyncExecuteIfSame(RecordsetObject.AsyncExecuteOperation op)
+    internal void ClearAsyncExecuteIfSame(IConnectionAsyncOperation op)
     {
         if (ReferenceEquals(_asyncExecute, op))
         {
@@ -812,6 +869,45 @@ internal sealed unsafe class ConnectionObject : AdoObject
     private static double ElapsedMs(long startTimestamp) =>
         (System.Diagnostics.Stopwatch.GetTimestamp() - startTimestamp) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
 
+    internal void EnterAsyncRecordset() => Interlocked.Increment(ref _activeAsyncRecordsets);
+
+    internal void LeaveAsyncRecordset() => Interlocked.Decrement(ref _activeAsyncRecordsets);
+
+    internal bool CheckNotExecuting(out CallResult? result, bool propagateFailure = true)
+    {
+        result = null;
+        if (_asyncExecute is { } activeExec)
+        {
+            if (!activeExec.TryPoll(out bool stillExecuting, out Failure? execFail))
+            {
+                if (stillExecuting)
+                {
+                    result = Fail(AdoErrors.CannotPerformWhileExecuting);
+                    return true;
+                }
+                _asyncExecute = null;
+                if (propagateFailure && execFail is not null)
+                {
+                    result = CallResult.Fail(execFail);
+                    return true;
+                }
+            }
+            else
+            {
+                _asyncExecute = null;
+            }
+        }
+        if (Volatile.Read(ref _activeAsyncRecordsets) > 0)
+        {
+            result = Fail(AdoErrors.CannotPerformWhileExecuting);
+            return true;
+        }
+        return false;
+    }
+
+    private bool CheckNotConnectingOrExecuting(out CallResult? result, bool propagateFailure = true) =>
+        CheckNotConnecting(out result) || CheckNotExecuting(out result, propagateFailure);
+
     private bool CheckNotConnecting(out CallResult? result)
     {
         result = null;
@@ -864,7 +960,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
         }
         if (_asyncExecute is { } exec)
         {
-            if (!exec.Recordset.TryPollAsyncExecute(out bool stillExecuting, out Failure? execFail))
+            if (!exec.TryPoll(out bool stillExecuting, out Failure? execFail))
             {
                 if (stillExecuting)
                 {
@@ -896,7 +992,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
         }
         if (_asyncExecute is { } exec)
         {
-            exec.Recordset.CancelAsyncExecute(out Failure? cancelFail);
+            exec.Cancel(out Failure? cancelFail);
             _asyncExecute = null;
             if (cancelFail is not null)
             {
@@ -2163,10 +2259,11 @@ internal sealed unsafe class ConnectionObject : AdoObject
         {
             return Fail(AdoErrors.ObjectClosed);
         }
-        if (_asyncExecute is { } activeExec)
+        if (CheckNotExecuting(out CallResult? execRes, propagateFailure: false))
         {
-            activeExec.Recordset.CancelAsyncExecute(out _);
-            _asyncExecute = null;
+            // r-q67-ready-gate/ado-provider-async-and-errors-accdb (de045d3da9.a1 call 260): Close() while State = 5
+            // refuses 0x800A0E7F without canceling or closing.
+            return execRes!.Value;
         }
         // Only Close() after Cancel() is recorded in b4f49df021.a1 (call 150..153); discard any unconsumed ConnectComplete flag here.
         _pendingConnectComplete = false;
@@ -2208,7 +2305,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
     /// </summary>
     private CallResult BeginTrans()
     {
-        if (CheckNotConnecting(out CallResult? connRes))
+        if (CheckNotConnectingOrExecuting(out CallResult? connRes))
         {
             return connRes!.Value;
         }
@@ -2268,7 +2365,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
     /// </summary>
     private CallResult CommitTrans()
     {
-        if (CheckNotConnecting(out CallResult? connRes))
+        if (CheckNotConnectingOrExecuting(out CallResult? connRes))
         {
             return connRes!.Value;
         }
@@ -2346,7 +2443,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
     /// </summary>
     private CallResult RollbackTrans()
     {
-        if (CheckNotConnecting(out CallResult? connRes))
+        if (CheckNotConnectingOrExecuting(out CallResult? connRes))
         {
             return connRes!.Value;
         }
@@ -2427,7 +2524,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
     /// </summary>
     private CallResult OpenSchema(ReadOnlySpan<nint> args)
     {
-        if (CheckNotConnecting(out CallResult? connRes))
+        if (CheckNotConnectingOrExecuting(out CallResult? connRes))
         {
             return connRes!.Value;
         }
@@ -2605,7 +2702,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
         }
         if (_asyncExecute is { } activeExec)
         {
-            if (!activeExec.Recordset.TryPollAsyncExecute(out bool stillExecuting, out Failure? prevFail))
+            if (!activeExec.TryPoll(out bool stillExecuting, out Failure? prevFail))
             {
                 if (stillExecuting)
                 {
@@ -2616,8 +2713,12 @@ internal sealed unsafe class ConnectionObject : AdoObject
             }
             _asyncExecute = null;
         }
-        bool allowAsync = string.Equals(callerName, "Connection.Execute", StringComparison.Ordinal);
-        if (!AdoSqlText.TryDecodeOptions(options, callerName, allowNoRecords: true, out int cmdType, out bool noRecords, out bool isAsyncExecute, out Failure? optRefusal, allowAsyncExecute: allowAsync))
+        if (Volatile.Read(ref _activeAsyncRecordsets) > 0)
+        {
+            return Fail(AdoErrors.CannotPerformWhileExecuting);
+        }
+        bool isConnectionExecute = string.Equals(callerName, "Connection.Execute", StringComparison.Ordinal);
+        if (!AdoSqlText.TryDecodeOptions(options, callerName, allowNoRecords: true, out int cmdType, out bool noRecords, out bool isAsyncExecute, out _, out Failure? optRefusal, allowAsyncExecute: isConnectionExecute, allowAsyncFetch: isConnectionExecute))
         {
             return CallResult.Fail(optRefusal!);
         }
@@ -2756,10 +2857,13 @@ internal sealed unsafe class ConnectionObject : AdoObject
 
         if (isAsyncExecute)
         {
+            if (isConnectionExecute && noRecords && !DdlParser.IsDdlLeadingKeyword(effectiveText))
+            {
+                return ExecuteActionAsync(session, effectiveText, recordsAffectedArg, EmitWillExec);
+            }
             return NotImplemented($"{callerName} with adAsyncExecute on action/DDL SQL (not recorded)");
         }
 
-        bool isConnectionExecute = string.Equals(callerName, "Connection.Execute", StringComparison.Ordinal);
         if (!isConnectionExecute && DdlParser.IsDdlLeadingKeyword(effectiveText))
         {
             return NotImplemented("Command.Execute with DDL statement (not recorded)");
@@ -3119,6 +3223,132 @@ internal sealed unsafe class ConnectionObject : AdoObject
             $"Connection.Execute of saved {family} query '{query.Name}' has no retained ACE record"));
     }
 
+    private static MappedProviderError? TryMapActionFailure(
+        AdoOpenSession session,
+        string effectiveSql,
+        TableEditContext? editContext,
+        SqlFailure failure,
+        bool allowAdoConnectionExecute,
+        out Failure? unmodelled)
+    {
+        bool allowAdoCheckViolation = failure.Number == 3317
+            && IsRecordedAdoCheckViolation(editContext, failure.Message, allowAdoConnectionExecute);
+        return AdoSqlErrors.TryMap(
+            failure,
+            isSavedQuery: false,
+            out unmodelled,
+            effectiveSql,
+            allowAdoCheckViolation,
+            isConnectionExecuteAction: allowAdoConnectionExecute,
+            session: session.Core);
+    }
+
+    private CallResult ExecuteActionAsync(
+        AdoOpenSession session,
+        string effectiveSql,
+        nint recordsAffectedArg,
+        Action emitWillExec)
+    {
+        if (session.SchemaFailure is { } stale)
+        {
+            return NotImplemented("Connection.Execute after a catalog change whose catalog cannot be read: " + stale);
+        }
+        if (ValidateRecordsAffected(recordsAffectedArg) is { } preByRefFail)
+        {
+            return CallResult.Fail(preByRefFail);
+        }
+        using ActionSyntax? parsed = ActionParser.Parse(effectiveSql, out _);
+        TableEditContext? editContext = parsed is null || parsed.Kind == ActionKind.MakeTable ? null : session.Sql.EditContext(parsed.TargetName, out _);
+        if (editContext is { Semantics.HasCheckConstraints: true })
+        {
+            bool isMdb = session.Profile.Format == FileFormat.Jet4;
+            if (!IsRecordedAdoCheckActionKind(isMdb, parsed!.Kind))
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AdoCheckConstraintAction",
+                    $"Connection.Execute {parsed.Kind} on {(isMdb ? "Jet 4 MDB" : "ACCDB")} table '{editContext.Semantics.TableName}' with CHECK constraints has no retained ACE record"));
+            }
+        }
+        string? targetTableName = parsed?.TargetName;
+        if (WriteRecordsAffected(recordsAffectedArg, 0) is { } byRefFail)
+        {
+            return CallResult.Fail(byRefFail);
+        }
+
+        emitWillExec();
+        ClearErrors();
+        var cts = new CancellationTokenSource();
+        var op = new AsyncActionOperation(this, session, effectiveSql, editContext, cts);
+        _asyncExecute = op;
+        op.Task = Task.Factory.StartNew(() =>
+        {
+            const double AsyncLockWaitMs = 2150.0;
+            long waitStart = op.StartTimestamp;
+            ActionOutcome outcome;
+            while (true)
+            {
+                session.Core.RefreshTableBeforeWrite(targetTableName);
+                outcome = ActionExecutor.Execute(
+                    effectiveSql,
+                    session.Sql,
+                    128,
+                    null,
+                    ActionErrorSource.Ado,
+                    acceptsFailure: f => TryMapActionFailure(session, effectiveSql, editContext, f, allowAdoConnectionExecute: true, out _) is not null,
+                    cancellationToken: cts.Token);
+                if (outcome.Succeeded
+                    || outcome.Failure is not { IsNotModelled: false, Number: 3188 or 3218 }
+                    || cts.IsCancellationRequested
+                    || ElapsedMs(waitStart) >= AsyncLockWaitMs)
+                {
+                    break;
+                }
+                if (cts.Token.WaitHandle.WaitOne(40))
+                {
+                    break;
+                }
+            }
+            return new AsyncActionOutcome(outcome, cts.IsCancellationRequested);
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        return Results.NullObject;
+    }
+
+    private bool ApplyAsyncActionOutcome(
+        AdoOpenSession session,
+        string effectiveSql,
+        TableEditContext? editContext,
+        ActionOutcome outcome,
+        out Failure? failure)
+    {
+        failure = null;
+        if (outcome.Failure is { } sqlFailure)
+        {
+            if (sqlFailure.IsNotModelled && sqlFailure.NotModelled != "NotModelled.ReadOnlyAction")
+            {
+                failure = Failure.NotModelled(sqlFailure.NotModelled!, sqlFailure.Message);
+                return false;
+            }
+            MappedProviderError? mapped = TryMapActionFailure(session, effectiveSql, editContext, sqlFailure, allowAdoConnectionExecute: true, out Failure? unmodelled);
+            if (mapped is { } err)
+            {
+                SetProviderError(err.ErrorEntry);
+                EmitFailedExecuteComplete(noRecords: true, explicitCommand: null);
+                failure = err.ComFailure;
+                return false;
+            }
+            failure = unmodelled!;
+            return false;
+        }
+        if (outcome.LastIdentity is long id)
+        {
+            session.LastIdentity = (int)id;
+        }
+        int affected = outcome.PreservesRecordsAffected ? 0 : outcome.RecordsAffected;
+        ClearErrors();
+        EmitExecuteComplete(affected, null, AdoEventStatus.Ok, null, null);
+        return true;
+    }
+
     private CallResult ExecuteAction(
         AdoOpenSession session,
         string sql,
@@ -3191,19 +3421,8 @@ internal sealed unsafe class ConnectionObject : AdoObject
             session.Core.RefreshBeforeWrite(allPages: false);
         }
 
-        MappedProviderError? TryMapFailure(SqlFailure failure, out Failure? unmodelled)
-        {
-            bool allowAdoCheckViolation = failure.Number == 3317
-                && IsRecordedAdoCheckViolation(editContext, failure.Message, allowAdoConnectionExecute);
-            return AdoSqlErrors.TryMap(
-                failure,
-                isSavedQuery: false,
-                out unmodelled,
-                effectiveSql,
-                allowAdoCheckViolation,
-                isConnectionExecuteAction: allowAdoConnectionExecute,
-                session: session.Core);
-        }
+        MappedProviderError? TryMapFailure(SqlFailure failure, out Failure? unmodelled) =>
+            TryMapActionFailure(session, effectiveSql, editContext, failure, allowAdoConnectionExecute, out unmodelled);
 
         ActionOutcome outcome;
         if (!allowAdoConnectionExecute && (commandParameters is not null || !ReferenceEquals(effectiveSql, sql)))
@@ -3694,7 +3913,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
     {
         if (_asyncExecute is { } activeExec)
         {
-            activeExec.Recordset.CancelAsyncExecute(out _);
+            activeExec.Cancel(out _);
             _asyncExecute = null;
         }
         if (_asyncConnect is { } pendingConnect)

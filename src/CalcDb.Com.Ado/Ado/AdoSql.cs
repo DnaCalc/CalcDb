@@ -668,8 +668,9 @@ internal static class AdoSqlErrors
                 "3072",
                 -529730518,
                 AdoObject.IidCommand),
-            // r-q52-ddl-make-domain/domain-ado-*: runtime syntax error in domain function criteria (3075) on ad-hoc SELECT
-            3075 when !isSavedQuery && isSelect && failure.FromDomainFunction && failure.Phase == SqlPhase.Open => Make(
+            // r-q52-ddl-make-domain/domain-ado-*: runtime syntax error in domain function criteria (3075) on ad-hoc SELECT;
+            // r-q67-ready-gate/ado-fields-meta-and-read-frozen-accdb (407ca4cf1d.a1 call 54): wrong arg count e.g. CDec(L) on ad-hoc SELECT.
+            3075 when !isSavedQuery && isSelect && (failure.Phase == SqlPhase.Bind || (failure.FromDomainFunction && failure.Phase == SqlPhase.Open)) => Make(
                 AdoObject.HResultErrorsInCommand,
                 failure.Message,
                 5003950,
@@ -1061,11 +1062,6 @@ internal static class AdoSqlText
         if (noRecords && !allowNoRecords)
         {
             refusal = Failure.NotImplemented($"{member} with adExecuteNoRecords (0x{options:X})");
-            return false;
-        }
-        if (isAsyncExecute && noRecords)
-        {
-            refusal = Failure.NotImplemented($"{member} with adAsyncExecute | adExecuteNoRecords (0x{options:X})");
             return false;
         }
 

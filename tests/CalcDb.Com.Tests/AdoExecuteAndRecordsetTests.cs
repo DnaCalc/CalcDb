@@ -578,14 +578,23 @@ public sealed unsafe class AdoExecuteAndRecordsetTests
             Assert.Equal(unchecked((int)0x800A0CB3), nrClosed.Failure!.Value.Scode);
             Release(rs);
 
-            // 3. Recordset.Open refuses action SQL before executing (only the failing case is recorded in r-ado-1b/errors-by-route #49-50).
+            // 3. Recordset.Open duplicate-key INSERT fails 0x80004005 / 3022 with State=0 (r-q67-ready-gate/ado-provider-async-and-errors-accdb, de045d3da9.a1 call 117).
             nint ro = New(OwnRecordset);
             Outcome dup = Call(ro, "Open", "INSERT INTO K (Code, T, N) VALUES ('a1', 'dup', 99)", new Dispatch(cn), 0, 1, 1);
             AssertError(
                 dup,
-                HResults.E_NOTIMPL,
-                expectedDescription: "NotModelled.AdoRecordsetOpenAction: Action SQL in Recordset.Open (only the failing case is recorded in r-ado-1b/errors-by-route #49-50)");
+                unchecked((int)0x80004005),
+                "Microsoft Access Database Engine",
+                expectedHelpContext: 5003022u,
+                expectedInfoGuid: new Guid("0C733A63-2A1C-11CE-ADE5-00AA0044773D"));
             Assert.Equal(0, Get(ro, "State"));
+            nint errs = (nint)Get(cn, "Errors")!;
+            Assert.Equal(1, Get(errs, "Count"));
+            nint err3022 = (nint)Get(errs, "Item", 0)!;
+            Assert.Equal("3022", Get(err3022, "SQLState"));
+            Assert.Equal(-105121349, Get(err3022, "NativeError"));
+            Release(err3022);
+            Release(errs);
             Release(ro);
 
             // 4. Bare table open via adCmdTable (2) and adCmdUnknown (8) uses TableRowSource while preserving Source rewrite (r-ado-1b/rs-source-kinds #15, #31).
