@@ -272,6 +272,9 @@ public abstract unsafe class DispatchObject : ComObject
         return ErrorPublication.ToExcepInfo(failure, info);
     }
 
+    /// <summary>Allow subclasses to answer additional legacy COM interface IIDs (e.g., Connection15_Deprecated) that share the primary vtable head.</summary>
+    protected virtual bool SupportsExtraInterface(in Guid iid) => false;
+
     protected override int HeadFor(in Guid iid)
     {
         if (iid == ComIids.IDispatch)
@@ -286,7 +289,7 @@ public abstract unsafe class DispatchObject : ComObject
         {
             return ConnectionPointContainerHead;
         }
-        return DeclarationIndex.Chain(Declaration).AsSpan().Contains(iid) ? 0 : -1;
+        return DeclarationIndex.Chain(Declaration).AsSpan().Contains(iid) || SupportsExtraInterface(iid) ? 0 : -1;
     }
 
     protected override void OnFinalRelease()
@@ -326,7 +329,7 @@ public abstract unsafe class DispatchObject : ComObject
             try
             {
                 DispatchObject owner = Recover<DispatchObject>(self);
-                return *iid == ComIids.IDispatch || DeclarationIndex.Chain(owner.Declaration).AsSpan().Contains(*iid) ? HResults.S_OK : HResults.S_FALSE;
+                return *iid == ComIids.IDispatch || DeclarationIndex.Chain(owner.Declaration).AsSpan().Contains(*iid) || owner.SupportsExtraInterface(*iid) ? HResults.S_OK : HResults.S_FALSE;
             }
             catch (Exception)
             {

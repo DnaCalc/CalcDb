@@ -577,6 +577,11 @@ internal sealed unsafe class ConnectionObject : AdoObject
     public const string AdoVersion = "10.0";
 
     private static readonly InterfaceDecl Decl = AdoTypes.Connection;
+
+    // r-q2-wire/act-ado-clsctx-iids #2 & r-q64-ready-gate/dao-ado-event-sinks-and-activation-accdb #2:
+    // ADODB.Connection answers QueryInterface / CoCreateInstance for Connection15_Deprecated ({00000515-0000-0010-8000-00AA006D2EA4}),
+    // whose vtable slots 0..288 match Connection15 at the primary head.
+    protected override bool SupportsExtraInterface(in Guid iid) => iid == AdoTypes.Connection15_Deprecated.Iid;
     private const int DynamicRollbackDispId = 1000;
     private static delegate* unmanaged<nint, Guid*, char**, uint, uint, int*, int> _baseGetIDsOfNames;
     private static delegate* unmanaged<nint, int, Guid*, uint, ushort, DispParams*, NativeVariant*, ExcepInfo*, uint*, int> _baseInvoke;

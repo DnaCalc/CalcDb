@@ -1341,8 +1341,9 @@ public static class DdlBinder
         {
             return Fail(BindOpen("NotModelled.DdlIndexOptions", "combining WITH PRIMARY with DISALLOW/IGNORE NULL, or DISALLOW NULL with IGNORE NULL, is not recorded in r-q21-ddl-types"), out failure);
         }
-        // b3dde04c73.a1 & sort3-fr-accdb / sort3-fr-mdb: allow recorded 3-column non-unique (Text, Long, Double) shape IX_FKN3
-        // and 2-column non-unique (Double, Text) shape IX_FDK alongside existing 1-2 col and 3-col UNIQUE Long shapes.
+        // b3dde04c73.a1 & sort3-fr-accdb / sort3-fr-mdb & 7569501987.a1:
+        // allow recorded 3-column non-unique (Text, Long, Double) shape IX_FKN3, 3-column Long shapes (UNIQUE or non-unique SQL:
+        // IX_ABC, IX_MixDesc in 7569501987.a1 calls 111, 112, 130), and 2-column non-unique (Double, Text) shape IX_FDK.
         bool allowedThreeColMixedFr = stmt.Columns.Count == 3
             && route == SchemaRoute.Sql
             && !stmt.Unique && !primary && !disallowNull && !ignoreNull
@@ -1350,10 +1351,14 @@ public static class DdlBinder
             && boundCols![0].TypeCode == NativeTypes.Text
             && boundCols[1].TypeCode == NativeTypes.Long
             && boundCols[2].TypeCode == NativeTypes.Double;
+        bool allowedThreeColLong = stmt.Columns.Count == 3
+            && (stmt.Unique || route == SchemaRoute.Sql)
+            && !primary && !disallowNull && !ignoreNull
+            && boundCols!.All(c => c.TypeCode == NativeTypes.Long);
         if (stmt.Columns.Count is < 1 or > 3
-            || (stmt.Columns.Count == 3 && !allowedThreeColMixedFr && (!stmt.Unique || primary || disallowNull || ignoreNull || !boundCols!.All(c => c.TypeCode == NativeTypes.Long))))
+            || (stmt.Columns.Count == 3 && !allowedThreeColMixedFr && !allowedThreeColLong))
         {
-            return Fail(BindOpen("NotModelled.DdlIndexShape", $"CREATE INDEX with {stmt.Columns.Count} columns is not modelled in SchemaWriter (r-q11/r-q21 record 1–2 columns; r-q58 records 3-column UNIQUE Long)"), out failure);
+            return Fail(BindOpen("NotModelled.DdlIndexShape", $"CREATE INDEX with {stmt.Columns.Count} columns is not modelled in SchemaWriter (r-q11/r-q21 record 1–2 columns; r-q58/r-q64 record 3-column Long and IX_FKN3)"), out failure);
         }
         bool hasExtendedTwoColMix = stmt.Columns.Count == 2
             && !stmt.Unique
@@ -1734,6 +1739,11 @@ public static class DdlBinder
                 {
                     case DdlTypeKind.Long:
                         addField = new NewField(addCol.Name, NewFieldType.Long, Required: addRequired, DefaultValue: addCol.DefaultExpression);
+                        break;
+                    case DdlTypeKind.Double when route == SchemaRoute.Sql && !addRequired && addCol.DefaultExpression is null:
+                        // evidence/r-q64-ready-gate/ddl-fieldnamepair-and-indexshape-remaining-accdb-mdb (7569501987.a1 call 120):
+                        // ALTER TABLE CH ADD COLUMN D DOUBLE (nullable, SQL/DAO).
+                        addField = new NewField(addCol.Name, NewFieldType.Double);
                         break;
                     case DdlTypeKind.Text:
                     {

@@ -3635,6 +3635,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
         }
 
         AdoEvents.RecordsetChangeComplete(_events, AdoEventReason.Close, null, AdoEventStatus.Ok, this);
+        // r-q64-ready-gate/dao-ado-event-sinks-and-activation-accdb (deaec11688.a1 #117):
+        // Requery on a CommandText-opened Recordset emits ConnectionEvents.WillExecute after RecordsetChangeComplete(Close)
+        // and ExecuteComplete after the post-requery WillMove(10)/MoveComplete(10).
+        _activeConnection.EmitWillExecute(_openedOriginalSource, _requestedCursorType, _requestedLockType, _openedCommandType, null, this);
 
         _rows!.Dispose();
         _rows = fresh;
@@ -3674,6 +3678,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         ClearConnectionErrors();
         AdoEvents.WillMove(_events, AdoEventReason.Move, AdoEventStatus.CantDeny, this);
         AdoEvents.MoveComplete(_events, AdoEventReason.Move, null, AdoEventStatus.Ok, this);
+        _activeConnection.EmitExecuteComplete(0, null, AdoEventStatus.Ok, null, this);
         return CallResult.Nothing;
     }
 
@@ -6572,7 +6577,9 @@ internal sealed unsafe class RecordsetObject : AdoObject
         _selectShape = selectShape;
         _hasBookmarks = hasBookmarks;
         _supportedOptions = supportedOptions;
-        _initialPositionPending = effectiveCursorLocation == 2;
+        // r-q64-ready-gate/dao-ado-event-sinks-and-activation-accdb (deaec11688.a1 #139):
+        // Non-empty client batch cursors also defer their initial WillMove(10)/MoveComplete(10) until first field access/move.
+        _initialPositionPending = effectiveCursorLocation == 2 || (rowSource is ClientBatchRowSource && !rowSource.IsEmpty);
         _bothBofEofAfterForwardMove = false;
         _suspendedAfterForwardMoveLast = false;
         ResetChunkState();
