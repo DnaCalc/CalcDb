@@ -399,6 +399,11 @@ internal static class CompareStops
                 {
                     return (FileDiffNoOracleBytesStop, "candidate-valid-standalone; oracle bytes not retained");
                 }
+                if (firstDifference.Contains("candidate-unresolved-standalone:", StringComparison.Ordinal))
+                {
+                    string? code = ExtractStandaloneCode(firstDifference, "candidate-unresolved-standalone:");
+                    return (code ?? FileDiffNoOracleBytesStop, ExtractStructuralFaultDetail(firstDifference));
+                }
                 if (firstDifference.Contains("candidate-structural-fault:", StringComparison.Ordinal)
                     || firstDifference.Contains("structural-fault:", StringComparison.Ordinal))
                 {
@@ -412,12 +417,37 @@ internal static class CompareStops
         return ($"(unclassified:{kindLabel})", null);
     }
 
+    private static string? ExtractStandaloneCode(string firstDifference, string prefix)
+    {
+        int idx = firstDifference.IndexOf(prefix, StringComparison.Ordinal);
+        if (idx < 0)
+        {
+            return null;
+        }
+        string rest = firstDifference[(idx + prefix.Length)..].TrimStart();
+        int atIdx = rest.IndexOf(" at ", StringComparison.Ordinal);
+        if (atIdx > 0)
+        {
+            string code = rest[..atIdx].Trim();
+            return code.Length > 0 ? code : null;
+        }
+        int end = rest.IndexOfAny([' ', ';', '"']);
+        string token = end > 0 ? rest[..end].Trim() : rest.Trim();
+        return token.Length > 0 ? token : null;
+    }
+
     private static string? ExtractStructuralFaultDetail(string firstDifference)
     {
         const string candidatePrefix = "candidate-structural-fault:";
+        const string unresolvedPrefix = "candidate-unresolved-standalone:";
         const string pairPrefix = "structural-fault:";
         int idx = firstDifference.IndexOf(candidatePrefix, StringComparison.Ordinal);
         int prefixLen = candidatePrefix.Length;
+        if (idx < 0)
+        {
+            idx = firstDifference.IndexOf(unresolvedPrefix, StringComparison.Ordinal);
+            prefixLen = unresolvedPrefix.Length;
+        }
         if (idx < 0)
         {
             idx = firstDifference.IndexOf(pairPrefix, StringComparison.Ordinal);

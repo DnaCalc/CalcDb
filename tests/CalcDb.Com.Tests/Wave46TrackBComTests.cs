@@ -943,4 +943,18 @@ public sealed unsafe class Wave46TrackBComTests : IDisposable
         result.ReleaseUntaken();
         return val;
     }
+
+    [Fact]
+    public void OpenDatabase_with_vt_null_connect_succeeds_like_empty()
+    {
+        // Regression guard for evidence/r-fix-wire-ado/opt-opendatabase-connect-null.
+        DBEngineObject eng = OpenEngine();
+        string accdbPath = TempPath("open-null-connect.accdb");
+        DatabaseObject created = CreateDb(eng, accdbPath, DbLangGeneral, DbVersion120);
+        Ok(Method(created, "Close"));
+
+        DatabaseObject opened = Recover<DatabaseObject>(Ok(Method(eng, "OpenDatabase", accdbPath, null, null, DBNull.Value)));
+        Assert.True(BoolValue(Ok(Get(opened, "Updatable"))));
+        Ok(Method(opened, "Close"));
+    }
 }

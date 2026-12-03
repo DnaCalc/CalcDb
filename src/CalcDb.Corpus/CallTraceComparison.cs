@@ -420,11 +420,16 @@ public static class CallTraceComparison
                     y["length"] = "(structural-compare)";
                 }
                 x["sha256"] = $"oracle bytes not retained; {xs}";
-                if (standalone.Findings.Count > 0)
+                if (standalone.Faults.FirstOrDefault() is { } ff)
                 {
-                    StructuralFinding ff = standalone.Faults.FirstOrDefault() ?? standalone.Findings[0];
                     y["sha256"] = $"candidate-structural-fault: {ff.Code} at {ff.Path}: {ff.Message}; {ys}";
                     notes.AddRange(standalone.Findings.Take(8).Select(f => $"{label}: candidate-standalone {f.View}/{f.Code} at {f.Path}: {f.Message}"));
+                }
+                else if (standalone.Findings.Count > 0)
+                {
+                    StructuralFinding uf = standalone.Findings[0];
+                    y["sha256"] = $"candidate-unresolved-standalone: {uf.Code} at {uf.Path}: {uf.Message}; oracle bytes not retained; {ys}";
+                    notes.AddRange(standalone.Findings.Take(8).Select(f => $"{label}: candidate-standalone [{f.Severity}] {f.View}/{f.Code} at {f.Path}: {f.Message}"));
                 }
                 else
                 {

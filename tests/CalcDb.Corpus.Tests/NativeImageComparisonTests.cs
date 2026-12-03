@@ -1075,4 +1075,48 @@ public sealed class NativeImageComparisonTests(ITestOutputHelper output)
         Execution = "ReturnedSuccess",
         CaptureErrors = [],
     };
+
+    [Fact]
+    public void Ace2010_reserved_minor_byte_01_and_standalone_encryption_are_not_structural_faults()
+    {
+        byte[] oracle = Bytes(FmtEmpty);
+        FormatDescriptor d = FormatDescriptor.Jet4Family;
+
+        // Ace2010+ (0x14 == 0x03) legitimately uses 0x15 == 0x01 after Agile encryption/clear
+        // (evidence/r-q64-ready-gate/database-newpassword-and-encryption-accdb-mdb).
+        byte[] ace2010 = (byte[])oracle.Clone();
+        ace2010[d.Header.Version.Offset] = 0x03;
+        ace2010[d.Header.Version.Offset + 1] = 0x01;
+        NativeImageReport r0301 = NativeImageInspector.VerifyStandalone(ace2010, d);
+        Assert.DoesNotContain(r0301.Findings, f => f.Code == "OpaqueHeaderReservedPrefixNonZero");
+
+        // Non-0x01 reserved byte on Ace2010+ still faults.
+        byte[] badAce2010 = (byte[])ace2010.Clone();
+        badAce2010[d.Header.Version.Offset + 1] = 0x02;
+        NativeImageReport rBad = NativeImageInspector.VerifyStandalone(badAce2010, d);
+        Assert.Contains(rBad.Findings, f => f.Code == "OpaqueHeaderReservedPrefixNonZero");
+
+        // Non-plaintext encrypted page 2 without retained oracle bytes yields candidate-unresolved-standalone (not fault).
+        byte[] encrypted = (byte[])oracle.Clone();
+        encrypted[d.PageSize * 2] = 0xB3;
+        NativeImageReport rEnc = NativeImageInspector.VerifyStandalone(encrypted, d);
+        Assert.Empty(rEnc.Faults);
+        Assert.Contains(rEnc.Findings, f => f.Severity == StructuralSeverity.Unresolved && f.Code == "NotModelled.Encryption");
+
+        string candSha = Convert.ToHexStringLower(SHA256.HashData(encrypted));
+        Capture oCap = CaptureWithOutput("r-enc-o", "work/enc.accdb", "0001", encrypted.Length);
+        Capture cCap = CaptureWithOutput("r-enc-c", "work/enc.accdb", candSha, encrypted.Length);
+        ComparisonRecord cmp = CallTraceComparison.Compare(
+            "r-enc/standalone",
+            "oracle.a1",
+            oCap,
+            "cand.a1",
+            cCap,
+            candidateModule: null,
+            CallTraceComparison.StructuralRule,
+            oracleFiles: _ => null,
+            candidateFiles: sha => sha == candSha ? encrypted : null);
+        Assert.Contains(cmp.Differences, diff => diff.Kind == "files" && diff.Actual.Contains("candidate-unresolved-standalone: NotModelled.Encryption at ", StringComparison.Ordinal));
+        Assert.DoesNotContain(cmp.Differences, diff => diff.Actual.Contains("candidate-structural-fault:", StringComparison.Ordinal));
+    }
 }

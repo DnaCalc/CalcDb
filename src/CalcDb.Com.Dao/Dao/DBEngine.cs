@@ -1585,7 +1585,7 @@ internal sealed unsafe class WorkspaceObject : DaoObject
         if (args.Length > 3 && args[3] != 0)
         {
             var connectCell = Args.Cell(args[3]);
-            if (!TypedCall.IsMissing(connectCell) && (VarType)connectCell->Vt != VarType.Empty)
+            if (!TypedCall.IsMissing(connectCell) && (VarType)connectCell->Vt is not (VarType.Empty or VarType.Null))
             {
                 string? connect = ReadBstrOrEmpty(args[3]);
                 if (!TryParseOpenConnectPassword(connect, out password))

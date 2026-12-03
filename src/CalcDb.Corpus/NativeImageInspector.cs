@@ -439,16 +439,22 @@ public static class NativeImageInspector
         out bool hasNonEmptyPassword)
     {
         // Unmasked reserved bytes between version byte (0x14) and MaskStart (0x18).
-        for (int off = d.Header.Version.Offset + d.Header.Version.Width; off < d.Header.MaskStart; off++)
+        // Ace2010+ (version >= 0x03) sets 0x15 = 0x01 after Agile encryption (kept after clear/compact, evidence/r-q64-ready-gate/database-newpassword-and-encryption-accdb-mdb).
+        int reservedStart = d.Header.Version.Offset + d.Header.Version.Width;
+        bool isAce2010Plus = page0[d.Header.Version.Offset] >= 0x03;
+        for (int off = reservedStart; off < d.Header.MaskStart; off++)
         {
-            if (page0[off] != 0)
+            bool ok = off == reservedStart && isAce2010Plus
+                ? page0[off] is 0x00 or 0x01
+                : page0[off] == 0x00;
+            if (!ok)
             {
                 findings.Add(new StructuralFinding(
                     StructuralView.AllocationAndOpaque,
                     "OpaqueHeaderReservedPrefixNonZero",
                     $"page[0]@0x{off:X4}",
-                    $"Unmasked header reserved byte at 0x{off:X4} is 0x{page0[off]:X2}, expected 0x00.",
-                    Expected: "00",
+                    $"Unmasked header reserved byte at 0x{off:X4} is 0x{page0[off]:X2}, expected {(off == reservedStart && isAce2010Plus ? "0x00 or 0x01" : "0x00")}.",
+                    Expected: off == reservedStart && isAce2010Plus ? "00|01" : "00",
                     Actual: page0[off].ToString("X2", CultureInfo.InvariantCulture)));
                 break;
             }
