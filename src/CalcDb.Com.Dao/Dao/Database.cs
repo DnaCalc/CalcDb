@@ -334,6 +334,48 @@ internal sealed unsafe class DatabaseObject : DaoObject
         }
     }
 
+    /// <summary>The cache backing this Database's primary open session, exposed for Workspace transaction settlement.</summary>
+    internal ComDatabaseSession Session => _session;
+
+    private readonly Dictionary<string, (PooledFileSession Pooled, bool IsOwnWriter)> _linkedSessions = new(StringComparer.OrdinalIgnoreCase);
+
+    internal ComDatabaseSession? FindLinkedSession(PageCache cache)
+    {
+        foreach ((PooledFileSession pooled, _) in _linkedSessions.Values)
+        {
+            if (ReferenceEquals(pooled.Session.Cache, cache))
+            {
+                return pooled.Session;
+            }
+        }
+        return null;
+    }
+
+    internal bool HoldsSessionCache(PageCache cache, WorkspaceObject? workspace = null) =>
+        !Closed
+        && (workspace is null || ReferenceEquals(_workspace, workspace))
+        && (ReferenceEquals(Cache, cache) || FindLinkedSession(cache) is not null);
+
+    internal IEnumerable<ComDatabaseSession> OpenSessions()
+    {
+        yield return _session;
+        foreach ((PooledFileSession pooled, _) in _linkedSessions.Values)
+        {
+            yield return pooled.Session;
+        }
+    }
+
+    internal void RefreshAllOverlaysBeforeWrite(TransactionCoordinator transactions)
+    {
+        foreach (ComDatabaseSession session in OpenSessions())
+        {
+            if (transactions.OverlayOf(session.Cache) is not null)
+            {
+                session.RefreshBeforeWrite(allPages: false);
+            }
+        }
+    }
+
     /// <summary>
     /// The session's writable file for a publication of this Database's cache (W-05/same-width-mutation;
     /// <see cref="SessionFile.TakeWriterLease"/>): a read-only session never writes; otherwise the writer lease is taken
@@ -1066,7 +1108,19 @@ internal sealed unsafe class DatabaseObject : DaoObject
     internal void RefreshBeforeWrite(bool allPages = false) => _session.RefreshBeforeWrite(allPages);
 
     /// <summary>Refresh page 0/1 and <paramref name="targetTableName"/>'s pages before a targeted DML write, preserving staleness on unrelated tables.</summary>
-    internal void RefreshTableBeforeWrite(string? targetTableName) => _session.RefreshTableBeforeWrite(targetTableName);
+    internal void RefreshTableBeforeWrite(string? targetTableName)
+    {
+        _session.RefreshTableBeforeWrite(targetTableName);
+        if (!string.IsNullOrWhiteSpace(targetTableName)
+            && Catalog.TablesContainer is int container
+            && Catalog.Entries.FirstOrDefault(e => e.ParentId == container && e.Type == 6 && NamesEqual(e.Name, targetTableName)) is { Database: { } dbPath, ForeignName: { } foreign }
+            && !string.IsNullOrWhiteSpace(dbPath)
+            && !string.IsNullOrWhiteSpace(foreign)
+            && _linkedSessions.TryGetValue(Path.GetFullPath(dbPath), out (PooledFileSession Pooled, bool IsOwnWriter) linked))
+        {
+            linked.Pooled.Session.RefreshTableBeforeWrite(foreign);
+        }
+    }
 
     /// <summary>Whether another in-process session has written catalog pages that this session has not refreshed yet.</summary>
     internal bool HasPendingExternalCatalogWrites() => _session.HasPendingExternalCatalogWrites();
@@ -1243,6 +1297,11 @@ internal sealed unsafe class DatabaseObject : DaoObject
         }
         if (entry is null)
         {
+            if (Catalog.TablesContainer is int linkedContainer
+                && Catalog.Entries.FirstOrDefault(e => e.ParentId == linkedContainer && e.Type == 6 && string.Equals(e.Name, name, StringComparison.OrdinalIgnoreCase)) is { } linkedEntry)
+            {
+                return OpenLinkedTableRecordset(linkedEntry, type, options.Value, lockEdit);
+            }
             string trimmed = name.TrimStart();
             bool recordedQueryLockEdit = lockEdit is 2 or 3
                 && type == 2
@@ -1994,19 +2053,284 @@ internal sealed unsafe class DatabaseObject : DaoObject
         return result;
     }
 
-    internal (TableDefinition? Definition, PropertyBlob? Blob, string? Failure) InspectLinkedTable(string databasePath, string sourceTableName)
+    internal ComDatabaseSession? AcquireLinkedSession(string databasePath, out LinkedTargetError error, out string? failure, out string fullPath)
     {
-        string fullPath = Path.GetFullPath(databasePath);
-        using LinkedTargetSession? target = LinkedTargetSession.Open(fullPath, out _, out string? openFail);
+        failure = null;
+        try
+        {
+            fullPath = Path.GetFullPath(databasePath);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            fullPath = databasePath;
+            error = LinkedTargetError.FileNotFound;
+            failure = $"linked database path '{databasePath}' is invalid";
+            return null;
+        }
+        if (string.Equals(fullPath, Name, StringComparison.OrdinalIgnoreCase))
+        {
+            error = LinkedTargetError.None;
+            return _session;
+        }
+        if (_linkedSessions.TryGetValue(fullPath, out (PooledFileSession Pooled, bool IsOwnWriter) held) && !held.Pooled.Session.Closed)
+        {
+            error = LinkedTargetError.None;
+            return held.Pooled.Session;
+        }
+        if (FileSessionPool.Find(fullPath, Engine.Binding.Identity) is { } existingPooled)
+        {
+            ComDatabaseSession joinedSession = existingPooled.Session;
+            if (existingPooled.Admit(new FileBinding(false, ReadOnly, _workspace.UserName), joinedSession.Profile.Format == FileFormat.Jet4) != InProcessRefusal.None)
+            {
+                error = LinkedTargetError.ReadFailure;
+                failure = $"linked database '{fullPath}' is opened in an incompatible mode in this process";
+                return null;
+            }
+            if (!ReadOnly && joinedSession.ReadOnly)
+            {
+                LockFile? writerSlot = null;
+                if (!joinedSession.Exclusive)
+                {
+                    writerSlot = LockFile.Join(fullPath, Environment.MachineName, _workspace.UserName, out int? lockError);
+                    if (writerSlot is null)
+                    {
+                        error = LinkedTargetError.ReadFailure;
+                        failure = $"linked database '{fullPath}' lock file could not be joined (Win32 {lockError})";
+                        return null;
+                    }
+                }
+                joinedSession.AdmitWriter(writerSlot);
+            }
+            bool isOwnWriter = !ReadOnly;
+            FileSessionPool.AddHolder(existingPooled, isOwnWriter);
+            existingPooled.AttachCoordinator(_workspace.Transactions);
+            joinedSession.FileCoordinator?.RegisterLocker(_workspace.Transactions.Locker, EngineKind.Dao, _workspace.UserName);
+            _linkedSessions[fullPath] = (existingPooled, isOwnWriter);
+            error = LinkedTargetError.None;
+            return joinedSession;
+        }
+        if (!File.Exists(fullPath))
+        {
+            error = LinkedTargetError.FileNotFound;
+            failure = $"linked database '{fullPath}' was not found";
+            return null;
+        }
+        if (SessionFile.OpenReader(fullPath, out OpenResult opened) is not { } file)
+        {
+            error = opened.PathNotFound ? LinkedTargetError.FileNotFound : LinkedTargetError.ReadFailure;
+            failure = $"linked database '{fullPath}' could not be opened (Win32 {opened.NativeError})";
+            return null;
+        }
+        byte[] header = new byte[4096];
+        if (file.GetExtent() < (ulong)header.Length || file.ReadAt(0, header).Status != TransferStatus.Complete)
+        {
+            file.Dispose();
+            error = LinkedTargetError.UnrecognizedFormat;
+            failure = $"linked database '{fullPath}' is shorter than one page or unreadable";
+            return null;
+        }
+        ProfileRefusal refusal = ProfileSelector.Select(header, out FileProfile? profile);
+        if (profile is null)
+        {
+            file.Dispose();
+            error = LinkedTargetError.UnrecognizedFormat;
+            failure = $"linked database '{fullPath}' has an unrecorded file profile ({refusal})";
+            return null;
+        }
+        FormatDescriptor format = profile.Descriptor;
+        if (!DatabaseProtection.TryAuthenticate(header, null, out _, out IFormatPageCipher cipher, out _, format))
+        {
+            file.Dispose();
+            error = LinkedTargetError.ReadFailure;
+            failure = $"linked database '{fullPath}' could not be authenticated";
+            return null;
+        }
+        InProcessFileCoordinator coordinator = FileSessionPool.GetOrCreateCoordinator(fullPath);
+        ulong pages = file.GetExtent() / (ulong)format.PageSize;
+        PageCache cache = file.CreateCache(format.PageSize, CachePages, coordinator.Locks, cipher, out EncryptedDatabaseFile encryptedFile);
+        CatalogSnapshot? catalog = CatalogBootstrap.Open(cache, format, pages, out CatalogFailure? catFail, readProperties: true);
+        if (catalog is null)
+        {
+            encryptedFile.Dispose();
+            file.Dispose();
+            FileSessionPool.ReleaseCoordinatorIfEmpty(coordinator);
+            error = LinkedTargetError.ReadFailure;
+            failure = $"linked database '{fullPath}' catalog unreadable: {catFail}";
+            return null;
+        }
+        LockFile? lockFile = LockFile.Join(fullPath, Environment.MachineName, _workspace.UserName, out int? lfErr);
+        if (lockFile is null)
+        {
+            encryptedFile.Dispose();
+            file.Dispose();
+            FileSessionPool.ReleaseCoordinatorIfEmpty(coordinator);
+            error = LinkedTargetError.ReadFailure;
+            failure = $"linked database '{fullPath}' lock file could not be joined (Win32 {lfErr})";
+            return null;
+        }
+        bool ownWriter = !ReadOnly;
+        string targetPath = fullPath;
+        ComDatabaseSession? createdSession = null;
+        createdSession = new ComDatabaseSession(
+            file,
+            lockFile,
+            cache,
+            profile,
+            DatabaseHeader.Decode(header, format),
+            pages,
+            catalog,
+            ReadOnly,
+            "Database",
+            (ctx, ent, tbl) =>
+            {
+                Engine.Changes.Register(ctx.Semantics, targetPath);
+                if (ctx.Counter is { } counter && createdSession is not null)
+                {
+                    Engine.Changes.Register(targetPath, ent.Name, counter, tbl.AutoNumber, createdSession.Cache, tbl.FirstPage);
+                }
+            },
+            exclusive: false,
+            encryptedFile: encryptedFile);
+        createdSession.AttachFileCoordinator(coordinator, EngineKind.Dao);
+        coordinator.RegisterLocker(_workspace.Transactions.Locker, EngineKind.Dao, _workspace.UserName);
+        PooledFileSession pooled = FileSessionPool.Register(fullPath, Engine.Binding.Identity, createdSession, new FileBinding(false, ReadOnly, _workspace.UserName));
+        pooled.AttachCoordinator(_workspace.Transactions);
+        _linkedSessions[fullPath] = (pooled, ownWriter);
+        error = LinkedTargetError.None;
+        return createdSession;
+    }
+
+    private CallResult OpenLinkedTableRecordset(CatalogEntry linkedEntry, int? type, int options, int? lockEdit)
+    {
+        if (PendingDeferredTableDefRefusal("NotModelled.OpenRecordsetWithPendingDeferredTableDef", "OpenRecordset") is { } deferredRefusal)
+        {
+            return deferredRefusal;
+        }
+        if (type is not (2 or 4 or 8))
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.LinkedTableOpenRecordsetType",
+                $"OpenRecordset on linked table '{linkedEntry.Name}' with Type={type?.ToString() ?? "(omitted)"} (only dynaset 2, snapshot 4, forward-only 8 are supported)"));
+        }
+        int recordsetType = type.Value;
+        if (lockEdit == 4 && recordsetType != 2)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.OpenRecordsetLockEditReadOnlyType",
+                $"OpenRecordset type {recordsetType} with LockEdit 4 (dbReadOnly) (only dynaset type 2 is recorded)"));
+        }
+        switch (RecordsetOptions.Admit(recordsetType, options, readOnlyDatabase: ReadOnly))
+        {
+            case OptionAdmission.InvalidArgument:
+                return Fail(3001, DaoErrors.InvalidArgument);
+            case OptionAdmission.NotModelled:
+                return CallResult.Fail(Failure.NotImplemented($"OpenRecordset type {recordsetType} with Options {options} (RecordsetOptions)"));
+        }
+        if (DenyReadTable(linkedEntry.Name) is { } denyReadTable)
+        {
+            return Fail(3008, DaoErrors.TableAlreadyOpenedExclusively(denyReadTable));
+        }
+        if (string.IsNullOrWhiteSpace(linkedEntry.Database) || string.IsNullOrWhiteSpace(linkedEntry.ForeignName))
+        {
+            return CallResult.Fail(Failure.NotImplemented($"OpenRecordset on linked table '{linkedEntry.Name}' without target metadata"));
+        }
+        ComDatabaseSession? targetSession = AcquireLinkedSession(linkedEntry.Database, out LinkedTargetError err, out string? openFail, out string fullPath);
+        if (targetSession is null)
+        {
+            return err switch
+            {
+                LinkedTargetError.UnrecognizedFormat => Fail(3343, $"Unrecognized database format '{fullPath}'."),
+                LinkedTargetError.FileNotFound => Fail(3024, DaoErrors.FileNotFound(fullPath)),
+                _ => CallResult.Fail(Failure.NotImplemented("OpenRecordset of linked table: " + openFail)),
+            };
+        }
+        CatalogEntry? targetEntry = targetSession.Catalog.LocalTables(targetSession.Format)
+            .FirstOrDefault(e => string.Equals(e.Name, linkedEntry.ForeignName, StringComparison.OrdinalIgnoreCase));
+        if (targetEntry is null)
+        {
+            return Fail(3078, SqlMessages.NoInputTable(linkedEntry.ForeignName));
+        }
+        if (targetSession.Definition(targetEntry, out string? viewFailure) is not { } table)
+        {
+            return CallResult.Fail(Failure.NotImplemented("OpenRecordset when linked TableDef cannot be read: " + viewFailure));
+        }
+        PageSource source = recordsetType == 4 ? new PageSource(targetSession.Cache) : new PageSource(targetSession.Cache, _workspace.Transactions);
+        int? tempSlot = null;
+        uint? bookmarkBase = null;
+        (string Name, string Detail)? bookmarkBaseRefusal = null;
+        if (recordsetType is 2 or 4)
+        {
+            tempSlot = Engine.PeekFreeTempSlot();
+            bookmarkBase = ResolveKeysetBookmarkBase(recordsetType, table, tempSlot.Value, excludingFamilyRoot: null, out bookmarkBaseRefusal);
+        }
+        ulong cursorExtent = recordsetType == 4
+            ? targetSession.PageCount
+            : PageAllocator.ExtentOf(targetSession.Cache, targetSession.PageCount, _workspace.Transactions.OverlayOf(targetSession.Cache));
+        DatabaseCollation? targetCollation = DatabaseCollation.For(targetSession.Header.SortOrder);
+        IComparer<string>? databaseOrder = targetCollation is not null
+            ? Comparer<string>.Create((a, b) => targetCollation.Compare(a, b))
+            : null;
+        IRecordCursor? cursor = PopulationCursor.Open(source, targetSession.Format, table, cursorExtent, forwardOnly: recordsetType == 8, out TraversalFailure? traversal,
+            bookmarkBase: bookmarkBase,
+            snapshot: recordsetType == 4,
+            appendOnly: recordsetType == 2 && RecordsetOptions.IsAppendOnly(options),
+            databaseOrder: databaseOrder);
+        if (cursor is null)
+        {
+            return CallResult.Fail(Failure.NotImplemented("OpenRecordset when the linked table cannot be traversed: " + traversal?.Predicate));
+        }
+        if (recordsetType == 4)
+        {
+            _workspace.Transactions.EndLazyBurst(targetSession.Cache);
+        }
+        var recordset = new RecordsetObject(this, targetEntry, cursor, recordsetType, options, lockEdit != 3, tempSlot, bookmarkBaseRefusal, readOnlyByLockEdit: lockEdit == 4,
+            linkedTargetSession: targetSession, linkedTargetPath: fullPath, linkedTableName: linkedEntry.Name);
+        if (tempSlot is int claimedSlot)
+        {
+            Engine.OccupyTempSlot(claimedSlot, recordset);
+        }
+        _recordsets.Add(recordset);
+        CallResult result = Object(recordset);
+        recordset.Release();
+        return result;
+    }
+
+    internal (TableDefinition? Definition, PropertyBlob? Blob, LinkedTargetError Error, string? Failure, string FullPath) InspectLinkedTable(string databasePath, string sourceTableName)
+    {
+        string fullPath;
+        try
+        {
+            fullPath = Path.GetFullPath(databasePath);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return (null, null, LinkedTargetError.FileNotFound, $"linked database path '{databasePath}' is invalid", databasePath);
+        }
+        if (string.Equals(fullPath, Name, StringComparison.OrdinalIgnoreCase))
+        {
+            CatalogEntry? local = Catalog.LocalTables(Format).FirstOrDefault(e => string.Equals(e.Name, sourceTableName, StringComparison.OrdinalIgnoreCase));
+            return local is null
+                ? (null, null, LinkedTargetError.ObjectNotFound, $"target table '{sourceTableName}' not found", fullPath)
+                : (Definition(local, out string? defFail), Blob(local, out _), LinkedTargetError.None, defFail, fullPath);
+        }
+        if (FileSessionPool.Find(fullPath, Engine.Binding.Identity) is { } pooled && !pooled.Session.Closed)
+        {
+            ComDatabaseSession s = pooled.Session;
+            CatalogEntry? ent = s.Catalog.LocalTables(s.Format).FirstOrDefault(e => string.Equals(e.Name, sourceTableName, StringComparison.OrdinalIgnoreCase));
+            return ent is null
+                ? (null, null, LinkedTargetError.ObjectNotFound, $"target table '{sourceTableName}' not found", fullPath)
+                : (s.Definition(ent, out string? defFail), s.Blob(ent, out _), LinkedTargetError.None, defFail, fullPath);
+        }
+        using LinkedTargetSession? target = LinkedTargetSession.Open(fullPath, out LinkedTargetError err, out string? openFail);
         if (target is null)
         {
-            return (null, null, openFail ?? $"Could not open linked database '{fullPath}'");
+            return (null, null, err, openFail ?? $"Could not open linked database '{fullPath}'", fullPath);
         }
         if (!target.TryResolveTable(sourceTableName, out _, out TableDefinition? def, out PropertyBlob? blob, out string? resFail))
         {
-            return (null, null, resFail);
+            return (null, null, LinkedTargetError.ObjectNotFound, resFail, fullPath);
         }
-        return (def, blob, null);
+        return (def, blob, LinkedTargetError.None, null, fullPath);
     }
 
     internal CallResult RefreshLinkedTable(TableDefObject tableDef, string connectText)
@@ -2032,9 +2356,12 @@ internal sealed unsafe class DatabaseObject : DaoObject
         using LinkedTargetSession? target = LinkedTargetSession.Open(fullPath, out LinkedTargetError err, out string? openFail);
         if (target is null)
         {
-            return err == LinkedTargetError.FileNotFound
-                ? CallResult.Fail(Failure.Dao(3024, "DAO.TableDef", DaoErrors.FileNotFound(fullPath)))
-                : CallResult.Fail(Failure.NotImplemented("RefreshLink target: " + openFail));
+            return err switch
+            {
+                LinkedTargetError.FileNotFound => CallResult.Fail(Failure.Dao(3024, "DAO.TableDef", DaoErrors.FileNotFound(fullPath))),
+                LinkedTargetError.UnrecognizedFormat => CallResult.Fail(Failure.Dao(3343, "DAO.TableDef", $"Unrecognized database format '{fullPath}'.")),
+                _ => CallResult.Fail(Failure.NotImplemented("RefreshLink target: " + openFail)),
+            };
         }
         if (!target.TryResolveTable(sourceTable, out CatalogEntry? targetEntry, out TableDefinition? targetDef, out PropertyBlob? targetBlob, out _))
         {
@@ -2092,6 +2419,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             tableDef.OnLinkedRefreshed(refreshedEntry, connectText, targetDef, targetBlob);
         }
+        _sql?.Forget();
         return CallResult.Nothing;
     }
 
@@ -4692,53 +5020,19 @@ internal sealed unsafe class DatabaseObject : DaoObject
             r.CloseCursor();
         }
         _recordsets.Clear();
-        CallResult closing = CallResult.Nothing;
-        bool lastHolder = FileSessionPool.Release(_pooled, IsOwnWriter);
-        if (lastHolder)
+        (PooledFileSession Pooled, bool IsOwnWriter)[] linked = [.. _linkedSessions.Values];
+        _linkedSessions.Clear();
+        CallResult closing = ReleasePooledSession(_pooled, IsOwnWriter, recordCountersOnLast: true);
+        foreach ((PooledFileSession linkedPooled, bool linkedWriter) in linked)
         {
-            _session.RefreshBeforeWrite(allPages: false);
-            closing = CloseCommitAll();
-        }
-        else
-        {
-            _workspace.Transactions.EndLazyBurst(Cache);
-            bool sameWorkspaceStillOpen = Engine.Sessions.Any(d =>
-                !ReferenceEquals(d, this) && !d.Closed && ReferenceEquals(d.Cache, Cache) && ReferenceEquals(d.Workspace, _workspace));
-            if (!sameWorkspaceStillOpen)
+            CallResult linkedClosing = ReleasePooledSession(linkedPooled, linkedWriter, recordCountersOnLast: false);
+            if (closing.Failure is null && linkedClosing.Failure is not null)
             {
-                _session.FileCoordinator?.UnregisterLocker(_workspace.Transactions.Locker);
-                (MutationOpen defOpen, string? defDetail) = _workspace.Transactions.FlushDeferredCatalogCommitIfAny(Cache);
-                if (defOpen != MutationOpen.None)
-                {
-                    closing = EditPublication.Open(defOpen, "Database.Close could not write its closing commit: " + defDetail);
-                }
-                else if (!_workspace.Transactions.HasParticipant(Cache) && !_workspace.Transactions.HasPendingRollbackGuard(Cache))
-                {
-                    _workspace.Transactions.TransferCloseObligationsTo(Cache, _pooled.DeferredObligations);
-                }
+                closing = linkedClosing;
             }
         }
-        bool removedFromThread = _openOnThread?.Remove(this) == true;
-        if (lastHolder && removedFromThread)
-        {
-            CacheCounters c = Cache.Counters;
-            CostCounters counters = CostCounters.Current;
-            counters.CacheProbes += c.Probes;
-            counters.CacheHits += c.Hits;
-            counters.CacheMisses += c.Misses;
-            counters.CacheLoads += c.Loads;
-        }
         _closed = true;
-        if (lastHolder)
-        {
-            _session.FileCoordinator?.UnregisterLocker(_workspace.Transactions.Locker);
-            _session.DisposeFile();
-        }
         Engine.Sessions.Remove(this);
-        if (lastHolder)
-        {
-            _session.DisposeLockFile();
-        }
         _workspace.Forget(this);
         _tableDefs?.Release();
         _tableDefs = null;
@@ -4754,10 +5048,54 @@ internal sealed unsafe class DatabaseObject : DaoObject
         _recordsetsCollection = null;
         _properties?.Release();
         _properties = null;
-        // Database.Close keeps the Workspace's level (TXN-CLOSE): accepted changes keep their semantics; the bound rules go.
+        return closing;
+    }
+
+    private CallResult ReleasePooledSession(PooledFileSession pooled, bool isOwnWriter, bool recordCountersOnLast)
+    {
+        ComDatabaseSession session = pooled.Session;
+        CallResult closing = CallResult.Nothing;
+        bool lastHolder = FileSessionPool.Release(pooled, isOwnWriter);
         if (lastHolder)
         {
-            _session.DisposeEditContexts();
+            session.RefreshBeforeWrite(allPages: false);
+            closing = CloseCommitSession(pooled);
+        }
+        else
+        {
+            _workspace.Transactions.EndLazyBurst(session.Cache);
+            bool sameWorkspaceStillOpen = Engine.Sessions.Any(d =>
+                !ReferenceEquals(d, this) && d.HoldsSessionCache(session.Cache, _workspace));
+            if (!sameWorkspaceStillOpen)
+            {
+                session.FileCoordinator?.UnregisterLocker(_workspace.Transactions.Locker);
+                (MutationOpen defOpen, string? defDetail) = _workspace.Transactions.FlushDeferredCatalogCommitIfAny(session.Cache);
+                if (defOpen != MutationOpen.None)
+                {
+                    closing = EditPublication.Open(defOpen, "Database.Close could not write its closing commit: " + defDetail);
+                }
+                else if (!_workspace.Transactions.HasParticipant(session.Cache) && !_workspace.Transactions.HasPendingRollbackGuard(session.Cache))
+                {
+                    _workspace.Transactions.TransferCloseObligationsTo(session.Cache, pooled.DeferredObligations);
+                }
+            }
+        }
+        bool removedFromThread = recordCountersOnLast && _openOnThread?.Remove(this) == true;
+        if (lastHolder && removedFromThread)
+        {
+            CacheCounters c = session.Cache.Counters;
+            CostCounters counters = CostCounters.Current;
+            counters.CacheProbes += c.Probes;
+            counters.CacheHits += c.Hits;
+            counters.CacheMisses += c.Misses;
+            counters.CacheLoads += c.Loads;
+        }
+        if (lastHolder)
+        {
+            session.FileCoordinator?.UnregisterLocker(_workspace.Transactions.Locker);
+            session.DisposeFile();
+            session.DisposeLockFile();
+            session.DisposeEditContexts();
         }
         return closing;
     }
@@ -4776,39 +5114,40 @@ internal sealed unsafe class DatabaseObject : DaoObject
     /// remaining deferred catalog commits, and consolidates all close-commit obligations across closed Workspaces into a
     /// single closing commit (<c>evidence/r-q52-ddl-make-domain/mh-twows-both-close-commit-accdb</c>, <c>-mdb</c>).
     /// </summary>
-    private CallResult CloseCommitAll()
+    private CallResult CloseCommitSession(PooledFileSession pooled)
     {
+        ComDatabaseSession session = pooled.Session;
         List<TransactionCoordinator>? owing = null;
-        foreach (TransactionCoordinator coordinator in _pooled.Coordinators)
+        foreach (TransactionCoordinator coordinator in pooled.Coordinators)
         {
-            coordinator.EndLazyBurst(Cache);
-            if (coordinator.NeedsCloseCommit(Cache))
+            coordinator.EndLazyBurst(session.Cache);
+            if (coordinator.NeedsCloseCommit(session.Cache))
             {
                 (owing ??= []).Add(coordinator);
             }
         }
-        if (owing is null && !_pooled.DeferredObligations.HasWork)
+        if (owing is null && !pooled.DeferredObligations.HasWork)
         {
             return CallResult.Nothing;
         }
         TransactionCoordinator primary = owing is { Count: > 0 } ? owing[0] : _workspace.Transactions;
-        primary.AdoptCloseObligations(Cache, _pooled.DeferredObligations);
+        primary.AdoptCloseObligations(session.Cache, pooled.DeferredObligations);
         if (owing is { Count: > 1 })
         {
             var transferred = new PooledCloseObligations();
             for (int i = 1; i < owing.Count; i++)
             {
                 TransactionCoordinator secondary = owing[i];
-                (MutationOpen defOpen, string? defDetail) = secondary.FlushDeferredCatalogCommitIfAny(Cache);
+                (MutationOpen defOpen, string? defDetail) = secondary.FlushDeferredCatalogCommitIfAny(session.Cache);
                 if (defOpen != MutationOpen.None)
                 {
                     return EditPublication.Open(defOpen, "Database.Close could not write its closing commit: " + defDetail);
                 }
-                secondary.TransferCloseObligationsTo(Cache, transferred);
-                primary.AdoptCloseObligations(Cache, transferred);
+                secondary.TransferCloseObligationsTo(session.Cache, transferred);
+                primary.AdoptCloseObligations(session.Cache, transferred);
             }
         }
-        (MutationOpen open, string? detail) = _session.CloseCommit(primary);
+        (MutationOpen open, string? detail) = session.CloseCommit(primary);
         if (open != MutationOpen.None)
         {
             return EditPublication.Open(open, "Database.Close could not write its closing commit: " + detail);

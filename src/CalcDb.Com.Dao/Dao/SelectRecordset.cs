@@ -184,6 +184,10 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     private string? _resolvedOverlayAfterCommit;
     private string? _committedOpenLevel;
     private string? _forwardOnlyResolved;
+    private int _childRowToken;
+    private int _childBookmarkEpoch;
+    internal int ChildRowToken => _childRowToken;
+    internal int ChildBookmarkEpoch => _childBookmarkEpoch;
     private readonly int _options;
     private readonly JoinKeys? _joinKeys;
     private readonly bool _isUpdatableJoin;
@@ -364,7 +368,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         }
         database.AddRef(); // a recordset keeps its Database object alive
         CaptureNewlyPopulatedSnapshotRows(_selectOrdinal);
-        CaptureSeeChangesRow();
+        CaptureSeeChangesRow(invalidateChild: false);
     }
 
     public ulong OpenSequence { get; }
@@ -574,11 +578,17 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.Txn.RecordsetAfterRollback", $"{member}: {rollbackWhy}"));
         }
-        if (_resolvedOverlayAfterCommit is { } commitOverlayWhy)
+        bool allowUpdateAfterCommit = member == "Recordset.Update"
+            && HasPendingEditMode
+            && !IsMdb
+            && _isSingleTableRowSelect
+            && RecordsetType == 2
+            && Database.Workspace.Transactions.Depth == 0;
+        if (_resolvedOverlayAfterCommit is { } commitOverlayWhy && !allowUpdateAfterCommit)
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.Edit.ResolvedOverlay", $"{member}: {commitOverlayWhy}"));
         }
-        if (_committedOpenLevel is { } commitLevelWhy)
+        if (_committedOpenLevel is { } commitLevelWhy && !allowUpdateAfterCommit)
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.Txn.SelectAfterCommit", $"{member}: {commitLevelWhy}"));
         }
@@ -3042,6 +3052,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             Database.Workspace.Transactions.EndLazyBurst(Database.Cache);
         }
+        _childBookmarkEpoch++;
         CaptureSeeChangesRow();
         return CallResult.Nothing;
     }
@@ -3254,8 +3265,12 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         }
     }
 
-    private void CaptureSeeChangesRow()
+    private void CaptureSeeChangesRow(bool invalidateChild = true)
     {
+        if (invalidateChild)
+        {
+            _childRowToken++;
+        }
         if (!_isSingleTableRowSelect || RecordsetType != 2 || !RecordsetOptions.HasSeeChanges(_options))
         {
             return;
@@ -4309,7 +4324,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             {
                 sourceReader.Position(null);
             }
-            CaptureSeeChangesRow();
+            CaptureSeeChangesRow(invalidateChild: false);
             ClearChunkAppends();
         }
         return result;
@@ -5696,6 +5711,12 @@ internal sealed unsafe class SelectFieldObject : DaoObject
         {
             return multiSideRefused;
         }
+        if (sc.Column.TypeCode == NativeTypes.Complex)
+        {
+            // r-q65-ready-gate/complex-fields-bookmark-and-appendonly-edges-accdb calls 113-114:
+            // direct scalar put on a complex field fails 0x800AFAE0 with null EXCEPINFO strings, no IErrorInfo.
+            return CallResult.Fail(new Failure(FailureKind.Ado, unchecked((int)0x800AFAE0), "", "", null, 0) { NullExcepStrings = true });
+        }
         NativeVariant incoming = ByRefValues.Dereference(Args.Cell(value));
         EditOutcome outcome;
         if (DaoLongValueChunks.TryWrapBinaryBstr(sc.Column, incoming, out OwnedVariant? binaryWrapped))
@@ -5803,16 +5824,21 @@ internal sealed unsafe class SelectFieldObject : DaoObject
                 }
                 fkId = fkVar.Vt == (ushort)VarType.I4 ? (int)fkVar.Int64 : null;
             }
+            int openToken = recordset.ChildRowToken;
             return ComplexChildRecordsetObject.Open(
                 recordset.Database,
                 (int)complexSc.Table.FirstPage,
                 complexSc.Column,
                 fkId,
-                () => recordset.Closed,
+                () => recordset.Closed || recordset.ChildRowToken != openToken,
+                () => !recordset.Closed
+                    && !(recordset.RecordsetType == 2 && recordset.IsKnownNonUpdatable)
+                    && recordset.RecordsetType != 4,
                 () => !recordset.Closed
                     && recordset.FrameForSourceIfEditing(complexSc.SourceIndex) is { Mode: not EditMode.None }
                     && !(recordset.RecordsetType == 2 && recordset.IsKnownNonUpdatable)
                     && recordset.RecordsetType != 4,
+                recordset.ChildBookmarkEpoch,
                 out _);
         }
         if (recordset.Cursor.Columns[ordinal] is { Origin: ColumnOrigin.BaseColumn, SourceColumn: { } sc }

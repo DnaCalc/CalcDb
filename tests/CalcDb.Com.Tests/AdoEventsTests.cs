@@ -253,6 +253,7 @@ public sealed unsafe class AdoEventsTests
                 ReplayRecordsetEdit(dbEdit);
                 ReplayRecordsetEventError(dbRsErr);
                 ReplayForwardOnlyAndShapes(dbExprShapes, dbExprFail);
+                ReplayAsyncFetchClientStatic(dbMoves);
                 AsyncOptionsStillRefused(dbConnLifecycle);
 
                 Assert.False(IsLoaded("msado15.dll"));
@@ -923,6 +924,122 @@ public sealed unsafe class AdoEventsTests
             Release(ar1);
             _ = Call(cn2, "Close");
             Release(cn2);
+        }
+    }
+
+    // Replays r-q65-ready-gate/lithuanian-collation-like-order-and-czech-compact-accdb (61637487c6.a1 calls 109-144).
+    private static void ReplayAsyncFetchClientStatic(string dbPath)
+    {
+        // Ordered 10,000-row self-cross-join over K (unordered join stays honestly refused under PAR-ORDER NotModelled.RowOrder).
+        const string crossJoinSql = "SELECT a.ID AS x FROM K AS a, K AS b, K AS c, K AS d ORDER BY a.ID, b.ID, c.ID, d.ID";
+        nint cn = OpenAceConnection(dbPath);
+        try
+        {
+            nint rUnordered = New(OwnRecordset);
+            try
+            {
+                Assert.Null(Put(rUnordered, "CursorLocation", 3).Failure);
+                AssertError(Call(rUnordered, "Open", "SELECT a.ID AS x FROM K AS a, K AS b, K AS c, K AS d", new Dispatch(cn), 3, 1, 33), HResults.E_NOTIMPL);
+            }
+            finally
+            {
+                Release(rUnordered);
+            }
+            // Call 110..122: CursorLocation=3, CursorType=3, LockType=1, Options=33 (adCmdText | adAsyncFetch).
+            nint rf1 = New(OwnRecordset);
+            using var ev1 = new RecordingEventSink(IidRecordsetEvents);
+            (nint cp1, uint c1) = AdviseSink(rf1, IidRecordsetEvents, ev1);
+            try
+            {
+                Assert.Null(Put(rf1, "CursorLocation", 3).Failure);
+                Assert.Null(Call(rf1, "Open", crossJoinSql, new Dispatch(cn), 3, 1, 33).Failure);
+                Assert.Equal([15, 16], ev1.Calls.Select(c => c.DispId).ToArray());
+                Assert.Equal(10, ev1.Calls[0].Args[0].Value); // adRsnMove
+                Assert.Equal(3, ev1.Calls[0].Args[1].Value);  // adStatusCantDeny
+                Assert.Equal(10, ev1.Calls[1].Args[0].Value);
+                Assert.Equal(1, ev1.Calls[1].Args[2].Value);  // adStatusOK
+                Assert.Equal(1, Get(rf1, "State"));
+                Assert.Equal(10000, Get(rf1, "RecordCount"));
+
+                ev1.Calls.Clear();
+                Assert.Null(Call(rf1, "MoveLast").Failure);
+                Assert.Equal([15, 16], ev1.Calls.Select(c => c.DispId).ToArray());
+                Assert.Equal(15, ev1.Calls[0].Args[0].Value); // adRsnMoveLast
+                Assert.Equal(10000, Get(rf1, "RecordCount"));
+
+                ev1.Calls.Clear();
+                Assert.Null(Call(rf1, "Close").Failure);
+                Assert.Equal([14], ev1.Calls.Select(c => c.DispId).ToArray());
+                Assert.Equal(9, ev1.Calls[0].Args[0].Value);  // adRsnClose
+                Assert.Equal(1, ev1.Calls[0].Args[2].Value);
+            }
+            finally
+            {
+                UnadviseSink(cp1, c1);
+                Release(rf1);
+            }
+
+            // Call 123..133: CursorLocation=3, CursorType=3, LockType=1, Options=65 (adCmdText | adAsyncFetchNonBlocking).
+            nint rf2 = New(OwnRecordset);
+            using var ev2 = new RecordingEventSink(IidRecordsetEvents);
+            (nint cp2, uint c2) = AdviseSink(rf2, IidRecordsetEvents, ev2);
+            try
+            {
+                Assert.Null(Put(rf2, "CursorLocation", 3).Failure);
+                Assert.Null(Call(rf2, "Open", crossJoinSql, new Dispatch(cn), 3, 1, 65).Failure);
+                Assert.Equal([15, 16], ev2.Calls.Select(c => c.DispId).ToArray());
+                Assert.Equal(9, Get(rf2, "State")); // adStateOpen | adStateFetching
+                int partial = (int)Get(rf2, "RecordCount")!;
+                Assert.InRange(partial, 1, 9999);
+
+                Thread.Sleep(200);
+                Assert.Equal(1, Get(rf2, "State"));
+                Assert.Equal(10000, Get(rf2, "RecordCount"));
+
+                ev2.Calls.Clear();
+                Assert.Null(Call(rf2, "Close").Failure);
+                Assert.Equal([14], ev2.Calls.Select(c => c.DispId).ToArray());
+                Assert.Equal(9, ev2.Calls[0].Args[0].Value);
+            }
+            finally
+            {
+                UnadviseSink(cp2, c2);
+                Release(rf2);
+            }
+
+            // Honest stops kept from 61637487c6.a1 calls 135, 140-141: INSERT in Recordset.Open and MSDASQL provider.
+            nint ract = New(OwnRecordset);
+            try
+            {
+                AssertError(Call(ract, "Open", "INSERT INTO K VALUES (99)", new Dispatch(cn), 0, 1, 1), HResults.E_NOTIMPL);
+            }
+            finally
+            {
+                Release(ract);
+            }
+
+            nint cnOdbc = New(OwnConnection);
+            try
+            {
+                Outcome prov = Put(cnOdbc, "Provider", "MSDASQL");
+                if (prov.Failure is not null)
+                {
+                    Assert.Equal(HResults.E_NOTIMPL, prov.Failure.Value.Scode);
+                }
+                else
+                {
+                    AssertError(Call(cnOdbc, "Open", "Data Source=CalcDbNoSuchDsn"), HResults.E_NOTIMPL);
+                }
+            }
+            finally
+            {
+                Release(cnOdbc);
+            }
+        }
+        finally
+        {
+            _ = Call(cn, "Close");
+            Release(cn);
         }
     }
 

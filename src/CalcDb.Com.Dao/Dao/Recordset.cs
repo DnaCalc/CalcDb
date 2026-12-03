@@ -216,18 +216,28 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     private int _cacheSize;
     private byte[]? _cacheStart;
 
+    private readonly ComDatabaseSession? _linkedTargetSession;
+    private readonly string? _linkedTargetPath;
+
+    private PageCache StorageCache => _linkedTargetSession?.Cache ?? Database.Cache;
+    private FormatDescriptor StorageFormat => _linkedTargetSession?.Format ?? Database.Format;
+    private ulong StoragePageCount => _linkedTargetSession?.PageCount ?? Database.PageCount;
+    private string StorageDatabasePath => _linkedTargetPath ?? Database.Name;
+
     /// <param name="options">The admitted OpenRecordset Options bits (<see cref="RecordsetOptions"/>).</param>
     /// <param name="pessimistic">LockEdits: True unless LockEdit dbOptimistic (3) was given (r-fix-cursor-dao/updatable-members-rw).</param>
     /// <param name="tempSlot">Slot in <see cref="EngineState"/>'s temp-page allocator for table-opened dynasets and snapshots.</param>
     /// <param name="bookmarkBaseRefusal">Named refusal when a snapshot opened without a recorded bookmark base.</param>
     /// <param name="readOnlyByLockEdit">True when opened with LockEdit = dbReadOnly (4) (r-cursor-1b/open-lockedits-values).</param>
-    public RecordsetObject(DatabaseObject database, CatalogEntry entry, IRecordCursor cursor, int recordsetType, int options, bool pessimistic, int? tempSlot = null, (string Name, string Detail)? bookmarkBaseRefusal = null, bool readOnlyByLockEdit = false)
+    public RecordsetObject(DatabaseObject database, CatalogEntry entry, IRecordCursor cursor, int recordsetType, int options, bool pessimistic, int? tempSlot = null, (string Name, string Detail)? bookmarkBaseRefusal = null, bool readOnlyByLockEdit = false, ComDatabaseSession? linkedTargetSession = null, string? linkedTargetPath = null, string? linkedTableName = null)
         : base(Decl, Vtable, database.Engine, "DAO.Recordset", new ConnectionPointHub())
     {
         _family = new RecordsetFamily(this, tempSlot, bookmarkBaseRefusal);
         Database = database;
         _entry = entry;
-        TableName = entry.Name;
+        _linkedTargetSession = linkedTargetSession;
+        _linkedTargetPath = linkedTargetPath;
+        TableName = linkedTableName ?? entry.Name;
         Cursor = cursor;
         RecordsetType = recordsetType;
         _options = options;
@@ -235,7 +245,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         _pessimistic = pessimistic;
         _openLevels = [.. database.Workspace.Transactions.Frames];
         database.AddRef(); // a recordset keeps its Database object alive
-        CaptureSeeChangesRow();
+        CaptureSeeChangesRow(invalidateChild: false);
     }
 
     private RecordsetObject(RecordsetObject parent, IRecordCursor cursor)
@@ -244,6 +254,8 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         _family = parent._family;
         Database = parent.Database;
         _entry = parent._entry;
+        _linkedTargetSession = parent._linkedTargetSession;
+        _linkedTargetPath = parent._linkedTargetPath;
         TableName = parent.TableName;
         Cursor = cursor;
         RecordsetType = parent.RecordsetType;
@@ -253,7 +265,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         _openLevels = [.. Database.Workspace.Transactions.Frames];
         _family.AddClone(this);
         Database.AddRef(); // each clone keeps its Database object alive independently
-        CaptureSeeChangesRow();
+        CaptureSeeChangesRow(invalidateChild: false);
     }
 
     /// <summary>
@@ -307,9 +319,17 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     private RowId? _seeChangesRow;
     private NativeValue[]? _seeChangesValues;
     private ulong _seeChangesSerial;
+    private int _childRowToken;
+    private int _childBookmarkEpoch;
+    internal int ChildRowToken => _childRowToken;
+    internal int ChildBookmarkEpoch => _childBookmarkEpoch;
 
-    private void CaptureSeeChangesRow()
+    private void CaptureSeeChangesRow(bool invalidateChild = true)
     {
+        if (invalidateChild)
+        {
+            _childRowToken++;
+        }
         if (RecordsetType != 2 || !RecordsetOptions.HasSeeChanges(_options) || Closed || Cursor.Bof || Cursor.Eof
             || (Cursor as IRowPositioned)?.CurrentRow is not { } rowId)
         {
@@ -317,7 +337,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             _seeChangesValues = null;
             return;
         }
-        _seeChangesReader ??= RowReader.Open(new PageSource(Database.Cache), Database.Format, Cursor.Table, Math.Max(Database.PageCount, Database.Cache.KnownExtentPages), out _);
+        _seeChangesReader ??= RowReader.Open(new PageSource(StorageCache), StorageFormat, Cursor.Table, Math.Max(StoragePageCount, StorageCache.KnownExtentPages), out _);
         if (_seeChangesReader is not { } reader)
         {
             _seeChangesRow = null;
@@ -340,7 +360,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         }
         _seeChangesRow = rowId;
         _seeChangesValues = values;
-        _seeChangesSerial = Database.Cache.PublishedSerial;
+        _seeChangesSerial = StorageCache.PublishedSerial;
     }
 
     private bool HasSeeChangesConflict()
@@ -349,12 +369,12 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             || !RecordsetOptions.HasSeeChanges(_options)
             || _seeChangesRow is not { } row
             || _seeChangesValues is not { } snapshot
-            || Database.Cache.PublishedSerial == _seeChangesSerial)
+            || StorageCache.PublishedSerial == _seeChangesSerial)
         {
             return false;
         }
         _seeChangesReader?.Dispose();
-        _seeChangesReader = RowReader.Open(new PageSource(Database.Cache), Database.Format, Cursor.Table, Math.Max(Database.PageCount, Database.Cache.KnownExtentPages), out _);
+        _seeChangesReader = RowReader.Open(new PageSource(StorageCache), StorageFormat, Cursor.Table, Math.Max(StoragePageCount, StorageCache.KnownExtentPages), out _);
         if (_seeChangesReader is not { } reader)
         {
             return false;
@@ -381,13 +401,13 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         }
         if (!changed)
         {
-            _seeChangesSerial = Database.Cache.PublishedSerial;
+            _seeChangesSerial = StorageCache.PublishedSerial;
             return false;
         }
         if (allRead)
         {
             _seeChangesValues = refreshed;
-            _seeChangesSerial = Database.Cache.PublishedSerial;
+            _seeChangesSerial = StorageCache.PublishedSerial;
         }
         else
         {
@@ -464,9 +484,9 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             && tc.Eof
             && tc.RecordCount > 0)
         {
-            var source = new PageSource(Database.Cache, Transactions);
-            ulong extent = PageAllocator.ExtentOf(Database.Cache, Database.PageCount, Transactions.OverlayOf(Database.Cache));
-            TableCursor? fresh = TableCursor.Open(source, Database.Format, tc.Table, extent, (ulong)_entry.Id, out TraversalFailure? failure);
+            var source = new PageSource(StorageCache, Transactions);
+            ulong extent = PageAllocator.ExtentOf(StorageCache, StoragePageCount, Transactions.OverlayOf(StorageCache));
+            TableCursor? fresh = TableCursor.Open(source, StorageFormat, tc.Table, extent, (ulong)_entry.Id, out TraversalFailure? failure);
             if (fresh is null)
             {
                 return CallResult.Fail(Failure.NotImplemented("MoveLast when the table cannot be traversed: " + failure?.Predicate));
@@ -1117,7 +1137,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     /// cursors bind dynamically to their Workspace's live overlay of <see cref="DatabaseObject.Cache"/> (task hm8k).
     /// </summary>
     public CallResult? UnpublishedRead(string member, MutationSemantics? own = null) =>
-        Database.Engine.Changes.Visible(Transactions, Database.Name, _entry.Name, own, readsOverlayOf: RecordsetType == 4 ? null : Database.Cache)
+        Database.Engine.Changes.Visible(Transactions, StorageDatabasePath, _entry.Name, own, readsOverlayOf: RecordsetType == 4 ? null : StorageCache)
             ? EditPublication.Unpublished(_entry.Name, member)
             : null;
 
@@ -1156,7 +1176,10 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
                 : CallResult.Fail(Failure.NotModelled("NotModelled.Edit.ReadOnlyRecordset", "an edit member of a table-type or dynaset recordset that is not updatable (dbForwardOnly or a read-only Database): ACE's errors are not recorded"));
             return null;
         }
-        if (Database.EditContext(_entry, out string? failure) is not { } context)
+        TableEditContext? context = _linkedTargetSession is not null
+            ? _linkedTargetSession.EditContext(_entry, out string? failure)
+            : Database.EditContext(_entry, out failure);
+        if (context is null)
         {
             refused = CallResult.Fail(Failure.NotImplemented("an edit member when the table's edit semantics cannot be compiled: " + failure));
             return null;
@@ -1522,7 +1545,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         {
             return refused;
         }
-        if (frame.Updatable && frame.Table.Counter is { } counter && Database.Engine.Changes.CounterAhead(Database.Name, _entry.Name, counter))
+        if (frame.Updatable && frame.Table.Counter is { } counter && Database.Engine.Changes.CounterAhead(StorageDatabasePath, _entry.Name, counter))
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.Edit.UnpublishedCounter", $"another Database of this engine issued AutoNumber values of '{_entry.Name}' that the file's counter does not hold yet (new rows are W-05/growth-structural-closure)"));
         }
@@ -1605,7 +1628,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             {
                 Database.RecordInsertedIdentity(frame, outcome, _explicitAutoNumberInAddNew);
             }
-            CaptureSeeChangesRow();
+            CaptureSeeChangesRow(invalidateChild: false);
             ClearChunkAppends();
         }
         return result;
@@ -2353,15 +2376,15 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
                 return CallResult.Fail(Failure.NotModelled("NotModelled.RequeryWithSiblingPendingEdit", "Requery while another member of the clone family has a pending edit (not recorded)"));
             }
         }
-        if (Database.Engine.Changes.Visible(Transactions, Database.Name, _entry.Name, own: null, readsOverlayOf: RecordsetType == 4 ? null : Database.Cache))
+        if (Database.Engine.Changes.Visible(Transactions, StorageDatabasePath, _entry.Name, own: null, readsOverlayOf: RecordsetType == 4 ? null : StorageCache))
         {
             return EditPublication.Unpublished(_entry.Name, "Requery");
         }
         if (RecordsetType == 4)
         {
-            Database.Workspace.Transactions.EndLazyBurst(Database.Cache);
+            Database.Workspace.Transactions.EndLazyBurst(StorageCache);
         }
-        PageSource source = RecordsetType == 4 ? new PageSource(Database.Cache) : new PageSource(Database.Cache, Transactions);
+        PageSource source = RecordsetType == 4 ? new PageSource(StorageCache) : new PageSource(StorageCache, Transactions);
         int? newTempSlot = null;
         uint? newBookmarkBase = null;
         (string Name, string Detail)? newBookmarkBaseRefusal = null;
@@ -2372,8 +2395,8 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             newBookmarkBase = Database.ResolveKeysetBookmarkBase(RecordsetType, pop.Table, newTempSlot.Value, excludingFamilyRoot: _family.Root, out newBookmarkBaseRefusal);
         }
         bool requeried = updateBookmarkBase
-            ? pop.Requery(newBookmarkBase, out TraversalFailure? failure, source, Database.PageCount)
-            : pop.Requery(out failure, source, Database.PageCount);
+            ? pop.Requery(newBookmarkBase, out TraversalFailure? failure, source, StoragePageCount)
+            : pop.Requery(out failure, source, StoragePageCount);
         if (!requeried)
         {
             if (failure?.Predicate is { } predicate && predicate.StartsWith("NotModelled.", StringComparison.Ordinal))
@@ -2407,6 +2430,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
                 derived.MarkParentRequeried();
             }
         }
+        _childBookmarkEpoch++;
         CaptureSeeChangesRow();
         return CallResult.Nothing;
     }
@@ -3178,13 +3202,16 @@ internal sealed unsafe class FieldObject : DaoObject
                 }
                 fkId = read.Value.Kind == NativeKind.Long ? (int)read.Value.Integer : null;
             }
+            int openToken = recordset.ChildRowToken;
             return ComplexChildRecordsetObject.Open(
                 recordset.Database,
                 (int)recordset.Cursor.Table.FirstPage,
                 column,
                 fkId,
-                () => recordset.Closed,
+                () => recordset.Closed || recordset.ChildRowToken != openToken,
+                () => !recordset.Closed && recordset.Updatable,
                 () => !recordset.Closed && recordset.Updatable && recordset.FrameIfMade is { Mode: not EditMode.None },
+                recordset.ChildBookmarkEpoch,
                 out _);
         }
         if (recordset.FrameIfMade is { Mode: not EditMode.None } frame)
@@ -3388,6 +3415,12 @@ internal sealed unsafe class FieldObject : DaoObject
             // evidence/r-q53-conv-abspos-subq-loc/conv-dao-scalars-accdb, conv-dao-scalars-mdb (calls 471, 567):
             // returns 0x80020004 with null EXCEPINFO strings, no IErrorInfo, leaving DBEngine.Errors untouched.
             return CallResult.Fail(new Failure(FailureKind.Ado, MutationError.MissingArgument, "", "", null, 0) { NullExcepStrings = true });
+        }
+        if (column.TypeCode == NativeTypes.Complex)
+        {
+            // r-q65-ready-gate/complex-fields-bookmark-and-appendonly-edges-accdb calls 113-114:
+            // direct scalar put on a complex field (e.g. Tags.Value = "direct" / Null) fails 0x800AFAE0 with null EXCEPINFO strings, no IErrorInfo.
+            return CallResult.Fail(new Failure(FailureKind.Ado, unchecked((int)0x800AFAE0), "", "", null, 0) { NullExcepStrings = true });
         }
         NativeVariant incoming = ByRefValues.Dereference(Args.Cell(value));
         EditOutcome outcome;

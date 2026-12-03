@@ -31,6 +31,8 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         .Get("EOF", (self, args) => Live(self, r => Bool(r.Eof)))
         .Get("NoMatch", (self, args) => Live(self, r => Bool(false)))
         .Get("EditMode", (self, args) => Live(self, r => Int16(r._frame is { Mode: not EditMode.None } f ? (short)f.Mode : (short)0)))
+        .Get("Bookmark", (self, args) => Live(self, r => r.GetBookmark()))
+        .Put("Bookmark", (self, args) => { nint valueArg = args.Length > 0 ? args[^1] : 0; return Live(self, r => r.SetBookmark(valueArg)); })
         .Get("Fields", (self, args) => Object(((ComplexChildRecordsetObject)self).FieldsCollection))
         .Method("MoveFirst", (self, args) => Live(self, r => r.MoveFirst()))
         .Method("MoveLast", (self, args) => Live(self, r => r.MoveLast()))
@@ -52,7 +54,9 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
     private readonly ColumnDescriptor[] _visibleColumns;
     private readonly CollectionNames _visibleNames;
     private readonly Func<bool> _isParentClosed;
-    private readonly Func<bool> _isParentEditable;
+    private readonly Func<bool> _isParentUpdatable;
+    private readonly Func<bool> _isParentEditing;
+    private readonly uint _bookmarkBase;
     private readonly int? _parentFkId;
     private readonly List<RowId> _rows = [];
     private int _pos = -1;
@@ -69,7 +73,9 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         ColumnDescriptor fkCol,
         ColumnDescriptor[] visibleColumns,
         Func<bool> isParentClosed,
-        Func<bool> isParentEditable,
+        Func<bool> isParentUpdatable,
+        Func<bool> isParentEditing,
+        int childBookmarkEpoch,
         int? parentFkId)
         : base(Decl, Vtable, database.Engine, "DAO.Recordset")
     {
@@ -81,7 +87,9 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         _visibleColumns = visibleColumns;
         _visibleNames = new CollectionNames([.. visibleColumns.Select(c => c.Name)]);
         _isParentClosed = isParentClosed;
-        _isParentEditable = isParentEditable;
+        _isParentUpdatable = isParentUpdatable;
+        _isParentEditing = isParentEditing;
+        _bookmarkBase = KeysetBookmark.SnapshotBaseForSlot(childBookmarkEpoch);
         _parentFkId = parentFkId;
         _database.AddRef();
         RefreshRows(preserveRow: null);
@@ -93,7 +101,9 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         ColumnDescriptor parentComplexCol,
         int? parentFkId,
         Func<bool> isParentClosed,
-        Func<bool> isParentEditable,
+        Func<bool> isParentUpdatable,
+        Func<bool> isParentEditing,
+        int childBookmarkEpoch,
         out Failure? failure)
     {
         failure = null;
@@ -143,7 +153,9 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
             fkCol,
             visible,
             isParentClosed,
-            isParentEditable,
+            isParentUpdatable,
+            isParentEditing,
+            childBookmarkEpoch,
             parentFkId);
         CallResult result = Object(rs);
         rs.Release();
@@ -309,11 +321,68 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         return CallResult.Nothing;
     }
 
+    private CallResult GetBookmark()
+    {
+        if (Bof || Eof)
+        {
+            return Fail(3021, DaoErrors.NoCurrentRecord);
+        }
+        return Bytes(KeysetBookmark.Encode(_bookmarkBase, _pos));
+    }
+
+    private static CallResult Bytes(byte[] bytes)
+    {
+        nint array = SafeArrays.Create(VarType.UI1, (0, bytes.Length));
+        bytes.CopyTo(new Span<byte>(SafeArrays.ElementPointer(array, 0), bytes.Length));
+        return CallResult.Of(OwnedVariant.TakeArray(array, VarType.UI1));
+    }
+
+    private CallResult SetBookmark(nint value)
+    {
+        NativeVariant* v = Args.Cell(value);
+        if (v->Vt != (ushort)(VarType.Array | VarType.UI1) || v->Pointer == 0 || SafeArrays.ElementType(v->Pointer) != VarType.UI1)
+        {
+            return CallResult.Fail(Failure.NotImplemented("Complex child Bookmark put of a value that is not a Byte array"));
+        }
+        (int Lower, int Count)[] shape = SafeArrays.Shape(v->Pointer);
+        if (shape.Length != 1)
+        {
+            return CallResult.Fail(Failure.NotImplemented("Complex child Bookmark put of a multi-dimensional array"));
+        }
+        byte[] bytes = shape[0].Count <= 0 ? [] : new Span<byte>(SafeArrays.ElementPointer(v->Pointer, shape[0].Lower), shape[0].Count).ToArray();
+        if (KeysetBookmark.Decode(bytes, _bookmarkBase) is not int target)
+        {
+            // r-q65-ready-gate/complex-fields-bookmark-and-appendonly-edges-accdb calls 104, 107:
+            // stale/invalid bookmark on child Recordset2 fails 3159 and leaves no current record (Value -> 3021).
+            _frame?.Discard();
+            _pos = -1;
+            return Fail(3159, "Not a valid bookmark.");
+        }
+        if (target >= _rows.Count)
+        {
+            return Fail(3001, DaoErrors.InvalidArgument);
+        }
+        _frame?.Discard();
+        _pos = target;
+        return CallResult.Nothing;
+    }
+
+    private static CallResult ParentNotInEditModeFailure() =>
+        CallResult.Fail(Failure.Dao(
+            3852,
+            "DAO.Recordset",
+            "Cannot update a multivalued field if its parent recordset is not in edit mode. To place the parent recordset in edit mode use the AddNew or Edit method.")
+            with { HelpFile = null, HelpContext = -1 });
+
     private CallResult AddNew()
     {
-        if (!_isParentEditable())
+        if (!_isParentUpdatable())
         {
             return Fail(MutationError.ReadOnly, "Cannot update. Database or object is read-only.");
+        }
+        if (!_isParentEditing())
+        {
+            return ParentNotInEditModeFailure();
         }
         if (_parentFkId is not int fkId)
         {
@@ -339,9 +408,13 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
 
     private CallResult Edit()
     {
-        if (!_isParentEditable())
+        if (!_isParentUpdatable())
         {
             return Fail(MutationError.ReadOnly, "Cannot update. Database or object is read-only.");
+        }
+        if (!_isParentEditing())
+        {
+            return ParentNotInEditModeFailure();
         }
         if (Bof || Eof)
         {
@@ -362,9 +435,17 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
 
     private CallResult Update()
     {
+        if (!_isParentUpdatable())
+        {
+            return Fail(MutationError.ReadOnly, "Cannot update. Database or object is read-only.");
+        }
         if (_frame is null || _frame.Mode == EditMode.None)
         {
             return Fail(MutationError.NoEdit, "Update or CancelUpdate without AddNew or Edit.");
+        }
+        if (!_isParentEditing())
+        {
+            return ParentNotInEditModeFailure();
         }
         bool wasAdd = _frame.Mode == EditMode.AddNew;
         RowId? before = wasAdd || _pos < 0 || _pos >= _rows.Count ? null : _rows[_pos];
@@ -390,9 +471,13 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
 
     private CallResult Delete()
     {
-        if (!_isParentEditable())
+        if (!_isParentUpdatable())
         {
             return Fail(MutationError.ReadOnly, "Cannot update. Database or object is read-only.");
+        }
+        if (!_isParentEditing())
+        {
+            return ParentNotInEditModeFailure();
         }
         if (Bof || Eof)
         {
@@ -470,13 +555,17 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
 
     public CallResult AssignField(ColumnDescriptor col, nint valueArg)
     {
-        if (!_isParentEditable())
+        if (!_isParentUpdatable())
         {
             return CallResult.Fail(Failure.Dao(MutationError.ReadOnly, "DAO.Field", "Cannot update. Database or object is read-only.") with { PublishesErrorInfo = true });
         }
         if (_frame is null || _frame.Mode == EditMode.None)
         {
             return CallResult.Fail(Failure.Dao(MutationError.NoEdit, "DAO.Field", "Update or CancelUpdate without AddNew or Edit.") with { PublishesErrorInfo = true });
+        }
+        if (!_isParentEditing())
+        {
+            return ParentNotInEditModeFailure();
         }
         NativeVariant incoming = ByRefValues.Dereference(Args.Cell(valueArg));
         EditOutcome outcome = _frame.Assign(col, incoming, ExtendedDateTimeWriteMode.DaoTable, allowDaoConversions: true);
@@ -489,9 +578,13 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         {
             return Fail(3219, DaoErrors.InvalidOperation);
         }
-        if (!_isParentEditable())
+        if (!_isParentUpdatable())
         {
             return Fail(MutationError.ReadOnly, "Cannot update. Database or object is read-only.");
+        }
+        if (!_isParentEditing())
+        {
+            return ParentNotInEditModeFailure();
         }
         if (_frame is null || _frame.Mode == EditMode.None)
         {

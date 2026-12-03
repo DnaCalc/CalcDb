@@ -80,14 +80,27 @@ internal sealed class EngineState(HostBinding binding) : IPublicationTarget
     /// (<see cref="DatabaseObject.Writable"/>). A cache with no open Database (closed while its level stayed open,
     /// TXN-CLOSE) is not written.
     /// </summary>
-    public IPositionedFile? Writable(PageCache cache, IReadOnlyCollection<ulong> pages, out string? failure)
+    private ComDatabaseSession? FindOpenSession(PageCache cache)
     {
         foreach (DatabaseObject d in Sessions)
         {
             if (ReferenceEquals(d.Cache, cache))
             {
-                return d.Writable(pages, out failure);
+                return d.Session;
             }
+            if (d.FindLinkedSession(cache) is { } linked)
+            {
+                return linked;
+            }
+        }
+        return null;
+    }
+
+    public IPositionedFile? Writable(PageCache cache, IReadOnlyCollection<ulong> pages, out string? failure)
+    {
+        if (FindOpenSession(cache) is { } session)
+        {
+            return session.Writable(pages, out failure);
         }
         failure = "no open Database of this engine caches the file";
         return null;
@@ -98,33 +111,14 @@ internal sealed class EngineState(HostBinding binding) : IPublicationTarget
     /// OpenDatabase with Exclusive=True), selecting page-0 commit counter slot <c>[0x0E00, 0x0E02)</c>
     /// (R-FMT-2; R-CRASH-1 CRASH-ORDER; evidence/r-q41-create-session-counter).
     /// </summary>
-    public bool IsExclusiveSession(PageCache cache)
-    {
-        foreach (DatabaseObject d in Sessions)
-        {
-            if (ReferenceEquals(d.Cache, cache))
-            {
-                return d.Exclusive;
-            }
-        }
-        return false;
-    }
+    public bool IsExclusiveSession(PageCache cache) => FindOpenSession(cache)?.Exclusive ?? false;
 
     /// <summary>
     /// Whether the pooled session owning <paramref name="cache"/> opened read-only and non-exclusively first,
     /// routing shared commits to page-0 slot <c>[0x0E04, 0x0E06)</c> (<c>r-q52/mh-rofirst-dynaset-edit-*</c>).
     /// </summary>
-    public bool IsSecondaryCommitSlot(PageCache cache)
-    {
-        foreach (DatabaseObject d in Sessions)
-        {
-            if (ReferenceEquals(d.Cache, cache))
-            {
-                return d.IsSecondaryCommitSlot(cache);
-            }
-        }
-        return false;
-    }
+    public bool IsSecondaryCommitSlot(PageCache cache) =>
+        FindOpenSession(cache) is { } session && ((IPublicationTarget)session).IsSecondaryCommitSlot(cache);
 
     /// <summary>True once <c>DBEngine.Idle</c> has been called since the last <c>CreateQueryDef</c> deferred commit (<c>r-q54-excl-ddl-ix-cmd/dao-dbengine-idle-*</c>).</summary>
     internal bool IdleCalledForDeferredQueryDef { get; set; }
@@ -1168,7 +1162,8 @@ internal sealed unsafe class WorkspaceObject : DaoObject
         .Get("Name", (self, args) => Live(self, w => Text(w.Name)))
         .Get("UserName", (self, args) => Live(self, w => Text(w.UserName)))
         .Get("Type", (self, args) => Live(self, w => Int32(2)))
-        .Get("IsolateODBCTrans", (self, args) => Live(self, w => Int16(0)))
+        .Get("IsolateODBCTrans", (self, args) => Live(self, w => Int16(w._isolateOdbcTrans)))
+        .Put("IsolateODBCTrans", (self, args) => { nint value = args.Length > 0 ? args[^1] : 0; return Live(self, w => w.PutIsolateOdbcTrans(value)); })
         .Get("DefaultCursorDriver", (self, args) => Live(self, w => w.Fail(3251, DaoErrors.NotSupportedForType)))
         .Get("LoginTimeout", (self, args) => Live(self, w => w.Fail(3251, DaoErrors.NotSupportedForType)))
         .Get("Connections", (self, args) => Live(self, w => w.Fail(3251, DaoErrors.NotSupportedForType)))
@@ -1198,6 +1193,22 @@ internal sealed unsafe class WorkspaceObject : DaoObject
     private EmptyCollection? _groups;
     private PropertiesObject? _properties;
     private readonly Dictionary<ExplicitFrame, ulong> _frameBeginSeq = [];
+    private short _isolateOdbcTrans;
+
+    private CallResult PutIsolateOdbcTrans(nint value)
+    {
+        if (Args.Int32(value, omitted: null) is int parsed)
+        {
+            _isolateOdbcTrans = parsed != 0 ? (short)-1 : (short)0;
+            return CallResult.Nothing;
+        }
+        CalcDb.Foundation.VarType vt = Args.TypeOf(value);
+        if (vt is CalcDb.Foundation.VarType.Null or CalcDb.Foundation.VarType.Bstr)
+        {
+            return Fail(3421, DaoErrors.ConversionError);
+        }
+        return CallResult.Fail(Failure.NotImplemented($"Workspace.IsolateODBCTrans put of variant type {vt}"));
+    }
 
     public WorkspaceObject(EngineState engine, string name, string userName, bool isDefault)
         : base(Decl, Vtable, engine, "DAO.Workspace", new ConnectionPointHub())
@@ -1375,11 +1386,14 @@ internal sealed unsafe class WorkspaceObject : DaoObject
         DatabaseObject[]? databasesWithSchemaChanges = level is not null
             ? [.. _databases.Where(d => !d.Closed && Transactions.HasSchemaChanges(d.Cache))]
             : null;
-        if (Transactions.Depth == 1 && databasesWithOverlay is not null)
+        if (Transactions.Depth == 1)
         {
-            foreach (DatabaseObject d in databasesWithOverlay)
+            foreach (DatabaseObject d in _databases)
             {
-                d.RefreshBeforeWrite(allPages: false);
+                if (!d.Closed)
+                {
+                    d.RefreshAllOverlaysBeforeWrite(Transactions);
+                }
             }
         }
         ResolutionOutcome outcome = Transactions.CommitTrans(Args.Int32(options, omitted: 0) ?? 0);
@@ -1468,25 +1482,32 @@ internal sealed unsafe class WorkspaceObject : DaoObject
         ulong? frameSeq = _frameBeginSeq.TryGetValue(level, out ulong seq) ? seq : null;
         foreach (DatabaseObject d in _databases)
         {
-            if (d.Closed || Transactions.OverlayOf(d.Cache) is null)
+            if (d.Closed)
             {
                 continue;
             }
-            bool accdbOverlayOnly = level.Level == 1
-                && d.Profile.Format != FileFormat.Jet4
-                && Transactions.IsDepth1OverlayModifyOnly(d.Cache)
-                && frameSeq is not null;
-            foreach (DatabaseObject other in Engine.Sessions)
+            foreach (ComDatabaseSession session in d.OpenSessions())
             {
-                if (!other.Closed && !ReferenceEquals(other.Workspace, this) && ReferenceEquals(other.Cache, d.Cache) && other.HasOpenRecordsets)
+                if (Transactions.OverlayOf(session.Cache) is null)
                 {
-                    if (accdbOverlayOnly && other.Workspace.Transactions.Depth == 0 && other.AllowsOtherWorkspaceRollback(frameSeq!.Value))
+                    continue;
+                }
+                bool accdbOverlayOnly = level.Level == 1
+                    && session.Profile.Format != FileFormat.Jet4
+                    && Transactions.IsDepth1OverlayModifyOnly(session.Cache)
+                    && frameSeq is not null;
+                foreach (DatabaseObject other in Engine.Sessions)
+                {
+                    if (!other.Closed && !ReferenceEquals(other.Workspace, this) && other.HoldsSessionCache(session.Cache) && other.HasOpenRecordsets)
                     {
-                        continue;
+                        if (accdbOverlayOnly && other.Workspace.Transactions.Depth == 0 && other.AllowsOtherWorkspaceRollback(frameSeq!.Value))
+                        {
+                            continue;
+                        }
+                        return CallResult.Fail(Failure.NotModelled(
+                            "NotModelled.CrossWorkspaceRollbackBesideCursor",
+                            "Rollback of changes to a file that a Database of another Workspace holds a recordset on is not recorded (qualified.md R-LOCK-1 EX-PUBLIC 6xzx Open)"));
                     }
-                    return CallResult.Fail(Failure.NotModelled(
-                        "NotModelled.CrossWorkspaceRollbackBesideCursor",
-                        "Rollback of changes to a file that a Database of another Workspace holds a recordset on is not recorded (qualified.md R-LOCK-1 EX-PUBLIC 6xzx Open)"));
                 }
             }
         }

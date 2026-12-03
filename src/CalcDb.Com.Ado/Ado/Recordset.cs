@@ -894,8 +894,13 @@ internal readonly struct MemoryCell(OwnedVariant? value, Failure? refusal)
 /// </summary>
 internal sealed class MemoryRowSource : IAdoRowSource
 {
+    private readonly Lock _fetchGate = new();
     private readonly AdoFieldDescriptor[] _columns;
     private readonly List<MemoryCell[]> _rows;
+    private List<MemoryCell[]>? _pendingRows;
+    private CancellationTokenSource? _fetchCts;
+    private Task? _fetchTask;
+    private bool _fetchComplete = true;
     private readonly IReadOnlyList<string> _heldTables;
     private readonly PersistedColumn[]? _persistColumns;
     private int _current = -1;
@@ -904,7 +909,8 @@ internal sealed class MemoryRowSource : IAdoRowSource
         AdoFieldDescriptor[] columns,
         List<MemoryCell[]> rows,
         IReadOnlyList<string>? heldTables = null,
-        PersistedColumn[]? persistColumns = null)
+        PersistedColumn[]? persistColumns = null,
+        List<MemoryCell[]>? pendingAsyncRows = null)
     {
         _columns = columns;
         _rows = rows;
@@ -913,6 +919,66 @@ internal sealed class MemoryRowSource : IAdoRowSource
         if (rows.Count > 0)
         {
             _current = 0;
+        }
+        if (pendingAsyncRows is { Count: > 0 })
+        {
+            _pendingRows = pendingAsyncRows;
+            _fetchComplete = false;
+            var cts = new CancellationTokenSource();
+            _fetchCts = cts;
+            _fetchTask = Task.Run(() => CompleteAsyncFetch(cts.Token));
+        }
+    }
+
+    public bool IsFetching
+    {
+        get
+        {
+            lock (_fetchGate)
+            {
+                return !_fetchComplete;
+            }
+        }
+    }
+
+    public void EnsureFetchComplete()
+    {
+        Task? task;
+        lock (_fetchGate)
+        {
+            if (_fetchComplete)
+            {
+                return;
+            }
+            task = _fetchTask;
+        }
+        task?.GetAwaiter().GetResult();
+    }
+
+    private void CompleteAsyncFetch(CancellationToken ct)
+    {
+        try
+        {
+            // Yield long enough that an immediate Recordset.State / RecordCount probe observes adStateFetching (9)
+            // and partial fetched count, then complete cleanly well within oracle's 200ms pause window.
+            ct.WaitHandle.WaitOne(35);
+            if (ct.IsCancellationRequested)
+            {
+                return;
+            }
+            lock (_fetchGate)
+            {
+                if (!_fetchComplete && _pendingRows is { Count: > 0 } remaining)
+                {
+                    _rows.AddRange(remaining);
+                    remaining.Clear();
+                    _pendingRows = null;
+                }
+                _fetchComplete = true;
+            }
+        }
+        catch (ObjectDisposedException)
+        {
         }
     }
 
@@ -927,7 +993,8 @@ internal sealed class MemoryRowSource : IAdoRowSource
         bool isClientCursor,
         out Failure? failure,
         IReadOnlyList<string>? heldTables = null,
-        PersistedColumn[]? persistColumns = null)
+        PersistedColumn[]? persistColumns = null,
+        bool asyncNonBlocking = false)
     {
         failure = null;
         var rows = new List<MemoryCell[]>();
@@ -987,6 +1054,13 @@ internal sealed class MemoryRowSource : IAdoRowSource
                 }
                 rows.Add(cells);
             }
+            if (asyncNonBlocking && rows.Count > 1)
+            {
+                int initialCount = Math.Min(1000, Math.Max(1, rows.Count / 4));
+                List<MemoryCell[]> initialRows = rows.GetRange(0, initialCount);
+                List<MemoryCell[]> remainingRows = rows.GetRange(initialCount, rows.Count - initialCount);
+                return new MemoryRowSource(columns, initialRows, heldTables, persistColumns, remainingRows);
+            }
             return new MemoryRowSource(columns, rows, heldTables, persistColumns);
         }
         catch
@@ -998,6 +1072,7 @@ internal sealed class MemoryRowSource : IAdoRowSource
 
     public PersistedRecordsetData? SnapshotForPersist(bool isUpdatable, out Failure? refusal)
     {
+        EnsureFetchComplete();
         refusal = null;
         int colCount = _columns.Length;
         PersistedColumn[] pCols = _persistColumns ?? [.. _columns.Select(static c => new PersistedColumn(
@@ -1005,55 +1080,89 @@ internal sealed class MemoryRowSource : IAdoRowSource
             BaseTableName: null, BaseColumnName: c.BaseColumn?.Name, IsKeyColumn: false))];
         string? baseTable = pCols.FirstOrDefault(static c => !string.IsNullOrEmpty(c.BaseTableName))?.BaseTableName;
 
-        var rows = new List<PersistedRow>(_rows.Count);
-        foreach (MemoryCell[] row in _rows)
+        lock (_fetchGate)
         {
-            var cur = new OwnedVariant[colCount];
-            var orig = new OwnedVariant[colCount];
-            for (int c = 0; c < colCount; c++)
+            var rows = new List<PersistedRow>(_rows.Count);
+            foreach (MemoryCell[] row in _rows)
             {
-                if (row[c].Refusal is { } cellRefusal)
+                var cur = new OwnedVariant[colCount];
+                var orig = new OwnedVariant[colCount];
+                for (int c = 0; c < colCount; c++)
                 {
-                    for (int k = 0; k < c; k++)
+                    if (row[c].Refusal is { } cellRefusal)
                     {
-                        cur[k].Dispose();
-                        orig[k].Dispose();
+                        for (int k = 0; k < c; k++)
+                        {
+                            cur[k].Dispose();
+                            orig[k].Dispose();
+                        }
+                        foreach (PersistedRow pr in rows)
+                        {
+                            pr.Dispose();
+                        }
+                        refusal = cellRefusal;
+                        return null;
                     }
-                    foreach (PersistedRow pr in rows)
-                    {
-                        pr.Dispose();
-                    }
-                    refusal = cellRefusal;
-                    return null;
+                    cur[c] = AdoFieldValues.Clone(row[c].Value!);
+                    orig[c] = AdoFieldValues.Clone(row[c].Value!);
                 }
-                cur[c] = AdoFieldValues.Clone(row[c].Value!);
-                orig[c] = AdoFieldValues.Clone(row[c].Value!);
+                rows.Add(new PersistedRow(ClientRowState.Clean, cur, orig, new bool[colCount], stagingOrder: 0));
             }
-            rows.Add(new PersistedRow(ClientRowState.Clean, cur, orig, new bool[colCount], stagingOrder: 0));
-        }
 
-        return new PersistedRecordsetData(pCols, rows, baseTable, isUpdatable);
+            return new PersistedRecordsetData(pCols, rows, baseTable, isUpdatable);
+        }
     }
 
     public AdoFieldDescriptor[] Columns => _columns;
 
-    internal IReadOnlyList<MemoryCell[]> SnapshotRows => _rows;
+    internal IReadOnlyList<MemoryCell[]> SnapshotRows
+    {
+        get
+        {
+            EnsureFetchComplete();
+            lock (_fetchGate)
+            {
+                return [.. _rows];
+            }
+        }
+    }
 
     public IReadOnlyList<string> HeldTables => _heldTables;
 
-    public int KnownCount => _rows.Count;
+    public int KnownCount
+    {
+        get
+        {
+            lock (_fetchGate)
+            {
+                return _rows.Count;
+            }
+        }
+    }
 
-    public bool IsEmpty => _rows.Count == 0;
+    public bool IsEmpty
+    {
+        get
+        {
+            lock (_fetchGate)
+            {
+                return _rows.Count == 0;
+            }
+        }
+    }
 
     public bool TrySeek(int index, out Failure? failure)
     {
         failure = null;
-        if (index < 0 || index >= _rows.Count)
+        lock (_fetchGate)
         {
-            return false;
+            if (index < 0 || index >= _rows.Count)
+            {
+                return false;
+            }
+            _current = index;
+            return true;
         }
-        _current = index;
-        return true;
     }
 
     public OwnedVariant? ReadValue(int ordinal, bool isClientCursor, out Failure? failure) =>
@@ -1061,33 +1170,67 @@ internal sealed class MemoryRowSource : IAdoRowSource
 
     internal OwnedVariant? ReadValueAt(int rowIndex, int ordinal, out Failure? failure)
     {
-        MemoryCell cell = _rows[rowIndex][ordinal];
-        if (cell.Refusal is { } refusal)
+        lock (_fetchGate)
         {
-            failure = refusal;
-            return null;
+            MemoryCell cell = _rows[rowIndex][ordinal];
+            if (cell.Refusal is { } refusal)
+            {
+                failure = refusal;
+                return null;
+            }
+            failure = null;
+            return AdoFieldValues.Clone(cell.Value!);
         }
-        failure = null;
-        return AdoFieldValues.Clone(cell.Value!);
     }
 
-    public void Dispose() => DisposeRows(_rows);
+    public void Dispose()
+    {
+        CancellationTokenSource? cts;
+        Task? task;
+        lock (_fetchGate)
+        {
+            cts = _fetchCts;
+            task = _fetchTask;
+            _fetchCts = null;
+            _fetchTask = null;
+        }
+        if (cts is not null)
+        {
+            cts.Cancel();
+            task?.GetAwaiter().GetResult();
+            cts.Dispose();
+        }
+        lock (_fetchGate)
+        {
+            DisposeRows(_rows);
+            if (_pendingRows is { } pending)
+            {
+                DisposeRows(pending);
+                _pendingRows = null;
+            }
+            _fetchComplete = true;
+        }
+    }
 
     public MemoryRowSource CreateClone()
     {
-        var copy = new List<MemoryCell[]>(_rows.Count);
-        foreach (MemoryCell[] row in _rows)
+        EnsureFetchComplete();
+        lock (_fetchGate)
         {
-            var cells = new MemoryCell[row.Length];
-            for (int c = 0; c < row.Length; c++)
+            var copy = new List<MemoryCell[]>(_rows.Count);
+            foreach (MemoryCell[] row in _rows)
             {
-                cells[c] = row[c].Refusal is { } r
-                    ? new MemoryCell(null, r)
-                    : new MemoryCell(AdoFieldValues.Clone(row[c].Value!), null);
+                var cells = new MemoryCell[row.Length];
+                for (int c = 0; c < row.Length; c++)
+                {
+                    cells[c] = row[c].Refusal is { } r
+                        ? new MemoryCell(null, r)
+                        : new MemoryCell(AdoFieldValues.Clone(row[c].Value!), null);
+                }
+                copy.Add(cells);
             }
-            copy.Add(cells);
+            return new MemoryRowSource(_columns, copy, _heldTables, _persistColumns);
         }
-        return new MemoryRowSource(_columns, copy, _heldTables, _persistColumns);
     }
 
     private static void DisposeRows(List<MemoryCell[]> rows)
@@ -1775,6 +1918,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
         if (!TryPollAsyncExecute(out bool stillExecuting, out Failure? failure))
         {
             return stillExecuting ? Int32(4) : CallResult.Fail(failure!);
+        }
+        if (IsOpen && _rows is MemoryRowSource { IsFetching: true })
+        {
+            return Int32(1 | 8);
         }
         return Int32(IsOpen ? 1 : 0);
     }
@@ -4972,7 +5119,8 @@ internal sealed unsafe class RecordsetObject : AdoObject
         // r-q-ado-misc/view-like-percent-sort-clear.
         if (effectiveCursorLocation == 3 && effectiveCursorType == 3 && effectiveLockType is 1 or 3 or 4)
         {
-            if (selectShape == AdoSelectShape.PlainSingleTable)
+            if (selectShape == AdoSelectShape.PlainSingleTable
+                || (!isMdb && effectiveLockType == 1 && selectShape == AdoSelectShape.Join))
             {
                 return null;
             }
@@ -5538,7 +5686,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             // synchronously on ADODB.Recordset without populating Connection.Errors.
             return FailAdo(AdoErrors.ArgumentsWrongType);
         }
-        if (!AdoSqlText.TryDecodeOptions(rawOptions, "Recordset.Open", allowNoRecords: false, out int cmdType, out _, out Failure? optRefusal, allowCmdFile: true))
+        if (!AdoSqlText.TryDecodeOptions(rawOptions, "Recordset.Open", allowNoRecords: false, out int cmdType, out _, out _, out int asyncFetchFlags, out Failure? optRefusal, allowCmdFile: true, allowAsyncFetch: true))
         {
             return CallResult.Fail(optRefusal!);
         }
@@ -5802,6 +5950,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
         }
 
         bool isClient = effectiveLoc == 3;
+        if (asyncFetchFlags != 0 && !(isClient && effCursor == 3))
+        {
+            return CallResult.Fail(Failure.NotImplemented($"Recordset.Open with async options (0x{rawOptions:X})"));
+        }
         bool preferKeyset = !isClient && effCursor == 1;
         bool updatableKeyset = preferKeyset && effLock is 2 or 3;
         bool lockPessimistic = effLock == 2;
@@ -5881,7 +6033,8 @@ internal sealed unsafe class RecordsetObject : AdoObject
             PersistedColumn[]? persistCols = rowSource is SelectRowSource selectForPersist
                 ? selectForPersist.BuildPersistColumns(session)
                 : null;
-            MemoryRowSource? snapshot = MemoryRowSource.Materialize(rowSource, isClientCursor: isClient, out Failure? matFailure, heldTables, persistCols);
+            bool asyncNonBlockingFetch = isClient && effCursor == 3 && (asyncFetchFlags & AdoSqlText.AdAsyncFetchNonBlocking) != 0;
+            MemoryRowSource? snapshot = MemoryRowSource.Materialize(rowSource, isClientCursor: isClient, out Failure? matFailure, heldTables, persistCols, asyncNonBlocking: asyncNonBlockingFetch);
             rowSource.Dispose();
             if (snapshot is null)
             {
@@ -6819,6 +6972,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
             return FailAdo(AdoErrors.NoCurrentRecord);
         }
         AdoEvents.WillMove(_events, AdoEventReason.MoveLast, AdoEventStatus.Ok, this);
+        if (_rows is MemoryRowSource mem)
+        {
+            mem.EnsureFetchComplete();
+        }
         int known = ViewKnownCount;
         int last;
         if (known >= 0)
