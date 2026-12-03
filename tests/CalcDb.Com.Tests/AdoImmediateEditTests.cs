@@ -714,12 +714,15 @@ public sealed unsafe class AdoImmediateEditTests
             AssertConnectionError0(cn, unchecked((int)0x80004005), "3022", -105121349, AceSource);
             Release(cmd);
 
-            // #49-50: Recordset.Open refuses action SQL before executing (only the failing case is recorded).
+            // #49-50 & de045d3da9.a1 call 117: Recordset.Open duplicate-key INSERT fails 3022 (0x80004005, IidCommand) without side effects.
             nint ro = New(OwnRecordset);
             AssertError(
                 Call(ro, "Open", "INSERT INTO T (Code) VALUES ('a1')", new Dispatch(cn), 0, 1, 1),
-                HResults.E_NOTIMPL,
-                expectedDescription: "NotModelled.AdoRecordsetOpenAction: Action SQL in Recordset.Open (only the failing case is recorded in r-ado-1b/errors-by-route #49-50)");
+                unchecked((int)0x80004005),
+                AceSource,
+                expectedHelpContext: 5003022u,
+                expectedInfoGuid: IidCommand);
+            AssertConnectionError0(cn, unchecked((int)0x80004005), "3022", -105121349, AceSource);
             Assert.Equal(0, Get(ro, "State"));
             Release(ro);
 

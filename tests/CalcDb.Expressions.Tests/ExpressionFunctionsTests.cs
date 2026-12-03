@@ -1006,6 +1006,19 @@ public sealed class ExpressionFunctionsTests
         Assert.Equal("12.34", Bstrs.Chars(bareScaled.Value.Pointer).ToString());
     }
 
+    [Theory]
+    [InlineData(LocaleTextKeys.DanishId)]
+    [InlineData(LocaleTextKeys.NorwegianId)]
+    public void DatabaseCollation_admits_danish_and_norwegian_version_zero(ushort identifier)
+    {
+        // r-q67-ready-gate/fgi-fgp-fold-and-locale-extra-accdb (2beab66e9a.a1) &
+        // sort3-np-and-delete-burst-accdb (ed7353154e.a1): 0x0406 Danish & 0x0414 Norwegian at version 0.
+        DatabaseCollation? collation = DatabaseCollation.For(new TextSortOrder(identifier, 0, 0));
+        Assert.NotNull(collation);
+        Assert.Equal(identifier, collation!.Order.Identifier);
+        Assert.True(collation.Order.Version == 0);
+    }
+
     private sealed class MultiColumnSchema(IReadOnlyList<ColumnDescriptor> columns) : ExpressionSchema
     {
         public override ColumnBinding? Resolve(string name, out ExpressionFailure? failure)

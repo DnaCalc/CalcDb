@@ -586,10 +586,22 @@ public sealed unsafe class Wave23ComDaoAdoNearTests : IDisposable
         Assert.Equal("MSDASQL", TextValue(Ok(Get(ca, "Provider"))));
         AssertNotModelled(Method(ca, "Open"), "NotModelled.AdoProvider");
 
-        // 4. r-ado-1b/errors-by-route call 34 (action SQL in Recordset.Open stays refused before execution)
+        // 4. r-ado-1b/errors-by-route & r-q67-ready-gate/ado-provider-async-and-errors-accdb (de045d3da9.a1 call 117):
+        // duplicate-key INSERT via Recordset.Open fails 3022 (0x80004005, State=0) without mutating rows or AutoNumber.
         AdoConnectionObject cn = OpenAdo(Ado1bMainAccdb);
         AdoRecordsetObject ro = CreateAdoRecordset();
-        AssertNotModelled(Method(ro, "Open", "INSERT INTO T (Code) VALUES ('a1')", cn, 0, 1, 1), "NotModelled.AdoRecordsetOpenAction");
+        CallResult openDup = Method(ro, "Open", "INSERT INTO T (Code) VALUES ('a1')", cn, 0, 1, 1);
+        Assert.NotNull(openDup.Failure);
+        Assert.Equal(FailureKind.Ado, openDup.Failure!.Kind);
+        Assert.Equal(unchecked((int)0x80004005), openDup.Failure.Scode);
+        Assert.Equal(5003022, openDup.Failure.HelpContext);
+        Assert.Equal("Microsoft Access Database Engine", openDup.Failure.Source);
+        Assert.Equal(0, Int32Value(Ok(Get(ro, "State"))));
+        DispatchObject errs = Recover<DispatchObject>(Ok(Get(cn, "Errors")));
+        Assert.Equal(1, Int32Value(Ok(Get(errs, "Count"))));
+        DispatchObject err0 = Item(errs, 0);
+        Assert.Equal("3022", TextValue(Ok(Get(err0, "SQLState"))));
+        Assert.Equal(-105121349, Int32Value(Ok(Get(err0, "NativeError"))));
     }
 
     private DBEngineObject OpenEngine()
