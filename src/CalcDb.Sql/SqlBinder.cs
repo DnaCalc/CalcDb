@@ -1350,6 +1350,26 @@ public sealed class BoundSelect : IDisposable
         }
         foreach (OrderItem o in _syntax.UnionOrderBy)
         {
+            SyntaxNode root = o.Expression.Syntax.Root!;
+            int sign = 1;
+            SyntaxNode numNode = root;
+            if (root is { Kind: SyntaxKind.Unary, Operation: ScalarOperation.Negate, Left: { Kind: SyntaxKind.Literal, Literal: LiteralKind.Number } neg })
+            {
+                sign = -1;
+                numNode = neg;
+            }
+            if (numNode is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Number } && numNode.Value.Vt == (ushort)VarType.I4)
+            {
+                long raw = sign * numNode.Value.Int64;
+                if (raw < 1 || raw > width)
+                {
+                    // r-sql-13b/union-order-by-forms call 55 & r-cat-1/order-variants (#64-#66, #94-#97): 3070 precedes 3351.
+                    return SqlFailure.Ace(SqlPhase.Bind, 3070, $"The Microsoft Access database engine does not recognize '{o.Expression.Text(Source).Trim()}' as a valid field name or expression.");
+                }
+            }
+        }
+        foreach (OrderItem o in _syntax.UnionOrderBy)
+        {
             if (o.Expression.Syntax.Root is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Number } numNode)
             {
                 if (numNode.Value.Vt == (ushort)VarType.I4)
@@ -1369,7 +1389,6 @@ public sealed class BoundSelect : IDisposable
                         Order.Add(new OrderKey(posKey!, o.Descending));
                         continue;
                     }
-                    // r-sql-13b/union-order-by-forms call 55: ORDER BY 2 on a 1-column union fails 3070.
                     return SqlFailure.Ace(SqlPhase.Bind, 3070, $"The Microsoft Access database engine does not recognize '{o.Expression.Text(Source).Trim()}' as a valid field name or expression.");
                 }
                 return SqlFailure.Open(SqlPhase.Bind, "NotModelled.OrderByNumber", "ORDER BY a non-integer number over a union");
@@ -2182,6 +2201,7 @@ public sealed class BoundSelect : IDisposable
     {
         private readonly ExpressionContext _context = bound.Context;
         private SourceScope _scope = null!;
+        private SqlFailure? _deferredSystemTableFailure;
 
         private static SqlFailure Open(string name, string detail) => SqlFailure.Open(SqlPhase.Bind, name, detail);
 
@@ -2227,9 +2247,15 @@ public sealed class BoundSelect : IDisposable
                 _scope.InWhere = false;
                 if (wf is not null)
                 {
-                    return wf;
+                    return _deferredSystemTableFailure is not null && wf.Number != 3112
+                        ? _deferredSystemTableFailure
+                        : wf;
                 }
                 bound.SetWhere(w!);
+            }
+            if (_deferredSystemTableFailure is not null)
+            {
+                return _deferredSystemTableFailure;
             }
             ClassifyTwoTable();
             ClassifySingleTableWhere();
@@ -2539,6 +2565,16 @@ public sealed class BoundSelect : IDisposable
             switch (source)
             {
                 case NamedSource named:
+                    if (named.ExternalConnect is { } externalConnect)
+                    {
+                        if (externalConnect.StartsWith("ODBC;", StringComparison.OrdinalIgnoreCase))
+                        {
+                            // r-dao-1-err-1/err-dao-order, r-q66-ready-gate/create-props-rich-and-parameter-values-accdb call 124:
+                            // SELECT * FROM [ODBC;DSN=...;].T fails 3146 ("ODBC--call failed.").
+                            return SqlFailure.Ace(SqlPhase.Bind, 3146, "ODBC--call failed.");
+                        }
+                        return Open("NotModelled.ExternalSource", $"FROM [{externalConnect}].{named.Name}");
+                    }
                     if (database.Table(named.Name) is not { } table)
                     {
                         if (database.IsQuery(named.Name))
@@ -2596,9 +2632,9 @@ public sealed class BoundSelect : IDisposable
                     }
                     if (database.IsSystemTable(named.Name, table))
                     {
-                        // qualified.md R-CAT-1, r-cat-1/catalog-accdb, r-cat-1/catalog-mdb, r-cat-1b/rel-msys-rows:
-                        // SELECT on a system table fails 3112 under default Admin.
-                        return SqlFailure.Ace(SqlPhase.Bind, 3112, SqlMessages.NoReadPermission(named.Name));
+                        // qualified.md R-CAT-1, r-cat-1/catalog-accdb, r-cat-1/catalog-mdb, r-cat-1b/rel-msys-rows, r-cat-1/order-variants #60-#63:
+                        // SELECT on a system table fails 3112 under default Admin, deferred until WHERE subqueries bind so subquery 3112 wins.
+                        _deferredSystemTableFailure ??= SqlFailure.Ace(SqlPhase.Bind, 3112, SqlMessages.NoReadPermission(named.Name));
                     }
                     int index = bound.SourceList.Count;
                     bound.SourceList.Add(new SourceSlot(index, named.ScopeName, named.Name, table));
@@ -3380,6 +3416,13 @@ public sealed class BoundSelect : IDisposable
             }
             foreach (OrderItem o in syntax.OrderBy)
             {
+                if (TryOrderPosition(o, out _, out SqlFailure? pf) && pf is not null)
+                {
+                    return pf;
+                }
+            }
+            foreach (OrderItem o in syntax.OrderBy)
+            {
                 BoundExpression? key;
                 SyntaxNode keyRoot;
                 if (TryOrderPosition(o, out int pos, out SqlFailure? pf))
@@ -3399,7 +3442,17 @@ public sealed class BoundSelect : IDisposable
                     keyRoot = o.Expression.Syntax.Root!;
                     bool allowBareBinary = Field(keyRoot) is { TypeCode: NativeTypes.Binary };
                     bool allowBareGuid = Field(keyRoot) is { TypeCode: NativeTypes.Guid };
-                    if (Program(o.Expression, _scope, out key, allowBareBinary, allowBareGuid) is { } f)
+                    _scope.TreatAliasesAsParameters = true;
+                    SqlFailure? f;
+                    try
+                    {
+                        f = Program(o.Expression, _scope, out key, allowBareBinary, allowBareGuid);
+                    }
+                    finally
+                    {
+                        _scope.TreatAliasesAsParameters = false;
+                    }
+                    if (f is not null)
                     {
                         return f;
                     }
@@ -5222,6 +5275,13 @@ public sealed class BoundSelect : IDisposable
 
         private SqlFailure? BindOrderClause(List<SyntaxNode> keys, GroupScope output)
         {
+            foreach (OrderItem o in syntax.OrderBy)
+            {
+                if (TryOrderPosition(o, out _, out SqlFailure? pf) && pf is not null)
+                {
+                    return pf;
+                }
+            }
             foreach (OrderItem o in syntax.OrderBy)
             {
                 Fragment orderExpr;

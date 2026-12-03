@@ -4754,12 +4754,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             if (kind == ResultKind.ForwardOnly)
             {
-                // r-q64-ready-gate/roworder-multikey-ties-and-derived-accdb (0a884ddbeb.a1) TMix16 ForwardOnly (K1 DESC, K2 ASC):
-                // >= 16 all-equal ForwardOnly uses ACE 16 quicksort regardless of mixed key directions; <= 15 mixed stays refused.
-                if (mixed && count <= 15)
-                {
-                    return (1, TieDisposition.OpenRefusal, "a forward-only result's tie order under keys of mixed directions is not recorded");
-                }
+                // r-q66-ready-gate/roworder-distinct-qsort-discriminator-accdb (14192f9d6a.a1) TBucket15 ForwardOnly (K1 DESC, K2 ASC) call 69:
+                // <= 15 all-equal ForwardOnly also reverses tie order (-1), matching uniform directions.
                 return count <= 15
                     ? (-1, TieDisposition.StorageOrder, null)
                     : (1, TieDisposition.AceQuicksortOrRefuse, null);

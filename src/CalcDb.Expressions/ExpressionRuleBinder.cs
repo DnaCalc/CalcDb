@@ -103,7 +103,7 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
         }
         BoundExpression? bound = BoundExpression.Compile(trimmed, new NoFields(), _default, out ExpressionFailure? failure);
         notAdmitted = failure?.ToString();
-        return bound is null ? null : new Default(bound, column.TypeCode, _default.Lcid);
+        return bound is null ? null : new Default(bound, column.TypeCode, column.NumericScale, _default.Lcid);
     }
 
     private static string? FindHostClockFunction(SyntaxNode? node)
@@ -346,7 +346,7 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
         public void Dispose() => bound.Dispose();
     }
 
-    private sealed class Default(BoundExpression bound, byte columnType, uint lcid) : IFieldDefault
+    private sealed class Default(BoundExpression bound, byte columnType, byte numericScale, uint lcid) : IFieldDefault
     {
         private OwnedVariant? _formattedBstr;
 
@@ -387,6 +387,25 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
                 value = *_formattedBstr.Pointer;
                 failure = null;
                 return true;
+            }
+            // Quantize Decimal defaults toward zero to column.NumericScale (r-cat-1b/field-defaults-on-insert FDec 12.34 -> 38,0).
+            if (columnType == NativeTypes.Numeric && evaluated.Vt != (ushort)VarType.Null)
+            {
+                NativeVariant src = evaluated;
+                if (OwnedVariant.TryChangeScalar(&src, VarType.Decimal, lcid, out NativeVariant decVar, out _))
+                {
+                    DecimalValue dv = OwnedVariant.ReadDecimal(decVar);
+                    UInt128 magnitude = ((UInt128)dv.High32 << 64) | dv.Low64;
+                    byte scale = dv.Scale;
+                    while (scale > numericScale)
+                    {
+                        magnitude /= 10;
+                        scale--;
+                    }
+                    value = OwnedVariant.DecimalCell(new DecimalValue(scale, dv.Negative, (uint)(magnitude >> 64), (ulong)magnitude));
+                    failure = null;
+                    return true;
+                }
             }
             value = evaluated;
             failure = null;

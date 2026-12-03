@@ -830,6 +830,85 @@ public sealed class ExpressionFunctionsTests
     }
 
     [Fact]
+    public void Decimal_38_0_default_value_quantizes_to_column_scale_and_currency_identifier_lexes()
+    {
+        // evidence/r-q66-ready-gate/value-diff-defaults-and-dup-create-sql-accdb (69b549cbae.a1 calls 59-61, 79[13].1):
+        // Decimal(38, 0) column with DefaultValue "12.34" quantizes toward zero to scale 0 ("12").
+        var binder = new ExpressionRuleBinder(new ExpressionContext(7177, TextCompareMode.Database, use: ExpressionUse.DefaultValue));
+        ColumnDescriptor decCol = new()
+        {
+            Ordinal = 0,
+            Name = "FDec",
+            TypeCode = NativeTypes.Numeric,
+            PhysicalNumber = 0,
+            VariableIndex = 0,
+            ColumnId = 0,
+            TypeInfo = 0,
+            Flags = 0x00,
+            ExtendedFlags = 0,
+            FixedOffset = 0,
+            IsFixed = true,
+            Length = 17,
+            NumericPrecision = 38,
+            NumericScale = 0,
+        };
+        using CalcDb.Isam.Edit.IFieldDefault? bound = binder.BindDefault(null!, decCol, "12.34", out string? msg);
+        Assert.NotNull(bound);
+        Assert.Null(msg);
+        Assert.True(bound!.Sample(out NativeVariant val, out string? evalFail), evalFail);
+        Assert.Equal(VarType.Decimal, (VarType)val.Vt);
+        DecimalValue dv = OwnedVariant.ReadDecimal(val);
+        Assert.Equal((byte)0, dv.Scale);
+        Assert.False(dv.Negative);
+        Assert.Equal(0u, dv.High32);
+        Assert.Equal(12UL, dv.Low64);
+
+        // Additional TDef all-type DefaultValue bindings from 69b549cbae.a1 (Byte, Single, Currency, YesNo, Memo):
+        void AssertSample(string name, byte typeCode, bool isFixed, byte length, string expr, VarType expectedVt, Action<NativeVariant> check)
+        {
+            ColumnDescriptor c = decCol with { Name = name, TypeCode = typeCode, IsFixed = isFixed, Length = length, NumericPrecision = 0, NumericScale = 0 };
+            using CalcDb.Isam.Edit.IFieldDefault? d = binder.BindDefault(null!, c, expr, out string? bErr);
+            Assert.Null(bErr);
+            Assert.NotNull(d);
+            Assert.True(d!.Sample(out NativeVariant sv, out string? sErr), sErr);
+            Assert.Equal(expectedVt, (VarType)sv.Vt);
+            try
+            {
+                check(sv);
+            }
+            finally
+            {
+                if ((VarType)sv.Vt == VarType.Bstr && sv.Pointer != 0)
+                {
+                    System.Runtime.InteropServices.Marshal.FreeBSTR(sv.Pointer);
+                }
+            }
+        }
+        AssertSample("FByte", NativeTypes.Byte, true, 1, "7", VarType.I4, v => Assert.Equal(7L, v.Int64));
+        AssertSample("FSng", NativeTypes.Single, true, 4, "1.5", VarType.Decimal, v =>
+        {
+            DecimalValue d = OwnedVariant.ReadDecimal(v);
+            Assert.Equal((byte)1, d.Scale);
+            Assert.Equal(15UL, d.Low64);
+        });
+        AssertSample("FCur", NativeTypes.Currency, true, 8, "3.75", VarType.Decimal, v =>
+        {
+            DecimalValue d = OwnedVariant.ReadDecimal(v);
+            Assert.Equal((byte)2, d.Scale);
+            Assert.Equal(375UL, d.Low64);
+        });
+        AssertSample("FBool", NativeTypes.Boolean, true, 1, "True", VarType.I2, v => Assert.Equal(-1, (short)v.Int64));
+        AssertSample("FMem", NativeTypes.Memo, false, 0, "\"memo-dflt\"", VarType.Bstr, v => Assert.Equal("memo-dflt", System.Runtime.InteropServices.Marshal.PtrToStringBSTR(v.Pointer)));
+
+        // evidence/r-q66-ready-gate/order-variants-and-querydef-count-accdb (3a9494c015.a1 call 19):
+        // Unbracketed identifier with Unicode currency symbol ('Bä€') compiles cleanly as a column reference.
+        ColumnDescriptor uniCol = decCol with { Name = "Bä€", TypeCode = NativeTypes.Long, IsFixed = true, Length = 4 };
+        using BoundExpression? uniBound = BoundExpression.Compile("[Bä€] + Bä€", new MultiColumnSchema([uniCol]), QueryContext, out ExpressionFailure? lexErr);
+        Assert.Null(lexErr);
+        Assert.NotNull(uniBound);
+    }
+
+    [Fact]
     public void StrComp_with_database_compare_without_database_collation_fails_5()
     {
         // evidence/r-q65-ready-gate/lithuanian-collation-like-order-and-czech-compact-accdb (61637487c6.a1 call 52):

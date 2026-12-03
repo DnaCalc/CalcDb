@@ -1150,7 +1150,7 @@ public sealed unsafe class ExpressionSyntax : IDisposable
                 _position = close + 1;
                 return new Token(TokenKind.Date, start, _position - start, source[(start + 1)..close]);
             }
-            if (c is '[' or '`' || char.IsLetter(c) || c == '_')
+            if (c is '[' or '`' || IsNameStart(c))
             {
                 return LexName(start);
             }
@@ -1255,6 +1255,12 @@ public sealed unsafe class ExpressionSyntax : IDisposable
             }
         }
 
+        private static bool IsNameStart(char c) =>
+            char.IsLetter(c) || c == '_' || (c > 0x7F && System.Globalization.CharUnicodeInfo.GetUnicodeCategory(c) == System.Globalization.UnicodeCategory.CurrencySymbol);
+
+        private static bool IsNamePart(char c) =>
+            char.IsLetterOrDigit(c) || c == '_' || (c > 0x7F && System.Globalization.CharUnicodeInfo.GetUnicodeCategory(c) == System.Globalization.UnicodeCategory.CurrencySymbol);
+
         /// <summary>
         /// A name: letters, digits and _, or a quoted name in brackets or backticks (qualified.md R-SQL-1 SQL-B, corrected:
         /// backticks quote names as brackets do, r-q3-sql/backtick-names); parts joined by '.' form one qualified name.
@@ -1279,7 +1285,7 @@ public sealed unsafe class ExpressionSyntax : IDisposable
                 else
                 {
                     int s = _position;
-                    while (_position < source.Length && (char.IsLetterOrDigit(source[_position]) || source[_position] == '_'))
+                    while (_position < source.Length && IsNamePart(source[_position]))
                     {
                         _position++;
                     }
@@ -1293,7 +1299,7 @@ public sealed unsafe class ExpressionSyntax : IDisposable
                     }
                     name.Append(source, s, _position - s);
                 }
-                if (_position + 1 < source.Length && source[_position] is '.' or '!' && (source[_position + 1] is '[' or '`' || char.IsLetter(source[_position + 1]) || source[_position + 1] == '_'))
+                if (_position + 1 < source.Length && source[_position] is '.' or '!' && (source[_position + 1] is '[' or '`' || IsNameStart(source[_position + 1])))
                 {
                     // T.F, and the bang form Forms!F!x, which a query takes as one name (r-expr-1b/sandbox-access-hosted-names: 3061).
                     name.Append(source[_position]);

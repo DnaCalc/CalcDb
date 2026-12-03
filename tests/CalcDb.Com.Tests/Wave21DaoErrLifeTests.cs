@@ -142,9 +142,17 @@ public sealed unsafe class Wave21DaoErrLifeTests : IDisposable
         AssertDaoError(badOpt, 3001, "DAO.Workspace", errorInfo: false);
         Assert.False(File.Exists(badPath));
 
+        // r-dao-1-err-1/err-dao-order call 4 & r-q66-ready-gate/create-props-rich-and-parameter-values-accdb calls 117-122:
+        // OpenDatabase with ODBC missing DSN fails 3146 from DAO.Workspace with 2 Errors (0 ODBC.Workspace + 3146 DAO.Workspace).
         CallResult odbc = Method(eng, "OpenDatabase", "", true, false, "ODBC;DSN=CalcDbProbeNoSuchDsn;");
-        Assert.NotNull(odbc.Failure);
-        Assert.Equal(FailureKind.NotImplemented, odbc.Failure!.Kind);
+        AssertDaoError(odbc, 3146, "DAO.Workspace", errorInfo: false);
+        DispatchObject errors = Recover<DispatchObject>(Ok(Get(eng, "Errors")));
+        Assert.Equal((short)2, Int16Value(Ok(Get(errors, "Count"))));
+        DispatchObject e0 = Recover<DispatchObject>(Ok(Get(errors, "Item", 0)));
+        Assert.Equal(0, Int32Value(Ok(Get(e0, "Number"))));
+        Assert.Equal("ODBC.Workspace", TextValue(Ok(Get(e0, "Source"))));
+        DispatchObject e1 = Recover<DispatchObject>(Ok(Get(errors, "Item", 1)));
+        Assert.Equal(3146, Int32Value(Ok(Get(e1, "Number"))));
     }
 
     [Fact]
