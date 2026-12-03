@@ -443,4 +443,54 @@ public sealed unsafe class Wave45R63EditPublicationTests
             }
         }
     }
+
+    [Fact]
+    public void Depth1_non_auto_rollback_without_pending_close_commit_leaves_close_clean()
+    {
+        // Regression guard for evidence/r-q-cursor-dao/index-distinctcount-dml and
+        // evidence/r-def-cursor-dao/addnew-landing-by-index-and-type: opening an existing DB (no pending
+        // close commit) and rolling back a depth-1 non-AutoNumber insert must not schedule a close commit.
+        byte[] startBytes;
+        using (var setup = new Session(ArtifactStore.ForRepository(ReplayFixture.Root()).ReadAll(EmptyAccdb)))
+        {
+            SchemaOutcome created = setup.Writer().CreateTable(
+                setup.Workspace,
+                new CreateTableRequest(
+                    "T",
+                    [new NewField("ID", NewFieldType.Long), new NewField("V", NewFieldType.Long)],
+                    SchemaRoute.Sql,
+                    [new NewIndex("PK_T", ["ID"], PrimaryKey: true)]),
+                Stamp,
+                Stamp);
+            Assert.True(created.Succeeded);
+            setup.CloseCommit();
+            startBytes = setup.File.Snapshot();
+        }
+
+        using var session = new Session(startBytes);
+        (TableDefinition table, TableEditContext ctx, MutationSemantics sem) = session.OpenTable("T", MakeBinder());
+        ColumnDescriptor idCol = table.Columns.Single(c => c.Name == "ID");
+        ColumnDescriptor vCol = table.Columns.Single(c => c.Name == "V");
+        using (sem)
+        using (var cursor = TableCursor.Open(session.Cache, D, table, session.Pages, 1, out _))
+        {
+            Assert.NotNull(cursor);
+            Assert.False(session.Workspace.NeedsCloseCommit(session.Cache));
+            Assert.Null(session.Workspace.BeginTrans());
+            using (StatementScope stmt = session.Workspace.BeginStatement())
+            {
+                var sql = new EditFrame(ctx, cursor!, session.Workspace) { ConflictSource = MutationErrorSource.Database };
+                Assert.True(sql.AddNew().Succeeded);
+                Assert.True(sql.Assign(idCol, I4(1)).Succeeded);
+                Assert.True(sql.Assign(vCol, I4(10)).Succeeded);
+                Assert.True(sql.Update().Succeeded);
+                Assert.True(stmt.Complete().Succeeded);
+            }
+            Assert.True(session.Workspace.Rollback().Succeeded);
+        }
+
+        Assert.False(session.Workspace.NeedsCloseCommit(session.Cache));
+        session.CloseCommit();
+        Assert.Equal(startBytes, session.File.Snapshot());
+    }
 }

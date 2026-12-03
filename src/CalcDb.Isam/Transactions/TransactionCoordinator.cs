@@ -3133,7 +3133,13 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         }
         else if (!top.HasAnySchemaChanges && Publisher is not null && write is null && top.Changes.Count > 0)
         {
-            if (TryPlanNonAutoInsertCounters(top, out PageCache? nonAutoFile, out uint nonAutoTdefPage, out TableDefCounterSnapshotDelta? nonAutoSnap))
+            // Only defer reached TableDef counts on depth-1 non-AutoNumber rollback when the session already holds
+            // pending close-commit state (e.g. a created table / 32-page extent reservation in
+            // evidence/r-q63-ready-gate/edit-publication-remaining-accdb-mdb); an opened existing DB with no
+            // close-commit must not flush reached counts or bump 0xE02 at Close
+            // (evidence/r-q-cursor-dao/index-distinctcount-dml, evidence/r-def-cursor-dao/addnew-landing-by-index-and-type).
+            if (TryPlanNonAutoInsertCounters(top, out PageCache? nonAutoFile, out uint nonAutoTdefPage, out TableDefCounterSnapshotDelta? nonAutoSnap)
+                && NeedsCloseCommit(nonAutoFile!))
             {
                 depth1NonAutoCloseEdit = (nonAutoFile!, nonAutoTdefPage, nonAutoSnap!);
             }
