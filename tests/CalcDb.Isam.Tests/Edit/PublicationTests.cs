@@ -348,13 +348,13 @@ public sealed class PublicationTests
     [Fact]
     public void A_change_the_slice_does_not_write_stays_pending_and_the_commit_is_named()
     {
-        // The boundary of the slice: writing a non-Null value to a column absent from a row's stored C (row growth past C) is refused by name; nothing is written.
+        // The boundary of the slice: writing a column whose PhysicalNumber exceeds MaxColumns fails row encoding inside Publication; nothing is written
+        // (dropped-column row growth is now admitted per evidence/r-q67-ready-gate/calc-recompute-and-text-date-accdb 69ae3fe147.a1 M8).
         using var rig = new Rig();
         (TableDefinition g, TableEditContext origCtx) = rig.Table("G");
         TableDefinition added = g with
         {
             Columns = [.. g.Columns.Select(c => c.Name == "N" ? c with { PhysicalNumber = g.MaxColumns } : c)],
-            MaxColumns = g.MaxColumns + 1,
         };
         using var addedSem = MutationSemantics.Compile("G", added, null, new EmptyRuleBinder(), D.IndexDescriptor);
         var addedCtx = new TableEditContext(
@@ -371,7 +371,7 @@ public sealed class PublicationTests
         Assert.True(frame.Assign(Column(frame, "N"), I4(99)).Succeeded);
         UpdateOutcome update = frame.Update();
         Assert.Equal(MutationOpen.Publication, update.Open);
-        Assert.Contains("absent from row", update.Detail, StringComparison.Ordinal);
+        Assert.Contains("invalid or duplicate physical number", update.Detail, StringComparison.Ordinal);
         Assert.Equal(EditMode.Edit, frame.Mode); // refused and withdrawn (task sjws): the edit stays, the level holds nothing
         Assert.Empty(rig.A.Frames[0].AcceptedChanges);
         ResolutionOutcome commit = rig.A.CommitTrans();

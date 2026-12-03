@@ -954,7 +954,9 @@ public sealed class GrowthPublicationTests
         CompiledChange zfOut = zfWriter.CompileInsert(zfSem, [TextVal("abc")], null);
         Assert.NotNull(zfOut.Change);
 
-        // 5. Partial-Null key in multi-column IgnoreNulls index on CompileInsert (still refused)
+        // 5. Partial-Null key in multi-column IgnoreNulls index on CompileInsert:
+        //    2-column ascending Long/Text is admitted (r-q54, r-q67 ed7353154e.a1.json NI3/NU1/NP2),
+        //    while 3-column IgnoreNulls partial-Null remains refused.
         PhysicalIndex multiIgnore = new(
             Number: 0,
             Columns: [new IndexColumn(Col(g, "N").PhysicalNumber, true, 0x01), new IndexColumn(Col(g, "U").PhysicalNumber, true, 0x01)],
@@ -967,8 +969,18 @@ public sealed class GrowthPublicationTests
         var ignSem = MutationSemantics.Compile("G", ignTable, null, binder, D.IndexDescriptor);
         var ignWriter = new SameWidthWriter(new TableFootprints(cache, D, ignTable, pageCount));
         CompiledChange ignOut = ignWriter.CompileInsert(ignSem, [LongVal(10), TextVal("ok"), LongVal(5), NativeValue.Null], 10);
-        Assert.Null(ignOut.Change);
-        Assert.Contains("partial-Null", ignOut.NotWritten);
+        Assert.NotNull(ignOut.Change);
+
+        PhysicalIndex threeColIgnore = multiIgnore with
+        {
+            Columns = [new IndexColumn(Col(g, "N").PhysicalNumber, true, 0x01), new IndexColumn(Col(g, "U").PhysicalNumber, true, 0x01), new IndexColumn(Col(g, "T").PhysicalNumber, true, 0x01)],
+        };
+        TableDefinition threeColIgnTable = g with { PhysicalIndexes = [threeColIgnore], LogicalIndexes = [multiLogical], RealIndexCount = 1, LogicalIndexCount = 1 };
+        var threeIgnSem = MutationSemantics.Compile("G", threeColIgnTable, null, binder, D.IndexDescriptor);
+        var threeIgnWriter = new SameWidthWriter(new TableFootprints(cache, D, threeColIgnTable, pageCount));
+        CompiledChange threeIgnOut = threeIgnWriter.CompileInsert(threeIgnSem, [LongVal(10), TextVal("ok"), LongVal(5), NativeValue.Null], 10);
+        Assert.Null(threeIgnOut.Change);
+        Assert.Contains("partial-Null", threeIgnOut.NotWritten);
     }
 
     [Fact]

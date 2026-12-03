@@ -756,14 +756,8 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             }
             if (c.PhysicalNumber >= envelope.ColumnCount)
             {
-                if (_table.Columns.Count != _table.MaxColumns)
-                {
-                    if (candidate.Kind != NativeKind.Null)
-                    {
-                        return NotWritten($"field {c.Name} is absent from row {root}, recorded before the column (row growth)");
-                    }
-                    continue;
-                }
+                // evidence/r-q67-ready-gate/calc-recompute-and-text-date-accdb (69ae3fe147.a1.json pg_m0 -> pg_m1, call 467):
+                // UPDATE M8 SET YB = True after DROP COLUMN C3 rewrites the pre-ADD-COLUMN row to MaxColumns.
                 if (c.IsMaskBoolean && candidate.Kind != NativeKind.Boolean)
                 {
                     return NotWritten($"a {candidate.Kind} value for the Yes/No field {c.Name}");
@@ -1109,9 +1103,9 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                 {
                     continue;
                 }
-                if (anyNull)
+                if (anyNull && !IsRecordedPartialIgnoreNull(index))
                 {
-                    return NotWritten($"{index.Logical.Name}: partial-Null key in multi-column IgnoreNulls index (ACE entry rule is not established)");
+                    return NotWritten($"{index.Logical.Name}: partial-Null key in multi-column IgnoreNulls index (ACE entry rule is recorded only for 2-column ascending Long/Text)");
                 }
             }
             byte[]? newKey = Key(index, values, out string? keyFailure);
@@ -1235,6 +1229,11 @@ public sealed class SameWidthWriter(TableFootprints footprints)
     /// With <paramref name="deferTableDefCounts"/> (a dynaset's Delete) the TableDef is not written: its row count and
     /// the indexes' bulk-built counters change at the recordset's Close (<see cref="PhysicalChange.DeferredEntryDecrements"/>).
     /// </summary>
+    private static bool IsRecordedPartialIgnoreNull(IndexCheck index) =>
+        index.Columns.Count == 2
+        && index.Physical.Columns.All(static c => c.Ascending)
+        && index.Columns.All(static c => c.TypeCode is NativeTypes.Long or NativeTypes.Text);
+
     public CompiledChange CompileDelete(MutationSemantics semantics, RowId root, PrivateOverlay? seen = null, bool deferTableDefCounts = false, bool tableCursorDelete = false, bool catalogDelete = false)
     {
         if (_pageCount == 0)
@@ -1408,9 +1407,9 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                 {
                     continue;
                 }
-                if (anyNull)
+                if (anyNull && !IsRecordedPartialIgnoreNull(index))
                 {
-                    return NotWritten($"{index.Logical.Name}: partial-Null key in multi-column IgnoreNulls index (ACE entry rule is not established)");
+                    return NotWritten($"{index.Logical.Name}: partial-Null key in multi-column IgnoreNulls index (ACE entry rule is recorded only for 2-column ascending Long/Text)");
                 }
             }
             byte[]? oldKey = Key(index, stored, out string? keyFailure);
@@ -1877,9 +1876,9 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                 {
                     continue;
                 }
-                if (anyNull)
+                if (anyNull && !IsRecordedPartialIgnoreNull(index))
                 {
-                    return NotWritten($"{index.Logical.Name}: partial-Null key in multi-column IgnoreNulls index (ACE entry rule is not established)");
+                    return NotWritten($"{index.Logical.Name}: partial-Null key in multi-column IgnoreNulls index (ACE entry rule is recorded only for 2-column ascending Long/Text)");
                 }
             }
             byte[]? newKey = Key(index, values, out string? keyFailure);
@@ -2051,11 +2050,6 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         if (row.Data != row.Root)
         {
             failure = $"row {row.Root} is an overflow row: rewriting its target is not written (W-05/growth-structural-closure)";
-            return null;
-        }
-        if (_table.Columns.Count != _table.MaxColumns)
-        {
-            failure = $"row {row.Root}: UPDATE on a table with dropped or altered columns (ColumnCount={_table.Columns.Count}, MaxColumns={_table.MaxColumns}) is not recorded";
             return null;
         }
         if (envelope.ColumnCount > _table.MaxColumns)
@@ -2303,7 +2297,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             }
             fields[colIndex] = EncodedField.OfBytes(reference);
         }
-        if (!RowEncoder.TryEncode(_table, fields, _d, out byte[]? rowBytes, out failure))
+        if (!RowEncoder.TryEncode(_table, fields, _d, out byte[]? rowBytes, out failure, allowDroppedColumns: true))
         {
             failure = $"row {row.Root}: {failure}";
             return null;

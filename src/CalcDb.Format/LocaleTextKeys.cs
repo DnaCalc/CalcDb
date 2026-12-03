@@ -139,6 +139,9 @@ public static class LocaleTextKeys
     private static bool IsRecordedExtendedRepertoire(char c) =>
         c is 'ä' or 'Ä' or 'ö' or 'Ö' or 'ü' or 'Ü' or 'ß' or 'é' or 'É' or 'è' or 'à' or 'œ' or 'ç' or 'č' or 'Č' or 'ř' or 'š' or 'ñ' or 'å' or 'あ' or 'ア' or 'ｱ' or '亜';
 
+    private static bool IsRecordedGerman0407Extra(char c) =>
+        c is 'ø' or 'α' or 'ά' or 'β' or 'ς' or 'σ' or 'а' or 'б' or 'в' or 'е' or 'ё' or 'я' or 'Я';
+
     private static bool ValidateAndCheck(TextSortOrder order, ReadOnlySpan<char> units)
     {
         ushort id = order.Identifier;
@@ -154,7 +157,30 @@ public static class LocaleTextKeys
         {
             foreach (char c in units)
             {
-                if (c >= 0x80 && !IsRecordedExtendedRepertoire(c))
+                if (c >= 0x80 && !(IsRecordedExtendedRepertoire(c) || (id == GermanId && IsRecordedGerman0407Extra(c))))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (id == DanishId)
+        {
+            foreach (char c in units)
+            {
+                if (c >= 0x80 && c is not ('ä' or 'Ä' or 'å' or 'Å' or 'ø' or 'Ø' or 'ö' or 'Ö' or 'ü' or 'Ü' or 'ß'
+                    or 'α' or 'ά' or 'β' or 'ς' or 'σ' or 'а' or 'б' or 'в' or 'е' or 'ё' or 'я' or 'Я'))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (id == NorwegianId)
+        {
+            foreach (char c in units)
+            {
+                if (c >= 0x80 && c is not ('æ' or 'Æ' or 'ø' or 'Ø' or 'å' or 'Å'))
                 {
                     return false;
                 }
@@ -163,7 +189,6 @@ public static class LocaleTextKeys
         }
 
         // r-q60 / r-q62 single-token and ASCII-only locales keep strict refusal guards for unrecorded sequences.
-        bool refuseAa = id is DanishId or NorwegianId;
         bool refuseIj = id == DutchId;
         for (int i = 0; i < units.Length; i++)
         {
@@ -198,10 +223,6 @@ public static class LocaleTextKeys
                     return false;
                 }
             }
-            if (refuseAa && i + 1 < units.Length && (c is 'a' or 'A') && (units[i + 1] is 'a' or 'A'))
-            {
-                return false;
-            }
             if (refuseIj && i + 1 < units.Length && (c is 'i' or 'I') && (units[i + 1] is 'j' or 'J'))
             {
                 return false;
@@ -226,6 +247,40 @@ public static class LocaleTextKeys
                 case 'å' or 'Å': weight = new OverrideWeight(0x79, 0x05, 2, 0x02, 1); return true;
                 case 'ä' or 'Ä': weight = new OverrideWeight(0x79, 0x07, 2, 0x02, 1); return true;
                 case 'ö' or 'Ö': weight = new OverrideWeight(0x79, 0x08, 2, 0x02, 1); return true;
+            }
+        }
+        else if (id == DanishId)
+        {
+            // r-q67-ready-gate/fgi-fgp-fold-and-locale-extra-accdb (2beab66e9a.a1.json q67-loc-0406 g06/o06):
+            // u < ue < ü < z < ä < ø < ö < å < aa < Greek < Cyrillic; å (sec 02) != aa (sec 03).
+            if ((c is 'a' or 'A') && index + 1 < units.Length && (units[index + 1] is 'a' or 'A'))
+            {
+                weight = new OverrideWeight(0x79, 0x09, 2, 0x03, 2);
+                return true;
+            }
+            switch (c)
+            {
+                case 'ü' or 'Ü': weight = new OverrideWeight(0x76, 0x00, 1, 0x7B, 1); return true;
+                case 'ä' or 'Ä': weight = new OverrideWeight(0x79, 0x05, 2, 0x02, 1); return true;
+                case 'ø' or 'Ø': weight = new OverrideWeight(0x79, 0x06, 2, 0x02, 1); return true;
+                case 'ö' or 'Ö': weight = new OverrideWeight(0x79, 0x07, 2, 0x02, 1); return true;
+                case 'å' or 'Å': weight = new OverrideWeight(0x79, 0x09, 2, 0x02, 1); return true;
+            }
+        }
+        else if (id == NorwegianId)
+        {
+            // r-q67-ready-gate/sort3-np-and-delete-burst-accdb (ed7353154e.a1.json q67-no-0414 p45):
+            // æ/Æ -> 79 04, ø/Ø -> 79 06, å/Å -> 79 09 (sec 02), aa/Aa/aA/AA -> 79 09 (sec 03).
+            if ((c is 'a' or 'A') && index + 1 < units.Length && (units[index + 1] is 'a' or 'A'))
+            {
+                weight = new OverrideWeight(0x79, 0x09, 2, 0x03, 2);
+                return true;
+            }
+            switch (c)
+            {
+                case 'æ' or 'Æ': weight = new OverrideWeight(0x79, 0x04, 2, 0x02, 1); return true;
+                case 'ø' or 'Ø': weight = new OverrideWeight(0x79, 0x06, 2, 0x02, 1); return true;
+                case 'å' or 'Å': weight = new OverrideWeight(0x79, 0x09, 2, 0x02, 1); return true;
             }
         }
         else if (id == CzechId)

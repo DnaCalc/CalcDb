@@ -164,7 +164,10 @@ public sealed partial class SchemaWriterTests
         Assert.True(huLen > 0);
         Assert.False(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.HungarianSort, "cs", true, buf, out _));
         Assert.False(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.HungarianSort, "á", true, buf, out _));
-        Assert.False(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.NorwegianSort, "aa", true, buf, out _));
+        // r-q67-ready-gate/sort3-np-and-delete-burst-accdb (ed7353154e.a1.json q67-no-0414 p45): Norwegian 'aa' sorts at 79 09 (sec 03).
+        Assert.True(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.NorwegianSort, "aa", true, buf, out int noAaLen));
+        Assert.Equal([0x7F, 0x79, 0x09, 0x01, 0x03, 0x00], buf[..noAaLen].ToArray());
+        Assert.False(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.NorwegianSort, "ž", true, buf, out _));
         Assert.False(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.DutchSort, "ij", true, buf, out _));
         Assert.False(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.PolishSort, "ł", true, buf, out _));
     }

@@ -304,6 +304,7 @@ public enum FieldMetadataProperty : byte
     Required,
     DefaultValue,
     AppendOnly,
+    Expression,
 }
 
 /// <summary>A refusal of a schema request: the DAO error ACE gives (a number), or a change this slice does not write (<see cref="NotWritten"/>).</summary>
@@ -4158,9 +4159,9 @@ public sealed partial class SchemaWriter
         }
         else if (f.Type == NewFieldType.YesNo)
         {
-            if (request.Route != SchemaRoute.Sql || f.Required || f.DefaultValue is not null || table.MaxColumns > table.Columns.Count)
+            if (request.Route != SchemaRoute.Sql || f.Required || f.DefaultValue is not null)
             {
-                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN YESNO on {(isJet4Mdb ? "Jet 4 MDB" : "ACCDB")} {request.Route} (required={f.Required}, default={f.DefaultValue is not null}, maxCols={table.MaxColumns}, cols={table.Columns.Count}) is not recorded (evidence/r-q55-cat-pct/ddl-alter-add-yesno-accdb, r-q56-dao-ddl-props/ddl-alter-add-yesno-mdb)"), default, _pageCount);
+                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN YESNO on {(isJet4Mdb ? "Jet 4 MDB" : "ACCDB")} {request.Route} (required={f.Required}, default={f.DefaultValue is not null}) is not recorded (evidence/r-q55-cat-pct/ddl-alter-add-yesno-accdb, r-q56-dao-ddl-props/ddl-alter-add-yesno-mdb, r-q67-ready-gate/calc-recompute-and-text-date-accdb)"), default, _pageCount);
             }
         }
         else if (f.Type == NewFieldType.Guid)
@@ -8429,6 +8430,22 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(file, default, _pageCount);
         }
+        if (property == FieldMetadataProperty.Expression)
+        {
+            if (FindTable(tableName) is { } calcEntry && Table(calcEntry, out _) is { } calcTable)
+            {
+                string[] colNames = [.. calcTable.Columns.Select(c => c.Name)];
+                if (TryMatchFieldName(columnName, colNames, out int colIdx, out _) && colIdx >= 0
+                    && (calcTable.Columns[colIdx].CalculatedResultType is not null
+                        || ScalarCodecs.IsCalculated(calcTable.Columns[colIdx], _d.Payload)))
+                {
+                    // r-q67-ready-gate/calc-recompute-and-text-date-accdb (69ae3fe147.a1.json):
+                    // Field.Expression on a persisted calculated column is immutable; putting it fails 3191.
+                    return new SchemaOutcome(new SchemaRefusal(3191, null, "Cannot define field more than once."), default, _pageCount);
+                }
+            }
+            return new SchemaOutcome(new SchemaRefusal(null, $"setting Field.{property} on '{tableName}.{columnName}' is not recorded (69ae3fe147.a1 records persisted calculated Expression -> 3191)"), default, _pageCount);
+        }
         if (workspace.IsExclusiveSession(_cache)
             && property is not (FieldMetadataProperty.DefaultValue or FieldMetadataProperty.Required))
         {
@@ -8964,18 +8981,29 @@ public sealed partial class SchemaWriter
         }
         else if (isAppend)
         {
-            if (!names.Contains(propertyValue.Name, StringComparer.Ordinal))
-            {
-                names.Add(propertyValue.Name);
-            }
             if (targetMapIndex >= 0)
             {
                 PropertyMap existing = updatedMaps[targetMapIndex];
+                if (existing.Properties.Any(p => string.Equals(p.Name, propertyValue.Name, StringComparison.OrdinalIgnoreCase)))
+                {
+                    return new SchemaOutcome(
+                        new SchemaRefusal(3367, null, "Cannot append. An object with that name already exists in the collection."),
+                        default,
+                        _pageCount);
+                }
+                if (!names.Contains(propertyValue.Name, StringComparer.Ordinal))
+                {
+                    names.Add(propertyValue.Name);
+                }
                 List<StoredProperty> props = [.. existing.Properties, propertyValue];
                 updatedMaps[targetMapIndex] = new PropertyMap(existing.Kind, existing.MapName, props);
             }
             else
             {
+                if (!names.Contains(propertyValue.Name, StringComparer.Ordinal))
+                {
+                    names.Add(propertyValue.Name);
+                }
                 updatedMaps.Add(new PropertyMap(sectionKind, mapName, [propertyValue]));
             }
         }
@@ -13450,7 +13478,7 @@ public sealed partial class SchemaWriter
         uint firstFreeBefore = 0;
         byte[] globalMapBefore = [];
         bool captureForExtent = useSessionExtentReservation && !allocator.HasSessionReservedPages;
-        if (captureForExtent && !allocator.TryCaptureGlobalFreeMap(p.Overlay, out firstFreeBefore, out globalMapBefore, out string? captureFailure))
+        if (captureForExtent && !allocator.TryCaptureGlobalFreeMap(p.Overlay, out firstFreeBefore, out globalMapBefore, out string? captureFailure, allowFreeInsideExtent: sortedEntries is not null))
         {
             return NotWritten(captureFailure);
         }
@@ -13491,6 +13519,10 @@ public sealed partial class SchemaWriter
         List<uint> reservedExtentPages = [];
         if (captureForExtent && allocator.AllocatedCount > 0 && CanReserveWithinBlock(allocator, firstFreeBefore, globalMapBefore))
         {
+            if (firstFreeBefore < _pageCount)
+            {
+                return NotWritten($"the lowest free page {firstFreeBefore} lies inside the file extent {_pageCount}: the page-1 reservation extent when free pages lie inside the file is not recorded (R-CRASH-1 CRASH-ORDER Open)");
+            }
             List<PageEdit> reserveEdits = [];
             List<uint> reserved = [];
             if (!allocator.TryReserveExtent(firstFreeBefore, globalMapBefore, reserveEdits, reserved, out string? reserveFailure, allowCrossByteWithinBlock: true))
@@ -13540,24 +13572,55 @@ public sealed partial class SchemaWriter
         int idx = 0;
         while (idx < sortedEntries.Count)
         {
+            // evidence/r-q67-ready-gate/fgi-fgp-fold-and-locale-extra-accdb (2beab66e9a.a1 pg_f2):
+            // ACE fills a new leaf with uncompressed entries until the next entry would overflow EntryAreaBytes.
+            // It then computes and locks the common key prefix across those entries, compacts in-place, and keeps
+            // appending only while subsequent entries share that locked prefix and fit within EntryAreaBytes
+            // (so leaf 298 stops at 544 entries / 892 free bytes when g crosses 0x0FFF -> 0x1000, and leaf 299 keeps prefix=0).
             int start = idx;
-            int common = Math.Max(0, sortedEntries[start].Length - 4);
             int rawSum = sortedEntries[start].Length;
             idx++;
-            while (idx < sortedEntries.Count)
+            while (idx < sortedEntries.Count && rawSum + sortedEntries[idx].Length <= area)
             {
-                int keyCap = Math.Max(0, sortedEntries[idx].Length - 4);
-                int nextCommon = Math.Min(common, Math.Min(keyCap, sortedEntries[start].AsSpan(0, common).CommonPrefixLength(sortedEntries[idx])));
-                int nextRawSum = rawSum + sortedEntries[idx].Length;
-                int count = idx - start + 1;
-                int used = nextRawSum - ((count - 1) * nextCommon);
-                if (used > area)
-                {
-                    break;
-                }
-                common = nextCommon;
-                rawSum = nextRawSum;
+                rawSum += sortedEntries[idx].Length;
                 idx++;
+            }
+            int common = 0;
+            if (idx < sortedEntries.Count && idx - start > 1)
+            {
+                common = Math.Max(0, sortedEntries[start].Length - 4);
+                for (int k = start + 1; k < idx; k++)
+                {
+                    int keyCap = Math.Max(0, sortedEntries[k].Length - 4);
+                    common = Math.Min(common, Math.Min(keyCap, sortedEntries[start].AsSpan(0, common).CommonPrefixLength(sortedEntries[k])));
+                    if (common == 0)
+                    {
+                        break;
+                    }
+                }
+                if (common > 0)
+                {
+                    int compressedSum = common;
+                    for (int k = start; k < idx; k++)
+                    {
+                        compressedSum += sortedEntries[k].Length - common;
+                    }
+                    while (idx < sortedEntries.Count)
+                    {
+                        byte[] entry = sortedEntries[idx];
+                        if (entry.Length - 4 < common || !entry.AsSpan(0, common).SequenceEqual(sortedEntries[start].AsSpan(0, common)))
+                        {
+                            break;
+                        }
+                        int nextCost = entry.Length - common;
+                        if (compressedSum + nextCost > area)
+                        {
+                            break;
+                        }
+                        compressedSum += nextCost;
+                        idx++;
+                    }
+                }
             }
             int sliceCount = idx - start;
             leafSlices.Add((start, sliceCount, sliceCount <= 1 ? 0 : common));

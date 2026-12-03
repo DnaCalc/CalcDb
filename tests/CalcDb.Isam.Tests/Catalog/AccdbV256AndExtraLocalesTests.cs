@@ -145,7 +145,9 @@ public sealed class AccdbV256AndExtraLocalesTests
         Assert.True(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.LithuanianSort, "Y", true, buf, out int ltUpperY));
         Assert.Equal([0x7F, 0x5A, 0x02, 0x01, 0x00], buf[..ltUpperY].ToArray());
         Assert.False(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.LithuanianSort, "ž", true, buf, out _));
-        Assert.False(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.DanishSort, "aa", true, buf, out _));
+        Assert.True(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.DanishSort, "aa", true, buf, out int daAaLen));
+        Assert.Equal([0x7F, 0x79, 0x09, 0x01, 0x03, 0x00], buf[..daAaLen].ToArray());
+        Assert.False(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.DanishSort, "ž", true, buf, out _));
         // "あ" uses GeneralLegacy weights per r-q61-ready-gate/compact-locales-and-sortorder-accdb-mdb (384812b39c.a1);
         // other unrecorded kanji like "漢" remain refused.
         Assert.False(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.JapaneseSort, "漢", true, buf, out _));

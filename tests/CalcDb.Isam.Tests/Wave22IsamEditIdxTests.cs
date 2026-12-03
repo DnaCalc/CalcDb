@@ -412,7 +412,8 @@ public sealed class Wave22IsamEditIdxTests
                         Assert.Equal("abc\0", seen[5].X);
                         Assert.Equal(NativeKind.Null, seen[5].Y.Kind);
 
-                        // Dropped-column gap guard (Columns.Count != MaxColumns) still refuses changing an absent column on ID=1.
+                        // Updating a pre-ADD-COLUMN row on a table with dropped columns (Columns.Count < MaxColumns)
+                        // rewrites to MaxColumns (evidence/r-q67-ready-gate/calc-recompute-and-text-date-accdb 69ae3fe147.a1 M8).
                         TableDefinition droppedGapTable = readBackTable with
                         {
                             MaxColumns = readBackTable.MaxColumns + 1,
@@ -430,10 +431,9 @@ public sealed class Wave22IsamEditIdxTests
                         var gapFrame = new EditFrame(gapCtx, gapCursor, gapWs);
                         Assert.True(gapFrame.Edit().Succeeded);
                         Assert.True(gapFrame.Assign(gapY, I4(99)).Succeeded);
-                        UpdateOutcome gapRefused = gapFrame.Update();
-                        Assert.False(gapRefused.Succeeded);
-                        Assert.Equal(MutationOpen.Publication, gapRefused.Open);
-                        Assert.Contains("absent from row", gapRefused.Detail);
+                        UpdateOutcome gapUpdated = gapFrame.Update();
+                        Assert.True(gapUpdated.Succeeded, gapUpdated.Detail);
+                        Assert.Equal(99, gapCursor.Read(gapY).Value.Integer);
                     }
                 }
             }
