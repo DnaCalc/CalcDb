@@ -727,6 +727,12 @@ internal sealed unsafe class PropertyObject : DaoObject
             return _owner!.UpdateUserProperty(_index, this, updated);
         }
 
+        if (string.Equals(_spec!.Name, "AppendOnly", StringComparison.OrdinalIgnoreCase)
+            && _owner!.Owner is DefinitionFieldObject attachedField)
+        {
+            return attachedField.PutAppendOnly(arg);
+        }
+
         return CallResult.Fail(Failure.NotModelled("NotModelled.BuiltInPropertyValuePut", $"Property.Value put on built-in property '{_spec.Name}' of {_owner!.Owner.Declaration.Name} is not recorded"));
     }
 

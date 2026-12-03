@@ -512,7 +512,7 @@ internal sealed unsafe class TableDefObject : DaoObject
             && !string.IsNullOrWhiteSpace(_entry.Database)
             && !string.IsNullOrWhiteSpace(_entry.ForeignName))
         {
-            (Definition, Blob, _definitionFailure) = _owner.Database.InspectLinkedTable(_entry.Database, _entry.ForeignName);
+            (Definition, Blob, _linkedTargetError, _definitionFailure, _) = _owner.Database.InspectLinkedTable(_entry.Database, _entry.ForeignName);
             _blobFailure = Definition is null ? _definitionFailure : null;
         }
     }
@@ -531,6 +531,7 @@ internal sealed unsafe class TableDefObject : DaoObject
         _entry = updatedEntry;
         _sessionConnect = sessionConnect;
         _pendingConnect = null;
+        _linkedTargetError = LinkedTargetError.None;
         Definition = def;
         Blob = blob;
         _definitionFailure = def is null ? "linked table target definition unavailable" : null;
@@ -540,6 +541,7 @@ internal sealed unsafe class TableDefObject : DaoObject
         _indexes?.Relist();
     }
 
+    private LinkedTargetError _linkedTargetError;
     private string? _definitionFailure;
     private string? _blobFailure;
 
@@ -889,7 +891,9 @@ internal sealed unsafe class TableDefObject : DaoObject
                 Deleter = (c, nameArg) => IsLinked
                     ? LinkedNotModelled("TableDef.Fields.Delete")
                     : c.Database.DeleteField(this, c, nameArg),
-                Gap = IsLinked && Definition is null ? $"NotModelled.LinkedTableDefFields: TableDef.Fields membership on linked table '{_entry.Name}' is not modelled (Track B)" : null,
+                Gap = IsLinked && Definition is null && _linkedTargetError != LinkedTargetError.UnrecognizedFormat
+                    ? $"NotModelled.LinkedTableDefFields: TableDef.Fields membership on linked table '{_entry.Name}' is not modelled (Track B)"
+                    : null,
                 IsOwnerInvalid = () => _dropped,
                 OwnerInvalidSource = "DAO.TableDef", // r-q47-bigint-expr-edges/mh-held-tdf-after-drop-* call 125
                 ObjectIndexFailure = (3421, DaoErrors.ConversionError), // r-q-cursor-dao/errorder-dispatch-ordinal-by-collection call 30
@@ -1632,7 +1636,7 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
         return _owner.Database.SetFieldMetadata(t, this, _column, FieldMetadataProperty.Required, required: required, defaultValue: null);
     });
 
-    private CallResult PutAppendOnly(nint valueArg) => OfTable(t =>
+    internal CallResult PutAppendOnly(nint valueArg) => OfTable(t =>
     {
         Foundation.VarType vt = Args.TypeOf(valueArg);
         if (vt != Foundation.VarType.Bool)

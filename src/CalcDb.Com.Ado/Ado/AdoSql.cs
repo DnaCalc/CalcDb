@@ -990,8 +990,7 @@ internal static class AdoSqlText
         bool allowCmdFile = false,
         bool allowAsyncExecute = false)
     {
-        bool isAsync;
-        return TryDecodeOptions(options, member, allowNoRecords, out cmdType, out noRecords, out isAsync, out refusal, allowCmdFile, allowAsyncExecute);
+        return TryDecodeOptions(options, member, allowNoRecords, out cmdType, out noRecords, out _, out _, out refusal, allowCmdFile, allowAsyncExecute);
     }
 
     public static bool TryDecodeOptions(
@@ -1005,9 +1004,26 @@ internal static class AdoSqlText
         bool allowCmdFile = false,
         bool allowAsyncExecute = false)
     {
+        return TryDecodeOptions(options, member, allowNoRecords, out cmdType, out noRecords, out isAsyncExecute, out _, out refusal, allowCmdFile, allowAsyncExecute);
+    }
+
+    public static bool TryDecodeOptions(
+        int options,
+        string member,
+        bool allowNoRecords,
+        out int cmdType,
+        out bool noRecords,
+        out bool isAsyncExecute,
+        out int asyncFetchFlags,
+        out Failure? refusal,
+        bool allowCmdFile = false,
+        bool allowAsyncExecute = false,
+        bool allowAsyncFetch = false)
+    {
         cmdType = AdCmdUnspecified;
         noRecords = false;
         isAsyncExecute = false;
+        asyncFetchFlags = 0;
         refusal = null;
 
         if (options == AdCmdUnspecified)
@@ -1017,8 +1033,12 @@ internal static class AdoSqlText
         int nonExecAsync = options & (AdAsyncFetch | AdAsyncFetchNonBlocking);
         if (nonExecAsync != 0)
         {
-            refusal = Failure.NotImplemented($"{member} with async options (0x{options:X})");
-            return false;
+            if (!allowAsyncFetch)
+            {
+                refusal = Failure.NotImplemented($"{member} with async options (0x{options:X})");
+                return false;
+            }
+            asyncFetchFlags = nonExecAsync;
         }
         isAsyncExecute = (options & AdAsyncExecute) != 0;
         if (isAsyncExecute && !allowAsyncExecute)
@@ -1049,7 +1069,7 @@ internal static class AdoSqlText
             return false;
         }
 
-        int commandBits = options & ~(AdExecuteNoRecords | AdAsyncExecute);
+        int commandBits = options & ~(AdExecuteNoRecords | AdAsyncExecute | asyncFetchFlags);
         if (commandBits is 0 or AdCmdText or AdCmdTable or AdCmdStoredProc or AdCmdUnknown or AdCmdTableDirect
             || (allowCmdFile && commandBits == AdCmdFile))
         {
