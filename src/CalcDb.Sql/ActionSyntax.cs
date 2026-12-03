@@ -188,10 +188,10 @@ public static class ActionParser
                 i++;
                 continue;
             }
-            if (depth == 0 && (char.IsLetter(c) || c == '_'))
+            if (depth == 0 && IsWordStart(c))
             {
                 int q = i;
-                while (q < text.Length && (char.IsLetterOrDigit(text[q]) || text[q] == '_'))
+                while (q < text.Length && IsWordPart(text[q]))
                 {
                     q++;
                 }
@@ -226,16 +226,22 @@ public static class ActionParser
             return true;
         }
         int end = 0;
-        while (end < text.Length && (char.IsLetterOrDigit(text[end]) || text[end] == '_'))
+        while (end < text.Length && IsWordPart(text[end]))
         {
             end++;
         }
         return end > 0 && SqlDispatchWords.Contains(text[..end].ToString());
     }
 
+    private static bool IsWordStart(char c) =>
+        char.IsLetter(c) || c == '_' || (c > 0x7F && System.Globalization.CharUnicodeInfo.GetUnicodeCategory(c) == System.Globalization.UnicodeCategory.CurrencySymbol);
+
+    private static bool IsWordPart(char c) =>
+        char.IsLetterOrDigit(c) || c == '_' || (c > 0x7F && System.Globalization.CharUnicodeInfo.GetUnicodeCategory(c) == System.Globalization.UnicodeCategory.CurrencySymbol);
+
     private static bool StartsWithWord(ReadOnlySpan<char> text, string word) =>
         text.StartsWith(word, StringComparison.OrdinalIgnoreCase)
-        && (text.Length == word.Length || !(char.IsLetterOrDigit(text[word.Length]) || text[word.Length] == '_'));
+        && (text.Length == word.Length || !IsWordPart(text[word.Length]));
 
     /// <summary>
     /// Parse an executable SQL statement (<c>Database.Execute</c> / <c>QueryDef.Execute</c>). Returns null with ACE's
@@ -288,11 +294,11 @@ public static class ActionParser
         {
             Skip();
             int q = _p;
-            if (q >= s.Length || !(char.IsLetter(s[q]) || s[q] == '_'))
+            if (q >= s.Length || !IsWordStart(s[q]))
             {
                 return null;
             }
-            while (q < s.Length && (char.IsLetterOrDigit(s[q]) || s[q] == '_'))
+            while (q < s.Length && IsWordPart(s[q]))
             {
                 q++;
             }
@@ -899,10 +905,10 @@ public static class ActionParser
                     i = close < 0 ? s.Length : close + 1;
                     continue;
                 }
-                if (char.IsLetter(c) || c == '_')
+                if (IsWordStart(c))
                 {
                     int q = i;
-                    while (q < s.Length && (char.IsLetterOrDigit(s[q]) || s[q] == '_'))
+                    while (q < s.Length && IsWordPart(s[q]))
                     {
                         q++;
                     }

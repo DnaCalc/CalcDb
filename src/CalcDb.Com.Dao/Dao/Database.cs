@@ -1514,7 +1514,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         return false;
     }
 
-    private static bool TryExtractOdbcDsn(string connect, out string dsn)
+    internal static bool TryExtractOdbcDsn(string connect, out string dsn)
     {
         dsn = "";
         if (!connect.StartsWith("ODBC;", StringComparison.OrdinalIgnoreCase))

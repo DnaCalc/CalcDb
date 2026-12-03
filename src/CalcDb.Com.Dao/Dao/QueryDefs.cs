@@ -1363,12 +1363,7 @@ internal sealed unsafe class ParameterObject : DaoObject
                 return Fail(3271, DaoErrors.InvalidPropertyValue);
             }
             uint byteLen = DaoLongValueChunks.BstrByteLength(incoming.Pointer);
-            if (byteLen == 0)
-            {
-                // r-fix-wire-ado/param-select-text-fresh #8, create-param #1040: empty string assigned to a Text or LongText parameter stores VT_NULL.
-                incoming = new NativeVariant { Vt = (ushort)VarType.Null };
-            }
-            else if (_parameter.DaoType == 12 && IsUnusableTextBstr(incoming.Pointer, byteLen))
+            if (_parameter.DaoType == 12 && byteLen > 0 && IsUnusableTextBstr(incoming.Pointer, byteLen))
             {
                 // r-fix-wire-ado/param-select-text-fresh #279-315: LongText (DaoType 12) lone UTF-16 surrogates (0xD800/0xDC00)
                 // and odd-byte BSTR (0x41) keep/read Parameter.Value, then fail 3061 at QueryDef.OpenRecordset; Text (10) opens cleanly (#103-210).

@@ -117,7 +117,21 @@ public static unsafe class SqlParameters
             case 10 or 12:
                 if (vt == VarType.Bstr)
                 {
+                    if (Bstrs.Bytes(value.Pointer).IsEmpty)
+                    {
+                        // r-fix-wire-ado/param-select-text-fresh #8, r-sql-13b/params-null-and-unset #106,
+                        // r-expr-1/pat-06-null-and-operand-order #98/#102: empty BSTR on Text/Memo parameter stores VT_NULL.
+                        adapted = ScalarLiterals.Null;
+                        return null;
+                    }
                     adapted = SelectValues.Copy(value);
+                    return null;
+                }
+                if (vt == VarType.Empty)
+                {
+                    // r-q66-ready-gate/create-props-rich-and-parameter-values-accdb call 141, r-sql-13b/params-null-and-unset #90:
+                    // Text parameter assigned Empty clears to Null and opens.
+                    adapted = ScalarLiterals.Null;
                     return null;
                 }
                 return open;

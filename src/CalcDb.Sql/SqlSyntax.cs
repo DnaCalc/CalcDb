@@ -27,8 +27,8 @@ public enum JoinKind : byte
 /// <summary>A FROM source (II-11 §2 SourceSyntax): a named table or query, or a join of two sources.</summary>
 public abstract record SourceSyntax(int Offset);
 
-/// <summary>A table or saved query by name, with its alias when it has one.</summary>
-public sealed record NamedSource(string Name, string? Alias, int Offset) : SourceSyntax(Offset)
+/// <summary>A table or saved query by name, with its alias and optional external connect string when it has them.</summary>
+public sealed record NamedSource(string Name, string? Alias, int Offset, string? ExternalConnect = null) : SourceSyntax(Offset)
 {
     /// <summary>The name the statement's scope knows it by.</summary>
     public string ScopeName => Alias ?? Name;
@@ -555,16 +555,22 @@ public static class SqlParser
             return _p >= s.Length;
         }
 
+        private static bool IsWordStart(char c) =>
+            char.IsLetter(c) || c == '_' || (c > 0x7F && System.Globalization.CharUnicodeInfo.GetUnicodeCategory(c) == System.Globalization.UnicodeCategory.CurrencySymbol);
+
+        private static bool IsWordPart(char c) =>
+            char.IsLetterOrDigit(c) || c == '_' || (c > 0x7F && System.Globalization.CharUnicodeInfo.GetUnicodeCategory(c) == System.Globalization.UnicodeCategory.CurrencySymbol);
+
         /// <summary>The word at the position (letters, digits, _), without consuming it.</summary>
         private string? PeekWord()
         {
             Skip();
             int q = _p;
-            if (q >= s.Length || !(char.IsLetter(s[q]) || s[q] == '_'))
+            if (q >= s.Length || !IsWordStart(s[q]))
             {
                 return null;
             }
-            while (q < s.Length && (char.IsLetterOrDigit(s[q]) || s[q] == '_'))
+            while (q < s.Length && IsWordPart(s[q]))
             {
                 q++;
             }
@@ -706,10 +712,10 @@ public static class SqlParser
                     {
                         break;
                     }
-                    if (char.IsLetter(c) && (p == start || (!char.IsLetterOrDigit(s[p - 1]) && s[p - 1] is not ('_' or '.' or '!'))))
+                    if (char.IsLetter(c) && (p == start || (!IsWordPart(s[p - 1]) && s[p - 1] is not ('.' or '!'))))
                     {
                         int wEnd = p;
-                        while (wEnd < s.Length && (char.IsLetterOrDigit(s[wEnd]) || s[wEnd] == '_'))
+                        while (wEnd < s.Length && IsWordPart(s[wEnd]))
                         {
                             wEnd++;
                         }
@@ -1113,10 +1119,10 @@ public static class SqlParser
                     {
                         break;
                     }
-                    if (char.IsLetter(c) && (p == start || (!char.IsLetterOrDigit(s[p - 1]) && s[p - 1] is not ('_' or '.' or '!'))))
+                    if (char.IsLetter(c) && (p == start || (!IsWordPart(s[p - 1]) && s[p - 1] is not ('.' or '!'))))
                     {
                         int wEnd = p;
-                        while (wEnd < s.Length && (char.IsLetterOrDigit(s[wEnd]) || s[wEnd] == '_'))
+                        while (wEnd < s.Length && IsWordPart(s[wEnd]))
                         {
                             wEnd++;
                         }
@@ -2061,6 +2067,20 @@ public static class SqlParser
             if (name is null)
             {
                 return SqlFailure.Ace(SqlPhase.Parse, 3131, FromSyntaxError);
+            }
+            if (name.StartsWith("ODBC;", StringComparison.OrdinalIgnoreCase) && TakeSymbol('.'))
+            {
+                string? externalTable = Name();
+                if (externalTable is null)
+                {
+                    return SqlFailure.Ace(SqlPhase.Parse, 3131, FromSyntaxError);
+                }
+                if (SourceAlias(out string? extAlias) is { } extAliasFailure)
+                {
+                    return extAliasFailure;
+                }
+                source = new NamedSource(externalTable, extAlias, offset, ExternalConnect: name);
+                return null;
             }
             if (IsWord("IN"))
             {

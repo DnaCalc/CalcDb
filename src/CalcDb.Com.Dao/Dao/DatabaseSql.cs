@@ -728,7 +728,18 @@ internal static unsafe class SelectRoute
 
     private static CallResult Published(DatabaseObject database, SqlFailure failure) => failure.IsNotModelled
         ? CallResult.Fail(Failure.NotModelled(failure.NotModelled!, failure.Message))
-        : database.Fail(failure.Number, failure.Message);
+        : failure.Number == 3146
+            ? CallResult.Fail(Failure.Dao(3146, database.Source, failure.Message) with
+            {
+                Preceding = new Failure(
+                    FailureKind.Dao,
+                    0,
+                    "ODBC.Database",
+                    "[Microsoft][ODBC Driver Manager] Data source name not found and no default driver specified",
+                    "",
+                    0),
+            })
+            : database.Fail(failure.Number, failure.Message);
 
     /// <summary>
     /// Thin <see cref="ISqlDatabase"/> adapter for <see cref="SelectCursor.Open"/> that opens ISAM row and index
