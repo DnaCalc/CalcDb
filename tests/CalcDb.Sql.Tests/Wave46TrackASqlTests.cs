@@ -16,7 +16,7 @@ namespace CalcDb.Sql.Tests;
 /// <item><c>evidence/r-q64-ready-gate/ddl-fieldnamepair-and-indexshape-remaining-accdb-mdb</c> (<c>7569501987.a1</c>):
 /// SQL DDL binder admission for 3-column non-unique <c>Long</c> indexes (<c>IX_ABC</c>, <c>IX_MixDesc</c>), nullable
 /// <c>ALTER TABLE ADD COLUMN DOUBLE</c>, and end-to-end DDL index/constraint shapes (<c>UX_AB_IGN</c>, <c>IX_C_DIS</c>,
-/// <c>UQ_BC</c>, <c>UQ_PA_K</c>, <c>FK_CH</c>, <c>IX_CHD</c>); execution stops cleanly at <c>SchemaWriter</c> (Track B Phase 2).</item>
+/// <c>UQ_BC</c>, <c>UQ_PA_K</c>, <c>FK_CH</c>, <c>IX_CHD</c>); execution completes end-to-end through <c>SchemaWriter</c> on ACCDB and Jet 4 MDB (ACCDB <c>ADD COLUMN DOUBLE</c> / <c>IX_CHD</c>; MDB <c>ADD COLUMN</c> remains <c>NotModelled.SchemaWriter</c>).</item>
 /// </list>
 /// </summary>
 public sealed class Wave46TrackASqlTests
@@ -106,23 +106,21 @@ public sealed class Wave46TrackASqlTests
     }
 
     [Fact]
-    public void R_q64_ddl_binder_admits_3col_long_and_add_double_while_schemawriter_remains_explicit()
+    public void R_q64_ddl_binder_and_schemawriter_admit_3col_long_and_add_double_accdb_mdb()
     {
         foreach (string fixtureSha in new[] { EmptyAccdbSha, EmptyMdbSha })
         {
             using var db = new WritableSqlFixture(ArtifactStore.ForRepository(SqlFixture.Root()).ReadAll(fixtureSha));
             Assert.True(ActionExecutor.Execute("CREATE TABLE Ix (ID LONG CONSTRAINT PK_Ix PRIMARY KEY, A LONG, B LONG, C LONG)", db).Succeeded);
 
-            // 7569501987.a1 calls 111, 112, 130: 3-col non-unique Long CREATE INDEX binds in DdlBinder;
-            // Track B Phase 2 owns SchemaWriter support so Execute surfaces NotModelled.SchemaWriter cleanly.
+            // 7569501987.a1 calls 111, 112, 130: 3-col non-unique Long CREATE INDEX binds in DdlBinder and succeeds in SchemaWriter.
             foreach (string sql in new[] { "CREATE INDEX IX_ABC ON Ix (A, B DESC, C)", "CREATE INDEX IX_MixDesc ON Ix (A DESC, B, C DESC)" })
             {
                 BoundDdl? bound = DdlBinder.Prepare(sql, db, out SqlFailure? bindFail);
                 Assert.True(bindFail is null, bindFail?.ToString());
                 Assert.NotNull(bound);
                 ActionOutcome outcome = ActionExecutor.Execute(sql, db);
-                Assert.False(outcome.Succeeded);
-                Assert.Equal("NotModelled.SchemaWriter", outcome.Failure?.NotModelled);
+                Assert.True(outcome.Succeeded, outcome.Failure?.ToString());
             }
 
             // 7569501987.a1 calls 113-116, 131-133: 2-col DESC/ASC UNIQUE IGNORE NULL, 1-col DESC DISALLOW NULL, and ALTER TABLE UNIQUE execute cleanly.
@@ -130,23 +128,30 @@ public sealed class Wave46TrackASqlTests
             Assert.True(ActionExecutor.Execute("CREATE INDEX IX_C_DIS ON Ix (C DESC) WITH DISALLOW NULL", db).Succeeded);
             Assert.True(ActionExecutor.Execute("ALTER TABLE Ix ADD CONSTRAINT UQ_BC UNIQUE (B, C)", db).Succeeded);
 
-            // 7569501987.a1 calls 117-120, 134-137: ALTER TABLE PA UNIQUE, ALTER TABLE CH FK, ALTER TABLE ADD COLUMN DOUBLE (binder-admitted, SchemaWriter pending).
+            // 7569501987.a1 calls 117-121, 134-137: ALTER TABLE PA UNIQUE, ALTER TABLE CH FK;
+            // ADD COLUMN D DOUBLE and IX_CHD ON CH (PID DESC, D ASC) are recorded on ACCDB (calls 120-121), explicit NotModelled.SchemaWriter on MDB.
             Assert.True(ActionExecutor.Execute("CREATE TABLE PA (ID LONG CONSTRAINT PK_PA PRIMARY KEY, K TEXT(10))", db).Succeeded);
             Assert.True(ActionExecutor.Execute("ALTER TABLE PA ADD CONSTRAINT UQ_PA_K UNIQUE (K)", db).Succeeded);
             Assert.True(ActionExecutor.Execute("CREATE TABLE CH (CID LONG CONSTRAINT PK_CH PRIMARY KEY, PID LONG)", db).Succeeded);
             Assert.True(ActionExecutor.Execute("ALTER TABLE CH ADD CONSTRAINT FK_CH FOREIGN KEY (PID) REFERENCES PA (ID)", db).Succeeded);
 
-            BoundDdl? addDbl = DdlBinder.Prepare("ALTER TABLE CH ADD COLUMN D DOUBLE", db, out SqlFailure? addDblFail);
-            Assert.True(addDblFail is null, addDblFail?.ToString());
-            Assert.NotNull(addDbl);
             ActionOutcome addDblExec = ActionExecutor.Execute("ALTER TABLE CH ADD COLUMN D DOUBLE", db);
-            Assert.False(addDblExec.Succeeded);
-            Assert.Equal("NotModelled.SchemaWriter", addDblExec.Failure?.NotModelled);
+            if (fixtureSha == EmptyAccdbSha)
+            {
+                Assert.True(addDblExec.Succeeded, addDblExec.Failure?.ToString());
+                ActionOutcome ixChdExec = ActionExecutor.Execute("CREATE INDEX IX_CHD ON CH (PID DESC, D ASC)", db);
+                Assert.True(ixChdExec.Succeeded, ixChdExec.Failure?.ToString());
+            }
+            else
+            {
+                Assert.False(addDblExec.Succeeded);
+                Assert.Equal("NotModelled.SchemaWriter", addDblExec.Failure?.NotModelled);
+            }
 
             // Unrecorded ADD COLUMN DOUBLE combinations (NOT NULL, DEFAULT, ADO) stay refused in DdlBinder.
-            Assert.Null(DdlBinder.Prepare("ALTER TABLE CH ADD COLUMN D DOUBLE NOT NULL", db, out SqlFailure? nnDblFail));
+            Assert.Null(DdlBinder.Prepare("ALTER TABLE CH ADD COLUMN D2 DOUBLE NOT NULL", db, out SqlFailure? nnDblFail));
             Assert.Equal("NotModelled.DdlAlterTable", nnDblFail?.NotModelled);
-            Assert.Null(DdlBinder.Prepare("ALTER TABLE CH ADD COLUMN D DOUBLE", db, out SqlFailure? adoDblFail, SchemaRoute.Ado));
+            Assert.Null(DdlBinder.Prepare("ALTER TABLE CH ADD COLUMN D2 DOUBLE", db, out SqlFailure? adoDblFail, SchemaRoute.Ado));
             Assert.Equal("NotModelled.DdlAlterTable", adoDblFail?.NotModelled);
         }
     }

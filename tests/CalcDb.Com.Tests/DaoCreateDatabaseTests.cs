@@ -436,8 +436,13 @@ public sealed unsafe class DaoCreateDatabaseTests : IDisposable
         Refused(Method(eng, "CreateDatabase", TempPath("m3a.accdb"), DbLangGeneral, (short)256), "NotModelled.CreateDatabaseArgumentType");
         // Partial General 0x0409 spelling with Option=256 (Ace2010) stays unrecorded; non-General locales stay 12.0 (Ace2007).
         Refused(Method(eng, "CreateDatabase", TempPath("m3b.accdb"), ";LANGID=0x0409", 256), "NotModelled.CreateLocale");
-        Refused(Method(eng, "CreateDatabase", TempPath("m4.accdb"), DbLangGeneral + ";pwd=secret", DbVersion120), "NotModelled.DatabasePassword");
-        Refused(Method(eng, "CreateDatabase", TempPath("m4b.mdb"), DbLangGeneral + ";pwd=secret", 64), "NotModelled.DatabasePassword");
+        // ;pwd= on CreateDatabase (ACCDB & Jet 4 MDB) and Option=66 (dbVersion40 | dbEncrypt) succeed (r-q64 database-newpassword-and-encryption-accdb-mdb a68320f3ea.a1).
+        string m4Accdb = TempPath("m4.accdb");
+        DatabaseObject dbM4Accdb = Recover<DatabaseObject>(Ok(Method(eng, "CreateDatabase", m4Accdb, DbLangGeneral + ";pwd=secret", DbVersion120)));
+        Ok(Method(dbM4Accdb, "Close"));
+        string m4bMdb = TempPath("m4b.mdb");
+        DatabaseObject dbM4bMdb = Recover<DatabaseObject>(Ok(Method(eng, "CreateDatabase", m4bMdb, DbLangGeneral + ";pwd=secret", 64)));
+        Ok(Method(dbM4bMdb, "Close"));
         // Unrecorded locale (Italian 0x0410) and Jet 4 MDB 0x0411 stay refused by name; remaining Baltic/Nordic/EU/UK
         // locales, LANGID-only ACCDB spellings, 0x0809/0x0427 MDB, 0xFFFF, and Option=256 resolution are recorded in r-q62.
         Refused(Method(eng, "CreateDatabase", TempPath("m5.accdb"), ";LANGID=0x0410;CP=1252;COUNTRY=0", DbVersion120), "NotModelled.CreateLocale");
@@ -445,7 +450,9 @@ public sealed unsafe class DaoCreateDatabaseTests : IDisposable
         // Partial dbLangGeneral spellings are recorded for ACCDB only, not Jet 4 MDB (r-q38-mdb-new-image).
         Refused(Method(eng, "CreateDatabase", TempPath("m5c.mdb"), ";LANGID=0x0409;CP=1252", 64), "NotModelled.CreateLocale");
         Refused(Method(eng, "CreateDatabase", TempPath("m5d.mdb"), ";LANGID=0x0409;COUNTRY=0", 64), "NotModelled.CreateLocale");
-        Refused(Method(eng, "CreateDatabase", TempPath("m6b.mdb"), DbLangGeneral, 66), "NotModelled.CreateOption"); // dbVersion40 | dbEncrypt
+        string m6bMdb = TempPath("m6b.mdb");
+        DatabaseObject dbM6bMdb = Recover<DatabaseObject>(Ok(Method(eng, "CreateDatabase", m6bMdb, DbLangGeneral, 66))); // dbVersion40 | dbEncrypt
+        Ok(Method(dbM6bMdb, "Close"));
         // Non-VT_I4 spellings of option 64 are not recorded for Jet 4 MDB.
         Refused(Method(eng, "CreateDatabase", TempPath("m7a.mdb"), DbLangGeneral, (short)64), "NotModelled.CreateDatabaseArgumentType");
         Refused(Method(eng, "CreateDatabase", TempPath("m7b.mdb"), DbLangGeneral, 64.0), "NotModelled.CreateDatabaseArgumentType");

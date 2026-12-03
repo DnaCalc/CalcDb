@@ -208,6 +208,7 @@ public sealed class DatabaseProtectionTests
     [InlineData(1063, "z", "\u017E", FieldNameClash.None)]
     [InlineData(1063, "y", "Y", FieldNameClash.Duplicate)]
     [InlineData(1063, "a", "\u00E1", FieldNameClash.Undecided)]
+    [InlineData(1063, "a", "\u012F", FieldNameClash.Undecided)]
     // 0x0405 Czech (calls 48-62)
     [InlineData(1029, "ch", "CH", FieldNameClash.Duplicate)]
     [InlineData(1029, "ss", "\u00DF", FieldNameClash.Duplicate)]

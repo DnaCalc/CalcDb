@@ -260,6 +260,69 @@ public static class FieldNameComparison
         (string.Equals(a, first, StringComparison.OrdinalIgnoreCase) && string.Equals(b, second, StringComparison.OrdinalIgnoreCase))
         || (string.Equals(a, second, StringComparison.OrdinalIgnoreCase) && string.Equals(b, first, StringComparison.OrdinalIgnoreCase));
 
+    private static bool HasRecordedLocaleSkeletonMismatch(string formCA, string formCB, TextSortOrder so)
+    {
+        if (!ContainsOnlyRecordedLocaleChars(formCA, so.Identifier)
+            || !ContainsOnlyRecordedLocaleChars(formCB, so.Identifier))
+        {
+            return false;
+        }
+        return !string.Equals(BaseSkeleton(formCA), BaseSkeleton(formCB), StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool ContainsOnlyRecordedLocaleChars(string formC, ushort identifier)
+    {
+        foreach (char ch in formC)
+        {
+            if (char.IsAscii(ch))
+            {
+                continue;
+            }
+            bool ok = identifier switch
+            {
+                2057 => ch is '\u00e6' or '\u00c6' or '\u00df' or '\u00e9' or '\u00c9',
+                1063 => ch is '\u0105' or '\u0104' or '\u010d' or '\u010c' or '\u0119' or '\u0118' or '\u0117' or '\u0116' or '\u0161' or '\u0160' or '\u0173' or '\u0172' or '\u016b' or '\u016a' or '\u017e' or '\u017d',
+                1029 => ch is '\u00df' or '\u010d' or '\u010c' or '\u0159' or '\u0158' or '\u0161' or '\u0160' or '\u017e' or '\u017d' or '\u016f' or '\u016e' or '\u011b' or '\u011a' or '\u010f' or '\u010e' or '\u0165' or '\u0164' or '\u0148' or '\u0147',
+                1031 => ch is '\u00e4' or '\u00c4' or '\u00f6' or '\u00d6' or '\u00fc' or '\u00dc' or '\u00df' or '\u00e6' or '\u00c6',
+                1053 => ch is '\u00e6' or '\u00c6' or '\u00e5' or '\u00c5' or '\u00e4' or '\u00c4' or '\u00f6' or '\u00d6' or '\u00fc' or '\u00dc',
+                1034 => ch is '\u00f1' or '\u00d1',
+                _ => false,
+            };
+            if (!ok)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static string BaseSkeleton(string formC)
+    {
+        string decomposed = formC.Normalize(NormalizationForm.FormD);
+        var sb = new StringBuilder(decomposed.Length);
+        foreach (char ch in decomposed)
+        {
+            if (CharUnicodeInfo.GetUnicodeCategory(ch) == UnicodeCategory.NonSpacingMark)
+            {
+                continue;
+            }
+            switch (ch)
+            {
+                case '\u00e6':
+                case '\u00c6':
+                    sb.Append("ae");
+                    break;
+                case '\u00df':
+                    sb.Append("ss");
+                    break;
+                default:
+                    sb.Append(ch);
+                    break;
+            }
+        }
+        return sb.ToString();
+    }
+
     private static FieldNameClash ExactOrUndecided(IEnumerable<string> list, string candidate, TextSortOrder? so, out string? why)
     {
         why = null;
@@ -439,6 +502,10 @@ public static class FieldNameComparison
                 {
                     continue;
                 }
+                if (HasRecordedLocaleSkeletonMismatch(eFormC, nameFormC, so))
+                {
+                    continue;
+                }
                 if (possible is null)
                 {
                     possible = e;
@@ -482,6 +549,10 @@ public static class FieldNameComparison
                     {
                         return FieldNameClash.Duplicate;
                     }
+                    continue;
+                }
+                if (HasRecordedLocaleSkeletonMismatch(e.Normalize(NormalizationForm.FormC), name.Normalize(NormalizationForm.FormC), so))
+                {
                     continue;
                 }
                 if (possible is null)

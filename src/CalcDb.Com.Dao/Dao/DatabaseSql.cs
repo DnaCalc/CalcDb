@@ -73,7 +73,7 @@ internal sealed class DatabaseSql(DatabaseObject database) : ComSqlDatabase(new 
 
         public FormatDescriptor Format => database.Format;
 
-        public TextSortOrder SortOrder => database.Header.SortOrder;
+        public TextSortOrder? SortOrder => database.Header.SortOrder;
 
         public PageCache Cache => database.Cache;
 

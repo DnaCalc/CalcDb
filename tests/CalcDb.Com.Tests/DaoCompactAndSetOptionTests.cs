@@ -616,7 +616,7 @@ public sealed unsafe class DaoCompactAndSetOptionTests : IDisposable
         Fails(Method(eng, "CompactDatabase", notAccess, dstNotAccess), 3343, "DAO.DbEngine", $"Unrecognized database format '{notAccess}'.", errorInfo: false);
         Assert.False(File.Exists(dstNotAccess));
 
-        // 3031: password-protected database without SrcLocale password; with ';pwd=' returns NotModelled.CompactPassword (never false 3031).
+        // 3031: password-protected database without SrcLocale password or with wrong ';pwd=' (a68320f3ea.a1); matching ';pwd=S' succeeds.
         string pwdMdb = TempPath("pwd.mdb");
         byte[] mdbBytes = File.ReadAllBytes(srcMdb);
         byte[] decoded = HeaderMask.Decode(mdbBytes.AsSpan(0, 4096), FormatDescriptor.Jet4Family);
@@ -626,8 +626,11 @@ public sealed unsafe class DaoCompactAndSetOptionTests : IDisposable
         string dstPwd = TempPath("out-3031.mdb");
         Fails(Method(eng, "CompactDatabase", pwdMdb, dstPwd), 3031, "DAO.DbEngine", "Not a valid password.", errorInfo: false);
         Assert.False(File.Exists(dstPwd));
-        Refused(Method(eng, "CompactDatabase", pwdMdb, dstPwd, "", 0, ";pwd=secret"), "NotModelled.CompactPassword");
+        Fails(Method(eng, "CompactDatabase", pwdMdb, dstPwd, "", 0, ";pwd=secret"), 3031, "DAO.DbEngine", "Not a valid password.", errorInfo: false);
         Assert.False(File.Exists(dstPwd));
+        string dstPwdOk = TempPath("out-pwd-ok.mdb");
+        Ok(Method(eng, "CompactDatabase", pwdMdb, dstPwdOk, "", 0, ";pwd=S"));
+        Assert.True(File.Exists(dstPwdOk));
 
         // Unrecorded partial DstLocale and missing-LANGID DstLocale stay refused by name (384812b39c.a1 covers ;LANGID=0x0407).
         Refused(Method(eng, "CompactDatabase", srcAccdb, TempPath("out-badcp.accdb"), ";CP=932"), "NotModelled.CompactLocale");

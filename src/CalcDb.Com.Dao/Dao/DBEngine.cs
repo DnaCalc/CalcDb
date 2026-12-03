@@ -519,7 +519,7 @@ internal sealed unsafe class DBEngineObject : DaoObject
         }
 
         // 4. Parse DstLocale (optional arg 2).
-        if (ParseCompactDstLocale(args.Length > 2 ? args[2] : 0, out TextSortOrder? dstSortOrder, out ushort? dstCodePage) is { } dstLocaleFail)
+        if (ParseCompactDstLocale(args.Length > 2 ? args[2] : 0, out TextSortOrder? dstSortOrder, out ushort? dstCodePage, out string? dstPassword, out bool clearPassword) is { } dstLocaleFail)
         {
             return dstLocaleFail;
         }
@@ -531,7 +531,7 @@ internal sealed unsafe class DBEngineObject : DaoObject
         }
 
         // 6. Parse SrcLocale (optional arg 4).
-        if (ParseCompactSrcLocale(args.Length > 4 ? args[4] : 0, out bool hasSrcPassword) is { } srcLocaleFail)
+        if (ParseCompactSrcLocale(args.Length > 4 ? args[4] : 0, out string? srcPassword) is { } srcLocaleFail)
         {
             return srcLocaleFail;
         }
@@ -606,9 +606,16 @@ internal sealed unsafe class DBEngineObject : DaoObject
         {
             return Fail(3001, DaoErrors.InvalidArgument);
         }
+        bool encryptJet4 = false;
+        bool decryptJet4 = false;
         if (srcIsMdb && (optionFlags & 6) != 0)
         {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.CompactEncryptDecrypt", $"CompactDatabase Jet 4 MDB with encrypt/decrypt option {optionFlags} is not recorded"));
+            encryptJet4 = (optionFlags & 2) != 0;
+            decryptJet4 = (optionFlags & 4) != 0;
+            if (encryptJet4 && decryptJet4)
+            {
+                return CallResult.Fail(Failure.NotModelled("NotModelled.CompactEncryptDecrypt", $"CompactDatabase Jet 4 MDB with combined encrypt+decrypt option {optionFlags} is not recorded"));
+            }
         }
         if ((optionFlags & 256) != 0)
         {
@@ -617,8 +624,8 @@ internal sealed unsafe class DBEngineObject : DaoObject
                 : CallResult.Fail(Failure.NotModelled("NotModelled.CompactAce2010", "CompactDatabase option 256 (ACE 2010) is not implemented"));
         }
 
-        // Strip ignored undefined bit 1024 (observed in negative-open-and-compact step 84).
-        int versionBits = optionFlags & ~1024;
+        // Strip ignored undefined bit 1024 (observed in negative-open-and-compact step 84) and Jet 4 encrypt/decrypt bits (2, 4).
+        int versionBits = optionFlags & ~(srcIsMdb ? (1024 | 6) : 1024);
         FileFormat targetFormat;
         switch (versionBits)
         {
@@ -634,14 +641,25 @@ internal sealed unsafe class DBEngineObject : DaoObject
             default:
                 return CallResult.Fail(Failure.NotModelled(
                     "NotModelled.CompactOption",
-                    $"CompactDatabase option {optionFlags}: only 0/omitted, 64 (Jet 4 MDB), 128 (ACCDB 2007), and ignored 1024 are implemented"));
+                    $"CompactDatabase option {optionFlags}: only 0/omitted, 64 (Jet 4 MDB), 66/68 (Jet 4 encrypt/decrypt), 128 (ACCDB 2007), and ignored 1024 are implemented"));
+        }
+        if ((encryptJet4 || decryptJet4) && targetFormat != FileFormat.Jet4)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.CompactEncryptDecrypt", $"CompactDatabase Jet 4 MDB to {targetFormat} with encrypt/decrypt option {optionFlags} is not recorded"));
         }
 
-        // Ace2010 sources are admitted only to reach DatabaseCompactor's 3818 complex/calculated downgrade check
-        // when target is Jet 4 MDB (option 64; evidence/r-cplx-rebuild/compact-complex-fixtures step 619 cx-calc).
-        if (srcProfile.Format == FileFormat.Ace2010 && targetFormat != FileFormat.Jet4)
+        // Ace2010 sources are admitted for 3818 complex/calculated downgrade check to Jet 4 MDB (option 64; r-cplx-rebuild/compact-complex-fixtures),
+        // or when Agile-flagged (header byte 0x15 == 0x01 from ACCDB password encryption; a68320f3ea.a1 calls 95, 100 with Options=128).
+        bool srcIsAgileFlagged = srcProfile.Format == FileFormat.Ace2010 && srcBytes[FormatDescriptor.Jet4Family.Header.Version.Offset + 1] == 0x01;
+        if (srcProfile.Format == FileFormat.Ace2010 && targetFormat != FileFormat.Jet4 && !srcIsAgileFlagged)
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.CompactSourceFormat", $"CompactDatabase source format {srcProfile.Format} is not recorded"));
+        }
+        if (versionBits == 0 && srcProfile.Format == FileFormat.Ace2010)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.CompactOption",
+                "CompactDatabase on a 03 01 (Ace2010) ACCDB with omitted/0 Options is not recorded (a68320f3ea.a1 probes Options=128)"));
         }
 
         // 10. Run DatabaseCompactor in memory (zero bytes written to disk until validated & complete).
@@ -650,7 +668,12 @@ internal sealed unsafe class DBEngineObject : DaoObject
             TargetSortOrder: dstSortOrder,
             TargetCodePage: dstCodePage,
             CreationDateBits: 0,
-            WorkingDirectory: Environment.CurrentDirectory);
+            WorkingDirectory: Environment.CurrentDirectory,
+            SourcePassword: srcPassword,
+            TargetPassword: dstPassword,
+            ClearPassword: clearPassword,
+            EncryptJet4: encryptJet4,
+            DecryptJet4: decryptJet4);
 
         CompactResult compacted = DatabaseCompactor.Compact(srcBytes, compactRequest);
         if (!compacted.Succeeded)
@@ -659,10 +682,6 @@ internal sealed unsafe class DBEngineObject : DaoObject
             {
                 CompactFailureKind.UnrecognizedFormat or CompactFailureKind.Malformed =>
                     Fail(3343, $"Unrecognized database format '{srcName}'."),
-                CompactFailureKind.NotPlaintext when hasSrcPassword =>
-                    CallResult.Fail(Failure.NotModelled(
-                        "NotModelled.CompactPassword",
-                        "CompactDatabase on a password-protected or encrypted database with ';pwd=' in SrcLocale is not implemented (W-L1)")),
                 CompactFailureKind.NotPlaintext =>
                     Fail(3031, InvalidPasswordError),
                 CompactFailureKind.ComplexToJet4 =>
@@ -703,10 +722,17 @@ internal sealed unsafe class DBEngineObject : DaoObject
         return CallResult.Nothing;
     }
 
-    private CallResult? ParseCompactDstLocale(nint arg, out TextSortOrder? sortOrder, out ushort? dstCodePage)
+    private CallResult? ParseCompactDstLocale(
+        nint arg,
+        out TextSortOrder? sortOrder,
+        out ushort? dstCodePage,
+        out string? dstPassword,
+        out bool clearPassword)
     {
         sortOrder = null;
         dstCodePage = null;
+        dstPassword = null;
+        clearPassword = false;
         if (arg == 0)
         {
             return null;
@@ -746,10 +772,21 @@ internal sealed unsafe class DBEngineObject : DaoObject
                 return CallResult.Fail(Failure.NotModelled("NotModelled.CompactLocale", $"CompactDatabase DstLocale unrecognized token '{token}'"));
             }
             string key = token[..eq].Trim();
-            string value = token[(eq + 1)..].Trim();
+            string rawValue = token[(eq + 1)..];
+            string value = rawValue.Trim();
             if (key.Equals("PWD", StringComparison.OrdinalIgnoreCase))
             {
-                return CallResult.Fail(Failure.NotModelled("NotModelled.CompactPassword", "CompactDatabase DstLocale with a database password (;pwd=) is not recorded"));
+                if (rawValue.Length == 0)
+                {
+                    clearPassword = true;
+                    dstPassword = null;
+                }
+                else
+                {
+                    clearPassword = false;
+                    dstPassword = rawValue;
+                }
+                continue;
             }
             if (key.Equals("LANGID", StringComparison.OrdinalIgnoreCase))
             {
@@ -787,6 +824,10 @@ internal sealed unsafe class DBEngineObject : DaoObject
         }
         if (langId is null)
         {
+            if (codePage is null && country is null && (dstPassword is not null || clearPassword))
+            {
+                return null;
+            }
             return CallResult.Fail(Failure.NotModelled("NotModelled.CompactLocale", $"CompactDatabase DstLocale '{locale}' without LANGID is not recorded"));
         }
         if (country is not (null or 0))
@@ -836,9 +877,9 @@ internal sealed unsafe class DBEngineObject : DaoObject
         return null;
     }
 
-    private CallResult? ParseCompactSrcLocale(nint arg, out bool hasPassword)
+    private CallResult? ParseCompactSrcLocale(nint arg, out string? srcPassword)
     {
-        hasPassword = false;
+        srcPassword = null;
         if (arg == 0)
         {
             return null;
@@ -869,13 +910,9 @@ internal sealed unsafe class DBEngineObject : DaoObject
                 return CallResult.Fail(Failure.NotModelled("NotModelled.CompactSrcLocale", $"CompactDatabase SrcLocale unrecognized token '{token}'"));
             }
             string key = token[..eq].Trim();
-            string value = token[(eq + 1)..].Trim();
             if (key.Equals("PWD", StringComparison.OrdinalIgnoreCase))
             {
-                if (value.Length > 0)
-                {
-                    hasPassword = true;
-                }
+                srcPassword = token[(eq + 1)..];
             }
             else
             {
@@ -1508,10 +1545,6 @@ internal sealed unsafe class WorkspaceObject : DaoObject
         {
             return CallResult.Fail(Failure.NotImplemented("OpenDatabase with a null name"));
         }
-        if (args.Length > 3 && Args.Text(args[3]) is { Length: > 0 })
-        {
-            return CallResult.Fail(Failure.NotImplemented("OpenDatabase with a Connect string"));
-        }
         bool optionsGiven = args.Length > 1 && args[1] != 0;
         bool exclusive = false;
         bool effectiveReadOnly = false;
@@ -1548,7 +1581,20 @@ internal sealed unsafe class WorkspaceObject : DaoObject
                 return CallResult.Fail(Failure.NotImplemented($"OpenDatabase with Options omitted and ReadOnly of type {Args.TypeOf(args[2])}"));
             }
         }
-        CallResult result = DatabaseObject.Open(this, name, exclusive, effectiveReadOnly, out DatabaseObject? database);
+        string? password = null;
+        if (args.Length > 3 && args[3] != 0)
+        {
+            var connectCell = Args.Cell(args[3]);
+            if (!TypedCall.IsMissing(connectCell) && (VarType)connectCell->Vt != VarType.Empty)
+            {
+                string? connect = ReadBstrOrEmpty(args[3]);
+                if (!TryParseOpenConnectPassword(connect, out password))
+                {
+                    return CallResult.Fail(Failure.NotImplemented("OpenDatabase with a Connect string"));
+                }
+            }
+        }
+        CallResult result = DatabaseObject.Open(this, name, exclusive, effectiveReadOnly, password, out DatabaseObject? database);
         if (database is not null)
         {
             _databases.Add(database);
@@ -1556,6 +1602,38 @@ internal sealed unsafe class WorkspaceObject : DaoObject
             database.Release(); // the result holds it; the Workspace keeps it in its list until Close
         }
         return result;
+    }
+
+    private static bool TryParseOpenConnectPassword(string? connect, out string? password)
+    {
+        password = null;
+        if (connect is null)
+        {
+            return false;
+        }
+        if (connect.Length == 0)
+        {
+            return true;
+        }
+        if (connect[0] != ';')
+        {
+            return false;
+        }
+        foreach (string token in connect.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            int eq = token.IndexOf('=');
+            if (eq <= 0)
+            {
+                return false;
+            }
+            string key = token[..eq].Trim();
+            if (!key.Equals("PWD", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+            password = token[(eq + 1)..];
+        }
+        return true;
     }
 
     /// <summary>
@@ -1588,12 +1666,12 @@ internal sealed unsafe class WorkspaceObject : DaoObject
             return CallResult.Fail(Failure.NotImplemented("CreateDatabase with a non-text Locale argument"));
         }
 
-        if (ValidateCreateLocale(locale, out TextSortOrder sortOrder, out int? parsedCodePage, out bool hasCountry) is { } localeFailure)
+        if (ValidateCreateLocale(locale, out TextSortOrder sortOrder, out int? parsedCodePage, out bool hasCountry, out string? password) is { } localeFailure)
         {
             return localeFailure;
         }
 
-        if (ValidateCreateOption(args.Length > 2 ? args[2] : 0, out FileFormat format) is { } optionFailure)
+        if (ValidateCreateOption(args.Length > 2 ? args[2] : 0, out FileFormat format, out bool encryptJet4) is { } optionFailure)
         {
             return optionFailure;
         }
@@ -1639,6 +1717,10 @@ internal sealed unsafe class WorkspaceObject : DaoObject
             FileFormat.Ace2010 => NewDatabaseRequest.Accdb2010(),
             _ => NewDatabaseRequest.Accdb(sortOrder),
         };
+        if (password is not null || encryptJet4)
+        {
+            request = request with { Password = password, EncryptJet4 = encryptJet4 };
+        }
         CallResult result = DatabaseObject.Create(this, name, request, out DatabaseObject? database);
         if (database is not null)
         {
@@ -1658,11 +1740,12 @@ internal sealed unsafe class WorkspaceObject : DaoObject
         return arg != 0 && Args.TypeOf(arg) == VarType.Bstr ? "" : null;
     }
 
-    private CallResult? ValidateCreateLocale(string locale, out TextSortOrder sortOrder, out int? codePage, out bool hasCountry)
+    private CallResult? ValidateCreateLocale(string locale, out TextSortOrder sortOrder, out int? codePage, out bool hasCountry, out string? password)
     {
         sortOrder = NewDatabaseRequest.GeneralLegacySort;
         codePage = null;
         hasCountry = false;
+        password = null;
 
         // r-sort-3/create-locale-spellings: "" -> 3001, missing leading ';' -> 3170.
         // r-q62-ready-gate/create-locale-remaining-and-lu-accdb (3cdb3850c2.a1): bare ';' -> 3424,
@@ -1705,7 +1788,13 @@ internal sealed unsafe class WorkspaceObject : DaoObject
             string value = token[(eq + 1)..].Trim();
             if (key.Equals("PWD", StringComparison.OrdinalIgnoreCase))
             {
-                return CallResult.Fail(Failure.NotModelled("NotModelled.DatabasePassword", "CreateDatabase with a database password (;pwd=)"));
+                string rawPwd = token[(eq + 1)..];
+                if (!DatabaseProtection.IsValidNewPassword(rawPwd))
+                {
+                    return Fail(3031, "Not a valid password.");
+                }
+                password = rawPwd;
+                continue;
             }
             if (key.Equals("LANGID", StringComparison.OrdinalIgnoreCase))
             {
@@ -1782,9 +1871,10 @@ internal sealed unsafe class WorkspaceObject : DaoObject
         return int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out number);
     }
 
-    private CallResult? ValidateCreateOption(nint optionArg, out FileFormat format)
+    private CallResult? ValidateCreateOption(nint optionArg, out FileFormat format, out bool encryptJet4)
     {
         format = FileFormat.Ace2007;
+        encryptJet4 = false;
         if (optionArg == 0)
         {
             return null; // Omitted or Missing -> dbVersion120 (Ace2007)
@@ -1821,10 +1911,14 @@ internal sealed unsafe class WorkspaceObject : DaoObject
             case 64 when vt == VarType.I4:
                 format = FileFormat.Jet4;
                 return null; // dbVersion40 (Jet 4 MDB; r-q38-mdb-new-image)
-            case 64:
+            case 66 when vt == VarType.I4:
+                format = FileFormat.Jet4;
+                encryptJet4 = true;
+                return null; // dbVersion40 | dbEncrypt (a68320f3ea.a1 call 48)
+            case 64 or 66:
                 return CallResult.Fail(Failure.NotModelled(
                     "NotModelled.CreateDatabaseArgumentType",
-                    $"CreateDatabase Option 64 with {vt} argument (only VT_I4 64 is recorded for Jet 4 MDB)"));
+                    $"CreateDatabase Option {option.Value} with {vt} argument (only VT_I4 {option.Value} is recorded for Jet 4 MDB)"));
             case 32:
                 // r-cat-1/create-mdb-version30 (#4), r-sort-3/create-version-32 (#4, #8[0].0):
                 // dbVersion30 (32) fails 3170 (0x800A0C62, DAO.Workspace) without creating a file.

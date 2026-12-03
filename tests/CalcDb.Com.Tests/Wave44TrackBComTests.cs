@@ -351,10 +351,10 @@ public sealed unsafe class Wave44TrackBComTests : IDisposable
         Assert.Equal(3883, staleCalc.Number);
         Ok(Method(db, "Close"));
 
-        // 2. calc-types-accdb call #487: DateAdd in CTDate TableDefs.Append after CTBool..CTDbl:
-        // (a) 2-field prefix [ID, A] whose LvProp spills > 64 bytes to external LVAL in an exclusive session lacks a
-        //     kept-page rollback / external-LvProp DropTable record and stays honestly refused (NotImplemented).
-        // (b) Single-field inline prefix [A, C] with DateAdd fails 3859 cleanly matching ACE's message.
+        // 2. calc-types-accdb call #487 & r-q64 calc-excl-multiprefix-rollback-accdb (1850163806.a1 calls 117-138):
+        // 2-field prefix [ID, A] whose LvProp spills > 64 bytes to external LVAL in an exclusive session rolls back
+        // on 3859 and surfaces DAO 3859 ("DAO.TableDef", "The expression DateAdd('d', [A], #1/1/2000#) cannot be used in a calculated column."),
+        // leaving CTDate absent (subsequent INSERT fails 3192).
         string typesPath = NewTempPath(".accdb");
         DatabaseObject dbTypes = Recover<DatabaseObject>(Ok(Method(eng, "CreateDatabase", typesPath, ";LANGID=0x0409;CP=1252;COUNTRY=0", 128)));
         _databases.Add(dbTypes);
@@ -386,7 +386,15 @@ public sealed unsafe class Wave44TrackBComTests : IDisposable
             if (name == "Date")
             {
                 Failure f = Fail(appendRes);
-                Assert.Equal(FailureKind.NotImplemented, f.Kind);
+                Assert.Equal(FailureKind.Dao, f.Kind);
+                Assert.Equal(3859, f.Number);
+                Assert.Equal("DAO.TableDef", f.Source);
+                Assert.Equal("The expression DateAdd('d', [A], #1/1/2000#) cannot be used in a calculated column.", f.Description);
+                Assert.Null(f.HelpFile);
+                Assert.Equal(-1, f.HelpContext);
+                Failure missingTbl = Fail(Method(dbTypes, "Execute", $"INSERT INTO {t} (ID, A) VALUES (1, 5)", 128));
+                Assert.Equal(FailureKind.Dao, missingTbl.Kind);
+                Assert.Equal(3192, missingTbl.Number);
                 break;
             }
             _ = Ok(appendRes);

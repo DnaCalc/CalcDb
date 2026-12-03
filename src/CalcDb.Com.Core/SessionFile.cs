@@ -1,3 +1,5 @@
+using CalcDb.Format;
+using CalcDb.Isam;
 using CalcDb.Storage;
 using CalcDb.Storage.Windows;
 
@@ -123,7 +125,7 @@ public sealed class SessionFile : IPositionedFile
 
         private int _writerLeases;
 
-        public string? TakeWriterLease(PageCache cache, IReadOnlyCollection<ulong> pages, ref bool holderHasLease)
+        public string? TakeWriterLease(PageCache cache, IReadOnlyCollection<ulong> pages, ref bool holderHasLease, IFormatPageCipher? cipher = null)
         {
             // Pin cached pages before taking _ioGate so an in-flight native load waiting on _ioGate in ReadAt cannot deadlock.
             ulong initialExtent = GetExtent();
@@ -171,6 +173,7 @@ public sealed class SessionFile : IPositionedFile
                 }
                 _handle = file;
                 byte[] onDisk = new byte[cache.PageSize];
+                byte[]? decodedScratch = cipher is not null ? new byte[cache.PageSize] : null;
                 ulong extent = file.GetExtent();
                 foreach (ulong page in pages)
                 {
@@ -179,10 +182,16 @@ public sealed class SessionFile : IPositionedFile
                         continue; // a page the publication appends (W-07/native-metadata-write): nothing on disk to compare, its program grows the file
                     }
                     TransferReceipt read = _handle.ReadAt(page * (ulong)cache.PageSize, onDisk);
+                    ReadOnlySpan<byte> plainOnDisk = onDisk;
+                    if (read.Status == TransferStatus.Complete && cipher is not null && cipher.Transforms(page))
+                    {
+                        cipher.Decode(page, onDisk, decodedScratch!);
+                        plainOnDisk = decodedScratch!;
+                    }
                     if (expectedPages is null
                         || !expectedPages.TryGetValue(page, out byte[]? expected)
                         || read.Status != TransferStatus.Complete
-                        || !expected.AsSpan().SequenceEqual(onDisk))
+                        || !expected.AsSpan().SequenceEqual(plainOnDisk))
                     {
                         _handle.Dispose();
                         return RestoreUnderLock($"page {page} changed in the file while the session held no lease");
@@ -346,6 +355,28 @@ public sealed class SessionFile : IPositionedFile
         return new PageCache(new FilePageSource(this, (uint)pageSize, 0xFFFFFF, uint.MaxValue), Incarnation, pageSize, frames, spill: _spill, locks: locks);
     }
 
+    /// <summary>
+    /// Creates the session's page cache wrapped in an <see cref="EncryptedDatabaseFile"/> so encrypted pages
+    /// 1..N decode/encode transparently on disk while <see cref="PageCache"/> frames hold plaintext and
+    /// in-place cipher swaps (<c>Database.NewPassword</c>) preserve held cursors.
+    /// </summary>
+    public PageCache CreateCache(
+        int pageSize,
+        int frames,
+        LocalLockManager? locks,
+        IFormatPageCipher? initialCipher,
+        out EncryptedDatabaseFile encryptedFile)
+    {
+        if (_spill is not null)
+        {
+            throw new InvalidOperationException("The session already has its cache.");
+        }
+        _pageSize = pageSize;
+        _spill = TemporarySpillFile.Deferred(pageSize);
+        encryptedFile = new EncryptedDatabaseFile(this, new FilePageSource(this, (uint)pageSize, 0xFFFFFF, uint.MaxValue), pageSize, initialCipher);
+        return new PageCache(encryptedFile, Incarnation, pageSize, frames, spill: _spill, locks: locks);
+    }
+
     /// <summary>The path of the session's spill file, once <see cref="CreateCache"/> chose it (the file exists from the first spill).</summary>
     public string? SpillPath => _spill?.Path;
 
@@ -368,8 +399,8 @@ public sealed class SessionFile : IPositionedFile
     /// and check that the file is the same object and that <paramref name="pages"/> still hold <paramref name="cache"/>'s
     /// committed images. On a refusal the reader handle is reopened; null on success, else the reason.
     /// </summary>
-    public string? TakeWriterLease(PageCache cache, IReadOnlyCollection<ulong> pages) =>
-        _backing.TakeWriterLease(cache, pages, ref _holdsWriterLease);
+    public string? TakeWriterLease(PageCache cache, IReadOnlyCollection<ulong> pages, IFormatPageCipher? cipher = null) =>
+        _backing.TakeWriterLease(cache, pages, ref _holdsWriterLease, cipher);
 
     public TransferReceipt ReadAt(ulong offset, Memory<byte> buffer, CancellationToken cancellation = default) =>
         Own(_backing.ReadAt(offset, buffer, cancellation));

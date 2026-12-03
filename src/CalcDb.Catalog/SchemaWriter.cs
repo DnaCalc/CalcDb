@@ -675,13 +675,22 @@ public sealed partial class SchemaWriter
             && request.Fields.Count == 2
             && request.Fields[0].Type == NewFieldType.Counter
             && request.Fields[1].Type == NewFieldType.Text;
+        // evidence/r-q64-ready-gate/schema-accept-publication-and-legacy-pages-accdb-mdb (897d2eb44b.a1 calls 63-86 TP):
+        // exclusive ACCDB TableDefs.Append starting with Counter plus Text/Long columns and draft field properties.
+        bool isExclCounterScalarProps = !isJet4Mdb
+            && request.Fields.Count >= 2
+            && request.Fields[0].Type == NewFieldType.Counter
+            && request.AllIndexes.Count == 0
+            && request.ForeignKey is null
+            && request.CheckConstraint is null
+            && request.Fields.Skip(1).All(f => f.Expression is null && f.Type is NewFieldType.Text or NewFieldType.Long);
         bool isExclGuidAutoIncr = !isJet4Mdb
             && request.Fields.Count == 2
             && request.Fields[0].Type == NewFieldType.Long
             && request.Fields[1] is { Type: NewFieldType.Guid, AutoIncr: true };
         bool isExclCalculated = !isJet4Mdb
             && request.Fields.Any(f => f.Expression is not null);
-        if (exclusiveSession && request.Route == SchemaRoute.Dao && !isExcl1Long && !isExclCounterText && !isExclGuidAutoIncr && !isExclCalculated && !allowExclusiveMultiFieldRollbackPrefix)
+        if (exclusiveSession && request.Route == SchemaRoute.Dao && !isExcl1Long && !isExclCounterText && !isExclCounterScalarProps && !isExclGuidAutoIncr && !isExclCalculated && !allowExclusiveMultiFieldRollbackPrefix)
         {
             return new SchemaRefusal(null, $"DAO TableDefs.Append with {request.Fields.Count} field(s) (first {request.Fields[0].Type}) in an exclusive session is not recorded (evidence/r-q41-create-session-counter/ddl-tabledefs-append-* records 1 Long field; r-q57-ready-gate/tdef-append-excl-counter-accdb records ACCDB Counter + Text; r-q61 records ACCDB calculated and GUID AutoIncr 3001)");
         }
@@ -761,7 +770,7 @@ public sealed partial class SchemaWriter
             {
                 return new SchemaRefusal(null, $"AutoIncr flag on {f.Type} field {f.Name}: use NewFieldType.Counter for Long AutoNumber");
             }
-            bool bypassExclPropCheck = allowExclusiveMultiFieldRollbackPrefix || isExclCalculated;
+            bool bypassExclPropCheck = allowExclusiveMultiFieldRollbackPrefix || isExclCalculated || isExclCounterScalarProps;
             if (f.AllowZeroLength)
             {
                 if (request.Route != SchemaRoute.Dao || (exclusiveSession && !bypassExclPropCheck) || f.Type is not (NewFieldType.Text or NewFieldType.Memo))
@@ -1151,9 +1160,9 @@ public sealed partial class SchemaWriter
                 {
                     return new SchemaRefusal(null, "CREATE TABLE with a multi-column UNIQUE constraint alongside Memo/Ole columns is not recorded (evidence/r-q34-ddl-sweep/lval-pk-uq-alltypes-* records a single-column inline UNIQUE)");
                 }
-                if (GeneralLegacySort() is null)
+                if (!SupportsLogicalIndexNameSortOrder())
                 {
-                    return new SchemaRefusal(null, $"CREATE TABLE with multiple indexes under sort order {_sortOrder}: logical index name sort order is recorded only for General Legacy (1033/0) (FMT1-INDEX-ENUM)");
+                    return new SchemaRefusal(null, $"CREATE TABLE with multiple indexes under sort order {_sortOrder}: logical index name sort order is recorded only for General Legacy (1033/0) and supported LocaleTextKeys sort orders (FMT1-INDEX-ENUM)");
                 }
                 switch (FieldNameComparison.ConstraintNameLookupClashOf(pk.Name, uq.Name, _sortOrder, out string? idxNameUndecided))
                 {
@@ -1162,9 +1171,9 @@ public sealed partial class SchemaWriter
                     case FieldNameClash.Undecided:
                         return new SchemaRefusal(null, idxNameUndecided);
                 }
-                if (!IsAsciiIndexSortName(pk.Name) || !IsAsciiIndexSortName(uq.Name))
+                if (!CanCompareLogicalIndexName(pk.Name) || !CanCompareLogicalIndexName(uq.Name))
                 {
-                    return new SchemaRefusal(null, $"CREATE TABLE indexes '{pk.Name}', '{uq.Name}': logical index name sort order is recorded only for ASCII [A-Za-z0-9_] names under General Legacy (1033/0) (FMT1-INDEX-ENUM Open)");
+                    return new SchemaRefusal(null, $"CREATE TABLE indexes '{pk.Name}', '{uq.Name}': logical index name sort order is recorded only for ASCII [A-Za-z0-9_] names under supported sort orders (FMT1-INDEX-ENUM Open)");
                 }
             }
             if (firstLvalIdx >= 0 && firstLvalIdx <= lastIndexedIdx)
@@ -1234,9 +1243,9 @@ public sealed partial class SchemaWriter
                         case FieldNameClash.Undecided:
                             return new SchemaRefusal(null, fkIdxUndecided);
                     }
-                    if (!IsAsciiIndexSortName(existingIdx.Name))
+                    if (!CanCompareLogicalIndexName(existingIdx.Name))
                     {
-                        return new SchemaRefusal(null, $"CREATE TABLE index '{existingIdx.Name}': logical index name sort order is recorded only for ASCII [A-Za-z0-9_] names under General Legacy (1033/0) (FMT1-INDEX-ENUM Open)");
+                        return new SchemaRefusal(null, $"CREATE TABLE index '{existingIdx.Name}': logical index name sort order is recorded only for ASCII [A-Za-z0-9_] names under supported sort orders (FMT1-INDEX-ENUM Open)");
                     }
                 }
                 foreach (string fkField in fk.Fields)
@@ -2057,10 +2066,18 @@ public sealed partial class SchemaWriter
                 && !workspace.TryPeekDeferredCatalogCommit(_cache, out _)
                 && (acceptsError is null || acceptsError(3010)))
             {
-                // evidence/r-q64-ready-gate/dup-append-dao (3010, ef2a588a15.a1.json & deaec11688.a1.json):
+                // evidence/r-q15-ddl-open/dup-append-dao (3010, ef2a588a15.a1.json):
                 // shared ACCDB TableDefs.Append for an already-existing table writes +2 on 0xE02 without touching catalog or TDEF pages.
-                workspace.PublishCounterCommit(_cache);
-                workspace.PublishCounterCommit(_cache);
+                (MutationOpen c1Open, string? c1Detail) = workspace.PublishCounterCommit(_cache);
+                if (c1Open != MutationOpen.None)
+                {
+                    return new SchemaOutcome(null, new AcceptOutcome(false, null, c1Open, c1Detail), _pageCount, PublishedAny: false);
+                }
+                (MutationOpen c2Open, string? c2Detail) = workspace.PublishCounterCommit(_cache);
+                if (c2Open != MutationOpen.None)
+                {
+                    return new SchemaOutcome(null, new AcceptOutcome(false, null, c2Open, c2Detail), _pageCount, PublishedAny: true);
+                }
                 return new SchemaOutcome(refused, default, _pageCount, PublishedAny: true);
             }
             return new SchemaOutcome(refused, default, _pageCount);
@@ -6015,14 +6032,13 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"RenameIndex to >64-char name '{request.NewName}' is not recorded"), default, _pageCount);
         }
-        SortDescriptor? sort = GeneralLegacySort();
-        if (sort is null)
+        if (!SupportsLogicalIndexNameSortOrder())
         {
-            return new SchemaOutcome(new SchemaRefusal(null, $"RenameIndex under sort order {_sortOrder}: logical index name sort order is recorded only for General Legacy (1033/0)"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, $"RenameIndex under sort order {_sortOrder}: logical index name sort order is recorded only for General Legacy (1033/0) and supported LocaleTextKeys sort orders"), default, _pageCount);
         }
-        if (!IsAsciiIndexSortName(request.NewName))
+        if (!CanCompareLogicalIndexName(request.NewName))
         {
-            return new SchemaOutcome(new SchemaRefusal(null, $"RenameIndex '{request.NewName}': logical index name sort order is recorded only for ASCII [A-Za-z0-9_] names under General Legacy (1033/0) (FMT1-INDEX-ENUM Open)"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, $"RenameIndex '{request.NewName}': logical index name sort order is recorded only for ASCII [A-Za-z0-9_] names under supported sort orders (FMT1-INDEX-ENUM Open)"), default, _pageCount);
         }
         if (FindTable(request.Table) is not { } entry || entry.Type != TableObjectType || (entry.Flags & unchecked((int)0x80000002)) != 0)
         {
@@ -6085,15 +6101,15 @@ public sealed partial class SchemaWriter
                 case FieldNameClash.Undecided:
                     return new SchemaOutcome(new SchemaRefusal(null, dupUndecided), default, _pageCount);
             }
-            if (!IsAsciiIndexSortName(li.Name))
+            if (!CanCompareLogicalIndexName(li.Name))
             {
-                return new SchemaOutcome(new SchemaRefusal(null, $"logical index name '{li.Name}': logical index name sort order is recorded only for ASCII [A-Za-z0-9_] names under General Legacy (1033/0) (FMT1-INDEX-ENUM Open)"), default, _pageCount);
+                return new SchemaOutcome(new SchemaRefusal(null, $"logical index name '{li.Name}': logical index name sort order is recorded only for ASCII [A-Za-z0-9_] names under supported sort orders (FMT1-INDEX-ENUM Open)"), default, _pageCount);
             }
         }
 
         List<LogicalIndexSpec> renamedLogicals = [.. spec.LogicalIndexes];
         renamedLogicals[targetIdx] = renamedLogicals[targetIdx] with { Name = request.NewName };
-        renamedLogicals.Sort((a, b) => TextOrder.Compare(sort, a.Name, b.Name));
+        renamedLogicals.Sort((a, b) => CompareLogicalIndexNames(a.Name, b.Name));
         TableDefSpec newSpec = spec with { LogicalIndexes = renamedLogicals };
         int maxSinglePage = _d.PageSize - _d.TableDef.ContinuationDataOffset;
         int encodedLen = EncodedTableDefLength(newSpec);
@@ -12135,14 +12151,13 @@ public sealed partial class SchemaWriter
         {
             return new SchemaRefusal(null, $"FOREIGN KEY constraint name '{fk.Name}' is invalid");
         }
-        SortDescriptor? sort = GeneralLegacySort();
-        if (sort is null)
+        if (!SupportsLogicalIndexNameSortOrder())
         {
-            return new SchemaRefusal(null, $"FOREIGN KEY '{fk.Name}' under sort order {_sortOrder}: logical index name sort order is recorded only for General Legacy (1033/0) (FMT1-INDEX-ENUM)");
+            return new SchemaRefusal(null, $"FOREIGN KEY '{fk.Name}' under sort order {_sortOrder}: logical index name sort order is recorded only for General Legacy (1033/0) and supported LocaleTextKeys sort orders (FMT1-INDEX-ENUM)");
         }
-        if (!fk.DontEnforce && !IsAsciiIndexSortName(fk.Name))
+        if (!fk.DontEnforce && !CanCompareLogicalIndexName(fk.Name))
         {
-            return new SchemaRefusal(null, $"FOREIGN KEY name '{fk.Name}': logical index name sort order is recorded only for ASCII [A-Za-z0-9_] names under General Legacy (1033/0) (FMT1-INDEX-ENUM Open)");
+            return new SchemaRefusal(null, $"FOREIGN KEY name '{fk.Name}': logical index name sort order is recorded only for ASCII [A-Za-z0-9_] names under supported sort orders (FMT1-INDEX-ENUM Open)");
         }
         if (isAlterTable && !isDao && (fk.Fields.Count is < 1 or > 2 || (fk.Fields.Count == 2 && route != SchemaRoute.Sql)))
         {
@@ -12369,13 +12384,13 @@ public sealed partial class SchemaWriter
         for (int i = 0; i < parentIdxCount; i++)
         {
             LogicalIndex li = parentTable.LogicalIndexes[i];
-            if (!IsAsciiIndexSortName(li.Name) && !li.Name.StartsWith(".r", StringComparison.Ordinal))
+            if (!CanCompareLogicalIndexName(li.Name) && !li.Name.StartsWith(".r", StringComparison.Ordinal))
             {
-                return new SchemaRefusal(null, $"parent table '{parentEntry.Name}' logical index '{li.Name}': logical index name sort order is recorded only for ASCII [A-Za-z0-9_] names under General Legacy (1033/0)");
+                return new SchemaRefusal(null, $"parent table '{parentEntry.Name}' logical index '{li.Name}': logical index name sort order is recorded only for ASCII [A-Za-z0-9_] names under supported sort orders");
             }
-            if (i > 0 && TextOrder.Compare(sort, parentTable.LogicalIndexes[i - 1].Name, li.Name) >= 0)
+            if (i > 0 && CompareLogicalIndexNames(parentTable.LogicalIndexes[i - 1].Name, li.Name) >= 0)
             {
-                return new SchemaRefusal(null, $"parent table '{parentEntry.Name}' logical indexes '{parentTable.LogicalIndexes[i - 1].Name}' and '{li.Name}' are not in General Legacy (1033/0) name order");
+                return new SchemaRefusal(null, $"parent table '{parentEntry.Name}' logical indexes '{parentTable.LogicalIndexes[i - 1].Name}' and '{li.Name}' are not in expected logical index name order");
             }
         }
 
@@ -12590,13 +12605,13 @@ public sealed partial class SchemaWriter
                 for (int i = 0; i < childTable.LogicalIndexes.Count; i++)
                 {
                     LogicalIndex li = childTable.LogicalIndexes[i];
-                    if (!IsAsciiIndexSortName(li.Name) && !li.Name.StartsWith(".r", StringComparison.Ordinal))
+                    if (!CanCompareLogicalIndexName(li.Name) && !li.Name.StartsWith(".r", StringComparison.Ordinal))
                     {
-                        return new SchemaRefusal(null, $"child table '{childTableName}' logical index '{li.Name}': logical index name sort order is recorded only for ASCII [A-Za-z0-9_] names under General Legacy (1033/0)");
+                        return new SchemaRefusal(null, $"child table '{childTableName}' logical index '{li.Name}': logical index name sort order is recorded only for ASCII [A-Za-z0-9_] names under supported sort orders");
                     }
-                    if (i > 0 && TextOrder.Compare(sort, childTable.LogicalIndexes[i - 1].Name, li.Name) >= 0)
+                    if (i > 0 && CompareLogicalIndexNames(childTable.LogicalIndexes[i - 1].Name, li.Name) >= 0)
                     {
-                        return new SchemaRefusal(null, $"child table '{childTableName}' logical indexes '{childTable.LogicalIndexes[i - 1].Name}' and '{li.Name}' are not in General Legacy (1033/0) name order");
+                        return new SchemaRefusal(null, $"child table '{childTableName}' logical indexes '{childTable.LogicalIndexes[i - 1].Name}' and '{li.Name}' are not in expected logical index name order");
                     }
                     switch (FieldNameComparison.ConstraintNameLookupClashOf(li.Name, fk.Name, _sortOrder, out string? clashUndecided))
                     {
@@ -12619,13 +12634,13 @@ public sealed partial class SchemaWriter
                 for (int i = 0; i < childTable.LogicalIndexes.Count; i++)
                 {
                     LogicalIndex li = childTable.LogicalIndexes[i];
-                    if (!IsAsciiIndexSortName(li.Name) && !li.Name.StartsWith(".r", StringComparison.Ordinal))
+                    if (!CanCompareLogicalIndexName(li.Name) && !li.Name.StartsWith(".r", StringComparison.Ordinal))
                     {
-                        return new SchemaRefusal(null, $"child table '{childTableName}' logical index '{li.Name}': logical index name sort order is recorded only for ASCII [A-Za-z0-9_] names under General Legacy (1033/0)");
+                        return new SchemaRefusal(null, $"child table '{childTableName}' logical index '{li.Name}': logical index name sort order is recorded only for ASCII [A-Za-z0-9_] names under supported sort orders");
                     }
-                    if (i > 0 && TextOrder.Compare(sort, childTable.LogicalIndexes[i - 1].Name, li.Name) >= 0)
+                    if (i > 0 && CompareLogicalIndexNames(childTable.LogicalIndexes[i - 1].Name, li.Name) >= 0)
                     {
-                        return new SchemaRefusal(null, $"child table '{childTableName}' logical indexes '{childTable.LogicalIndexes[i - 1].Name}' and '{li.Name}' are not in General Legacy (1033/0) name order");
+                        return new SchemaRefusal(null, $"child table '{childTableName}' logical indexes '{childTable.LogicalIndexes[i - 1].Name}' and '{li.Name}' are not in expected logical index name order");
                     }
                     switch (FieldNameComparison.ConstraintNameLookupClashOf(li.Name, fk.Name, _sortOrder, out string? clashUndecided))
                     {
@@ -13246,9 +13261,7 @@ public sealed partial class SchemaWriter
         }
         else
         {
-            SortDescriptor sort = GeneralLegacySort()
-                ?? throw new InvalidOperationException($"Unchecked sort order {_sortOrder} when sorting logical indexes.");
-            int at = logicals.FindIndex(existing => TextOrder.Compare(sort, logical.Name, existing.Name) < 0);
+            int at = logicals.FindIndex(existing => CompareLogicalIndexNames(logical.Name, existing.Name) < 0);
             logicals.Insert(at < 0 ? logicals.Count : at, logical);
         }
         return spec with { PhysicalIndexes = physicals, LogicalIndexes = logicals };
@@ -13275,9 +13288,7 @@ public sealed partial class SchemaWriter
             updateAction,
             deleteAction);
         List<LogicalIndexSpec> logicals = [.. parentSpec.LogicalIndexes];
-        SortDescriptor sort = GeneralLegacySort()
-            ?? throw new InvalidOperationException($"Unchecked sort order {_sortOrder} when sorting logical indexes.");
-        int at = logicals.FindIndex(existing => TextOrder.Compare(sort, logical.Name, existing.Name) < 0);
+        int at = logicals.FindIndex(existing => CompareLogicalIndexNames(logical.Name, existing.Name) < 0);
         logicals.Insert(at < 0 ? logicals.Count : at, logical);
         return parentSpec with { LogicalIndexes = logicals };
     }
@@ -14540,9 +14551,7 @@ public sealed partial class SchemaWriter
         }
         else
         {
-            SortDescriptor sort = GeneralLegacySort()
-                ?? throw new InvalidOperationException($"Unchecked sort order {_sortOrder} when sorting logical indexes.");
-            int at = logicals.FindIndex(existing => TextOrder.Compare(sort, logical.Name, existing.Name) < 0);
+            int at = logicals.FindIndex(existing => CompareLogicalIndexNames(logical.Name, existing.Name) < 0);
             logicals.Insert(at < 0 ? logicals.Count : at, logical);
         }
         return spec with { PhysicalIndexes = [.. spec.PhysicalIndexes, physical], LogicalIndexes = logicals };
@@ -14629,9 +14638,7 @@ public sealed partial class SchemaWriter
         }
         var logical = new LogicalIndexSpec(index.Name, (uint)spec.LogicalIndexes.Count, physicalNumber, 0);
         List<LogicalIndexSpec> logicals = [.. spec.LogicalIndexes];
-        SortDescriptor sort = GeneralLegacySort()
-            ?? throw new InvalidOperationException($"Unchecked sort order {_sortOrder} when sorting logical indexes.");
-        int at = logicals.FindIndex(existing => TextOrder.Compare(sort, logical.Name, existing.Name) < 0);
+        int at = logicals.FindIndex(existing => CompareLogicalIndexNames(logical.Name, existing.Name) < 0);
         logicals.Insert(at < 0 ? logicals.Count : at, logical);
         TableDefSpec newSpec = spec with { LogicalIndexes = logicals };
         int maxSinglePage = _d.PageSize - _d.TableDef.ContinuationDataOffset;
@@ -14687,10 +14694,9 @@ public sealed partial class SchemaWriter
         {
             return null;
         }
-        SortDescriptor? sort = GeneralLegacySort();
-        if (sort is null)
+        if (!SupportsLogicalIndexNameSortOrder())
         {
-            return new SchemaRefusal(null, $"CREATE INDEX {newIndex.Name} on a table with existing indexes under sort order {_sortOrder}: logical index name sort order is recorded only for General Legacy (1033/0) (FMT1-INDEX-ENUM)");
+            return new SchemaRefusal(null, $"CREATE INDEX {newIndex.Name} on a table with existing indexes under sort order {_sortOrder}: logical index name sort order is recorded only for General Legacy (1033/0) and supported LocaleTextKeys sort orders (FMT1-INDEX-ENUM)");
         }
         int count = table.LogicalIndexes.Count;
         bool[] seenLogical = new bool[count];
@@ -14726,13 +14732,13 @@ public sealed partial class SchemaWriter
             {
                 return new SchemaRefusal(null, "CREATE INDEX on a table with non-contiguous logical/physical index numbering (e.g. after DROP INDEX) is not recorded");
             }
-            if (!(isDao && li.IndexType == _d.IndexDescriptor.ForeignKeyType) && !IsAsciiIndexSortName(li.Name))
+            if (!(isDao && li.IndexType == _d.IndexDescriptor.ForeignKeyType) && !CanCompareLogicalIndexName(li.Name))
             {
-                return new SchemaRefusal(null, $"logical index name '{li.Name}': logical index name sort order is recorded only for ASCII [A-Za-z0-9_] names under General Legacy (1033/0) (FMT1-INDEX-ENUM Open)");
+                return new SchemaRefusal(null, $"logical index name '{li.Name}': logical index name sort order is recorded only for ASCII [A-Za-z0-9_] names under supported sort orders (FMT1-INDEX-ENUM Open)");
             }
-            if (i > 0 && TextOrder.Compare(sort, table.LogicalIndexes[i - 1].Name, li.Name) >= 0)
+            if (i > 0 && CompareLogicalIndexNames(table.LogicalIndexes[i - 1].Name, li.Name) >= 0)
             {
-                return new SchemaRefusal(null, $"existing logical indexes '{table.LogicalIndexes[i - 1].Name}' and '{li.Name}' are not in General Legacy (1033/0) name order");
+                return new SchemaRefusal(null, $"existing logical indexes '{table.LogicalIndexes[i - 1].Name}' and '{li.Name}' are not in supported logical index name order");
             }
             existingNames[i] = li.Name;
         }
@@ -14746,9 +14752,9 @@ public sealed partial class SchemaWriter
                 ? new SchemaRefusal(3284, null)
                 : new SchemaRefusal(null, $"index {newIndex.Name} already exists on the table");
         }
-        if (!IsAsciiIndexSortName(newIndex.Name))
+        if (!CanCompareLogicalIndexName(newIndex.Name))
         {
-            return new SchemaRefusal(null, $"logical index name '{newIndex.Name}': logical index name sort order is recorded only for ASCII [A-Za-z0-9_] names under General Legacy (1033/0) (FMT1-INDEX-ENUM Open)");
+            return new SchemaRefusal(null, $"logical index name '{newIndex.Name}': logical index name sort order is recorded only for ASCII [A-Za-z0-9_] names under supported sort orders (FMT1-INDEX-ENUM Open)");
         }
         if (newIndex.PrimaryKey && table.LogicalIndexes.Any(li => li.IndexType == _d.IndexDescriptor.PrimaryKeyType))
         {
@@ -14763,6 +14769,47 @@ public sealed partial class SchemaWriter
         _sortOrder is { Identifier: TextSortOrder.GeneralIdentifier, Reserved: 0, Version: 0 }
             ? SortDescriptors.For(_sortOrder, out _)
             : null;
+
+    private bool SupportsLogicalIndexNameSortOrder() =>
+        GeneralLegacySort() is not null
+        || (_sortOrder is { Reserved: 0, Version: 0 } && LocaleTextKeys.IsSupported(_sortOrder));
+
+    private bool CanCompareLogicalIndexName(string name)
+    {
+        if (!IsAsciiIndexSortName(name))
+        {
+            return false;
+        }
+        if (GeneralLegacySort() is not null)
+        {
+            return true;
+        }
+        if (_sortOrder is not { Reserved: 0, Version: 0 } || !LocaleTextKeys.IsSupported(_sortOrder))
+        {
+            return false;
+        }
+        byte[] buf = new byte[LocaleTextKeys.MaxFieldBytesFor(name.Length)];
+        return LocaleTextKeys.TryEncode(_sortOrder, name, ascending: true, buf, out _, TextKeyExtent.IndexedPrefix);
+    }
+
+    private int CompareLogicalIndexNames(string left, string right)
+    {
+        if (GeneralLegacySort() is { } sort)
+        {
+            return TextOrder.Compare(sort, left, right);
+        }
+        if (_sortOrder is { Reserved: 0, Version: 0 } && LocaleTextKeys.IsSupported(_sortOrder))
+        {
+            byte[] bufA = new byte[LocaleTextKeys.MaxFieldBytesFor(left.Length)];
+            byte[] bufB = new byte[LocaleTextKeys.MaxFieldBytesFor(right.Length)];
+            if (LocaleTextKeys.TryEncode(_sortOrder, left, ascending: true, bufA, out int lenA, TextKeyExtent.IndexedPrefix)
+                && LocaleTextKeys.TryEncode(_sortOrder, right, ascending: true, bufB, out int lenB, TextKeyExtent.IndexedPrefix))
+            {
+                return bufA.AsSpan(0, lenA).SequenceCompareTo(bufB.AsSpan(0, lenB));
+            }
+        }
+        throw new InvalidOperationException($"Unchecked sort order {_sortOrder} when sorting logical indexes '{left}' vs '{right}'.");
+    }
 
     /// <summary>
     /// ASCII letters, digits, and underscore: the recorded name-sort domain of <c>FMT1-INDEX-ENUM</c>

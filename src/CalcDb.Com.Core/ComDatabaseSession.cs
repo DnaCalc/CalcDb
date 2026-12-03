@@ -29,6 +29,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
     private readonly string _ownerLabel;
     private readonly Action<TableEditContext, CatalogEntry, TableDefinition>? _onEditContextCreated;
     private SessionFile? _file;
+    private readonly EncryptedDatabaseFile? _encryptedFile;
     private LockFile? _lockFile;
     private LockFile? _writerLockFile;
     private InProcessFileCoordinator? _fileCoordinator;
@@ -57,9 +58,11 @@ public sealed class ComDatabaseSession : IPublicationTarget
         bool readOnly,
         string ownerLabel,
         Action<TableEditContext, CatalogEntry, TableDefinition>? onEditContextCreated = null,
-        bool exclusive = false)
+        bool exclusive = false,
+        EncryptedDatabaseFile? encryptedFile = null)
     {
         _file = file;
+        _encryptedFile = encryptedFile;
         _lockFile = lockFile;
         Cache = cache;
         Profile = profile;
@@ -73,6 +76,9 @@ public sealed class ComDatabaseSession : IPublicationTarget
         _onEditContextCreated = onEditContextCreated;
         _lastObservedDiskWriteUtc = file.LastLocalWriteUtc;
     }
+
+    /// <summary>Optional encryption page wrapper over this session's file, for live <c>Database.NewPassword</c> cipher swaps.</summary>
+    public EncryptedDatabaseFile? EncryptedFile => _encryptedFile;
 
     /// <summary>Page number of the pending deferred TableDef commit created by <c>TableDef.Fields.Append</c>, if any (shared across pooled handles; r-dao-1b/coll-append-field-existing-rows).</summary>
     public ulong? LastDeferredFieldAppendPage { get; set; }
@@ -187,8 +193,8 @@ public sealed class ComDatabaseSession : IPublicationTarget
             failure = $"the {_ownerLabel} was opened read-only";
             return null;
         }
-        failure = file.TakeWriterLease(Cache, pages);
-        return failure is null ? file : null;
+        failure = file.TakeWriterLease(Cache, pages, _encryptedFile?.ActiveCipher);
+        return failure is null ? (_encryptedFile ?? (IPositionedFile)file) : null;
     }
 
     IPositionedFile? IPublicationTarget.Writable(PageCache cache, IReadOnlyCollection<ulong> pages, out string? failure)

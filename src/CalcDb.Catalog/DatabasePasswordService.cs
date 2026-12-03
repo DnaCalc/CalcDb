@@ -37,7 +37,8 @@ public static class DatabasePasswordService
         string oldPassword,
         string newPassword,
         EncryptedDatabaseFile? encryptedFile = null,
-        AgileEncryptionMaterial? accdbMaterial = null)
+        AgileEncryptionMaterial? accdbMaterial = null,
+        Func<IReadOnlyCollection<ulong>, string?>? ensureWritable = null)
     {
         ArgumentNullException.ThrowIfNull(cache);
         ArgumentNullException.ThrowIfNull(workspace);
@@ -104,7 +105,7 @@ public static class DatabasePasswordService
             return ChangeJet4Password(cache, workspace, catalog, pageCount, d, currentPage0, info, newPassword);
         }
 
-        return ChangeAccdbPassword(cache, workspace, catalog, pageCount, d, currentPage0, newPassword, encryptedFile, accdbMaterial);
+        return ChangeAccdbPassword(cache, workspace, catalog, pageCount, d, currentPage0, newPassword, encryptedFile, accdbMaterial, ensureWritable);
     }
 
     private static NewPasswordOutcome ChangeJet4Password(
@@ -282,7 +283,8 @@ public static class DatabasePasswordService
         byte[] currentPage0,
         string newPassword,
         EncryptedDatabaseFile? encryptedFile,
-        AgileEncryptionMaterial? accdbMaterial)
+        AgileEncryptionMaterial? accdbMaterial,
+        Func<IReadOnlyCollection<ulong>, string?>? ensureWritable)
     {
         if (encryptedFile is null)
         {
@@ -291,6 +293,19 @@ public static class DatabasePasswordService
                 null,
                 "NotModelled.AccdbPasswordWithoutEncryptedFile",
                 "ACCDB NewPassword requires an EncryptedDatabaseFile backing so pages 1..N are re-encrypted/decrypted on disk");
+        }
+
+        if (ensureWritable is not null)
+        {
+            var allPages = new ulong[pageCount];
+            for (ulong pg = 0; pg < pageCount; pg++)
+            {
+                allPages[pg] = pg;
+            }
+            if (ensureWritable(allPages) is { } writeFail)
+            {
+                return new NewPasswordOutcome(null, null, "NotModelled.NewPasswordIo", writeFail);
+            }
         }
 
         byte[] newPage0 = currentPage0.ToArray();

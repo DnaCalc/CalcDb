@@ -2,6 +2,7 @@ using CalcDb.Catalog;
 using CalcDb.Com.Com;
 using CalcDb.Com.Declarations;
 using CalcDb.Format;
+using CalcDb.Foundation;
 using CalcDb.Foundation.Diagnostics;
 using CalcDb.Expressions;
 using CalcDb.Isam;
@@ -10,6 +11,7 @@ using CalcDb.Isam.Transactions;
 using CalcDb.Sql;
 using CalcDb.Storage;
 using CalcDb.Storage.Windows;
+using CalcDb.Values;
 using CalcDb.Values.Scalar;
 using CalcDb.Values.Windows;
 
@@ -74,6 +76,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         .Method("BeginTrans", (self, args) => Live(self, d => d.Fail(3251, DaoErrors.NotSupportedForType, publishesErrorInfo: true)))
         .Method("CommitTrans", (self, args) => Live(self, d => d.Fail(3251, DaoErrors.NotSupportedForType, publishesErrorInfo: true)))
         .Method("Rollback", (self, args) => Live(self, d => d.Fail(3251, DaoErrors.NotSupportedForType, publishesErrorInfo: true)))
+        .Method("NewPassword", (self, args) => ((DatabaseObject)self).NewPassword(args))
         .Method("Close", (self, args) => Live(self, d => d.Close()));
 
     /// <summary>The databases open on this thread, whose caches' live work the cost counters add (W-01/dao-cost).</summary>
@@ -263,13 +266,13 @@ internal sealed unsafe class DatabaseObject : DaoObject
     /// <summary>Catalog flags of rows neither TableDefs nor the Tables Documents list (the MSysComplexType_* tables; r-dao-1b/documents-members-each: 17 documents).</summary>
     public const int HiddenFromTableDefs = 0x0003_0000;
 
-    private DatabaseObject(WorkspaceObject workspace, string name, bool readOnly, bool exclusive, SessionFile file, LockFile? lockFile, PageCache cache, FileProfile profile, DatabaseHeader header, ulong pageCount, CatalogSnapshot catalog, InProcessFileCoordinator? coordinator = null)
+    private DatabaseObject(WorkspaceObject workspace, string name, bool readOnly, bool exclusive, SessionFile file, LockFile? lockFile, PageCache cache, FileProfile profile, DatabaseHeader header, ulong pageCount, CatalogSnapshot catalog, InProcessFileCoordinator? coordinator = null, EncryptedDatabaseFile? encryptedFile = null)
         : base(Decl, Vtable, workspace.Engine, "DAO.Database", new ConnectionPointHub())
     {
         _workspace = workspace;
         Name = name;
         ReadOnly = readOnly;
-        _session = new ComDatabaseSession(file, lockFile, cache, profile, header, pageCount, catalog, readOnly, "Database", OnEditContextCreated, exclusive: exclusive);
+        _session = new ComDatabaseSession(file, lockFile, cache, profile, header, pageCount, catalog, readOnly, "Database", OnEditContextCreated, exclusive: exclusive, encryptedFile: encryptedFile);
         if (coordinator is not null)
         {
             _session.AttachFileCoordinator(coordinator, EngineKind.Dao);
@@ -573,7 +576,10 @@ internal sealed unsafe class DatabaseObject : DaoObject
     /// first publication (<see cref="SessionFile"/>, W-05/same-width-mutation). Not yet: reading beside a writer (W-11),
     /// encrypted files (W-L1) and other format profiles.
     /// </summary>
-    public static CallResult Open(WorkspaceObject workspace, string name, bool exclusive, bool readOnly, out DatabaseObject? database)
+    public static CallResult Open(WorkspaceObject workspace, string name, bool exclusive, bool readOnly, out DatabaseObject? database) =>
+        Open(workspace, name, exclusive, readOnly, password: null, out database);
+
+    public static CallResult Open(WorkspaceObject workspace, string name, bool exclusive, bool readOnly, string? password, out DatabaseObject? database)
     {
         database = null;
         if (name.StartsWith(@"\\?\", StringComparison.Ordinal))
@@ -606,7 +612,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         }
         if (FileSessionPool.Find(full, workspace.Engine.Binding.Identity) is { } pooled)
         {
-            return Join(workspace, name, full, exclusive, readOnly, pooled, out database);
+            return Join(workspace, name, full, exclusive, readOnly, password, pooled, out database);
         }
         if (FileSessionPool.FindCoordinator(full) is { } existingCoord
             && existingCoord.HasExclusiveConflict(EngineKind.Dao, exclusive, readOnly, out EngineKind holderKind, out bool holderExclusive, out _, out _))
@@ -639,10 +645,19 @@ internal sealed unsafe class DatabaseObject : DaoObject
             file.Dispose();
             return CallResult.Fail(Failure.NotImplemented($"OpenDatabase of this file profile ({refusal})"));
         }
-        InProcessFileCoordinator coordinator = FileSessionPool.GetOrCreateCoordinator(full);
         FormatDescriptor format = profile.Descriptor;
+        if (!DatabaseProtection.TryAuthenticate(header, password, out DatabaseProtectionInfo? protInfo, out IFormatPageCipher cipher, out _, format))
+        {
+            file.Dispose();
+            if (protInfo?.Kind == DatabaseProtectionKind.UnsupportedProvider)
+            {
+                return CallResult.Fail(Failure.NotModelled("NotModelled.UnsupportedCryptoProvider", protInfo.FailureDetail ?? "unsupported encryption provider"));
+            }
+            return workspace.Fail(3031, "Not a valid password.");
+        }
+        InProcessFileCoordinator coordinator = FileSessionPool.GetOrCreateCoordinator(full);
         ulong pages = file.GetExtent() / (ulong)format.PageSize;
-        var cache = file.CreateCache(format.PageSize, CachePages, coordinator.Locks);
+        var cache = file.CreateCache(format.PageSize, CachePages, coordinator.Locks, cipher, out EncryptedDatabaseFile encryptedFile);
         CatalogSnapshot? catalog = CatalogBootstrap.Open(cache, format, pages, out CatalogFailure? failure, readProperties: true);
         if (catalog is null)
         {
@@ -663,7 +678,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 return CallResult.Fail(Failure.NotImplemented($"OpenDatabase when the lock file cannot be joined (Win32 {lockError}; folder and lock-file permissions are T-LOCK-11)"));
             }
         }
-        database = new DatabaseObject(workspace, full, readOnly, exclusive, file, lockFile, cache, profile, DatabaseHeader.Decode(header, format), pages, catalog, coordinator);
+        database = new DatabaseObject(workspace, full, readOnly, exclusive, file, lockFile, cache, profile, DatabaseHeader.Decode(header, format), pages, catalog, coordinator, encryptedFile);
         return CallResult.Nothing;
     }
 
@@ -678,10 +693,25 @@ internal sealed unsafe class DatabaseObject : DaoObject
     /// session makes the session writable with a lock-file slot of its own (64 to 128 B) while the read-only binding stays
     /// read-only (Updatable 0, INSERT 3073).
     /// </summary>
-    private static CallResult Join(WorkspaceObject workspace, string name, string full, bool exclusive, bool readOnly, PooledFileSession pooled, out DatabaseObject? database)
+    private static CallResult Join(WorkspaceObject workspace, string name, string full, bool exclusive, bool readOnly, string? password, PooledFileSession pooled, out DatabaseObject? database)
     {
         database = null;
         ComDatabaseSession session = pooled.Session;
+        byte[] page0;
+        using (PagePin? pin0 = session.Cache.Pin(0).Pin)
+        {
+            if (pin0 is null)
+            {
+                return CallResult.Fail(Failure.NotImplemented("OpenDatabase could not read cached page 0 during pool join"));
+            }
+            page0 = pin0.Bytes.ToArray();
+        }
+        if (!DatabaseProtection.TryAuthenticate(page0, password, out DatabaseProtectionInfo? protInfo, out _, out _, session.Format))
+        {
+            return protInfo?.Kind == DatabaseProtectionKind.UnsupportedProvider
+                ? CallResult.Fail(Failure.NotModelled("NotModelled.UnsupportedCryptoProvider", protInfo.FailureDetail ?? "unsupported encryption provider"))
+                : workspace.Fail(3031, "Not a valid password.");
+        }
         switch (pooled.Admit(new FileBinding(exclusive, readOnly, workspace.UserName), session.Profile.Format == FileFormat.Jet4))
         {
             case InProcessRefusal.FileInUse:
@@ -786,14 +816,15 @@ internal sealed unsafe class DatabaseObject : DaoObject
             }
 
             ulong pageCount = (ulong)synthesizedPages.Length;
-            var cache = file.CreateCache(format.PageSize, CachePages);
+            DatabaseProtection.TryAuthenticate(synthesizedPages[0], request.Password, out _, out IFormatPageCipher cipher, out _, format);
+            var cache = file.CreateCache(format.PageSize, CachePages, locks: null, cipher, out EncryptedDatabaseFile encryptedFile);
             CatalogSnapshot? catalog = CatalogBootstrap.Open(cache, format, pageCount, out CatalogFailure? failure, readProperties: true);
             if (catalog is null)
             {
                 return CallResult.Fail(Failure.NotImplemented("CreateDatabase catalog bootstrap failed: " + failure));
             }
 
-            database = new DatabaseObject(workspace, full, readOnly: false, exclusive: true, file, lockFile: null, cache, profile, DatabaseHeader.Decode(synthesizedPages[0], format), pageCount, catalog);
+            database = new DatabaseObject(workspace, full, readOnly: false, exclusive: true, file, lockFile: null, cache, profile, DatabaseHeader.Decode(synthesizedPages[0], format), pageCount, catalog, coordinator: null, encryptedFile: encryptedFile);
             created = false;
             return CallResult.Nothing;
         }
@@ -804,6 +835,61 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 CleanupCreatedFile(file, full);
             }
         }
+    }
+
+    private CallResult NewPassword(ReadOnlySpan<nint> args)
+    {
+        if (Closed)
+        {
+            return Fail(3420, DaoErrors.ObjectInvalid);
+        }
+        if (args.Length < 2)
+        {
+            return CallResult.Fail(Failure.NotImplemented("Database.NewPassword with fewer than 2 arguments"));
+        }
+        string? oldPassword = Args.Text(args[0]) ?? (Args.TypeOf(args[0]) == VarType.Bstr ? "" : null);
+        string? newPassword = Args.Text(args[1]) ?? (Args.TypeOf(args[1]) == VarType.Bstr ? "" : null);
+        if (oldPassword is null || newPassword is null)
+        {
+            return CallResult.Fail(Failure.NotImplemented("Database.NewPassword with non-string arguments"));
+        }
+        if (ReadOnly || InheritedWritable)
+        {
+            return Fail(3027, DaoErrors.ReadOnly);
+        }
+        if (!_session.Exclusive)
+        {
+            return Fail(3621, "Cannot change password on a shared open database.");
+        }
+        NewPasswordOutcome outcome = DatabasePasswordService.ChangePassword(
+            Cache,
+            _workspace.Transactions,
+            Catalog,
+            PageCount,
+            Format,
+            readOnly: false,
+            exclusiveSession: true,
+            oldPassword,
+            newPassword,
+            encryptedFile: _session.EncryptedFile,
+            ensureWritable: pages => _session.Writable(pages, out string? wFail) is null ? wFail : null);
+        if (outcome.ErrorNumber is { } errNo)
+        {
+            return Fail(errNo, outcome.ErrorDescription!);
+        }
+        if (outcome.NotModelledTag is { } tag)
+        {
+            return CallResult.Fail(Failure.NotModelled(tag, outcome.NotModelledDetail ?? tag));
+        }
+        if (outcome.Accepted.Error is { } error)
+        {
+            return EditPublication.Published(error);
+        }
+        if (outcome.Accepted.Open != MutationOpen.None)
+        {
+            return EditPublication.Open(outcome.Accepted.Open, outcome.Accepted.Detail);
+        }
+        return CallResult.Nothing;
     }
 
     private static void CleanupCreatedFile(SessionFile file, string fullPath)

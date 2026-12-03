@@ -305,26 +305,50 @@ public sealed class IndexEntryInsert(byte[] newEntry, FormatDescriptor d) : IPag
     {
         failure = null;
         int capacity = 0;
-        var codecs = new FieldKeyCodec[columns.Count];
+        var codecs = new FieldKeyCodec?[columns.Count];
+        var localeOrders = new TextSortOrder?[columns.Count];
         for (int i = 0; i < codecs.Length; i++)
         {
-            if (IndexKeys.CodecFor(columns[i], out KeyCodecRefusal refusal, keyColumns[i].Ascending) is not { } codec)
+            if (IndexKeys.CodecFor(columns[i], out KeyCodecRefusal refusal, keyColumns[i].Ascending) is { } codec)
+            {
+                codecs[i] = codec;
+                capacity += codec.MaxFieldBytes;
+            }
+            else if (refusal == KeyCodecRefusal.SortOrderNotModelled
+                && columns[i].TextSort is { } localeOrder
+                && LocaleTextKeys.IsSupported(localeOrder))
+            {
+                localeOrders[i] = localeOrder;
+                capacity += 1 + LocaleTextKeys.MaxPayloadBytes();
+            }
+            else
             {
                 failure = $"column {columns[i].Name} has no key codec ({refusal})";
                 return null;
             }
-            codecs[i] = codec;
-            capacity += codec.MaxFieldBytes;
         }
         byte[] key = new byte[Math.Max(capacity, IndexKeys.MaxUnshortenedKey + 2)];
         int length = 0;
         for (int i = 0; i < codecs.Length; i++)
         {
             NativeValue v = values[valuesByColumnOrdinal ? columns[i].Ordinal : i];
-            if (EntryKeys.ValueOf(v) is not { } value || !IndexKeys.TryWriteField(key.AsSpan(length), codecs[i], keyColumns[i].Ascending, value, out int written))
+            int written;
+            if (codecs[i] is { } codec)
             {
-                failure = $"a {v.Kind} key value for column {columns[i].Name}";
-                return null;
+                if (EntryKeys.ValueOf(v) is not { } value || !IndexKeys.TryWriteField(key.AsSpan(length), codec, keyColumns[i].Ascending, value, out written))
+                {
+                    failure = $"a {v.Kind} key value for column {columns[i].Name}";
+                    return null;
+                }
+            }
+            else
+            {
+                if (EntryKeys.ValueOf(v) is not { } value
+                    || !LocaleTextKeys.TryEncodeField(localeOrders[i]!.Value, value, keyColumns[i].Ascending, key.AsSpan(length), out written, TextKeyExtent.IndexedPrefix))
+                {
+                    failure = $"a {v.Kind} key value for column {columns[i].Name} (sort {localeOrders[i]!.Value})";
+                    return null;
+                }
             }
             length += written;
         }

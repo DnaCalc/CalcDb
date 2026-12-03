@@ -338,7 +338,7 @@ internal sealed class AdoOpenSession : ISqlSessionHost
 
     public DatabaseHeader Header => _shared.Core.Header;
 
-    public TextSortOrder SortOrder => Header.SortOrder;
+    public TextSortOrder? SortOrder => Header.SortOrder;
 
     public CatalogSnapshot Catalog => _shared.Core.Catalog;
 
@@ -2029,6 +2029,26 @@ internal sealed unsafe class ConnectionObject : AdoObject
             FileProfile profile = selectedProfile;
 
             FormatDescriptor format = profile.Descriptor;
+            string databasePassword = ReadText(initValues["Jet OLEDB:Database Password"]);
+            if (!DatabaseProtection.TryAuthenticate(headerBytes, databasePassword, out DatabaseProtectionInfo? protInfo, out IFormatPageCipher cipher, out _, format))
+            {
+                file.Dispose();
+                DisposeValues(initValues);
+                if (protInfo?.Kind == DatabaseProtectionKind.UnsupportedProvider)
+                {
+                    return new AsyncOpenOutcome { Kind = AsyncOpenOutcomeKind.Refusal, Refusal = Failure.NotModelled("NotModelled.UnsupportedCryptoProvider", protInfo.FailureDetail ?? "unsupported encryption provider") };
+                }
+                return new AsyncOpenOutcome
+                {
+                    Kind = AsyncOpenOutcomeKind.FailAce,
+                    PersistSecurityInfo = persistSecurityInfo,
+                    Scode = HResultAuthFailed,
+                    Description = "Not a valid password.",
+                    HelpContext = 5003031,
+                    SqlState = "3031",
+                    NativeError = -124782449,
+                };
+            }
             DatabaseHeader decodedHeader = DatabaseHeader.Decode(headerBytes, format);
             if (decodedHeader.SortOrder.Identifier != TextSortOrder.GeneralIdentifier)
             {
@@ -2039,7 +2059,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
 
             InProcessFileCoordinator coordinator = FileSessionPool.GetOrCreateCoordinator(full);
             ulong pages = file.GetExtent() / (ulong)format.PageSize;
-            var cache = file.CreateCache(format.PageSize, CachePages, coordinator.Locks);
+            var cache = file.CreateCache(format.PageSize, CachePages, coordinator.Locks, cipher, out EncryptedDatabaseFile encryptedFile);
             CatalogSnapshot? catalog = CatalogBootstrap.Open(cache, format, pages, out CatalogFailure? catalogFailure, readProperties: true);
             if (catalog is null)
             {
@@ -2068,7 +2088,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 }
             }
 
-            var freshCore = new ComDatabaseSession(file, lockFile, cache, profile, decodedHeader, pages, catalog, readOnly: false, "ADO session", exclusive: exclusive);
+            var freshCore = new ComDatabaseSession(file, lockFile, cache, profile, decodedHeader, pages, catalog, readOnly: false, "ADO session", exclusive: exclusive, encryptedFile: encryptedFile);
             freshCore.AttachFileCoordinator(coordinator, EngineKind.Ado);
             SharedComSession shared = AdoFilePool.Register(full, freshCore);
 
