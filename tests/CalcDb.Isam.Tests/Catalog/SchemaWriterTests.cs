@@ -1113,9 +1113,13 @@ public sealed partial class SchemaWriterTests
         TextSortOrder generalV1 = new(TextSortOrder.GeneralIdentifier, 0, 1);
         Assert.Equal(FieldNameClash.Duplicate, SchemaWriter.FieldNameClashOf(["a"], "a", generalV1, out _));
         Assert.Equal(FieldNameClash.None, SchemaWriter.FieldNameClashOf(["a"], "b", generalV1, out _));
+        // French 1036/0 ASCII names are admitted per 216d483f43.a1 (FR_T); unrecorded non-General sort orders (e.g. Italian 1040/0) refuse non-identical pairs.
         TextSortOrder french = new(1036, 0, 0);
         Assert.Equal(FieldNameClash.Duplicate, SchemaWriter.FieldNameClashOf(["a"], "a", french, out _));
-        Assert.Equal(FieldNameClash.Undecided, SchemaWriter.FieldNameClashOf(["a"], "b", french, out string? nonGeneralWhy));
+        Assert.Equal(FieldNameClash.None, SchemaWriter.FieldNameClashOf(["a"], "b", french, out _));
+        TextSortOrder italian = new(1040, 0, 0);
+        Assert.Equal(FieldNameClash.Duplicate, SchemaWriter.FieldNameClashOf(["a"], "a", italian, out _));
+        Assert.Equal(FieldNameClash.Undecided, SchemaWriter.FieldNameClashOf(["a"], "b", italian, out string? nonGeneralWhy));
         Assert.Contains("is not recorded", nonGeneralWhy);
         Assert.Equal(FieldNameClash.Undecided, SchemaWriter.FieldNameClashOf(["a"], "b", null, out _));
     }
@@ -3877,15 +3881,9 @@ public sealed partial class SchemaWriterTests
             Assert.Equal(before, sQd.File.Snapshot());
         }
 
+        // Note: exclusive ACCDB Field.Required = true is now implemented per r-dao-1b/create-rich-accdb (0ec864275e.a1 call 53)
+        // and r-q66-ready-gate/create-props-rich-and-parameter-values-accdb (412ece7940.a1 call 106).
         byte[] fmPg1 = Kept.ReadHandle("field-default-required-put-accdb", "pg1", "r-q56-dao-ddl-props");
-        using (var sFmExcl = new Session(fmPg1, exclusive: true))
-        {
-            byte[] before = sFmExcl.File.Snapshot();
-            SchemaOutcome r = sFmExcl.Writer().SetFieldMetadata(sFmExcl.Workspace, "TE", "B", FieldMetadataProperty.Required, required: true);
-            Assert.False(r.Succeeded);
-            Assert.False(r.PublishedAny);
-            Assert.Equal(before, sFmExcl.File.Snapshot());
-        }
         using (var sMissingClear = new Session(fmPg1))
         {
             byte[] before = sMissingClear.File.Snapshot();

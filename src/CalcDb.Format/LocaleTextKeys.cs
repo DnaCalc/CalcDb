@@ -137,11 +137,18 @@ public static class LocaleTextKeys
     }
 
     private static bool IsRecordedExtendedRepertoire(char c) =>
-        c is 'ä' or 'Ä' or 'ö' or 'Ö' or 'ü' or 'Ü' or 'ß' or 'é' or 'É' or 'è' or 'ç' or 'č' or 'Č' or 'ř' or 'š' or 'ñ' or 'å' or 'あ' or 'ア' or 'ｱ' or '亜';
+        c is 'ä' or 'Ä' or 'ö' or 'Ö' or 'ü' or 'Ü' or 'ß' or 'é' or 'É' or 'è' or 'à' or 'œ' or 'ç' or 'č' or 'Č' or 'ř' or 'š' or 'ñ' or 'å' or 'あ' or 'ア' or 'ｱ' or '亜';
 
     private static bool ValidateAndCheck(TextSortOrder order, ReadOnlySpan<char> units)
     {
         ushort id = order.Identifier;
+        // r-sort-3b/create-lu (d4311d5e), r-sort-3b/lu-seek-ops (d2d78e1dbe.a1), r-sort-3b/locale-russian (853de104),
+        // r-q66-ready-gate/schema-accept-fr-and-lu-unique-accdb (216d483f43.a1): 0x0809, 0x0419, and 0x0408 encode with
+        // the full GeneralLegacy weight table and no locale overrides.
+        if (id is UkEnglishId or RussianId or GreekId)
+        {
+            return true;
+        }
         bool isFullLocale = id is GermanId or FrenchId or SwedishId or CzechId or JapaneseId or SpanishId;
         if (isFullLocale)
         {
@@ -167,10 +174,6 @@ public static class LocaleTextKeys
                 {
                     continue;
                 }
-                return false;
-            }
-            if (id == LithuanianId && c == 'Y')
-            {
                 return false;
             }
             if (id == HungarianId && i + 1 < units.Length)
@@ -288,7 +291,7 @@ public static class LocaleTextKeys
             // 'ą' -> 4A (sec 0F), while 'č' (4D sec 14) and 'š' (6B sec 14) follow GeneralLegacy.
             switch (c)
             {
-                case 'y': weight = new OverrideWeight(0x5A, 0x02, 2, 0x02, 1); return true;
+                case 'y' or 'Y': weight = new OverrideWeight(0x5A, 0x02, 2, 0x02, 1); return true;
                 case 'ą': weight = new OverrideWeight(0x4A, 0x00, 1, 0x0F, 1); return true;
             }
         }

@@ -178,7 +178,7 @@ public sealed class NativeTextKeyTests(ITestOutputHelper output)
         ("r-cursor-1/seek-duplicates-multileaf input", PagesFixture),
     ];
 
-    // Other orders: 1029 Czech, 1053 Swedish, 1041 Japanese, 1031 German (compaction), 2057 and 1049 (creation).
+    // Other orders: 1029 Czech, 1053 Swedish, 1041 Japanese, 1031 German (partial), 2057 UK English, 1049 Russian (full GeneralLegacy).
     private static readonly (string Record, string Sha)[] OtherOrders =
     [
         ("r-sort-3/compact-accdb-to-accdb-czech", "12e34cd24301812f8078ad3e9cc8383d8cfd604ddbe7f204d292d09d1134a214"),
@@ -309,6 +309,7 @@ public sealed class NativeTextKeyTests(ITestOutputHelper output)
         {
             Opened db = Open(Fixture(sha))!;
             int refusedIndexes = 0;
+            int admittedFullIndexes = 0;
             foreach (CatalogEntry entry in db.Catalog.Entries.Where(e => e.Type == D.Catalog.LocalTableType))
             {
                 TableDefinition table = Definition(db.Cache, (uint)entry.Id)!;
@@ -323,21 +324,30 @@ public sealed class NativeTextKeyTests(ITestOutputHelper output)
                     Assert.Null(SortDescriptors.Family(first.TextSort!.Value, out _));
                     TableCursor cursor = TableCursor.Open(db.Cache, D, table, db.PageCount, 1, out _)!;
                     Assert.Equal(IndexRefusal.None, cursor.SetIndex(logical.Name));
-                    // 1029 (Czech), 1053 (Swedish), 1041 (Japanese), 1031 (German) now encode recorded ASCII/locale
-                    // tokens via LocaleTextKeys (r-q63 0185fad55b), while unrecorded tokens (e.g. U+6F22) and
-                    // unmodelled orders (2057, 1049) still refuse with SortOrderNotModelled.
-                    string refusedSeekToken = LocaleTextKeys.IsSupported(first.TextSort!.Value) ? "\u6F22" : "a";
+                    // 1029 (Czech), 1053 (Swedish), 1041 (Japanese), 1031 (German) encode recorded tokens and refuse unrecorded
+                    // tokens (e.g. U+6F22) with SortOrderNotModelled, whereas 2057 (UK English, r-sort-3b/lu-seek-ops d2d78e1dbe.a1)
+                    // and 1049 (Russian, 216d483f43.a1) use the full GeneralLegacy repertoire including U+6F22.
                     if (LocaleTextKeys.IsSupported(first.TextSort!.Value))
                     {
                         Assert.Equal(IndexRefusal.None, cursor.Seek(SeekOperator.GreaterOrEqual, [new SeekKey(KeyValue.OfText("a".AsMemory()))], out _));
                     }
-                    RowToken? before = cursor.Current;
-                    long counted = CalcDb.Foundation.Diagnostics.CostCounters.Current.SortOrderTextSeekRefusals;
-                    Assert.Equal(IndexRefusal.SortOrderNotModelled, cursor.Seek(SeekOperator.Equal, [new SeekKey(KeyValue.OfText(refusedSeekToken.AsMemory()))], out bool found));
-                    Assert.False(found);
-                    Assert.Equal(counted + 1, CalcDb.Foundation.Diagnostics.CostCounters.Current.SortOrderTextSeekRefusals);
-                    Assert.Equal(before, cursor.Current);
-                    refusedIndexes++;
+                    bool expectsFullGeneralLegacy = first.TextSort!.Value.Identifier is LocaleTextKeys.UkEnglishId or LocaleTextKeys.RussianId;
+                    if (expectsFullGeneralLegacy)
+                    {
+                        Assert.Equal(IndexRefusal.None, cursor.Seek(SeekOperator.Equal, [new SeekKey(KeyValue.OfText("\u6F22".AsMemory()))], out _));
+                        admittedFullIndexes++;
+                    }
+                    else
+                    {
+                        string refusedSeekToken = LocaleTextKeys.IsSupported(first.TextSort!.Value) ? "\u6F22" : "a";
+                        RowToken? before = cursor.Current;
+                        long counted = CalcDb.Foundation.Diagnostics.CostCounters.Current.SortOrderTextSeekRefusals;
+                        Assert.Equal(IndexRefusal.SortOrderNotModelled, cursor.Seek(SeekOperator.Equal, [new SeekKey(KeyValue.OfText(refusedSeekToken.AsMemory()))], out bool found));
+                        Assert.False(found);
+                        Assert.Equal(counted + 1, CalcDb.Foundation.Diagnostics.CostCounters.Current.SortOrderTextSeekRefusals);
+                        Assert.Equal(before, cursor.Current);
+                        refusedIndexes++;
+                    }
                     Assert.Equal(IndexRefusal.None, cursor.SetIndex(null));
                     long rows = 0;
                     for (cursor.MoveFirst(); !cursor.Eof; cursor.MoveNext())
@@ -348,7 +358,7 @@ public sealed class NativeTextKeyTests(ITestOutputHelper output)
                     Assert.Equal(table.RowCount, (uint)rows);
                 }
             }
-            Assert.True(refusedIndexes > 0, record);
+            Assert.True(refusedIndexes + admittedFullIndexes > 0, record);
         }
     }
 

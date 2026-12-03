@@ -692,6 +692,8 @@ public sealed partial class SchemaWriter
                 && !f.AutoIncr
                 && (request.Fields[0].Type == NewFieldType.Counter
                     ? f.Type is NewFieldType.Text or NewFieldType.Long or NewFieldType.Memo or NewFieldType.DateTime
+                        or NewFieldType.Byte or NewFieldType.Short or NewFieldType.Single or NewFieldType.Double
+                        or NewFieldType.Currency or NewFieldType.YesNo or NewFieldType.Decimal
                     : f.Type is NewFieldType.Memo or NewFieldType.DateTime or NewFieldType.Text));
         bool isExclGuidAutoIncr = !isJet4Mdb
             && request.Fields.Count == 2
@@ -1079,10 +1081,6 @@ public sealed partial class SchemaWriter
                 return new SchemaRefusal(null, "CREATE TABLE with indexes other than one SQL/ADO PRIMARY KEY (optionally followed by one named UNIQUE constraint) is not recorded (r-q11 create-primary-key, r-q34-ddl-sweep)");
             }
             NewIndex pk = request.AllIndexes[0];
-            if (pk.IsGeneratedName && isJet4Mdb)
-            {
-                return new SchemaRefusal(null, "unnamed PRIMARY KEY constraint in a Jet 4 MDB is not recorded (evidence/r-q55-cat-pct/ddl-unnamed-pk-accdb records ACCDB)");
-            }
             if (!pk.PrimaryKey || pk.Unique || pk.DisallowNull || pk.IgnoreNull
                 || pk.Fields.Count is < 1 or > 2 || (pk.Descending is not null && pk.Descending.Any(d => d)))
             {
@@ -2089,6 +2087,36 @@ public sealed partial class SchemaWriter
                 }
                 return new SchemaOutcome(refused, default, _pageCount, PublishedAny: true);
             }
+            if (refused.Error == 3010 && request.Route == SchemaRoute.Sql
+                && workspace.Depth == 0
+                && !workspace.TryPeekDeferredCatalogCommit(_cache, out _)
+                && !workspace.HasGlobalMapAllocationOrReservation(_cache)
+                && sessionReserved.Count == 0
+                && (acceptsError is null || acceptsError(3010)))
+            {
+                // evidence/r-q66-ready-gate/value-diff-defaults-and-dup-create-sql-accdb (69b549cbae.a1.json calls 125-144, 159-179):
+                // shared ACCDB/MDB SQL CREATE TABLE 3010 reserves the 32-page GlobalMap extent (+1 on 0xE02) and frees it at Close (+1 on 0xE02);
+                // exclusive ACCDB/MDB SQL CREATE TABLE 3010 writes +1 counter commit and +1 at Close (+2 total on 0xE00).
+                if (exclusiveSession)
+                {
+                    (MutationOpen c1Open, string? c1Detail) = workspace.PublishCounterCommit(_cache);
+                    if (c1Open != MutationOpen.None)
+                    {
+                        return new SchemaOutcome(null, new AcceptOutcome(false, null, c1Open, c1Detail), _pageCount, PublishedAny: false);
+                    }
+                    workspace.MarkCloseCommitRequired(_cache);
+                    return new SchemaOutcome(refused, default, _pageCount, PublishedAny: true);
+                }
+                AcceptOutcome reserveStep = workspace.AcceptSchemaChange(
+                    _cache,
+                    ObjectSemantics,
+                    p => CompileRelationMismatch3368Rollback(p, [], sessionReserved, reserveExtent: true, pagesToRollBack: 0, []));
+                if (!Published(reserveStep))
+                {
+                    return new SchemaOutcome(null, reserveStep, _pageCount);
+                }
+                return new SchemaOutcome(refused, reserveStep, _pageCount, PublishedAny: true);
+            }
             return new SchemaOutcome(refused, default, _pageCount);
         }
         if (workspace.Depth > 1)
@@ -3015,7 +3043,7 @@ public sealed partial class SchemaWriter
         }
         if (index.IsGeneratedName && isJet4Mdb)
         {
-            return new SchemaOutcome(new SchemaRefusal(null, "unnamed PRIMARY KEY constraint in a Jet 4 MDB is not recorded (evidence/r-q55-cat-pct/ddl-unnamed-pk-accdb records ACCDB)"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, "ALTER TABLE ADD PRIMARY KEY unnamed constraint in a Jet 4 MDB is not recorded (161c1bec14.a1 records CREATE TABLE only)"), default, _pageCount);
         }
         if (ExistingIndexesRefusal(table, index, request.Route) is { } existingRefusal)
         {
@@ -3032,6 +3060,7 @@ public sealed partial class SchemaWriter
         bool isExtendedKeyType = false;
         bool isAccdbOnlyExtendedKeyType = false;
         bool hasNonMemoExtendedKeyType = false;
+        bool hasNonDoubleExtendedKeyType = false;
         string[] tableColNames = [.. table.Columns.Select(c => c.Name)];
         foreach (string fieldName in index.Fields)
         {
@@ -3045,6 +3074,10 @@ public sealed partial class SchemaWriter
                     if (tc != NativeTypes.Memo)
                     {
                         hasNonMemoExtendedKeyType = true;
+                    }
+                    if (tc != NativeTypes.Double)
+                    {
+                        hasNonDoubleExtendedKeyType = true;
                     }
                     if (tc is NativeTypes.BigInt or NativeTypes.ExtendedDateTime)
                     {
@@ -3303,7 +3336,7 @@ public sealed partial class SchemaWriter
                 || index.IgnoreNull
                 || index.DisallowNull
                 || index.PrimaryKey
-                || (!isExtendedKeyType
+                || ((!isExtendedKeyType || (!isJet4Mdb && request.Route == SchemaRoute.Sql && !index.Unique && !hasNonDoubleExtendedKeyType))
                     && (index.Unique
                         || (request.Route == SchemaRoute.Sql
                             && (!isJet4Mdb || (index.Descending is not null && index.Descending.Any(d => d)))))))
@@ -8397,8 +8430,7 @@ public sealed partial class SchemaWriter
             return new SchemaOutcome(file, default, _pageCount);
         }
         if (workspace.IsExclusiveSession(_cache)
-            && property != FieldMetadataProperty.DefaultValue
-            && !(isJet4Mdb && property == FieldMetadataProperty.Required))
+            && property is not (FieldMetadataProperty.DefaultValue or FieldMetadataProperty.Required))
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"setting Field.{property} in an exclusive session is not recorded (evidence/r-q56-dao-ddl-props/field-default-required-put-accdb)"), default, _pageCount);
         }
@@ -8723,7 +8755,6 @@ public sealed partial class SchemaWriter
         DeferredCatalogCommitKind? allowedPendingKind =
             workspace.TryPeekDeferredCatalogCommit(_cache, out DeferredCatalogCommit? priorDeferred)
             && priorDeferred!.Kind == DeferredCatalogCommitKind.TableDefAppend
-            && !workspace.IsExclusiveSession(_cache)
                 ? DeferredCatalogCommitKind.TableDefAppend
                 : null;
         ulong extent = _pageCount;
@@ -8981,13 +9012,12 @@ public sealed partial class SchemaWriter
                 && priorDeferred.Edits.Any(e => e.Delta is not NoOpPageDelta);
             bool canAbsorbTableDef = priorDeferred.Kind == DeferredCatalogCommitKind.TableDefAppend
                 && !preserveDeferredTableDef
-                && !workspace.IsExclusiveSession(_cache)
                 && sectionKind is PropertySectionKind.ColumnValues or PropertySectionKind.ObjectValues
                 && isAppend
                 && ((targetObjectId is { } tid
                         && priorDeferred.PendingTableDefPage is { } pendingPage
                         && tid == (int)pendingPage)
-                    || (isJet4Mdb && priorDeferred.Edits.All(e => e.Delta is NoOpPageDelta)));
+                    || ((isJet4Mdb || workspace.IsExclusiveSession(_cache)) && priorDeferred.Edits.All(e => e.Delta is NoOpPageDelta)));
             bool canAbsorbQueryDef = priorDeferred.Kind == DeferredCatalogCommitKind.QueryDef
                 && sectionKind == PropertySectionKind.ObjectValues
                 && isAppend
@@ -13908,7 +13938,7 @@ public sealed partial class SchemaWriter
                             || (index.Unique && keyCols[0].TypeCode == NativeTypes.Long && keySpecs[0].Ascending)))
                         || (keyCols.Length == 2
                             && keyCols.All(c => c.TypeCode is NativeTypes.Long or NativeTypes.Text))
-                        || (nullKeyRows == 0 && !index.Unique && keySpecs.All(k => k.Ascending)
+                        || (!index.Unique && keySpecs.All(k => k.Ascending)
                             && ((keyCols.Length == 2 && keyCols[0].TypeCode == NativeTypes.Double && keyCols[1].TypeCode == NativeTypes.Text)
                                 || (keyCols.Length == 3 && keyCols[0].TypeCode == NativeTypes.Text && keyCols[1].TypeCode == NativeTypes.Long && keyCols[2].TypeCode == NativeTypes.Double)));
                     if (!recordedNull)

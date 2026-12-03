@@ -441,6 +441,17 @@ public sealed class EditFrame : IDisposable
             ConversionResult converted = AssignmentConversion.Convert(sampled, c.Column, _table.Lcid, allowDaoConversions: true);
             if (!converted.Succeeded)
             {
+                // evidence/r-q66-ready-gate/value-diff-defaults-and-dup-create-sql-accdb (69b549cbae.a1 calls 74, 79[13], 84, p45):
+                // Draft Decimal(38, 0) with fractional DefaultValue ("12.34") evaluates at AddNew/INSERT to 17 zero bytes (non-null)
+                // while storing no scale-truncated fraction; DAO Field.Value() refuses it on read with 0x800A0BB8.
+                if (converted.Error?.Number == MutationError.DecimalScaleTruncation
+                    && c.Column.TypeCode == NativeTypes.Numeric
+                    && c.Column.NumericPrecision == 38
+                    && c.Column.NumericScale == 0)
+                {
+                    defaults[i] = NativeValue.Of(new NativeDecimal(false, 0, 0));
+                    continue;
+                }
                 return EditOutcome.NotModelled(MutationOpen.Default, $"the default of {c.QualifiedName} does not convert to the field ({converted.Error?.Number}, {converted.Open})");
             }
             defaults[i] = converted.Value;

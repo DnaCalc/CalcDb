@@ -291,9 +291,11 @@ public sealed unsafe class CheckConstraintAndExtentTests
         Assert.Equal(NativeKind.Null, AssignmentConversion.Convert(empty, colText, 7177, allowDaoConversions: true).Value.Kind);
         Assert.Equal(NativeKind.Null, AssignmentConversion.Convert(empty, colGuid, 7177, allowDaoConversions: true).Value.Kind);
 
-        // VT_NULL -> False on Yes/No (DAO mode only)
+        // VT_NULL -> False on Yes/No (both SQL and DAO: 69b549cbae.a1 call 75 sql-null, conv-dao-scalars-* call 378)
         var nullVar = new NativeVariant { Vt = (ushort)VarType.Null };
-        Assert.Equal(MutationOpen.ConversionNotRecorded, AssignmentConversion.Convert(nullVar, colBool, 7177).Open);
+        ConversionResult sqlNullBool = AssignmentConversion.Convert(nullVar, colBool, 7177);
+        Assert.True(sqlNullBool.Succeeded);
+        Assert.False(sqlNullBool.Value.Boolean);
         ConversionResult nullBool = AssignmentConversion.Convert(nullVar, colBool, 7177, allowDaoConversions: true);
         Assert.True(nullBool.Succeeded);
         Assert.False(nullBool.Value.Boolean);

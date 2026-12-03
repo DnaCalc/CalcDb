@@ -39,13 +39,12 @@ public static unsafe class AssignmentConversion
         VarType vt = incoming.Type;
         if (vt == VarType.Null)
         {
-            // evidence/r-q53-conv-abspos-subq-loc/conv-dao-scalars-accdb, conv-dao-scalars-mdb (call 378): DAO Field.Value = Null on a
-            // Yes/No column stores False (0) and reads back VT_BOOL 0.
+            // evidence/r-q53-conv-abspos-subq-loc/conv-dao-scalars-accdb, conv-dao-scalars-mdb (call 378) and
+            // evidence/r-q66-ready-gate/value-diff-defaults-and-dup-create-sql-accdb (69b549cbae.a1 call 75 sql-null):
+            // Null on a Yes/No column (DAO or SQL) stores False (0) and reads back VT_BOOL 0.
             if (column.TypeCode == NativeTypes.Boolean)
             {
-                return allowDaoConversions
-                    ? new ConversionResult(new NativeValue(NativeKind.Boolean) { Boolean = false })
-                    : Open(MutationOpen.ConversionNotRecorded);
+                return new ConversionResult(new NativeValue(NativeKind.Boolean) { Boolean = false });
             }
             return new ConversionResult(NativeValue.Null);
         }
