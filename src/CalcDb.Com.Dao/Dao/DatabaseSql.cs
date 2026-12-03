@@ -99,6 +99,9 @@ internal sealed class DatabaseSql(DatabaseObject database) : ComSqlDatabase(new 
 
         /// <summary>An open recordset of this Database (or a peer sharing its session) locks the table (<see cref="TableHold.Locked"/>; ACE's 3211).</summary>
         public bool IsTableInUse(string tableName) => database.SharedHold(tableName) == TableHold.Locked;
+
+        public ComDatabaseSession? AcquireLinkedSession(string databasePath, out LinkedTargetError error, out string? failure, out string fullPath) =>
+            database.AcquireLinkedSession(databasePath, out error, out failure, out fullPath);
     }
 }
 

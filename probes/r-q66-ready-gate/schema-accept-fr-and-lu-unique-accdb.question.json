@@ -1,0 +1,190 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q66-ready-gate/schema-accept-fr-and-lu-unique-accdb",
+  "bookRefs": [
+    "R-SORT-3",
+    "R-CAT-1",
+    "SORT-CHECK",
+    "CAT-X"
+  ],
+  "description": "Keep-pages probe for SchemaAccept.Publication, Edit.UniqueIndex, and MixedOrderTypes: (1) French 0x040C DDL + compound index/table publication (FR_T with IX_FKN3, IX_FKdN, IX_FDK) plus General 0x0409 3-col IX_FKN3 with keep: true pages before/after each DDL; (2) r-sort-3b-lu (0x0809) UQ3 & genuine Lithuanian 0x0427 (CP=1257) UQLT unique index collision rules with keep: true pages; (3) Russian 0x0419 and Greek 0x0408 ACCDBs with GROUP BY K ORDER BY K and ORDER BY K, ID + IX_K and keep: true pages.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "lu",
+      "fileName": "r-sort-3b-lu.accdb",
+      "sha256": "d4311d5e0d1e361133a616d1564c4a2f734bee1ecfd0da2d5b7af0344b6640ac",
+      "length": 253952,
+      "provenance": "r-sort-3b.create-lu.79425354c3.a1 qk1-79425354c370cc2c3226b7cbe1c82bbc2fde8b8a763b0431ef519c00f3a253af output:r-sort-3b-lu.accdb"
+    }
+  ],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pglu_in", "file": "input:lu", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pglu_in", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pglu_in"},
+
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "q66-fr-040c.accdb"},
+      {"type": "bstr", "text": ";LANGID=0x040C;CP=1252;COUNTRY=0"},
+      {"type": "i4", "value": 128}
+    ], "bind": "dfr"},
+    {"op": "invoke", "target": "dfr", "member": "CollatingOrder", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "dfr", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE FR_T (ID LONG CONSTRAINT PK_FR PRIMARY KEY, K TEXT(20), N LONG, D DOUBLE)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dfr", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO FR_T VALUES (1, Null, Null, Null)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dfr", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO FR_T VALUES (2, '', 0, 0)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dfr", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO FR_T VALUES (3, 'a', 1, 1.5)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dfr", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO FR_T VALUES (4, 'A', 256, 256.5)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dfr", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO FR_T VALUES (5, 'à', -1, -1.5)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dfr", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO FR_T VALUES (6, 'é', 1, 1.5)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dfr", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO FR_T VALUES (7, 'è', 1, 2.5)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dfr", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO FR_T VALUES (8, 'c', 0, 0)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dfr", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO FR_T VALUES (9, 'ç', 0, 1.0)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dfr", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO FR_T VALUES (10, 'oe', 2, 2.0)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dfr", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO FR_T VALUES (11, 'œ', 2, 1.0)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dfr", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "dfr"},
+    {"op": "observeFiles", "label": "after-fr-seed-close", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgfr0", "file": "work:q66-fr-040c.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgfr0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pgfr0"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q66-fr-040c.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "dfr1"},
+    {"op": "invoke", "target": "dfr1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX_FKN3 ON FR_T (K, N, D)"}, {"type": "i4", "value": 128}]},
+    {"op": "observeFiles", "label": "after-fr-ix1-open", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgfr1", "file": "work:q66-fr-040c.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgfr1", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pgfr1"},
+    {"op": "invoke", "target": "dfr1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX_FKdN ON FR_T (K DESC, N)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dfr1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX_FDK ON FR_T (D, K)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dfr1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "dfr1"},
+    {"op": "observeFiles", "label": "after-fr-ixes-close", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgfr2", "file": "work:q66-fr-040c.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgfr2", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pgfr2"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "lu"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "dlu"},
+    {"op": "invoke", "target": "dlu", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE UQ3 (ID LONG CONSTRAINT PK_UQ3 PRIMARY KEY, K TEXT(40))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dlu", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE UNIQUE INDEX UX_K ON UQ3 (K)"}, {"type": "i4", "value": 128}]},
+    {"op": "observeFiles", "label": "after-lu-uq3-ddl-open", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pglu0", "file": "input:lu", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pglu0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pglu0"},
+    {"op": "invoke", "target": "dlu", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO UQ3 (ID, K) SELECT ID, K FROM T WHERE ID = 1"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dlu", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO UQ3 (ID, K) SELECT ID, K FROM T WHERE ID = 2"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dlu", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO UQ3 (ID, K) SELECT ID, K FROM T WHERE ID = 3"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dlu", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO UQ3 (ID, K) SELECT ID, K FROM T WHERE ID = 7"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dlu", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO UQ3 (ID, K) SELECT ID, K FROM T WHERE ID = 8"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dlu", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO UQ3 VALUES (101, 'ae')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dlu", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO UQ3 VALUES (102, 'æ')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dlu", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO UQ3 VALUES (103, 'ss')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dlu", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO UQ3 VALUES (104, 'ß')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dlu", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO UQ3 VALUES (105, 'Fé')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dlu", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO UQ3 VALUES (106, 'Fé')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dlu", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "dlu"},
+    {"op": "observeFiles", "label": "after-lu-uq3-close", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pglu1", "file": "input:lu", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pglu1", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pglu1"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "q66-lt-0427-uq.accdb"},
+      {"type": "bstr", "text": ";LANGID=0x0427;CP=1257;COUNTRY=0"},
+      {"type": "i4", "value": 128}
+    ], "bind": "dlt"},
+    {"op": "invoke", "target": "dlt", "member": "CollatingOrder", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "dlt", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE UQLT (ID LONG CONSTRAINT PK_UQLT PRIMARY KEY, K TEXT(40))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dlt", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE UNIQUE INDEX UX_K ON UQLT (K)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dlt", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO UQLT VALUES (1, Null)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dlt", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO UQLT VALUES (2, Null)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dlt", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO UQLT VALUES (3, '')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dlt", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO UQLT VALUES (4, ' ')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dlt", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO UQLT VALUES (5, 'a')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dlt", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO UQLT VALUES (6, 'A')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dlt", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO UQLT VALUES (7, 'ą')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dlt", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO UQLT VALUES (8, 'i')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dlt", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO UQLT VALUES (9, 'y')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dlt", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO UQLT VALUES (10, 'Y')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dlt", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO UQLT VALUES (11, 'c')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dlt", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO UQLT VALUES (12, 'č')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dlt", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO UQLT VALUES (13, 'ae')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dlt", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO UQLT VALUES (14, 'æ')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dlt", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "dlt"},
+    {"op": "observeFiles", "label": "after-lt-uq-close", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pglt", "file": "work:q66-lt-0427-uq.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pglt", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pglt"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "q66-ru-0419.accdb"},
+      {"type": "bstr", "text": ";LANGID=0x0419;CP=1252;COUNTRY=0"},
+      {"type": "i4", "value": 128}
+    ], "bind": "dru"},
+    {"op": "invoke", "target": "dru", "member": "CollatingOrder", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "dru", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY, K TEXT(255))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dru", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T VALUES (1, 'а')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dru", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T VALUES (2, 'б')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dru", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T VALUES (3, 'е')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dru", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T VALUES (4, 'ё')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dru", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T VALUES (5, 'я')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dru", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T VALUES (6, 'А')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dru", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T VALUES (7, 'Я')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dru", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX_K ON T (K)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dru", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT MIN(ID), COUNT(*) FROM T GROUP BY K ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "rru1"},
+    {"op": "loopUntil", "target": "rru1", "member": "EOF", "maxIterations": 12, "body": [
+      {"op": "invoke", "target": "rru1", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "forEachItem", "target": "fl", "bind": "fi", "maxItems": 2, "body": [
+        {"op": "invoke", "target": "fi", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rru1", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rru1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rru1"},
+    {"op": "invoke", "target": "dru", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "dru"},
+    {"op": "observeFiles", "label": "after-ru-close", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgru", "file": "work:q66-ru-0419.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgru", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pgru"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "q66-el-0408.accdb"},
+      {"type": "bstr", "text": ";LANGID=0x0408;CP=1252;COUNTRY=0"},
+      {"type": "i4", "value": 128}
+    ], "bind": "del"},
+    {"op": "invoke", "target": "del", "member": "CollatingOrder", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "del", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY, K TEXT(255))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "del", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T VALUES (1, 'α')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "del", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T VALUES (2, 'ά')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "del", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T VALUES (3, 'σ')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "del", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T VALUES (4, 'ς')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "del", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T VALUES (5, 'Ω')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "del", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX_K ON T (K)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "del", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT MIN(ID), COUNT(*) FROM T GROUP BY K ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "rel1"},
+    {"op": "loopUntil", "target": "rel1", "member": "EOF", "maxIterations": 10, "body": [
+      {"op": "invoke", "target": "rel1", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "forEachItem", "target": "fl", "bind": "fi", "maxItems": 2, "body": [
+        {"op": "invoke", "target": "fi", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "rel1", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rel1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rel1"},
+    {"op": "invoke", "target": "del", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "del"},
+    {"op": "observeFiles", "label": "after-el-close", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgel", "file": "work:q66-el-0408.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgel", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pgel"},
+
+    {"op": "release", "target": "eng"}
+  ]
+}

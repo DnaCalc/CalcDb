@@ -239,7 +239,11 @@ public sealed unsafe class AdoSelectRecordCountTests
             AssertRecordCountRefusal(cn, 3, 3, 1, 1, "SELECT n, Count(*) AS c FROM Nm GROUP BY n", "NotModelled.AdoRecordCount.ClientGroupBy");
             AssertRecordCountRefusal(cn, 3, 3, 1, 1, "SELECT DISTINCT n Mod 7 AS k FROM Nm", "NotModelled.AdoRecordCount.ClientDistinct");
             AssertRecordCountRefusal(cn, 3, 3, 1, 1, "SELECT TOP 10 n FROM Nm ORDER BY n DESC", "NotModelled.AdoRecordCount.ClientTop");
-            AssertRecordCountRefusal(cn, 3, 3, 1, 1, "SELECT a.n AS an, b.n AS bn FROM Nm AS a INNER JOIN Nm AS b ON a.n = b.n WHERE a.n < 3 ORDER BY a.n", "NotModelled.AdoRecordCount.Join");
+            // Joined SELECT on Client Static ReadOnly (3, 3, 1) on ACCDB is now recorded by
+            // r-q65-ready-gate/lithuanian-collation-like-order-and-czech-compact-accdb (61637487c6.a1 calls 115, 118, 120, 128, 131);
+            // LockType 3 remains unrecorded.
+            AssertRecordedCount(cn, loc: 3, cur: 3, lck: 1, opt: 1, "SELECT a.n AS an, b.n AS bn FROM Nm AS a INNER JOIN Nm AS b ON a.n = b.n WHERE a.n < 3 ORDER BY a.n", expectedCount: 2);
+            AssertRecordCountRefusal(cn, 3, 3, 3, 1, "SELECT a.n AS an, b.n AS bn FROM Nm AS a INNER JOIN Nm AS b ON a.n = b.n WHERE a.n < 3 ORDER BY a.n", "NotModelled.AdoRecordCount.Join");
             AssertRecordCountRefusal(cn, 3, 3, 1, 1, "SELECT n FROM Nm WHERE n = 1 UNION SELECT n FROM Nm WHERE n = 2", "NotModelled.AdoRecordCount.Union");
             AssertRecordCountRefusal(cn, 3, 3, 1, 1, "SELECT d.n FROM (SELECT n FROM Nm WHERE n < 3) AS d ORDER BY d.n", "NotModelled.AdoRecordCount.Subquery");
             AssertRecordCountRefusal(cn, 3, 3, 1, 1, "SELECT Count(*) AS c FROM Nm", "NotModelled.AdoRecordCount.UngroupedAggregate");

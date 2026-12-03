@@ -788,6 +788,62 @@ public sealed class ExpressionFunctionsTests
     }
 
     [Fact]
+    public void Memo_and_text_default_values_format_runtime_clock_and_rnd_under_session_lcid()
+    {
+        // evidence/r-q65-ready-gate/percent-position-small-and-outer-rollback-accdb (6f38ad30ea.a1 calls 313-383, LCID 7177):
+        // Date()/Now()/Time()/Rnd() DefaultValue on Memo/Text converts via session LCID at row evaluation time.
+        var binder = new ExpressionRuleBinder(new ExpressionContext(7177, TextCompareMode.Database, use: ExpressionUse.DefaultValue));
+        ColumnDescriptor memoCol = new()
+        {
+            Ordinal = 0,
+            Name = "M",
+            TypeCode = NativeTypes.Memo,
+            PhysicalNumber = 0,
+            VariableIndex = 0,
+            ColumnId = 0,
+            TypeInfo = 0,
+            Flags = 0x02,
+            ExtendedFlags = 0,
+            FixedOffset = 0,
+            IsFixed = false,
+            Length = 0,
+        };
+        ColumnDescriptor textCol = memoCol with { Ordinal = 1, Name = "T", TypeCode = NativeTypes.Text, Length = 50 };
+
+        foreach (string expr in new[] { "Date()", "Now()", "Time()", "Rnd()" })
+        {
+            using CalcDb.Isam.Edit.IFieldDefault? bound = binder.BindDefault(null!, memoCol, expr, out string? msg);
+            Assert.NotNull(bound);
+            Assert.Null(msg);
+            Assert.True(bound!.Sample(out NativeVariant val, out string? evalFail), evalFail);
+            Assert.Equal(VarType.Bstr, (VarType)val.Vt);
+            string text = Bstrs.Chars(val.Pointer).ToString();
+            Assert.False(string.IsNullOrEmpty(text));
+        }
+        {
+            using CalcDb.Isam.Edit.IFieldDefault? textNow = binder.BindDefault(null!, textCol, "Now()", out string? msg);
+            Assert.NotNull(textNow);
+            Assert.Null(msg);
+            Assert.True(textNow!.Sample(out NativeVariant val, out string? evalFail), evalFail);
+            Assert.Equal(VarType.Bstr, (VarType)val.Vt);
+        }
+    }
+
+    [Fact]
+    public void StrComp_with_database_compare_without_database_collation_fails_5()
+    {
+        // evidence/r-q65-ready-gate/lithuanian-collation-like-order-and-czech-compact-accdb (61637487c6.a1 call 52):
+        // StrComp(a.K, b.K, 2) without a database collation fails runtime error 5 (Invalid procedure call or argument).
+        ExpressionContext noDbCollation = new(1063, TextCompareMode.Database, databaseOrder: null, ExpressionUse.Query);
+        using BoundExpression? bound = BoundExpression.Compile("StrComp('a', 'b', 2)", new EmptySchema(), noDbCollation, out ExpressionFailure? bindFail);
+        Assert.Null(bindFail);
+        Assert.NotNull(bound);
+        Assert.False(bound!.Evaluate(EmptyRow.Instance));
+        Assert.NotNull(bound.LastFailure);
+        Assert.Equal(5, bound.LastFailure!.Number);
+    }
+
+    [Fact]
     public void Decimal_38_0_base_column_shifts_low32_to_mid32_in_expressions_while_scaled_and_calculated_stay_unshifted()
     {
         // evidence/r-dec-read/accdb-daofield-sql-literal (#74, #77, #85, #116) & evidence/r-ado-1b/param-decimal-scale (#70):

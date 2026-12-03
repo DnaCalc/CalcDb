@@ -47,6 +47,14 @@ public interface ISqlSessionHost
     bool IsTableInUse(string tableName);
 
     TextSortOrder? SortOrder => null;
+
+    ComDatabaseSession? AcquireLinkedSession(string databasePath, out LinkedTargetError error, out string? failure, out string fullPath)
+    {
+        error = LinkedTargetError.None;
+        failure = null;
+        fullPath = "";
+        return null;
+    }
 }
 
 /// <summary>Result of inspecting or opening an external ACCDB/MDB file referenced by an Access linked table.</summary>
@@ -55,6 +63,7 @@ public enum LinkedTargetError : byte
     None,
     FileNotFound,
     ObjectNotFound,
+    UnrecognizedFormat,
     ReadFailure,
 }
 
@@ -120,14 +129,14 @@ public sealed class LinkedTargetSession : IDisposable
             byte[] headerBytes = new byte[4096];
             if (file.GetExtent() < (ulong)headerBytes.Length || file.ReadAt(0, headerBytes).Status != TransferStatus.Complete)
             {
-                error = LinkedTargetError.ReadFailure;
+                error = LinkedTargetError.UnrecognizedFormat;
                 detail = $"linked database '{fullPath}' is shorter than one page or unreadable";
                 return null;
             }
             ProfileRefusal refusal = ProfileSelector.Select(headerBytes, out FileProfile? profile);
             if (profile is null)
             {
-                error = LinkedTargetError.ReadFailure;
+                error = LinkedTargetError.UnrecognizedFormat;
                 detail = $"linked database '{fullPath}' has an unrecorded file profile ({refusal})";
                 return null;
             }
@@ -221,6 +230,7 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
     private readonly Dictionary<string, TableDefinition?> _tables = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, LinkedTargetSession> _linkedTargets = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<TableDefinition, LinkedTargetSession> _linkedTableTargets = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<TableDefinition, (ComDatabaseSession Session, CatalogEntry Entry)> _linkedTableSessions = new(ReferenceEqualityComparer.Instance);
 
     /// <summary>
     /// Drop cached decoded TableDefs and close cached external linked target handles after a catalog change or session close.
@@ -229,6 +239,7 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
     {
         _tables.Clear();
         _linkedTableTargets.Clear();
+        _linkedTableSessions.Clear();
         foreach (LinkedTargetSession target in _linkedTargets.Values)
         {
             target.Dispose();
@@ -263,6 +274,24 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
             && !string.IsNullOrWhiteSpace(linkedEntry.Database)
             && !string.IsNullOrWhiteSpace(linkedEntry.ForeignName))
         {
+            if (host.AcquireLinkedSession(linkedEntry.Database, out LinkedTargetError hostErr, out _, out _) is { } pooledSession)
+            {
+                CatalogEntry? targetEntry = pooledSession.Catalog.LocalTables(pooledSession.Format)
+                    .FirstOrDefault(e => string.Equals(e.Name, linkedEntry.ForeignName, StringComparison.OrdinalIgnoreCase));
+                if (targetEntry is not null && pooledSession.Definition(targetEntry, out _) is { } pooledDef)
+                {
+                    _tables[name] = pooledDef;
+                    _linkedTableSessions[pooledDef] = (pooledSession, targetEntry);
+                    return pooledDef;
+                }
+                _tables[name] = null;
+                return null;
+            }
+            if (hostErr != LinkedTargetError.None)
+            {
+                _tables[name] = null;
+                return null;
+            }
             string fullPath = Path.GetFullPath(linkedEntry.Database);
             if (!_linkedTargets.TryGetValue(fullPath, out LinkedTargetSession? target))
             {
@@ -314,13 +343,29 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
     /// </summary>
     public PageSource Source => new(host.Cache, host.Transactions.OverlayOf(host.Cache));
 
-    public bool IsLinkedTargetTable(TableDefinition table) => _linkedTableTargets.ContainsKey(table);
+    public bool IsLinkedTargetTable(TableDefinition table) =>
+        _linkedTableSessions.ContainsKey(table) || _linkedTableTargets.ContainsKey(table);
+
+    private (PageSource Source, FormatDescriptor Format, ulong PageCount) SourceFor(TableDefinition table)
+    {
+        if (_linkedTableSessions.TryGetValue(table, out var pooled))
+        {
+            PageCache cache = pooled.Session.Cache;
+            return (
+                new PageSource(cache, host.Transactions.OverlayOf(cache)),
+                pooled.Session.Format,
+                PageAllocator.ExtentOf(cache, pooled.Session.PageCount, host.Transactions.OverlayOf(cache)));
+        }
+        if (_linkedTableTargets.TryGetValue(table, out LinkedTargetSession? linked))
+        {
+            return (linked.Source, linked.Format, linked.PageCount);
+        }
+        return (Source, host.Format, host.PageCount);
+    }
 
     public RowReader? OpenRows(TableDefinition table, out string? failure)
     {
-        PageSource src = _linkedTableTargets.TryGetValue(table, out LinkedTargetSession? linked) ? linked.Source : Source;
-        FormatDescriptor fmt = linked?.Format ?? host.Format;
-        ulong pages = linked?.PageCount ?? host.PageCount;
+        (PageSource src, FormatDescriptor fmt, ulong pages) = SourceFor(table);
         RowReader? reader = RowReader.Open(src, fmt, table, pages, out TraversalFailure? f);
         failure = f?.Predicate;
         return reader;
@@ -330,8 +375,7 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
     public IndexNavigator? OpenIndex(TableDefinition table, PhysicalIndex index, out string? failure)
     {
         failure = null;
-        PageSource src = _linkedTableTargets.TryGetValue(table, out LinkedTargetSession? linked) ? linked.Source : Source;
-        FormatDescriptor fmt = linked?.Format ?? host.Format;
+        (PageSource src, FormatDescriptor fmt, _) = SourceFor(table);
         return new IndexNavigator(src, fmt, index, table.FirstPage);
     }
 
@@ -342,19 +386,21 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
     public TableEditContext? EditContext(string tableName, out string? failure)
     {
         CatalogEntry? entry = LocalTable(tableName);
-        if (entry is null)
+        if (entry is not null)
         {
-            failure = $"no local table '{tableName}'";
-            return null;
+            return host.EditContext(entry, out failure);
         }
-        return host.EditContext(entry, out failure);
+        if (Table(tableName) is { } linkedTable && _linkedTableSessions.TryGetValue(linkedTable, out var linked))
+        {
+            return linked.Session.EditContext(linked.Entry, out failure);
+        }
+        failure = $"no local table '{tableName}'";
+        return null;
     }
 
     public TableCursor? OpenCursor(TableDefinition table, out string? failure)
     {
-        PageSource src = _linkedTableTargets.TryGetValue(table, out LinkedTargetSession? linked) ? linked.Source : Source;
-        FormatDescriptor fmt = linked?.Format ?? host.Format;
-        ulong pages = linked?.PageCount ?? host.PageCount;
+        (PageSource src, FormatDescriptor fmt, ulong pages) = SourceFor(table);
         TableCursor? cursor = TableCursor.Open(src, fmt, table, pages, table.FirstPage, out TraversalFailure? f);
         failure = f?.Predicate;
         return cursor;
@@ -410,8 +456,14 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
 
     public bool IsTableInUse(string tableName) => host.IsTableInUse(tableName);
 
-    public IReadOnlyList<ComplexColumnInfo>? ComplexColumns(string tableName, TableDefinition table, out string? failure) =>
-        ComplexColumnsCatalog.ReadForTable(
+    public IReadOnlyList<ComplexColumnInfo>? ComplexColumns(string tableName, TableDefinition table, out string? failure)
+    {
+        if (_linkedTableSessions.TryGetValue(table, out var linked))
+        {
+            ComDatabaseSession s = linked.Session;
+            return ComplexColumnsCatalog.ReadForTable(s.Cache, s.Format, s.Catalog, s.PageCount, (int)table.FirstPage, out failure, host.Transactions.OverlayOf(s.Cache));
+        }
+        return ComplexColumnsCatalog.ReadForTable(
             host.Cache,
             host.Format,
             host.Catalog,
@@ -419,6 +471,7 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
             (int)table.FirstPage,
             out failure,
             host.Transactions.OverlayOf(host.Cache));
+    }
 
     public TableDefinition? OpenComplexFlatTable(int flatTableId, out string? failure) =>
         ComplexColumnsCatalog.OpenFlatTable(

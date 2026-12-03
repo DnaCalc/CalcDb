@@ -103,7 +103,7 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
         }
         BoundExpression? bound = BoundExpression.Compile(trimmed, new NoFields(), _default, out ExpressionFailure? failure);
         notAdmitted = failure?.ToString();
-        return bound is null ? null : new Default(bound);
+        return bound is null ? null : new Default(bound, column.TypeCode, _default.Lcid);
     }
 
     private static string? FindHostClockFunction(SyntaxNode? node)
@@ -320,9 +320,11 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
         public void Dispose() => bound.Dispose();
     }
 
-    private sealed class Default(BoundExpression bound) : IFieldDefault
+    private sealed class Default(BoundExpression bound, byte columnType, uint lcid) : IFieldDefault
     {
-        public bool Sample(out NativeVariant value, out string? failure)
+        private OwnedVariant? _formattedBstr;
+
+        public unsafe bool Sample(out NativeVariant value, out string? failure)
         {
             if (!bound.Evaluate(EmptyRow.Instance))
             {
@@ -330,12 +332,47 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
                 failure = bound.LastFailure?.ToString();
                 return false;
             }
-            value = bound.Value;
+            NativeVariant evaluated = bound.Value;
+            // Format non-string defaults (Date(), Now(), Time(), Rnd(), booleans) using the session LCID into BSTR
+            // when the column is Text or Memo (r-q65/percent-position-small-and-outer-rollback-accdb MDef).
+            if (columnType is NativeTypes.Text or NativeTypes.Memo
+                && evaluated.Vt is not ((ushort)VarType.Null or (ushort)VarType.Bstr))
+            {
+                if (evaluated.Vt == (ushort)VarType.Bool)
+                {
+                    OwnedVariant boolText = OwnedVariant.FromText((short)evaluated.Int64 != 0 ? "-1" : "0");
+                    _formattedBstr?.Dispose();
+                    _formattedBstr = boolText;
+                    value = *_formattedBstr.Pointer;
+                    failure = null;
+                    return true;
+                }
+                NativeVariant src = evaluated;
+                OwnedVariant? owned = OwnedVariant.ChangeType(&src, VarType.Bstr, lcid, 0, out int hr);
+                if (owned is null || hr != 0)
+                {
+                    owned?.Dispose();
+                    value = default;
+                    failure = $"Failed to format default value (vt 0x{evaluated.Vt:X}, hr 0x{hr:X8})";
+                    return false;
+                }
+                _formattedBstr?.Dispose();
+                _formattedBstr = owned;
+                value = *_formattedBstr.Pointer;
+                failure = null;
+                return true;
+            }
+            value = evaluated;
             failure = null;
             return true;
         }
 
-        public void Dispose() => bound.Dispose();
+        public void Dispose()
+        {
+            _formattedBstr?.Dispose();
+            _formattedBstr = null;
+            bound.Dispose();
+        }
     }
 
     private sealed class Rule(BoundExpression bound) : IMutationRule
