@@ -377,7 +377,7 @@ public sealed unsafe class DaoWiringTests : IDisposable
     /// <summary>
     /// Isam dynamic PageSource (tasks rf2n, hm8k): a non-snapshot recordset opened before or after its Workspace changed
     /// a table inside a level reads the change through the Workspace's live overlay, and reads the committed pages after
-    /// the level resolves; a snapshot stays named over unpublished changes.
+    /// the level resolves; a same-Workspace snapshot reads the unpublished edit (e3b7830578.a1 calls 173-176).
     /// </summary>
     [Fact]
     public void A_recordset_opened_before_or_after_the_levels_change_reads_it_through_the_overlay()
@@ -399,7 +399,9 @@ public sealed unsafe class DaoWiringTests : IDisposable
         RecordsetObject after = Recover<RecordsetObject>(Ok(Method(db, "OpenRecordset", "G", 2)));
         Assert.Equal("u9", Text(Get(Object<FieldObject>(Object<FieldsObject>(after, "Fields"), "Item", "U"), "Value")));
         RecordsetObject snapshot = Recover<RecordsetObject>(Ok(Method(db, "OpenRecordset", "G", 4)));
-        Named(Get(Object<FieldObject>(Object<FieldsObject>(snapshot, "Fields"), "Item", "U"), "Value"));
+        // evidence/r-q65-ready-gate/edit-publication-counter-and-rules-accdb-mdb (e3b7830578.a1 calls 173-176):
+        // same-Workspace snapshot opened over unpublished overlay reads the unpublished edit.
+        Assert.Equal("u9", Text(Get(Object<FieldObject>(Object<FieldsObject>(snapshot, "Fields"), "Item", "U"), "Value")));
 
         Ok(_engine.DefaultWorkspace.Rollback());
         Assert.Equal("u1", Text(Get(u0, "Value"))); // after Rollback: reads committed pages directly (r-txn-1b/rs-types-after-rollback)

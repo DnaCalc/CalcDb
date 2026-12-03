@@ -4366,10 +4366,10 @@ public sealed partial class SchemaWriter
                     return new SchemaOutcome(new SchemaRefusal(null, $"table '{entry.Name}' MSysObjects.LvProp already holds a ColumnValues section for '{f.Name}'"), default, _pageCount);
                 }
                 propSteps = BuildSqlAdoPropertySteps([f], baseNames, baseMaps);
-                if (propSteps.Count > 1 && oldPlan is not (null or { Form: LongValueForm.SingleRow }))
+                if (propSteps.Count > 1 && !(oldPlan is { Form: LongValueForm.SingleRow } || (oldPlan is null && table.RowCount == 0)))
                 {
                     return new SchemaOutcome(
-                        new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN '{f.Name}' combining NOT NULL and DEFAULT on '{entry.Name}' when MSysObjects.LvProp is not already SingleRow LVAL is not recorded (evidence/r-q49-dt2-draftprops/ddl-default-alter-ado-accdb, ddl-default-alter-ado-mdb)"),
+                        new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN '{f.Name}' combining NOT NULL and DEFAULT on '{entry.Name}' when MSysObjects.LvProp is not already SingleRow LVAL (or empty table null LvProp) is not recorded (evidence/r-q49-dt2-draftprops/ddl-default-alter-ado-accdb, ddl-default-alter-ado-mdb, r-q65-ready-gate/schemawriter-mdb-props-and-validation-accdb-mdb)"),
                         default,
                         _pageCount);
                 }

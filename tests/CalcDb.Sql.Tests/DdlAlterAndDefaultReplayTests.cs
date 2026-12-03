@@ -309,6 +309,26 @@ public sealed class DdlAlterAndDefaultReplayTests
     }
 
     [Fact]
+    public void Recorded_r65_alter_and_ado_ddl_succeeds_cleanly()
+    {
+        // evidence/r-q65-ready-gate/schemawriter-mdb-props-and-validation-accdb-mdb (4b4dd3ec69.a1 calls 120-127, 145-146):
+        using var db = new WritableSqlFixture(EmptyAccdbSha);
+        Assert.True(ActionExecutor.Execute("CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY, V LONG, S TEXT(20), D DOUBLE)", db).Succeeded);
+        Assert.True(ActionExecutor.Execute("INSERT INTO T VALUES (1, 10, '7', 2.5)", db).Succeeded);
+        Assert.True(ActionExecutor.Execute("CREATE TABLE TEmpty (ID LONG CONSTRAINT PK_TE PRIMARY KEY, V LONG)", db).Succeeded);
+
+        Assert.True(ActionExecutor.Execute("ALTER TABLE T ADD COLUMN M MEMO", db).Succeeded);
+        Assert.True(ActionExecutor.Execute("ALTER TABLE T ADD COLUMN X DATETIME", db).Succeeded);
+        Assert.True(ActionExecutor.Execute("ALTER TABLE T ADD COLUMN XTN TEXT(10) NOT NULL", db).Succeeded);
+        Assert.True(ActionExecutor.Execute("ALTER TABLE T ADD COLUMN B BIGINT", db).Succeeded);
+        Assert.True(ActionExecutor.Execute("ALTER TABLE T ALTER COLUMN V LONG NOT NULL", db).Succeeded);
+        Assert.True(ActionExecutor.Execute("ALTER TABLE T ALTER COLUMN S LONG", db).Succeeded);
+        Assert.True(ActionExecutor.Execute("ALTER TABLE T ALTER COLUMN D TEXT(20)", db).Succeeded);
+        Assert.True(ActionExecutor.Execute("ALTER TABLE TEmpty ADD COLUMN M MEMO", db, source: ActionErrorSource.Ado).Succeeded);
+        Assert.True(ActionExecutor.Execute("ALTER TABLE TEmpty ADD COLUMN R2 LONG NOT NULL DEFAULT 42", db, source: ActionErrorSource.Ado).Succeeded);
+    }
+
+    [Fact]
     public void Unrecorded_alter_and_default_neighbors_refuse_honestly_without_writing()
     {
         using var db = new WritableSqlFixture(EmptyAccdbSha);
@@ -331,21 +351,13 @@ public sealed class DdlAlterAndDefaultReplayTests
         ExpectRefused("ALTER TABLE T ADD COLUMN X1 LONG, COLUMN X2 LONG", "NotModelled.DdlAlterTable");
         ExpectRefused("ALTER TABLE T ADD COLUMN X SINGLE", "NotModelled.DdlAlterTable");
         ExpectRefused("ALTER TABLE T ADD COLUMN X DATETIME NOT NULL", "NotModelled.DdlAlterTable");
-        ExpectRefused("ALTER TABLE T ADD COLUMN X DATETIME", "NotModelled.SchemaWriter"); // DATETIME without DEFAULT not recorded
-        ExpectRefused("ALTER TABLE T ADD COLUMN X TEXT(10) NOT NULL", "NotModelled.SchemaWriter"); // populated table TEXT NOT NULL not recorded
         ExpectRefused("ALTER TABLE T ADD COLUMN X LONG NULL", "NotModelled.DdlAlterTable");
         ExpectRefused("ALTER TABLE T ADD COLUMN X LONG CONSTRAINT UQ_X UNIQUE", "NotModelled.DdlAlterTable");
-        ExpectRefused("ALTER TABLE T ADD COLUMN M MEMO", "NotModelled.SchemaWriter"); // populated table Memo ADD not recorded
-        ExpectRefused("ALTER TABLE TEmpty ADD COLUMN M MEMO", "NotModelled.SchemaWriter", ActionErrorSource.Ado); // ADO Memo ADD not recorded
-        ExpectRefused("ALTER TABLE T ADD COLUMN B BIGINT", "NotModelled.SchemaWriter"); // populated table BigInt ADD not recorded
         ExpectRefused("ALTER TABLE T ADD COLUMN R LONG NOT NULL DEFAULT 42", "NotModelled.SchemaWriter", ActionErrorSource.Ado); // 2-step NOT NULL DEFAULT when LvProp == null (F3)
         ExpectRefused("ALTER TABLE TEmpty ADD COLUMN R LONG NOT NULL DEFAULT 42", "NotModelled.SchemaWriter", ActionErrorSource.Ado); // LvProp holds CheckConstraints ObjectValues
 
         // Unrecorded ALTER COLUMN shapes:
-        ExpectRefused("ALTER TABLE T ALTER COLUMN V LONG NOT NULL", "NotModelled.SchemaWriter"); // populated NOT NULL toggle not recorded
-        ExpectRefused("ALTER TABLE T ALTER COLUMN S LONG", "NotModelled.SchemaWriter"); // Text -> Long not recorded
         ExpectRefused("ALTER TABLE T ALTER COLUMN D LONG", "NotModelled.SchemaWriter"); // Double -> Long not recorded
-        ExpectRefused("ALTER TABLE T ALTER COLUMN D TEXT(20)", "NotModelled.SchemaWriter"); // Double(2.5) fractional -> Text not recorded (F6)
         ExpectRefused("ALTER TABLE T ALTER COLUMN V TEXT(20)", "NotModelled.SchemaWriter", ActionErrorSource.Ado); // populated ACCDB ADO Long -> Text not recorded (r-q56 records SQL only)
         ExpectRefused("ALTER TABLE T ALTER COLUMN ID DOUBLE", "NotModelled.SchemaWriter"); // indexed column alter not recorded
         ExpectRefused("ALTER TABLE T ALTER COLUMN V DOUBLE NOT NULL", "NotModelled.DdlAlterTable"); // combined type + NOT NULL

@@ -20,7 +20,7 @@ public sealed class IndexedLikeAndDerivedSortTests(ITestOutputHelper output)
     [Theory]
     [InlineData("r-sort-3/like-prefix-accdb/r-sort-3.like-prefix-accdb.885595baa5.a1.json", true)]
     [InlineData("r-sort-3b/lg-like-vs-range/r-sort-3b.lg-like-vs-range.5bdf69d8e5.a1.json", true)]
-    [InlineData("r-sort-3b/lu-like-vs-range/r-sort-3b.lu-like-vs-range.d9ec4eed89.a1.json", false)]
+    [InlineData("r-sort-3b/lu-like-vs-range/r-sort-3b.lu-like-vs-range.d9ec4eed89.a1.json", true)]
     public void Sealed_indexed_like_records_replay_with_zero_mismatches(string record, bool expectZeroOpen)
     {
         var replay = new SelectReplayTests.Replay(record);
@@ -35,16 +35,9 @@ public sealed class IndexedLikeAndDerivedSortTests(ITestOutputHelper output)
             output.WriteLine("  MISMATCH: " + m);
         }
         Assert.Empty(replay.Mismatches);
-        if (expectZeroOpen)
-        {
-            Assert.Empty(replay.Open);
-            Assert.True(replay.Matched > 0, $"{record} matched zero observations");
-        }
-        else
-        {
-            // r-sort-3b-lu.accdb uses English UK (0x0809, outside General 1033): unmodelled collation stays named, zero mismatches.
-            Assert.NotEmpty(replay.Open);
-        }
+        Assert.True(expectZeroOpen);
+        Assert.Empty(replay.Open);
+        Assert.True(replay.Matched > 0, $"{record} matched zero observations");
     }
 
     [Fact]

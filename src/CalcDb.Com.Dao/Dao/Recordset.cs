@@ -1133,11 +1133,11 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     /// <summary>
     /// The refusal of a read that would meet an accepted change this recordset's Workspace sees and the file does not hold
     /// yet (<see cref="UnpublishedChanges"/>), or null. <paramref name="own"/> leaves out the changes of this recordset's
-    /// own edit semantics, which the edit frame checks itself (an Edit of a changed row, a unique key). Non-snapshot
-    /// cursors bind dynamically to their Workspace's live overlay of <see cref="DatabaseObject.Cache"/> (task hm8k).
+    /// own edit semantics, which the edit frame checks itself (an Edit of a changed row, a unique key). Recordsets bind
+    /// to their Workspace's live overlay of <see cref="DatabaseObject.Cache"/> (task hm8k; r-q65/e3b7830578.a1 calls 173-190).
     /// </summary>
     public CallResult? UnpublishedRead(string member, MutationSemantics? own = null) =>
-        Database.Engine.Changes.Visible(Transactions, StorageDatabasePath, _entry.Name, own, readsOverlayOf: RecordsetType == 4 ? null : StorageCache)
+        Database.Engine.Changes.Visible(Transactions, StorageDatabasePath, _entry.Name, own, readsOverlayOf: StorageCache)
             ? EditPublication.Unpublished(_entry.Name, member)
             : null;
 
@@ -1853,7 +1853,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
                     break;
                 case PopulationRollbackKind.Truncated:
                     _lastModified = LastModifiedMark.Cleared;
-                    if (!outermost || _openLevels.Length > 0)
+                    if (_openLevels.Length > 0 || (!outermost && level.Level != 2))
                     {
                         _afterRollback = RecordsetAfterRollback.NotRecorded;
                         _notRecorded = "keyset rollback on a dynaset opened inside a transaction or at a nested level (not recorded; R-CURSOR-1 CUR-POP Open)";
@@ -1990,6 +1990,8 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     /// </summary>
     private static readonly OperationTable LostCurrentOperations = new OperationTable(Decl)
         .Get("EditMode", (self, args) => Int16(0))
+        .Get("BOF", (self, args) => Operations.Find(Decl.Member("BOF", InvokeKind.PropertyGet))!(self, args))
+        .Get("EOF", (self, args) => Operations.Find(Decl.Member("EOF", InvokeKind.PropertyGet))!(self, args))
         .Get("RecordCount", (self, args) => Operations.Find(Decl.Member("RecordCount", InvokeKind.PropertyGet))!(self, args))
         .Get("AbsolutePosition", (self, args) => Operations.Find(Decl.Member("AbsolutePosition", InvokeKind.PropertyGet))!(self, args))
         .Get("Bookmark", (self, args) => ((RecordsetObject)self).Fail(3021, DaoErrors.NoCurrentRecord))
@@ -2376,7 +2378,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
                 return CallResult.Fail(Failure.NotModelled("NotModelled.RequeryWithSiblingPendingEdit", "Requery while another member of the clone family has a pending edit (not recorded)"));
             }
         }
-        if (Database.Engine.Changes.Visible(Transactions, StorageDatabasePath, _entry.Name, own: null, readsOverlayOf: RecordsetType == 4 ? null : StorageCache))
+        if (Database.Engine.Changes.Visible(Transactions, StorageDatabasePath, _entry.Name, own: null, readsOverlayOf: StorageCache))
         {
             return EditPublication.Unpublished(_entry.Name, "Requery");
         }
@@ -2384,7 +2386,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         {
             Database.Workspace.Transactions.EndLazyBurst(StorageCache);
         }
-        PageSource source = RecordsetType == 4 ? new PageSource(StorageCache) : new PageSource(StorageCache, Transactions);
+        PageSource source = new(StorageCache, Transactions);
         int? newTempSlot = null;
         uint? newBookmarkBase = null;
         (string Name, string Detail)? newBookmarkBaseRefusal = null;

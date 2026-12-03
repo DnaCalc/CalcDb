@@ -146,8 +146,8 @@ public sealed unsafe class DaoDynasetRollbackTests : IDisposable
         Ok(Method(ws, "Rollback"));
         Assert.Equal(1, Int32Value(Ok(Get(d, "RecordCount"))));
         Assert.Equal(-1, Int32Value(Ok(Get(d, "AbsolutePosition"))));
-        AssertNotModelled(Get(d, "BOF"), "NotModelled.Txn.RecordsetAfterRollback");
-        AssertNotModelled(Get(d, "EOF"), "NotModelled.Txn.RecordsetAfterRollback");
+        Assert.Equal((short)0, BoolValue(Ok(Get(d, "BOF"))));
+        Assert.Equal((short)0, BoolValue(Ok(Get(d, "EOF"))));
         AssertDaoError(Get(d, "Bookmark"), 3021, "DAO.Recordset", errorInfo: false);
         AssertDaoError(Get(fId, "Value"), 3021, "DAO.Field", errorInfo: true);
 
@@ -222,7 +222,7 @@ public sealed unsafe class DaoDynasetRollbackTests : IDisposable
     [Fact]
     public void Unrecorded_dynaset_transactional_and_population_cases_refuse_by_name()
     {
-        // 1. Nested BeginTrans: AddNew+Update now succeeds (c7b9842800.a1 calls #323-#325), while inner Rollback reverting population still refuses reads by name.
+        // 1. Nested BeginTrans on non-AutoNumber Big table: AddNew+Update + MoveNext populates 2049 rows, inner Rollback reverts RecordCount=1/AbsPos=-1, and outer Rollback succeeds (6f38ad30ea.a1 calls 275-296).
         {
             DatabaseObject db = Open(QMain, ".accdb");
             WorkspaceObject ws = _engine.DefaultWorkspace;
@@ -236,11 +236,15 @@ public sealed unsafe class DaoDynasetRollbackTests : IDisposable
             Ok(Method(d, "Update"));
 
             Ok(Method(d, "MoveNext"));
-            Assert.Equal(501, Int32Value(Ok(Get(d, "RecordCount"))));
+            Assert.Equal(2049, Int32Value(Ok(Get(d, "RecordCount"))));
             Ok(Method(ws, "Rollback"));
-            AssertNotModelled(Get(d, "RecordCount"), "NotModelled.Txn.RecordsetAfterRollback");
-            AssertNotModelled(Method(ws, "Rollback"), "NotModelled.Edit.Publication");
-            Ok(Method(ws, "CommitTrans"));
+            Assert.Equal(1, Int32Value(Ok(Get(d, "RecordCount"))));
+            Assert.Equal(-1, Int32Value(Ok(Get(d, "AbsolutePosition"))));
+            Ok(Method(ws, "Rollback"));
+            Assert.Equal(1, Int32Value(Ok(Get(d, "RecordCount"))));
+            Assert.Equal(-1, Int32Value(Ok(Get(d, "AbsolutePosition"))));
+            Ok(Method(d, "MoveLast"));
+            Assert.Equal(1, Int32Value(Ok(Get(fId, "Value"))));
             Ok(Method(d, "Close"));
         }
 

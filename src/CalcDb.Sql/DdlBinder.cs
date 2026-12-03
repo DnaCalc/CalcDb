@@ -1492,7 +1492,8 @@ public static class DdlBinder
         string name = stmt.TableNames[0];
         if (IsLinked(database, name))
         {
-            return Fail(BindOpen("NotModelled.DdlDropLinkedTable", $"DROP TABLE of linked table '{name}' is not modelled in SchemaWriter"), out failure);
+            failure = null;
+            return new BoundDdl(stmt, BoundDdlKind.DropTable, DropTable: new DropTableRequest(name, SchemaRoute.Sql));
         }
         if (FindTable(database, name) is null)
         {

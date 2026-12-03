@@ -633,6 +633,14 @@ public sealed partial class SchemaWriter
             vhFlatTable = vf;
         }
 
+        if (table.RowCount > 0 && (existingVhRow is not null || isNewMemoColumn || table.Columns.Any(static c => c.TypeCode == NativeTypes.Complex)))
+        {
+            return new SchemaOutcome(
+                new SchemaRefusal(null, $"setting Field.AppendOnly on populated table '{entry.Name}' with existing Complex/VersionHistory column or new Memo column is not recorded"),
+                default,
+                _pageCount);
+        }
+
         if (TryLoadEditableTableLvProp(entry, out List<string> baseNames, out List<PropertyMap> baseMaps) is { } lvFail)
         {
             return lvFail;
@@ -1340,8 +1348,7 @@ public sealed partial class SchemaWriter
             {
                 return NotWritten($"{entry.Name} VersionHistory map append failed: {slotFail}");
             }
-            if (!work.Apply(new PageEdit(table.OwnedMap.Page, new DataPageAppendDelta(tVhIdxMap, tVhSlot, _d), PageRole.Map))
-                || !work.Apply(new PageEdit(tVhLeaf, new WholePage(EmptyLeaf(table.FirstPage)), PageRole.Index)))
+            if (!work.Apply(new PageEdit(table.OwnedMap.Page, new DataPageAppendDelta(tVhIdxMap, tVhSlot, _d), PageRole.Map)))
             {
                 return work.NotWritten();
             }
@@ -1353,12 +1360,136 @@ public sealed partial class SchemaWriter
             var vhPhys = new PhysicalIndexSpec([new(vhColNum, true, AscendingColumnFlags)], new RowLocator(table.OwnedMap.Page, tVhSlot), tVhLeaf, PrimaryKeyIndexFlags, ExtendedFlags: 0x02);
             var vhLog = new LogicalIndexSpec(Truncate64(vhIdxName), (uint)currentSpec.LogicalIndexes.Count, (uint)currentSpec.PhysicalIndexes.Count, 0x00);
 
-            currentSpec = currentSpec with
+            byte[] tVhLeafBytes = EmptyLeaf(table.FirstPage);
+            uint complexCounter = 0;
+            List<(uint Page, byte Slot, byte[] Body)> rowRewrites = [];
+            TableDefSpec provisionalSpec = currentSpec with
             {
                 MaxColumns = (ushort)(currentSpec.Columns.Count + 1),
                 Columns = SortColumnsForTableDef([.. currentSpec.Columns, vhCol]),
                 PhysicalIndexes = [.. currentSpec.PhysicalIndexes, vhPhys],
                 LogicalIndexes = [.. currentSpec.LogicalIndexes, vhLog],
+            };
+
+            if (table.RowCount > 0)
+            {
+                int maxSingle = _d.PageSize - _d.TableDef.ContinuationDataOffset;
+                int provisionalLen = EncodedTableDefLength(provisionalSpec);
+                if (provisionalLen > maxSingle)
+                {
+                    return NotWritten($"{entry.Name} TableDef stream ({provisionalLen} bytes) exceeds one page for populated AppendOnly");
+                }
+                byte[] probeTdef = new byte[_d.PageSize];
+                TableDefEncoder.Encode(probeTdef, provisionalSpec, _d);
+                TableDefSegmentView? newStream = TableDefSegmentView.Open(table.FirstPage, pg => pg == table.FirstPage ? probeTdef : null, _d, 1, out string? streamFail);
+                TableDefinition? newTable = newStream is null ? null : TableDefDecoder.Decode(newStream, table.FirstPage, _d, out streamFail);
+                if (newTable is null)
+                {
+                    return NotWritten($"{entry.Name} TableDef decode for populated AppendOnly failed: {streamFail}");
+                }
+                ColumnDescriptor? vhColDesc = newTable.Columns.FirstOrDefault(c => c.PhysicalNumber == vhColNum);
+                if (vhColDesc is null)
+                {
+                    return NotWritten($"{entry.Name} VersionHistory column {vhColBase} missing from decoded TableDef");
+                }
+                IReadOnlyList<uint>? ownedPages = UsageMaps.Pages(_cache, _d, table.OwnedMap, _pageCount, out TraversalFailure? ownedFail);
+                if (ownedPages is null)
+                {
+                    return NotWritten($"{entry.Name} OwnedMap could not be read: {ownedFail?.Predicate}");
+                }
+
+                List<byte[]> vhIndexEntries = [];
+                byte[] idxScratch = new byte[IndexKeys.MaxFieldBytes + _d.IndexPage.LeafTrailerBytes];
+                byte[] workBuffer = new byte[RowEncoder.MaxOrdinaryRowBytes];
+                byte[] fixedIdBytes = new byte[4];
+                foreach (uint pageNum in ownedPages)
+                {
+                    if (PinCopy(pageNum) is not { } pageCopy)
+                    {
+                        return NotWritten($"{entry.Name} data page {pageNum} could not be pinned");
+                    }
+                    if (_d.DataPage.Kind.Read(pageCopy) != 0x01 || DataPages.IsLvalPage(pageCopy, _d))
+                    {
+                        return NotWritten($"{entry.Name} owned page {pageNum} is not an ordinary data page");
+                    }
+                    int slotCount = (int)_d.DataPage.RowCount.Read(pageCopy);
+                    for (int slot = 0; slot < slotCount; slot++)
+                    {
+                        SlotView? sv = DataPages.CheckedSlot(pageCopy, slot, _d, out string? rowSlotFail);
+                        if (sv is not { } view)
+                        {
+                            return NotWritten($"{entry.Name} page {pageNum} slot {slot}: {rowSlotFail}");
+                        }
+                        if (view.Deleted)
+                        {
+                            continue;
+                        }
+                        if (view.Overflow)
+                        {
+                            return NotWritten($"{entry.Name} AppendOnly on overflow row ({pageNum}, {slot}) is not recorded");
+                        }
+                        using RowView? resolved = RowResolver.Resolve(_cache, _d, new RowId(pageNum, (byte)slot), out TraversalFailure? rowFail);
+                        if (resolved is not { } rowView || rowView.Data != rowView.Root)
+                        {
+                            return NotWritten($"{entry.Name} row ({pageNum}, {slot}) could not be resolved as an in-page row: {rowFail?.Predicate}");
+                        }
+                        uint cid = ++complexCounter;
+                        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(fixedIdBytes, cid);
+                        if (!RowEncoder.TryRewriteAlteredColumn(
+                                rowView.Body,
+                                table,
+                                newTable,
+                                vhColDesc,
+                                EncodedField.OfBytes(fixedIdBytes.ToArray()),
+                                _d,
+                                workBuffer,
+                                out int writtenLen,
+                                out string? rewriteFail))
+                        {
+                            return NotWritten($"{entry.Name} AppendOnly row ({pageNum}, {slot}) rewrite failed: {rewriteFail}");
+                        }
+                        byte[] newRowBytes = workBuffer.AsSpan(0, writtenLen).ToArray();
+                        if (!DataPages.TryReplaceRow(pageCopy, slot, newRowBytes, _d, out string? repFail))
+                        {
+                            return NotWritten($"{entry.Name} AppendOnly row ({pageNum}, {slot}) does not fit on page {pageNum}: {repFail}");
+                        }
+                        rowRewrites.Add((pageNum, (byte)slot, newRowBytes));
+                        if (!IndexKeys.TryWriteField(idxScratch, NativeTypes.Long, ascending: true, new KeyValue(KeyValueKind.Integer, Integer: cid), out int keyLen))
+                        {
+                            return NotWritten($"{entry.Name} VersionHistory key encode failed");
+                        }
+                        NewDatabaseSynthesizer.WriteLeafTrailer(idxScratch.AsSpan(keyLen, 4), pageNum, (byte)slot);
+                        vhIndexEntries.Add(idxScratch.AsSpan(0, keyLen + 4).ToArray());
+                    }
+                }
+                if (complexCounter != table.RowCount)
+                {
+                    return NotWritten($"{entry.Name} AppendOnly scan rewrote {complexCounter} live rows, but TableDef.RowCount is {table.RowCount}");
+                }
+                vhIndexEntries.Sort(static (a, b) => IndexKeys.Compare(a, b));
+                if (!IndexPages.TryWriteEntries(tVhLeafBytes, vhIndexEntries, prefixLength: 0, _d, out string? leafFail))
+                {
+                    return NotWritten($"{entry.Name} VersionHistory index leaf overflow: {leafFail}");
+                }
+            }
+
+            if (!work.Apply(new PageEdit(tVhLeaf, new WholePage(tVhLeafBytes), PageRole.Index)))
+            {
+                return work.NotWritten();
+            }
+            foreach ((uint pageNum, byte slot, byte[] body) in rowRewrites)
+            {
+                if (!work.Apply(new PageEdit(pageNum, new DataPageReplaceRowDelta(slot, body, _d), PageRole.Data)))
+                {
+                    return work.NotWritten();
+                }
+            }
+
+            vhPhys = vhPhys with { EntryCount = complexCounter, UniqueEntryCount = complexCounter };
+            currentSpec = provisionalSpec with
+            {
+                ComplexAutoNumber = complexCounter,
+                PhysicalIndexes = [.. currentSpec.PhysicalIndexes, vhPhys],
             };
         }
         else

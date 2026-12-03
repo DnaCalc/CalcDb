@@ -45,13 +45,20 @@ public sealed class DatabaseCollation : TextCollation
         {
             return new DatabaseCollation(sort, order, order.ToString());
         }
+        if (order is { Reserved: 0, Version: 0, Identifier: LocaleTextKeys.UkEnglishId })
+        {
+            // evidence/r-sort-3b/lu-like-vs-range (d9ec4eed89.a1), r-q65/61637487c6.a1 calls 10-29:
+            // UK English (0x0809, CP 1252) matches GeneralLegacy (1033/0) weights across all 54 corpus rows and LIKE/range queries.
+            return new DatabaseCollation(SortDescriptors.GeneralLegacy, order, order.ToString());
+        }
         if (order.Reserved == 0 && order.Version == 0 && order.Identifier is
             LocaleTextKeys.GermanId or
             LocaleTextKeys.FrenchId or
             LocaleTextKeys.SwedishId or
             LocaleTextKeys.CzechId or
             LocaleTextKeys.JapaneseId or
-            LocaleTextKeys.SpanishId)
+            LocaleTextKeys.SpanishId or
+            LocaleTextKeys.LithuanianId)
         {
             return new DatabaseCollation(null, order, order.ToString());
         }
@@ -130,16 +137,16 @@ internal sealed class CollationLikePrefix
     private const char ProlongedMark = '\u30FC';
     private const char HalfwidthProlongedMark = '\uFF70';
 
-    private readonly SortDescriptor _sort;
-    private readonly FieldKeyCodec _codec;
+    private readonly DatabaseCollation _collation;
+    private readonly FieldKeyCodec? _codec;
     private readonly byte[] _primary;
     private readonly byte[] _secondary;
     private readonly byte[] _flags;
     private readonly int _offsetCount;
 
-    private CollationLikePrefix(SortDescriptor sort, FieldKeyCodec codec, byte[] primary, byte[] secondary, byte[] flags, int offsetCount)
+    private CollationLikePrefix(DatabaseCollation collation, FieldKeyCodec? codec, byte[] primary, byte[] secondary, byte[] flags, int offsetCount)
     {
-        _sort = sort;
+        _collation = collation;
         _codec = codec;
         _primary = primary;
         _secondary = secondary;
@@ -147,20 +154,58 @@ internal sealed class CollationLikePrefix
         _offsetCount = offsetCount;
     }
 
-    public SortDescriptor Sort => _sort;
+    public SortDescriptor? Sort => _collation.Sort;
 
-    /// <summary>Whether <paramref name="prefix"/> under <paramref name="sort"/> is in the recorded collation-prefix domain.</summary>
-    public static bool IsSupportedPrefix(SortDescriptor sort, string prefix)
+    public bool Matches(DatabaseCollation collation) =>
+        ReferenceEquals(_collation.Sort, collation.Sort) && _collation.Order == collation.Order;
+
+    private static bool TryEncodePrefixKey(
+        DatabaseCollation collation,
+        FieldKeyCodec? codec,
+        ReadOnlyMemory<char> text,
+        TextKeyExtent extent,
+        Span<byte> dest,
+        out int written)
     {
-        // All sealed indexed-LIKE records use GeneralLegacy (1033/0, dbVersion 128); General (1033/1) and General 97 are unrecorded.
-        if (sort.Family != TextSortFamily.GeneralLegacy
-            || prefix.Length == 0
-            || prefix.Length > 255)
+        if (codec is { } someCodec)
+        {
+            return IndexKeys.TryWriteField(dest, someCodec, ascending: true, KeyValue.OfText(text), out written, extent);
+        }
+        return LocaleTextKeys.TryEncode(collation.Order, text.Span, ascending: true, dest, out written, extent);
+    }
+
+    /// <summary>Whether <paramref name="prefix"/> under <paramref name="collation"/> is in the recorded collation-prefix domain.</summary>
+    public static bool IsSupportedPrefix(DatabaseCollation collation, string prefix)
+    {
+        if (prefix.Length == 0 || prefix.Length > 255)
+        {
+            return false;
+        }
+        SortDescriptor classSource;
+        if (collation.Sort is { } sort)
+        {
+            if (sort.Family != TextSortFamily.GeneralLegacy)
+            {
+                return false;
+            }
+            classSource = sort;
+        }
+        else if (collation.Order is { Reserved: 0, Version: 0, Identifier: LocaleTextKeys.LithuanianId })
+        {
+            // r-q65/61637487c6.a1 call 56: Lithuanian 0x0427 indexed LIKE 'a*' admits ASCII/Lithuanian letters.
+            classSource = SortDescriptors.GeneralLegacy;
+            Span<byte> probe = stackalloc byte[LocaleTextKeys.MaxFieldBytesFor(prefix.Length)];
+            if (!LocaleTextKeys.TryEncode(collation.Order, prefix, ascending: true, probe, out _, TextKeyExtent.WholeSeekArgument))
+            {
+                return false;
+            }
+        }
+        else
         {
             return false;
         }
         int lastSignificant = prefix.Length - 1;
-        while (lastSignificant >= 0 && sort.ClassOf(prefix[lastSignificant]) == TextRecordClass.Ignored)
+        while (lastSignificant >= 0 && classSource.ClassOf(prefix[lastSignificant]) == TextRecordClass.Ignored)
         {
             lastSignificant--;
         }
@@ -170,7 +215,7 @@ internal sealed class CollationLikePrefix
         }
         foreach (char c in prefix)
         {
-            if (sort.ClassOf(c) == TextRecordClass.Unprintable || c is ProlongedMark or HalfwidthProlongedMark)
+            if (classSource.ClassOf(c) == TextRecordClass.Unprintable || c is ProlongedMark or HalfwidthProlongedMark)
             {
                 return false;
             }
@@ -179,24 +224,25 @@ internal sealed class CollationLikePrefix
     }
 
     /// <summary>
-    /// Compile <paramref name="prefix"/> under <paramref name="sort"/>, or return null when the sort family or prefix
+    /// Compile <paramref name="prefix"/> under <paramref name="collation"/>, or return null when the sort family or prefix
     /// contains unrecorded characters (General 97, trailing space, unprintable positional characters, or kana prolonged marks).
     /// </summary>
-    public static CollationLikePrefix? TryCompile(SortDescriptor sort, string prefix)
+    public static CollationLikePrefix? TryCompile(DatabaseCollation collation, string prefix)
     {
-        if (!IsSupportedPrefix(sort, prefix))
+        if (!IsSupportedPrefix(collation, prefix))
         {
             return null;
         }
 
         // Count character offsets (for level-4 positional boundary) and flagged records (for level-3 small-kana flags),
         // matching TextKeys.EncodeGeneral (II-05 §5.2).
+        SortDescriptor classSource = collation.Sort ?? SortDescriptors.GeneralLegacy;
         int offsetCount = 0;
         int flagCount = 0;
         bool hasSecondary = false;
         foreach (char c in prefix)
         {
-            switch (sort.ClassOf(c))
+            switch (classSource.ClassOf(c))
             {
                 case TextRecordClass.Simple:
                 case TextRecordClass.International:
@@ -218,9 +264,10 @@ internal sealed class CollationLikePrefix
             }
         }
 
-        var codec = new FieldKeyCodec(NativeTypes.Text, sort);
-        byte[] buf1 = new byte[codec.MaxFieldBytesFor(prefix.Length)];
-        if (!IndexKeys.TryWriteField(buf1, codec, ascending: true, KeyValue.OfText(prefix.AsMemory()), out int len1, TextKeyExtent.WholeSeekArgument)
+        FieldKeyCodec? codec = collation.Sort is { } s ? new FieldKeyCodec(NativeTypes.Text, s) : null;
+        int maxBytes1 = codec is { } c1 ? c1.MaxFieldBytesFor(prefix.Length) : LocaleTextKeys.MaxFieldBytesFor(prefix.Length);
+        byte[] buf1 = new byte[maxBytes1];
+        if (!TryEncodePrefixKey(collation, codec, prefix.AsMemory(), TextKeyExtent.WholeSeekArgument, buf1, out int len1)
             || len1 < 2
             || buf1[0] != 0x7F)
         {
@@ -261,11 +308,13 @@ internal sealed class CollationLikePrefix
             }
         }
 
-        // Append U+00E9 ('é', secondary 0x0E != 0x02) so trailing 0x02 placeholders belonging to the prefix are preserved,
-        // then strip the sentinel's trailing 0x0E byte to obtain the exact unstripped secondary prefix.
-        string probe = prefix + "\u00E9";
-        byte[] buf2 = new byte[codec.MaxFieldBytesFor(probe.Length)];
-        if (!IndexKeys.TryWriteField(buf2, codec, ascending: true, KeyValue.OfText(probe.AsMemory()), out int len2, TextKeyExtent.WholeSeekArgument)
+        // Append a sentinel with non-placeholder secondary weight ('é' sec 0x0E for GeneralLegacy/UK English,
+        // 'ą' sec 0x0F for Lithuanian) so trailing 0x02 placeholders belonging to the prefix are preserved,
+        // then strip the sentinel's trailing secondary byte to obtain the exact unstripped secondary prefix.
+        string probe = prefix + (collation.Sort is not null ? "\u00E9" : "\u0105");
+        int maxBytes2 = codec is { } c2 ? c2.MaxFieldBytesFor(probe.Length) : LocaleTextKeys.MaxFieldBytesFor(probe.Length);
+        byte[] buf2 = new byte[maxBytes2];
+        if (!TryEncodePrefixKey(collation, codec, probe.AsMemory(), TextKeyExtent.WholeSeekArgument, buf2, out int len2)
             || len2 < 3
             || buf2[0] != 0x7F)
         {
@@ -283,23 +332,33 @@ internal sealed class CollationLikePrefix
             return null;
         }
         byte[] secondary = buf2.AsSpan(secStart2, secLen2 - 1).ToArray();
-        return new CollationLikePrefix(sort, codec, primary, secondary, flags, offsetCount);
+        return new CollationLikePrefix(collation, codec, primary, secondary, flags, offsetCount);
     }
 
     /// <summary>
     /// Whether <paramref name="subject"/> (up to 255 indexed UTF-16 units) begins with this prefix's weights across levels 1–4.
-    /// Returns <see langword="null"/> when a subject has an interior positional entry inside an unrecorded multi-char or expansion prefix boundary.
+    /// Returns <see langword="null"/> when a subject hits an unrecorded non-General character (<paramref name="unrecordedSortOrder"/>)
+    /// or has an interior positional entry inside an unrecorded multi-char or expansion prefix boundary.
     /// </summary>
-    public bool? TryMatch(ReadOnlyMemory<char> subject)
+    public bool? TryMatch(ReadOnlyMemory<char> subject, out bool unrecordedSortOrder)
     {
-        int maxBytes = _codec.MaxFieldBytesFor(Math.Min(subject.Length, 255));
+        unrecordedSortOrder = false;
+        int unitsLen = Math.Min(subject.Length, 255);
+        int maxBytes = _codec is { } c ? c.MaxFieldBytesFor(unitsLen) : LocaleTextKeys.MaxFieldBytesFor(unitsLen);
         byte[]? rented = maxBytes > StackKeyBytes ? ArrayPool<byte>.Shared.Rent(maxBytes) : null;
         Span<byte> buf = rented is null ? stackalloc byte[maxBytes] : rented.AsSpan(0, maxBytes);
         try
         {
-            if (!IndexKeys.TryWriteField(buf, _codec, ascending: true, KeyValue.OfText(subject), out int written, TextKeyExtent.IndexedPrefix)
-                || written < 2
-                || buf[0] != 0x7F)
+            if (!TryEncodePrefixKey(_collation, _codec, subject, TextKeyExtent.IndexedPrefix, buf, out int written))
+            {
+                if (_collation.Sort is null)
+                {
+                    unrecordedSortOrder = true;
+                    return null;
+                }
+                return false;
+            }
+            if (written < 2 || buf[0] != 0x7F)
             {
                 return false;
             }

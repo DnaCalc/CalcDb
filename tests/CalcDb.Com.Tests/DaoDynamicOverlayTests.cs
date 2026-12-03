@@ -160,36 +160,62 @@ public sealed unsafe class DaoDynamicOverlayTests : IDisposable
     }
 
     [Fact]
-    public void Snapshot_over_unpublished_overlay_stays_refused_and_second_Database_of_the_Workspace_sees_it()
+    public void Snapshot_over_unpublished_overlay_reads_overlay_and_refuses_unrecorded_rollback_state()
     {
-        // Snapshots over an active overlay stay named with NotModelled.Edit.UnpublishedRows
-        // (r-def-cursor-dao/assign-without-edit-by-type call 56). A second Database of the same Workspace on the same file
-        // shares the pooled session and the Workspace's overlay, so it reads the uncommitted change (W-05 6xzx:
-        // r-q46-dao-ddl-multi/mh-rwrw-samews-accdb calls 65-66 for snapshot visibility, and
-        // r-q2-cursor-dao/life-clone-close-second-database-enlisted calls 9-26 for same-Workspace dynasets).
+        // evidence/r-q65-ready-gate/edit-publication-counter-and-rules-accdb-mdb (e3b7830578.a1 calls 150-198):
+        // Table-type (type 1) edits inside BeginTrans ('u9'); newly opened Dynaset (type 2), Snapshot (type 4),
+        // ForwardOnly (type 8), and same-Workspace second Database dynaset all read the unpublished edit ('u9');
+        // Snapshot/ForwardOnly puts fail 3027 (DAO.Field, IErrorInfo) and Dynaset put without Edit fails 3020.
+        // Because e3b7830578.a1 closed usnap at call 180 before Rollback at call 195 and TXN-CLOSE only records
+        // table-type and dynaset across Rollback, a Snapshot opened inside BeginTrans and kept open across
+        // Rollback refuses honestly with NotModelled.Txn.RecordsetAfterRollback, while fresh reads see 'u1'.
         string path = CopyFixture(EditFixture);
         DatabaseObject db1 = OpenPath(path);
         DatabaseObject db2 = OpenPath(path);
         WorkspaceObject ws = _engine.DefaultWorkspace;
 
         Ok(Method(ws, "BeginTrans"));
-        RecordsetObject r1 = OpenRecordset(db1, "G", 2);
-        Ok(Method(r1, "Edit"));
-        Ok(PutFieldValue(r1, "U", "u9"));
-        Ok(Method(r1, "Update"));
-        Assert.Equal("u9", TextValue(Ok(FieldValue(r1, "U"))));
+        RecordsetObject tb = OpenRecordset(db1, "G", 1);
+        Ok(Method(tb, "Edit"));
+        Ok(PutFieldValue(tb, "U", "u9"));
+        Ok(Method(tb, "Update"));
+        Assert.Equal("u9", TextValue(Ok(FieldValue(tb, "U"))));
 
         RecordsetObject snap = OpenRecordset(db1, "G", 4);
-        AssertNotModelled(FieldValue(snap, "U"), "NotModelled.Edit.UnpublishedRows");
+        Assert.Equal("u9", TextValue(Ok(FieldValue(snap, "U"))));
+        CallResult snapWriteRes = PutFieldValue(snap, "U", "u8");
+        Assert.NotNull(snapWriteRes.Failure);
+        Failure snapWrite = snapWriteRes.Failure!;
+        Assert.Equal(3027, snapWrite.Number);
+        Assert.Equal("DAO.Field", snapWrite.Source);
+        Assert.True(snapWrite.PublishesErrorInfo);
+
+        RecordsetObject fwd = OpenRecordset(db1, "G", 8);
+        Assert.Equal("u9", TextValue(Ok(FieldValue(fwd, "U"))));
+        CallResult fwdWriteRes = PutFieldValue(fwd, "U", "u8");
+        Assert.NotNull(fwdWriteRes.Failure);
+        Assert.Equal(3027, fwdWriteRes.Failure!.Number);
+        Ok(Method(fwd, "Close"));
 
         Assert.Same(db1.Cache, db2.Cache);
         RecordsetObject r2 = OpenRecordset(db2, "G", 2);
         Assert.Equal("u9", TextValue(Ok(FieldValue(r2, "U"))));
-
-        Ok(Method(ws, "Rollback"));
+        CallResult dynPutRes = PutFieldValue(r2, "U", "u8");
+        Assert.NotNull(dynPutRes.Failure);
+        Assert.Equal(3020, dynPutRes.Failure!.Number);
         Ok(Method(r2, "Close"));
+
+        Ok(Method(tb, "Close"));
+        Ok(Method(ws, "Rollback"));
+        CallResult afterRb = Get(snap, "Fields");
+        Assert.NotNull(afterRb.Failure);
+        Assert.Equal(FailureKind.NotModelled, afterRb.Failure!.Kind);
+        Assert.StartsWith("NotModelled.Txn.RecordsetAfterRollback", afterRb.Failure.Description, StringComparison.Ordinal);
         Ok(Method(snap, "Close"));
-        Ok(Method(r1, "Close"));
+
+        RecordsetObject tbAfter = OpenRecordset(db1, "G", 1);
+        Assert.Equal("u1", TextValue(Ok(FieldValue(tbAfter, "U"))));
+        Ok(Method(tbAfter, "Close"));
     }
 
     private string CopyFixture(string fixture)

@@ -221,7 +221,6 @@ public sealed partial class SchemaWriterTests
         PropertyBlob tBlob = PropertyBlob.Read(finalMdbCat.Entries.Single(e => e.Name == "T").Properties!, out _)!;
         Assert.Equal("table description", PropertyBlob.Decode(tBlob.Map(PropertySectionKind.ObjectValues, "")!.Properties.Single(p => p.Name == "Description")).Text);
         Assert.Equal("Val Cap", PropertyBlob.Decode(tBlob.Map(PropertySectionKind.ColumnValues, "V")!.Properties.Single(p => p.Name == "Caption")).Text);
-        Assert.NotEmpty(pgmp3);
     }
 
     [Fact]
@@ -297,7 +296,11 @@ public sealed partial class SchemaWriterTests
             s.Close();
 
             Assert.Empty(Inspector.Inspect(s.File.Snapshot(), D).Problems);
-            Assert.NotEmpty(pgsw2);
+            using var fSw2 = new MemoryDatabaseFile(pgsw2, D.PageSize);
+            var cSw2 = new PageCache(fSw2, fSw2.Incarnation, D.PageSize, 64);
+            CatalogEntry aceTe = CatalogBootstrap.Open(cSw2, D, fSw2.PageCount, out _, readProperties: true)!.LocalTables(D).Single(e => e.Name == "TEmpty");
+            CatalogEntry ourTe = CatalogBootstrap.Open(s.Cache, D, s.Pages, out _, readProperties: true)!.LocalTables(D).Single(e => e.Name == "TEmpty");
+            Assert.Equal(aceTe.Properties, ourTe.Properties);
         }
 
         // 2. Jet 4 MDB: T(ID PK, V LONG, S TEXT(20), D DOUBLE) with row (1, 42, '7', 2.5) ->
@@ -458,7 +461,6 @@ public sealed partial class SchemaWriterTests
         Assert.DoesNotContain(replayEndCat.Entries, e => e.Name.StartsWith("MSysComplexTypeVH_", StringComparison.Ordinal));
         Assert.DoesNotContain(replayEndCat.Entries, e => e.Name.Contains("_VersionHistory_", StringComparison.Ordinal));
         Assert.Equal((byte)SchemaWriter.DroppedTableDefKind, replayed[48 * D.PageSize]);
-        Assert.NotEmpty(pgh0);
     }
 
     [Fact]
@@ -616,11 +618,9 @@ public sealed partial class SchemaWriterTests
             corpusBytes,
             new CompactRequest(FileFormat.Ace2007, TargetSortOrder: NewDatabaseRequest.CzechSort, TargetCodePage: 1250, CreationDateBits: csTs),
             D);
-        // Report explicitly if NotModelled.SortOrder remains for unrecorded Czech corpus chars.
-        if (!czechCompact.Succeeded)
-        {
-            Assert.Equal("NotModelled.SortOrder", czechCompact.NotModelledTag);
-        }
+        // Report explicitly that NotModelled.SortOrder remains for unrecorded Czech corpus chars.
+        Assert.False(czechCompact.Succeeded);
+        Assert.Equal("NotModelled.SortOrder", czechCompact.NotModelledTag);
     }
 
     private static TableEditContext CreateEditContext(Session s, TableDefinition table)

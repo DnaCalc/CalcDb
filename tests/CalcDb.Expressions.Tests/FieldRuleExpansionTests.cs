@@ -201,6 +201,15 @@ public sealed class FieldRuleExpansionTests
             Assert.Contains(ExpressionMessages.MissingOperator, notAdmitted, StringComparison.Ordinal);
         }
 
+        // r-q65-ready-gate/edit-publication-counter-and-rules-accdb-mdb (e3b7830578.a1 calls 250, 254):
+        // Stale TableDef.ValidationRule naming a renamed/missing field captures MissingField for 3799.
+        using (IMutationRule? stale = binder.BindTableRule(table, "[MissingQty] < 1000", out string? staleNotAdmitted, out string? missingField))
+        {
+            Assert.Null(stale);
+            Assert.NotNull(staleNotAdmitted);
+            Assert.Equal("MissingQty", missingField);
+        }
+
         // Existing Table R fixture binds single and multi-clause implied rules.
         (TableDefinition tableR, ExpressionContext ctxR) = LoadTable(Txn1bAccdb, FormatDescriptor.Jet4Family, "R");
         ColumnDescriptor colZ = tableR.Columns.First(c => c.Name == "Z");

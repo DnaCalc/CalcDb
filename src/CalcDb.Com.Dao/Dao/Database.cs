@@ -1403,12 +1403,11 @@ internal sealed unsafe class DatabaseObject : DaoObject
             return Fail(3008, DaoErrors.TableAlreadyOpenedExclusively(denyWriteTable));
         }
         TraversalFailure? traversal;
-        // A table-type, dynaset or forward-only recordset reads this Workspace's own unpublished rows through its live
-        // overlay while a level has changed the file and the committed images before the first change and after the level
-        // ends (Isam PageSource, tasks rf2n, hm8k); a snapshot keeps the committed images (the ISAM names a snapshot over
-        // an overlay or dynamic source), and its reads of the Workspace's own changes stay refused by name
-        // (RecordsetObject.UnpublishedRead).
-        PageSource source = recordsetType == 4 ? new PageSource(Cache) : new PageSource(Cache, _workspace.Transactions);
+        // A table-type, dynaset, snapshot, or forward-only recordset reads this Workspace's own unpublished rows
+        // through its live overlay while a level has changed the file and the committed images before the first change
+        // (Isam PageSource, tasks rf2n, hm8k; evidence/r-q65-ready-gate/edit-publication-counter-and-rules-accdb-mdb e3b7830578.a1 calls 173-190).
+        // Snapshot materializes its rows on Open and keeps those read values across Rollback while failing writes 3027.
+        PageSource source = new(Cache, _workspace.Transactions);
         int? tempSlot = null;
         uint? bookmarkBase = null;
         (string Name, string Detail)? bookmarkBaseRefusal = null;
@@ -1417,7 +1416,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
             tempSlot = Engine.PeekFreeTempSlot();
             bookmarkBase = ResolveKeysetBookmarkBase(recordsetType, table, tempSlot.Value, excludingFamilyRoot: null, out bookmarkBaseRefusal);
         }
-        ulong cursorExtent = recordsetType == 4 ? PageCount : OverlayExtentPages;
+        ulong cursorExtent = OverlayExtentPages;
         IComparer<string>? databaseOrder = Collation is { } order
             ? Comparer<string>.Create((a, b) => order.Compare(a, b))
             : null;
@@ -2254,7 +2253,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             return CallResult.Fail(Failure.NotImplemented("OpenRecordset when linked TableDef cannot be read: " + viewFailure));
         }
-        PageSource source = recordsetType == 4 ? new PageSource(targetSession.Cache) : new PageSource(targetSession.Cache, _workspace.Transactions);
+        PageSource source = new(targetSession.Cache, _workspace.Transactions);
         int? tempSlot = null;
         uint? bookmarkBase = null;
         (string Name, string Detail)? bookmarkBaseRefusal = null;
@@ -2263,9 +2262,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
             tempSlot = Engine.PeekFreeTempSlot();
             bookmarkBase = ResolveKeysetBookmarkBase(recordsetType, table, tempSlot.Value, excludingFamilyRoot: null, out bookmarkBaseRefusal);
         }
-        ulong cursorExtent = recordsetType == 4
-            ? targetSession.PageCount
-            : PageAllocator.ExtentOf(targetSession.Cache, targetSession.PageCount, _workspace.Transactions.OverlayOf(targetSession.Cache));
+        ulong cursorExtent = PageAllocator.ExtentOf(targetSession.Cache, targetSession.PageCount, _workspace.Transactions.OverlayOf(targetSession.Cache));
         DatabaseCollation? targetCollation = DatabaseCollation.For(targetSession.Header.SortOrder);
         IComparer<string>? databaseOrder = targetCollation is not null
             ? Comparer<string>.Create((a, b) => targetCollation.Compare(a, b))

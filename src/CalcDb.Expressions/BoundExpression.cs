@@ -1392,16 +1392,16 @@ public sealed unsafe partial class BoundExpression : IDisposable
     private bool EvalLikeCollationPrefix(in NativeVariant subject, int prefixIndex, out ScalarOutcome result)
     {
         result = default;
-        if (_active.DatabaseOrder is not DatabaseCollation collation || collation.Sort is null)
+        if (_active.DatabaseOrder is not DatabaseCollation collation)
         {
-            LastFailure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.IndexedLike", "indexed Text LIKE prefix without a General-family DatabaseCollation");
+            LastFailure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.IndexedLike", "indexed Text LIKE prefix without a recorded DatabaseCollation");
             return false;
         }
         _compiledCollationLikePrefixes ??= new CollationLikePrefix?[_collationLikePrefixes.Length];
         CollationLikePrefix? compiled = _compiledCollationLikePrefixes[prefixIndex];
-        if (compiled is null || !ReferenceEquals(compiled.Sort, collation.Sort))
+        if (compiled is null || !compiled.Matches(collation))
         {
-            compiled = CollationLikePrefix.TryCompile(collation.Sort, _collationLikePrefixes[prefixIndex]);
+            compiled = CollationLikePrefix.TryCompile(collation, _collationLikePrefixes[prefixIndex]);
             if (compiled is null)
             {
                 LastFailure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.IndexedLike", "indexed Text LIKE prefix with unrecorded sort family or prefix characters");
@@ -1423,10 +1423,12 @@ public sealed unsafe partial class BoundExpression : IDisposable
         int len = Math.Min(chars.Length, 255);
         _likeSubjectScratch ??= new char[255];
         chars[..len].CopyTo(_likeSubjectScratch);
-        bool? matched = compiled.TryMatch(_likeSubjectScratch.AsMemory(0, len));
+        bool? matched = compiled.TryMatch(_likeSubjectScratch.AsMemory(0, len), out bool unrecordedSortOrder);
         if (matched is null)
         {
-            LastFailure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.IndexedLike", "indexed Text LIKE multi-char or expansion prefix against a subject with an interior positional character");
+            LastFailure = unrecordedSortOrder
+                ? ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.SortOrder", $"indexed Text LIKE against unrecorded character in {collation.Order}")
+                : ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.IndexedLike", "indexed Text LIKE multi-char or expansion prefix against a subject with an interior positional character");
             return false;
         }
         result = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Bool, Int64 = matched.Value ? -1 : 0 });
@@ -1928,7 +1930,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
                 }
                 if (IsCollationPrefixPattern(literalText, ansi92Like, out string prefix))
                 {
-                    if (databaseOrder is not DatabaseCollation collation || collation.Sort is null || !CollationLikePrefix.IsSupportedPrefix(collation.Sort, prefix))
+                    if (databaseOrder is not DatabaseCollation collation || !CollationLikePrefix.IsSupportedPrefix(collation, prefix))
                     {
                         throw Open("NotModelled.IndexedLike", "LIKE prefix on an indexed Text field with unrecorded collation or prefix characters, in a query");
                     }

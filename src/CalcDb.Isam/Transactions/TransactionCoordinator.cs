@@ -2141,17 +2141,18 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             else
             {
                 TimeSpan elapsed = Clock() - last;
+                TimeSpan minNewBurst = isDelete ? ObservedDeleteNewBurstMin : ObservedNewBurstMin;
                 if (elapsed < ObservedSameBurstMax)
                 {
                     incrementPage0 = false;
                 }
-                else if (elapsed >= (isDelete ? ObservedDeleteNewBurstMin : ObservedNewBurstMin))
+                else if (elapsed >= minNewBurst)
                 {
                     incrementPage0 = true;
                 }
                 else
                 {
-                    return (MutationOpen.CommitBurstGap, $"elapsed {elapsed.TotalSeconds:F3} s since the previous lazy write falls in the unobserved [{ObservedSameBurstMax.TotalSeconds:F2} s, {ObservedNewBurstMin.TotalSeconds:F1} s) commit-counter burst gap (evidence/r-q8-header-counter)");
+                    return (MutationOpen.CommitBurstGap, $"elapsed {elapsed.TotalSeconds:F3} s since the previous lazy write falls in the unobserved [{ObservedSameBurstMax.TotalSeconds:F2} s, {minNewBurst.TotalSeconds:F2} s) commit-counter burst gap ({(isDelete ? "evidence/r-q65-ready-gate/edit-publication-counter-and-rules-accdb-mdb" : "evidence/r-q8-header-counter")})");
                 }
             }
         }
@@ -2913,10 +2914,20 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         }
         if (_frames[^1].FlushedTableDefOnPeerConflict)
         {
-            return new ResolutionOutcome(
-                null,
-                MutationOpen.Publication,
-                "Rollback after a peer lock conflict flushed pending TableDef counts is not recorded (r-q52/mh-twows-3188-step)");
+            ExplicitFrame conflictFrame = _frames[^1];
+            bool recordedPostConflictRollback = _frames.Count == 1
+                && _statement is null
+                && !conflictFrame.HasAnySchemaChanges
+                && conflictFrame.ConsumedAutoNumbers is not { Count: > 0 }
+                && conflictFrame.RolledBackNonAutoCloseCommits is not { Count: > 0 }
+                && !conflictFrame.Changes.Exists(c => c.Table.AutoNumber is not null);
+            if (!recordedPostConflictRollback)
+            {
+                return new ResolutionOutcome(
+                    null,
+                    MutationOpen.Publication,
+                    "Rollback after a peer lock conflict flushed pending TableDef counts with schema or AutoNumber activity is not recorded (r-q65/c13d226060.a1)");
+            }
         }
         if (_statement is null && _edits.Exists(e => e.HasPendingCheckAutoNumberInTxn))
         {
@@ -3337,6 +3348,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         tableDefPage = 0;
         snapshot = null;
         if (frame.Changes.Count == 0
+            || frame.FlushedTableDefOnPeerConflict
             || frame.ConsumedAutoNumbers is { Count: > 0 }
             || frame.StatementTableDefPages is { Count: > 0 }
             || frame.RolledBackGlobalMapAllocations is { Count: > 0 }

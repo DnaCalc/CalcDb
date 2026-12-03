@@ -162,10 +162,17 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
         return new Rule(bound);
     }
 
-    public IMutationRule? BindTableRule(TableDefinition table, string text, out string? notAdmitted)
+    public IMutationRule? BindTableRule(TableDefinition table, string text, out string? notAdmitted) =>
+        BindTableRule(table, text, out notAdmitted, out _);
+
+    public IMutationRule? BindTableRule(TableDefinition table, string text, out string? notAdmitted, out string? missingField)
     {
-        BoundExpression? bound = BoundExpression.Compile(text.TrimEnd('\0'), new ExpressionSchema(table), _rule, out ExpressionFailure? failure);
+        var schema = new TableRuleSchema(table);
+        BoundExpression? bound = BoundExpression.Compile(text.TrimEnd('\0'), schema, _rule, out ExpressionFailure? failure);
         notAdmitted = failure?.ToString();
+        missingField = bound is null && failure is { IsNotModelled: false, Number: 3070 }
+            ? schema.FirstMissingField
+            : null;
         return bound is null ? null : new Rule(bound);
     }
 
@@ -243,6 +250,25 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
         {
             failure = ExpressionFailure.Open(ExpressionPhase.Bind, "NotModelled.DefaultName", $"a default naming '{name}'");
             return null;
+        }
+    }
+
+    /// <summary>
+    /// Table-rule scope capturing the first unresolved unqualified field name so stale TableDef validation rules
+    /// surface ACE 3799 (<c>Could not find field '...'</c>) per <c>r-q65/e3b7830578.a1</c> calls 250, 254.
+    /// </summary>
+    private sealed class TableRuleSchema(TableDefinition table) : ExpressionSchema(table)
+    {
+        public string? FirstMissingField { get; private set; }
+
+        public override ColumnBinding? Resolve(string name, out ExpressionFailure? failure)
+        {
+            ColumnBinding? resolved = base.Resolve(name, out failure);
+            if (resolved is null && !name.Contains('.', StringComparison.Ordinal) && FirstMissingField is null)
+            {
+                FirstMissingField = name;
+            }
+            return resolved;
         }
     }
 

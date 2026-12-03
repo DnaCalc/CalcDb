@@ -222,20 +222,15 @@ public sealed unsafe class Wave47TrackAComTests : IDisposable
         Assert.Equal("Could not update; currently locked by another session on this machine.", lockErr.Description);
         Assert.False(lockErr.PublishesErrorInfo);
 
-        // Call 169: TransactionCoordinator (CalcDb.Isam, Track B) currently marks FlushedTableDefOnPeerConflict after 3188 and refuses Rollback.
-        Failure rbRefusal = Fail(Method(w0, "Rollback"));
-        Assert.Equal(FailureKind.NotModelled, rbRefusal.Kind);
-        Assert.Contains("peer lock conflict", rbRefusal.Description, StringComparison.OrdinalIgnoreCase);
-
-        Ok(Method(w0, "CommitTrans"));
+        // Call 169: TransactionCoordinator allows outer Rollback after 3188 flushed TableDef counts (c13d226060.a1).
+        Ok(Method(w0, "Rollback"));
+        Assert.Equal(3, ScalarInt32Query(h, "SELECT COUNT(*) FROM LK"));
         Ok(Method(h2, "Close"));
         Ok(Method(w2, "Close"));
         Ok(Method(sd, "Close"));
 
-        // Honest stop for SQL DROP TABLE on linked table (Track B Phase 2 owns SchemaWriter.DropLinkedTable Sql route).
-        Failure dropRefusal = Fail(Method(h, "Execute", "DROP TABLE LK", 128));
-        Assert.Equal(FailureKind.NotModelled, dropRefusal.Kind);
-        Assert.StartsWith("NotModelled.DdlDropLinkedTable:", dropRefusal.Description);
+        // Call 176: SQL DROP TABLE on linked table removes its MSysObjects/MSysACEs catalog row (c13d226060.a1).
+        Ok(Method(h, "Execute", "DROP TABLE LK", 128));
         Ok(Method(h, "Close"));
     }
 
@@ -390,9 +385,8 @@ public sealed unsafe class Wave47TrackAComTests : IDisposable
         DispatchObject mCol2 = Recover<DispatchObject>(Method(Recover<DefinitionCollection>(Get(th2, "Fields")), "Item", "M"));
         DispatchObject aoProp2 = Recover<DispatchObject>(Method(Recover<PropertiesObject>(Get(mCol2, "Properties")), "Item", "AppendOnly"));
         Assert.True(BoolValue(Get(aoProp2, "Value")));
-        Failure aoFalseRefusal = Fail(Put(aoProp2, "Value", false));
-        Assert.Equal(FailureKind.NotImplemented, aoFalseRefusal.Kind);
-        Assert.Contains("clearing Field.AppendOnly", aoFalseRefusal.Description, StringComparison.Ordinal);
+        Ok(Put(aoProp2, "Value", false));
+        Assert.False(BoolValue(Get(aoProp2, "Value")));
         Ok(Method(dh2, "Close"));
     }
 
