@@ -295,6 +295,12 @@ public static class SqlMessages
     /// <summary>3701 when CREATE TABLE DECIMAL(p, s) has scale outside 0..p (r-q-wire/dec-ddl-precision-limits call 33).</summary>
     public const string InvalidDecimalScale = "Invalid scale for decimal data type.";
 
+    /// <summary>3262 when DDL targets a table locked by another handle/session (r-q67-ready-gate/ado-fields-meta-and-read-frozen-accdb, 407ca4cf1d.a1 calls 47/52/57/62).</summary>
+    public static string TableLockedByUser(string table, string user, string machine) => $"Could not lock table '{table}'; currently in use by user '{user}' on machine '{machine}'.";
+
+    /// <summary>3624 when a query read cannot read a record locked by another user (r-q67-ready-gate/ado-fields-meta-and-read-frozen-accdb, 407ca4cf1d.a1 call 15).</summary>
+    public const string RecordLockedRead = "Could not read the record; currently locked by another user.";
+
     /// <summary>3761 when a DECIMAL aggregate exceeds 28 decimal digits within 96 bits (r-fix-expr-sql/fold-decimal-28-digits, fold-decimal-avg-var-forms).</summary>
     public const string DecimalPrecisionTooSmall = "The decimal field's precision is too small to accept the numeric you attempted to add.";
 }

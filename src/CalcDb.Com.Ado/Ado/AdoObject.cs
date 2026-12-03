@@ -94,6 +94,9 @@ internal static class AdoErrors
 
     /// <summary>0x800A0E81: operation invoked on a Connection while adAsyncConnect is still connecting (b4f49df021.a1 call 57).</summary>
     public static readonly AdoError CannotPerformWhileConnecting = new(0x0E81, 1240662, "Operation cannot be performed while connecting asynchronously.");
+
+    /// <summary>0x800A0E7F: operation invoked on a Connection while executing asynchronously (r-q67-ready-gate/ado-provider-async-and-errors-accdb, de045d3da9.a1 call 260).</summary>
+    public static readonly AdoError CannotPerformWhileExecuting = new(0x0E7F, 1240660, "Operation cannot be performed while executing asynchronously.");
 }
 
 /// <summary>

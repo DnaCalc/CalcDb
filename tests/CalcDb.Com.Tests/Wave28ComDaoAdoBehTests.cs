@@ -366,9 +366,18 @@ public sealed unsafe class Wave28ComDaoAdoBehTests : IDisposable
         AssertNotModelled(Get(Item(Recover<DispatchObject>(Ok(Get(rsKwGuard, "Fields"))), 0), "ActualSize"), "NotModelled.AdoFieldActualSizeExtendedType");
         Ok(Method(rsKwGuard, "Close"));
 
+        // r-q67-ready-gate/ado-provider-async-and-errors-accdb (de045d3da9.a1 calls 200-203):
+        // adCmdText | adAsyncExecute | adExecuteNoRecords (145) runs asynchronously: returns null Recordset and State 5 -> 1.
         CallResult asyncExec = Method(cn, "Execute", "UPDATE K SET L = L WHERE ID <= 2", null, 145);
-        Assert.NotNull(asyncExec.Failure);
-        Assert.Equal(FailureKind.NotImplemented, asyncExec.Failure!.Kind);
+        Assert.Null(asyncExec.Failure);
+        Assert.True(asyncExec.HasScalar && (VarType)asyncExec.Scalar.Vt == VarType.Dispatch && asyncExec.Scalar.Pointer == 0);
+        Assert.Equal(5, Int32Value(Ok(Get(cn, "State"))));
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (Int32Value(Ok(Get(cn, "State"))) == 5 && sw.ElapsedMilliseconds < 5_000)
+        {
+            Thread.Sleep(15);
+        }
+        Assert.Equal(1, Int32Value(Ok(Get(cn, "State"))));
 
         // Parameterless Crosstab QueryDef.Parameters.Count == 0 (r-cat-1/querydefs 7[3].7.count,
         // r-cat-1b/qd-sql-change-type-tracking #45) and Crosstab QueryDef.Fields.Count == 6 (r-dao-1b/querydef-fields-members).
