@@ -42,7 +42,9 @@ public static class DeclarationIndex
             }
             Resolved[library] = new System.Collections.Concurrent.ConcurrentDictionary<string, string>(StringComparer.Ordinal);
             ByName[library] = library.Interfaces.ToDictionary(i => i.Name, StringComparer.Ordinal);
-            _libraries = [.. _libraries, library];
+            LibraryDecl[] updated = [.. _libraries, library];
+            Array.Sort(updated, static (a, b) => string.CompareOrdinal(a.Guid.ToString("N"), b.Guid.ToString("N")));
+            _libraries = updated;
         }
     }
 
