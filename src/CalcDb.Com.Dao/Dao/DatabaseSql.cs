@@ -744,8 +744,18 @@ internal static unsafe class SelectRoute
 
         public bool IsSystemTable(string name, TableDefinition table) => ((ISqlDatabase)inner).IsSystemTable(name, table);
 
+        public IReadOnlyList<ComplexColumnInfo>? ComplexColumns(string tableName, TableDefinition table, out string? failure) =>
+            inner.ComplexColumns(tableName, table, out failure);
+
+        public TableDefinition? OpenComplexFlatTable(int flatTableId, out string? failure) =>
+            inner.OpenComplexFlatTable(flatTableId, out failure);
+
         public RowReader? OpenRows(TableDefinition table, out string? failure)
         {
+            if (inner.IsLinkedTargetTable(table))
+            {
+                return inner.OpenRows(table, out failure);
+            }
             PrivateOverlay? overlay = dynamicOverlay ? database.Workspace.Transactions.OverlayOf(database.Cache) : snapshotOverlay;
             ulong extent = PageAllocator.ExtentOf(database.Cache, database.PageCount, overlay);
             RowReader? reader = RowReader.Open(source, database.Format, table, extent, out TraversalFailure? f);
@@ -755,6 +765,10 @@ internal static unsafe class SelectRoute
 
         public IndexNavigator? OpenIndex(TableDefinition table, PhysicalIndex index, out string? failure)
         {
+            if (inner.IsLinkedTargetTable(table))
+            {
+                return inner.OpenIndex(table, index, out failure);
+            }
             failure = null;
             return new IndexNavigator(source, database.Format, index, table.FirstPage);
         }

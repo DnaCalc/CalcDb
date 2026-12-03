@@ -166,9 +166,9 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"Delete of linked table '{entry.Name}' on {request.Route} route is not recorded"), default, _pageCount);
         }
-        if (workspace.IsExclusiveSession(_cache) || workspace.TryPeekDeferredCatalogCommit(_cache, out _))
+        if (workspace.IsExclusiveSession(_cache))
         {
-            return new SchemaOutcome(new SchemaRefusal(null, "Delete of a linked table in an exclusive session or with pending deferred commits is not recorded"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, "Delete of a linked table in an exclusive session is not recorded"), default, _pageCount);
         }
         if (RelationshipCatalog.Read(_cache, _d, _catalog, _pageCount, out string? relReadFailure, _overlay) is { } existingRels)
         {

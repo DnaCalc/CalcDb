@@ -794,13 +794,15 @@ internal sealed unsafe class DBEngineObject : DaoObject
             return CallResult.Fail(Failure.NotModelled("NotModelled.CompactLocale", $"CompactDatabase DstLocale '{locale}' uses unrecorded COUNTRY"));
         }
 
-        // evidence/r-q51-codecs-props-compact/compact-*, evidence/r-q61-ready-gate/compact-locales-and-sortorder-accdb-mdb (384812b39c.a1):
+        // evidence/r-q51-codecs-props-compact/compact-*, evidence/r-q61-ready-gate/compact-locales-and-sortorder-accdb-mdb (384812b39c.a1),
+        // evidence/r-q63-ready-gate/sort-non-general-collation-keys-accdb (0185fad55b.a1 fr-040C):
         (TextSortOrder? matchedSort, ushort? matchedCp) = (langId, codePage, country) switch
         {
             (0x0409, null or 1252, null or 0) => (NewDatabaseRequest.GeneralLegacySort, (ushort?)NewDatabaseRequest.WesternCodePage),
             (0x040A, 1252, 0) => (NewDatabaseRequest.SpanishSort, (ushort?)NewDatabaseRequest.WesternCodePage),
             (0x041D, 1252, 0) => (NewDatabaseRequest.SwedishSort, (ushort?)NewDatabaseRequest.WesternCodePage),
             (0x0407, 1252, 0) or (0x0407, null, null) => (NewDatabaseRequest.GermanSort, (ushort?)NewDatabaseRequest.WesternCodePage),
+            (0x040C, 1252, 0) => (NewDatabaseRequest.FrenchSort, (ushort?)NewDatabaseRequest.WesternCodePage),
             (0x0405, 1250 or 1252, 0) => (NewDatabaseRequest.CzechSort, (ushort?)codePage.Value),
             (0x0411, 932 or 1252, 0) => (NewDatabaseRequest.JapaneseSort, (ushort?)codePage.Value),
             _ => ((TextSortOrder?)null, (ushort?)null),

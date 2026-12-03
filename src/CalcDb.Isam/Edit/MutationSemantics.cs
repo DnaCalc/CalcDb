@@ -136,6 +136,9 @@ public sealed class ColumnSemantics
     /// <summary>The stored Required property (a DDL NOT NULL is stored as Required True: r-cursor-1-edit G.T).</summary>
     public bool Required { get; init; }
 
+    /// <summary>Whether the Memo column tracks historical versions in its hidden VersionHistory flat table (R-COMPLEX-1 CX-HISTORY).</summary>
+    public bool AppendOnly { get; init; }
+
     /// <summary>The stored AllowZeroLength property, or null when the column has none stored.</summary>
     public bool? AllowZeroLength { get; init; }
 
@@ -196,6 +199,7 @@ public sealed class MutationSemantics : IDisposable
         Indexes = indexes;
         AutoNumber = Array.Find(columns, c => c.Column.IsAutoNumber)?.Column;
         HasCalculatedColumns = Array.Exists(columns, c => c.CalculatedExpressionText is not null || c.Column.CalculatedResultType is not null);
+        HasAppendOnlyColumns = Array.Exists(columns, c => c.AppendOnly);
     }
 
     public TableDefinition Table { get; }
@@ -204,6 +208,9 @@ public sealed class MutationSemantics : IDisposable
 
     /// <summary>Whether any column in the table is a calculated column.</summary>
     public bool HasCalculatedColumns { get; }
+
+    /// <summary>Whether any column in the table has AppendOnly = True (VersionHistory tracking).</summary>
+    public bool HasAppendOnlyColumns { get; }
 
     /// <summary>One entry per column, in <see cref="TableDefinition.Columns"/> order (the declaration order the paired-failure rule uses).</summary>
     public IReadOnlyList<ColumnSemantics> Columns { get; }
@@ -286,6 +293,7 @@ public sealed class MutationSemantics : IDisposable
                 Column = column,
                 QualifiedName = tableName + "." + column.Name,
                 Required = Boolean(map, "Required") ?? false,
+                AppendOnly = Boolean(map, "AppendOnly") ?? false,
                 AllowZeroLength = Boolean(map, "AllowZeroLength"),
                 DefaultText = defaultText,
                 Default = @default,

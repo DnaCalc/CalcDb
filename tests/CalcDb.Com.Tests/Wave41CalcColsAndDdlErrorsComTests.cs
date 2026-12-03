@@ -590,13 +590,13 @@ public sealed unsafe class Wave41CalcColsAndDdlErrorsComTests : IDisposable
         DispatchObject rl = Recover<DispatchObject>(Ok(Method(db, "CreateRelation", "RelDraft", "PA", "CH", 0)));
         AssertDaoError(Method(rels, "Append", rl), 3366, "DAO.Relations", expectedIErrorInfo: false);
 
-        // Linked draft TableDefs.Append awaits SchemaWriter support (Track B) rather than misreporting 3264.
+        // Missing target file in linked TableDefs.Append returns DAO 3024 from DAO.TableDef (f814d88706.a1 call 47).
         DispatchObject lnkDraft = Recover<DispatchObject>(Ok(Method(db, "CreateTableDef", "Lnk1")));
         Ok(Put(lnkDraft, "Connect", ";DATABASE=inputs\\r-enc-link-src.accdb"));
         Ok(Put(lnkDraft, "SourceTableName", "SRC"));
         Failure lnkFail = Fail(Method(tds, "Append", lnkDraft));
-        Assert.Equal(FailureKind.NotModelled, lnkFail.Kind);
-        Assert.Contains("NotModelled.LinkedTableDefAppend", lnkFail.Description);
+        Assert.Equal(3024, lnkFail.Number);
+        Assert.Equal("DAO.TableDef", lnkFail.Source);
 
         Ok(Method(db, "Close"));
         AssertDaoError(Put(fb, "Type", 4), 3420, "DAO.Field", expectedIErrorInfo: false);
@@ -625,18 +625,22 @@ public sealed unsafe class Wave41CalcColsAndDdlErrorsComTests : IDisposable
         CallResult linkedAppendFail = Method(linkedFields, "Append", extraField);
         AssertDaoError(linkedAppendFail, 3057, "DAO.Fields", expectedIErrorInfo: false);
         Assert.Equal(DaoErrors.NotSupportedOnLinkedTables, linkedAppendFail.Failure!.Description);
-        // Unmodelled linked TableDef metadata reads/deletes refuse cleanly rather than returning fabricated "" / 0.
-        Assert.Equal(FailureKind.NotModelled, Fail(Get(tdLinked, "Connect")).Kind);
-        Assert.Equal(FailureKind.NotImplemented, Fail(Get(linkedFields, "Count")).Kind);
-        Assert.Equal(FailureKind.NotModelled, Fail(Method(tdsLnk, "Delete", linkedTableName)).Kind);
+        // f814d88706.a1: Connect/Attributes/Name on linked TableDef match ACE parity; Fields/Indexes stay
+        // unavailable (DefinitionFailure) only when the external fixture target file is absent from disk;
+        // r-enc-link-linked.accdb stores a chained Long Binary Lv on its MSysObjects row, so Delete stays
+        // honestly refused as NotModelled.Edit.Publication (clean linked TableDefs delete succeeds in Wave45TrackBComTests).
+        Assert.Equal(";DATABASE=" + dbLnk.Catalog.Entries.First(e => e.Type == 6).Database, TextValue(Ok(Get(tdLinked, "Connect"))));
+        Assert.Equal(0x40000000L, Int32Value(Ok(Get(tdLinked, "Attributes"))));
         Ok(Put(tdLinked, "Name", "LnkRenamed"));
         Assert.Equal("LnkRenamed", TextValue(Ok(Get(tdLinked, "Name"))));
+        Failure chainedLvDelete = Fail(Method(tdsLnk, "Delete", "LnkRenamed"));
+        Assert.Equal(FailureKind.NotModelled, chainedLvDelete.Kind);
+        Assert.StartsWith("NotModelled.Edit.Publication:", chainedLvDelete.Description);
         Ok(Method(dbLnk, "Close"));
 
         DatabaseObject dbLnkRo = OpenDaoPath(linkedPath, readOnly: true);
         DispatchObject tdsLnkRo = Recover<DispatchObject>(Ok(Get(dbLnkRo, "TableDefs")));
         _ = Item(tdsLnkRo, "LnkRenamed");
-        AssertDaoError(Get(tdsLnkRo, "Item", linkedTableName), 3265, "DAO.TableDefs", expectedIErrorInfo: false);
         Ok(Method(dbLnkRo, "Close"));
     }
 

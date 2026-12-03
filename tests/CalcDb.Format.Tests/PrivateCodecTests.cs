@@ -175,7 +175,6 @@ public sealed class PrivateCodecTests
 
     [Theory]
     [InlineData(NativeTypes.Ole)]
-    [InlineData((byte)0x12)]
     public void A_key_type_with_no_codec_is_a_named_refusal(byte type)
     {
         Assert.Null(IndexKeys.CodecFor(Column(type, 17), out KeyCodecRefusal refusal, ascending: false));
@@ -186,6 +185,8 @@ public sealed class PrivateCodecTests
         Assert.NotNull(IndexKeys.CodecFor(Column(NativeTypes.Binary, 16), out _, ascending: false));
         Assert.NotNull(IndexKeys.CodecFor(Column(NativeTypes.BigInt, 8), out _, ascending: false));
         Assert.NotNull(IndexKeys.CodecFor(Column(NativeTypes.ExtendedDateTime, 42), out _, ascending: false));
+        // r-q63-ready-gate/complex-fields-and-column-history-accdb: Complex (0x12) stores a 4-byte FK encoded identically to Long.
+        Assert.NotNull(IndexKeys.CodecFor(Column(NativeTypes.Complex, 4), out _, ascending: false));
     }
 
     [Fact]

@@ -165,6 +165,9 @@ public sealed class TableEditContext(
 
     /// <summary>Whether this table is the parent side of at least one enforced relationship.</summary>
     public bool HasEnforcedParentRelations => Relationships?.HasEnforcedParentRelations ?? false;
+
+    /// <summary>Optional catalog-supplied post-mutation hook (e.g., AppendOnly VersionHistory insert) invoked after an insert or modify is accepted.</summary>
+    public Func<TransactionCoordinator, RowChangeKind, IReadOnlyList<NativeValue>, IReadOnlyList<NativeValue>?, UpdateOutcome?>? AfterRowMutation { get; set; }
 }
 
 /// <summary>
@@ -525,6 +528,20 @@ public sealed class EditFrame : IDisposable
             _ticket = newTicket;
             _cells[auto.Ordinal] = new EditCell { State = CellState.Accepted, Value = new NativeValue(NativeKind.Long) { Integer = _ticket.Value, Bits = (uint)(int)_ticket.Value } };
         }
+        foreach (ColumnSemantics colSem in s.Columns)
+        {
+            ColumnDescriptor col = colSem.Column;
+            if (col.TypeCode == NativeTypes.Complex && _cells[col.Ordinal].State == CellState.Unset)
+            {
+                PrivateOverlay? seen = _table.Writer is { } w ? _workspace.OverlayOf(w.File) : null;
+                int nextId = (_table.Writer?.MaxInt32ColumnValue(col, seen) ?? 0) + 1;
+                _cells[col.Ordinal] = new EditCell
+                {
+                    State = CellState.Accepted,
+                    Value = new NativeValue(NativeKind.Long) { Integer = nextId, Bits = unchecked((uint)nextId) },
+                };
+            }
+        }
         _original = null;
         Mode = EditMode.AddNew;
         if (_workspace.Depth == 0 && _cursor is PopulationCursor pop && !pop.IsMdbFile && pop.Table.RowCount <= 500)
@@ -571,6 +588,10 @@ public sealed class EditFrame : IDisposable
             || (column.ExtendedFlags & 0xC0) != 0)
         {
             return EditOutcome.Fail(MutationError.ReadOnlyCalculatedField, MutationErrorSource.Field);
+        }
+        if (column.TypeCode == NativeTypes.Complex)
+        {
+            return EditOutcome.NotModelled(MutationOpen.ColumnType, $"NotModelled.ComplexColumnAssign: direct scalar assignment to complex column '{column.Name}' is not modelled");
         }
         if (column.IsAutoNumber && Mode == EditMode.Edit)
         {
@@ -623,6 +644,44 @@ public sealed class EditFrame : IDisposable
         cell.Value = converted.Value;
         cell.Assigned = true;
         return EditOutcome.Ok;
+    }
+
+    /// <summary>Directly stages an already-validated native value (used by catalog-level flat-table helpers such as VersionHistory and Attachment).</summary>
+    public EditOutcome AssignNative(ColumnDescriptor column, NativeValue value)
+    {
+        if (!Updatable)
+        {
+            return EditOutcome.Fail(MutationError.ReadOnly, MutationErrorSource.Field);
+        }
+        if (Mode == EditMode.None)
+        {
+            return EditOutcome.Fail(MutationError.NoEdit, MutationErrorSource.Field);
+        }
+        ref EditCell cell = ref _cells[column.Ordinal];
+        cell.State = CellState.Accepted;
+        cell.Value = value;
+        cell.Assigned = true;
+        return EditOutcome.Ok;
+    }
+
+    /// <summary>Returns the current 1-based Int32 FK ID for a complex column in AddNew/Edit, allocating sequentially if Unset or Null.</summary>
+    public int? EnsureComplexColumnId(ColumnDescriptor column)
+    {
+        if (Mode == EditMode.None || column.TypeCode != NativeTypes.Complex)
+        {
+            return null;
+        }
+        ref EditCell cell = ref _cells[column.Ordinal];
+        if (cell.State != CellState.Unset && cell.Value.Kind == NativeKind.Long)
+        {
+            return (int)cell.Value.Integer;
+        }
+        PrivateOverlay? seen = _table.Writer is { } w ? _workspace.OverlayOf(w.File) : null;
+        int nextId = (_table.Writer?.MaxInt32ColumnValue(column, seen) ?? 0) + 1;
+        cell.State = CellState.Accepted;
+        cell.Value = new NativeValue(NativeKind.Long) { Integer = nextId, Bits = unchecked((uint)nextId) };
+        cell.Assigned = true;
+        return nextId;
     }
 
     /// <summary>
@@ -1576,6 +1635,14 @@ public sealed class EditFrame : IDisposable
             }
             _workspace.AppendDeferredCloseEdits(deferWriter.File, countsCommit.Change.Edits);
         }
+        NativeValue[]? priorOriginals = mode == EditMode.Edit ? _originals : null;
+        UpdateOutcome? afterOutcome = accepted.Open == MutationOpen.None
+            ? _table.AfterRowMutation?.Invoke(
+                _workspace,
+                mode == EditMode.AddNew ? RowChangeKind.Insert : RowChangeKind.Modify,
+                values,
+                priorOriginals)
+            : null;
         Clear();
         if (mode == EditMode.Edit && _cursor is IMutableCursor updatedCursor)
         {
@@ -1585,6 +1652,10 @@ public sealed class EditFrame : IDisposable
         if (mode == EditMode.AddNew && _workspace.Depth <= 1 && accepted.Open == MutationOpen.None && change.Inserted is { } insertedRow && _cursor is IMutableCursor mutable)
         {
             insertedOrdinal = mutable.OnRowInserted(insertedRow);
+        }
+        if (afterOutcome is { Succeeded: false } failedAfter)
+        {
+            return failedAfter;
         }
         // An automatic operation that could not be published is accepted and named (the change set keeps it).
         return new UpdateOutcome(null, accepted.Open, accepted.Detail, change, insertedOrdinal);

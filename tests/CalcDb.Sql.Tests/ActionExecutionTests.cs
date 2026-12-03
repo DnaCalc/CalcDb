@@ -182,7 +182,7 @@ public sealed class ActionExecutionTests
         // Zero-length text on columns storing no AllowZeroLength (SQL DDL columns) is admitted, Required False and True
         // alike; stored AllowZeroLength=False fails 3315 (evidence/r-cat-1b/field-zerolength-effect: TP.ZlOff at seq 9,
         // 3315 at seq 13; evidence/r-fix-cursor-dao/con-zero-length-required-failonerror).
-        // TP in r-cat-1b-props.accdb also has DateF.DefaultValue=Date(), stopping at NotModelled.Edit.Default until host clock exists.
+        // TP in r-cat-1b-props.accdb also has DateF.DefaultValue=Date(), which now evaluates at DefaultValue runtime.
         ActionOutcome emptyTextUnset = ActionExecutor.Execute("INSERT INTO T (ID, V, U, S, W, R) VALUES (100, 1, 100, '', 20, 'r')", actDb, options: 128);
         Assert.True(emptyTextUnset.Succeeded, emptyTextUnset.Failure?.ToString());
         Assert.Equal(1, emptyTextUnset.RecordsAffected);
@@ -204,7 +204,13 @@ public sealed class ActionExecutionTests
         Assert.Equal("5", rowReq[0].Integer);
         Assert.Equal("VT_NULL", rowReq[1].VtName);
         using var propsDb = new WritableSqlFixture("be06e19621bcda37f44443957e7765d2e0df92472ccdeca0a2b1697704944cc4");
-        Assert.Equal("NotModelled.Edit.Default", ActionExecutor.Execute("INSERT INTO TP (Req, ZlOff) VALUES ('r', '')", propsDb, options: 128).Failure!.NotModelled);
+        Assert.Equal(3315, ActionExecutor.Execute("INSERT INTO TP (Req, ZlOff) VALUES ('r', '')", propsDb, options: 128).Failure!.Number);
+        ActionOutcome tpOk = ActionExecutor.Execute("INSERT INTO TP (Req, ZlOff) VALUES ('r', 'ok')", propsDb, options: 128);
+        Assert.True(tpOk.Succeeded, tpOk.Failure?.ToString());
+        var tpRow = Assert.Single(propsDb.ReadSelect("SELECT DateF, Req, ZlOff FROM TP"));
+        Assert.Equal("VT_DATE", tpRow[0].VtName);
+        Assert.Equal("r", tpRow[1].Text);
+        Assert.Equal("ok", tpRow[2].Text);
 
         // Field validation (3316), table validation (3316) on non-related table VR, and stored AllowZeroLength=False (3315) on P.Req.
         using var errDb = new WritableSqlFixture(ErrBaseAccdb);

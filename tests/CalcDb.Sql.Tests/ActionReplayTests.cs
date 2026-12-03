@@ -261,6 +261,10 @@ public sealed class ActionReplayTests(ITestOutputHelper output)
             }
             IReadOnlyList<CaptureEvent> events = capture.Events;
             IReadOnlyList<FileObservation> inputs = events.OfType<FilesEvent>().FirstOrDefault()?.Files ?? [];
+            DateTime captureLocal = capture.Environment?.UserDefaultLcid == 7177
+                ? TimeZoneInfo.ConvertTimeBySystemTimeZoneId(r.RetainedUtc.UtcDateTime, "South Africa Standard Time")
+                : r.RetainedUtc.ToLocalTime().DateTime;
+            using IDisposable clockScope = BoundExpression.PushClock(() => captureLocal);
 
             foreach (CaptureEvent rawEvent in events)
             {

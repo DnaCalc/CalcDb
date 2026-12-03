@@ -1,5 +1,11 @@
+using System.Buffers.Binary;
+using System.IO.Compression;
+using System.Text;
+
 using CalcDb.Format;
 using CalcDb.Isam;
+using CalcDb.Isam.Edit;
+using CalcDb.Isam.Transactions;
 using CalcDb.Storage;
 
 namespace CalcDb.Catalog;
@@ -77,4 +83,313 @@ public static class SystemTables
     }
 
     private static ReadOnlyMemory<byte>? Page(PageSource source, uint page) => CatalogBootstrap.Page(source, page);
+}
+
+/// <summary>Resolved metadata for a complex or VersionHistory column from <c>MSysComplexColumns</c>.</summary>
+public sealed record ComplexColumnInfo(
+    int ComplexId,
+    int ComplexTypeObjectId,
+    int FlatTableId,
+    int ConceptualTableId,
+    string ColumnName,
+    string FlatTableName,
+    int? DaoComplexType);
+
+/// <summary>Shared reader for <c>MSysComplexColumns</c> across Catalog, ISAM, SQL, and DAO.</summary>
+public static class ComplexColumnsCatalog
+{
+    public const int ComplexTypeTextObjectId = 37;
+    public const int ComplexTypeAttachmentObjectId = 39;
+
+    public static IReadOnlyList<ComplexColumnInfo>? ReadForTable(
+        PageCache cache,
+        FormatDescriptor d,
+        CatalogSnapshot catalog,
+        ulong pageCount,
+        int tableId,
+        out string? failure,
+        PrivateOverlay? overlay = null)
+    {
+        failure = null;
+        if (catalog.LocalTables(d).All(e => !string.Equals(e.Name, "MSysComplexColumns", StringComparison.OrdinalIgnoreCase)))
+        {
+            return [];
+        }
+        IReadOnlyList<SystemRow>? rows = SystemTables.Read(
+            cache,
+            d,
+            catalog,
+            pageCount,
+            "MSysComplexColumns",
+            [
+                ("ComplexID", NativeTypes.Long),
+                ("ComplexTypeObjectID", NativeTypes.Long),
+                ("ConceptualTableID", NativeTypes.Long),
+                ("FlatTableID", NativeTypes.Long),
+                ("ColumnName", NativeTypes.Text),
+            ],
+            out failure,
+            overlay);
+        if (rows is null)
+        {
+            return null;
+        }
+        List<ComplexColumnInfo> result = [];
+        foreach (SystemRow row in rows)
+        {
+            if (row[2].Kind != NativeKind.Long || (int)row[2].Integer != tableId)
+            {
+                continue;
+            }
+            int complexId = row[0].Kind == NativeKind.Long ? (int)row[0].Integer : 0;
+            int typeObjId = row[1].Kind == NativeKind.Long ? (int)row[1].Integer : 0;
+            int flatId = row[3].Kind == NativeKind.Long ? (int)row[3].Integer : 0;
+            string colName = row[4].Kind == NativeKind.Text ? row[4].Text ?? "" : "";
+            CatalogEntry? flatEntry = catalog.Entries.FirstOrDefault(e => e.Id == flatId);
+            string flatName = flatEntry?.Name ?? "";
+            int? daoType = typeObjId switch
+            {
+                ComplexTypeTextObjectId => 109,
+                ComplexTypeAttachmentObjectId => 101,
+                _ => null,
+            };
+            result.Add(new ComplexColumnInfo(complexId, typeObjId, flatId, tableId, colName, flatName, daoType));
+        }
+        return result;
+    }
+
+    public static TableDefinition? OpenFlatTable(
+        PageCache cache,
+        FormatDescriptor d,
+        int flatTableId,
+        out string? failure,
+        PrivateOverlay? overlay = null)
+    {
+        var source = new PageSource(cache, overlay);
+        TableDefSegmentView? view = TableDefSegmentView.Open((uint)flatTableId, p => CatalogBootstrap.Page(source, p), d, 64, out failure);
+        return view is null ? null : TableDefDecoder.Decode(view, (uint)flatTableId, d, out failure);
+    }
+
+    public static bool IsValueColumn(ColumnDescriptor column) => (column.ExtendedFlags & 0x0C) == 0;
+}
+
+/// <summary>
+/// ACCDB attachment FileData payload encoder and decoder (r-q63-ready-gate/complex-fields-and-column-history-accdb pg6
+/// and call 117[0].2; R-COMPLEX-1 CX-ATT):
+/// Uncompressed Field.Value bytes: [u32 headerLen][u32 flags=1][u32 extCharsWithNul][UTF-16LE ext\0][rawFileBytes].
+/// Stored OLE column bytes: [u32 compressedFlag=1][u32 uncompressedLen][zlib deflate stream of uncompressed bytes].
+/// </summary>
+public static class AttachmentBlobCodec
+{
+    public static byte[] EncodeFromFile(string filePath, out string fileName, out string fileType)
+    {
+        byte[] rawFile = File.ReadAllBytes(filePath);
+        fileName = Path.GetFileName(filePath);
+        fileType = Path.GetExtension(filePath).TrimStart('.');
+
+        int extCharsWithNul = fileType.Length + 1;
+        int headerLen = 12 + (extCharsWithNul * 2);
+        byte[] uncompressed = new byte[headerLen + rawFile.Length];
+        BinaryPrimitives.WriteUInt32LittleEndian(uncompressed.AsSpan(0, 4), (uint)headerLen);
+        BinaryPrimitives.WriteUInt32LittleEndian(uncompressed.AsSpan(4, 4), 1u);
+        BinaryPrimitives.WriteUInt32LittleEndian(uncompressed.AsSpan(8, 4), (uint)extCharsWithNul);
+        if (fileType.Length > 0)
+        {
+            Encoding.Unicode.GetBytes(fileType, uncompressed.AsSpan(12, fileType.Length * 2));
+        }
+        // Final 2 bytes of header are already 0 (UTF-16LE NUL).
+        rawFile.CopyTo(uncompressed.AsSpan(headerLen));
+
+        using var ms = new MemoryStream();
+        Span<byte> prefix = stackalloc byte[8];
+        BinaryPrimitives.WriteUInt32LittleEndian(prefix[..4], 1u);
+        BinaryPrimitives.WriteUInt32LittleEndian(prefix[4..8], (uint)uncompressed.Length);
+        ms.Write(prefix);
+        using (var zlib = new ZLibStream(ms, CompressionLevel.Optimal, leaveOpen: true))
+        {
+            zlib.Write(uncompressed);
+        }
+        return ms.ToArray();
+    }
+
+    public static byte[] DecodeForDaoValue(ReadOnlySpan<byte> stored)
+    {
+        if (stored.Length < 8)
+        {
+            return stored.ToArray();
+        }
+        uint compressedFlag = BinaryPrimitives.ReadUInt32LittleEndian(stored[..4]);
+        if (compressedFlag == 0)
+        {
+            return stored[4..].ToArray();
+        }
+        if (compressedFlag != 1)
+        {
+            return stored.ToArray();
+        }
+        uint expectedLength = BinaryPrimitives.ReadUInt32LittleEndian(stored[4..8]);
+        using var input = new MemoryStream(stored[8..].ToArray());
+        using var zlib = new ZLibStream(input, CompressionMode.Decompress);
+        using var output = new MemoryStream((int)Math.Min(expectedLength, 64 * 1024 * 1024));
+        zlib.CopyTo(output);
+        return output.ToArray();
+    }
+
+    public static byte[] ExtractRawPayload(ReadOnlySpan<byte> stored)
+    {
+        byte[] uncompressed = DecodeForDaoValue(stored);
+        if (uncompressed.Length < 4)
+        {
+            return uncompressed;
+        }
+        uint headerLen = BinaryPrimitives.ReadUInt32LittleEndian(uncompressed.AsSpan(0, 4));
+        if (headerLen > uncompressed.Length)
+        {
+            return uncompressed;
+        }
+        return uncompressed.AsSpan((int)headerLen).ToArray();
+    }
+}
+
+/// <summary>
+/// Records AppendOnly Memo column history rows into the parent table's hidden <c>f_*_VersionHistory_*</c> flat table
+/// whenever a row is inserted with a non-null AppendOnly Memo or modified with a changed AppendOnly Memo value
+/// (r-q63-ready-gate/complex-fields-and-column-history-accdb pg6; R-COMPLEX-1 CX-HISTORY).
+/// </summary>
+public static class ComplexVersionHistory
+{
+    public static UpdateOutcome? RecordIfNeeded(
+        PageCache cache,
+        FormatDescriptor d,
+        CatalogSnapshot catalog,
+        ulong pageCount,
+        uint lcid,
+        MutationSemantics parentSemantics,
+        int tableId,
+        IMutationRuleBinder ruleBinder,
+        TransactionCoordinator workspace,
+        RowChangeKind kind,
+        IReadOnlyList<NativeValue> newValues,
+        IReadOnlyList<NativeValue>? oldValues)
+    {
+        if (!parentSemantics.HasAppendOnlyColumns)
+        {
+            return null;
+        }
+
+        bool anyChanged = false;
+        for (int i = 0; i < parentSemantics.Columns.Count; i++)
+        {
+            if (!parentSemantics.Columns[i].AppendOnly)
+            {
+                continue;
+            }
+            if (kind == RowChangeKind.Insert)
+            {
+                if (newValues[i].Kind != NativeKind.Null)
+                {
+                    anyChanged = true;
+                    break;
+                }
+            }
+            else if (oldValues is null || !NativeValue.SameStored(oldValues[i], newValues[i]))
+            {
+                anyChanged = true;
+                break;
+            }
+        }
+        if (!anyChanged)
+        {
+            return null;
+        }
+
+        ColumnDescriptor? vhCol = parentSemantics.Table.Columns.FirstOrDefault(
+            c => c.TypeCode == NativeTypes.Complex && (c.ExtendedFlags & 0x20) != 0);
+        if (vhCol is null)
+        {
+            return new UpdateOutcome(null, MutationOpen.ColumnType, $"NotModelled.AppendOnlyHistoryColumn: hidden VersionHistory column missing on '{parentSemantics.TableName}'");
+        }
+        if (newValues[vhCol.Ordinal].Kind != NativeKind.Long)
+        {
+            return new UpdateOutcome(null, MutationOpen.ColumnType, $"NotModelled.AppendOnlyHistoryFk: VersionHistory FK missing on '{parentSemantics.TableName}'");
+        }
+        int fkId = (int)newValues[vhCol.Ordinal].Integer;
+
+        PrivateOverlay? overlay = workspace.OverlayOf(cache);
+        ulong extent = PageAllocator.ExtentOf(cache, pageCount, overlay);
+        IReadOnlyList<ComplexColumnInfo>? complexCols = ComplexColumnsCatalog.ReadForTable(cache, d, catalog, extent, tableId, out string? readFailure, overlay);
+        if (complexCols is null)
+        {
+            return new UpdateOutcome(null, MutationOpen.Publication, $"AppendOnly MSysComplexColumns read failed: {readFailure}");
+        }
+        ComplexColumnInfo? vhInfo = complexCols.FirstOrDefault(c => string.Equals(c.ColumnName, vhCol.Name, StringComparison.OrdinalIgnoreCase));
+        if (vhInfo is null)
+        {
+            return new UpdateOutcome(null, MutationOpen.ColumnType, $"NotModelled.AppendOnlyHistoryEntry: MSysComplexColumns row missing for '{vhCol.Name}'");
+        }
+
+        TableDefinition? flatTable = ComplexColumnsCatalog.OpenFlatTable(cache, d, vhInfo.FlatTableId, out string? flatFailure, overlay);
+        if (flatTable is null)
+        {
+            return new UpdateOutcome(null, MutationOpen.Publication, $"AppendOnly flat table open failed: {flatFailure}");
+        }
+
+        var blobSource = new PageSource(cache, overlay);
+        CatalogEntry? flatEntry = catalog.Entries.FirstOrDefault(e => e.Id == vhInfo.FlatTableId);
+        PropertyBlob? flatBlob = flatEntry?.Properties is { Length: > 0 } rawFlatProps ? PropertyBlob.Read(rawFlatProps, out _) : null;
+        using MutationSemantics flatSemantics = MutationSemantics.Compile(vhInfo.FlatTableName, flatTable, flatBlob, ruleBinder, d.IndexDescriptor);
+        var flatContext = new TableEditContext(flatSemantics, new StoredUniqueProbe(cache, d, flatTable, extent), lcid, hasRelationships: false, new TableFootprints(cache, d, flatTable, extent));
+        using TableCursor? flatCursor = TableCursor.Open(blobSource, d, flatTable, extent, 0, out TraversalFailure? cursorFail);
+        if (flatCursor is null)
+        {
+            return new UpdateOutcome(null, MutationOpen.Publication, $"AppendOnly flat cursor open failed: {cursorFail?.Predicate}");
+        }
+        using var vhFrame = new EditFrame(flatContext, flatCursor, workspace);
+        EditOutcome add = vhFrame.AddNew();
+        if (!add.Succeeded)
+        {
+            return new UpdateOutcome(add.Error, add.Open, add.Detail);
+        }
+
+        ColumnDescriptor? fkCol = flatTable.Columns.FirstOrDefault(c => (c.ExtendedFlags & 0x08) != 0);
+        if (fkCol is null)
+        {
+            return new UpdateOutcome(null, MutationOpen.ColumnType, $"NotModelled.AppendOnlyHistoryFkColumn: FK column missing on '{vhInfo.FlatTableName}'");
+        }
+        EditOutcome fkAssign = vhFrame.AssignNative(fkCol, new NativeValue(NativeKind.Long) { Integer = fkId, Bits = unchecked((uint)fkId) });
+        if (!fkAssign.Succeeded)
+        {
+            return new UpdateOutcome(fkAssign.Error, fkAssign.Open, fkAssign.Detail);
+        }
+
+        ColumnDescriptor? modCol = flatTable.Columns.FirstOrDefault(c => c.Name.StartsWith("Modified_", StringComparison.OrdinalIgnoreCase) && c.TypeCode == NativeTypes.DateTime);
+        if (modCol is not null)
+        {
+            ulong dateBits = BitConverter.DoubleToUInt64Bits(DateTime.Now.ToOADate());
+            EditOutcome modAssign = vhFrame.AssignNative(modCol, new NativeValue(NativeKind.DateTime) { Bits = dateBits });
+            if (!modAssign.Succeeded)
+            {
+                return new UpdateOutcome(modAssign.Error, modAssign.Open, modAssign.Detail);
+            }
+        }
+
+        foreach (ColumnSemantics colSem in parentSemantics.Columns)
+        {
+            if (!colSem.AppendOnly)
+            {
+                continue;
+            }
+            ColumnDescriptor? targetCol = flatTable.Columns.FirstOrDefault(c => string.Equals(c.Name, colSem.Column.Name, StringComparison.OrdinalIgnoreCase));
+            if (targetCol is not null)
+            {
+                EditOutcome memoAssign = vhFrame.AssignNative(targetCol, newValues[colSem.Column.Ordinal]);
+                if (!memoAssign.Succeeded)
+                {
+                    return new UpdateOutcome(memoAssign.Error, memoAssign.Open, memoAssign.Detail);
+                }
+            }
+        }
+
+        return vhFrame.Update();
+    }
 }

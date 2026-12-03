@@ -176,6 +176,24 @@ public sealed unsafe partial class BoundExpression
             case ExprFunction.TimeSerial:
                 result = EvalTimeSerial(ref sp, ins);
                 return true;
+            case ExprFunction.Date:
+            {
+                DateTime now = s_localClock.Value?.Invoke() ?? DateTime.Now;
+                result = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Date, Double = now.Date.ToOADate() });
+                return true;
+            }
+            case ExprFunction.Now:
+            {
+                DateTime now = s_localClock.Value?.Invoke() ?? DateTime.Now;
+                result = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Date, Double = now.ToOADate() });
+                return true;
+            }
+            case ExprFunction.Time:
+            {
+                DateTime now = s_localClock.Value?.Invoke() ?? DateTime.Now;
+                result = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Date, Double = now.TimeOfDay.TotalDays });
+                return true;
+            }
             case ExprFunction.Rnd:
                 result = EvalRnd(ref sp, ins);
                 return true;

@@ -639,6 +639,29 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         return _table.RowCount;
     }
 
+    /// <summary>The maximum signed 32-bit integer stored in <paramref name="column"/> across committed and overlay rows (0 when empty).</summary>
+    public int MaxInt32ColumnValue(ColumnDescriptor column, PrivateOverlay? seen = null)
+    {
+        using TableCursor? cursor = TableCursor.Open(Seen(seen), _d, _table, ExtentOf(seen), 0, out _);
+        if (cursor is null)
+        {
+            return 0;
+        }
+        int max = 0;
+        if (!cursor.Eof)
+        {
+            do
+            {
+                FieldResult read = cursor.Read(column);
+                if (read.Failure is null && read.Value.Kind == NativeKind.Long && read.Value.Integer > max)
+                {
+                    max = (int)read.Value.Integer;
+                }
+            } while (cursor.MoveNext() == MoveOutcome.Moved);
+        }
+        return max;
+    }
+
     /// <summary>
     /// Whether the table currently has zero rows (<see cref="LiveRowCount"/> == 0) and zero owned data pages in its
     /// usage map as seen through <paramref name="seen"/>. Returns <see langword="false"/> if the usage map cannot be read.

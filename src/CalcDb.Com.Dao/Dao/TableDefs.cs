@@ -425,35 +425,52 @@ internal sealed unsafe class DefinitionCollection : DaoObject, IDaoEnumerableCol
 internal sealed unsafe class TableDefObject : DaoObject
 {
     internal const int SystemObjectFlag = unchecked((int)0x80000000);
+    internal const int AttachedTableFlag = 0x40000000;
 
     private static readonly InterfaceDecl Decl = DaoTypes.TableDef;
     private static readonly nint Vtable = DualEntries.Build(Decl);
     private static readonly OperationTable Operations = new OperationTable(Decl)
         .Get("Name", (self, args) => Live(self, t => Text(t._entry.Name)))
         .Put("Name", (self, args) => { nint value = args[^1]; return Live(self, t => t.PutName(value)); })
-        .Get("Attributes", (self, args) => Live(self, t => t.IsLinked ? t.LinkedNotModelled("TableDef.Attributes") : Int32(t._sessionAttributesOverride ?? t._entry.Flags)))
+        .Get("Attributes", (self, args) => Live(self, t => t.IsLinked
+            ? t._entry.Type == 6 ? Int32(AttachedTableFlag) : t.LinkedNotModelled("TableDef.Attributes")
+            : Int32(t._sessionAttributesOverride ?? t._entry.Flags)))
         .Put("Attributes", (self, args) => { nint value = args[^1]; return Live(self, t => t.IsLinked ? t.LinkedNotModelled("TableDef.Attributes put") : t.PutAttributes(value)); })
-        .Get("Connect", (self, args) => Live(self, t => t.IsLinked ? t.LinkedNotModelled("TableDef.Connect") : Text("")))
-        .Get("SourceTableName", (self, args) => Live(self, t => t.IsLinked ? t.LinkedNotModelled("TableDef.SourceTableName") : Text("")))
+        .Get("Connect", (self, args) => Live(self, t => t.IsLinked
+            ? t._entry.Type == 6 ? Text(t.EffectiveConnect) : t.LinkedNotModelled("TableDef.Connect")
+            : Text("")))
+        .Put("Connect", (self, args) => { nint value = args[^1]; return Live(self, t => t.PutConnect(value)); })
+        .Get("SourceTableName", (self, args) => Live(self, t => t.IsLinked
+            ? t._entry.Type == 6 ? Text(t._entry.ForeignName ?? "") : t.LinkedNotModelled("TableDef.SourceTableName")
+            : Text("")))
+        // f814d88706.a1 calls 78, 92: mutating SourceTableName after Append fails 3268 (local & linked) without IErrorInfo.
+        .Put("SourceTableName", (self, args) => Live(self, t => t.Fail(3268, DaoErrors.CannotSetOnceInCollection)))
         .Get("Updatable", (self, args) => Live(self, t => t.IsLinked
-            ? t.LinkedNotModelled("TableDef.Updatable")
+            ? t._entry.Type == 6 ? Bool(false) : t.LinkedNotModelled("TableDef.Updatable")
             : t._owner.Database.InheritedWritable
                 ? DatabaseObject.InheritedWriteRefusal("TableDef.Updatable")
                 : Bool(!t._owner.Database.ReadOnly)))
-        .Get("DateCreated", (self, args) => Live(self, t => t.IsLinked ? t.LinkedNotModelled("TableDef.DateCreated") : t.DroppedByPeer ? DroppedDate : CatalogDates.Date(t._entry.DateCreateBits)))
-        .Get("LastUpdated", (self, args) => Live(self, t => t.IsLinked ? t.LinkedNotModelled("TableDef.LastUpdated") : t.DroppedByPeer ? DroppedDate : CatalogDates.Date(t._entry.DateUpdateBits)))
-        .Get("RecordCount", (self, args) => Live(self, t => t.IsLinked ? t.LinkedNotModelled("TableDef.RecordCount") : t.RecordCountValue()))
-        .Get("ValidationRule", (self, args) => Live(self, t => t.IsLinked ? t.LinkedNotModelled("TableDef.ValidationRule") : t.StoredText("ValidationRule")))
+        .Get("DateCreated", (self, args) => Live(self, t => t.DroppedByPeer ? DroppedDate : CatalogDates.Date(t._entry.DateCreateBits)))
+        .Get("LastUpdated", (self, args) => Live(self, t => t.DroppedByPeer ? DroppedDate : CatalogDates.Date(t._entry.DateUpdateBits)))
+        .Get("RecordCount", (self, args) => Live(self, t => t.IsLinked
+            ? t._entry.Type == 6 ? Int32(0) : t.LinkedNotModelled("TableDef.RecordCount")
+            : t.RecordCountValue()))
+        .Get("ValidationRule", (self, args) => Live(self, t => t.IsLinked
+            ? t._entry.Type == 6 ? Text("") : t.LinkedNotModelled("TableDef.ValidationRule")
+            : t.StoredText("ValidationRule")))
         .Put("ValidationRule", (self, args) => { nint value = args[^1]; return Live(self, t => t.IsLinked ? t.LinkedNotModelled("TableDef.ValidationRule put") : t.PutValidationProperty(FieldValidationProperty.ValidationRule, value)); })
-        .Get("ValidationText", (self, args) => Live(self, t => t.IsLinked ? t.LinkedNotModelled("TableDef.ValidationText") : t.StoredText("ValidationText")))
+        .Get("ValidationText", (self, args) => Live(self, t => t.IsLinked
+            ? t._entry.Type == 6 ? Text("") : t.LinkedNotModelled("TableDef.ValidationText")
+            : t.StoredText("ValidationText")))
         .Put("ValidationText", (self, args) => { nint value = args[^1]; return Live(self, t => t.IsLinked ? t.LinkedNotModelled("TableDef.ValidationText put") : t.PutValidationProperty(FieldValidationProperty.ValidationText, value)); })
         .Get("Properties", (self, args) => Live(self, t => t.IsLinked ? t.LinkedNotModelled("TableDef.Properties") : t.PropertiesCollection()))
         .Get("ConflictTable", (self, args) => Live(self, t => t.IsLinked ? t.LinkedNotModelled("TableDef.ConflictTable") : t.Fail(3032, DaoErrors.CannotPerform)))
         .Get("ReplicaFilter", (self, args) => Live(self, t => t.IsLinked ? t.LinkedNotModelled("TableDef.ReplicaFilter") : t.Fail(3032, DaoErrors.CannotPerform)))
         .Get("Fields", (self, args) => Live(self, t => t.FieldsCollection()))
-        .Get("Indexes", (self, args) => Live(self, t => t.IsLinked ? t.LinkedNotModelled("TableDef.Indexes") : t.IndexesCollection()))
+        .Get("Indexes", (self, args) => Live(self, t => t.IsLinked && t._entry.Type != 6 ? t.LinkedNotModelled("TableDef.Indexes") : t.IndexesCollection()))
+        .Method("RefreshLink", (self, args) => Live(self, t => t.RefreshLink()))
         .Method("CreateField", (self, args) => { nint name = args.Length > 0 ? args[0] : 0, type = args.Length > 1 ? args[1] : 0, size = args.Length > 2 ? args[2] : 0; return Live(self, t => t.CreateField(name, type, size)); })
-        .Method("CreateIndex", (self, args) => { nint name = args.Length > 0 ? args[0] : 0; return Live(self, t => t.IsLinked ? t.LinkedNotModelled("TableDef.CreateIndex") : NewIndexObject.Create(t.Engine, name)); })
+        .Method("CreateIndex", (self, args) => { nint name = args.Length > 0 ? args[0] : 0; return Live(self, t => t.IsLinked && t._entry.Type != 6 ? t.LinkedNotModelled("TableDef.CreateIndex") : NewIndexObject.Create(t.Engine, name)); })
         .Method("CreateProperty", (self, args) =>
         {
             nint name = args.Length > 0 ? args[0] : 0;
@@ -467,6 +484,8 @@ internal sealed unsafe class TableDefObject : DaoObject
     private readonly DefinitionCollection _owner;
     private CatalogEntry _entry;
     private int? _sessionAttributesOverride;
+    private string? _sessionConnect;
+    private string? _pendingConnect;
     private List<string>? _sessionFieldOrder;
     private DefinitionCollection? _fields;
     private DefinitionCollection? _indexes;
@@ -478,11 +497,47 @@ internal sealed unsafe class TableDefObject : DaoObject
         _entry = entry;
         owner.AddRef();
         owner.Database.TrackTableDef(this);
+        LoadLinkedOrLocalMetadata();
+    }
+
+    private void LoadLinkedOrLocalMetadata()
+    {
         if (!IsLinked)
         {
-            Definition = owner.Database.Definition(entry, out _definitionFailure);
-            Blob = owner.Database.Blob(entry, out _blobFailure);
+            Definition = _owner.Database.Definition(_entry, out _definitionFailure);
+            Blob = _owner.Database.Blob(_entry, out _blobFailure);
+            return;
         }
+        if (_entry.Type == 6
+            && !string.IsNullOrWhiteSpace(_entry.Database)
+            && !string.IsNullOrWhiteSpace(_entry.ForeignName))
+        {
+            (Definition, Blob, _definitionFailure) = _owner.Database.InspectLinkedTable(_entry.Database, _entry.ForeignName);
+            _blobFailure = Definition is null ? _definitionFailure : null;
+        }
+    }
+
+    private string EffectiveConnect =>
+        _sessionConnect ?? (string.IsNullOrEmpty(_entry.Database) ? "" : ";DATABASE=" + _entry.Database);
+
+    internal void SetSessionConnect(string connect)
+    {
+        _sessionConnect = connect;
+        _pendingConnect = null;
+    }
+
+    internal void OnLinkedRefreshed(CatalogEntry updatedEntry, string sessionConnect, TableDefinition? def, PropertyBlob? blob)
+    {
+        _entry = updatedEntry;
+        _sessionConnect = sessionConnect;
+        _pendingConnect = null;
+        Definition = def;
+        Blob = blob;
+        _definitionFailure = def is null ? "linked table target definition unavailable" : null;
+        _blobFailure = null;
+        _sessionFieldOrder = null;
+        _fields?.Relist();
+        _indexes?.Relist();
     }
 
     private string? _definitionFailure;
@@ -661,6 +716,42 @@ internal sealed unsafe class TableDefObject : DaoObject
         return _owner.Database.RenameTable(this, newName);
     }
 
+    private CallResult PutConnect(nint valueArg)
+    {
+        if (!IsLinked)
+        {
+            // f814d88706.a1 call 77: TableDef.Connect put on a local table fails 3219 without IErrorInfo.
+            return Fail(3219, DaoErrors.InvalidOperation);
+        }
+        if (_entry.Type != 6)
+        {
+            return LinkedNotModelled("TableDef.Connect put");
+        }
+        Foundation.VarType vt = Args.TypeOf(valueArg);
+        if (vt != Foundation.VarType.Bstr)
+        {
+            return CallResult.Fail(Failure.NotImplemented($"TableDef.Connect put of variant type {vt} (not recorded)"));
+        }
+        string text = Args.Text(valueArg) ?? "";
+        _pendingConnect = text;
+        _sessionConnect = text;
+        return CallResult.Nothing;
+    }
+
+    private CallResult RefreshLink()
+    {
+        if (!IsLinked)
+        {
+            // f814d88706.a1 call 79: local TableDef.RefreshLink fails 3219 without IErrorInfo.
+            return Fail(3219, DaoErrors.InvalidOperation);
+        }
+        if (_entry.Type != 6)
+        {
+            return LinkedNotModelled("TableDef.RefreshLink");
+        }
+        return _owner.Database.RefreshLinkedTable(this, _pendingConnect ?? EffectiveConnect);
+    }
+
     /// <summary>
     /// Reload this TableDef's catalog row, TableDef page, and MR2 property blob after a property put or catalog DDL
     /// published a new catalog image, keeping held <see cref="DefinitionFieldObject"/> wrappers live against the
@@ -673,11 +764,7 @@ internal sealed unsafe class TableDefObject : DaoObject
         {
             _entry = updated;
         }
-        if (!IsLinked)
-        {
-            Definition = _owner.Database.Definition(_entry, out _definitionFailure);
-            Blob = _owner.Database.Blob(_entry, out _blobFailure);
-        }
+        LoadLinkedOrLocalMetadata();
         if (!preserveProperties)
         {
             _properties?.Release();
@@ -802,7 +889,7 @@ internal sealed unsafe class TableDefObject : DaoObject
                 Deleter = (c, nameArg) => IsLinked
                     ? LinkedNotModelled("TableDef.Fields.Delete")
                     : c.Database.DeleteField(this, c, nameArg),
-                Gap = IsLinked ? $"NotModelled.LinkedTableDefFields: TableDef.Fields membership on linked table '{_entry.Name}' is not modelled (Track B)" : null,
+                Gap = IsLinked && Definition is null ? $"NotModelled.LinkedTableDefFields: TableDef.Fields membership on linked table '{_entry.Name}' is not modelled (Track B)" : null,
                 IsOwnerInvalid = () => _dropped,
                 OwnerInvalidSource = "DAO.TableDef", // r-q47-bigint-expr-edges/mh-held-tdf-after-drop-* call 125
                 ObjectIndexFailure = (3421, DaoErrors.ConversionError), // r-q-cursor-dao/errorder-dispatch-ordinal-by-collection call 30
@@ -852,9 +939,12 @@ internal sealed unsafe class TableDefObject : DaoObject
         }
     }
 
+    internal static bool IsVisibleTableDefColumn(ColumnDescriptor column) =>
+        !(column.TypeCode == NativeTypes.Complex && (column.ExtendedFlags & 0x20) != 0);
+
     private (IReadOnlyList<string> Names, Func<DefinitionCollection, int, DaoObject> Make, string? Failure) FieldsMembership(bool reload)
     {
-        if (LocallyDropped || IsLinked)
+        if (LocallyDropped || (IsLinked && Definition is null))
         {
             return ([], static (_, _) => throw new InvalidOperationException(), null);
         }
@@ -870,24 +960,25 @@ internal sealed unsafe class TableDefObject : DaoObject
         {
             return ([], static (_, _) => throw new InvalidOperationException(), null);
         }
+        ColumnDescriptor[] visibleColumns = [.. d.Columns.Where(IsVisibleTableDefColumn)];
         // Keep the TableDef.Fields collection in its initial session order across Field.OrdinalPosition puts and
         // Fields.Refresh() (r-dao-1b/coll-fields-ordinalposition #20-21, r-q58-ready-gate/coll-fields-ordinalposition-accdb #39-40),
         // while reconciling appended/deleted columns and refreshing each ColumnDescriptor (including its updated ColumnId).
         if (_sessionFieldOrder is null)
         {
-            _sessionFieldOrder = [.. d.Columns.Select(c => c.Name)];
+            _sessionFieldOrder = [.. visibleColumns.Select(c => c.Name)];
         }
         else
         {
-            List<string> next = new(d.Columns.Count);
+            List<string> next = new(visibleColumns.Length);
             foreach (string existing in _sessionFieldOrder)
             {
-                if (d.Columns.Any(c => string.Equals(c.Name, existing, StringComparison.OrdinalIgnoreCase)))
+                if (visibleColumns.Any(c => string.Equals(c.Name, existing, StringComparison.OrdinalIgnoreCase)))
                 {
                     next.Add(existing);
                 }
             }
-            foreach (ColumnDescriptor col in d.Columns)
+            foreach (ColumnDescriptor col in visibleColumns)
             {
                 if (!next.Any(n => string.Equals(n, col.Name, StringComparison.OrdinalIgnoreCase)))
                 {
@@ -900,7 +991,7 @@ internal sealed unsafe class TableDefObject : DaoObject
         for (int i = 0; i < _sessionFieldOrder.Count; i++)
         {
             string colName = _sessionFieldOrder[i];
-            ordered[i] = d.Columns.First(c => string.Equals(c.Name, colName, StringComparison.OrdinalIgnoreCase));
+            ordered[i] = visibleColumns.First(c => string.Equals(c.Name, colName, StringComparison.OrdinalIgnoreCase));
         }
         return ([.. ordered.Select(c => c.Name)], (c, i) => new DefinitionFieldObject(c, this, ordered[i], null, i), null);
     }
@@ -966,7 +1057,7 @@ internal sealed unsafe class TableDefObject : DaoObject
         LogicalIndex[] listed = [];
         if (!IsSystem)
         {
-            LogicalIndex[]? sorted = _owner.Database.Collation is { } order
+            LogicalIndex[]? sorted = _owner.Database.Collation is { Sort: not null } order
                 ? ListedIndexes.Of(d.LogicalIndexes, _owner.Database.Format.IndexDescriptor, order)
                 : ListedIndexes.OfPlainNames(d.LogicalIndexes, _owner.Database.Format.IndexDescriptor);
             if (sorted is null)
@@ -1289,7 +1380,7 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
         .Get("Attributes", (self, args) => Live(self, f => f._indexColumn is { } ic ? Int32(ic.Ascending ? 0 : 1)
             : ColumnFacts.Attributes(f._column, updatable: false) is int a ? Int32(a) : CallResult.Fail(Failure.NotModelled("NotModelled.FieldAttributes", $"Field.Attributes of the column {f._column.Name} (calculated, auto-GUID or hyperlink: not recorded)"))))
         .Put("Attributes", (self, args) => Live(self, f => f.Fail(3219, DaoErrors.InvalidOperation)))
-        .Get("SourceTable", (self, args) => Live(self, f => f.OfTable(t => Text(t.Name))))
+        .Get("SourceTable", (self, args) => Live(self, f => f.OfTable(t => Text(t.IsLinked && !string.IsNullOrEmpty(t.Entry.ForeignName) ? t.Entry.ForeignName : t.Name))))
         .Get("SourceField", (self, args) => Live(self, f => f.OfTable(t => Text(f._column.Name))))
         .Get("CollatingOrder", (self, args) => Live(self, f => f.OfTable(t => Int32(ColumnFacts.CollatingOrder(f._column)))))
         .Get("DefaultValue", (self, args) => Live(self, f => f.Stored("DefaultValue", Text(""))))
@@ -1302,7 +1393,9 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
         .Put("Required", (self, args) => { nint value = args[^1]; return Live(self, f => f.PutRequired(value)); })
         .Get("AllowZeroLength", (self, args) => Live(self, f => f.Stored("AllowZeroLength", Bool(false))))
         .Put("AllowZeroLength", (self, args) => { nint value = args[^1]; return Live(self, f => f.PutAllowZeroLength(value)); })
-        .Get("AppendOnly", (self, args) => Live(self, f => f.OfTable(t => Bool(false))))
+        .Get("IsComplex", (self, args) => Live(self, f => f.OfTable(_ => Bool(f._column.TypeCode == NativeTypes.Complex))))
+        .Get("AppendOnly", (self, args) => Live(self, f => f.OfTable(t => Bool(f._column.TypeCode == NativeTypes.Memo && ColumnFacts.IsAppendOnly(t.Blob, f._column)))))
+        .Put("AppendOnly", (self, args) => { nint value = args[^1]; return Live(self, f => f.PutAppendOnly(value)); })
         .Get("Expression", (self, args) => Live(self, f => f.Stored("Expression", Text(""))))
         .Put("Expression", (self, args) => { nint value = args[^1]; return Live(self, f => f.PutExpression(value)); })
         // Field.Precision (evidence/r-q54-excl-ddl-ix-cmd/field-meta-and-lockwait-accdb, field-meta-and-lockwait-mdb,
@@ -1325,7 +1418,7 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
         .Get("Value", (self, args) => Live(self, f => f.Fail(3219, DaoErrors.InvalidOperation, publishesErrorInfo: true)))
         .Get("ValidateOnSet", (self, args) => Live(self, f => f.Fail(3219, DaoErrors.InvalidOperation)))
         .Get("ForeignName", (self, args) => Live(self, f => f.Fail(3219, DaoErrors.InvalidOperation)))
-        .Get("ComplexType", (self, args) => Live(self, f => f.Fail(3219, DaoErrors.InvalidOperation)))
+        .Get("ComplexType", (self, args) => Live(self, f => f.OfTable(t => f._column.TypeCode == NativeTypes.Complex ? f.CreateComplexTypeObject(t) : f.Fail(3219, DaoErrors.InvalidOperation))))
         .Get("FieldSize", (self, args) => Live(self, f => f.Fail(3267, DaoErrors.RecordsetFieldOnly)))
         .Get("OriginalValue", (self, args) => Live(self, f => f.Fail(3251, DaoErrors.NotSupportedForType)))
         .Get("VisibleValue", (self, args) => Live(self, f => f.Fail(3251, DaoErrors.NotSupportedForType)))
@@ -1393,6 +1486,12 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
         {
             return sourceType != Foundation.VarType.Bool
                 ? Failure.NotImplemented($"Field.Required put of variant type {sourceType} (not recorded)")
+                : null;
+        }
+        if (member.Name == "AppendOnly")
+        {
+            return sourceType != Foundation.VarType.Bool
+                ? Failure.NotImplemented($"Field.AppendOnly put of variant type {sourceType} (not recorded)")
                 : null;
         }
         if (member.Name == "DefaultValue")
@@ -1533,6 +1632,25 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
         return _owner.Database.SetFieldMetadata(t, this, _column, FieldMetadataProperty.Required, required: required, defaultValue: null);
     });
 
+    private CallResult PutAppendOnly(nint valueArg) => OfTable(t =>
+    {
+        Foundation.VarType vt = Args.TypeOf(valueArg);
+        if (vt != Foundation.VarType.Bool)
+        {
+            return CallResult.Fail(Failure.NotImplemented($"Field.AppendOnly put of variant type {vt} (not recorded)"));
+        }
+        bool appendOnly = Args.Bool(valueArg, omitted: false)!.Value;
+        return _owner.Database.SetFieldMetadata(t, this, _column, FieldMetadataProperty.AppendOnly, required: appendOnly, defaultValue: null);
+    });
+
+    private CallResult CreateComplexTypeObject(TableDefObject t)
+    {
+        var ct = new ComplexTypeObject(Engine, _owner.Database, t, _column);
+        CallResult res = Object(ct);
+        ct.Release();
+        return res;
+    }
+
     private CallResult PutDefaultValue(nint valueArg) => OfTable(t =>
     {
         Foundation.VarType vt = Args.TypeOf(valueArg);
@@ -1629,9 +1747,17 @@ internal static class ColumnFacts
         NativeTypes.Numeric => 20,
         NativeTypes.BigInt => 16,
         NativeTypes.ExtendedDateTime => 26,
+        NativeTypes.Complex => 18,
         var t and (>= 1 and <= 12 or 15) => t,
         _ => null,
     };
+
+    public static bool IsAppendOnly(PropertyBlob? blob, ColumnDescriptor column)
+    {
+        StoredProperty? prop = blob?.Map(PropertySectionKind.ColumnValues, column.Name)?.Properties
+            .FirstOrDefault(p => string.Equals(p.Name, "AppendOnly", StringComparison.OrdinalIgnoreCase));
+        return prop is not null && prop.Payload.Length > 0 && prop.Payload[0] != 0;
+    }
 
     /// <summary>
     /// FieldAttributeEnum of a stored column (R-FMT-1 FMT1-FAMILIES: one value per family in ACCDB and MDB): dbFixedField 1
@@ -1708,8 +1834,79 @@ internal static class ColumnFacts
             NativeTypes.Numeric => column.NumericPrecision is >= 1 and <= 28 ? 16 : column.NumericPrecision == 38 ? 20 : null,
             NativeTypes.BigInt => 8,
             NativeTypes.ExtendedDateTime => 42,
+            NativeTypes.Complex => 4,
             >= 1 and <= 9 or 15 => column.Length,
             _ => null,
         };
+    }
+}
+
+/// <summary>
+/// <c>DAO.ComplexType</c> (<c>{0000009D-0000-0010-8000-00AA006D2EA4}</c>) returned by <c>Field3.ComplexType</c>
+/// on complex TableDef columns (evidence/r-q63-ready-gate/complex-fields-and-column-history-accdb call 53).
+/// </summary>
+internal sealed unsafe class ComplexTypeObject : DaoObject
+{
+    private static readonly InterfaceDecl Decl = DaoTypes.ComplexType;
+    private static readonly nint Vtable = DualEntries.Build(Decl);
+    private static readonly OperationTable Operations = new OperationTable(Decl)
+        .Get("Fields", (self, _) =>
+        {
+            var ct = (ComplexTypeObject)self;
+            if (ct.Invalid)
+            {
+                return ct.Fail(3420, DaoErrors.ObjectInvalid);
+            }
+            return ct.FieldsCollection();
+        });
+
+    private readonly DatabaseObject _database;
+    private readonly TableDefObject _table;
+    private readonly ColumnDescriptor _column;
+    private DefinitionCollection? _fields;
+
+    public ComplexTypeObject(EngineState engine, DatabaseObject database, TableDefObject table, ColumnDescriptor column)
+        : base(Decl, Vtable, engine, "DAO.ComplexType")
+    {
+        _database = database;
+        _table = table;
+        _column = column;
+        database.AddRef();
+        table.AddRef();
+    }
+
+    public override bool Invalid => _database.Closed || _table.Invalid;
+
+    protected override OperationTable Table => Operations;
+
+    private CallResult FieldsCollection()
+    {
+        if (_fields is null)
+        {
+            (IReadOnlyList<string> names, Func<DefinitionCollection, int, DaoObject> make, string? fail) = ResolveFields();
+            if (fail is not null)
+            {
+                return CallResult.Fail(Failure.NotImplemented(fail));
+            }
+            _fields = new DefinitionCollection(DaoTypes.Fields, "DAO.Fields", _database, names, make);
+        }
+        return Object(_fields);
+    }
+
+    private (IReadOnlyList<string> Names, Func<DefinitionCollection, int, DaoObject> Make, string? Failure) ResolveFields()
+    {
+        ColumnDescriptor[]? cols = _database.ResolveComplexValueColumns(_table.Entry.Id, _column.Name, out string? fail);
+        if (cols is null)
+        {
+            return ([], static (_, _) => throw new InvalidOperationException(), fail);
+        }
+        return ([.. cols.Select(c => c.Name)], (c, i) => new DefinitionFieldObject(c, _table, cols[i], null, i), null);
+    }
+
+    protected override void OnFinalRelease()
+    {
+        _fields?.Release();
+        _table.Release();
+        _database.Release();
     }
 }

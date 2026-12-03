@@ -177,7 +177,7 @@ public sealed class PositionState<T> where T : struct
 
     /// <summary>
     /// Advance the deleted anchor after an indexed <c>PercentPosition</c> probe internally stepped onto the successor
-    /// index entry while remaining logically deleted (r-def-cursor-dao/mdb-pos-table #117-#129, r-q63-ready-gate/percent-position #67-#69).
+    /// index entry while remaining logically deleted (r-def-cursor-dao/mdb-pos-table #117-#129, r-q63-ready-gate/percent-position-table-and-index-accdb-mdb #67-#69).
     /// </summary>
     internal void AdvanceDeletedAnchor(T next)
     {

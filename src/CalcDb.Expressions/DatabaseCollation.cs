@@ -15,23 +15,101 @@ namespace CalcDb.Expressions;
 /// </summary>
 public sealed class DatabaseCollation : TextCollation
 {
-    private readonly SortDescriptor _sort;
+    private const int StackKeyBytes = 2048;
+    private readonly SortDescriptor? _sort;
+    private readonly TextSortOrder _order;
 
     public DatabaseCollation(SortDescriptor sort, string identity)
     {
         _sort = sort;
+        _order = sort.Family == TextSortFamily.GeneralLegacy
+            ? new TextSortOrder(1033, 0, 0)
+            : new TextSortOrder(1033, 0, 1);
         Identity = identity;
     }
 
-    /// <summary>The collation of a database's sort order, or null when its order is outside the General family (NotModelled.SortOrder).</summary>
-    public static DatabaseCollation? For(TextSortOrder order) =>
-        SortDescriptors.For(order, out _) is { } sort ? new DatabaseCollation(sort, order.ToString()) : null;
+    private DatabaseCollation(SortDescriptor? sort, TextSortOrder order, string identity)
+    {
+        _sort = sort;
+        _order = order;
+        Identity = identity;
+    }
 
-    public SortDescriptor Sort => _sort;
+    /// <summary>
+    /// The collation of a database's sort order, or null when its order is outside the General family and recorded
+    /// non-General locales (NotModelled.SortOrder; evidence/r-q63-ready-gate/sort-non-general-collation-keys-accdb 0185fad55b.a1).
+    /// </summary>
+    public static DatabaseCollation? For(TextSortOrder order)
+    {
+        if (SortDescriptors.For(order, out _) is { } sort)
+        {
+            return new DatabaseCollation(sort, order, order.ToString());
+        }
+        if (order.Reserved == 0 && order.Version == 0 && order.Identifier is
+            LocaleTextKeys.GermanId or
+            LocaleTextKeys.FrenchId or
+            LocaleTextKeys.SwedishId or
+            LocaleTextKeys.CzechId or
+            LocaleTextKeys.JapaneseId or
+            LocaleTextKeys.SpanishId)
+        {
+            return new DatabaseCollation(null, order, order.ToString());
+        }
+        return null;
+    }
+
+    public SortDescriptor? Sort => _sort;
+
+    public TextSortOrder Order => _order;
 
     public override string Identity { get; }
 
-    public override int Compare(ReadOnlySpan<char> left, ReadOnlySpan<char> right) => TextOrder.Compare(_sort, left, right);
+    public bool TryCompare(ReadOnlySpan<char> left, ReadOnlySpan<char> right, out int order)
+    {
+        if (_sort is { } sort)
+        {
+            order = TextOrder.Compare(sort, left, right);
+            return true;
+        }
+
+        int leftCap = LocaleTextKeys.MaxFieldBytesFor(left.Length);
+        int rightCap = LocaleTextKeys.MaxFieldBytesFor(right.Length);
+        byte[]? rentedLeft = leftCap > StackKeyBytes ? ArrayPool<byte>.Shared.Rent(leftCap) : null;
+        byte[]? rentedRight = rightCap > StackKeyBytes ? ArrayPool<byte>.Shared.Rent(rightCap) : null;
+        Span<byte> a = rentedLeft is null ? stackalloc byte[leftCap] : rentedLeft.AsSpan(0, leftCap);
+        Span<byte> b = rentedRight is null ? stackalloc byte[rightCap] : rentedRight.AsSpan(0, rightCap);
+        try
+        {
+            if (!LocaleTextKeys.TryEncode(_order, left, ascending: true, a, out int la, TextKeyExtent.WholeSeekArgument)
+                || !LocaleTextKeys.TryEncode(_order, right, ascending: true, b, out int lb, TextKeyExtent.WholeSeekArgument))
+            {
+                order = 0;
+                return false;
+            }
+            order = a[..la].SequenceCompareTo(b[..lb]);
+            return true;
+        }
+        finally
+        {
+            if (rentedLeft is not null)
+            {
+                ArrayPool<byte>.Shared.Return(rentedLeft);
+            }
+            if (rentedRight is not null)
+            {
+                ArrayPool<byte>.Shared.Return(rentedRight);
+            }
+        }
+    }
+
+    public override int Compare(ReadOnlySpan<char> left, ReadOnlySpan<char> right)
+    {
+        if (TryCompare(left, right, out int order))
+        {
+            return order;
+        }
+        throw new InvalidOperationException($"Unrecorded character in non-General collation {_order} (NotModelled.SortOrder).");
+    }
 }
 
 /// <summary>

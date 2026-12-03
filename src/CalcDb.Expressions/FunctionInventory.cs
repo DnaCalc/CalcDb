@@ -89,6 +89,9 @@ internal enum ExprFunction : byte
     DateValue,
     TimeValue,
     TimeSerial,
+    Date,
+    Now,
+    Time,
     Rnd,
     StrConv,
     AscB,
@@ -230,7 +233,12 @@ public static class FunctionInventory
         Expr("DateValue", ExprFunction.DateValue);
         Expr("TimeValue", ExprFunction.TimeValue);
         Expr("TimeSerial", ExprFunction.TimeSerial);
-        // Now(), Date(), Time(), Timer() stay refused as NotModelled.Function until host-clock replay design lands (ActionExecutionTests.cs:185).
+        // evidence/r-q63-ready-gate/edit-publication-remaining-accdb-mdb c7b9842800.a1 calls 251..255, ActionExecutionTests.cs:207:
+        // Date(), Now(), Time() bind only in DefaultValue (DateTime/Text/Memo); queries and Find keep NotModelled.Function via BoundExpression.Builder.Call.
+        Expr("Date", ExprFunction.Date);
+        Expr("Now", ExprFunction.Now);
+        Expr("Time", ExprFunction.Time);
+        // Timer() stays refused as NotModelled.Function until host-clock replay design lands (ActionExecutionTests.cs:185).
         Expr("Rnd", ExprFunction.Rnd);
         Expr("StrConv", ExprFunction.StrConv);
         Expr("AscB", ExprFunction.AscB);
@@ -254,7 +262,8 @@ public static class FunctionInventory
         // r-expr-1b/sandbox-access-hosted-names, r-expr-1b/sandbox-vba-library;
         // r-def-expr-sql/expr-filehandle-functions-unopened; r-def-cat-txn/fmt-guid-genguid-values;
         // r-expr-1b/str-chr-asc-range (ChrB); r-expr-1b/num-sqr-exp-log-trig (Atan2..Cot).
-        // ColumnHistory is intentionally NOT listed so it stays refused as NotModelled.Function.
+        // ColumnHistory is handled query-only (3085) in BoundExpression.Builder.Call per
+        // evidence/r-q63-ready-gate/complex-fields-and-column-history-accdb call 125; non-query stays NotModelled.Function.
         foreach (string name in new[]
         {
             "Nz", "CVErr", "IsArray", "Eval", "Environ", "Environ$", "CurDir", "CurDir$", "Dir", "Dir$",

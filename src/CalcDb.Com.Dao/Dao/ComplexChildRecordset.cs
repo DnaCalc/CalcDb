@@ -1,0 +1,787 @@
+using CalcDb.Catalog;
+using CalcDb.Com.Com;
+using CalcDb.Com.Declarations;
+using CalcDb.Format;
+using CalcDb.Foundation;
+using CalcDb.Isam;
+using CalcDb.Isam.Edit;
+using CalcDb.Isam.Transactions;
+using CalcDb.Storage;
+using CalcDb.Values;
+
+namespace CalcDb.Com.Dao;
+
+/// <summary>
+/// Child <c>Recordset2</c> returned by <c>Field.Value</c> on an ACCDB complex column (<c>dbComplexText = 109</c>,
+/// <c>dbAttachment = 101</c>; <c>evidence/r-q63-ready-gate/complex-fields-and-column-history-accdb</c>, R-COMPLEX-1 CX-READ/CX-ATT).
+/// Backs both read-only traversal (filtering the backing <c>f_*</c> flat table by <c>_&lt;col&gt; == parentFkId</c>) and
+/// nested <c>AddNew</c>/<c>Edit</c>/<c>Update</c>/<c>Delete</c>/<c>LoadFromFile</c>/<c>SaveToFile</c> while the parent
+/// recordset is in <c>Edit</c> or <c>AddNew</c>.
+/// </summary>
+[System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1001", Justification = "A COM object: its edit frame and cursor end at Close or at the final Release (OnFinalRelease).")]
+internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
+{
+    private static readonly InterfaceDecl Decl = DaoTypes.Recordset2;
+    private static readonly nint Vtable = DualEntries.Build(Decl);
+    private static readonly OperationTable Operations = new OperationTable(Decl)
+        .Get("Type", (self, args) => Live(self, r => Int16(2)))
+        .Get("Name", (self, args) => Live(self, r => Text(r._info.ColumnName)))
+        .Get("RecordCount", (self, args) => Live(self, r => Int32(r._rows.Count)))
+        .Get("BOF", (self, args) => Live(self, r => Bool(r.Bof)))
+        .Get("EOF", (self, args) => Live(self, r => Bool(r.Eof)))
+        .Get("NoMatch", (self, args) => Live(self, r => Bool(false)))
+        .Get("EditMode", (self, args) => Live(self, r => Int16(r._frame is { Mode: not EditMode.None } f ? (short)f.Mode : (short)0)))
+        .Get("Fields", (self, args) => Object(((ComplexChildRecordsetObject)self).FieldsCollection))
+        .Method("MoveFirst", (self, args) => Live(self, r => r.MoveFirst()))
+        .Method("MoveLast", (self, args) => Live(self, r => r.MoveLast()))
+        .Method("MoveNext", (self, args) => Live(self, r => r.MoveNext()))
+        .Method("MovePrevious", (self, args) => Live(self, r => r.MovePrevious()))
+        .Method("Move", (self, args) => { nint rowsArg = args.Length > 0 ? args[0] : 0; return Live(self, r => r.Move(rowsArg)); })
+        .Method("AddNew", (self, args) => Live(self, r => r.AddNew()))
+        .Method("Edit", (self, args) => Live(self, r => r.Edit()))
+        .Method("Update", (self, args) => Live(self, r => r.Update()))
+        .Method("CancelUpdate", (self, args) => Live(self, r => r.CancelUpdate()))
+        .Method("Delete", (self, args) => Live(self, r => r.Delete()))
+        .Method("Close", (self, args) => ((ComplexChildRecordsetObject)self).Close());
+
+    private readonly DatabaseObject _database;
+    private readonly CatalogEntry _flatEntry;
+    private readonly TableDefinition _flatTable;
+    private readonly ComplexColumnInfo _info;
+    private readonly ColumnDescriptor _fkCol;
+    private readonly ColumnDescriptor[] _visibleColumns;
+    private readonly CollectionNames _visibleNames;
+    private readonly Func<bool> _isParentClosed;
+    private readonly Func<bool> _isParentEditable;
+    private readonly int? _parentFkId;
+    private readonly List<RowId> _rows = [];
+    private int _pos = -1;
+    private bool _closed;
+    private ComplexChildFieldsObject? _fields;
+    private EditFrame? _frame;
+    private TableCursor? _cursor;
+
+    private ComplexChildRecordsetObject(
+        DatabaseObject database,
+        CatalogEntry flatEntry,
+        TableDefinition flatTable,
+        ComplexColumnInfo info,
+        ColumnDescriptor fkCol,
+        ColumnDescriptor[] visibleColumns,
+        Func<bool> isParentClosed,
+        Func<bool> isParentEditable,
+        int? parentFkId)
+        : base(Decl, Vtable, database.Engine, "DAO.Recordset")
+    {
+        _database = database;
+        _flatEntry = flatEntry;
+        _flatTable = flatTable;
+        _info = info;
+        _fkCol = fkCol;
+        _visibleColumns = visibleColumns;
+        _visibleNames = new CollectionNames([.. visibleColumns.Select(c => c.Name)]);
+        _isParentClosed = isParentClosed;
+        _isParentEditable = isParentEditable;
+        _parentFkId = parentFkId;
+        _database.AddRef();
+        RefreshRows(preserveRow: null);
+    }
+
+    public static CallResult Open(
+        DatabaseObject database,
+        int parentTableId,
+        ColumnDescriptor parentComplexCol,
+        int? parentFkId,
+        Func<bool> isParentClosed,
+        Func<bool> isParentEditable,
+        out Failure? failure)
+    {
+        failure = null;
+        IReadOnlyList<ComplexColumnInfo>? infos = database.ResolveComplexColumns(parentTableId, out string? readFail);
+        if (infos is null)
+        {
+            failure = Failure.NotImplemented($"Complex field '{parentComplexCol.Name}' catalog read failed: {readFail}");
+            return CallResult.Fail(failure);
+        }
+        ComplexColumnInfo? info = infos.FirstOrDefault(i => string.Equals(i.ColumnName, parentComplexCol.Name, StringComparison.OrdinalIgnoreCase));
+        if (info is null || info.DaoComplexType is not (109 or 101))
+        {
+            failure = Failure.NotModelled(
+                "NotModelled.FieldType",
+                $"Complex field '{parentComplexCol.Name}' (type {info?.DaoComplexType}) is not recorded");
+            return CallResult.Fail(failure);
+        }
+        CatalogEntry? flatEntry = database.Catalog.Entries.FirstOrDefault(e => e.Id == info.FlatTableId);
+        if (flatEntry is null)
+        {
+            failure = Failure.NotImplemented($"Flat table {info.FlatTableName} ({info.FlatTableId}) not found in catalog");
+            return CallResult.Fail(failure);
+        }
+        TableDefinition? flatTable = ComplexColumnsCatalog.OpenFlatTable(
+            database.Cache,
+            database.Format,
+            info.FlatTableId,
+            out string? flatFail,
+            database.Workspace.Transactions.OverlayOf(database.Cache));
+        if (flatTable is null)
+        {
+            failure = Failure.NotImplemented($"Flat table '{info.FlatTableName}' open failed: {flatFail}");
+            return CallResult.Fail(failure);
+        }
+        ColumnDescriptor? fkCol = flatTable.Columns.FirstOrDefault(c => (c.ExtendedFlags & 0x08) != 0);
+        if (fkCol is null)
+        {
+            failure = Failure.NotImplemented($"Flat table '{info.FlatTableName}' has no FK column");
+            return CallResult.Fail(failure);
+        }
+        ColumnDescriptor[] visible = [.. flatTable.Columns.Where(ComplexColumnsCatalog.IsValueColumn)];
+        var rs = new ComplexChildRecordsetObject(
+            database,
+            flatEntry,
+            flatTable,
+            info,
+            fkCol,
+            visible,
+            isParentClosed,
+            isParentEditable,
+            parentFkId);
+        CallResult result = Object(rs);
+        rs.Release();
+        return result;
+    }
+
+    protected override OperationTable Table => Operations;
+
+    public bool Closed => _closed || _isParentClosed();
+    public bool Bof => _rows.Count == 0 || _pos < 0;
+    public bool Eof => _rows.Count == 0 || _pos >= _rows.Count;
+    public int VisibleCount => _visibleColumns.Length;
+    public CollectionNames VisibleNames => _visibleNames;
+    public ColumnDescriptor VisibleColumn(int ordinal) => _visibleColumns[ordinal];
+    public ComplexColumnInfo Info => _info;
+    public EditFrame? Frame => _frame;
+
+    private ComplexChildFieldsObject FieldsCollection => _fields ??= new ComplexChildFieldsObject(this);
+
+    private static CallResult Live(ComObject self, Func<ComplexChildRecordsetObject, CallResult> op)
+    {
+        var r = (ComplexChildRecordsetObject)self;
+        return r.Closed ? r.Fail(3420, DaoErrors.ObjectInvalid) : op(r);
+    }
+
+    private PageSource LiveSource() =>
+        new(_database.Cache, _database.Workspace.Transactions.OverlayOf(_database.Cache));
+
+    private ulong LiveExtent() =>
+        PageAllocator.ExtentOf(_database.Cache, _database.PageCount, _database.Workspace.Transactions.OverlayOf(_database.Cache));
+
+    private void RefreshRows(RowId? preserveRow)
+    {
+        _rows.Clear();
+        _pos = -1;
+        if (_parentFkId is not int fkId)
+        {
+            return;
+        }
+        using TableCursor? scan = TableCursor.Open(LiveSource(), _database.Format, _flatTable, LiveExtent(), 0, out _);
+        if (scan is null)
+        {
+            return;
+        }
+        if (!scan.Eof)
+        {
+            do
+            {
+                FieldResult read = scan.Read(_fkCol);
+                if (read.Succeeded && read.Value.Kind == NativeKind.Long && (int)read.Value.Integer == fkId)
+                {
+                    if (scan.CurrentRow is { } rowId)
+                    {
+                        _rows.Add(rowId);
+                    }
+                }
+            } while (scan.MoveNext() == MoveOutcome.Moved);
+        }
+        if (_rows.Count > 0)
+        {
+            if (preserveRow is { } target)
+            {
+                int found = _rows.IndexOf(target);
+                _pos = found >= 0 ? found : 0;
+            }
+            else
+            {
+                _pos = 0;
+            }
+        }
+    }
+
+    private void DiscardEdit()
+    {
+        _frame?.Discard();
+    }
+
+    private bool EnsureEditFrame(out CallResult failure)
+    {
+        failure = default;
+        if (_frame is not null && _cursor is not null)
+        {
+            return true;
+        }
+        TableEditContext? ctx = _database.EditContext(_flatEntry, out string? ctxFail);
+        if (ctx is null)
+        {
+            failure = CallResult.Fail(Failure.NotImplemented($"Complex child edit context failed: {ctxFail}"));
+            return false;
+        }
+        TableCursor? cursor = TableCursor.Open(LiveSource(), _database.Format, _flatTable, LiveExtent(), 0, out TraversalFailure? curFail);
+        if (cursor is null)
+        {
+            failure = CallResult.Fail(Failure.NotImplemented($"Complex child cursor open failed: {curFail?.Predicate}"));
+            return false;
+        }
+        _cursor = cursor;
+        _frame = new EditFrame(ctx, cursor, _database.Workspace.Transactions, updatable: true)
+        {
+            ConflictSource = MutationErrorSource.Recordset,
+            DeferInsertTableDefCounts = false,
+        };
+        return true;
+    }
+
+    private CallResult MoveFirst()
+    {
+        DiscardEdit();
+        _pos = _rows.Count > 0 ? 0 : -1;
+        return CallResult.Nothing;
+    }
+
+    private CallResult MoveLast()
+    {
+        DiscardEdit();
+        _pos = _rows.Count > 0 ? _rows.Count - 1 : -1;
+        return CallResult.Nothing;
+    }
+
+    private CallResult MoveNext()
+    {
+        DiscardEdit();
+        if (Eof)
+        {
+            return Fail(3021, DaoErrors.NoCurrentRecord);
+        }
+        _pos++;
+        return CallResult.Nothing;
+    }
+
+    private CallResult MovePrevious()
+    {
+        DiscardEdit();
+        if (Bof)
+        {
+            return Fail(3021, DaoErrors.NoCurrentRecord);
+        }
+        _pos--;
+        return CallResult.Nothing;
+    }
+
+    private CallResult Move(nint rowsArg)
+    {
+        DiscardEdit();
+        if (_rows.Count == 0)
+        {
+            return CallResult.Nothing;
+        }
+        int delta = Args.Int32(rowsArg, omitted: 0) ?? 0;
+        long next = (long)_pos + delta;
+        if (next < 0)
+        {
+            _pos = -1;
+        }
+        else if (next >= _rows.Count)
+        {
+            _pos = _rows.Count;
+        }
+        else
+        {
+            _pos = (int)next;
+        }
+        return CallResult.Nothing;
+    }
+
+    private CallResult AddNew()
+    {
+        if (!_isParentEditable())
+        {
+            return Fail(MutationError.ReadOnly, "Cannot update. Database or object is read-only.");
+        }
+        if (_parentFkId is not int fkId)
+        {
+            return Fail(3021, DaoErrors.NoCurrentRecord);
+        }
+        if (!EnsureEditFrame(out CallResult initFail))
+        {
+            return initFail;
+        }
+        EditOutcome outcome = _frame!.AddNew();
+        if (!outcome.Succeeded)
+        {
+            return MapEditFailure(outcome);
+        }
+        EditOutcome fkAssign = _frame.AssignNative(_fkCol, new NativeValue(NativeKind.Long) { Integer = fkId, Bits = unchecked((uint)fkId) });
+        if (!fkAssign.Succeeded)
+        {
+            _frame.Discard();
+            return MapEditFailure(fkAssign);
+        }
+        return CallResult.Nothing;
+    }
+
+    private CallResult Edit()
+    {
+        if (!_isParentEditable())
+        {
+            return Fail(MutationError.ReadOnly, "Cannot update. Database or object is read-only.");
+        }
+        if (Bof || Eof)
+        {
+            return Fail(3021, DaoErrors.NoCurrentRecord);
+        }
+        if (!EnsureEditFrame(out CallResult initFail))
+        {
+            return initFail;
+        }
+        RowId current = _rows[_pos];
+        if (_cursor!.SetBookmark(TableBookmark.Encode(current)) is { } bmFail)
+        {
+            return CallResult.Fail(Failure.NotImplemented($"Complex child bookmark failed: {bmFail}"));
+        }
+        EditOutcome outcome = _frame!.Edit();
+        return outcome.Succeeded ? CallResult.Nothing : MapEditFailure(outcome);
+    }
+
+    private CallResult Update()
+    {
+        if (_frame is null || _frame.Mode == EditMode.None)
+        {
+            return Fail(MutationError.NoEdit, "Update or CancelUpdate without AddNew or Edit.");
+        }
+        bool wasAdd = _frame.Mode == EditMode.AddNew;
+        RowId? before = wasAdd || _pos < 0 || _pos >= _rows.Count ? null : _rows[_pos];
+        UpdateOutcome outcome = _frame.Update();
+        if (!outcome.Succeeded)
+        {
+            return MapUpdateFailure(outcome);
+        }
+        RowId? inserted = wasAdd ? outcome.Change?.Inserted : before;
+        RefreshRows(inserted);
+        return CallResult.Nothing;
+    }
+
+    private CallResult CancelUpdate()
+    {
+        if (_frame is null || _frame.Mode == EditMode.None)
+        {
+            return Fail(MutationError.NoEdit, "Update or CancelUpdate without AddNew or Edit.");
+        }
+        _frame.Discard();
+        return CallResult.Nothing;
+    }
+
+    private CallResult Delete()
+    {
+        if (!_isParentEditable())
+        {
+            return Fail(MutationError.ReadOnly, "Cannot update. Database or object is read-only.");
+        }
+        if (Bof || Eof)
+        {
+            return Fail(3021, DaoErrors.NoCurrentRecord);
+        }
+        if (!EnsureEditFrame(out CallResult initFail))
+        {
+            return initFail;
+        }
+        DiscardEdit();
+        RowId current = _rows[_pos];
+        if (_cursor!.SetBookmark(TableBookmark.Encode(current)) is { } bmFail)
+        {
+            return CallResult.Fail(Failure.NotImplemented($"Complex child delete bookmark failed: {bmFail}"));
+        }
+        UpdateOutcome outcome = _frame!.Delete();
+        if (!outcome.Succeeded)
+        {
+            return MapUpdateFailure(outcome);
+        }
+        int prevPos = _pos;
+        RefreshRows(null);
+        if (_rows.Count > 0)
+        {
+            _pos = Math.Min(prevPos, _rows.Count - 1);
+        }
+        return CallResult.Nothing;
+    }
+
+    public CallResult ReadField(ColumnDescriptor col)
+    {
+        if (_frame is { Mode: not EditMode.None } f)
+        {
+            FieldResult buffered = f.Read(col);
+            return FormatComplexFieldValue(buffered, col);
+        }
+        if (Bof || Eof)
+        {
+            return CallResult.Fail(Failure.Dao(3021, "DAO.Field", DaoErrors.NoCurrentRecord) with { PublishesErrorInfo = true });
+        }
+        RowId rowId = _rows[_pos];
+        using RowReader? reader = RowReader.Open(LiveSource(), _database.Format, _flatTable, LiveExtent(), out TraversalFailure? openFail);
+        if (reader is null)
+        {
+            return CallResult.Fail(Failure.NotImplemented($"Complex child row open failed: {openFail?.Predicate}"));
+        }
+        reader.Position(rowId);
+        if (col.TypeCode is NativeTypes.Text or NativeTypes.Memo && !(_info.DaoComplexType == 101 && string.Equals(col.Name, "FileData", StringComparison.OrdinalIgnoreCase)))
+        {
+            TextFieldRead text = reader.ReadText(col);
+            if (text.HasText)
+            {
+                return CallResult.OfOwnedBstr(Bstrs.FromUnits(text.Shape.Units, text, static (dest, t) => t.DecodeInto(dest)));
+            }
+            return FieldObject.Published(text.Result, col);
+        }
+        return FormatComplexFieldValue(reader.Read(col), col);
+    }
+
+    private CallResult FormatComplexFieldValue(FieldResult read, ColumnDescriptor col)
+    {
+        if (read.Succeeded
+            && _info.DaoComplexType == 101
+            && string.Equals(col.Name, "FileData", StringComparison.OrdinalIgnoreCase))
+        {
+            if (read.Value.Kind == NativeKind.Null || read.Value.Bytes is not { Length: > 0 } stored)
+            {
+                return CallResult.OfScalar(VarType.Null, 0);
+            }
+            byte[] decoded = AttachmentBlobCodec.DecodeForDaoValue(stored);
+            return CallResult.Of(FieldObject.ByteArray(decoded));
+        }
+        return FieldObject.Published(read, col);
+    }
+
+    public CallResult AssignField(ColumnDescriptor col, nint valueArg)
+    {
+        if (!_isParentEditable())
+        {
+            return CallResult.Fail(Failure.Dao(MutationError.ReadOnly, "DAO.Field", "Cannot update. Database or object is read-only.") with { PublishesErrorInfo = true });
+        }
+        if (_frame is null || _frame.Mode == EditMode.None)
+        {
+            return CallResult.Fail(Failure.Dao(MutationError.NoEdit, "DAO.Field", "Update or CancelUpdate without AddNew or Edit.") with { PublishesErrorInfo = true });
+        }
+        NativeVariant incoming = ByRefValues.Dereference(Args.Cell(valueArg));
+        EditOutcome outcome = _frame.Assign(col, incoming, ExtendedDateTimeWriteMode.DaoTable, allowDaoConversions: true);
+        return outcome.Succeeded ? CallResult.Nothing : MapEditFailure(outcome, "DAO.Field", publishesErrorInfo: true);
+    }
+
+    public CallResult LoadFromFile(ColumnDescriptor col, string filePath)
+    {
+        if (_info.DaoComplexType != 101 || !string.Equals(col.Name, "FileData", StringComparison.OrdinalIgnoreCase))
+        {
+            return Fail(3219, DaoErrors.InvalidOperation);
+        }
+        if (!_isParentEditable())
+        {
+            return Fail(MutationError.ReadOnly, "Cannot update. Database or object is read-only.");
+        }
+        if (_frame is null || _frame.Mode == EditMode.None)
+        {
+            return Fail(MutationError.NoEdit, "Update or CancelUpdate without AddNew or Edit.");
+        }
+        if (!File.Exists(filePath))
+        {
+            return Fail(3044, $"'{filePath}' is not a valid path.");
+        }
+        byte[] encoded = AttachmentBlobCodec.EncodeFromFile(filePath, out string fileName, out string fileType);
+        EditOutcome fdRes = _frame.AssignNative(col, new NativeValue(NativeKind.LongBinary) { Bytes = encoded });
+        if (!fdRes.Succeeded)
+        {
+            return MapEditFailure(fdRes);
+        }
+        ColumnDescriptor? nameCol = _visibleColumns.FirstOrDefault(c => string.Equals(c.Name, "FileName", StringComparison.OrdinalIgnoreCase));
+        if (nameCol is not null)
+        {
+            EditOutcome fnRes = _frame.AssignNative(nameCol, new NativeValue(NativeKind.Text) { Text = fileName });
+            if (!fnRes.Succeeded)
+            {
+                return MapEditFailure(fnRes);
+            }
+        }
+        ColumnDescriptor? typeCol = _visibleColumns.FirstOrDefault(c => string.Equals(c.Name, "FileType", StringComparison.OrdinalIgnoreCase));
+        if (typeCol is not null)
+        {
+            EditOutcome ftRes = _frame.AssignNative(typeCol, new NativeValue(NativeKind.Text) { Text = fileType });
+            if (!ftRes.Succeeded)
+            {
+                return MapEditFailure(ftRes);
+            }
+        }
+        return CallResult.Nothing;
+    }
+
+    public CallResult SaveToFile(ColumnDescriptor col, string filePath)
+    {
+        if (_info.DaoComplexType != 101 || !string.Equals(col.Name, "FileData", StringComparison.OrdinalIgnoreCase))
+        {
+            return Fail(3219, DaoErrors.InvalidOperation);
+        }
+        byte[]? storedBytes = null;
+        if (_frame is { Mode: not EditMode.None } f)
+        {
+            FieldResult buffered = f.Read(col);
+            if (!buffered.Succeeded)
+            {
+                return Fail(3021, DaoErrors.NoCurrentRecord);
+            }
+            storedBytes = buffered.Value.Bytes?.ToArray();
+        }
+        else
+        {
+            if (Bof || Eof)
+            {
+                return Fail(3021, DaoErrors.NoCurrentRecord);
+            }
+            using RowReader? reader = RowReader.Open(LiveSource(), _database.Format, _flatTable, LiveExtent(), out TraversalFailure? openFail);
+            if (reader is null)
+            {
+                return CallResult.Fail(Failure.NotImplemented($"Complex child row open failed: {openFail?.Predicate}"));
+            }
+            reader.Position(_rows[_pos]);
+            FieldResult read = reader.Read(col);
+            if (!read.Succeeded)
+            {
+                return Fail(3021, DaoErrors.NoCurrentRecord);
+            }
+            storedBytes = read.Value.Bytes?.ToArray();
+        }
+        if (storedBytes is not { Length: > 0 })
+        {
+            return Fail(3219, DaoErrors.InvalidOperation);
+        }
+        byte[] rawPayload = AttachmentBlobCodec.ExtractRawPayload(storedBytes);
+        File.WriteAllBytes(filePath, rawPayload);
+        return CallResult.Nothing;
+    }
+
+    private CallResult MapEditFailure(EditOutcome outcome, string? source = null, bool publishesErrorInfo = false)
+    {
+        if (outcome.Open != MutationOpen.None)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.Edit." + outcome.Open, outcome.Detail ?? outcome.Open.ToString()));
+        }
+        MutationError err = outcome.Error!.Value;
+        return CallResult.Fail(Failure.Dao(err.Number, source ?? "DAO.Recordset", err.Describe()) with { PublishesErrorInfo = publishesErrorInfo });
+    }
+
+    private CallResult MapUpdateFailure(UpdateOutcome outcome)
+    {
+        if (outcome.Open != MutationOpen.None)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.Edit." + outcome.Open, outcome.Detail ?? outcome.Open.ToString()));
+        }
+        MutationError err = outcome.Error!.Value;
+        return Fail(err.Number, err.Describe());
+    }
+
+    private CallResult Close()
+    {
+        if (!_closed)
+        {
+            _closed = true;
+            _frame?.Dispose();
+            _frame = null;
+            _cursor?.Dispose();
+            _cursor = null;
+        }
+        return CallResult.Nothing;
+    }
+
+    protected override void OnFinalRelease()
+    {
+        _fields?.Release();
+        _fields = null;
+        if (!_closed)
+        {
+            _closed = true;
+            _frame?.Dispose();
+            _frame = null;
+            _cursor?.Dispose();
+            _cursor = null;
+        }
+        _database.Release();
+    }
+}
+
+internal sealed unsafe class ComplexChildFieldsObject : DaoObject, IDaoEnumerableCollection
+{
+    private static readonly InterfaceDecl Decl = DaoTypes.Fields;
+    private static readonly nint Vtable = DualEntries.Build(Decl);
+    private static readonly OperationTable Operations = new OperationTable(Decl)
+        .Get("Count", (self, args) => Live(self, f => Int16(f._owner.VisibleCount)))
+        .Get("Item", (self, args) => { nint idx = args[0]; return Live(self, f => f.Item(idx)); })
+        .Method("_NewEnum", (self, args) => Live(self, f => NewEnumResult(f)))
+        .Method("Refresh", (self, args) => Live(self, _ => CallResult.Nothing));
+
+    private readonly ComplexChildRecordsetObject _owner;
+    private readonly Dictionary<int, ComplexChildFieldObject> _held = [];
+
+    public ComplexChildFieldsObject(ComplexChildRecordsetObject owner)
+        : base(Decl, Vtable, owner.Engine, "DAO.Fields")
+    {
+        _owner = owner;
+    }
+
+    protected override OperationTable Table => Operations;
+
+    private static CallResult Live(ComObject self, Func<ComplexChildFieldsObject, CallResult> op)
+    {
+        var f = (ComplexChildFieldsObject)self;
+        return f._owner.Closed ? f._owner.Fail(3420, DaoErrors.ObjectInvalid) : op(f);
+    }
+
+    private CallResult Item(nint index)
+    {
+        int? ordinal = CollectionLookup.Find(index, _owner.VisibleNames, out bool objectIndex);
+        if (objectIndex)
+        {
+            return CallResult.Fail(Failure.NotImplemented("Fields.Item with an object index"));
+        }
+        if (ordinal is not int i)
+        {
+            return Fail(3265, DaoErrors.ItemNotFound);
+        }
+        if (!_held.TryGetValue(i, out ComplexChildFieldObject? field))
+        {
+            field = new ComplexChildFieldObject(this, _owner, i);
+            _held[i] = field;
+            CallResult res = Object(field);
+            field.Release();
+            return res;
+        }
+        return Object(field);
+    }
+
+    public void Released(int ordinal) => _held.Remove(ordinal);
+
+    bool IDaoEnumerableCollection.IsEnumInvalid => _owner.Closed;
+    string IDaoEnumerableCollection.EnumClosedSource => "DAO.Recordset";
+    int IDaoEnumerableCollection.EnumCount => _owner.VisibleCount;
+    void IDaoEnumerableCollection.AddRefCollection() => AddRef();
+    void IDaoEnumerableCollection.ReleaseCollection() => Release();
+
+    nint IDaoEnumerableCollection.EnumDispatchAt(int index)
+    {
+        nint dispatch;
+        if (_held.TryGetValue(index, out ComplexChildFieldObject? field))
+        {
+            field.QueryInterface(ComIids.IDispatch, &dispatch);
+            return dispatch;
+        }
+        field = new ComplexChildFieldObject(this, _owner, index);
+        _held[index] = field;
+        field.QueryInterface(ComIids.IDispatch, &dispatch);
+        field.Release();
+        return dispatch;
+    }
+}
+
+internal sealed unsafe class ComplexChildFieldObject : DaoObject
+{
+    private static readonly InterfaceDecl Decl = DaoTypes.Field3;
+    private static readonly nint Vtable = DualEntries.Build(Decl);
+    private static readonly OperationTable Operations = new OperationTable(Decl)
+        .Get("Name", (self, args) => Live(self, f => Text(f.Column.Name)))
+        .Get("Type", (self, args) => Live(self, f => ColumnFacts.DaoType(f.Column) is int t ? Int16(t) : CallResult.Fail(Failure.NotImplemented($"Field.Type of {f.Column.Name}"))))
+        .Get("Size", (self, args) => Live(self, f => ColumnFacts.Size(f.Column) is int s ? Int32(s) : Int32(0)))
+        .Get("OrdinalPosition", (self, args) => Live(self, f => Int16(f._ordinal)))
+        .Get("CollectionIndex", (self, args) => Live(self, f => Int16(f._ordinal)))
+        .Get("IsComplex", (self, args) => Live(self, f => Bool(false)))
+        .Get("Value", (self, args) => ((ComplexChildFieldObject)self).Value())
+        .Put("Value", (self, args) => ((ComplexChildFieldObject)self).Assign(args[^1]))
+        .Method("LoadFromFile", (self, args) => ((ComplexChildFieldObject)self).LoadFromFile(args[0]))
+        .Method("SaveToFile", (self, args) => ((ComplexChildFieldObject)self).SaveToFile(args[0]));
+
+    private readonly ComplexChildFieldsObject _fields;
+    private readonly ComplexChildRecordsetObject _owner;
+    private readonly int _ordinal;
+
+    public ComplexChildFieldObject(ComplexChildFieldsObject fields, ComplexChildRecordsetObject owner, int ordinal)
+        : base(Decl, Vtable, owner.Engine, "DAO.Field")
+    {
+        _fields = fields;
+        _owner = owner;
+        _ordinal = ordinal;
+        _fields.AddRef();
+    }
+
+    protected override OperationTable Table => Operations;
+
+    private ColumnDescriptor Column => _owner.VisibleColumn(_ordinal);
+
+    private static CallResult Live(ComObject self, Func<ComplexChildFieldObject, CallResult> op)
+    {
+        var f = (ComplexChildFieldObject)self;
+        return f._owner.Closed ? f._owner.Fail(3420, DaoErrors.ObjectInvalid) : op(f);
+    }
+
+    private CallResult Value()
+    {
+        if (_owner.Closed)
+        {
+            return Fail(3420, DaoErrors.ObjectInvalid, publishesErrorInfo: true);
+        }
+        return _owner.ReadField(Column);
+    }
+
+    private CallResult Assign(nint valueArg)
+    {
+        if (_owner.Closed)
+        {
+            return Fail(3420, DaoErrors.ObjectInvalid, publishesErrorInfo: true);
+        }
+        return _owner.AssignField(Column, valueArg);
+    }
+
+    private CallResult LoadFromFile(nint fileNameArg)
+    {
+        if (_owner.Closed)
+        {
+            return Fail(3420, DaoErrors.ObjectInvalid);
+        }
+        string? path = Args.Text(fileNameArg);
+        if (string.IsNullOrEmpty(path))
+        {
+            return Fail(3001, DaoErrors.InvalidArgument);
+        }
+        return _owner.LoadFromFile(Column, path);
+    }
+
+    private CallResult SaveToFile(nint fileNameArg)
+    {
+        if (_owner.Closed)
+        {
+            return Fail(3420, DaoErrors.ObjectInvalid);
+        }
+        string? path = Args.Text(fileNameArg);
+        if (string.IsNullOrEmpty(path))
+        {
+            return Fail(3001, DaoErrors.InvalidArgument);
+        }
+        return _owner.SaveToFile(Column, path);
+    }
+
+    protected override void OnFinalRelease()
+    {
+        _fields.Released(_ordinal);
+        _fields.Release();
+    }
+}

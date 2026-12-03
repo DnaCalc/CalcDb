@@ -222,7 +222,7 @@ public sealed unsafe class DaoDynasetRollbackTests : IDisposable
     [Fact]
     public void Unrecorded_dynaset_transactional_and_population_cases_refuse_by_name()
     {
-        // 1. Nested BeginTrans: AddNew+Update refuses by name, and inner Rollback reverting population refuses reads by name.
+        // 1. Nested BeginTrans: AddNew+Update now succeeds (c7b9842800.a1 calls #323-#325), while inner Rollback reverting population still refuses reads by name.
         {
             DatabaseObject db = Open(QMain, ".accdb");
             WorkspaceObject ws = _engine.DefaultWorkspace;
@@ -233,14 +233,14 @@ public sealed unsafe class DaoDynasetRollbackTests : IDisposable
             Ok(Method(ws, "BeginTrans"));
             Ok(Method(d, "AddNew"));
             Ok(Put(fId, "Value", 9001));
-            AssertNotModelled(Method(d, "Update"), "NotModelled.Edit.DynasetKeysetPopulation");
-            Ok(Method(d, "CancelUpdate"));
+            Ok(Method(d, "Update"));
 
             Ok(Method(d, "MoveNext"));
             Assert.Equal(501, Int32Value(Ok(Get(d, "RecordCount"))));
             Ok(Method(ws, "Rollback"));
             AssertNotModelled(Get(d, "RecordCount"), "NotModelled.Txn.RecordsetAfterRollback");
-            Ok(Method(ws, "Rollback"));
+            AssertNotModelled(Method(ws, "Rollback"), "NotModelled.Edit.Publication");
+            Ok(Method(ws, "CommitTrans"));
             Ok(Method(d, "Close"));
         }
 

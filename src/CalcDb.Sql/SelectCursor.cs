@@ -121,6 +121,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     private readonly int _slotWidth;
     private readonly List<NativeVariant> _derivedSlots;
     private readonly int _derivedWidth;
+    private readonly List<NativeVariant> _complexSlots;
+    private readonly int _complexWidth;
     private readonly Ambiguity? _ambiguity;
     private readonly PopulationMode _populationMode;
     private readonly string? _populationOpenName;
@@ -157,6 +159,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         _slotWidth = prepared.SlotWidth;
         _derivedSlots = prepared.DerivedSlots;
         _derivedWidth = prepared.DerivedWidth;
+        _complexSlots = prepared.ComplexSlots;
+        _complexWidth = prepared.ComplexWidth;
         _ambiguity = prepared.Ambiguity;
         _populationMode = prepared.PopulationMode;
         _populationOpenName = prepared.PopulationOpenName;
@@ -811,6 +815,12 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             readers[0]!.Position(row.Root);
             return;
         }
+        if (row.Root != default && readers.Length == 1)
+        {
+            readers[0]!.Position(row.Root);
+            derivedRow = row.Tuple;
+            return;
+        }
         int width = readers.Length;
         for (int s = 0; s < width; s++)
         {
@@ -860,6 +870,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
 
     NativeVariant IExpressionRow.Slot(int slot) =>
         slot >= BoundSelect.ParameterSlot0 ? _parameters[slot - BoundSelect.ParameterSlot0]
+        : slot >= BoundSelect.ComplexSlot0 ? _complexSlots[(_derivedRow * _complexWidth) + (slot - BoundSelect.ComplexSlot0)]
         : slot >= BoundSelect.DerivedSlot0 ? _derivedSlots[(_derivedRow * _derivedWidth) + (slot - BoundSelect.DerivedSlot0)]
         : slot >= BoundSelect.OuterSlot0 ? _outerValues[slot - BoundSelect.OuterSlot0]
         : _slots[(_group * _slotWidth) + slot];
@@ -1179,6 +1190,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         }
         ClearSlots(_slots);
         ClearSlots(_derivedSlots);
+        ClearSlots(_complexSlots);
         Close(_readers, _parameters, _outerValues);
     }
 
@@ -1302,6 +1314,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         public required List<NativeVariant> DerivedSlots { get; init; }
 
         public int DerivedWidth { get; init; }
+
+        public required List<NativeVariant> ComplexSlots { get; init; }
+
+        public int ComplexWidth { get; init; }
 
         /// <summary>The joined tuples, a row id or a Null extension per source slot (empty for one source).</summary>
         public required List<RowId?> Tuples { get; init; }
@@ -1574,6 +1590,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     {
         private readonly List<NativeVariant> _slots = [];
         private readonly List<NativeVariant> _derivedSlots = [];
+        private readonly List<NativeVariant> _complexSlots = [];
         private readonly List<NativeVariant> _keys = [];
         private readonly List<RowId?> _tuples = [];
         private readonly bool[] _nullExtended = new bool[readers.Length];
@@ -1589,6 +1606,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         private SqlFailure?[] _reads = [];
         private int _slotWidth;
         private int _derivedWidth;
+        private int _complexWidth = plan.ComplexExpansionList.Count;
         private int _group = -1;
         private int _derivedRow = -1;
         private bool _joinOrderIdentified;
@@ -1599,6 +1617,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
 
         NativeVariant IExpressionRow.Slot(int slot) =>
             slot >= BoundSelect.ParameterSlot0 ? parameters[slot - BoundSelect.ParameterSlot0]
+            : slot >= BoundSelect.ComplexSlot0 ? _complexSlots[(_derivedRow * _complexWidth) + (slot - BoundSelect.ComplexSlot0)]
             : slot >= BoundSelect.DerivedSlot0 ? _derivedSlots[(_derivedRow * _derivedWidth) + (slot - BoundSelect.DerivedSlot0)]
             : slot >= BoundSelect.OuterSlot0 ? outerValues[slot - BoundSelect.OuterSlot0]
             : _slots[(_group * _slotWidth) + slot];
@@ -1613,6 +1632,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         {
             ClearSlots(_slots);
             ClearSlots(_derivedSlots);
+            ClearSlots(_complexSlots);
             ClearSlots(_keys);
             for (int i = 0; i < _constants.Length; i++)
             {
@@ -1706,7 +1726,14 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 // r-expr-1/b-numeric-text-compare (pn = pt fails 3464 at open), r-expr-1/b-fixed-point-fidelity (pc +
                 // CCur(0.0001) overflows at open): a column over parameters and no field is computed once at open. In a
                 // plain SELECT over base tables the only slots are the parameters.
-                bool parametersOnly = !c.Program.IsConstant && c.Program.Fields.Count == 0 && !c.Program.UsesSubqueries && outerValues.Length == 0 && !plan.Grouped && !plan.IsUnion && !hasSubquery;
+                bool parametersOnly = !c.Program.IsConstant
+                    && c.Program.Fields.Count == 0
+                    && !c.Program.UsesSubqueries
+                    && outerValues.Length == 0
+                    && !plan.Grouped
+                    && !plan.IsUnion
+                    && !hasSubquery
+                    && !c.Program.UsesSlotInRange(0, BoundSelect.ParameterSlot0);
                 if (!c.Program.IsConstant && !parametersOnly)
                 {
                     continue;
@@ -1791,7 +1818,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 && !plan.Grouped
                 && plan.Order.Count == 0
                 && plan.Predicate != SelectPredicate.Distinct
-                && plan.Top is null;
+                && plan.Top is null
+                && plan.ComplexExpansionList.Count == 0;
             List<ResultRow>? rows = null;
             IndexNavigator? streamIndex = null;
             RowId[]? streamCandidates = null;
@@ -1877,7 +1905,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 Database = database,
                 Columns = _columns, PivotCells = _pivotCells, RowHeadingCount = _rowHeadingCount, PivotWidth = _pivotWidth,
                 Constants = _constants, Types = _types, TypeOpen = _open, ReadFailures = _reads, Rows = rows, Slots = _slots, SlotWidth = _slotWidth,
-                DerivedSlots = _derivedSlots, DerivedWidth = _derivedWidth, Tuples = _tuples, Parameters = parameters, OuterValues = outerValues,
+                DerivedSlots = _derivedSlots, DerivedWidth = _derivedWidth, ComplexSlots = _complexSlots, ComplexWidth = _complexWidth, Tuples = _tuples, Parameters = parameters, OuterValues = outerValues,
                 SubqueryCells = _subqueryCells, IsSubquery = isSubquery, Ambiguity = ambiguity,
                 PopulationMode = popMode, PopulationOpenName = popOpenName, PopulationOpenDetail = popOpenDetail,
                 StreamIndex = streamIndex, StreamCandidates = streamCandidates,
@@ -2408,7 +2436,20 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     for (int j = i + 1; j < tied.Count; j++)
                     {
                         int ord = Math.Sign(string.Compare(tied[i].Logical.Name, tied[j].Logical.Name, StringComparison.OrdinalIgnoreCase));
-                        int gen = Math.Sign(databaseOrder.Compare(tied[i].Logical.Name, tied[j].Logical.Name));
+                        int gen;
+                        if (databaseOrder is DatabaseCollation dbOrder)
+                        {
+                            if (!dbOrder.TryCompare(tied[i].Logical.Name, tied[j].Logical.Name, out int cmp))
+                            {
+                                collationDisagrees = true;
+                                return best;
+                            }
+                            gen = Math.Sign(cmp);
+                        }
+                        else
+                        {
+                            gen = Math.Sign(databaseOrder.Compare(tied[i].Logical.Name, tied[j].Logical.Name));
+                        }
                         if (ord != gen)
                         {
                             collationDisagrees = true;
@@ -2703,16 +2744,25 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 return null;
             }
             RowReader reader = readers[0]!;
+            bool hasComplex = plan.ComplexExpansionList.Count > 0;
             for (RowId? root = reader.Scan.Next(null); root is { } r; root = reader.Scan.Next(r))
             {
-                var row = new ResultRow(r, -1, roots.Count);
-                if (Where(row, out failure) is not bool keep)
+                if (!hasComplex)
+                {
+                    var row = new ResultRow(r, -1, roots.Count);
+                    if (Where(row, out failure) is not bool keep)
+                    {
+                        return null;
+                    }
+                    if (keep)
+                    {
+                        roots.Add(row);
+                    }
+                    continue;
+                }
+                if (!ExpandComplexRow(r, reader, roots, out failure))
                 {
                     return null;
-                }
-                if (keep)
-                {
-                    roots.Add(row);
                 }
             }
             if (reader.Scan.LastFailure is { } storage)
@@ -2721,6 +2771,134 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 return null;
             }
             return roots;
+        }
+
+        private sealed class SingleReaderRow(RowReader reader) : IExpressionRow
+        {
+            public IRecordCursor? Source(int source) => source == 0 ? reader : null;
+            public NativeVariant Slot(int slot) => default;
+            public bool EvaluateSubquery(int subqueryId, in NativeVariant leftOperand, out NativeVariant result, out ExpressionFailure? failure)
+            {
+                result = default;
+                failure = null;
+                return false;
+            }
+            public bool EvaluateDomain(DomainFunction function, ReadOnlySpan<NativeVariant> args, int site, out NativeVariant result, out ExpressionFailure? failure)
+            {
+                result = default;
+                failure = null;
+                return false;
+            }
+        }
+
+        private bool ExpandComplexRow(RowId parentRow, RowReader parentReader, List<ResultRow> roots, out SqlFailure? failure)
+        {
+            failure = null;
+            parentReader.Position(parentRow);
+            int width = plan.ComplexExpansionList.Count;
+            var perColumn = new List<NativeVariant>[width];
+            for (int i = 0; i < width; i++)
+            {
+                ComplexValueExpansion exp = plan.ComplexExpansionList[i];
+                FieldResult fkRead = parentReader.Read(exp.ComplexColumn);
+                var vals = new List<NativeVariant>();
+                if (fkRead.Succeeded && fkRead.Value.Kind == NativeKind.Long)
+                {
+                    int fkId = (int)fkRead.Value.Integer;
+                    RowReader? flatReader = database.OpenRows(exp.FlatTable, out string? flatFail);
+                    if (flatReader is null)
+                    {
+                        foreach (List<NativeVariant> list in perColumn)
+                        {
+                            if (list is not null)
+                            {
+                                ClearSlots(list);
+                            }
+                        }
+                        failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Storage", flatFail ?? "cannot read complex flat table");
+                        return false;
+                    }
+                    flatReader.QueryTextRoundTrip = parentReader.QueryTextRoundTrip;
+                    using (flatReader)
+                    {
+                        var evalRow = new SingleReaderRow(flatReader);
+                        for (RowId? cr = flatReader.Scan.Next(null); cr is { } childRow; cr = flatReader.Scan.Next(childRow))
+                        {
+                            flatReader.Position(childRow);
+                            FieldResult childFk = flatReader.Read(exp.FkColumn);
+                            if (childFk.Succeeded && childFk.Value.Kind == NativeKind.Long && (int)childFk.Value.Integer == fkId)
+                            {
+                                if (exp.ValueReader.Evaluate(evalRow))
+                                {
+                                    vals.Add(Copy(exp.ValueReader.Value));
+                                }
+                            }
+                        }
+                    }
+                }
+                if (vals.Count == 0)
+                {
+                    vals.Add(new NativeVariant { Vt = (ushort)VarType.Null });
+                }
+                perColumn[i] = vals;
+            }
+
+            bool EmitTuple(int depth, NativeVariant[] chosen, out SqlFailure? innerFail)
+            {
+                innerFail = null;
+                if (depth < width)
+                {
+                    foreach (NativeVariant item in perColumn[depth])
+                    {
+                        chosen[depth] = item;
+                        if (!EmitTuple(depth + 1, chosen, out innerFail))
+                        {
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+                int complexRowIdx = _complexSlots.Count / width;
+                for (int i = 0; i < width; i++)
+                {
+                    _complexSlots.Add(Copy(chosen[i]));
+                }
+                var row = new ResultRow(parentRow, -1, roots.Count, complexRowIdx);
+                if (Where(row, out innerFail) is not bool keep)
+                {
+                    for (int i = 0; i < width; i++)
+                    {
+                        int at = _complexSlots.Count - 1;
+                        NativeVariant tmp = _complexSlots[at];
+                        SelectValues.Clear(ref tmp);
+                        _complexSlots.RemoveAt(at);
+                    }
+                    return false;
+                }
+                if (keep)
+                {
+                    roots.Add(row);
+                }
+                else
+                {
+                    for (int i = 0; i < width; i++)
+                    {
+                        int at = _complexSlots.Count - 1;
+                        NativeVariant tmp = _complexSlots[at];
+                        SelectValues.Clear(ref tmp);
+                        _complexSlots.RemoveAt(at);
+                    }
+                }
+                return true;
+            }
+
+            var current = new NativeVariant[width];
+            bool ok = EmitTuple(0, current, out failure);
+            for (int i = 0; i < width; i++)
+            {
+                ClearSlots(perColumn[i]);
+            }
+            return ok;
         }
 
         private static readonly byte[] NonNullAscendingPrefix = [0x7F];
@@ -4104,7 +4282,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             {
                 return;
             }
-            SortDescriptor? sortDescriptor = (Collation as DatabaseCollation)?.Sort;
+            DatabaseCollation? collation = Collation as DatabaseCollation;
             var codecs = new (byte NativeType, TextKeyExtent Extent, int MaxBytes)[k];
             int maxRowBytes = 0;
             for (int j = 0; j < k; j++)
@@ -4170,7 +4348,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     }
                 }
 
-                if (!TryResolveCompositeFieldCodec(common, isGuidCol, bareType, sortDescriptor, maxUnits, out byte nativeType, out int fieldMaxBytes))
+                if (!TryResolveCompositeFieldCodec(common, isGuidCol, bareType, collation, maxUnits, out byte nativeType, out int fieldMaxBytes))
                 {
                     return;
                 }
@@ -4194,7 +4372,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         bool asc = !plan.Order[j].Descending;
                         NativeVariant kv = _keys[(r * k) + j];
                         (byte nt, TextKeyExtent ext, int mb) = codecs[j];
-                        if (!TryWriteCompositeKeyField(scratch.AsSpan(pos), kv, nt, ext, mb, sortDescriptor, asc, guidBuf, out int written))
+                        if (!TryWriteCompositeKeyField(scratch.AsSpan(pos), kv, nt, ext, mb, collation, asc, guidBuf, out int written))
                         {
                             return;
                         }
@@ -4277,7 +4455,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     LeftKey: { TypeCode: NativeTypes.Text } leftCol,
                     RightKey: { TypeCode: NativeTypes.Text } rightCol,
                 }
-                || Collation is not DatabaseCollation dbCol)
+                || Collation is not DatabaseCollation dbCol
+                || dbCol.Sort is null)
             {
                 return IndexedJoinCollisionKind.None;
             }
@@ -4344,7 +4523,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             VarType common,
             bool isGuidCol,
             byte? bareType,
-            SortDescriptor? sortDescriptor,
+            DatabaseCollation? collation,
             int maxUnits,
             out byte nativeType,
             out int maxFieldBytes)
@@ -4362,12 +4541,14 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     maxFieldBytes = IndexKeys.ChunkedFieldBytes(16);
                     return true;
                 case VarType.Bstr:
-                    if (sortDescriptor is null)
+                    if (collation is null)
                     {
                         return false;
                     }
                     nativeType = NativeTypes.Text;
-                    maxFieldBytes = new FieldKeyCodec(NativeTypes.Text, sortDescriptor).MaxFieldBytesFor(maxUnits);
+                    maxFieldBytes = collation.Sort is { } sortDescriptor
+                        ? new FieldKeyCodec(NativeTypes.Text, sortDescriptor).MaxFieldBytesFor(maxUnits)
+                        : LocaleTextKeys.MaxFieldBytesFor(maxUnits);
                     return true;
                 case VarType.Bool:
                     nativeType = NativeTypes.Boolean;
@@ -4420,12 +4601,13 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             byte nt,
             TextKeyExtent ext,
             int maxBytes,
-            SortDescriptor? sortDescriptor,
+            DatabaseCollation? collation,
             bool ascending,
             Span<byte> guidBuf,
             out int written)
         {
             written = 0;
+            SortDescriptor? sortDescriptor = collation?.Sort;
             FieldKeyCodec codec = nt == NativeTypes.Text
                 ? new FieldKeyCodec(nt, sortDescriptor)
                 : new FieldKeyCodec(nt, null, maxBytes);
@@ -4468,6 +4650,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     NativeTypes.Double or NativeTypes.DateTime => new KeyValue(KeyValueKind.FloatBits, Bits: (ulong)kv.Int64),
                     _ => KeyValue.Null,
                 };
+            }
+            if (nt == NativeTypes.Text && sortDescriptor is null)
+            {
+                return collation is not null
+                    && LocaleTextKeys.TryEncodeField(collation.Order, val, ascending, dest, out written, ext);
             }
             return IndexKeys.TryWriteField(dest, codec, ascending, val, out written, ext);
         }
@@ -4983,8 +5170,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             // on 64-bit extreme rows (long.MinValue, long.MinValue + 1, long.MaxValue), succeeds for |v| <= 2147483648,
             // and leaves intermediate magnitudes (2^31, 2^63-1) unprobed.
             HashSet<ColumnDescriptor>? mixedBigIntSumColumns = FindMixedBigIntSumColumns(aggregates);
-            SortDescriptor? groupSort = (Collation as DatabaseCollation)?.Sort;
-            bool useGroupComposite = keys > 0 && groupSort is not null;
+            DatabaseCollation? groupCollation = Collation as DatabaseCollation;
+            bool useGroupComposite = keys > 0 && groupCollation is not null;
             var groupCommons = new VarType[keys];
             var groupGuid = new bool[keys];
             var groupBareType = new byte?[keys];
@@ -5030,7 +5217,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 {
                     byte[]? probeKeyBytes = null;
                     if (useGroupComposite
-                        && !TryEncodeGroupCompositeKey(probe, keys, groupSort, groupCommons, groupGuid, groupBareType, groupExtent, out probeKeyBytes))
+                        && !TryEncodeGroupCompositeKey(probe, keys, groupCollation, groupCommons, groupGuid, groupBareType, groupExtent, out probeKeyBytes))
                     {
                         useGroupComposite = false;
                         groupCompositeKeys = null;
@@ -5350,8 +5537,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
 
             HashSet<ColumnDescriptor>? mixedBigIntSumColumns = FindMixedBigIntSumColumns(aggregates);
 
-            SortDescriptor? groupSort = (Collation as DatabaseCollation)?.Sort;
-            bool useGroupComposite = keys > 0 && groupSort is not null;
+            DatabaseCollation? groupCollation = Collation as DatabaseCollation;
+            bool useGroupComposite = keys > 0 && groupCollation is not null;
             var groupCommons = new VarType[keys];
             var groupGuid = new bool[keys];
             var groupBareType = new byte?[keys];
@@ -5412,7 +5599,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
 
                     byte[]? probeKeyBytes = null;
                     if (useGroupComposite
-                        && !TryEncodeGroupCompositeKey(probe, keys, groupSort, groupCommons, groupGuid, groupBareType, groupExtent, out probeKeyBytes))
+                        && !TryEncodeGroupCompositeKey(probe, keys, groupCollation, groupCommons, groupGuid, groupBareType, groupExtent, out probeKeyBytes))
                     {
                         useGroupComposite = false;
                         groupCompositeKeys = null;
@@ -5848,7 +6035,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         private unsafe bool TryEncodeGroupCompositeKey(
             NativeVariant[] probe,
             int keys,
-            SortDescriptor? sortDescriptor,
+            DatabaseCollation? collation,
             VarType[] commonTypes,
             bool[] isGuidCols,
             byte?[] bareTypes,
@@ -5913,7 +6100,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     units = shape[0].Count;
                 }
 
-                if (!TryResolveCompositeFieldCodec(effective, isGuidCols[k], bareTypes[k], sortDescriptor, units, out byte nt, out int mb))
+                if (!TryResolveCompositeFieldCodec(effective, isGuidCols[k], bareTypes[k], collation, units, out byte nt, out int mb))
                 {
                     return false;
                 }
@@ -5929,7 +6116,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 for (int k = 0; k < keys; k++)
                 {
                     (byte nt, TextKeyExtent ext, int mb) = codecs[k];
-                    if (!TryWriteCompositeKeyField(scratch.AsSpan(pos), probe[k], nt, ext, mb, sortDescriptor, ascending: true, guidBuf, out int written))
+                    if (!TryWriteCompositeKeyField(scratch.AsSpan(pos), probe[k], nt, ext, mb, collation, ascending: true, guidBuf, out int written))
                     {
                         return false;
                     }

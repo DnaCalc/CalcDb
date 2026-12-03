@@ -7,6 +7,7 @@ using CalcDb.Isam.Edit;
 using CalcDb.Isam.Transactions;
 using CalcDb.Sql;
 using CalcDb.Storage;
+using CalcDb.Storage.Windows;
 using CalcDb.Values.Scalar;
 
 namespace CalcDb.Com;
@@ -48,19 +49,198 @@ public interface ISqlSessionHost
     TextSortOrder? SortOrder => null;
 }
 
+/// <summary>Result of inspecting or opening an external ACCDB/MDB file referenced by an Access linked table.</summary>
+public enum LinkedTargetError : byte
+{
+    None,
+    FileNotFound,
+    ObjectNotFound,
+    ReadFailure,
+}
+
+/// <summary>
+/// Read-only view of a linked external Access database file (type 6 <c>dbAttachedTable</c>;
+/// <c>evidence/r-q63-ready-gate/linked-tabledef-metadata-and-delete-accdb</c> f814d88706.a1).
+/// </summary>
+public sealed class LinkedTargetSession : IDisposable
+{
+    private SessionFile? _file;
+
+    internal LinkedTargetSession(
+        SessionFile file,
+        PageCache cache,
+        FormatDescriptor format,
+        DatabaseHeader header,
+        ulong pageCount,
+        CatalogSnapshot catalog)
+    {
+        _file = file;
+        Cache = cache;
+        Format = format;
+        Header = header;
+        PageCount = pageCount;
+        Catalog = catalog;
+        Source = new PageSource(cache);
+    }
+
+    public PageCache Cache { get; }
+
+    public FormatDescriptor Format { get; }
+
+    public DatabaseHeader Header { get; }
+
+    public ulong PageCount { get; }
+
+    public CatalogSnapshot Catalog { get; }
+
+    public PageSource Source { get; }
+
+    public static LinkedTargetSession? Open(
+        string fullPath,
+        out LinkedTargetError error,
+        out string? detail)
+    {
+        error = LinkedTargetError.None;
+        detail = null;
+        if (!File.Exists(fullPath))
+        {
+            error = LinkedTargetError.FileNotFound;
+            detail = $"Could not find file '{fullPath}'.";
+            return null;
+        }
+        if (SessionFile.OpenReader(fullPath, out OpenResult opened) is not { } file)
+        {
+            error = LinkedTargetError.ReadFailure;
+            detail = $"cannot open linked database '{fullPath}' for reading (Win32 {opened.NativeError})";
+            return null;
+        }
+        bool kept = false;
+        try
+        {
+            byte[] headerBytes = new byte[4096];
+            if (file.GetExtent() < (ulong)headerBytes.Length || file.ReadAt(0, headerBytes).Status != TransferStatus.Complete)
+            {
+                error = LinkedTargetError.ReadFailure;
+                detail = $"linked database '{fullPath}' is shorter than one page or unreadable";
+                return null;
+            }
+            ProfileRefusal refusal = ProfileSelector.Select(headerBytes, out FileProfile? profile);
+            if (profile is null)
+            {
+                error = LinkedTargetError.ReadFailure;
+                detail = $"linked database '{fullPath}' has an unrecorded file profile ({refusal})";
+                return null;
+            }
+            FormatDescriptor format = profile.Descriptor;
+            ulong pageCount = file.GetExtent() / (ulong)format.PageSize;
+            var cache = file.CreateCache(format.PageSize, 256);
+            CatalogSnapshot? catalog = CatalogBootstrap.Open(cache, format, pageCount, out CatalogFailure? catFail, readProperties: true);
+            if (catalog is null)
+            {
+                error = LinkedTargetError.ReadFailure;
+                detail = $"linked database '{fullPath}' catalog cannot be read ({catFail})";
+                return null;
+            }
+            kept = true;
+            return new LinkedTargetSession(file, cache, format, DatabaseHeader.Decode(headerBytes, format), pageCount, catalog);
+        }
+        finally
+        {
+            if (!kept)
+            {
+                file.Dispose();
+            }
+        }
+    }
+
+    public bool TryResolveTable(
+        string sourceTableName,
+        out CatalogEntry? entry,
+        out TableDefinition? definition,
+        out PropertyBlob? blob,
+        out string? failure)
+    {
+        entry = Catalog.LocalTables(Format).FirstOrDefault(e =>
+            string.Equals(e.Name, sourceTableName, StringComparison.OrdinalIgnoreCase));
+        if (entry is null)
+        {
+            definition = null;
+            blob = null;
+            failure = $"target table '{sourceTableName}' not found";
+            return false;
+        }
+        TableDefSegmentView? view = TableDefSegmentView.Open((uint)entry.Id, p => Cache.Pin(p).Pin is { } pin ? Copy(pin) : null, Format, 64, out failure);
+        TableDefinition? raw = view is null ? null : TableDefDecoder.Decode(view, (uint)entry.Id, Format, out failure);
+        if (raw is null)
+        {
+            definition = null;
+            blob = null;
+            return false;
+        }
+        blob = ReadBlob(entry, out _);
+        definition = raw.Columns.Any(c => ScalarCodecs.IsCalculated(c, Format.Payload))
+            ? ScalarCodecs.BindCalculatedResults(raw, blob, Format.Payload)
+            : raw;
+        return true;
+    }
+
+    private PropertyBlob? ReadBlob(CatalogEntry entry, out string? failure)
+    {
+        if (entry.Properties is { Length: > 0 } cached)
+        {
+            failure = null;
+            return cached.Length == 0 ? null : PropertyBlob.Read(cached, out failure);
+        }
+        failure = null;
+        return null;
+    }
+
+    private static ReadOnlyMemory<byte> Copy(PagePin pin)
+    {
+        using (pin)
+        {
+            return pin.Bytes.ToArray();
+        }
+    }
+
+    public void Dispose()
+    {
+        _file?.Dispose();
+        _file = null;
+    }
+}
+
 /// <summary>
 /// Shared <see cref="ISqlSchemaDatabase"/> view over an open COM database session (DAO or ADO; II-11 §1):
-/// exposes decoded local TableDefs (with calculated columns bound), saved queries, ISAM row/index readers and
-/// cursors over the session's overlay, edit contexts, schema publication, relationship checks, and table holds.
+/// exposes decoded local TableDefs (with calculated columns bound), Access linked TableDefs (read-only over
+/// external target files), saved queries, ISAM row/index readers and cursors over the session's overlay,
+/// edit contexts, schema publication, relationship checks, and table holds.
 /// </summary>
-public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase
+public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposable
 {
     private readonly Dictionary<string, TableDefinition?> _tables = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, LinkedTargetSession> _linkedTargets = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<TableDefinition, LinkedTargetSession> _linkedTableTargets = new(ReferenceEqualityComparer.Instance);
 
     /// <summary>
-    /// Drop cached decoded TableDefs after a catalog change so the next statement binds against the new catalog.
+    /// Drop cached decoded TableDefs and close cached external linked target handles after a catalog change or session close.
     /// </summary>
-    public void Forget() => _tables.Clear();
+    public void Forget()
+    {
+        _tables.Clear();
+        _linkedTableTargets.Clear();
+        foreach (LinkedTargetSession target in _linkedTargets.Values)
+        {
+            target.Dispose();
+        }
+        _linkedTargets.Clear();
+    }
+
+    public void Dispose()
+    {
+        Forget();
+        GC.SuppressFinalize(this);
+    }
 
     public ExpressionContext Context { get; } = host.CreateExpressionContext(ExpressionUse.Query);
 
@@ -73,9 +253,37 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase
             return known;
         }
         CatalogEntry? entry = LocalTable(name);
-        TableDefinition? table = entry is null ? null : host.Definition(entry, out _);
-        _tables[name] = table;
-        return table;
+        if (entry is not null)
+        {
+            TableDefinition? table = host.Definition(entry, out _);
+            _tables[name] = table;
+            return table;
+        }
+        if (LinkedAccessTable(name) is { } linkedEntry
+            && !string.IsNullOrWhiteSpace(linkedEntry.Database)
+            && !string.IsNullOrWhiteSpace(linkedEntry.ForeignName))
+        {
+            string fullPath = Path.GetFullPath(linkedEntry.Database);
+            if (!_linkedTargets.TryGetValue(fullPath, out LinkedTargetSession? target))
+            {
+                target = LinkedTargetSession.Open(fullPath, out _, out _);
+                if (target is null)
+                {
+                    _tables[name] = null;
+                    return null;
+                }
+                _linkedTargets[fullPath] = target;
+            }
+            if (target.TryResolveTable(linkedEntry.ForeignName, out _, out TableDefinition? targetDef, out _, out _)
+                && targetDef is not null)
+            {
+                _tables[name] = targetDef;
+                _linkedTableTargets[targetDef] = target;
+                return targetDef;
+            }
+        }
+        _tables[name] = null;
+        return null;
     }
 
     /// <summary>A saved query of that name; when MSysQueries cannot be read, any name is taken as one, so the source is named rather than answered 3078.</summary>
@@ -106,9 +314,14 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase
     /// </summary>
     public PageSource Source => new(host.Cache, host.Transactions.OverlayOf(host.Cache));
 
+    public bool IsLinkedTargetTable(TableDefinition table) => _linkedTableTargets.ContainsKey(table);
+
     public RowReader? OpenRows(TableDefinition table, out string? failure)
     {
-        RowReader? reader = RowReader.Open(Source, host.Format, table, host.PageCount, out TraversalFailure? f);
+        PageSource src = _linkedTableTargets.TryGetValue(table, out LinkedTargetSession? linked) ? linked.Source : Source;
+        FormatDescriptor fmt = linked?.Format ?? host.Format;
+        ulong pages = linked?.PageCount ?? host.PageCount;
+        RowReader? reader = RowReader.Open(src, fmt, table, pages, out TraversalFailure? f);
         failure = f?.Predicate;
         return reader;
     }
@@ -117,7 +330,9 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase
     public IndexNavigator? OpenIndex(TableDefinition table, PhysicalIndex index, out string? failure)
     {
         failure = null;
-        return new IndexNavigator(Source, host.Format, index, table.FirstPage);
+        PageSource src = _linkedTableTargets.TryGetValue(table, out LinkedTargetSession? linked) ? linked.Source : Source;
+        FormatDescriptor fmt = linked?.Format ?? host.Format;
+        return new IndexNavigator(src, fmt, index, table.FirstPage);
     }
 
     public bool ReadOnly => host.ReadOnly;
@@ -137,7 +352,10 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase
 
     public TableCursor? OpenCursor(TableDefinition table, out string? failure)
     {
-        TableCursor? cursor = TableCursor.Open(Source, host.Format, table, host.PageCount, table.FirstPage, out TraversalFailure? f);
+        PageSource src = _linkedTableTargets.TryGetValue(table, out LinkedTargetSession? linked) ? linked.Source : Source;
+        FormatDescriptor fmt = linked?.Format ?? host.Format;
+        ulong pages = linked?.PageCount ?? host.PageCount;
+        TableCursor? cursor = TableCursor.Open(src, fmt, table, pages, table.FirstPage, out TraversalFailure? f);
         failure = f?.Predicate;
         return cursor;
     }
@@ -192,10 +410,33 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase
 
     public bool IsTableInUse(string tableName) => host.IsTableInUse(tableName);
 
+    public IReadOnlyList<ComplexColumnInfo>? ComplexColumns(string tableName, TableDefinition table, out string? failure) =>
+        ComplexColumnsCatalog.ReadForTable(
+            host.Cache,
+            host.Format,
+            host.Catalog,
+            host.PageCount,
+            (int)table.FirstPage,
+            out failure,
+            host.Transactions.OverlayOf(host.Cache));
+
+    public TableDefinition? OpenComplexFlatTable(int flatTableId, out string? failure) =>
+        ComplexColumnsCatalog.OpenFlatTable(
+            host.Cache,
+            host.Format,
+            flatTableId,
+            out failure,
+            host.Transactions.OverlayOf(host.Cache));
+
     private IReadOnlyList<Relationship> Relationships => host.Relationships(out _) ?? [];
 
     private CatalogEntry? LocalTable(string name) =>
         host.Catalog.LocalTables(host.Format).FirstOrDefault(e => string.Equals(e.Name, name, StringComparison.OrdinalIgnoreCase));
+
+    private CatalogEntry? LinkedAccessTable(string name) =>
+        host.Catalog.TablesContainer is int container
+            ? host.Catalog.Entries.FirstOrDefault(e => e.ParentId == container && e.Type == 6 && NamesEqual(e.Name, name))
+            : null;
 
     private static bool NamesEqual(string a, string b) =>
         string.Equals(a.Normalize(NormalizationForm.FormC), b.Normalize(NormalizationForm.FormC), StringComparison.OrdinalIgnoreCase);

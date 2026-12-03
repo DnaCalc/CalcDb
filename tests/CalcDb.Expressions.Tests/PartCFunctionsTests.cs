@@ -231,15 +231,22 @@ public sealed class PartCFunctionsTests
         AssertBindAce(text, 3072, FreshFindContext());
     }
 
-    [Theory]
-    [InlineData("ColumnHistory('T', 'M', 'ID=1')")]
-    [InlineData("Now()")]
-    public void ColumnHistory_and_clock_Now_stay_refused_as_NotModelled_Function(string text)
+    [Fact]
+    public void ColumnHistory_fails_3085_in_query_and_stays_NotModelled_in_Find_while_clock_Now_stays_NotModelled()
     {
-        using ExpressionSyntax syntax = ExpressionSyntax.Parse(text);
-        Assert.Null(syntax.Failure);
-        using BoundExpression? expr = BoundExpression.Bind(syntax, Schema, FreshQueryContext(), out ExpressionFailure? f);
-        Assert.Null(expr);
+        // evidence/r-q63-ready-gate/complex-fields-and-column-history-accdb call 125: ColumnHistory in SQL query fails 3085.
+        AssertBindAce("ColumnHistory('T', 'M', 'ID=1')", 3085, FreshQueryContext());
+
+        using ExpressionSyntax chSyntax = ExpressionSyntax.Parse("ColumnHistory('T', 'M', 'ID=1')");
+        Assert.Null(chSyntax.Failure);
+        using BoundExpression? chFind = BoundExpression.Bind(chSyntax, Schema, FreshFindContext(), out ExpressionFailure? chFindFail);
+        Assert.Null(chFind);
+        Assert.Equal("NotModelled.Function", chFindFail?.NotModelled);
+
+        using ExpressionSyntax nowSyntax = ExpressionSyntax.Parse("Now()");
+        Assert.Null(nowSyntax.Failure);
+        using BoundExpression? nowExpr = BoundExpression.Bind(nowSyntax, Schema, FreshQueryContext(), out ExpressionFailure? f);
+        Assert.Null(nowExpr);
         Assert.Equal("NotModelled.Function", f?.NotModelled);
     }
 

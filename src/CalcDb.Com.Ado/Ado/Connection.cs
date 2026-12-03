@@ -2270,6 +2270,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
         {
             return NotImplemented("Connection.CommitTrans with Attributes=393216 at nested depth > 1 (not recorded)");
         }
+        bool hadSchemaChanges = tx.Depth == 1 && tx.HasSchemaChanges(_session.Core.Cache);
         if (tx.Depth == 1)
         {
             _session.Core.RefreshBeforeWrite(allPages: false);
@@ -2288,6 +2289,14 @@ internal sealed unsafe class ConnectionObject : AdoObject
         if (res.Open != MutationOpen.None)
         {
             return CallResult.Fail(AdoEditErrors.MapOpen(res.Open, res.Detail));
+        }
+        if (hadSchemaChanges && tx.Depth == 0)
+        {
+            _session.SqlSchemaPublished(_session.Core.Cache.KnownExtentPages);
+        }
+        else
+        {
+            _session.InvalidateSql();
         }
         _session.NotifyTransactionCommitted(tx.Depth);
         if (_attributes == (131072 | 262144) && tx.BeginTrans() is { } retainErr)
@@ -2345,6 +2354,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 "NotModelled.AdoGetChunkNavigation",
                 "Connection.RollbackTrans while an open Recordset has active Field.GetChunk state is not recorded"));
         }
+        bool hadSchemaChanges = tx.Depth == 1 && tx.HasSchemaChanges(_session.Core.Cache);
         ResolutionOutcome res = tx.Rollback();
         if (res.Error is { } mutErr)
         {
@@ -2359,6 +2369,10 @@ internal sealed unsafe class ConnectionObject : AdoObject
         if (res.Open != MutationOpen.None)
         {
             return CallResult.Fail(AdoEditErrors.MapOpen(res.Open, res.Detail));
+        }
+        if (hadSchemaChanges)
+        {
+            _session.InvalidateSql();
         }
         _session.NotifyTransactionRolledBack(tx.Depth);
         if (_attributes == (131072 | 262144) && tx.BeginTrans() is { } retainErr)

@@ -2057,7 +2057,7 @@ public sealed partial class SchemaWriter
         {
             IReadOnlyList<uint> txnReserved = workspace.SessionReservedPages(_cache);
             bool allowReservedInTxn = !exclusiveSession
-                && request.Route is SchemaRoute.Sql or SchemaRoute.Dao
+                && request.Route is SchemaRoute.Sql or SchemaRoute.Dao or SchemaRoute.Ado
                 && !request.IsMakeTable
                 && preparedFk is null
                 && request.CheckConstraint is null
@@ -2077,10 +2077,6 @@ public sealed partial class SchemaWriter
         if (hasExtendedType && workspace.Depth > 0)
         {
             return new SchemaOutcome(new SchemaRefusal(null, "CREATE TABLE with BIGINT/DATETIME2 inside BeginTrans is not recorded (evidence/r-q44-ddl-alter-types/ext-* run outside BeginTrans)"), default, _pageCount);
-        }
-        if (request.Route == SchemaRoute.Ado && workspace.Depth > 0)
-        {
-            return new SchemaOutcome(new SchemaRefusal(null, "ADO CREATE TABLE inside BeginTrans is not recorded (4nfc records DAO SQL and DAO TableDefs.Append)"), default, _pageCount);
         }
         if (request.IsMakeTable && workspace.Depth > 0)
         {
@@ -8465,10 +8461,13 @@ public sealed partial class SchemaWriter
                     _pageCount);
             }
         }
-        else if (column.CalculatedResultType is not null || column.IsAutoNumber || column.TypeCode is not (NativeTypes.Long or NativeTypes.Text or NativeTypes.Integer or NativeTypes.Double))
+        else if (column.CalculatedResultType is not null
+            || column.IsAutoNumber
+            || (column.TypeCode is not (NativeTypes.Long or NativeTypes.Text or NativeTypes.Integer or NativeTypes.Double)
+                && !(propertyLabel == nameof(FieldMetadataProperty.DefaultValue) && column.TypeCode == NativeTypes.DateTime)))
         {
             return new SchemaOutcome(
-                new SchemaRefusal(null, $"setting Field.{propertyLabel} on column '{column.Name}' (native type 0x{column.TypeCode:X2}{(column.IsAutoNumber ? ", AutoNumber" : "")}{(column.CalculatedResultType is not null ? ", calculated" : "")}) is not recorded: evidence/r-q37-valrule-put & r-q62-ready-gate/dao-rich-tables-and-mdb-props-gaps record non-AutoNumber Long, Integer, Double, and Text columns"),
+                new SchemaRefusal(null, $"setting Field.{propertyLabel} on column '{column.Name}' (native type 0x{column.TypeCode:X2}{(column.IsAutoNumber ? ", AutoNumber" : "")}{(column.CalculatedResultType is not null ? ", calculated" : "")}) is not recorded: evidence/r-q37-valrule-put, r-q62-ready-gate/dao-rich-tables-and-mdb-props-gaps, & r-q63-ready-gate/edit-publication-remaining-accdb-mdb record non-AutoNumber Long, Integer, Double, Text, and DateTime (DefaultValue) columns"),
                 default,
                 _pageCount);
         }

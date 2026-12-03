@@ -4748,6 +4748,7 @@ internal sealed unsafe class SelectFieldObject : DaoObject
         .Get("ValidateOnSet", (self, args) => Live(self, f => Bool(false)))
         .Get("Precision", (self, args) => Live(self, f => f.DirectPrecision()))
         .Get("Scale", (self, args) => Live(self, f => f.DirectScale()))
+        .Get("IsComplex", (self, args) => Live(self, f => Bool(f.Column.SourceColumn?.Column.TypeCode == NativeTypes.Complex)))
         // r-def-cursor-dao/field-value-trio-during-edit, field-value-trio-other-writer:
         // OriginalValue and VisibleValue fail 3251 from DAO.Field without an IErrorInfo in every state (before/during Edit, AddNew, after Update/CancelUpdate/3197/Requery).
         .Get("OriginalValue", (self, args) => Live(self, f => f.Fail(3251, DaoErrors.NotSupportedForType)))
@@ -5779,6 +5780,40 @@ internal sealed unsafe class SelectFieldObject : DaoObject
             // r-cursor-1b/requery-family calls 33, 37: after parent.Requery(), reading Field.Value on a derived recordset
             // fails 3021 ("No current record.") from DAO.Field with IErrorInfo.
             return CallResult.Fail(Failure.Dao(3021, "DAO.Field", DaoErrors.NoCurrentRecord) with { PublishesErrorInfo = true });
+        }
+        if (recordset.Cursor.Columns[ordinal] is { Origin: ColumnOrigin.BaseColumn, SourceColumn: { } complexSc }
+            && complexSc.Column.TypeCode == NativeTypes.Complex)
+        {
+            int? fkId;
+            if (recordset.FrameForSourceIfEditing(complexSc.SourceIndex) is { Mode: not EditMode.None } complexEditFrame)
+            {
+                fkId = complexEditFrame.EnsureComplexColumnId(complexSc.Column);
+            }
+            else
+            {
+                if (recordset.IsOnDeletedRow || recordset.IsAtBof || recordset.IsAtEof)
+                {
+                    return fromCollect
+                        ? CallResult.Fail(Failure.Dao(3021, "DAO.Recordset", DaoErrors.NoCurrentRecord))
+                        : CallResult.Fail(Failure.Dao(3021, "DAO.Field", DaoErrors.NoCurrentRecord) with { PublishesErrorInfo = true });
+                }
+                if (!recordset.Cursor.Read(ordinal, out NativeVariant fkVar, out SqlFailure? readFail))
+                {
+                    return CallResult.Fail(Failure.NotImplemented($"Complex field FK read failed: {readFail?.Message}"));
+                }
+                fkId = fkVar.Vt == (ushort)VarType.I4 ? (int)fkVar.Int64 : null;
+            }
+            return ComplexChildRecordsetObject.Open(
+                recordset.Database,
+                (int)complexSc.Table.FirstPage,
+                complexSc.Column,
+                fkId,
+                () => recordset.Closed,
+                () => !recordset.Closed
+                    && recordset.FrameForSourceIfEditing(complexSc.SourceIndex) is { Mode: not EditMode.None }
+                    && !(recordset.RecordsetType == 2 && recordset.IsKnownNonUpdatable)
+                    && recordset.RecordsetType != 4,
+                out _);
         }
         if (recordset.Cursor.Columns[ordinal] is { Origin: ColumnOrigin.BaseColumn, SourceColumn: { } sc }
             && recordset.FrameForSourceIfEditing(sc.SourceIndex) is { } frame)

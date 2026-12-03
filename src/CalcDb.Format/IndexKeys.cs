@@ -110,7 +110,8 @@ public static class IndexKeys
 {
     /// <summary>Whether this codec encodes scalar fields of the native type (Text and Memo need a sort descriptor).</summary>
     public static bool Encodes(byte type) => type is NativeTypes.Boolean or NativeTypes.Byte or NativeTypes.Integer or NativeTypes.Long
-        or NativeTypes.Currency or NativeTypes.Single or NativeTypes.Double or NativeTypes.DateTime or NativeTypes.BigInt;
+        or NativeTypes.Currency or NativeTypes.Single or NativeTypes.Double or NativeTypes.DateTime or NativeTypes.BigInt
+        or NativeTypes.Complex;
 
     /// <summary>Whether the type's key is the chunked byte framing (II-05 §4.4): Binary, GUID, Extended Date/Time.</summary>
     public static bool IsChunked(byte type) => type is NativeTypes.Binary or NativeTypes.Guid or NativeTypes.ExtendedDateTime;
@@ -235,7 +236,7 @@ public static class IndexKeys
                 BinaryPrimitives.WriteUInt16BigEndian(payload, (ushort)((ushort)(short)value.Integer ^ 0x8000));
                 width = 2;
                 break;
-            case NativeTypes.Long when value.Kind == KeyValueKind.Integer && value.Integer is >= int.MinValue and <= int.MaxValue:
+            case NativeTypes.Long or NativeTypes.Complex when value.Kind == KeyValueKind.Integer && value.Integer is >= int.MinValue and <= int.MaxValue:
                 BinaryPrimitives.WriteUInt32BigEndian(payload, (uint)(int)value.Integer ^ 0x8000_0000u);
                 width = 4;
                 break;

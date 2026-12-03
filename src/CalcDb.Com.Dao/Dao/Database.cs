@@ -33,7 +33,14 @@ internal sealed unsafe class DatabaseObject : DaoObject
         .Method("OpenRecordset", (self, args) => ((DatabaseObject)self).OpenRecordset(args))
         .Method("Execute", (self, args) => { nint query = args[0], options = args.Length > 1 ? args[1] : 0; return Live(self, d => d.Execute(query, options)); })
         .Get("TableDefs", (self, args) => Live(self, d => Object(d.TableDefsCollection())))
-        .Method("CreateTableDef", (self, args) => { nint name = args.Length > 0 ? args[0] : 0; return Live(self, d => d.CreateTableDef(name)); })
+        .Method("CreateTableDef", (self, args) =>
+        {
+            nint name = args.Length > 0 ? args[0] : 0;
+            nint attributes = args.Length > 1 ? args[1] : 0;
+            nint sourceTableName = args.Length > 2 ? args[2] : 0;
+            nint connect = args.Length > 3 ? args[3] : 0;
+            return Live(self, d => d.CreateTableDef(name, attributes, sourceTableName, connect));
+        })
         .Get("QueryDefs", (self, args) => Live(self, d => d.QueryDefsCollection()))
         .Method("CreateQueryDef", (self, args) => { nint name = args.Length > 0 ? args[0] : 0, sql = args.Length > 1 ? args[1] : 0; return Live(self, d => d.CreateQueryDef(name, sql)); })
         .Get("Containers", (self, args) => Live(self, d => Object(d.ContainersCollection())))
@@ -161,7 +168,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         List<PageEdit> edits = [];
         foreach (PageEdit edit in _workspace.Transactions.PeekDeferredCloseEdits(Cache))
         {
-            if (edit.Delta is not NoOpPageDelta)
+            if (edit.Delta is not NoOpPageDelta and not TableDefCounterSnapshotDelta)
             {
                 edits.Add(edit);
             }
@@ -865,6 +872,15 @@ internal sealed unsafe class DatabaseObject : DaoObject
         _overlayRelationshipContext ??= new CatalogRelationshipContext(Cache, Format, relationships, extent, ResolveOverlayEditContextByName);
         IRelationshipProbe? relProbe = _overlayRelationshipContext.ForTable(entry.Name, table);
         var context = new TableEditContext(semantics, new StoredUniqueProbe(Cache, Format, table, extent), SessionLocale.Lcid, relProbe is not null, new TableFootprints(Cache, Format, table, extent), relProbe);
+        if (semantics.HasAppendOnlyColumns)
+        {
+            IMutationRuleBinder binder = _overlayRuleBinder;
+            int tableId = entry.Id;
+            CatalogSnapshot snap = Catalog;
+            ulong ext = extent;
+            context.AfterRowMutation = (ws, kind, newVals, oldVals) =>
+                ComplexVersionHistory.RecordIfNeeded(Cache, Format, snap, ext, SessionLocale.Lcid, semantics, tableId, binder, ws, kind, newVals, oldVals);
+        }
         OnEditContextCreated(context, entry, table);
         _overlayEditContexts.Add(entry.Id, context);
         return context;
@@ -1729,11 +1745,18 @@ internal sealed unsafe class DatabaseObject : DaoObject
         if (entry is null)
         {
             if (Catalog.TablesContainer is int container
-                && Catalog.Entries.Any(e => e.ParentId == container && e.Type is 4 or 6 && (e.Flags & HiddenFromTableDefs) == 0 && NamesEqual(e.Name, name)))
+                && Catalog.Entries.FirstOrDefault(e => e.ParentId == container && e.Type is 4 or 6 && (e.Flags & HiddenFromTableDefs) == 0 && NamesEqual(e.Name, name)) is { } linkedEntry)
             {
-                return CallResult.Fail(Failure.NotModelled("NotModelled.LinkedTableDefDelete", $"DAO.TableDefs.Delete('{name}') on a linked table is not modelled (Track B)"));
+                if (linkedEntry.Type != 6)
+                {
+                    return CallResult.Fail(Failure.NotModelled("NotModelled.LinkedTableDefDelete", $"DAO.TableDefs.Delete('{name}') on an ODBC linked table (type {linkedEntry.Type}) is not modelled"));
+                }
+                entry = linkedEntry;
             }
-            return CallResult.Fail(Failure.NotModelled("NotModelled.TableDefsDeleteLocallyDropped", $"DAO.TableDefs.Delete('{name}') after the table was already dropped via SQL before Refresh (not recorded)"));
+            else
+            {
+                return CallResult.Fail(Failure.NotModelled("NotModelled.TableDefsDeleteLocallyDropped", $"DAO.TableDefs.Delete('{name}') after the table was already dropped via SQL before Refresh (not recorded)"));
+            }
         }
         if ((entry.Flags & TableDefObject.SystemObjectFlag) != 0)
         {
@@ -1827,12 +1850,17 @@ internal sealed unsafe class DatabaseObject : DaoObject
     }
 
     /// <summary>
-    /// CreateTableDef(Name, ...): a draft TableDef (r-dao-1-err-1/draft-tabledef-field: a missing, empty or Empty name
-    /// reads ""; Null is 3421). Attributes, SourceTableName and Connect (linked tables, W-L2) are not taken yet.
+    /// CreateTableDef(Name, Attributes, SourceTableName, Connect): a draft TableDef (r-dao-1-err-1/draft-tabledef-field:
+    /// omitted/empty name reads ""; Null is 3421; &gt;64 chars is 3001; explicit dbAttachedTable at CreateTableDef is 3001
+    /// in f814d88706.a1 call 36).
     /// </summary>
-    private CallResult CreateTableDef(nint name)
+    private CallResult CreateTableDef(nint name, nint attributes, nint sourceTableName, nint connect)
     {
-        string? text = name == 0 ? "" : Args.TypeOf(name) == CalcDb.Foundation.VarType.Null ? null : Args.Text(name);
+        string? text = name == 0 || TypedCall.IsMissing(Args.Cell(name))
+            ? ""
+            : Args.TypeOf(name) == CalcDb.Foundation.VarType.Null
+                ? null
+                : Args.Text(name);
         if (text is null)
         {
             return Fail(3421, DaoErrors.ConversionError);
@@ -1842,10 +1870,251 @@ internal sealed unsafe class DatabaseObject : DaoObject
             // r-dao-1-err-1/err-invalid-names call 54: 65-char name fails 3001 at CreateTableDef (shorter invalid names fail 3125 at Append).
             return Fail(3001, DaoErrors.InvalidArgument);
         }
-        var draft = new NewTableDefObject(this, text);
+        int attr = 0;
+        if (attributes != 0 && !TypedCall.IsMissing(Args.Cell(attributes)))
+        {
+            if (Args.Int32(attributes, null) is not int parsedAttr)
+            {
+                return CallResult.Fail(Failure.NotImplemented("CreateTableDef with non-numeric Attributes"));
+            }
+            if (parsedAttr != 0)
+            {
+                // f814d88706.a1 call 36: passing dbAttachedTable (1073741824) explicitly to CreateTableDef fails 3001 without IErrorInfo.
+                return Fail(3001, DaoErrors.InvalidArgument);
+            }
+            attr = parsedAttr;
+        }
+        string srcName = "";
+        if (sourceTableName != 0 && !TypedCall.IsMissing(Args.Cell(sourceTableName)))
+        {
+            if (Args.TypeOf(sourceTableName) == CalcDb.Foundation.VarType.Null)
+            {
+                return Fail(3421, DaoErrors.ConversionError);
+            }
+            srcName = Args.Text(sourceTableName) ?? "";
+        }
+        string conn = "";
+        if (connect != 0 && !TypedCall.IsMissing(Args.Cell(connect)))
+        {
+            if (Args.TypeOf(connect) == CalcDb.Foundation.VarType.Null)
+            {
+                return Fail(3421, DaoErrors.ConversionError);
+            }
+            conn = Args.Text(connect) ?? "";
+        }
+        var draft = new NewTableDefObject(this, text, attr, srcName, conn);
         CallResult result = Object(draft);
         draft.Release();
         return result;
+    }
+
+    internal (TableDefinition? Definition, PropertyBlob? Blob, string? Failure) InspectLinkedTable(string databasePath, string sourceTableName)
+    {
+        string fullPath = Path.GetFullPath(databasePath);
+        using LinkedTargetSession? target = LinkedTargetSession.Open(fullPath, out _, out string? openFail);
+        if (target is null)
+        {
+            return (null, null, openFail ?? $"Could not open linked database '{fullPath}'");
+        }
+        if (!target.TryResolveTable(sourceTableName, out _, out TableDefinition? def, out PropertyBlob? blob, out string? resFail))
+        {
+            return (null, null, resFail);
+        }
+        return (def, blob, null);
+    }
+
+    internal CallResult RefreshLinkedTable(TableDefObject tableDef, string connectText)
+    {
+        if (ReadOnly)
+        {
+            return CallResult.Fail(Failure.NotImplemented("TableDef.RefreshLink on a read-only Database (ACE's refusal is not recorded)"));
+        }
+        if (InheritedWritable)
+        {
+            return InheritedWriteRefusal("TableDef.RefreshLink");
+        }
+        if (tableDef.DroppedByPeer)
+        {
+            return CallResult.Fail(Failure.Dao(3078, "DAO.TableDef", SqlMessages.NoInputTable(tableDef.Name)));
+        }
+        if (!TryParseLinkedConnectDatabase(connectText, out string rawPath))
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.LinkedTableDefConnect", $"TableDef.RefreshLink Connect '{connectText}' without ';DATABASE=' prefix is not recorded"));
+        }
+        string fullPath = Path.GetFullPath(rawPath);
+        string sourceTable = tableDef.Entry.ForeignName ?? "";
+        using LinkedTargetSession? target = LinkedTargetSession.Open(fullPath, out LinkedTargetError err, out string? openFail);
+        if (target is null)
+        {
+            return err == LinkedTargetError.FileNotFound
+                ? CallResult.Fail(Failure.Dao(3024, "DAO.TableDef", DaoErrors.FileNotFound(fullPath)))
+                : CallResult.Fail(Failure.NotImplemented("RefreshLink target: " + openFail));
+        }
+        if (!target.TryResolveTable(sourceTable, out CatalogEntry? targetEntry, out TableDefinition? targetDef, out PropertyBlob? targetBlob, out _))
+        {
+            return CallResult.Fail(Failure.Dao(3011, "DAO.TableDef", DaoErrors.ObjectNotFound(sourceTable)));
+        }
+        TransactionCoordinator workspace = _workspace.Transactions;
+        if (workspace.Depth > 0)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.LinkedTableDefRefreshInTxn", "TableDef.RefreshLink inside BeginTrans is not recorded"));
+        }
+        if (FlushPendingDeferredTableDefForExecute() is { } flushErr)
+        {
+            return flushErr;
+        }
+        if (OpenSchemaWriter(out string? writerFailure) is not { } writer)
+        {
+            return CallResult.Fail(Failure.NotImplemented("RefreshLink: " + writerFailure));
+        }
+        ulong nowBits = SchemaWriter.DateBits(DateTime.Now);
+        SchemaOutcome outcome = writer.RefreshLink(
+            workspace,
+            new RefreshLinkedTableRequest(tableDef.Name, fullPath, Connect: null, Route: SchemaRoute.Dao),
+            nowBits,
+            nowBits);
+        if (outcome.Refused is { } refused)
+        {
+            if (outcome.PublishedAny && SchemaPublished(outcome.ExtentPages) is { } staleRefused)
+            {
+                return CallResult.Fail(Failure.NotImplemented(staleRefused));
+            }
+            return refused.Error switch
+            {
+                3219 => CallResult.Fail(Failure.Dao(3219, "DAO.TableDef", DaoErrors.InvalidOperation)),
+                3265 => CallResult.Fail(Failure.Dao(3265, "DAO.TableDef", DaoErrors.ItemNotFound)),
+                _ => CallResult.Fail(Failure.NotImplemented("RefreshLink: " + refused.NotWritten)),
+            };
+        }
+        AcceptOutcome accepted = outcome.Accepted;
+        if (outcome.PublishedAny)
+        {
+            _session.LastDeferredFieldAppendPage = null;
+            if (SchemaPublished(outcome.ExtentPages) is { } stale)
+            {
+                return CallResult.Fail(Failure.NotImplemented(stale));
+            }
+            _tableDefs?.Relist();
+        }
+        if (accepted.Error is not null || accepted.Open != MutationOpen.None)
+        {
+            return accepted.Error is { } error ? EditPublication.Published(error)
+                : EditPublication.Open(accepted.Open, accepted.Detail);
+        }
+        if (Catalog.TablesContainer is int container
+            && Catalog.Entries.FirstOrDefault(e => e.ParentId == container && e.Type == 6 && NamesEqual(e.Name, tableDef.Name)) is { } refreshedEntry)
+        {
+            tableDef.OnLinkedRefreshed(refreshedEntry, connectText, targetDef, targetBlob);
+        }
+        return CallResult.Nothing;
+    }
+
+    private static bool TryParseLinkedConnectDatabase(string connect, out string databasePath)
+    {
+        const string prefix = ";DATABASE=";
+        if (connect.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) && connect.Length > prefix.Length)
+        {
+            databasePath = connect[prefix.Length..].Trim();
+            return databasePath.Length > 0;
+        }
+        databasePath = "";
+        return false;
+    }
+
+    private CallResult AppendLinkedTableDef(DefinitionCollection tableDefs, NewTableDefObject draft)
+    {
+        if (!SchemaWriter.IsValidName(draft.Name))
+        {
+            return tableDefs.Fail(3125, DaoErrors.InvalidName(draft.Name));
+        }
+        if (!TryParseLinkedConnectDatabase(draft.Connect, out string rawPath))
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.LinkedTableDefConnect", $"TableDefs.Append of linked table '{draft.Name}' Connect '{draft.Connect}' without ';DATABASE=' prefix is not recorded"));
+        }
+        if (string.IsNullOrWhiteSpace(draft.SourceTableName))
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.LinkedTableDefAppend", "TableDefs.Append with Connect requires non-empty SourceTableName"));
+        }
+        if (ReadOnly)
+        {
+            return CallResult.Fail(Failure.NotImplemented("TableDefs.Append on a read-only Database (ACE's refusal is not recorded)"));
+        }
+        if (InheritedWritable)
+        {
+            return InheritedWriteRefusal("TableDefs.Append");
+        }
+        TransactionCoordinator workspace = _workspace.Transactions;
+        if (workspace.Depth > 0)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.LinkedTableDefAppendInTxn", "TableDefs.Append of a linked table inside BeginTrans is not recorded"));
+        }
+        string fullPath = Path.GetFullPath(rawPath);
+        using LinkedTargetSession? target = LinkedTargetSession.Open(fullPath, out LinkedTargetError err, out string? openFail);
+        if (target is null)
+        {
+            // f814d88706.a1 call 47: missing target file fails 3024 from DAO.TableDef without IErrorInfo.
+            return err == LinkedTargetError.FileNotFound
+                ? CallResult.Fail(Failure.Dao(3024, "DAO.TableDef", DaoErrors.FileNotFound(fullPath)))
+                : CallResult.Fail(Failure.NotImplemented("TableDefs.Append linked target: " + openFail));
+        }
+        if (!target.TryResolveTable(draft.SourceTableName, out CatalogEntry? targetEntry, out _, out _, out _) || targetEntry is null)
+        {
+            // f814d88706.a1 call 44: missing source table fails 3011 from DAO.TableDefs without IErrorInfo.
+            return tableDefs.Fail(3011, DaoErrors.ObjectNotFound(draft.SourceTableName));
+        }
+        if (FlushPendingDeferredTableDefForExecute() is { } flushErr)
+        {
+            return flushErr;
+        }
+        if (OpenSchemaWriter(out string? writerFailure) is not { } writer)
+        {
+            return CallResult.Fail(Failure.NotImplemented("TableDefs.Append: " + writerFailure));
+        }
+        ulong appendBits = SchemaWriter.DateBits(DateTime.Now);
+        SchemaOutcome outcome = writer.CreateLinkedTable(
+            workspace,
+            new CreateLinkedTableRequest(draft.Name, targetEntry.Name, fullPath, Connect: null, Route: SchemaRoute.Dao),
+            appendBits,
+            appendBits);
+        if (outcome.Refused is { } refused)
+        {
+            if (outcome.PublishedAny && SchemaPublished(outcome.ExtentPages) is { } staleRefused)
+            {
+                return CallResult.Fail(Failure.NotImplemented(staleRefused));
+            }
+            return refused.Error switch
+            {
+                3010 => tableDefs.Fail(3010, DaoErrors.TableExists(draft.Name)),
+                3125 => tableDefs.Fail(3125, DaoErrors.InvalidName(draft.Name)),
+                _ => CallResult.Fail(Failure.NotImplemented("TableDefs.Append linked: " + refused.NotWritten)),
+            };
+        }
+        AcceptOutcome accepted = outcome.Accepted;
+        if (outcome.PublishedAny)
+        {
+            _session.LastDeferredFieldAppendPage = null;
+            if (SchemaPublished(outcome.ExtentPages) is { } stale)
+            {
+                return CallResult.Fail(Failure.NotImplemented(stale));
+            }
+            tableDefs.Relist(appendNew: true);
+        }
+        if (accepted.Error is not null || accepted.Open != MutationOpen.None)
+        {
+            return accepted.Error is { } error ? EditPublication.Published(error)
+                : EditPublication.Open(accepted.Open, accepted.Detail);
+        }
+        if (Catalog.TablesContainer is int container
+            && Catalog.Entries.FirstOrDefault(e => e.ParentId == container && e.Type == 6 && NamesEqual(e.Name, draft.Name)) is { } addedEntry)
+        {
+            var attachedTable = new TableDefObject(tableDefs, addedEntry);
+            attachedTable.SetSessionConnect(draft.Connect);
+            tableDefs.RegisterHeld(addedEntry.Name, attachedTable);
+            draft.Attach(attachedTable);
+            attachedTable.Release();
+        }
+        draft.MarkAppended(appendBits);
+        return CallResult.Nothing;
     }
 
     /// <summary>
@@ -1863,7 +2132,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         }
         if (draft.Connect.Length > 0 || draft.SourceTableName.Length > 0)
         {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.LinkedTableDefAppend", "TableDefs.Append of a linked TableDef (Connect/SourceTableName) requires SchemaWriter support (Track B)"));
+            return AppendLinkedTableDef(tableDefs, draft);
         }
         bool validName = SchemaWriter.IsValidName(draft.Name);
         if (draft.Fields.Members.Count == 0)
@@ -2058,10 +2327,14 @@ internal sealed unsafe class DatabaseObject : DaoObject
             fields.Relist();
             if (tableDef.Definition is { } updatedDef && updatedDef.Columns.Count > 0)
             {
-                int ordinal = updatedDef.Columns.Count - 1;
-                ColumnDescriptor addedCol = updatedDef.Columns[ordinal];
-                field.Attach(tableDef, fields, addedCol, ordinal);
-                fields.RegisterHeld(addedCol.Name, field);
+                ColumnDescriptor[] visibleCols = [.. updatedDef.Columns.Where(TableDefObject.IsVisibleTableDefColumn)];
+                int ordinal = Array.FindIndex(visibleCols, c => string.Equals(c.Name, newField.Name, StringComparison.OrdinalIgnoreCase));
+                if (ordinal >= 0)
+                {
+                    ColumnDescriptor addedCol = visibleCols[ordinal];
+                    field.Attach(tableDef, fields, addedCol, ordinal);
+                    fields.RegisterHeld(addedCol.Name, field);
+                }
             }
         }
         return accepted.Error is { } error ? EditPublication.Published(error)
@@ -2199,6 +2472,11 @@ internal sealed unsafe class DatabaseObject : DaoObject
         if (index.IsAttached || index.AppendedTo is not null)
         {
             return indexes.Fail(3367, DaoErrors.AlreadyInCollection);
+        }
+        if (tableDef.IsLinked)
+        {
+            // f814d88706.a1 call 71: TableDef.Indexes.Append on a linked table fails 3057 from DAO.Indexes without IErrorInfo.
+            return indexes.Fail(3057, DaoErrors.NotSupportedOnLinkedTables);
         }
         if (tableDef.LocallyDropped)
         {
@@ -4450,6 +4728,42 @@ internal sealed unsafe class DatabaseObject : DaoObject
             return EditPublication.Open(open, "Database.Close could not write its closing commit: " + detail);
         }
         return CallResult.Nothing;
+    }
+
+    internal IReadOnlyList<ComplexColumnInfo>? ResolveComplexColumns(int tableId, out string? failure) =>
+        ComplexColumnsCatalog.ReadForTable(
+            Cache,
+            Format,
+            Catalog,
+            PageCount,
+            tableId,
+            out failure,
+            _workspace.Transactions.OverlayOf(Cache));
+
+    internal ColumnDescriptor[]? ResolveComplexValueColumns(int tableId, string columnName, out string? failure)
+    {
+        IReadOnlyList<ComplexColumnInfo>? infos = ResolveComplexColumns(tableId, out failure);
+        if (infos is null)
+        {
+            return null;
+        }
+        ComplexColumnInfo? info = infos.FirstOrDefault(i => string.Equals(i.ColumnName, columnName, StringComparison.OrdinalIgnoreCase));
+        if (info is null)
+        {
+            failure = $"ComplexType metadata for '{columnName}' was not found in MSysComplexColumns";
+            return null;
+        }
+        TableDefinition? flat = ComplexColumnsCatalog.OpenFlatTable(
+            Cache,
+            Format,
+            info.FlatTableId,
+            out failure,
+            _workspace.Transactions.OverlayOf(Cache));
+        if (flat is null)
+        {
+            return null;
+        }
+        return [.. flat.Columns.Where(ComplexColumnsCatalog.IsValueColumn)];
     }
 }
 

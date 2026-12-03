@@ -230,6 +230,26 @@ public class ExpressionSchema
 /// </summary>
 public sealed unsafe partial class BoundExpression : IDisposable
 {
+    private static readonly AsyncLocal<Func<DateTime>?> s_localClock = new();
+
+    /// <summary>
+    /// Overrides the local wall clock used by <c>Date()</c>, <c>Now()</c>, and <c>Time()</c> on the current async
+    /// flow so evidence replay runs deterministically against historical capture dates without changing production
+    /// calls (<see cref="DateTime.Now"/>).
+    /// </summary>
+    public static IDisposable PushClock(Func<DateTime> localNow)
+    {
+        ArgumentNullException.ThrowIfNull(localNow);
+        Func<DateTime>? prior = s_localClock.Value;
+        s_localClock.Value = localNow;
+        return new ClockScope(prior);
+    }
+
+    private sealed class ClockScope(Func<DateTime>? prior) : IDisposable
+    {
+        public void Dispose() => s_localClock.Value = prior;
+    }
+
     private readonly Instruction[] _program;
     private readonly NativeVariant[] _constants;
     private readonly byte[][] _byteConstants;
@@ -302,6 +322,19 @@ public sealed unsafe partial class BoundExpression : IDisposable
 
     /// <summary>The slot when the whole expression is one slot value.</summary>
     public int? BareSlot => _program.Length == 1 && _program[0].Op == Op.LoadSlot ? _program[0].Operand : null;
+
+    /// <summary>Whether the expression reads any slot in <c>[minInclusive, maxExclusive)</c>.</summary>
+    public bool UsesSlotInRange(int minInclusive, int maxExclusive)
+    {
+        for (int i = 0; i < _program.Length; i++)
+        {
+            if (_program[i].Op == Op.LoadSlot && _program[i].Operand >= minInclusive && _program[i].Operand < maxExclusive)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
 
     /// <summary>The subquery id when the whole expression is one bare scalar/EXISTS subquery.</summary>
     public int? BareSubquery => _program.Length == 1 && _program[0].Op == Op.Subquery ? _program[0].Operand : null;
@@ -441,13 +474,13 @@ public sealed unsafe partial class BoundExpression : IDisposable
     /// type 15) column (evidence/r-q54-excl-ddl-ix-cmd/field-meta-and-lockwait-accdb, field-meta-and-lockwait-mdb
     /// calls 135-152) for SELECT projection. Any expression over such a column stays refused as NotModelled.FieldType.
     /// </summary>
-    public static BoundExpression? Bind(SyntaxNode root, ExpressionSchema schema, ExpressionContext context, bool allowBareBinary, out ExpressionFailure? failure, bool allowBareGuid = false)
+    public static BoundExpression? Bind(SyntaxNode root, ExpressionSchema schema, ExpressionContext context, bool allowBareBinary, out ExpressionFailure? failure, bool allowBareGuid = false, bool allowBareComplex = false)
     {
         var b = new Builder(schema, context.Use, context.DatabaseOrder, context.Ansi92Like);
         StaticType type;
         try
         {
-            type = b.Bind(root, 0, allowBareBinary, allowBareGuid).Type;
+            type = b.Bind(root, 0, allowBareBinary, allowBareGuid, allowBareComplex).Type;
         }
         catch (BindError e)
         {
@@ -1280,7 +1313,21 @@ public sealed unsafe partial class BoundExpression : IDisposable
                         "StrComp text compare with U+0000 in a non-empty comparison (r-def-expr-sql/str-stored-instr-strcomp)");
                     return false;
                 }
-                cmp = textOrder.Compare(s1, s2);
+                if (textOrder is DatabaseCollation dbOrder)
+                {
+                    if (!dbOrder.TryCompare(s1, s2, out cmp))
+                    {
+                        LastFailure = ExpressionFailure.Open(
+                            ExpressionPhase.Evaluate,
+                            "NotModelled.SortOrder",
+                            $"StrComp database compare outside recorded non-General repertoire ({dbOrder.Order})");
+                        return false;
+                    }
+                }
+                else
+                {
+                    cmp = textOrder.Compare(s1, s2);
+                }
             }
             else
             {
@@ -1345,7 +1392,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
     private bool EvalLikeCollationPrefix(in NativeVariant subject, int prefixIndex, out ScalarOutcome result)
     {
         result = default;
-        if (_active.DatabaseOrder is not DatabaseCollation collation)
+        if (_active.DatabaseOrder is not DatabaseCollation collation || collation.Sort is null)
         {
             LastFailure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.IndexedLike", "indexed Text LIKE prefix without a General-family DatabaseCollation");
             return false;
@@ -1646,7 +1693,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
         private static BindError Open(string name, string detail) => new(ExpressionFailure.Open(ExpressionPhase.Bind, name, detail));
 
         /// <summary>Bind <paramref name="node"/>, its value landing at stack position <paramref name="at"/>.</summary>
-        public Bound Bind(SyntaxNode node, int at, bool allowBinary = false, bool allowGuid = false)
+        public Bound Bind(SyntaxNode node, int at, bool allowBinary = false, bool allowGuid = false, bool allowComplex = false)
         {
             if (schema.Substitute(node) is { } slot)
             {
@@ -1662,7 +1709,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
             Bound result = node.Kind switch
             {
                 SyntaxKind.Literal => Literal(node),
-                SyntaxKind.Name => Field(node, allowBinary, allowGuid),
+                SyntaxKind.Name => Field(node, allowBinary, allowGuid, allowComplex),
                 SyntaxKind.Unary => Unary(node, at),
                 SyntaxKind.Binary => Binary(node, at),
                 SyntaxKind.Call => Call(node, at),
@@ -1704,7 +1751,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
         /// A field by name, as the schema resolves it (the table scope: case-insensitive, a qualified name such as F.N is not
         /// resolved: 3070 with the name as written). A name the scope takes as a parameter binds as a Null placeholder.
         /// </summary>
-        private Bound Field(SyntaxNode node, bool allowBinary, bool allowGuid)
+        private Bound Field(SyntaxNode node, bool allowBinary, bool allowGuid, bool allowComplex)
         {
             if (schema.Resolve(node.Text!, out ExpressionFailure? failure) is not { } binding)
             {
@@ -1739,6 +1786,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
                 NativeTypes.ExtendedDateTime when column.CalculatedResultType is null => VarType.Array | VarType.UI1,
                 NativeTypes.Binary or NativeTypes.Ole when allowBinary && column.CalculatedResultType is null => VarType.Array | VarType.UI1,
                 NativeTypes.Guid when allowGuid && column.CalculatedResultType is null => VarType.Bstr,
+                NativeTypes.Complex when allowComplex && column.CalculatedResultType is null => VarType.I4,
                 _ => throw Open("NotModelled.FieldType", $"field {column.Name} of native type {column.TypeCode} in an expression (W-04/private-codecs)"),
             };
             int index = Fields.IndexOf(binding);
@@ -1880,7 +1928,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
                 }
                 if (IsCollationPrefixPattern(literalText, ansi92Like, out string prefix))
                 {
-                    if (databaseOrder is not DatabaseCollation collation || !CollationLikePrefix.IsSupportedPrefix(collation.Sort, prefix))
+                    if (databaseOrder is not DatabaseCollation collation || collation.Sort is null || !CollationLikePrefix.IsSupportedPrefix(collation.Sort, prefix))
                     {
                         throw Open("NotModelled.IndexedLike", "LIKE prefix on an indexed Text field with unrecorded collation or prefix characters, in a query");
                     }
@@ -2053,6 +2101,12 @@ public sealed unsafe partial class BoundExpression : IDisposable
             {
                 throw Fail(3859, $"Function '{node.Text}' cannot be used in a calculated column.");
             }
+            if (Query && node.Text!.Equals("ColumnHistory", StringComparison.OrdinalIgnoreCase))
+            {
+                // evidence/r-q63-ready-gate/complex-fields-and-column-history-accdb/r-q63-ready-gate.complex-fields-and-column-history-accdb.a1.json call 125:
+                // Access Application.ColumnHistory is undefined in ACE DAO SQL (3085); non-query contexts without a deciding record stay NotModelled.Function.
+                throw new BindError(ExpressionFailure.Ace(ExpressionPhase.Bind, 3085, ExpressionMessages.UndefinedFunction(node.Text!)) with { Site = node.Offset, Subject = node.Text });
+            }
             FunctionInventory.Entry entry = FunctionInventory.Resolve(node.Text!) is { } e ? e : throw Open("NotModelled.Function", $"function {node.Text} is not in CalcDb's inventory yet");
             if (calculatedColumn && entry.Availability != FunctionAvailability.Available)
             {
@@ -2078,6 +2132,10 @@ public sealed unsafe partial class BoundExpression : IDisposable
             if (calculatedColumn && fn is ExprFunction.IMEStatus or ExprFunction.IsMissing or ExprFunction.IsObject)
             {
                 throw Open("NotModelled.CalculatedColumnFunction", $"function '{node.Text}' in a calculated column");
+            }
+            if (fn is ExprFunction.Date or ExprFunction.Now or ExprFunction.Time && use != ExpressionUse.DefaultValue)
+            {
+                throw Open("NotModelled.Function", $"host-clock function {node.Text}() outside DefaultValue stays NotModelled.Function until host-clock replay design lands (ActionExecutionTests.cs:185)");
             }
             if (fn == ExprFunction.GenGUID && use != ExpressionUse.DefaultValue)
             {
@@ -2294,7 +2352,8 @@ public sealed unsafe partial class BoundExpression : IDisposable
                         throw WrongArity(node.Text!, n, node.Offset);
                     }
                     break;
-                case ExprFunction.IMEStatus or ExprFunction.GenGUID:
+                case ExprFunction.IMEStatus or ExprFunction.GenGUID
+                    or ExprFunction.Date or ExprFunction.Now or ExprFunction.Time:
                     if (n != 0)
                     {
                         throw WrongArity(node.Text!, n, node.Offset);
@@ -2504,7 +2563,8 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     Descriptor(ScalarOperation.CLng, node.Offset, 1, contracts[0], default);
                     break;
                 case ExprFunction.IMEStatus
-                    or ExprFunction.IsMissing or ExprFunction.IsObject:
+                    or ExprFunction.IsMissing or ExprFunction.IsObject
+                    or ExprFunction.Date or ExprFunction.Now or ExprFunction.Time:
                     break;
             }
             Program.Add(new Instruction(Op.CallFunction, n, first, Function: fn));

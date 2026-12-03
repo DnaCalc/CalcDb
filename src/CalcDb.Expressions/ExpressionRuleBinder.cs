@@ -90,9 +90,52 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
 
     public IFieldDefault? BindDefault(TableDefinition table, ColumnDescriptor column, string text, out string? notAdmitted)
     {
-        BoundExpression? bound = BoundExpression.Compile(text.TrimEnd('\0'), new NoFields(), _default, out ExpressionFailure? failure);
+        string trimmed = text.TrimEnd('\0');
+        if (column.TypeCode is not (NativeTypes.DateTime or NativeTypes.Text or NativeTypes.Memo)
+            && trimmed.Contains('('))
+        {
+            using ExpressionSyntax syntax = ExpressionSyntax.Parse(trimmed);
+            if (FindHostClockFunction(syntax.Root) is { } hostFn)
+            {
+                notAdmitted = $"NotModelled.Function: host-clock function {hostFn}() in DefaultValue on non-DateTime/Text column '{column.Name}'";
+                return null;
+            }
+        }
+        BoundExpression? bound = BoundExpression.Compile(trimmed, new NoFields(), _default, out ExpressionFailure? failure);
         notAdmitted = failure?.ToString();
         return bound is null ? null : new Default(bound);
+    }
+
+    private static string? FindHostClockFunction(SyntaxNode? node)
+    {
+        if (node is null)
+        {
+            return null;
+        }
+        if (node.Kind == SyntaxKind.Call
+            && node.Text is { } name
+            && (string.Equals(name, "Date", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(name, "Now", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(name, "Time", StringComparison.OrdinalIgnoreCase)))
+        {
+            return name;
+        }
+        if (FindHostClockFunction(node.Left) is { } left)
+        {
+            return left;
+        }
+        if (FindHostClockFunction(node.Right) is { } right)
+        {
+            return right;
+        }
+        foreach (SyntaxNode item in node.Items)
+        {
+            if (FindHostClockFunction(item) is { } found)
+            {
+                return found;
+            }
+        }
+        return null;
     }
 
     public IMutationRule? BindFieldRule(TableDefinition table, ColumnDescriptor column, string text, out string? notAdmitted)

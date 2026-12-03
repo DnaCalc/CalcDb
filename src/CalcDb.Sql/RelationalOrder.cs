@@ -1,3 +1,4 @@
+using CalcDb.Expressions;
 using CalcDb.Format;
 using CalcDb.Foundation;
 using CalcDb.Values;
@@ -76,7 +77,18 @@ public static unsafe class RelationalOrder
             {
                 return false;
             }
-            order = Math.Sign(collation.Compare(Bstrs.Chars(a.Pointer), Bstrs.Chars(b.Pointer)));
+            ReadOnlySpan<char> sa = Bstrs.Chars(a.Pointer);
+            ReadOnlySpan<char> sb = Bstrs.Chars(b.Pointer);
+            if (collation is DatabaseCollation dbCol)
+            {
+                if (!dbCol.TryCompare(sa, sb, out int cmp))
+                {
+                    return false;
+                }
+                order = Math.Sign(cmp);
+                return true;
+            }
+            order = Math.Sign(collation.Compare(sa, sb));
             return true;
         }
         if (Integral(a, out long x) && Integral(b, out long y))
@@ -157,6 +169,16 @@ public static unsafe class RelationalOrder
             if (sb.Length > maxUnits)
             {
                 sb = sb[..maxUnits];
+            }
+            if (collation is DatabaseCollation dbCol)
+            {
+                if (!dbCol.TryCompare(sa, sb, out int cmp))
+                {
+                    order = 0;
+                    return false;
+                }
+                order = Math.Sign(cmp);
+                return true;
             }
             order = Math.Sign(collation.Compare(sa, sb));
             return true;

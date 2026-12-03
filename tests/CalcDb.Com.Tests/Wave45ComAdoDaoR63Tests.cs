@@ -162,15 +162,43 @@ public sealed unsafe class Wave45ComAdoDaoR63Tests : IDisposable
         Assert.False(BoolValue(Ok(Get(rSp, "EOF"))));
         Ok(Method(rSp, "Close"));
 
-        // ADO DDL inside BeginTrans stops cleanly at unowned CalcDb.Catalog.SchemaWriter (NotModelled.SchemaWriter).
+        // Calls 81..95 (d02599cf7d.a1): ADO CREATE TABLE inside BeginTrans + RollbackTrans / CommitTrans;
+        // ALTER TABLE T_Txn inside BeginTrans cannot resolve uncommitted overlay table via AdoSql (ACE 3078 -> NotModelled.AdoProviderError),
+        // while ALTER TABLE T on committed table inside BeginTrans stays cleanly refused as NotModelled.TransactionalDdlOverlay.
         Assert.Equal(1, Int32Value(Ok(Method(cn, "BeginTrans"))));
-        Failure txnDdl = Fail(Method(cn, "Execute", "CREATE TABLE T_Txn (ID LONG CONSTRAINT PK_TT PRIMARY KEY)"));
-        Assert.Equal(FailureKind.NotModelled, txnDdl.Kind);
-        Assert.StartsWith("NotModelled.SchemaWriter:", txnDdl.Description);
+        Ok(Method(cn, "Execute", "CREATE TABLE T_Txn (ID LONG CONSTRAINT PK_TT PRIMARY KEY)"));
+        Failure alterInTxn = Fail(Method(cn, "Execute", "ALTER TABLE T_Txn ADD COLUMN X TEXT(10)"));
+        Assert.Equal(FailureKind.NotModelled, alterInTxn.Kind);
+        Assert.StartsWith("NotModelled.AdoProviderError:", alterInTxn.Description);
+        Failure alterCommittedInTxn = Fail(Method(cn, "Execute", "ALTER TABLE T ADD COLUMN X TEXT(10)"));
+        Assert.Equal(FailureKind.NotModelled, alterCommittedInTxn.Kind);
+        Assert.Contains("NotModelled.TransactionalDdlOverlay", alterCommittedInTxn.Description);
         Ok(Method(cn, "RollbackTrans"));
+        Failure txnRolledBack = Fail(Method(cn, "Execute", "SELECT COUNT(*) FROM T_Txn"));
+        Assert.Equal(unchecked((int)0x80040E37), txnRolledBack.Scode);
+
+        // Second BeginTrans on cn after T_Txn's rollback extent stays honestly refused as NotModelled.SchemaWriter (4nfc);
+        // a clean ADO connection without prior published global-map activity commits T_Ado inside BeginTrans (d02599cf7d.a1 calls 93-95).
         Assert.Equal(1, Int32Value(Ok(Method(cn, "BeginTrans"))));
-        Ok(Method(cn, "CommitTrans"));
+        Failure secondTxnCreate = Fail(Method(cn, "Execute", "CREATE TABLE T_Ado (ID LONG CONSTRAINT PK_TA PRIMARY KEY, V TEXT(10))"));
+        Assert.Equal(FailureKind.NotModelled, secondTxnCreate.Kind);
+        Assert.StartsWith("NotModelled.SchemaWriter:", secondTxnCreate.Description);
+        Ok(Method(cn, "RollbackTrans"));
+
         Ok(Method(cn, "Execute", "ALTER TABLE T ADD COLUMN Extra LONG"));
+
+        string commitPath = TempPath(".accdb");
+        File.Copy(path, commitPath, overwrite: true);
+        AdoConnectionObject cnCommit = CreateAdoConnection();
+        Ok(Put(cnCommit, "Provider", AceProvider));
+        Ok(Put(cnCommit, "Mode", 3));
+        Ok(Put(Item(Recover<DispatchObject>(Ok(Get(cnCommit, "Properties"))), "Data Source"), "Value", commitPath));
+        Ok(Method(cnCommit, "Open"));
+        Assert.Equal(1, Int32Value(Ok(Method(cnCommit, "BeginTrans"))));
+        Ok(Method(cnCommit, "Execute", "CREATE TABLE T_Ado (ID LONG CONSTRAINT PK_TA PRIMARY KEY, V TEXT(10))"));
+        Ok(Method(cnCommit, "CommitTrans"));
+        Ok(Method(cnCommit, "Execute", "INSERT INTO T_Ado VALUES (1, 'ok')"));
+        Ok(Method(cnCommit, "Close"));
 
         AdoConnectionObject cn2 = CreateAdoConnection();
         Ok(Put(cn2, "Provider", AceProvider));
@@ -294,14 +322,14 @@ public sealed unsafe class Wave45ComAdoDaoR63Tests : IDisposable
         Assert.Equal("=UCase('hi')", TextValue(Ok(Get(FieldObj(td, "DExpr"), "DefaultValue"))));
         Assert.Equal("Rnd()", TextValue(Ok(Get(FieldObj(td, "DRnd"), "DefaultValue"))));
 
-        // Date(), Now(), and Time() pass validation in FieldValidationRuleValidator (both Text persistence and DateTime validator):
-        // full persistence on DateTime (0x08) columns stops cleanly at unowned CalcDb.Catalog.SchemaWriter.SetFieldMetadata.
+        // Date(), Now(), and Time() pass validation AND persist on DateTime (0x08) columns (c7b9842800.a1 calls 251..255).
         Ok(Put(FieldObj(td, "DExpr"), "DefaultValue", "Date()"));
         Assert.Equal("Date()", TextValue(Ok(Get(FieldObj(td, "DExpr"), "DefaultValue"))));
         Ok(Put(FieldObj(td, "DExpr"), "DefaultValue", "Now()"));
         Assert.Equal("Now()", TextValue(Ok(Get(FieldObj(td, "DExpr"), "DefaultValue"))));
         Ok(Put(FieldObj(td, "DExpr"), "DefaultValue", "Time()"));
         Assert.Equal("Time()", TextValue(Ok(Get(FieldObj(td, "DExpr"), "DefaultValue"))));
+        Ok(Put(FieldObj(td, "DExpr"), "DefaultValue", "=UCase('hi')"));
 
         var dtCtx = db.CreateExpressionContext(CalcDb.Values.Scalar.ExpressionUse.DefaultValue);
         var tdefEntry = db.Catalog.LocalTables(db.Format).First(e => e.Name == "TDef");
@@ -309,9 +337,12 @@ public sealed unsafe class Wave45ComAdoDaoR63Tests : IDisposable
         Assert.Null(FieldValidationRuleValidator.ValidateDefaultValue("TDef", dtCol, "Date()", dtCtx));
         Assert.Null(FieldValidationRuleValidator.ValidateDefaultValue("TDef", dtCol, "Now()", dtCtx));
         Assert.Null(FieldValidationRuleValidator.ValidateDefaultValue("TDef", dtCol, "Time()", dtCtx));
-        Assert.Equal(FailureKind.NotImplemented, Fail(Put(FieldObj(td, "DDate"), "DefaultValue", "Date()")).Kind);
-        Assert.Equal(FailureKind.NotImplemented, Fail(Put(FieldObj(td, "DNow"), "DefaultValue", "Now()")).Kind);
-        Assert.Equal(FailureKind.NotImplemented, Fail(Put(FieldObj(td, "DTime"), "DefaultValue", "Time()")).Kind);
+        Ok(Put(FieldObj(td, "DDate"), "DefaultValue", "Date()"));
+        Ok(Put(FieldObj(td, "DNow"), "DefaultValue", "Now()"));
+        Ok(Put(FieldObj(td, "DTime"), "DefaultValue", "Time()"));
+        Assert.Equal("Date()", TextValue(Ok(Get(FieldObj(td, "DDate"), "DefaultValue"))));
+        Assert.Equal("Now()", TextValue(Ok(Get(FieldObj(td, "DNow"), "DefaultValue"))));
+        Assert.Equal("Time()", TextValue(Ok(Get(FieldObj(td, "DTime"), "DefaultValue"))));
 
         DispatchObject fBad = FieldObj(td, "DBad");
         Failure mismatch = Fail(Put(fBad, "DefaultValue", "\"abc\""));

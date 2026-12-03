@@ -203,17 +203,16 @@ internal static class FieldValidationRuleValidator
             return null;
         }
 
-        // Date(), Now(), and Time() are omitted from FunctionInventory pending host-clock replay design,
-        // but DefaultValue metadata write admits them on DateTime/Text/Memo fields
+        // Date(), Now(), and Time() evaluate at DefaultValue runtime on DateTime/Text/Memo fields
         // (evidence/r-cat-1b/field-defaultvalue-inputs-text #46;
-        // evidence/r-q63-ready-gate/edit-publication-remaining-accdb-mdb c7b9842800.a1 calls 251..255).
-        if (syntax.Root is { Kind: SyntaxKind.Call, Items.Count: 0 }
-            && (string.Equals(syntax.Root.Text, "Date", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(syntax.Root.Text, "Now", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(syntax.Root.Text, "Time", StringComparison.OrdinalIgnoreCase))
-            && column.TypeCode is NativeTypes.DateTime or NativeTypes.Text or NativeTypes.Memo)
+        // evidence/r-q63-ready-gate/edit-publication-remaining-accdb-mdb c7b9842800.a1 calls 251..255);
+        // other column types keep NotModelled.Function (Wave45ComAdoDaoR63Tests DBad).
+        if (FindHostClockFunction(syntax.Root) is { } hostClockFn
+            && column.TypeCode is not (NativeTypes.DateTime or NativeTypes.Text or NativeTypes.Memo))
         {
-            return null;
+            return Failure.NotModelled(
+                "NotModelled.Function",
+                $"host-clock function {hostClockFn}() in DefaultValue on column '{tableName}.{column.Name}' (native type 0x{column.TypeCode:X2})");
         }
 
         // Evaluate using an isolated ExpressionContext copy so Rnd() default validation never mutates session RNG state.
@@ -447,6 +446,38 @@ internal static class FieldValidationRuleValidator
         {
             CollectTableColumns(item, table, ordinals);
         }
+    }
+
+    private static string? FindHostClockFunction(SyntaxNode? node)
+    {
+        if (node is null)
+        {
+            return null;
+        }
+        if (node.Kind == SyntaxKind.Call
+            && node.Text is { } name
+            && (string.Equals(name, "Date", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(name, "Now", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(name, "Time", StringComparison.OrdinalIgnoreCase)))
+        {
+            return name;
+        }
+        if (FindHostClockFunction(node.Left) is { } left)
+        {
+            return left;
+        }
+        if (FindHostClockFunction(node.Right) is { } right)
+        {
+            return right;
+        }
+        foreach (SyntaxNode item in node.Items)
+        {
+            if (FindHostClockFunction(item) is { } found)
+            {
+                return found;
+            }
+        }
+        return null;
     }
 
     private static string? FindFirstUnknownFunction(SyntaxNode? node)

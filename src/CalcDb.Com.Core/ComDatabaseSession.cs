@@ -584,6 +584,13 @@ public sealed class ComDatabaseSession : IPublicationTarget
         IRelationshipProbe? relProbe = _relationshipContext.ForTable(entry.Name, table);
         // The table's footprints over this session's cache: the local lock manager and the physical compiler (W-05/local-lockers-rebase, W-05/same-width-mutation, W-05/growth-structural-closure).
         var context = new TableEditContext(semantics, new StoredUniqueProbe(Cache, Format, table, PageCount), SessionLocale.Lcid, relProbe is not null, new TableFootprints(Cache, Format, table, PageCount), relProbe);
+        if (semantics.HasAppendOnlyColumns)
+        {
+            IMutationRuleBinder binder = _ruleBinder;
+            int tableId = entry.Id;
+            context.AfterRowMutation = (ws, kind, newVals, oldVals) =>
+                ComplexVersionHistory.RecordIfNeeded(Cache, Format, Catalog, PageCount, SessionLocale.Lcid, semantics, tableId, binder, ws, kind, newVals, oldVals);
+        }
         _onEditContextCreated?.Invoke(context, entry, table);
         _editContexts.Add(entry.Id, context);
         return context;

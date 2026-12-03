@@ -192,17 +192,18 @@ public sealed class DdlAlterAndDefaultReplayTests
         Assert.Equal(MutationOpen.None, db.Workspace.PublishCloseCommit(db.Cache).Open);
         AssertImagesEqual($"{question} [after-ddl-close]", snaps["after-ddl-close"], db.Image.Snapshot(), []);
 
-        // Verify default evaluation on T1, T2, T3; T4.E has DEFAULT Date(), which fails honestly at AddNew because Date() is out of owned scope in CalcDb.Expressions.
+        // Verify default evaluation on T1, T2, T3, and T4 (including T4.E DEFAULT Date()).
         Assert.True(ActionExecutor.Execute("INSERT INTO T1 (ID) VALUES (1)", db, source: ActionErrorSource.Ado).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO T2 (ID) VALUES (1)", db, source: ActionErrorSource.Ado).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO T3 (ID) VALUES (1)", db, source: ActionErrorSource.Ado).Succeeded);
-        ActionOutcome dateFuncMissing = ActionExecutor.Execute("INSERT INTO T4 (ID) VALUES (1)", db, source: ActionErrorSource.Ado);
-        Assert.False(dateFuncMissing.Succeeded);
-        Assert.True(dateFuncMissing.Failure?.IsNotModelled);
+        ActionOutcome t4Insert = ActionExecutor.Execute("INSERT INTO T4 (ID) VALUES (1)", db, source: ActionErrorSource.Ado);
+        Assert.True(t4Insert.Succeeded, t4Insert.Failure?.ToString());
 
         AssertRowValues(RunSelect(db, "SELECT ID, N FROM T1").Single(), ("ID", 1), ("N", 7));
         AssertRowValues(RunSelect(db, "SELECT ID, T FROM T2").Single(), ("ID", 1), ("T", "abc"));
         AssertRowValues(RunSelect(db, "SELECT ID, D FROM T3").Single(), ("ID", 1), ("D", 45356.0));
+        AssertRowValues(RunSelect(db, "SELECT ID, N, T, D, B, F, E FROM T4").Single(),
+            ("ID", 1), ("N", 7), ("T", "abc"), ("D", 45356.0), ("B", true), ("F", 1.5), ("E", DateTime.Today.ToOADate()));
 
         // Verify NOT NULL + DEFAULT + YESNO True + DOUBLE 1.5 default evaluation and explicit NULL -> 3314 on a table without Date().
         using var evalDb = new WritableSqlFixture((byte[])startImage.Clone());

@@ -1,5 +1,6 @@
 using System.Globalization;
 
+using CalcDb.Catalog;
 using CalcDb.Expressions;
 using CalcDb.Format;
 using CalcDb.Foundation;
@@ -51,6 +52,20 @@ public interface ISqlDatabase
         table.TableType == 0x53
         || string.Equals(name, "MSysComplexColumns", StringComparison.OrdinalIgnoreCase)
         || name.StartsWith("MSysComplexType_", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Complex column metadata (MSysComplexColumns) for <paramref name="table"/>, or empty when none/unsupported.</summary>
+    IReadOnlyList<ComplexColumnInfo>? ComplexColumns(string tableName, TableDefinition table, out string? failure)
+    {
+        failure = null;
+        return [];
+    }
+
+    /// <summary>Opens a complex column's backing flat table definition (<c>f_*_*</c>), or null when unsupported.</summary>
+    TableDefinition? OpenComplexFlatTable(int flatTableId, out string? failure)
+    {
+        failure = null;
+        return null;
+    }
 }
 
 /// <summary>One FROM source occurrence (II-11 §2: each occurrence is its own slot, even for one table twice).</summary>
@@ -701,6 +716,17 @@ internal static class CrosstabHeading
     }
 }
 
+/// <summary>One expanded complex value column (<c>Tags.Value</c> or <c>T.Tags.Value</c>) bound to a ComplexSlot0 slot.</summary>
+public sealed record ComplexValueExpansion(
+    int SourceIndex,
+    ColumnDescriptor ComplexColumn,
+    ComplexColumnInfo Info,
+    TableDefinition FlatTable,
+    ColumnDescriptor FkColumn,
+    ColumnDescriptor ValueColumn,
+    BoundExpression ValueReader,
+    int SlotIndex);
+
 /// <summary>
 /// A bound SELECT (II-11 §1 BoundStatement): its sources, result columns with their metadata, predicate, grouping,
 /// ordering and TOP, made once per statement text and reused by every execution (The Plan §3.2). It owns the parsed
@@ -711,10 +737,13 @@ public sealed class BoundSelect : IDisposable
     /// <summary>The first slot number of outer correlated values supplied to a subquery (above group/union slots, below derived/parameter slots).</summary>
     internal const int OuterSlot0 = 1 << 18;
 
-    /// <summary>The first slot number of a derived table's columns (above outer slots, below parameter slots).</summary>
+    /// <summary>The first slot number of a derived table's columns (above outer slots, below complex/parameter slots).</summary>
     internal const int DerivedSlot0 = 1 << 19;
 
-    /// <summary>The first slot number of the parameter values (below it, the slots of a group, union, outer, or derived row).</summary>
+    /// <summary>The first slot number of a multi-valued complex property expansion (<c>Tags.Value</c>).</summary>
+    internal const int ComplexSlot0 = DerivedSlot0 + (1 << 18);
+
+    /// <summary>The first slot number of the parameter values (below it, the slots of a group, union, outer, derived, or complex row).</summary>
     internal const int ParameterSlot0 = 1 << 20;
 
     private readonly SelectSyntax _syntax;
@@ -797,6 +826,10 @@ public sealed class BoundSelect : IDisposable
     internal BoundExpression? Having { get; private set; }
 
     internal List<OrderKey> Order { get; } = [];
+
+    internal List<ComplexValueExpansion> ComplexExpansionList { get; } = [];
+
+    internal IReadOnlyList<ComplexValueExpansion> ComplexExpansions => ComplexExpansionList;
 
     /// <summary>Embedded subqueries (<c>(SELECT …)</c>, <c>EXISTS</c>, <c>IN (SELECT …)</c>, <c>ANY</c>/<c>ALL</c>) owned by this SELECT.</summary>
     internal List<BoundSubquery> Subqueries { get; } = [];
@@ -973,6 +1006,11 @@ public sealed class BoundSelect : IDisposable
             if (SourceList[0].Subquery is not null)
             {
                 open = "NotModelled.QueryUpdatable.DerivedTable";
+                return null;
+            }
+            if (ComplexExpansionList.Count > 0)
+            {
+                open = "NotModelled.QueryUpdatable.ComplexValueExpansion";
                 return null;
             }
             if (!ColumnList.Any(c => c.Origin == ColumnOrigin.BaseColumn))
@@ -1396,6 +1434,10 @@ public sealed class BoundSelect : IDisposable
         {
             sub.Dispose();
         }
+        foreach (ComplexValueExpansion exp in ComplexExpansionList)
+        {
+            exp.ValueReader.Dispose();
+        }
         SourceList.Clear();
         Subqueries.Clear();
         ColumnList.Clear();
@@ -1687,7 +1729,9 @@ public sealed class BoundSelect : IDisposable
         List<QueryParameter> parameters,
         string source,
         OuterScopeChain? outerChain = null,
-        Func<SyntaxNode, ExpressionSchema, OperandContract, (SubqueryBinding? Binding, ExpressionFailure? Failure)>? bindSubquery = null) : ExpressionSchema
+        Func<SyntaxNode, ExpressionSchema, OperandContract, (SubqueryBinding? Binding, ExpressionFailure? Failure)>? bindSubquery = null,
+        Func<SyntaxNode, SlotBinding?>? bindComplexProperty = null,
+        IReadOnlyList<ComplexValueExpansion>? complexExpansions = null) : ExpressionSchema
     {
         /// <summary>
         /// Whether the WHERE is being bound: only there can a source's index decide the rows (R-SORT-3 LIKE-RANGE-01/05), so
@@ -1724,11 +1768,18 @@ public sealed class BoundSelect : IDisposable
                 QueryParameter p = parameters[slot - ParameterSlot0];
                 return (p.Declaring, p.DaoType == 20);
             }
-            if (slot >= DerivedSlot0)
+            if (slot >= DerivedSlot0 && slot < ComplexSlot0)
             {
                 ResultColumn col = sources[0].Subquery!.Columns[slot - DerivedSlot0];
                 bool isBool = col.FieldType == 1 || col.Program.Type == StaticType.Boolean;
                 return (isBool ? VarType.Bool : DeclaredVarTypeOfFieldType(col.FieldType), col.FieldType == 26);
+            }
+            if (slot >= ComplexSlot0 && slot < ParameterSlot0 && complexExpansions is not null)
+            {
+                ColumnDescriptor vc = complexExpansions[slot - ComplexSlot0].ValueColumn;
+                int? ft = ColumnFacts.DaoType(vc);
+                bool isBool = ft == 1;
+                return (isBool ? VarType.Bool : DeclaredVarTypeOfFieldType(ft), ft == 26);
             }
             if (slot >= OuterSlot0 && outerChain is not null)
             {
@@ -1769,6 +1820,10 @@ public sealed class BoundSelect : IDisposable
                 sources[0].ReferencedColumns![colIndex] = true;
                 bool isBool = col!.FieldType == 1 || col.Program.Type == StaticType.Boolean;
                 return new SlotBinding(DerivedSlot0 + colIndex, isBool ? VarType.Bool : DeclaredVarTypeOfFieldType(col.FieldType), isBool ? StaticType.Boolean : StaticType.Value, OperandOrigin.Derived, col.FieldType == 26, IsGuid: col.FieldType == 15);
+            }
+            if (bindComplexProperty?.Invoke(node) is { } complexSlot)
+            {
+                return complexSlot;
             }
             if (outerChain is not null)
             {
@@ -2146,7 +2201,7 @@ public sealed class BoundSelect : IDisposable
                     aliases.Add(a);
                 }
             }
-            _scope = new SourceScope(bound.SourceList, aliases, bound.ParameterList, syntax.Source, outerChain, BindEmbeddedSubquery);
+            _scope = new SourceScope(bound.SourceList, aliases, bound.ParameterList, syntax.Source, outerChain, BindEmbeddedSubquery, TryBindComplexProperty, bound.ComplexExpansionList);
             foreach (QueryParameter p in bound.ParameterList)
             {
                 if (p.Declared && _scope.Slot(p.Key) is not null)
@@ -3205,12 +3260,12 @@ public sealed class BoundSelect : IDisposable
             _ => 100 + c.TypeCode,
         };
 
-        private SqlFailure? Program(Fragment fragment, ExpressionSchema scope, out BoundExpression? program, bool allowBareBinary = false, bool allowBareGuid = false) =>
-            Program(fragment.Syntax.Root!, fragment, scope, out program, allowBareBinary, allowBareGuid);
+        private SqlFailure? Program(Fragment fragment, ExpressionSchema scope, out BoundExpression? program, bool allowBareBinary = false, bool allowBareGuid = false, bool allowBareComplex = false) =>
+            Program(fragment.Syntax.Root!, fragment, scope, out program, allowBareBinary, allowBareGuid, allowBareComplex);
 
-        private SqlFailure? Program(SyntaxNode node, Fragment fragment, ExpressionSchema scope, out BoundExpression? program, bool allowBareBinary = false, bool allowBareGuid = false)
+        private SqlFailure? Program(SyntaxNode node, Fragment fragment, ExpressionSchema scope, out BoundExpression? program, bool allowBareBinary = false, bool allowBareGuid = false, bool allowBareComplex = false)
         {
-            program = BoundExpression.Bind(node, scope, _context, allowBareBinary, out ExpressionFailure? failure, allowBareGuid);
+            program = BoundExpression.Bind(node, scope, _context, allowBareBinary, out ExpressionFailure? failure, allowBareGuid, allowBareComplex);
             if (failure is null)
             {
                 return null;
@@ -3233,7 +3288,7 @@ public sealed class BoundSelect : IDisposable
                     }
                     continue;
                 }
-                if (Program(item.Expression!, _scope, out BoundExpression? program, allowBareBinary: true, allowBareGuid: true) is { } f)
+                if (Program(item.Expression!, _scope, out BoundExpression? program, allowBareBinary: true, allowBareGuid: true, allowBareComplex: true) is { } f)
                 {
                     return f;
                 }
@@ -3282,7 +3337,7 @@ public sealed class BoundSelect : IDisposable
                     column.SourceTable = "";
                     column.SourceField = "";
                 }
-                else if (program.BareSlot is int derivedSlot && derivedSlot >= DerivedSlot0 && derivedSlot < ParameterSlot0)
+                else if (program.BareSlot is int derivedSlot && derivedSlot >= DerivedSlot0 && derivedSlot < ComplexSlot0)
                 {
                     ResultColumn innerCol = bound.SourceList[0].Subquery!.Columns[derivedSlot - DerivedSlot0];
                     column.Origin = ColumnOrigin.DerivedColumn;
@@ -3304,6 +3359,18 @@ public sealed class BoundSelect : IDisposable
                         column.SourceTable = innerCol.SourceTable;
                         column.SourceField = innerCol.SourceField;
                     }
+                }
+                else if (program.BareSlot is int complexSlot && complexSlot >= ComplexSlot0 && complexSlot < ParameterSlot0)
+                {
+                    ComplexValueExpansion exp = bound.ComplexExpansionList[complexSlot - ComplexSlot0];
+                    int? ft = ColumnFacts.DaoType(exp.ValueColumn);
+                    column.Origin = ColumnOrigin.BaseColumn;
+                    column.TypeRule = ft is null ? ColumnTypeRule.NotModelled : ColumnTypeRule.Bound;
+                    column.FieldType = ft;
+                    column.TypeOpen = ft is null ? "NotModelled.FieldType" : null;
+                    column.Size = ColumnFacts.Size(exp.ValueColumn);
+                    column.SourceTable = bound.SourceList[exp.SourceIndex].TableName;
+                    column.SourceField = exp.ComplexColumn.Name + "." + exp.ValueColumn.Name;
                 }
                 else
                 {
@@ -3339,7 +3406,7 @@ public sealed class BoundSelect : IDisposable
                 }
                 int? derivedFieldType = key!.BareSlot is int ds
                     && ds >= DerivedSlot0
-                    && ds < ParameterSlot0
+                    && ds < ComplexSlot0
                     && bound.SourceList.Count > 0
                     && bound.SourceList[0].Subquery is { } sub
                     ? sub.Columns[ds - DerivedSlot0].FieldType
@@ -3406,6 +3473,89 @@ public sealed class BoundSelect : IDisposable
             return true;
         }
 
+        private SlotBinding? TryBindComplexProperty(SyntaxNode node)
+        {
+            if (node.Kind != SyntaxKind.Name || node.Text is not { } name || !name.Contains('.'))
+            {
+                return null;
+            }
+            if (bound.SourceList.Count != 1 || bound.SourceList[0].Subquery is not null || bound.Tree is not null)
+            {
+                return null;
+            }
+            SourceSlot s = bound.SourceList[0];
+            string? colName = null;
+            string? propName = null;
+            int firstDot = name.IndexOf('.');
+            int lastDot = name.LastIndexOf('.');
+            if (firstDot == lastDot && firstDot > 0)
+            {
+                colName = name[..firstDot];
+                propName = name[(firstDot + 1)..];
+            }
+            else if (firstDot > 0 && lastDot > firstDot)
+            {
+                string qualifier = name[..firstDot];
+                if (!string.Equals(qualifier, s.ScopeName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return null;
+                }
+                colName = name[(firstDot + 1)..lastDot];
+                propName = name[(lastDot + 1)..];
+            }
+            if (string.IsNullOrEmpty(colName) || string.IsNullOrEmpty(propName))
+            {
+                return null;
+            }
+            if (s.Column(colName) is not { TypeCode: NativeTypes.Complex } complexCol || (complexCol.ExtendedFlags & 0x20) != 0)
+            {
+                return null;
+            }
+            IReadOnlyList<ComplexColumnInfo>? complexCols = database.ComplexColumns(s.TableName, s.Table, out _);
+            ComplexColumnInfo? info = complexCols?.FirstOrDefault(c => string.Equals(c.ColumnName, complexCol.Name, StringComparison.OrdinalIgnoreCase));
+            if (info is null || database.OpenComplexFlatTable(info.FlatTableId, out _) is not { } flatTable)
+            {
+                return null;
+            }
+            ColumnDescriptor? fkCol = flatTable.Columns.FirstOrDefault(c => (c.ExtendedFlags & 0x08) != 0);
+            ColumnDescriptor? valCol = flatTable.Columns.FirstOrDefault(c => ComplexColumnsCatalog.IsValueColumn(c) && string.Equals(c.Name, propName, StringComparison.OrdinalIgnoreCase));
+            if (fkCol is null || valCol is null)
+            {
+                return null;
+            }
+            int existingIdx = bound.ComplexExpansionList.FindIndex(e =>
+                e.SourceIndex == s.Index
+                && e.ComplexColumn.Ordinal == complexCol.Ordinal
+                && e.ValueColumn.Ordinal == valCol.Ordinal);
+            if (existingIdx < 0)
+            {
+                var readerSchema = new FixedField(new ColumnBinding(0, valCol));
+                BoundExpression? valReader = BoundExpression.Bind(
+                    new SyntaxNode { Kind = SyntaxKind.Name, Text = valCol.Name },
+                    readerSchema,
+                    _context,
+                    allowBareBinary: true,
+                    out ExpressionFailure? bindFail,
+                    allowBareGuid: true);
+                if (valReader is null || bindFail is not null)
+                {
+                    valReader?.Dispose();
+                    return null;
+                }
+                existingIdx = bound.ComplexExpansionList.Count;
+                bound.ComplexExpansionList.Add(new ComplexValueExpansion(s.Index, complexCol, info, flatTable, fkCol, valCol, valReader, existingIdx));
+            }
+            int? daoType = ColumnFacts.DaoType(valCol);
+            bool isBool = daoType == 1;
+            return new SlotBinding(
+                ComplexSlot0 + existingIdx,
+                isBool ? VarType.Bool : DeclaredVarTypeOfFieldType(daoType),
+                isBool ? StaticType.Boolean : StaticType.Value,
+                OperandOrigin.Derived,
+                daoType == 26,
+                IsGuid: daoType == 15);
+        }
+
         private SqlFailure? BindPlainPositionKey(ResultColumn target, OrderItem o, out BoundExpression? key, out SyntaxNode keyRoot)
         {
             key = null;
@@ -3427,12 +3577,22 @@ public sealed class BoundSelect : IDisposable
                 key = BoundExpression.Bind(keyRoot, schema, _context, allowBareBinary: bf.Column.TypeCode == NativeTypes.Binary, out ExpressionFailure? f, allowBareGuid: true);
                 return f is not null ? SqlFailure.Of(f, SqlPhase.Bind, syntax.Source, o.Expression.Start, o.Expression.End) : null;
             }
-            if (target.Program.BareSlot is int derivedSlot && derivedSlot >= DerivedSlot0 && derivedSlot < ParameterSlot0)
+            if (target.Program.BareSlot is int derivedSlot && derivedSlot >= DerivedSlot0 && derivedSlot < ComplexSlot0)
             {
                 ResultColumn innerCol = bound.SourceList[0].Subquery!.Columns[derivedSlot - DerivedSlot0];
                 keyRoot = new SyntaxNode { Kind = SyntaxKind.Name, Text = target.Name };
                 bool isBool = innerCol.FieldType == 1;
                 var schema = new FixedDerivedSlot(new SlotBinding(derivedSlot, isBool ? VarType.Bool : DeclaredVarTypeOfFieldType(innerCol.FieldType), isBool ? StaticType.Boolean : StaticType.Value, OperandOrigin.Derived, innerCol.FieldType == 26, IsGuid: innerCol.FieldType == 15));
+                key = BoundExpression.Bind(keyRoot, schema, _context, allowBareBinary: true, out ExpressionFailure? f, allowBareGuid: true);
+                return f is not null ? SqlFailure.Of(f, SqlPhase.Bind, syntax.Source, o.Expression.Start, o.Expression.End) : null;
+            }
+            if (target.Program.BareSlot is int complexSlot && complexSlot >= ComplexSlot0 && complexSlot < ParameterSlot0)
+            {
+                ComplexValueExpansion exp = bound.ComplexExpansionList[complexSlot - ComplexSlot0];
+                int? ft = ColumnFacts.DaoType(exp.ValueColumn);
+                keyRoot = new SyntaxNode { Kind = SyntaxKind.Name, Text = target.Name };
+                bool isBool = ft == 1;
+                var schema = new FixedDerivedSlot(new SlotBinding(complexSlot, isBool ? VarType.Bool : DeclaredVarTypeOfFieldType(ft), isBool ? StaticType.Boolean : StaticType.Value, OperandOrigin.Derived, ft == 26, IsGuid: ft == 15));
                 key = BoundExpression.Bind(keyRoot, schema, _context, allowBareBinary: true, out ExpressionFailure? f, allowBareGuid: true);
                 return f is not null ? SqlFailure.Of(f, SqlPhase.Bind, syntax.Source, o.Expression.Start, o.Expression.End) : null;
             }
@@ -3495,9 +3655,14 @@ public sealed class BoundSelect : IDisposable
             {
                 name = field.Column.Name;
             }
-            else if (program.BareSlot is int derivedSlot && derivedSlot >= DerivedSlot0 && derivedSlot < ParameterSlot0)
+            else if (program.BareSlot is int derivedSlot && derivedSlot >= DerivedSlot0 && derivedSlot < ComplexSlot0)
             {
                 name = bound.SourceList[0].Subquery!.Columns[derivedSlot - DerivedSlot0].Name;
+            }
+            else if (program.BareSlot is int complexSlot && complexSlot >= ComplexSlot0 && complexSlot < ParameterSlot0)
+            {
+                ComplexValueExpansion exp = bound.ComplexExpansionList[complexSlot - ComplexSlot0];
+                name = exp.ComplexColumn.Name + "." + exp.ValueColumn.Name;
             }
             else if (program.BareSlot is int slot && slot >= ParameterSlot0)
             {
@@ -3518,6 +3683,12 @@ public sealed class BoundSelect : IDisposable
         {
             SourceSlot slot = bound.SourceList[field.Source];
             int? type = ColumnFacts.DaoType(field.Column);
+            if (field.Column.TypeCode == NativeTypes.Complex)
+            {
+                IReadOnlyList<ComplexColumnInfo>? complexCols = database.ComplexColumns(slot.TableName, slot.Table, out _);
+                ComplexColumnInfo? info = complexCols?.FirstOrDefault(c => string.Equals(c.ColumnName, field.Column.Name, StringComparison.OrdinalIgnoreCase));
+                type = info?.DaoComplexType;
+            }
             column.Origin = ColumnOrigin.BaseColumn;
             column.SourceColumn = new ColumnSource(field.Source, slot.TableName, slot.Table, field.Column);
             column.TypeRule = type is null ? ColumnTypeRule.NotModelled : ColumnTypeRule.Bound;
@@ -4809,8 +4980,12 @@ public sealed class BoundSelect : IDisposable
                 }
                 foreach (ColumnDescriptor c in s.Table.Columns)
                 {
+                    if (c.TypeCode == NativeTypes.Complex && (c.ExtendedFlags & 0x20) != 0)
+                    {
+                        continue;
+                    }
                     var schema = new FixedField(new ColumnBinding(s.Index, c));
-                    BoundExpression program = BoundExpression.Bind(new SyntaxNode { Kind = SyntaxKind.Name, Text = c.Name }, schema, _context, allowBareBinary: true, out ExpressionFailure? failure, allowBareGuid: true)!;
+                    BoundExpression program = BoundExpression.Bind(new SyntaxNode { Kind = SyntaxKind.Name, Text = c.Name }, schema, _context, allowBareBinary: true, out ExpressionFailure? failure, allowBareGuid: true, allowBareComplex: true)!;
                     if (failure is not null)
                     {
                         return SqlFailure.Of(failure, SqlPhase.Bind, syntax.Source, item.Offset, item.Offset + 1);
@@ -4868,7 +5043,7 @@ public sealed class BoundSelect : IDisposable
                     if (!knownProjected
                         && key.BareSlot is int derivedSlot
                         && derivedSlot >= DerivedSlot0
-                        && derivedSlot < ParameterSlot0
+                        && derivedSlot < ComplexSlot0
                         && bound.SourceList.Count == 1
                         && bound.SourceList[0].Subquery is { } derivedSubq)
                     {
@@ -4955,7 +5130,7 @@ public sealed class BoundSelect : IDisposable
                         column.SourceField = "";
                         if (bound.Keys[slot].BareSlot is int keyDerivedSlot
                             && keyDerivedSlot >= DerivedSlot0
-                            && keyDerivedSlot < ParameterSlot0
+                            && keyDerivedSlot < ComplexSlot0
                             && bound.SourceList.Count == 1
                             && bound.SourceList[0].Subquery is { } keySubq)
                         {
@@ -5633,7 +5808,7 @@ public sealed class BoundSelect : IDisposable
         /// </summary>
         private (VarType Result, int Type, bool Floating)? ExpressionAggregateRule(AggregateKind kind, SyntaxNode root, BoundExpression argument)
         {
-            if (argument.BareSlot is int slot && slot >= DerivedSlot0 && slot < ParameterSlot0)
+            if (argument.BareSlot is int slot && slot >= DerivedSlot0 && slot < ComplexSlot0)
             {
                 ResultColumn inner = bound.SourceList[0].Subquery!.Columns[slot - DerivedSlot0];
                 if (inner.TypeRule != ColumnTypeRule.Bound)

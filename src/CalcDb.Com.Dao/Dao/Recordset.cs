@@ -2945,6 +2945,7 @@ internal sealed unsafe class FieldObject : DaoObject
                     ? Int16(1033)
                     : CallResult.Fail(Failure.NotModelled("NotModelled.FieldPrecisionCollatingOrder", $"Field.Precision with CollatingOrder {ColumnFacts.CollatingOrder(f.Column)} (only 1033 is recorded)"))))
         .Get("Scale", (self, args) => Live(self, f => f.Column.CalculatedResultType == NativeTypes.Numeric ? f.CalculatedNamed("Scale") : f.Column.TypeCode == NativeTypes.Numeric ? Int16(f.Column.NumericScale) : Int16(0)))
+        .Get("IsComplex", (self, args) => Live(self, f => Bool(f.Column.TypeCode == NativeTypes.Complex)))
         .Get("ComplexType", (self, args) => Live(self, f => f.Fail(3219, DaoErrors.InvalidOperation)))
         .Get("ForeignName", (self, args) => Live(self, f => f.Fail(3219, DaoErrors.InvalidOperation)))
         .Get("VisibleValue", (self, args) => Live(self, f => f.Fail(3251, DaoErrors.NotSupportedForType)))
@@ -3004,8 +3005,16 @@ internal sealed unsafe class FieldObject : DaoObject
         return f.Recordset.Closed ? f.Fail(3420, DaoErrors.ObjectInvalid) : f.Recordset.AfterRollback != RecordsetAfterRollback.Valid ? FieldsObject.AfterRollbackNamed("Field") : op(f);
     }
 
-    /// <summary>DataTypeEnum: the native codes 1-12 and 15 are DAO's own numbers (dbBoolean … dbMemo, dbGUID).</summary>
-    private int? DaoType() => ColumnFacts.DaoType(Column);
+    /// <summary>DataTypeEnum: the native codes 1-12 and 15 are DAO's own numbers (dbBoolean … dbMemo, dbGUID); Complex resolves 109/101 via MSysComplexColumns.</summary>
+    private int? DaoType()
+    {
+        if (Column.TypeCode == NativeTypes.Complex)
+        {
+            IReadOnlyList<ComplexColumnInfo>? infos = Recordset.Database.ResolveComplexColumns((int)Recordset.Cursor.Table.FirstPage, out _);
+            return infos?.FirstOrDefault(i => string.Equals(i.ColumnName, Column.Name, StringComparison.OrdinalIgnoreCase))?.DaoComplexType;
+        }
+        return ColumnFacts.DaoType(Column);
+    }
 
     /// <summary>
     /// DataUpdatable: the recordset's Updatable, for the column kinds the records show. On a read-only open every stored
@@ -3136,6 +3145,47 @@ internal sealed unsafe class FieldObject : DaoObject
             case RecordsetAfterRollback.NotRecorded:
             case RecordsetAfterRollback.EditedBeforeMoveFirst:
                 return FieldsObject.AfterRollbackNamed("Field.Value");
+        }
+        if (column.TypeCode == NativeTypes.Complex)
+        {
+            int? fkId;
+            if (recordset.FrameIfMade is { Mode: not EditMode.None } editFrame)
+            {
+                fkId = editFrame.EnsureComplexColumnId(column);
+            }
+            else
+            {
+                if (recordset.UnpublishedRead("Field.Value") is { } unpublishedComplex)
+                {
+                    return unpublishedComplex;
+                }
+                if (recordset.ReadsNullAfterAddNewMoveZero)
+                {
+                    return CallResult.Of(OwnedVariant.Null());
+                }
+                FieldResult read = recordset.Cursor.Read(column);
+                if (read.Failure == CursorFailure.NoCurrentRecord)
+                {
+                    return FieldFailure(3021, DaoErrors.NoCurrentRecord);
+                }
+                if (read.Failure == CursorFailure.DeletedRecord)
+                {
+                    return FieldFailure(3167, DaoErrors.RecordDeleted);
+                }
+                if (!read.Succeeded)
+                {
+                    return CallResult.Fail(Failure.NotImplemented($"Field.Value when complex FK cannot be read: {read.Failure} {read.Detail}"));
+                }
+                fkId = read.Value.Kind == NativeKind.Long ? (int)read.Value.Integer : null;
+            }
+            return ComplexChildRecordsetObject.Open(
+                recordset.Database,
+                (int)recordset.Cursor.Table.FirstPage,
+                column,
+                fkId,
+                () => recordset.Closed,
+                () => !recordset.Closed && recordset.Updatable && recordset.FrameIfMade is { Mode: not EditMode.None },
+                out _);
         }
         if (recordset.FrameIfMade is { Mode: not EditMode.None } frame)
         {
@@ -3495,7 +3545,7 @@ internal sealed unsafe class FieldObject : DaoObject
         return value.FitsAutomation ? null : CallResult.Fail(Failure.NotImplemented($"Field.Value of a Decimal beyond VT_DECIMAL ({value.Magnitude} at scale {value.Scale})"));
     }
 
-    private static OwnedVariant ByteArray(byte[] bytes)
+    internal static OwnedVariant ByteArray(byte[] bytes)
     {
         nint array = SafeArrays.Create(VarType.UI1, (0, bytes.Length));
         bytes.CopyTo(new Span<byte>(SafeArrays.ElementPointer(array, 0), bytes.Length));
