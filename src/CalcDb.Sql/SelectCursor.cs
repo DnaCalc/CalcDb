@@ -4224,25 +4224,38 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             int[] order = [.. Enumerable.Range(0, rows.Count)];
             bool refused = false;
             TryBuildCompositeOrderKeys(rows.Count, k);
-            (int ties, bool useAceAllEqualQuicksort, string? tieOpen) = TieRule(rows.Count);
-            if (useAceAllEqualQuicksort)
+            (int ties, TieDisposition disposition, string? tieOpen) = TieRule(rows.Count);
+            if (disposition != TieDisposition.StorageOrder)
             {
-                bool allEqual = true;
-                for (int i = 1; i < rows.Count; i++)
+                bool allEqual = AreAllOrderKeysEqual(rows.Count, k, ref refused);
+                if (refused)
                 {
-                    if (CompareKeys(0, i, k, ref refused) != 0 || refused)
+                    _compositeSlab = null;
+                    _compositeOffsets = null;
+                    failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.MixedOrderTypes", "ORDER BY over values of types the relational order does not rank against each other (text and number, Decimal)");
+                    return null;
+                }
+                if (disposition == TieDisposition.MemoPreserveAllEqualOrRefuse)
+                {
+                    if (allEqual)
                     {
-                        allEqual = false;
-                        break;
+                        // evidence/r-q64-ready-gate/roworder-multikey-ties-and-derived-accdb (0a884ddbeb.a1):
+                        // TMemo18 (18 rows sharing a 255-char prefix) preserves insertion/PK order (+1) for ASC and DESC.
+                        _ordered = order;
+                        return [.. order.Select(i => rows[i])];
                     }
+                    tieOpen = "the order of tied rows under a Memo ORDER BY key is not recorded";
                 }
-                if (allEqual && !refused)
+                else if (disposition == TieDisposition.AceQuicksortOrRefuse)
                 {
-                    ApplyAceSnapshotAllEqualSort(order);
-                    _ordered = order;
-                    return [.. order.Select(i => rows[i])];
+                    if (allEqual)
+                    {
+                        ApplyAceSnapshotAllEqualSort(order);
+                        _ordered = order;
+                        return [.. order.Select(i => rows[i])];
+                    }
+                    tieOpen ??= "a snapshot or forward-only sort of >= 16 rows with distinct ORDER BY keys uses an unidentified multi-level quicksort tie permutation";
                 }
-                tieOpen = "a snapshot or forward-only sort of >= 16 rows with distinct ORDER BY keys uses an unidentified multi-level quicksort tie permutation";
             }
             Array.Sort(order, (x, y) =>
             {
@@ -4678,35 +4691,54 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
         }
 
+        private enum TieDisposition
+        {
+            StorageOrder,
+            AceQuicksortOrRefuse,
+            MemoPreserveAllEqualOrRefuse,
+            OpenRefusal,
+        }
+
         /// <summary>
         /// The order of tied rows over <paramref name="count"/> rows in storage order: 1 storage order, -1 its reverse, with
         /// null; or the reason no rule decides it (the sort then keeps storage order and records the tied runs).
         /// </summary>
-        private (int Ties, bool UseAceAllEqualQuicksort, string? Open) TieRule(int count)
+        private (int Ties, TieDisposition Disposition, string? Open) TieRule(int count)
         {
             if (plan.IsUnion || plan.Tree is not null)
             {
-                return (1, false, "the order of tied joined or union rows is not recorded");
+                return (1, TieDisposition.OpenRefusal, "the order of tied joined or union rows is not recorded");
             }
             if (plan.Predicate != SelectPredicate.All)
             {
-                return (1, false, "the order of tied DISTINCT rows is not recorded");
+                return (1, TieDisposition.OpenRefusal, "the order of tied DISTINCT rows is not recorded");
             }
             if (plan.Order.Any(o => o.MemoPrefix))
             {
-                // r-sql-13b/memo-order-scope & r-sort-3b/memo-order-sql: Memo ORDER BY keys do not follow the
-                // <= 15 reverse tie rule (-1) observed on Text/Numeric keys.
-                return (1, false, "the order of tied rows under a Memo ORDER BY key is not recorded");
+                // r-q64-ready-gate/roworder-multikey-ties-and-derived-accdb (0a884ddbeb.a1) TMemo18:
+                // all-equal Memo prefix ties preserve insertion/PK order (+1) on Snapshot and ForwardOnly.
+                if (!plan.Grouped && kind is ResultKind.Snapshot or ResultKind.ForwardOnly)
+                {
+                    return (1, TieDisposition.MemoPreserveAllEqualOrRefuse, null);
+                }
+                return (1, TieDisposition.OpenRefusal, "the order of tied rows under a Memo ORDER BY key is not recorded");
             }
             bool descending = plan.Order[0].Descending;
             bool mixed = plan.Order.Any(o => o.Descending != descending);
             if (plan.Grouped)
             {
-                // evidence/r-par-1/order-join-ties-top-and-group-ties (061eb7d967.a1) calls g11..g14 (TOP + GROUP BY)
-                // vs r-sql-13b/memo-distinct-scope (GROUP BY without TOP): only TOP-sliced <= 15 groups reverse (-1).
-                return plan.Top is not null && !mixed && count <= 15
-                    ? (-1, false, null)
-                    : (1, false, "the order of tied groups is not recorded");
+                // evidence/r-par-1/order-join-ties-top-and-group-ties (061eb7d967.a1) calls g11..g14 (TOP + GROUP BY <= 15)
+                // and evidence/r-q64-ready-gate/roworder-multikey-ties-and-derived-accdb (0a884ddbeb.a1) TGrp (18 tied groups):
+                // TOP-sliced <= 15 groups reverse (-1); >= 16 all-equal Snapshot/ForwardOnly groups use ACE 16 quicksort.
+                if (plan.Top is not null && !mixed && count <= 15)
+                {
+                    return (-1, TieDisposition.StorageOrder, null);
+                }
+                if (count >= 16 && (kind == ResultKind.Snapshot || (kind == ResultKind.ForwardOnly && !mixed)))
+                {
+                    return (1, TieDisposition.AceQuicksortOrRefuse, "the order of tied groups is not recorded");
+                }
+                return (1, TieDisposition.OpenRefusal, "the order of tied groups is not recorded");
             }
             // evidence/r-q62-ready-gate/roworder-snapshot-ties-and-top-accdb (3366f553c4.a1) and r-def-cursor-dao/pos-query-top:
             // TOP queries and unindexed single-column ORDER BY dynasets use Snapshot tie order (reverse for <= 15,
@@ -4717,29 +4749,96 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             if (snapshotTieOrder)
             {
                 return count <= 15
-                    ? (-1, false, null)
-                    : (1, true, null);
+                    ? (-1, TieDisposition.StorageOrder, null)
+                    : (1, TieDisposition.AceQuicksortOrRefuse, null);
             }
             if (kind == ResultKind.ForwardOnly)
             {
-                if (mixed)
+                // r-q64-ready-gate/roworder-multikey-ties-and-derived-accdb (0a884ddbeb.a1) TMix16 ForwardOnly (K1 DESC, K2 ASC):
+                // >= 16 all-equal ForwardOnly uses ACE 16 quicksort regardless of mixed key directions; <= 15 mixed stays refused.
+                if (mixed && count <= 15)
                 {
-                    return (1, false, "a forward-only result's tie order under keys of mixed directions is not recorded");
+                    return (1, TieDisposition.OpenRefusal, "a forward-only result's tie order under keys of mixed directions is not recorded");
                 }
                 return count <= 15
-                    ? (-1, false, null)
-                    : (1, true, null);
+                    ? (-1, TieDisposition.StorageOrder, null)
+                    : (1, TieDisposition.AceQuicksortOrRefuse, null);
             }
             return kind switch
             {
                 // evidence/r-cursor-1b/sort-expression-forms calls 24, 50, 180 and filter-expression-forms call 219:
                 // a derived Filter/Sort dynaset of <= 9 rows lists ORDER BY ties in reverse storage order (-1) for ASC, DESC, and mixed directions.
-                ResultKind.Dynaset when derived && count <= 9 => (-1, false, null),
-                ResultKind.Dynaset when derived => (1, false, "a derived dynaset of more than 9 rows' tie order is not recorded"),
-                ResultKind.Dynaset when mixed => (1, false, "a dynaset's tie order under keys of mixed directions is not recorded"),
-                ResultKind.Dynaset => (DynasetTieSign(descending), false, null),
-                _ => (1, false, "a forward-only result's tie order is not recorded"),
+                ResultKind.Dynaset when derived && count <= 9 => (-1, TieDisposition.StorageOrder, null),
+                ResultKind.Dynaset when derived => (1, TieDisposition.OpenRefusal, "a derived dynaset of more than 9 rows' tie order is not recorded"),
+                ResultKind.Dynaset when mixed => HasExactCompoundDynasetOrderIndex()
+                    ? (1, TieDisposition.StorageOrder, null)
+                    : (1, TieDisposition.OpenRefusal, "a dynaset's tie order under keys of mixed directions is not recorded"),
+                ResultKind.Dynaset => (DynasetTieSign(descending), TieDisposition.StorageOrder, null),
+                _ => (1, TieDisposition.OpenRefusal, "a forward-only result's tie order is not recorded"),
             };
+        }
+
+        private bool AreAllOrderKeysEqual(int rowCount, int k, ref bool refused)
+        {
+            for (int i = 1; i < rowCount; i++)
+            {
+                if (CompareKeys(0, i, k, ref refused) != 0 || refused)
+                {
+                    return false;
+                }
+            }
+            return !refused;
+        }
+
+        /// <summary>
+        /// Multi-key Dynaset tie preservation (0a884ddbeb.a1 TMix16: <c>SELECT ID FROM TMix16 ORDER BY K1 ASC, K2 DESC</c>
+        /// with <c>IX_TM16 (K1, K2 DESC)</c>): an unfiltered single-table non-derived Dynaset walking a matching non-unique
+        /// compound index in forward order preserves storage/PK tie order (+1).
+        /// </summary>
+        private bool HasExactCompoundDynasetOrderIndex()
+        {
+            if (derived || plan.Order.Count <= 1 || plan.Sources.Count != 1 || plan.Sources[0].Subquery is not null || plan.Where is not null)
+            {
+                return false;
+            }
+            TableDefinition table = plan.Sources[0].Table;
+            IndexDescriptorRules idxRules = FormatDescriptor.Jet4Family.IndexDescriptor;
+            var cols = new List<ColumnDescriptor>(plan.Order.Count);
+            foreach (OrderKey ord in plan.Order)
+            {
+                if (ord.Program.BareField is not { Column: var orderCol })
+                {
+                    return false;
+                }
+                cols.Add(orderCol);
+            }
+            foreach (LogicalIndex li in table.LogicalIndexes)
+            {
+                if (li.PhysicalNumber < 0 || li.PhysicalNumber >= table.PhysicalIndexes.Count)
+                {
+                    continue;
+                }
+                PhysicalIndex pi = table.PhysicalIndexes[li.PhysicalNumber];
+                if (pi.Columns.Count != cols.Count || pi.Unique(idxRules) || pi.IgnoreNulls(idxRules))
+                {
+                    continue;
+                }
+                bool matches = true;
+                for (int j = 0; j < cols.Count; j++)
+                {
+                    if (pi.Columns[j].PhysicalNumber != cols[j].PhysicalNumber
+                        || pi.Columns[j].Ascending == plan.Order[j].Descending)
+                    {
+                        matches = false;
+                        break;
+                    }
+                }
+                if (matches)
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         private bool IsUnindexedSingleColumnOrder()
