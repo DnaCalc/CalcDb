@@ -680,13 +680,13 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     /// </summary>
     public static readonly TimeSpan ObservedNewBurstMin = TimeSpan.FromSeconds(1);
 
+    /// <summary>Upper bound on elapsed time between same-burst delete commits (evidence/r-q67-ready-gate/sort3-np-and-delete-burst-accdb).</summary>
+    public static readonly TimeSpan ObservedDeleteSameBurstMax = TimeSpan.FromMilliseconds(505);
+
     /// <summary>
     /// The shortest pause observed after an automatic Delete to start a new burst and flush prior deletions: 650 ms
     /// (<c>evidence/r-q65-ready-gate/edit-publication-counter-and-rules-accdb-mdb</c>, <c>q65-burst-del.accdb</c> calls 274-304).
     /// </summary>
-    /// <summary>Upper bound on elapsed time between same-burst delete commits (evidence/r-q67-ready-gate/sort3-np-and-delete-burst-accdb).</summary>
-    public static readonly TimeSpan ObservedDeleteSameBurstMax = TimeSpan.FromMilliseconds(505);
-
     public static readonly TimeSpan ObservedDeleteNewBurstMin = TimeSpan.FromMilliseconds(650);
 
     private sealed class TableAcceptedIndex
@@ -2157,7 +2157,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 else
                 {
                     TimeSpan maxSameBurst = isDelete ? ObservedDeleteSameBurstMax : ObservedSameBurstMax;
-                    return (MutationOpen.CommitBurstGap, $"elapsed {elapsed.TotalSeconds:F3} s since the previous lazy write falls in the unobserved [{maxSameBurst.TotalSeconds:F3} s, {minNewBurst.TotalSeconds:F2} s) commit-counter burst gap ({(isDelete ? "evidence/r-q65-ready-gate/edit-publication-counter-and-rules-accdb-mdb; r-q67-ready-gate/sort3-np-and-delete-burst-accdb" : "evidence/r-q8-header-counter")})");
+                    return (MutationOpen.CommitBurstGap, $"elapsed {elapsed.TotalSeconds:F3} s since the previous lazy write falls in the unobserved {(isDelete ? "(" : "[")}{maxSameBurst.TotalSeconds:F3} s, {minNewBurst.TotalSeconds:F2} s) commit-counter burst gap ({(isDelete ? "evidence/r-q65-ready-gate/edit-publication-counter-and-rules-accdb-mdb; r-q67-ready-gate/sort3-np-and-delete-burst-accdb" : "evidence/r-q8-header-counter")})");
                 }
             }
         }

@@ -400,13 +400,11 @@ public sealed class DdlAlterAndDefaultReplayTests
             Assert.Equal(afterDropT, noResDb.Image.Snapshot());
         }
 
-        // F1: Rewriting UPDATE (e.g. variable-column update) on a table with dropped columns stays refused honestly without mutating pages.
+        // evidence/r-q67-ready-gate/calc-recompute-and-text-date-accdb (69ae3fe147.a1 calls 466-467): UPDATE on a table with dropped columns succeeds.
         Assert.True(ActionExecutor.Execute("ALTER TABLE T DROP COLUMN D", db).Succeeded);
-        byte[] afterDrop = db.Image.Snapshot();
         ActionOutcome updAfterDrop = ActionExecutor.Execute("UPDATE T SET S = 'updated' WHERE ID = 1", db);
-        Assert.False(updAfterDrop.Succeeded);
-        Assert.True(updAfterDrop.Failure?.IsNotModelled);
-        Assert.Equal(afterDrop, db.Image.Snapshot());
+        Assert.True(updAfterDrop.Succeeded, updAfterDrop.Failure?.ToString());
+        Assert.Equal(1, updAfterDrop.RecordsAffected);
 
         // F4: AutoNumber/COUNTER columns stay refused on ALTER COLUMN and DROP COLUMN.
         Assert.True(ActionExecutor.Execute("CREATE TABLE TAuto (C COUNTER, V LONG)", db).Succeeded);
@@ -806,6 +804,78 @@ public sealed class DdlAlterAndDefaultReplayTests
             }
         }
         return [];
+    }
+
+    /// <summary>
+    /// <c>r-q67-ready-gate/calc-recompute-and-text-date-accdb</c> (<c>69ae3fe147.a1</c> calls 410, 426, 430):
+    /// dropping a base column (<c>CD DROP COLUMN A</c>) or dropping a calculated column (<c>CD2 DROP COLUMN C</c>)
+    /// succeeds when the remaining <c>MSysObjects.LvProp</c> stays a SingleRow LVAL, and renaming a referenced
+    /// column breaks queries with <c>3883</c>.
+    /// </summary>
+    [Fact]
+    public void R_q67_calculated_drop_column_CD_and_CD2_match_ACE()
+    {
+        using var dbCalc = new WritableSqlFixture(EmptyAccdbSha);
+        SchemaWriter writer1 = dbCalc.OpenSchemaWriter(out string? wFail1)!;
+        Assert.Null(wFail1);
+        SchemaOutcome crCd = writer1.CreateTable(
+            dbCalc.Workspace,
+            new CreateTableRequest(
+                "CD",
+                [
+                    new NewField("ID", NewFieldType.Long),
+                    new NewField("A", NewFieldType.Long),
+                    new NewField("B", NewFieldType.Text, 20),
+                    new NewField("C", NewFieldType.Text, 255, Expression: "[B] & '-calc'"),
+                    new NewField("N", NewFieldType.Long, Expression: "[A] * 2"),
+                ],
+                SchemaRoute.Dao,
+                RuleBinder: new CalcDb.Expressions.ExpressionRuleBinder(dbCalc.Context)),
+            0,
+            0);
+        Assert.True(crCd.Succeeded, crCd.Refused?.ToString() ?? crCd.Accepted.Detail);
+        dbCalc.OnSchemaPublished(crCd.ExtentPages);
+        ActionOutcome insCd = ActionExecutor.Execute("INSERT INTO CD (ID, A, B) VALUES (1, 5, 'x')", dbCalc);
+        Assert.True(insCd.Succeeded, insCd.Failure?.ToString());
+        ActionOutcome dropA = ActionExecutor.Execute("ALTER TABLE CD DROP COLUMN A", dbCalc);
+        Assert.True(dropA.Succeeded, dropA.Failure?.ToString());
+
+        using var dbCd2 = new WritableSqlFixture(EmptyAccdbSha);
+        SchemaWriter writer2 = dbCd2.OpenSchemaWriter(out string? wFail2)!;
+        Assert.Null(wFail2);
+        SchemaOutcome crCd2 = writer2.CreateTable(
+            dbCd2.Workspace,
+            new CreateTableRequest(
+                "CD2",
+                [
+                    new NewField("ID", NewFieldType.Long),
+                    new NewField("A", NewFieldType.Long),
+                    new NewField("B", NewFieldType.Text, 20),
+                    new NewField("C", NewFieldType.Text, 255, Expression: "[B] & '-calc'"),
+                    new NewField("N", NewFieldType.Long, Expression: "[A] * 2"),
+                ],
+                SchemaRoute.Dao,
+                RuleBinder: new CalcDb.Expressions.ExpressionRuleBinder(dbCd2.Context)),
+            0,
+            0);
+        Assert.True(crCd2.Succeeded, crCd2.Refused?.ToString() ?? crCd2.Accepted.Detail);
+        dbCd2.OnSchemaPublished(crCd2.ExtentPages);
+        Assert.True(ActionExecutor.Execute("INSERT INTO CD2 (ID, A, B) VALUES (1, 5, 'x')", dbCd2).Succeeded);
+        // Rename CD2.A -> A2 -> stored N becomes InvalidExpression (3883 at DAO/SQL open); DROP COLUMN C succeeds (69ae3fe147.a1 calls 418, 426, 430):
+        SchemaWriter writer3 = dbCd2.OpenSchemaWriter(out string? wFail3)!;
+        Assert.Null(wFail3);
+        SchemaOutcome ren = writer3.RenameColumn(dbCd2.Workspace, new RenameColumnRequest("CD2", "A", "A2", SchemaRoute.Dao), 0);
+        Assert.True(ren.Succeeded, ren.Refused?.ToString() ?? ren.Accepted.Detail);
+        dbCd2.OnSchemaPublished(ren.ExtentPages);
+        CalcDb.Isam.Edit.TableEditContext? cd2Edit = dbCd2.EditContext("CD2", out string? editFail);
+        Assert.Null(editFail);
+        Assert.Equal(CalcDb.Isam.Edit.CalculatedBindStatus.InvalidExpression, cd2Edit!.Semantics.Columns.Single(c => c.Column.Name == "N").CalculatedStatus);
+        ActionOutcome dropCalcC = ActionExecutor.Execute("ALTER TABLE CD2 DROP COLUMN C", dbCd2);
+        Assert.True(dropCalcC.Succeeded, dropCalcC.Failure?.ToString());
+        TableDefinition? cd2After = dbCd2.Table("CD2");
+        Assert.NotNull(cd2After);
+        Assert.DoesNotContain(cd2After!.Columns, c => c.Name == "C");
+        Assert.Contains(cd2After.Columns, c => c.Name == "N");
     }
 
     private static void AssertImagesEqual(

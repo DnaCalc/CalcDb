@@ -455,6 +455,48 @@ public sealed class StatisticalAggregateTests
         }
     }
 
+    /// <summary>
+    /// <c>r-q67-ready-gate/fgi-fgp-fold-and-locale-extra-accdb</c> (<c>2beab66e9a.a1</c> calls 7-80; <c>fold-many-FGI</c>, <c>fold-many-FGP</c>):
+    /// 4,096 groups of 3 rows preserve scan (<c>id</c>) order for <c>First(id)</c>, <c>Last(id)</c>, and <c>Sum(d)</c>
+    /// on both pre-indexed <c>FGI</c> and post-<c>CREATE INDEX IX_FG_G ON FG (g)</c> <c>FG</c>.
+    /// </summary>
+    [Fact]
+    public void Many_group_FGI_and_post_load_FGP_preserve_scan_order_and_match_r_q67()
+    {
+        const string R67FoldSha = "2eef13dbb455a4214054d5e3d603495d7136718d8c4611d8c6170b5e2bbc9952";
+        using var db = new WritableSqlFixture(R67FoldSha);
+
+        static void AssertFoldRows(ISqlDatabase source, string tableName)
+        {
+            using BoundSelect? plan = BoundSelect.Prepare(
+                $"SELECT g, Sum(d) AS s, First(id) AS fi, Last(id) AS la FROM {tableName} GROUP BY g",
+                source,
+                out SqlFailure? prepFail);
+            Assert.Null(prepFail);
+            using SelectCursor? cur = SelectCursor.Open(plan!, source, ResultKind.Snapshot, out SqlFailure? openFail);
+            Assert.Null(openFail);
+            int rows = 0;
+            while (!cur!.Eof)
+            {
+                rows++;
+                int g = ReadInt32(cur, 0);
+                Assert.Equal(rows, g);
+                AssertDoubleExact(cur, 1, 0.0);
+                Assert.Equal(g, ReadInt32(cur, 2));
+                Assert.Equal(8192 + g, ReadInt32(cur, 3));
+                cur.MoveNext();
+            }
+            Assert.Equal(4096, rows);
+        }
+
+        AssertFoldRows(db, "FGI");
+
+        ActionOutcome createIx = ActionExecutor.Execute("CREATE INDEX IX_FG_G ON FG (g)", db);
+        Assert.True(createIx.Succeeded, createIx.Failure?.ToString());
+
+        AssertFoldRows(db, "FG");
+    }
+
     private static (int? Type, int? Size, ResultAggregateKind Aggregate) Meta(ResultColumn col) =>
         (col.FieldType, col.Size, col.Aggregate);
 

@@ -238,6 +238,10 @@ public sealed class DatabaseProtectionTests
     [InlineData(1034, "n", "\u00F1", FieldNameClash.None)]
     [InlineData(1034, "ll", "LL", FieldNameClash.Duplicate)]
     [InlineData(1034, "ch", "CH", FieldNameClash.Duplicate)]
+    // 0x0414 Norwegian (r-q67-ready-gate ed7353154e.a1)
+    [InlineData(1044, "a", "A", FieldNameClash.Duplicate)]
+    [InlineData(1044, "a", "a ", FieldNameClash.Undecided)]
+    [InlineData(1044, "\u00E6", "\u00F8", FieldNameClash.Undecided)]
     public void FieldNameComparison_matches_remaining_r_q64_locale_records(
         ushort lcid,
         string first,

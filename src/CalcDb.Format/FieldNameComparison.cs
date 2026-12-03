@@ -31,7 +31,7 @@ public static class FieldNameComparison
 {
     private static bool IsRecordedExtraLocale(TextSortOrder order) =>
         order is { Reserved: 0, Version: 0 }
-        && order.Identifier is 1029 or 1030 or 1032 or 1034 or 1036 or 1041 or 1049 or 1053 or 1055 or 1063 or 2057;
+        && order.Identifier is 1029 or 1030 or 1032 or 1034 or 1036 or 1041 or 1044 or 1049 or 1053 or 1055 or 1063 or 2057;
 
     private static bool IsRecordedLocaleNonAsciiClash(string a, string b, TextSortOrder so, out bool isDuplicate)
     {
@@ -346,7 +346,7 @@ public static class FieldNameComparison
     /// <summary>
     /// Field-name comparison across General Legacy (<c>1033/0</c>), General (<c>1033/1</c>), German (<c>0x0407</c>),
     /// and recorded extra locales (<c>0x0405</c>, <c>0x0406</c>, <c>0x0408</c>, <c>0x040A</c>, <c>0x040C</c>,
-    /// <c>0x0411</c>, <c>0x0419</c>, <c>0x041D</c>, <c>0x041F</c>, <c>0x0427</c>, <c>0x0809</c>).
+    /// <c>0x0411</c>, <c>0x0414</c>, <c>0x0419</c>, <c>0x041D</c>, <c>0x041F</c>, <c>0x0427</c>, <c>0x0809</c>).
     /// </summary>
     public static FieldNameClash FieldNameClashOf(
         IEnumerable<string> earlier,

@@ -5254,7 +5254,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 sorted.Add(0);
             }
             bool derived = plan.Sources.Count == 1 && plan.Sources[0].Subquery is not null;
-            if ((keys > 0 || plan.Tree is not null || derived) && roots.Count > 0 && FeedOrderOpen() is { } feedOpen)
+            bool checkIndexedGroupSize = keys > 0 && plan.Tree is null && !derived && roots.Count > 0 && HasOrderSensitiveAggregate() && HasIndexedGroupKey();
+            if ((keys > 0 || plan.Tree is not null || derived) && roots.Count > 0 && FeedOrderOpen(checkIndexedKeys: false) is { } feedOpen)
             {
                 failure = feedOpen;
                 return null;
@@ -5282,6 +5283,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             List<byte[]>? groupCompositeKeys = useGroupComposite ? [] : null;
             NativeVariant[] probe = new NativeVariant[Math.Max(keys, 1)];
+            List<int>? indexedGroupCounts = checkIndexedGroupSize ? [] : null;
             SqlFailure? unprobedMixedBigInt = null;
             foreach (ResultRow root in roots)
             {
@@ -5375,6 +5377,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     if (group < 0)
                     {
                         group = NewGroup(states);
+                        indexedGroupCounts?.Add(0);
                         for (int k = 0; k < keys; k++)
                         {
                             _slots[(group * _slotWidth) + k] = probe[k];
@@ -5383,12 +5386,35 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         groupCompositeKeys?.Add(probeKeyBytes!);
                         sorted.Insert(lo, group);
                     }
+                    if (indexedGroupCounts is not null)
+                    {
+                        indexedGroupCounts[group]++;
+                    }
                     ClearProbe(probe, keys);
                 }
                 for (int a = 0; a < aggregates.Count; a++)
                 {
                     if (Step(aggregates[a], ref CollectionsMarshal.AsSpan(states)[(group * aggregates.Count) + a], mixedBigIntSumColumns, ref unprobedMixedBigInt, out failure) is false)
                     {
+                        return null;
+                    }
+                }
+            }
+            if (indexedGroupCounts is not null)
+            {
+                const int MaxRecordedIndexedGroupRows = 16;
+                foreach (int count in indexedGroupCounts)
+                {
+                    if (count > MaxRecordedIndexedGroupRows)
+                    {
+                        // r-par-1/fold-double-large-var FLI (4098 rows/group): rotated multi-leaf indexed feed order;
+                        // r-q67-ready-gate/fgi-fgp-fold-and-locale-extra-accdb (2beab66e9a.a1): 4096 groups x 3 rows keep id order.
+                        for (int i = 0; i < states.Count; i++)
+                        {
+                            AggregateState st = states[i];
+                            SelectValues.Clear(ref st.Value);
+                        }
+                        failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.FeedOrderIndex", "an order-sensitive aggregate grouped by an indexed key: the feed order through the index is not identified (PAR-FOLD)");
                         return null;
                     }
                 }
@@ -6260,15 +6286,30 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             return true;
         }
 
-        /// <summary>
-        /// PAR-FOLD: with an index on a GROUP BY key maintained during insert, ACE feeds an equal-key run in a rotated order,
-        /// not identified; order-sensitive aggregates (First, Last, or a floating Sum, Avg, Var, VarP, StDev, StDevP) over such a key are named.
-        /// </summary>
-        private SqlFailure? FeedOrderOpen()
-        {
-            bool sensitive = plan.Aggregates.Any(a => a.Kind is AggregateKind.First or AggregateKind.Last
+        private bool HasOrderSensitiveAggregate() =>
+            plan.Aggregates.Any(a => a.Kind is AggregateKind.First or AggregateKind.Last
                 || (a.Kind is AggregateKind.Sum or AggregateKind.Avg or AggregateKind.Var or AggregateKind.VarP or AggregateKind.StDev or AggregateKind.StDevP && a.FloatingInput));
-            if (!sensitive)
+
+        private bool HasIndexedGroupKey()
+        {
+            SourceSlot s = plan.Sources[0];
+            foreach (BoundExpression key in plan.Keys)
+            {
+                if (key.BareField is { } field && s.IndexLeaders.Contains(field.Column.PhysicalNumber))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// PAR-FOLD: with an index on a GROUP BY key maintained during insert, ACE feeds a large equal-key run (4098 rows/group on FLI)
+        /// in a rotated order, whereas 4096-group FGI/FGP (3 rows/group, 2beab66e9a.a1) keep scan/id order.
+        /// </summary>
+        private SqlFailure? FeedOrderOpen(bool checkIndexedKeys = true)
+        {
+            if (!HasOrderSensitiveAggregate())
             {
                 return null;
             }
@@ -6287,12 +6328,9 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 // table's order, and the order they do reach it in is not identified.
                 return SqlFailure.Open(SqlPhase.Open, "NotModelled.FeedOrderDerived", "an order-sensitive aggregate (First, Last, or a floating Sum, Avg, Var, VarP, StDev, StDevP) over a derived table with ORDER BY");
             }
-            foreach (BoundExpression key in plan.Keys)
+            if (checkIndexedKeys && HasIndexedGroupKey())
             {
-                if (key.BareField is { } field && s.IndexLeaders.Contains(field.Column.PhysicalNumber))
-                {
-                    return SqlFailure.Open(SqlPhase.Open, "NotModelled.FeedOrderIndex", "an order-sensitive aggregate grouped by an indexed key: the feed order through the index is not identified (PAR-FOLD)");
-                }
+                return SqlFailure.Open(SqlPhase.Open, "NotModelled.FeedOrderIndex", "an order-sensitive aggregate grouped by an indexed key: the feed order through the index is not identified (PAR-FOLD)");
             }
             return null;
         }

@@ -3280,6 +3280,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
         var cts = new CancellationTokenSource();
         var op = new AsyncActionOperation(this, session, effectiveSql, editContext, cts);
         _asyncExecute = op;
+        bool canRetryLock = !DdlParser.IsDdlLeadingKeyword(effectiveSql);
         op.Task = Task.Factory.StartNew(() =>
         {
             const double AsyncLockWaitMs = 2150.0;
@@ -3287,7 +3288,6 @@ internal sealed unsafe class ConnectionObject : AdoObject
             ActionOutcome outcome;
             while (true)
             {
-                session.Core.RefreshTableBeforeWrite(targetTableName);
                 outcome = ActionExecutor.Execute(
                     effectiveSql,
                     session.Sql,
@@ -3296,7 +3296,8 @@ internal sealed unsafe class ConnectionObject : AdoObject
                     ActionErrorSource.Ado,
                     acceptsFailure: f => TryMapActionFailure(session, effectiveSql, editContext, f, allowAdoConnectionExecute: true, out _) is not null,
                     cancellationToken: cts.Token);
-                if (outcome.Succeeded
+                if (!canRetryLock
+                    || outcome.Succeeded
                     || outcome.Failure is not { IsNotModelled: false, Number: 3188 or 3218 }
                     || cts.IsCancellationRequested
                     || ElapsedMs(waitStart) >= AsyncLockWaitMs)
@@ -3307,6 +3308,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 {
                     break;
                 }
+                session.Core.RefreshTableBeforeWrite(targetTableName);
             }
             return new AsyncActionOutcome(outcome, cts.IsCancellationRequested);
         }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
@@ -3423,8 +3425,10 @@ internal sealed unsafe class ConnectionObject : AdoObject
 
         MappedProviderError? TryMapFailure(SqlFailure failure, out Failure? unmodelled) =>
             TryMapActionFailure(session, effectiveSql, editContext, failure, allowAdoConnectionExecute, out unmodelled);
-
+        bool canRetryLock = !DdlParser.IsDdlLeadingKeyword(effectiveSql);
         ActionOutcome outcome;
+        const double SyncLockWaitMs = 2150.0;
+        long waitStart = System.Diagnostics.Stopwatch.GetTimestamp();
         if (!allowAdoConnectionExecute && (commandParameters is not null || !ReferenceEquals(effectiveSql, sql)))
         {
             using BoundAction? plan = BoundAction.Prepare(effectiveSql, session.Sql, out SqlFailure? prepFail);
@@ -3453,13 +3457,25 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 }
                 try
                 {
-                    outcome = ActionExecutor.Execute(
-                        plan,
-                        session.Sql,
-                        128,
-                        boundParams,
-                        ActionErrorSource.AdoCommand,
-                        acceptsFailure: f => TryMapFailure(f, out _) is not null);
+                    while (true)
+                    {
+                        outcome = ActionExecutor.Execute(
+                            plan,
+                            session.Sql,
+                            128,
+                            boundParams,
+                            ActionErrorSource.AdoCommand,
+                            acceptsFailure: f => TryMapFailure(f, out _) is not null);
+                        if (!canRetryLock
+                            || outcome.Succeeded
+                            || outcome.Failure is not { IsNotModelled: false, Number: 3188 or 3218 }
+                            || ElapsedMs(waitStart) >= SyncLockWaitMs)
+                        {
+                            break;
+                        }
+                        Thread.Sleep(40);
+                        session.Core.RefreshTableBeforeWrite(parsed?.TargetName);
+                    }
                 }
                 finally
                 {
@@ -3472,13 +3488,27 @@ internal sealed unsafe class ConnectionObject : AdoObject
             // ADO executes action statements atomically (like DAO dbFailOnError = 128).
             // Pass ActionErrorSource.Ado for ad-hoc Connection.Execute and ActionErrorSource.AdoCommand for Command.Execute;
             // never pass ActionErrorSource.Database from ADO.
-            outcome = ActionExecutor.Execute(
-                effectiveSql,
-                session.Sql,
-                128,
-                null,
-                allowAdoConnectionExecute ? ActionErrorSource.Ado : ActionErrorSource.AdoCommand,
-                acceptsFailure: f => TryMapFailure(f, out _) is not null);
+            // r-q67-ready-gate/ado-fields-meta-and-read-frozen-accdb (407ca4cf1d.a1 calls 159-189, results-timeout-lock-wait):
+            // Connection.Execute / Command.Execute wait ~2.15s on row/page lock (3188/3218) regardless of CommandTimeout.
+            while (true)
+            {
+                outcome = ActionExecutor.Execute(
+                    effectiveSql,
+                    session.Sql,
+                    128,
+                    null,
+                    allowAdoConnectionExecute ? ActionErrorSource.Ado : ActionErrorSource.AdoCommand,
+                    acceptsFailure: f => TryMapFailure(f, out _) is not null);
+                if (!canRetryLock
+                    || outcome.Succeeded
+                    || outcome.Failure is not { IsNotModelled: false, Number: 3188 or 3218 }
+                    || ElapsedMs(waitStart) >= SyncLockWaitMs)
+                {
+                    break;
+                }
+                Thread.Sleep(40);
+                session.Core.RefreshTableBeforeWrite(parsed?.TargetName);
+            }
         }
         if (outcome.Failure is { } sqlFailure)
         {

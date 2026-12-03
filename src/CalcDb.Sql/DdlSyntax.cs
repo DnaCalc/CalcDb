@@ -1185,6 +1185,15 @@ public static class DdlParser
                 return new DdlDataType(DdlTypeKind.Decimal);
             }
 
+            if (!allowAdoCheck && word is not null && string.Equals(word, "UNIQUEIDENTIFIER", StringComparison.OrdinalIgnoreCase))
+            {
+                // evidence/r-q2-fmt-sort/ado-ddl-guid-accdb, evidence/r-q67-ready-gate/calc-recompute-and-text-date-accdb (69ae3fe147.a1 call 502):
+                // DAO ANSI-89 SQL rejects UNIQUEIDENTIFIER with 3292 in CREATE TABLE.
+                failure = isAlter
+                    ? Open("NotModelled.DdlAlterTypeSyntax", "UNIQUEIDENTIFIER in DAO ALTER TABLE has no retained record")
+                    : Syntax(3292, SqlMessages.FieldDefinitionSyntaxError);
+                return null;
+            }
             if (word is null || !TypeKeywords.TryGetValue(word, out DdlTypeKind kind))
             {
                 failure = InvalidType();

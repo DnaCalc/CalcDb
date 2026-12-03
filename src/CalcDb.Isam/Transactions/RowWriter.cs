@@ -857,7 +857,41 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         List<int> changedPhysical = [];
         foreach (IGrouping<int, IndexCheck> tree in semantics.Indexes.GroupBy(x => x.Physical.Number))
         {
-            if (Entry(tree.First(), root, stored, values, seen, out byte[]? oldEntry, out byte[]? newEntry, out string? keyFailure) is not { } at)
+            IndexCheck index = tree.First();
+            PhysicalIndex physical = index.Physical;
+            if (physical.IgnoreNulls(_d.IndexDescriptor))
+            {
+                NullsInKey(index, stored, out bool oldAllNull, out bool oldAnyNull);
+                NullsInKey(index, values, out bool newAllNull, out bool newAnyNull);
+                if ((oldAnyNull && !oldAllNull && !IsRecordedPartialIgnoreNull(index))
+                    || (newAnyNull && !newAllNull && !IsRecordedPartialIgnoreNull(index)))
+                {
+                    return NotWritten($"{index.Logical.Name}: partial-Null key in multi-column IgnoreNulls index (ACE entry rule is recorded only for 2-column ascending Long/Text)");
+                }
+                if (oldAllNull && newAllNull)
+                {
+                    continue;
+                }
+                if (oldAllNull)
+                {
+                    if (!InsertIndexEntryForUpdate(index, root, values, seen, ref allocator, edits, footprint, out string? insFailure))
+                    {
+                        return NotWritten(insFailure!);
+                    }
+                    changedPhysical.Add(physical.Number);
+                    continue;
+                }
+                if (newAllNull)
+                {
+                    if (!DeleteIndexEntryForUpdate(index, root, stored, seen, ref releasedAtClose, edits, footprint, out string? delFailure))
+                    {
+                        return NotWritten(delFailure!);
+                    }
+                    changedPhysical.Add(physical.Number);
+                    continue;
+                }
+            }
+            if (Entry(index, root, stored, values, seen, out byte[]? oldEntry, out byte[]? newEntry, out string? keyFailure) is not { } at)
             {
                 if (keyFailure is not null)
                 {
@@ -865,7 +899,6 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                 }
                 continue; // the key did not change
             }
-            PhysicalIndex physical = tree.First().Physical;
             if (Replacement(physical, at, oldEntry!, newEntry!, seen) is not { } refused)
             {
                 edits.Add(new PageEdit(at.Leaf, new IndexEntryReplacement(oldEntry!, newEntry!, _d), PageRole.Index));
@@ -879,7 +912,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             int beforeReleasedCount = releasedAtClose.Count;
             if (!UpdateIndexEntryCrossLeaf(physical, at, oldEntry!, newEntry!, allocator, seen, edits, releasedAtClose, out string? updateIdxFailure))
             {
-                return NotWritten($"{tree.First().Logical.Name}: {updateIdxFailure ?? refused}");
+                return NotWritten($"{index.Logical.Name}: {updateIdxFailure ?? refused}");
             }
             for (int ei = beforeEditCount; ei < edits.Count; ei++)
             {
@@ -1938,6 +1971,149 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         {
             list.Add(resource);
         }
+    }
+
+    private bool InsertIndexEntryForUpdate(
+        IndexCheck index,
+        RowId root,
+        IReadOnlyList<NativeValue> values,
+        PrivateOverlay? seen,
+        ref PageAllocator? allocator,
+        List<PageEdit> edits,
+        List<LockResource> footprint,
+        out string? failure)
+    {
+        PhysicalIndex physical = index.Physical;
+        byte[]? newKey = Key(index, values, out string? keyFailure);
+        if (newKey is null)
+        {
+            failure = $"{index.Logical.Name}: {keyFailure}";
+            return false;
+        }
+        byte[] newEntry = EncodeEntry(newKey, root);
+        if (LeafForInsert(physical, newEntry, seen, out string? descentFailure) is not { } targetLeaf)
+        {
+            failure = $"{index.Logical.Name}: {descentFailure}";
+            return false;
+        }
+        using PagePin? leafPin = Seen(seen).Pin(targetLeaf).Pin;
+        if (leafPin is null)
+        {
+            failure = $"{index.Logical.Name}: leaf {targetLeaf} could not be pinned";
+            return false;
+        }
+        if (IndexPages.Decode(leafPin.Bytes, _d, out string? leafFailure) is not { } leaf || !leaf.IsLeaf)
+        {
+            failure = $"{index.Logical.Name}: page {targetLeaf}: {leafFailure ?? "not an index leaf"}";
+            return false;
+        }
+        byte[][] entries = IndexPages.Entries(leaf);
+        byte[] leafCopy = leafPin.Bytes.ToArray();
+        if (IndexEntryInsert.TryApply(leafCopy, newEntry, _d, out string? insertFailure))
+        {
+            edits.Add(new PageEdit(targetLeaf, new IndexEntryInsert(newEntry, _d), PageRole.Index));
+            AddUnique(footprint, new LockResource(targetLeaf, LockPurpose.IndexLeaf));
+            failure = null;
+            return true;
+        }
+        int before = edits.Count;
+        allocator ??= new PageAllocator(_cache, _d, ExtentOf(seen));
+        if (!GrownTree(physical, targetLeaf, leaf, entries, newEntry, allocator, seen, edits, out string? growFailure, allowUncoveredRecompress: true))
+        {
+            failure = $"{index.Logical.Name}: leaf {targetLeaf}: {insertFailure}; {growFailure} (W-05/growth-structural-closure)";
+            return false;
+        }
+        for (int e = before; e < edits.Count; e++)
+        {
+            AddUnique(footprint, new LockResource(edits[e].Page, edits[e].Role == PageRole.Map ? LockPurpose.Map : LockPurpose.IndexLeaf));
+        }
+        failure = null;
+        return true;
+    }
+
+    private bool DeleteIndexEntryForUpdate(
+        IndexCheck index,
+        RowId root,
+        NativeValue[] stored,
+        PrivateOverlay? seen,
+        ref List<uint>? releasedAtClose,
+        List<PageEdit> edits,
+        List<LockResource> footprint,
+        out string? failure)
+    {
+        PhysicalIndex physical = index.Physical;
+        byte[]? oldKey = Key(index, stored, out string? keyFailure);
+        if (oldKey is null)
+        {
+            failure = $"{index.Logical.Name}: {keyFailure}";
+            return false;
+        }
+        byte[] oldEntry = EncodeEntry(oldKey, root);
+        var navigator = new IndexNavigator(Seen(seen), _d, physical, _table.FirstPage);
+        IndexPosition? found = null;
+        for (IndexPosition? p = navigator.LowerBound(KeyBound.Low(oldKey)); p is { } hit && navigator.KeyMatches(hit, KeyBound.Low(oldKey)); p = navigator.Next(hit))
+        {
+            if (hit.Row == root)
+            {
+                found = hit;
+                break;
+            }
+        }
+        if (found is not { } target)
+        {
+            failure = $"{index.Logical.Name}: the entry of row {root} is not under its stored key{(navigator.LastFailure is { } f ? ": " + f.Predicate : "")}";
+            return false;
+        }
+        using PagePin? leafPin = Seen(seen).Pin(target.Leaf).Pin;
+        if (leafPin is null)
+        {
+            failure = $"{index.Logical.Name}: leaf {target.Leaf} could not be pinned";
+            return false;
+        }
+        if (IndexPages.Decode(leafPin.Bytes, _d, out string? leafFailure) is not { } leaf || !leaf.IsLeaf)
+        {
+            failure = $"{index.Logical.Name}: page {target.Leaf}: {leafFailure ?? "not an index leaf"}";
+            return false;
+        }
+        byte[][] entries = IndexPages.Entries(leaf);
+        if (Array.FindIndex(entries, e => e.AsSpan().SequenceEqual(oldEntry)) < 0)
+        {
+            failure = $"{index.Logical.Name}: leaf {target.Leaf} does not hold the row's stored entry";
+            return false;
+        }
+        if (target.Leaf != physical.RootPage && entries.Length <= 1)
+        {
+            int before = edits.Count;
+            releasedAtClose ??= [];
+            int beforeReleased = releasedAtClose.Count;
+            if (!UnlinkEmptyIndexLeaf(physical, target.Leaf, leaf, seen, edits, releasedAtCloseList: releasedAtClose, out string? unlinkFailure))
+            {
+                failure = $"{index.Logical.Name}: {unlinkFailure}";
+                return false;
+            }
+            for (int ei = before; ei < edits.Count; ei++)
+            {
+                PageEdit pe = edits[ei];
+                AddUnique(footprint, new LockResource(pe.Page, pe.Role == PageRole.Map ? LockPurpose.Map : LockPurpose.IndexLeaf));
+            }
+            for (int ri = beforeReleased; ri < releasedAtClose.Count; ri++)
+            {
+                AddUnique(footprint, new LockResource(releasedAtClose[ri], LockPurpose.IndexLeaf));
+            }
+            AddUnique(footprint, new LockResource(target.Leaf, LockPurpose.IndexLeaf));
+            failure = null;
+            return true;
+        }
+        byte[] leafCopy = leafPin.Bytes.ToArray();
+        if (!IndexEntryDelete.TryApply(leafCopy, oldEntry, _d, out string? delLeafFailure))
+        {
+            failure = $"{index.Logical.Name}: leaf {target.Leaf}: {delLeafFailure}";
+            return false;
+        }
+        edits.Add(new PageEdit(target.Leaf, new IndexEntryDelete(oldEntry, _d), PageRole.Index));
+        AddUnique(footprint, new LockResource(target.Leaf, LockPurpose.IndexLeaf));
+        failure = null;
+        return true;
     }
 
     /// <summary>

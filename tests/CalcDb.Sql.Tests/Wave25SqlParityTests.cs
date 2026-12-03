@@ -186,7 +186,13 @@ public sealed class Wave25SqlParityTests
         // bind cleanly without 3292 parse errors.
         using (var db = new WritableSqlFixture(EmptyAccdbSha))
         {
-            Assert.True(ActionExecutor.Execute("CREATE TABLE G (ID LONG CONSTRAINT PK_G PRIMARY KEY, U UNIQUEIDENTIFIER)", db).Succeeded);
+            Assert.True(ActionExecutor.Execute("CREATE TABLE G (ID LONG CONSTRAINT PK_G PRIMARY KEY, U UNIQUEIDENTIFIER)", db, source: ActionErrorSource.Ado).Succeeded);
+            ActionOutcome daoUniqueIdFail = ActionExecutor.Execute("CREATE TABLE AG2 (ID LONG CONSTRAINT PK_AG2 PRIMARY KEY, G UNIQUEIDENTIFIER DEFAULT GenGUID())", db);
+            Assert.False(daoUniqueIdFail.Succeeded);
+            Assert.Equal(3292, daoUniqueIdFail.Failure?.Number);
+            ActionOutcome daoGuidDefaultFail = ActionExecutor.Execute("CREATE TABLE AG3 (ID LONG CONSTRAINT PK_AG3 PRIMARY KEY, G GUID DEFAULT GenGUID())", db);
+            Assert.False(daoGuidDefaultFail.Succeeded);
+            Assert.Equal(3290, daoGuidDefaultFail.Failure?.Number);
             TableDefinition? g = db.Table("G");
             Assert.NotNull(g);
             Assert.Equal(NativeTypes.Guid, g!.Columns.Single(c => c.Name == "U").TypeCode);

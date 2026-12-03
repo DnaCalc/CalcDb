@@ -5303,7 +5303,8 @@ public sealed partial class SchemaWriter
                 && m.MapName.Length == 0
                 && m.Properties.All(p => FeatureMinVersionNames.Contains(p.Name, StringComparer.Ordinal)));
         bool tableHasCalculated = table.Columns.Any(c => ScalarCodecs.IsCalculated(c, _d.Payload));
-        bool allowSqlCalculatedLvPropUpdate = !isDao && hasColumnValuesForDropped && hasOnlyAllowedObjectValues && tableHasCalculated && !ScalarCodecs.IsCalculated(col, _d.Payload);
+        // evidence/r-q67-ready-gate/calc-recompute-and-text-date-accdb (69ae3fe147.a1 call 430): ALTER TABLE CD2 DROP COLUMN C drops calculated C when remaining SingleRow LvProp stays > InlinePayloadMax.
+        bool allowSqlCalculatedLvPropUpdate = !isDao && hasColumnValuesForDropped && hasOnlyAllowedObjectValues && tableHasCalculated;
         if (oldPlan is not null
             && (!hasOnlyAllowedObjectValues
                 || (!isDao && hasColumnValuesForDropped && !allowSqlCalculatedLvPropUpdate)))

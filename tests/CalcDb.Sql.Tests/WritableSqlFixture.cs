@@ -184,6 +184,10 @@ internal sealed class WritableSqlFixture : ISqlSchemaDatabase, IPublicationTarge
         var source = new PageSource(_cache, Workspace.OverlayOf(_cache));
         TableDefSegmentView? seg = entry is null ? null : TableDefSegmentView.Open((uint)entry.Id, p => source.Pin(p).Pin is { } pin ? Copy(pin) : null, D, 64, out _);
         TableDefinition? table = entry is not null && seg is not null ? TableDefDecoder.Decode(seg, (uint)entry.Id, D, out _) : null;
+        if (table is not null && entry?.Properties is { Length: > 0 } rawProps && PropertyBlob.Read(rawProps, out _) is { } propsBlob)
+        {
+            table = ScalarCodecs.BindCalculatedResults(table, propsBlob, D.Payload);
+        }
         _tables[key] = table;
         return table;
     }
