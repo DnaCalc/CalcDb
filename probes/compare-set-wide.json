@@ -123,6 +123,7 @@
     "r-q64-ready-gate",
     "r-q65-ready-gate",
     "r-q66-ready-gate",
+    "r-q67-ready-gate",
     "r-sample-rec",
     "r-sort-3c",
     "r-sort-3d",
