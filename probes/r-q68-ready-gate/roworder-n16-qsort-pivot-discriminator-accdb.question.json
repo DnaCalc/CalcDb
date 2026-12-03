@@ -1,0 +1,233 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q68-ready-gate/roworder-n16-qsort-pivot-discriminator-accdb",
+  "bookRefs": [
+    "R-SQL-1",
+    "R-SORT-3",
+    "PAR-ORDER",
+    "SQL-TOP"
+  ],
+  "description": "Discriminates ACE 16's exact N >= 16 unstable quicksort pivot / cutoff / partition algorithm across N = 15, 16, 17, 18, 24, 31, 32, 33, 40 with all-equal, tagged tie-pairs, reversed tie-pairs, interleaved Mod duplicates, sample-slot pivot markers, multi-bucket (24/32/40), and text keys in Snapshot (4) and ForwardOnly (8) ASC/DESC.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "q68-qsort.accdb"},
+      {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"},
+      {"type": "i4", "value": 128}
+    ], "bind": "dbw"},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Seq (n LONG CONSTRAINT PK_Seq PRIMARY KEY)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Seq VALUES (1)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Seq VALUES (2)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Seq VALUES (3)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Seq VALUES (4)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Seq VALUES (5)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Seq (n) SELECT n + 5 FROM Seq"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Seq (n) SELECT n + 10 FROM Seq"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Seq (n) SELECT n + 20 FROM Seq"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY, K LONG, K2 LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T (ID, K, K2) SELECT n, 1, n FROM Seq"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TPair (ID LONG CONSTRAINT PK_TP PRIMARY KEY, K LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TPair (ID, K) SELECT n, (n + 1) \\ 2 FROM Seq"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TMix (ID LONG CONSTRAINT PK_TM PRIMARY KEY, K1 LONG, K2 LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TMix (ID, K1, K2) SELECT n, n Mod 4, n Mod 2 FROM Seq"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TSamp16A (ID LONG CONSTRAINT PK_S16A PRIMARY KEY, K LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TSamp16A (ID, K) SELECT n, IIf(n = 1, 3, IIf(n = 7, 1, IIf(n = 8, 5, IIf(n = 9, 2, IIf(n = 16, 4, 3))))) FROM Seq WHERE n <= 16"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TSamp16B (ID LONG CONSTRAINT PK_S16B PRIMARY KEY, K LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TSamp16B (ID, K) SELECT n, IIf(n = 1, 5, IIf(n = 7, 4, IIf(n = 8, 3, IIf(n = 9, 2, IIf(n = 16, 1, 3))))) FROM Seq WHERE n <= 16"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TSamp32A (ID LONG CONSTRAINT PK_S32A PRIMARY KEY, K LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TSamp32A (ID, K) SELECT n, IIf(n = 1, 3, IIf(n = 15, 1, IIf(n = 16, 5, IIf(n = 17, 2, IIf(n = 32, 4, 3))))) FROM Seq WHERE n <= 32"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TText (ID LONG CONSTRAINT PK_TT PRIMARY KEY, K TEXT(10))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TText (ID, K) SELECT n, Chr(97 + (n Mod 4)) FROM Seq"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TRevPair (ID LONG CONSTRAINT PK_TRP PRIMARY KEY, K LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbw", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TRevPair (ID, K) SELECT n, (42 - n) \\ 2 FROM Seq"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "dbw", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "dbw"},
+    {"op": "observeFiles", "label": "after-create-close", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pg0", "file": "work:q68-qsort.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pg0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pg0"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q68-qsort.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "db"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T WHERE ID <= 15 ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "eq15"},
+    {"op": "invoke", "target": "eq15", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 64}]},
+    {"op": "invoke", "target": "eq15", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "eq15"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T WHERE ID <= 16 ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "eq16"},
+    {"op": "invoke", "target": "eq16", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 64}]},
+    {"op": "invoke", "target": "eq16", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "eq16"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T WHERE ID <= 17 ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "eq17"},
+    {"op": "invoke", "target": "eq17", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 64}]},
+    {"op": "invoke", "target": "eq17", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "eq17"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T WHERE ID <= 18 ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "eq18"},
+    {"op": "invoke", "target": "eq18", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 64}]},
+    {"op": "invoke", "target": "eq18", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "eq18"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T WHERE ID <= 24 ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "eq24"},
+    {"op": "invoke", "target": "eq24", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 64}]},
+    {"op": "invoke", "target": "eq24", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "eq24"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T WHERE ID <= 31 ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "eq31"},
+    {"op": "invoke", "target": "eq31", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 64}]},
+    {"op": "invoke", "target": "eq31", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "eq31"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T WHERE ID <= 32 ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "eq32"},
+    {"op": "invoke", "target": "eq32", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 64}]},
+    {"op": "invoke", "target": "eq32", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "eq32"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T WHERE ID <= 33 ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "eq33"},
+    {"op": "invoke", "target": "eq33", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 64}]},
+    {"op": "invoke", "target": "eq33", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "eq33"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T WHERE ID <= 40 ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "eq40"},
+    {"op": "invoke", "target": "eq40", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 64}]},
+    {"op": "invoke", "target": "eq40", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "eq40"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM TPair WHERE ID <= 15 ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "pr15"},
+    {"op": "invoke", "target": "pr15", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 64}]},
+    {"op": "invoke", "target": "pr15", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "pr15"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM TPair WHERE ID <= 16 ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "pr16"},
+    {"op": "invoke", "target": "pr16", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 64}]},
+    {"op": "invoke", "target": "pr16", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "pr16"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM TPair WHERE ID <= 16 ORDER BY K DESC"}, {"type": "i4", "value": 8}], "bind": "pr16d"},
+    {"op": "invoke", "target": "pr16d", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 64}]},
+    {"op": "invoke", "target": "pr16d", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "pr16d"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM TPair WHERE ID <= 17 ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "pr17"},
+    {"op": "invoke", "target": "pr17", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 64}]},
+    {"op": "invoke", "target": "pr17", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "pr17"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM TPair WHERE ID <= 18 ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "pr18"},
+    {"op": "invoke", "target": "pr18", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 64}]},
+    {"op": "invoke", "target": "pr18", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "pr18"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM TPair WHERE ID <= 24 ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "pr24"},
+    {"op": "invoke", "target": "pr24", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 64}]},
+    {"op": "invoke", "target": "pr24", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "pr24"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM TPair WHERE ID <= 31 ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "pr31"},
+    {"op": "invoke", "target": "pr31", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 64}]},
+    {"op": "invoke", "target": "pr31", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "pr31"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM TPair WHERE ID <= 32 ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "pr32"},
+    {"op": "invoke", "target": "pr32", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 64}]},
+    {"op": "invoke", "target": "pr32", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "pr32"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM TPair WHERE ID <= 32 ORDER BY K DESC"}, {"type": "i4", "value": 8}], "bind": "pr32d"},
+    {"op": "invoke", "target": "pr32d", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 64}]},
+    {"op": "invoke", "target": "pr32d", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "pr32d"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM TPair WHERE ID <= 33 ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "pr33"},
+    {"op": "invoke", "target": "pr33", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 64}]},
+    {"op": "invoke", "target": "pr33", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "pr33"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM TPair WHERE ID <= 40 ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "pr40"},
+    {"op": "invoke", "target": "pr40", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 64}]},
+    {"op": "invoke", "target": "pr40", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "pr40"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM TRevPair WHERE ID <= 16 ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "rp16"},
+    {"op": "invoke", "target": "rp16", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 64}]},
+    {"op": "invoke", "target": "rp16", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rp16"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM TRevPair WHERE ID <= 17 ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "rp17"},
+    {"op": "invoke", "target": "rp17", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 64}]},
+    {"op": "invoke", "target": "rp17", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rp17"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM TRevPair WHERE ID <= 32 ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "rp32"},
+    {"op": "invoke", "target": "rp32", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 64}]},
+    {"op": "invoke", "target": "rp32", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rp32"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM TRevPair WHERE ID <= 33 ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "rp33"},
+    {"op": "invoke", "target": "rp33", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 64}]},
+    {"op": "invoke", "target": "rp33", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rp33"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM TMix WHERE ID <= 15 ORDER BY K1 ASC, K2 DESC"}, {"type": "i4", "value": 4}], "bind": "mx15"},
+    {"op": "invoke", "target": "mx15", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 64}]},
+    {"op": "invoke", "target": "mx15", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "mx15"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM TMix WHERE ID <= 16 ORDER BY K1 ASC, K2 DESC"}, {"type": "i4", "value": 4}], "bind": "mx16"},
+    {"op": "invoke", "target": "mx16", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 64}]},
+    {"op": "invoke", "target": "mx16", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "mx16"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM TMix WHERE ID <= 16 ORDER BY K1 DESC, K2 ASC"}, {"type": "i4", "value": 8}], "bind": "mx16d"},
+    {"op": "invoke", "target": "mx16d", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 64}]},
+    {"op": "invoke", "target": "mx16d", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "mx16d"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM TMix WHERE ID <= 17 ORDER BY K1"}, {"type": "i4", "value": 4}], "bind": "mx17"},
+    {"op": "invoke", "target": "mx17", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 64}]},
+    {"op": "invoke", "target": "mx17", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "mx17"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM TMix WHERE ID <= 24 ORDER BY K1"}, {"type": "i4", "value": 4}], "bind": "mx24"},
+    {"op": "invoke", "target": "mx24", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 64}]},
+    {"op": "invoke", "target": "mx24", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "mx24"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM TMix WHERE ID <= 31 ORDER BY K1"}, {"type": "i4", "value": 4}], "bind": "mx31"},
+    {"op": "invoke", "target": "mx31", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 64}]},
+    {"op": "invoke", "target": "mx31", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "mx31"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM TMix WHERE ID <= 32 ORDER BY K1"}, {"type": "i4", "value": 4}], "bind": "mx32"},
+    {"op": "invoke", "target": "mx32", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 64}]},
+    {"op": "invoke", "target": "mx32", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "mx32"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM TMix WHERE ID <= 33 ORDER BY K1"}, {"type": "i4", "value": 8}], "bind": "mx33"},
+    {"op": "invoke", "target": "mx33", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 64}]},
+    {"op": "invoke", "target": "mx33", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "mx33"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM TMix WHERE ID <= 40 ORDER BY K1"}, {"type": "i4", "value": 4}], "bind": "mx40"},
+    {"op": "invoke", "target": "mx40", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 64}]},
+    {"op": "invoke", "target": "mx40", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "mx40"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM TSamp16A ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "s16a"},
+    {"op": "invoke", "target": "s16a", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 64}]},
+    {"op": "invoke", "target": "s16a", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "s16a"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM TSamp16A ORDER BY K DESC"}, {"type": "i4", "value": 4}], "bind": "s16ad"},
+    {"op": "invoke", "target": "s16ad", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 64}]},
+    {"op": "invoke", "target": "s16ad", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "s16ad"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM TSamp16B ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "s16b"},
+    {"op": "invoke", "target": "s16b", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 64}]},
+    {"op": "invoke", "target": "s16b", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "s16b"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM TSamp32A ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "s32a"},
+    {"op": "invoke", "target": "s32a", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 64}]},
+    {"op": "invoke", "target": "s32a", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "s32a"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM TText WHERE ID <= 16 ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "tx16"},
+    {"op": "invoke", "target": "tx16", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 64}]},
+    {"op": "invoke", "target": "tx16", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "tx16"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM TText WHERE ID <= 32 ORDER BY K DESC"}, {"type": "i4", "value": 8}], "bind": "tx32"},
+    {"op": "invoke", "target": "tx32", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 64}]},
+    {"op": "invoke", "target": "tx32", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "tx32"},
+
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db"},
+    {"op": "release", "target": "eng"},
+    {"op": "observeFiles", "label": "after-close", "keep": true, "pageSize": 4096}
+  ]
+}
