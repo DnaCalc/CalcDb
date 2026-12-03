@@ -382,7 +382,7 @@ public sealed unsafe class Wave32ComDaoBehTests : IDisposable
     {
         // Exclusive ACCDB TableDef.Name rename is enabled per r-q58-ready-gate/dao-delete-rel-and-tdef-in-txn-accdb;
         // exclusive ACCDB Field.DefaultValue is enabled per r-q59-ready-gate/excl-attached-field-defaultvalue-accdb;
-        // exclusive-session Field.Required still refuses cleanly as NotImplemented in CalcDb.Catalog.SchemaWriter.SetFieldMetadata.
+        // exclusive-session Field.Required also succeeds per r-q66-ready-gate 412ece7940.a1 calls 89, 106.
         string path = TempPath(".accdb");
         DBEngineObject eng = OpenEngine();
         DatabaseObject db = Recover<DatabaseObject>(Ok(Method(eng, "CreateDatabase", path, ";LANGID=0x0409;CP=1252;COUNTRY=0;")));
@@ -397,10 +397,8 @@ public sealed unsafe class Wave32ComDaoBehTests : IDisposable
         Ok(Put(fa, "DefaultValue", "5"));
         Assert.Equal("5", TextValue(Ok(Get(fa, "DefaultValue"))));
 
-        Failure reqFail = Fail(Put(fa, "Required", true));
-        Assert.Equal(FailureKind.NotImplemented, reqFail.Kind);
-        Assert.Contains("Required", reqFail.Description, StringComparison.Ordinal);
-        Assert.Contains("exclusive", reqFail.Description, StringComparison.OrdinalIgnoreCase);
+        Ok(Put(fa, "Required", true));
+        Assert.True(BoolValue(Ok(Get(fa, "Required"))));
     }
 
     private short ErrorCount() => Int16Value(Ok(Get(Recover<DispatchObject>(Ok(Get(OpenEngine(), "Errors"))), "Count")));

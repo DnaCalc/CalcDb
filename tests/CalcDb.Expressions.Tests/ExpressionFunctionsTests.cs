@@ -830,10 +830,11 @@ public sealed class ExpressionFunctionsTests
     }
 
     [Fact]
-    public void Decimal_38_0_default_value_quantizes_to_column_scale_and_currency_identifier_lexes()
+    public void Decimal_38_0_default_value_preserves_fractional_scale_for_editframe_and_currency_identifier_lexes()
     {
-        // evidence/r-q66-ready-gate/value-diff-defaults-and-dup-create-sql-accdb (69b549cbae.a1 calls 59-61, 79[13].1):
-        // Decimal(38, 0) column with DefaultValue "12.34" quantizes toward zero to scale 0 ("12").
+        // evidence/r-q66-ready-gate/value-diff-defaults-and-dup-create-sql-accdb (69b549cbae.a1 calls 59-61, 79[13].1, pgd1 p45):
+        // ACE stores 17 zero bytes (0m, NOT 12m) on pgd1 p45 (0x0fb5, 0x0ed3, 0x0e56) when FDec Decimal(38, 0) DefaultValue="12.34";
+        // Sample() must keep scale 2 ("12.34") so EditFrame.AddNew() observes DecimalScaleTruncation and writes 17 zero bytes.
         var binder = new ExpressionRuleBinder(new ExpressionContext(7177, TextCompareMode.Database, use: ExpressionUse.DefaultValue));
         ColumnDescriptor decCol = new()
         {
@@ -858,10 +859,10 @@ public sealed class ExpressionFunctionsTests
         Assert.True(bound!.Sample(out NativeVariant val, out string? evalFail), evalFail);
         Assert.Equal(VarType.Decimal, (VarType)val.Vt);
         DecimalValue dv = OwnedVariant.ReadDecimal(val);
-        Assert.Equal((byte)0, dv.Scale);
+        Assert.Equal((byte)2, dv.Scale);
         Assert.False(dv.Negative);
         Assert.Equal(0u, dv.High32);
-        Assert.Equal(12UL, dv.Low64);
+        Assert.Equal(1234UL, dv.Low64);
 
         // Additional TDef all-type DefaultValue bindings from 69b549cbae.a1 (Byte, Single, Currency, YesNo, Memo):
         void AssertSample(string name, byte typeCode, bool isFixed, byte length, string expr, VarType expectedVt, Action<NativeVariant> check)

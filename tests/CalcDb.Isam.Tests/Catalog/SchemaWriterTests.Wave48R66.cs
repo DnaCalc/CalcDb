@@ -531,4 +531,31 @@ public sealed partial class SchemaWriterTests
             pgr2NrBlob.Map(PropertySectionKind.ColumnValues, "V")!.Properties.Single(p => p.Name == "Required").Payload,
             nrBlob.Map(PropertySectionKind.ColumnValues, "V")!.Properties.Single(p => p.Name == "Required").Payload);
     }
+
+    [Fact]
+    public void SetFieldColumnPropertyCore_refuses_autonumber_and_unrecorded_column_types_for_metadata_and_validation()
+    {
+        using var s = new Session(Fixture(), exclusive: false);
+        s.Create(new CreateTableRequest(
+            "TGuard",
+            [new NewField("ID", NewFieldType.Counter), new NewField("B", NewFieldType.YesNo)],
+            SchemaRoute.Dao), 1, 1);
+        s.SyncExtent();
+
+        SchemaOutcome autoDefault = s.Writer().SetFieldMetadata(s.Workspace, "TGuard", "ID", FieldMetadataProperty.DefaultValue, defaultValue: "1", dateUpdateBits: 2);
+        Assert.False(autoDefault.Succeeded);
+        Assert.Contains("AutoNumber", autoDefault.Refused!.Value.NotWritten, StringComparison.Ordinal);
+
+        SchemaOutcome autoReq = s.Writer().SetFieldMetadata(s.Workspace, "TGuard", "ID", FieldMetadataProperty.Required, required: true, dateUpdateBits: 2);
+        Assert.False(autoReq.Succeeded);
+        Assert.Contains("AutoNumber", autoReq.Refused!.Value.NotWritten, StringComparison.Ordinal);
+
+        SchemaOutcome autoRule = s.Writer().SetFieldValidationProperty(s.Workspace, "TGuard", "ID", FieldValidationProperty.ValidationRule, "> 0", dateUpdateBits: 2);
+        Assert.False(autoRule.Succeeded);
+        Assert.Contains("AutoNumber", autoRule.Refused!.Value.NotWritten, StringComparison.Ordinal);
+
+        SchemaOutcome boolReq = s.Writer().SetFieldMetadata(s.Workspace, "TGuard", "B", FieldMetadataProperty.Required, required: true, dateUpdateBits: 2);
+        Assert.False(boolReq.Succeeded);
+        Assert.Contains("is not recorded", boolReq.Refused!.Value.NotWritten, StringComparison.Ordinal);
+    }
 }

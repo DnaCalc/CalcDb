@@ -170,7 +170,8 @@ public static class LocaleTextKeys
             char c = units[i];
             if (c >= 0x80)
             {
-                if (id == LithuanianId && c is 'ą' or 'č' or 'š')
+                // r-q66-ready-gate/schema-accept-fr-and-lu-unique-accdb (216d483f43.a1 calls 80-81): 'æ' expands to 'ae' (4A 51).
+                if (id == LithuanianId && c is 'ą' or 'č' or 'š' or 'æ')
                 {
                     continue;
                 }

@@ -8516,6 +8516,7 @@ public sealed partial class SchemaWriter
             allowJet4Mdb: true,
             dateUpdateBits,
             longValueTicks,
+            allowExclusiveExtentReservation: property == FieldValidationProperty.AllowZeroLength,
             allowDeleteOnNonEmptyTable: property == FieldValidationProperty.ValidationRule);
     }
 
@@ -8579,10 +8580,11 @@ public sealed partial class SchemaWriter
         else if (column.CalculatedResultType is not null
             || column.IsAutoNumber
             || (column.TypeCode is not (NativeTypes.Long or NativeTypes.Text or NativeTypes.Integer or NativeTypes.Double)
-                && !(propertyLabel == nameof(FieldMetadataProperty.DefaultValue) && column.TypeCode == NativeTypes.DateTime)))
+                && !(propertyLabel == nameof(FieldMetadataProperty.DefaultValue)
+                    && column.TypeCode is NativeTypes.DateTime or NativeTypes.Byte or NativeTypes.Single or NativeTypes.Currency or NativeTypes.Boolean or NativeTypes.Memo or NativeTypes.Numeric)))
         {
             return new SchemaOutcome(
-                new SchemaRefusal(null, $"setting Field.{propertyLabel} on column '{column.Name}' (native type 0x{column.TypeCode:X2}{(column.IsAutoNumber ? ", AutoNumber" : "")}{(column.CalculatedResultType is not null ? ", calculated" : "")}) is not recorded: evidence/r-q37-valrule-put, r-q62-ready-gate/dao-rich-tables-and-mdb-props-gaps, & r-q63-ready-gate/edit-publication-remaining-accdb-mdb record non-AutoNumber Long, Integer, Double, Text, and DateTime (DefaultValue) columns"),
+                new SchemaRefusal(null, $"setting Field.{propertyLabel} on column '{column.Name}' (native type 0x{column.TypeCode:X2}{(column.IsAutoNumber ? ", AutoNumber" : "")}{(column.CalculatedResultType is not null ? ", calculated" : "")}) is not recorded: evidence/r-q37-valrule-put, r-q62-ready-gate/dao-rich-tables-and-mdb-props-gaps, r-q63-ready-gate/edit-publication-remaining-accdb-mdb, & r-q66-ready-gate/value-diff-defaults-and-dup-create-sql-accdb record Long, Integer, Double, Text, and DefaultValue on DateTime/Byte/Single/Currency/YesNo/Memo/Decimal columns"),
                 default,
                 _pageCount);
         }

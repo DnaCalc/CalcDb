@@ -110,7 +110,7 @@ public static class DatabaseCompactor
     public static CompactResult Compact(byte[] sourceBytes, CompactRequest request, FormatDescriptor? descriptor = null)
     {
         FormatDescriptor d = descriptor ?? FormatDescriptor.Jet4Family;
-        if (request.TargetFormat is not (FileFormat.Ace2007 or FileFormat.Jet4))
+        if (request.TargetFormat is not (FileFormat.Ace2007 or FileFormat.Jet4 or FileFormat.Ace2010))
         {
             return CompactResult.Fail(
                 CompactFailureKind.NotModelled,
@@ -129,6 +129,13 @@ public static class DatabaseCompactor
             return CompactResult.Fail(CompactFailureKind.UnrecognizedFormat, "unrecognized database header");
         }
         bool srcIsAgileFlagged = srcProfile.Format == FileFormat.Ace2010 && srcPage0[d.Header.Version.Offset + 1] == 0x01;
+        if (request.TargetFormat == FileFormat.Ace2010 && !srcIsAgileFlagged)
+        {
+            return CompactResult.Fail(
+                CompactFailureKind.NotModelled,
+                $"CompactDatabase target format {request.TargetFormat} is not recorded",
+                "NotModelled.CompactTargetFormat");
+        }
         bool srcIsAce2010Allowed = srcProfile.Format == FileFormat.Ace2010 && (request.TargetFormat == FileFormat.Jet4 || srcIsAgileFlagged);
         if (srcProfile.Format is not (FileFormat.Ace2007 or FileFormat.Jet4) && !srcIsAce2010Allowed)
         {
@@ -205,7 +212,7 @@ public static class DatabaseCompactor
         List<SourceRawRow> srcComplexCols = [];
         TableDefinition? srcComplexColsDef = null;
         bool srcIsAccdb = srcProfile.Format is FileFormat.Ace2007 or FileFormat.Ace2010;
-        bool dstIsAccdb = request.TargetFormat == FileFormat.Ace2007;
+        bool dstIsAccdb = request.TargetFormat == FileFormat.Ace2007 || (request.TargetFormat == FileFormat.Ace2010 && srcIsAgileFlagged);
         bool isMdbToAccdb = !srcIsAccdb && dstIsAccdb;
         bool isAccdbToMdb = srcIsAccdb && !dstIsAccdb;
 

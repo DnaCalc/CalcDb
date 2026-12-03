@@ -649,12 +649,6 @@ internal sealed unsafe class DBEngineObject : DaoObject
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.CompactSourceFormat", $"CompactDatabase source format {srcProfile.Format} is not recorded"));
         }
-        if (versionBits == 0 && srcProfile.Format == FileFormat.Ace2010)
-        {
-            return CallResult.Fail(Failure.NotModelled(
-                "NotModelled.CompactOption",
-                "CompactDatabase on a 03 01 (Ace2010) ACCDB with omitted/0 Options is not recorded (a68320f3ea.a1 probes Options=128)"));
-        }
 
         // 10. Run DatabaseCompactor in memory (zero bytes written to disk until validated & complete).
         var compactRequest = new CompactRequest(

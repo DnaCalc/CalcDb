@@ -45,10 +45,11 @@ public sealed class DatabaseCollation : TextCollation
         {
             return new DatabaseCollation(sort, order, order.ToString());
         }
-        if (order is { Reserved: 0, Version: 0, Identifier: LocaleTextKeys.UkEnglishId })
+        if (order is { Reserved: 0, Version: 0, Identifier: LocaleTextKeys.UkEnglishId or LocaleTextKeys.RussianId or LocaleTextKeys.GreekId })
         {
-            // evidence/r-sort-3b/lu-like-vs-range (d9ec4eed89.a1), r-q65/61637487c6.a1 calls 10-29:
-            // UK English (0x0809, CP 1252) matches GeneralLegacy (1033/0) weights across all 54 corpus rows and LIKE/range queries.
+            // evidence/r-sort-3b/lu-like-vs-range (d9ec4eed89.a1), r-q65/61637487c6.a1 calls 10-29,
+            // r-q66-ready-gate/schema-accept-fr-and-lu-unique-accdb (216d483f43.a1 calls 88-120):
+            // UK English (0x0809), Russian (0x0419), and Greek (0x0408) share GeneralLegacy (1033/0) weights.
             return new DatabaseCollation(SortDescriptors.GeneralLegacy, order, order.ToString());
         }
         if (order.Reserved == 0 && order.Version == 0 && order.Identifier is

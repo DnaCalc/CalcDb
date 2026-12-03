@@ -1158,10 +1158,10 @@ public sealed class DdlExclFkIxReplayTests
             }
             AssertImagesEqual("excl-defaultvalue [after-excl-put-n-close]", afterPutNClose, db1.Image.Snapshot());
 
-            // Required in exclusive session remains refused cleanly.
-            SchemaOutcome reqRefused = db1.OpenSchemaWriter(out _)!.SetFieldMetadata(db1.Workspace, "T", "N", FieldMetadataProperty.Required, required: true, dateUpdateBits: dt);
-            Assert.False(reqRefused.Succeeded);
-            Assert.NotNull(reqRefused.Refused);
+            // Required in exclusive session succeeds without retroactive check (evidence/r-q66-ready-gate 412ece7940.a1 calls 89, 106).
+            SchemaOutcome reqOk = db1.OpenSchemaWriter(out _)!.SetFieldMetadata(db1.Workspace, "T", "N", FieldMetadataProperty.Required, required: true, dateUpdateBits: dt);
+            Assert.True(reqOk.Succeeded, $"{reqOk.Refused} {reqOk.Accepted}");
+            db1.OnSchemaPublished(reqOk.ExtentPages);
         }
 
         using (var db2 = OpenExclusive((byte[])afterPutNClose.Clone()))

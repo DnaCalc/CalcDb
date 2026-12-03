@@ -201,9 +201,12 @@ public sealed unsafe class Wave46TrackBComTests : IDisposable
             3001,
             "DAO.DbEngine",
             "Invalid argument.");
-        Failure ace2010ZeroOpt = Fail(Method(eng, "CompactDatabase", accdbPath, TempPath("q64-enc-opt0-fail.accdb"), DbLangGeneral, 0, ";pwd=pwl"));
-        Assert.Equal(FailureKind.NotModelled, ace2010ZeroOpt.Kind);
-        Assert.Contains("NotModelled.CompactOption", ace2010ZeroOpt.Description);
+        // 93a1983f9e.a1 call 78: Options=0 on encrypted 03 01 ACCDB succeeds, preserving Agile 03 01 encryption.
+        string accdbZeroOpt = TempPath("q64-enc-opt0-ok.accdb");
+        Ok(Method(eng, "CompactDatabase", accdbPath, accdbZeroOpt, DbLangGeneral, 0, ";pwd=pwl"));
+        DatabaseObject daZeroOpt = OpenDaoPath(eng, accdbZeroOpt, exclusive: false, readOnly: true, ";pwd=pwl");
+        AssertQuerySingleScalar(daZeroOpt, "SELECT COUNT(*) FROM T", 2);
+        CloseDb(daZeroOpt);
 
         // Clear ACCDB password via NewPassword("pwl", "") and reopen without pwd.
         DatabaseObject daClr = OpenDaoPath(eng, accdbPath, exclusive: true, readOnly: false, ";pwd=pwl");

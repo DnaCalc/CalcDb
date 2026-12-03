@@ -163,57 +163,43 @@ public sealed unsafe class Wave48TrackAComTests : IDisposable
         AddField("FDec", 20, defaultValue: "12.34");
 
         DispatchObject tds = Recover<DispatchObject>(Ok(Get(dbd, "TableDefs")));
-        // Phase 2 handoff to Track B (CalcDb.Catalog SchemaWriter.CreateTable / CheckCore): multi-field (14-field Counter)
-        // TableDefs.Append stays honestly NotImplemented until Track B adds secondary column types beyond Text/Long/Memo/DateTime.
-        CallResult appendTDef = Method(tds, "Append", td);
-        Assert.NotNull(appendTDef.Failure);
-        Assert.Equal(FailureKind.NotImplemented, appendTDef.Failure!.Kind);
-
-        // Exercise Track A's DefaultValue / AddNew / INSERT / YesNo Null->False path by creating TDef via ADO ANSI-92 DDL
-        // (which accepts DECIMAL(18, 0), whereas DAO ANSI-89 SQL rejects DECIMAL) and attaching field defaults via DAO Field.DefaultValue puts.
+        Ok(Method(tds, "Append", td));
         Ok(Method(dbd, "Close"));
+
+        // Also exercise Track A Handoff 2: attached Field.DefaultValue puts across all secondary types (Byte, Single, Currency, YesNo, Memo, Decimal) on ADO-created TDefAttached.
         nint adoPtr = 0;
         Assert.Equal(0, ConnectionObject.Create(_binding, outer: 0, AdoTypes.Connection.Iid, &adoPtr));
         ConnectionObject adoConn = ComObject.Recover<ConnectionObject>(adoPtr);
         _held.Add((adoConn, adoPtr));
         Ok(Method(adoConn, "Open", $"Provider=Microsoft.ACE.OLEDB.12.0;Data Source={path};", null, null, -1));
         Ok(Method(adoConn, "Execute",
-            "CREATE TABLE TDef (ID COUNTER CONSTRAINT PK_TDef PRIMARY KEY, Req TEXT(20) NOT NULL, FByte BYTE, FInt SHORT, FLng LONG, FSng SINGLE, FDbl DOUBLE, FCur CURRENCY, FDateConst DATETIME, FDateFn DATETIME, FBool YESNO, FTxt TEXT(20), FMem MEMO, FDec DECIMAL(18, 0))",
+            "CREATE TABLE TDefAttached (ID COUNTER CONSTRAINT PK_TDefAtt PRIMARY KEY, Req TEXT(20) NOT NULL, FByte BYTE, FInt SHORT, FLng LONG, FSng SINGLE, FDbl DOUBLE, FCur CURRENCY, FDateConst DATETIME, FDateFn DATETIME, FBool YESNO, FTxt TEXT(20), FMem MEMO, FDec DECIMAL(18, 0))",
             null,
             128));
         Ok(Method(adoConn, "Close"));
 
         dbd = OpenPath(path, readOnly: false);
         tds = Recover<DispatchObject>(Ok(Get(dbd, "TableDefs")));
-        DispatchObject tdef = Recover<DispatchObject>(Ok(Get(tds, "Item", "TDef")));
+        DispatchObject tdef = Recover<DispatchObject>(Ok(Get(tds, "Item", "TDefAttached")));
         DispatchObject tdefFields = Recover<DispatchObject>(Ok(Get(tdef, "Fields")));
         void SetDefault(string name, string expr)
         {
             DispatchObject f = Recover<DispatchObject>(Ok(Get(tdefFields, "Item", name)));
             Ok(Put(f, "DefaultValue", expr));
         }
-        void AssertDefaultNotImplemented(string name, string expr)
-        {
-            DispatchObject f = Recover<DispatchObject>(Ok(Get(tdefFields, "Item", name)));
-            CallResult putRes = Put(f, "DefaultValue", expr);
-            Assert.NotNull(putRes.Failure);
-            Assert.Equal(FailureKind.NotImplemented, putRes.Failure!.Kind);
-        }
 
-        // SchemaWriter (CalcDb.Catalog, Track B) persists attached Field.DefaultValue for Short/Long/Double/DateTime/Text;
-        // Byte/Single/Currency/YesNo/Memo/Decimal remain Phase 2 handoffs to Track B.
+        SetDefault("FByte", "7");
         SetDefault("FInt", "-3");
         SetDefault("FLng", "=100+200");
+        SetDefault("FSng", "1.5");
         SetDefault("FDbl", "2.25");
+        SetDefault("FCur", "3.75");
         SetDefault("FDateConst", "#2026-01-02#");
         SetDefault("FDateFn", "Date()");
+        SetDefault("FBool", "True");
         SetDefault("FTxt", "\"abc\"");
-        AssertDefaultNotImplemented("FByte", "7");
-        AssertDefaultNotImplemented("FSng", "1.5");
-        AssertDefaultNotImplemented("FCur", "3.75");
-        AssertDefaultNotImplemented("FBool", "True");
-        AssertDefaultNotImplemented("FMem", "\"memo-dflt\"");
-        AssertDefaultNotImplemented("FDec", "12.34");
+        SetDefault("FMem", "\"memo-dflt\"");
+        SetDefault("FDec", "12.34");
         Ok(Method(dbd, "Close"));
 
         DatabaseObject dbd1 = OpenPath(path, readOnly: false);
@@ -226,12 +212,18 @@ public sealed unsafe class Wave48TrackAComTests : IDisposable
         Assert.Equal(14, Int16Value(Ok(Get(rt1f, "Count"))));
         Assert.Equal(3, Int32Value(Ok(FieldValue(rt1, "ID"))));
         Assert.Equal(VarType.Null, FieldVarType(rt1, "Req"));
+        Assert.Equal((byte)7, ByteValue(Ok(FieldValue(rt1, "FByte"))));
         Assert.Equal((short)-3, Int16Value(Ok(FieldValue(rt1, "FInt"))));
         Assert.Equal(300, Int32Value(Ok(FieldValue(rt1, "FLng"))));
+        Assert.Equal(1.5f, SingleValue(Ok(FieldValue(rt1, "FSng"))));
         Assert.Equal(2.25d, DoubleValue(Ok(FieldValue(rt1, "FDbl"))));
+        Assert.Equal(3.75m, CurrencyValue(Ok(FieldValue(rt1, "FCur"))));
         Assert.Equal(46024d, DateValue(Ok(FieldValue(rt1, "FDateConst"))));
         Assert.Equal(VarType.Date, FieldVarType(rt1, "FDateFn"));
+        Assert.True(BoolValue(Ok(FieldValue(rt1, "FBool"))));
         Assert.Equal("abc", TextValue(Ok(FieldValue(rt1, "FTxt"))));
+        Assert.Equal("memo-dflt", TextValue(Ok(FieldValue(rt1, "FMem"))));
+        AssertDaoError(FieldValue(rt1, "FDec"), 3000, "DAO.Field", errorInfo: true);
 
         Ok(PutField(rt1, "Req", "dao-tbl-omit"));
         Ok(Method(rt1, "Update"));
@@ -250,14 +242,18 @@ public sealed unsafe class Wave48TrackAComTests : IDisposable
         Assert.False(BoolValue(Ok(Get(rsd, "EOF"))));
         Assert.Equal(1, Int32Value(Ok(FieldValue(rsd, "ID"))));
         Assert.Equal("sql-omit", TextValue(Ok(FieldValue(rsd, "Req"))));
+        Assert.Equal((byte)7, ByteValue(Ok(FieldValue(rsd, "FByte"))));
         Assert.Equal((short)-3, Int16Value(Ok(FieldValue(rsd, "FInt"))));
         Assert.Equal(300, Int32Value(Ok(FieldValue(rsd, "FLng"))));
+        Assert.Equal(1.5f, SingleValue(Ok(FieldValue(rsd, "FSng"))));
         Assert.Equal(2.25d, DoubleValue(Ok(FieldValue(rsd, "FDbl"))));
+        Assert.Equal(3.75m, CurrencyValue(Ok(FieldValue(rsd, "FCur"))));
         Assert.Equal(46024d, DateValue(Ok(FieldValue(rsd, "FDateConst"))));
         Assert.Equal(VarType.Date, FieldVarType(rsd, "FDateFn"));
+        Assert.True(BoolValue(Ok(FieldValue(rsd, "FBool"))));
         Assert.Equal("abc", TextValue(Ok(FieldValue(rsd, "FTxt"))));
-        // YesNo omitted in SQL INSERT without DefaultValue stores False (VT_BOOL 0).
-        Assert.False(BoolValue(Ok(FieldValue(rsd, "FBool"))));
+        Assert.Equal("memo-dflt", TextValue(Ok(FieldValue(rsd, "FMem"))));
+        AssertDaoError(FieldValue(rsd, "FDec"), 3000, "DAO.Field", errorInfo: true);
         Ok(Method(rsd, "MoveNext"));
 
         // Row 2 (sql-null)
@@ -276,8 +272,11 @@ public sealed unsafe class Wave48TrackAComTests : IDisposable
         Assert.False(BoolValue(Ok(Get(rsd, "EOF"))));
         Assert.Equal(3, Int32Value(Ok(FieldValue(rsd, "ID"))));
         Assert.Equal("dao-tbl-omit", TextValue(Ok(FieldValue(rsd, "Req"))));
+        Assert.Equal((byte)7, ByteValue(Ok(FieldValue(rsd, "FByte"))));
         Assert.Equal(300, Int32Value(Ok(FieldValue(rsd, "FLng"))));
         Assert.Equal("abc", TextValue(Ok(FieldValue(rsd, "FTxt"))));
+        Assert.Equal("memo-dflt", TextValue(Ok(FieldValue(rsd, "FMem"))));
+        AssertDaoError(FieldValue(rsd, "FDec"), 3000, "DAO.Field", errorInfo: true);
         Ok(Method(rsd, "MoveNext"));
 
         // Row 4 (dao-tbl-null)
@@ -287,6 +286,7 @@ public sealed unsafe class Wave48TrackAComTests : IDisposable
         Assert.Equal(VarType.Null, FieldVarType(rsd, "FLng"));
         Assert.False(BoolValue(Ok(FieldValue(rsd, "FBool"))));
         Assert.Equal(VarType.Null, FieldVarType(rsd, "FTxt"));
+        AssertDaoError(FieldValue(rsd, "FDec"), 3000, "DAO.Field", errorInfo: true);
         Ok(Method(rsd, "MoveNext"));
         Assert.True(BoolValue(Ok(Get(rsd, "EOF"))));
         Ok(Method(rsd, "Close"));
@@ -380,16 +380,7 @@ public sealed unsafe class Wave48TrackAComTests : IDisposable
         AddTp("BoolF", 1);
 
         DispatchObject tdfs = Recover<DispatchObject>(Ok(Get(dcp, "TableDefs")));
-        // Phase 2 handoff to Track B (CalcDb.Catalog SchemaWriter.CreateTable / CheckCore): multi-field (11-field Counter)
-        // TableDefs.Append stays honestly NotImplemented in SchemaWriter; exercise Track A attached validation/properties via SQL-created TP.
-        CallResult appendTp = Method(tdfs, "Append", tp);
-        Assert.NotNull(appendTp.Failure);
-        Assert.Equal(FailureKind.NotImplemented, appendTp.Failure!.Kind);
-
-        Ok(Method(dcp, "Execute",
-            "CREATE TABLE TP (ID COUNTER CONSTRAINT PK_TP PRIMARY KEY, TxtDef TEXT(20), NumDef LONG, Req TEXT(10) NOT NULL, ZlOn TEXT(10), ZlOff TEXT(10), Qty LONG, Fmt TEXT(10), Memo1 MEMO, DateF DATETIME, BoolF YESNO)",
-            128));
-        Ok(Method(tdfs, "Refresh"));
+        Ok(Method(tdfs, "Append", tp));
         DispatchObject tpAttached = Recover<DispatchObject>(Ok(Get(tdfs, "Item", "TP")));
         Ok(Put(tpAttached, "ValidationRule", "[Qty] < 1000"));
         Ok(Put(tpAttached, "ValidationText", "Qty too large"));
@@ -410,27 +401,19 @@ public sealed unsafe class Wave48TrackAComTests : IDisposable
         DispatchObject rtd = Recover<DispatchObject>(Ok(Get(rtds, "Item", "Typed")));
         DispatchObject rdec = Recover<DispatchObject>(Ok(Method(rtd, "CreateField", "TDec", 20)));
         DispatchObject rflds = Recover<DispatchObject>(Ok(Get(rtd, "Fields")));
+        Ok(Method(rflds, "Append", rdec));
         DispatchObject rfa = Recover<DispatchObject>(Ok(Get(rflds, "Item", "TText")));
         Ok(Put(rfa, "AllowZeroLength", true));
         Ok(Put(rfa, "DefaultValue", "\"dflt\""));
         DispatchObject rfb = Recover<DispatchObject>(Ok(Get(rflds, "Item", "TLong")));
-        // Phase 2 handoff to Track B (CalcDb.Catalog SchemaWriter.SetFieldMetadata): Field.Required on an exclusive
-        // CreateDatabase session is gated NotImplemented until Track B supports exclusive SetFieldMetadata.
-        CallResult exclReq = Put(rfb, "Required", true);
-        if (exclReq.Failure is not null)
-        {
-            Assert.Equal(FailureKind.NotImplemented, exclReq.Failure.Kind);
-            Assert.Contains("Field.Required put", exclReq.Failure.Description, StringComparison.Ordinal);
-        }
+        Ok(Put(rfb, "Required", true));
 
-        // Reopen shared to exercise Track A's Field.Required = true -> 3314 and TNullReq without retroactive check.
+        // Reopen shared to verify Field.Required = true -> 3314, TNullReq without retroactive check, and Fields.Append + AllowZeroLength.
         Ok(Method(dr, "Close"));
         DatabaseObject drShared = OpenPath(richPath, readOnly: false);
         rtds = Recover<DispatchObject>(Ok(Get(drShared, "TableDefs")));
         rtd = Recover<DispatchObject>(Ok(Get(rtds, "Item", "Typed")));
         rflds = Recover<DispatchObject>(Ok(Get(rtd, "Fields")));
-        rfb = Recover<DispatchObject>(Ok(Get(rflds, "Item", "TLong")));
-        Ok(Put(rfb, "Required", true));
         AssertDaoError(
             Method(drShared, "Execute", "INSERT INTO Typed (TText, TMemo, TInt, TLong, TDouble) VALUES ('t2', 'm2', 1, NULL, 1.0)", 128),
             3314,
@@ -445,17 +428,10 @@ public sealed unsafe class Wave48TrackAComTests : IDisposable
         DispatchObject nrfv = Recover<DispatchObject>(Ok(Get(nrfs, "Item", "V")));
         Ok(Put(nrfv, "Required", true));
 
-        // Phase 2 handoff to Track B (CalcDb.Isam TransactionCoordinator): Fields.Append(TDec) on a populated
-        // table leaves a deferred TableDef write pending, and a subsequent catalog property put hits NotModelled.Edit.Publication.
-        DispatchObject rdec2 = Recover<DispatchObject>(Ok(Method(rtd, "CreateField", "TDec", 20)));
+        DispatchObject rdec2 = Recover<DispatchObject>(Ok(Method(rtd, "CreateField", "TDec2", 20)));
         Ok(Method(rflds, "Append", rdec2));
         DispatchObject rfaShared = Recover<DispatchObject>(Ok(Get(rflds, "Item", "TText")));
-        CallResult azlAfterAppend = Put(rfaShared, "AllowZeroLength", true);
-        if (azlAfterAppend.Failure is not null)
-        {
-            Assert.Equal(FailureKind.NotModelled, azlAfterAppend.Failure.Kind);
-            Assert.Contains("NotModelled.Edit.Publication", azlAfterAppend.Failure.Description, StringComparison.Ordinal);
-        }
+        Ok(Put(rfaShared, "AllowZeroLength", true));
         Ok(Method(drShared, "Close"));
     }
 

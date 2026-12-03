@@ -745,10 +745,15 @@ public sealed class DdlTests
             Assert.NotEqual(0, piPk.Flags & D.IndexDescriptor.RequiredFlag);
         }
 
-        // Jet 4 MDB unnamed PRIMARY KEY stays explicitly refused by SchemaWriter (only ACCDB is recorded).
+        // Jet 4 MDB CREATE TABLE unnamed PRIMARY KEY succeeds (r-q-ado-misc/enc-password-protected-first-mdb 161c1bec14.a1 call 5);
+        // ALTER TABLE ADD PRIMARY KEY unnamed constraint on Jet 4 MDB remains explicitly refused by SchemaWriter.
         using (var mdbUnnamedPk = new WritableSqlFixture(ArtifactStore.ForRepository(SqlFixture.Root()).ReadAll(EmptyMdbSha)))
         {
-            AssertNotModelled(mdbUnnamedPk, "CREATE TABLE PkMdb (id LONG PRIMARY KEY)", "NotModelled.SchemaWriter");
+            Assert.True(ActionExecutor.Execute("CREATE TABLE PkMdb (id LONG PRIMARY KEY)", mdbUnnamedPk).Succeeded);
+            TableDefinition tdPkMdb = mdbUnnamedPk.Table("PkMdb")!;
+            LogicalIndex liPkMdb = Assert.Single(tdPkMdb.LogicalIndexes);
+            Assert.Matches("^Index_[0-9A-F]{8}_[0-9A-F]{4}_[0-9A-F]{4}$", liPkMdb.Name);
+            Assert.Equal(D.IndexDescriptor.PrimaryKeyType, liPkMdb.IndexType);
             Assert.True(ActionExecutor.Execute("CREATE TABLE PkMdbAlt (id LONG)", mdbUnnamedPk).Succeeded);
             AssertNotModelled(mdbUnnamedPk, "ALTER TABLE PkMdbAlt ADD PRIMARY KEY (id)", "NotModelled.SchemaWriter");
         }
@@ -943,7 +948,7 @@ public sealed class DdlTests
             Assert.Null(fAscii);
             AssertNotModelled(deDb, "CREATE TABLE TUnk (o LONG, [\u00F8] TEXT(10))", "NotModelled.DdlFieldNamePair");
 
-            foreach (ushort lcid in new ushort[] { 0x0405, 0x0406, 0x0408, 0x040A, 0x0411, 0x0419, 0x041D, 0x041F, 0x0427 })
+            foreach (ushort lcid in new ushort[] { 0x0405, 0x0406, 0x0408, 0x040A, 0x040C, 0x0411, 0x0419, 0x041D, 0x041F, 0x0427 })
             {
                 var locDb = new SchemaSortOrderDatabase(baseDb, lcid);
                 Assert.NotNull(DdlBinder.Prepare("CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY, K TEXT(255))", locDb, out SqlFailure? fOk));
