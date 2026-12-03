@@ -736,7 +736,11 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     sp--;
                     break;
                 case Op.LikeValue:
-                    r = ScalarKernel.Match(_descriptors[ins.Descriptor], stack[sp - 2].Value, stack[sp - 1].Value, _active);
+                    // r-expr-1/pat-06-null-and-operand-order call 70 ([ps]=Null LIKE [pp]='*' -> VT_NULL):
+                    // runtime LIKE with a non-literal pattern propagates Null whenever either operand is Null.
+                    r = (VarType)stack[sp - 2].Value.Vt == VarType.Null || (VarType)stack[sp - 1].Value.Vt == VarType.Null
+                        ? ScalarOutcome.Of(ScalarLiterals.Null)
+                        : ScalarKernel.Match(_descriptors[ins.Descriptor], stack[sp - 2].Value, stack[sp - 1].Value, _active);
                     Release(ref stack[sp - 1]);
                     Release(ref stack[sp - 2]);
                     sp -= 2;

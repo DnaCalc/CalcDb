@@ -1,0 +1,300 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q67-ready-gate/coll-append-and-enum-mutation-accdb",
+  "bookRefs": [
+    "R-DAO-1",
+    "DAO-COLL",
+    "DAO-DRAFT",
+    "DAO-ENUM"
+  ],
+  "description": "Keep-pages probe for DAO collection refresh, Fields.Append on existing rows, enum mutation add during walk, and draft correction after failure: (1) r-dao-1b/coll-append-field-existing-rows on r-dao-1b-rich (ZReq Required=true refusal, ZOpt, ZTxt AllowZeroLength=true on existing rows, Fields.Refresh, snapshot readback) with keep: true pages before, while open, and after Close; (2) r-q2-cursor-dao/enum-mutation-add-during-walk on r-q2-cursor-dao-main (IEnumVARIANT enumerate over TableDefs while executing CREATE TABLE EnumAdd, Count/Refresh) with keep: true pages; (3) r-q-cursor-dao/draft-correct-after-failure on r-q-cursor-dao-main (Dr1 empty -> add F1, Dr2 bad!name -> Dr2, IxDraft empty -> add N, RelDraft empty -> add ID/CID) with Errors, Count, and keep: true pages.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "rich",
+      "fileName": "r-dao-1b-rich.accdb",
+      "sha256": "3b512c8f10e3ab22e434d9d6e69435bf231a310044b20cdb1c03069c1be34e95",
+      "length": 274432,
+      "provenance": "r-dao-1b.create-rich-accdb.0ec864275e.a1 qk1-0ec864275ecb68a470ff53bfd84046834103f4b6d610dcc639017f7802c399b1 output:r-dao-1b-rich.accdb"
+    },
+    {
+      "role": "enum_db",
+      "fileName": "r-q2-cursor-dao-main.accdb",
+      "sha256": "1473d5a4c26300ae8206b5c014d9179b424cca71dfbb02144ed21ce064d473c2",
+      "length": 786432,
+      "provenance": "r-q2-cursor-dao.create-main.05ea7b34fc.a1 qk1-05ea7b34fc2f38a65b95662ffe98f14aaf03e29857bb840f086986d4cc8fc474 output:r-q2-cursor-dao-main.accdb"
+    },
+    {
+      "role": "draft_db",
+      "fileName": "r-q-cursor-dao-main.accdb",
+      "sha256": "37cb1596da09f7b6ba43f90571a8d381a057852eb7d762c73044c0a839134012",
+      "length": 909312,
+      "provenance": "r-q-cursor-dao.create-main.21478f5c42.a1 qk1-21478f5c424553abb562d6ec4db4d8dcc9ccd3b9975c0665eebde0e7da33e187 output:r-q-cursor-dao-main.accdb"
+    }
+  ],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgr_in", "file": "input:rich", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgr_in", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pgr_in"},
+    {"op": "nativeOpen", "bind": "pge_in", "file": "input:enum_db", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pge_in", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pge_in"},
+    {"op": "nativeOpen", "bind": "pgd_in", "file": "input:draft_db", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgd_in", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pgd_in"},
+
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "rich"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "dbr"},
+    {"op": "invoke", "target": "dbr", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "tdr"},
+    {"op": "invoke", "target": "tdr", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Parent"}], "bind": "tr"},
+    {"op": "invoke", "target": "tr", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "tfr"},
+
+    {"op": "invoke", "target": "tr", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "ZReq"}, {"type": "i4", "value": 4}], "bind": "zr"},
+    {"op": "invoke", "target": "zr", "member": "Required", "kind": "propertyPut", "args": [{"type": "bool", "value": true}]},
+    {"op": "invoke", "target": "tfr", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "zr"}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "er1"},
+    {"op": "forEachItem", "target": "er1", "bind": "e1", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e1", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e1", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "er1"},
+    {"op": "invoke", "target": "tfr", "member": "Count", "kind": "propertyGet", "args": []},
+    {"op": "forEachItem", "target": "tfr", "bind": "f0", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "f0", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f0", "member": "OrdinalPosition", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f0", "member": "Required", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f0", "member": "AllowZeroLength", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "zr"},
+
+    {"op": "invoke", "target": "tr", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "ZOpt"}, {"type": "i4", "value": 4}], "bind": "zo"},
+    {"op": "invoke", "target": "tfr", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "zo"}]},
+    {"op": "invoke", "target": "tfr", "member": "Count", "kind": "propertyGet", "args": []},
+    {"op": "forEachItem", "target": "tfr", "bind": "f1", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "f1", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f1", "member": "OrdinalPosition", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f1", "member": "Required", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f1", "member": "AllowZeroLength", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "zo"},
+
+    {"op": "invoke", "target": "tr", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "ZTxt"}, {"type": "i4", "value": 10}, {"type": "i4", "value": 10}], "bind": "zt"},
+    {"op": "invoke", "target": "zt", "member": "AllowZeroLength", "kind": "propertyPut", "args": [{"type": "bool", "value": true}]},
+    {"op": "invoke", "target": "tfr", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "zt"}]},
+    {"op": "invoke", "target": "tfr", "member": "Count", "kind": "propertyGet", "args": []},
+    {"op": "forEachItem", "target": "tfr", "bind": "f2", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "f2", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f2", "member": "OrdinalPosition", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f2", "member": "Required", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f2", "member": "AllowZeroLength", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "zt"},
+
+    {"op": "observeFiles", "label": "after-rich-append-open", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgr_open", "file": "input:rich", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgr_open", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pgr_open"},
+
+    {"op": "invoke", "target": "tfr", "member": "Refresh", "kind": "method", "args": []},
+    {"op": "invoke", "target": "tfr", "member": "Count", "kind": "propertyGet", "args": []},
+    {"op": "forEachItem", "target": "tfr", "bind": "f3", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "f3", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f3", "member": "OrdinalPosition", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f3", "member": "Required", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f3", "member": "AllowZeroLength", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "tfr"},
+    {"op": "release", "target": "tr"},
+    {"op": "release", "target": "tdr"},
+
+    {"op": "invoke", "target": "dbr", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, ZOpt, ZTxt FROM Parent ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "rsr"},
+    {"op": "loopUntil", "target": "rsr", "member": "EOF", "maxIterations": 8, "body": [
+      {"op": "invoke", "target": "rsr", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "flds"},
+      {"op": "forEachItem", "target": "flds", "bind": "f", "maxItems": 4, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "flds"},
+      {"op": "invoke", "target": "rsr", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsr", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "rsr"},
+    {"op": "invoke", "target": "dbr", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "dbr"},
+    {"op": "observeFiles", "label": "after-rich-close", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgr_close", "file": "input:rich", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgr_close", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pgr_close"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "enum_db"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "dbe"},
+    {"op": "invoke", "target": "dbe", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "DROP TABLE Q2NoSuchMarker"}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "ee0"},
+    {"op": "forEachItem", "target": "ee0", "bind": "e", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Source", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "ee0"},
+    {"op": "invoke", "target": "dbe", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "tde"},
+    {"op": "invoke", "target": "tde", "member": "Refresh", "kind": "method", "args": []},
+    {"op": "enumerate", "target": "tde", "bind": "te", "maxItems": 40, "body": [
+      {"op": "invoke", "target": "te", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "tde", "member": "Count", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "dbe", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE EnumAdd (A LONG)"}]}
+    ]},
+    {"op": "observeFiles", "label": "after-enum-add-open", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pge_open", "file": "input:enum_db", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pge_open", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pge_open"},
+    {"op": "invoke", "target": "tde", "member": "Refresh", "kind": "method", "args": []},
+    {"op": "invoke", "target": "tde", "member": "Count", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "tde"},
+    {"op": "invoke", "target": "dbe", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "dbe"},
+    {"op": "observeFiles", "label": "after-enum-close", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pge_close", "file": "input:enum_db", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pge_close", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pge_close"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "draft_db"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "dbd"},
+    {"op": "invoke", "target": "dbd", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "DROP TABLE QcdNoSuchMarker"}]},
+    {"op": "invoke", "target": "dbd", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "tdd"},
+
+    {"op": "invoke", "target": "dbd", "member": "CreateTableDef", "kind": "method", "args": [{"type": "bstr", "text": "Dr1"}], "bind": "d1"},
+    {"op": "invoke", "target": "tdd", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "d1"}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "ed1"},
+    {"op": "forEachItem", "target": "ed1", "bind": "e", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "ed1"},
+    {"op": "invoke", "target": "tdd", "member": "Count", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "d1", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "F1"}, {"type": "i4", "value": 4}], "bind": "df1"},
+    {"op": "invoke", "target": "d1", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "d1f"},
+    {"op": "invoke", "target": "d1f", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "df1"}]},
+    {"op": "invoke", "target": "tdd", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "d1"}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "ed2"},
+    {"op": "forEachItem", "target": "ed2", "bind": "e", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "ed2"},
+    {"op": "invoke", "target": "tdd", "member": "Count", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "df1"},
+    {"op": "release", "target": "d1f"},
+    {"op": "release", "target": "d1"},
+
+    {"op": "invoke", "target": "dbd", "member": "CreateTableDef", "kind": "method", "args": [{"type": "bstr", "text": "Dr2"}], "bind": "d2"},
+    {"op": "invoke", "target": "d2", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "F1"}, {"type": "i4", "value": 4}], "bind": "df2"},
+    {"op": "invoke", "target": "d2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "d2f"},
+    {"op": "invoke", "target": "d2f", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "df2"}]},
+    {"op": "invoke", "target": "d2", "member": "Name", "kind": "propertyPut", "args": [{"type": "bstr", "text": "bad!name"}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "ed3"},
+    {"op": "forEachItem", "target": "ed3", "bind": "e", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "ed3"},
+    {"op": "invoke", "target": "tdd", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "d2"}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "ed4"},
+    {"op": "forEachItem", "target": "ed4", "bind": "e", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "ed4"},
+    {"op": "invoke", "target": "tdd", "member": "Count", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "d2", "member": "Name", "kind": "propertyPut", "args": [{"type": "bstr", "text": "Dr2"}]},
+    {"op": "invoke", "target": "tdd", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "d2"}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "ed5"},
+    {"op": "forEachItem", "target": "ed5", "bind": "e", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "ed5"},
+    {"op": "invoke", "target": "tdd", "member": "Count", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "df2"},
+    {"op": "release", "target": "d2f"},
+    {"op": "release", "target": "d2"},
+
+    {"op": "invoke", "target": "tdd", "member": "Refresh", "kind": "method", "args": []},
+    {"op": "invoke", "target": "tdd", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "T"}], "bind": "tt"},
+    {"op": "invoke", "target": "tt", "member": "Indexes", "kind": "propertyGet", "args": [], "bind": "tix"},
+    {"op": "invoke", "target": "tt", "member": "CreateIndex", "kind": "method", "args": [{"type": "bstr", "text": "IxDraft"}], "bind": "ix"},
+    {"op": "invoke", "target": "tix", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "ix"}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "ed6"},
+    {"op": "forEachItem", "target": "ed6", "bind": "e", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "ed6"},
+    {"op": "invoke", "target": "tix", "member": "Count", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "ix", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "N"}], "bind": "ixf"},
+    {"op": "invoke", "target": "ix", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "ixfs"},
+    {"op": "invoke", "target": "ixfs", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "ixf"}]},
+    {"op": "invoke", "target": "tix", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "ix"}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "ed7"},
+    {"op": "forEachItem", "target": "ed7", "bind": "e", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "ed7"},
+    {"op": "invoke", "target": "tix", "member": "Refresh", "kind": "method", "args": []},
+    {"op": "invoke", "target": "tix", "member": "Count", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "ixf"},
+    {"op": "release", "target": "ixfs"},
+    {"op": "release", "target": "ix"},
+    {"op": "release", "target": "tix"},
+    {"op": "release", "target": "tt"},
+
+    {"op": "invoke", "target": "dbd", "member": "Relations", "kind": "propertyGet", "args": [], "bind": "rels"},
+    {"op": "invoke", "target": "dbd", "member": "CreateRelation", "kind": "method", "args": [{"type": "bstr", "text": "RelDraft"}, {"type": "bstr", "text": "PA"}, {"type": "bstr", "text": "CH"}, {"type": "i4", "value": 0}], "bind": "rl"},
+    {"op": "invoke", "target": "rels", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "rl"}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "ed8"},
+    {"op": "forEachItem", "target": "ed8", "bind": "e", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "ed8"},
+    {"op": "invoke", "target": "rels", "member": "Count", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rl", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "ID"}], "bind": "rf"},
+    {"op": "invoke", "target": "rf", "member": "ForeignName", "kind": "propertyPut", "args": [{"type": "bstr", "text": "CID"}]},
+    {"op": "invoke", "target": "rl", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "rfs"},
+    {"op": "invoke", "target": "rfs", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "rf"}]},
+    {"op": "invoke", "target": "rels", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "rl"}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "ed9"},
+    {"op": "forEachItem", "target": "ed9", "bind": "e", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "ed9"},
+    {"op": "invoke", "target": "rels", "member": "Refresh", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rels", "member": "Count", "kind": "propertyGet", "args": []},
+    {"op": "observeFiles", "label": "after-draft-open", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgd_open", "file": "input:draft_db", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgd_open", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pgd_open"},
+    {"op": "release", "target": "rf"},
+    {"op": "release", "target": "rfs"},
+    {"op": "release", "target": "rl"},
+    {"op": "release", "target": "rels"},
+    {"op": "release", "target": "tdd"},
+    {"op": "invoke", "target": "dbd", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "dbd"},
+    {"op": "observeFiles", "label": "after-draft-close", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgd_close", "file": "input:draft_db", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgd_close", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pgd_close"},
+
+    {"op": "release", "target": "eng"}
+  ]
+}

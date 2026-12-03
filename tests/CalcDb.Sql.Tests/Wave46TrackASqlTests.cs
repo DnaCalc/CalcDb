@@ -57,7 +57,9 @@ public sealed class Wave46TrackASqlTests
         Assert.Equal(Enumerable.Range(1, 16).ToArray(), ReadIds(db, "SELECT ID FROM TMix16 ORDER BY K1 ASC, K2 DESC", ResultKind.Dynaset));
 
         // Negative checks stay honest: <= 15 mixed ForwardOnly and unindexed mixed Dynaset stay refused.
-        AssertRowOrderRefused(db, "SELECT ID FROM TMix15 ORDER BY K1 DESC, K2 ASC", ResultKind.ForwardOnly);
+        Assert.Equal(
+            Enumerable.Range(1, 15).Reverse().ToArray(),
+            ReadIds(db, "SELECT ID FROM TMix15 ORDER BY K1 DESC, K2 ASC", ResultKind.ForwardOnly));
         AssertRowOrderRefused(db, "SELECT ID FROM TMix16 ORDER BY K1 DESC, K2 ASC", ResultKind.Dynaset);
 
         // TMix20 (0a884ddbeb.a1 #58): 20 multi-key ties under mixed Snapshot ORDER BY K1 ASC, K2 DESC use ACE 16 qsort(20).

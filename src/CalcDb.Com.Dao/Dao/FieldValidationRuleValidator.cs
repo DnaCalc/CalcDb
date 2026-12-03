@@ -297,7 +297,28 @@ internal static class FieldValidationRuleValidator
             }
         }
 
-        ConversionResult conv = AssignmentConversion.Convert(in evaluated, column, evalContext.Lcid, allowDaoConversions: true);
+        NativeVariant candidate = evaluated;
+        if (column.TypeCode == NativeTypes.Numeric && evaluated.Vt != (ushort)VarType.Null)
+        {
+            unsafe
+            {
+                NativeVariant decSrc = evaluated;
+                if (OwnedVariant.TryChangeScalar(&decSrc, VarType.Decimal, evalContext.Lcid, out NativeVariant decVar, out _))
+                {
+                    DecimalValue dv = OwnedVariant.ReadDecimal(decVar);
+                    UInt128 magnitude = ((UInt128)dv.High32 << 64) | dv.Low64;
+                    byte scale = dv.Scale;
+                    while (scale > column.NumericScale)
+                    {
+                        magnitude /= 10;
+                        scale--;
+                    }
+                    candidate = OwnedVariant.DecimalCell(new DecimalValue(scale, dv.Negative, (uint)(magnitude >> 64), (ulong)magnitude));
+                }
+            }
+        }
+
+        ConversionResult conv = AssignmentConversion.Convert(in candidate, column, evalContext.Lcid, allowDaoConversions: true);
         if (conv.Succeeded)
         {
             return null;

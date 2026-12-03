@@ -1609,6 +1609,21 @@ internal sealed unsafe class WorkspaceObject : DaoObject
             if (!TypedCall.IsMissing(connectCell) && (VarType)connectCell->Vt is not (VarType.Empty or VarType.Null))
             {
                 string? connect = ReadBstrOrEmpty(args[3]);
+                if (connect is not null && DatabaseObject.TryExtractOdbcDsn(connect, out _))
+                {
+                    // r-dao-1-err-1/err-dao-order call 4, r-q66-ready-gate/create-props-rich-and-parameter-values-accdb calls 117-122:
+                    // missing ODBC DSN fails 3146 from DAO.Workspace with preceding ODBC.Workspace error 0 in DBEngine.Errors.
+                    return CallResult.Fail(Failure.Dao(3146, Source, "ODBC--call failed.") with
+                    {
+                        Preceding = new Failure(
+                            FailureKind.Dao,
+                            0,
+                            "ODBC.Workspace",
+                            "[Microsoft][ODBC Driver Manager] Data source name not found and no default driver specified",
+                            "",
+                            0),
+                    });
+                }
                 if (!TryParseOpenConnectPassword(connect, out password))
                 {
                     return CallResult.Fail(Failure.NotImplemented("OpenDatabase with a Connect string"));

@@ -153,10 +153,11 @@ public sealed class IndexedLikeAndDerivedSortTests(ITestOutputHelper output)
         Assert.Equal([8, 6, 5, 1, 2, 3, 7, 4], ReadIds(db, "SELECT ID FROM F ORDER BY D", ResultKind.Dynaset, derived: true));
         Assert.Equal([1, 2, 3, 5, 4, 6, 7, 8], ReadIds(db, "SELECT ID FROM F ORDER BY N ASC, N DESC", ResultKind.Dynaset, derived: true));
 
-        // evidence/r-q62-ready-gate/roworder-snapshot-ties-and-top-accdb (3366f553c4.a1):
-        // ForwardOnly <= 15 rows (ASC & DESC) reverses ties in storage order (-1); mixed directions stay refused.
+        // evidence/r-q62-ready-gate/roworder-snapshot-ties-and-top-accdb (3366f553c4.a1) &
+        // evidence/r-q66-ready-gate/roworder-distinct-qsort-discriminator-accdb (14192f9d6a.a1 call 69):
+        // ForwardOnly <= 15 rows (ASC, DESC, and mixed directions) reverses ties in storage order (-1).
         Assert.Equal([1, 2, 3, 5, 4, 6, 7, 8], ReadIds(db, "SELECT ID FROM F ORDER BY N", ResultKind.ForwardOnly));
-        AssertRowOrderRefused(db, "SELECT ID FROM F ORDER BY N ASC, N DESC", ResultKind.ForwardOnly);
+        Assert.Equal([1, 2, 3, 5, 4, 6, 7, 8], ReadIds(db, "SELECT ID FROM F ORDER BY N ASC, N DESC", ResultKind.ForwardOnly));
 
         // <= 15 rows on Snapshot and ForwardOnly reverse ties (-1); derived Dynaset > 9 rows stays refused by name (NotModelled.RowOrder).
         using var big = new WritableSqlFixture(EmptyAccdbSha);

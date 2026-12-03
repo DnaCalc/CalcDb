@@ -1,0 +1,417 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q67-ready-gate/ado-provider-async-and-errors-accdb",
+  "bookRefs": [
+    "R-ADO-1",
+    "ADO-CONN",
+    "ADO-PROVIDER",
+    "ADO-PROPS",
+    "ADO-ASYNC",
+    "ADO-RESULTS",
+    "ADO-BATCH",
+    "R-ERR-1"
+  ],
+  "description": "Keep-pages probe for AdoProvider (conn-cs-bare-path, ado-open-provider-property, ado-provider-pin-isolated), AdoRecordsetOpenAction (errors-by-route), and Connection.Execute async edges (async-flag-matrix, async-lock-wait-cancel): (1) 6-way isolated Provider pinning before Provider=ACE; (2) bare-path ConnectionString / Open(path) / Properties('Data Source') routes on r-ado-1b-main and r-str-ado-act-ado4-accdb; (3) 9 errors-by-route failure paths on writable r-ado-1b-main with Errors channel readbacks + keep: true pages; (4) async-flag-matrix (33, 65, 145, 528, 18) on r-q-ado-misc-main + keep: true pages; (5) two-participant async-lock-wait-cancel on r-q2-ado-misc-main (b holds BeginTrans lock while a tests Execute(..., 145), State polling at 0/500/2000/5000ms, Cancel, Rollback release, and final UPDATE) + keep: true pages.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "main",
+      "fileName": "r-ado-1b-main.accdb",
+      "sha256": "612dea90cd639ee52fd6abacf9033b19957eb30aa50f187b3774d50a74e33ea7",
+      "length": 262144,
+      "provenance": "r-ado-1b.create-main.345be244f8.a1 qk1-345be244f8ea46a4e916e99600097e9e3a742dfd617cb0b8b79fe296f3ac72f8 output:r-ado-1b-main.accdb"
+    },
+    {
+      "role": "ado4",
+      "fileName": "r-str-ado-act-ado4-accdb.accdb",
+      "sha256": "98b792c86d8ea840c1028fd0a067ef6b9917e4dfbeb18ee78cb1acb4309cf310",
+      "length": 237568,
+      "provenance": "r-str-ado-act.create-ado4-accdb.9c1a5a3a78.a1 qk1-9c1a5a3a7827b840dc7a43bb3ad028ef417bd7eae497f4275bb535fff49c932d output:r-str-ado-act-ado4-accdb.accdb"
+    },
+    {
+      "role": "async_m",
+      "fileName": "r-q-ado-misc-main.accdb",
+      "sha256": "8ce44b486c3496e0903cdeae890bbe83fc1709ca82f353ca7c0175c34a91fbea",
+      "length": 200704,
+      "provenance": "r-q-ado-misc.create-main.0800d6e79b.a1 qk1-0800d6e79bafb66c993cf8f775562d119ff1e206f926e2677fd38f098ecfe29c output:r-q-ado-misc-main.accdb"
+    },
+    {
+      "role": "async_lock",
+      "fileName": "r-q2-ado-misc-main.accdb",
+      "sha256": "dfe5bf3ce6e08aeb6e9f3b4edb71b33feda26e2cd4b1380709b9bfb6ef642c5b",
+      "length": 200704,
+      "provenance": "r-q2-ado-misc.create-main.3640810e22.a1 qk1-3640810e2233e545b71eb891d498bd8497e5cb62a2101a065684f2192480b9d3 output:r-q2-ado-misc-main.accdb"
+    }
+  ],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgm0", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgm0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pgm0"},
+    {"op": "nativeOpen", "bind": "pga4", "file": "input:ado4", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pga4", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pga4"},
+    {"op": "nativeOpen", "bind": "pgam", "file": "input:async_m", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgam", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pgam"},
+    {"op": "nativeOpen", "bind": "pgal", "file": "input:async_lock", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgal", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pgal"},
+
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "create", "progId": "ADODB.Connection", "bind": "p0"},
+    {"op": "invoke", "target": "p0", "member": "Provider", "kind": "propertyPut", "args": [{"type": "bstr", "text": "Microsoft.ACE.OLEDB.12.0"}]},
+    {"op": "invoke", "target": "p0", "member": "Provider", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "p0"},
+
+    {"op": "create", "progId": "ADODB.Connection", "bind": "p1"},
+    {"op": "invoke", "target": "p1", "member": "Provider", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "p1", "member": "Provider", "kind": "propertyPut", "args": [{"type": "bstr", "text": "Microsoft.ACE.OLEDB.12.0"}]},
+    {"op": "invoke", "target": "p1", "member": "Provider", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "p1"},
+
+    {"op": "create", "progId": "ADODB.Connection", "bind": "p2"},
+    {"op": "invoke", "target": "p2", "member": "Properties", "kind": "propertyGet", "args": [], "bind": "p2p"},
+    {"op": "invoke", "target": "p2p", "member": "Count", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "p2p"},
+    {"op": "invoke", "target": "p2", "member": "Provider", "kind": "propertyPut", "args": [{"type": "bstr", "text": "Microsoft.ACE.OLEDB.12.0"}]},
+    {"op": "invoke", "target": "p2", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "p2e"},
+    {"op": "forEachItem", "target": "p2e", "bind": "e", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "p2e"},
+    {"op": "invoke", "target": "p2", "member": "Provider", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "p2"},
+
+    {"op": "create", "progId": "ADODB.Connection", "bind": "p3"},
+    {"op": "invoke", "target": "p3", "member": "State", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "p3", "member": "Provider", "kind": "propertyPut", "args": [{"type": "bstr", "text": "Microsoft.ACE.OLEDB.12.0"}]},
+    {"op": "invoke", "target": "p3", "member": "Provider", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "p3"},
+
+    {"op": "create", "progId": "ADODB.Connection", "bind": "p4"},
+    {"op": "invoke", "target": "p4", "member": "ConnectionString", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "p4", "member": "Provider", "kind": "propertyPut", "args": [{"type": "bstr", "text": "Microsoft.ACE.OLEDB.12.0"}]},
+    {"op": "invoke", "target": "p4", "member": "Provider", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "p4"},
+
+    {"op": "create", "progId": "ADODB.Connection", "bind": "p5"},
+    {"op": "invoke", "target": "p5", "member": "Mode", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "p5", "member": "Provider", "kind": "propertyPut", "args": [{"type": "bstr", "text": "Microsoft.ACE.OLEDB.12.0"}]},
+    {"op": "invoke", "target": "p5", "member": "Provider", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "p5"},
+
+    {"op": "create", "progId": "ADODB.Connection", "bind": "ca"},
+    {"op": "invoke", "target": "ca", "member": "ConnectionString", "kind": "propertyPut", "args": [{"type": "inputPath", "role": "main"}]},
+    {"op": "invoke", "target": "ca", "member": "ConnectionString", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "ca", "member": "Provider", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "ca", "member": "Open", "kind": "method", "args": []},
+    {"op": "invoke", "target": "ca", "member": "State", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "ca", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "cae"},
+    {"op": "forEachItem", "target": "cae", "bind": "e", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "cae"}, {"op": "release", "target": "ca"},
+
+    {"op": "create", "progId": "ADODB.Connection", "bind": "cb"},
+    {"op": "invoke", "target": "cb", "member": "Provider", "kind": "propertyPut", "args": [{"type": "bstr", "text": "Microsoft.ACE.OLEDB.12.0"}]},
+    {"op": "invoke", "target": "cb", "member": "ConnectionString", "kind": "propertyPut", "args": [{"type": "inputPath", "role": "main"}]},
+    {"op": "invoke", "target": "cb", "member": "Provider", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "cb", "member": "ConnectionString", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "cb", "member": "Open", "kind": "method", "args": []},
+    {"op": "invoke", "target": "cb", "member": "State", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "cb", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "cbe"},
+    {"op": "forEachItem", "target": "cbe", "bind": "e", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "cbe"}, {"op": "release", "target": "cb"},
+
+    {"op": "create", "progId": "ADODB.Connection", "bind": "cc"},
+    {"op": "invoke", "target": "cc", "member": "Open", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bstr", "text": "Admin"}, {"type": "bstr", "text": ""}]},
+    {"op": "invoke", "target": "cc", "member": "State", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "cc", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "cce"},
+    {"op": "forEachItem", "target": "cce", "bind": "e", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "cce"}, {"op": "release", "target": "cc"},
+
+    {"op": "create", "progId": "ADODB.Connection", "bind": "c4"},
+    {"op": "invoke", "target": "c4", "member": "Provider", "kind": "propertyPut", "args": [{"type": "bstr", "text": "Microsoft.ACE.OLEDB.12.0"}]},
+    {"op": "invoke", "target": "c4", "member": "Properties", "kind": "propertyGet", "args": [], "bind": "c4p"},
+    {"op": "invoke", "target": "c4p", "member": "Count", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "c4p", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Data Source"}], "bind": "c4ds"},
+    {"op": "invoke", "target": "c4ds", "member": "Value", "kind": "propertyPut", "args": [{"type": "inputPath", "role": "ado4"}]},
+    {"op": "invoke", "target": "c4", "member": "Mode", "kind": "propertyPut", "args": [{"type": "i4", "value": 1}]},
+    {"op": "invoke", "target": "c4", "member": "Open", "kind": "method", "args": []},
+    {"op": "invoke", "target": "c4", "member": "State", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "c4", "member": "Version", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "c4p", "member": "Count", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "c4ds", "member": "Value", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "c4", "member": "Close", "kind": "method", "args": []},
+    {"op": "invoke", "target": "c4", "member": "State", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "c4p", "member": "Count", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "c4ds"}, {"op": "release", "target": "c4p"}, {"op": "release", "target": "c4"},
+
+    {"op": "create", "progId": "ADODB.Connection", "bind": "cn"},
+    {"op": "invoke", "target": "cn", "member": "Provider", "kind": "propertyPut", "args": [{"type": "bstr", "text": "Microsoft.ACE.OLEDB.12.0"}]},
+    {"op": "invoke", "target": "cn", "member": "Properties", "kind": "propertyGet", "args": [], "bind": "cnp"},
+    {"op": "invoke", "target": "cnp", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Data Source"}], "bind": "cnds"},
+    {"op": "invoke", "target": "cnds", "member": "Value", "kind": "propertyPut", "args": [{"type": "inputPath", "role": "main"}]},
+    {"op": "release", "target": "cnds"}, {"op": "release", "target": "cnp"},
+    {"op": "invoke", "target": "cn", "member": "Open", "kind": "method", "args": []},
+    {"op": "invoke", "target": "cn", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "cnec"},
+
+    {"op": "invoke", "target": "cnec", "member": "Clear", "kind": "method", "args": []},
+    {"op": "invoke", "target": "cn", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T (Code) VALUES ('a1')"}, {"type": "missing"}, {"type": "i4", "value": 129}]},
+    {"op": "forEachItem", "target": "cnec", "bind": "e", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "SQLState", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "NativeError", "kind": "propertyGet", "args": []}
+    ]},
+
+    {"op": "invoke", "target": "cnec", "member": "Clear", "kind": "method", "args": []},
+    {"op": "create", "progId": "ADODB.Command", "bind": "cmd1"},
+    {"op": "invoke", "target": "cmd1", "member": "ActiveConnection", "kind": "propertyPutRef", "args": [{"type": "object", "name": "cn"}]},
+    {"op": "invoke", "target": "cmd1", "member": "CommandText", "kind": "propertyPut", "args": [{"type": "bstr", "text": "INSERT INTO T (Code) VALUES ('a1')"}]},
+    {"op": "invoke", "target": "cmd1", "member": "CommandType", "kind": "propertyPut", "args": [{"type": "i4", "value": 1}]},
+    {"op": "invoke", "target": "cmd1", "member": "Execute", "kind": "method", "args": [{"type": "missing"}, {"type": "missing"}, {"type": "i4", "value": 129}]},
+    {"op": "forEachItem", "target": "cnec", "bind": "e", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "SQLState", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "NativeError", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "cmd1"},
+
+    {"op": "invoke", "target": "cnec", "member": "Clear", "kind": "method", "args": []},
+    {"op": "create", "progId": "ADODB.Recordset", "bind": "ra"},
+    {"op": "invoke", "target": "ra", "member": "Open", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T (Code) VALUES ('a1')"}, {"type": "object", "name": "cn"}, {"type": "i4", "value": 0}, {"type": "i4", "value": 1}, {"type": "i4", "value": 1}]},
+    {"op": "forEachItem", "target": "cnec", "bind": "e", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "SQLState", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "NativeError", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "ra"},
+
+    {"op": "invoke", "target": "cnec", "member": "Clear", "kind": "method", "args": []},
+    {"op": "create", "progId": "ADODB.Recordset", "bind": "rk"},
+    {"op": "invoke", "target": "rk", "member": "Open", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, Code, L, S FROM T ORDER BY ID"}, {"type": "object", "name": "cn"}, {"type": "i4", "value": 1}, {"type": "i4", "value": 3}, {"type": "i4", "value": 1}]},
+    {"op": "invoke", "target": "rk", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "rkf"},
+    {"op": "invoke", "target": "rkf", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Code"}], "bind": "rkc"},
+    {"op": "invoke", "target": "rk", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rkc", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstr", "text": "a1"}]},
+    {"op": "invoke", "target": "rk", "member": "Update", "kind": "method", "args": []},
+    {"op": "forEachItem", "target": "cnec", "bind": "e", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "SQLState", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "NativeError", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "invoke", "target": "cnec", "member": "Clear", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rk", "member": "CancelUpdate", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rk", "member": "MoveFirst", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rk", "member": "MoveNext", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rkc", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstr", "text": "a1"}]},
+    {"op": "invoke", "target": "rk", "member": "Update", "kind": "method", "args": []},
+    {"op": "forEachItem", "target": "cnec", "bind": "e", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "SQLState", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "NativeError", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "invoke", "target": "rk", "member": "CancelUpdate", "kind": "method", "args": []},
+    {"op": "release", "target": "rkc"}, {"op": "release", "target": "rkf"},
+    {"op": "invoke", "target": "rk", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rk"},
+
+    {"op": "invoke", "target": "cnec", "member": "Clear", "kind": "method", "args": []},
+    {"op": "create", "progId": "ADODB.Recordset", "bind": "rb"},
+    {"op": "invoke", "target": "rb", "member": "CursorLocation", "kind": "propertyPut", "args": [{"type": "i4", "value": 3}]},
+    {"op": "invoke", "target": "rb", "member": "Open", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, Code, L, S FROM T ORDER BY ID"}, {"type": "object", "name": "cn"}, {"type": "i4", "value": 3}, {"type": "i4", "value": 4}, {"type": "i4", "value": 1}]},
+    {"op": "invoke", "target": "rb", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "rbf"},
+    {"op": "invoke", "target": "rbf", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Code"}], "bind": "rbc"},
+    {"op": "invoke", "target": "rb", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rbc", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstr", "text": "a1"}]},
+    {"op": "invoke", "target": "rb", "member": "Update", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rb", "member": "UpdateBatch", "kind": "method", "args": [{"type": "i4", "value": 3}]},
+    {"op": "forEachItem", "target": "cnec", "bind": "e", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "SQLState", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "NativeError", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "invoke", "target": "rb", "member": "CancelBatch", "kind": "method", "args": [{"type": "i4", "value": 3}]},
+    {"op": "release", "target": "rbc"}, {"op": "release", "target": "rbf"},
+    {"op": "invoke", "target": "rb", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rb"},
+
+    {"op": "invoke", "target": "cnec", "member": "Clear", "kind": "method", "args": []},
+    {"op": "invoke", "target": "cn", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "DELETE FROM P WHERE ID = 1"}, {"type": "missing"}, {"type": "i4", "value": 129}]},
+    {"op": "forEachItem", "target": "cnec", "bind": "e", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "SQLState", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "NativeError", "kind": "propertyGet", "args": []}
+    ]},
+
+    {"op": "invoke", "target": "cnec", "member": "Clear", "kind": "method", "args": []},
+    {"op": "create", "progId": "ADODB.Command", "bind": "cmd2"},
+    {"op": "invoke", "target": "cmd2", "member": "ActiveConnection", "kind": "propertyPutRef", "args": [{"type": "object", "name": "cn"}]},
+    {"op": "invoke", "target": "cmd2", "member": "CommandText", "kind": "propertyPut", "args": [{"type": "bstr", "text": "QSet"}]},
+    {"op": "invoke", "target": "cmd2", "member": "CommandType", "kind": "propertyPut", "args": [{"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "cmd2", "member": "Execute", "kind": "method", "args": [{"type": "missing"}, {"type": "missing"}, {"type": "i4", "value": 132}]},
+    {"op": "forEachItem", "target": "cnec", "bind": "e", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "SQLState", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "NativeError", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "cmd2"},
+
+    {"op": "invoke", "target": "cnec", "member": "Clear", "kind": "method", "args": []},
+    {"op": "invoke", "target": "cn", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "QNoSuch"}, {"type": "missing"}, {"type": "i4", "value": 4}]},
+    {"op": "forEachItem", "target": "cnec", "bind": "e", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "SQLState", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "NativeError", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "cnec"},
+    {"op": "invoke", "target": "cn", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "cn"},
+    {"op": "observeFiles", "label": "after-errors-by-route-close", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgm1", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgm1", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pgm1"},
+
+    {"op": "create", "progId": "ADODB.Connection", "bind": "cm"},
+    {"op": "invoke", "target": "cm", "member": "Provider", "kind": "propertyPut", "args": [{"type": "bstr", "text": "Microsoft.ACE.OLEDB.12.0"}]},
+    {"op": "invoke", "target": "cm", "member": "Properties", "kind": "propertyGet", "args": [], "bind": "cmp"},
+    {"op": "invoke", "target": "cmp", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Data Source"}], "bind": "cmds"},
+    {"op": "invoke", "target": "cmds", "member": "Value", "kind": "propertyPut", "args": [{"type": "inputPath", "role": "async_m"}]},
+    {"op": "release", "target": "cmds"}, {"op": "release", "target": "cmp"},
+    {"op": "invoke", "target": "cm", "member": "Open", "kind": "method", "args": []},
+    {"op": "invoke", "target": "cm", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "SELECT COUNT(*) AS Cnt FROM K AS a, K AS b, K AS c, K AS d, K AS e, K AS f"}, {"type": "missing"}, {"type": "i4", "value": 33}], "bind": "ef1"},
+    {"op": "invoke", "target": "cm", "member": "State", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "ef1", "member": "State", "kind": "propertyGet", "args": []},
+    {"op": "pause", "ms": 200},
+    {"op": "invoke", "target": "cm", "member": "State", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "ef1", "member": "State", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "ef1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "ef1"},
+
+    {"op": "invoke", "target": "cm", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "SELECT COUNT(*) AS Cnt FROM K AS a, K AS b, K AS c, K AS d, K AS e, K AS f"}, {"type": "missing"}, {"type": "i4", "value": 65}], "bind": "ef2"},
+    {"op": "invoke", "target": "cm", "member": "State", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "ef2", "member": "State", "kind": "propertyGet", "args": []},
+    {"op": "pause", "ms": 200},
+    {"op": "invoke", "target": "ef2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "ef2"},
+
+    {"op": "invoke", "target": "cm", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "UPDATE K SET L = L WHERE ID <= 2"}, {"type": "missing"}, {"type": "i4", "value": 145}]},
+    {"op": "invoke", "target": "cm", "member": "State", "kind": "propertyGet", "args": []},
+    {"op": "pause", "ms": 200},
+    {"op": "invoke", "target": "cm", "member": "State", "kind": "propertyGet", "args": []},
+
+    {"op": "create", "progId": "ADODB.Recordset", "bind": "rm1"},
+    {"op": "invoke", "target": "rm1", "member": "Open", "kind": "method", "args": [{"type": "bstr", "text": "K"}, {"type": "object", "name": "cm"}, {"type": "i4", "value": 1}, {"type": "i4", "value": 1}, {"type": "i4", "value": 528}]},
+    {"op": "invoke", "target": "rm1", "member": "State", "kind": "propertyGet", "args": []},
+    {"op": "pause", "ms": 200},
+    {"op": "invoke", "target": "rm1", "member": "State", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rm1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rm1"},
+
+    {"op": "create", "progId": "ADODB.Recordset", "bind": "rm2"},
+    {"op": "invoke", "target": "rm2", "member": "Open", "kind": "method", "args": [{"type": "bstr", "text": "K"}, {"type": "object", "name": "cm"}, {"type": "i4", "value": 1}, {"type": "i4", "value": 1}, {"type": "i4", "value": 18}]},
+    {"op": "invoke", "target": "rm2", "member": "State", "kind": "propertyGet", "args": []},
+    {"op": "pause", "ms": 200},
+    {"op": "invoke", "target": "rm2", "member": "State", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rm2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rm2"},
+    {"op": "invoke", "target": "cm", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "cm"},
+    {"op": "observeFiles", "label": "after-async-matrix-close", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgam1", "file": "input:async_m", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgam1", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pgam1"},
+
+    {"op": "create", "progId": "ADODB.Connection", "bind": "cl"},
+    {"op": "invoke", "target": "cl", "member": "Provider", "kind": "propertyPut", "args": [{"type": "bstr", "text": "Microsoft.ACE.OLEDB.12.0"}]},
+    {"op": "invoke", "target": "cl", "member": "Properties", "kind": "propertyGet", "args": [], "bind": "clp"},
+    {"op": "invoke", "target": "clp", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Data Source"}], "bind": "clds"},
+    {"op": "invoke", "target": "clds", "member": "Value", "kind": "propertyPut", "args": [{"type": "inputPath", "role": "async_lock"}]},
+    {"op": "release", "target": "clds"}, {"op": "release", "target": "clp"},
+    {"op": "invoke", "target": "cl", "member": "Open", "kind": "method", "args": []},
+    {"op": "invoke", "target": "cl", "member": "State", "kind": "propertyGet", "args": []},
+    {"op": "signal", "name": "a-ready"},
+    {"op": "await", "name": "locked", "timeoutMs": 60000},
+    {"op": "invoke", "target": "cl", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "UPDATE K SET L = L + 10 WHERE ID = 1"}, {"type": "missing"}, {"type": "i4", "value": 145}]},
+    {"op": "invoke", "target": "cl", "member": "State", "kind": "propertyGet", "args": []},
+    {"op": "pause", "ms": 500},
+    {"op": "invoke", "target": "cl", "member": "State", "kind": "propertyGet", "args": []},
+    {"op": "pause", "ms": 2000},
+    {"op": "invoke", "target": "cl", "member": "State", "kind": "propertyGet", "args": []},
+    {"op": "pause", "ms": 5000},
+    {"op": "invoke", "target": "cl", "member": "State", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "cl", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "cle1"},
+    {"op": "forEachItem", "target": "cle1", "bind": "e", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "cle1"},
+
+    {"op": "invoke", "target": "cl", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "UPDATE K SET L = L + 20 WHERE ID = 1"}, {"type": "missing"}, {"type": "i4", "value": 145}]},
+    {"op": "invoke", "target": "cl", "member": "State", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "cl", "member": "Cancel", "kind": "method", "args": []},
+    {"op": "invoke", "target": "cl", "member": "State", "kind": "propertyGet", "args": []},
+    {"op": "pause", "ms": 500},
+    {"op": "invoke", "target": "cl", "member": "State", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "cl", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "cle2"},
+    {"op": "forEachItem", "target": "cle2", "bind": "e", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "cle2"},
+    {"op": "signal", "name": "go"},
+    {"op": "await", "name": "b-done", "timeoutMs": 60000},
+    {"op": "pause", "ms": 500},
+    {"op": "invoke", "target": "cl", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "UPDATE K SET L = L + 30 WHERE ID = 1"}, {"type": "missing"}, {"type": "i4", "value": 145}]},
+    {"op": "invoke", "target": "cl", "member": "State", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "cl", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "cl"},
+    {"op": "observeFiles", "label": "after-async-lock-close", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pgal1", "file": "input:async_lock", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pgal1", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pgal1"},
+
+    {"op": "release", "target": "eng"}
+  ],
+  "participants": [
+    {
+      "name": "b",
+      "program": [
+        {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+        {"op": "observeModules", "label": "after-create"},
+        {"op": "await", "name": "a-ready", "timeoutMs": 120000},
+        {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "async_lock"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db"},
+        {"op": "invoke", "target": "eng", "member": "Workspaces", "kind": "propertyGet", "args": [], "bind": "ws"},
+        {"op": "invoke", "target": "ws", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "w0"},
+        {"op": "invoke", "target": "w0", "member": "BeginTrans", "kind": "method", "args": []},
+        {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "UPDATE K SET L = L + 1 WHERE ID = 1"}, {"type": "i4", "value": 128}]},
+        {"op": "signal", "name": "locked"},
+        {"op": "await", "name": "go", "timeoutMs": 60000},
+        {"op": "invoke", "target": "w0", "member": "Rollback", "kind": "method", "args": []},
+        {"op": "release", "target": "w0"}, {"op": "release", "target": "ws"},
+        {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db"},
+        {"op": "signal", "name": "b-done"},
+        {"op": "release", "target": "eng"}
+      ]
+    }
+  ]
+}
