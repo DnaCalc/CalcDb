@@ -15,7 +15,14 @@ public sealed record CompactRequest(
     TextSortOrder? TargetSortOrder = null,
     ushort? TargetCodePage = null,
     ulong CreationDateBits = 0,
-    string? WorkingDirectory = null);
+    string? WorkingDirectory = null,
+    string? SourcePassword = null,
+    string? TargetPassword = null,
+    bool ClearPassword = false,
+    bool EncryptJet4 = false,
+    bool DecryptJet4 = false,
+    byte[]? Jet4EncodingKey = null,
+    AgileEncryptionMaterial? AccdbEncryptionMaterial = null);
 
 /// <summary>Typed failure reason from <see cref="DatabaseCompactor.Compact"/>.</summary>
 public enum CompactFailureKind
@@ -121,8 +128,9 @@ public static class DatabaseCompactor
         {
             return CompactResult.Fail(CompactFailureKind.UnrecognizedFormat, "unrecognized database header");
         }
-        bool srcIsAce2010ComplexCheck = srcProfile.Format == FileFormat.Ace2010 && request.TargetFormat == FileFormat.Jet4;
-        if (srcProfile.Format is not (FileFormat.Ace2007 or FileFormat.Jet4) && !srcIsAce2010ComplexCheck)
+        bool srcIsAgileFlagged = srcProfile.Format == FileFormat.Ace2010 && srcPage0[d.Header.Version.Offset + 1] == 0x01;
+        bool srcIsAce2010Allowed = srcProfile.Format == FileFormat.Ace2010 && (request.TargetFormat == FileFormat.Jet4 || srcIsAgileFlagged);
+        if (srcProfile.Format is not (FileFormat.Ace2007 or FileFormat.Jet4) && !srcIsAce2010Allowed)
         {
             return CompactResult.Fail(
                 CompactFailureKind.NotModelled,
@@ -130,11 +138,16 @@ public static class DatabaseCompactor
                 "NotModelled.CompactSourceFormat");
         }
 
-        byte[] decodedSrcHeader = HeaderMask.Decode(srcPage0, d);
-        if (HasNonEmptyHeaderPassword(decodedSrcHeader))
+        if (request.TargetPassword is not null && !DatabaseProtection.IsValidNewPassword(request.TargetPassword))
         {
-            return CompactResult.Fail(CompactFailureKind.NotPlaintext, "source database has a database password");
+            return CompactResult.Fail(CompactFailureKind.NotPlaintext, "Not a valid password.");
         }
+
+        if (!DatabaseProtection.TryAuthenticate(srcPage0, request.SourcePassword, out DatabaseProtectionInfo? srcProtection, out IFormatPageCipher srcCipher, out string? authFail, d))
+        {
+            return CompactResult.Fail(CompactFailureKind.NotPlaintext, authFail ?? "source database has a database password");
+        }
+        byte[] decodedSrcHeader = HeaderMask.Decode(srcPage0, d);
 
         DatabaseHeader srcHeader = DatabaseHeader.Decode(srcPage0, d);
         ushort srcCodePage = BinaryPrimitives.ReadUInt16LittleEndian(decodedSrcHeader.AsSpan(DatabaseHeaderEncoder.CodePageOffset));
@@ -157,7 +170,8 @@ public static class DatabaseCompactor
         // 2. Open source in-memory cache and read catalog.
         ulong srcPageCount = (ulong)(sourceBytes.Length / d.PageSize);
         using var memFile = new MemoryDatabaseFile(sourceBytes, d.PageSize);
-        var cache = new PageCache(memFile, 1, d.PageSize, Math.Max(64, Math.Min((int)srcPageCount + 8, 4096)));
+        var encryptedSrcFile = new EncryptedDatabaseFile(memFile, memFile, d.PageSize, srcCipher);
+        var cache = new PageCache(encryptedSrcFile, 1, d.PageSize, Math.Max(64, Math.Min((int)srcPageCount + 8, 4096)));
 
         CatalogSnapshot? catalog = CatalogBootstrap.Open(cache, d, srcPageCount, out CatalogFailure? catalogFail, readProperties: true);
         if (catalog is null)
@@ -250,13 +264,27 @@ public static class DatabaseCompactor
                     "Operation cannot be completed on this database because it uses attachments or multi-valued lookup fields.");
             }
         }
-        if (srcProfile.Format == FileFormat.Ace2010)
+        if (srcProfile.Format == FileFormat.Ace2010 && request.TargetFormat == FileFormat.Ace2007 && !srcIsAgileFlagged)
         {
             return CompactResult.Fail(
                 CompactFailureKind.NotModelled,
                 $"CompactDatabase source format {srcProfile.Format} is not recorded",
                 "NotModelled.CompactSourceFormat");
         }
+        FileFormat effectiveTargetFormat = dstIsAccdb && srcIsAgileFlagged ? FileFormat.Ace2010 : request.TargetFormat;
+
+        string? dstPassword = request.TargetPassword is { Length: > 0 }
+            ? request.TargetPassword
+            : (request.ClearPassword || (!dstIsAccdb && request.DecryptJet4))
+                ? null
+                : srcProtection!.Kind switch
+                {
+                    DatabaseProtectionKind.Jet4PasswordOnly or DatabaseProtectionKind.Jet4Encrypted => srcProtection.Jet4Password,
+                    DatabaseProtectionKind.AccdbAgileEncrypted => request.SourcePassword,
+                    _ => null,
+                };
+        bool dstJet4Encrypt = !dstIsAccdb && !request.DecryptJet4
+            && (request.EncryptJet4 || (!srcIsAccdb && srcProtection!.Kind == DatabaseProtectionKind.Jet4Encrypted));
 
         // 6. Initialize target page list with fixed base pages.
         uint sortTypeInfo = NewDatabaseSynthesizer.PackSortOrder(targetSort);
@@ -273,7 +301,13 @@ public static class DatabaseCompactor
 
         // Page 0: Target header + target SID keystream.
         byte[] dstSidKeystream = new byte[2];
-        DatabaseHeaderEncoder.Encode(pages[0], request.TargetFormat, targetSort, targetCodePage, creationDateBits, d, dstSidKeystream);
+        DatabaseHeaderEncoder.Encode(pages[0], effectiveTargetFormat, targetSort, targetCodePage, creationDateBits, d, dstSidKeystream);
+        byte[]? dstJet4EncKey = null;
+        if (!dstIsAccdb && (dstPassword is { Length: > 0 } || dstJet4Encrypt))
+        {
+            dstJet4EncKey = dstJet4Encrypt ? (request.Jet4EncodingKey ?? DatabaseProtection.CreateRandomEncodingKey()) : [];
+            DatabaseProtection.ApplyJet4HeaderProtection(pages[0], dstPassword, dstJet4EncKey, d, dstSidKeystream);
+        }
 
         // Fixed ACCDB complex system tables (18..40) when target is ACCDB.
         if (dstIsAccdb)
@@ -421,29 +455,41 @@ public static class DatabaseCompactor
             return globalMapFail;
         }
 
-        // 16. Flatten pages into contiguous byte array.
-        byte[] image = new byte[pages.Count * d.PageSize];
-        for (int i = 0; i < pages.Count; i++)
+        // 16. Apply target encryption if requested and flatten pages into contiguous byte array.
+        IFormatPageCipher? dstCipher = null;
+        if (!dstIsAccdb && dstJet4EncKey is { Length: 4 })
         {
-            pages[i].CopyTo(image, i * d.PageSize);
+            dstCipher = new Jet4Rc4PageCipher(dstJet4EncKey);
         }
-        return CompactResult.Ok(image);
-    }
-
-    private static bool HasNonEmptyHeaderPassword(ReadOnlySpan<byte> decodedHeader)
-    {
-        ulong dateBits = BinaryPrimitives.ReadUInt64LittleEndian(decodedHeader[DatabaseHeaderEncoder.CreationDateOffset..]);
-        uint creationDay = unchecked((uint)(int)BitConverter.UInt64BitsToDouble(dateBits));
-        Span<byte> dayMask = stackalloc byte[4];
-        BinaryPrimitives.WriteUInt32LittleEndian(dayMask, creationDay);
-        for (int i = 0; i < DatabaseHeaderEncoder.PasswordBytes; i++)
+        else if (dstIsAccdb && dstPassword is { Length: > 0 })
         {
-            if ((decodedHeader[DatabaseHeaderEncoder.PasswordOffset + i] ^ dayMask[i & 3]) != 0)
+            dstCipher = DatabaseProtection.ApplyAccdbAgileHeaderProtection(pages[0], dstPassword, d, request.AccdbEncryptionMaterial);
+        }
+
+        byte[] image = new byte[pages.Count * d.PageSize];
+        pages[0].CopyTo(image, 0);
+        if (dstCipher is not null)
+        {
+            for (int i = 1; i < pages.Count; i++)
             {
-                return true;
+                if (dstCipher.Transforms((ulong)i))
+                {
+                    dstCipher.Encode((ulong)i, pages[i], image.AsSpan(i * d.PageSize, d.PageSize));
+                }
+                else
+                {
+                    pages[i].CopyTo(image, i * d.PageSize);
+                }
             }
         }
-        return false;
+        else
+        {
+            for (int i = 1; i < pages.Count; i++)
+            {
+                pages[i].CopyTo(image, i * d.PageSize);
+            }
+        }
+        return CompactResult.Ok(image);
     }
 
     private static bool HasComplexOrCalculatedColumn(SourceUserTable table)

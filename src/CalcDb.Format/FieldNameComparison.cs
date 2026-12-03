@@ -31,7 +31,101 @@ public static class FieldNameComparison
 {
     private static bool IsRecordedExtraLocale(TextSortOrder order) =>
         order is { Reserved: 0, Version: 0 }
-        && order.Identifier is 1029 or 1030 or 1032 or 1034 or 1041 or 1049 or 1053 or 1055 or 1063;
+        && order.Identifier is 1029 or 1030 or 1032 or 1034 or 1041 or 1049 or 1053 or 1055 or 1063 or 2057;
+
+    private static bool IsRecordedLocaleNonAsciiClash(string a, string b, TextSortOrder so, out bool isDuplicate)
+    {
+        isDuplicate = false;
+        string af = a.Normalize(NormalizationForm.FormC);
+        string bf = b.Normalize(NormalizationForm.FormC);
+        if (so.Identifier == 2057)
+        {
+            // r-q64-ready-gate/ddl-fieldnamepair-and-indexshape-remaining-accdb-mdb (7569501987.a1 calls 12-21):
+            // UK English (0x0809): ae/æ, ss/ß, Fé/Fe\u0301 (FormC) collide (3380 / match lookup); e/é is distinct.
+            if (string.Equals(af, bf, StringComparison.Ordinal)
+                || IsUnorderedPair(af, bf, "ae", "\u00e6")
+                || IsUnorderedPair(af, bf, "ss", "\u00df"))
+            {
+                isDuplicate = true;
+                return true;
+            }
+            if (IsUnorderedPair(af, bf, "e", "\u00e9"))
+            {
+                isDuplicate = false;
+                return true;
+            }
+            return false;
+        }
+        if (so.Identifier == 1063)
+        {
+            // 7569501987.a1 calls 28-41 (0x0427 Lithuanian): Baltic diacritic pairs are distinct (a/ą, c/č, e/ę, e/ė, s/š, u/ų, u/ū, z/ž).
+            if (IsUnorderedPair(af, bf, "a", "\u0105")
+                || IsUnorderedPair(af, bf, "c", "\u010d")
+                || IsUnorderedPair(af, bf, "e", "\u0119")
+                || IsUnorderedPair(af, bf, "e", "\u0117")
+                || IsUnorderedPair(af, bf, "s", "\u0161")
+                || IsUnorderedPair(af, bf, "u", "\u0173")
+                || IsUnorderedPair(af, bf, "u", "\u016b")
+                || IsUnorderedPair(af, bf, "z", "\u017e"))
+            {
+                isDuplicate = false;
+                return true;
+            }
+            return false;
+        }
+        if (so.Identifier == 1029)
+        {
+            // 7569501987.a1 calls 48-62 (0x0405 Czech): ss/ß collides (3380); Czech caron/ring pairs are distinct.
+            if (IsUnorderedPair(af, bf, "ss", "\u00df"))
+            {
+                isDuplicate = true;
+                return true;
+            }
+            if (IsUnorderedPair(af, bf, "c", "\u010d")
+                || IsUnorderedPair(af, bf, "r", "\u0159")
+                || IsUnorderedPair(af, bf, "s", "\u0161")
+                || IsUnorderedPair(af, bf, "z", "\u017e")
+                || IsUnorderedPair(af, bf, "u", "\u016f")
+                || IsUnorderedPair(af, bf, "e", "\u011b")
+                || IsUnorderedPair(af, bf, "d", "\u010f")
+                || IsUnorderedPair(af, bf, "t", "\u0165")
+                || IsUnorderedPair(af, bf, "n", "\u0148"))
+            {
+                isDuplicate = false;
+                return true;
+            }
+            return false;
+        }
+        if (so.Identifier == 1053)
+        {
+            // 7569501987.a1 calls 84-93 (0x041D Swedish): ae/æ collides (3380); a/å, a/ä, o/ö, y/ü are distinct.
+            if (IsUnorderedPair(af, bf, "ae", "\u00e6"))
+            {
+                isDuplicate = true;
+                return true;
+            }
+            if (IsUnorderedPair(af, bf, "a", "\u00e5")
+                || IsUnorderedPair(af, bf, "a", "\u00e4")
+                || IsUnorderedPair(af, bf, "o", "\u00f6")
+                || IsUnorderedPair(af, bf, "y", "\u00fc"))
+            {
+                isDuplicate = false;
+                return true;
+            }
+            return false;
+        }
+        if (so.Identifier == 1034)
+        {
+            // 7569501987.a1 calls 100-103 (0x040A Spanish): n/ñ is distinct (ll/LL and ch/CH are ASCII duplicates).
+            if (IsUnorderedPair(af, bf, "n", "\u00f1"))
+            {
+                isDuplicate = false;
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
 
     private static bool IsAsciiOnly(string value)
     {
@@ -330,13 +424,18 @@ public static class FieldNameComparison
                     continue;
                 }
                 string eFormC = e.Normalize(NormalizationForm.FormC);
-                // b3dde04c73.a1 #30-32: German (0x0407) admits a/ä and ae/ä, refuses ss/ß (3380).
-                if (IsUnorderedPair(eFormC, nameFormC, "ss", "\u00df"))
+                // b3dde04c73.a1 #30-32 and 7569501987.a1 #69-77: German (0x0407) admits a/ä, ae/ä, o/ö, oe/ö, u/ü, ue/ü; refuses ss/ß and ae/Æ (3380).
+                if (IsUnorderedPair(eFormC, nameFormC, "ss", "\u00df")
+                    || IsUnorderedPair(eFormC, nameFormC, "ae", "\u00e6"))
                 {
                     return FieldNameClash.Duplicate;
                 }
                 if (IsUnorderedPair(eFormC, nameFormC, "a", "\u00e4")
-                    || IsUnorderedPair(eFormC, nameFormC, "ae", "\u00e4"))
+                    || IsUnorderedPair(eFormC, nameFormC, "ae", "\u00e4")
+                    || IsUnorderedPair(eFormC, nameFormC, "o", "\u00f6")
+                    || IsUnorderedPair(eFormC, nameFormC, "oe", "\u00f6")
+                    || IsUnorderedPair(eFormC, nameFormC, "u", "\u00fc")
+                    || IsUnorderedPair(eFormC, nameFormC, "ue", "\u00fc"))
                 {
                     continue;
                 }
@@ -374,6 +473,14 @@ public static class FieldNameComparison
                     {
                         possible = e;
                         possibleReason = $"ASCII casing/spacing edge under sort order {so}";
+                    }
+                    continue;
+                }
+                if (IsRecordedLocaleNonAsciiClash(e, name, so, out bool localeDup))
+                {
+                    if (localeDup)
+                    {
+                        return FieldNameClash.Duplicate;
                     }
                     continue;
                 }

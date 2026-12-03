@@ -24,7 +24,11 @@ public sealed record NewDatabaseRequest(
     TextSortOrder SortOrder,
     ushort CodePage,
     ulong CreationDateBits,
-    bool IncrementComplexTypeUpdateUlp = true)
+    bool IncrementComplexTypeUpdateUlp = true,
+    string? Password = null,
+    bool EncryptJet4 = false,
+    byte[]? Jet4EncodingKey = null,
+    AgileEncryptionMaterial? AccdbEncryptionMaterial = null)
 {
     /// <summary>General - Legacy sort order (<c>1033, 0, 0</c>) for <c>dbLangGeneral</c> Jet 4 MDB and ACCDB 2007 databases.</summary>
     public static TextSortOrder GeneralLegacySort { get; } = new(1033, 0, 0);
@@ -357,6 +361,14 @@ public static class NewDatabaseSynthesizer
         {
             throw new NotSupportedException($"NewDatabaseSynthesizer does not have a retained creation record for {request.Format} {request.SortOrder} CP {request.CodePage}.");
         }
+        if (request.Password is not null && !DatabaseProtection.IsValidNewPassword(request.Password))
+        {
+            throw new ArgumentException("Invalid database password (length 0..20, no ';' or NUL).", nameof(request));
+        }
+        if (request.EncryptJet4 && request.Format != FileFormat.Jet4)
+        {
+            throw new ArgumentException("dbEncrypt (Option=66) applies only to Jet 4 MDB.", nameof(request));
+        }
 
         FormatDescriptor d = descriptor ?? FormatDescriptor.Jet4Family;
         uint sortTypeInfo = PackSortOrder(request.SortOrder);
@@ -375,6 +387,13 @@ public static class NewDatabaseSynthesizer
         // Page 0: Database header + derived 2-byte SID RC4 keystream.
         Span<byte> sidKeystream = stackalloc byte[2];
         DatabaseHeaderEncoder.Encode(pages[0], request.Format, request.SortOrder, request.CodePage, request.CreationDateBits, d, sidKeystream);
+
+        byte[]? jet4EncKey = null;
+        if (isJet4 && (request.Password is { Length: > 0 } || request.EncryptJet4))
+        {
+            jet4EncKey = request.EncryptJet4 ? (request.Jet4EncodingKey ?? DatabaseProtection.CreateRandomEncodingKey()) : [];
+            DatabaseProtection.ApplyJet4HeaderProtection(pages[0], request.Password, jet4EncKey, d, sidKeystream);
+        }
 
         // Page 1: Global usage map (owner 1; slot 0 = free pages [pageCount..512), slot 1 = empty).
         DataPages.Initialize(pages[1], owner: 1, d);
@@ -440,6 +459,29 @@ public static class NewDatabaseSynthesizer
             IndexPages.InitializeLeaf(pages[20], owner: 18, d);
             IndexPages.InitializeLeaf(pages[21], owner: 18, d);
             IndexPages.InitializeLeaf(pages[22], owner: 18, d);
+        }
+
+        IFormatPageCipher? cipher = null;
+        if (isJet4 && jet4EncKey is { Length: 4 })
+        {
+            cipher = new Jet4Rc4PageCipher(jet4EncKey);
+        }
+        else if (!isJet4 && request.Password is { Length: > 0 })
+        {
+            cipher = DatabaseProtection.ApplyAccdbAgileHeaderProtection(pages[0], request.Password, d, request.AccdbEncryptionMaterial);
+        }
+
+        if (cipher is not null)
+        {
+            byte[] encryptedScratch = new byte[d.PageSize];
+            for (int pg = 1; pg < pages.Length; pg++)
+            {
+                if (cipher.Transforms((ulong)pg))
+                {
+                    cipher.Encode((ulong)pg, pages[pg], encryptedScratch);
+                    encryptedScratch.CopyTo(pages[pg], 0);
+                }
+            }
         }
 
         return pages;
