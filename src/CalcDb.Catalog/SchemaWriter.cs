@@ -44,6 +44,7 @@ public enum NewFieldType : byte
     BigInt,
     DateTime2,
     ComplexText,
+    ComplexLong,
     Attachment,
 }
 
@@ -74,7 +75,8 @@ public sealed record NewField(
     string? ValidationText = null,
     bool AutoIncr = false,
     string? Expression = null,
-    bool AppendOnly = false);
+    bool AppendOnly = false,
+    bool AutoGenerateGuid = false);
 
 /// <summary>
 /// An index of a table (II-11 §28 constraint or CREATE INDEX): its name, its fields in key order, its option flags
@@ -119,7 +121,8 @@ public sealed record CreateTableRequest(
     NewForeignKey? ForeignKey = null,
     bool IsMakeTable = false,
     NewCheckConstraint? CheckConstraint = null,
-    IMutationRuleBinder? RuleBinder = null)
+    IMutationRuleBinder? RuleBinder = null,
+    bool IsAdox = false)
 {
     public IReadOnlyList<NewIndex> AllIndexes => Indexes ?? [];
 }
@@ -730,6 +733,10 @@ public sealed partial class SchemaWriter
                     return new SchemaRefusal(null, undecided);
             }
         }
+        if (request.IsAdox && (isJet4Mdb || request.Route != SchemaRoute.Ado || request.IsMakeTable || request.AllIndexes.Count > 0 || request.ForeignKey is not null || request.CheckConstraint is not null || exclusiveSession))
+        {
+            return new SchemaRefusal(null, $"ADOX CreateTable {request.Name} (mdb={isJet4Mdb}, route={request.Route}, makeTable={request.IsMakeTable}, idx={request.AllIndexes.Count}, fk={request.ForeignKey is not null}, chk={request.CheckConstraint is not null}, excl={exclusiveSession}) is recorded only for plain shared ACCDB tables without draft constraints (r-q68-ready-gate/adox-autogenerate-and-ado-ddl-guid-accdb)");
+        }
         int counterCount = 0;
         int lvalCount = 0;
         int firstLvalIdx = -1;
@@ -828,6 +835,10 @@ public sealed partial class SchemaWriter
                     return new SchemaRefusal(null, $"CREATE TABLE / draft TableDefs.Append field {f.Name} ValidationRule/ValidationText is recorded only for shared ACCDB/MDB DAO non-Counter non-empty strings (r-q57-ready-gate/tdef-append-defaultvalue-accdb, r-q60-ready-gate/dao-props-and-rich-tables-accdb-mdb)");
                 }
             }
+            if (f.AutoGenerateGuid && (!request.IsAdox || f.Type != NewFieldType.Guid || f.Required || f.DefaultValue is not null || f.AutoIncr))
+            {
+                return new SchemaRefusal(null, $"AutoGenerateGuid on field {f.Name} is recorded only on ACCDB ADOX non-Required Guid fields without explicit DefaultValue (r-q68-ready-gate/adox-autogenerate-and-ado-ddl-guid-accdb)");
+            }
             if (f.Required)
             {
                 if (request.Route == SchemaRoute.Dao)
@@ -836,6 +847,14 @@ public sealed partial class SchemaWriter
                     {
                         return new SchemaRefusal(null, $"DAO-appended field {f.Name} ({f.Type}) with Required=True is recorded only for shared ACCDB/MDB Text or Decimal(38,0) (r-q57-ready-gate/tdef-append-defaultvalue-accdb, r-q60-ready-gate/dao-props-and-rich-tables-accdb-mdb; r-q53)");
                     }
+                }
+                else if (request.IsAdox)
+                {
+                    if (f.Type is not (NewFieldType.Long or NewFieldType.Text or NewFieldType.Memo or NewFieldType.Guid))
+                    {
+                        return new SchemaRefusal(null, $"ADOX Required on {f.Type} field {f.Name} is not recorded");
+                    }
+                    requiredFields.Add(f);
                 }
                 else
                 {
@@ -846,7 +865,7 @@ public sealed partial class SchemaWriter
                     requiredFields.Add(f);
                 }
             }
-            if (f.UnicodeCompression && (request.Route != SchemaRoute.Ado || f.Type is not (NewFieldType.Text or NewFieldType.Memo) || f.Required))
+            if (f.UnicodeCompression && (request.Route != SchemaRoute.Ado || f.Type is not (NewFieldType.Text or NewFieldType.Memo) || (f.Required && !request.IsAdox)))
             {
                 return new SchemaRefusal(null, $"WITH COMPRESSION on {request.Route} {f.Type} field {f.Name}{(f.Required ? " (Required)" : "")}: recorded only for nullable ADO Text and Memo (evidence/r-q36-publication-bytes/create-feff-*)");
             }
@@ -959,9 +978,9 @@ public sealed partial class SchemaWriter
                         }
                         return new SchemaRefusal(null, $"GUID AutoIncr field {f.Name} on {request.Route} is recorded only as second field after Long in ACCDB DAO TableDefs.Append (r-q57, r-q61)");
                     }
-                    if (request.Route == SchemaRoute.Dao)
+                    if (request.Route == SchemaRoute.Dao || request.IsAdox)
                     {
-                        // evidence/r-q46-dao-ddl-multi/cf-guid-accdb, cf-guid-mdb, cf-multi-mixed-*: DAO dbGUID is fixed (Flags=0x03, 16B).
+                        // evidence/r-q46-dao-ddl-multi/cf-guid-accdb, cf-guid-mdb, cf-multi-mixed-*: DAO/ADOX Guid is fixed 16B.
                         fixedBytes += 16;
                     }
                     break;
@@ -1391,12 +1410,14 @@ public sealed partial class SchemaWriter
                 return new SchemaRefusal(null, $"DAO TableDefs.Append in an exclusive session whose LvProp ({firstBlob.Length} bytes) exceeds the {LongValuePlan.InlinePayloadMax}-byte inline limit is not recorded (evidence/r-q41-create-session-counter/ddl-tabledefs-append-* keeps LvProp inline)");
             }
         }
-        if (request.Route is SchemaRoute.Sql or SchemaRoute.Ado && (requiredFields.Count > 0 || hasDefault || request.CheckConstraint is not null))
+        if (request.Route is SchemaRoute.Sql or SchemaRoute.Ado && (requiredFields.Count > 0 || hasDefault || request.CheckConstraint is not null || request.IsAdox))
         {
-            bool useMultiSteps = hasDefault || request.CheckConstraint is not null;
-            List<DaoPropertyStep> sqlSteps = useMultiSteps
-                ? BuildSqlAdoPropertySteps(request.Fields, checkConstraint: request.CheckConstraint)
-                : BuildSinglePropertySteps(requiredFields, SqlFieldRequired);
+            bool useMultiSteps = hasDefault || request.CheckConstraint is not null || request.IsAdox;
+            List<DaoPropertyStep> sqlSteps = request.IsAdox
+                ? BuildAdoxPropertySteps(request.Fields)
+                : useMultiSteps
+                    ? BuildSqlAdoPropertySteps(request.Fields, checkConstraint: request.CheckConstraint)
+                    : BuildSinglePropertySteps(requiredFields, SqlFieldRequired);
             if (CheckLvPropSteps(request, sqlSteps, allowMultiLvalWrite: useMultiSteps || sqlSteps.Count > 1, allowWithIndexesAndSharedLval: useMultiSteps, sessionReserved: sessionReserved) is { } sqlLvRefusal)
             {
                 return sqlLvRefusal;
@@ -1646,6 +1667,57 @@ public sealed partial class SchemaWriter
                     maps[objIdx] = new PropertyMap(PropertySectionKind.ObjectValues, "", [.. objProps]);
                     steps.Add(new DaoPropertyStep([.. names], [.. maps], f.Name));
                 }
+            }
+        }
+        return steps;
+    }
+
+    private static List<DaoPropertyStep> BuildAdoxPropertySteps(IReadOnlyList<NewField> fields)
+    {
+        // evidence/r-q68-ready-gate/adox-autogenerate-and-ado-ddl-guid-accdb (pga1 page 44 slots 0..6):
+        // ADOX initializes Names=["DefaultValue", "Required"] and emits per-column LvProp commits onto the shared LVAL page.
+        List<string> names = ["DefaultValue", "Required"];
+        List<PropertyMap> maps = [];
+        List<DaoPropertyStep> steps = [];
+        foreach (NewField f in fields)
+        {
+            if (f.Type == NewFieldType.Counter)
+            {
+                continue;
+            }
+            if (f.AutoGenerateGuid)
+            {
+                if (!names.Contains("ColIsGuid", StringComparer.Ordinal))
+                {
+                    names.Add("ColIsGuid");
+                }
+                int objIdx = maps.FindIndex(m => m.Kind == PropertySectionKind.ObjectValues && m.MapName.Length == 0);
+                List<StoredProperty> objProps = objIdx >= 0 ? [.. maps[objIdx].Properties] : [];
+                var colIsGuid = new StoredProperty("ColIsGuid", 0x81, NativeTypes.Text, System.Text.Encoding.Unicode.GetBytes(f.Name));
+                if (objIdx >= 0)
+                {
+                    objProps.Add(colIsGuid);
+                    maps[objIdx] = new PropertyMap(PropertySectionKind.ObjectValues, "", [.. objProps]);
+                }
+                else
+                {
+                    maps.Add(new PropertyMap(PropertySectionKind.ObjectValues, "", [colIsGuid]));
+                }
+                steps.Add(new DaoPropertyStep([.. names], [.. maps], f.Name));
+
+                var defProp = new StoredProperty("DefaultValue", 0x01, NativeTypes.Text, System.Text.Encoding.Unicode.GetBytes("GenGUID()"));
+                maps.Add(new PropertyMap(PropertySectionKind.ColumnValues, f.Name, [defProp]));
+                steps.Add(new DaoPropertyStep([.. names], [.. maps], f.Name));
+            }
+            else if (f.Required)
+            {
+                if (f.Type == NewFieldType.Guid && steps.Count > 0)
+                {
+                    // pga1 AX3 page 44 slots 4..6: non-AutoGenerate Guid writes an intermediate LvProp step before Required.
+                    steps.Add(steps[^1]);
+                }
+                maps.Add(new PropertyMap(PropertySectionKind.ColumnValues, f.Name, [SqlFieldRequired]));
+                steps.Add(new DaoPropertyStep([.. names], [.. maps], f.Name));
             }
         }
         return steps;
@@ -2189,7 +2261,16 @@ public sealed partial class SchemaWriter
 
         DeferredCatalogCommit? absorbedDeferred = null;
         bool flushedPriorDeferred = false;
-        List<DaoPropertyStep> daoSteps = request.Route == SchemaRoute.Dao ? BuildDaoPropertySteps(request.Fields) : [];
+        bool isAdox = request.IsAdox;
+        if (isAdox && workspace.Depth > 0)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, "ADOX CreateTable inside BeginTrans is not recorded"), default, _pageCount);
+        }
+        List<DaoPropertyStep> daoSteps = request.Route == SchemaRoute.Dao
+            ? BuildDaoPropertySteps(request.Fields)
+            : isAdox
+                ? BuildAdoxPropertySteps(request.Fields)
+                : [];
         if (request.Route == SchemaRoute.Sql
             && !exclusiveSession
             && !request.IsMakeTable
@@ -2359,7 +2440,8 @@ public sealed partial class SchemaWriter
                 PublishedAny: flushedPriorDeferred);
         }
         bool allowSharedRollbackExtent =
-            workspace.Depth == 0
+            !isAdox
+            && workspace.Depth == 0
             && request.Route == SchemaRoute.Sql
             && !request.IsMakeTable
             && preparedFk is null
@@ -2371,7 +2453,8 @@ public sealed partial class SchemaWriter
             sessionReserved = workspace.SessionReservedPages(_cache, includeSharedRollbackExtent: true);
         }
         bool useSessionExtentReservation =
-            workspace.Depth == 0
+            !isAdox
+            && workspace.Depth == 0
             && !workspace.HasGlobalMapAllocationOrReservation(_cache)
             && sessionReserved.Count == 0
             && (((request.Route is SchemaRoute.Sql or SchemaRoute.Ado)
@@ -2398,7 +2481,7 @@ public sealed partial class SchemaWriter
         AcceptOutcome accepted = workspace.AcceptSchemaChange(
             _cache,
             ObjectSemantics,
-            p => CompileCreateTable(p, compileRequest, preparedFk, dateCreateBits, dateUpdateBits, initialLvProp: null, firstDaoStep: daoSteps.Count > 0 ? daoSteps[0] : null, out tdefPage, out _, out objectRow, out _, out extent, absorbedDeferred, sessionReserved, useSessionExtentReservation, deferCatalogCounts: deferCatalogCounts, allowNonContiguousReserved: workspace.AllowNonContiguousReserved(_cache) && (allowSharedRollbackExtent || (!request.IsMakeTable && !exclusiveSession && (workspace.Depth == 0 ? request.Route is SchemaRoute.Sql or SchemaRoute.Ado : request.Route == SchemaRoute.Dao))), allowSharedLvalPage: exclusiveSession, deferAcesCounts: deferAcesCounts, reusableExtentSession: workspace.Depth == 0 && !exclusiveSession && workspace.HasReusableExtentSession(_cache), allowPastExtentGap: !exclusiveSession),
+            p => CompileCreateTable(p, compileRequest, preparedFk, dateCreateBits, dateUpdateBits, initialLvProp: null, firstDaoStep: request.Route == SchemaRoute.Dao && daoSteps.Count > 0 ? daoSteps[0] : null, out tdefPage, out _, out objectRow, out _, out extent, absorbedDeferred, sessionReserved, useSessionExtentReservation, deferCatalogCounts: deferCatalogCounts, allowNonContiguousReserved: !isAdox && workspace.AllowNonContiguousReserved(_cache) && (allowSharedRollbackExtent || (!request.IsMakeTable && !exclusiveSession && (workspace.Depth == 0 ? request.Route is SchemaRoute.Sql or SchemaRoute.Ado : request.Route == SchemaRoute.Dao))), allowSharedLvalPage: exclusiveSession || isAdox, deferAcesCounts: deferAcesCounts, reusableExtentSession: !isAdox && workspace.Depth == 0 && !exclusiveSession && workspace.HasReusableExtentSession(_cache), allowPastExtentGap: !exclusiveSession),
             allowPendingDeferredKind: absorbedDeferred?.Kind,
             baseExtentPages: _pageCount);
         if (!accepted.Accepted)
@@ -2410,7 +2493,7 @@ public sealed partial class SchemaWriter
             workspace.RecordTxnCreatedTable(_cache, request.Name, isDao: request.Route == SchemaRoute.Dao);
         }
         bool publishedFirst = Published(accepted);
-        if (request.Route != SchemaRoute.Dao || (!publishedFirst && workspace.Depth == 0))
+        if ((request.Route != SchemaRoute.Dao && !isAdox) || (!publishedFirst && workspace.Depth == 0))
         {
             return new SchemaOutcome(null, accepted, extent, PublishedAny: publishedFirst || flushedPriorDeferred);
         }
@@ -2428,7 +2511,7 @@ public sealed partial class SchemaWriter
             // matching ACE's after-append-1500ms and after-close images byte-for-byte.
             return new SchemaOutcome(null, accepted, extent, PublishedAny: publishedFirst);
         }
-        for (int s = 1; s < daoSteps.Count; s++)
+        for (int s = isAdox ? 0 : 1; s < daoSteps.Count; s++)
         {
             DaoPropertyStep propStep = daoSteps[s];
             ulong published = extent;
@@ -2436,7 +2519,7 @@ public sealed partial class SchemaWriter
             AcceptOutcome step = workspace.AcceptSchemaChange(
                 _cache,
                 ObjectSemantics,
-                p => CompileDaoPropertyStep(p, objectRow, propStep, dateUpdateBits, published, sessionReserved: stepReserved, useSessionExtentReservation: false, allowSharedLvalPage: exclusiveSession || daoWithDraftIndexes, out extent));
+                p => CompileDaoPropertyStep(p, objectRow, propStep, dateUpdateBits, published, sessionReserved: stepReserved, useSessionExtentReservation: false, allowSharedLvalPage: exclusiveSession || daoWithDraftIndexes || isAdox, out extent));
             bool stepOk = workspace.Depth > 0 ? step.Accepted : Published(step);
             if (!stepOk)
             {
@@ -2485,8 +2568,12 @@ public sealed partial class SchemaWriter
             }
             return new SchemaOutcome(null, accepted, extent, PublishedAny: true);
         }
-        if (suppressDeferredTableDefAppend)
+        if (suppressDeferredTableDefAppend || isAdox)
         {
+            if (isAdox)
+            {
+                workspace.MarkCloseCommitRequired(_cache);
+            }
             return new SchemaOutcome(null, accepted, extent, PublishedAny: true);
         }
         List<PageEdit> deferredTdefEdits = [new PageEdit(tdefPage, NoOpPageDelta.Instance, PageRole.Catalog)];
@@ -7772,7 +7859,7 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"attached DAO Fields.Append with UnicodeCompression on '{f.Name}' is not recorded"), default, _pageCount);
         }
-        if (f.Type is NewFieldType.ComplexText or NewFieldType.Attachment || f.AppendOnly)
+        if (f.Type is NewFieldType.ComplexText or NewFieldType.ComplexLong or NewFieldType.Attachment || f.AppendOnly)
         {
             return AddComplexOrAppendOnlyField(
                 workspace,
@@ -7788,7 +7875,7 @@ public sealed partial class SchemaWriter
         }
         if (f.Type is not (NewFieldType.Long or NewFieldType.Text or NewFieldType.Memo or NewFieldType.Decimal))
         {
-            return new SchemaOutcome(new SchemaRefusal(null, $"attached DAO Fields.Append of {f.Type} field '{f.Name}' is not recorded (only Long, Text, Memo, Decimal(38,0), ComplexText(109), and Attachment(101) are recorded in evidence/r-q46-dao-ddl-multi/cf-attached-*, r-dao-1b/coll-append-field-existing-rows, and r-q63-ready-gate/complex-fields-and-column-history-accdb)"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, $"attached DAO Fields.Append of {f.Type} field '{f.Name}' is not recorded (only Long, Text, Memo, Decimal(38,0), ComplexText(109), ComplexLong(104), and Attachment(101) are recorded in evidence/r-q46-dao-ddl-multi/cf-attached-*, r-dao-1b/coll-append-field-existing-rows, r-q63-ready-gate/complex-fields-and-column-history-accdb, and r-q68-ready-gate/edit-pub-and-cx-history-persist-accdb)"), default, _pageCount);
         }
         if (f.Required && f.Type != NewFieldType.Long)
         {
@@ -10344,7 +10431,7 @@ public sealed partial class SchemaWriter
                 }
             }
         }
-        if (request.Route is SchemaRoute.Sql or SchemaRoute.Ado)
+        if (request.Route is SchemaRoute.Sql or SchemaRoute.Ado && !request.IsAdox)
         {
             bool useMultiSteps = hasDefault || request.CheckConstraint is not null;
             if (useMultiSteps)
@@ -14430,7 +14517,8 @@ public sealed partial class SchemaWriter
                     }
                     else
                     {
-                        columns.Add(new ColumnSpec(f.Name, NativeTypes.Long, (ushort)i, variables, colId, typeInfo, FixedColumnFlags, 0x00, fixedOffset, 4));
+                        byte longFlags = request.IsAdox && f.Required ? (byte)0x01 : FixedColumnFlags;
+                        columns.Add(new ColumnSpec(f.Name, NativeTypes.Long, (ushort)i, variables, colId, typeInfo, longFlags, 0x00, fixedOffset, 4));
                         fixedOffset += 4;
                     }
                     break;
@@ -14501,7 +14589,7 @@ public sealed partial class SchemaWriter
                     variables++;
                     break;
                 case NewFieldType.Text:
-                    columns.Add(new ColumnSpec(f.Name, NativeTypes.Text, (ushort)i, variables, colId, typeInfo, VariableColumnFlags, f.UnicodeCompression ? (byte)0x01 : (byte)0x00, 0, (ushort)(f.Size * 2)));
+                    columns.Add(new ColumnSpec(f.Name, NativeTypes.Text, (ushort)i, variables, colId, typeInfo, request.IsAdox && f.Required ? (byte)0x00 : VariableColumnFlags, f.UnicodeCompression ? (byte)0x01 : (byte)0x00, 0, (ushort)(f.Size * 2)));
                     variables++;
                     break;
                 case NewFieldType.Ole:
@@ -14518,11 +14606,14 @@ public sealed partial class SchemaWriter
                     break;
                 }
                 case NewFieldType.Guid:
-                    if (request.Route == SchemaRoute.Dao)
+                    if (request.Route == SchemaRoute.Dao || request.IsAdox)
                     {
                         // evidence/r-q46-dao-ddl-multi/cf-guid-accdb, cf-guid-mdb, cf-multi-mixed-*:
-                        // DAO dbGUID is fixed (Flags=0x03, Length=16, advances FixedOffset by 16).
-                        columns.Add(new ColumnSpec(f.Name, NativeTypes.Guid, (ushort)i, variables, colId, typeInfo, FixedColumnFlags, 0x00, fixedOffset, 16));
+                        // DAO/ADOX Guid is fixed 16B; ADOX AutoGenerate writes Flags=0x43, Required writes 0x01.
+                        byte guidFlags = f.AutoGenerateGuid
+                            ? (byte)(FixedColumnFlags | 0x40)
+                            : (request.IsAdox && f.Required ? (byte)0x01 : FixedColumnFlags);
+                        columns.Add(new ColumnSpec(f.Name, NativeTypes.Guid, (ushort)i, variables, colId, typeInfo, guidFlags, 0x00, fixedOffset, 16));
                         fixedOffset += 16;
                     }
                     else

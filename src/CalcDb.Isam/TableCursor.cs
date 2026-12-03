@@ -861,6 +861,11 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
         }
         if (_position.Bof)
         {
+            if (_index is not null && _position.Tag == PositionTag.Before)
+            {
+                failure = CursorFailure.NoCurrentRecord;
+                return null;
+            }
             return 0f;
         }
         if (_position.Tag == PositionTag.Deleted && _position.DeletedAnchor is { } deleted && _index is { } deletedIndex)
@@ -886,6 +891,7 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
                 {
                     if (hasPrev)
                     {
+                        _position.RetreatDeletedAnchorToBof();
                         failure = CursorFailure.NoCurrentRecord;
                         return null;
                     }

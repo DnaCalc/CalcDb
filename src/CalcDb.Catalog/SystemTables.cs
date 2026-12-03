@@ -99,6 +99,7 @@ public sealed record ComplexColumnInfo(
 public static class ComplexColumnsCatalog
 {
     public const int ComplexTypeTextObjectId = 37;
+    public const int ComplexTypeLongObjectId = 27;
     public const int ComplexTypeAttachmentObjectId = 39;
 
     public static IReadOnlyList<ComplexColumnInfo>? ReadForTable(
@@ -150,6 +151,7 @@ public static class ComplexColumnsCatalog
             int? daoType = typeObjId switch
             {
                 ComplexTypeTextObjectId => 109,
+                ComplexTypeLongObjectId => 104,
                 ComplexTypeAttachmentObjectId => 101,
                 _ => null,
             };

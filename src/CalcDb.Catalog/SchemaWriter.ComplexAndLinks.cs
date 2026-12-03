@@ -12,6 +12,7 @@ public sealed partial class SchemaWriter
     private const int HiddenComplexTableFlags = unchecked((int)0x8000000A);
     private const int VersionHistoryComplexTypeFlags = unchecked((int)0x80000003);
     private const int ComplexTypeTextObjectId = 37;
+    private const int ComplexTypeLongObjectId = 27;
     private const int ComplexTypeAttachmentObjectId = 39;
     private const byte ComplexColumnFlags = 0x07;
     private const byte ComplexHiddenExtendedFlags = 0x20;
@@ -365,7 +366,7 @@ public sealed partial class SchemaWriter
     }
 
     // -------------------------------------------------------------------------
-    // Complex columns (dbComplexText=109, dbAttachment=101) and Memo AppendOnly
+    // Complex columns (dbComplexText=109, dbComplexLong=104, dbAttachment=101) and Memo AppendOnly
     // -------------------------------------------------------------------------
 
     private SchemaOutcome AddComplexOrAppendOnlyField(
@@ -401,7 +402,7 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"adding complex/AppendOnly field '{f.Name}' with Required/AllowZeroLength/UnicodeCompression/Expression is not recorded"), default, _pageCount);
         }
-        if (f.Type is not (NewFieldType.ComplexText or NewFieldType.Attachment) && !(f.Type == NewFieldType.Memo && f.AppendOnly))
+        if (f.Type is not (NewFieldType.ComplexText or NewFieldType.ComplexLong or NewFieldType.Attachment) && !(f.Type == NewFieldType.Memo && f.AppendOnly))
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"AppendOnly on {f.Type} field '{f.Name}' is not recorded (only Memo supports AppendOnly)"), default, _pageCount);
         }
@@ -432,7 +433,7 @@ public sealed partial class SchemaWriter
             return new SchemaOutcome(new SchemaRefusal(null, "MSysComplexColumns: " + ccReadFail), default, _pageCount);
         }
 
-        if (f.Type is NewFieldType.ComplexText or NewFieldType.Attachment)
+        if (f.Type is NewFieldType.ComplexText or NewFieldType.ComplexLong or NewFieldType.Attachment)
         {
             int nextComplexId = existingComplexRows.Count == 0 ? 1 : existingComplexRows.Max(r => (int)r[0].Integer) + 1;
             string guid32 = (flatGuidOverride ?? Guid.NewGuid()).ToString("N").ToUpperInvariant();
@@ -1191,7 +1192,6 @@ public sealed partial class SchemaWriter
         uint sortInfo = SortTypeInfo();
 
         string flatName = Truncate64($"f_{guid32}_{f.Name}");
-        bool isAttachment = f.Type == NewFieldType.Attachment;
         if (!TryBuildComplexFlatTable(
             work,
             p.Overlay,
@@ -1201,7 +1201,7 @@ public sealed partial class SchemaWriter
             flatName,
             entry.Name,
             f.Name,
-            isAttachment,
+            f.Type,
             sortInfo,
             dateUpdateBits,
             out uint flatTdefPage))
@@ -1209,8 +1209,13 @@ public sealed partial class SchemaWriter
             return work.NotWritten();
         }
 
-        // Insert MSysComplexColumns row (ComplexTypeObjectID = 37 for Text, 39 for Attachment).
-        int complexTypeObjectId = isAttachment ? ComplexTypeAttachmentObjectId : ComplexTypeTextObjectId;
+        // Insert MSysComplexColumns row (ComplexTypeObjectID = 37 for Text, 27 for Long, 39 for Attachment).
+        int complexTypeObjectId = f.Type switch
+        {
+            NewFieldType.ComplexLong => ComplexTypeLongObjectId,
+            NewFieldType.Attachment => ComplexTypeAttachmentObjectId,
+            _ => ComplexTypeTextObjectId,
+        };
         if (!InsertMSysComplexColumnsRow(work, allocator, complexColsTable, complexTypeObjectId, (int)flatTdefPage, entry.Id, complexId, f.Name))
         {
             return work.NotWritten();
@@ -1548,7 +1553,7 @@ public sealed partial class SchemaWriter
         string flatTableName,
         string hostTableName,
         string columnName,
-        bool isAttachment,
+        NewFieldType fieldType,
         uint sortInfo,
         ulong dateUpdateBits,
         out uint flatTdefPage)
@@ -1569,7 +1574,7 @@ public sealed partial class SchemaWriter
         TableDefSpec flatSpec;
         uint[][] mapRows;
         string lvPropColName;
-        if (!isAttachment)
+        if (fieldType == NewFieldType.ComplexText)
         {
             flatSpec = new TableDefSpec(
                 TableType: UserTableType,
@@ -1584,6 +1589,41 @@ public sealed partial class SchemaWriter
                     new(idColName, NativeTypes.Long, 2, 2, 0, 0, VariableColumnFlags, 0x08, 0, 4),
                     new(fkColName, NativeTypes.Long, 1, 1, 0, 0, FlatFkScalarColumnFlags, 0x04, 4, 4),
                     new("Value", NativeTypes.Text, 0, 0, 0, sortInfo, VariableColumnFlags, 0x00, 0, 510),
+                ],
+                PhysicalIndexes:
+                [
+                    new([new(1, true, AscendingColumnFlags)], new RowLocator(mapPage, 2), leaf0, PrimaryKeyIndexFlags),
+                    new([new(2, true, AscendingColumnFlags)], new RowLocator(mapPage, 3), leaf1, FlatSecondaryIndexFlags),
+                    new([new(2, true, AscendingColumnFlags), new(0, true, AscendingColumnFlags)], new RowLocator(mapPage, 4), leaf2, PrimaryKeyIndexFlags),
+                ],
+                LogicalIndexes:
+                [
+                    new(idColName, 1, 1, 0x00),
+                    new("IdxFKPrimaryScalar", 2, 2, 0x00),
+                    new("MSysComplexPKIndex", 0, 0, 0x01),
+                ],
+                LvalColumnMaps: []);
+            mapRows = [[], [], [leaf0], [leaf1], [leaf2]];
+            lvPropColName = "Value";
+        }
+        else if (fieldType == NewFieldType.ComplexLong)
+        {
+            // evidence/r-q68-ready-gate/edit-pub-and-cx-history-persist-accdb (pgcx1 f_*_Nums):
+            // dbComplexLong(104) writes fixed Value (Flags=0x03, len=4, off=0, sortInfo),
+            // <Host>_<Col> (Flags=0x06, ext=0x04, var=0, len=4), and _<Col> (Flags=0x02, ext=0x08, var=1, len=4).
+            flatSpec = new TableDefSpec(
+                TableType: UserTableType,
+                RowCount: 0,
+                AutoNumber: 0,
+                MaxColumns: 3,
+                VariableColumns: 2,
+                OwnedMap: new RowLocator(mapPage, 0),
+                FreeMap: new RowLocator(mapPage, 1),
+                Columns:
+                [
+                    new(idColName, NativeTypes.Long, 2, 1, 0, 0, VariableColumnFlags, 0x08, 0, 4),
+                    new(fkColName, NativeTypes.Long, 1, 0, 0, 0, FlatFkScalarColumnFlags, 0x04, 0, 4),
+                    new("Value", NativeTypes.Long, 0, 0, 0, sortInfo, FixedColumnFlags, 0x00, 0, 4),
                 ],
                 PhysicalIndexes:
                 [

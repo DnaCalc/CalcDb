@@ -116,6 +116,7 @@ public sealed class PositionState<T> where T : struct
     private IOrderedSource<T> _source;
     private T? _deletedAnchor;
     private bool _deletedAnchorAtSuccessor;
+    private bool _deletedAnchorLostToBof;
     private T? _invalidAnchor;
 
     public PositionState(IOrderedSource<T> source, bool forwardOnly)
@@ -170,6 +171,7 @@ public sealed class PositionState<T> where T : struct
         {
             _deletedAnchor = at;
             _deletedAnchorAtSuccessor = false;
+            _deletedAnchorLostToBof = false;
             Current = null;
             Tag = PositionTag.Deleted;
         }
@@ -185,6 +187,19 @@ public sealed class PositionState<T> where T : struct
         {
             _deletedAnchor = next;
             _deletedAnchorAtSuccessor = true;
+            _deletedAnchorLostToBof = false;
+        }
+    }
+
+    /// <summary>
+    /// Record that an indexed <c>PercentPosition</c> probe on a deleted last row wrapped past the end so a subsequent
+    /// <c>MovePrevious</c> lands at <c>BOF</c> (r-q68-ready-gate/mdb-pos-create-pages-and-date-append-accdb #35-#40).
+    /// </summary>
+    internal void RetreatDeletedAnchorToBof()
+    {
+        if (Tag == PositionTag.Deleted)
+        {
+            _deletedAnchorLostToBof = true;
         }
     }
 
@@ -198,6 +213,8 @@ public sealed class PositionState<T> where T : struct
         if (Tag == PositionTag.At && Current is { } at)
         {
             _deletedAnchor = at;
+            _deletedAnchorAtSuccessor = false;
+            _deletedAnchorLostToBof = false;
             Current = null;
             Tag = PositionTag.DeletedBySibling;
         }
@@ -245,6 +262,7 @@ public sealed class PositionState<T> where T : struct
         NoMatch = false;
         _deletedAnchor = null;
         _deletedAnchorAtSuccessor = false;
+        _deletedAnchorLostToBof = false;
         _invalidAnchor = null;
         Current = null;
         Tag = PositionTag.RolledBackNoCurrent;
@@ -257,6 +275,8 @@ public sealed class PositionState<T> where T : struct
         {
             NoMatch = false;
             _deletedAnchor = null;
+            _deletedAnchorAtSuccessor = false;
+            _deletedAnchorLostToBof = false;
             _invalidAnchor = null;
             Current = null;
             Tag = PositionTag.After;
@@ -286,6 +306,8 @@ public sealed class PositionState<T> where T : struct
         _source = newSource;
         NoMatch = false;
         _deletedAnchor = null;
+        _deletedAnchorAtSuccessor = false;
+        _deletedAnchorLostToBof = false;
         _invalidAnchor = null;
         T? first = newSource.Next(null);
         if (first is null)
@@ -306,6 +328,8 @@ public sealed class PositionState<T> where T : struct
         _source = newSource;
         NoMatch = false;
         _deletedAnchor = null;
+        _deletedAnchorAtSuccessor = false;
+        _deletedAnchorLostToBof = false;
         _invalidAnchor = null;
         Current = null;
         Tag = PositionTag.Requeried;
@@ -317,6 +341,8 @@ public sealed class PositionState<T> where T : struct
         _source = newSource;
         NoMatch = false;
         _deletedAnchor = null;
+        _deletedAnchorAtSuccessor = false;
+        _deletedAnchorLostToBof = false;
         _invalidAnchor = null;
         Current = null;
         Tag = PositionTag.CloneRequeried;
@@ -477,6 +503,10 @@ public sealed class PositionState<T> where T : struct
         {
             return AwayFromRows(ref _missBof);
         }
+        if (Tag == PositionTag.Deleted && _deletedAnchorLostToBof)
+        {
+            return Step(null, PositionTag.Before);
+        }
         T? previous = Tag switch
         {
             PositionTag.After or PositionTag.SeekMissAfter => _source.Previous(null),
@@ -543,6 +573,9 @@ public sealed class PositionState<T> where T : struct
     private MoveOutcome Step(T? to, PositionTag boundary)
     {
         NoMatch = false;
+        _deletedAnchor = null;
+        _deletedAnchorAtSuccessor = false;
+        _deletedAnchorLostToBof = false;
         if (to is null)
         {
             Tag = boundary;
@@ -557,6 +590,9 @@ public sealed class PositionState<T> where T : struct
     private MoveOutcome Land(T? to, PositionTag ifNone)
     {
         NoMatch = false;
+        _deletedAnchor = null;
+        _deletedAnchorAtSuccessor = false;
+        _deletedAnchorLostToBof = false;
         if (to is null)
         {
             Tag = ifNone;
