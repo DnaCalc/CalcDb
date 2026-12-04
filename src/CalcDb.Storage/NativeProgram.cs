@@ -106,6 +106,9 @@ public sealed record PreparedUnit(int PageSize, IReadOnlyList<PreparedRevision> 
     public IReadOnlyList<Dependency> Dependencies { get; init; } = [];
 
     public IReadOnlyList<PreparedBarrier> Barriers { get; init; } = [];
+
+    /// <summary>Optional target extent to truncate to after transfers settle (used by compiled live rollback).</summary>
+    public ulong? TargetExtent { get; init; }
 }
 
 /// <summary>Which revisions the program transfers (II-03 §6.1).</summary>
@@ -634,6 +637,24 @@ internal static class ProgramCompiler
                 claims.Add((d, null, "No barrier: a settled buffered transfer gives no survival order after power loss (II-08 §9)."));
             }
         }
+        if (unit.TargetExtent is { } targetExtent && targetExtent < extent)
+        {
+            if (appends.Count > 0)
+            {
+                return Fail($"Cannot both append pages beyond 0x{extent:X} and truncate to 0x{targetExtent:X}.");
+            }
+            if (nodes.Any(n => n.Kind == EffectKind.Transfer && PageEnd(n.Revision!.PageNumber, pageSize) > targetExtent))
+            {
+                return Fail($"A transfer targets a page beyond the truncation target extent 0x{targetExtent:X}.");
+            }
+            extentAfter = targetExtent;
+            var truncate = new Node { Order = order++, Kind = EffectKind.ResizeExtent, Key = (8, 0, 0, 0, 0, 0) };
+            foreach (Node n in nodes)
+            {
+                Edge(n, truncate);
+            }
+            nodes.Add(truncate);
+        }
         if (policy.FinalFlush)
         {
             var final = new Node { Order = order++, Kind = EffectKind.Flush, Capability = FlushCapability, Key = (9, 0, 0, 0, 0, 0) };
@@ -678,9 +699,22 @@ internal static class ProgramCompiler
             {
                 case EffectKind.ResizeExtent:
                     n.Steps.Add(effects.Count);
-                    effects.Add(policy.Growth == ExtentGrowth.SetEndOfFile
-                        ? new NativeEffect(effects.Count, EffectKind.ResizeExtent) { NewExtent = extentAfter, Growth = ExtentGrowth.SetEndOfFile, FileRange = new ByteRange(extent, extentAfter), Predecessors = predecessors }
-                        : new NativeEffect(effects.Count, EffectKind.ResizeExtent) { NewExtent = extentAfter, Growth = ExtentGrowth.WriteLastByte, FileRange = new ByteRange(extentAfter - 1, extentAfter), Source = s_zeroByte, Origin = PageOrigin.Append, Predecessors = predecessors });
+                    if (extentAfter < extent)
+                    {
+                        effects.Add(new NativeEffect(effects.Count, EffectKind.ResizeExtent)
+                        {
+                            NewExtent = extentAfter,
+                            Growth = ExtentGrowth.SetEndOfFile,
+                            FileRange = new ByteRange(extentAfter, extent),
+                            Predecessors = predecessors,
+                        });
+                    }
+                    else
+                    {
+                        effects.Add(policy.Growth == ExtentGrowth.SetEndOfFile
+                            ? new NativeEffect(effects.Count, EffectKind.ResizeExtent) { NewExtent = extentAfter, Growth = ExtentGrowth.SetEndOfFile, FileRange = new ByteRange(extent, extentAfter), Predecessors = predecessors }
+                            : new NativeEffect(effects.Count, EffectKind.ResizeExtent) { NewExtent = extentAfter, Growth = ExtentGrowth.WriteLastByte, FileRange = new ByteRange(extentAfter - 1, extentAfter), Source = s_zeroByte, Origin = PageOrigin.Append, Predecessors = predecessors });
+                    }
                     break;
                 case EffectKind.Flush:
                     n.Steps.Add(effects.Count);

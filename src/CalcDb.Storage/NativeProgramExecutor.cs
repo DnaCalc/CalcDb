@@ -162,8 +162,7 @@ public sealed record NativeOutcome(NativeOutcomeKind Kind, int? Step, string? Ca
     public bool Completed => Kind == NativeOutcomeKind.Completed;
 }
 
-/// <summary>
-/// The one owned continuation of a program stopped at a qualified boundary (II-08 §19 <c>HandedOff</c>): its receiver
+/// <summary>The one owned continuation of a program stopped at a qualified boundary (II-08 §19 <c>HandedOff</c>): its receiver
 /// takes it once. It asserts nothing about the abandoned suffix, and the original program never restarts.
 /// </summary>
 public sealed class ProgramContinuation
@@ -182,6 +181,216 @@ public sealed class ProgramContinuation
 
     /// <summary>Take ownership; true exactly once.</summary>
     public bool TryTake() => Interlocked.Exchange(ref _taken, 1) == 0;
+}
+
+/// <summary>
+/// Typed survival evidence established by a program's settled receipts (II-08 §19, T-TXN-33). Never inferred from
+/// return delivery or a later reread of intended bytes.
+/// </summary>
+public sealed record NativeSurvivalEvidence
+{
+    public bool HasNativeEffects { get; init; }
+
+    public bool HasUncertainEffects { get; init; }
+
+    public bool CompletedAllTransfers { get; init; }
+
+    public bool RequiredFlushRequested { get; init; }
+
+    public bool RequiredFlushCompleted { get; init; }
+
+    public bool RequiredFlushFailed { get; init; }
+
+    public string AdapterContract { get; init; } = "BufferedIo";
+
+    public IReadOnlyList<int> CompletedFlushes { get; init; } = [];
+
+    public IReadOnlyList<PageEffectOutcome> PageOutcomes { get; init; } = [];
+
+    public int? LastFlushError { get; init; }
+
+    public bool RereadObserved { get; init; }
+
+    public string? RereadNote { get; init; }
+
+    public static NativeSurvivalEvidence Empty(string adapterContract = "BufferedIo") => new() { AdapterContract = adapterContract };
+
+    public static NativeSurvivalEvidence FromProgram(NativeProgram program, bool forceRequested, string adapterContract = "BufferedIo")
+    {
+        ArgumentNullException.ThrowIfNull(program);
+        ProgramProgress progress = program.Progress;
+        IReadOnlyList<PageEffectOutcome> pageOutcomes = program.PageOutcomes();
+        bool hasEffects = pageOutcomes.Any(o => o.Disposition != PageDisposition.Unchanged);
+        bool hasUncertain = pageOutcomes.Any(o => o.Disposition == PageDisposition.Uncertain);
+        bool completedAllTransfers = true;
+        bool hasFlushStep = false;
+        bool allFlushesOk = true;
+        bool anyFlushFailed = false;
+        int? lastFlushError = null;
+
+        for (int i = 0; i < program.Effects.Count; i++)
+        {
+            NativeEffect effect = program.Effects[i];
+            EffectReceipt receipt = progress[i];
+            if (receipt.State is EffectState.Completed or EffectState.Uncertain or EffectState.Started
+                || receipt.ProvenBytes > 0
+                || receipt.PossibleEffect is not null)
+            {
+                hasEffects = true;
+            }
+            if (receipt.State == EffectState.Uncertain)
+            {
+                hasUncertain = true;
+            }
+            if (effect.Kind == EffectKind.Flush)
+            {
+                hasFlushStep = true;
+                if (receipt.State != EffectState.Completed)
+                {
+                    allFlushesOk = false;
+                }
+                if (receipt.State is EffectState.Failed or EffectState.Uncertain)
+                {
+                    anyFlushFailed = true;
+                    lastFlushError = receipt.NativeError;
+                }
+            }
+            else if (receipt.State != EffectState.Completed)
+            {
+                completedAllTransfers = false;
+            }
+        }
+
+        bool flushRequested = forceRequested || hasFlushStep;
+        return new NativeSurvivalEvidence
+        {
+            HasNativeEffects = hasEffects,
+            HasUncertainEffects = hasUncertain,
+            CompletedAllTransfers = completedAllTransfers,
+            RequiredFlushRequested = flushRequested,
+            RequiredFlushCompleted = flushRequested && hasFlushStep && allFlushesOk,
+            RequiredFlushFailed = anyFlushFailed,
+            AdapterContract = hasFlushStep ? "FlushFileBuffers" : adapterContract,
+            CompletedFlushes = [.. progress.CompletedFlushes],
+            PageOutcomes = pageOutcomes,
+            LastFlushError = lastFlushError,
+        };
+    }
+
+    /// <summary>
+    /// Record that a reread observed bytes under the held protocol without fabricating a durability receipt or
+    /// clearing earlier flush/uncertainty evidence (II-08 §17, T-TXN-33).
+    /// </summary>
+    public NativeSurvivalEvidence WithRereadObservation(string note) =>
+        this with { RereadObserved = true, RereadNote = note };
+}
+
+/// <summary>
+/// Separate return-delivery milestones (II-08 §19, T-TXN-37): preparation, adapter handoff, and externally observed
+/// acknowledgement stay distinct so an unobserved return never erases completed logical or native survival.
+/// </summary>
+public sealed record ReturnEvidence
+{
+    public bool ReturnPrepared { get; init; }
+
+    public bool AdapterHandoff { get; init; }
+
+    public bool CallerObservedReturn { get; init; }
+
+    public string? ReturnPreparationError { get; init; }
+
+    public string? AdapterHandoffError { get; init; }
+
+    public ReturnEvidence WithCallerObserved() => this with { CallerObservedReturn = true };
+}
+
+/// <summary>
+/// Pre-reserved queue of obsolete VARIANT/interface/callback owners drained on successful publication ONLY after
+/// <c>ViewAdmissionHold</c>, the publication gate, and metadata latches have all been released (II-08 §19, II-09 §29,
+/// T-TXN-36, T-LOCK-65).
+/// </summary>
+[System.Diagnostics.CodeAnalysis.SuppressMessage("Naming", "CA1711:Identifiers should not have incorrect suffix", Justification = "Book type name from II-08 §19 / Figure F-61 (DeferredReleaseQueue).")]
+public sealed class DeferredReleaseQueue
+{
+    private readonly List<Action> _actions = [];
+    private int _reservedCapacity;
+
+    public int Count => _actions.Count;
+
+    public int ReservedCapacity => _reservedCapacity;
+
+    /// <summary>Pre-reserve queue capacity before native effects begin so publication allocates nothing.</summary>
+    public void Reserve(int capacity)
+    {
+        if (capacity > _reservedCapacity)
+        {
+            _actions.EnsureCapacity(capacity);
+            _reservedCapacity = capacity;
+        }
+    }
+
+    public void Enqueue(Action release)
+    {
+        ArgumentNullException.ThrowIfNull(release);
+        _actions.Add(release);
+    }
+
+    public void Enqueue(IDisposable owner)
+    {
+        ArgumentNullException.ThrowIfNull(owner);
+        _actions.Add(owner.Dispose);
+    }
+
+    /// <summary>Drain every queued release in FIFO order outside all locks and holds.</summary>
+    public void Drain(ICollection<Exception>? secondaryErrors = null)
+    {
+        if (_actions.Count == 0)
+        {
+            return;
+        }
+        Exception? first = null;
+        int index = 0;
+        while (index < _actions.Count)
+        {
+            Action action = _actions[index++];
+            try
+            {
+                action();
+            }
+            catch (Exception ex)
+            {
+                if (secondaryErrors is not null)
+                {
+                    secondaryErrors.Add(ex);
+                }
+                else
+                {
+                    first ??= ex;
+                }
+            }
+        }
+        _actions.Clear();
+        if (first is not null)
+        {
+            throw first;
+        }
+    }
+
+    public void Clear() => _actions.Clear();
+
+    public void DrainTo(DeferredReleaseQueue target)
+    {
+        if (_actions.Count == 0)
+        {
+            return;
+        }
+        target.Reserve(target.Count + _actions.Count);
+        for (int i = 0; i < _actions.Count; i++)
+        {
+            target.Enqueue(_actions[i]);
+        }
+        _actions.Clear();
+    }
 }
 
 /// <summary>
