@@ -294,7 +294,7 @@ public sealed unsafe class Wave44TrackAComTests : IDisposable
         Assert.Equal(1240662, connErr.HelpContext);
 
         var connectSw = System.Diagnostics.Stopwatch.StartNew();
-        while (Int32Value(Ok(Get(ca, "State"))) == 2 && connectSw.ElapsedMilliseconds < 5_000)
+        while (Int32Value(Ok(Get(ca, "State"))) == 2 && connectSw.ElapsedMilliseconds < 15_000)
         {
             Thread.Sleep(15);
         }

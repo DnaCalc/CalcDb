@@ -12,6 +12,7 @@ namespace CalcDb.Com.Tests;
 /// and ADO 3290/3000/3355 error tuples (r-q49-dt2-draftprops/ddl-default-eval-edge-ado-*).
 /// </summary>
 [Collection(PublishedModuleTests.Name)]
+[Trait("Category", "NativeAot")]
 public sealed unsafe class DdlViewProcIndexTests
 {
     [Fact]

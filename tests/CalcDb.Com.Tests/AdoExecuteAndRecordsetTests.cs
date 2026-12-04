@@ -16,6 +16,7 @@ namespace CalcDb.Com.Tests;
 /// paging, Fields/Field metadata &amp; lifetimes &amp; _NewEnum, Connection.Errors clearing/replacement), and named refusals.
 /// </summary>
 [Collection(PublishedModuleTests.Name)]
+[Trait("Category", "NativeAot")]
 public sealed unsafe class AdoExecuteAndRecordsetTests
 {
 

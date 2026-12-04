@@ -16,6 +16,7 @@ namespace CalcDb.Com.Tests;
 /// asserting only what the retained ACE records show and verifying every named <c>NotModelled.*</c> refusal.
 /// </summary>
 [Collection(PublishedModuleTests.Name)]
+[Trait("Category", "NativeAot")]
 public sealed unsafe class AdoSelectBinaryChunkGetRowsTests
 {
     // Retained ArtifactStore fixtures for the evidence families tested below.

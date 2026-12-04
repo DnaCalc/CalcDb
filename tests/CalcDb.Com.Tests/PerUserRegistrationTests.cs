@@ -15,6 +15,7 @@ namespace CalcDb.Com.Tests;
 /// time, and always unregisters.
 /// </summary>
 [Collection(PublishedModuleTests.Name)]
+[Trait("Category", "NativeAot")]
 public sealed unsafe class PerUserRegistrationTests(Xunit.Abstractions.ITestOutputHelper log)
 {
     private static readonly string[] Parents = ["CLSID", "TypeLib", "Interface"];

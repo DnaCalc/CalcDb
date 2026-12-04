@@ -21,6 +21,7 @@ namespace CalcDb.Com.Tests;
 /// </list>
 /// </summary>
 [Collection(PublishedModuleTests.Name)]
+[Trait("Category", "NativeAot")]
 public sealed unsafe class Wave46TrackAComTests
 {
     private static readonly Guid OwnDbEngine = new("D44A3A3E-4FD9-4426-A7B7-8351E8421EBF");

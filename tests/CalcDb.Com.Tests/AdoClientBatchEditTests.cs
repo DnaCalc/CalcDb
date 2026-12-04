@@ -14,6 +14,7 @@ namespace CalcDb.Com.Tests;
 /// <c>r-q2-ado-misc</c> records and verifying zero native ACE/ADO DLLs load.
 /// </summary>
 [Collection(PublishedModuleTests.Name)]
+[Trait("Category", "NativeAot")]
 public sealed unsafe class AdoClientBatchEditTests
 {
     private const string AccdbFixture = "612dea90cd639ee52fd6abacf9033b19957eb30aa50f187b3774d50a74e33ea7"; // r-ado-1b-main.accdb

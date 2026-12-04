@@ -18,6 +18,7 @@ namespace CalcDb.Com.Tests;
 /// param-saved-wrong-names, schema-ids-no-restrictions.
 /// </summary>
 [Collection(PublishedModuleTests.Name)]
+[Trait("Category", "NativeAot")]
 public sealed unsafe class AdoCommandAndOpenSchemaTests
 {
     private static readonly int[] NonInputDirections = [2, 3, 4];

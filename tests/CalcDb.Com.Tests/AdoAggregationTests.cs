@@ -12,6 +12,7 @@ namespace CalcDb.Com.Tests;
 /// tests see the delegating identity and the lifetime from the caller's side. Record was not asked and stays refused.
 /// </summary>
 [Collection(PublishedModuleTests.Name)]
+[Trait("Category", "NativeAot")]
 public sealed unsafe class AdoAggregationTests
 {
     private static readonly Guid OwnConnection = new("B29F5595-8BF1-4AA8-9397-1F2F10F3A101");

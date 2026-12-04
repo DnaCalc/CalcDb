@@ -16,6 +16,7 @@ namespace CalcDb.Com.Tests;
 /// for every unrecorded tuple while confirming <c>Open()</c> and row reading stay intact.
 /// </summary>
 [Collection(PublishedModuleTests.Name)]
+[Trait("Category", "NativeAot")]
 public sealed unsafe class AdoSelectRecordCountTests
 {
     private const string DemandShapesFixture = "d5b9ea177ac4d13c17561932e1c0a73240f06639a0fd1446ea319155bbf7ff3d"; // r-q2-expr-sql-main.accdb

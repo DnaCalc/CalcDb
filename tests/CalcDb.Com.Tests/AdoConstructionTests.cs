@@ -14,6 +14,7 @@ namespace CalcDb.Com.Tests;
 /// Covers the construction and closed-state cases of T-OBJ-31..37/56 and T-INT-61/62 (own classes, IErrorInfo).
 /// </summary>
 [Collection(PublishedModuleTests.Name)]
+[Trait("Category", "NativeAot")]
 public sealed unsafe class AdoConstructionTests
 {
     private static readonly Guid OwnConnection = new("B29F5595-8BF1-4AA8-9397-1F2F10F3A101");

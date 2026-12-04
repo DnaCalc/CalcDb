@@ -31,8 +31,9 @@ param(
     [string] $CheckTree = "",                       # default: <repository>-check beside the integration checkout
     [switch] $Land,                                 # with -Branch: after a pass, land on master (ff or merge over docs/work/) and push
     [switch] $DetachSlot,                           # with -Land: detach a clean writer slot at master and delete merged branch immediately after push
-    [switch] $Fast,                                 # managed fast check: direct test deps only and skips NativeAOT unless native COM changed
-    [switch] $SkipNativePublish,                    # skip NativeAOT publish (with Com tests, scopes unfiltered run to managed Dao tests)
+    [switch] $Fast,                                 # managed fast check: direct test deps only
+    [switch] $PublishNative,                        # opt-in NativeAOT publish of CalcDb.Com and full Com tests (implied by -Snapshot/-Questions)
+    [switch] $SkipNativePublish,                    # force-skip NativeAOT publish (backward-compatible override; scopes Com tests to Category!=NativeAot)
     [switch] $Compare,                              # with -Land and -Snapshot: then run the core compare from the snapshot
     [switch] $Finish,                               # with -Land and -Compare: if nothing lost, record baseline, push and clean up
     [int] $MaxCpuCount = 4,                         # MSBuild -m cap (with -nr:false) so builds do not spawn 16 resident nodes
@@ -50,6 +51,7 @@ if ($Filter -and $Snapshot) { throw "-Filter runs part of the tests: it is for i
 if ($Land -and (-not $Branch -or $Filter)) { throw "-Land lands a -Branch check that ran every selected test (no -Filter)" }
 if ($DetachSlot -and -not $Land) { throw "-DetachSlot requires -Land" }
 if ($Fast -and ($Snapshot -or $Compare -or $Finish)) { throw "-Fast skips full graph/NativeAOT and cannot be combined with -Snapshot, -Compare, or -Finish" }
+if ($PublishNative -and $SkipNativePublish) { throw "-PublishNative and -SkipNativePublish cannot both be set" }
 if ($SkipNativePublish -and ($Snapshot -or $Questions.Count)) { throw "-SkipNativePublish cannot be combined with -Snapshot or -Questions" }
 if ($Compare -and -not ($Land -and $Snapshot)) { throw "-Compare compares what -Land landed, from the -Snapshot binaries" }
 if ($Finish -and -not ($Land -and $Compare)) { throw "-Finish requires -Land and -Compare" }
@@ -578,10 +580,6 @@ try {
         $graphTests = @($testProjects | Where-Object {
                 $everything -or @((Closure $_) | Where-Object { $_ -in $changedProjects }).Count } | ForEach-Object { $_ -replace '^CalcDb\.|\.Tests$', '' })
         $nativeComChanged = [bool]($changedProjects | Where-Object { $_ -in @('CalcDb.Com', 'CalcDb.Com.Core', 'CalcDb.Com.Ado') })
-        $nativeComTestChanged = [bool]($changed | Where-Object {
-                $_ -like 'tests/CalcDb.Com.Tests/*.cs' -and
-                ($_ -match '/(Ado|Ddl|FactoryHostCore|NativeRoute|PerUserRegistration)')
-            })
         if ($Fast -and -not $everything) {
             $daoOrComTestsChanged = $nativeComChanged -or ('CalcDb.Com.Dao' -in $changedProjects) -or ('CalcDb.Com.Tests' -in $changedProjects)
             $graphTests = @($testProjects | Where-Object {
@@ -675,15 +673,11 @@ try {
             }
             Step "built $buildLabel$(if ($canSkipRestore) { ' (no-restore)' } else { '' })"
 
-            # The NativeAOT publish takes about 30-60 s: skip under -SkipNativePublish, or under -Fast when neither
-            # native COM (Com/Core/Ado), native-module Com tests, -Questions, nor -Snapshot is in play.
-            $needNativePublish = -not $SkipNativePublish -and (
-                ($Questions.Count -gt 0) -or
-                $Snapshot -or
-                (($Tests -contains 'Com') -and (-not $Fast -or $nativeComChanged -or $nativeComTestChanged -or $everything))
-            )
-            if (($Tests -contains 'Com') -and -not $needNativePublish -and -not $Filter) {
-                Step "Com tests scoped to managed Dao tests (NativeAOT publish skipped)"
+            # NativeAOT publish is opt-in (-PublishNative, -Snapshot, or -Questions) and takes ~30-60 s when CalcDb.Com inputs changed.
+            $needNativePublish = ($PublishNative -or $Snapshot -or ($Questions.Count -gt 0)) -and (-not $SkipNativePublish)
+            $comFilterHasNativeAot = [bool]($Filter -and $Filter -match 'NativeAot')
+            if (($Tests -contains 'Com') -and -not $needNativePublish -and -not $comFilterHasNativeAot) {
+                Step "CalcDb.Com.Tests: managed-only (Category!=NativeAot); pass -PublishNative for NativeAOT checkpoint"
             }
             if ($needNativePublish) {
                 $pubSw = [Diagnostics.Stopwatch]::StartNew()
@@ -736,8 +730,14 @@ try {
                 $psi.RedirectStandardOutput = $true
                 $psi.RedirectStandardError = $true
                 $psi.Environment['COLUMNS'] = '4000'
-                $projFilterArgs = if ($TestName -eq 'Com' -and -not $needNativePublish -and -not $Filter) {
-                    @('--filter', 'FullyQualifiedName~CalcDb.Com.Tests.Dao')
+                $projFilterArgs = if ($TestName -eq 'Com' -and -not $needNativePublish) {
+                    if (-not $Filter) {
+                        @('--filter', 'Category!=NativeAot')
+                    } elseif ($Filter -match 'NativeAot') {
+                        $filterArgs
+                    } else {
+                        @('--filter', "($Filter)&Category!=NativeAot")
+                    }
                 } else {
                     $filterArgs
                 }

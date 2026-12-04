@@ -16,6 +16,7 @@ namespace CalcDb.Com.Tests;
 /// - 4081d67d77: ADO Connection.Execute CHECK constraint violation -> 0x80004005.
 /// </summary>
 [Collection(PublishedModuleTests.Name)]
+[Trait("Category", "NativeAot")]
 public sealed unsafe class Wave50TrackAAdoTests
 {
     private const string Ado1bMainFixture = "612dea90cd639ee52fd6abacf9033b19957eb30aa50f187b3774d50a74e33ea7"; // r-ado-1b-main.accdb

@@ -17,6 +17,7 @@ namespace CalcDb.Com.Tests;
 /// - evidence/r-ado-1b/fields-meta-mdb (32[2].1[14].0), evidence/r-str-ado-act/ado-rs-read-close (17[3].1[9].0)
 /// </summary>
 [Collection(PublishedModuleTests.Name)]
+[Trait("Category", "NativeAot")]
 public sealed unsafe class AdoSessionBookMetaTests
 {
     private const string AccdbFixture = "612dea90cd639ee52fd6abacf9033b19957eb30aa50f187b3774d50a74e33ea7"; // r-ado-1b-main.accdb

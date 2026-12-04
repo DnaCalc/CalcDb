@@ -207,6 +207,7 @@ public sealed unsafe class ConnectionPointContractTests
 }
 
 [Collection(PublishedModuleTests.Name)]
+[Trait("Category", "NativeAot")]
 public sealed unsafe class AdoEventsTests
 {
     private static readonly Guid OwnStream = new("95C5FB19-3B72-4FFA-868F-12A68495FF37");

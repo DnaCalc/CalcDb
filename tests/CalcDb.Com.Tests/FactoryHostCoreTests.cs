@@ -18,6 +18,7 @@ public sealed class PublishedModuleTests
 /// The module loads once per process, so the route runs as one ordered scenario.
 /// </summary>
 [Collection(PublishedModuleTests.Name)]
+[Trait("Category", "NativeAot")]
 public sealed unsafe class FactoryHostCoreTests
 {
     private static readonly Guid OwnClsid = new("D44A3A3E-4FD9-4426-A7B7-8351E8421EBF");

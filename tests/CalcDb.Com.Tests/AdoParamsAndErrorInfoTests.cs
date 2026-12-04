@@ -21,6 +21,7 @@ namespace CalcDb.Com.Tests;
 /// </list>
 /// </summary>
 [Collection(PublishedModuleTests.Name)]
+[Trait("Category", "NativeAot")]
 public sealed unsafe class AdoParamsAndErrorInfoTests
 {
     private static readonly Guid IidCommand = new("986761E8-7269-4890-AA65-AD7C03697A6D");

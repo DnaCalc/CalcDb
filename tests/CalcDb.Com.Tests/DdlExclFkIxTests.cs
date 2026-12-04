@@ -13,6 +13,7 @@ namespace CalcDb.Com.Tests;
 /// and ADO Recordset.Open adCmdStoredProc 3732 regression (evidence/r-ado-1b/rs-source-kinds).
 /// </summary>
 [Collection(PublishedModuleTests.Name)]
+[Trait("Category", "NativeAot")]
 public sealed unsafe class DdlExclFkIxTests
 {
     [Fact]

@@ -15,6 +15,7 @@ namespace CalcDb.Com.Tests;
 /// published CalcDb.dll against copies of the retained ArtifactStore fixtures for each evidence record.
 /// </summary>
 [Collection(PublishedModuleTests.Name)]
+[Trait("Category", "NativeAot")]
 public sealed unsafe class AdoImmediateEditTests
 {
     // Retained ArtifactStore fixtures for the evidence families tested below.

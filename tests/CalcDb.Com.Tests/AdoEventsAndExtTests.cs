@@ -17,6 +17,7 @@ namespace CalcDb.Com.Tests;
 /// </list>
 /// </summary>
 [Collection(PublishedModuleTests.Name)]
+[Trait("Category", "NativeAot")]
 public sealed unsafe class AdoEventsAndExtTests
 {
     private static readonly Guid IidConnectionEvents = new("00001400-0000-0010-8000-00AA006D2EA4");

@@ -21,6 +21,7 @@ namespace CalcDb.Com.Tests;
 ///   evidence/r-ado-1b/txn-client-cache-rollback (#60-#128)
 /// </summary>
 [Collection(PublishedModuleTests.Name)]
+[Trait("Category", "NativeAot")]
 public sealed unsafe class AdoBatchErrSchemaTests
 {
     private const string AccdbFixture = "612dea90cd639ee52fd6abacf9033b19957eb30aa50f187b3774d50a74e33ea7"; // r-ado-1b-main.accdb

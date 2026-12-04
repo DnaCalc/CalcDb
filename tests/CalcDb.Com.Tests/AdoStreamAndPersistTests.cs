@@ -18,6 +18,7 @@ namespace CalcDb.Com.Tests;
 /// <c>r-fix-wire-ado</c>, and <c>r-oledb-odbc</c> records with zero native ACE/ADO DLLs loaded.
 /// </summary>
 [Collection(PublishedModuleTests.Name)]
+[Trait("Category", "NativeAot")]
 public sealed unsafe class AdoStreamAndPersistTests
 {
     private const string AccdbMainFixture = "612dea90cd639ee52fd6abacf9033b19957eb30aa50f187b3774d50a74e33ea7"; // r-ado-1b-main.accdb

@@ -17,6 +17,7 @@ namespace CalcDb.Com.Tests;
 /// Decimal expression Field metadata, and named refusals for unrecorded behaviors.
 /// </summary>
 [Collection(PublishedModuleTests.Name)]
+[Trait("Category", "NativeAot")]
 public sealed unsafe class AdoReadViewBulkAndPropsTests
 {
     private static readonly Guid OwnEngine = new("D44A3A3E-4FD9-4426-A7B7-8351E8421EBF");

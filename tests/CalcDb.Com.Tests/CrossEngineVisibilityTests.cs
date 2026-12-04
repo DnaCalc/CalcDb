@@ -11,6 +11,7 @@ namespace CalcDb.Com.Tests;
 /// published <c>CalcDb.dll</c>.
 /// </summary>
 [Collection(PublishedModuleTests.Name)]
+[Trait("Category", "NativeAot")]
 public sealed unsafe class CrossEngineVisibilityTests
 {
     private const string VisAccdbFixture = "f51d3cf367ed40df9dbde48c82d6964ddf6002a3699121053347e1b385f9719a"; // r-q50-vis-accdb.accdb
