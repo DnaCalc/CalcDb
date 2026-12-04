@@ -45,6 +45,179 @@ public readonly record struct AcceptOutcome(bool Accepted, MutationError? Error 
 /// </summary>
 public sealed record PublicationReceipt(int Changes, NativeProgram Program);
 
+/// <summary>The logical outcome of a <see cref="ResolutionAttempt"/> (II-08 §19, Figure F-61).</summary>
+public enum ResolutionLogicalOutcome
+{
+    Committed,
+    RolledBack,
+    PrivateFailure,
+    PartialFailure,
+    Uncertain,
+    HandedOff,
+    RollbackFailed,
+}
+
+/// <summary>Typed nodes executed within a <see cref="ResolutionAttempt"/> (II-08 §19, T-TXN-37).</summary>
+public enum ResolutionNodeKind
+{
+    Claimed,
+    PolicyBound,
+    Prepared,
+    AdmissionHeld,
+    NativeExecuted,
+    PublishViews,
+    ResolveFrames,
+    RequestedFlush,
+    ReturnPrepared,
+    AdapterHandoff,
+    DeferredReleasesDrained,
+    RollbackCompiled,
+    RollbackExecuted,
+}
+
+/// <summary>Per-participant resolution outcome in a multi-file vector (II-08 §19, T-TXN-09, T-LOCK-33).</summary>
+public enum ParticipantOutcomeKind
+{
+    Untouched,
+    Completed,
+    FailedBeforeEffects,
+    FailedAfterEffects,
+    Uncertain,
+    HandedOff,
+    RolledBack,
+    RollbackFailed,
+}
+
+/// <summary>Per-participant state and evidence in <see cref="ResolutionReceipt"/> (II-08 §19, T-TXN-09, T-LOCK-33).</summary>
+public sealed record ParticipantResolutionState
+{
+    public required PageCache Cache { get; init; }
+
+    public FileIdentity? Identity { get; init; }
+
+    public ulong FileIncarnation { get; init; }
+
+    public ParticipantOutcomeKind Outcome { get; init; }
+
+    public PublicationAttempt? Attempt { get; init; }
+
+    public NativeProgram? Program { get; init; }
+
+    public NativeSurvivalEvidence Survival { get; init; } = NativeSurvivalEvidence.Empty();
+
+    public bool DomainRestricted { get; init; }
+
+    public string? Failure { get; init; }
+}
+
+/// <summary>
+/// Total typed outcome receipt of a <see cref="ResolutionAttempt"/> (II-08 §19, Figure F-61; T-TXN-09, T-TXN-31..37,
+/// T-LOCK-33, T-LOCK-65). Preserves completed logical nodes, native survival evidence, per-participant outcome vector,
+/// and return milestones even when a later error or marshalling failure occurs.
+/// </summary>
+public sealed record ResolutionReceipt
+{
+    public required ulong WorkspaceIncarnation { get; init; }
+
+    public required ulong ResolutionSerial { get; init; }
+
+    public int? FrameId { get; init; }
+
+    public required ResolutionLogicalOutcome LogicalScopeOutcome { get; init; }
+
+    public required IReadOnlyList<ParticipantResolutionState> Participants { get; init; }
+
+    public IReadOnlyList<ulong> PublishedViewSerials { get; init; } = [];
+
+    public IReadOnlyList<ulong> RetainedOldViewSerials { get; init; } = [];
+
+    public required IReadOnlyList<ResolutionNodeKind> CompletedLogicalNodes { get; init; }
+
+    public required NativeSurvivalEvidence NativeSurvivalEvidence { get; init; }
+
+    public bool ForceRequested { get; init; }
+
+    public bool? ForceSucceeded { get; init; }
+
+    public required ReturnEvidence Return { get; init; }
+
+    public int CompletedChangeCount { get; init; }
+
+    public int ResultingDepth { get; init; }
+
+    public string? PrimaryError { get; init; }
+
+    public IReadOnlyList<string> OrderedSecondaryErrors { get; init; } = [];
+
+    public string? PermittedContinuation { get; init; }
+
+    public bool IsEmptyCommit { get; init; }
+
+    public bool IsRollback { get; init; }
+}
+
+/// <summary>
+/// The single owning resolution attempt allocated and claimed before the first native effect (II-08 §19, T-TXN-35).
+/// Joins Workspace frame ownership, compiled per-file publication attempts, deferred interface release storage, and
+/// the typed <see cref="ResolutionReceipt"/>.
+/// </summary>
+public sealed class ResolutionAttempt
+{
+    internal ResolutionAttempt(
+        ulong workspaceIncarnation,
+        int? frameId,
+        ulong resolutionSerial,
+        long ownerGeneration,
+        string logicalPolicyId,
+        string environmentId,
+        bool requestedForceIntent)
+    {
+        WorkspaceIncarnation = workspaceIncarnation;
+        FrameId = frameId;
+        ResolutionSerial = resolutionSerial;
+        OwnerGeneration = ownerGeneration;
+        LogicalPolicyId = logicalPolicyId;
+        EnvironmentId = environmentId;
+        RequestedForceIntent = requestedForceIntent;
+    }
+
+    public ulong WorkspaceIncarnation { get; }
+
+    public int? FrameId { get; }
+
+    public ulong ResolutionSerial { get; }
+
+    public long OwnerGeneration { get; }
+
+    public string LogicalPolicyId { get; internal set; }
+
+    public string EnvironmentId { get; }
+
+    public bool RequestedForceIntent { get; }
+
+    public bool Claimed { get; internal set; }
+
+    public bool Settled { get; internal set; }
+
+    public bool Transferred { get; internal set; }
+
+    public bool CancellationRequested { get; internal set; }
+
+    public bool CloseHandedOff { get; internal set; }
+
+    public string? RequiredNextAction { get; internal set; }
+
+    public DeferredReleaseQueue DeferredReleases { get; } = new();
+
+    public List<ParticipantResolutionState> Participants { get; } = [];
+
+    public List<ResolutionNodeKind> CompletedLogicalNodes { get; } = [];
+
+    public ResolutionReceipt? Receipt { get; internal set; }
+
+    public void RequestCancel() => CancellationRequested = true;
+}
+
 /// <summary>Which catalog mutation queued a <see cref="DeferredCatalogCommit"/>.</summary>
 public enum DeferredCatalogCommitKind
 {
@@ -1494,6 +1667,106 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     // Files whose publication stopped after a native effect: the attempt owns the overlay as resolution owner
     // (W-05/resolution-live-rollback), so this Workspace neither edits nor disposes it.
     private readonly HashSet<PageCache> _unresolved = [];
+    private readonly Dictionary<PageCache, PublicationAttempt> _unresolvedAttempts = [];
+    private readonly Dictionary<PageCache, long> _participantOrder = [];
+    private static long s_nextWorkspaceIncarnation;
+    private long _nextParticipantOrder;
+    private long _ownerGeneration;
+    private ulong _nextResolutionSerial;
+    private readonly Lock _resolutionLatch = new();
+    private readonly ManualResetEventSlim _resolutionIdle = new(true);
+    private ResolutionAttempt? _activeResolutionAttempt;
+    private ResolutionAttempt? _retainedUnresolvedAttempt;
+    private int _activeCallerThreadId;
+    private bool _ordinaryAdmissionClosed;
+    private bool _closeAttemptClaimed;
+    private bool _reentrantCloseDeferred;
+    private ProgramPolicy? _deferredCloseRollbackPolicy;
+    private readonly ManualResetEventSlim _closeDone = new(true);
+    private readonly List<PageCache> _activeCachesSnapshot = [];
+    private readonly DeferredReleaseQueue _pendingDeferredReleases = new();
+
+    /// <summary>Unique incarnation of this Workspace coordinator (II-08 §19, T-TXN-35).</summary>
+    public ulong WorkspaceIncarnation { get; } = (ulong)Interlocked.Increment(ref s_nextWorkspaceIncarnation);
+
+    public ResolutionReceipt? LastResolutionReceipt { get; private set; }
+
+    public ResolutionReceipt? LastRollbackReceipt { get; private set; }
+
+    public ResolutionAttempt? ActiveResolutionAttempt
+    {
+        get
+        {
+            lock (_resolutionLatch)
+            {
+                return _activeResolutionAttempt ?? _retainedUnresolvedAttempt;
+            }
+        }
+    }
+
+    public IReadOnlyDictionary<PageCache, PublicationAttempt> UnresolvedAttempts => _unresolvedAttempts;
+
+    public bool IsOrdinaryAdmissionClosed
+    {
+        get
+        {
+            lock (_resolutionLatch)
+            {
+                return _ordinaryAdmissionClosed;
+            }
+        }
+    }
+
+    /// <summary>Optional test/host callback invoked while binding policies inside <see cref="ResolutionAttempt"/> (T-TXN-35).</summary>
+    public Action<ResolutionAttempt>? OnPolicyBinding { get; set; }
+
+    /// <summary>Optional test/host callback invoked before preparing participants (T-TXN-35).</summary>
+    public Action<ResolutionAttempt>? OnBeforePreparation { get; set; }
+
+    /// <summary>Optional test/host callback invoked after preparing participants and before native writes (T-TXN-35).</summary>
+    public Action<ResolutionAttempt>? OnAfterPreparation { get; set; }
+
+    /// <summary>Optional test/host callback invoked when preparing the public return after logical/native nodes (T-TXN-37).</summary>
+    public Action<ResolutionAttempt>? OnReturnPreparing { get; set; }
+
+    /// <summary>Optional test/host callback invoked at adapter handoff after return preparation (T-TXN-37).</summary>
+    public Action<ResolutionAttempt>? OnAdapterHandingOff { get; set; }
+
+    /// <summary>Advance owner/frame generation (for tests exercising stale generation checks after callbacks/waits, T-TXN-35).</summary>
+    internal void BumpOwnerGeneration() => Interlocked.Increment(ref _ownerGeneration);
+
+    /// <summary>Queue an obsolete interface/VARIANT release to drain after success holds/gate/latches release (T-TXN-36, T-LOCK-65).</summary>
+    public void QueueDeferredRelease(Action release)
+    {
+        ArgumentNullException.ThrowIfNull(release);
+        lock (_resolutionLatch)
+        {
+            if (_activeResolutionAttempt is { } active)
+            {
+                active.DeferredReleases.Enqueue(release);
+            }
+            else
+            {
+                _pendingDeferredReleases.Enqueue(release);
+            }
+        }
+    }
+
+    /// <summary>Record externally observed return acknowledgement on <paramref name="receipt"/> without erasing prior survival (T-TXN-37).</summary>
+    public ResolutionReceipt RecordCallerObservedReturn(ResolutionReceipt receipt)
+    {
+        ArgumentNullException.ThrowIfNull(receipt);
+        ResolutionReceipt updated = receipt with { Return = receipt.Return.WithCallerObserved() };
+        if (ReferenceEquals(LastResolutionReceipt, receipt))
+        {
+            LastResolutionReceipt = updated;
+        }
+        if (ReferenceEquals(LastRollbackReceipt, receipt))
+        {
+            LastRollbackReceipt = updated;
+        }
+        return updated;
+    }
 
     /// <summary>
     /// End any active lazy-burst window for <paramref name="cache"/> (evidence/r-q10-commit-counter-edits: opening a
@@ -1760,7 +2033,14 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     /// (1); anything else is 3001 and leaves the level open (TXN-NEST: 0, Missing, Empty, I2 1, UI1 1, R8 1.0 and "1" are
     /// accepted). Without a level 3034. A pending edit survives (TXN-CLOSE).
     /// </summary>
-    public ResolutionOutcome CommitTrans(int options = 0)
+    public ResolutionOutcome CommitTrans(int options = 0) =>
+        CommitTransCore(options, policy: null, classify: null, cancellation: default);
+
+    private ResolutionOutcome CommitTransCore(
+        int options,
+        ProgramPolicy? policy,
+        CancellationClassifier? classify,
+        CancellationToken cancellation)
     {
         if (options is not (0 or 1))
         {
@@ -1893,18 +2173,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         bool pages = _participants.Values.Any(p => p.Overlay.ChangedPages.Count > 0);
         if (!pages && top.Changes.Count == 0)
         {
-            top.ApplyPendingCounterReseed();
-            _sideEffectRoles.Clear();
-            _pendingCloseCommit.Clear();
-            _lazyBursts.Clear();
-            ReleaseLocks(LockLifetime.Transaction);
-            ReleaseParticipants();
-            foreach (PopulationFamily pop in _populations)
-            {
-                pop.OnTransactionCommit(top);
-            }
-            NotifyTableCursorsCommit(_frames.Count);
-            return new ResolutionOutcome();
+            return ResolveEmptyCommit(top, options == 1);
         }
         // 4nfc (evidence/r-q28-schema-write-open/txn-*-commit, evidence/r-q53-conv-abspos-subq-loc/txnddl-commit-rollback-*,
         // dao-ddl-begintrans-*): committing a depth-1 transactional DDL level that allocated pages on a shared file with
@@ -2029,7 +2298,15 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         }
         ConvertStatementLocks(LockLifetime.Transaction, LockLifetime.UntilPublished);
         // The outer commit publishes the change set before it returns (TXN-FLUSH-COMMIT; PublicationPolicy).
-        (MutationOpen open, string? detail) = Publish(forceFlush: options == 1, CommitMode.Immediate);
+        (MutationOpen open, string? detail) = ResolveOutermostCore(
+            forceFlush: options == 1,
+            CommitMode.Immediate,
+            keepBurstWindow: false,
+            skipCommitCounter: false,
+            isDelete: false,
+            policy,
+            classify,
+            cancellation);
         if (open == MutationOpen.None)
         {
             top.ApplyPendingCounterReseed();
@@ -2314,7 +2591,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             {
                 return (MutationOpen.Publication, "the file cannot be written: " + leaseFailure);
             }
-            PublicationStart start = cache.BeginPublication(overlay);
+            PublicationStart start = cache.BeginPublication(overlay, retainBeforeImages: true);
             if (start.Attempt is not { } attempt)
             {
                 return (MutationOpen.Publication, "the publication could not start: " + start.Failure);
@@ -2331,7 +2608,11 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 {
                     if (attempt.Step == PublicationStep.NeedsResolution)
                     {
-                        _unresolved.Add(cache);
+                        lock (_resolutionLatch)
+                        {
+                            _unresolved.Add(cache);
+                            _unresolvedAttempts[cache] = attempt;
+                        }
                         keepOverlay = true;
                         return (MutationOpen.Publication, $"the publication stopped after a native effect and needs resolution (W-05/resolution-live-rollback): {outcome.Failure}");
                     }
@@ -2593,8 +2874,316 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             }
             p = new FileParticipant(cache, overlay);
             _participants.Add(cache, p);
+            _participantOrder.TryAdd(cache, ++_nextParticipantOrder);
         }
         return p;
+    }
+
+    private FileParticipant[] OrderParticipantsByIdentity(IEnumerable<FileParticipant> participants) =>
+        [.. participants
+            .OrderBy(p => p.Cache.Identity?.VolumeSerial ?? string.Empty, StringComparer.Ordinal)
+            .ThenBy(p => p.Cache.Identity?.FileId ?? string.Empty, StringComparer.Ordinal)
+            .ThenBy(p => p.Cache.Identity?.IdentityKind ?? string.Empty, StringComparer.Ordinal)
+            .ThenBy(p => p.Cache.FileIncarnation)
+            .ThenBy(p => _participantOrder.GetValueOrDefault(p.Cache))];
+
+    private bool TryClaimResolution(int? frameId, string policyId, bool forceFlush, out ResolutionAttempt? attempt, out string? failure)
+    {
+        lock (_resolutionLatch)
+        {
+            if (_ordinaryAdmissionClosed)
+            {
+                attempt = null;
+                failure = "ordinary admission is closed";
+                return false;
+            }
+            if (_activeResolutionAttempt is not null)
+            {
+                attempt = null;
+                failure = "another resolution attempt is already active on this Workspace";
+                return false;
+            }
+            ulong serial = ++_nextResolutionSerial;
+            long generation = Volatile.Read(ref _ownerGeneration);
+            attempt = new ResolutionAttempt(WorkspaceIncarnation, frameId, serial, generation, policyId, "Local", forceFlush)
+            {
+                Claimed = true,
+            };
+            _pendingDeferredReleases.DrainTo(attempt.DeferredReleases);
+            _activeResolutionAttempt = attempt;
+            _activeCallerThreadId = Environment.CurrentManagedThreadId;
+            _resolutionIdle.Reset();
+            attempt.CompletedLogicalNodes.Add(ResolutionNodeKind.Claimed);
+            failure = null;
+            return true;
+        }
+    }
+
+    private ResolutionOutcome ResolveEmptyCommit(ExplicitFrame top, bool forceFlush)
+    {
+        if (!TryClaimResolution(top.Level, forceFlush ? PublicationPolicy.Forced.Name : PublicationPolicy.Ordinary.Name, forceFlush, out ResolutionAttempt? attempt, out string? claimFailure))
+        {
+            _frames.Add(top);
+            return new ResolutionOutcome(null, MutationOpen.Publication, claimFailure);
+        }
+
+        // Empty commit path (T-TXN-35, T-TXN-37): bind policy before ResolveFrames; if ReturnPrepared or
+        // AdapterHandoff fails AFTER ResolveFrames, preserve the completed logical transition and depth 0.
+        bool framesResolved = false;
+        List<string> secondaryErrors = [];
+        try
+        {
+            OnPolicyBinding?.Invoke(attempt!);
+            if (Volatile.Read(ref _ownerGeneration) != attempt!.OwnerGeneration)
+            {
+                throw new InvalidOperationException("Workspace/frame generation changed after policy binding.");
+            }
+            attempt.CompletedLogicalNodes.Add(ResolutionNodeKind.PolicyBound);
+
+            OnBeforePreparation?.Invoke(attempt);
+            if (Volatile.Read(ref _ownerGeneration) != attempt.OwnerGeneration)
+            {
+                throw new InvalidOperationException("Workspace/frame generation changed after preparation callback.");
+            }
+            if (attempt.CloseHandedOff || attempt.CancellationRequested)
+            {
+                throw new OperationCanceledException("The empty commit was cancelled before ResolveFrames.");
+            }
+
+            // ResolveFrames node (nonrepeatable logical transition).
+            top.ApplyPendingCounterReseed();
+            _sideEffectRoles.Clear();
+            _pendingCloseCommit.Clear();
+            _lazyBursts.Clear();
+            ReleaseLocks(LockLifetime.Transaction);
+            ReleaseParticipants();
+            foreach (PopulationFamily pop in _populations)
+            {
+                pop.OnTransactionCommit(top);
+            }
+            NotifyTableCursorsCommit(_frames.Count);
+            attempt.CompletedLogicalNodes.Add(ResolutionNodeKind.ResolveFrames);
+            framesResolved = true;
+
+            DrainDeferredQueueSafely(attempt.DeferredReleases, secondaryErrors);
+            if (secondaryErrors.Count > 0 || attempt.DeferredReleases.Count == 0)
+            {
+                attempt.CompletedLogicalNodes.Add(ResolutionNodeKind.DeferredReleasesDrained);
+            }
+
+            ReturnEvidence ret = ExecuteReturnFrontier(attempt, secondaryErrors, out string? returnError);
+            attempt.Settled = true;
+            attempt.Receipt = new ResolutionReceipt
+            {
+                WorkspaceIncarnation = WorkspaceIncarnation,
+                ResolutionSerial = attempt.ResolutionSerial,
+                FrameId = attempt.FrameId,
+                LogicalScopeOutcome = ResolutionLogicalOutcome.Committed,
+                Participants = [],
+                CompletedLogicalNodes = [.. attempt.CompletedLogicalNodes],
+                NativeSurvivalEvidence = NativeSurvivalEvidence.Empty(),
+                ForceRequested = forceFlush,
+                ForceSucceeded = forceFlush ? true : null,
+                Return = ret,
+                CompletedChangeCount = 0,
+                ResultingDepth = _frames.Count,
+                PrimaryError = returnError,
+                OrderedSecondaryErrors = secondaryErrors,
+                PermittedContinuation = returnError is null ? null : "Commit already resolved logically; no rollback permitted.",
+                IsEmptyCommit = true,
+            };
+            LastResolutionReceipt = attempt.Receipt;
+            return returnError is null
+                ? new ResolutionOutcome()
+                : new ResolutionOutcome(null, MutationOpen.Publication, returnError);
+        }
+        catch (Exception ex)
+        {
+            if (!framesResolved)
+            {
+                // Still private before ResolveFrames: re-restore frame so Depth stays intact if called directly, settle claim.
+                _frames.Add(top);
+                attempt!.DeferredReleases.Clear();
+                attempt.Settled = true;
+                attempt.Receipt = new ResolutionReceipt
+                {
+                    WorkspaceIncarnation = WorkspaceIncarnation,
+                    ResolutionSerial = attempt.ResolutionSerial,
+                    FrameId = attempt.FrameId,
+                    LogicalScopeOutcome = ResolutionLogicalOutcome.PrivateFailure,
+                    Participants = [],
+                    CompletedLogicalNodes = [.. attempt.CompletedLogicalNodes],
+                    NativeSurvivalEvidence = NativeSurvivalEvidence.Empty(),
+                    ForceRequested = forceFlush,
+                    Return = new ReturnEvidence(),
+                    ResultingDepth = _frames.Count,
+                    PrimaryError = ex.Message,
+                    OrderedSecondaryErrors = secondaryErrors,
+                    PermittedContinuation = "Private claim settled before ResolveFrames; frame remains open.",
+                    IsEmptyCommit = true,
+                };
+                LastResolutionReceipt = attempt.Receipt;
+                return new ResolutionOutcome(null, MutationOpen.Publication, ex.Message);
+            }
+
+            attempt!.Settled = true;
+            attempt.Receipt = new ResolutionReceipt
+            {
+                WorkspaceIncarnation = WorkspaceIncarnation,
+                ResolutionSerial = attempt.ResolutionSerial,
+                FrameId = attempt.FrameId,
+                LogicalScopeOutcome = ResolutionLogicalOutcome.Committed,
+                Participants = [],
+                CompletedLogicalNodes = [.. attempt.CompletedLogicalNodes],
+                NativeSurvivalEvidence = NativeSurvivalEvidence.Empty(),
+                ForceRequested = forceFlush,
+                Return = new ReturnEvidence
+                {
+                    ReturnPrepared = attempt.CompletedLogicalNodes.Contains(ResolutionNodeKind.ReturnPrepared),
+                    AdapterHandoff = attempt.CompletedLogicalNodes.Contains(ResolutionNodeKind.AdapterHandoff),
+                    CallerObservedReturn = false,
+                    ReturnPreparationError = !attempt.CompletedLogicalNodes.Contains(ResolutionNodeKind.ReturnPrepared) ? ex.Message : null,
+                    AdapterHandoffError = attempt.CompletedLogicalNodes.Contains(ResolutionNodeKind.ReturnPrepared) ? ex.Message : null,
+                },
+                ResultingDepth = _frames.Count,
+                PrimaryError = ex.Message,
+                OrderedSecondaryErrors = secondaryErrors,
+                PermittedContinuation = "Empty commit ResolveFrames completed; subsequent depth is preserved.",
+                IsEmptyCommit = true,
+            };
+            LastResolutionReceipt = attempt.Receipt;
+            return new ResolutionOutcome(null, MutationOpen.Publication, ex.Message);
+        }
+        finally
+        {
+            ReleaseActiveResolutionSlot(attempt!);
+            bool runDeferredClose = false;
+            lock (_resolutionLatch)
+            {
+                if (_reentrantCloseDeferred)
+                {
+                    _reentrantCloseDeferred = false;
+                    runDeferredClose = true;
+                }
+            }
+            if (runDeferredClose)
+            {
+                if (_unresolvedAttempts.Count > 0)
+                {
+                    ResolveLiveRollback(cancellation: CancellationToken.None);
+                }
+                CloseLocalState();
+            }
+        }
+    }
+
+    private ReturnEvidence ExecuteReturnFrontier(ResolutionAttempt attempt, List<string> secondaryErrors, out string? returnError)
+    {
+        returnError = null;
+        bool returnPrepared = false;
+        bool adapterHandoff = false;
+        string? prepErr = null;
+        string? handoffErr = null;
+        try
+        {
+            OnReturnPreparing?.Invoke(attempt);
+            returnPrepared = true;
+            attempt.CompletedLogicalNodes.Add(ResolutionNodeKind.ReturnPrepared);
+        }
+        catch (Exception ex)
+        {
+            prepErr = ex.Message;
+            returnError = ex.Message;
+            return new ReturnEvidence
+            {
+                ReturnPrepared = false,
+                AdapterHandoff = false,
+                CallerObservedReturn = false,
+                ReturnPreparationError = prepErr,
+            };
+        }
+        try
+        {
+            OnAdapterHandingOff?.Invoke(attempt);
+            adapterHandoff = true;
+            attempt.CompletedLogicalNodes.Add(ResolutionNodeKind.AdapterHandoff);
+        }
+        catch (Exception ex)
+        {
+            handoffErr = ex.Message;
+            returnError = ex.Message;
+        }
+        return new ReturnEvidence
+        {
+            ReturnPrepared = returnPrepared,
+            AdapterHandoff = adapterHandoff,
+            CallerObservedReturn = false,
+            ReturnPreparationError = prepErr,
+            AdapterHandoffError = handoffErr,
+        };
+    }
+
+    private void DrainDeferredQueueSafely(DeferredReleaseQueue queue, List<string> secondaryErrors)
+    {
+        List<Exception> exceptions = [];
+        queue.Drain(exceptions);
+        foreach (Exception ex in exceptions)
+        {
+            secondaryErrors.Add(ex.Message);
+        }
+    }
+
+    private void ReleaseActiveResolutionSlot(ResolutionAttempt attempt)
+    {
+        lock (_resolutionLatch)
+        {
+            if (ReferenceEquals(_activeResolutionAttempt, attempt))
+            {
+                _activeResolutionAttempt = null;
+                _activeCallerThreadId = 0;
+                _resolutionIdle.Set();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Resolve the outermost frame or pending publication closure through a single owned <see cref="ResolutionAttempt"/>
+    /// (II-08 §19, Figure F-61; T-TXN-09, T-TXN-35..37, T-LOCK-33, T-LOCK-65), returning the full
+    /// <see cref="ResolutionReceipt"/>.
+    /// </summary>
+    public ResolutionReceipt ResolveOutermost(
+        bool forceFlush = false,
+        CommitMode mode = CommitMode.Immediate,
+        ProgramPolicy? policy = null,
+        CancellationClassifier? classify = null,
+        CancellationToken cancellation = default)
+    {
+        if (_frames.Count > 0)
+        {
+            ResolutionOutcome outcome = CommitTransCore(forceFlush ? 1 : 0, policy, classify, cancellation);
+            if (LastResolutionReceipt is { } receipt)
+            {
+                return receipt;
+            }
+            return new ResolutionReceipt
+            {
+                WorkspaceIncarnation = WorkspaceIncarnation,
+                ResolutionSerial = _nextResolutionSerial,
+                FrameId = _frames.Count,
+                LogicalScopeOutcome = outcome.Succeeded ? ResolutionLogicalOutcome.Committed : ResolutionLogicalOutcome.PrivateFailure,
+                Participants = [],
+                CompletedLogicalNodes = [],
+                NativeSurvivalEvidence = NativeSurvivalEvidence.Empty(),
+                ForceRequested = forceFlush,
+                Return = new ReturnEvidence(),
+                CompletedChangeCount = outcome.ResolvedChanges,
+                ResultingDepth = _frames.Count,
+                PrimaryError = outcome.Error?.Describe() ?? outcome.Detail,
+            };
+        }
+
+        ResolveOutermostCore(forceFlush, mode, keepBurstWindow: false, skipCommitCounter: false, isDelete: false, policy, classify, cancellation);
+        return LastResolutionReceipt!;
     }
 
     /// <summary>
@@ -2605,251 +3194,940 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     /// native effect leaves the set as it was; one that stops after an effect keeps the attempt as resolution owner
     /// (the cache restricts admission) and is named.
     /// </summary>
-    private (MutationOpen Open, string? Detail) Publish(bool forceFlush, CommitMode mode, bool keepBurstWindow = false, bool skipCommitCounter = false, bool isDelete = false)
+    private (MutationOpen Open, string? Detail) Publish(bool forceFlush, CommitMode mode, bool keepBurstWindow = false, bool skipCommitCounter = false, bool isDelete = false) =>
+        ResolveOutermostCore(forceFlush, mode, keepBurstWindow, skipCommitCounter, isDelete, policy: null, classify: null, cancellation: default);
+
+    private sealed record PreparedParticipantPlan(
+        FileParticipant Participant,
+        IPositionedFile File,
+        PublicationAttempt Attempt,
+        PublicationOptions Options,
+        Dictionary<ulong, PageRole> Roles,
+        ulong PublishedExtent,
+        bool TrackLazyBurst,
+        int ChangeCount);
+
+    private (MutationOpen Open, string? Detail) ResolveOutermostCore(
+        bool forceFlush,
+        CommitMode mode,
+        bool keepBurstWindow,
+        bool skipCommitCounter,
+        bool isDelete,
+        ProgramPolicy? policy,
+        CancellationClassifier? classify,
+        CancellationToken cancellation)
     {
-        if (_unwrittenPendingCount > 0 && _pending.Find(c => c.Physical is null) is { } unwritten)
+        ProgramPolicy basePolicy = policy ?? (forceFlush ? PublicationPolicy.Forced : PublicationPolicy.Ordinary);
+        if (!TryClaimResolution(frameId: 0, basePolicy.Name, forceFlush, out ResolutionAttempt? attempt, out string? claimFailure))
         {
-            return (MutationOpen.Publication, $"{_pending.Count} accepted changes await publication: {unwritten.NotWritten}");
+            return (MutationOpen.Publication, claimFailure);
         }
-        FileParticipant[] written = [.. _participants.Values.Where(p => p.Overlay.ChangedPages.Count > 0)];
-        if (written.Length > 1)
+
+        List<PreparedParticipantPlan> preparedPlans = [];
+        List<ParticipantResolutionState> participantStates = [];
+        List<ulong> publishedViewSerials = [];
+        List<ulong> retainedOldViewSerials = [];
+        List<string> secondaryErrors = [];
+        bool anyNativeEffectOrPublish = false;
+        int completedChanges = 0;
+
+        int nextPlanIndex = 0;
+
+        try
         {
-            return (MutationOpen.Publication, $"the change set writes {written.Length} files: multi-file resolution is W-05/resolution-live-rollback's");
-        }
-        if (written.Length == 1 && Publisher is null)
-        {
-            return (MutationOpen.Publication, $"{_pending.Count} accepted changes await publication: no publication target");
-        }
-        if (written.Length == 1 && Publisher is { } publisher)
-        {
-            FileParticipant p = written[0];
-            bool incrementPage0 = false;
-            bool trackLazyBurst = false;
-            if (!skipCommitCounter)
+            OnPolicyBinding?.Invoke(attempt!);
+            if (Volatile.Read(ref _ownerGeneration) != attempt!.OwnerGeneration)
             {
-                (MutationOpen counterOpen, string? counterDetail) = DecideCommitCounter(p.Cache, mode, out incrementPage0, out trackLazyBurst, isDelete);
-                if (counterOpen != MutationOpen.None)
+                throw new InvalidOperationException("Workspace/frame generation changed after policy binding.");
+            }
+            attempt.CompletedLogicalNodes.Add(ResolutionNodeKind.PolicyBound);
+
+            if (_unwrittenPendingCount > 0 && _pending.Find(c => c.Physical is null) is { } unwritten)
+            {
+                string detail = $"{_pending.Count} accepted changes await publication: {unwritten.NotWritten}";
+                SettlePrivateFailureReceipt(attempt, detail, secondaryErrors);
+                return (MutationOpen.Publication, detail);
+            }
+
+            OnBeforePreparation?.Invoke(attempt);
+            if (Volatile.Read(ref _ownerGeneration) != attempt.OwnerGeneration)
+            {
+                throw new InvalidOperationException("Workspace/frame generation changed after preparation callback.");
+            }
+            if (attempt.CloseHandedOff || attempt.CancellationRequested || cancellation.IsCancellationRequested)
+            {
+                const string cancelDetail = "The resolution attempt was cancelled before participant preparation.";
+                SettlePrivateFailureReceipt(attempt, cancelDetail, secondaryErrors);
+                return (MutationOpen.Publication, cancelDetail);
+            }
+
+            FileParticipant[] written = OrderParticipantsByIdentity(_participants.Values.Where(p => p.Overlay.ChangedPages.Count > 0));
+            lock (_resolutionLatch)
+            {
+                _activeCachesSnapshot.Clear();
+                foreach (FileParticipant fp in _participants.Values)
                 {
-                    return (counterOpen, counterDetail);
+                    _activeCachesSnapshot.Add(fp.Cache);
                 }
             }
-            FormatDescriptor d = FormatDescriptor.Jet4Family;
-            IReadOnlyCollection<ulong> pages = incrementPage0 && !p.Overlay.ChangedPages.Contains(0UL)
-                ? [.. p.Overlay.ChangedPages, 0UL]
-                : p.Overlay.ChangedPages;
-            if (publisher.Writable(p.Cache, pages, out string? leaseFailure) is not { } file)
+            if (written.Length > 0 && Publisher is null)
             {
-                return (MutationOpen.Publication, "the file cannot be written: " + leaseFailure);
+                string detail = $"{_pending.Count} accepted changes await publication: no publication target";
+                SettlePrivateFailureReceipt(attempt, detail, secondaryErrors);
+                return (MutationOpen.Publication, detail);
             }
-            if (!_sessionReservedExtent.ContainsKey(p.Cache))
+
+            if (written.Length > 0 && Publisher is { } publisher)
             {
-                List<uint>? sharedConsumedForCache = null;
-                for (int ci = 0; ci < _pending.Count; ci++)
+                FormatDescriptor d = FormatDescriptor.Jet4Family;
+                // Phase 1: Prepare every participant in stable FileIdentity order up to Detached (zero native writes yet).
+                for (int wi = 0; wi < written.Length; wi++)
                 {
-                    if (_pending[ci].Physical is { ConsumedReservedPages.Count: > 0 } phys && ReferenceEquals(phys.File, p.Cache))
+                    FileParticipant p = written[wi];
+                    if (_unresolved.Contains(p.Cache))
                     {
-                        sharedConsumedForCache ??= [];
-                        sharedConsumedForCache.AddRange(phys.ConsumedReservedPages);
+                        AbandonPreparedPlans(preparedPlans, "another participant is already unresolved");
+                        string detail = "the file's last publication of this Workspace needs resolution (W-05/resolution-live-rollback)";
+                        SettlePrivateFailureReceipt(attempt, detail, secondaryErrors);
+                        return (MutationOpen.Publication, detail);
                     }
-                }
-                if (sharedConsumedForCache is { Count: > 0 })
-                {
-                    if (SharedSessionExtent.HasActive(p.Cache))
+
+                    bool incrementPage0 = false;
+                    bool trackLazyBurst = false;
+                    if (!skipCommitCounter)
                     {
-                        if (!SharedSessionExtent.TryValidateAvailable(
-                            p.Cache,
-                            sharedConsumedForCache,
-                            out string? sharedSessionFailure,
-                            allowNonContiguous: AllowNonContiguousReserved(p.Cache)))
+                        (MutationOpen counterOpen, string? counterDetail) = DecideCommitCounter(p.Cache, mode, out incrementPage0, out trackLazyBurst, isDelete);
+                        if (counterOpen != MutationOpen.None)
                         {
-                            return (MutationOpen.Publication, "shared session extent conflict: " + sharedSessionFailure);
+                            AbandonPreparedPlans(preparedPlans, counterDetail ?? "commit counter preflight failed");
+                            SettlePrivateFailureReceipt(attempt, counterDetail ?? "commit counter preflight failed", secondaryErrors);
+                            return (counterOpen, counterDetail);
                         }
                     }
-                    else if (!SharedRollbackExtent.TryValidateAvailable(p.Cache, sharedConsumedForCache, out string? sharedFailure))
+
+                    if (!_sessionReservedExtent.ContainsKey(p.Cache))
                     {
-                        return (MutationOpen.Publication, "shared pending rollback extent conflict: " + sharedFailure);
+                        List<uint>? sharedConsumedForCache = null;
+                        for (int ci = 0; ci < _pending.Count; ci++)
+                        {
+                            if (_pending[ci].Physical is { ConsumedReservedPages.Count: > 0 } phys && ReferenceEquals(phys.File, p.Cache))
+                            {
+                                sharedConsumedForCache ??= [];
+                                sharedConsumedForCache.AddRange(phys.ConsumedReservedPages);
+                            }
+                        }
+                        if (sharedConsumedForCache is { Count: > 0 })
+                        {
+                            if (SharedSessionExtent.HasActive(p.Cache))
+                            {
+                                if (!SharedSessionExtent.TryValidateAvailable(
+                                    p.Cache,
+                                    sharedConsumedForCache,
+                                    out string? sharedSessionFailure,
+                                    allowNonContiguous: AllowNonContiguousReserved(p.Cache)))
+                                {
+                                    AbandonPreparedPlans(preparedPlans, sharedSessionFailure ?? "shared session extent conflict");
+                                    string detail = "shared session extent conflict: " + sharedSessionFailure;
+                                    SettlePrivateFailureReceipt(attempt, detail, secondaryErrors);
+                                    return (MutationOpen.Publication, detail);
+                                }
+                            }
+                            else if (!SharedRollbackExtent.TryValidateAvailable(p.Cache, sharedConsumedForCache, out string? sharedFailure))
+                            {
+                                AbandonPreparedPlans(preparedPlans, sharedFailure ?? "shared pending rollback extent conflict");
+                                string detail = "shared pending rollback extent conflict: " + sharedFailure;
+                                SettlePrivateFailureReceipt(attempt, detail, secondaryErrors);
+                                return (MutationOpen.Publication, detail);
+                            }
+                        }
                     }
-                }
-            }
-            Dictionary<ulong, PageRole> roles = [];
-            for (int ci = 0; ci < _pending.Count; ci++)
-            {
-                IReadOnlyList<PageEdit> edits = _pending[ci].Physical!.Edits;
-                for (int ei = 0; ei < edits.Count; ei++)
-                {
-                    PageEdit e = edits[ei];
-                    roles[e.Page] = e.Role;
-                }
-            }
-            foreach (((PageCache sideCache, ulong sidePage), PageRole sideRole) in _sideEffectRoles)
-            {
-                if (ReferenceEquals(sideCache, p.Cache) && !roles.ContainsKey(sidePage))
-                {
-                    roles[sidePage] = sideRole;
-                }
-            }
-            bool page0HadContentEdit = roles.ContainsKey(0UL);
-            PageBracket? bracket = null;
-            if (incrementPage0)
-            {
-                bool exclusive = IsExclusive(p.Cache);
-                bool secondary = IsSecondarySlot(p.Cache);
-                FieldRule counterRule = d.Header.CommitCounterFor(exclusive, secondary);
-                bool needCounterEdit = !p.Overlay.ChangedPages.Contains(0UL);
-                if (!needCounterEdit && page0HadContentEdit)
-                {
-                    // Page 0 already holds a non-counter edit (for example a header format-version upgrade at offset 20,
-                    // evidence/r-q44-ddl-alter-types/ext-*): still apply the commit counter once (idempotent on retry)
-                    // and publish the full page 0 instead of restricting the write to the 2-byte counter bracket.
-                    using PagePin? cached0 = p.Cache.Pin(0).Pin;
-                    using PagePin? overlay0 = new PageSource(p.Cache, p.Overlay).Pin(0).Pin;
-                    needCounterEdit = cached0 is null || overlay0 is null
-                        || counterRule.Read(overlay0.Bytes) == counterRule.Read(cached0.Bytes);
-                }
-                if (needCounterEdit)
-                {
-                    EditResult p0Edit = p.Overlay.Edit(0, new CommitCounterDelta(d, exclusive, secondary));
-                    if (!p0Edit.Succeeded)
+
+                    Dictionary<ulong, PageRole> roles = [];
+                    int changeCountForFile = 0;
+                    for (int ci = 0; ci < _pending.Count; ci++)
                     {
-                        return (MutationOpen.Publication, $"page 0 could not take the commit-counter revision: {p0Edit.Failure} {p0Edit.Detail}");
+                        if (_pending[ci].Physical is { } physical && ReferenceEquals(physical.File, p.Cache))
+                        {
+                            changeCountForFile++;
+                            IReadOnlyList<PageEdit> edits = physical.Edits;
+                            for (int ei = 0; ei < edits.Count; ei++)
+                            {
+                                PageEdit e = edits[ei];
+                                roles[e.Page] = e.Role;
+                            }
+                        }
                     }
-                }
-                roles[0] = PageRole.NativeState;
-                if (!page0HadContentEdit)
-                {
-                    bracket = new PageBracket(0, new PageSpan(counterRule.Offset, counterRule.Offset + d.Header.CommitCounterBracketBytes));
-                }
-            }
-            ulong publishedExtent = p.Cache.KnownExtentPages;
-            foreach (ulong page in p.Overlay.ChangedPages)
-            {
-                if (page + 1UL > publishedExtent)
-                {
-                    publishedExtent = page + 1UL;
-                }
-            }
-            PublicationStart start = p.Cache.BeginPublication(p.Overlay);
-            if (start.Attempt is not { } attempt)
-            {
-                return (MutationOpen.Publication, "the publication could not start: " + start.Failure);
-            }
-            using (attempt)
-            {
-                PublicationOutcome outcome = attempt.Run(file, new PublicationOptions
-                {
-                    Policy = forceFlush ? PublicationPolicy.Forced : PublicationPolicy.Ordinary,
-                    Roles = roles,
-                    Bracket = bracket,
-                });
-                if (!outcome.Succeeded)
-                {
-                    if (attempt.Step == PublicationStep.NeedsResolution)
+                    foreach (((PageCache sideCache, ulong sidePage), PageRole sideRole) in _sideEffectRoles)
                     {
-                        // The attempt keeps the overlay as resolution owner: it leaves this Workspace's participants.
-                        _unresolved.Add(p.Cache);
-                        _participants.Remove(p.Cache);
-                        return (MutationOpen.Publication, $"the publication stopped after a native effect and needs resolution (W-05/resolution-live-rollback): {outcome.Failure}");
+                        if (ReferenceEquals(sideCache, p.Cache) && !roles.ContainsKey(sidePage))
+                        {
+                            roles[sidePage] = sideRole;
+                        }
                     }
-                    return (MutationOpen.Publication, $"the publication stopped before any native effect: {outcome.Failure}");
+
+                    bool page0HadContentEdit = roles.ContainsKey(0UL);
+                    PageBracket? bracket = null;
+                    if (incrementPage0)
+                    {
+                        bool exclusive = IsExclusive(p.Cache);
+                        bool secondary = IsSecondarySlot(p.Cache);
+                        FieldRule counterRule = d.Header.CommitCounterFor(exclusive, secondary);
+                        bool needCounterEdit = !p.Overlay.ChangedPages.Contains(0UL);
+                        if (!needCounterEdit && page0HadContentEdit)
+                        {
+                            using PagePin? cached0 = p.Cache.Pin(0, AdmissionClass.ReuseCandidate, cancellation).Pin;
+                            using PagePin? overlay0 = new PageSource(p.Cache, p.Overlay).Pin(0).Pin;
+                            needCounterEdit = cached0 is null || overlay0 is null
+                                || counterRule.Read(overlay0.Bytes) == counterRule.Read(cached0.Bytes);
+                        }
+                        if (needCounterEdit)
+                        {
+                            EditResult p0Edit = p.Overlay.Edit(0, new CommitCounterDelta(d, exclusive, secondary));
+                            if (!p0Edit.Succeeded)
+                            {
+                                AbandonPreparedPlans(preparedPlans, p0Edit.Detail ?? "page 0 commit counter edit failed");
+                                string detail = $"page 0 could not take the commit-counter revision: {p0Edit.Failure} {p0Edit.Detail}";
+                                SettlePrivateFailureReceipt(attempt, detail, secondaryErrors);
+                                return (MutationOpen.Publication, detail);
+                            }
+                        }
+                        roles[0] = PageRole.NativeState;
+                        if (!page0HadContentEdit)
+                        {
+                            bracket = new PageBracket(0, new PageSpan(counterRule.Offset, counterRule.Offset + d.Header.CommitCounterBracketBytes));
+                        }
+                    }
+
+                    IReadOnlyCollection<ulong> pages = p.Overlay.ChangedPages;
+                    if (publisher.Writable(p.Cache, pages, out string? leaseFailure) is not { } file)
+                    {
+                        AbandonPreparedPlans(preparedPlans, leaseFailure ?? "file lease failed");
+                        string detail = "the file cannot be written: " + leaseFailure;
+                        SettlePrivateFailureReceipt(attempt, detail, secondaryErrors);
+                        return (MutationOpen.Publication, detail);
+                    }
+                    p.Cache.Identity ??= file.Identity;
+
+                    if (Volatile.Read(ref _ownerGeneration) != attempt.OwnerGeneration)
+                    {
+                        AbandonPreparedPlans(preparedPlans, "Workspace/frame generation changed during writable lease acquisition.");
+                        throw new InvalidOperationException("Workspace/frame generation changed during writable lease acquisition.");
+                    }
+
+                    ulong publishedExtent = p.Cache.KnownExtentPages;
+                    foreach (ulong page in p.Overlay.ChangedPages)
+                    {
+                        if (page + 1UL > publishedExtent)
+                        {
+                            publishedExtent = page + 1UL;
+                        }
+                    }
+
+                    PublicationStart start = p.Cache.BeginPublication(p.Overlay, retainBeforeImages: true);
+                    if (start.Attempt is not { } pubAttempt)
+                    {
+                        AbandonPreparedPlans(preparedPlans, start.Failure ?? "publication could not start");
+                        string detail = "the publication could not start: " + start.Failure;
+                        SettlePrivateFailureReceipt(attempt, detail, secondaryErrors);
+                        return (MutationOpen.Publication, detail);
+                    }
+
+                    PublicationOutcome prepOutcome = pubAttempt.PrepareToDetached(retainBeforeImages: true, cancellation);
+                    if (!prepOutcome.Succeeded)
+                    {
+                        pubAttempt.Dispose();
+                        AbandonPreparedPlans(preparedPlans, prepOutcome.Failure ?? "preparation failed");
+                        string detail = $"the publication stopped before any native effect: {prepOutcome.Failure}";
+                        SettlePrivateFailureReceipt(attempt, detail, secondaryErrors);
+                        return (MutationOpen.Publication, detail);
+                    }
+
+                    retainedOldViewSerials.Add(p.Cache.PublishedSerial);
+                    var pubOptions = new PublicationOptions
+                    {
+                        Policy = basePolicy,
+                        Roles = roles,
+                        Bracket = bracket,
+                        Classify = classify,
+                        Cancellation = cancellation,
+                        RetainBeforeImages = true,
+                    };
+                    preparedPlans.Add(new PreparedParticipantPlan(p, file, pubAttempt, pubOptions, roles, publishedExtent, trackLazyBurst, changeCountForFile));
                 }
-                _publications.Add(new PublicationReceipt(_pending.Count, attempt.Program!));
+
+                // Re-sort preparedPlans by FileIdentity in case Writable populated previously-null Cache.Identity.
+                preparedPlans.Sort((a, b) => CompareParticipantIdentity(a.Participant.Cache, b.Participant.Cache));
+                attempt.CompletedLogicalNodes.Add(ResolutionNodeKind.AdmissionHeld);
+                attempt.CompletedLogicalNodes.Add(ResolutionNodeKind.Prepared);
+                attempt.DeferredReleases.Reserve(attempt.DeferredReleases.Count + preparedPlans.Count);
+
+                OnAfterPreparation?.Invoke(attempt);
+                if (Volatile.Read(ref _ownerGeneration) != attempt.OwnerGeneration)
+                {
+                    AbandonPreparedPlans(preparedPlans, "Workspace/frame generation changed after preparation.");
+                    throw new InvalidOperationException("Workspace/frame generation changed after preparation.");
+                }
+                if (attempt.CloseHandedOff || attempt.CancellationRequested || cancellation.IsCancellationRequested)
+                {
+                    AbandonPreparedPlans(preparedPlans, "cancelled before native write submission");
+                    const string cancelDetail = "The resolution attempt was cancelled before any native effect.";
+                    SettlePrivateFailureReceipt(attempt, cancelDetail, secondaryErrors);
+                    return (MutationOpen.Publication, cancelDetail);
+                }
+
+                // Phase 2: Execute each participant's native program in stable FileIdentity order.
+                for (int i = 0; i < preparedPlans.Count; i++)
+                {
+                    PreparedParticipantPlan plan = preparedPlans[i];
+                    if (attempt.CloseHandedOff || attempt.CancellationRequested || cancellation.IsCancellationRequested)
+                    {
+                        if (i == 0)
+                        {
+                            AbandonPreparedPlans(preparedPlans, "cancelled before native write submission");
+                            const string cancelDetail = "The resolution attempt was cancelled before any native effect.";
+                            SettlePrivateFailureReceipt(attempt, cancelDetail, secondaryErrors);
+                            return (MutationOpen.Publication, cancelDetail);
+                        }
+                        MarkRemainingUntouched(preparedPlans, i, participantStates, "cancelled before reaching this participant");
+                        nextPlanIndex = preparedPlans.Count;
+                        attempt.Participants.AddRange(participantStates);
+                        attempt.CompletedLogicalNodes.Add(ResolutionNodeKind.NativeExecuted);
+                        if (publishedViewSerials.Count > 0)
+                        {
+                            attempt.CompletedLogicalNodes.Add(ResolutionNodeKind.PublishViews);
+                        }
+                        attempt.Settled = true;
+                        string partialCancelDetail = "The resolution attempt was cancelled or closed after earlier participant(s) completed.";
+                        ReturnEvidence cancelRet = ExecuteReturnFrontier(attempt, secondaryErrors, out _);
+                        attempt.Receipt = BuildAggregateReceipt(
+                            attempt,
+                            ResolutionLogicalOutcome.PartialFailure,
+                            participantStates,
+                            publishedViewSerials,
+                            retainedOldViewSerials,
+                            forceFlush,
+                            cancelRet,
+                            completedChanges,
+                            partialCancelDetail,
+                            secondaryErrors,
+                            "Earlier participant(s) completed; remaining participant(s) remain private.");
+                        LastResolutionReceipt = attempt.Receipt;
+                        return (MutationOpen.Publication, partialCancelDetail);
+                    }
+
+                    PublicationOutcome writeOutcome;
+                    try
+                    {
+                        writeOutcome = plan.Attempt.Write(plan.File, plan.Options);
+                    }
+                    catch (Exception ex)
+                    {
+                        writeOutcome = new PublicationOutcome(false, ex.Message);
+                    }
+
+                    NativeSurvivalEvidence survival = plan.Attempt.Program is { } prog
+                        ? NativeSurvivalEvidence.FromProgram(prog, forceFlush)
+                        : NativeSurvivalEvidence.Empty();
+
+                    if (writeOutcome.Succeeded)
+                    {
+                        anyNativeEffectOrPublish = true;
+                        List<Exception> pubReleaseErrors = [];
+                        plan.Attempt.Publish(pubReleaseErrors);
+                        foreach (Exception pubEx in pubReleaseErrors)
+                        {
+                            secondaryErrors.Add(pubEx.Message);
+                        }
+                        publishedViewSerials.Add(plan.Participant.Cache.PublishedSerial);
+                        _publications.Add(new PublicationReceipt(plan.ChangeCount, plan.Attempt.Program!));
+                        completedChanges += plan.ChangeCount;
+
+                        NotifyPublishedAutoNumbers(plan.Participant.Cache, plan.Roles);
+                        if (plan.PublishedExtent > plan.Participant.Cache.KnownExtentPages)
+                        {
+                            plan.Participant.Cache.NoteExtent(plan.PublishedExtent);
+                        }
+                        RecordBurst(plan.Participant.Cache, mode, plan.TrackLazyBurst, keepBurstWindow);
+                        CompletePublishedParticipant(plan.Participant.Cache);
+                        nextPlanIndex = i + 1;
+
+                        participantStates.Add(new ParticipantResolutionState
+                        {
+                            Cache = plan.Participant.Cache,
+                            Identity = plan.Participant.Cache.Identity ?? plan.File.Identity,
+                            FileIncarnation = plan.File.Incarnation,
+                            Outcome = ParticipantOutcomeKind.Completed,
+                            Attempt = plan.Attempt,
+                            Program = plan.Attempt.Program,
+                            Survival = survival,
+                            DomainRestricted = false,
+                        });
+                        continue;
+                    }
+
+                    // Stopped or failed on participant i:
+                    if (plan.Attempt.Step == PublicationStep.NeedsResolution)
+                    {
+                        anyNativeEffectOrPublish = true;
+                        nextPlanIndex = i + 1;
+                        lock (_resolutionLatch)
+                        {
+                            _unresolved.Add(plan.Participant.Cache);
+                            _unresolvedAttempts[plan.Participant.Cache] = plan.Attempt;
+                            _participants.Remove(plan.Participant.Cache);
+                        }
+                        if (attempt.CloseHandedOff)
+                        {
+                            plan.Attempt.CloseHandedOff = true;
+                            plan.Participant.Cache.CloseOrdinaryAdmission();
+                        }
+
+                        ParticipantOutcomeKind pKind = plan.Attempt.Outcome?.Kind switch
+                        {
+                            NativeOutcomeKind.Uncertain => ParticipantOutcomeKind.Uncertain,
+                            NativeOutcomeKind.HandedOff => ParticipantOutcomeKind.HandedOff,
+                            _ => ParticipantOutcomeKind.FailedAfterEffects,
+                        };
+                        participantStates.Add(new ParticipantResolutionState
+                        {
+                            Cache = plan.Participant.Cache,
+                            Identity = plan.Participant.Cache.Identity ?? plan.File.Identity,
+                            FileIncarnation = plan.File.Incarnation,
+                            Outcome = pKind,
+                            Attempt = plan.Attempt,
+                            Program = plan.Attempt.Program,
+                            Survival = survival,
+                            DomainRestricted = true,
+                            Failure = writeOutcome.Failure,
+                        });
+                        MarkRemainingUntouched(preparedPlans, i + 1, participantStates, "not reached because an earlier participant stopped after native effects");
+
+                        ResolutionLogicalOutcome logicalOutcome = pKind == ParticipantOutcomeKind.HandedOff
+                            ? ResolutionLogicalOutcome.HandedOff
+                            : participantStates.Any(s => s.Outcome == ParticipantOutcomeKind.Completed)
+                                ? ResolutionLogicalOutcome.PartialFailure
+                                : pKind == ParticipantOutcomeKind.Uncertain
+                                    ? ResolutionLogicalOutcome.Uncertain
+                                    : ResolutionLogicalOutcome.PartialFailure;
+
+                        attempt.Participants.AddRange(participantStates);
+                        attempt.CompletedLogicalNodes.Add(ResolutionNodeKind.NativeExecuted);
+                        if (publishedViewSerials.Count > 0)
+                        {
+                            attempt.CompletedLogicalNodes.Add(ResolutionNodeKind.PublishViews);
+                        }
+                        attempt.Transferred = true;
+                        attempt.RequiredNextAction = pKind == ParticipantOutcomeKind.HandedOff
+                            ? "Drive ResolveLiveRollback on the retained continuation."
+                            : "Resolve restricted participant(s) via ResolveLiveRollback.";
+                        _retainedUnresolvedAttempt = attempt;
+
+                        string needsDetail = $"the publication stopped after a native effect and needs resolution (W-05/resolution-live-rollback): {writeOutcome.Failure}";
+                        ReturnEvidence stopRet = ExecuteReturnFrontier(attempt, secondaryErrors, out string? stopRetErr);
+                        if (stopRetErr is not null)
+                        {
+                            secondaryErrors.Add(stopRetErr);
+                        }
+                        attempt.Receipt = BuildAggregateReceipt(
+                            attempt,
+                            logicalOutcome,
+                            participantStates,
+                            publishedViewSerials,
+                            retainedOldViewSerials,
+                            forceFlush,
+                            stopRet,
+                            completedChanges,
+                            needsDetail,
+                            secondaryErrors,
+                            attempt.RequiredNextAction);
+                        LastResolutionReceipt = attempt.Receipt;
+                        return (MutationOpen.Publication, needsDetail);
+                    }
+
+                    // Pre-effect failure on participant i (Step == Abandoned, 0 native effects on participant i).
+                    plan.Attempt.Dispose();
+                    participantStates.Add(new ParticipantResolutionState
+                    {
+                        Cache = plan.Participant.Cache,
+                        Identity = plan.Participant.Cache.Identity ?? plan.File.Identity,
+                        FileIncarnation = plan.File.Incarnation,
+                        Outcome = ParticipantOutcomeKind.FailedBeforeEffects,
+                        Attempt = plan.Attempt,
+                        Program = plan.Attempt.Program,
+                        Survival = survival,
+                        DomainRestricted = false,
+                        Failure = writeOutcome.Failure,
+                    });
+                    MarkRemainingUntouched(preparedPlans, i + 1, participantStates, "not reached because an earlier participant failed before native effects");
+
+                    if (i == 0)
+                    {
+                        string preDetail = $"the publication stopped before any native effect: {writeOutcome.Failure}";
+                        attempt.Participants.AddRange(participantStates);
+                        SettlePrivateFailureReceipt(attempt, preDetail, secondaryErrors);
+                        return (MutationOpen.Publication, preDetail);
+                    }
+
+                    // Participant 0..i-1 already completed and published! Keep their completed effects.
+                    attempt.Participants.AddRange(participantStates);
+                    attempt.CompletedLogicalNodes.Add(ResolutionNodeKind.NativeExecuted);
+                    attempt.CompletedLogicalNodes.Add(ResolutionNodeKind.PublishViews);
+                    attempt.Settled = true;
+                    string partialDetail = $"participant {plan.Participant.Cache.Identity?.FileId ?? plan.File.Incarnation.ToString()} stopped before any native effect after earlier participant(s) completed: {writeOutcome.Failure}";
+                    ReturnEvidence partialRet = ExecuteReturnFrontier(attempt, secondaryErrors, out _);
+                    attempt.Receipt = BuildAggregateReceipt(
+                        attempt,
+                        ResolutionLogicalOutcome.PartialFailure,
+                        participantStates,
+                        publishedViewSerials,
+                        retainedOldViewSerials,
+                        forceFlush,
+                        partialRet,
+                        completedChanges,
+                        partialDetail,
+                        secondaryErrors,
+                        "Earlier participant(s) completed; remaining participant(s) remain private.");
+                    LastResolutionReceipt = attempt.Receipt;
+                    return (MutationOpen.Publication, partialDetail);
+                }
+
+                attempt.CompletedLogicalNodes.Add(ResolutionNodeKind.NativeExecuted);
+                attempt.CompletedLogicalNodes.Add(ResolutionNodeKind.PublishViews);
+                if (forceFlush)
+                {
+                    attempt.CompletedLogicalNodes.Add(ResolutionNodeKind.RequestedFlush);
+                }
             }
-            NotifyPublishedAutoNumbers(p.Cache, roles);
-            if (publishedExtent > p.Cache.KnownExtentPages)
+
+            // All participants (or 0-written-file pending set) succeeded.
+            foreach (PageCache f in _locked)
             {
-                p.Cache.NoteExtent(publishedExtent);
+                ReleasePublished(f);
             }
-            RecordBurst(p.Cache, mode, trackLazyBurst, keepBurstWindow);
+            FinalizePendingObligations();
+            _pending.Clear();
+            _sideEffectRoles.Clear();
+            ClearAcceptedIndex();
+            ReleaseParticipants();
+            attempt.CompletedLogicalNodes.Add(ResolutionNodeKind.ResolveFrames);
+
+            // Success ordering (II-08 §19, II-09 §29, T-TXN-36, T-LOCK-65):
+            // ViewAdmissionHold, publication gates, metadata latches, and locks are ALL released BEFORE draining
+            // coordinator-level deferred interface/VARIANT releases.
+            DrainDeferredQueueSafely(attempt.DeferredReleases, secondaryErrors);
+            attempt.CompletedLogicalNodes.Add(ResolutionNodeKind.DeferredReleasesDrained);
+
+            attempt.Participants.AddRange(participantStates);
+            attempt.Settled = true;
+            ReturnEvidence successRet = ExecuteReturnFrontier(attempt, secondaryErrors, out string? returnError);
+            attempt.Receipt = BuildAggregateReceipt(
+                attempt,
+                ResolutionLogicalOutcome.Committed,
+                participantStates,
+                publishedViewSerials,
+                retainedOldViewSerials,
+                forceFlush,
+                successRet,
+                completedChanges,
+                returnError,
+                secondaryErrors,
+                returnError is null ? null : "Publication succeeded; return delivery failed after commit survival.");
+            LastResolutionReceipt = attempt.Receipt;
+            return returnError is null ? (MutationOpen.None, null) : (MutationOpen.Publication, returnError);
         }
-        foreach (PageCache f in _locked)
+        catch (Exception ex)
         {
-            ReleasePublished(f);
+            if (!anyNativeEffectOrPublish)
+            {
+                AbandonPreparedPlans(preparedPlans, ex.Message);
+                SettlePrivateFailureReceipt(attempt!, ex.Message, secondaryErrors);
+                return (MutationOpen.Publication, ex.Message);
+            }
+
+            if (nextPlanIndex < preparedPlans.Count)
+            {
+                MarkRemainingUntouched(preparedPlans, nextPlanIndex, participantStates, ex.Message);
+                nextPlanIndex = preparedPlans.Count;
+            }
+            if (attempt!.Participants.Count < participantStates.Count)
+            {
+                attempt.Participants.Clear();
+                attempt.Participants.AddRange(participantStates);
+            }
+            bool partialFailure = participantStates.Any(s => s.Outcome != ParticipantOutcomeKind.Completed)
+                || !attempt.CompletedLogicalNodes.Contains(ResolutionNodeKind.ResolveFrames);
+
+            attempt.Settled = !attempt.Transferred;
+            ReturnEvidence errRet = new()
+            {
+                ReturnPrepared = attempt.CompletedLogicalNodes.Contains(ResolutionNodeKind.ReturnPrepared),
+                AdapterHandoff = attempt.CompletedLogicalNodes.Contains(ResolutionNodeKind.AdapterHandoff),
+                CallerObservedReturn = false,
+                ReturnPreparationError = !attempt.CompletedLogicalNodes.Contains(ResolutionNodeKind.ReturnPrepared) ? ex.Message : null,
+                AdapterHandoffError = attempt.CompletedLogicalNodes.Contains(ResolutionNodeKind.ReturnPrepared) ? ex.Message : null,
+            };
+            attempt.Receipt = BuildAggregateReceipt(
+                attempt,
+                partialFailure ? ResolutionLogicalOutcome.PartialFailure : ResolutionLogicalOutcome.Committed,
+                participantStates,
+                publishedViewSerials,
+                retainedOldViewSerials,
+                forceFlush,
+                errRet,
+                completedChanges,
+                ex.Message,
+                secondaryErrors,
+                "Preserved completed transitions despite post-transition error.");
+            LastResolutionReceipt = attempt.Receipt;
+            return (MutationOpen.Publication, ex.Message);
         }
-        for (int ci = 0; ci < _pending.Count; ci++)
+        finally
         {
-            if (_pending[ci].Physical is not { } physical)
+            bool runDeferredClose = false;
+            ProgramPolicy? deferredRollbackPolicy = null;
+            lock (_resolutionLatch)
             {
-                continue;
-            }
-            if (AllocatesGlobalMapPage(physical))
-            {
-                _allocatedGlobalMap.Add(physical.File);
-            }
-            if (physical.ConsumedReservedPages.Count > 0)
-            {
-                SharedSessionExtent.Consume(physical.File, physical.ConsumedReservedPages);
-                SharedRollbackExtent.Consume(physical.File, physical.ConsumedReservedPages);
-                if (_sessionReservedExtent.TryGetValue(physical.File, out List<uint>? reservedPool))
+                _activeCachesSnapshot.Clear();
+                if (ReferenceEquals(_activeResolutionAttempt, attempt))
                 {
-                    for (int ci2 = 0; ci2 < physical.ConsumedReservedPages.Count; ci2++)
-                    {
-                        reservedPool.Remove(physical.ConsumedReservedPages[ci2]);
-                    }
-                    if (reservedPool.Count == 0)
-                    {
-                        _sessionReservedExtent.Remove(physical.File);
-                    }
+                    _activeResolutionAttempt = null;
+                    _activeCallerThreadId = 0;
+                    _resolutionIdle.Set();
                 }
-                if (_releaseAtClose.TryGetValue(physical.File, out List<uint>? pendingClose))
+                if (_reentrantCloseDeferred)
                 {
-                    for (int ci2 = 0; ci2 < physical.ConsumedReservedPages.Count; ci2++)
+                    _reentrantCloseDeferred = false;
+                    runDeferredClose = true;
+                    deferredRollbackPolicy = _deferredCloseRollbackPolicy;
+                    if (!_closeAttemptClaimed)
                     {
-                        pendingClose.Remove(physical.ConsumedReservedPages[ci2]);
-                    }
-                    if (pendingClose.Count == 0)
-                    {
-                        _releaseAtClose.Remove(physical.File);
+                        _closeAttemptClaimed = true;
+                        _closeDone.Reset();
                     }
                 }
             }
-            if (physical.HasReservedExtent || physical.ReservedExtentPages.Count > 0)
+            if (runDeferredClose)
             {
-                _reservedExtent.Add(physical.File);
-            }
-            if (physical.ReservedExtentPages.Count > 0)
-            {
-                _reusableExtentSession.Add(physical.File);
-                _sessionReservedExtent[physical.File] = [.. physical.ReservedExtentPages];
-                SharedSessionExtent.Set(physical.File, physical.ReservedExtentPages);
-            }
-            if (physical.ReleasedFromPendingClose.Count > 0 && _releaseAtClose.TryGetValue(physical.File, out List<uint>? existingClose))
-            {
-                for (int ri = 0; ri < physical.ReleasedFromPendingClose.Count; ri++)
+                try
                 {
-                    existingClose.Remove(physical.ReleasedFromPendingClose[ri]);
+                    if (_unresolvedAttempts.Count > 0)
+                    {
+                        ResolveLiveRollback(policy: deferredRollbackPolicy, cancellation: CancellationToken.None);
+                    }
+                    CloseLocalState();
                 }
-                if (existingClose.Count == 0)
+                finally
+                {
+                    lock (_resolutionLatch)
+                    {
+                        _closeAttemptClaimed = false;
+                        _deferredCloseRollbackPolicy = null;
+                    }
+                    _closeDone.Set();
+                }
+            }
+        }
+    }
+
+    private int CompareParticipantIdentity(PageCache a, PageCache b)
+    {
+        int cmp = StringComparer.Ordinal.Compare(a.Identity?.VolumeSerial ?? string.Empty, b.Identity?.VolumeSerial ?? string.Empty);
+        if (cmp != 0)
+        {
+            return cmp;
+        }
+        cmp = StringComparer.Ordinal.Compare(a.Identity?.FileId ?? string.Empty, b.Identity?.FileId ?? string.Empty);
+        if (cmp != 0)
+        {
+            return cmp;
+        }
+        cmp = StringComparer.Ordinal.Compare(a.Identity?.IdentityKind ?? string.Empty, b.Identity?.IdentityKind ?? string.Empty);
+        if (cmp != 0)
+        {
+            return cmp;
+        }
+        cmp = a.FileIncarnation.CompareTo(b.FileIncarnation);
+        if (cmp != 0)
+        {
+            return cmp;
+        }
+        return _participantOrder.GetValueOrDefault(a).CompareTo(_participantOrder.GetValueOrDefault(b));
+    }
+
+    private static void AbandonPreparedPlans(List<PreparedParticipantPlan> plans, string reason)
+    {
+        for (int i = 0; i < plans.Count; i++)
+        {
+            PublicationAttempt pa = plans[i].Attempt;
+            if (pa.Step == PublicationStep.Detached)
+            {
+                plans[i].Participant.Cache.AbandonDetachedBeforeEffects(pa, reason);
+            }
+            else
+            {
+                pa.Dispose();
+            }
+        }
+    }
+
+    private static void MarkRemainingUntouched(
+        List<PreparedParticipantPlan> plans,
+        int startIndex,
+        List<ParticipantResolutionState> states,
+        string reason)
+    {
+        for (int j = startIndex; j < plans.Count; j++)
+        {
+            PreparedParticipantPlan rem = plans[j];
+            if (rem.Attempt.Step == PublicationStep.Detached)
+            {
+                rem.Participant.Cache.AbandonDetachedBeforeEffects(rem.Attempt, reason);
+            }
+            else
+            {
+                rem.Attempt.Dispose();
+            }
+            states.Add(new ParticipantResolutionState
+            {
+                Cache = rem.Participant.Cache,
+                Identity = rem.Participant.Cache.Identity ?? rem.File.Identity,
+                FileIncarnation = rem.File.Incarnation,
+                Outcome = ParticipantOutcomeKind.Untouched,
+                Attempt = rem.Attempt,
+                Survival = NativeSurvivalEvidence.Empty(),
+                DomainRestricted = false,
+                Failure = reason,
+            });
+        }
+    }
+
+    private void SettlePrivateFailureReceipt(ResolutionAttempt attempt, string error, List<string> secondaryErrors)
+    {
+        attempt.DeferredReleases.Clear();
+        attempt.Settled = true;
+        attempt.Receipt = new ResolutionReceipt
+        {
+            WorkspaceIncarnation = WorkspaceIncarnation,
+            ResolutionSerial = attempt.ResolutionSerial,
+            FrameId = attempt.FrameId,
+            LogicalScopeOutcome = ResolutionLogicalOutcome.PrivateFailure,
+            Participants = [.. attempt.Participants],
+            CompletedLogicalNodes = [.. attempt.CompletedLogicalNodes],
+            NativeSurvivalEvidence = NativeSurvivalEvidence.Empty(),
+            ForceRequested = attempt.RequestedForceIntent,
+            Return = new ReturnEvidence(),
+            CompletedChangeCount = 0,
+            ResultingDepth = _frames.Count,
+            PrimaryError = error,
+            OrderedSecondaryErrors = secondaryErrors,
+            PermittedContinuation = "Private claim settled before any native effect; no admission restriction retained.",
+        };
+        LastResolutionReceipt = attempt.Receipt;
+    }
+
+    private ResolutionReceipt BuildAggregateReceipt(
+        ResolutionAttempt attempt,
+        ResolutionLogicalOutcome logicalOutcome,
+        List<ParticipantResolutionState> participants,
+        List<ulong> publishedViewSerials,
+        List<ulong> retainedOldViewSerials,
+        bool forceRequested,
+        ReturnEvidence returnEvidence,
+        int completedChanges,
+        string? primaryError,
+        List<string> secondaryErrors,
+        string? permittedContinuation,
+        bool isRollback = false)
+    {
+        bool anyEffects = participants.Any(p => p.Survival.HasNativeEffects);
+        bool anyUncertain = participants.Any(p => p.Survival.HasUncertainEffects);
+        bool allTransfers = participants.Count > 0 && participants.All(p => p.Outcome == ParticipantOutcomeKind.Completed && p.Survival.CompletedAllTransfers);
+        bool allFlushCompleted = forceRequested && participants.Count > 0 && participants.All(p => p.Survival.RequiredFlushCompleted);
+        bool anyFlushFailed = participants.Any(p => p.Survival.RequiredFlushFailed);
+        List<int> completedFlushes = [];
+        List<PageEffectOutcome> pageOutcomes = [];
+        int? lastFlushErr = null;
+        foreach (ParticipantResolutionState p in participants)
+        {
+            completedFlushes.AddRange(p.Survival.CompletedFlushes);
+            pageOutcomes.AddRange(p.Survival.PageOutcomes);
+            if (p.Survival.LastFlushError is { } err)
+            {
+                lastFlushErr = err;
+            }
+        }
+        var aggSurvival = new NativeSurvivalEvidence
+        {
+            HasNativeEffects = anyEffects,
+            HasUncertainEffects = anyUncertain,
+            CompletedAllTransfers = allTransfers,
+            RequiredFlushRequested = forceRequested,
+            RequiredFlushCompleted = allFlushCompleted,
+            RequiredFlushFailed = anyFlushFailed,
+            AdapterContract = forceRequested ? "FlushFileBuffers" : "BufferedIo",
+            CompletedFlushes = completedFlushes,
+            PageOutcomes = pageOutcomes,
+            LastFlushError = lastFlushErr,
+        };
+        return new ResolutionReceipt
+        {
+            WorkspaceIncarnation = WorkspaceIncarnation,
+            ResolutionSerial = attempt.ResolutionSerial,
+            FrameId = attempt.FrameId,
+            LogicalScopeOutcome = logicalOutcome,
+            Participants = [.. participants],
+            PublishedViewSerials = [.. publishedViewSerials],
+            RetainedOldViewSerials = [.. retainedOldViewSerials],
+            CompletedLogicalNodes = [.. attempt.CompletedLogicalNodes],
+            NativeSurvivalEvidence = aggSurvival,
+            ForceRequested = forceRequested,
+            ForceSucceeded = forceRequested ? allFlushCompleted && !anyFlushFailed : null,
+            Return = returnEvidence,
+            CompletedChangeCount = completedChanges,
+            ResultingDepth = _frames.Count,
+            PrimaryError = primaryError,
+            OrderedSecondaryErrors = [.. secondaryErrors],
+            PermittedContinuation = permittedContinuation,
+            IsRollback = isRollback,
+        };
+    }
+
+    private void CompletePublishedParticipant(PageCache cache)
+    {
+        ReleasePublished(cache);
+        for (int ci = _pending.Count - 1; ci >= 0; ci--)
+        {
+            AcceptedRowChange change = _pending[ci];
+            if (change.Physical is { } physical && ReferenceEquals(physical.File, cache))
+            {
+                ApplyPublishedPhysicalObligations(physical);
+                IndexRemoved(change);
+                _pending.RemoveAt(ci);
+            }
+        }
+        if (_pendingCloseCommit.Remove(cache))
+        {
+            _allocatedGlobalMap.Add(cache);
+        }
+        if (_pendingGroup2AllocatedPages.Remove(cache, out List<uint>? allocPages))
+        {
+            if (_releaseAtClose.TryGetValue(cache, out List<uint>? closePages))
+            {
+                for (int ai = 0; ai < allocPages.Count; ai++)
+                {
+                    closePages.Remove(allocPages[ai]);
+                }
+                if (closePages.Count == 0)
+                {
+                    _releaseAtClose.Remove(cache);
+                }
+            }
+            if (_rollbackExtentPending.Contains(cache) && !Jet4MdbHeader(cache))
+            {
+                SharedRollbackExtent.ActivateAfterGroup2(cache);
+            }
+        }
+        foreach ((PageCache Cache, ulong Page) key in _sideEffectRoles.Keys.Where(k => ReferenceEquals(k.Cache, cache)).ToArray())
+        {
+            _sideEffectRoles.Remove(key);
+        }
+        if (_participants.Remove(cache, out FileParticipant? participant))
+        {
+            participant.Dispose();
+        }
+    }
+
+    private void ApplyPublishedPhysicalObligations(PhysicalChange physical)
+    {
+        if (AllocatesGlobalMapPage(physical))
+        {
+            _allocatedGlobalMap.Add(physical.File);
+        }
+        if (physical.ConsumedReservedPages.Count > 0)
+        {
+            SharedSessionExtent.Consume(physical.File, physical.ConsumedReservedPages);
+            SharedRollbackExtent.Consume(physical.File, physical.ConsumedReservedPages);
+            if (_sessionReservedExtent.TryGetValue(physical.File, out List<uint>? reservedPool))
+            {
+                for (int ci2 = 0; ci2 < physical.ConsumedReservedPages.Count; ci2++)
+                {
+                    reservedPool.Remove(physical.ConsumedReservedPages[ci2]);
+                }
+                if (reservedPool.Count == 0)
+                {
+                    _sessionReservedExtent.Remove(physical.File);
+                }
+            }
+            if (_releaseAtClose.TryGetValue(physical.File, out List<uint>? pendingClose))
+            {
+                for (int ci2 = 0; ci2 < physical.ConsumedReservedPages.Count; ci2++)
+                {
+                    pendingClose.Remove(physical.ConsumedReservedPages[ci2]);
+                }
+                if (pendingClose.Count == 0)
                 {
                     _releaseAtClose.Remove(physical.File);
                 }
             }
-            if (physical.ReplacesPendingRetiredChain)
+        }
+        if (physical.HasReservedExtent || physical.ReservedExtentPages.Count > 0)
+        {
+            _reservedExtent.Add(physical.File);
+        }
+        if (physical.ReservedExtentPages.Count > 0)
+        {
+            _reusableExtentSession.Add(physical.File);
+            _sessionReservedExtent[physical.File] = [.. physical.ReservedExtentPages];
+            SharedSessionExtent.Set(physical.File, physical.ReservedExtentPages);
+        }
+        if (physical.ReleasedFromPendingClose.Count > 0 && _releaseAtClose.TryGetValue(physical.File, out List<uint>? existingClose))
+        {
+            for (int ri = 0; ri < physical.ReleasedFromPendingClose.Count; ri++)
             {
-                if (physical.NextPendingRetiredChainPages.Count == 0)
+                existingClose.Remove(physical.ReleasedFromPendingClose[ri]);
+            }
+            if (existingClose.Count == 0)
+            {
+                _releaseAtClose.Remove(physical.File);
+            }
+        }
+        if (physical.ReplacesPendingRetiredChain)
+        {
+            if (physical.NextPendingRetiredChainPages.Count == 0)
+            {
+                _pendingRetiredChainPages.Remove(physical.File);
+            }
+            else
+            {
+                _pendingRetiredChainPages[physical.File] = [.. physical.NextPendingRetiredChainPages];
+            }
+        }
+        IReadOnlyList<uint> releasedAtClose = physical.ReleasedAtClose;
+        if (releasedAtClose.Count > 0)
+        {
+            SharedSessionExtent.UnmarkConsumed(physical.File, releasedAtClose);
+            if (!_releaseAtClose.TryGetValue(physical.File, out List<uint>? pages))
+            {
+                _releaseAtClose[physical.File] = pages = [];
+            }
+            for (int ri = 0; ri < releasedAtClose.Count; ri++)
+            {
+                uint page = releasedAtClose[ri];
+                if (!pages.Contains(page))
                 {
-                    _pendingRetiredChainPages.Remove(physical.File);
-                }
-                else
-                {
-                    _pendingRetiredChainPages[physical.File] = [.. physical.NextPendingRetiredChainPages];
+                    pages.Add(page);
                 }
             }
-            IReadOnlyList<uint> releasedAtClose = physical.ReleasedAtClose;
-            if (releasedAtClose.Count > 0)
+        }
+    }
+
+    private void FinalizePendingObligations()
+    {
+        for (int ci = 0; ci < _pending.Count; ci++)
+        {
+            if (_pending[ci].Physical is { } physical)
             {
-                SharedSessionExtent.UnmarkConsumed(physical.File, releasedAtClose);
-                if (!_releaseAtClose.TryGetValue(physical.File, out List<uint>? pages))
-                {
-                    _releaseAtClose[physical.File] = pages = [];
-                }
-                for (int ri = 0; ri < releasedAtClose.Count; ri++)
-                {
-                    uint page = releasedAtClose[ri];
-                    if (!pages.Contains(page))
-                    {
-                        pages.Add(page);
-                    }
-                }
+                ApplyPublishedPhysicalObligations(physical);
             }
         }
         if (_pendingCloseCommit.Count > 0)
@@ -2879,11 +4157,297 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             }
             _pendingGroup2AllocatedPages.Clear();
         }
-        _pending.Clear();
-        _sideEffectRoles.Clear();
-        ClearAcceptedIndex();
-        ReleaseParticipants();
-        return (MutationOpen.None, null);
+    }
+
+    /// <summary>
+    /// Compile and run forward live rollback for all unresolved participant domains (or a specific <paramref name="targetCache"/>)
+    /// from settled <see cref="ProgramProgress"/> receipts (II-08 §§16–17; T-TXN-31, T-TXN-34). On clean completion,
+    /// lifts <see cref="PublicationStep.NeedsResolution"/> and releases locks/restrictions so subsequent transactions
+    /// proceed cleanly. On rollback failure/uncertainty, retains <see cref="PublicationStep.NeedsResolution"/> and returns
+    /// the rollback's own <see cref="ResolutionReceipt"/>.
+    /// </summary>
+    public ResolutionReceipt ResolveLiveRollback(
+        ProgramPolicy? policy = null,
+        CancellationClassifier? classify = null,
+        CancellationToken cancellation = default) =>
+        ResolveLiveRollbackCore(targetCache: null, overrideFile: null, policy, classify, cancellation);
+
+    public ResolutionReceipt ResolveLiveRollback(
+        PageCache targetCache,
+        IPositionedFile? overrideFile = null,
+        ProgramPolicy? policy = null,
+        CancellationClassifier? classify = null,
+        CancellationToken cancellation = default)
+    {
+        ArgumentNullException.ThrowIfNull(targetCache);
+        return ResolveLiveRollbackCore(targetCache, overrideFile, policy, classify, cancellation);
+    }
+
+    private ResolutionReceipt ResolveLiveRollbackCore(
+        PageCache? targetCache,
+        IPositionedFile? overrideFile,
+        ProgramPolicy? policy,
+        CancellationClassifier? classify,
+        CancellationToken cancellation)
+    {
+        ulong serial;
+        long gen;
+        List<PageCache> targets;
+        ResolutionAttempt rbAttempt;
+        lock (_resolutionLatch)
+        {
+            if (_activeResolutionAttempt is not null)
+            {
+                return new ResolutionReceipt
+                {
+                    WorkspaceIncarnation = WorkspaceIncarnation,
+                    ResolutionSerial = _nextResolutionSerial,
+                    FrameId = _retainedUnresolvedAttempt?.FrameId,
+                    LogicalScopeOutcome = ResolutionLogicalOutcome.RollbackFailed,
+                    Participants = [],
+                    CompletedLogicalNodes = [],
+                    NativeSurvivalEvidence = NativeSurvivalEvidence.Empty(),
+                    ForceRequested = policy?.FinalFlush ?? false,
+                    Return = new ReturnEvidence(),
+                    ResultingDepth = _frames.Count,
+                    PrimaryError = "Another resolution attempt is already active on this Workspace.",
+                    IsRollback = true,
+                };
+            }
+            serial = ++_nextResolutionSerial;
+            gen = Volatile.Read(ref _ownerGeneration);
+            rbAttempt = new ResolutionAttempt(
+                WorkspaceIncarnation,
+                _retainedUnresolvedAttempt?.FrameId,
+                serial,
+                gen,
+                policy?.Name ?? "LIVE-ROLLBACK",
+                "Local",
+                policy?.FinalFlush ?? false)
+            {
+                Claimed = true,
+            };
+            _activeResolutionAttempt = rbAttempt;
+            _activeCallerThreadId = Environment.CurrentManagedThreadId;
+            _resolutionIdle.Reset();
+            rbAttempt.CompletedLogicalNodes.Add(ResolutionNodeKind.Claimed);
+            targets = targetCache is not null
+                ? (_unresolved.Contains(targetCache) ? [targetCache] : [])
+                : [.. _unresolved
+                    .OrderBy(c => c.Identity?.VolumeSerial ?? string.Empty, StringComparer.Ordinal)
+                    .ThenBy(c => c.Identity?.FileId ?? string.Empty, StringComparer.Ordinal)
+                    .ThenBy(c => c.Identity?.IdentityKind ?? string.Empty, StringComparer.Ordinal)
+                    .ThenBy(c => c.FileIncarnation)
+                    .ThenBy(c => _participantOrder.GetValueOrDefault(c))];
+        }
+
+        try
+        {
+            if (targets.Count == 0)
+            {
+                rbAttempt.Settled = true;
+                var emptyReceipt = new ResolutionReceipt
+                {
+                    WorkspaceIncarnation = WorkspaceIncarnation,
+                    ResolutionSerial = serial,
+                    LogicalScopeOutcome = ResolutionLogicalOutcome.RolledBack,
+                    Participants = [],
+                    CompletedLogicalNodes = [.. rbAttempt.CompletedLogicalNodes],
+                    NativeSurvivalEvidence = NativeSurvivalEvidence.Empty(),
+                    Return = new ReturnEvidence { ReturnPrepared = true, AdapterHandoff = true },
+                    ResultingDepth = _frames.Count,
+                    IsRollback = true,
+                };
+                LastRollbackReceipt = emptyReceipt;
+                return emptyReceipt;
+            }
+
+            List<ParticipantResolutionState> states = [];
+            List<string> errors = [];
+            bool anyFailed = false;
+            bool anyUncertain = false;
+
+            foreach (PageCache cache in targets)
+            {
+                PublicationAttempt? unresolvedAttempt;
+                lock (_resolutionLatch)
+                {
+                    _unresolvedAttempts.TryGetValue(cache, out unresolvedAttempt);
+                }
+                if (unresolvedAttempt is null)
+                {
+                    anyFailed = true;
+                    string missingMsg = "Unresolved cache has no retained PublicationAttempt owner.";
+                    errors.Add(missingMsg);
+                    states.Add(new ParticipantResolutionState
+                    {
+                        Cache = cache,
+                        Identity = cache.Identity,
+                        FileIncarnation = cache.FileIncarnation,
+                        Outcome = ParticipantOutcomeKind.RollbackFailed,
+                        DomainRestricted = true,
+                        Failure = missingMsg,
+                    });
+                    continue;
+                }
+
+                IPositionedFile? file = overrideFile;
+                if (file is null)
+                {
+                    if (Publisher is null)
+                    {
+                        anyFailed = true;
+                        const string noPub = "Live rollback requires a Publisher or explicit IPositionedFile.";
+                        errors.Add(noPub);
+                        states.Add(new ParticipantResolutionState
+                        {
+                            Cache = cache,
+                            Identity = cache.Identity,
+                            FileIncarnation = cache.FileIncarnation,
+                            Outcome = ParticipantOutcomeKind.RollbackFailed,
+                            Attempt = unresolvedAttempt,
+                            DomainRestricted = true,
+                            Failure = noPub,
+                        });
+                        continue;
+                    }
+                    if (Publisher.Writable(cache, unresolvedAttempt.PageNumbers.ToArray(), out string? leaseFail) is not { } writable)
+                    {
+                        anyFailed = true;
+                        string msg = "Writable lease unavailable for live rollback: " + leaseFail;
+                        errors.Add(msg);
+                        states.Add(new ParticipantResolutionState
+                        {
+                            Cache = cache,
+                            Identity = cache.Identity,
+                            FileIncarnation = cache.FileIncarnation,
+                            Outcome = ParticipantOutcomeKind.RollbackFailed,
+                            Attempt = unresolvedAttempt,
+                            DomainRestricted = true,
+                            Failure = msg,
+                        });
+                        continue;
+                    }
+                    file = writable;
+                }
+
+                rbAttempt.CompletedLogicalNodes.Add(ResolutionNodeKind.RollbackCompiled);
+                NativeProgram? priorRbProg = unresolvedAttempt.LatestRollbackProgram;
+                NativeOutcome? priorRbOutcome = unresolvedAttempt.LatestRollbackOutcome;
+                PublicationOutcome rbOutcome = cache.ResolveLiveRollback(unresolvedAttempt, file, policy, classify, cancellation);
+                if (unresolvedAttempt.LatestRollbackOutcome is not null
+                    && (!ReferenceEquals(unresolvedAttempt.LatestRollbackOutcome, priorRbOutcome)
+                        || !ReferenceEquals(unresolvedAttempt.LatestRollbackProgram, priorRbProg)))
+                {
+                    rbAttempt.CompletedLogicalNodes.Add(ResolutionNodeKind.RollbackExecuted);
+                }
+
+                NativeSurvivalEvidence survival = unresolvedAttempt.LatestRollbackProgram is { } rbProg
+                    ? NativeSurvivalEvidence.FromProgram(rbProg, policy?.FinalFlush ?? false)
+                    : NativeSurvivalEvidence.Empty();
+
+                if (rbOutcome.Succeeded)
+                {
+                    lock (_resolutionLatch)
+                    {
+                        _unresolved.Remove(cache);
+                        _unresolvedAttempts.Remove(cache);
+                    }
+                    ReleasePublished(cache);
+                    cache.Locks.ReleaseAll(Locker, LockLifetime.Transaction);
+                    for (int ci = _pending.Count - 1; ci >= 0; ci--)
+                    {
+                        if (ReferenceEquals(_pending[ci].Physical?.File, cache))
+                        {
+                            IndexRemoved(_pending[ci]);
+                            _pending.RemoveAt(ci);
+                        }
+                    }
+                    foreach ((PageCache Cache, ulong Page) key in _sideEffectRoles.Keys.Where(k => ReferenceEquals(k.Cache, cache)).ToArray())
+                    {
+                        _sideEffectRoles.Remove(key);
+                    }
+                    unresolvedAttempt.Overlay.Dispose();
+                    states.Add(new ParticipantResolutionState
+                    {
+                        Cache = cache,
+                        Identity = cache.Identity ?? file.Identity,
+                        FileIncarnation = file.Incarnation,
+                        Outcome = ParticipantOutcomeKind.RolledBack,
+                        Attempt = unresolvedAttempt,
+                        Program = unresolvedAttempt.LatestRollbackProgram,
+                        Survival = survival,
+                        DomainRestricted = false,
+                    });
+                }
+                else
+                {
+                    anyFailed = true;
+                    if (survival.HasUncertainEffects || unresolvedAttempt.LatestRollbackOutcome?.Kind == NativeOutcomeKind.Uncertain)
+                    {
+                        anyUncertain = true;
+                    }
+                    errors.Add(rbOutcome.Failure ?? "Live rollback failed.");
+                    states.Add(new ParticipantResolutionState
+                    {
+                        Cache = cache,
+                        Identity = cache.Identity ?? file.Identity,
+                        FileIncarnation = file.Incarnation,
+                        Outcome = ParticipantOutcomeKind.RollbackFailed,
+                        Attempt = unresolvedAttempt,
+                        Program = unresolvedAttempt.LatestRollbackProgram,
+                        Survival = survival,
+                        DomainRestricted = true,
+                        Failure = rbOutcome.Failure,
+                    });
+                }
+            }
+
+            if (_unresolvedAttempts.Count == 0)
+            {
+                _retainedUnresolvedAttempt = null;
+            }
+
+            rbAttempt.Participants.AddRange(states);
+            rbAttempt.Settled = !anyFailed;
+            rbAttempt.Transferred = anyFailed;
+            ReturnEvidence ret = ExecuteReturnFrontier(rbAttempt, errors, out string? retErr);
+            if (retErr is not null)
+            {
+                errors.Add(retErr);
+            }
+
+            ResolutionLogicalOutcome outcomeKind = !anyFailed
+                ? ResolutionLogicalOutcome.RolledBack
+                : anyUncertain
+                    ? ResolutionLogicalOutcome.Uncertain
+                    : ResolutionLogicalOutcome.RollbackFailed;
+
+            string? primary = errors.Count > 0 ? errors[0] : null;
+            IReadOnlyList<string> secondary = errors.Count > 1 ? errors[1..] : [];
+
+            ResolutionReceipt receipt = BuildAggregateReceipt(
+                rbAttempt,
+                outcomeKind,
+                states,
+                publishedViewSerials: [],
+                retainedOldViewSerials: [],
+                policy?.FinalFlush ?? false,
+                ret,
+                completedChanges: 0,
+                primary,
+                [.. secondary],
+                anyFailed ? "NeedsResolution retained with rollback receipt; retry ResolveLiveRollback or inspect." : null,
+                isRollback: true);
+
+            rbAttempt.Receipt = receipt;
+            LastRollbackReceipt = receipt;
+            return receipt;
+        }
+        finally
+        {
+            ReleaseActiveResolutionSlot(rbAttempt);
+        }
     }
 
     /// <summary>
@@ -4151,7 +5715,140 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     }
 
     /// <summary>Workspace.Close: every level is rolled back (TXN-CLOSE: Close with 1, 2 or 3 levels returns without error).</summary>
-    public void Close()
+    public void Close() => CloseCore(rollbackPolicy: null, driveRollbackIfIdleUnresolved: false);
+
+    /// <summary>
+    /// Close the Workspace and, if any participant requires resolution, drive a single owned live rollback under
+    /// reserved cleanup I/O without starting a rival rollback (T-LOCK-56).
+    /// </summary>
+    public ResolutionReceipt? CloseWithResolution(ProgramPolicy? rollbackPolicy = null)
+    {
+        CloseCore(rollbackPolicy, driveRollbackIfIdleUnresolved: true);
+        return LastRollbackReceipt;
+    }
+
+    private void CloseCore(ProgramPolicy? rollbackPolicy, bool driveRollbackIfIdleUnresolved)
+    {
+        ResolutionAttempt? active;
+        bool sameThread;
+        bool isCloseOwner = false;
+        bool waitForExistingCloseOwner = false;
+        List<PageCache> cachesToRestrict = [];
+
+        lock (_resolutionLatch)
+        {
+            active = _activeResolutionAttempt;
+            sameThread = active is not null && _activeCallerThreadId == Environment.CurrentManagedThreadId;
+            if (active is not null)
+            {
+                active.CloseHandedOff = true;
+                active.CancellationRequested = true;
+                _ordinaryAdmissionClosed = true;
+                if (rollbackPolicy is not null)
+                {
+                    _deferredCloseRollbackPolicy = rollbackPolicy;
+                }
+                Interlocked.Increment(ref _ownerGeneration);
+                cachesToRestrict.AddRange(_activeCachesSnapshot);
+                cachesToRestrict.AddRange(_unresolved);
+
+                if (sameThread)
+                {
+                    _reentrantCloseDeferred = true;
+                    if (!_closeAttemptClaimed)
+                    {
+                        _closeAttemptClaimed = true;
+                        _closeDone.Reset();
+                    }
+                }
+                else if (!_closeAttemptClaimed)
+                {
+                    _closeAttemptClaimed = true;
+                    isCloseOwner = true;
+                    _closeDone.Reset();
+                }
+                else
+                {
+                    waitForExistingCloseOwner = true;
+                }
+            }
+            else if (_closeAttemptClaimed)
+            {
+                _ordinaryAdmissionClosed = true;
+                cachesToRestrict.AddRange(_unresolved);
+                waitForExistingCloseOwner = true;
+            }
+            else if (_unresolved.Count > 0 || _unresolvedAttempts.Count > 0)
+            {
+                _ordinaryAdmissionClosed = true;
+                cachesToRestrict.AddRange(_unresolved);
+                if (driveRollbackIfIdleUnresolved && _unresolvedAttempts.Count > 0)
+                {
+                    _closeAttemptClaimed = true;
+                    isCloseOwner = true;
+                    _deferredCloseRollbackPolicy = rollbackPolicy;
+                    _closeDone.Reset();
+                }
+            }
+        }
+
+        foreach (PageCache c in cachesToRestrict)
+        {
+            c.CloseOrdinaryAdmission();
+        }
+
+        if (active is not null && sameThread)
+        {
+            // Reentrant Close inside active ResolveOutermost (T-LOCK-56, T-LOCK-58): never self-wait.
+            return;
+        }
+
+        if (waitForExistingCloseOwner)
+        {
+            if (active is not null)
+            {
+                _resolutionIdle.Wait();
+            }
+            _closeDone.Wait();
+            return;
+        }
+
+        if (active is not null)
+        {
+            _resolutionIdle.Wait();
+        }
+
+        if (isCloseOwner)
+        {
+            try
+            {
+                if (_unresolvedAttempts.Count > 0)
+                {
+                    ProgramPolicy? effectivePolicy;
+                    lock (_resolutionLatch)
+                    {
+                        effectivePolicy = _deferredCloseRollbackPolicy ?? rollbackPolicy;
+                    }
+                    ResolveLiveRollback(policy: effectivePolicy, cancellation: CancellationToken.None);
+                }
+                CloseLocalState();
+            }
+            finally
+            {
+                lock (_resolutionLatch)
+                {
+                    _closeAttemptClaimed = false;
+                    _deferredCloseRollbackPolicy = null;
+                }
+                _closeDone.Set();
+            }
+            return;
+        }
+
+        CloseLocalState();
+    }
+
+    private void CloseLocalState()
     {
         List<ExplicitFrame>? rolledBack = _frames.Count > 0 ? new List<ExplicitFrame>(_frames.Count) : null;
         while (_frames.Count > 0)
@@ -4545,6 +6242,10 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     /// </summary>
     internal AcceptOutcome AcceptBatch(Func<Func<AcceptedRowChange, AcceptOutcome>, AcceptOutcome> run)
     {
+        if (IsOrdinaryAdmissionClosed)
+        {
+            return new AcceptOutcome(false, null, MutationOpen.Publication, "ordinary admission is closed");
+        }
         OperationFrame? op = BeginOperation(out MutationError? refused, openScopes: false);
         if (op is null)
         {
@@ -4831,6 +6532,10 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         ulong baseExtentPages = 0,
         CommitMode commitMode = CommitMode.Immediate)
     {
+        if (IsOrdinaryAdmissionClosed)
+        {
+            return new AcceptOutcome(false, null, MutationOpen.Publication, "ordinary admission is closed");
+        }
         if (_unresolved.Contains(file))
         {
             return new AcceptOutcome(false, null, MutationOpen.Publication, "the file's last publication of this Workspace needs resolution (W-05/resolution-live-rollback)");
@@ -5275,6 +6980,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             }
             p = new FileParticipant(cache, overlay);
             _participants.Add(cache, p);
+            _participantOrder.TryAdd(cache, ++_nextParticipantOrder);
             if (!operation.ScopesOpen)
             {
                 operation.CreatedWithoutScope = p;

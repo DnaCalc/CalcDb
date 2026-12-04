@@ -9,6 +9,8 @@ namespace CalcDb.Storage;
 /// </summary>
 public sealed class FilePageSource(IPositionedFile file, uint pageSize, ulong maximumPageNumber, ulong maximumFileExtent) : IPageSource
 {
+    public FileIdentity Identity => file.Identity;
+
     public PageLoad Load(ImageId image, Memory<byte> frame, CancellationToken unwanted)
     {
         if (image.Page.FileIncarnation != file.Incarnation)

@@ -79,6 +79,9 @@ public sealed record PublicationOptions
     public CancellationClassifier? Classify { get; init; }
 
     public CancellationToken Cancellation { get; init; }
+
+    /// <summary>Preserve existing pages' before-images before overwrite even without a registered ReadView so live rollback can compile (II-08 §16).</summary>
+    public bool RetainBeforeImages { get; init; }
 }
 
 public enum PublicationStep
@@ -102,6 +105,9 @@ public enum PublicationStep
     /// the gate and restricted admission as resolution owner, with its program, receipts and exact page outcomes.
     /// </summary>
     NeedsResolution,
+
+    /// <summary>A compiled live rollback completed cleanly after <see cref="NeedsResolution"/> and lifted the restriction (T-TXN-31).</summary>
+    RolledBack,
 }
 
 /// <summary>A publication step's outcome; <see cref="Conflict"/> names a revalidation refusal of the rebase (settled before any effect).</summary>
@@ -147,7 +153,21 @@ public sealed class PublicationAttempt : IDisposable
 
     internal bool SpillBacked { get; set; }
 
+    internal bool RetainBeforeImages { get; set; }
+
+    internal bool ContinuationTaken { get; set; }
+
+    internal bool RollbackInFlight { get; set; }
+
+    public bool CloseHandedOff { get; set; }
+
     internal ManualResetEventSlim AdmissionReleased { get; } = new(false);
+
+    /// <summary>
+    /// Pre-reserved queue of obsolete owners drained on successful publication after ViewAdmissionHold, gate, and
+    /// latches are released (II-08 §19, T-TXN-36, T-LOCK-65).
+    /// </summary>
+    public DeferredReleaseQueue DeferredReleases { get; } = new();
 
     /// <summary>The native program the write step compiled and ran, with its receipts (null before the write step).</summary>
     public NativeProgram? Program { get; internal set; }
@@ -157,6 +177,15 @@ public sealed class PublicationAttempt : IDisposable
 
     /// <summary>The exact native outcome of each page after a stopped program (II-03 §6.2); empty until then.</summary>
     public IReadOnlyList<PageEffectOutcome> PageOutcomes { get; internal set; } = [];
+
+    /// <summary>The latest compiled live rollback program run for this attempt, if any (T-TXN-31).</summary>
+    public NativeProgram? LatestRollbackProgram { get; internal set; }
+
+    public NativeOutcome? LatestRollbackOutcome { get; internal set; }
+
+    public IReadOnlyList<PageEffectOutcome> RollbackPageOutcomes { get; internal set; } = [];
+
+    internal List<NativeProgram> RollbackHistory { get; } = [];
 
     public PublicationOutcome ClaimAdmission() => _cache.ClaimAdmission(this);
 
@@ -177,10 +206,41 @@ public sealed class PublicationAttempt : IDisposable
 
     public PublicationOutcome Publish() => _cache.PublishBindings(this);
 
+    public PublicationOutcome Publish(ICollection<Exception>? secondaryErrors) => _cache.PublishBindings(this, secondaryErrors);
+
+    /// <summary>Run preparation steps up to <see cref="PublicationStep.Detached"/> without submitting any native write.</summary>
+    public PublicationOutcome PrepareToDetached(bool retainBeforeImages = false, CancellationToken cancellation = default)
+    {
+        if (retainBeforeImages)
+        {
+            RetainBeforeImages = true;
+        }
+        PublicationOutcome outcome = PublicationOutcome.Ok;
+        while (outcome.Succeeded && Step < PublicationStep.Detached)
+        {
+            outcome = Step switch
+            {
+                PublicationStep.InputsRetained => ClaimAdmission(),
+                PublicationStep.AdmissionHeld => SelectAndReserve(),
+                PublicationStep.Selected => Prepare(),
+                PublicationStep.Prepared => Freeze(),
+                PublicationStep.Frozen => Drain(cancellation),
+                PublicationStep.Drained => Preserve(),
+                _ => Detach(),
+            };
+        }
+        return outcome;
+    }
+
     /// <summary>Run every remaining step.</summary>
     public PublicationOutcome Run(IPositionedFile file, PublicationOptions? options = null, CancellationToken cancellation = default)
     {
         ArgumentNullException.ThrowIfNull(file);
+        options ??= PublicationOptions.Default;
+        if (options.RetainBeforeImages)
+        {
+            RetainBeforeImages = true;
+        }
         PublicationOutcome outcome = PublicationOutcome.Ok;
         while (outcome.Succeeded && Step < PublicationStep.Published)
         {
@@ -263,7 +323,7 @@ public sealed partial class PageCache
             ManualResetEventSlim released;
             lock (_latch)
             {
-                if (_closed)
+                if (_closed || _ordinaryClosed)
                 {
                     return new ViewResult(null, ViewFailureKind.SessionClosed);
                 }
@@ -428,7 +488,9 @@ public sealed partial class PageCache
     /// lockers keep their overlays) and retain the latest committed input of each page before any admission hold
     /// (II-09 §12).
     /// </summary>
-    public PublicationStart BeginPublication(PrivateOverlay overlay)
+    public PublicationStart BeginPublication(PrivateOverlay overlay) => BeginPublication(overlay, retainBeforeImages: false);
+
+    public PublicationStart BeginPublication(PrivateOverlay overlay, bool retainBeforeImages)
     {
         ArgumentNullException.ThrowIfNull(overlay);
         PublicationAttempt attempt;
@@ -439,6 +501,10 @@ public sealed partial class PageCache
                 throw new ArgumentException("The overlay belongs to another cache.", nameof(overlay));
             }
             ThrowIfUnusable(overlay);
+            if (_ordinaryClosed)
+            {
+                return new PublicationStart(null, "Ordinary admission is closed.");
+            }
             if (overlay.Depth != 0)
             {
                 throw new InvalidOperationException("Nested scopes commit or roll back before the transaction publishes.");
@@ -456,7 +522,11 @@ public sealed partial class PageCache
             {
                 pages.Add(new AttemptPage(pageNumber, !page.Deltas.Exists(d => d.Delta.ReplacesPage)) { Old = CurrentImageUnderLatch(pageNumber) });
             }
-            attempt = new PublicationAttempt(this, overlay, pages) { Step = PublicationStep.InputsRetained };
+            attempt = new PublicationAttempt(this, overlay, pages)
+            {
+                Step = PublicationStep.InputsRetained,
+                RetainBeforeImages = retainBeforeImages,
+            };
             _gate = attempt;
             overlay.Publishing = true;
         }
@@ -532,7 +602,8 @@ public sealed partial class PageCache
                 entry.Publication = attempt;
                 // The registered obligations: any view at or after the old image's serial selects it, whether or not it
                 // ever requested the page (T-PAGER-18, T-LOCK-66).
-                page.ViewsNeedOld = AnyView(entry.CurrentFrom, ulong.MaxValue);
+                page.ViewsNeedOld = AnyView(entry.CurrentFrom, ulong.MaxValue)
+                    || (attempt.RetainBeforeImages && !page.NeedsBase && page.PageNumber < KnownExtentPages);
                 if (page.ViewsNeedOld)
                 {
                     TryOwnResident(page);
@@ -668,6 +739,13 @@ public sealed partial class PageCache
             if (page.Input is { } inputPin)
             {
                 inputPin.Bytes.CopyTo(final);
+                if (attempt.RetainBeforeImages && !page.OwnsOld)
+                {
+                    lock (_latch)
+                    {
+                        TryOwnResident(page);
+                    }
+                }
                 inputPin.Dispose();
                 page.Input = null;
             }
@@ -1118,6 +1196,10 @@ public sealed partial class PageCache
                 if (disposition != PageDisposition.Unchanged)
                 {
                     entry.State = disposition == PageDisposition.HoldsRevision ? PhysicalState.Unpublished : PhysicalState.Uncertain;
+                    if (!page.OwnsOld)
+                    {
+                        TryOwnResident(page);
+                    }
                     continue;
                 }
                 entry.NativeSource = page.Old;
@@ -1168,7 +1250,7 @@ public sealed partial class PageCache
     /// The PublicationPermit (II-03 §4.2): change every affected current binding together under one latch section,
     /// keep the history registered views select, release the overlay, then the hold and the gate.
     /// </summary>
-    internal PublicationOutcome PublishBindings(PublicationAttempt attempt)
+    internal PublicationOutcome PublishBindings(PublicationAttempt attempt, ICollection<Exception>? secondaryErrors = null)
     {
         lock (_latch)
         {
@@ -1269,7 +1351,10 @@ public sealed partial class PageCache
             _hold = null;
             _gate = null;
         }
+        // II-08 §19 / II-09 §29 (T-TXN-36, T-LOCK-65): publish bindings, release ViewAdmissionHold, gate and latches
+        // BEFORE draining deferred interface/VARIANT releases so reentrant destructors see the new view.
         attempt.AdmissionReleased.Set();
+        attempt.DeferredReleases.Drain(secondaryErrors);
         return PublicationOutcome.Ok;
     }
 
@@ -1277,7 +1362,7 @@ public sealed partial class PageCache
     {
         lock (_latch)
         {
-            if (attempt.Step is PublicationStep.Published or PublicationStep.Abandoned or PublicationStep.NeedsResolution)
+            if (attempt.Step is PublicationStep.Published or PublicationStep.Abandoned or PublicationStep.NeedsResolution or PublicationStep.RolledBack)
             {
                 return;
             }
@@ -1287,6 +1372,391 @@ public sealed partial class PageCache
             }
         }
         Abandon(attempt, "The attempt was abandoned before any native effect.");
+    }
+
+    /// <summary>
+    /// Settle a detached multi-file participant before any native effect ran on its file (e.g. an earlier participant
+    /// stopped before reaching it, T-TXN-09, T-LOCK-33): restores native sources and abandons cleanly without restriction.
+    /// </summary>
+    public PublicationOutcome AbandonDetachedBeforeEffects(PublicationAttempt attempt, string reason)
+    {
+        ArgumentNullException.ThrowIfNull(attempt);
+        lock (_latch)
+        {
+            if (attempt.Step == PublicationStep.Abandoned)
+            {
+                return new PublicationOutcome(false, attempt.Failure);
+            }
+            if (attempt.Step != PublicationStep.Detached)
+            {
+                throw new InvalidOperationException($"Cannot abandon detached participant at step {attempt.Step}.");
+            }
+        }
+        return SettleStopped(attempt, null, reason);
+    }
+
+    /// <summary>
+    /// Compile a new forward native rollback program from the settled <see cref="ProgramProgress"/> receipts of
+    /// <paramref name="attempt"/> and the protected base (II-08 §16, T-TXN-31). Restores only pages and spans whose
+    /// effects actually started or completed, preserving MAP-AFTER/MAP-BEFORE safety and tail truncation order.
+    /// </summary>
+    public ProgramCompilation CompileLiveRollbackProgram(PublicationAttempt attempt, ProgramPolicy? policy = null, ulong? currentExtent = null)
+    {
+        ArgumentNullException.ThrowIfNull(attempt);
+        if (attempt.Step != PublicationStep.NeedsResolution)
+        {
+            return new ProgramCompilation(null, $"Attempt is at {attempt.Step}, not {PublicationStep.NeedsResolution}.");
+        }
+        if (attempt.Program is not { } originalProgram)
+        {
+            return new ProgramCompilation(null, "The unresolved attempt has no compiled native program.");
+        }
+
+        // Compute remaining pending spans per page and whether extent truncation is needed from the original
+        // program's receipts minus any pages/truncation already completed by prior partial rollback attempts.
+        Dictionary<ulong, List<PageSpan>> pendingSpans = [];
+        HashSet<ulong> appendedPages = [];
+        bool needsTruncate = false;
+
+        for (int i = 0; i < originalProgram.Effects.Count; i++)
+        {
+            NativeEffect effect = originalProgram.Effects[i];
+            EffectReceipt receipt = originalProgram.Progress[i];
+            bool startedOrDone = receipt.State is EffectState.Completed or EffectState.Uncertain or EffectState.Started
+                || receipt.ProvenBytes > 0
+                || receipt.PossibleEffect is not null;
+            if (!startedOrDone)
+            {
+                continue;
+            }
+            if (effect.Kind == EffectKind.ResizeExtent)
+            {
+                needsTruncate = true;
+                continue;
+            }
+            if (effect.Kind != EffectKind.Transfer || effect.PageNumber is not { } pageNumber)
+            {
+                continue;
+            }
+            if (effect.Origin == PageOrigin.Append)
+            {
+                appendedPages.Add(pageNumber);
+                needsTruncate = true;
+                continue;
+            }
+            int spanStart = effect.ImageOffset;
+            ulong pageBase = pageNumber * (ulong)PageSize;
+            int spanEnd;
+            if (receipt.State == EffectState.Completed)
+            {
+                spanEnd = spanStart + (int)effect.FileRange.Length;
+            }
+            else
+            {
+                int provenEnd = spanStart + (int)receipt.ProvenBytes;
+                int possibleEnd = receipt.PossibleEffect is { } poss
+                    ? (int)(Math.Min(poss.End, pageBase + (ulong)PageSize) - pageBase)
+                    : provenEnd;
+                spanEnd = Math.Max(provenEnd, possibleEnd);
+            }
+            spanEnd = Math.Clamp(spanEnd, 0, PageSize);
+            if (spanEnd > spanStart)
+            {
+                if (!pendingSpans.TryGetValue(pageNumber, out List<PageSpan>? list))
+                {
+                    pendingSpans[pageNumber] = list = [];
+                }
+                list.Add(new PageSpan(spanStart, spanEnd));
+            }
+        }
+
+        foreach (NativeProgram prevRb in attempt.RollbackHistory)
+        {
+            foreach (PageEffectOutcome prevOutcome in prevRb.PageOutcomes())
+            {
+                if (prevOutcome.Disposition == PageDisposition.HoldsRevision)
+                {
+                    pendingSpans.Remove(prevOutcome.PageNumber);
+                }
+            }
+            bool hadTruncate = false;
+            bool allTruncateCompleted = true;
+            for (int i = 0; i < prevRb.Effects.Count; i++)
+            {
+                if (prevRb.Effects[i].Kind == EffectKind.ResizeExtent)
+                {
+                    hadTruncate = true;
+                    if (prevRb.Progress[i].State != EffectState.Completed)
+                    {
+                        allTruncateCompleted = false;
+                    }
+                }
+            }
+            if (hadTruncate && allTruncateCompleted)
+            {
+                needsTruncate = false;
+            }
+        }
+
+        Dictionary<ulong, AttemptPage> byPage = attempt.Pages.ToDictionary(p => p.PageNumber);
+        List<PreparedRevision> revisions = [];
+        int nextId = 0;
+        foreach ((ulong pageNumber, List<PageSpan> rawSpans) in pendingSpans.OrderBy(k => k.Key))
+        {
+            if (!byPage.TryGetValue(pageNumber, out AttemptPage? attemptPage))
+            {
+                return new ProgramCompilation(null, $"Live rollback cannot compile: page {pageNumber} is missing from attempt pages.");
+            }
+            PinResult pin = PinForResolution(attemptPage.Old);
+            if (!pin.Succeeded || pin.Pin is null)
+            {
+                return new ProgramCompilation(null, $"Live rollback cannot compile: before-image {attemptPage.Old} for page {pageNumber} is not retained ({pin.Failure} {pin.Detail}).");
+            }
+            byte[] oldBytes = new byte[PageSize];
+            using (pin.Pin)
+            {
+                pin.Pin.Bytes.CopyTo(oldBytes);
+            }
+            List<PageSpan> merged = MergeSpans(rawSpans);
+            PageRole role = originalProgram.Selected.LastOrDefault(r => r.PageNumber == pageNumber)?.Role ?? PageRole.Unclassified;
+            bool wholePage = merged.Count == 1 && merged[0].Start == 0 && merged[0].End == PageSize;
+            revisions.Add(new PreparedRevision(nextId++, pageNumber, oldBytes)
+            {
+                Role = role,
+                Purpose = WritePurpose.RowPayload,
+                Spans = wholePage ? null : merged,
+                TransferSeparately = !wholePage,
+            });
+        }
+
+        ulong extentForCompile = currentExtent ?? originalProgram.ExtentAfter;
+        ulong? targetExtent = needsTruncate && originalProgram.ExtentBefore < extentForCompile
+            ? originalProgram.ExtentBefore
+            : null;
+        ProgramPolicy rbPolicy = policy ?? (originalProgram.Policy with
+        {
+            Name = originalProgram.Policy.Name + "/LIVE-ROLLBACK",
+            Shape = ProgramShape.OneFinalImage,
+        });
+        var unit = new PreparedUnit(PageSize, revisions) { TargetExtent = targetExtent };
+        return NativeProgram.Compile(unit, rbPolicy, FileIncarnation, extentForCompile);
+    }
+
+    /// <summary>
+    /// Execute a compiled live rollback for <paramref name="attempt"/> against <paramref name="file"/> (II-08 §§16–17,
+    /// T-TXN-31, T-TXN-34). Clean completion lifts <see cref="PublicationStep.NeedsResolution"/> and clears restricted
+    /// admission; rollback failure or uncertainty retains <see cref="PublicationStep.NeedsResolution"/> and the rollback's
+    /// own program receipts.
+    /// </summary>
+    public PublicationOutcome ResolveLiveRollback(
+        PublicationAttempt attempt,
+        IPositionedFile file,
+        ProgramPolicy? policy = null,
+        CancellationClassifier? classify = null,
+        CancellationToken cancellation = default)
+    {
+        ArgumentNullException.ThrowIfNull(attempt);
+        ArgumentNullException.ThrowIfNull(file);
+        lock (_latch)
+        {
+            if (_closed)
+            {
+                return new PublicationOutcome(false, "The session is closed.");
+            }
+            if (!ReferenceEquals(_gate, attempt))
+            {
+                return new PublicationOutcome(false, "The supplied attempt does not own the per-file resolution gate.");
+            }
+            if (attempt.Step != PublicationStep.NeedsResolution)
+            {
+                return new PublicationOutcome(false, $"Attempt is at {attempt.Step}, not {PublicationStep.NeedsResolution}.");
+            }
+            if (attempt.Outcome is { Kind: NativeOutcomeKind.HandedOff, Continuation: { } cont } && !attempt.ContinuationTaken)
+            {
+                if (!cont.TryTake())
+                {
+                    return new PublicationOutcome(false, "The handed-off continuation was already taken.");
+                }
+                attempt.ContinuationTaken = true;
+            }
+            if (attempt.RollbackInFlight)
+            {
+                return new PublicationOutcome(false, "A live rollback is already running for this attempt.");
+            }
+            attempt.RollbackInFlight = true;
+        }
+
+        try
+        {
+            if (file.Incarnation != FileIncarnation)
+            {
+                return new PublicationOutcome(false, $"The cache is for file incarnation {FileIncarnation}, not {file.Incarnation}.");
+            }
+            ulong extent;
+            try
+            {
+                extent = file.GetExtent();
+            }
+            catch (IOException exception)
+            {
+                return new PublicationOutcome(false, "The file extent could not be read for live rollback: " + exception.Message);
+            }
+
+            ProgramCompilation compiled = CompileLiveRollbackProgram(attempt, policy, extent);
+            if (!compiled.Succeeded || compiled.Program is not { } rollbackProgram)
+            {
+                return new PublicationOutcome(false, compiled.Failure ?? "Live rollback compilation failed.");
+            }
+
+            if (rollbackProgram.Effects.Count == 0)
+            {
+                CompleteLiveRollback(attempt);
+                return PublicationOutcome.Ok;
+            }
+
+            NativeOutcome rbOutcome;
+            try
+            {
+                rbOutcome = NativeProgramExecutor.Run(rollbackProgram, file, classify, cancellation);
+            }
+            catch (Exception ex)
+            {
+                attempt.LatestRollbackProgram = rollbackProgram;
+                attempt.RollbackHistory.Add(rollbackProgram);
+                attempt.LatestRollbackOutcome = new NativeOutcome(NativeOutcomeKind.Uncertain, rollbackProgram.Progress.StoppedAt, ex.Message);
+                attempt.RollbackPageOutcomes = rollbackProgram.PageOutcomes();
+                RecordPartialRollbackFailure(attempt, rollbackProgram, "Live rollback stopped on an exception: " + ex.Message);
+                return new PublicationOutcome(false, "Live rollback stopped on an exception: " + ex.Message);
+            }
+
+            attempt.LatestRollbackProgram = rollbackProgram;
+            attempt.RollbackHistory.Add(rollbackProgram);
+            attempt.LatestRollbackOutcome = rbOutcome;
+            attempt.RollbackPageOutcomes = rollbackProgram.PageOutcomes();
+
+            if (!rbOutcome.Completed)
+            {
+                string failMsg = $"Live rollback stopped at step {rbOutcome.Step} ({rbOutcome.Kind}): {rbOutcome.Cause}";
+                RecordPartialRollbackFailure(attempt, rollbackProgram, failMsg);
+                return new PublicationOutcome(false, failMsg);
+            }
+
+            CompleteLiveRollback(attempt);
+            return PublicationOutcome.Ok;
+        }
+        finally
+        {
+            lock (_latch)
+            {
+                attempt.RollbackInFlight = false;
+            }
+        }
+    }
+
+    private void CompleteLiveRollback(PublicationAttempt attempt)
+    {
+        lock (_latch)
+        {
+            foreach (AttemptPage page in attempt.Pages)
+            {
+                PageEntry entry = GetOrCreateEntry(page.PageNumber);
+                entry.Current = page.Old;
+                entry.NativeSource = page.Old;
+                entry.State = PhysicalState.Readable;
+                entry.Publication = null;
+                if (_directory.TryGetValue(page.Old, out ImageRecord? oldRecord)
+                    && oldRecord.Source == ImageSource.ResidentOnly
+                    && oldRecord.Ready is not null)
+                {
+                    oldRecord.Source = ImageSource.Native;
+                }
+                if (page.OwnsOld)
+                {
+                    ReleaseOwner(page.Old);
+                    page.OwnsOld = false;
+                }
+                if (page.ReadSlot is { } read)
+                {
+                    Unreserve(read);
+                    page.ReadSlot = null;
+                }
+                if (page.FinalSlot is { } final)
+                {
+                    Unreserve(final);
+                    page.FinalSlot = null;
+                }
+                if (page.FinalImage is { } finalId)
+                {
+                    ReleaseOwner(finalId);
+                    page.FinalImage = null;
+                }
+                TrimEntry(entry);
+            }
+            DiscardOverlayUnderLatch(attempt.Overlay);
+            attempt.Overlay.Publishing = false;
+            attempt.Failure = null;
+            attempt.Step = PublicationStep.RolledBack;
+            _restriction = null;
+            if (ReferenceEquals(_hold, attempt))
+            {
+                _hold = null;
+            }
+            _gate = null;
+        }
+        attempt.DeferredReleases.Clear();
+        attempt.AdmissionReleased.Set();
+    }
+
+    private void RecordPartialRollbackFailure(PublicationAttempt attempt, NativeProgram rollbackProgram, string failure)
+    {
+        Dictionary<ulong, PageEffectOutcome> byPage = rollbackProgram.PageOutcomes().ToDictionary(o => o.PageNumber);
+        lock (_latch)
+        {
+            foreach (AttemptPage page in attempt.Pages)
+            {
+                if (!byPage.TryGetValue(page.PageNumber, out PageEffectOutcome? o))
+                {
+                    continue;
+                }
+                PageEntry entry = GetOrCreateEntry(page.PageNumber);
+                if (o.Disposition == PageDisposition.HoldsRevision)
+                {
+                    entry.Current = page.Old;
+                    entry.NativeSource = page.Old;
+                    entry.State = PhysicalState.Readable;
+                    if (_directory.TryGetValue(page.Old, out ImageRecord? oldRecord)
+                        && oldRecord.Source == ImageSource.ResidentOnly
+                        && oldRecord.Ready is not null)
+                    {
+                        oldRecord.Source = ImageSource.Native;
+                    }
+                }
+                else if (o.Disposition != PageDisposition.Unchanged)
+                {
+                    entry.State = PhysicalState.Uncertain;
+                }
+            }
+            attempt.Failure = failure;
+            attempt.Step = PublicationStep.NeedsResolution;
+            _restriction = failure;
+        }
+    }
+
+    private static List<PageSpan> MergeSpans(List<PageSpan> raw)
+    {
+        List<PageSpan> merged = [];
+        foreach (PageSpan s in raw.OrderBy(x => x.Start))
+        {
+            if (merged.Count > 0 && s.Start <= merged[^1].End)
+            {
+                merged[^1] = merged[^1] with { End = Math.Max(merged[^1].End, s.End) };
+            }
+            else
+            {
+                merged.Add(s);
+            }
+        }
+        return merged;
     }
 
     /// <summary>
@@ -1379,6 +1849,7 @@ public sealed partial class PageCache
             _gate = null;
         }
         inputs.ForEach(p => p.Dispose());
+        attempt.DeferredReleases.Clear();
         attempt.AdmissionReleased.Set();
     }
 

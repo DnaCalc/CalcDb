@@ -167,6 +167,7 @@ public sealed partial class PageCache
     private readonly int _maxWaiters;
     private int _clockHand;
     private bool _closed;
+    private bool _ordinaryClosed;
     private ulong _nextImageSerial;
     private int _livePins, _liveTokens, _reserved, _scanFrames;
     private long _hits, _misses, _coalesced, _loads, _loadFailures, _probes, _evictions, _scanEvictions, _noFrame, _noSource;
@@ -182,6 +183,12 @@ public sealed partial class PageCache
             throw new ArgumentException($"The spill store holds {spill.PayloadSize}-byte payloads, not {pageSize}.", nameof(spill));
         }
         _source = source;
+        Identity = source switch
+        {
+            IPositionedFile pf => pf.Identity,
+            FilePageSource fps => fps.Identity,
+            _ => null,
+        };
         _spill = spill;
         Codec = codec ?? IdentityPageCodec.Instance;
         if (locks is not null)
@@ -210,6 +217,32 @@ public sealed partial class PageCache
     }
 
     public ulong FileIncarnation { get; }
+
+    /// <summary>The underlying file identity when supplied by the source or publication target (used for stable multi-file ordering, II-08 §19).</summary>
+    public FileIdentity? Identity { get; set; }
+
+    public bool IsClosed
+    {
+        get
+        {
+            lock (_latch)
+            {
+                return _closed;
+            }
+        }
+    }
+
+    /// <summary>True when ordinary admission (new views, publications, ordinary pins) is closed while reserved cleanup I/O may remain admitted (T-LOCK-56).</summary>
+    public bool IsOrdinaryAdmissionClosed
+    {
+        get
+        {
+            lock (_latch)
+            {
+                return _closed || _ordinaryClosed;
+            }
+        }
+    }
 
     private ulong _knownExtentPages;
 
@@ -459,12 +492,25 @@ public sealed partial class PageCache
         }
     }
 
+    /// <summary>
+    /// Close ordinary admission (new views, publications, ordinary pins) while keeping reserved cleanup I/O and the
+    /// owning resolution attempt alive until teardown completes (II-09 §31, T-LOCK-56).
+    /// </summary>
+    public void CloseOrdinaryAdmission()
+    {
+        lock (_latch)
+        {
+            _ordinaryClosed = true;
+        }
+    }
+
     /// <summary>Stop admitting pins, views and publication. Loads in progress settle and are not published (T-PAGER-15).</summary>
     public void Close()
     {
         lock (_latch)
         {
             _closed = true;
+            _ordinaryClosed = true;
         }
     }
 
@@ -485,7 +531,13 @@ public sealed partial class PageCache
         }
     }
 
-    public PinResult Pin(ImageId target, AdmissionClass admission = AdmissionClass.ReuseCandidate, CancellationToken cancellation = default)
+    public PinResult Pin(ImageId target, AdmissionClass admission = AdmissionClass.ReuseCandidate, CancellationToken cancellation = default) =>
+        PinCore(target, admission, allowWhenOrdinaryClosed: false, cancellation);
+
+    internal PinResult PinForResolution(ImageId target) =>
+        PinCore(target, AdmissionClass.ReuseCandidate, allowWhenOrdinaryClosed: true, CancellationToken.None);
+
+    private PinResult PinCore(ImageId target, AdmissionClass admission, bool allowWhenOrdinaryClosed, CancellationToken cancellation)
     {
         for (int attempt = 0; ; attempt++)
         {
@@ -494,7 +546,7 @@ public sealed partial class PageCache
             int pressure = -1;
             lock (_latch)
             {
-                if (_closed)
+                if (_closed || (!allowWhenOrdinaryClosed && _ordinaryClosed))
                 {
                     return new PinResult(null, PinFailureKind.SessionClosed);
                 }
@@ -893,14 +945,14 @@ public sealed partial class PageCache
     /// Reserve a frame for a private revision or a publication, spilling retained images under pressure. Called
     /// outside the latch; the frame comes back in the Reserved state, owned by the caller.
     /// </summary>
-    private int? ReserveWithPressure(out string? failure)
+    private int? ReserveWithPressure(out string? failure, bool allowWhenOrdinaryClosed = false)
     {
         for (int tries = 0; tries <= _slots.Length; tries++)
         {
             int pressure;
             lock (_latch)
             {
-                if (_closed)
+                if (_closed || (!allowWhenOrdinaryClosed && _ordinaryClosed))
                 {
                     failure = "The session is closed.";
                     return null;
