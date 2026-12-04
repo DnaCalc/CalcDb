@@ -16,6 +16,12 @@ public static partial class CompareSet
     /// <summary>The status of a question whose candidate attempt did not complete, so it was not compared.</summary>
     public const string CandidateIncomplete = "CandidateIncomplete";
 
+    /// <summary>
+    /// The <see cref="Entry.Stop"/> marker for a <c>calls.structural@1</c> mismatch where every difference was a
+    /// standalone-valid candidate database file whose oracle bytes were not retained.
+    /// </summary>
+    public const string ValidStandaloneStop = "(valid-standalone)";
+
     private const string Magic = "# calcdb compare-set run";
 
     /// <summary>One question of a run: its verdict, the number of differences, where the first stops and what it is.</summary>
@@ -25,6 +31,8 @@ public static partial class CompareSet
         public bool Matched => Status == nameof(ComparisonStatus.Matched);
 
         public bool Accepted => Status == nameof(ComparisonStatus.AcceptedDifference);
+
+        public bool IsValidStandalone => Status == nameof(ComparisonStatus.Mismatched) && Stop == ValidStandaloneStop;
     }
 
     /// <summary>A compare-set question whose verdict depends on a real-time boundary (explicitly listed in <c>probes/compare-set.json</c>).</summary>
@@ -49,8 +57,16 @@ public static partial class CompareSet
     public sealed record Run(string Name, string Rule, string CandidateModuleSha256, string Source, DateTimeOffset At, IReadOnlyList<Entry> Entries);
 
     /// <summary>The entry of a compared question; <paramref name="oracle"/> names the member the first difference stops at.</summary>
-    public static Entry FromComparison(string folder, ComparisonRecord record, Capture? oracle) =>
-        new(folder, record.CaseId, record.Status.ToString(), record.Differences.Count, StopAt(record.FirstDifference, oracle), Render(record.FirstDifference));
+    public static Entry FromComparison(string folder, ComparisonRecord record, Capture? oracle)
+    {
+        string stop = record.Status == ComparisonStatus.Mismatched
+            && record.Differences.Count > 0
+            && !record.DifferencesTruncated
+            && record.Differences.All(CallTraceComparison.IsValidStandaloneFileDifference)
+            ? ValidStandaloneStop
+            : StopAt(record.FirstDifference, oracle);
+        return new(folder, record.CaseId, record.Status.ToString(), record.Differences.Count, stop, Render(record.FirstDifference));
+    }
 
     /// <summary>The entry of a question whose candidate attempt did not complete.</summary>
     public static Entry Incomplete(string folder, string caseId, string execution) =>
@@ -291,9 +307,26 @@ public static partial class CompareSet
     public static string Counts(IEnumerable<Entry> entries, int notComparable = 0)
     {
         List<Entry> list = [.. entries];
-        string rest = string.Join(", ", list.Where(e => !Good(e)).GroupBy(e => e.Status).OrderBy(g => g.Key, StringComparer.Ordinal).Select(g => $"{g.Count()} {g.Key}"));
+        string rest = string.Join(", ", list.Where(e => !Good(e))
+            .GroupBy(e => e.Status)
+            .OrderBy(g => g.Key, StringComparer.Ordinal)
+            .Select(FormatNonMatchingGroup));
         string core = $"{list.Count(e => e.Matched),3} matched, {list.Count(e => e.Accepted)} accepted of {list.Count,3}" + (rest.Length > 0 ? $" ({rest})" : "");
         return notComparable > 0 ? $"{core}; {notComparable} not comparable, listed" : core;
+    }
+
+    private static string FormatNonMatchingGroup(IGrouping<string, Entry> group)
+    {
+        if (group.Key == nameof(ComparisonStatus.Mismatched))
+        {
+            int validStandalone = group.Count(e => e.IsValidStandalone);
+            if (validStandalone > 0)
+            {
+                int other = group.Count() - validStandalone;
+                return $"{group.Count()} {group.Key} [{validStandalone} valid-standalone, {other} other]";
+            }
+        }
+        return $"{group.Count()} {group.Key}";
     }
 
     /// <summary>The named list of questions in the selected folders that are excluded from comparison by <c>probes/compare-set.json</c> <c>notComparable</c>.</summary>

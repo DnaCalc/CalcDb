@@ -52,6 +52,8 @@ namespace CalcDb.Oracle.Runner;
 /// <item><c>ask --via broker ...</c>: ask questions of the broker (<see cref="AskCommand"/>).</item>
 /// <item><c>file-compare (--expected F --actual F | --attempts A,B | --repeats [--match REGEX]) [--structural]</c>: database files compared
 /// outside ACE's clock fields (calls.trace revision 8) or structurally across all 4 views (<c>--structural</c>, II-15 §14; <see cref="FileCompare"/>).</item>
+/// <item><c>verify-ace --run NAME [--limit N] [--store DIR] [--repo DIR]</c>: audit deduplicated candidate <c>.accdb</c>/<c>.mdb</c>
+/// artifacts by opening them read-only through ACE 16 (<see cref="VerifyAceCommand"/>).</item>
 /// </list>
 /// Common options: <c>--store DIR</c> (default <c>.oracle-runs</c> in the repository), <c>--worker EXE</c>.
 /// </summary>
@@ -62,7 +64,7 @@ internal static partial class Program
         Console.OutputEncoding = System.Text.Encoding.UTF8;
         if (args.Length == 0)
         {
-            Console.Error.WriteLine("usage: calcdb-oracle submit|run|status|freeze|retain|show|inspect|inspect-image|file-compare|batch|compare-set|compare-stops|reuse|broker|ask|fixtures|seal|prune|reduce|etw-check [options]");
+            Console.Error.WriteLine("usage: calcdb-oracle submit|run|status|freeze|retain|show|inspect|inspect-image|file-compare|batch|compare-set|compare-stops|verify-ace|reuse|broker|ask|fixtures|seal|prune|reduce|etw-check [options]");
             return 2;
         }
         if (args[0] == "desktop-run" && OperatingSystem.IsWindows())
@@ -70,7 +72,9 @@ internal static partial class Program
             return DesktopRun.Run(args);
         }
         var options = Options.Parse(args.Skip(1));
-        string repo = RepositoryRoot();
+        string repo = args[0] == "verify-ace" && options.Get("repo") is { } explicitRepo
+            ? Path.GetFullPath(explicitRepo)
+            : RepositoryRoot();
         string evidenceDir = Path.Combine(repo, "evidence");
         string artifactsDir = Path.Combine(evidenceDir, "artifacts");
         string storeRoot = ResolveStoreRoot(repo, options);
@@ -91,6 +95,7 @@ internal static partial class Program
                 "batch" => Batch(store, options, repo, evidenceDir, artifactsDir),
                 "compare-set" => CompareSetCommand(store, options, repo, evidenceDir, artifactsDir),
                 "compare-stops" => CompareStopsCommand(store, options, repo),
+                "verify-ace" => VerifyAceCommand.Run(store, options, repo),
                 "reuse" => OperatingSystem.IsWindows() ? Reuse(store, options, repo, evidenceDir, artifactsDir) : throw new InvalidOperationException("The long-lived ACE worker runs only on a Windows oracle host."),
                 "broker" => OperatingSystem.IsWindows() ? BrokerCommand(store, options, repo, evidenceDir, artifactsDir) : throw new InvalidOperationException("The broker runs only on a Windows oracle host."),
                 "ask" => AskCommand(store, options),
@@ -157,12 +162,18 @@ internal static partial class Program
     /// attempts answer for one candidate module: a deployment republished part way is refused by the worker's hash check
     /// (CandidateDeployment), never mixed into the run.
     /// </summary>
-    private sealed record AttemptSetup(string ToolingRevision, string BookRevision, ImplementationSelection? Implementation);
+    internal sealed record AttemptSetup(string ToolingRevision, string BookRevision, ImplementationSelection? Implementation);
 
     private static AttemptSetup SetupFor(string environment, string repo, Options options) =>
         new(ToolingRevision(repo), BookRevision(repo), SelectImplementation(environment, repo, options));
 
-    private static CaptureManifest RunAttempt(JobStore store, string token, Options options, string repo, AttemptSetup? setup = null)
+    private static readonly IReadOnlyDictionary<string, string?> KeepObservedDbEnv =
+        new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase) { ["CALCDB_ORACLE_KEEP_OBSERVED_DB_FILES"] = "1" };
+
+    private static readonly IReadOnlyDictionary<string, string?> StripObservedDbEnv =
+        new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase) { ["CALCDB_ORACLE_KEEP_OBSERVED_DB_FILES"] = null };
+
+    internal static CaptureManifest RunAttempt(JobStore store, string token, Options options, string repo, AttemptSetup? setup = null, bool keepObservedDbFiles = false)
     {
         setup ??= SetupFor(store.GetJob(token).RequestedEnvironment, repo, options);
         AttemptRecord attempt = store.PrepareAttempt(token, setup.ToolingRevision, setup.BookRevision, setup.Implementation);
@@ -178,7 +189,12 @@ internal static partial class Program
             "main" => true,
             string other => throw new ArgumentException($"--desktop {other}: use private or main."),
         };
-        IReadOnlyList<OwnerReport> owners = OwnedWorker.Run(worker, store.AttemptDirectory(attempt.AttemptId), attempt, participants, timeout, () => store.MarkRunning(token), mainDesktop, DialogHelper(repo));
+        IReadOnlyDictionary<string, string?>? workerEnvironment = attempt.Implementation is not null && keepObservedDbFiles
+            ? KeepObservedDbEnv
+            : Environment.GetEnvironmentVariable("CALCDB_ORACLE_KEEP_OBSERVED_DB_FILES") is not null
+                ? StripObservedDbEnv
+                : null;
+        IReadOnlyList<OwnerReport> owners = OwnedWorker.Run(worker, store.AttemptDirectory(attempt.AttemptId), attempt, participants, timeout, () => store.MarkRunning(token), mainDesktop, DialogHelper(repo), workerEnvironment);
         return store.Seal(attempt, owners);
     }
 
@@ -370,17 +386,30 @@ internal static partial class Program
         }
         // A candidate attempt answers for the module it ran: a different deployed build is a new attempt, and
         // --rerun asks for a new one anyway (after a worker change, which the module hash does not name).
-        // If an earlier candidate run already pruned its working files (w-store-prune), re-run when --compare needs them.
-        if (setup.Implementation is { } implementation && existing is not null && (options.Has("rerun")
-            || EvidenceJson.Read<AttemptRecord>(Path.Combine(store.AttemptDirectory(existing.AttemptId), "attempt.json")).Implementation?.ModuleSha256
-                != implementation.ModuleSha256
-            || (compare && NeedsRerunBecausePruned(store, new ArtifactStore(Path.Combine(evidenceDir, "artifacts"), Path.Combine(store.Root, "cas")), existing))))
+        // If an earlier candidate run already pruned its working files (w-store-prune), or lacks mid-session
+        // observed-db-snapshot artifacts needed by calls.structural@1, re-run so bytes are captured cleanly.
+        if (setup.Implementation is { } implementation && existing is not null)
         {
-            existing = null;
+            if (options.Has("rerun")
+                || EvidenceJson.Read<AttemptRecord>(Path.Combine(store.AttemptDirectory(existing.AttemptId), "attempt.json")).Implementation?.ModuleSha256
+                    != implementation.ModuleSha256)
+            {
+                existing = null;
+            }
+            else if (compare || rule == Corpus.CallTraceComparison.StructuralRule)
+            {
+                var retained = new ArtifactStore(Path.Combine(evidenceDir, "artifacts"), Path.Combine(store.Root, "cas"));
+                if ((compare && NeedsRerunBecausePruned(store, retained, existing))
+                    || (rule == Corpus.CallTraceComparison.StructuralRule && NeedsRerunForMissingObservedDbSnapshots(store, retained, existing)))
+                {
+                    existing = null;
+                }
+            }
         }
+        bool keepObservedDbFiles = setup.Implementation is not null && ShouldKeepCandidateFiles(options, rule);
         CaptureManifest manifest = existing is not null && !(unreadable && (options.Has("retry-unreadable") || options.Has("retry-when")))
             ? existing
-            : RunAttempt(store, token, options, repo, setup);
+            : RunAttempt(store, token, options, repo, setup, keepObservedDbFiles);
         string attemptDir = store.AttemptDirectory(manifest.AttemptId);
         var failures = new List<string>();
         foreach (string capturePath in Directory.EnumerateFiles(attemptDir, "capture*.json").Order(StringComparer.Ordinal))
@@ -465,6 +494,194 @@ internal static partial class Program
             return new PruneAttemptResult(false, 0, 0);
         }
         return PruneAttemptWorkingDirectories(dir, logFailure: null);
+    }
+
+    /// <summary>
+    /// Returns true when <paramref name="existing"/> is reused under <c>calls.structural@1</c> and any
+    /// <c>capture*.json</c> contains a <see cref="FilesEvent"/> with an <c>.accdb</c>/<c>.mdb</c> observation whose
+    /// <c>Sha256</c> cannot be located via retained artifacts or <paramref name="existing"/>'s on-disk artifacts
+    /// (for example, an older attempt sealed before <c>observed-db-snapshot</c> capture).
+    /// </summary>
+    internal static bool NeedsRerunForMissingObservedDbSnapshots(JobStore store, ArtifactStore retained, CaptureManifest existing)
+    {
+        string dir = store.AttemptDirectory(existing.AttemptId);
+        if (!Directory.Exists(dir))
+        {
+            return false;
+        }
+        HashSet<string>? presentArtifactShas = null;
+        foreach (string capturePath in Directory.EnumerateFiles(dir, "capture*.json").Order(StringComparer.Ordinal))
+        {
+            if (CaptureHasMissingObservedDbSnapshot(capturePath, retained, existing.Artifacts, dir, ref presentArtifactShas))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool CaptureHasMissingObservedDbSnapshot(
+        string capturePath,
+        ArtifactStore retained,
+        IReadOnlyList<ArtifactRef> artifacts,
+        string attemptDir,
+        ref HashSet<string>? presentArtifactShas)
+    {
+        try
+        {
+            byte[] bytes = CompareStops.ReadSharedBytes(capturePath);
+            var reader = new System.Text.Json.Utf8JsonReader(bytes);
+            if (!reader.Read() || reader.TokenType != System.Text.Json.JsonTokenType.StartObject)
+            {
+                return false;
+            }
+            while (reader.Read() && reader.TokenType != System.Text.Json.JsonTokenType.EndObject)
+            {
+                if (reader.TokenType != System.Text.Json.JsonTokenType.PropertyName)
+                {
+                    continue;
+                }
+                if (!reader.ValueTextEquals("events"u8))
+                {
+                    reader.Skip();
+                    continue;
+                }
+                if (!reader.Read() || reader.TokenType != System.Text.Json.JsonTokenType.StartArray)
+                {
+                    break;
+                }
+                while (reader.Read() && reader.TokenType != System.Text.Json.JsonTokenType.EndArray)
+                {
+                    if (reader.TokenType != System.Text.Json.JsonTokenType.StartObject)
+                    {
+                        reader.Skip();
+                        continue;
+                    }
+                    if (EventHasMissingObservedDbSnapshot(ref reader, retained, artifacts, attemptDir, ref presentArtifactShas))
+                    {
+                        return true;
+                    }
+                }
+                break;
+            }
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            return false;
+        }
+        return false;
+    }
+
+    private static bool EventHasMissingObservedDbSnapshot(
+        ref System.Text.Json.Utf8JsonReader reader,
+        ArtifactStore retained,
+        IReadOnlyList<ArtifactRef> artifacts,
+        string attemptDir,
+        ref HashSet<string>? presentArtifactShas)
+    {
+        bool isFilesEvent = false;
+        List<(string RelativePath, string Sha256)>? dbObservations = null;
+        while (reader.Read() && reader.TokenType != System.Text.Json.JsonTokenType.EndObject)
+        {
+            if (reader.TokenType != System.Text.Json.JsonTokenType.PropertyName)
+            {
+                continue;
+            }
+            if (reader.ValueTextEquals("event"u8))
+            {
+                if (reader.Read() && reader.TokenType == System.Text.Json.JsonTokenType.String)
+                {
+                    isFilesEvent = reader.ValueTextEquals("files"u8);
+                }
+            }
+            else if (reader.ValueTextEquals("files"u8))
+            {
+                if (reader.Read() && reader.TokenType == System.Text.Json.JsonTokenType.StartArray)
+                {
+                    while (reader.Read() && reader.TokenType != System.Text.Json.JsonTokenType.EndArray)
+                    {
+                        if (reader.TokenType != System.Text.Json.JsonTokenType.StartObject)
+                        {
+                            reader.Skip();
+                            continue;
+                        }
+                        if (ReadObservedDbFile(ref reader) is { } obs)
+                        {
+                            dbObservations ??= [];
+                            dbObservations.Add(obs);
+                        }
+                    }
+                }
+            }
+            else
+            {
+                reader.Skip();
+            }
+        }
+        if (!isFilesEvent || dbObservations is null)
+        {
+            return false;
+        }
+        foreach ((string _, string sha) in dbObservations)
+        {
+            presentArtifactShas ??= BuildPresentArtifactShaSet(artifacts, attemptDir);
+            if (!presentArtifactShas.Contains(sha) && retained.Locate(sha) is null)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static (string RelativePath, string Sha256)? ReadObservedDbFile(ref System.Text.Json.Utf8JsonReader reader)
+    {
+        string? relPath = null;
+        string? sha = null;
+        while (reader.Read() && reader.TokenType != System.Text.Json.JsonTokenType.EndObject)
+        {
+            if (reader.TokenType != System.Text.Json.JsonTokenType.PropertyName)
+            {
+                continue;
+            }
+            if (reader.ValueTextEquals("relativePath"u8))
+            {
+                if (reader.Read() && reader.TokenType == System.Text.Json.JsonTokenType.String)
+                {
+                    relPath = reader.GetString();
+                }
+            }
+            else if (reader.ValueTextEquals("sha256"u8))
+            {
+                if (reader.Read() && reader.TokenType == System.Text.Json.JsonTokenType.String)
+                {
+                    sha = reader.GetString();
+                }
+            }
+            else
+            {
+                reader.Skip();
+            }
+        }
+        if (relPath is { Length: > 0 }
+            && sha is { Length: > 0 }
+            && (relPath.EndsWith(".accdb", StringComparison.OrdinalIgnoreCase) || relPath.EndsWith(".mdb", StringComparison.OrdinalIgnoreCase)))
+        {
+            return (relPath, sha);
+        }
+        return null;
+    }
+
+    private static HashSet<string> BuildPresentArtifactShaSet(IReadOnlyList<ArtifactRef> artifacts, string attemptDir)
+    {
+        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (ArtifactRef a in artifacts)
+        {
+            if (File.Exists(Path.Combine(attemptDir, a.RelativePath)))
+            {
+                set.Add(a.Sha256);
+            }
+        }
+        return set;
     }
 
     /// <summary>
@@ -1032,7 +1249,7 @@ internal static partial class Program
     }
 
     /// <summary>Exact tooling source revision: the commit, marked <c>+dirty</c> when the tree has changes.</summary>
-    private static string ToolingRevision(string repo)
+    internal static string ToolingRevision(string repo)
     {
         // The source state these binaries were built from, embedded at build time (Directory.Build.props).
         string? built = typeof(Program).Assembly.GetCustomAttributes(typeof(System.Reflection.AssemblyMetadataAttribute), false)
@@ -1047,7 +1264,7 @@ internal static partial class Program
         return status.Length == 0 ? head : head + "+dirty";
     }
 
-    private static string BookRevision(string repo)
+    internal static string BookRevision(string repo)
     {
         string manifest = Path.Combine(repo, "docs", "book", "book-manifest.v1.1.json");
         return "book-v1.1 manifest-sha256:" + Hashing.Sha256File(manifest);

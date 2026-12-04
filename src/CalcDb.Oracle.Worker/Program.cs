@@ -108,7 +108,9 @@ internal sealed unsafe partial class Run : IDisposable
         _participant = participant;
         _dispatch = new Dispatch(question.InvokeLcid);
         _artifacts = new ArtifactWriter(attemptDir, participant == "a" ? "" : participant + "-");
-        _files = new FileObserver(attemptDir, _artifacts);
+        bool keepObservedDbFiles = attempt.Implementation is not null
+            && string.Equals(Environment.GetEnvironmentVariable("CALCDB_ORACLE_KEEP_OBSERVED_DB_FILES"), "1", StringComparison.Ordinal);
+        _files = new FileObserver(attemptDir, _artifacts, keepObservedDbFiles: keepObservedDbFiles);
         _native = new NativeFiles(attemptDir, question);
         // OR-SEAL lifecycle trace: one flushed line before every native call, so a worker that dies leaves the
         // call it was in. It is read by the sealer only when no capture was returned.

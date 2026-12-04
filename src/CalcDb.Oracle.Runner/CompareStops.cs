@@ -23,7 +23,9 @@ internal static class CompareStops
     internal const string ValueDiffStop = "(value-diff)";
     internal const string FileDiffStop = "(file-diff)";
     internal const string FileDiffNoOracleBytesStop = "(file-diff:no-oracle-bytes)";
+    internal const string FileDiffNoOracleBytesPlusOtherStop = "(file-diff:no-oracle-bytes+other)";
     internal const string FileDiffStructuralFaultStop = "(file-diff:structural-fault)";
+    internal const string ValidStandaloneStop = CompareSet.ValidStandaloneStop;
     internal const string NoDetail = "(no detail)";
 
     private const string NotModelledPrefix = "NotModelled.";
@@ -155,9 +157,16 @@ internal static class CompareStops
     {
         var sb = new StringBuilder();
         CompareSet.Run run = report.Run;
+        int validStandalone = report.Stops.Count(s => s.Stop == ValidStandaloneStop);
+        int structuralFault = report.Stops.Count(s => s.Stop == FileDiffStructuralFaultStop);
+        int realBehavioralOrOther = report.Stops.Count - validStandalone - structuralFault;
         sb.Append(CultureInfo.InvariantCulture,
             $"compare-stops {run.Name} ({run.Source}, {run.Rule}, {run.At.ToUniversalTime():yyyy-MM-ddTHH:mm:ssZ}): "
             + $"{report.Stops.Count} non-matching of {report.TotalQuestions} ({report.MatchedCount} matched, {report.AcceptedCount} accepted)\n");
+        sb.Append(CultureInfo.InvariantCulture,
+            $"audit: Matched={report.MatchedCount}, Accepted={report.AcceptedCount}, "
+            + $"ValidStandalone (all calls matched + 0 structural faults, oracle bytes unretained)={validStandalone}, "
+            + $"StructuralFault={structuralFault}, RealBehavioralOrOtherMismatched={realBehavioralOrOther}\n");
 
         if (report.Summary.Count == 0)
         {
@@ -334,6 +343,10 @@ internal static class CompareStops
         {
             return new QuestionStop(entry.Folder, entry.CaseId, entry.Status, UnresolvedStop, null);
         }
+        if (entry.IsValidStandalone)
+        {
+            return new QuestionStop(entry.Folder, entry.CaseId, entry.Status, ValidStandaloneStop, null, "candidate-valid-standalone; oracle bytes not retained");
+        }
 
         ParsedFirstDifference parsed = ParseFirstDifference(entry.First);
         if (parsed.Kind == "provenance")
@@ -354,7 +367,7 @@ internal static class CompareStops
         }
 
         List<InvokeStopProjection> invokes = ReadCaptureInvokesUntil(capturePath, parsed.ProgramPath, parsed.Kind == "call");
-        (string stop, string? detail) = ClassifyFromInvokes(parsed, invokes, entry.First);
+        (string stop, string? detail) = ClassifyFromInvokes(parsed, invokes, entry.First, entry.Stop);
         return new QuestionStop(entry.Folder, entry.CaseId, entry.Status, stop, attemptId, detail);
     }
 
@@ -363,7 +376,7 @@ internal static class CompareStops
     /// events at or before the first difference's program path, returning the stop name and the EXCEPINFO/IErrorInfo
     /// description (if any) that produced it.
     /// </summary>
-    internal static (string Stop, string? Detail) ClassifyFromInvokes(ParsedFirstDifference parsed, IReadOnlyList<InvokeStopProjection> invokes, string? firstDifference = null)
+    internal static (string Stop, string? Detail) ClassifyFromInvokes(ParsedFirstDifference parsed, IReadOnlyList<InvokeStopProjection> invokes, string? firstDifference = null, string? entryStop = null)
     {
         InvokeStopProjection? atTarget = null;
         for (int i = 0; i < invokes.Count; i++)
@@ -397,6 +410,14 @@ internal static class CompareStops
             {
                 if (firstDifference.Contains("candidate-valid-standalone", StringComparison.Ordinal))
                 {
+                    if (entryStop == ValidStandaloneStop)
+                    {
+                        return (ValidStandaloneStop, "candidate-valid-standalone; oracle bytes not retained");
+                    }
+                    if (entryStop is not null && firstDifference.Contains("oracle bytes not retained", StringComparison.Ordinal))
+                    {
+                        return (FileDiffNoOracleBytesPlusOtherStop, "candidate-valid-standalone; oracle bytes not retained (+ later non-valid-standalone difference)");
+                    }
                     return (FileDiffNoOracleBytesStop, "candidate-valid-standalone; oracle bytes not retained");
                 }
                 if (firstDifference.Contains("candidate-unresolved-standalone:", StringComparison.Ordinal))
@@ -588,7 +609,7 @@ internal static class CompareStops
     /// Index candidate job files (<c>jobs/&lt;probe&gt;.&lt;key10&gt;.calcdb.json</c>) by the dotted case-id prefix once
     /// per analysis, avoiding per-question directory scans.
     /// </summary>
-    private static Dictionary<string, List<string>> IndexCalcDbJobs(string storeRoot)
+    internal static Dictionary<string, List<string>> IndexCalcDbJobs(string storeRoot)
     {
         var byPrefix = new Dictionary<string, List<string>>(StringComparer.Ordinal);
         string jobsDir = Path.Combine(storeRoot, "jobs");
@@ -627,7 +648,7 @@ internal static class CompareStops
     /// <paramref name="run"/> and whose <c>preparedUtc</c> precedes the run's finish timestamp (+1 s for TSV
     /// whole-second truncation). Uses binary search on each job's chronological attempt list.
     /// </summary>
-    private static string? FindCandidateAttempt(
+    internal static string? FindCandidateAttempt(
         JobStore store,
         CompareSet.Run run,
         string caseId,
@@ -1049,7 +1070,7 @@ internal static class CompareStops
         return text;
     }
 
-    private static byte[] ReadSharedBytes(string path)
+    internal static byte[] ReadSharedBytes(string path)
     {
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
         long length = stream.Length;

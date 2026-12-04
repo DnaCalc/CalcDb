@@ -234,6 +234,71 @@ public sealed class FileObserverTests : IDisposable
         Assert.Contains("0x80070050", dup.Files[1].Error, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void Observe_with_keepObservedDbFiles_saves_mid_session_db_snapshots_without_setting_ArtifactRole()
+    {
+        string accdb = Path.Combine(_attemptDir, "work", "Session.ACCDB");
+        string mdb = Path.Combine(_attemptDir, "inputs", "Ref.mdb");
+        string txt = Path.Combine(_attemptDir, "work", "notes.txt");
+        byte[] accdbV1 = [0x00, 0x01, 0x02, 0x03];
+        byte[] accdbV2 = [0x00, 0x01, 0x02, 0x99];
+        byte[] mdbBytes = [0x10, 0x20, 0x30, 0x40];
+        File.WriteAllBytes(accdb, accdbV1);
+        File.WriteAllBytes(mdb, mdbBytes);
+        File.WriteAllBytes(txt, [0x41, 0x42]);
+
+        var artifacts = new ArtifactWriter(_attemptDir);
+        var observer = new FileObserver(_attemptDir, artifacts, keepObservedDbFiles: true);
+
+        FilesEvent ev1 = observer.Observe(seq: 1, path: "2", label: "mid-check", keep: false);
+        // Repeated label at a later seq must succeed cleanly without artifact filename collision.
+        File.WriteAllBytes(accdb, accdbV2);
+        FilesEvent ev2 = observer.Observe(seq: 5, path: "6", label: "mid-check", keep: false);
+        // When keep: true, existing file-snapshot takes precedence without writing a duplicate observed-db-snapshot.
+        FilesEvent ev3 = observer.Observe(seq: 9, path: "10", label: "explicit-keep", keep: true);
+
+        Assert.All(ev1.Files, f => Assert.Null(f.ArtifactRole));
+        Assert.All(ev2.Files, f => Assert.Null(f.ArtifactRole));
+        Assert.Equal("snapshot:explicit-keep:Ref.mdb", ev3.Files.Single(f => f.RelativePath == "inputs/Ref.mdb").ArtifactRole);
+        Assert.Equal("snapshot:explicit-keep:Session.ACCDB", ev3.Files.Single(f => f.RelativePath == "work/Session.ACCDB").ArtifactRole);
+        Assert.Equal("snapshot:explicit-keep:notes.txt", ev3.Files.Single(f => f.RelativePath == "work/notes.txt").ArtifactRole);
+
+        List<ArtifactRef> observed = [.. artifacts.Artifacts.Where(a => a.Kind == "observed-db-snapshot")];
+        Assert.Equal(4, observed.Count);
+        Assert.Contains(observed, a => a.Role == "observed:1:mid-check:Ref.mdb" && a.Sha256 == Hashing.Sha256Hex(mdbBytes));
+        Assert.Contains(observed, a => a.Role == "observed:1:mid-check:Session.ACCDB" && a.Sha256 == Hashing.Sha256Hex(accdbV1));
+        Assert.Contains(observed, a => a.Role == "observed:5:mid-check:Ref.mdb" && a.Sha256 == Hashing.Sha256Hex(mdbBytes));
+        Assert.Contains(observed, a => a.Role == "observed:5:mid-check:Session.ACCDB" && a.Sha256 == Hashing.Sha256Hex(accdbV2));
+        Assert.DoesNotContain(observed, a => a.Role.Contains("notes.txt", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Observe_with_keepObservedDbFiles_disambiguates_when_inputs_and_work_share_a_filename()
+    {
+        string inputsDb = Path.Combine(_attemptDir, "inputs", "shared.accdb");
+        string workDb = Path.Combine(_attemptDir, "work", "shared.accdb");
+        byte[] inputBytes = [1, 1, 1, 1];
+        byte[] workBytes = [2, 2, 2, 2];
+        File.WriteAllBytes(inputsDb, inputBytes);
+        File.WriteAllBytes(workDb, workBytes);
+
+        var artifacts = new ArtifactWriter(_attemptDir);
+        var observer = new FileObserver(_attemptDir, artifacts, keepObservedDbFiles: true);
+
+        FilesEvent ev = observer.Observe(seq: 3, path: "4", label: "same-name", keep: false);
+
+        Assert.Equal(2, ev.Files.Count);
+        Assert.All(ev.Files, f =>
+        {
+            Assert.Null(f.Error);
+            Assert.Null(f.ArtifactRole);
+        });
+        List<ArtifactRef> observed = [.. artifacts.Artifacts.Where(a => a.Kind == "observed-db-snapshot")];
+        Assert.Equal(2, observed.Count);
+        Assert.Contains(observed, a => a.Role == "observed:3:same-name:shared.accdb" && a.Sha256 == Hashing.Sha256Hex(inputBytes));
+        Assert.Contains(observed, a => a.Role == "observed:3:work:same-name:shared.accdb" && a.Sha256 == Hashing.Sha256Hex(workBytes));
+    }
+
     private static void RunIcacls(string path, string verb, string rule)
     {
         var psi = new ProcessStartInfo("icacls.exe") { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };

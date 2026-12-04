@@ -198,7 +198,7 @@ internal static partial class Program
     }
 
     /// <summary>A run by file path, by name in the store, <c>baseline</c> (the working tree's), or <c>git:REV</c>; null if absent.</summary>
-    private static CompareSet.Run? ResolveRun(string reference, string repo, string runsDir)
+    internal static CompareSet.Run? ResolveRun(string reference, string repo, string runsDir)
     {
         if (reference.StartsWith("git:", StringComparison.Ordinal))
         {

@@ -428,6 +428,55 @@ public sealed class CompareStopsTests : IDisposable
         Assert.Equal("other detail", CompareStops.NormalizeDetail(stop, "  other detail  "));
     }
 
+    [Fact]
+    public void Structural_valid_standalone_and_mixed_no_oracle_bytes_plus_other_classify_honestly_and_render_audit_line()
+    {
+        var store = new JobStore(_root);
+        DateTimeOffset runAt = new(2026, 12, 4, 3, 0, 0, TimeSpan.Zero);
+
+        StageAttempt(store, "f-struct/only-valid", ModuleSha, runAt.AddSeconds(-10),
+            """
+            { "event": "invoke", "programPath": "2", "member": "Close", "invokeHresult": "0x00000000" }
+            """);
+        StageAttempt(store, "f-struct/mixed-later-diff", ModuleSha, runAt.AddSeconds(-9),
+            """
+            { "event": "invoke", "programPath": "1", "member": "Execute", "invokeHresult": "0x00000000" }
+            """);
+        StageAttempt(store, "f-struct/fault-case", ModuleSha, runAt.AddSeconds(-8),
+            """
+            { "event": "invoke", "programPath": "1", "member": "Execute", "invokeHresult": "0x00000000" }
+            """);
+
+        var run = new CompareSet.Run(
+            "struct-audit",
+            CallTraceComparison.StructuralRule.Key,
+            ModuleSha,
+            "deadbeef02",
+            runAt,
+            [
+                new("f-struct", "f-struct/ok", nameof(ComparisonStatus.Matched), 0, "", ""),
+                new("f-struct", "f-struct/acc", nameof(ComparisonStatus.AcceptedDifference), 0, "", ""),
+                new("f-struct", "f-struct/only-valid", nameof(ComparisonStatus.Mismatched), 1, CompareSet.ValidStandaloneStop,
+                    "3 $.files[0].sha256 [files]: expected \"oracle bytes not retained; aaa\" actual \"candidate-valid-standalone; oracle bytes not retained; bbb\""),
+                new("f-struct", "f-struct/mixed-later-diff", nameof(ComparisonStatus.Mismatched), 2, "files",
+                    "2 $.files[0].sha256 [files]: expected \"oracle bytes not retained; aaa\" actual \"candidate-valid-standalone; oracle bytes not retained; bbb\""),
+                new("f-struct", "f-struct/fault-case", nameof(ComparisonStatus.Mismatched), 1, "files",
+                    "3 $.files[0].sha256 [files]: expected \"oracle bytes not retained; aaa\" actual \"candidate-structural-fault: HeaderBad at page 0: bad; bbb\""),
+            ]);
+
+        CompareStops.Report report = CompareStops.Analyze(store, run);
+        Dictionary<string, string> byCase = report.Stops.ToDictionary(s => s.CaseId, s => s.Stop, StringComparer.Ordinal);
+        Assert.Equal(CompareStops.ValidStandaloneStop, byCase["f-struct/only-valid"]);
+        Assert.Equal(CompareStops.FileDiffNoOracleBytesPlusOtherStop, byCase["f-struct/mixed-later-diff"]);
+        Assert.Equal(CompareStops.FileDiffStructuralFaultStop, byCase["f-struct/fault-case"]);
+
+        string rendered = CompareStops.Render(report, byFolder: false);
+        Assert.Contains(
+            "audit: Matched=1, Accepted=1, ValidStandalone (all calls matched + 0 structural faults, oracle bytes unretained)=1, StructuralFault=1, RealBehavioralOrOtherMismatched=1\n",
+            rendered,
+            StringComparison.Ordinal);
+    }
+
     public void Dispose()
     {
         if (Directory.Exists(_root))
