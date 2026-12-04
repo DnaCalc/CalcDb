@@ -407,7 +407,7 @@ public static unsafe class ActionExecutor
         var sourceRows = new List<NativeVariant[]>();
         try
         {
-            using (SelectCursor? source = SelectCursor.Open(plan.SourceSelect!, database, ResultKind.Snapshot, nullableParams, observableColumns: null, out SqlFailure? selectFail, queryTextRoundTrip: false))
+            using (SelectCursor? source = SelectCursor.OpenCore(plan.SourceSelect!, database, ResultKind.Snapshot, nullableParams, observableColumns: null, out SqlFailure? selectFail, queryTextRoundTrip: false))
             {
                 if (source is null)
                 {

@@ -7,6 +7,7 @@ using CalcDb.Foundation;
 using CalcDb.Isam;
 using CalcDb.Isam.Edit;
 using CalcDb.Isam.Transactions;
+using CalcDb.Sql.Spill;
 using CalcDb.Values;
 using CalcDb.Values.Scalar;
 
@@ -297,12 +298,27 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     /// without a value fails 3061 (qualified.md R-SQL-1 SQL-B).
     /// </summary>
     public static SelectCursor? Open(BoundSelect plan, ISqlDatabase database, ResultKind kind, IReadOnlyList<NativeVariant?>? parameters, out SqlFailure? failure, bool derived = false) =>
-        Open(plan, database, kind, parameters, observableColumns: null, out failure, derived);
+        OpenCore(plan, database, kind, parameters, observableColumns: null, out failure, derived);
 
     public static SelectCursor? Open(BoundSelect plan, ISqlDatabase database, ResultKind kind, IReadOnlyList<NativeVariant?>? parameters, CancellationToken cancellationToken, out SqlFailure? failure, bool derived = false) =>
-        Open(plan, database, kind, parameters, observableColumns: null, out failure, derived, queryTextRoundTrip: true, cancellationToken: cancellationToken);
+        OpenCore(plan, database, kind, parameters, observableColumns: null, out failure, derived, queryTextRoundTrip: true, cancellationToken: cancellationToken);
 
-    internal static SelectCursor? Open(BoundSelect plan, ISqlDatabase database, ResultKind kind, IReadOnlyList<NativeVariant?>? parameters, bool[]? observableColumns, out SqlFailure? failure, bool derived = false, bool queryTextRoundTrip = true, CancellationToken cancellationToken = default)
+    /// <summary>
+    /// Open the plan with explicit execution budget and disposable temporary store options (II-11 §§17–21).
+    /// When <paramref name="executionOptions"/> is null, runs the default resident execution path.
+    /// </summary>
+    public static SelectCursor? Open(
+        BoundSelect plan,
+        ISqlDatabase database,
+        ResultKind kind,
+        IReadOnlyList<NativeVariant?>? parameters,
+        SqlExecutionOptions? executionOptions,
+        out SqlFailure? failure,
+        bool derived = false,
+        CancellationToken cancellationToken = default) =>
+        OpenCore(plan, database, kind, parameters, observableColumns: null, out failure, derived, queryTextRoundTrip: true, executionOptions: executionOptions, cancellationToken: cancellationToken);
+
+    internal static SelectCursor? OpenCore(BoundSelect plan, ISqlDatabase database, ResultKind kind, IReadOnlyList<NativeVariant?>? parameters, bool[]? observableColumns, out SqlFailure? failure, bool derived = false, bool queryTextRoundTrip = true, SqlExecutionOptions? executionOptions = null, CancellationToken cancellationToken = default)
     {
         if (plan.WithOwnerAccess && !plan.IsCrosstab)
         {
@@ -384,7 +400,21 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             reader.QueryTextRoundTrip = queryTextRoundTrip;
             readers[s] = reader;
         }
-        var preparing = new Preparer(plan, readers, kind, values, database, observableColumns, outerValues: [], isSubquery: false, derived, cancellationToken);
+        SqlExecutionOptions? effectiveOptions = executionOptions is { Budget: null } && executionOptions.TempStore is not null
+            ? new SqlExecutionOptions
+            {
+                Budget = new SqlExecutionBudget(long.MaxValue / 4),
+                TempStore = executionOptions.TempStore,
+                HashSeed = executionOptions.HashSeed,
+                ChunkThresholdBytes = executionOptions.ChunkThresholdBytes,
+                MaxRecordFrameBytes = executionOptions.MaxRecordFrameBytes,
+                MaxDirectoryEntries = executionOptions.MaxDirectoryEntries,
+                MaxRunBufferBytes = executionOptions.MaxRunBufferBytes,
+                MaxMergeFanIn = executionOptions.MaxMergeFanIn,
+                MaxHashRepartitionDepth = executionOptions.MaxHashRepartitionDepth,
+            }
+            : executionOptions;
+        var preparing = new Preparer(plan, readers, kind, values, database, observableColumns, outerValues: [], isSubquery: false, derived, effectiveOptions, cancellationToken);
         Prepared? prepared = preparing.Run(out failure);
         if (prepared is null)
         {
@@ -1586,8 +1616,13 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         NativeVariant[] outerValues,
         bool isSubquery,
         bool derived,
+        SqlExecutionOptions? executionOptions = null,
         CancellationToken cancellationToken = default) : IExpressionRow
     {
+        private bool UseSpill => executionOptions is not null && (executionOptions.Budget is not null || executionOptions.TempStore is not null);
+        private SqlExecutionBudget GetSpillBudget() => executionOptions?.Budget ?? new SqlExecutionBudget(long.MaxValue / 4);
+        private bool _spilledTopAlreadyCut;
+        private bool _spilledAllOrderKeysEqual;
         private readonly List<NativeVariant> _slots = [];
         private readonly List<NativeVariant> _derivedSlots = [];
         private readonly List<NativeVariant> _complexSlots = [];
@@ -2625,7 +2660,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 bool[] referenced = plan.Sources[0].ReferencedColumns!;
                 bool anyReferenced = referenced.Any(r => r);
                 _derivedWidth = anyReferenced ? referenced.Length : 0;
-                SelectCursor? child = Open(sub, database, ResultKind.Snapshot, null, referenced, out failure);
+                SelectCursor? child = OpenCore(sub, database, ResultKind.Snapshot, null, referenced, out failure, executionOptions: executionOptions, cancellationToken: cancellationToken);
                 if (child is null)
                 {
                     return null;
@@ -4025,7 +4060,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             var unordered = new List<(int Start, int Count)>();
             for (int a = 0; a < arms.Count; a++)
             {
-                SelectCursor? cursor = Open(arms[a], database, ResultKind.Snapshot, values, out failure);
+                SelectCursor? cursor = OpenCore(arms[a], database, ResultKind.Snapshot, values, observableColumns: null, out failure, executionOptions: executionOptions, cancellationToken: cancellationToken);
                 if (cursor is null)
                 {
                     return null;
@@ -4105,6 +4140,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         private List<int> Distinct(List<int> rows, int width, out SqlFailure? failure)
         {
             failure = null;
+            if (UseSpill && width > 0)
+            {
+                return SpilledUnionDistinct(rows, width, out failure);
+            }
             int[] order = [.. Enumerable.Range(0, rows.Count)];
             bool refused = false;
             Array.Sort(order, (x, y) =>
@@ -4134,6 +4173,63 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 kept.Add(row);
             }
             return kept;
+        }
+
+        private List<int> SpilledUnionDistinct(List<int> rows, int width, out SqlFailure? failure)
+        {
+            failure = null;
+            var comparer = new SqlKeyComparer(Collation);
+            using var distinct = new SpillableHashDistinct(
+                comparer,
+                keyCount: width,
+                payloadCount: 1,
+                GetSpillBudget(),
+                executionOptions!.TempStore,
+                executionOptions,
+                duplicateValidator: (rep, cur) => SameTupleVariants(rep, cur, width) ? null : Spelling(),
+                cancellation: cancellationToken);
+
+            var keyRow = new NativeVariant[width];
+            var payload = new NativeVariant[1];
+            for (int i = 0; i < rows.Count; i++)
+            {
+                int rowIndex = rows[i];
+                int slotBase = rowIndex * width;
+                for (int c = 0; c < width; c++)
+                {
+                    keyRow[c] = _slots[slotBase + c];
+                }
+                payload[0] = new NativeVariant { Vt = (ushort)VarType.I4, Int64 = (uint)rowIndex };
+                if (!distinct.TryInsert(keyRow, payload, orderToken: i, provenanceHandle: (uint)rowIndex, out _, out failure))
+                {
+                    return rows;
+                }
+            }
+
+            if (!distinct.TryDrainAscending(out List<SortSpillRecord> uniqueRows, out failure))
+            {
+                return rows;
+            }
+            var kept = new List<int>(uniqueRows.Count);
+            for (int i = 0; i < uniqueRows.Count; i++)
+            {
+                SortSpillRecord rec = uniqueRows[i];
+                kept.Add((int)rec.PayloadCells[0].Int64);
+                rec.Dispose();
+            }
+            return kept;
+        }
+
+        private static bool SameTupleVariants(NativeVariant[] a, NativeVariant[] b, int width)
+        {
+            for (int j = 0; j < width; j++)
+            {
+                if (!Same(a[j], b[j]))
+                {
+                    return false;
+                }
+            }
+            return true;
         }
 
         /// <summary>
@@ -4193,6 +4289,12 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         private List<ResultRow>? Sorted(List<ResultRow> rows, out SqlFailure? failure)
         {
             failure = null;
+            _spilledTopAlreadyCut = false;
+            _spilledAllOrderKeysEqual = false;
+            if (UseSpill)
+            {
+                return SpilledSorted(rows, out failure);
+            }
             int k = plan.Order.Count;
             ClearSlots(_keys);
             foreach (ResultRow row in rows)
@@ -4277,6 +4379,258 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             return sorted;
         }
+
+        private List<ResultRow>? SpilledSorted(List<ResultRow> rows, out SqlFailure? failure)
+        {
+            failure = null;
+            if (rows.Count == 0)
+            {
+                return rows;
+            }
+
+            int k = plan.Order.Count;
+            var keySpecs = new SqlKeyColumnSpec[k];
+            for (int j = 0; j < k; j++)
+            {
+                OrderKey ord = plan.Order[j];
+                bool isGuid = ord.IsGuid || ord.Program.BareField?.Column.TypeCode == NativeTypes.Guid;
+                keySpecs[j] = new SqlKeyColumnSpec(ord.Descending, ord.MemoPrefix, isGuid);
+            }
+
+            var comparer = new SqlKeyComparer(Collation, keySpecs);
+            (int ties, TieDisposition disposition, string? tieOpen) = TieRule(rows.Count);
+            int sortTieSign = disposition == TieDisposition.StorageOrder ? ties : 1;
+
+            using var sorter = new ExternalMergeSort(
+                comparer,
+                keyCount: k,
+                payloadCount: 4,
+                GetSpillBudget(),
+                executionOptions!.TempStore,
+                executionOptions,
+                tieSign: sortTieSign,
+                cancellation: cancellationToken);
+
+            var keyRow = new NativeVariant[k];
+            var payloadRow = new NativeVariant[4];
+            NativeVariant[]? firstKeyRow = null;
+            bool allEqualToFirst = true;
+
+            try
+            {
+                for (int i = 0; i < rows.Count; i++)
+                {
+                    ResultRow row = rows[i];
+                    Stand(row);
+                    for (int j = 0; j < k; j++)
+                    {
+                        OrderKey key = plan.Order[j];
+                        if (!key.Program.Evaluate(this))
+                        {
+                            ClearProbe(keyRow, j);
+                            failure = At(key.Program.LastFailure!);
+                            return null;
+                        }
+                        NativeVariant kv = key.Program.Value;
+                        if (key.CoerceToText && kv.Vt is not (ushort)VarType.Null and not (ushort)VarType.Bstr)
+                        {
+                            if (!TryProjectValue(kv, 10, plan.Context, SqlPhase.Open, out NativeVariant asText, out failure))
+                            {
+                                ClearProbe(keyRow, j);
+                                failure ??= SqlFailure.Open(SqlPhase.Open, "NotModelled.MixedOrderTypes", "ORDER BY text coercion failed");
+                                return null;
+                            }
+                            keyRow[j] = asText;
+                        }
+                        else
+                        {
+                            keyRow[j] = Copy(kv);
+                        }
+                    }
+
+                    if (disposition != TieDisposition.StorageOrder && allEqualToFirst)
+                    {
+                        if (firstKeyRow is null)
+                        {
+                            firstKeyRow = new NativeVariant[k];
+                            for (int j = 0; j < k; j++)
+                            {
+                                firstKeyRow[j] = Copy(keyRow[j]);
+                            }
+                        }
+                        else if (!comparer.TryAreSqlKeysEqual(firstKeyRow, keyRow, out bool eq, out failure))
+                        {
+                            ClearProbe(keyRow, k);
+                            return null;
+                        }
+                        else if (!eq)
+                        {
+                            allEqualToFirst = false;
+                        }
+                    }
+
+                    PackResultRow(row, payloadRow);
+                    if (!sorter.TryAdd(keyRow, payloadRow, orderToken: i, provenanceHandle: (uint)i, out failure))
+                    {
+                        ClearProbe(keyRow, k);
+                        return null;
+                    }
+                    ClearProbe(keyRow, k);
+                }
+
+                if (disposition == TieDisposition.MemoPreserveAllEqualOrRefuse)
+                {
+                    if (allEqualToFirst)
+                    {
+                        _spilledAllOrderKeysEqual = true;
+                        return [.. rows];
+                    }
+                    tieOpen = "the order of tied rows under a Memo ORDER BY key is not recorded";
+                }
+                else if (disposition == TieDisposition.AceQuicksortOrRefuse)
+                {
+                    if (allEqualToFirst)
+                    {
+                        _spilledAllOrderKeysEqual = true;
+                        int[] order = new int[rows.Count];
+                        for (int i = 0; i < order.Length; i++)
+                        {
+                            order[i] = i;
+                        }
+                        ApplyAceSnapshotAllEqualSort(order);
+                        return [.. order.Select(i => rows[i])];
+                    }
+                    tieOpen ??= "a snapshot or forward-only sort of >= 16 rows with distinct ORDER BY keys uses an unidentified multi-level quicksort tie permutation";
+                }
+
+                if (!sorter.TryFinish(out SortMergeCursor? cursor, out failure))
+                {
+                    return null;
+                }
+
+                using SortMergeCursor activeCursor = cursor!;
+                List<SortSpillRecord> drained;
+                if (plan.Top is { } top && Count(top, rows.Count) is long topCount && topCount < rows.Count)
+                {
+                    if (!activeCursor.TryDrainTopWithTies(topCount, out drained, out failure))
+                    {
+                        return null;
+                    }
+                    _spilledTopAlreadyCut = true;
+                }
+                else
+                {
+                    drained = new List<SortSpillRecord>(rows.Count);
+                    while (activeCursor.TryNext(out SortSpillRecord rec, out failure))
+                    {
+                        drained.Add(rec);
+                    }
+                    if (failure is not null)
+                    {
+                        for (int i = 0; i < drained.Count; i++)
+                        {
+                            SortSpillRecord d = drained[i];
+                            d.Dispose();
+                        }
+                        return null;
+                    }
+                }
+
+                var sorted = new List<ResultRow>(drained.Count);
+                NativeVariant[]? prevKeys = null;
+                int runStart = 0;
+                int runLen = 0;
+                string? runReason = tieOpen is not null ? $"{tieOpen} (qualified.md R-SORT-3 tie order)" : null;
+
+                try
+                {
+                    for (int i = 0; i < drained.Count; i++)
+                    {
+                        SortSpillRecord rec = drained[i];
+                        sorted.Add(UnpackResultRow(rec.PayloadCells, i));
+                        if (runReason is not null)
+                        {
+                            if (prevKeys is null)
+                            {
+                                prevKeys = new NativeVariant[k];
+                                for (int j = 0; j < k; j++)
+                                {
+                                    prevKeys[j] = Copy(rec.KeyCells[j]);
+                                }
+                                runStart = 0;
+                                runLen = 1;
+                            }
+                            else
+                            {
+                                if (!comparer.TryAreSqlKeysEqual(prevKeys, rec.KeyCells, out bool sameKey, out failure))
+                                {
+                                    return null;
+                                }
+                                if (sameKey)
+                                {
+                                    runLen++;
+                                }
+                                else
+                                {
+                                    if (runLen > 1)
+                                    {
+                                        _runs.Add((runStart, runLen, runReason));
+                                    }
+                                    ClearProbe(prevKeys, k);
+                                    for (int j = 0; j < k; j++)
+                                    {
+                                        prevKeys[j] = Copy(rec.KeyCells[j]);
+                                    }
+                                    runStart = i;
+                                    runLen = 1;
+                                }
+                            }
+                        }
+                        rec.Dispose();
+                        drained[i] = default;
+                    }
+                    if (runReason is not null && runLen > 1)
+                    {
+                        _runs.Add((runStart, runLen, runReason));
+                    }
+                }
+                finally
+                {
+                    if (prevKeys is not null)
+                    {
+                        ClearProbe(prevKeys, k);
+                    }
+                    for (int i = 0; i < drained.Count; i++)
+                    {
+                        SortSpillRecord rem = drained[i];
+                        rem.Dispose();
+                    }
+                }
+                return sorted;
+            }
+            finally
+            {
+                if (firstKeyRow is not null)
+                {
+                    ClearProbe(firstKeyRow, k);
+                }
+            }
+        }
+
+        private static void PackResultRow(ResultRow row, NativeVariant[] dest)
+        {
+            dest[0] = new NativeVariant { Vt = (ushort)VarType.I4, Int64 = row.Root.Page };
+            dest[1] = new NativeVariant { Vt = (ushort)VarType.UI1, Int64 = row.Root.Row };
+            dest[2] = new NativeVariant { Vt = (ushort)VarType.I4, Int64 = unchecked((uint)row.Group) };
+            dest[3] = new NativeVariant { Vt = (ushort)VarType.I4, Int64 = unchecked((uint)row.Tuple) };
+        }
+
+        private static ResultRow UnpackResultRow(NativeVariant[] payload, int index) =>
+            new(
+                new RowId((uint)(int)payload[0].Int64, (byte)payload[1].Int64),
+                (int)payload[2].Int64,
+                index,
+                (int)payload[3].Int64);
 
         private byte[]? _compositeSlab;
         private int[]? _compositeOffsets;
@@ -5068,6 +5422,20 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 }
                 return rows.GetRange(0, (int)count);
             }
+            if (_spilledTopAlreadyCut)
+            {
+                _runs.RemoveAll(r => r.Start >= rows.Count);
+                return rows;
+            }
+            if (_spilledAllOrderKeysEqual)
+            {
+                if (count <= 0)
+                {
+                    _runs.Clear();
+                    return [];
+                }
+                return rows;
+            }
             int k = plan.Order.Count;
             bool refused = false;
             int end = (int)count;
@@ -5090,6 +5458,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         private List<ResultRow>? Distinct(List<ResultRow> roots, out SqlFailure? failure)
         {
             failure = null;
+            if (UseSpill && plan.ColumnList.Count > 0)
+            {
+                return SpilledDistinct(roots, out failure);
+            }
             int n = plan.ColumnList.Count;
             var values = new List<NativeVariant>();
             var kept = new List<int>(); // indexes into roots, sorted by their values
@@ -5153,6 +5525,86 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 ClearSlots(values);
             }
             return [.. kept.Select((r, i) => roots[r] with { Index = i })];
+        }
+
+        private List<ResultRow>? SpilledDistinct(List<ResultRow> roots, out SqlFailure? failure)
+        {
+            failure = null;
+            int n = plan.ColumnList.Count;
+            var comparer = new SqlKeyComparer(Collation);
+            using var distinct = new SpillableHashDistinct(
+                comparer,
+                keyCount: n,
+                payloadCount: 4,
+                GetSpillBudget(),
+                executionOptions!.TempStore,
+                executionOptions,
+                duplicateValidator: (rep, cur) =>
+                    SameTupleOrAdmittedSpellingVariants(rep, cur, n, observableColumns, plan.ColumnList) ? null : Spelling(),
+                cancellation: cancellationToken);
+
+            var tuple = new NativeVariant[n];
+            var payload = new NativeVariant[4];
+            for (int r = 0; r < roots.Count; r++)
+            {
+                Stand(roots[r]);
+                for (int c = 0; c < n; c++)
+                {
+                    if (_constants[c].Vt != (ushort)VarType.Empty)
+                    {
+                        tuple[c] = Copy(_constants[c]);
+                        continue;
+                    }
+                    if (!EvaluateProjected(c, SqlPhase.Open, out NativeVariant v, out failure))
+                    {
+                        ClearProbe(tuple, c);
+                        return null;
+                    }
+                    tuple[c] = v;
+                }
+                PackResultRow(roots[r], payload);
+                if (!distinct.TryInsert(tuple, payload, orderToken: r, provenanceHandle: (uint)r, out _, out failure))
+                {
+                    ClearProbe(tuple, n);
+                    return null;
+                }
+                ClearProbe(tuple, n);
+            }
+
+            if (!distinct.TryDrainAscending(out List<SortSpillRecord> uniqueRows, out failure))
+            {
+                return null;
+            }
+            var result = new List<ResultRow>(uniqueRows.Count);
+            for (int i = 0; i < uniqueRows.Count; i++)
+            {
+                SortSpillRecord rec = uniqueRows[i];
+                result.Add(UnpackResultRow(rec.PayloadCells, i));
+                rec.Dispose();
+            }
+            return result;
+        }
+
+        private static bool SameTupleOrAdmittedSpellingVariants(
+            NativeVariant[] a,
+            NativeVariant[] b,
+            int n,
+            bool[]? observable,
+            IReadOnlyList<ResultColumn> columns)
+        {
+            for (int j = 0; j < n; j++)
+            {
+                if (observable is not null && !observable[j])
+                {
+                    continue;
+                }
+                bool isMemo = columns[j].FieldType == 12 || columns[j].SourceColumn?.Column.TypeCode == NativeTypes.Memo;
+                if (!SameOrAdmittedSpelling(a[j], b[j], isMemo))
+                {
+                    return false;
+                }
+            }
+            return true;
         }
 
         /// <summary>
@@ -5269,6 +5721,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             // on 64-bit extreme rows (long.MinValue, long.MinValue + 1, long.MaxValue), succeeds for |v| <= 2147483648,
             // and leaves intermediate magnitudes (2^31, 2^63-1) unprobed.
             HashSet<ColumnDescriptor>? mixedBigIntSumColumns = FindMixedBigIntSumColumns(aggregates);
+            if (UseSpill && keys > 0)
+            {
+                return SpilledGroups(roots, keys, aggregates, checkIndexedGroupSize, mixedBigIntSumColumns, out failure);
+            }
             DatabaseCollation? groupCollation = Collation as DatabaseCollation;
             bool useGroupComposite = keys > 0 && groupCollation is not null;
             var groupCommons = new VarType[keys];
@@ -5474,6 +5930,198 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 return _slotWidth == 0 ? 0 : index;
             }
         }
+
+        private List<ResultRow>? SpilledGroups(
+            List<ResultRow> roots,
+            int keys,
+            List<AggregateSpec> aggregates,
+            bool checkIndexedGroupSize,
+            HashSet<ColumnDescriptor>? mixedBigIntSumColumns,
+            out SqlFailure? failure)
+        {
+            failure = null;
+            var keySpecs = new SqlKeyColumnSpec[keys];
+            for (int k = 0; k < keys; k++)
+            {
+                byte? bareType = plan.Keys[k].BareField?.Column.TypeCode;
+                bool isGuid = bareType == NativeTypes.Guid;
+                bool memoPrefix = plan.KeyMemoPrefix[k];
+                keySpecs[k] = new SqlKeyColumnSpec(Descending: false, MemoPrefix: memoPrefix, IsGuid: isGuid);
+            }
+
+            var comparer = new SqlKeyComparer(Collation, keySpecs);
+            using var store = new SpillableAggregateStore(
+                comparer,
+                keys,
+                aggregates.Count,
+                GetSpillBudget(),
+                executionOptions!.TempStore,
+                executionOptions,
+                descriptorVersion: 1,
+                keyDescriptorId: 1,
+                cancellation: cancellationToken);
+
+            NativeVariant[] probe = new NativeVariant[keys];
+            List<int>? indexedGroupCounts = checkIndexedGroupSize ? [] : null;
+            SqlFailure? unprobedMixedBigInt = null;
+
+            foreach (ResultRow root in roots)
+            {
+                Stand(root);
+                for (int k = 0; k < keys; k++)
+                {
+                    BoundExpression key = plan.Keys[k];
+                    if (!key.Evaluate(this))
+                    {
+                        ClearProbe(probe, k);
+                        failure = At(key.LastFailure!);
+                        return null;
+                    }
+                    if (plan.KeyMemoPrefix[k] && plan.KeyReferenced[k] && key.Value.Vt == (ushort)VarType.Bstr && Bstrs.Chars(key.Value.Pointer).Length > 255)
+                    {
+                        ClearProbe(probe, k);
+                        failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.GroupByLongValue", "projected GROUP BY Memo longer than 255 units (qualified.md R-SORT-3 Length510)");
+                        return null;
+                    }
+                    probe[k] = Copy(key.Value);
+                }
+
+                if (!store.TryGetOrCreateGroup(probe, out AggregateGroupState? group, out _, out failure))
+                {
+                    ClearProbe(probe, keys);
+                    return null;
+                }
+
+                for (int k = 0; k < keys; k++)
+                {
+                    bool isMemo = plan.KeyMemoPrefix[k] || plan.Keys[k].BareField?.Column.TypeCode == NativeTypes.Memo;
+                    if (plan.KeyReferenced[k] && !SameOrAdmittedSpelling(probe[k], group!.Keys[k], isMemo))
+                    {
+                        ClearProbe(probe, keys);
+                        failure = Spelling();
+                        return null;
+                    }
+                }
+                ClearProbe(probe, keys);
+
+                if (indexedGroupCounts is not null)
+                {
+                    int ord = (int)group!.OrderToken;
+                    while (indexedGroupCounts.Count <= ord)
+                    {
+                        indexedGroupCounts.Add(0);
+                    }
+                    indexedGroupCounts[ord]++;
+                }
+
+                for (int a = 0; a < aggregates.Count; a++)
+                {
+                    AggregateState st = ToAggregateState(group!.Accumulators[a]);
+                    // Transfer ownership of retained Value into local st for Step, then commit back without double-freeing.
+                    group.Accumulators[a].Value = default;
+                    if (!Step(aggregates[a], ref st, mixedBigIntSumColumns, ref unprobedMixedBigInt, out failure))
+                    {
+                        SelectValues.Clear(ref st.Value);
+                        return null;
+                    }
+                    if (!store.TryCommitCellStep(group, a, ToAccumulator(st), out failure))
+                    {
+                        SelectValues.Clear(ref st.Value);
+                        return null;
+                    }
+                }
+            }
+
+            if (indexedGroupCounts is not null)
+            {
+                const int MaxRecordedIndexedGroupRows = 16;
+                foreach (int count in indexedGroupCounts)
+                {
+                    if (count > MaxRecordedIndexedGroupRows)
+                    {
+                        failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.FeedOrderIndex", "an order-sensitive aggregate grouped by an indexed key: the feed order through the index is not identified (PAR-FOLD)");
+                        return null;
+                    }
+                }
+            }
+            if (unprobedMixedBigInt is not null)
+            {
+                failure = unprobedMixedBigInt;
+                return null;
+            }
+
+            var rows = new List<ResultRow>();
+            if (!store.TryDrainInKeyOrder(
+                group =>
+                {
+                    int g = _slots.Count / Math.Max(1, _slotWidth);
+                    for (int i = 0; i < _slotWidth; i++)
+                    {
+                        _slots.Add(default);
+                    }
+                    for (int k = 0; k < keys; k++)
+                    {
+                        _slots[(g * _slotWidth) + k] = Copy(group.Keys[k]);
+                    }
+                    for (int a = 0; a < aggregates.Count; a++)
+                    {
+                        AggregateState st = ToAggregateState(group.Accumulators[a]);
+                        group.Accumulators[a].Value = default;
+                        _slots[(g * _slotWidth) + keys + a] = Finish(aggregates[a], ref st, out SqlFailure? finFail);
+                        if (finFail is not null)
+                        {
+                            SelectValues.Clear(ref st.Value);
+                            return finFail;
+                        }
+                    }
+                    if (plan.Having is { } having)
+                    {
+                        _group = g;
+                        RowTest t = having.Test(this);
+                        if (t == RowTest.Failed)
+                        {
+                            return At(having.LastFailure!);
+                        }
+                        if (t == RowTest.NoMatch)
+                        {
+                            return null;
+                        }
+                    }
+                    rows.Add(new ResultRow(default, g, rows.Count));
+                    return null;
+                },
+                out failure))
+            {
+                return null;
+            }
+            return rows;
+        }
+
+        private static AggregateState ToAggregateState(in SqlAggregateAccumulator acc) => new()
+        {
+            Count = acc.Count,
+            Sum = acc.Sum,
+            SumSquares = acc.SumSquares,
+            Money = acc.Money,
+            MoneySquares = acc.MoneySquares,
+            DecimalSum = acc.DecimalSum,
+            DecimalSumSquares = acc.DecimalSumSquares,
+            Value = acc.Value,
+            Seen = acc.Seen,
+        };
+
+        private static SqlAggregateAccumulator ToAccumulator(in AggregateState st) => new()
+        {
+            Count = st.Count,
+            Sum = st.Sum,
+            SumSquares = st.SumSquares,
+            Money = st.Money,
+            MoneySquares = st.MoneySquares,
+            DecimalSum = st.DecimalSum,
+            DecimalSumSquares = st.DecimalSumSquares,
+            Value = st.Value,
+            Seen = st.Seen,
+        };
 
         private static bool IsPureCrossTree(SourceNode node) =>
             node is TableNode || (node is CrossNode cross && cross.Items.All(IsPureCrossTree));

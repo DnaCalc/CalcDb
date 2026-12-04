@@ -21,6 +21,16 @@ public enum SqlPhase : byte
 /// </summary>
 public readonly record struct ReadOnlyActionInfo(int Number, string Message, string TargetTable);
 
+/// <summary>Classification of a SQL statement failure (II-11 §§2, 17, 21).</summary>
+public enum SqlFailureKind : byte
+{
+    Engine = 0,
+    NotModelled = 1,
+    TempWorkFailure = 2,
+    ResourceLimit = 3,
+    Canceled = 4,
+}
+
 /// <summary>
 /// A statement's failure (II-11 §2; The Plan §3.2: no exception, text built only on the failure path): ACE's error
 /// number and message, or a named case CalcDb does not model. <see cref="ExcerptExact"/> is false when the message quotes
@@ -38,6 +48,15 @@ public sealed record SqlFailure(SqlPhase Phase, int Number, string Message, stri
 
     public bool IsNotModelled => NotModelled is not null;
 
+    /// <summary>Distinguishes engine errors, unmodelled gaps, temporary spill/work corruption, resource exhaustion, and cancellation.</summary>
+    public SqlFailureKind Kind { get; init; } = NotModelled is not null ? SqlFailureKind.NotModelled : SqlFailureKind.Engine;
+
+    /// <summary>Structured sub-code for temporary-work, resource-limit, or cancellation failures.</summary>
+    public string? FailureCode { get; init; }
+
+    /// <summary>Secondary error retained from cleanup/teardown if one occurred after a primary failure (II-11 §21, T-SQL-61).</summary>
+    public SqlFailure? SecondaryCleanupFailure { get; init; }
+
     public bool ExcerptExact { get; init; } = true;
 
     /// <summary>The text before the quote that <see cref="ExcerptExact"/> is about.</summary>
@@ -52,9 +71,41 @@ public sealed record SqlFailure(SqlPhase Phase, int Number, string Message, stri
     /// <summary>Whether this failure originated inside a SQL domain function (<c>DLookup</c>, <c>DCount</c>, …).</summary>
     public bool FromDomainFunction { get; init; }
 
-    public static SqlFailure Ace(SqlPhase phase, int number, string message) => new(phase, number, message);
+    public static SqlFailure Ace(SqlPhase phase, int number, string message) =>
+        new(phase, number, message) { Kind = SqlFailureKind.Engine };
 
-    public static SqlFailure Open(SqlPhase phase, string name, string detail) => new(phase, 0, detail, name);
+    public static SqlFailure Open(SqlPhase phase, string name, string detail) =>
+        new(phase, 0, detail, name) { Kind = SqlFailureKind.NotModelled };
+
+    /// <summary>
+    /// A temporary-work / spill failure (corrupt/truncated frame, invalid handle generation, spill I/O failure),
+    /// classified distinctly from main-database corruption (II-11 §§17, 21, T-SQL-54).
+    /// </summary>
+    public static SqlFailure TempWork(SqlPhase phase, string code, string detail, SqlFailure? secondary = null) =>
+        new(phase, 0, detail, null)
+        {
+            Kind = SqlFailureKind.TempWorkFailure,
+            FailureCode = code,
+            SecondaryCleanupFailure = secondary,
+        };
+
+    /// <summary>Resource/budget exhaustion during query execution (ACE 3035, II-11 §21, T-SQL-58).</summary>
+    public static SqlFailure ResourceExceeded(SqlPhase phase, string code, string detail, SqlFailure? secondary = null) =>
+        new(phase, 3035, detail, null)
+        {
+            Kind = SqlFailureKind.ResourceLimit,
+            FailureCode = code,
+            SecondaryCleanupFailure = secondary,
+        };
+
+    /// <summary>Query execution canceled before completion, with any secondary cleanup failure preserved (T-SQL-61).</summary>
+    public static SqlFailure Canceled(SqlPhase phase, string detail = "query execution was canceled", SqlFailure? secondary = null) =>
+        new(phase, 0, detail, null)
+        {
+            Kind = SqlFailureKind.Canceled,
+            FailureCode = "OperationCanceled",
+            SecondaryCleanupFailure = secondary,
+        };
 
     /// <summary>
     /// An expression's failure as the statement reports it. A 3077 or 3075 text "… in expression." becomes 3075 "… in
@@ -97,7 +148,11 @@ public sealed record SqlFailure(SqlPhase Phase, int Number, string Message, stri
         return Ace(phase, failure.Number, failure.Message) with { FromDomainFunction = failure.FromDomainFunction };
     }
 
-    public override string ToString() => IsNotModelled ? $"{NotModelled}: {Message}" : $"{Number}: {Message}";
+    public override string ToString() => IsNotModelled
+        ? $"{NotModelled}: {Message}"
+        : Kind == SqlFailureKind.Engine
+            ? $"{Number}: {Message}"
+            : $"{Kind}({FailureCode ?? Number.ToString(System.Globalization.CultureInfo.InvariantCulture)}): {Message}";
 }
 
 /// <summary>ACE's texts for the statement errors (records named at each).</summary>

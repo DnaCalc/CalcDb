@@ -12,6 +12,7 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\CalcDb.Foundation\CalcDb.Foundation.csproj" />
+    <ProjectReference Include="..\CalcDb.Storage\CalcDb.Storage.csproj" />
     <ProjectReference Include="..\CalcDb.Values\CalcDb.Values.csproj" />
     <ProjectReference Include="..\CalcDb.Format\CalcDb.Format.csproj" />
     <ProjectReference Include="..\CalcDb.Isam\CalcDb.Isam.csproj" />
