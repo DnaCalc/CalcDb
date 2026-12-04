@@ -168,16 +168,18 @@ scope or design, the book wins.
 
 - Work in focused coding batches using Roslyn live diagnostics (`roslyn_diag_snapshot` / `diag.get_workspace_snapshot`)
   to stay compiled while editing without invoking MSBuild after small edits. Verify your new work with targeted
-  `dotnet test <project> --no-build --filter ...` (and `-InPlace -Fast` or `-SkipNativePublish` for managed/DAO
-  checks), skipping NativeAOT `CalcDb.Com` publishing and unrelated transitive or oracle suites on inner iterations.
-- After a batch passes Gate 4 review, land clean managed/DAO slices quickly with `tools/landing-check.ps1 -Land
-  -DetachSlot -Fast` (adding `-SkipNativePublish` when only managed code changed, or running full graph + NativeAOT
-  checks when `CalcDb.Com` / `CalcDb.Com.Core` / `CalcDb.Com.Ado` native boundaries changed), immediately returning clean
-  writer slots (`CalcDb-w1`, `CalcDb-w2`) to `master` without blocking on the oracle compare.
-- Run full solution builds, NativeAOT `CalcDb.Com` publish, full transitive project-graph tests, and core compare
-  (`-Snapshot` + `-Compare`) periodically at wave checkpoints (every 2–4 landings) in the background so regressions and
-  NativeAOT differences are still caught promptly without dragging down everyday managed landings; run the wide
-  compare set once a day and before recording wide baselines ([docs/work/landing-check.md](docs/work/landing-check.md)).
+  `dotnet test <project> --no-build --filter ...` (or `-InPlace -Solution CalcDb.<Area>.slnf`), skipping NativeAOT
+  `CalcDb.Com` publishing and unrelated test suites on inner iterations.
+- NativeAOT `CalcDb.Com` publishing is **opt-in** in [tools/landing-check.ps1](tools/landing-check.ps1) (`-PublishNative`,
+  or implied by `-Snapshot` / `-Questions`). Normal managed runs (both default and `-Fast`) skip NativeAOT publish even
+  when `CalcDb.Com*` or `CalcDb.Com.Tests` changes, and run `CalcDb.Com.Tests` with `Category!=NativeAot` (all `667`
+  managed DAO/ADO/ADOX/Wave COM tests, keeping the `47` `[Trait("Category", "NativeAot")]` published-module tests for
+  checkpoints). Land managed slices promptly with `tools/landing-check.ps1 -Land -DetachSlot` (adding `-Fast` for
+  direct-dep iteration) to return clean writer slots (`CalcDb-w1`, `CalcDb-w2`) to `master`.
+- Run explicit **NativeAOT rebuild + fix + compare checkpoints** (`-PublishNative -Snapshot`, plus full unfiltered
+  `CalcDb.Com.Tests` and `calcdb-oracle compare-set --rule calls.structural`) roughly **twice a day**, then park
+  NativeAOT again while managed C#/Roslyn slices proceed; run the wide compare set once a day and before recording wide
+  baselines ([docs/work/landing-check.md](docs/work/landing-check.md)).
 
 ## Oracle conduct (ACE, Access and DAO on Windows)
 
