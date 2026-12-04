@@ -3968,12 +3968,16 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             {
                 consumedReserved = true;
             }
-            if (physical.AllocatedGlobalMapPages.Count > 0)
+            if (physical.AllocatedGlobalMapPages.Count > physical.ConsumedReservedPages.Count)
             {
                 tookPage = true;
                 for (int ai = 0; ai < physical.AllocatedGlobalMapPages.Count; ai++)
                 {
-                    allocatedPages.Add(physical.AllocatedGlobalMapPages[ai]);
+                    uint pg = physical.AllocatedGlobalMapPages[ai];
+                    if (!physical.ConsumedReservedPages.Contains(pg))
+                    {
+                        allocatedPages.Add(pg);
+                    }
                 }
                 if (physical.BaseExtentPages > 0 && (baseExtentPages == 0 || physical.BaseExtentPages < baseExtentPages))
                 {
@@ -3997,12 +4001,25 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         hasAutoNumberTarget |= hasConsumedAutoNumber;
         bool nonUnitIncrement = top.ConsumedAutoNumbers?.Values.Any(m => m.Increment != 1) == true;
         PageCache? file = files.Count == 1 ? files.First() : null;
-        string? unrecorded = file is null ? $"{files.Count} files" : null;
-        unrecorded ??= nonUnitIncrement ? "a non-1 AutoNumber increment" : null;
-        unrecorded ??= consumedReserved ? "consuming a session reserved extent page in a rolled-back statement" : null;
-        bool inExplicitTxn = _frames.Count > 0;
         bool isAccdbOrHeaderless = file is not null && AccdbHeader(file) is not false;
         bool isJet4Mdb = file is not null && Jet4MdbHeader(file);
+        bool inExplicitTxn = _frames.Count > 0;
+        // evidence/r-q68-ready-gate/adox-autogenerate-and-ado-ddl-guid-accdb (4081d67d77.a1 calls 121-127):
+        // A rolled-back INSERT ... SELECT hitting a CHECK constraint on an ACCDB table at external depth 0 after earlier
+        // rows took page(s) from an existing session-reserved extent persists the TableDef counters (+1 commit) and
+        // leaves the reserved extent untouched for Close.
+        bool admittedCheckReserved = !inExplicitTxn
+            && !tookPage
+            && !hasAutoNumberTarget
+            && isAccdbOrHeaderless
+            && _statementRefusal == MutationError.RuleWithoutText
+            && _statementRefusalIsCheckConstraint
+            && top.Changes.Count > 0;
+        string? unrecorded = file is null ? $"{files.Count} files" : null;
+        unrecorded ??= nonUnitIncrement ? "a non-1 AutoNumber increment" : null;
+        unrecorded ??= consumedReserved && !admittedCheckReserved
+            ? "consuming a session reserved extent page in a rolled-back statement"
+            : null;
 
         if (unrecorded is null && !isAccdbOrHeaderless)
         {
@@ -4088,7 +4105,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                     || (_statementRefusal == MutationError.RuleWithoutText
                         && _statementRefusalIsCheckConstraint
                         && isAccdbOrHeaderless
-                        && tookPage
+                        && (tookPage || consumedReserved)
                         && top.Changes.Count > 0);
         unrecorded ??= !isRecordedRefusal
             ? (_statementRefusal is int number

@@ -24,7 +24,12 @@ public static class DeclarationIndex
     public static IReadOnlyList<LibraryDecl> Libraries => _libraries;
 
     /// <summary>Register a generated library declaration (idempotent, thread-safe).</summary>
-    public static void Register(LibraryDecl library)
+    public static void Register(LibraryDecl library) => RegisterCore(library, includeInLibraries: true);
+
+    /// <summary>Register a companion library (for interface/dispatch/coclass lookups) without adding a public typelib entry.</summary>
+    public static void RegisterCompanion(LibraryDecl library) => RegisterCore(library, includeInLibraries: false);
+
+    private static void RegisterCore(LibraryDecl library, bool includeInLibraries)
     {
         if (ByName.ContainsKey(library))
         {
@@ -42,9 +47,12 @@ public static class DeclarationIndex
             }
             Resolved[library] = new System.Collections.Concurrent.ConcurrentDictionary<string, string>(StringComparer.Ordinal);
             ByName[library] = library.Interfaces.ToDictionary(i => i.Name, StringComparer.Ordinal);
-            LibraryDecl[] updated = [.. _libraries, library];
-            Array.Sort(updated, static (a, b) => string.CompareOrdinal(a.Guid.ToString("N"), b.Guid.ToString("N")));
-            _libraries = updated;
+            if (includeInLibraries)
+            {
+                LibraryDecl[] updated = [.. _libraries, library];
+                Array.Sort(updated, static (a, b) => string.CompareOrdinal(a.Guid.ToString("N"), b.Guid.ToString("N")));
+                _libraries = updated;
+            }
         }
     }
 

@@ -287,6 +287,7 @@ internal sealed unsafe class NewFieldObject : DaoObject
     public const short DbDecimal = 20;
     public const short DbDateTimeExtended = 26;
     public const short DbAttachment = 101;
+    public const short DbComplexLong = 104;
     public const short DbComplexText = 109;
 
     internal enum DraftExtendedKind : byte
@@ -317,7 +318,7 @@ internal sealed unsafe class NewFieldObject : DaoObject
         .Get("DefaultValue", (self, args) => ForwardOrDraft(self, "DefaultValue", InvokeKind.PropertyGet, args, _ => CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldDefaultValueGet", "Field.DefaultValue get on an unappended draft Field is not recorded"))))
         .Get("ValidationRule", (self, args) => ForwardOrDraft(self, "ValidationRule", InvokeKind.PropertyGet, args, _ => CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldValidationRuleGet", "Field.ValidationRule get on an unappended draft Field is not recorded"))))
         .Get("ValidationText", (self, args) => ForwardOrDraft(self, "ValidationText", InvokeKind.PropertyGet, args, _ => CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldValidationTextGet", "Field.ValidationText get on an unappended draft Field is not recorded"))))
-        .Get("IsComplex", (self, args) => ForwardOrDraft(self, "IsComplex", InvokeKind.PropertyGet, args, f => Bool(f.Type is DbComplexText or DbAttachment)))
+        .Get("IsComplex", (self, args) => ForwardOrDraft(self, "IsComplex", InvokeKind.PropertyGet, args, f => Bool(f.Type is DbComplexText or DbComplexLong or DbAttachment)))
         .Get("AppendOnly", (self, args) => ForwardOrDraft(self, "AppendOnly", InvokeKind.PropertyGet, args, f => f._appendOnly is { } ao ? Bool(ao) : CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldAppendOnly", "Field.AppendOnly on an unappended draft Field is not recorded"))))
         .Put("AppendOnly", (self, args) => { nint val = args[^1]; return ForwardOrDraft(self, "AppendOnly", InvokeKind.PropertyPut, args, f => f.SetAppendOnly(val)); })
         .Get("Expression", (self, args) => ForwardOrDraft(self, "Expression", InvokeKind.PropertyGet, args, f => f.PropertiesPut.TryGetValue("Expression", out string? expr) ? Text(expr) : CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldExpression", "Field.Expression on an unappended draft Field is not recorded"))))
@@ -468,11 +469,12 @@ internal sealed unsafe class NewFieldObject : DaoObject
         }
         if (t is >= 101 and <= 109)
         {
-            if (forAttachedTable && !isJet4 && t is DbAttachment or DbComplexText)
+            if (forAttachedTable && !isJet4 && t is DbAttachment or DbComplexLong or DbComplexText)
             {
-                // evidence/r-q63-ready-gate/complex-fields-and-column-history-accdb calls 26-34:
-                // attached CreateField("Tags", 109) and CreateField("Att", 101) on ACCDB return a draft Field
-                // (Type=109/101, Size=4, Attributes=0) ready for TableDef.Fields.Append.
+                // evidence/r-q63-ready-gate/complex-fields-and-column-history-accdb calls 26-34;
+                // evidence/r-q68-ready-gate/edit-pub-and-cx-history-persist-accdb (50cf0fcf65.a1 calls 84-89):
+                // attached CreateField("Tags", 109), CreateField("Nums", 104), and CreateField("Att", 101) on ACCDB
+                // return a draft Field (Type=109/104/101, Size=4, Attributes=0) ready for TableDef.Fields.Append.
                 var cxField = new NewFieldObject(engine, fieldName, (short)t, size: 4, isAttachedDecimal: false);
                 CallResult cxResult = Object(cxField);
                 cxField.Release();
@@ -673,13 +675,27 @@ internal sealed unsafe class NewFieldObject : DaoObject
             case DbMemo:
                 return new NewField(Name, NewFieldType.Memo, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, Expression: expression, AppendOnly: _appendOnly ?? false);
             case DbComplexText:
+            case DbComplexLong:
             case DbAttachment:
                 if (!forAttachedTable)
                 {
                     notWritten = $"TableDefs.Append of complex DAO type {Type} is not recorded";
                     return null;
                 }
-                return new NewField(Name, Type == DbComplexText ? NewFieldType.ComplexText : NewFieldType.Attachment, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, Expression: expression);
+                return new NewField(
+                    Name,
+                    Type switch
+                    {
+                        DbComplexText => NewFieldType.ComplexText,
+                        DbComplexLong => NewFieldType.ComplexLong,
+                        _ => NewFieldType.Attachment,
+                    },
+                    Required: required,
+                    AllowZeroLength: azl,
+                    DefaultValue: defaultValue,
+                    ValidationRule: validationRule,
+                    ValidationText: validationText,
+                    Expression: expression);
             case DbGUID:
                 return new NewField(Name, NewFieldType.Guid, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, AutoIncr: isAutoIncr, Expression: expression);
             default:

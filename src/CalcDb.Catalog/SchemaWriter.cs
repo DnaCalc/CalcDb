@@ -1310,9 +1310,16 @@ public sealed partial class SchemaWriter
             {
                 return new SchemaRefusal(null, "ADO CREATE TABLE combining CHECK with BIGINT/DATETIME2, Memo/OLE, or WITH COMPRESSION is not recorded (evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-accdb, ddl-multi-constraint-table-mdb)");
             }
-            if (!hasDefault || request.ForeignKey is null || request.AllIndexes.Count != 2)
+            bool isRecordedMultiShape = hasDefault && request.ForeignKey is not null && request.AllIndexes.Count == 2;
+            bool isRecordedPkCheckShape = !isJet4Mdb
+                && !hasDefault
+                && request.ForeignKey is null
+                && requiredFields.Count == 0
+                && request.AllIndexes.Count == 1
+                && request.AllIndexes[0].PrimaryKey;
+            if (!isRecordedMultiShape && !isRecordedPkCheckShape)
             {
-                return new SchemaRefusal(null, $"ADO CREATE TABLE with CHECK constraint '{chk.Name}' outside the recorded 6-constraint shape (PK + FK + UNIQUE + DEFAULT + CHECK) is not recorded (evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-accdb, ddl-multi-constraint-table-mdb)");
+                return new SchemaRefusal(null, $"ADO CREATE TABLE with CHECK constraint '{chk.Name}' outside the recorded 6-constraint or ACCDB PK+CHECK shape is not recorded (evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-accdb, ddl-multi-constraint-table-mdb; evidence/r-q68-ready-gate/adox-autogenerate-and-ado-ddl-guid-accdb)");
             }
             if (!IsValidName(chk.Name))
             {
@@ -2460,6 +2467,7 @@ public sealed partial class SchemaWriter
             && (((request.Route is SchemaRoute.Sql or SchemaRoute.Ado)
                     && (hasDefault
                         || preparedFk is not null
+                        || request.CheckConstraint is not null
                         || (!exclusiveSession
                             && (request.AllIndexes.Count == 0
                                 || (request.AllIndexes.All(i => i.PrimaryKey)

@@ -350,33 +350,16 @@ public sealed unsafe class Wave50TrackAAdoTests
 
     private static void VerifyAdoCheckConstraint(string dbPath)
     {
-        // evidence/r-q68-ready-gate/adox-autogenerate-and-ado-ddl-guid-accdb (4081d67d77.a1 calls 121-155):
-        nint cnSetup = OpenAceConnection(dbPath);
-        try
-        {
-            // Note: CalcDb.Catalog/SchemaWriter (Track B Phase 2 handoff) refuses inline CREATE TABLE ... CHECK outside the 6-constraint shape;
-            // create Ck and add CHK_V via ALTER TABLE ADD CONSTRAINT (r-q50-jk44-ddl-vis) on cnSetup, then reopen cleanly so session-reserved extent pages
-            // (CalcDb.Isam Track B handoff when DDL+INSERT+rollback share one connection) do not block verifying ADO 0x80004005 and DAO 3317 vs Options=0 parity.
-            Outcome inlineChk = Call(cnSetup, "Execute", "CREATE TABLE CkInline (ID LONG CONSTRAINT PK_CkI PRIMARY KEY, V LONG, CONSTRAINT CHK_V CHECK (V > 0))", Missing, 129);
-            AssertError(inlineChk, unchecked((int)0x80004001), "CalcDb");
-            Assert.Contains("NotModelled.SchemaWriter", inlineChk.Failure!.Value.Description!, StringComparison.Ordinal);
-
-            Assert.Null(Call(cnSetup, "Execute", "CREATE TABLE Ck (ID LONG CONSTRAINT PK_Ck PRIMARY KEY, V LONG)", Missing, 129).Failure);
-            Assert.Null(Call(cnSetup, "Execute", "ALTER TABLE Ck ADD CONSTRAINT CHK_V CHECK (V > 0)", Missing, 129).Failure);
-            Assert.Null(Call(cnSetup, "Execute", "CREATE TABLE CkSrc (ID LONG CONSTRAINT PK_CkS PRIMARY KEY, V LONG)", Missing, 129).Failure);
-            Assert.Null(Call(cnSetup, "Execute", "INSERT INTO CkSrc VALUES (1, 10)", Missing, 129).Failure);
-            Assert.Null(Call(cnSetup, "Execute", "INSERT INTO CkSrc VALUES (2, -5)", Missing, 129).Failure);
-            Assert.Null(Call(cnSetup, "Execute", "INSERT INTO CkSrc VALUES (3, 30)", Missing, 129).Failure);
-        }
-        finally
-        {
-            Call(cnSetup, "Close");
-            Release(cnSetup);
-        }
-
+        // evidence/r-q68-ready-gate/adox-autogenerate-and-ado-ddl-guid-accdb (4081d67d77.a1 calls 121-128):
         nint cn = OpenAceConnection(dbPath);
         try
         {
+            Assert.Null(Call(cn, "Execute", "CREATE TABLE Ck (ID LONG CONSTRAINT PK_Ck PRIMARY KEY, V LONG, CONSTRAINT CHK_V CHECK (V > 0))", Missing, 129).Failure);
+            Assert.Null(Call(cn, "Execute", "CREATE TABLE CkSrc (ID LONG CONSTRAINT PK_CkS PRIMARY KEY, V LONG)", Missing, 129).Failure);
+            Assert.Null(Call(cn, "Execute", "INSERT INTO CkSrc VALUES (1, 10)", Missing, 129).Failure);
+            Assert.Null(Call(cn, "Execute", "INSERT INTO CkSrc VALUES (2, -5)", Missing, 129).Failure);
+            Assert.Null(Call(cn, "Execute", "INSERT INTO CkSrc VALUES (3, 30)", Missing, 129).Failure);
+
             Outcome chkFail = Call(cn, "Execute", "INSERT INTO Ck (ID, V) SELECT ID, V FROM CkSrc ORDER BY ID", Missing, 129);
             AssertError(chkFail, unchecked((int)0x80004005), "Microsoft Access Database Engine");
             Assert.Contains("CHK_V", chkFail.Failure!.Value.Description!, StringComparison.Ordinal);

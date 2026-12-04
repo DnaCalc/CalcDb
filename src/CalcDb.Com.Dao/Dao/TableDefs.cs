@@ -1779,7 +1779,13 @@ internal static class ColumnFacts
             // TableDef calculated columns report dbVariableField (2); recordset DataUpdatable/Attributes stay refused.
             return updatable ? null : 2;
         }
-        if ((column.Flags & UnrecordedFlags) != 0)
+        if ((column.Flags & HyperlinkFlag) != 0)
+        {
+            return null;
+        }
+        // evidence/r-q68-ready-gate/adox-autogenerate-and-ado-ddl-guid-accdb (4081d67d77.a1 call 86[1].2):
+        // TableDef AutoGenerate GUID column (Flags=0x43) reports dbFixedField (1).
+        if ((column.Flags & AutoGuidFlag) != 0 && (updatable || column.TypeCode != NativeTypes.Guid))
         {
             return null;
         }
@@ -1801,8 +1807,9 @@ internal static class ColumnFacts
         ? column.NumericPrecision
         : (ushort)column.TypeInfo is 0 ? 1024 : (ushort)column.TypeInfo;
 
-    /// <summary>The column flags no record maps to an attribute: auto-GUID 0x40 and hyperlink 0x80.</summary>
-    private const byte UnrecordedFlags = 0x40 | 0x80;
+    /// <summary>Auto-GUID flag 0x40 (recorded on TableDef GUID columns) and hyperlink flag 0x80 (unrecorded).</summary>
+    private const byte AutoGuidFlag = 0x40;
+    private const byte HyperlinkFlag = 0x80;
 
     /// <summary>A stored column property of <paramref name="name"/> in the table's blob (CAT-P), or <paramref name="unset"/> when none is stored.</summary>
     public static CallResult Stored(PropertyBlob? blob, ColumnDescriptor column, string name, CallResult unset)

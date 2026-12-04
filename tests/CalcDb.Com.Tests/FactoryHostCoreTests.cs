@@ -204,6 +204,14 @@ public sealed unsafe class FactoryHostCoreTests
         Assert.Equal("10.0", InvokeGetText(connection, connectionVersion, out _));
         Assert.False(IsLoaded("msado15.dll"));
         Release(connection);
+        // Companion ADOX classes activate through CalcDb.dll under Active binding without loading msadox.dll (4081d67d77.a1).
+        Assert.Equal(0, Create(new Guid("00000602-0000-0010-8000-00AA006D2EA4"), 0, ClsctxInprocServer, IidIDispatch, out nint adoxCatalog));
+        Assert.Equal(Path.GetFullPath(PublishedModule), ModuleOf(Vtable(adoxCatalog)[6]), ignoreCase: true);
+        Assert.Equal(0, Create(new Guid("00000609-0000-0010-8000-00AA006D2EA4"), 0, ClsctxInprocServer, IidIDispatch, out nint adoxTable));
+        Assert.Equal(Path.GetFullPath(PublishedModule), ModuleOf(Vtable(adoxTable)[6]), ignoreCase: true);
+        Assert.False(IsLoaded("msadox.dll"));
+        Release(adoxTable);
+        Release(adoxCatalog);
         HostRegistration(engine, ref scope);
         ManagedPiaRoute(engine);
 

@@ -692,10 +692,8 @@ public sealed class SameWidthWriter(TableFootprints footprints)
     /// </summary>
     public bool IsEmptyWithoutDataPages(PrivateOverlay? seen = null)
     {
-        if (LiveRowCount(seen) != 0)
-        {
-            return false;
-        }
+        // A table with no owned data pages has zero committed rows even if a prior rolled-back CHECK statement left
+        // TableDef.RowCount > 0 (evidence/r-q68-ready-gate/adox-autogenerate-and-ado-ddl-guid-accdb, 4081d67d77.a1 calls 126 -> 147).
         IReadOnlyList<uint>? owned = UsageMaps.Pages(Seen(seen), _d, _table.OwnedMap, ExtentOf(seen), out TraversalFailure? ownedFailure);
         return ownedFailure is null && owned is { Count: 0 };
     }

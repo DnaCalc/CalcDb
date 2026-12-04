@@ -114,7 +114,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
             return CallResult.Fail(failure);
         }
         ComplexColumnInfo? info = infos.FirstOrDefault(i => string.Equals(i.ColumnName, parentComplexCol.Name, StringComparison.OrdinalIgnoreCase));
-        if (info is null || info.DaoComplexType is not (109 or 101))
+        if (info is null || info.DaoComplexType is not (109 or 104 or 101))
         {
             failure = Failure.NotModelled(
                 "NotModelled.FieldType",

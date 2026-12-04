@@ -55,11 +55,16 @@ internal static unsafe class ActivationProfile
 
     public static readonly ClassDescriptor CompatibilityRecord = new(new Guid("00000560-0000-0010-8000-00AA006D2EA4"), "ADODB.Record", ActivationRole.Compatibility, RecordObject.Create);
 
+    public static readonly ClassDescriptor CompatibilityCatalog = new(new Guid("00000602-0000-0010-8000-00AA006D2EA4"), "ADOX.Catalog", ActivationRole.Compatibility, AdoxCatalogObject.Create);
+
+    public static readonly ClassDescriptor CompatibilityTable = new(new Guid("00000609-0000-0010-8000-00AA006D2EA4"), "ADOX.Table", ActivationRole.Compatibility, AdoxTableObject.Create);
+
     public static IReadOnlyList<ClassDescriptor> Classes { get; } =
     [
         OwnDBEngine, CompatibilityDBEngine,
         OwnConnection, OwnRecordset, OwnCommand, OwnStream, OwnRecord,
         CompatibilityConnection, CompatibilityRecordset, CompatibilityCommand, CompatibilityStream, CompatibilityRecord,
+        CompatibilityCatalog, CompatibilityTable,
     ];
 
     /// <summary>The descriptor and the binding a factory for <paramref name="clsid"/> captures now, or the refusal.</summary>

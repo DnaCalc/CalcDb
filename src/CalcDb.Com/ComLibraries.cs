@@ -4,8 +4,8 @@ using CalcDb.Com.Declarations;
 namespace CalcDb.Com;
 
 /// <summary>
-/// Ensures both the DAO and ADO generated declaration libraries are registered with <see cref="DeclarationIndex"/>
-/// in deterministic order (DAO, then ADO) before type-library export or registration iterates them.
+/// Ensures the DAO, ADO, and companion ADOX declaration libraries are registered with
+/// <see cref="DeclarationIndex"/> in deterministic order before type-library export or activation uses them.
 /// </summary>
 internal static class ComLibraries
 {
@@ -13,5 +13,6 @@ internal static class ComLibraries
     {
         DeclarationIndex.Register(DaoTypes.Library);
         DeclarationIndex.Register(AdoTypes.Library);
+        DeclarationIndex.RegisterCompanion(AdoxTypes.Library);
     }
 }
