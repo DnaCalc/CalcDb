@@ -550,15 +550,15 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
                 {
                     _knownCount = (int)cursorCount;
                 }
+                else if (_cursor.Eof && _cursorIndex >= 0 && index == _cursorIndex + 1)
+                {
+                    _knownCount = _cursorIndex + 1;
+                }
                 else if (string.Equals(openName, "NotModelled.QueryRecordCount.FetchFailure", StringComparison.Ordinal))
                 {
                     _cursorIndex = -1;
                     failure = Failure.NotModelled(openName!, openDetail!);
                     return false;
-                }
-                else if (_cursor.Eof && _cursorIndex >= 0 && index == _cursorIndex + 1)
-                {
-                    _knownCount = _cursorIndex + 1;
                 }
             }
             _cursorIndex = -1;
@@ -897,6 +897,8 @@ internal sealed class MemoryRowSource : IAdoRowSource
     private readonly Lock _fetchGate = new();
     private readonly AdoFieldDescriptor[] _columns;
     private readonly List<MemoryCell[]> _rows;
+    private readonly Dictionary<int, MappedProviderError>? _deferredSeekErrors;
+    private bool _consumedDeferredSeekError;
     private List<MemoryCell[]>? _pendingRows;
     private CancellationTokenSource? _fetchCts;
     private Task? _fetchTask;
@@ -905,15 +907,32 @@ internal sealed class MemoryRowSource : IAdoRowSource
     private readonly PersistedColumn[]? _persistColumns;
     private int _current = -1;
 
+    public MappedProviderError? LastSeekProviderError { get; private set; }
+
+    public bool HasDeferredSeekErrors
+    {
+        get
+        {
+            lock (_fetchGate)
+            {
+                return _deferredSeekErrors is { Count: > 0 } || _consumedDeferredSeekError;
+            }
+        }
+    }
+
     private MemoryRowSource(
         AdoFieldDescriptor[] columns,
         List<MemoryCell[]> rows,
         IReadOnlyList<string>? heldTables = null,
         PersistedColumn[]? persistColumns = null,
-        List<MemoryCell[]>? pendingAsyncRows = null)
+        List<MemoryCell[]>? pendingAsyncRows = null,
+        Dictionary<int, MappedProviderError>? deferredSeekErrors = null,
+        bool consumedDeferredSeekError = false)
     {
         _columns = columns;
         _rows = rows;
+        _deferredSeekErrors = deferredSeekErrors is { Count: > 0 } ? deferredSeekErrors : null;
+        _consumedDeferredSeekError = consumedDeferredSeekError;
         _heldTables = heldTables ?? [];
         _persistColumns = persistColumns;
         if (rows.Count > 0)
@@ -1015,12 +1034,28 @@ internal sealed class MemoryRowSource : IAdoRowSource
         }
         try
         {
-            for (int rowIndex = 0; ; rowIndex++)
+            Dictionary<int, MappedProviderError>? deferredSeekErrors = null;
+            for (int rowIndex = 0; ;)
             {
                 if (!inner.TrySeek(rowIndex, out failure))
                 {
                     if (failure is not null)
                     {
+                        if (!isClientCursor
+                            && rows.Count > 0
+                            && failure.Kind != FailureKind.NotModelled
+                            && inner is SelectRowSource srs
+                            && srs.LastSeekProviderError is { } provErr)
+                        {
+                            // r-q68-ready-gate/ado-events-async-and-persist-accdb (6b6ddc9645.a1 ar2):
+                            // Retain post-row-0 WHERE provider failures per slot so server static cursors
+                            // open cleanly and surface each failure when MoveNext crosses that slot.
+                            deferredSeekErrors ??= [];
+                            deferredSeekErrors[rows.Count] = provErr;
+                            rows.Add([]);
+                            failure = null;
+                            continue;
+                        }
                         DisposeRows(rows);
                         return null;
                     }
@@ -1053,15 +1088,16 @@ internal sealed class MemoryRowSource : IAdoRowSource
                     cells[c] = new MemoryCell(val, null);
                 }
                 rows.Add(cells);
+                rowIndex++;
             }
             if (asyncNonBlocking && rows.Count > 1)
             {
                 int initialCount = Math.Min(1000, Math.Max(1, rows.Count / 4));
                 List<MemoryCell[]> initialRows = rows.GetRange(0, initialCount);
                 List<MemoryCell[]> remainingRows = rows.GetRange(initialCount, rows.Count - initialCount);
-                return new MemoryRowSource(columns, initialRows, heldTables, persistColumns, remainingRows);
+                return new MemoryRowSource(columns, initialRows, heldTables, persistColumns, remainingRows, deferredSeekErrors);
             }
-            return new MemoryRowSource(columns, rows, heldTables, persistColumns);
+            return new MemoryRowSource(columns, rows, heldTables, persistColumns, deferredSeekErrors: deferredSeekErrors);
         }
         catch
         {
@@ -1083,8 +1119,23 @@ internal sealed class MemoryRowSource : IAdoRowSource
         lock (_fetchGate)
         {
             var rows = new List<PersistedRow>(_rows.Count);
+            int rowIndex = 0;
             foreach (MemoryCell[] row in _rows)
             {
+                if (row.Length < colCount)
+                {
+                    foreach (PersistedRow pr in rows)
+                    {
+                        pr.Dispose();
+                    }
+                    refusal = _deferredSeekErrors is not null && _deferredSeekErrors.TryGetValue(rowIndex, out MappedProviderError seekErr)
+                        ? seekErr.ComFailure
+                        : Failure.NotModelled(
+                            "NotModelled.AdoPersistDeferredRowError",
+                            "Persisting a Recordset with a deferred row-evaluation error has no retained ACE record");
+                    return null;
+                }
+                rowIndex++;
                 var cur = new OwnedVariant[colCount];
                 var orig = new OwnedVariant[colCount];
                 for (int c = 0; c < colCount; c++)
@@ -1153,6 +1204,7 @@ internal sealed class MemoryRowSource : IAdoRowSource
 
     public bool TrySeek(int index, out Failure? failure)
     {
+        LastSeekProviderError = null;
         failure = null;
         lock (_fetchGate)
         {
@@ -1160,8 +1212,45 @@ internal sealed class MemoryRowSource : IAdoRowSource
             {
                 return false;
             }
+            if (_consumedDeferredSeekError && index < _current)
+            {
+                failure = Failure.NotModelled(
+                    "NotModelled.AdoCursorRevisitAfterRowError",
+                    "Repositioning backward after a deferred WHERE row error on a server static Recordset has no retained ACE record");
+                return false;
+            }
+            if (_deferredSeekErrors is not null && _deferredSeekErrors.TryGetValue(index, out MappedProviderError seekErr))
+            {
+                RemoveDeferredSeekRowLocked(index);
+                LastSeekProviderError = seekErr;
+                failure = seekErr.ComFailure;
+                return false;
+            }
             _current = index;
             return true;
+        }
+    }
+
+    private void RemoveDeferredSeekRowLocked(int index)
+    {
+        _rows.RemoveAt(index);
+        _deferredSeekErrors!.Remove(index);
+        _consumedDeferredSeekError = true;
+        if (_deferredSeekErrors.Count > 0)
+        {
+            List<KeyValuePair<int, MappedProviderError>> shifted = [];
+            foreach (KeyValuePair<int, MappedProviderError> kv in _deferredSeekErrors)
+            {
+                if (kv.Key > index)
+                {
+                    shifted.Add(kv);
+                }
+            }
+            foreach (KeyValuePair<int, MappedProviderError> kv in shifted)
+            {
+                _deferredSeekErrors.Remove(kv.Key);
+                _deferredSeekErrors[kv.Key - 1] = kv.Value;
+            }
         }
     }
 
@@ -1172,7 +1261,13 @@ internal sealed class MemoryRowSource : IAdoRowSource
     {
         lock (_fetchGate)
         {
-            MemoryCell cell = _rows[rowIndex][ordinal];
+            MemoryCell[] row = _rows[rowIndex];
+            if (row.Length == 0 && _deferredSeekErrors is not null && _deferredSeekErrors.TryGetValue(rowIndex, out MappedProviderError seekErr))
+            {
+                failure = seekErr.ComFailure;
+                return null;
+            }
+            MemoryCell cell = row[ordinal];
             if (cell.Refusal is { } refusal)
             {
                 failure = refusal;
@@ -1229,7 +1324,16 @@ internal sealed class MemoryRowSource : IAdoRowSource
                 }
                 copy.Add(cells);
             }
-            return new MemoryRowSource(_columns, copy, _heldTables, _persistColumns);
+            Dictionary<int, MappedProviderError>? clonedErrors = _deferredSeekErrors is { Count: > 0 }
+                ? new Dictionary<int, MappedProviderError>(_deferredSeekErrors)
+                : null;
+            return new MemoryRowSource(
+                _columns,
+                copy,
+                _heldTables,
+                _persistColumns,
+                deferredSeekErrors: clonedErrors,
+                consumedDeferredSeekError: _consumedDeferredSeekError);
         }
     }
 
@@ -2288,13 +2392,14 @@ internal sealed unsafe class RecordsetObject : AdoObject
         }
         if (_rows!.TrySeek(baseIndex, out failure))
         {
-            if (IsServerStaticBookmarkMode)
+            if (IsServerStaticBookmarkMode && _rows is not MemoryRowSource { HasDeferredSeekErrors: true })
             {
                 EnsureServerStaticBookmark(baseIndex);
             }
             return true;
         }
-        providerError = (_rows as SelectRowSource)?.LastSeekProviderError;
+        providerError = (_rows as SelectRowSource)?.LastSeekProviderError
+            ?? (_rows as MemoryRowSource)?.LastSeekProviderError;
         return false;
     }
 
@@ -4979,6 +5084,12 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             return CallResult.Fail(refusal);
         }
+        if (_rows is MemoryRowSource { HasDeferredSeekErrors: true })
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoDeferredRowErrorBookmarkOrCount",
+                "Reading RecordCount on a server static Recordset with deferred WHERE row errors has no retained ACE record"));
+        }
         int count = _hasBookmarks && ViewKnownCount >= 0 ? ViewKnownCount : -1;
         if (count > 0 && IsServerStaticBookmarkMode)
         {
@@ -5414,8 +5525,14 @@ internal sealed unsafe class RecordsetObject : AdoObject
             // r-q2-ado-misc/book-static-exchange rc: client static Bookmark is stable 1-based VT_R8 BookmarkId.
             return CallResult.Of(OwnedVariant.FromDouble((double)row.BookmarkId));
         }
-        if (_rows is MemoryRowSource)
+        if (_rows is MemoryRowSource mem)
         {
+            if (mem.HasDeferredSeekErrors)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AdoDeferredRowErrorBookmarkOrCount",
+                    "Reading Bookmark on a server static Recordset with deferred WHERE row errors has no retained ACE record"));
+            }
             int baseIndex = _viewMap is not null ? _viewMap[_position] : _position;
             if (IsServerStaticBookmarkMode)
             {
@@ -5446,6 +5563,12 @@ internal sealed unsafe class RecordsetObject : AdoObject
         if (IsEditing)
         {
             return NotImplemented("Recordset.Bookmark put while editing (not recorded)");
+        }
+        if (_rows is MemoryRowSource { HasDeferredSeekErrors: true })
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoDeferredRowErrorBookmarkOrCount",
+                "Setting Bookmark on a server static Recordset with deferred WHERE row errors has no retained ACE record"));
         }
         if (_rows is KeysetRowSource ksGuard && (_viewMap is not null || ksGuard.HasKeysetShapeMutated))
         {

@@ -71,6 +71,7 @@ internal sealed unsafe class ContainerObject : DaoObject
             _documents = new DefinitionCollection(DaoTypes.Documents, "DAO.Documents", Database, names, make)
             {
                 Membership = DocumentsMembership,
+                Refreshed = (_, held) => DocumentsRefreshed(held),
             };
         }
         return _documents;
@@ -81,6 +82,27 @@ internal sealed unsafe class ContainerObject : DaoObject
         CatalogEntry[] documents = [.. Database.Catalog.Entries.Where(e => e.ParentId == _entry.Id && (e.Flags & DatabaseObject.HiddenFromTableDefs) == 0)
             .OrderBy(e => e.Name, StringComparer.OrdinalIgnoreCase)];
         return ([.. documents.Select(e => e.Name)], (c, i) => new DocumentObject(c, this, documents[i]), null);
+    }
+
+    private void DocumentsRefreshed(IReadOnlyList<(string Name, DaoObject Wrapper)> held)
+    {
+        // evidence/r-q68-ready-gate/mdb-pos-create-pages-and-date-append-accdb (27023f7cfd.a1 calls 82-92):
+        // Held Document survives DROP TABLE until Documents.Refresh(), then stays 3420 permanently even after CREATE TABLE.
+        foreach ((_, DaoObject wrapper) in held)
+        {
+            if (wrapper is DocumentObject doc && !doc.Invalid)
+            {
+                bool stillPresent = Database.Catalog.Entries.Any(e =>
+                    e.Id == doc.Entry.Id
+                    && e.ParentId == _entry.Id
+                    && (e.Flags & DatabaseObject.HiddenFromTableDefs) == 0
+                    && string.Equals(e.Name, doc.Entry.Name, StringComparison.OrdinalIgnoreCase));
+                if (!stillPresent)
+                {
+                    doc.InvalidateDropped();
+                }
+            }
+        }
     }
 
     public string Name => _entry.Name;
@@ -123,6 +145,7 @@ internal sealed unsafe class DocumentObject : DaoObject
     private readonly CatalogEntry _entry;
     private PropertiesObject? _properties;
     private bool _permissionsPutAttempted;
+    private bool _dropped;
 
     public DocumentObject(DefinitionCollection owner, ContainerObject container, CatalogEntry entry) : base(Decl, Vtable, owner.Engine, "DAO.Document")
     {
@@ -133,9 +156,13 @@ internal sealed unsafe class DocumentObject : DaoObject
         container.AddRef();
     }
 
+    internal CatalogEntry Entry => _entry;
+
     private DatabaseObject Database => _owner.Database;
 
-    public override bool Invalid => Database.Closed;
+    public override bool Invalid => _dropped || Database.Closed;
+
+    internal void InvalidateDropped() => _dropped = true;
 
     protected override OperationTable Table => Operations;
 
