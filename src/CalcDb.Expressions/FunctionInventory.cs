@@ -1,3 +1,4 @@
+using CalcDb.Expressions.Host;
 using CalcDb.Values.Scalar;
 
 namespace CalcDb.Expressions;
@@ -122,11 +123,26 @@ public static class FunctionInventory
     /// <summary>A function's availability, its kernel operation (null for expression-layer, Unknown, and Domain entries) and its result's static type.</summary>
     public readonly record struct Entry(FunctionAvailability Availability, ScalarOperation? Operation, StaticType Type);
 
-    private readonly record struct Record(Entry Entry, ExprFunction Function);
+    /// <summary>
+    /// Capability and host-family metadata for a function in <see cref="FunctionInventory"/>
+    /// (II-10 §§22–23; <c>evidence/r-access-host/eval-context</c>, <c>sandbox-control</c>).
+    /// </summary>
+    public readonly record struct FunctionMetadata(
+        string CanonicalName,
+        FunctionAvailability Availability,
+        FunctionSemanticFamily Family,
+        string PolicyCapabilityIdentity,
+        bool IsSandboxBlockedInExpressionService,
+        bool RequiresHostContext);
+
+    private readonly record struct Record(Entry Entry, ExprFunction Function, FunctionMetadata Metadata);
 
     private static readonly Dictionary<string, Record> Names = Build();
 
     public static Entry? Resolve(string name) => Names.TryGetValue(name, out Record r) ? r.Entry : null;
+
+    /// <summary>Return capability/host-family metadata for <paramref name="name"/> without altering standalone <see cref="Resolve"/>.</summary>
+    public static FunctionMetadata? ResolveMetadata(string name) => Names.TryGetValue(name, out Record r) ? r.Metadata : null;
 
     internal static ExprFunction ResolveExpressionFunction(string name) => Names.TryGetValue(name, out Record r) ? r.Function : ExprFunction.None;
 
@@ -134,9 +150,25 @@ public static class FunctionInventory
     {
         var names = new Dictionary<string, Record>(StringComparer.OrdinalIgnoreCase);
         void Available(string name, ScalarOperation op, StaticType type = StaticType.Value) =>
-            names.Add(name, new Record(new Entry(FunctionAvailability.Available, op, type), ExprFunction.None));
+            names.Add(name, new Record(
+                new Entry(FunctionAvailability.Available, op, type),
+                ExprFunction.None,
+                new FunctionMetadata(name, FunctionAvailability.Available, FunctionSemanticFamily.Builtin, BuiltinCapability(name), false, false)));
         void Expr(string name, ExprFunction fn, StaticType type = StaticType.Value) =>
-            names.Add(name, new Record(new Entry(FunctionAvailability.Available, null, type), fn));
+            names.Add(name, new Record(
+                new Entry(FunctionAvailability.Available, null, type),
+                fn,
+                new FunctionMetadata(name, FunctionAvailability.Available, FunctionSemanticFamily.Builtin, BuiltinCapability(name), false, false)));
+
+        static string BuiltinCapability(string name) => name.ToUpperInvariant() switch
+        {
+            "DATE" or "NOW" or "TIME" => HostCapabilityIds.BuiltinClock,
+            "RND" => HostCapabilityIds.BuiltinRnd,
+            "GENGUID" => HostCapabilityIds.BuiltinGuid,
+            "IMESTATUS" => HostCapabilityIds.BuiltinIme,
+            "VARTYPE" or "TYPENAME" or "ISNULL" or "ISEMPTY" or "ISERROR" or "ISNUMERIC" or "ISDATE" or "ISMISSING" or "ISOBJECT" => HostCapabilityIds.BuiltinInspection,
+            _ => HostCapabilityIds.BuiltinScalar,
+        };
 
         Available("CBool", ScalarOperation.CBool, StaticType.Boolean);
         Available("CByte", ScalarOperation.CByte);
@@ -266,25 +298,53 @@ public static class FunctionInventory
         // evidence/r-q63-ready-gate/complex-fields-and-column-history-accdb call 125; non-query stays NotModelled.Function.
         foreach (string name in new[]
         {
-            "Nz", "CVErr", "IsArray", "Eval", "Environ", "Environ$", "CurDir", "CurDir$", "Dir", "Dir$",
-            "FileLen", "FileDateTime", "GetAttr", "Command", "Command$", "Join", "Split",
-            "Filter", "UBound", "Randomize", "Log10", "CurrentUser", "CurrentDb", "CLngLng", "CLngPtr",
-            "ChrB", "Atan2", "Pi", "Sinh", "Sec", "Tanh", "Cot",
-            "FreeFile", "EOF", "LOF", "Loc", "Seek", "FileAttr", "Spc", "Tab",
-            "TempVars", "SysCmd", "IsLoaded", "HyperlinkPart",
+            "Environ", "Environ$", "CurDir", "CurDir$", "Dir", "Dir$",
+            "FileLen", "FileDateTime", "GetAttr", "Command", "Command$",
+            "Randomize", "FreeFile", "EOF", "LOF", "Loc", "Seek", "FileAttr",
             "Error", "Error$", "Err", "Erl",
+        })
+        {
+            names.Add(name, new Record(
+                new Entry(FunctionAvailability.Unknown, null, StaticType.Unknown),
+                ExprFunction.None,
+                new FunctionMetadata(name, FunctionAvailability.Unknown, FunctionSemanticFamily.AccessHost, HostCapabilityIds.SandboxSystem(name), IsSandboxBlockedInExpressionService: true, RequiresHostContext: true)));
+        }
+        foreach (string name in new[]
+        {
+            "Nz", "CVErr", "IsArray", "Eval", "Join", "Split",
+            "Filter", "UBound", "CurrentUser", "CurrentDb", "CLngLng", "CLngPtr",
+            "Spc", "Tab", "TempVars", "SysCmd", "IsLoaded", "HyperlinkPart",
+        })
+        {
+            names.Add(name, new Record(
+                new Entry(FunctionAvailability.Unknown, null, StaticType.Unknown),
+                ExprFunction.None,
+                new FunctionMetadata(name, FunctionAvailability.Unknown, FunctionSemanticFamily.AccessHost, HostCapabilityIds.AccessHost(name), IsSandboxBlockedInExpressionService: false, RequiresHostContext: true)));
+        }
+        foreach (string name in new[]
+        {
+            "Log10", "ChrB", "Atan2", "Pi", "Sinh", "Sec", "Tanh", "Cot",
             // r-cat-1/field-rules #31..35 (Field.DefaultValue put fails 3388 DAO.Field).
             "NoSuchFunction",
         })
         {
-            names.Add(name, new Record(new Entry(FunctionAvailability.Unknown, null, StaticType.Unknown), ExprFunction.None));
+            names.Add(name, new Record(
+                new Entry(FunctionAvailability.Unknown, null, StaticType.Unknown),
+                ExprFunction.None,
+                new FunctionMetadata(name, FunctionAvailability.Unknown, FunctionSemanticFamily.Builtin, "builtin.unknown." + name.ToLowerInvariant(), IsSandboxBlockedInExpressionService: false, RequiresHostContext: false)));
         }
         foreach (string name in new[] { "DLookup", "DSum", "DCount", "DMax", "DMin", "DFirst", "DLast", "DAvg" })
         {
-            names.Add(name, new Record(new Entry(FunctionAvailability.Domain, null, StaticType.Unknown), ExprFunction.None));
+            names.Add(name, new Record(
+                new Entry(FunctionAvailability.Domain, null, StaticType.Unknown),
+                ExprFunction.None,
+                new FunctionMetadata(name, FunctionAvailability.Domain, FunctionSemanticFamily.Database, HostCapabilityIds.Domain(name), IsSandboxBlockedInExpressionService: false, RequiresHostContext: false)));
         }
         // r-def-expr-sql/expr-filehandle-functions-unopened (#168, #175): Input(...) fails 3072 "Function is not available in expressions" in queries.
-        names.Add("Input", new Record(new Entry(FunctionAvailability.NotAvailableInQuery, null, StaticType.Unknown), ExprFunction.None));
+        names.Add("Input", new Record(
+            new Entry(FunctionAvailability.NotAvailableInQuery, null, StaticType.Unknown),
+            ExprFunction.None,
+            new FunctionMetadata("Input", FunctionAvailability.NotAvailableInQuery, FunctionSemanticFamily.AccessHost, HostCapabilityIds.SandboxSystem("input"), IsSandboxBlockedInExpressionService: true, RequiresHostContext: true)));
         return names;
     }
 }

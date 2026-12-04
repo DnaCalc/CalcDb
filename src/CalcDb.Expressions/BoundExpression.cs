@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 
+using CalcDb.Expressions.Host;
 using CalcDb.Format;
 using CalcDb.Foundation;
 using CalcDb.Isam;
@@ -267,11 +268,15 @@ public sealed unsafe partial class BoundExpression : IDisposable
     private nint[] _ownedTexts;
     private readonly nint[] _scratch;
     private readonly int[] _scratchUnits;
+    private readonly ExpressionHostContext? _hostContext;
+    private readonly BoundFunction[] _hostFunctions;
+    private readonly HostOperationScope? _defaultOperationScope;
+    private long _inputOccurrenceCounter;
 
     /// <summary>The context of the evaluation in progress: <see cref="Context"/>, or its open-time fold.</summary>
     private ExpressionContext _active;
 
-    private BoundExpression(Builder b, ExpressionContext context, StaticType type, nint[] ownedTexts)
+    private BoundExpression(Builder b, ExpressionContext context, StaticType type, nint[] ownedTexts, ExpressionHostContext? hostContext = null)
     {
         _program = [.. b.Program];
         _constants = [.. b.Constants];
@@ -287,6 +292,10 @@ public sealed unsafe partial class BoundExpression : IDisposable
         _ownedTexts = ownedTexts;
         _scratch = new nint[_fields.Length];
         _scratchUnits = new int[_fields.Length];
+        _hostContext = hostContext;
+        _hostFunctions = [.. b.HostFunctions];
+        _defaultOperationScope = _hostFunctions.Length > 0 && hostContext?.OperationScope is null ? new HostOperationScope() : null;
+        Portability = PortabilityRequirements.FromDependencies(b.PortabilityDependencies);
         Context = context;
         _active = context;
         Type = type;
@@ -295,6 +304,21 @@ public sealed unsafe partial class BoundExpression : IDisposable
     ~BoundExpression() => Release();
 
     public ExpressionContext Context { get; }
+
+    /// <summary>Optional host extension context attached at bind time (null for standalone behavior).</summary>
+    public ExpressionHostContext? HostContext => _hostContext;
+
+    /// <summary>Query/expression-level portability summary derived at bind time (RQ-EXPR-03, II-10 §22).</summary>
+    public PortabilityRequirements Portability { get; }
+
+    /// <summary>Bound host function descriptors and retained invoker owners held by this expression.</summary>
+    public IReadOnlyList<BoundFunction> BoundHostFunctions => _hostFunctions;
+
+    /// <summary>Detailed host outcome from the most recent host call evaluation, if any.</summary>
+    public HostInvocationOutcome? LastHostOutcome { get; private set; }
+
+    /// <summary>Distinct internal admission cause from the most recent host bind or evaluation attempt.</summary>
+    public SandboxAdmissionCause LastAdmissionCause { get; private set; }
 
     /// <summary>The static type of the whole expression.</summary>
     public StaticType Type { get; }
@@ -408,6 +432,9 @@ public sealed unsafe partial class BoundExpression : IDisposable
 
         /// <summary>Evaluate a SQL domain aggregate function (<see cref="IExpressionRow.EvaluateDomain"/>) with <see cref="Instruction.Operand"/> arguments.</summary>
         DomainCall,
+
+        /// <summary>Invoke a bound host function or property via <see cref="HostInvocation"/> (II-10 §§22–26).</summary>
+        HostCall,
     }
 
     [StructLayout(LayoutKind.Auto)]
@@ -431,6 +458,9 @@ public sealed unsafe partial class BoundExpression : IDisposable
         /// <c>DATETIME2</c> rules (<c>r-q49-dt2-draftprops/dt2-select-*</c>).
         /// </summary>
         public bool ExtendedDateTimeTag;
+
+        /// <summary>Owned resource returned by a host invocation when it holds a BSTR, array, or object.</summary>
+        public OwnedVariant? OwnedResource;
     }
 
     /// <summary>
@@ -438,14 +468,40 @@ public sealed unsafe partial class BoundExpression : IDisposable
     /// one is 3070; functions resolve through <see cref="FunctionInventory"/>; a literal Null right of &lt;&gt; reads
     /// as Is Not Null (qualified.md "W-06 binder"). Failures are ACE's errors or named not-modelled cases.
     /// </summary>
-    public static BoundExpression? Bind(ExpressionSyntax syntax, ExpressionSchema schema, ExpressionContext context, out ExpressionFailure? failure)
+    public static BoundExpression? Bind(ExpressionSyntax syntax, ExpressionSchema schema, ExpressionContext context, out ExpressionFailure? failure) =>
+        Bind(syntax, schema, context, hostContext: null, out failure, out _);
+
+    /// <summary>
+    /// Bind a parsed expression to a schema with an explicit opt-in <see cref="ExpressionHostContext"/> (II-10 §§22–23, F-92).
+    /// When <paramref name="hostContext"/> is null, behavior is identical to standalone binding.
+    /// </summary>
+    public static BoundExpression? Bind(
+        ExpressionSyntax syntax,
+        ExpressionSchema schema,
+        ExpressionContext context,
+        ExpressionHostContext? hostContext,
+        out ExpressionFailure? failure) =>
+        Bind(syntax, schema, context, hostContext, out failure, out _);
+
+    /// <summary>
+    /// Bind a parsed expression with an explicit opt-in <see cref="ExpressionHostContext"/>, exposing the distinct
+    /// internal <see cref="SandboxAdmissionCause"/> alongside any public <paramref name="failure"/>.
+    /// </summary>
+    public static BoundExpression? Bind(
+        ExpressionSyntax syntax,
+        ExpressionSchema schema,
+        ExpressionContext context,
+        ExpressionHostContext? hostContext,
+        out ExpressionFailure? failure,
+        out SandboxAdmissionCause admissionCause)
     {
         failure = syntax.Failure;
+        admissionCause = SandboxAdmissionCause.None;
         if (syntax.Root is not { } root)
         {
             return null;
         }
-        var b = new Builder(schema, context.Use, context.DatabaseOrder, context.Ansi92Like);
+        var b = new Builder(schema, context.Use, context.DatabaseOrder, context.Ansi92Like, calculatedColumn: false, hostContext);
         StaticType type;
         try
         {
@@ -453,11 +509,14 @@ public sealed unsafe partial class BoundExpression : IDisposable
         }
         catch (BindError e)
         {
+            b.DisposeHostFunctions();
             failure = e.Failure;
+            admissionCause = b.AdmissionCause;
             return null;
         }
         failure = null;
-        return new BoundExpression(b, context, type, syntax.TakeTexts());
+        admissionCause = hostContext is not null ? SandboxAdmissionCause.Allowed : SandboxAdmissionCause.None;
+        return new BoundExpression(b, context, type, syntax.TakeTexts(), hostContext);
     }
 
     /// <summary>
@@ -474,9 +533,21 @@ public sealed unsafe partial class BoundExpression : IDisposable
     /// type 15) column (evidence/r-q54-excl-ddl-ix-cmd/field-meta-and-lockwait-accdb, field-meta-and-lockwait-mdb
     /// calls 135-152) for SELECT projection. Any expression over such a column stays refused as NotModelled.FieldType.
     /// </summary>
-    public static BoundExpression? Bind(SyntaxNode root, ExpressionSchema schema, ExpressionContext context, bool allowBareBinary, out ExpressionFailure? failure, bool allowBareGuid = false, bool allowBareComplex = false)
+    public static BoundExpression? Bind(SyntaxNode root, ExpressionSchema schema, ExpressionContext context, bool allowBareBinary, out ExpressionFailure? failure, bool allowBareGuid = false, bool allowBareComplex = false) =>
+        Bind(root, schema, context, hostContext: null, out failure, allowBareBinary, allowBareGuid, allowBareComplex);
+
+    /// <summary>Bind one node of a parsed expression with an optional <see cref="ExpressionHostContext"/>.</summary>
+    public static BoundExpression? Bind(
+        SyntaxNode root,
+        ExpressionSchema schema,
+        ExpressionContext context,
+        ExpressionHostContext? hostContext,
+        out ExpressionFailure? failure,
+        bool allowBareBinary = false,
+        bool allowBareGuid = false,
+        bool allowBareComplex = false)
     {
-        var b = new Builder(schema, context.Use, context.DatabaseOrder, context.Ansi92Like);
+        var b = new Builder(schema, context.Use, context.DatabaseOrder, context.Ansi92Like, calculatedColumn: false, hostContext);
         StaticType type;
         try
         {
@@ -484,11 +555,12 @@ public sealed unsafe partial class BoundExpression : IDisposable
         }
         catch (BindError e)
         {
+            b.DisposeHostFunctions();
             failure = e.Failure;
             return null;
         }
         failure = null;
-        return new BoundExpression(b, context, type, []);
+        return new BoundExpression(b, context, type, [], hostContext);
     }
 
     /// <summary>Parse and bind <paramref name="source"/>.</summary>
@@ -496,6 +568,28 @@ public sealed unsafe partial class BoundExpression : IDisposable
     {
         using ExpressionSyntax syntax = ExpressionSyntax.Parse(source);
         return Bind(syntax, schema, context, out failure);
+    }
+
+    /// <summary>Parse and bind <paramref name="source"/> with an optional <see cref="ExpressionHostContext"/>.</summary>
+    public static BoundExpression? Compile(
+        ReadOnlySpan<char> source,
+        ExpressionSchema schema,
+        ExpressionContext context,
+        ExpressionHostContext? hostContext,
+        out ExpressionFailure? failure) =>
+        Compile(source, schema, context, hostContext, out failure, out _);
+
+    /// <summary>Parse and bind <paramref name="source"/> with an optional <see cref="ExpressionHostContext"/>, returning distinct admission cause.</summary>
+    public static BoundExpression? Compile(
+        ReadOnlySpan<char> source,
+        ExpressionSchema schema,
+        ExpressionContext context,
+        ExpressionHostContext? hostContext,
+        out ExpressionFailure? failure,
+        out SandboxAdmissionCause admissionCause)
+    {
+        using ExpressionSyntax syntax = ExpressionSyntax.Parse(source);
+        return Bind(syntax, schema, context, hostContext, out failure, out admissionCause);
     }
 
     /// <summary>Parse and bind <paramref name="source"/> as a calculated-column expression (r-q59, calc-dependency-accdb).</summary>
@@ -589,18 +683,33 @@ public sealed unsafe partial class BoundExpression : IDisposable
     /// Run the program over one cursor or a SQL row; the result is in stack slot 0. False with <see cref="LastFailure"/>
     /// and an empty stack. The result an earlier <see cref="Evaluate"/> left is released first.
     /// </summary>
-    private bool Run(IRecordCursor? cursor, IExpressionRow? row, ExpressionContext context)
+    /// <summary>Evaluate on a row with an explicit occurrence identity (enables physical-replan non-replay under <see cref="HostOperationScope"/>).</summary>
+    public bool Evaluate(IExpressionRow row, long explicitInputOccurrence)
+    {
+        if (!Run(null, row, _active, explicitInputOccurrence))
+        {
+            return false;
+        }
+        _holdsResult = true;
+        return true;
+    }
+
+    private bool Run(IRecordCursor? cursor, IExpressionRow? row, ExpressionContext context, long? explicitInputOccurrence = null)
     {
         _active = context;
         LastFailureWasStoredBooleanComparison = false;
         LastFailureWasBetweenTypeMismatch = false;
         LastFailureWasExtendedDateTimeComparison = false;
         LastFailureWasSubqueryOrDomain = false;
+        LastHostOutcome = null;
+        LastAdmissionCause = SandboxAdmissionCause.None;
         if (_holdsResult)
         {
             Release(ref _stack[0]);
             _holdsResult = false;
         }
+        long inputOccurrence = explicitInputOccurrence ?? (_hostContext?.OperationScope ?? _defaultOperationScope)?.AllocateInputOccurrence() ?? ++_inputOccurrenceCounter;
+        int nestedHostCallOrdinal = 0;
         int sp = 0;
         Slot[] stack = _stack;
         for (int pc = 0; pc < _program.Length; pc++)
@@ -857,6 +966,79 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     stack[sp].Owned = domVal.Vt is (ushort)VarType.Bstr or (ushort)(VarType.Array | VarType.UI1);
                     stack[sp].BooleanTag = domVal.Vt == (ushort)VarType.Bool;
                     stack[sp].ExtendedDateTimeTag = false;
+                    sp++;
+                    continue;
+                }
+                case Op.HostCall:
+                {
+                    int n = ins.Operand;
+                    int first = sp - n;
+                    BoundFunction boundFn = _hostFunctions[ins.Descriptor];
+                    HostCallInput[] callInputs = n == 0 ? [] : new HostCallInput[n];
+                    for (int i = 0; i < n; i++)
+                    {
+                        callInputs[i] = HostCallInput.Value(stack[first + i].Value, boundFn.ExpressionNodeId + 1 + i);
+                    }
+                    HostOperationScope scope = _hostContext?.OperationScope ?? _defaultOperationScope!;
+                    HostInvocationOutcome hostOutcome = HostInvocation.PrepareAndExecute(
+                        boundFn.Descriptor,
+                        _hostContext?.Registry,
+                        _hostContext!.PolicyPublisher,
+                        scope,
+                        callInputs,
+                        _hostContext.Route,
+                        _active.Lcid,
+                        boundFn.ExpressionNodeId,
+                        inputOccurrence,
+                        nestedHostCallOrdinal++,
+                        use: _active.Use,
+                        enableOccurrenceReplayProtection: true);
+
+                    for (int i = first; i < sp; i++)
+                    {
+                        Release(ref stack[i]);
+                    }
+                    sp = first;
+
+                    LastHostOutcome = hostOutcome;
+                    LastAdmissionCause = hostOutcome.AdmissionCause;
+                    if (!hostOutcome.Succeeded)
+                    {
+                        LastFailure = hostOutcome.Failure ?? ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.HostInvocation", $"{boundFn.Descriptor.CanonicalName}: host invocation failed");
+                        hostOutcome.Dispose();
+                        Unwind(sp);
+                        return false;
+                    }
+
+                    OwnedVariant? val = hostOutcome.TakeValue();
+                    if (val is null)
+                    {
+                        stack[sp].Value = default;
+                        stack[sp].Owned = false;
+                        stack[sp].OwnedResource = null;
+                        stack[sp].BooleanTag = false;
+                        stack[sp].ExtendedDateTimeTag = false;
+                    }
+                    else
+                    {
+                        NativeVariant nv = *val.Pointer;
+                        if (nv.Vt == (ushort)VarType.Bstr || VarTypes.IsArray((VarType)nv.Vt) || VarTypes.IsObject((VarType)nv.Vt))
+                        {
+                            stack[sp].Value = nv;
+                            stack[sp].Owned = true;
+                            stack[sp].OwnedResource = val;
+                        }
+                        else
+                        {
+                            stack[sp].Value = nv;
+                            stack[sp].Owned = false;
+                            stack[sp].OwnedResource = null;
+                            val.Dispose();
+                        }
+                        stack[sp].BooleanTag = nv.Vt == (ushort)VarType.Bool;
+                        stack[sp].ExtendedDateTimeTag = false;
+                    }
+                    hostOutcome.Dispose();
                     sp++;
                     continue;
                 }
@@ -1605,7 +1787,13 @@ public sealed unsafe partial class BoundExpression : IDisposable
 
     private static void Release(ref Slot slot)
     {
-        if (slot.Owned)
+        if (slot.OwnedResource is { } ownedResource)
+        {
+            ownedResource.Dispose();
+            slot.OwnedResource = null;
+            slot.Owned = false;
+        }
+        else if (slot.Owned)
         {
             if (slot.Value.Vt == (ushort)(VarType.Array | VarType.UI1) && slot.Value.Pointer != 0)
             {
@@ -1656,6 +1844,10 @@ public sealed unsafe partial class BoundExpression : IDisposable
                 _scratch[i] = 0;
             }
         }
+        for (int i = 0; i < _hostFunctions.Length; i++)
+        {
+            _hostFunctions[i].Dispose();
+        }
     }
 
     private sealed class BindError(ExpressionFailure failure) : Exception(failure.Message)
@@ -1666,7 +1858,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
     /// <summary>A bound node's result: its static type, its operand contract and the stack depth it needs.</summary>
     private readonly record struct Bound(StaticType Type, OperandContract Contract, int Depth);
 
-    private sealed class Builder(ExpressionSchema schema, ExpressionUse use, TextCollation? databaseOrder, bool ansi92Like = false, bool calculatedColumn = false)
+    private sealed class Builder(ExpressionSchema schema, ExpressionUse use, TextCollation? databaseOrder, bool ansi92Like = false, bool calculatedColumn = false, ExpressionHostContext? hostContext = null)
     {
         public List<Instruction> Program { get; } = [];
 
@@ -1681,6 +1873,21 @@ public sealed unsafe partial class BoundExpression : IDisposable
         public List<ScalarDescriptor> Descriptors { get; } = [];
 
         public List<ColumnBinding> Fields { get; } = [];
+
+        public List<BoundFunction> HostFunctions { get; } = [];
+
+        public List<PortabilityDependency> PortabilityDependencies { get; } = [];
+
+        public SandboxAdmissionCause AdmissionCause { get; private set; } = SandboxAdmissionCause.None;
+
+        public void DisposeHostFunctions()
+        {
+            foreach (BoundFunction bf in HostFunctions)
+            {
+                bf.Dispose();
+            }
+            HostFunctions.Clear();
+        }
 
         public bool UsesSlots { get; private set; }
 
@@ -1763,7 +1970,27 @@ public sealed unsafe partial class BoundExpression : IDisposable
             {
                 if (failure is not null)
                 {
+                    if (hostContext is not null && DomainCallPlan.IsHostNamespaceReference(node.Text!))
+                    {
+                        return BindHostNamespaceOrProperty(node);
+                    }
                     throw new BindError(failure with { Site = node.Offset });
+                }
+                if (hostContext is not null)
+                {
+                    if (DomainCallPlan.IsHostNamespaceReference(node.Text!) || !hostContext.AllowImplicitSqlParameters)
+                    {
+                        return BindHostNamespaceOrProperty(node);
+                    }
+                    if (hostContext.Registry is { } reg)
+                    {
+                        HostResolutionResult propRes = reg.Resolve(node.Text!, use, hostContext.Route, out HostInvokerLease? propLease, HostMemberKind.PropertyGet);
+                        if (propRes.Status == HostResolutionStatus.Resolved)
+                        {
+                            return AdmitAndBindHostFunction(node, propRes, propLease!, at: 0, isPropertyGet: true);
+                        }
+                        propLease?.Dispose();
+                    }
                 }
                 Program.Add(new Instruction(Op.LoadConstant, Constants.Count, 0));
                 Constants.Add(ScalarLiterals.Null);
@@ -2077,6 +2304,30 @@ public sealed unsafe partial class BoundExpression : IDisposable
                 depth = Math.Max(depth, arg.Depth + i);
             }
             UsesDomainFunctions = true;
+            if (hostContext is not null)
+            {
+                bool isDynamicArg = false;
+                for (int i = 0; i < n; i++)
+                {
+                    if (node.Items[i].Kind is not (SyntaxKind.Literal))
+                    {
+                        isDynamicArg = true;
+                    }
+                }
+                if (isDynamicArg)
+                {
+                    PortabilityDependencies.Add(PortabilityDependency.UnresolvedDynamic(
+                        PortabilityOrigin.DomainCall(node.Text!, node.Offset),
+                        $"{fn}: dynamic domain expression/target/criteria argument"));
+                }
+                else if (hostContext.DatabaseBinding?.IsAccessHostSelected == true || hostContext.Route == HostExpressionRoute.AccessApplicationEval)
+                {
+                    PortabilityDependencies.Add(PortabilityDependency.AccessHost(
+                        "Access.Host",
+                        HostCapabilityIds.Domain(fn.ToString()),
+                        PortabilityOrigin.DomainCall(node.Text!, node.Offset)));
+                }
+            }
             Program.Add(new Instruction(Op.DomainCall, n, node.Offset, Domain: fn));
             StaticType staticType = fn is DomainFunction.DCount or DomainFunction.DSum or DomainFunction.DAvg
                 ? StaticType.Value
@@ -2113,7 +2364,45 @@ public sealed unsafe partial class BoundExpression : IDisposable
                 // Access Application.ColumnHistory is undefined in ACE DAO SQL (3085); non-query contexts without a deciding record stay NotModelled.Function.
                 throw new BindError(ExpressionFailure.Ace(ExpressionPhase.Bind, 3085, ExpressionMessages.UndefinedFunction(node.Text!)) with { Site = node.Offset, Subject = node.Text });
             }
-            FunctionInventory.Entry entry = FunctionInventory.Resolve(node.Text!) is { } e ? e : throw Open("NotModelled.Function", $"function {node.Text} is not in CalcDb's inventory yet");
+            FunctionInventory.Entry? maybeEntry = FunctionInventory.Resolve(node.Text!);
+            if (hostContext is not null)
+            {
+                if (maybeEntry is { Availability: FunctionAvailability.Available } availEntry)
+                {
+                    FunctionInventory.FunctionMetadata? meta = FunctionInventory.ResolveMetadata(node.Text!);
+                    if (meta is { } m)
+                    {
+                        SandboxAdmissionCause builtinCause = hostContext.PolicyPublisher.Current.EvaluateCapability(
+                            m.PolicyCapabilityIdentity, FunctionSemanticFamily.Builtin, hostContext.Route);
+                        if (builtinCause != SandboxAdmissionCause.Allowed)
+                        {
+                            AdmissionCause = builtinCause;
+                            throw new BindError(HostInvocation.MapAdmissionDenial(node.Text!, builtinCause, hostContext.Route, use: use) with { Site = node.Offset });
+                        }
+                    }
+                }
+                else if (maybeEntry is null || maybeEntry.Value.Availability is FunctionAvailability.Unknown or FunctionAvailability.NotAvailableInQuery
+                    || (maybeEntry.Value.Availability == FunctionAvailability.Domain && hostContext.Route == HostExpressionRoute.AccessApplicationEval))
+                {
+                    return BindHostCall(node, at, maybeEntry);
+                }
+                else if (maybeEntry.Value.Availability == FunctionAvailability.Domain && Query)
+                {
+                    FunctionInventory.FunctionMetadata? domMeta = FunctionInventory.ResolveMetadata(node.Text!);
+                    if (domMeta is { } dm)
+                    {
+                        SandboxAdmissionCause domCause = hostContext.PolicyPublisher.Current.EvaluateCapability(
+                            dm.PolicyCapabilityIdentity, FunctionSemanticFamily.Database, hostContext.Route);
+                        if (domCause != SandboxAdmissionCause.Allowed)
+                        {
+                            AdmissionCause = domCause;
+                            throw new BindError(HostInvocation.MapAdmissionDenial(node.Text!, domCause, hostContext.Route, use: use) with { Site = node.Offset });
+                        }
+                    }
+                    return BindDomainCall(node, at);
+                }
+            }
+            FunctionInventory.Entry entry = maybeEntry is { } e ? e : throw Open("NotModelled.Function", $"function {node.Text} is not in CalcDb's inventory yet");
             if (calculatedColumn && entry.Availability != FunctionAvailability.Available)
             {
                 throw Fail(3859, $"Function '{node.Text}' cannot be used in a calculated column.");
@@ -2180,6 +2469,171 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     ? OperandContract.CIntFunctionResult
                     : OperandContract.FunctionResult;
             return new Bound(entry.Type, contract, depth);
+        }
+
+        private Bound BindHostNamespaceOrProperty(SyntaxNode node)
+        {
+            string name = node.Text!;
+            if (hostContext!.Registry is { } reg)
+            {
+                HostResolutionResult propRes = reg.Resolve(name, use, hostContext.Route, out HostInvokerLease? lease, HostMemberKind.PropertyGet);
+                if (propRes.Status == HostResolutionStatus.Resolved)
+                {
+                    return AdmitAndBindHostFunction(node, propRes, lease!, at: 0, isPropertyGet: true);
+                }
+                lease?.Dispose();
+                if (propRes.Status == HostResolutionStatus.InvalidQualification)
+                {
+                    AdmissionCause = SandboxAdmissionCause.BindingTypeFailure;
+                    throw new BindError(HostInvocation.MapAdmissionDenial(name, AdmissionCause, hostContext.Route, propRes.Detail, use) with { Site = node.Offset });
+                }
+                if (propRes.Status is HostResolutionStatus.UnsupportedUse or HostResolutionStatus.UnsupportedRoute)
+                {
+                    AdmissionCause = propRes.Descriptor?.SemanticFamily == FunctionSemanticFamily.AccessHost
+                        && hostContext.Route is HostExpressionRoute.StandaloneDao or HostExpressionRoute.AdmittedAdo
+                        ? SandboxAdmissionCause.MissingHostContext
+                        : SandboxAdmissionCause.HostUnavailableOrUnsupportedRoute;
+                    throw new BindError(HostInvocation.MapAdmissionDenial(name, AdmissionCause, hostContext.Route, propRes.Detail, use) with { Site = node.Offset });
+                }
+            }
+
+            if (DomainCallPlan.IsHostNamespaceReference(name))
+            {
+                AdmissionCause = hostContext.Route is HostExpressionRoute.StandaloneDao or HostExpressionRoute.AdmittedAdo
+                    ? SandboxAdmissionCause.MissingHostContext
+                    : SandboxAdmissionCause.MissingOrAmbiguousIdentity;
+                throw new BindError(ExpressionFailure.Ace(
+                    ExpressionPhase.Bind,
+                    hostContext.Route == HostExpressionRoute.AccessApplicationEval ? 2425 : 3061,
+                    ExpressionMessages.UnknownName(name)) with { Site = node.Offset, Subject = name });
+            }
+
+            AdmissionCause = SandboxAdmissionCause.MissingOrAmbiguousIdentity;
+            throw new BindError(HostInvocation.MapAdmissionDenial(name, AdmissionCause, hostContext.Route, use: use) with { Site = node.Offset });
+        }
+
+        private Bound BindHostCall(SyntaxNode node, int at, FunctionInventory.Entry? maybeEntry)
+        {
+            string name = node.Text!;
+            if (hostContext!.Registry is { } reg)
+            {
+                HostResolutionResult res = reg.Resolve(name, use, hostContext.Route, out HostInvokerLease? lease, HostMemberKind.Function);
+                if (res.Status == HostResolutionStatus.Resolved)
+                {
+                    return AdmitAndBindHostFunction(node, res, lease!, at, isPropertyGet: false);
+                }
+                lease?.Dispose();
+                if (res.Status == HostResolutionStatus.InvalidQualification)
+                {
+                    AdmissionCause = SandboxAdmissionCause.BindingTypeFailure;
+                    int errNum = hostContext.Route == HostExpressionRoute.AccessApplicationEval
+                        ? HostInvocation.AccessProcedureNotFound
+                        : (Query ? 3085 : 3072);
+                    throw new BindError(ExpressionFailure.Ace(ExpressionPhase.Bind, errNum, res.Detail ?? ExpressionMessages.UndefinedFunction(name)) with { Site = node.Offset, Subject = name });
+                }
+                if (res.Status is HostResolutionStatus.UnsupportedUse or HostResolutionStatus.UnsupportedRoute)
+                {
+                    AdmissionCause = res.Descriptor?.SemanticFamily == FunctionSemanticFamily.AccessHost
+                        && hostContext.Route is HostExpressionRoute.StandaloneDao or HostExpressionRoute.AdmittedAdo
+                        ? SandboxAdmissionCause.MissingHostContext
+                        : SandboxAdmissionCause.HostUnavailableOrUnsupportedRoute;
+                    throw new BindError(HostInvocation.MapAdmissionDenial(name, AdmissionCause, hostContext.Route, res.Detail, use) with { Site = node.Offset });
+                }
+                if (res.Status == HostResolutionStatus.Ambiguous)
+                {
+                    AdmissionCause = SandboxAdmissionCause.MissingOrAmbiguousIdentity;
+                    throw new BindError(HostInvocation.MapAdmissionDenial(name, AdmissionCause, hostContext.Route, res.Detail, use) with { Site = node.Offset });
+                }
+            }
+
+            FunctionInventory.FunctionMetadata? meta = FunctionInventory.ResolveMetadata(name);
+            if (meta is { IsSandboxBlockedInExpressionService: true } && hostContext.PolicyPublisher.Current.IsSandboxActive)
+            {
+                AdmissionCause = SandboxAdmissionCause.PolicyDenied;
+            }
+            else if ((meta is { RequiresHostContext: true } || maybeEntry is { Availability: FunctionAvailability.Domain })
+                && hostContext.Route is HostExpressionRoute.StandaloneDao or HostExpressionRoute.AdmittedAdo)
+            {
+                AdmissionCause = SandboxAdmissionCause.MissingHostContext;
+            }
+            else if (maybeEntry is { Availability: FunctionAvailability.Domain } && hostContext.Route == HostExpressionRoute.AccessApplicationEval)
+            {
+                AdmissionCause = SandboxAdmissionCause.MissingHostContext;
+            }
+            else
+            {
+                AdmissionCause = SandboxAdmissionCause.MissingOrAmbiguousIdentity;
+            }
+
+            throw new BindError(HostInvocation.MapAdmissionDenial(name, AdmissionCause, hostContext.Route, use: use) with { Site = node.Offset });
+        }
+
+        private Bound AdmitAndBindHostFunction(SyntaxNode node, HostResolutionResult res, HostInvokerLease lease, int at, bool isPropertyGet)
+        {
+            FunctionDescriptor desc = res.Descriptor!;
+            string name = node.Text!;
+            int n = isPropertyGet ? 0 : node.Items.Count;
+
+            if (n < desc.MinimumRequiredArguments || (!desc.IsVariadic && n > desc.MaximumArguments))
+            {
+                lease.Dispose();
+                AdmissionCause = SandboxAdmissionCause.BindingTypeFailure;
+                if (hostContext!.Route == HostExpressionRoute.AccessApplicationEval)
+                {
+                    throw new BindError(ExpressionFailure.Ace(ExpressionPhase.Bind, 2439, "The expression you entered has a function containing the wrong number of arguments.") with { Site = node.Offset, Subject = name });
+                }
+                throw WrongArity(name, n, node.Offset);
+            }
+
+            SandboxAdmissionCause capCause = hostContext!.PolicyPublisher.Current.EvaluateCapability(
+                desc.PolicyCapabilityIdentity,
+                desc.SemanticFamily,
+                hostContext.Route);
+            if (capCause != SandboxAdmissionCause.Allowed)
+            {
+                lease.Dispose();
+                AdmissionCause = capCause;
+                throw new BindError(HostInvocation.MapAdmissionDenial(name, capCause, hostContext.Route, use: use) with { Site = node.Offset });
+            }
+
+            int depth = 1;
+            for (int i = 0; i < n; i++)
+            {
+                Bound arg = Bind(node.Items[i], at + i);
+                depth = Math.Max(depth, arg.Depth + i);
+            }
+
+            int bfIndex = HostFunctions.Count;
+            var bf = new BoundFunction(
+                desc,
+                lease,
+                node.Offset,
+                hostContext.BindingScopeIdentity,
+                hostContext.BindingScopeGeneration,
+                res.RegistryIncarnation,
+                res.BindingGeneration,
+                hostContext.PolicyPublisher.Current.PolicyGeneration);
+            HostFunctions.Add(bf);
+
+            if (desc.PortabilityRequirement.MakesNonPortable)
+            {
+                PortabilityDependencies.Add(desc.PortabilityRequirement with
+                {
+                    Origin = PortabilityOrigin.HostCall(name, node.Offset),
+                });
+            }
+
+            if (name.Equals("Eval", StringComparison.OrdinalIgnoreCase)
+                && (n != 1 || node.Items[0] is not { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text }))
+            {
+                PortabilityDependencies.Add(PortabilityDependency.UnresolvedDynamic(
+                    PortabilityOrigin.DynamicEval(name, node.Offset),
+                    "Dynamic Eval argument cannot be statically resolved.",
+                    desc.ProviderIdentity));
+            }
+
+            Program.Add(new Instruction(Op.HostCall, n, bfIndex, Flag: isPropertyGet));
+            return new Bound(StaticType.Unknown, OperandContract.FunctionResult, depth);
         }
 
         private Bound BindIIf(SyntaxNode node, int at)
