@@ -6,17 +6,18 @@ using CalcDb.Evidence;
 namespace CalcDb.Oracle.Worker;
 
 /// <summary>Observes the attempt's input and work files, keeping lock-file bytes as artifacts.</summary>
-internal sealed class FileObserver(string attemptDir, ArtifactWriter artifacts, Action<string>? onBeforeOpen = null)
+internal sealed class FileObserver(string attemptDir, ArtifactWriter artifacts, Action<string>? onBeforeOpen = null, bool keepObservedDbFiles = false)
 {
     public FilesEvent Observe(int seq, string path, string label, bool keep = false, int pageSize = 0)
     {
         var files = new List<FileObservation>();
+        var seenObservedNames = keepObservedDbFiles && !keep ? new HashSet<string>(StringComparer.OrdinalIgnoreCase) : null;
         foreach (string sub in (string[])["inputs", "work"])
         {
             string dir = Path.Combine(attemptDir, sub);
             foreach (string file in Directory.EnumerateFiles(dir).Order(StringComparer.Ordinal))
             {
-                if (ObserveFile(file, label, keep, pageSize) is { } observation)
+                if (ObserveFile(file, seq, sub, label, keep, pageSize, seenObservedNames) is { } observation)
                 {
                     files.Add(observation);
                 }
@@ -136,7 +137,7 @@ internal sealed class FileObserver(string attemptDir, ArtifactWriter artifacts, 
         return hashes;
     }
 
-    private FileObservation? ObserveFile(string file, string label, bool keep, int pageSize)
+    private FileObservation? ObserveFile(string file, int seq, string sub, string label, bool keep, int pageSize, HashSet<string>? seenObservedNames)
     {
         string relative = Path.GetRelativePath(attemptDir, file).Replace('\\', '/');
         string fileName = Path.GetFileName(file);
@@ -165,6 +166,18 @@ internal sealed class FileObserver(string attemptDir, ArtifactWriter artifacts, 
                 role = $"snapshot:{label}:{fileName}";
                 stream.Position = 0;
                 artifacts.Add(stream, role, "file-snapshot");
+            }
+            else if (keepObservedDbFiles
+                && (fileName.EndsWith(".accdb", StringComparison.OrdinalIgnoreCase)
+                    || fileName.EndsWith(".mdb", StringComparison.OrdinalIgnoreCase)))
+            {
+                // Keep FileObservation.ArtifactRole null so capture.json stays byte-identical to oracle captures
+                // for calls.trace@14, while calls.structural@1 can resolve mid-session snapshots from artifacts.
+                string observedRole = seenObservedNames is null || seenObservedNames.Add(fileName)
+                    ? $"observed:{seq}:{label}:{fileName}"
+                    : $"observed:{seq}:{sub}:{label}:{fileName}";
+                stream.Position = 0;
+                artifacts.Add(stream, observedRole, "observed-db-snapshot");
             }
             List<string>? pageHashes = null;
             if (pageSize > 0 && !isLock)

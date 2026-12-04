@@ -69,6 +69,15 @@ public static class CallTraceComparison
     public const string EqualStructurally = "(structurally equal)";
 
     /// <summary>
+    /// True when <paramref name="difference"/> is a <c>calls.structural@1</c> file difference whose candidate database
+    /// image passed standalone 4-view structural verification and differed only because oracle bytes were not retained.
+    /// </summary>
+    public static bool IsValidStandaloneFileDifference(Difference difference) =>
+        difference.Kind == "files"
+        && difference.Expected.Contains("oracle bytes not retained", StringComparison.Ordinal)
+        && difference.Actual.Contains("candidate-valid-standalone", StringComparison.Ordinal);
+
+    /// <summary>
     /// Structural trace rule (<c>calls.structural@1</c>; II-15 §14): preserves all call-level API, value, error,
     /// and identity-graph comparisons of <see cref="Rule"/>, while judging database file-image differences by
     /// <see cref="NativeImageComparison.Compare"/> across all 4 structural views instead of byte/page-SHA-256 identity.
@@ -227,7 +236,31 @@ public static class CallTraceComparison
             }
             if (FirstDifference(expectedNodes[i], actualNodes[i], "$") is { } path)
             {
-                differences.Add(new Difference($"{expected[i].ProgramPath} {path.Path}", path.Expected, path.Actual, KindOf(expected[i])));
+                var diff = new Difference($"{expected[i].ProgramPath} {path.Path}", path.Expected, path.Actual, KindOf(expected[i]));
+                differences.Add(diff);
+                if (structural && IsValidStandaloneFileDifference(diff)
+                    && expectedNodes[i]["files"] is JsonArray ea && actualNodes[i]["files"] is JsonArray aa)
+                {
+                    // Ensure a secondary non-valid-standalone file difference (e.g., files[1] structural fault or lock
+                    // mismatch) in the same FilesEvent is never hidden behind files[0]'s valid-standalone diff.
+                    for (int f = 0; f < Math.Max(ea.Count, aa.Count); f++)
+                    {
+                        if (differences.Count >= maxDifferences)
+                        {
+                            truncated = true;
+                            break;
+                        }
+                        if (FirstDifference(f < ea.Count ? ea[f] : null, f < aa.Count ? aa[f] : null, $"$.files[{f}]") is { } extra
+                            && !($"$.files[{f}]" == path.Path || path.Path.StartsWith($"$.files[{f}].", StringComparison.Ordinal)))
+                        {
+                            var extraDiff = new Difference($"{expected[i].ProgramPath} {extra.Path}", extra.Expected, extra.Actual, KindOf(expected[i]));
+                            if (!IsValidStandaloneFileDifference(extraDiff))
+                            {
+                                differences.Add(extraDiff);
+                            }
+                        }
+                    }
+                }
             }
         }
         ComparisonStatus status = differences.Count > 0 ? ComparisonStatus.Mismatched

@@ -384,6 +384,135 @@ public sealed class CompareSetTests
         Assert.DoesNotContain(def.NotComparable, nc => nc.CaseId.StartsWith("r-q2-expr-sql/", StringComparison.Ordinal));
     }
 
+    [Fact]
+    public void ValidStandalone_distinction_requires_all_differences_valid_standalone_and_preserves_counts_and_tsv()
+    {
+        var validDiff1 = new Difference("1 $.files[0].sha256", "oracle bytes not retained; aaa", "candidate-valid-standalone; oracle bytes not retained; bbb", "files");
+        var validDiff2 = new Difference("5 $.files[0].sha256", "oracle bytes not retained; ccc", "candidate-valid-standalone; oracle bytes not retained; ddd", "files");
+        var callDiff = new Difference("7 $.invokeHresult", "\"0x00000000\"", "\"0x80020009\"", "call");
+        var faultDiff = new Difference("5 $.files[0].sha256", "oracle bytes not retained; ccc", "candidate-structural-fault: HeaderBad at page 0: bad; ddd", "files");
+
+        Assert.True(CallTraceComparison.IsValidStandaloneFileDifference(validDiff1));
+        Assert.False(CallTraceComparison.IsValidStandaloneFileDifference(callDiff));
+        Assert.False(CallTraceComparison.IsValidStandaloneFileDifference(faultDiff));
+        Assert.False(CallTraceComparison.IsValidStandaloneFileDifference(validDiff1 with { Kind = "call" }));
+
+        var allValidRecord = new ComparisonRecord
+        {
+            CaseId = "f/only-valid",
+            OracleCapture = "ora.a1",
+            CandidateCapture = "cand.a1",
+            Rule = CallTraceComparison.StructuralRule.Key,
+            Status = ComparisonStatus.Mismatched,
+            FirstDifference = validDiff1,
+            Differences = [validDiff1, validDiff2],
+        };
+        CompareSet.Entry validEntry = CompareSet.FromComparison("f", allValidRecord, oracle: null);
+        Assert.Equal("Mismatched", validEntry.Status);
+        Assert.Equal(CompareSet.ValidStandaloneStop, validEntry.Stop);
+        Assert.True(validEntry.IsValidStandalone);
+        Assert.False(validEntry.Matched);
+        Assert.False(validEntry.Accepted);
+
+        var mixedRecord = new ComparisonRecord
+        {
+            CaseId = "f/mixed",
+            OracleCapture = "ora.a1",
+            CandidateCapture = "cand.a1",
+            Rule = CallTraceComparison.StructuralRule.Key,
+            Status = ComparisonStatus.Mismatched,
+            FirstDifference = validDiff1,
+            Differences = [validDiff1, callDiff],
+        };
+        CompareSet.Entry mixedEntry = CompareSet.FromComparison("f", mixedRecord, oracle: null);
+        Assert.Equal("Mismatched", mixedEntry.Status);
+        Assert.Equal("files", mixedEntry.Stop);
+        Assert.False(mixedEntry.IsValidStandalone);
+
+        var truncatedRecord = allValidRecord with { CaseId = "f/truncated", DifferencesTruncated = true };
+        CompareSet.Entry truncatedEntry = CompareSet.FromComparison("f", truncatedRecord, oracle: null);
+        Assert.NotEqual(CompareSet.ValidStandaloneStop, truncatedEntry.Stop);
+        Assert.False(truncatedEntry.IsValidStandalone);
+
+        // Counts with 0 valid-standalone keeps existing format; >0 shows honest breakdown inside Mismatched.
+        string zeroCounts = CompareSet.Counts([E("f/m", "Matched"), mixedEntry]);
+        Assert.Equal("  1 matched, 0 accepted of   2 (1 Mismatched)", zeroCounts);
+
+        string breakdownCounts = CompareSet.Counts([E("f/m", "Matched"), E("f/a", "AcceptedDifference"), validEntry, mixedEntry]);
+        Assert.Equal("  1 matched, 1 accepted of   4 (2 Mismatched [1 valid-standalone, 1 other])", breakdownCounts);
+
+        // TSV round-trip keeps the 6-column format and preserves IsValidStandalone without inflating Matched.
+        var run = new CompareSet.Run("valid-standalone-run", CallTraceComparison.StructuralRule.Key, "modsha", "deadbeef",
+            new DateTimeOffset(2026, 12, 4, 3, 0, 0, TimeSpan.Zero), [E("f/m", "Matched"), validEntry, mixedEntry]);
+        CompareSet.Run back = CompareSet.Read(CompareSet.Write(run));
+        Assert.Equal(3, back.Entries.Count);
+        Assert.True(back.Entries.Single(e => e.CaseId == "f/only-valid").IsValidStandalone);
+        Assert.False(back.Entries.Single(e => e.CaseId == "f/mixed").IsValidStandalone);
+        Assert.Equal(1, back.Entries.Count(e => e.Matched));
+    }
+
+    [Fact]
+    public void Multi_file_FilesEvent_with_valid_standalone_first_and_structural_fault_second_does_not_classify_valid_standalone()
+    {
+        byte[] validDb = ArtifactStore.ForRepository(RepoRoot()).ReadAll("c1e6c777efb0a240a6929e3d9d410e7ef32152e60cd01e620b0b0cfa71d44559");
+        byte[] faultyDb = new byte[4096]; // all zeros -> OpaqueHeaderSignatureMismatch
+        string validSha = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(validDb));
+        string faultySha = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(faultyDb));
+        string oracleSha1 = new('1', 64);
+        string oracleSha2 = new('2', 64);
+        var env = (EnvironmentReceipt)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(EnvironmentReceipt));
+
+        Capture MakeCapture(string id, string sha1, string sha2) => new()
+        {
+            AttemptId = id,
+            WorkerGeneration = 1,
+            QuestionKey = "qk1-multi",
+            Environment = env with { AttemptDirectory = @"C:\runs\" + id },
+            Events =
+            [
+                new FilesEvent
+                {
+                    Seq = 1,
+                    ProgramPath = "0",
+                    Label = "multi",
+                    Files =
+                    [
+                        new FileObservation { RelativePath = "work/a.accdb", Length = validDb.Length, Sha256 = sha1 },
+                        new FileObservation { RelativePath = "work/b.accdb", Length = faultyDb.Length, Sha256 = sha2 },
+                    ],
+                },
+            ],
+            Artifacts = [],
+            Execution = "ReturnedSuccess",
+            CaptureErrors = [],
+        };
+
+        Capture oracle = MakeCapture("ora.a1", oracleSha1, oracleSha2);
+        Capture cand = MakeCapture("cand.a1", validSha, faultySha);
+
+        ComparisonRecord verdict = CallTraceComparison.Compare(
+            "f/multi-file",
+            "ora.a1",
+            oracle,
+            "cand.a1",
+            cand,
+            candidateModule: null,
+            CallTraceComparison.StructuralRule,
+            oracleFiles: _ => null,
+            candidateFiles: sha => sha == validSha ? validDb : sha == faultySha ? faultyDb : null);
+
+        Assert.Equal(ComparisonStatus.Mismatched, verdict.Status);
+        Assert.True(verdict.Differences.Count >= 2);
+        Assert.True(CallTraceComparison.IsValidStandaloneFileDifference(verdict.Differences[0]));
+        Assert.False(CallTraceComparison.IsValidStandaloneFileDifference(verdict.Differences[1]));
+        Assert.Contains("candidate-structural-fault:", verdict.Differences[1].Actual, StringComparison.Ordinal);
+
+        CompareSet.Entry entry = CompareSet.FromComparison("f", verdict, oracle);
+        Assert.False(entry.IsValidStandalone);
+        Assert.NotEqual(CompareSet.ValidStandaloneStop, entry.Stop);
+        Assert.Equal("files", entry.Stop);
+    }
+
     private static string RepoRoot()
     {
         for (string? dir = AppContext.BaseDirectory; dir is not null; dir = Path.GetDirectoryName(dir))

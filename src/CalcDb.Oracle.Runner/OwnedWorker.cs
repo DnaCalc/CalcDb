@@ -25,17 +25,17 @@ internal static partial class OwnedWorker
     /// <summary>How long a claimed server may outlive its claimant before the runner ends it (an Access host quits asynchronously).</summary>
     private static readonly TimeSpan ChildGrace = TimeSpan.FromSeconds(20);
 
-    public static IReadOnlyList<OwnerReport> Run(string workerPath, string attemptDir, AttemptRecord attempt, IReadOnlyList<string> participants, TimeSpan timeout, Action onAdmitted, bool mainDesktop = false, string? dialogsPath = null)
+    public static IReadOnlyList<OwnerReport> Run(string workerPath, string attemptDir, AttemptRecord attempt, IReadOnlyList<string> participants, TimeSpan timeout, Action onAdmitted, bool mainDesktop = false, string? dialogsPath = null, IReadOnlyDictionary<string, string?>? environment = null)
     {
         if (!OperatingSystem.IsWindows())
         {
             return [.. participants.Select(p => new OwnerReport { Participant = p, Ownership = "none", LaunchError = "The ACE worker runs only on a Windows oracle host; submit this job to one." })];
         }
-        return RunWindows(workerPath, attemptDir, attempt, participants, timeout, onAdmitted, mainDesktop, dialogsPath);
+        return RunWindows(workerPath, attemptDir, attempt, participants, timeout, onAdmitted, mainDesktop, dialogsPath, environment);
     }
 
     [SupportedOSPlatform("windows")]
-    private static List<OwnerReport> RunWindows(string workerPath, string attemptDir, AttemptRecord attempt, IReadOnlyList<string> participants, TimeSpan timeout, Action onAdmitted, bool mainDesktop, string? dialogsPath)
+    private static List<OwnerReport> RunWindows(string workerPath, string attemptDir, AttemptRecord attempt, IReadOnlyList<string> participants, TimeSpan timeout, Action onAdmitted, bool mainDesktop, string? dialogsPath, IReadOnlyDictionary<string, string?>? environment)
     {
         string desktop = mainDesktop ? PrivateDesktop.MainName : PrivateDesktop.Name;
         string? instruction = mainDesktop ? MainDesktopInstruction : null;
@@ -74,7 +74,7 @@ internal static partial class OwnedWorker
             {
                 // OR-DESKTOP: created suspended on the private desktop, owned by the job, then resumed. It still
                 // blocks on its admission line, so no native call runs before every participant is owned.
-                PrivateDesktop.Launched process = PrivateDesktop.StartSuspended(workerPath, args, attemptDir, log, desktop);
+                PrivateDesktop.Launched process = PrivateDesktop.StartSuspended(workerPath, args, attemptDir, log, desktop, environment: environment);
                 string ownership = job.TryAssign(process.Process, out int error)
                     ? "retained process handle + job object (kill on close)"
                     : $"retained process handle (job assignment failed: {error})";

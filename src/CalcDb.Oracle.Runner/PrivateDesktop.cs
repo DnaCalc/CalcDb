@@ -116,7 +116,7 @@ internal static partial class PrivateDesktop
     private static readonly Lock LaunchLock = new();
 
     /// <param name="pipeStdout">Give the worker a stdout pipe (the calcdb-oracle/1 channel of a long-lived worker); stderr still goes to the log.</param>
-    public static Launched StartSuspended(string exe, IReadOnlyList<string> args, string workingDirectory, string logPath, string desktop = Name, bool pipeStdout = false)
+    public static Launched StartSuspended(string exe, IReadOnlyList<string> args, string workingDirectory, string logPath, string desktop = Name, bool pipeStdout = false, IReadOnlyDictionary<string, string?>? environment = null)
     {
         if (desktop != MainName)
         {
@@ -124,11 +124,11 @@ internal static partial class PrivateDesktop
         }
         lock (LaunchLock)
         {
-            return StartSuspendedLocked(exe, args, workingDirectory, logPath, desktop, pipeStdout);
+            return StartSuspendedLocked(exe, args, workingDirectory, logPath, desktop, pipeStdout, environment);
         }
     }
 
-    private static Launched StartSuspendedLocked(string exe, IReadOnlyList<string> args, string workingDirectory, string logPath, string desktop, bool pipeStdout)
+    private static Launched StartSuspendedLocked(string exe, IReadOnlyList<string> args, string workingDirectory, string logPath, string desktop, bool pipeStdout, IReadOnlyDictionary<string, string?>? environment)
     {
         var sa = new SecurityAttributes { Length = Marshal.SizeOf<SecurityAttributes>(), InheritHandle = 1 };
         if (!CreatePipe(out SafeFileHandle readEnd, out SafeFileHandle writeEnd, ref sa, 0))
@@ -163,18 +163,68 @@ internal static partial class PrivateDesktop
         string commandLine = string.Join(' ', new[] { exe }.Concat(args).Select(Quote));
         const uint CreateSuspended = 0x4, CreateNoWindow = 0x08000000, CreateUnicodeEnvironment = 0x400;
         char[] cmd = (commandLine + "\0").ToCharArray();
-        bool ok = CreateProcessW(null, cmd, 0, 0, true, CreateSuspended | CreateNoWindow | CreateUnicodeEnvironment, 0, workingDirectory, ref si, out ProcessInformation pi);
-        int error = Marshal.GetLastPInvokeError();
-        readEnd.Dispose();
-        log.Dispose();
-        outWrite?.Dispose();
-        if (!ok)
+        nint envBlock = 0;
+        GCHandle envHandle = default;
+        if (environment is { Count: > 0 })
         {
-            writeEnd.Dispose();
-            outRead?.Dispose();
-            throw new Win32Exception(error, "CreateProcess failed");
+            char[] envChars = BuildUnicodeEnvironmentBlock(environment);
+            envHandle = GCHandle.Alloc(envChars, GCHandleType.Pinned);
+            envBlock = envHandle.AddrOfPinnedObject();
         }
-        return new Launched { Process = pi.Process, Thread = pi.Thread, ProcessId = pi.ProcessId, StdinWrite = writeEnd, StdoutRead = outRead };
+        bool ok;
+        int error;
+        try
+        {
+            ok = CreateProcessW(null, cmd, 0, 0, true, CreateSuspended | CreateNoWindow | CreateUnicodeEnvironment, envBlock, workingDirectory, ref si, out ProcessInformation pi);
+            error = Marshal.GetLastPInvokeError();
+            readEnd.Dispose();
+            log.Dispose();
+            outWrite?.Dispose();
+            if (!ok)
+            {
+                writeEnd.Dispose();
+                outRead?.Dispose();
+                throw new Win32Exception(error, "CreateProcess failed");
+            }
+            return new Launched { Process = pi.Process, Thread = pi.Thread, ProcessId = pi.ProcessId, StdinWrite = writeEnd, StdoutRead = outRead };
+        }
+        finally
+        {
+            if (envHandle.IsAllocated)
+            {
+                envHandle.Free();
+            }
+        }
+    }
+
+    private static char[] BuildUnicodeEnvironmentBlock(IReadOnlyDictionary<string, string?> overrides)
+    {
+        var merged = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (System.Collections.DictionaryEntry entry in Environment.GetEnvironmentVariables())
+        {
+            if (entry.Key is string key && entry.Value is string value)
+            {
+                merged[key] = value;
+            }
+        }
+        foreach ((string key, string? value) in overrides)
+        {
+            if (value is null)
+            {
+                merged.Remove(key);
+            }
+            else
+            {
+                merged[key] = value;
+            }
+        }
+        var sb = new StringBuilder();
+        foreach ((string key, string value) in merged)
+        {
+            sb.Append(key).Append('=').Append(value).Append('\0');
+        }
+        sb.Append('\0');
+        return sb.ToString().ToCharArray();
     }
 
     /// <summary>Top-level windows of the given processes on the owner's desktop and on the private desktop.</summary>
