@@ -1,0 +1,422 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q71-rlock4/write-fail-cancel-vs-close-release",
+  "bookRefs": [
+    "R-LOCK-4",
+    "WRITE-TIMING",
+    "R-LOCK-3",
+    "READ-LIFE",
+    "W-12"
+  ],
+  "description": "WRITE-TIMING edit-lock release boundaries: participant a holds a dirty dbPessimistic Edit on row 1 and transitions through (1) CancelUpdate, (2) Update, (3) Recordset.Close, and (4) Database.Close with an open Recordset holding Edit. Participant b proves 3260 immediately BEFORE each transition while Edit is active, then measures exact admission and post-release row state immediately AFTER each transition. Keeps full 290 KB file bytes (keep: true) before open, around Update and Database.Close, and after all close.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "main",
+      "fileName": "r-lock-3-4-txn-main-accdb.accdb",
+      "sha256": "d13aa3a9aa41e0498f91377b1d936ddef59367392f9827944b37c17c0a7a6a44",
+      "length": 290816,
+      "provenance": "r-lock-3-4-txn.create-main-accdb.db5b43c583.a1 qk1-db5b43c583ceb22b806e9d627e0921a2e15d06f9284f9dd4fd5a368f02b1d490 output:r-lock-3-4-txn-main-accdb.accdb"
+    }
+  ],
+  "program": [
+    { "op": "observeFiles", "label": "before-open", "keep": false },
+    { "op": "nativeOpen", "bind": "pg0", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "pg0", "offset": 0, "count": 524288, "keep": true },
+    { "op": "nativeClose", "handle": "pg0" },
+
+    { "op": "create", "progId": "DAO.DBEngine.120", "bind": "eng" },
+    { "op": "observeModules", "label": "after-create" },
+    { "op": "invoke", "target": "eng", "member": "Workspaces", "kind": "propertyGet", "args": [{ "type": "i4", "value": 0 }], "bind": "ws" },
+    {
+      "op": "invoke",
+      "target": "ws",
+      "member": "OpenDatabase",
+      "kind": "method",
+      "args": [{ "type": "inputPath", "role": "main" }, { "type": "bool", "value": false }, { "type": "bool", "value": false }],
+      "bind": "db"
+    },
+    { "op": "signal", "name": "ready" },
+    { "op": "await", "name": "b-ready", "timeoutMs": 120000 },
+
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [{ "type": "bstr", "text": "SELECT * FROM T WHERE ID = 1" }, { "type": "i4", "value": 2 }, { "type": "i4", "value": 0 }, { "type": "i4", "value": 2 }],
+      "bind": "ra"
+    },
+    { "op": "invoke", "target": "ra", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "afl" },
+    { "op": "invoke", "target": "afl", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "N" }], "bind": "aN" },
+
+    { "op": "invoke", "target": "ra", "member": "Edit", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "aN", "member": "Value", "kind": "propertyPut", "args": [{ "type": "i4", "value": 9001 }] },
+    { "op": "invoke", "target": "ra", "member": "EditMode", "kind": "propertyGet", "args": [] },
+    { "op": "signal", "name": "p1-held" },
+    { "op": "await", "name": "p1-blocked", "timeoutMs": 120000 },
+    { "op": "signal", "name": "p1-before-cancel" },
+    { "op": "invoke", "target": "ra", "member": "CancelUpdate", "kind": "method", "args": [] },
+    { "op": "signal", "name": "p1-after-cancel" },
+    { "op": "invoke", "target": "ra", "member": "EditMode", "kind": "propertyGet", "args": [] },
+    { "op": "signal", "name": "p1-released" },
+    { "op": "await", "name": "p1-done", "timeoutMs": 120000 },
+
+    { "op": "invoke", "target": "ra", "member": "Edit", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "aN", "member": "Value", "kind": "propertyPut", "args": [{ "type": "i4", "value": 9002 }] },
+    { "op": "invoke", "target": "ra", "member": "EditMode", "kind": "propertyGet", "args": [] },
+    { "op": "signal", "name": "p2-held" },
+    { "op": "await", "name": "p2-blocked", "timeoutMs": 120000 },
+    { "op": "observeFiles", "label": "before-p2-update", "keep": false },
+    { "op": "nativeOpen", "bind": "pg1", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "pg1", "offset": 0, "count": 524288, "keep": true },
+    { "op": "nativeClose", "handle": "pg1" },
+    { "op": "signal", "name": "p2-before-update" },
+    { "op": "invoke", "target": "ra", "member": "Update", "kind": "method", "args": [] },
+    { "op": "signal", "name": "p2-after-update" },
+    { "op": "invoke", "target": "ra", "member": "EditMode", "kind": "propertyGet", "args": [] },
+    { "op": "observeFiles", "label": "after-p2-update", "keep": false },
+    { "op": "nativeOpen", "bind": "pg2", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "pg2", "offset": 0, "count": 524288, "keep": true },
+    { "op": "nativeClose", "handle": "pg2" },
+    { "op": "signal", "name": "p2-released" },
+    { "op": "await", "name": "p2-done", "timeoutMs": 120000 },
+
+    { "op": "invoke", "target": "ra", "member": "Edit", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "aN", "member": "Value", "kind": "propertyPut", "args": [{ "type": "i4", "value": 9003 }] },
+    { "op": "invoke", "target": "ra", "member": "EditMode", "kind": "propertyGet", "args": [] },
+    { "op": "signal", "name": "p3-held" },
+    { "op": "await", "name": "p3-blocked", "timeoutMs": 120000 },
+    { "op": "signal", "name": "p3-before-rs-close" },
+    { "op": "invoke", "target": "ra", "member": "Close", "kind": "method", "args": [] },
+    { "op": "signal", "name": "p3-after-rs-close" },
+    { "op": "release", "target": "aN" },
+    { "op": "release", "target": "afl" },
+    { "op": "release", "target": "ra" },
+    { "op": "signal", "name": "p3-released" },
+    { "op": "await", "name": "p3-done", "timeoutMs": 120000 },
+
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [{ "type": "bstr", "text": "SELECT * FROM T WHERE ID = 1" }, { "type": "i4", "value": 2 }, { "type": "i4", "value": 0 }, { "type": "i4", "value": 2 }],
+      "bind": "rc"
+    },
+    { "op": "invoke", "target": "rc", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "cfl" },
+    { "op": "invoke", "target": "cfl", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "N" }], "bind": "cN" },
+    { "op": "invoke", "target": "rc", "member": "Edit", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "cN", "member": "Value", "kind": "propertyPut", "args": [{ "type": "i4", "value": 9004 }] },
+    { "op": "invoke", "target": "rc", "member": "EditMode", "kind": "propertyGet", "args": [] },
+    { "op": "signal", "name": "p4-held" },
+    { "op": "await", "name": "p4-blocked", "timeoutMs": 120000 },
+    { "op": "observeFiles", "label": "before-p4-db-close", "keep": false },
+    { "op": "nativeOpen", "bind": "pg3", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "pg3", "offset": 0, "count": 524288, "keep": true },
+    { "op": "nativeClose", "handle": "pg3" },
+    { "op": "signal", "name": "p4-before-db-close" },
+    { "op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": [] },
+    { "op": "signal", "name": "p4-after-db-close" },
+    { "op": "observeFiles", "label": "after-p4-db-close", "keep": false },
+    { "op": "nativeOpen", "bind": "pg4", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "pg4", "offset": 0, "count": 524288, "keep": true },
+    { "op": "nativeClose", "handle": "pg4" },
+    { "op": "release", "target": "cN" },
+    { "op": "release", "target": "cfl" },
+    { "op": "release", "target": "rc" },
+    { "op": "release", "target": "db" },
+    { "op": "signal", "name": "p4-released" },
+    { "op": "await", "name": "p4-done", "timeoutMs": 120000 },
+
+    { "op": "observeFiles", "label": "after-all-close", "keep": false },
+    { "op": "nativeOpen", "bind": "pg5", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "pg5", "offset": 0, "count": 524288, "keep": true },
+    { "op": "nativeClose", "handle": "pg5" },
+    { "op": "observeModules", "label": "after-close" }
+  ],
+  "participants": [
+    {
+      "name": "b",
+      "program": [
+        { "op": "await", "name": "ready", "timeoutMs": 120000 },
+        { "op": "create", "progId": "DAO.DBEngine.120", "bind": "eng" },
+        { "op": "observeModules", "label": "after-create" },
+        { "op": "invoke", "target": "eng", "member": "Workspaces", "kind": "propertyGet", "args": [{ "type": "i4", "value": 0 }], "bind": "ws" },
+        {
+          "op": "invoke",
+          "target": "ws",
+          "member": "OpenDatabase",
+          "kind": "method",
+          "args": [{ "type": "inputPath", "role": "main" }, { "type": "bool", "value": false }, { "type": "bool", "value": false }],
+          "bind": "db"
+        },
+        { "op": "signal", "name": "b-ready" },
+
+        { "op": "await", "name": "p1-held", "timeoutMs": 120000 },
+        {
+          "op": "invoke",
+          "target": "db",
+          "member": "Execute",
+          "kind": "method",
+          "args": [{ "type": "bstr", "text": "UPDATE T SET V = V + 1 WHERE ID = 1" }, { "type": "i4", "value": 128 }]
+        },
+        { "op": "invoke", "target": "db", "member": "RecordsAffected", "kind": "propertyGet", "args": [] },
+        { "op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "errs" },
+        {
+          "op": "forEachItem",
+          "target": "errs",
+          "bind": "e",
+          "maxItems": 4,
+          "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }]
+        },
+        { "op": "release", "target": "errs" },
+        { "op": "signal", "name": "p1-blocked" },
+        { "op": "await", "name": "p1-released", "timeoutMs": 120000 },
+        { "op": "signal", "name": "p1-b-before-write" },
+        {
+          "op": "invoke",
+          "target": "db",
+          "member": "Execute",
+          "kind": "method",
+          "args": [{ "type": "bstr", "text": "UPDATE T SET V = V + 1 WHERE ID = 1" }, { "type": "i4", "value": 128 }]
+        },
+        { "op": "signal", "name": "p1-b-after-write" },
+        { "op": "invoke", "target": "db", "member": "RecordsAffected", "kind": "propertyGet", "args": [] },
+        {
+          "op": "invoke",
+          "target": "db",
+          "member": "OpenRecordset",
+          "kind": "method",
+          "args": [{ "type": "bstr", "text": "SELECT ID, N, V FROM T WHERE ID = 1" }, { "type": "i4", "value": 4 }],
+          "bind": "r1"
+        },
+        {
+          "op": "loopUntil",
+          "target": "r1",
+          "member": "EOF",
+          "maxIterations": 2,
+          "body": [
+            { "op": "invoke", "target": "r1", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "flds" },
+            {
+              "op": "forEachItem",
+              "target": "flds",
+              "bind": "f",
+              "maxItems": 3,
+              "body": [{ "op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": [] }]
+            },
+            { "op": "release", "target": "flds" },
+            { "op": "invoke", "target": "r1", "member": "MoveNext", "kind": "method", "args": [] }
+          ]
+        },
+        { "op": "invoke", "target": "r1", "member": "Close", "kind": "method", "args": [] },
+        { "op": "release", "target": "r1" },
+        { "op": "signal", "name": "p1-done" },
+
+        { "op": "await", "name": "p2-held", "timeoutMs": 120000 },
+        {
+          "op": "invoke",
+          "target": "db",
+          "member": "Execute",
+          "kind": "method",
+          "args": [{ "type": "bstr", "text": "UPDATE T SET V = V + 1 WHERE ID = 1" }, { "type": "i4", "value": 128 }]
+        },
+        { "op": "invoke", "target": "db", "member": "RecordsAffected", "kind": "propertyGet", "args": [] },
+        { "op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "errs" },
+        {
+          "op": "forEachItem",
+          "target": "errs",
+          "bind": "e",
+          "maxItems": 4,
+          "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }]
+        },
+        { "op": "release", "target": "errs" },
+        { "op": "signal", "name": "p2-blocked" },
+        { "op": "await", "name": "p2-released", "timeoutMs": 120000 },
+        { "op": "signal", "name": "p2-b-before-write" },
+        {
+          "op": "invoke",
+          "target": "db",
+          "member": "Execute",
+          "kind": "method",
+          "args": [{ "type": "bstr", "text": "UPDATE T SET V = V + 1 WHERE ID = 1" }, { "type": "i4", "value": 128 }]
+        },
+        { "op": "signal", "name": "p2-b-after-write" },
+        { "op": "invoke", "target": "db", "member": "RecordsAffected", "kind": "propertyGet", "args": [] },
+        {
+          "op": "invoke",
+          "target": "db",
+          "member": "OpenRecordset",
+          "kind": "method",
+          "args": [{ "type": "bstr", "text": "SELECT ID, N, V FROM T WHERE ID = 1" }, { "type": "i4", "value": 4 }],
+          "bind": "r2"
+        },
+        {
+          "op": "loopUntil",
+          "target": "r2",
+          "member": "EOF",
+          "maxIterations": 2,
+          "body": [
+            { "op": "invoke", "target": "r2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "flds" },
+            {
+              "op": "forEachItem",
+              "target": "flds",
+              "bind": "f",
+              "maxItems": 3,
+              "body": [{ "op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": [] }]
+            },
+            { "op": "release", "target": "flds" },
+            { "op": "invoke", "target": "r2", "member": "MoveNext", "kind": "method", "args": [] }
+          ]
+        },
+        { "op": "invoke", "target": "r2", "member": "Close", "kind": "method", "args": [] },
+        { "op": "release", "target": "r2" },
+        { "op": "signal", "name": "p2-done" },
+
+        { "op": "await", "name": "p3-held", "timeoutMs": 120000 },
+        {
+          "op": "invoke",
+          "target": "db",
+          "member": "Execute",
+          "kind": "method",
+          "args": [{ "type": "bstr", "text": "UPDATE T SET V = V + 1 WHERE ID = 1" }, { "type": "i4", "value": 128 }]
+        },
+        { "op": "invoke", "target": "db", "member": "RecordsAffected", "kind": "propertyGet", "args": [] },
+        { "op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "errs" },
+        {
+          "op": "forEachItem",
+          "target": "errs",
+          "bind": "e",
+          "maxItems": 4,
+          "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }]
+        },
+        { "op": "release", "target": "errs" },
+        { "op": "signal", "name": "p3-blocked" },
+        { "op": "await", "name": "p3-released", "timeoutMs": 120000 },
+        { "op": "signal", "name": "p3-b-before-write" },
+        {
+          "op": "invoke",
+          "target": "db",
+          "member": "Execute",
+          "kind": "method",
+          "args": [{ "type": "bstr", "text": "UPDATE T SET V = V + 1 WHERE ID = 1" }, { "type": "i4", "value": 128 }]
+        },
+        { "op": "signal", "name": "p3-b-after-write" },
+        { "op": "invoke", "target": "db", "member": "RecordsAffected", "kind": "propertyGet", "args": [] },
+        {
+          "op": "invoke",
+          "target": "db",
+          "member": "OpenRecordset",
+          "kind": "method",
+          "args": [{ "type": "bstr", "text": "SELECT ID, N, V FROM T WHERE ID = 1" }, { "type": "i4", "value": 4 }],
+          "bind": "r3"
+        },
+        {
+          "op": "loopUntil",
+          "target": "r3",
+          "member": "EOF",
+          "maxIterations": 2,
+          "body": [
+            { "op": "invoke", "target": "r3", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "flds" },
+            {
+              "op": "forEachItem",
+              "target": "flds",
+              "bind": "f",
+              "maxItems": 3,
+              "body": [{ "op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": [] }]
+            },
+            { "op": "release", "target": "flds" },
+            { "op": "invoke", "target": "r3", "member": "MoveNext", "kind": "method", "args": [] }
+          ]
+        },
+        { "op": "invoke", "target": "r3", "member": "Close", "kind": "method", "args": [] },
+        { "op": "release", "target": "r3" },
+        { "op": "signal", "name": "p3-done" },
+
+        { "op": "await", "name": "p4-held", "timeoutMs": 120000 },
+        {
+          "op": "invoke",
+          "target": "db",
+          "member": "Execute",
+          "kind": "method",
+          "args": [{ "type": "bstr", "text": "UPDATE T SET V = V + 1 WHERE ID = 1" }, { "type": "i4", "value": 128 }]
+        },
+        { "op": "invoke", "target": "db", "member": "RecordsAffected", "kind": "propertyGet", "args": [] },
+        { "op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "errs" },
+        {
+          "op": "forEachItem",
+          "target": "errs",
+          "bind": "e",
+          "maxItems": 4,
+          "body": [{ "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] }]
+        },
+        { "op": "release", "target": "errs" },
+        { "op": "signal", "name": "p4-blocked" },
+        { "op": "await", "name": "p4-released", "timeoutMs": 120000 },
+        { "op": "signal", "name": "p4-b-before-write" },
+        {
+          "op": "invoke",
+          "target": "db",
+          "member": "Execute",
+          "kind": "method",
+          "args": [{ "type": "bstr", "text": "UPDATE T SET V = V + 1 WHERE ID = 1" }, { "type": "i4", "value": 128 }]
+        },
+        { "op": "signal", "name": "p4-b-after-write" },
+        { "op": "invoke", "target": "db", "member": "RecordsAffected", "kind": "propertyGet", "args": [] },
+        { "op": "pause", "ms": 7000 },
+        { "op": "invoke", "target": "eng", "member": "Idle", "kind": "method", "args": [{ "type": "i4", "value": 8 }] },
+        { "op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": [] },
+        { "op": "release", "target": "db" },
+        {
+          "op": "invoke",
+          "target": "eng",
+          "member": "OpenDatabase",
+          "kind": "method",
+          "args": [{ "type": "inputPath", "role": "main" }, { "type": "bool", "value": false }, { "type": "bool", "value": true }],
+          "bind": "fin"
+        },
+        {
+          "op": "invoke",
+          "target": "fin",
+          "member": "OpenRecordset",
+          "kind": "method",
+          "args": [{ "type": "bstr", "text": "SELECT ID, N, V FROM T WHERE ID = 1" }, { "type": "i4", "value": 4 }],
+          "bind": "r4"
+        },
+        {
+          "op": "loopUntil",
+          "target": "r4",
+          "member": "EOF",
+          "maxIterations": 2,
+          "body": [
+            { "op": "invoke", "target": "r4", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "flds" },
+            {
+              "op": "forEachItem",
+              "target": "flds",
+              "bind": "f",
+              "maxItems": 3,
+              "body": [{ "op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": [] }]
+            },
+            { "op": "release", "target": "flds" },
+            { "op": "invoke", "target": "r4", "member": "MoveNext", "kind": "method", "args": [] }
+          ]
+        },
+        { "op": "invoke", "target": "r4", "member": "Close", "kind": "method", "args": [] },
+        { "op": "release", "target": "r4" },
+        { "op": "invoke", "target": "fin", "member": "Close", "kind": "method", "args": [] },
+        { "op": "release", "target": "fin" },
+        { "op": "observeFiles", "label": "b-after-all-close", "keep": false },
+        { "op": "signal", "name": "p4-done" },
+        { "op": "observeModules", "label": "after-close" }
+      ]
+    }
+  ]
+}
