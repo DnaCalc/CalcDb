@@ -1,0 +1,312 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q70-rlock3/read-path-memo-replace-coherence",
+  "bookRefs": [
+    "R-LOCK-3",
+    "READ-PATH",
+    "WRITE-LV",
+    "W-11"
+  ],
+  "description": "READ-PATH / W-11 memo replacement coherence repeat: writer a executes UPDATE T SET M = String(3500, 'y') on the 4,096-row idx fixture (2,000-character memos -> 3,500-character memos); reader b suspends a 40 ms after start, confirms a has not returned, opens read-only, reads non-memo aggregates, MIN/MAX(LEN(M)), targeted row LEN(M)/M reads, and IX_N cursor reads, then resumes a, waits 7 s + Idle(8), and reads fresh. Keeps catalog, TableDef, TDEF, IX_N, and data page bytes (keep: true) before, while suspended, after update, and after Close.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "main",
+      "fileName": "r-q2-cat-txn-lock-idx-accdb.accdb",
+      "sha256": "e981b1a2e6d3919763205d85f7f8214180b56432bc662358d767514357133f61",
+      "length": 17231872,
+      "provenance": "r-q2-cat-txn-lock.create-idx-accdb.575b3d3508.a1 qk1-575b3d35089d97767cbdb2fd432d89df99d7aab3aee282b409a418c8b995fd24 output:r-q2-cat-txn-lock-idx-accdb.accdb"
+    }
+  ],
+  "program": [
+    { "op": "observeFiles", "label": "before-open", "keep": false },
+    { "op": "nativeOpen", "bind": "p0", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "p0", "offset": 0, "count": 212992, "keep": true },
+    { "op": "nativeRead", "handle": "p0", "offset": 2703360, "count": 4096, "keep": true },
+    { "op": "nativeRead", "handle": "p0", "offset": 9994240, "count": 4096, "keep": true },
+    { "op": "nativeRead", "handle": "p0", "offset": 17068032, "count": 4096, "keep": true },
+    { "op": "nativeClose", "handle": "p0" },
+
+    { "op": "create", "progId": "DAO.DBEngine.120", "bind": "eng" },
+    { "op": "observeModules", "label": "after-create" },
+    { "op": "invoke", "target": "eng", "member": "Workspaces", "kind": "propertyGet", "args": [{ "type": "i4", "value": 0 }], "bind": "ws" },
+    {
+      "op": "invoke",
+      "target": "ws",
+      "member": "OpenDatabase",
+      "kind": "method",
+      "args": [{ "type": "inputPath", "role": "main" }, { "type": "bool", "value": false }, { "type": "bool", "value": false }],
+      "bind": "db"
+    },
+    { "op": "signal", "name": "ready" },
+    { "op": "await", "name": "b-opened", "timeoutMs": 90000 },
+
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "Execute",
+      "kind": "method",
+      "args": [{ "type": "bstr", "text": "UPDATE T SET M = String(3500, 'y')" }, { "type": "i4", "value": 128 }]
+    },
+    { "op": "invoke", "target": "db", "member": "RecordsAffected", "kind": "propertyGet", "args": [] },
+    { "op": "observeFiles", "label": "after-update", "keep": false },
+    { "op": "nativeOpen", "bind": "p2", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "p2", "offset": 0, "count": 212992, "keep": true },
+    { "op": "nativeRead", "handle": "p2", "offset": 2703360, "count": 4096, "keep": true },
+    { "op": "nativeRead", "handle": "p2", "offset": 9994240, "count": 4096, "keep": true },
+    { "op": "nativeRead", "handle": "p2", "offset": 17068032, "count": 4096, "keep": true },
+    { "op": "nativeClose", "handle": "p2" },
+
+    { "op": "signal", "name": "done" },
+    { "op": "await", "name": "b-done", "timeoutMs": 90000 },
+
+    { "op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": [] },
+    { "op": "observeFiles", "label": "after-close", "keep": false },
+    { "op": "nativeOpen", "bind": "p3", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "p3", "offset": 0, "count": 212992, "keep": true },
+    { "op": "nativeRead", "handle": "p3", "offset": 2703360, "count": 4096, "keep": true },
+    { "op": "nativeRead", "handle": "p3", "offset": 9994240, "count": 4096, "keep": true },
+    { "op": "nativeRead", "handle": "p3", "offset": 17068032, "count": 4096, "keep": true },
+    { "op": "nativeClose", "handle": "p3" }
+  ],
+  "participants": [
+    {
+      "name": "b",
+      "program": [
+        { "op": "await", "name": "ready", "timeoutMs": 90000 },
+        { "op": "create", "progId": "DAO.DBEngine.120", "bind": "eng" },
+        { "op": "observeModules", "label": "after-create" },
+        { "op": "signal", "name": "b-opened" },
+        { "op": "suspendParticipant", "name": "a", "delayMs": 40 },
+        { "op": "await", "name": "done", "timeoutMs": 50 },
+        { "op": "observeFiles", "label": "while-suspended", "keep": false },
+        { "op": "nativeOpen", "bind": "p1", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3 },
+        { "op": "nativeRead", "handle": "p1", "offset": 0, "count": 212992, "keep": true },
+        { "op": "nativeRead", "handle": "p1", "offset": 2703360, "count": 4096, "keep": true },
+        { "op": "nativeRead", "handle": "p1", "offset": 9994240, "count": 4096, "keep": true },
+        { "op": "nativeRead", "handle": "p1", "offset": 17068032, "count": 4096, "keep": true },
+        { "op": "nativeClose", "handle": "p1" },
+
+        {
+          "op": "invoke",
+          "target": "eng",
+          "member": "OpenDatabase",
+          "kind": "method",
+          "args": [{ "type": "inputPath", "role": "main" }, { "type": "bool", "value": false }, { "type": "bool", "value": true }],
+          "bind": "rdbf"
+        },
+        { "op": "observeFiles", "label": "reader-open-while-suspended", "keep": false },
+
+        {
+          "op": "invoke",
+          "target": "rdbf",
+          "member": "OpenRecordset",
+          "kind": "method",
+          "args": [{ "type": "bstr", "text": "SELECT COUNT(*) AS c, SUM(N) AS sn, MIN(N) AS mn, MAX(N) AS mx FROM T" }, { "type": "i4", "value": 4 }],
+          "bind": "aggf"
+        },
+        {
+          "op": "loopUntil",
+          "target": "aggf",
+          "member": "EOF",
+          "maxIterations": 2,
+          "body": [
+            { "op": "invoke", "target": "aggf", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "flds" },
+            {
+              "op": "forEachItem",
+              "target": "flds",
+              "bind": "f",
+              "maxItems": 4,
+              "body": [{ "op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": [] }]
+            },
+            { "op": "release", "target": "flds" },
+            { "op": "invoke", "target": "aggf", "member": "MoveNext", "kind": "method", "args": [] }
+          ]
+        },
+        { "op": "invoke", "target": "aggf", "member": "Close", "kind": "method", "args": [] },
+        { "op": "release", "target": "aggf" },
+
+        {
+          "op": "invoke",
+          "target": "rdbf",
+          "member": "OpenRecordset",
+          "kind": "method",
+          "args": [{ "type": "bstr", "text": "SELECT MIN(LEN(M)) AS lmin, MAX(LEN(M)) AS lmax FROM T" }, { "type": "i4", "value": 4 }],
+          "bind": "lenf"
+        },
+        {
+          "op": "invoke",
+          "target": "eng",
+          "member": "Errors",
+          "kind": "propertyGet",
+          "args": [],
+          "bind": "errs"
+        },
+        {
+          "op": "forEachItem",
+          "target": "errs",
+          "bind": "e",
+          "maxItems": 8,
+          "body": [
+            { "op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": [] },
+            { "op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": [] }
+          ]
+        },
+        { "op": "release", "target": "errs" },
+
+        {
+          "op": "invoke",
+          "target": "rdbf",
+          "member": "OpenRecordset",
+          "kind": "method",
+          "args": [{ "type": "bstr", "text": "SELECT ID, LEN(M) AS lm, LEFT(M, 4) AS head, RIGHT(M, 4) AS tail FROM T WHERE ID IN (1, 2048, 4096) ORDER BY ID" }, { "type": "i4", "value": 4 }],
+          "bind": "rows"
+        },
+        {
+          "op": "loopUntil",
+          "target": "rows",
+          "member": "EOF",
+          "maxIterations": 4,
+          "body": [
+            { "op": "invoke", "target": "rows", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "flds" },
+            {
+              "op": "forEachItem",
+              "target": "flds",
+              "bind": "f",
+              "maxItems": 4,
+              "body": [{ "op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": [] }]
+            },
+            { "op": "release", "target": "flds" },
+            { "op": "invoke", "target": "rows", "member": "MoveNext", "kind": "method", "args": [] }
+          ]
+        },
+        { "op": "invoke", "target": "rows", "member": "Close", "kind": "method", "args": [] },
+        { "op": "release", "target": "rows" },
+
+        {
+          "op": "invoke",
+          "target": "rdbf",
+          "member": "OpenRecordset",
+          "kind": "method",
+          "args": [{ "type": "bstr", "text": "T" }, { "type": "i4", "value": 1 }],
+          "bind": "tbf"
+        },
+        { "op": "invoke", "target": "tbf", "member": "Index", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "IX_N" }] },
+        { "op": "invoke", "target": "tbf", "member": "MoveFirst", "kind": "method", "args": [] },
+        { "op": "invoke", "target": "tbf", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "flds" },
+        {
+          "op": "forEachItem",
+          "target": "flds",
+          "bind": "f",
+          "maxItems": 4,
+          "body": [{ "op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": [] }]
+        },
+        { "op": "release", "target": "flds" },
+        { "op": "invoke", "target": "tbf", "member": "Seek", "kind": "method", "args": [{ "type": "bstr", "text": ">=" }, { "type": "i4", "value": 20000 }] },
+        { "op": "invoke", "target": "tbf", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "flds" },
+        {
+          "op": "forEachItem",
+          "target": "flds",
+          "bind": "f",
+          "maxItems": 4,
+          "body": [{ "op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": [] }]
+        },
+        { "op": "release", "target": "flds" },
+        { "op": "invoke", "target": "tbf", "member": "MoveLast", "kind": "method", "args": [] },
+        { "op": "invoke", "target": "tbf", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "flds" },
+        {
+          "op": "forEachItem",
+          "target": "flds",
+          "bind": "f",
+          "maxItems": 4,
+          "body": [{ "op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": [] }]
+        },
+        { "op": "release", "target": "flds" },
+        { "op": "invoke", "target": "tbf", "member": "Close", "kind": "method", "args": [] },
+        { "op": "release", "target": "tbf" },
+        { "op": "invoke", "target": "rdbf", "member": "Close", "kind": "method", "args": [] },
+        { "op": "release", "target": "rdbf" },
+
+        { "op": "resumeParticipant", "name": "a" },
+        { "op": "await", "name": "done", "timeoutMs": 90000 },
+        { "op": "pause", "ms": 7000 },
+        { "op": "invoke", "target": "eng", "member": "Idle", "kind": "method", "args": [{ "type": "i4", "value": 8 }] },
+        {
+          "op": "invoke",
+          "target": "eng",
+          "member": "OpenDatabase",
+          "kind": "method",
+          "args": [{ "type": "inputPath", "role": "main" }, { "type": "bool", "value": false }, { "type": "bool", "value": true }],
+          "bind": "fin"
+        },
+        {
+          "op": "invoke",
+          "target": "fin",
+          "member": "OpenRecordset",
+          "kind": "method",
+          "args": [{ "type": "bstr", "text": "SELECT COUNT(*) AS c, SUM(N) AS sn, MIN(N) AS mn, MAX(N) AS mx, MIN(LEN(M)) AS lmin, MAX(LEN(M)) AS lmax FROM T" }, { "type": "i4", "value": 4 }],
+          "bind": "ff"
+        },
+        {
+          "op": "loopUntil",
+          "target": "ff",
+          "member": "EOF",
+          "maxIterations": 2,
+          "body": [
+            { "op": "invoke", "target": "ff", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "flds" },
+            {
+              "op": "forEachItem",
+              "target": "flds",
+              "bind": "f",
+              "maxItems": 6,
+              "body": [{ "op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": [] }]
+            },
+            { "op": "release", "target": "flds" },
+            { "op": "invoke", "target": "ff", "member": "MoveNext", "kind": "method", "args": [] }
+          ]
+        },
+        { "op": "invoke", "target": "ff", "member": "Close", "kind": "method", "args": [] },
+        { "op": "release", "target": "ff" },
+        {
+          "op": "invoke",
+          "target": "fin",
+          "member": "OpenRecordset",
+          "kind": "method",
+          "args": [{ "type": "bstr", "text": "SELECT ID, LEN(M) AS lm, LEFT(M, 4) AS head, RIGHT(M, 4) AS tail FROM T WHERE ID IN (1, 2048, 4096) ORDER BY ID" }, { "type": "i4", "value": 4 }],
+          "bind": "ff2"
+        },
+        {
+          "op": "loopUntil",
+          "target": "ff2",
+          "member": "EOF",
+          "maxIterations": 4,
+          "body": [
+            { "op": "invoke", "target": "ff2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "flds" },
+            {
+              "op": "forEachItem",
+              "target": "flds",
+              "bind": "f",
+              "maxItems": 4,
+              "body": [{ "op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": [] }]
+            },
+            { "op": "release", "target": "flds" },
+            { "op": "invoke", "target": "ff2", "member": "MoveNext", "kind": "method", "args": [] }
+          ]
+        },
+        { "op": "invoke", "target": "ff2", "member": "Close", "kind": "method", "args": [] },
+        { "op": "release", "target": "ff2" },
+        { "op": "invoke", "target": "fin", "member": "Close", "kind": "method", "args": [] },
+        { "op": "release", "target": "fin" },
+        { "op": "signal", "name": "b-done" }
+      ]
+    }
+  ]
+}
