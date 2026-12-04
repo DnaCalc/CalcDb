@@ -257,9 +257,18 @@ public sealed unsafe class DaoSelectPopulationTests : IDisposable
         AssertNotModelled(Method(fwd, "Requery"), "NotModelled.QueryRecordsetRequery");
         Ok(Method(fwd, "Close"));
 
-        // Requery with a NewQueryDef argument is refused by name.
+        // Non-QueryDef Requery arguments raise 3421 (Data type conversion error); actual QueryDef argument remains refused by name
+        // (evidence/r-q68-ready-gate/cursor-percent-partial-and-requery-accdb 0e40d843b2.a1 calls 130-132, 154).
         SelectRecordsetObject ord = OpenSelect(accdb, "SELECT ID, V FROM R ORDER BY ID", 2);
-        AssertNotModelled(Method(ord, "Requery", 1), "NotModelled.QueryRecordsetRequeryArg");
+        CallResult badRequery = Method(ord, "Requery", 1);
+        Assert.NotNull(badRequery.Failure);
+        Assert.Equal(unchecked((int)0x800A0D5D), badRequery.Failure!.Scode);
+        Assert.Equal("DAO.Recordset", badRequery.Failure.Source);
+        Assert.False(badRequery.Failure.PublishesErrorInfo);
+        CallResult reqQdRes = Ok(Method(accdb, "CreateQueryDef", "", "SELECT ID, V FROM R ORDER BY ID"));
+        nint reqQdPtr = reqQdRes.Scalar.Pointer;
+        _ = Recover<DispatchObject>(reqQdRes);
+        AssertNotModelled(Method(ord, "Requery", reqQdPtr), "NotModelled.QueryRecordsetRequeryArg");
 
         // Requery at mismatched transaction depth (opened at 0, called inside BeginTrans) is refused by name.
         Ok(Method(ws, "BeginTrans"));
@@ -353,6 +362,10 @@ public sealed unsafe class DaoSelectPopulationTests : IDisposable
             case string s:
                 v->Vt = (ushort)VarType.Bstr;
                 v->Pointer = Marshal.StringToBSTR(s);
+                break;
+            case nint p:
+                v->Vt = (ushort)VarType.Dispatch;
+                v->Pointer = p;
                 break;
         }
         _cells.Add((nint)v);

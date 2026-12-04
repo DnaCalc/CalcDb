@@ -4905,16 +4905,19 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     j--;
                 }
                 (order[i], order[hi]) = (order[hi], order[i]);
-                if (i > lo)
+                // evidence/r-q68-ready-gate/roworder-n16-qsort-pivot-discriminator-accdb (d120e1943d.a1):
+                // Odd lengths (eq31, eq33) split at lo + (len / 2) - 1 (leaving j = 14 / 15) rather than i (15 / 16).
+                int split = lo + (len / 2) - 1;
+                if (split > lo)
                 {
-                    Array.Reverse(order, lo, i - lo + 1);
+                    Array.Reverse(order, lo, split - lo + 1);
                 }
-                if (hi > i + 1)
+                if (hi > split + 1)
                 {
-                    Array.Reverse(order, i + 1, hi - (i + 1) + 1);
+                    Array.Reverse(order, split + 1, hi - split);
                 }
-                Sort(lo, i);
-                Sort(i + 1, hi);
+                Sort(lo, split);
+                Sort(split + 1, hi);
             }
         }
 

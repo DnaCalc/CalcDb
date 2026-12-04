@@ -2343,7 +2343,9 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     /// </summary>
     private CallResult Requery(nint newQueryDefArg)
     {
-        if (newQueryDefArg != 0 && (Args.TypeOf(newQueryDefArg) & ~VarType.ByRef) != VarType.Empty)
+        if (newQueryDefArg != 0
+            && !TypedCall.IsMissing(Args.Cell(newQueryDefArg))
+            && (Args.TypeOf(newQueryDefArg) & ~VarType.ByRef) != VarType.Empty)
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.RequeryWithQueryDef", "Recordset.Requery with a NewQueryDef argument (not recorded for table recordsets)"));
         }

@@ -2943,6 +2943,12 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             && !TypedCall.IsMissing(Args.Cell(newQueryDefArg))
             && (Args.TypeOf(newQueryDefArg) & ~VarType.ByRef) != VarType.Empty)
         {
+            if (Args.ObjectOf<QueryDefObject>(newQueryDefArg) is null)
+            {
+                // evidence/r-q68-ready-gate/cursor-percent-partial-and-requery-accdb (0e40d843b2.a1 calls 130-132, 154):
+                // Null, integer, or string NewQueryDef raises 3421 (Data type conversion error, IErrorInfo absent) without mutating cursor position.
+                return Fail(3421, DaoErrors.ConversionError);
+            }
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.QueryRecordsetRequeryArg",
                 "Recordset.Requery with a NewQueryDef argument on a SELECT recordset (not recorded)"));
@@ -2961,14 +2967,21 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         bool allowKnownNonUpdatableNoOrderDynaset = !IsMdb && !Database.ReadOnly && RecordsetType == 2 && IsKnownNonUpdatable && !_hasOrderBy && !_appendOnly && Plan.Parameters.Count == 0 && _openLevels.Length <= 1 && Database.Workspace.Transactions.Depth == _openLevels.Length;
         bool allowUpdatableJoinDynaset = !IsMdb && !Database.ReadOnly && RecordsetType == 2 && _isUpdatableJoin && !_isDerived && Plan.Parameters.Count == 0 && Database.Workspace.Transactions.Depth == _openLevels.Length && _openLevels.Length <= 1;
         bool allowNoOrderByDynasetAfterEdit = allowSingleTableNoOrderDynaset && _frame is { Mode: EditMode.Edit };
-        bool allowParameterizedSingleTableOrder = !IsMdb && !Database.ReadOnly && _isSingleTableRowSelect && _hasOrderBy && _initialParameterValues is not null && (_options & 64) == 0;
+        // evidence/r-q68-ready-gate/cursor-percent-partial-and-requery-accdb (0e40d843b2.a1 calls 114-129, 141-153):
+        // Parameterized single-table ACCDB dynasets/snapshots opened on a ReadOnly or read-write database (with or without ORDER BY)
+        // support Requery() / Requery(Missing), reusing open-time bound parameter values.
+        bool allowParameterizedSingleTable = !IsMdb
+            && _isSingleTableRowSelect
+            && _initialParameterValues is not null
+            && (_options & 64) == 0
+            && (_hasOrderBy || RecordsetType == 2);
         if (_appendOnly
             || (_options & 64) != 0
             || (IsMdb && !(RecordsetType is 2 or 4 && _openLevels.Length == 0))
             || RecordsetType is not (2 or 4)
             || (!_isSingleTableRowSelect && !allowUpdatableJoinDynaset && !allowKnownNonUpdatableNoOrderDynaset)
-            || (_isSingleTableRowSelect && !_hasOrderBy && !allowSingleTableNoOrderDynaset && !allowKnownNonUpdatableNoOrderDynaset)
-            || (Plan.Parameters.Count > 0 && !allowParameterizedSingleTableOrder)
+            || (_isSingleTableRowSelect && !_hasOrderBy && !allowSingleTableNoOrderDynaset && !allowKnownNonUpdatableNoOrderDynaset && !(Plan.Parameters.Count > 0 && allowParameterizedSingleTable))
+            || (Plan.Parameters.Count > 0 && !allowParameterizedSingleTable)
             || Database.Workspace.Transactions.Depth != _openLevels.Length
             || _openLevels.Length > 1)
         {
