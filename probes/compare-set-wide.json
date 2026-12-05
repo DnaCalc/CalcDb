@@ -126,6 +126,7 @@
     "r-q67-ready-gate",
     "r-q68-ready-gate",
     "r-q70-rlock3",
+    "r-q71-rlock4",
     "r-sample-rec",
     "r-sort-3c",
     "r-sort-3d",
@@ -266,6 +267,10 @@
     },
     {
       "caseId": "r-q2-cat-txn-lock/write-fail-suspend-holder-mid-update",
+      "reason": "killParticipant ends participant a (0xDEAD); retained ACE record is Uncertain/Incomplete with no capture of participant a"
+    },
+    {
+      "caseId": "r-q71-rlock4/write-fail-kill-and-fast-reacquire",
       "reason": "killParticipant ends participant a (0xDEAD); retained ACE record is Uncertain/Incomplete with no capture of participant a"
     },
     {
