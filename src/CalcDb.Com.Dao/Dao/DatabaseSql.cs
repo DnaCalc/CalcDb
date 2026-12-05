@@ -2,6 +2,7 @@ using CalcDb.Catalog;
 using CalcDb.Com.Com;
 using CalcDb.Com.Declarations;
 using CalcDb.Expressions;
+using CalcDb.Expressions.Host;
 using CalcDb.Format;
 using CalcDb.Foundation;
 using CalcDb.Isam;
@@ -65,8 +66,9 @@ internal enum TableHold : byte
 /// The open DAO Database as the SQL layer sees it (II-11 §1: SQL is a client of native storage; W-06/parser-binder-scan):
 /// delegates to the shared <see cref="ComSqlDatabase"/> implementation over <see cref="DatabaseObject"/>.
 /// </summary>
-internal sealed class DatabaseSql(DatabaseObject database) : ComSqlDatabase(new Host(database))
+internal sealed class DatabaseSql(DatabaseObject database) : ComSqlDatabase(new Host(database)), ISqlDatabase
 {
+    public ExpressionHostContext? HostContext => database.EffectiveHostContext;
     private sealed class Host(DatabaseObject database) : ISqlSessionHost
     {
         public CatalogSnapshot Catalog => database.Catalog;
@@ -168,7 +170,7 @@ internal static unsafe class SelectRoute
         bool hasOrderBy = syntax.OrderBy.Count > 0;
         bool hasGroupBy = syntax.GroupBy.Count > 0;
         database.Sql.ClearLastLinkedError();
-        BoundSelect? plan = BoundSelect.Bind(syntax, database.Sql, out failure);
+        BoundSelect? plan = BoundSelect.Bind(syntax, database.Sql, out failure, hostContext: database.EffectiveHostContext);
         if (plan is null)
         {
             return TryLinkedTargetFailure(database, failure!) ?? Published(database, failure!);
@@ -347,7 +349,7 @@ internal static unsafe class SelectRoute
         bool hasOrderBy = syntax.OrderBy.Count > 0;
         bool hasGroupBy = syntax.GroupBy.Count > 0;
         database.Sql.ClearLastLinkedError();
-        BoundSelect? plan = BoundSelect.Bind(syntax, database.Sql, out failure);
+        BoundSelect? plan = BoundSelect.Bind(syntax, database.Sql, out failure, hostContext: database.EffectiveHostContext);
         if (plan is null)
         {
             return TryLinkedTargetFailure(database, failure!) ?? PublishedDerived(caller, failure!, trimmedFilter, trimmedSort);
@@ -770,6 +772,8 @@ internal static unsafe class SelectRoute
     {
         public ExpressionContext Context => inner.Context;
 
+        public ExpressionHostContext? HostContext => inner.HostContext;
+
         public TableDefinition? Table(string name) => inner.Table(name);
 
         public bool IsQuery(string name) => inner.IsQuery(name);
@@ -898,7 +902,7 @@ internal static class ActionRoute
                 return lockRefusal;
             }
             database.Sql.ClearLastLinkedError();
-            BoundAction? plan = BoundAction.Bind(syntax, database.Sql, out SqlFailure? bindFailure);
+            BoundAction? plan = BoundAction.Bind(syntax, database.Sql, out SqlFailure? bindFailure, hostContext: database.EffectiveHostContext);
             if (plan is null)
             {
                 outcome = ActionOutcome.Fail(bindFailure!);

@@ -1,5 +1,6 @@
 using CalcDb.Catalog;
 using CalcDb.Expressions;
+using CalcDb.Expressions.Host;
 using CalcDb.Format;
 using CalcDb.Values.Scalar;
 
@@ -23,13 +24,15 @@ public sealed class BoundAction : IDisposable
         TableDefinition targetTable,
         ExpressionContext context,
         List<QueryParameter> parameters,
-        SqlFailure? parametersFailure)
+        SqlFailure? parametersFailure,
+        ExpressionHostContext? hostContext = null)
     {
         _syntax = syntax;
         TargetTable = targetTable;
         Context = context;
         ParameterList = parameters;
         ParametersFailure = parametersFailure;
+        HostContext = hostContext;
     }
 
     public ActionKind Kind => _syntax.Kind;
@@ -41,6 +44,12 @@ public sealed class BoundAction : IDisposable
     public TableDefinition TargetTable { get; }
 
     public ExpressionContext Context { get; }
+
+    /// <summary>Optional host extension context attached when binding this action (null for standalone behavior).</summary>
+    public ExpressionHostContext? HostContext { get; }
+
+    /// <summary>Statement-level portability summary aggregated across all bound expressions and source SELECT (II-10 §22, RQ-EXPR-03).</summary>
+    public PortabilityRequirements Portability { get; private set; } = PortabilityRequirements.Portable;
 
     /// <summary>Whether <c>WITH OWNERACCESS OPTION</c> was declared (R-SQL-2 SQL-OWNERACCESS).</summary>
     public bool WithOwnerAccess => _syntax.WithOwnerAccess;
@@ -84,18 +93,18 @@ public sealed class BoundAction : IDisposable
     private readonly List<NewField> _makeTableFields = [];
 
     /// <summary>Parse and bind a single-table action statement.</summary>
-    public static BoundAction? Prepare(string sql, ISqlDatabase database, out SqlFailure? failure)
+    public static BoundAction? Prepare(string sql, ISqlDatabase database, out SqlFailure? failure, ExpressionHostContext? hostContext = null)
     {
         ActionSyntax? syntax = ActionParser.Parse(sql, out failure);
-        return syntax is null ? null : Bind(syntax, database, out failure);
+        return syntax is null ? null : Bind(syntax, database, out failure, hostContext);
     }
 
     /// <summary>Bind a parsed action statement, taking ownership of <paramref name="syntax"/>.</summary>
-    public static BoundAction? Bind(ActionSyntax syntax, ISqlDatabase database, out SqlFailure? failure)
+    public static BoundAction? Bind(ActionSyntax syntax, ISqlDatabase database, out SqlFailure? failure, ExpressionHostContext? hostContext = null)
     {
         if (syntax.Kind == ActionKind.MakeTable)
         {
-            return BindMakeTable(syntax, database, out failure);
+            return BindMakeTable(syntax, database, out failure, hostContext);
         }
         if (database.IsQuery(syntax.TargetName))
         {
@@ -122,7 +131,8 @@ public sealed class BoundAction : IDisposable
         SqlFailure? parametersFailure = null;
         BoundSelect.DeclareParameters(syntax.Parameters, parameters, ref parametersFailure);
 
-        var bound = new BoundAction(syntax, targetTable, database.Context, parameters, parametersFailure);
+        ExpressionHostContext? effectiveHostContext = hostContext ?? database.HostContext;
+        var bound = new BoundAction(syntax, targetTable, database.Context, parameters, parametersFailure, effectiveHostContext);
         failure = syntax.Kind switch
         {
             ActionKind.InsertValues => bound.BindInsertValues(),
@@ -140,10 +150,11 @@ public sealed class BoundAction : IDisposable
         {
             bound.ParametersFailure = SqlFailure.Open(SqlPhase.Bind, "NotModelled.ParameterCount", $"{bound.ParameterList.Count} parameters: Parameters.Count fails from 255 used parameters on, unexplained");
         }
+        bound.Portability = bound.ComputePortability();
         return bound;
     }
 
-    private static BoundAction? BindMakeTable(ActionSyntax syntax, ISqlDatabase database, out SqlFailure? failure)
+    private static BoundAction? BindMakeTable(ActionSyntax syntax, ISqlDatabase database, out SqlFailure? failure, ExpressionHostContext? hostContext = null)
     {
         if (database is ISqlActionDatabase actionDb && actionDb.Workspace.Depth > 0)
         {
@@ -180,13 +191,15 @@ public sealed class BoundAction : IDisposable
         SqlFailure? parametersFailure = null;
         BoundSelect.DeclareParameters(syntax.Parameters, parameters, ref parametersFailure);
 
-        var bound = new BoundAction(syntax, targetTable: null!, database.Context, parameters, parametersFailure);
+        ExpressionHostContext? effectiveHostContext = hostContext ?? database.HostContext;
+        var bound = new BoundAction(syntax, targetTable: null!, database.Context, parameters, parametersFailure, effectiveHostContext);
         BoundSelect? boundSelect = BoundSelect.BindWithParameters(
             syntax.SourceSelect!,
             database,
             parameters,
             out SqlFailure? sf,
-            allowDuplicateOutputNames: true);
+            allowDuplicateOutputNames: true,
+            hostContext: effectiveHostContext);
         if (boundSelect is null)
         {
             bound.Dispose();
@@ -225,6 +238,7 @@ public sealed class BoundAction : IDisposable
         {
             bound.ParametersFailure = SqlFailure.Open(SqlPhase.Bind, "NotModelled.ParameterCount", $"{bound.ParameterList.Count} parameters: Parameters.Count fails from 255 used parameters on, unexplained");
         }
+        bound.Portability = bound.ComputePortability();
         failure = null;
         return bound;
     }
@@ -358,7 +372,8 @@ public sealed class BoundAction : IDisposable
                 database,
                 ParameterList,
                 out SqlFailure? sf,
-                allowRepeatedSingleSourceColumn: _syntax.TargetColumns is not null);
+                allowRepeatedSingleSourceColumn: _syntax.TargetColumns is not null,
+                hostContext: HostContext);
             if (boundSelect is null)
             {
                 return sf;
@@ -562,7 +577,7 @@ public sealed class BoundAction : IDisposable
 
     private SqlFailure? BindExpression(Fragment fragment, BoundSelect.SourceScope scope, out BoundExpression? bound)
     {
-        bound = BoundExpression.Bind(fragment.Syntax.Root!, scope, Context, out ExpressionFailure? f);
+        bound = BoundExpression.Bind(fragment.Syntax.Root!, scope, Context, HostContext, out ExpressionFailure? f);
         if (f is not null)
         {
             bound?.Dispose();
@@ -571,6 +586,16 @@ public sealed class BoundAction : IDisposable
         }
         _ownedExpressions.Add(bound!);
         return null;
+    }
+
+    private PortabilityRequirements ComputePortability()
+    {
+        PortabilityRequirements acc = SourceSelect?.Portability ?? PortabilityRequirements.Portable;
+        foreach (BoundExpression e in _ownedExpressions)
+        {
+            acc = acc.Union(e.Portability);
+        }
+        return acc;
     }
 
     public void Dispose()

@@ -785,6 +785,210 @@ public sealed unsafe partial class ComHostExtensionTests
         }
     }
 
+    [Fact]
+    public void I_HOST_1_ComHostExtensionSession_executes_IDispatch_UDFs_in_DAO_Select_and_Update_preserves_standalone_3085_and_releases_on_Close()
+    {
+        string tempDir = Directory.CreateTempSubdirectory("calcdb-host-sql-").FullName;
+        string dbPath = Path.Combine(tempDir, "host-sql.accdb");
+        bool finalReleased = false;
+        nint dispatch = 0;
+        try
+        {
+            using var tlb = TestUdfTypeLib.Create();
+            var hostCom = new TestComUdfHost(tlb.TypeInfo, onFinalRelease: () => finalReleased = true);
+            Assert.Equal(HResults.S_OK, hostCom.Publish(ComIids.IDispatch, &dispatch));
+
+            var binding = new HostBinding(0xD15A_7702, Standalone: true, 0, 0, 0, 0, 0);
+            nint engPtr = 0;
+            Assert.Equal(HResults.S_OK, DBEngineObject.Create(binding, 0, ComIids.IDispatch, &engPtr));
+            try
+            {
+                nint vPath = Marshal.StringToBSTR(dbPath);
+                nint vLoc = Marshal.StringToBSTR(";LANGID=0x0409;CP=1252;COUNTRY=0");
+                NativeVariant* createArgs = stackalloc NativeVariant[3];
+                createArgs[2] = new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = vPath };
+                createArgs[1] = new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = vLoc };
+                createArgs[0] = new NativeVariant { Vt = (ushort)VarType.I4, Int64 = 128 };
+                Guid iidNull = Guid.Empty;
+                DispParams createDp = new() { Args = (nint)createArgs, ArgCount = 3 };
+                NativeVariant dbVar = default;
+                ExcepInfo ex = default;
+                Assert.Equal(HResults.S_OK, ((delegate* unmanaged<nint, int, Guid*, uint, ushort, DispParams*, NativeVariant*, ExcepInfo*, uint*, int>)(*(nint**)engPtr)[6])(
+                    engPtr, GetDispId(engPtr, "CreateDatabase"), &iidNull, 1033, (ushort)InvokeKind.Method, &createDp, &dbVar, &ex, null));
+                SysFreeString(vPath);
+                SysFreeString(vLoc);
+
+                nint dbPtr = dbVar.Pointer;
+                DatabaseObject db = ComObject.Recover<DatabaseObject>(dbPtr);
+                try
+                {
+                    ExecuteSql(dbPtr, "CREATE TABLE T1 (ID LONG CONSTRAINT PK_T1 PRIMARY KEY, V DOUBLE)");
+                    ExecuteSql(dbPtr, "INSERT INTO T1 (ID, V) VALUES (1, 10)");
+                    ExecuteSql(dbPtr, "INSERT INTO T1 (ID, V) VALUES (2, 20)");
+                    ExecuteSql(dbPtr, "INSERT INTO T1 (ID, V) VALUES (3, 30)");
+
+                    // 1. Standalone (hostContext == null): Nz fails ACE 3085 via OpenRecordset, and unregistered HostDouble refuses cleanly.
+                    Assert.Equal(HResults.DISP_E_EXCEPTION, TryOpenSelectRecordset(dbPtr, "SELECT Nz(ID, 0) AS X FROM T1", 4, out _, out ExcepInfo nzEx));
+                    Assert.Equal("Undefined function 'Nz' in expression.", Marshal.PtrToStringBSTR(nzEx.Description));
+                    FreeExcepInfo(ref nzEx);
+                    nint errsPtr = GetDispatchProp(engPtr, "Errors");
+                    try
+                    {
+                        NativeVariant zeroVar = new() { Vt = (ushort)VarType.I4, Int64 = 0 };
+                        DispParams errDp = new() { Args = (nint)(&zeroVar), ArgCount = 1 };
+                        NativeVariant errObjVar = default;
+                        ExcepInfo errEx = default;
+                        Guid iidNull2 = Guid.Empty;
+                        Assert.Equal(HResults.S_OK, ((delegate* unmanaged<nint, int, Guid*, uint, ushort, DispParams*, NativeVariant*, ExcepInfo*, uint*, int>)(*(nint**)errsPtr)[6])(
+                            errsPtr, GetDispId(errsPtr, "Item"), &iidNull2, 1033, (ushort)InvokeKind.PropertyGet, &errDp, &errObjVar, &errEx, null));
+                        nint err0Ptr = errObjVar.Pointer;
+                        try
+                        {
+                            NativeVariant errNum = GetVariantProp(err0Ptr, "Number");
+                            Assert.Equal(3085, (int)errNum.Int64);
+                        }
+                        finally
+                        {
+                            _ = ReleaseCom(err0Ptr);
+                        }
+                    }
+                    finally
+                    {
+                        _ = ReleaseCom(errsPtr);
+                    }
+
+                    Assert.Equal(HResults.DISP_E_EXCEPTION, TryOpenSelectRecordset(dbPtr, "SELECT HostDouble(ID) AS D FROM T1 WHERE HostFilter(ID) <> 0 ORDER BY ID", 4, out _, out ExcepInfo detachedEx));
+                    Assert.Equal(HResults.E_NOTIMPL, detachedEx.Scode);
+                    FreeExcepInfo(ref detachedEx);
+
+                    // 2. Attach ComHostExtensionSession registering COM IDispatch UDFs.
+                    var session = new ComHostExtensionSession(HostExpressionRoute.OptInDnaHost);
+                    _ = session.RegisterDispatch(dispatch, "ComSqlHost");
+                    _ = ReleaseCom(dispatch);
+                    dispatch = 0;
+                    Assert.False(finalReleased);
+                    db.AttachHostExtension(session);
+
+                    // 3. SELECT ... WHERE ... ORDER BY executes IDispatch HostDouble & HostFilter through DAO OpenRecordset.
+                    nint rsPtr = OpenSelectRecordset(dbPtr, "SELECT HostDouble(ID) AS D FROM T1 WHERE HostFilter(ID) <> 0 ORDER BY ID", 4);
+                    try
+                    {
+                        var values = new List<double>();
+                        while (!GetBoolProp(rsPtr, "EOF"))
+                        {
+                            nint flds = GetDispatchProp(rsPtr, "Fields");
+                            nint fldD = GetFieldByName(flds, "D");
+                            NativeVariant v = GetVariantProp(fldD, "Value");
+                            values.Add(v.Double);
+                            _ = VariantClear(&v);
+                            _ = ReleaseCom(fldD);
+                            _ = ReleaseCom(flds);
+                            InvokeNoArgs(rsPtr, "MoveNext");
+                        }
+                        Assert.Equal([4.0, 6.0], values);
+                    }
+                    finally
+                    {
+                        InvokeNoArgs(rsPtr, "Close");
+                        _ = ReleaseCom(rsPtr);
+                    }
+
+                    // 4. UPDATE ... SET ... WHERE executes IDispatch UDFs through DAO Execute.
+                    ExecuteSql(dbPtr, "UPDATE T1 SET V = HostDouble(ID) WHERE HostFilter(ID) <> 0");
+
+                    nint verifyRs = OpenSelectRecordset(dbPtr, "SELECT ID, V FROM T1 ORDER BY ID", 4);
+                    try
+                    {
+                        var updated = new List<(int Id, double V)>();
+                        while (!GetBoolProp(verifyRs, "EOF"))
+                        {
+                            nint flds = GetDispatchProp(verifyRs, "Fields");
+                            nint fldId = GetFieldByName(flds, "ID");
+                            nint fldV = GetFieldByName(flds, "V");
+                            NativeVariant idVal = GetVariantProp(fldId, "Value");
+                            NativeVariant vVal = GetVariantProp(fldV, "Value");
+                            updated.Add(((int)idVal.Int64, vVal.Double));
+                            _ = VariantClear(&idVal);
+                            _ = VariantClear(&vVal);
+                            _ = ReleaseCom(fldId);
+                            _ = ReleaseCom(fldV);
+                            _ = ReleaseCom(flds);
+                            InvokeNoArgs(verifyRs, "MoveNext");
+                        }
+                        Assert.Equal([(1, 10.0), (2, 4.0), (3, 6.0)], updated);
+                    }
+                    finally
+                    {
+                        InvokeNoArgs(verifyRs, "Close");
+                        _ = ReleaseCom(verifyRs);
+                    }
+
+                    // 5. Closing Database disposes session and drops COM AddRef/Release == 0.
+                    InvokeNoArgs(dbPtr, "Close");
+                    Assert.Null(db.HostContext);
+                    Assert.True(finalReleased);
+                }
+                finally
+                {
+                    _ = ReleaseCom(dbPtr);
+                }
+            }
+            finally
+            {
+                _ = ReleaseCom(engPtr);
+            }
+        }
+        finally
+        {
+            if (dispatch != 0)
+            {
+                _ = ReleaseCom(dispatch);
+            }
+            if (Directory.Exists(tempDir))
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+    }
+
+    private static int TryOpenSelectRecordset(nint dbPtr, string sql, int type, out nint rsPtr, out ExcepInfo ex)
+    {
+        rsPtr = 0;
+        NativeVariant* args = stackalloc NativeVariant[2];
+        args[1] = new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = SysAllocString(sql) };
+        args[0] = new NativeVariant { Vt = (ushort)VarType.I4, Int64 = type };
+        DispParams dp = new() { Args = (nint)args, ArgCount = 2 };
+        NativeVariant res = default;
+        ExcepInfo localEx = default;
+        Guid iidNull = Guid.Empty;
+        int hr = ((delegate* unmanaged<nint, int, Guid*, uint, ushort, DispParams*, NativeVariant*, ExcepInfo*, uint*, int>)(*(nint**)dbPtr)[6])(
+            dbPtr, GetDispId(dbPtr, "OpenRecordset"), &iidNull, 1033, (ushort)InvokeKind.Method, &dp, &res, &localEx, null);
+        SysFreeString(args[1].Pointer);
+        ex = localEx;
+        if (hr >= 0)
+        {
+            rsPtr = res.Pointer;
+        }
+        return hr;
+    }
+
+    private static bool GetBoolProp(nint dispatch, string name)
+    {
+        NativeVariant res = GetVariantProp(dispatch, name);
+        return *(short*)&res.Int64 != 0;
+    }
+
+    private static NativeVariant GetVariantProp(nint dispatch, string name)
+    {
+        DispParams dp = default;
+        NativeVariant res = default;
+        ExcepInfo ex = default;
+        Guid iidNull = Guid.Empty;
+        Assert.Equal(HResults.S_OK, ((delegate* unmanaged<nint, int, Guid*, uint, ushort, DispParams*, NativeVariant*, ExcepInfo*, uint*, int>)(*(nint**)dispatch)[6])(
+            dispatch, GetDispId(dispatch, name), &iidNull, 1033, (ushort)InvokeKind.PropertyGet, &dp, &res, &ex, null));
+        return res;
+    }
+
     private static int GetDispId(nint dispatch, string name)
     {
         nint pName = Marshal.StringToHGlobalUni(name);
@@ -1036,6 +1240,12 @@ public sealed unsafe partial class ComHostExtensionTests
                 AddFunc(cti, funcIdx++, 11, 2 /* PROPERTYGET */, "HostCounter", (ushort)VarType.I4, []);
                 AddFunc(cti, funcIdx++, 11, 4 /* PROPERTYPUT */, "HostCounter", 24 /* VT_VOID */,
                     [("value", (ushort)VarType.I4, false, 0x01, false, default)]);
+
+                AddFunc(cti, funcIdx++, 12, 1, "HostDouble", (ushort)VarType.R8,
+                    [("x", (ushort)VarType.R8, false, 0x01, false, default)]);
+
+                AddFunc(cti, funcIdx++, 13, 1, "HostFilter", (ushort)VarType.I4,
+                    [("x", (ushort)VarType.I4, false, 0x01, false, default)]);
 
                 Assert.Equal(HResults.S_OK, ((delegate* unmanaged<nint, int>)(*(nint**)cti)[25])(cti)); // LayOut
                 Assert.Equal(HResults.S_OK, ((delegate* unmanaged<nint, int>)(*(nint**)createLib)[12])(createLib)); // SaveAllChanges
@@ -1528,6 +1738,37 @@ public sealed unsafe partial class ComHostExtensionTests
                         return HResults.S_OK;
                     }
                     return HResults.DISP_E_MEMBERNOTFOUND;
+                }
+                case 12: // HostDouble(Double x)
+                {
+                    if (count != 1) return HResults.DISP_E_BADPARAMCOUNT;
+                    if (rgvarg[0].Vt != (ushort)VarType.R8)
+                    {
+                        if (puArgErr is not null) *puArgErr = 0;
+                        return HResults.DISP_E_TYPEMISMATCH;
+                    }
+                    if (result is not null)
+                    {
+                        result->Vt = (ushort)VarType.R8;
+                        result->Double = rgvarg[0].Double * 2.0;
+                    }
+                    return HResults.S_OK;
+                }
+                case 13: // HostFilter(Long x)
+                {
+                    if (count != 1) return HResults.DISP_E_BADPARAMCOUNT;
+                    if (rgvarg[0].Vt != (ushort)VarType.I4)
+                    {
+                        if (puArgErr is not null) *puArgErr = 0;
+                        return HResults.DISP_E_TYPEMISMATCH;
+                    }
+                    if (result is not null)
+                    {
+                        int v = *(int*)&rgvarg[0].Int64;
+                        result->Vt = (ushort)VarType.I4;
+                        *(int*)&result->Int64 = v > 1 ? 1 : 0;
+                    }
+                    return HResults.S_OK;
                 }
                 default:
                     return HResults.DISP_E_MEMBERNOTFOUND;

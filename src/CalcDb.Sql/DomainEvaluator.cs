@@ -1,4 +1,5 @@
 using CalcDb.Expressions;
+using CalcDb.Expressions.Host;
 using CalcDb.Format;
 using CalcDb.Foundation;
 using CalcDb.Isam;
@@ -21,10 +22,12 @@ internal static unsafe class DomainEvaluator
         ReadOnlySpan<NativeVariant> args,
         int site,
         out NativeVariant result,
-        out ExpressionFailure? failure)
+        out ExpressionFailure? failure,
+        ExpressionHostContext? hostContext = null)
     {
         result = default;
         failure = null;
+        ExpressionHostContext? effectiveHostContext = hostContext ?? database.HostContext;
 
         if (args.Length is < 2 or > 3)
         {
@@ -134,7 +137,7 @@ internal static unsafe class DomainEvaluator
             // r-def-expr-sql/expr-domain-criteria-and-failures #98: DLookup('Count(*)', 'Dm') evaluates the SQL aggregate.
             if (!isCountStar && exprSyntax!.Root is { } er && HasSqlAggregate(er))
             {
-                return EvaluateAggregateExpr(database, function, exprText, domainName, criteriaText, site, out result, out failure);
+                return EvaluateAggregateExpr(database, function, exprText, domainName, criteriaText, site, out result, out failure, effectiveHostContext);
             }
 
             if (!BoundSelect.BindDomainExpressions(
@@ -146,7 +149,8 @@ internal static unsafe class DomainEvaluator
                 criteriaSyntax?.Root,
                 database,
                 out BoundSelect.DomainPlan? plan,
-                out SqlFailure? bindFail))
+                out SqlFailure? bindFail,
+                effectiveHostContext))
             {
                 failure = FromSqlFailure(bindFail!, site);
                 return false;
@@ -184,7 +188,7 @@ internal static unsafe class DomainEvaluator
                 reader.QueryTextRoundTrip = true;
                 using (reader)
                 {
-                    return ScanAndAggregate(database, function, isCountStar, plan, reader, site, out result, out failure);
+                    return ScanAndAggregate(database, function, isCountStar, plan, reader, site, out result, out failure, effectiveHostContext);
                 }
             }
         }
@@ -203,11 +207,12 @@ internal static unsafe class DomainEvaluator
         RowReader reader,
         int site,
         out NativeVariant result,
-        out ExpressionFailure? failure)
+        out ExpressionFailure? failure,
+        ExpressionHostContext? hostContext)
     {
         result = default;
         failure = null;
-        var row = new DomainRow(reader, plan.Subqueries, database);
+        var row = new DomainRow(reader, plan.Subqueries, database, hostContext);
         long count = 0;
         double sum = 0;
         bool seen = false;
@@ -367,7 +372,8 @@ internal static unsafe class DomainEvaluator
         string criteriaText,
         int site,
         out NativeVariant result,
-        out ExpressionFailure? failure)
+        out ExpressionFailure? failure,
+        ExpressionHostContext? hostContext)
     {
         result = default;
         failure = null;
@@ -382,7 +388,7 @@ internal static unsafe class DomainEvaluator
         string sql = criteriaText.Length > 0
             ? $"SELECT {exprText} FROM [{domainName}] WHERE {criteriaText}"
             : $"SELECT {exprText} FROM [{domainName}]";
-        using BoundSelect? plan = BoundSelect.Prepare(sql, database, out SqlFailure? prepFail);
+        using BoundSelect? plan = BoundSelect.Prepare(sql, database, out SqlFailure? prepFail, hostContext: hostContext);
         if (plan is null)
         {
             failure = FromSqlFailure(prepFail!, site);
@@ -564,7 +570,7 @@ internal static unsafe class DomainEvaluator
     private static ExpressionFailure Ace(int number, string message, int site) =>
         ExpressionFailure.Ace(ExpressionPhase.Evaluate, number, message) with { Site = site, FromDomainFunction = true };
 
-    private sealed class DomainRow(RowReader reader, List<BoundSubquery> subqueries, ISqlDatabase database) : IExpressionRow
+    private sealed class DomainRow(RowReader reader, List<BoundSubquery> subqueries, ISqlDatabase database, ExpressionHostContext? hostContext) : IExpressionRow
     {
         public IRecordCursor? Source(int source) => source == 0 ? reader : null;
 
@@ -574,6 +580,6 @@ internal static unsafe class DomainEvaluator
             SelectCursor.EvaluateSubquery(subqueries[subqueryId], this, [], database, leftOperand, out result, out failure);
 
         public bool EvaluateDomain(DomainFunction function, ReadOnlySpan<NativeVariant> args, int site, out NativeVariant result, out ExpressionFailure? failure) =>
-            DomainEvaluator.Evaluate(database, function, args, site, out result, out failure);
+            DomainEvaluator.Evaluate(database, function, args, site, out result, out failure, hostContext);
     }
 }

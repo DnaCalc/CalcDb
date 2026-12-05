@@ -910,7 +910,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         EvaluateSubquery(_plan.Subqueries[subqueryId], this, _parameters, _database, leftOperand, out result, out failure);
 
     bool IExpressionRow.EvaluateDomain(DomainFunction function, ReadOnlySpan<NativeVariant> args, int site, out NativeVariant result, out ExpressionFailure? failure) =>
-        DomainEvaluator.Evaluate(_database, function, args, site, out result, out failure);
+        DomainEvaluator.Evaluate(_database, function, args, site, out result, out failure, _plan.HostContext);
 
     internal static bool EvaluateSubquery(
         BoundSubquery sub,
@@ -1192,7 +1192,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             SelectCursor.EvaluateSubquery(plan.Subqueries[subqueryId], this, parameters, database, leftOperand, out result, out failure);
 
         public bool EvaluateDomain(DomainFunction function, ReadOnlySpan<NativeVariant> args, int site, out NativeVariant result, out ExpressionFailure? failure) =>
-            DomainEvaluator.Evaluate(database, function, args, site, out result, out failure);
+            DomainEvaluator.Evaluate(database, function, args, site, out result, out failure, plan.HostContext);
     }
 
     public void Dispose()
@@ -1662,7 +1662,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             SelectCursor.EvaluateSubquery(plan.Subqueries[subqueryId], this, parameters, database, leftOperand, out result, out failure);
 
         bool IExpressionRow.EvaluateDomain(DomainFunction function, ReadOnlySpan<NativeVariant> args, int site, out NativeVariant result, out ExpressionFailure? failure) =>
-            DomainEvaluator.Evaluate(database, function, args, site, out result, out failure);
+            DomainEvaluator.Evaluate(database, function, args, site, out result, out failure, plan.HostContext);
 
         public void Release()
         {
@@ -2594,7 +2594,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         {
             read = null;
             ExpressionFailure first = c.Program.LastFailure!;
-            if (first.Number != AceError.Overflow)
+            if (first.Number != AceError.Overflow || c.Program.BoundHostFunctions.Count > 0)
             {
                 return At(first);
             }
