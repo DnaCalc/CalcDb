@@ -1,0 +1,1301 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using CalcDb.Com.Com;
+using CalcDb.Com.Declarations;
+using CalcDb.Com.Host;
+using CalcDb.Expressions;
+using CalcDb.Expressions.Host;
+using CalcDb.Format;
+using CalcDb.Foundation;
+using CalcDb.Isam;
+using CalcDb.Values;
+using CalcDb.Values.Scalar;
+
+namespace CalcDb.Com.Tests;
+
+/// <summary>
+/// Managed acceptance tests for <c>W-06/host-extension</c> (<c>I-HOST-1</c>, II-10 §§24–26,
+/// <c>T-EXPR-53</c>, <c>T-EXPR-54</c>, <c>T-EXPR-58</c>, <c>T-EXPR-60</c>, <c>T-EXPR-66</c>):
+/// builds a real in-process COM <c>IDispatch</c> + <c>ITypeInfo</c> UDF host object via <c>ComObject</c> and
+/// <c>CreateTypeLib2</c>/<c>LoadTypeLibEx</c>, imports its signatures with <see cref="ComDispatchTypeInfoImporter"/>,
+/// registers them in <see cref="HostFunctionRegistry"/>, and executes expressions and direct <see cref="HostInvocation"/>
+/// calls through genuine <c>IDispatch::Invoke</c>.
+/// </summary>
+public sealed unsafe partial class ComHostExtensionTests
+{
+    private static readonly ExpressionContext QueryContext = new(
+        1033,
+        TextCompareMode.Database,
+        DatabaseCollation.For(new TextSortOrder(0x0409, 0, 0)),
+        ExpressionUse.Query);
+
+    private static readonly EmptySchema Schema = new();
+
+    private sealed class EmptySchema : ExpressionSchema
+    {
+        public override ColumnBinding? Resolve(string name, out ExpressionFailure? failure)
+        {
+            failure = null;
+            return null;
+        }
+    }
+
+    private sealed class EmptyRow : IExpressionRow
+    {
+        public static EmptyRow Instance { get; } = new();
+        public IRecordCursor? Source(int source) => null;
+        public NativeVariant Slot(int slot) => default;
+    }
+
+    private sealed class ThrowingDisposable : IDisposable
+    {
+        public void Dispose() => throw new InvalidOperationException("Simulated COM host cleanup fault.");
+    }
+
+    [Fact]
+    public void I_HOST_1_T_EXPR_53_imports_ITypeInfo_and_evaluates_positional_optional_coercion_and_reverse_puArgErr()
+    {
+        using var tlb = TestUdfTypeLib.Create();
+        var hostCom = new TestComUdfHost(tlb.TypeInfo);
+        nint dispatch = 0;
+        Assert.Equal(HResults.S_OK, hostCom.Publish(ComIids.IDispatch, &dispatch));
+        try
+        {
+            using var registry = new HostFunctionRegistry();
+            IReadOnlyList<FunctionDescriptor> registered = ComDispatchTypeInfoImporter.ImportAndRegister(
+                registry,
+                dispatch,
+                new ComDispatchImportOptions
+                {
+                    ProviderIdentity = "ComUdf.Host",
+                    SemanticFamily = FunctionSemanticFamily.AccessHost,
+                    ModuleQualifier = "ComUdf",
+                    QualificationPolicy = NameQualificationPolicy.UnqualifiedOnly,
+                });
+
+            // Verify ITypeInfo import metadata: methods + property getter imported, IDispatch base skipped.
+            FunctionDescriptor optDesc = Assert.Single(registered, d => d.CanonicalName == "CalcDbOpt");
+            Assert.Equal(2, optDesc.ArgumentContracts.Count);
+            Assert.True(optDesc.ArgumentContracts[0].IsOptional);
+            Assert.Equal(OptionalDefaultKind.MissingMarker, optDesc.ArgumentContracts[0].DefaultKind);
+            Assert.True(optDesc.ArgumentContracts[1].IsOptional);
+            Assert.Equal(OptionalDefaultKind.TypedDefault, optDesc.ArgumentContracts[1].DefaultKind);
+            Assert.Equal(7, optDesc.ArgumentContracts[1].DefaultValue);
+            Assert.Equal(ArgumentDirection.ByVal, optDesc.ArgumentContracts[1].Direction);
+
+            var optMeta = Assert.IsType<ComDispatchMemberMetadata>(optDesc.RetainedTypeMetadata);
+            Assert.Equal(2, optMeta.DispId);
+            Assert.Equal(InvokeKind.Method, optMeta.InvokeKind);
+
+            FunctionDescriptor pairDesc = Assert.Single(registered, d => d.CanonicalName == "MutatePair");
+            Assert.Equal(ArgumentDirection.ByRef, pairDesc.ArgumentContracts[0].Direction);
+            Assert.Equal(ArgumentDirection.ByRef, pairDesc.ArgumentContracts[1].Direction);
+
+            FunctionDescriptor propDesc = Assert.Single(registered, d => d.CanonicalName == "HostTag");
+            Assert.Equal(HostMemberKind.PropertyGet, propDesc.MemberKind);
+
+            // Evaluate via BoundExpression.Bind + Evaluate through genuine IDispatch::Invoke.
+            var exprHost = ExpressionHostContext.AccessApplicationEval(registry);
+
+            using (BoundExpression echo = BoundExpression.Compile("CalcDbEcho(42)", Schema, QueryContext, exprHost, out ExpressionFailure? echoFail)!)
+            {
+                Assert.Null(echoFail);
+                Assert.True(echo.Evaluate(EmptyRow.Instance));
+                Assert.Equal(VarType.I4, (VarType)echo.Value.Vt);
+                Assert.Equal(42, (int)echo.Value.Int64);
+            }
+
+            // Optional omission preserves VT_ERROR DISP_E_PARAMNOTFOUND (0x80020004) and typed default 7.
+            using (BoundExpression opt0 = BoundExpression.Compile("CalcDbOpt()", Schema, QueryContext, exprHost, out _)!)
+            {
+                Assert.True(opt0.Evaluate(EmptyRow.Instance));
+                Assert.Equal("True|Error|7", Marshal.PtrToStringBSTR(opt0.Value.Pointer));
+            }
+
+            using (BoundExpression optNull = BoundExpression.Compile("CalcDbOpt(Null)", Schema, QueryContext, exprHost, out _)!)
+            {
+                Assert.True(optNull.Evaluate(EmptyRow.Instance));
+                Assert.Equal("False|Null|7", Marshal.PtrToStringBSTR(optNull.Value.Pointer));
+            }
+
+            // Automation coercion ("2" -> 4.0) and failure ("abc" -> 13 in AccessApplicationEval).
+            using (BoundExpression dblOk = BoundExpression.Compile("CalcDbDouble('2')", Schema, QueryContext, exprHost, out _)!)
+            {
+                Assert.True(dblOk.Evaluate(EmptyRow.Instance));
+                Assert.Equal(4.0, dblOk.Value.Double);
+            }
+
+            using (BoundExpression dblBad = BoundExpression.Compile("CalcDbDouble('abc')", Schema, QueryContext, exprHost, out _)!)
+            {
+                Assert.False(dblBad.Evaluate(EmptyRow.Instance));
+                Assert.Equal(13, dblBad.LastFailure!.Number);
+            }
+
+            // VT_BOOL True normalizes to VT_I2 -1 in expressions.
+            using (BoundExpression boolExpr = BoundExpression.Compile("CalcDbEnvOk()", Schema, QueryContext, exprHost, out _)!)
+            {
+                Assert.True(boolExpr.Evaluate(EmptyRow.Instance));
+                Assert.Equal(VarType.I2, (VarType)boolExpr.Value.Vt);
+                Assert.Equal(-1, unchecked((short)boolExpr.Value.Int64));
+            }
+
+            // PropertyGet imported from ITypeInfo resolves and evaluates.
+            using (BoundExpression propExpr = BoundExpression.Compile("HostTag", Schema, QueryContext, exprHost, out _)!)
+            {
+                Assert.True(propExpr.Evaluate(EmptyRow.Instance));
+                Assert.Equal("com-host-v1", Marshal.PtrToStringBSTR(propExpr.Value.Pointer));
+            }
+
+            // Reverse DISPPARAMS puArgErr mapping back to logical source argument index (T-EXPR-53).
+            // CalcDbCheckArgs(a, b, c) fails on whichever argument is negative, reporting rgvarg index (2 - logicalIdx).
+            FunctionDescriptor checkDesc = Assert.Single(registered, d => d.CanonicalName == "CalcDbCheckArgs");
+            var scope = new HostOperationScope();
+            for (int failingLogical = 0; failingLogical < 3; failingLogical++)
+            {
+                int v0 = failingLogical == 0 ? -1 : 10;
+                int v1 = failingLogical == 1 ? -1 : 20;
+                int v2 = failingLogical == 2 ? -1 : 30;
+                using HostInvocationOutcome failOutcome = HostInvocation.PrepareAndExecute(
+                    checkDesc,
+                    registry,
+                    exprHost.PolicyPublisher,
+                    scope,
+                    [
+                        HostCallInput.Value(new NativeVariant { Vt = (ushort)VarType.I4, Int64 = v0 }, expressionNodeId: 100),
+                        HostCallInput.Value(new NativeVariant { Vt = (ushort)VarType.I4, Int64 = v1 }, expressionNodeId: 101),
+                        HostCallInput.Value(new NativeVariant { Vt = (ushort)VarType.I4, Int64 = v2 }, expressionNodeId: 102),
+                    ],
+                    HostExpressionRoute.AccessApplicationEval,
+                    1033);
+
+                Assert.False(failOutcome.Succeeded);
+                Assert.Equal(failingLogical, failOutcome.MappedLogicalErrorArgumentIndex);
+                Assert.NotNull(failOutcome.MappedErrorArgument);
+                Assert.Equal(2 - failingLogical, failOutcome.MappedErrorArgument!.Value.DispparamsIndex);
+                Assert.Equal(100 + failingLogical, failOutcome.MappedErrorArgument.Value.ExpressionNodeId);
+            }
+        }
+        finally
+        {
+            Assert.Equal(0u, ReleaseCom(dispatch));
+        }
+    }
+
+    [Fact]
+    public void I_HOST_1_T_EXPR_54_supports_ByRef_temporaries_shared_aliases_indirect_return_and_PropertyPut()
+    {
+        using var tlb = TestUdfTypeLib.Create();
+        var hostCom = new TestComUdfHost(tlb.TypeInfo);
+        nint dispatch = 0;
+        Assert.Equal(HResults.S_OK, hostCom.Publish(ComIids.IDispatch, &dispatch));
+        try
+        {
+            using var registry = new HostFunctionRegistry();
+            IReadOnlyList<FunctionDescriptor> registered = ComDispatchTypeInfoImporter.ImportAndRegister(
+                registry,
+                dispatch,
+                new ComDispatchImportOptions
+                {
+                    ProviderIdentity = "ComUdf.Host",
+                    SemanticFamily = FunctionSemanticFamily.OptInDnaHost,
+                    IncludePropertyPutters = true,
+                });
+
+            FunctionDescriptor pairDesc = Assert.Single(registered, d => d.CanonicalName == "MutatePair");
+            FunctionDescriptor putDesc = Assert.Single(registered, d => d.CanonicalName == "HostSetting");
+
+            var publisher = new SandboxPolicyPublisher(SandboxPolicy.CreateOptInDnaHost(
+                ["dna.host.comudf.host.mutatepair", "dna.host.comudf.host.hostsetting"]));
+            var scope = new HostOperationScope();
+
+            // 1. Two references to the SAME shared ByRefAliasCell: COM callee mutates arg0 (+10), arg1 immediately
+            // observes 15 inside IDispatch::Invoke, and MutatePair returns VT_BYREF|VT_BSTR snapshotted cleanly!
+            using var sharedVar = new ByRefAliasCell(1, "v", VarType.I4, OwnedVariant.FromInt32(5));
+            using HostInvocationOutcome aliasOutcome = HostInvocation.PrepareAndExecute(
+                pairDesc,
+                registry,
+                publisher,
+                scope,
+                [HostCallInput.Alias(sharedVar, 1), HostCallInput.Alias(sharedVar, 2)],
+                HostExpressionRoute.OptInDnaHost,
+                1033);
+
+            Assert.True(aliasOutcome.Succeeded);
+            Assert.Equal(VarType.Bstr, aliasOutcome.Value!.Type);
+            string aliasText = Marshal.PtrToStringBSTR(aliasOutcome.Value.Pointer->Pointer);
+            Assert.Equal("5->15", aliasText);
+            Assert.Equal(15, sharedVar.CurrentValue.AsInt32());
+            Assert.Equal(1, sharedVar.WriteCount);
+
+            // Overwrite the host's internal indirect BSTR buffer to prove aliasOutcome snapshotted its own BSTR copy.
+            hostCom.OverwriteIndirectReturn("mutated-after-return");
+            Assert.Equal("5->15", Marshal.PtrToStringBSTR(aliasOutcome.Value.Pointer->Pointer));
+
+            // 2. Two independent scalar temporaries: arg1 does not see arg0 mutation ("5->5"), caller values stay 5.
+            using OwnedVariant temp0 = OwnedVariant.FromInt32(5);
+            using OwnedVariant temp1 = OwnedVariant.FromInt32(5);
+            using HostInvocationOutcome tempOutcome = HostInvocation.PrepareAndExecute(
+                pairDesc,
+                registry,
+                publisher,
+                scope,
+                [HostCallInput.Value(*temp0.Pointer, 1), HostCallInput.Value(*temp1.Pointer, 2)],
+                HostExpressionRoute.OptInDnaHost,
+                1033);
+
+            Assert.True(tempOutcome.Succeeded);
+            Assert.Equal("5->5", Marshal.PtrToStringBSTR(tempOutcome.Value!.Pointer->Pointer));
+            Assert.Equal(5, temp0.AsInt32());
+            Assert.Equal(5, temp1.AsInt32());
+
+            // 3. PropertyPut sends DISPID_PROPERTYPUT (-3) in DISPPARAMS.rgdispidNamedArgs.
+            using HostInvocationOutcome putOutcome = HostInvocation.PrepareAndExecute(
+                putDesc,
+                registry,
+                publisher,
+                scope,
+                [HostCallInput.Value(new NativeVariant { Vt = (ushort)VarType.I4, Int64 = 99 })],
+                HostExpressionRoute.OptInDnaHost,
+                1033);
+
+            Assert.True(putOutcome.Succeeded);
+            Assert.Equal(99, hostCom.LastHostSetting);
+
+            // 4. Read/write COM property disambiguation: PropertyGet keeps exact name, PropertyPut gets _Put suffix.
+            FunctionDescriptor counterGetDesc = Assert.Single(registered, d => d.CanonicalName == "HostCounter");
+            FunctionDescriptor counterPutDesc = Assert.Single(registered, d => d.CanonicalName == "HostCounter_Put");
+            Assert.Equal(HostMemberKind.PropertyGet, counterGetDesc.MemberKind);
+            Assert.Equal(HostMemberKind.Function, counterPutDesc.MemberKind);
+            var counterPutPublisher = new SandboxPolicyPublisher(SandboxPolicy.CreateOptInDnaHost(
+                ["dna.host.comudf.host.hostcounter", "dna.host.comudf.host.hostcounter_put"]));
+
+            using (HostInvocationOutcome setCounter = HostInvocation.PrepareAndExecute(
+                counterPutDesc,
+                registry,
+                counterPutPublisher,
+                scope,
+                [HostCallInput.Value(new NativeVariant { Vt = (ushort)VarType.I4, Int64 = 321 })],
+                HostExpressionRoute.OptInDnaHost,
+                1033))
+            {
+                Assert.True(setCounter.Succeeded);
+            }
+
+            using (HostInvocationOutcome getCounter = HostInvocation.PrepareAndExecute(
+                counterGetDesc,
+                registry,
+                counterPutPublisher,
+                scope,
+                [],
+                HostExpressionRoute.OptInDnaHost,
+                1033))
+            {
+                Assert.True(getCounter.Succeeded);
+                Assert.Equal(321, getCounter.Value!.AsInt32());
+            }
+
+            // 5. Re-importing without replaceExisting validates conflicts atomically without partial mutation.
+            nint capturedDispatch = dispatch;
+            using var secondRegistry = new HostFunctionRegistry();
+            _ = ComDispatchTypeInfoImporter.ImportAndRegister(
+                secondRegistry,
+                capturedDispatch,
+                new ComDispatchImportOptions
+                {
+                    ProviderIdentity = "ComUdf.First",
+                    IncludeMethods = false,
+                    IncludePropertyGetters = true,
+                    IncludePropertyPutters = false,
+                });
+            int beforeCount = secondRegistry.GetRegisteredDescriptors().Count;
+            Assert.Throws<InvalidOperationException>(() => ComDispatchTypeInfoImporter.ImportAndRegister(
+                secondRegistry,
+                capturedDispatch,
+                new ComDispatchImportOptions
+                {
+                    ProviderIdentity = "ComUdf.Duplicate",
+                    IncludeMethods = true,
+                    IncludePropertyGetters = true,
+                    IncludePropertyPutters = false,
+                },
+                replaceExisting: false));
+            Assert.Equal(beforeCount, secondRegistry.GetRegisteredDescriptors().Count);
+
+            // 6. Concurrent Retain() vs Dispose() never calls AddRef/Release after COM release.
+            for (int iter = 0; iter < 50; iter++)
+            {
+                var owner = new ComDispatchInvokerOwner(capturedDispatch, pairDesc.RetainedTypeMetadata as ComDispatchMemberMetadata ?? new ComDispatchMemberMetadata(5, InvokeKind.Method, "MutatePair", Guid.Empty, 0, false, VarType.Variant, ["a", "b"]), "ComUdf.Race");
+                using var barrier = new ManualResetEventSlim(false);
+                var retainThread = new Thread(() =>
+                {
+                    barrier.Wait();
+                    try
+                    {
+                        using IHostInvokerOwner child = owner.Retain();
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                    }
+                });
+                var disposeThread = new Thread(() =>
+                {
+                    barrier.Wait();
+                    owner.Dispose();
+                });
+                retainThread.Start();
+                disposeThread.Start();
+                barrier.Set();
+                retainThread.Join();
+                disposeThread.Join();
+            }
+        }
+        finally
+        {
+            Assert.Equal(0u, ReleaseCom(dispatch));
+        }
+    }
+
+    [Fact]
+    public void I_HOST_1_T_EXPR_60_preserves_EXCEPINFO_deferred_fill_and_IErrorInfo_across_cleanup()
+    {
+        using var tlb = TestUdfTypeLib.Create();
+        var hostCom = new TestComUdfHost(tlb.TypeInfo);
+        nint dispatch = 0;
+        Assert.Equal(HResults.S_OK, hostCom.Publish(ComIids.IDispatch, &dispatch));
+        try
+        {
+            using var registry = new HostFunctionRegistry();
+            IReadOnlyList<FunctionDescriptor> registered = ComDispatchTypeInfoImporter.ImportAndRegister(
+                registry,
+                dispatch,
+                new ComDispatchImportOptions
+                {
+                    ProviderIdentity = "ComUdf.Host",
+                    SemanticFamily = FunctionSemanticFamily.OptInDnaHost,
+                });
+
+            FunctionDescriptor failDesc = Assert.Single(registered, d => d.CanonicalName == "FailDeferred");
+            var publisher = new SandboxPolicyPublisher(SandboxPolicy.CreateOptInDnaHost(["dna.host.comudf.host.faildeferred"]));
+            var scope = new HostOperationScope();
+
+            // Mode 1: pfnDeferredFillIn succeeds + IErrorInfo present + throwing cleanup registered on attempt.
+            using HostInvocationOutcome outcome = HostInvocation.PrepareAndExecute(
+                failDesc,
+                registry,
+                publisher,
+                scope,
+                [HostCallInput.Value(new NativeVariant { Vt = (ushort)VarType.I4, Int64 = 1 })],
+                HostExpressionRoute.OptInDnaHost,
+                1033,
+                beforeInvokeHook: attempt =>
+                {
+                    attempt.RegisterCleanup(new ThrowingDisposable());
+                    return true;
+                });
+
+            Assert.False(outcome.Succeeded);
+            Assert.Equal(ExternalEntryState.Entered, outcome.EntryState);
+            Assert.Equal(HostInvocation.VbaRuntimeError40040, outcome.Failure!.Number);
+            Assert.NotNull(outcome.ExceptionInfo);
+            Assert.True(outcome.ExceptionInfo!.HasDeferredFill);
+            Assert.Null(outcome.ExceptionInfo.DeferredFillFailure);
+            Assert.Equal(unchecked((int)0x800A9C68), outcome.ExceptionInfo.Scode);
+            Assert.Equal("ComUdfHost", outcome.ExceptionInfo.Source);
+            Assert.Equal("Deferred COM UDF failure", outcome.ExceptionInfo.Description);
+            Assert.Equal("Immediate IErrorInfo detail", outcome.ExceptionInfo.IErrorInfoDescription);
+            Assert.Single(outcome.CleanupFailures);
+            Assert.Contains("Simulated COM host cleanup fault.", outcome.CleanupFailures[0], StringComparison.Ordinal);
+
+            // Mode 2: pfnDeferredFillIn fails (E_FAIL) -> DeferredFillFailure recorded, IErrorInfo still preserved.
+            using HostInvocationOutcome fillFailOutcome = HostInvocation.PrepareAndExecute(
+                failDesc,
+                registry,
+                publisher,
+                scope,
+                [HostCallInput.Value(new NativeVariant { Vt = (ushort)VarType.I4, Int64 = 2 })],
+                HostExpressionRoute.OptInDnaHost,
+                1033);
+
+            Assert.False(fillFailOutcome.Succeeded);
+            Assert.NotNull(fillFailOutcome.ExceptionInfo);
+            Assert.True(fillFailOutcome.ExceptionInfo!.HasDeferredFill);
+            Assert.Equal("0x80004005", fillFailOutcome.ExceptionInfo.DeferredFillFailure);
+            Assert.Equal("Immediate IErrorInfo detail", fillFailOutcome.ExceptionInfo.IErrorInfoDescription);
+        }
+        finally
+        {
+            Assert.Equal(0u, ReleaseCom(dispatch));
+        }
+    }
+
+    [Fact]
+    public void I_HOST_1_T_EXPR_58_T_EXPR_66_handles_reentry_latch_guard_and_cross_apartment_COM_delivery()
+    {
+        using var tlb = TestUdfTypeLib.Create();
+        var scope = new HostOperationScope();
+        var hostCom = new TestComUdfHost(tlb.TypeInfo, onReentrantCall: () =>
+        {
+            scope.NotifyCursorMovedOrRequeried();
+            CloseDisposition disp = scope.RequestClose();
+            Assert.Equal(CloseDisposition.Deferred, disp);
+        });
+
+        nint dispatch = 0;
+        Assert.Equal(HResults.S_OK, hostCom.Publish(ComIids.IDispatch, &dispatch));
+        try
+        {
+            using var registry = new HostFunctionRegistry();
+            IReadOnlyList<FunctionDescriptor> registered = ComDispatchTypeInfoImporter.ImportAndRegister(
+                registry,
+                dispatch,
+                new ComDispatchImportOptions
+                {
+                    ProviderIdentity = "ComUdf.Host",
+                    SemanticFamily = FunctionSemanticFamily.OptInDnaHost,
+                });
+
+            FunctionDescriptor reenterDesc = Assert.Single(registered, d => d.CanonicalName == "ReentrantCallback");
+            var publisher = new SandboxPolicyPublisher(SandboxPolicy.CreateOptInDnaHost(
+                ["dna.host.comudf.host.reentrantcallback", "dna.host.comudf.host.calcdbecho"]));
+
+            // 1. Reentry invalidates semantic continuation & triggers Deferred Close without replaying effect (T-EXPR-58).
+            using OwnedVariant payload = OwnedVariant.FromText("owned-input");
+            using HostInvocationOutcome reenterOutcome = HostInvocation.PrepareAndExecute(
+                reenterDesc,
+                registry,
+                publisher,
+                scope,
+                [HostCallInput.Value(*payload.Pointer)],
+                HostExpressionRoute.OptInDnaHost,
+                1033);
+
+            Assert.False(reenterOutcome.Succeeded);
+            Assert.Equal(ExternalEntryState.Entered, reenterOutcome.EntryState);
+            Assert.Equal(ContinuationValidity.SemanticOwnerInvalid, reenterOutcome.ContinuationValidity);
+            Assert.Equal(1, hostCom.ReentrantCallCount);
+            Assert.True(scope.IsClosed);
+
+            // 2. Holding an internal latch refuses foreign entry before AddRef/Invoke (II-10 §25).
+            var cleanScope = new HostOperationScope();
+            using (cleanScope.EnterInternalLatchForTest())
+            {
+                Assert.Throws<InvalidOperationException>(() =>
+                    HostInvocation.PrepareAndExecute(
+                        reenterDesc,
+                        registry,
+                        publisher,
+                        cleanScope,
+                        [HostCallInput.Value(*payload.Pointer)],
+                        HostExpressionRoute.OptInDnaHost,
+                        1033));
+            }
+        }
+        finally
+        {
+            Assert.Equal(0u, ReleaseCom(dispatch));
+        }
+
+        // 3. Cross-apartment STA -> MTA COM delivery (T-EXPR-66): object created on owner STA, marshaled via stream
+        // to MTA worker thread, imported & invoked via BoundExpression while owner STA pumps messages.
+        nint stream = 0;
+        int staThreadId = 0;
+        int observedInvokeThreadId = 0;
+        var staReady = new ManualResetEventSlim(false);
+        var mtaDone = new ManualResetEventSlim(false);
+        Exception? staError = null;
+
+        var staThread = new Thread(() =>
+        {
+            try
+            {
+                staThreadId = Environment.CurrentManagedThreadId;
+                var staHost = new TestComUdfHost(tlb.TypeInfo, onInvokeThread: tid => observedInvokeThreadId = tid);
+                nint staDispatch = 0;
+                Assert.Equal(HResults.S_OK, staHost.Publish(ComIids.IDispatch, &staDispatch));
+                Assert.Equal(HResults.S_OK, CoMarshalInterThreadInterfaceInStream(ComIids.IDispatch, staDispatch, out stream));
+                _ = ReleaseCom(staDispatch); // stream holds the reference now
+                staReady.Set();
+
+                // Pump messages until MTA finishes and releases the marshaled proxy.
+                PumpMessagesUntil(() => mtaDone.IsSet, TimeSpan.FromSeconds(15));
+            }
+            catch (Exception ex)
+            {
+                staError = ex;
+                staReady.Set();
+            }
+        });
+        staThread.SetApartmentState(ApartmentState.STA);
+        staThread.Start();
+
+        staReady.Wait();
+        Assert.Null(staError);
+
+        Exception? mtaError = null;
+        var mtaThread = new Thread(() =>
+        {
+            try
+            {
+                Assert.Equal(HResults.S_OK, CoGetInterfaceAndReleaseStream(stream, ComIids.IDispatch, out nint mtaProxy));
+                try
+                {
+                    using var mtaRegistry = new HostFunctionRegistry();
+                    ComDispatchTypeInfoImporter.ImportAndRegister(
+                        mtaRegistry,
+                        mtaProxy,
+                        new ComDispatchImportOptions
+                        {
+                            ProviderIdentity = "ComUdf.StaHost",
+                            SemanticFamily = FunctionSemanticFamily.OptInDnaHost,
+                        });
+
+                    var pub = new SandboxPolicyPublisher(SandboxPolicy.CreateOptInDnaHost(["dna.host.comudf.stahost.calcdbecho"]));
+                    var exprHost = ExpressionHostContext.OptInDnaHost(mtaRegistry, pub);
+                    using BoundExpression expr = BoundExpression.Compile("CalcDbEcho(123)", Schema, QueryContext, exprHost, out ExpressionFailure? fail)!;
+                    Assert.Null(fail);
+                    Assert.True(expr.Evaluate(EmptyRow.Instance));
+                    Assert.Equal(123, (int)expr.Value.Int64);
+                }
+                finally
+                {
+                    _ = ReleaseCom(mtaProxy);
+                }
+            }
+            catch (Exception ex)
+            {
+                mtaError = ex;
+            }
+            finally
+            {
+                mtaDone.Set();
+            }
+        });
+        mtaThread.SetApartmentState(ApartmentState.MTA);
+        mtaThread.Start();
+        mtaThread.Join();
+        staThread.Join();
+
+        Assert.Null(mtaError);
+        Assert.Null(staError);
+        Assert.NotEqual(0, staThreadId);
+        Assert.Equal(staThreadId, observedInvokeThreadId);
+    }
+
+    [Fact]
+    public void ComDispatchTypeInfoImporter_imports_CalcDb_DAO_TypeLibrary_ITypeInfo()
+    {
+        nint dbEngineTi = 0;
+        Assert.Equal(HResults.S_OK, TypeLibrary.TypeInfoOf(DaoTypes.DBEngine, &dbEngineTi));
+        try
+        {
+            IReadOnlyList<ImportedComDispatchMember> members = ComDispatchTypeInfoImporter.ImportFromTypeInfo(
+                dbEngineTi,
+                new ComDispatchImportOptions
+                {
+                    ProviderIdentity = "CalcDb.DAO",
+                    SemanticFamily = FunctionSemanticFamily.OptInDnaHost,
+                });
+
+            ImportedComDispatchMember version = Assert.Single(members, m => m.Metadata.MemberName == "Version");
+            Assert.Equal(HostMemberKind.PropertyGet, version.MemberKind);
+            Assert.Empty(version.ArgumentContracts);
+
+            ImportedComDispatchMember openDb = Assert.Single(members, m => m.Metadata.MemberName == "OpenDatabase");
+            Assert.Equal(HostMemberKind.Function, openDb.MemberKind);
+            Assert.Equal(4, openDb.ArgumentContracts.Length);
+            Assert.False(openDb.ArgumentContracts[0].IsOptional);
+            Assert.True(openDb.ArgumentContracts[1].IsOptional);
+        }
+        finally
+        {
+            _ = ReleaseCom(dbEngineTi);
+        }
+    }
+
+    private static void PumpMessagesUntil(Func<bool> done, TimeSpan timeout)
+    {
+        long deadline = Environment.TickCount64 + (long)timeout.TotalMilliseconds;
+        byte* msg = stackalloc byte[64];
+        while (!done() && Environment.TickCount64 < deadline)
+        {
+            _ = MsgWaitForMultipleObjectsEx(0, null, 20, 0x04FF, 0x4);
+            while (PeekMessageW(msg, 0, 0, 0, 1) != 0)
+            {
+                _ = TranslateMessage(msg);
+                _ = DispatchMessageW(msg);
+            }
+        }
+    }
+
+    private static uint ReleaseCom(nint unknown) =>
+        ((delegate* unmanaged<nint, uint>)(*(nint**)unknown)[2])(unknown);
+
+    [LibraryImport("oleaut32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial int CreateTypeLib2(int sysKind, string szFile, out nint ppCTLib);
+
+    [LibraryImport("oleaut32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial int LoadTypeLibEx(string szFile, int regKind, out nint pptlib);
+
+    [LibraryImport("oleaut32.dll")]
+    private static partial int CreateErrorInfo(out nint pperrinfo);
+
+    [LibraryImport("oleaut32.dll")]
+    private static partial int SetErrorInfo(uint dwReserved, nint perrinfo);
+
+    [LibraryImport("oleaut32.dll")]
+    private static partial void VariantInit(NativeVariant* pvarg);
+
+    [LibraryImport("oleaut32.dll")]
+    private static partial int VariantClear(NativeVariant* pvarg);
+
+    [LibraryImport("oleaut32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial nint SysAllocString(string psz);
+
+    [LibraryImport("oleaut32.dll")]
+    private static partial void SysFreeString(nint bstr);
+
+    [LibraryImport("ole32.dll")]
+    private static partial int CoMarshalInterThreadInterfaceInStream(in Guid iid, nint pUnk, out nint ppStm);
+
+    [LibraryImport("ole32.dll")]
+    private static partial int CoGetInterfaceAndReleaseStream(nint pStm, in Guid iid, out nint ppv);
+
+    [LibraryImport("user32.dll")]
+    private static partial uint MsgWaitForMultipleObjectsEx(uint count, nint* handles, uint milliseconds, uint wakeMask, uint flags);
+
+    [LibraryImport("user32.dll")]
+    private static partial int PeekMessageW(byte* message, nint window, uint first, uint last, uint remove);
+
+    [LibraryImport("user32.dll")]
+    private static partial int TranslateMessage(byte* message);
+
+    [LibraryImport("user32.dll")]
+    private static partial nint DispatchMessageW(byte* message);
+
+    /// <summary>
+    /// Builds and loads a real Windows <c>ITypeLib</c>/<c>ITypeInfo</c> (<c>TKIND_DISPATCH</c>) for
+    /// <see cref="TestComUdfHost"/> in a temporary directory cleaned up on dispose.
+    /// </summary>
+    private sealed class TestUdfTypeLib : IDisposable
+    {
+        public static readonly Guid LibGuid = new("D31A2D61-82C1-4C48-B4A7-1F63940D2A01");
+        public static readonly Guid DispGuid = new("D31A2D62-82C1-4C48-B4A7-1F63940D2A02");
+
+        private readonly string _dir;
+        private nint _typeLib;
+        private nint _typeInfo;
+
+        private TestUdfTypeLib(string dir, nint typeLib, nint typeInfo)
+        {
+            _dir = dir;
+            _typeLib = typeLib;
+            _typeInfo = typeInfo;
+        }
+
+        public nint TypeInfo => _typeInfo;
+
+        public static TestUdfTypeLib Create()
+        {
+            string dir = Directory.CreateTempSubdirectory("calcdb-udf-tlb-").FullName;
+            string tlbPath = Path.Combine(dir, "TestUdf.tlb");
+            nint createLib = 0;
+            nint stdole = 0;
+            nint dispatchTi = 0;
+            nint cti = 0;
+            try
+            {
+                Assert.Equal(HResults.S_OK, CreateTypeLib2(3 /* SYS_WIN64 */, tlbPath, out createLib));
+                Guid libId = LibGuid;
+                Assert.Equal(HResults.S_OK, ((delegate* unmanaged<nint, Guid*, int>)(*(nint**)createLib)[6])(createLib, &libId));
+                fixed (char* libName = "CalcDbTestUdf")
+                {
+                    Assert.Equal(HResults.S_OK, ((delegate* unmanaged<nint, char*, int>)(*(nint**)createLib)[4])(createLib, libName));
+                }
+                Assert.Equal(HResults.S_OK, ((delegate* unmanaged<nint, ushort, ushort, int>)(*(nint**)createLib)[5])(createLib, 1, 0));
+                Assert.Equal(HResults.S_OK, ((delegate* unmanaged<nint, uint, int>)(*(nint**)createLib)[10])(createLib, 1033));
+
+                Assert.Equal(HResults.S_OK, LoadTypeLibEx("stdole2.tlb", 2 /* REGKIND_NONE */, out stdole));
+                Guid dispIid = ComIids.IDispatch;
+                Assert.Equal(HResults.S_OK, ((delegate* unmanaged<nint, Guid*, nint*, int>)(*(nint**)stdole)[6])(stdole, &dispIid, &dispatchTi));
+
+                fixed (char* typeName = "ICalcDbTestUdf")
+                {
+                    Assert.Equal(HResults.S_OK, ((delegate* unmanaged<nint, char*, int, nint*, int>)(*(nint**)createLib)[3])(createLib, typeName, 4 /* TKIND_DISPATCH */, &cti));
+                }
+                Guid dispId = DispGuid;
+                Assert.Equal(HResults.S_OK, ((delegate* unmanaged<nint, Guid*, int>)(*(nint**)cti)[3])(cti, &dispId));
+
+                uint hrefDispatch = 0;
+                Assert.Equal(HResults.S_OK, ((delegate* unmanaged<nint, nint, uint*, int>)(*(nint**)cti)[8])(cti, dispatchTi, &hrefDispatch));
+                Assert.Equal(HResults.S_OK, ((delegate* unmanaged<nint, uint, uint, int>)(*(nint**)cti)[10])(cti, 0, hrefDispatch));
+
+                int funcIdx = 0;
+                AddFunc(cti, funcIdx++, 1, 1 /* FUNC */, "CalcDbEcho", (ushort)VarType.Variant,
+                    [("x", (ushort)VarType.Variant, false, 0x01, false, default)]);
+
+                NativeVariant defSeven = new() { Vt = (ushort)VarType.I4, Int64 = 7 };
+                AddFunc(cti, funcIdx++, 2, 1, "CalcDbOpt", (ushort)VarType.Bstr,
+                    [
+                        ("a", (ushort)VarType.Variant, false, 0x11 /* IN|OPT */, false, default),
+                        ("b", (ushort)VarType.I4, false, 0x31 /* IN|OPT|HASDEFAULT */, true, defSeven),
+                    ], optionalCount: 2);
+
+                AddFunc(cti, funcIdx++, 3, 1, "CalcDbDouble", (ushort)VarType.R8,
+                    [("x", (ushort)VarType.R8, false, 0x01, false, default)]);
+
+                AddFunc(cti, funcIdx++, 4, 1, "CalcDbCheckArgs", (ushort)VarType.I4,
+                    [
+                        ("a", (ushort)VarType.I4, false, 0x01, false, default),
+                        ("b", (ushort)VarType.I4, false, 0x01, false, default),
+                        ("c", (ushort)VarType.I4, false, 0x01, false, default),
+                    ]);
+
+                AddFunc(cti, funcIdx++, 5, 1, "MutatePair", (ushort)VarType.Variant,
+                    [
+                        ("a", (ushort)VarType.I4, true, 0x03 /* IN|OUT */, false, default),
+                        ("b", (ushort)VarType.I4, true, 0x03 /* IN|OUT */, false, default),
+                    ]);
+
+                AddFunc(cti, funcIdx++, 6, 1, "FailDeferred", (ushort)VarType.Variant,
+                    [("mode", (ushort)VarType.I4, false, 0x01, false, default)]);
+
+                AddFunc(cti, funcIdx++, 7, 1, "ReentrantCallback", (ushort)VarType.Variant,
+                    [("x", (ushort)VarType.Variant, false, 0x01, false, default)]);
+
+                AddFunc(cti, funcIdx++, 8, 2 /* PROPERTYGET */, "HostTag", (ushort)VarType.Bstr, []);
+
+                AddFunc(cti, funcIdx++, 9, 4 /* PROPERTYPUT */, "HostSetting", 24 /* VT_VOID */,
+                    [("value", (ushort)VarType.I4, false, 0x01, false, default)]);
+
+                AddFunc(cti, funcIdx++, 10, 1, "CalcDbEnvOk", (ushort)VarType.Bool, []);
+
+                // Read/write COM property sharing name & DISPID 11 (propget + propput).
+                AddFunc(cti, funcIdx++, 11, 2 /* PROPERTYGET */, "HostCounter", (ushort)VarType.I4, []);
+                AddFunc(cti, funcIdx++, 11, 4 /* PROPERTYPUT */, "HostCounter", 24 /* VT_VOID */,
+                    [("value", (ushort)VarType.I4, false, 0x01, false, default)]);
+
+                Assert.Equal(HResults.S_OK, ((delegate* unmanaged<nint, int>)(*(nint**)cti)[25])(cti)); // LayOut
+                Assert.Equal(HResults.S_OK, ((delegate* unmanaged<nint, int>)(*(nint**)createLib)[12])(createLib)); // SaveAllChanges
+
+                Assert.Equal(HResults.S_OK, LoadTypeLibEx(tlbPath, 2 /* REGKIND_NONE */, out nint loadedLib));
+                nint loadedTi = 0;
+                Assert.Equal(HResults.S_OK, ((delegate* unmanaged<nint, Guid*, nint*, int>)(*(nint**)loadedLib)[6])(loadedLib, &dispId, &loadedTi));
+                return new TestUdfTypeLib(dir, loadedLib, loadedTi);
+            }
+            finally
+            {
+                if (cti != 0) _ = ReleaseCom(cti);
+                if (dispatchTi != 0) _ = ReleaseCom(dispatchTi);
+                if (stdole != 0) _ = ReleaseCom(stdole);
+                if (createLib != 0) _ = ReleaseCom(createLib);
+            }
+        }
+
+        private static void AddFunc(
+            nint cti,
+            int index,
+            int memid,
+            int invokeKind,
+            string name,
+            ushort returnVt,
+            (string Name, ushort Vt, bool IsByRef, ushort Flags, bool HasDefault, NativeVariant Default)[] parameters,
+            short optionalCount = 0)
+        {
+            var arena = new List<nint>();
+            nint Alloc(int bytes)
+            {
+                nint p = (nint)NativeMemory.AllocZeroed((nuint)bytes);
+                arena.Add(p);
+                return p;
+            }
+
+            try
+            {
+                var fd = (FuncDesc*)Alloc(sizeof(FuncDesc));
+                var elems = parameters.Length == 0 ? null : (ElemDesc*)Alloc(sizeof(ElemDesc) * parameters.Length);
+                for (int i = 0; i < parameters.Length; i++)
+                {
+                    var p = parameters[i];
+                    if (p.IsByRef)
+                    {
+                        var inner = (TypeDesc*)Alloc(sizeof(TypeDesc));
+                        inner->Vt = p.Vt;
+                        elems[i].Type = new TypeDesc { Inner = (nint)inner, Vt = 26 /* VT_PTR */ };
+                    }
+                    else
+                    {
+                        elems[i].Type = new TypeDesc { Vt = p.Vt };
+                    }
+                    elems[i].Param.Flags = p.Flags;
+                    if (p.HasDefault)
+                    {
+                        var ex = (ParamDescEx*)Alloc(sizeof(ParamDescEx));
+                        ex->Size = (uint)sizeof(ParamDescEx);
+                        ex->Default = p.Default;
+                        elems[i].Param.Extension = (nint)ex;
+                    }
+                }
+
+                fd->MemberId = memid;
+                fd->Parameters = (nint)elems;
+                fd->FuncKind = 4; // FUNC_DISPATCH
+                fd->InvokeKind = invokeKind;
+                fd->CallConv = 4; // CC_STDCALL
+                fd->ParameterCount = (short)parameters.Length;
+                fd->OptionalCount = optionalCount;
+                fd->Result.Type = new TypeDesc { Vt = returnVt };
+
+                Assert.Equal(HResults.S_OK, ((delegate* unmanaged<nint, uint, FuncDesc*, int>)(*(nint**)cti)[9])(cti, (uint)index, fd));
+
+                bool put = invokeKind == 4;
+                var names = new List<string> { name };
+                if (!put)
+                {
+                    names.AddRange(parameters.Select(x => x.Name));
+                }
+                else if (parameters.Length > 1)
+                {
+                    names.AddRange(parameters.Take(parameters.Length - 1).Select(x => x.Name));
+                }
+
+                var handles = names.Select(n => GCHandle.Alloc(n, GCHandleType.Pinned)).ToArray();
+                try
+                {
+                    nint* ptrs = stackalloc nint[names.Count];
+                    for (int i = 0; i < names.Count; i++)
+                    {
+                        ptrs[i] = handles[i].AddrOfPinnedObject();
+                    }
+                    Assert.Equal(HResults.S_OK, ((delegate* unmanaged<nint, uint, nint*, uint, int>)(*(nint**)cti)[15])(cti, (uint)index, ptrs, (uint)names.Count));
+                }
+                finally
+                {
+                    foreach (var h in handles) h.Free();
+                }
+            }
+            finally
+            {
+                foreach (nint p in arena) NativeMemory.Free((void*)p);
+            }
+        }
+
+        public void Dispose()
+        {
+            if (_typeInfo != 0)
+            {
+                _ = ReleaseCom(_typeInfo);
+                _typeInfo = 0;
+            }
+            if (_typeLib != 0)
+            {
+                _ = ReleaseCom(_typeLib);
+                _typeLib = 0;
+            }
+            try
+            {
+                Directory.Delete(_dir, recursive: true);
+            }
+            catch
+            {
+            }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct TypeDesc
+        {
+            public nint Inner;
+            public ushort Vt;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ParamDesc
+        {
+            public nint Extension;
+            public ushort Flags;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ElemDesc
+        {
+            public TypeDesc Type;
+            public ParamDesc Param;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ParamDescEx
+        {
+            public uint Size;
+            public NativeVariant Default;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct FuncDesc
+        {
+            public int MemberId;
+            public nint Scodes;
+            public nint Parameters;
+            public int FuncKind;
+            public int InvokeKind;
+            public int CallConv;
+            public short ParameterCount;
+            public short OptionalCount;
+            public short VtableOffset;
+            public short ScodeCount;
+            public ElemDesc Result;
+            public ushort FuncFlags;
+        }
+    }
+
+    /// <summary>
+    /// Real in-process COM <c>IDispatch</c> + <c>ITypeInfo</c> UDF host backed by <see cref="ComObject"/>.
+    /// </summary>
+    private sealed class TestComUdfHost : ComObject
+    {
+        private static readonly nint DispatchVtable = BuildDispatchVtable();
+
+        private readonly nint _typeInfo;
+        private readonly Action? _onReentrantCall;
+        private readonly Action<int>? _onInvokeThread;
+        private readonly nint* _indirectReturnCell;
+
+        public TestComUdfHost(nint typeInfo, Action? onReentrantCall = null, Action<int>? onInvokeThread = null)
+            : base(DispatchVtable)
+        {
+            _ = ((delegate* unmanaged<nint, uint>)(*(nint**)typeInfo)[1])(typeInfo); // AddRef
+            _typeInfo = typeInfo;
+            _onReentrantCall = onReentrantCall;
+            _onInvokeThread = onInvokeThread;
+            _indirectReturnCell = (nint*)NativeMemory.AllocZeroed(1, (nuint)sizeof(nint));
+        }
+
+        public int ReentrantCallCount { get; private set; }
+
+        public int LastHostSetting { get; private set; }
+
+        public int HostCounterValue { get; private set; }
+
+        public void OverwriteIndirectReturn(string text)
+        {
+            if (*_indirectReturnCell != 0)
+            {
+                SysFreeString(*_indirectReturnCell);
+            }
+            *_indirectReturnCell = SysAllocString(text);
+        }
+
+        protected override int HeadFor(in Guid iid) => iid == ComIids.IDispatch ? 0 : -1;
+
+        protected override void OnFinalRelease()
+        {
+            if (*_indirectReturnCell != 0)
+            {
+                SysFreeString(*_indirectReturnCell);
+                *_indirectReturnCell = 0;
+            }
+            NativeMemory.Free(_indirectReturnCell);
+            _ = ReleaseCom(_typeInfo);
+            base.OnFinalRelease();
+        }
+
+        private static nint BuildDispatchVtable()
+        {
+            nint* table = (nint*)NativeMemory.AllocZeroed(7, (nuint)sizeof(nint));
+            table[0] = DualEntries.QueryInterfaceEntry;
+            table[1] = (nint)(delegate* unmanaged<nint, uint>)&DualEntries.AddRef;
+            table[2] = (nint)(delegate* unmanaged<nint, uint>)&DualEntries.Release;
+            table[3] = (nint)(delegate* unmanaged<nint, uint*, int>)&GetTypeInfoCountEntry;
+            table[4] = (nint)(delegate* unmanaged<nint, uint, uint, nint*, int>)&GetTypeInfoEntry;
+            table[5] = (nint)(delegate* unmanaged<nint, Guid*, char**, uint, uint, int*, int>)&GetIDsOfNamesEntry;
+            table[6] = (nint)(delegate* unmanaged<nint, int, Guid*, uint, ushort, DispParams*, NativeVariant*, ExcepInfo*, uint*, int>)&InvokeEntry;
+            return (nint)table;
+        }
+
+        [UnmanagedCallersOnly]
+        private static int GetTypeInfoCountEntry(nint self, uint* count)
+        {
+            if (count is null) return HResults.E_POINTER;
+            *count = 1;
+            return HResults.S_OK;
+        }
+
+        [UnmanagedCallersOnly]
+        private static int GetTypeInfoEntry(nint self, uint index, uint lcid, nint* typeInfo)
+        {
+            if (typeInfo is null) return HResults.E_POINTER;
+            if (index != 0) return unchecked((int)0x8002000B);
+            var host = Recover<TestComUdfHost>(self);
+            _ = ((delegate* unmanaged<nint, uint>)(*(nint**)host._typeInfo)[1])(host._typeInfo);
+            *typeInfo = host._typeInfo;
+            return HResults.S_OK;
+        }
+
+        [UnmanagedCallersOnly]
+        private static int GetIDsOfNamesEntry(nint self, Guid* iid, char** names, uint count, uint lcid, int* ids)
+        {
+            if (count == 0) return HResults.S_OK;
+            var host = Recover<TestComUdfHost>(self);
+            return ((delegate* unmanaged<nint, char**, uint, int*, int>)(*(nint**)host._typeInfo)[10])(host._typeInfo, names, count, ids);
+        }
+
+        [UnmanagedCallersOnly]
+        private static int InvokeEntry(
+            nint self,
+            int dispId,
+            Guid* iid,
+            uint lcid,
+            ushort flags,
+            DispParams* parameters,
+            NativeVariant* result,
+            ExcepInfo* excepInfo,
+            uint* puArgErr)
+        {
+            var host = Recover<TestComUdfHost>(self);
+            return host.InvokeImpl(dispId, flags, parameters, result, excepInfo, puArgErr);
+        }
+
+        [UnmanagedCallersOnly]
+        private static int DeferredFillSuccess(ExcepInfo* info)
+        {
+            info->Source = SysAllocString("ComUdfHost");
+            info->Description = SysAllocString("Deferred COM UDF failure");
+            info->HelpFile = SysAllocString("udf.chm");
+            info->HelpContext = 42;
+            info->Scode = unchecked((int)0x800A9C68);
+            return HResults.S_OK;
+        }
+
+        [UnmanagedCallersOnly]
+        private static int DeferredFillFail(ExcepInfo* info)
+        {
+            info->Scode = unchecked((int)0x800A9C68);
+            return unchecked((int)0x80004005); // E_FAIL
+        }
+
+        private int InvokeImpl(
+            int dispId,
+            ushort flags,
+            DispParams* parameters,
+            NativeVariant* result,
+            ExcepInfo* excepInfo,
+            uint* puArgErr)
+        {
+            _onInvokeThread?.Invoke(Environment.CurrentManagedThreadId);
+            NativeVariant* rgvarg = parameters is null ? null : (NativeVariant*)parameters->Args;
+            uint count = parameters is null ? 0 : parameters->ArgCount;
+
+            switch (dispId)
+            {
+                case 1: // CalcDbEcho(x)
+                {
+                    if (count != 1) return HResults.DISP_E_BADPARAMCOUNT;
+                    if (result is not null)
+                    {
+                        NativeVariant src = rgvarg[0];
+                        if (src.Vt == (ushort)VarType.Bstr)
+                        {
+                            result->Vt = (ushort)VarType.Bstr;
+                            result->Pointer = src.Pointer == 0 ? 0 : SysAllocString(Marshal.PtrToStringBSTR(src.Pointer));
+                        }
+                        else
+                        {
+                            *result = src;
+                        }
+                    }
+                    return HResults.S_OK;
+                }
+                case 2: // CalcDbOpt(Optional a, Optional b = 7)
+                {
+                    if (count != 2) return HResults.DISP_E_BADPARAMCOUNT;
+                    // Reversed DISPPARAMS: rgvarg[1] is a (logical 0), rgvarg[0] is b (logical 1).
+                    NativeVariant a = rgvarg[1];
+                    NativeVariant b = rgvarg[0];
+                    bool isMissing = a.Vt == (ushort)VarType.Error && unchecked((int)a.Int64) == HostInvocation.DispEParamNotFound;
+                    string typeName = (VarType)a.Vt switch
+                    {
+                        VarType.Error => "Error",
+                        VarType.Null => "Null",
+                        VarType.Empty => "Empty",
+                        VarType.I4 => "Long",
+                        VarType.Bstr => "String",
+                        _ => ((VarType)a.Vt).ToString(),
+                    };
+                    int bVal = *(int*)&b.Int64;
+                    if (result is not null)
+                    {
+                        result->Vt = (ushort)VarType.Bstr;
+                        result->Pointer = SysAllocString($"{isMissing}|{typeName}|{bVal}");
+                    }
+                    return HResults.S_OK;
+                }
+                case 3: // CalcDbDouble(Double x)
+                {
+                    if (count != 1) return HResults.DISP_E_BADPARAMCOUNT;
+                    if (rgvarg[0].Vt != (ushort)VarType.R8)
+                    {
+                        if (puArgErr is not null) *puArgErr = 0;
+                        return HResults.DISP_E_TYPEMISMATCH;
+                    }
+                    if (result is not null)
+                    {
+                        result->Vt = (ushort)VarType.R8;
+                        result->Double = rgvarg[0].Double * 2.0;
+                    }
+                    return HResults.S_OK;
+                }
+                case 4: // CalcDbCheckArgs(a, b, c) — reports failing rgvarg index via *puArgErr!
+                {
+                    if (count != 3) return HResults.DISP_E_BADPARAMCOUNT;
+                    for (uint rg = 0; rg < count; rg++)
+                    {
+                        int val = *(int*)&rgvarg[rg].Int64;
+                        if (val < 0)
+                        {
+                            if (puArgErr is not null) *puArgErr = rg;
+                            return HResults.DISP_E_TYPEMISMATCH;
+                        }
+                    }
+                    if (result is not null)
+                    {
+                        result->Vt = (ushort)VarType.I4;
+                        *(int*)&result->Int64 = 1;
+                    }
+                    return HResults.S_OK;
+                }
+                case 5: // MutatePair(ByRef a As Long, ByRef b As Long) As Variant (returns VT_BYREF|VT_BSTR)
+                {
+                    if (count != 2) return HResults.DISP_E_BADPARAMCOUNT;
+                    // Reversed DISPPARAMS: rgvarg[1] is a, rgvarg[0] is b.
+                    NativeVariant argA = rgvarg[1];
+                    NativeVariant argB = rgvarg[0];
+                    if (argA.Vt != (ushort)(VarType.I4 | VarType.ByRef) || argB.Vt != (ushort)(VarType.I4 | VarType.ByRef))
+                    {
+                        return HResults.DISP_E_TYPEMISMATCH;
+                    }
+                    int* pA = (int*)argA.Pointer;
+                    int* pB = (int*)argB.Pointer;
+                    int beforeB = *pB;
+                    *pA += 10;
+                    int afterB = *pB;
+
+                    OverwriteIndirectReturn($"{beforeB}->{afterB}");
+                    if (result is not null)
+                    {
+                        result->Vt = (ushort)(VarType.Bstr | VarType.ByRef);
+                        result->Pointer = (nint)_indirectReturnCell;
+                    }
+                    return HResults.S_OK;
+                }
+                case 6: // FailDeferred(mode)
+                {
+                    if (count != 1) return HResults.DISP_E_BADPARAMCOUNT;
+                    int mode = *(int*)&rgvarg[0].Int64;
+                    PublishErrorInfo("ComUdfHost", "Immediate IErrorInfo detail");
+                    if (excepInfo is not null)
+                    {
+                        *excepInfo = default;
+                        excepInfo->Scode = unchecked((int)0x800A9C68);
+                        excepInfo->DeferredFillIn = mode == 1
+                            ? (nint)(delegate* unmanaged<ExcepInfo*, int>)&DeferredFillSuccess
+                            : (nint)(delegate* unmanaged<ExcepInfo*, int>)&DeferredFillFail;
+                    }
+                    return HResults.DISP_E_EXCEPTION;
+                }
+                case 7: // ReentrantCallback(x)
+                {
+                    ReentrantCallCount++;
+                    _onReentrantCall?.Invoke();
+                    if (result is not null)
+                    {
+                        result->Vt = (ushort)VarType.Bstr;
+                        result->Pointer = SysAllocString("reentered");
+                    }
+                    return HResults.S_OK;
+                }
+                case 8: // HostTag (PropertyGet)
+                {
+                    if ((flags & 2) == 0) return HResults.DISP_E_MEMBERNOTFOUND;
+                    if (result is not null)
+                    {
+                        result->Vt = (ushort)VarType.Bstr;
+                        result->Pointer = SysAllocString("com-host-v1");
+                    }
+                    return HResults.S_OK;
+                }
+                case 9: // HostSetting (PropertyPut with DISPID_PROPERTYPUT = -3)
+                {
+                    if ((flags & 4) == 0 || count != 1 || parameters->NamedArgCount != 1)
+                    {
+                        return HResults.DISP_E_PARAMNOTFOUND;
+                    }
+                    int* named = (int*)parameters->NamedArgs;
+                    if (named[0] != -3)
+                    {
+                        return HResults.DISP_E_PARAMNOTFOUND;
+                    }
+                    LastHostSetting = *(int*)&rgvarg[0].Int64;
+                    return HResults.S_OK;
+                }
+                case 10: // CalcDbEnvOk()
+                {
+                    if (result is not null)
+                    {
+                        result->Vt = (ushort)VarType.Bool;
+                        *(short*)&result->Int64 = -1;
+                    }
+                    return HResults.S_OK;
+                }
+                case 11: // HostCounter (PropertyGet + PropertyPut)
+                {
+                    if ((flags & 2) != 0)
+                    {
+                        if (result is not null)
+                        {
+                            result->Vt = (ushort)VarType.I4;
+                            *(int*)&result->Int64 = HostCounterValue;
+                        }
+                        return HResults.S_OK;
+                    }
+                    if ((flags & 4) != 0 && count == 1 && parameters->NamedArgCount == 1
+                        && ((int*)parameters->NamedArgs)[0] == -3)
+                    {
+                        HostCounterValue = *(int*)&rgvarg[0].Int64;
+                        return HResults.S_OK;
+                    }
+                    return HResults.DISP_E_MEMBERNOTFOUND;
+                }
+                default:
+                    return HResults.DISP_E_MEMBERNOTFOUND;
+            }
+        }
+
+        private static void PublishErrorInfo(string source, string description)
+        {
+            if (CreateErrorInfo(out nint cei) >= 0 && cei != 0)
+            {
+                try
+                {
+                    nint* vt = *(nint**)cei;
+                    fixed (char* s = source)
+                    {
+                        ((delegate* unmanaged<nint, char*, int>)vt[4])(cei, s);
+                    }
+                    fixed (char* d = description)
+                    {
+                        ((delegate* unmanaged<nint, char*, int>)vt[5])(cei, d);
+                    }
+                    Guid iidErr = ComIids.IErrorInfo;
+                    nint errInfo = 0;
+                    if (((delegate* unmanaged<nint, Guid*, nint*, int>)vt[0])(cei, &iidErr, &errInfo) >= 0 && errInfo != 0)
+                    {
+                        _ = SetErrorInfo(0, errInfo);
+                        _ = ReleaseCom(errInfo);
+                    }
+                }
+                finally
+                {
+                    _ = ReleaseCom(cei);
+                }
+            }
+        }
+    }
+}
