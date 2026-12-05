@@ -1203,4 +1203,91 @@ public sealed unsafe class HostExtensionTests
         Assert.Equal(SandboxAdmissionCause.PolicyDenied, findRevoked.AdmissionCause);
         Assert.Equal(3072, findRevoked.Failure!.Number);
     }
+
+    [Fact]
+    public void Literal_domain_call_portability_tags_host_udfs_and_FindCriteria_threads_host_context()
+    {
+        var registry = new HostFunctionRegistry();
+        var owner = new DelegateInvokerOwner("DomProv", 1, _ => HostInvokeOutcome.Success(OwnedVariant.FromBoolean(true)));
+        registry.Register(new FunctionRegistration
+        {
+            CanonicalName = "DomUdf",
+            ProviderIdentity = "DomProv",
+            SemanticFamily = FunctionSemanticFamily.OptInDnaHost,
+            PolicyCapabilityIdentity = "dna.host.domprov.domudf",
+            InvokerOwner = owner,
+        });
+        var publisher = new SandboxPolicyPublisher(SandboxPolicy.CreateOptInDnaHost(["dna.host.domprov.domudf"]));
+        var dnaHost = ExpressionHostContext.OptInDnaHost(registry, publisher);
+
+        // 1. Literal-arg DomainCalls under OptInDnaHost record OptInDnaHostRequired when projection or criteria uses a host UDF.
+        using (BoundExpression projHost = BoundExpression.Compile("DLookup('DomUdf()', 'T', 'ID = 1')", Schema, QueryContext, dnaHost, out ExpressionFailure? pf)!)
+        {
+            Assert.Null(pf);
+            Assert.True(projHost.Portability.IsNonPortable);
+            Assert.Contains(projHost.Portability.Dependencies, d => d.Kind == PortabilityKind.OptInDnaHostRequired && d.HostIdentity == "DomProv");
+            Assert.Contains("DomProv", projHost.Portability.RequiredHostIdentities);
+        }
+
+        using (BoundExpression critHost = BoundExpression.Compile("DLookup('X', 'T', 'DomUdf() = True')", Schema, QueryContext, dnaHost, out ExpressionFailure? cf)!)
+        {
+            Assert.Null(cf);
+            Assert.True(critHost.Portability.IsNonPortable);
+            Assert.Contains(critHost.Portability.Dependencies, d => d.Kind == PortabilityKind.OptInDnaHostRequired && d.HostIdentity == "DomProv");
+            Assert.Contains("DomProv", critHost.Portability.RequiredHostIdentities);
+        }
+
+        using (BoundExpression countStarCrit = BoundExpression.Compile("DCount('*', 'T', 'DomUdf() = True')", Schema, QueryContext, dnaHost, out ExpressionFailure? csf)!)
+        {
+            Assert.Null(csf);
+            Assert.True(countStarCrit.Portability.IsNonPortable);
+            Assert.Contains(countStarCrit.Portability.Dependencies, d => d.Kind == PortabilityKind.OptInDnaHostRequired && d.HostIdentity == "DomProv");
+            Assert.Contains("DomProv", countStarCrit.Portability.RequiredHostIdentities);
+        }
+
+        // 2. Literal-arg DomainCall with Access-host builtin inside OptInDnaHost tags AccessHostRequired.
+        using (BoundExpression accessBuiltin = BoundExpression.Compile("DLookup('Nz(X, 0)', 'T', 'ID = 1')", Schema, QueryContext, dnaHost, out ExpressionFailure? af)!)
+        {
+            Assert.Null(af);
+            Assert.True(accessBuiltin.Portability.IsNonPortable);
+            Assert.Contains(accessBuiltin.Portability.Dependencies, d => d.Kind == PortabilityKind.AccessHostRequired && d.HostIdentity == "Access.Host");
+            Assert.Contains("Access.Host", accessBuiltin.Portability.RequiredHostIdentities);
+        }
+
+        // 3. Literal-arg DomainCall with only portable expressions remains Portable under OptInDnaHost.
+        using (BoundExpression portableDom = BoundExpression.Compile("DLookup('X', 'T', 'ID = 1')", Schema, QueryContext, dnaHost, out ExpressionFailure? okf)!)
+        {
+            Assert.Null(okf);
+            Assert.False(portableDom.Portability.IsNonPortable);
+            Assert.Empty(portableDom.Portability.Dependencies);
+        }
+
+        // 4. FindCriteria.Bind without hostContext refuses DomUdf(), while FindCriteria.Bind with hostContext binds and matches.
+        Assert.Null(FindCriteria.Bind("DomUdf() = True", Schema, FindContext, out ExpressionFailure? withoutFail));
+        Assert.Equal("NotModelled.Function", withoutFail?.NotModelled);
+
+        using FindCriteria? withHost = FindCriteria.Bind("DomUdf() = True", Schema, FindContext, out ExpressionFailure? withFail, dnaHost);
+        Assert.Null(withFail);
+        Assert.NotNull(withHost);
+        Assert.Equal(RowTest.Match, withHost.Test(new EmptyCursor()));
+    }
+
+    private sealed class EmptyCursor : IRecordCursor
+    {
+        public TableDefinition Table => throw new NotSupportedException();
+        public bool Bof => false;
+        public bool Eof => false;
+        public bool NoMatch => false;
+        public long RecordCount => 1;
+        public MoveOutcome MoveFirst() => MoveOutcome.Moved;
+        public MoveOutcome MoveLast() => MoveOutcome.Moved;
+        public MoveOutcome MoveNext() => MoveOutcome.Moved;
+        public MoveOutcome MovePrevious() => MoveOutcome.Moved;
+        public MoveOutcome Move(long rows) => MoveOutcome.Moved;
+        public byte[]? GetBookmark(out CursorFailure? failure) { failure = null; return null; }
+        public CursorFailure? SetBookmark(ReadOnlySpan<byte> bookmark) => null;
+        public FieldResult Read(ColumnDescriptor column) => default;
+        public TextFieldRead ReadText(ColumnDescriptor column) => default;
+        public void Dispose() { }
+    }
 }

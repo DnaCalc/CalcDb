@@ -2,6 +2,7 @@ using CalcDb.Catalog;
 using CalcDb.Com.Com;
 using CalcDb.Com.Declarations;
 using CalcDb.Expressions;
+using CalcDb.Expressions.Host;
 using CalcDb.Format;
 using CalcDb.Foundation;
 using CalcDb.Isam;
@@ -237,6 +238,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     private List<(ColumnDescriptor Column, NativeVariant Value)>? _joinAddParentValues;
     private BoundExpression? _criteria;
     private string? _criteriaText;
+    private ExpressionHostContext? _criteriaHostContext;
     private ExpressionSchema? _schema;
     private ExpressionContext? _context;
     private SelectCloneFamily? _selectFamily;
@@ -2102,6 +2104,14 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     private BoundExpression? BindSelectCriteria(ReadOnlySpan<char> text, out ExpressionFailure? failure)
     {
         failure = null;
+        ExpressionHostContext? hostContext = Database.EffectiveHostContext;
+        if (!ReferenceEquals(_criteriaHostContext, hostContext))
+        {
+            _criteria?.Dispose();
+            _criteria = null;
+            _criteriaText = null;
+            _criteriaHostContext = null;
+        }
         if (_criteria is { } kept && _criteriaText is { } keptText && text.SequenceEqual(keptText))
         {
             return kept;
@@ -2109,7 +2119,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         _schema ??= new SelectFindSchema(Plan, Cursor.Columns);
         _context ??= Database.CreateExpressionContext(ExpressionUse.Find);
         string textStr = text.ToString();
-        BoundExpression? bound = BoundExpression.Compile(textStr, _schema, _context, Database.EffectiveHostContext, out failure);
+        BoundExpression? bound = BoundExpression.Compile(textStr, _schema, _context, hostContext, out failure);
         if (bound is null)
         {
             return null;
@@ -2120,6 +2130,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 _criteria?.Dispose();
                 _criteria = bound;
                 _criteriaText = textStr;
+                _criteriaHostContext = hostContext;
                 return bound;
             case StaticType.Value:
                 failure = ExpressionFailure.Ace(ExpressionPhase.Admit, 3001, ExpressionMessages.InvalidArgument);
@@ -4659,6 +4670,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             Cursor.Dispose();
             _criteria?.Dispose();
             _criteria = null;
+            _criteriaText = null;
+            _criteriaHostContext = null;
             if (_selectFamily is { } fam)
             {
                 fam.Live.Remove(this);

@@ -2,6 +2,7 @@ using CalcDb.Catalog;
 using CalcDb.Com.Com;
 using CalcDb.Com.Declarations;
 using CalcDb.Expressions;
+using CalcDb.Expressions.Host;
 using CalcDb.Foundation;
 using CalcDb.Format;
 using CalcDb.Sql;
@@ -94,6 +95,7 @@ internal sealed unsafe class QueryDefObject : DaoObject
     private bool[] _unusableTextParameter = [];
     private int _sqlGeneration;
     private int _planGeneration = -1;
+    private ExpressionHostContext? _planHostContext;
     private int _catalogEpoch;
     private int? _temporaryMaxRecords;
     private bool _released;
@@ -318,6 +320,7 @@ internal sealed unsafe class QueryDefObject : DaoObject
         _action = null;
         _planFailure = null;
         _planMade = false;
+        _planHostContext = null;
 
         if (_parameters is null)
         {
@@ -673,6 +676,7 @@ internal sealed unsafe class QueryDefObject : DaoObject
         _action = null;
         _planFailure = null;
         _planMade = false;
+        _planHostContext = null;
     }
 
     private bool HasParameterTypeMismatch()
@@ -722,7 +726,6 @@ internal sealed unsafe class QueryDefObject : DaoObject
             return Fail(3001, DaoErrors.InvalidArgument);
         }
         CallResult result;
-        IReadOnlyList<NativeVariant?> openValues = EffectiveParameterValues();
         if (_mode != QueryDefMode.Saved)
         {
             if (EffectiveFamily is not (QueryFamily.Select or QueryFamily.Crosstab))
@@ -730,11 +733,13 @@ internal sealed unsafe class QueryDefObject : DaoObject
                 return CallResult.Fail(Failure.NotImplemented($"QueryDef.OpenRecordset of an unsaved {EffectiveFamily?.ToString() ?? "unclassified"} query"));
             }
             Plan();
+            IReadOnlyList<NativeVariant?> openValues = EffectiveParameterValues();
             result = SelectRoute.Open(Database, _rawSql, type, options.Value, openValues);
         }
         else
         {
             BoundSelect? plan = Plan();
+            IReadOnlyList<NativeVariant?> openValues = EffectiveParameterValues();
             if (HasParameterTypeMismatch())
             {
                 return CallResult.Fail(Failure.NotModelled(
@@ -759,7 +764,7 @@ internal sealed unsafe class QueryDefObject : DaoObject
     /// </summary>
     public BoundSelect? Plan()
     {
-        if (_planMade && _planGeneration != Database.SqlSchemaGeneration)
+        if (_planMade && (_planGeneration != Database.SqlSchemaGeneration || !ReferenceEquals(_planHostContext, Database.EffectiveHostContext)))
         {
             Dictionary<string, (NativeVariant Value, bool TypeMismatch, bool UnusableText)>? preserved = null;
             if (BoundParameters is { } oldBound)
@@ -791,6 +796,14 @@ internal sealed unsafe class QueryDefObject : DaoObject
                     _values[i] = null;
                 }
             }
+            bool hostContextChanged = !ReferenceEquals(_planHostContext, Database.EffectiveHostContext);
+            if (hostContextChanged)
+            {
+                _parameters?.Release();
+                _parameters = null;
+                _preOpenFieldColumns = null;
+                _preOpenDataUpdatable = null;
+            }
             _values = [];
             _parameterTypeMismatch = [];
             _unusableTextParameter = [];
@@ -800,6 +813,7 @@ internal sealed unsafe class QueryDefObject : DaoObject
             _action = null;
             _planFailure = null;
             _planMade = false;
+            _planHostContext = null;
 
             BoundSelect? rebound = PlanCore();
             if (preserved is not null)
@@ -834,6 +848,7 @@ internal sealed unsafe class QueryDefObject : DaoObject
         {
             _planMade = true;
             _planGeneration = Database.SqlSchemaGeneration;
+            _planHostContext = Database.EffectiveHostContext;
             QueryFamily? family = EffectiveFamily;
             if (family is QueryFamily.Select or QueryFamily.Crosstab or QueryFamily.Union or QueryFamily.Delete or QueryFamily.Update or QueryFamily.Append or QueryFamily.MakeTable
                 && EffectiveSqlText() is { Length: > 0 } text)
@@ -1077,6 +1092,11 @@ internal sealed unsafe class QueryDefObject : DaoObject
             empty.Release();
             return emptyResult;
         }
+        if (!Opened && _planMade && !ReferenceEquals(_planHostContext, Database.EffectiveHostContext))
+        {
+            _preOpenFieldColumns = null;
+            _preOpenDataUpdatable = null;
+        }
         if (_preOpenFieldColumns is null)
         {
             if (Plan() is { } plan && !Opened)
@@ -1201,6 +1221,11 @@ internal sealed unsafe class QueryDefObject : DaoObject
     /// </summary>
     private DefinitionCollection ParametersCollection()
     {
+        if (_parameters is not null && _planMade && !ReferenceEquals(_planHostContext, Database.EffectiveHostContext))
+        {
+            _parameters.Release();
+            _parameters = null;
+        }
         if (_parameters is not null)
         {
             return _parameters;

@@ -232,7 +232,7 @@ public sealed class PartCFunctionsTests
     }
 
     [Fact]
-    public void ColumnHistory_fails_3085_in_query_and_stays_NotModelled_in_Find_while_clock_Now_stays_NotModelled()
+    public void ColumnHistory_fails_3085_in_query_and_stays_NotModelled_in_Find()
     {
         // evidence/r-q63-ready-gate/complex-fields-and-column-history-accdb call 125: ColumnHistory in SQL query fails 3085.
         AssertBindAce("ColumnHistory('T', 'M', 'ID=1')", 3085, FreshQueryContext());
@@ -242,12 +242,82 @@ public sealed class PartCFunctionsTests
         using BoundExpression? chFind = BoundExpression.Bind(chSyntax, Schema, FreshFindContext(), out ExpressionFailure? chFindFail);
         Assert.Null(chFind);
         Assert.Equal("NotModelled.Function", chFindFail?.NotModelled);
+    }
 
-        using ExpressionSyntax nowSyntax = ExpressionSyntax.Parse("Now()");
-        Assert.Null(nowSyntax.Failure);
-        using BoundExpression? nowExpr = BoundExpression.Bind(nowSyntax, Schema, FreshQueryContext(), out ExpressionFailure? f);
-        Assert.Null(nowExpr);
-        Assert.Equal("NotModelled.Function", f?.NotModelled);
+    [Fact]
+    public void Host_clock_Date_Now_Time_evaluate_deterministically_in_Query_and_Find_while_Timer_and_ValidationRule_stay_refused()
+    {
+        // evidence/r-wire/expr-clock-random (calls 4..5, 9..10), r-expr-1b/info-result-vartype-text-date (calls 171..182):
+        // Date(), Now(), Time() bind in Query and Find and return VT_DATE (VarType 7, TypeName "Date").
+        var fixedNow = new DateTime(2026, 4, 5, 13, 45, 29);
+        using IDisposable clock = BoundExpression.PushClock(() => fixedNow);
+
+        AssertDate("Date()", fixedNow.Date.ToOADate());
+        AssertDate("Now()", fixedNow.ToOADate());
+        AssertDate("Time()", fixedNow.TimeOfDay.TotalDays);
+
+        // r-wire/expr-clock-random calls 5 & 10: Now() and Time() quantize sub-second clock ticks to whole seconds.
+        using (BoundExpression.PushClock(() => new DateTime(2026, 4, 5, 13, 45, 29, 750)))
+        {
+            AssertDate("Now()", fixedNow.ToOADate());
+            AssertDate("Time()", fixedNow.TimeOfDay.TotalDays);
+        }
+
+        AssertInt32("VarType(Date())", 7);
+        AssertInt32("VarType(Now())", 7);
+        AssertInt32("VarType(Time())", 7);
+        AssertText("TypeName(Date())", "Date");
+        AssertText("TypeName(Now())", "Date");
+        AssertText("TypeName(Time())", "Date");
+
+        // ExpressionUse.Find admits Date()/Now()/Time() via FindCriteria.Bind (StaticType.Value coerced/compared -> Boolean).
+        foreach ((string critText, bool expectedMatch) in new[]
+        {
+            ("Date() = #2026-04-05#", true),
+            ("Date() = #2026-04-06#", false),
+            ("Now() = #2026-04-05 13:45:29#", true),
+            ("Time() = #13:45:29#", true),
+        })
+        {
+            using FindCriteria? crit = FindCriteria.Bind(critText, Schema, FreshFindContext(), out ExpressionFailure? critFail);
+            Assert.Null(critFail);
+            Assert.NotNull(crit);
+            Assert.Equal(expectedMatch ? RowTest.Match : RowTest.NoMatch, crit.Test(EmptyCursor.Instance));
+        }
+
+        // Zero-arity enforcement: Date(1)/Now(1)/Time(1) -> ACE 3075 in Query, NotModelled.FunctionArity in Find.
+        foreach (string badCall in (string[])["Date(1)", "Now(1)", "Time(1)"])
+        {
+            AssertBindAce(badCall, 3075, FreshQueryContext());
+            using ExpressionSyntax badSyntax = ExpressionSyntax.Parse(badCall);
+            using BoundExpression? badFind = BoundExpression.Bind(badSyntax, Schema, FreshFindContext(), out ExpressionFailure? badFindFail);
+            Assert.Null(badFind);
+            Assert.Equal("NotModelled.FunctionArity", badFindFail?.NotModelled);
+        }
+
+        // ExpressionUse.ValidationRule has no clock record and stays NotModelled.Function.
+        var vrCtx = new ExpressionContext(
+            1033,
+            TextCompareMode.Database,
+            DatabaseCollation.For(new TextSortOrder(0x0409, 0, 0)),
+            ExpressionUse.ValidationRule,
+            HostTextOrder(1033));
+        foreach (string call in (string[])["Date()", "Now()", "Time()"])
+        {
+            using ExpressionSyntax vrSyntax = ExpressionSyntax.Parse(call);
+            using BoundExpression? vrExpr = BoundExpression.Bind(vrSyntax, Schema, vrCtx, out ExpressionFailure? vrFail);
+            Assert.Null(vrExpr);
+            Assert.Equal("NotModelled.Function", vrFail?.NotModelled);
+        }
+
+        // Timer() stays honestly refused (Find, ADO, full DAO Field metadata, and DefaultValue records are missing).
+        foreach (ExpressionContext ctx in (ExpressionContext[])[FreshQueryContext(), FreshFindContext()])
+        {
+            using ExpressionSyntax timerSyntax = ExpressionSyntax.Parse("Timer()");
+            using BoundExpression? timerExpr = BoundExpression.Bind(timerSyntax, Schema, ctx, out ExpressionFailure? timerFail);
+            Assert.Null(timerExpr);
+            Assert.Equal("NotModelled.Function", timerFail?.NotModelled);
+        }
     }
 
     private static BoundExpression Bind(string text, ExpressionContext? ctx = null)
@@ -332,5 +402,25 @@ public sealed class PartCFunctionsTests
         public static readonly EmptyRow Instance = new();
         public IRecordCursor? Source(int source) => null;
         public NativeVariant Slot(int slot) => default;
+    }
+
+    private sealed class EmptyCursor : IRecordCursor
+    {
+        public static readonly EmptyCursor Instance = new();
+        public TableDefinition Table => throw new NotSupportedException();
+        public bool Bof => false;
+        public bool Eof => false;
+        public bool NoMatch => false;
+        public long RecordCount => 1;
+        public MoveOutcome MoveFirst() => MoveOutcome.Moved;
+        public MoveOutcome MoveLast() => MoveOutcome.Moved;
+        public MoveOutcome MoveNext() => MoveOutcome.Moved;
+        public MoveOutcome MovePrevious() => MoveOutcome.Moved;
+        public MoveOutcome Move(long rows) => MoveOutcome.Moved;
+        public byte[]? GetBookmark(out CursorFailure? failure) { failure = null; return null; }
+        public CursorFailure? SetBookmark(ReadOnlySpan<byte> bookmark) => null;
+        public FieldResult Read(ColumnDescriptor column) => default;
+        public TextFieldRead ReadText(ColumnDescriptor column) => default;
+        public void Dispose() { }
     }
 }

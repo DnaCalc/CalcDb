@@ -539,4 +539,38 @@ public sealed unsafe class SqlHostExtensionTests
             Assert.Equal("NotModelled.ContinuationInvalidatedByReentry", valFail.NotModelled);
         }
     }
+
+    [Fact]
+    public void DomainCall_portability_matches_BoundExpression_under_OptInDnaHost()
+    {
+        (WritableSqlFixture db, _, _, _, ExpressionHostContext hostCtx) = CreateSeededDatabase();
+        using (db)
+        {
+            using (BoundSelect? projHost = BoundSelect.Prepare("SELECT DLookup('HostDouble(V)', 'H1', 'ID = 1') AS D FROM H1 WHERE ID = 1", db, out SqlFailure? pf, hostContext: hostCtx))
+            {
+                Assert.Null(pf);
+                Assert.NotNull(projHost);
+                Assert.True(projHost.Portability.IsNonPortable);
+                Assert.Contains(projHost.Portability.Dependencies, d => d.Kind == PortabilityKind.OptInDnaHostRequired && d.HostIdentity == "SqlTestHost");
+                Assert.Contains("SqlTestHost", projHost.Portability.RequiredHostIdentities);
+            }
+
+            using (BoundSelect? critHost = BoundSelect.Prepare("SELECT DCount('*', 'H1', 'HostFilter(V) <> 0') AS C FROM H1 WHERE ID = 1", db, out SqlFailure? cf, hostContext: hostCtx))
+            {
+                Assert.Null(cf);
+                Assert.NotNull(critHost);
+                Assert.True(critHost.Portability.IsNonPortable);
+                Assert.Contains(critHost.Portability.Dependencies, d => d.Kind == PortabilityKind.OptInDnaHostRequired && d.HostIdentity == "SqlTestHost");
+                Assert.Contains("SqlTestHost", critHost.Portability.RequiredHostIdentities);
+            }
+
+            using (BoundSelect? portable = BoundSelect.Prepare("SELECT DLookup('V', 'H1', 'ID = 1') AS D FROM H1 WHERE ID = 1", db, out SqlFailure? okf, hostContext: hostCtx))
+            {
+                Assert.Null(okf);
+                Assert.NotNull(portable);
+                Assert.False(portable.Portability.IsNonPortable);
+                Assert.Empty(portable.Portability.Dependencies);
+            }
+        }
+    }
 }

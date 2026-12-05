@@ -1,8 +1,10 @@
 using CalcDb.Catalog;
 using CalcDb.Format;
 using CalcDb.Foundation;
+using CalcDb.Isam;
 using CalcDb.Isam.Transactions;
 using CalcDb.Values;
+using CalcDb.Values.Scalar;
 
 namespace CalcDb.Sql.Tests;
 
@@ -245,9 +247,9 @@ public sealed class Wave23CatSqlIdxDdlTests
     }
 
     [Fact]
-    public void Fields_meta_expressions_cdec_single_arg_fails_3075_and_now_stays_open()
+    public void Fields_meta_expressions_cdec_single_arg_fails_3075_and_clock_functions_bind_and_evaluate()
     {
-        // evidence/r-ado-1b/fields-meta-expressions calls #83/#100 (CDec(L) -> 3075) and #15 (Now() -> open clock).
+        // evidence/r-ado-1b/fields-meta-expressions calls #83/#100 (CDec(L) -> 3075) and #15 (Now() -> Type 8 Date).
         var db = new SqlFixture(Rado1bMainSha);
 
         using BoundSelect? cdecPlan = BoundSelect.Prepare("SELECT CDec(L) AS x1 FROM T WHERE ID = 1", db, out SqlFailure? cdecFailure);
@@ -257,13 +259,46 @@ public sealed class Wave23CatSqlIdxDdlTests
         Assert.Equal(3075, cdecFailure.Number);
         Assert.Equal("Wrong number of arguments used with function in query expression 'CDec(L'.", cdecFailure.Message);
 
+        var fixedNow = new DateTime(2026, 4, 5, 13, 45, 29);
+        using IDisposable clock = CalcDb.Expressions.BoundExpression.PushClock(() => fixedNow);
+
         using BoundSelect? nowPlan = BoundSelect.Prepare(
-            "SELECT L + 1 AS e1, Now() AS e18 FROM T WHERE ID = 1",
+            "SELECT L + 1 AS e1, Now() AS e18, Date() AS d1, Time() AS t1 FROM T ORDER BY ID",
             db,
             out SqlFailure? nowFailure);
-        Assert.Null(nowPlan);
-        Assert.NotNull(nowFailure);
-        Assert.Equal("NotModelled.Function", nowFailure!.NotModelled);
+        Assert.Null(nowFailure);
+        Assert.NotNull(nowPlan);
+        Assert.Equal(4, nowPlan.Columns.Count);
+        for (int i = 1; i <= 3; i++)
+        {
+            Assert.Equal(8, nowPlan.Columns[i].FieldType);
+            Assert.Null(nowPlan.Columns[i].Size);
+            Assert.Equal("", nowPlan.Columns[i].SourceTable);
+            Assert.Equal("", nowPlan.Columns[i].SourceField);
+        }
+
+        // evidence/r-expr-1/runtime-rnd-now calls 37..39: Now() evaluates to identical VT_DATE across all rows.
+        using SelectCursor? cur = SelectCursor.Open(nowPlan, db, ResultKind.Snapshot, null, out SqlFailure? openFail);
+        Assert.Null(openFail);
+        Assert.NotNull(cur);
+        double expectedNow = new DateTime(2026, 4, 5, 13, 45, 29).ToOADate();
+        double expectedDate = new DateTime(2026, 4, 5, 0, 0, 0).ToOADate();
+        double expectedTime = new DateTime(1899, 12, 30, 13, 45, 29).ToOADate();
+        int rows = 0;
+        while (cur.MoveNext() == MoveOutcome.Moved)
+        {
+            rows++;
+            Assert.True(cur.Read(1, out NativeVariant nv, out _));
+            Assert.Equal(VarType.Date, nv.Type);
+            Assert.Equal(expectedNow, nv.Double);
+            Assert.True(cur.Read(2, out NativeVariant dv, out _));
+            Assert.Equal(VarType.Date, dv.Type);
+            Assert.Equal(expectedDate, dv.Double);
+            Assert.True(cur.Read(3, out NativeVariant tv, out _));
+            Assert.Equal(VarType.Date, tv.Type);
+            Assert.Equal(expectedTime, tv.Double);
+        }
+        Assert.True(rows >= 2);
     }
 
     public static TheoryData<string, string, string[]> RowOrderSnapshotStopCases() => new()

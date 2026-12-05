@@ -2,6 +2,7 @@ using CalcDb.Catalog;
 using CalcDb.Com.Com;
 using CalcDb.Com.Declarations;
 using CalcDb.Expressions;
+using CalcDb.Expressions.Host;
 using CalcDb.Foundation;
 using CalcDb.Values;
 using CalcDb.Values.Scalar;
@@ -1044,24 +1045,33 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         : Fail(failure.Number, failure.Message);
 
     private FindCriteria? _criteria;
+    private ExpressionHostContext? _criteriaHostContext;
     private ExpressionSchema? _schema;
     private ExpressionContext? _context;
 
-    /// <summary>The bound criteria for this text: the kept one when the text is the same, else a new binding (kept when it binds).</summary>
+    /// <summary>The bound criteria for this text: the kept one when text and effective host context match, else a new binding (kept when it binds).</summary>
     private FindCriteria? Criteria(ReadOnlySpan<char> text, out ExpressionFailure? failure)
     {
         failure = null;
+        ExpressionHostContext? hostContext = Database.EffectiveHostContext;
+        if (!ReferenceEquals(_criteriaHostContext, hostContext))
+        {
+            _criteria?.Dispose();
+            _criteria = null;
+            _criteriaHostContext = null;
+        }
         if (_criteria is { } kept && text.SequenceEqual(kept.Text))
         {
             return kept;
         }
         _schema ??= new ExpressionSchema(Cursor.Table);
         _context ??= Database.CreateExpressionContext(ExpressionUse.Find);
-        FindCriteria? bound = FindCriteria.Bind(text.ToString(), _schema, _context, out failure);
+        FindCriteria? bound = FindCriteria.Bind(text.ToString(), _schema, _context, out failure, hostContext);
         if (bound is not null)
         {
             _criteria?.Dispose();
             _criteria = bound;
+            _criteriaHostContext = hostContext;
         }
         return bound;
     }
@@ -2722,6 +2732,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             Cursor.Dispose();
             _criteria?.Dispose();
             _criteria = null;
+            _criteriaHostContext = null;
             Closed = true;
         }
     }

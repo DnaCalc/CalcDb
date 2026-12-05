@@ -265,12 +265,17 @@ public static class FunctionInventory
         Expr("DateValue", ExprFunction.DateValue);
         Expr("TimeValue", ExprFunction.TimeValue);
         Expr("TimeSerial", ExprFunction.TimeSerial);
-        // evidence/r-q63-ready-gate/edit-publication-remaining-accdb-mdb c7b9842800.a1 calls 251..255, ActionExecutionTests.cs:207:
-        // Date(), Now(), Time() bind only in DefaultValue (DateTime/Text/Memo); queries and Find keep NotModelled.Function via BoundExpression.Builder.Call.
+        // evidence/r-wire/expr-clock-random (calls 4..5, 9..10), r-expr-1/runtime-rnd-now (calls 37..39),
+        // r-expr-1b/meta-conversion-field-types (calls 157..162), r-expr-1b/info-result-vartype-text-date (calls 171..182),
+        // r-def-cursor-dao/query-field-metadata-expressions (call 5, 7[7].*), r-fix-cursor-dao/field-metadata-rw (call 22),
+        // r-ado-1b/fields-meta-expressions (calls 15..19, 32..36): Date(), Now(), Time() bind in Query, Find, and
+        // DefaultValue (DateTime/Text/Memo); ValidationRule keeps NotModelled.Function and CalculatedColumn fails 3859.
         Expr("Date", ExprFunction.Date);
         Expr("Now", ExprFunction.Now);
         Expr("Time", ExprFunction.Time);
-        // Timer() stays refused as NotModelled.Function until host-clock replay design lands (ActionExecutionTests.cs:185).
+        // Timer() stays refused as NotModelled.Function (3859 in CalculatedColumn): Query VarType=4/"Single" & Type=7
+        // exist in r-expr-1b/info-result-vartype-text-date & r-wire/expr-clock-random, but Find, ADO, full DAO Field
+        // metadata, and DefaultValue/ValidationRule records are missing.
         Expr("Rnd", ExprFunction.Rnd);
         Expr("StrConv", ExprFunction.StrConv);
         Expr("AscB", ExprFunction.AscB);

@@ -591,36 +591,43 @@ public sealed unsafe class Wave22ComAdoDaoTests : IDisposable
     }
 
     [Fact]
-    public void Ado_fields_meta_expressions_e1_to_e17_pass_while_now_and_cdec_stay_refused_in_expressions()
+    public void Ado_fields_meta_expressions_e1_to_e18_pass_while_cdec_fails_3075()
     {
-        // Replays evidence/r-ado-1b/fields-meta-expressions calls 15..164 (e1..e17 match oracle, while Now() AS e18
-        // and CDec(L) AS x1 stop cleanly in unowned CalcDb.Expressions with NotModelled.Function; AdoFields.FromSelectColumn
-        // already maps a bound Now() call AST to adDate(7), DefinedSize=8, Prec=255, Scale=255, Attr=114).
+        // Replays evidence/r-ado-1b/fields-meta-expressions calls 15..164 (e1..e18 including Now() AS e18 -> adDate(7),
+        // DefinedSize=8, Prec=255, Scale=255, Attr=114, ActualSize=8; CDec(L) AS x1 -> 0x80040E14 / 3075).
+        var fixedNow = new DateTime(2026, 4, 5, 13, 45, 29);
+        using IDisposable clock = CalcDb.Expressions.BoundExpression.PushClock(() => fixedNow);
+
         AdoConnectionObject cn = OpenAdo(Ado1bMainAccdb);
         AdoRecordsetObject rs = CreateAdoRecordset();
         Ok(Put(rs, "CursorLocation", 2)); // adUseServer
 
-        const string sql17 = "SELECT L + 1 AS e1, L * 1.5 AS e2, D / 2 AS e3, S & 'x' AS e4, Len(S) AS e5, "
+        const string sql18 = "SELECT L + 1 AS e1, L * 1.5 AS e2, D / 2 AS e3, S & 'x' AS e4, Len(S) AS e5, "
             + "IIf(L > 15, 'a', 'b') AS e6, CCur(L) AS e7, CDbl(L) AS e8, CInt(L) AS e9, CBool(L) AS e10, "
             + "CDate(0) AS e11, Null AS e12, 1 AS e13, 1.5 AS e14, 'lit' AS e15, #2024-01-02# AS e16, "
-            + "True AS e17 FROM T WHERE ID = 1";
-        Ok(Method(rs, "Open", sql17, cn, 0, 1, 1));
+            + "True AS e17, Now() AS e18 FROM T WHERE ID = 1";
+        Ok(Method(rs, "Open", sql18, cn, 0, 1, 1));
         DispatchObject fields = Recover<DispatchObject>(Ok(Get(rs, "Fields")));
-        Assert.Equal(17, Int32Value(Ok(Get(fields, "Count"))));
+        Assert.Equal(18, Int32Value(Ok(Get(fields, "Count"))));
         DispatchObject e17 = Item(fields, 16);
         Assert.Equal("e17", TextValue(Ok(Get(e17, "Name"))));
         Assert.Equal(2, Int32Value(Ok(Get(e17, "Type"))));
         Assert.Equal(114, Int32Value(Ok(Get(e17, "Attributes"))));
-        Ok(Method(rs, "Close"));
 
-        // Full 18-column query with Now() AS e18 stays honestly refused in unowned CalcDb.Expressions (NotModelled.Function).
-        // Once CalcDb.Expressions supports Now(), AdoFieldDescriptor.FromSelectColumn already resolves Now() to adDate(7).
-        AdoRecordsetObject rsNow = CreateAdoRecordset();
-        Ok(Put(rsNow, "CursorLocation", 2));
-        CallResult nowOpen = Method(rsNow, "Open", "SELECT Now() AS e18 FROM T WHERE ID = 1", cn, 0, 1, 1);
-        Assert.NotNull(nowOpen.Failure);
-        Assert.Equal(FailureKind.NotModelled, nowOpen.Failure!.Kind);
-        Assert.StartsWith("NotModelled.Function:", nowOpen.Failure.Description);
+        DispatchObject e18 = Item(fields, 17);
+        Assert.Equal("e18", TextValue(Ok(Get(e18, "Name"))));
+        Assert.Equal(7, Int32Value(Ok(Get(e18, "Type")))); // adDate
+        Assert.Equal(8, Int32Value(Ok(Get(e18, "DefinedSize"))));
+        Assert.Equal(255, ByteValue(Ok(Get(e18, "Precision"))));
+        Assert.Equal(255, ByteValue(Ok(Get(e18, "NumericScale"))));
+        Assert.Equal(114, Int32Value(Ok(Get(e18, "Attributes"))));
+        Assert.Equal(8, Int32Value(Ok(Get(e18, "ActualSize"))));
+        CallResult e18Val = Ok(Get(e18, "Value"));
+        NativeVariant e18Raw = e18Val.HasScalar ? e18Val.Scalar : *e18Val.Value!.Pointer;
+        Assert.Equal(VarType.Date, (VarType)e18Raw.Vt);
+        Assert.Equal(new DateTime(2026, 4, 5, 13, 45, 29).ToOADate(), e18Raw.Double);
+        e18Val.ReleaseUntaken();
+        Ok(Method(rs, "Close"));
 
         // r-q67-ready-gate/ado-fields-meta-and-read-frozen-accdb (407ca4cf1d.a1 calls 54-59) & r-ado-1b calls 83/100:
         // SELECT CDec(L) AS x1 FROM T WHERE ID = 1 -> 0x80040E14 (3075, helpContext 5003950, State=0, Fields.Count=0).

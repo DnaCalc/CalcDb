@@ -4038,6 +4038,15 @@ public sealed class BoundSelect : IDisposable
             }
             if (arity == 0)
             {
+                if (name.Equals("Date", StringComparison.OrdinalIgnoreCase)
+                    || name.Equals("Now", StringComparison.OrdinalIgnoreCase)
+                    || name.Equals("Time", StringComparison.OrdinalIgnoreCase))
+                {
+                    // r-expr-1b/meta-conversion-field-types (calls 157..162), r-expr-1b/info-result-vartype-text-date (calls 171..182),
+                    // r-def-cursor-dao/query-field-metadata-expressions (call 5, 7[7].*), r-fix-cursor-dao/field-metadata-rw (call 22),
+                    // r-ado-1b/fields-meta-expressions (calls 15..19, 32..36): Date()/Now()/Time() -> DAO Type 8 (Date), VT_DATE.
+                    return new(OperandKind.Date, 8, true);
+                }
                 if (name.Equals("Rnd", StringComparison.OrdinalIgnoreCase))
                 {
                     // r-expr-1b/meta-conversion-field-types (Rnd), r-expr-1/runtime-rnd-now (Rnd): 7 (Double); inner is VT_R4.

@@ -24,8 +24,8 @@ namespace CalcDb.Com.Tests;
 /// async lock-wait timeout (<c>0x80004005</c> / <c>5003218</c>), <c>Cancel()</c>, and <c>Close()</c> while
 /// executing (<c>0x800A0E7F</c>).</item>
 /// <item><c>ado-fields-meta-and-read-frozen-accdb</c> (<c>407ca4cf1d.a1</c>): <c>fields-meta-expressions</c>
-/// <c>e1..e17</c> across <c>CursorLocation</c> 2 and 3, <c>CDec(L)</c> (<c>0x80040E14</c> / <c>5003950</c>,
-/// <c>State=0</c>, <c>Fields.Count=0</c>, <c>Close() -&gt; 0x800A0E78</c>), and <c>Now()</c> honest refusal.</item>
+/// <c>e1..e18</c> (including <c>Now() AS e18</c>) across <c>CursorLocation</c> 2 and 3, and <c>CDec(L)</c> (<c>0x80040E14</c> / <c>5003950</c>,
+/// <c>State=0</c>, <c>Fields.Count=0</c>, <c>Close() -&gt; 0x800A0E78</c>).</item>
 /// <item><c>coll-append-and-enum-mutation-accdb</c> (<c>9757512bd7.a1</c>): draft <c>TableDef</c>/<c>Index</c>/<c>Relation</c>
 /// error and retry parity (<c>3264</c>, <c>3125</c>, <c>3366</c>).</item>
 /// </list>
@@ -209,20 +209,31 @@ public sealed unsafe class Wave49TrackAComTests : IDisposable
     [Fact]
     public void R_q67_ado_fields_meta_and_dao_enum_draft_retry()
     {
-        // 1. fields-meta-expressions (407ca4cf1d.a1 calls 15..59): e1..e17 identical metadata across CursorLocation 2 & 3, CDec(L) 3075.
+        // 1. fields-meta-expressions (407ca4cf1d.a1 calls 15..59, r-ado-1b calls 15..19, 32..36): e1..e18 identical metadata across CursorLocation 2 & 3, CDec(L) 3075.
+        var fixedNow = new DateTime(2026, 4, 5, 13, 45, 29, 0);
+        using IDisposable clock = CalcDb.Expressions.BoundExpression.PushClock(() => fixedNow);
         string path = CopyFixture(Ado1bMainAccdb, ".accdb");
         AdoConnectionObject cn = OpenAdoPath(path);
-        const string sql17 = "SELECT L + 1 AS e1, L * 1.5 AS e2, D / 2 AS e3, S & 'x' AS e4, Len(S) AS e5, "
+        const string sql18 = "SELECT L + 1 AS e1, L * 1.5 AS e2, D / 2 AS e3, S & 'x' AS e4, Len(S) AS e5, "
             + "IIf(L > 15, 'a', 'b') AS e6, CCur(L) AS e7, CDbl(L) AS e8, CInt(L) AS e9, CBool(L) AS e10, "
             + "CDate(0) AS e11, Null AS e12, 1 AS e13, 1.5 AS e14, 'lit' AS e15, #2024-01-02# AS e16, "
-            + "True AS e17 FROM T WHERE ID = 1";
+            + "True AS e17, Now() AS e18 FROM T WHERE ID = 1";
         foreach ((int loc, int cur) in new[] { (2, 0), (3, 3) })
         {
-            AdoRecordsetObject rs17 = CreateAdoRecordset();
-            Ok(Put(rs17, "CursorLocation", loc));
-            Ok(Method(rs17, "Open", sql17, cn, cur, 1, 1));
-            Assert.Equal(17, Int32Value(Ok(Get(Recover<DispatchObject>(Ok(Get(rs17, "Fields"))), "Count"))));
-            Ok(Method(rs17, "Close"));
+            AdoRecordsetObject rs18 = CreateAdoRecordset();
+            Ok(Put(rs18, "CursorLocation", loc));
+            Ok(Method(rs18, "Open", sql18, cn, cur, 1, 1));
+            DispatchObject flds = Recover<DispatchObject>(Ok(Get(rs18, "Fields")));
+            Assert.Equal(18, Int32Value(Ok(Get(flds, "Count"))));
+            DispatchObject e18 = Item(flds, 17);
+            Assert.Equal("e18", TextValue(Ok(Get(e18, "Name"))));
+            Assert.Equal(7, Int32Value(Ok(Get(e18, "Type"))));
+            Assert.Equal(8, Int32Value(Ok(Get(e18, "DefinedSize"))));
+            Assert.Equal(255, (byte)Ok(Get(e18, "Precision")).Scalar.Int64);
+            Assert.Equal(255, (byte)Ok(Get(e18, "NumericScale")).Scalar.Int64);
+            Assert.Equal(114, Int32Value(Ok(Get(e18, "Attributes"))));
+            Assert.Equal(8, Int32Value(Ok(Get(e18, "ActualSize"))));
+            Ok(Method(rs18, "Close"));
 
             AdoRecordsetObject x3s = CreateAdoRecordset();
             Ok(Put(x3s, "CursorLocation", loc));
