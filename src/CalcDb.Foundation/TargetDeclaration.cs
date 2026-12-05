@@ -130,6 +130,282 @@ public static class TargetDeclarations
         Verification = "oleaut32 service checks (WindowsX64DeclarationTests): VARIANT size and stride through VariantInit on adjacent slots with canaries; DECIMAL overlay through VarDecFromStr; BSTR prefix through SysStringByteLen; SAFEARRAY offsets through SafeArrayGetDim/GetElemsize/GetLBound/Lock. No CalcVBA declaration compared yet (FND-ABI with the shared caller is open).",
     };
 
-    /// <summary>Every published target. wasm32 and other portable targets follow CalcVBA's own declarations (P3).</summary>
-    public static IReadOnlyList<TargetDeclaration> All { get; } = [WindowsX64];
+    /// <summary>
+    /// WebAssembly Basic C ABI / ILP32 (II-14 §1, II-13 §6 F-142): 4-byte pointers, 16-byte VARIANT aligned to 8,
+    /// ordinary payload at 8, record arm's two 4-byte pointers at 8 and 12, DECIMAL overlay from offset 0, and ILP32
+    /// SAFEARRAY descriptor (4-byte data pointer at offset 12, bounds at 16, 16-byte VARIANT element stride).
+    /// </summary>
+    public static readonly TargetDeclaration Wasm32Ilp32 = new()
+    {
+        Target = "wasm32-ilp32",
+        PointerSize = 4,
+        Variant = new VariantLayout(
+            Size: 16,
+            Alignment: 8,
+            ArrayStride: 16,
+            TagOffset: 0,
+            TagSize: 2,
+            ReservedWordOffsets: [2, 4, 6],
+            PayloadOffset: 8,
+            RecordPointer0Offset: 8,
+            RecordPointer1Offset: 12),
+        Decimal = new DecimalLayout(Size: 16, ScaleOffset: 2, SignOffset: 3, High32Offset: 4, Low64Offset: 8, NegativeSign: 0x80, MaxScale: 28),
+        Bstr = new BstrLayout(LengthPrefixSize: 4, LengthPrefixOffset: -4, LengthIsBytes: true, TerminatorSize: 2),
+        SafeArray = new SafeArrayLayout(
+            DimensionCountOffset: 0,
+            FeaturesOffset: 2,
+            ElementSizeOffset: 4,
+            LockCountOffset: 8,
+            DataOffset: 12,
+            BoundsOffset: 16,
+            BoundSize: 8,
+            BoundCountOffset: 0,
+            BoundLowerOffset: 4,
+            BoundsInReverseOfApiOrder: true,
+            VariantElementSize: 16),
+        Allocators =
+        [
+            new AllocatorPair("BSTR", "Portable foundation BSTR allocator (SysAllocString / SysAllocStringLen / SysAllocStringByteLen contract)", "Portable foundation BSTR free (SysFreeString contract)"),
+            new AllocatorPair("SAFEARRAY", "Portable foundation SAFEARRAY allocator (SafeArrayCreate / SafeArrayCopy contract)", "Portable foundation SAFEARRAY free (SafeArrayDestroy contract)"),
+            new AllocatorPair("VARIANT payload", "Portable foundation VARIANT copy/construction", "Portable foundation VARIANT clear (VariantClear contract)"),
+            new AllocatorPair("COM task memory", "Portable foundation task allocator (CoTaskMemAlloc contract)", "Portable foundation task free (CoTaskMemFree contract)"),
+            new AllocatorPair("interface reference", "Portable foundation AddRef (QueryInterface returns one)", "Portable foundation Release"),
+        ],
+        CallingConvention = "WebAssembly Basic C ABI (wasm32 ILP32; indirect calls via typed funcref table)",
+        Verification = "Derived from the WebAssembly Basic C ABI / ILP32 target specification and Automation layout rules (II-14 §1, II-13 §6 F-142); unverified pending live wasm32 CalcVBA probe execution (T-INT-02, T-PLAT-01, I-FOUNDATION-1 FND-ABI).",
+    };
+
+    /// <summary>
+    /// Non-Windows 64-bit portable Automation layout (LP64, explicit 32-bit Automation scalars per II-13 §6 F-142):
+    /// 8-byte pointers, 24-byte VARIANT aligned to 8, payload at 8, record arm's two 8-byte pointers at 8 and 16,
+    /// DECIMAL overlay from offset 0, and 8-byte-pointer SAFEARRAY descriptor (24-byte VARIANT element stride).
+    /// </summary>
+    public static readonly TargetDeclaration PortableNativeLp64 = new()
+    {
+        Target = "portable-native-lp64",
+        PointerSize = 8,
+        Variant = new VariantLayout(
+            Size: 24,
+            Alignment: 8,
+            ArrayStride: 24,
+            TagOffset: 0,
+            TagSize: 2,
+            ReservedWordOffsets: [2, 4, 6],
+            PayloadOffset: 8,
+            RecordPointer0Offset: 8,
+            RecordPointer1Offset: 16),
+        Decimal = new DecimalLayout(Size: 16, ScaleOffset: 2, SignOffset: 3, High32Offset: 4, Low64Offset: 8, NegativeSign: 0x80, MaxScale: 28),
+        Bstr = new BstrLayout(LengthPrefixSize: 4, LengthPrefixOffset: -4, LengthIsBytes: true, TerminatorSize: 2),
+        SafeArray = new SafeArrayLayout(
+            DimensionCountOffset: 0,
+            FeaturesOffset: 2,
+            ElementSizeOffset: 4,
+            LockCountOffset: 8,
+            DataOffset: 16,
+            BoundsOffset: 24,
+            BoundSize: 8,
+            BoundCountOffset: 0,
+            BoundLowerOffset: 4,
+            BoundsInReverseOfApiOrder: true,
+            VariantElementSize: 24),
+        Allocators =
+        [
+            new AllocatorPair("BSTR", "Portable foundation BSTR allocator (SysAllocString / SysAllocStringLen / SysAllocStringByteLen contract)", "Portable foundation BSTR free (SysFreeString contract)"),
+            new AllocatorPair("SAFEARRAY", "Portable foundation SAFEARRAY allocator (SafeArrayCreate / SafeArrayCopy contract)", "Portable foundation SAFEARRAY free (SafeArrayDestroy contract)"),
+            new AllocatorPair("VARIANT payload", "Portable foundation VARIANT copy/construction", "Portable foundation VARIANT clear (VariantClear contract)"),
+            new AllocatorPair("COM task memory", "Portable foundation task allocator (CoTaskMemAlloc contract)", "Portable foundation task free (CoTaskMemFree contract)"),
+            new AllocatorPair("interface reference", "Portable foundation AddRef (QueryInterface returns one)", "Portable foundation Release"),
+        ],
+        CallingConvention = "Platform native LP64 C ABI (explicit 32-bit LONG/ULONG/HRESULT/LCID/DISPID widths)",
+        Verification = "Derived from the portable LP64 Automation layout specification with explicit 32-bit Automation scalars (II-13 §6 F-142); unverified pending live non-Windows native CalcVBA probe execution (T-INT-02, T-INT-56, I-FOUNDATION-1 FND-ABI).",
+    };
+
+    /// <summary>Every published target. wasm32 and portable LP64 await live CalcVBA declaration verification (I-FOUNDATION-1).</summary>
+    public static IReadOnlyList<TargetDeclaration> All { get; } = [WindowsX64, Wasm32Ilp32, PortableNativeLp64];
+}
+
+/// <summary>One field-level incompatibility detected by <see cref="TargetDeclarationValidator"/>.</summary>
+public sealed record TargetDeclarationMismatch(string Field, string Expected, string Actual, string Reason);
+
+/// <summary>Result of validating compatibility between two <see cref="TargetDeclaration"/> descriptions.</summary>
+public sealed record TargetCompatibilityResult(IReadOnlyList<TargetDeclarationMismatch> Mismatches)
+{
+    public bool IsCompatible => Mismatches.Count == 0;
+}
+
+/// <summary>
+/// Validates Automation ABI compatibility before any pointer crosses a boundary (W-02/portable-domain, II-14 §1,
+/// T-PLAT-01/02, I-FOUNDATION-1 FND-ABI): checks pointer size, VARIANT size/alignment/stride/offsets, DECIMAL overlay,
+/// BSTR prefix/terminator, SAFEARRAY descriptor offsets/element size/bound ordering, calling convention and allocator pairs.
+/// </summary>
+public static class TargetDeclarationValidator
+{
+    /// <summary>
+    /// Validate that <paramref name="actual"/> matches <paramref name="expected"/> across all ABI layout fields,
+    /// calling convention and allocator pairs, and satisfies basic structural layout invariants.
+    /// </summary>
+    public static TargetCompatibilityResult ValidateCompatibility(TargetDeclaration expected, TargetDeclaration actual)
+    {
+        ArgumentNullException.ThrowIfNull(expected);
+        ArgumentNullException.ThrowIfNull(actual);
+
+        List<TargetDeclarationMismatch> mismatches = [];
+
+        CheckEqual(mismatches, nameof(TargetDeclaration.PointerSize), expected.PointerSize, actual.PointerSize, "Pointer width must match across participants.");
+        CheckEqual(mismatches, nameof(TargetDeclaration.CallingConvention), expected.CallingConvention, actual.CallingConvention, "Calling convention must match across participants.");
+
+        // VARIANT checks
+        CheckEqual(mismatches, "Variant.Size", expected.Variant.Size, actual.Variant.Size, "VARIANT total byte size must match.");
+        CheckEqual(mismatches, "Variant.Alignment", expected.Variant.Alignment, actual.Variant.Alignment, "VARIANT alignment must match.");
+        CheckEqual(mismatches, "Variant.ArrayStride", expected.Variant.ArrayStride, actual.Variant.ArrayStride, "VARIANT array stride must match.");
+        CheckEqual(mismatches, "Variant.TagOffset", expected.Variant.TagOffset, actual.Variant.TagOffset, "VARIANT tag offset must match.");
+        CheckEqual(mismatches, "Variant.TagSize", expected.Variant.TagSize, actual.Variant.TagSize, "VARIANT tag size must match.");
+        CheckReservedWords(mismatches, expected.Variant.ReservedWordOffsets, actual.Variant.ReservedWordOffsets);
+        CheckEqual(mismatches, "Variant.PayloadOffset", expected.Variant.PayloadOffset, actual.Variant.PayloadOffset, "VARIANT payload offset must match.");
+        CheckEqual(mismatches, "Variant.RecordPointer0Offset", expected.Variant.RecordPointer0Offset, actual.Variant.RecordPointer0Offset, "VARIANT record pointer 0 offset must match.");
+        CheckEqual(mismatches, "Variant.RecordPointer1Offset", expected.Variant.RecordPointer1Offset, actual.Variant.RecordPointer1Offset, "VARIANT record pointer 1 offset must match.");
+
+        // DECIMAL overlay checks
+        CheckEqual(mismatches, "Decimal.Size", expected.Decimal.Size, actual.Decimal.Size, "DECIMAL size must match.");
+        CheckEqual(mismatches, "Decimal.ScaleOffset", expected.Decimal.ScaleOffset, actual.Decimal.ScaleOffset, "DECIMAL scale offset must match.");
+        CheckEqual(mismatches, "Decimal.SignOffset", expected.Decimal.SignOffset, actual.Decimal.SignOffset, "DECIMAL sign offset must match.");
+        CheckEqual(mismatches, "Decimal.High32Offset", expected.Decimal.High32Offset, actual.Decimal.High32Offset, "DECIMAL high-32 offset must match.");
+        CheckEqual(mismatches, "Decimal.Low64Offset", expected.Decimal.Low64Offset, actual.Decimal.Low64Offset, "DECIMAL low-64 offset must match.");
+        CheckEqual(mismatches, "Decimal.NegativeSign", expected.Decimal.NegativeSign, actual.Decimal.NegativeSign, "DECIMAL negative sign flag must match.");
+        CheckEqual(mismatches, "Decimal.MaxScale", expected.Decimal.MaxScale, actual.Decimal.MaxScale, "DECIMAL maximum scale must match.");
+
+        // BSTR checks
+        CheckEqual(mismatches, "Bstr.LengthPrefixSize", expected.Bstr.LengthPrefixSize, actual.Bstr.LengthPrefixSize, "BSTR length prefix size must match.");
+        CheckEqual(mismatches, "Bstr.LengthPrefixOffset", expected.Bstr.LengthPrefixOffset, actual.Bstr.LengthPrefixOffset, "BSTR length prefix offset must match.");
+        CheckEqual(mismatches, "Bstr.LengthIsBytes", expected.Bstr.LengthIsBytes, actual.Bstr.LengthIsBytes, "BSTR length unit (bytes vs code units) must match.");
+        CheckEqual(mismatches, "Bstr.TerminatorSize", expected.Bstr.TerminatorSize, actual.Bstr.TerminatorSize, "BSTR terminator size must match.");
+
+        // SAFEARRAY checks
+        CheckEqual(mismatches, "SafeArray.DimensionCountOffset", expected.SafeArray.DimensionCountOffset, actual.SafeArray.DimensionCountOffset, "SAFEARRAY cDims offset must match.");
+        CheckEqual(mismatches, "SafeArray.FeaturesOffset", expected.SafeArray.FeaturesOffset, actual.SafeArray.FeaturesOffset, "SAFEARRAY fFeatures offset must match.");
+        CheckEqual(mismatches, "SafeArray.ElementSizeOffset", expected.SafeArray.ElementSizeOffset, actual.SafeArray.ElementSizeOffset, "SAFEARRAY cbElements offset must match.");
+        CheckEqual(mismatches, "SafeArray.LockCountOffset", expected.SafeArray.LockCountOffset, actual.SafeArray.LockCountOffset, "SAFEARRAY cLocks offset must match.");
+        CheckEqual(mismatches, "SafeArray.DataOffset", expected.SafeArray.DataOffset, actual.SafeArray.DataOffset, "SAFEARRAY pvData offset must match.");
+        CheckEqual(mismatches, "SafeArray.BoundsOffset", expected.SafeArray.BoundsOffset, actual.SafeArray.BoundsOffset, "SAFEARRAY rgsabound offset must match.");
+        CheckEqual(mismatches, "SafeArray.BoundSize", expected.SafeArray.BoundSize, actual.SafeArray.BoundSize, "SAFEARRAYBOUND size must match.");
+        CheckEqual(mismatches, "SafeArray.BoundCountOffset", expected.SafeArray.BoundCountOffset, actual.SafeArray.BoundCountOffset, "SAFEARRAYBOUND cElements offset must match.");
+        CheckEqual(mismatches, "SafeArray.BoundLowerOffset", expected.SafeArray.BoundLowerOffset, actual.SafeArray.BoundLowerOffset, "SAFEARRAYBOUND lLbound offset must match.");
+        CheckEqual(mismatches, "SafeArray.BoundsInReverseOfApiOrder", expected.SafeArray.BoundsInReverseOfApiOrder, actual.SafeArray.BoundsInReverseOfApiOrder, "SAFEARRAY bound dimension ordering must match.");
+        CheckEqual(mismatches, "SafeArray.VariantElementSize", expected.SafeArray.VariantElementSize, actual.SafeArray.VariantElementSize, "SAFEARRAY VT_VARIANT element size must match.");
+
+        // Allocator pairs
+        CheckAllocators(mismatches, expected.Allocators, actual.Allocators);
+
+        // Structural invariants on actual
+        CheckSelfInvariants(mismatches, actual);
+
+        return new TargetCompatibilityResult(mismatches);
+    }
+
+    private static void CheckEqual<T>(List<TargetDeclarationMismatch> mismatches, string field, T expected, T actual, string reason)
+    {
+        if (!EqualityComparer<T>.Default.Equals(expected, actual))
+        {
+            mismatches.Add(new TargetDeclarationMismatch(field, expected?.ToString() ?? "<null>", actual?.ToString() ?? "<null>", reason));
+        }
+    }
+
+    private static void CheckReservedWords(List<TargetDeclarationMismatch> mismatches, IReadOnlyList<int> expected, IReadOnlyList<int> actual)
+    {
+        if (expected.Count != actual.Count || !expected.SequenceEqual(actual))
+        {
+            mismatches.Add(new TargetDeclarationMismatch(
+                "Variant.ReservedWordOffsets",
+                $"[{string.Join(", ", expected)}]",
+                $"[{string.Join(", ", actual)}]",
+                "VARIANT reserved header word offsets must match."));
+        }
+    }
+
+    private static void CheckAllocators(List<TargetDeclarationMismatch> mismatches, IReadOnlyList<AllocatorPair> expected, IReadOnlyList<AllocatorPair> actual)
+    {
+        Dictionary<string, AllocatorPair> actualByResource = new(StringComparer.Ordinal);
+        foreach (AllocatorPair pair in actual)
+        {
+            if (!actualByResource.TryAdd(pair.Resource, pair))
+            {
+                mismatches.Add(new TargetDeclarationMismatch(
+                    $"Allocators[{pair.Resource}]",
+                    "unique resource entry",
+                    "duplicate resource entry",
+                    "Actual declaration defines duplicate allocator entries for the same resource."));
+            }
+        }
+
+        HashSet<string> expectedResources = new(StringComparer.Ordinal);
+        foreach (AllocatorPair exp in expected)
+        {
+            expectedResources.Add(exp.Resource);
+            if (!actualByResource.TryGetValue(exp.Resource, out AllocatorPair? act))
+            {
+                mismatches.Add(new TargetDeclarationMismatch(
+                    $"Allocators[{exp.Resource}]",
+                    $"{exp.Allocate} / {exp.Free}",
+                    "<missing>",
+                    "Required allocator pair is missing."));
+                continue;
+            }
+
+            if (!string.Equals(exp.Allocate, act.Allocate, StringComparison.Ordinal) ||
+                !string.Equals(exp.Free, act.Free, StringComparison.Ordinal))
+            {
+                mismatches.Add(new TargetDeclarationMismatch(
+                    $"Allocators[{exp.Resource}]",
+                    $"{exp.Allocate} / {exp.Free}",
+                    $"{act.Allocate} / {act.Free}",
+                    "Allocator/free pair must match before pointers cross the boundary."));
+            }
+        }
+
+        foreach (AllocatorPair act in actual)
+        {
+            if (!expectedResources.Contains(act.Resource))
+            {
+                mismatches.Add(new TargetDeclarationMismatch(
+                    $"Allocators[{act.Resource}]",
+                    "<absent>",
+                    $"{act.Allocate} / {act.Free}",
+                    "Unexpected allocator resource family in actual declaration."));
+            }
+        }
+    }
+
+    private static void CheckSelfInvariants(List<TargetDeclarationMismatch> mismatches, TargetDeclaration actual)
+    {
+        if (actual.PointerSize is not (4 or 8))
+        {
+            mismatches.Add(new TargetDeclarationMismatch(nameof(TargetDeclaration.PointerSize), "4 or 8", actual.PointerSize.ToString(), "Target pointer size must be 4 (ILP32) or 8 (LP64/LLP64)."));
+        }
+
+        if (actual.Variant.ArrayStride < actual.Variant.Size)
+        {
+            mismatches.Add(new TargetDeclarationMismatch("Variant.ArrayStride", $">= {actual.Variant.Size}", actual.Variant.ArrayStride.ToString(), "VARIANT array stride cannot be smaller than VARIANT size."));
+        }
+
+        if (actual.Variant.RecordPointer1Offset < actual.Variant.RecordPointer0Offset + actual.PointerSize ||
+            actual.Variant.RecordPointer1Offset + actual.PointerSize > actual.Variant.Size)
+        {
+            mismatches.Add(new TargetDeclarationMismatch("Variant.RecordPointerOffsets", $"fit two {actual.PointerSize}-byte pointers within {actual.Variant.Size}", $"({actual.Variant.RecordPointer0Offset}, {actual.Variant.RecordPointer1Offset})", "VARIANT record arm must hold two non-overlapping target pointers inside VARIANT."));
+        }
+
+        if (actual.Decimal.Size > actual.Variant.Size)
+        {
+            mismatches.Add(new TargetDeclarationMismatch("Decimal.Size", $"<= {actual.Variant.Size}", actual.Decimal.Size.ToString(), "DECIMAL overlay must fit inside VARIANT storage."));
+        }
+
+        if (actual.SafeArray.VariantElementSize != actual.Variant.ArrayStride)
+        {
+            mismatches.Add(new TargetDeclarationMismatch("SafeArray.VariantElementSize", actual.Variant.ArrayStride.ToString(), actual.SafeArray.VariantElementSize.ToString(), "SAFEARRAY VT_VARIANT element size must equal VARIANT array stride."));
+        }
+
+        if (actual.SafeArray.DataOffset + actual.PointerSize > actual.SafeArray.BoundsOffset)
+        {
+            mismatches.Add(new TargetDeclarationMismatch("SafeArray.BoundsOffset", $">= {actual.SafeArray.DataOffset + actual.PointerSize}", actual.SafeArray.BoundsOffset.ToString(), "SAFEARRAY bounds array cannot overlap pvData."));
+        }
+    }
 }
