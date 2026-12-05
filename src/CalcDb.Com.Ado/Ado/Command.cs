@@ -54,6 +54,9 @@ internal sealed unsafe class CommandObject : AdoObject
 
     protected override OperationTable Table => Operations;
 
+    protected override bool IsCollectionPropertyGet(MemberDecl member) =>
+        member.Name is "Parameters" or "Properties";
+
     internal string CommandTextValue => _commandText ?? "";
 
     internal int CommandTypeValue => _commandType;

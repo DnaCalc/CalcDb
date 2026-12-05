@@ -164,6 +164,8 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
 
     protected override OperationTable Table => Operations;
 
+    protected override bool IsCollectionPropertyGet(MemberDecl member) => member.Name == "Fields";
+
     public bool Closed => _closed || _isParentClosed();
     public bool Bof => _rows.Count == 0 || _pos < 0;
     public bool Eof => _rows.Count == 0 || _pos >= _rows.Count;

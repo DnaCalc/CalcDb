@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 
+using CalcDb.Com.Ado;
 using CalcDb.Com.Com;
 using CalcDb.Com.Dao;
 using CalcDb.Com.Declarations;
@@ -528,6 +529,299 @@ public sealed unsafe class DaoDispatchRetentionTests : IDisposable
             FreeVar(ref vT);
             FreeVar(ref vAbc);
             FreeVar(ref v4);
+        }
+    }
+
+    [Fact]
+    public void CollectionExtraArgGet_MatchesDaoAndAdoCollections_WithoutRegressingArity()
+    {
+        const ushort getFlags = (ushort)InvokeKind.PropertyGet;
+        const ushort calcVbaFlags = (ushort)(InvokeKind.Method | InvokeKind.PropertyGet);
+
+        HostBinding binding = FreshBinding(0xD15A_0005);
+        nint eng = CreateEngine(binding);
+        nint db = CreateSeededDb(eng, out string path);
+
+        // Seed child table with FK relation and saved parameterized QueryDef so Relations/Parameters collections are non-empty.
+        NativeVariant vRelSql = BstrVar("CREATE TABLE ChildT (CID LONG CONSTRAINT PK_C PRIMARY KEY, ParentID LONG CONSTRAINT FK_C REFERENCES T(ID))");
+        NativeVariant vQdName = BstrVar("Q1");
+        NativeVariant vQdSql = BstrVar("PARAMETERS p0 LONG; SELECT ID, S FROM T WHERE ID = p0");
+        NativeVariant vRsSql = BstrVar("SELECT ID, S FROM T");
+        NativeVariant vS = BstrVar("S");
+        NativeVariant vT = BstrVar("T");
+        NativeVariant vQ1 = BstrVar("Q1");
+        NativeVariant vTables = BstrVar("Tables");
+        NativeVariant vName = BstrVar("Name");
+        NativeVariant vSql = BstrVar("SQL");
+        try
+        {
+            Assert.Equal(0, InvokeRaw(db, GetDispId(db, "Execute"), (ushort)InvokeKind.Method, vRelSql).HResult);
+            RawInvokeResult qdCreate = InvokeRaw(db, GetDispId(db, "CreateQueryDef"), (ushort)InvokeKind.Method, vQdName, vQdSql);
+            Assert.Equal(0, qdCreate.HResult);
+            nint qd = qdCreate.Result.Pointer;
+            _held.Add(qd);
+
+            nint ws = InvokeRaw(eng, GetDispId(eng, "Workspaces"), getFlags, I4Var(0)).Result.Pointer;
+            _held.Add(ws);
+
+            foreach (ushort flags in new[] { getFlags, calcVbaFlags })
+            {
+                // Workspace.Databases(0)
+                RawInvokeResult wsDb = InvokeRaw(ws, GetDispId(ws, "Databases"), flags, I4Var(0));
+                Assert.Equal(0, wsDb.HResult);
+                Assert.Equal((ushort)VarType.Dispatch, wsDb.Result.Vt);
+                Marshal.Release(wsDb.Result.Pointer);
+
+                // Database.TableDefs(0 / "T"), QueryDefs(0 / "Q1"), Relations(0), Containers("Tables"), Properties("Name")
+                RawInvokeResult tdR = InvokeRaw(db, GetDispId(db, "TableDefs"), flags, vT);
+                Assert.Equal(0, tdR.HResult);
+                nint td = tdR.Result.Pointer;
+                try
+                {
+                    RawInvokeResult tdF = InvokeRaw(td, GetDispId(td, "Fields"), flags, vS);
+                    Assert.Equal(0, tdF.HResult);
+                    Marshal.Release(tdF.Result.Pointer);
+
+                    RawInvokeResult tdIx = InvokeRaw(td, GetDispId(td, "Indexes"), flags, I4Var(0));
+                    Assert.Equal(0, tdIx.HResult);
+                    nint ix = tdIx.Result.Pointer;
+                    try
+                    {
+                        RawInvokeResult ixF = InvokeRaw(ix, GetDispId(ix, "Fields"), flags, I4Var(0));
+                        Assert.Equal(0, ixF.HResult);
+                        Marshal.Release(ixF.Result.Pointer);
+                    }
+                    finally
+                    {
+                        Marshal.Release(ix);
+                    }
+
+                    RawInvokeResult tdP = InvokeRaw(td, GetDispId(td, "Properties"), flags, vName);
+                    Assert.Equal(0, tdP.HResult);
+                    Marshal.Release(tdP.Result.Pointer);
+                }
+                finally
+                {
+                    Marshal.Release(td);
+                }
+
+                RawInvokeResult dbQd = InvokeRaw(db, GetDispId(db, "QueryDefs"), flags, vQ1);
+                Assert.Equal(0, dbQd.HResult);
+                Marshal.Release(dbQd.Result.Pointer);
+
+                RawInvokeResult qdF = InvokeRaw(qd, GetDispId(qd, "Fields"), flags, I4Var(0));
+                Assert.Equal(0, qdF.HResult);
+                Marshal.Release(qdF.Result.Pointer);
+
+                RawInvokeResult qdParam = InvokeRaw(qd, GetDispId(qd, "Parameters"), flags, I4Var(0));
+                Assert.Equal(0, qdParam.HResult);
+                Marshal.Release(qdParam.Result.Pointer);
+
+                RawInvokeResult qdProp = InvokeRaw(qd, GetDispId(qd, "Properties"), flags, vSql);
+                Assert.Equal(0, qdProp.HResult);
+                Marshal.Release(qdProp.Result.Pointer);
+
+                RawInvokeResult dbRel = InvokeRaw(db, GetDispId(db, "Relations"), flags, I4Var(0));
+                Assert.Equal(0, dbRel.HResult);
+                nint rel = dbRel.Result.Pointer;
+                try
+                {
+                    RawInvokeResult relF = InvokeRaw(rel, GetDispId(rel, "Fields"), flags, I4Var(0));
+                    Assert.Equal(0, relF.HResult);
+                    Marshal.Release(relF.Result.Pointer);
+                }
+                finally
+                {
+                    Marshal.Release(rel);
+                }
+
+                RawInvokeResult dbCtn = InvokeRaw(db, GetDispId(db, "Containers"), flags, vTables);
+                Assert.Equal(0, dbCtn.HResult);
+                nint ctn = dbCtn.Result.Pointer;
+                try
+                {
+                    RawInvokeResult docR = InvokeRaw(ctn, GetDispId(ctn, "Documents"), flags, I4Var(0));
+                    Assert.Equal(0, docR.HResult);
+                    Marshal.Release(docR.Result.Pointer);
+                }
+                finally
+                {
+                    Marshal.Release(ctn);
+                }
+
+                RawInvokeResult dbProp = InvokeRaw(db, GetDispId(db, "Properties"), flags, vName);
+                Assert.Equal(0, dbProp.HResult);
+                Marshal.Release(dbProp.Result.Pointer);
+
+                // Table Recordset.Fields("S") and Fields(0)
+                RawInvokeResult tblRsR = InvokeRaw(db, GetDispId(db, "OpenRecordset"), (ushort)InvokeKind.Method, vT, I4Var(1));
+                Assert.Equal(0, tblRsR.HResult);
+                nint tblRs = tblRsR.Result.Pointer;
+                try
+                {
+                    RawInvokeResult fByName = InvokeRaw(tblRs, GetDispId(tblRs, "Fields"), flags, vS);
+                    Assert.Equal(0, fByName.HResult);
+                    RawInvokeResult valByName = InvokeRaw(fByName.Result.Pointer, GetDispId(fByName.Result.Pointer, "Value"), getFlags);
+                    NativeVariant vNameOut = valByName.Result;
+                    Assert.Equal("one", Marshal.PtrToStringBSTR(vNameOut.Pointer));
+                    FreeVar(ref vNameOut);
+                    Marshal.Release(fByName.Result.Pointer);
+
+                    RawInvokeResult fByIdx = InvokeRaw(tblRs, GetDispId(tblRs, "Fields"), flags, I4Var(0));
+                    Assert.Equal(0, fByIdx.HResult);
+                    RawInvokeResult valByIdx = InvokeRaw(fByIdx.Result.Pointer, GetDispId(fByIdx.Result.Pointer, "Value"), getFlags);
+                    Assert.Equal(1, (int)valByIdx.Result.Int64);
+                    Marshal.Release(fByIdx.Result.Pointer);
+                }
+                finally
+                {
+                    _ = InvokeRaw(tblRs, GetDispId(tblRs, "Close"), (ushort)InvokeKind.Method);
+                    Marshal.Release(tblRs);
+                }
+
+                // SelectRecordset.Fields("S") and Fields(0)
+                RawInvokeResult selRsR = InvokeRaw(db, GetDispId(db, "OpenRecordset"), (ushort)InvokeKind.Method, vRsSql, I4Var(4));
+                Assert.Equal(0, selRsR.HResult);
+                nint selRs = selRsR.Result.Pointer;
+                try
+                {
+                    RawInvokeResult fByName = InvokeRaw(selRs, GetDispId(selRs, "Fields"), flags, vS);
+                    Assert.Equal(0, fByName.HResult);
+                    RawInvokeResult valByName = InvokeRaw(fByName.Result.Pointer, GetDispId(fByName.Result.Pointer, "Value"), getFlags);
+                    NativeVariant vNameOut = valByName.Result;
+                    Assert.Equal("one", Marshal.PtrToStringBSTR(vNameOut.Pointer));
+                    FreeVar(ref vNameOut);
+                    Marshal.Release(fByName.Result.Pointer);
+                }
+                finally
+                {
+                    _ = InvokeRaw(selRs, GetDispId(selRs, "Close"), (ushort)InvokeKind.Method);
+                    Marshal.Release(selRs);
+                }
+            }
+
+            // Close DAO db so ADO Connection can open read-only/read-write cleanly without lock interference.
+            Assert.Equal(0, InvokeRaw(db, GetDispId(db, "Close"), (ushort)InvokeKind.Method).HResult);
+
+            // >1 extra args remain refused cleanly on collection property get.
+            RawInvokeResult badArity = InvokeRaw(ws, GetDispId(ws, "Databases"), getFlags, I4Var(0), I4Var(1));
+            Assert.NotEqual(0, badArity.HResult);
+
+            // ADO Connection / Command / Recordset collection extra-arg gets (PropertyGet and CalcVBA DISPATCH_METHOD|DISPATCH_PROPERTYGET).
+            nint adoCn = 0;
+            Assert.Equal(0, ConnectionObject.Create(binding, 0, ComIids.IDispatch, &adoCn));
+            _held.Add(adoCn);
+            NativeVariant vConnStr = BstrVar($"Provider=Microsoft.ACE.OLEDB.12.0;Data Source={path};");
+            NativeVariant vCmdText = BstrVar("SELECT ID, S FROM T WHERE ID = ?");
+            NativeVariant vParamName = BstrVar("p0");
+            NativeVariant vMode = BstrVar("Mode");
+            try
+            {
+                Assert.Equal(0, InvokeRaw(adoCn, GetDispId(adoCn, "Open"), (ushort)InvokeKind.Method, vConnStr).HResult);
+
+                RawInvokeResult cnProp = InvokeRaw(adoCn, GetDispId(adoCn, "Properties"), calcVbaFlags, vMode);
+                Assert.Equal(0, cnProp.HResult);
+                Marshal.Release(cnProp.Result.Pointer);
+
+                nint adoCmd = 0;
+                Assert.Equal(0, CommandObject.Create(binding, 0, ComIids.IDispatch, &adoCmd));
+                _held.Add(adoCmd);
+                Assert.Equal(0, InvokeRaw(adoCmd, GetDispId(adoCmd, "ActiveConnection"), (ushort)InvokeKind.PropertyPutRef, DispatchVar(adoCn)).HResult);
+                RawInvokeResult putCmdText = InvokeRaw(adoCmd, GetDispId(adoCmd, "CommandText"), (ushort)InvokeKind.PropertyPut, vCmdText);
+                Assert.Equal(0, putCmdText.HResult);
+
+                RawInvokeResult createdP = InvokeRaw(adoCmd, GetDispId(adoCmd, "CreateParameter"), (ushort)InvokeKind.Method, vParamName, I4Var(3), I4Var(1), I4Var(4), I4Var(1));
+                Assert.Equal(0, createdP.HResult);
+                nint adoParams = InvokeRaw(adoCmd, GetDispId(adoCmd, "Parameters"), getFlags).Result.Pointer;
+                try
+                {
+                    Assert.Equal(0, InvokeRaw(adoParams, GetDispId(adoParams, "Append"), (ushort)InvokeKind.Method, DispatchVar(createdP.Result.Pointer)).HResult);
+                }
+                finally
+                {
+                    Marshal.Release(adoParams);
+                    Marshal.Release(createdP.Result.Pointer);
+                }
+
+                RawInvokeResult cmdP0 = InvokeRaw(adoCmd, GetDispId(adoCmd, "Parameters"), calcVbaFlags, I4Var(0));
+                Assert.Equal(0, cmdP0.HResult);
+                Marshal.Release(cmdP0.Result.Pointer);
+
+                RawInvokeResult cmdProp0 = InvokeRaw(adoCmd, GetDispId(adoCmd, "Properties"), calcVbaFlags, I4Var(0));
+                Assert.Equal(0, cmdProp0.HResult);
+                Marshal.Release(cmdProp0.Result.Pointer);
+
+                RawInvokeResult execR = InvokeRaw(adoCmd, GetDispId(adoCmd, "Execute"), (ushort)InvokeKind.Method);
+                Assert.Equal(0, execR.HResult);
+                nint adoRs = execR.Result.Pointer;
+                try
+                {
+                    foreach (ushort flags in new[] { getFlags, calcVbaFlags })
+                    {
+                        RawInvokeResult fS = InvokeRaw(adoRs, GetDispId(adoRs, "Fields"), flags, vS);
+                        Assert.Equal(0, fS.HResult);
+                        RawInvokeResult vSOut = InvokeRaw(fS.Result.Pointer, GetDispId(fS.Result.Pointer, "Value"), getFlags);
+                        NativeVariant vSOutVar = vSOut.Result;
+                        Assert.Equal("one", Marshal.PtrToStringBSTR(vSOutVar.Pointer));
+                        FreeVar(ref vSOutVar);
+                        Marshal.Release(fS.Result.Pointer);
+
+                        RawInvokeResult f0 = InvokeRaw(adoRs, GetDispId(adoRs, "Fields"), flags, I4Var(0));
+                        Assert.Equal(0, f0.HResult);
+                        RawInvokeResult v0Out = InvokeRaw(f0.Result.Pointer, GetDispId(f0.Result.Pointer, "Value"), getFlags);
+                        Assert.Equal(1, (int)v0Out.Result.Int64);
+                        Marshal.Release(f0.Result.Pointer);
+                    }
+
+                    // Keyset (1, 3) server cursor supports Recordset.Properties(0).
+                    nint adoKeyset = 0;
+                    Assert.Equal(0, CalcDb.Com.Ado.RecordsetObject.Create(binding, 0, ComIids.IDispatch, &adoKeyset));
+                    NativeVariant vSelKeyset = BstrVar("SELECT ID, S FROM T ORDER BY ID");
+                    try
+                    {
+                        Assert.Equal(0, InvokeRaw(adoKeyset, GetDispId(adoKeyset, "Open"), (ushort)InvokeKind.Method, vSelKeyset, DispatchVar(adoCn), I4Var(1), I4Var(3)).HResult);
+                        RawInvokeResult rsProp = InvokeRaw(adoKeyset, GetDispId(adoKeyset, "Properties"), calcVbaFlags, I4Var(0));
+                        Assert.Equal(0, rsProp.HResult);
+                        Marshal.Release(rsProp.Result.Pointer);
+                        _ = InvokeRaw(adoKeyset, GetDispId(adoKeyset, "Close"), (ushort)InvokeKind.Method);
+                    }
+                    finally
+                    {
+                        FreeVar(ref vSelKeyset);
+                        Marshal.Release(adoKeyset);
+                    }
+
+                    RawInvokeResult rsBadArity = InvokeRaw(adoRs, GetDispId(adoRs, "Fields"), calcVbaFlags, I4Var(0), I4Var(1));
+                    Assert.NotEqual(0, rsBadArity.HResult);
+                }
+                finally
+                {
+                    _ = InvokeRaw(adoRs, GetDispId(adoRs, "Close"), (ushort)InvokeKind.Method);
+                    Marshal.Release(adoRs);
+                }
+
+                _ = InvokeRaw(adoCn, GetDispId(adoCn, "Close"), (ushort)InvokeKind.Method);
+            }
+            finally
+            {
+                FreeVar(ref vConnStr);
+                FreeVar(ref vCmdText);
+                FreeVar(ref vParamName);
+                FreeVar(ref vMode);
+            }
+        }
+        finally
+        {
+            FreeVar(ref vRelSql);
+            FreeVar(ref vQdName);
+            FreeVar(ref vQdSql);
+            FreeVar(ref vRsSql);
+            FreeVar(ref vS);
+            FreeVar(ref vT);
+            FreeVar(ref vQ1);
+            FreeVar(ref vTables);
+            FreeVar(ref vName);
+            FreeVar(ref vSql);
         }
     }
 }

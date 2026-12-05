@@ -167,10 +167,11 @@ internal static unsafe class SelectRoute
         }
         bool hasOrderBy = syntax.OrderBy.Count > 0;
         bool hasGroupBy = syntax.GroupBy.Count > 0;
+        database.Sql.ClearLastLinkedError();
         BoundSelect? plan = BoundSelect.Bind(syntax, database.Sql, out failure);
         if (plan is null)
         {
-            return Published(database, failure!);
+            return TryLinkedTargetFailure(database, failure!) ?? Published(database, failure!);
         }
         foreach (SourceSlot slot in plan.Sources)
         {
@@ -206,10 +207,6 @@ internal static unsafe class SelectRoute
             {
                 return viewRefusal ?? Published(database, failure!);
             }
-            if (recordsetType == 4)
-            {
-                database.Workspace.Transactions.EndLazyBurst(database.Cache);
-            }
             DerivedSourceSpec? derivedSpec = singleTableRowSelect && syntax.Where is null && !hasOrderBy
                 ? BuildDerivedSpec(plan, baseWhere: null, baseOrderBy: null)
                 : database.ReadOnly
@@ -217,6 +214,10 @@ internal static unsafe class SelectRoute
                     : null;
             string? resolvedName = name ?? (sql.Length <= 256 ? sql : null);
             var recordset = new SelectRecordsetObject(database, plan, cursor, recordsetType, singleTableRowSelect, hasOrderBy, snapshotView, snapshotOverlay, options, database.Engine.NextSequence(), joinKeys, hasGroupBy, derivedSpec, name: resolvedName, pessimistic: pessimistic, queryEntry: queryEntry, initialParameterValues: values);
+            if (recordsetType == 4)
+            {
+                database.Workspace.Transactions.EndLazyBurst(recordset.PrimarySession.Cache);
+            }
             adopted = true;
             return database.Adopt(recordset);
         }
@@ -345,10 +346,11 @@ internal static unsafe class SelectRoute
         }
         bool hasOrderBy = syntax.OrderBy.Count > 0;
         bool hasGroupBy = syntax.GroupBy.Count > 0;
+        database.Sql.ClearLastLinkedError();
         BoundSelect? plan = BoundSelect.Bind(syntax, database.Sql, out failure);
         if (plan is null)
         {
-            return PublishedDerived(caller, failure!, trimmedFilter, trimmedSort);
+            return TryLinkedTargetFailure(database, failure!) ?? PublishedDerived(caller, failure!, trimmedFilter, trimmedSort);
         }
         if (plan.Parameters.Count == 1)
         {
@@ -386,10 +388,6 @@ internal static unsafe class SelectRoute
             {
                 return viewRefusal ?? PublishedDerived(caller, failure!, trimmedFilter, trimmedSort);
             }
-            if (recordsetType == 4)
-            {
-                database.Workspace.Transactions.EndLazyBurst(database.Cache);
-            }
             if (hasOrderBy && recordsetType != 8 && !cursor.Eof)
             {
                 // filter-sort-openrs-read-accdb, filter-sort-openrs-read-mdb calls 37, 77, 106, 129, 148:
@@ -399,6 +397,10 @@ internal static unsafe class SelectRoute
             }
             var childSpec = new DerivedSourceSpec(source.TableName, source.SelectList, combinedWhere, combinedOrderBy, source.ParentSql);
             var recordset = new SelectRecordsetObject(database, plan, cursor, recordsetType, singleTableRowSelect, hasOrderBy, snapshotView, snapshotOverlay, options, database.Engine.NextSequence(), joinKeys: null, hasGroupBy, childSpec, isDerived: true);
+            if (recordsetType == 4)
+            {
+                database.Workspace.Transactions.EndLazyBurst(recordset.PrimarySession.Cache);
+            }
             adopted = true;
             return database.Adopt(recordset);
         }
@@ -487,6 +489,7 @@ internal static unsafe class SelectRoute
         // snapshots opened inside a transaction (r-txn-1b/rs-types-after-rollback ks), forward-only and complex
         // shapes keep database.Sql and refuse unrecorded transitions by name.
         // Single-table ORDER BY Jet 4 MDB snapshots opened at depth 0 also register a ReadView (vis-cross-cursors-dml-mdb).
+        bool hasLinkedSource = plan.Sources.Any(s => s.Table is { } t && database.Sql.IsLinkedTargetTable(t));
         ISqlDatabase scanDatabase;
         if (recordsetType == 2 && (singleTableRowSelect || dynamicJoinOverlay))
         {
@@ -494,6 +497,7 @@ internal static unsafe class SelectRoute
         }
         else if (recordsetType == 4
             && singleTableRowSelect
+            && !hasLinkedSource
             && hasOrderBy
             && useReadOnlyFirstView
             && database.ReadOnlyFirstView is { } staleRoView
@@ -505,6 +509,7 @@ internal static unsafe class SelectRoute
         }
         else if (recordsetType == 4
             && singleTableRowSelect
+            && !hasLinkedSource
             && hasOrderBy
             && database.Workspace.Transactions.Depth == 0
             && !ProjectsMemoOrOle(plan))
@@ -726,6 +731,21 @@ internal static unsafe class SelectRoute
         return null;
     }
 
+    internal static CallResult? TryLinkedTargetFailure(DatabaseObject database, SqlFailure failure, DaoObject? caller = null)
+    {
+        if (failure.Number != 3078 || database.Sql.LastLinkedError is not { } linked)
+        {
+            return null;
+        }
+        DaoObject owner = caller ?? database;
+        return linked.Error switch
+        {
+            LinkedTargetError.UnrecognizedFormat => owner.Fail(3343, $"Unrecognized database format '{linked.FullPath}'."),
+            LinkedTargetError.FileNotFound => owner.Fail(3024, DaoErrors.FileNotFound(linked.FullPath)),
+            _ => null,
+        };
+    }
+
     private static CallResult Published(DatabaseObject database, SqlFailure failure) => failure.IsNotModelled
         ? CallResult.Fail(Failure.NotModelled(failure.NotModelled!, failure.Message))
         : failure.Number == 3146
@@ -768,6 +788,14 @@ internal static unsafe class SelectRoute
         {
             if (inner.IsLinkedTargetTable(table))
             {
+                if (dynamicOverlay && inner.TryGetLinkedTarget(table, out ComDatabaseSession? linkedSession, out _) && linkedSession is not null)
+                {
+                    PageSource linkedSource = new(linkedSession.Cache, database.Workspace.Transactions);
+                    ulong linkedExtent = PageAllocator.ExtentOf(linkedSession.Cache, linkedSession.PageCount, database.Workspace.Transactions.OverlayOf(linkedSession.Cache));
+                    RowReader? linkedReader = RowReader.Open(linkedSource, linkedSession.Format, table, linkedExtent, out TraversalFailure? lf);
+                    failure = lf?.Predicate;
+                    return linkedReader;
+                }
                 return inner.OpenRows(table, out failure);
             }
             PrivateOverlay? overlay = dynamicOverlay ? database.Workspace.Transactions.OverlayOf(database.Cache) : snapshotOverlay;
@@ -781,6 +809,11 @@ internal static unsafe class SelectRoute
         {
             if (inner.IsLinkedTargetTable(table))
             {
+                if (dynamicOverlay && inner.TryGetLinkedTarget(table, out ComDatabaseSession? linkedSession, out _) && linkedSession is not null)
+                {
+                    failure = null;
+                    return new IndexNavigator(new PageSource(linkedSession.Cache, database.Workspace.Transactions), linkedSession.Format, index, table.FirstPage);
+                }
                 return inner.OpenIndex(table, index, out failure);
             }
             failure = null;
@@ -864,6 +897,7 @@ internal static class ActionRoute
                 recordsAffected.Fail();
                 return lockRefusal;
             }
+            database.Sql.ClearLastLinkedError();
             BoundAction? plan = BoundAction.Bind(syntax, database.Sql, out SqlFailure? bindFailure);
             if (plan is null)
             {
@@ -889,6 +923,7 @@ internal static class ActionRoute
         else
         {
             preParsed?.Dispose();
+            database.Sql.ClearLastLinkedError();
             outcome = ActionExecutor.Execute(sql, database.Sql, options, values, source);
         }
         bool isRecordedInsertValuesAlone = !ddl && IsInsertValues(sql);
@@ -906,6 +941,11 @@ internal static class ActionRoute
             // while a SELECT dynaset on the table is open fails 3211 from DAO.Database without IErrorInfo.
             recordsAffected.Fail();
             return caller.Fail(3211, SqlMessages.TableInUse(alterAdd.TableName));
+        }
+        if (outcome.Failure is { } actionFail && SelectRoute.TryLinkedTargetFailure(database, actionFail, caller) is { } linkedRefusal)
+        {
+            recordsAffected.Fail();
+            return linkedRefusal;
         }
         return Published(database, caller, outcome, source, options, isRecordedInsertValuesAlone, ref recordsAffected);
     }

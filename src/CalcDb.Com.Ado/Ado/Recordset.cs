@@ -1800,6 +1800,9 @@ internal sealed unsafe class RecordsetObject : AdoObject
 
     protected override OperationTable Table => Operations;
 
+    protected override bool IsCollectionPropertyGet(MemberDecl member) =>
+        member.Name is "Fields" or "Properties";
+
     public bool IsOpen => _rows is not null;
 
     internal bool HasActiveConnection => _activeConnection is not null;

@@ -80,6 +80,8 @@ public sealed class ComDatabaseSession : IPublicationTarget
     /// <summary>Optional encryption page wrapper over this session's file, for live <c>Database.NewPassword</c> cipher swaps.</summary>
     public EncryptedDatabaseFile? EncryptedFile => _encryptedFile;
 
+    public string? FilePath => _file?.FullPath;
+
     /// <summary>Page number of the pending deferred TableDef commit created by <c>TableDef.Fields.Append</c>, if any (shared across pooled handles; r-dao-1b/coll-append-field-existing-rows).</summary>
     public ulong? LastDeferredFieldAppendPage { get; set; }
 

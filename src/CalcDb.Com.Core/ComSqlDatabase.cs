@@ -228,9 +228,28 @@ public sealed class LinkedTargetSession : IDisposable
 public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposable
 {
     private readonly Dictionary<string, TableDefinition?> _tables = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, (LinkedTargetError Error, string FullPath, string? Detail)> _linkedErrors = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, LinkedTargetSession> _linkedTargets = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<TableDefinition, LinkedTargetSession> _linkedTableTargets = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<TableDefinition, (ComDatabaseSession Session, CatalogEntry Entry)> _linkedTableSessions = new(ReferenceEqualityComparer.Instance);
+    private (LinkedTargetError Error, string FullPath, string? Detail)? _lastLinkedError;
+
+    public (LinkedTargetError Error, string FullPath, string? Detail)? LastLinkedError => _lastLinkedError;
+
+    public void ClearLastLinkedError() => _lastLinkedError = null;
+
+    public bool TryGetLinkedTarget(TableDefinition table, out ComDatabaseSession? session, out CatalogEntry? entry)
+    {
+        if (_linkedTableSessions.TryGetValue(table, out var linked))
+        {
+            session = linked.Session;
+            entry = linked.Entry;
+            return true;
+        }
+        session = null;
+        entry = null;
+        return false;
+    }
 
     /// <summary>
     /// Drop cached decoded TableDefs and close cached external linked target handles after a catalog change or session close.
@@ -238,6 +257,8 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
     public void Forget()
     {
         _tables.Clear();
+        _linkedErrors.Clear();
+        _lastLinkedError = null;
         _linkedTableTargets.Clear();
         _linkedTableSessions.Clear();
         foreach (LinkedTargetSession target in _linkedTargets.Values)
@@ -261,6 +282,10 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
     {
         if (_tables.TryGetValue(name, out TableDefinition? known))
         {
+            if (known is null && _linkedErrors.TryGetValue(name, out var cachedErr))
+            {
+                _lastLinkedError = cachedErr;
+            }
             return known;
         }
         CatalogEntry? entry = LocalTable(name);
@@ -274,7 +299,7 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
             && !string.IsNullOrWhiteSpace(linkedEntry.Database)
             && !string.IsNullOrWhiteSpace(linkedEntry.ForeignName))
         {
-            if (host.AcquireLinkedSession(linkedEntry.Database, out LinkedTargetError hostErr, out _, out _) is { } pooledSession)
+            if (host.AcquireLinkedSession(linkedEntry.Database, out LinkedTargetError hostErr, out string? hostDetail, out string hostFullPath) is { } pooledSession)
             {
                 CatalogEntry? targetEntry = pooledSession.Catalog.LocalTables(pooledSession.Format)
                     .FirstOrDefault(e => string.Equals(e.Name, linkedEntry.ForeignName, StringComparison.OrdinalIgnoreCase));
@@ -289,15 +314,24 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
             }
             if (hostErr != LinkedTargetError.None)
             {
+                var errInfo = (hostErr, hostFullPath, hostDetail);
+                _linkedErrors[name] = errInfo;
+                _lastLinkedError = errInfo;
                 _tables[name] = null;
                 return null;
             }
             string fullPath = Path.GetFullPath(linkedEntry.Database);
             if (!_linkedTargets.TryGetValue(fullPath, out LinkedTargetSession? target))
             {
-                target = LinkedTargetSession.Open(fullPath, out _, out _);
+                target = LinkedTargetSession.Open(fullPath, out LinkedTargetError openErr, out string? openDetail);
                 if (target is null)
                 {
+                    if (openErr != LinkedTargetError.None)
+                    {
+                        var errInfo = (openErr, fullPath, openDetail);
+                        _linkedErrors[name] = errInfo;
+                        _lastLinkedError = errInfo;
+                    }
                     _tables[name] = null;
                     return null;
                 }
