@@ -1,0 +1,1490 @@
+using System.Buffers.Binary;
+using CalcDb.Format;
+using CalcDb.Isam.Edit;
+using CalcDb.Storage;
+
+namespace CalcDb.Isam.Transactions;
+
+/// <summary>Execution mode for <see cref="SharedWriteCoordinator.PreparePublicationProgram"/> (II-09 §24).</summary>
+public enum SharedWriteMode : byte
+{
+    Local,
+    External,
+}
+
+/// <summary>Result status of <see cref="SharedWriteCoordinator.PreparePublicationProgram"/> (II-09 §24).</summary>
+public enum PrepareProgramStatus : byte
+{
+    Prepared,
+    ReplanPhysicalPreparation,
+    Failure,
+    Unqualified,
+}
+
+/// <summary>
+/// Accepted semantic receipts (generated AutoNumbers, accepted UDF/callback outputs) retained across physical
+/// preparation and <see cref="PrepareProgramStatus.ReplanPhysicalPreparation"/> without ever replaying them
+/// (II-09 §§23–24, T-LOCK-44, T-LOCK-45).
+/// </summary>
+public sealed class AcceptedSemanticReceipts
+{
+    private readonly List<(uint TableDefPage, uint Value)> _autoNumbers = [];
+    private readonly List<string> _callbackReceipts = [];
+
+    public int SemanticEvaluationCount { get; private set; }
+
+    public IReadOnlyList<(uint TableDefPage, uint Value)> AutoNumberTickets => _autoNumbers;
+
+    public IReadOnlyList<string> CallbackReceipts => _callbackReceipts;
+
+    public void RecordAutoNumber(uint tableDefPage, uint value)
+    {
+        _autoNumbers.Add((tableDefPage, value));
+        SemanticEvaluationCount++;
+    }
+
+    public void RecordCallback(string receiptId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(receiptId);
+        _callbackReceipts.Add(receiptId);
+        SemanticEvaluationCount++;
+    }
+}
+
+/// <summary>
+/// Original stored row state captured at <c>Edit</c> for optimistic conflict checking under <c>R-LOCK-4 WRITE-ORIGINAL</c>:
+/// first conflicting <c>Update</c> fails <c>3197</c> keeping <c>EditMode = 1</c>; second explicit <c>Update</c> overwrites;
+/// changed-then-restored equals original bytes and raises no conflict.
+/// </summary>
+public sealed class OptimisticOriginalState
+{
+    public required RowId RowRoot { get; init; }
+
+    public required int RowOffset { get; init; }
+
+    public required byte[] OriginalRowBytes { get; init; }
+
+    public bool IsOptimistic { get; init; } = true;
+
+    public bool ConflictAlreadyReported { get; set; }
+
+    public int EditMode { get; set; } = 1;
+}
+
+/// <summary>Accepted index key/entry delta to reapply and revalidate onto a refreshed index tree (II-09 §23, T-LOCK-44).</summary>
+public sealed class IndexClosureDelta
+{
+    public required PhysicalIndex PhysicalIndex { get; init; }
+
+    public required uint TableDefPage { get; init; }
+
+    public required uint TargetLeafPage { get; init; }
+
+    public bool TraverseFromRoot { get; init; }
+
+    public required bool IsUnique { get; init; }
+
+    public byte[]? OldEntry { get; init; }
+
+    public required byte[] NewEntry { get; init; }
+
+    public required byte[] NewKeyBytes { get; init; }
+}
+
+/// <summary>Late resource discovered during fresh-base structural/allocation closure expansion (II-09 §24, T-LOCK-45).</summary>
+public sealed record LateDiscoveredResource(
+    LockResource LocalResource,
+    ExternalResourceTarget? NativeTarget,
+    string Reason);
+
+/// <summary>Accepted effect-free mutation delta prepared for rebase onto the latest committed base (II-09 §§23–24).</summary>
+public sealed class AcceptedMutationDelta
+{
+    public required RowId RowRoot { get; init; }
+
+    public required uint DataPage { get; init; }
+
+    public byte[]? BasePageBytes { get; init; }
+
+    public IReadOnlyList<IPageDelta> PageDeltas { get; init; } = [];
+
+    public IReadOnlyList<AllocationReservation> AllocationReservations { get; init; } = [];
+
+    public ulong GlobalMapPage { get; init; }
+
+    public ulong OwnerMapPage { get; init; }
+
+    public OptimisticOriginalState? OptimisticOriginal { get; init; }
+
+    public IReadOnlyList<IndexClosureDelta> IndexDeltas { get; init; } = [];
+}
+
+/// <summary>Inputs to <see cref="SharedWriteCoordinator.PreparePublicationProgram"/> (II-09 §24).</summary>
+public sealed class SharedWritePreparationRequest
+{
+    public ResolutionAttempt? Attempt { get; init; }
+
+    public required ulong AttemptSerial { get; init; }
+
+    public required LockerId LockerId { get; init; }
+
+    public required ulong OwnerIncarnation { get; init; }
+
+    public required PageCache Cache { get; init; }
+
+    public required PrivateOverlay Overlay { get; init; }
+
+    public required FormatDescriptor Format { get; init; }
+
+    public required SharedWriteMode Mode { get; init; }
+
+    public required LocalLockManager LocalLocks { get; init; }
+
+    public required ExternalPublicationGate PublicationGate { get; init; }
+
+    public required LockBudgetPolicy LockBudget { get; init; }
+
+    public LockWaitPolicy WaitPolicy { get; init; } = LockWaitPolicy.NoWait;
+
+    public ILockScheduler? Scheduler { get; init; }
+
+    public required AcceptedSemanticReceipts Receipts { get; init; }
+
+    public required IReadOnlyList<AcceptedMutationDelta> AcceptedDeltas { get; init; }
+
+    public IReadOnlyList<LockResource> PreflightLocalClaims { get; init; } = [];
+
+    public IReadOnlyList<ExternalResourceTarget> PreflightNativeTargets { get; init; } = [];
+
+    public NativeSharingProfile? Profile { get; init; }
+
+    public INativeRangeAdapter? NativeAdapter { get; init; }
+
+    public SharedLockRequestCoordinator? RequestCoordinator { get; init; }
+
+    public IReadOnlyCollection<LockResource>? ExistingHeldTransactionLocks { get; init; }
+
+    public IReadOnlyDictionary<ulong, PageRole>? PageRoles { get; init; }
+
+    public ProgramPolicy? ProgramPolicy { get; init; }
+
+    /// <summary>
+    /// Optional gate lease already held before this preparation call (e.g. multi-file coordinator entering participant 2)
+    /// so preflight discovery failures demonstrate releasing still-private gates on <see cref="PrepareProgramStatus.ReplanPhysicalPreparation"/>.
+    /// </summary>
+    public ExternalPublicationGateLease? ExistingPrivateGate { get; init; }
+
+    /// <summary>Optional hook simulating late structural closure discovery after entering the publication gate (T-LOCK-45).</summary>
+    public Func<IReadOnlyDictionary<ulong, byte[]>, IReadOnlyList<LateDiscoveredResource>>? LateClosureDiscovery { get; init; }
+
+    /// <summary>Optional native read certificate for external refresh verification (II-09 §§20, 24).</summary>
+    public NativeReadCertificate? ExternalReadCertificate { get; init; }
+}
+
+/// <summary>Sealed participant publication program ready for one-shot execution or crash-cut export (II-09 §24, T-LOCK-48).</summary>
+public sealed class PreparedParticipantProgram : IDisposable
+{
+    public required PreparedUnit Unit { get; init; }
+
+    public required NativeProgram Program { get; init; }
+
+    public required ExternalPublicationGateLease GateLease { get; init; }
+
+    public HeldGrantSet? NativeGrants { get; init; }
+
+    public NativeReadCertificate? BaseCertificate { get; init; }
+
+    public required IReadOnlyDictionary<ulong, byte[]> RebasedPageImages { get; init; }
+
+    public required AcceptedSemanticReceipts Receipts { get; init; }
+
+    public ulong FileExtent { get; init; }
+
+    public void Dispose() => GateLease.Dispose();
+}
+
+/// <summary>Outcome of <see cref="SharedWriteCoordinator.PreparePublicationProgram"/>.</summary>
+public sealed record PrepareProgramResult(
+    PrepareProgramStatus Status,
+    PreparedParticipantProgram? Prepared = null,
+    MutationError? Error = null,
+    MutationOpen OpenReason = MutationOpen.None,
+    string? FailureDetail = null,
+    bool GateReleasedForReplan = false,
+    bool TransactionGrantsRetained = true,
+    bool SemanticReceiptsPreserved = true,
+    IReadOnlyList<NativeGrant>? RetainedReleaseObligations = null);
+
+/// <summary>Request to roll back a local or effectful transaction scope (II-09 §25, T-LOCK-46).</summary>
+public sealed class LocalScopeRollbackRequest
+{
+    public required LockerId LockerId { get; init; }
+
+    public required PageCache Cache { get; init; }
+
+    public required PrivateOverlay Overlay { get; init; }
+
+    public required LocalLockManager LocalLocks { get; init; }
+
+    public bool HasNativeEffects { get; init; }
+
+    public bool ReleasePendingEditLocks { get; init; } = true;
+
+    public bool ReleaseTransactionLocks { get; init; }
+
+    public IReadOnlyList<LockResource> ScopeEndedLocalClaims { get; init; } = [];
+
+    public List<AllocationReservation>? PrivateAllocationReservations { get; init; }
+
+    public Func<ResolutionReceipt>? CompensateEffectfulScope { get; init; }
+
+    public Action? RebuildSurvivingOuterDeltas { get; init; }
+}
+
+/// <summary>Outcome of <see cref="SharedWriteCoordinator.RollbackLocalScope"/> (II-09 §25, T-LOCK-46).</summary>
+public sealed record LocalScopeRollbackResult(
+    bool Succeeded,
+    bool WroteNativeRestorePages,
+    bool DelegatedToEffectfulCompensation,
+    ResolutionReceipt? CompensationReceipt,
+    IReadOnlyList<ulong> RetainedTransactionPages,
+    string Detail);
+
+/// <summary>
+/// Implements II-09 §§23–25 ISAM shared-write preparation, rebase, structural closure, scoped rollback, and
+/// crash-cut export (<c>T-LOCK-42..48</c>). Portable: zero Windows P/Invokes or platform references.
+/// </summary>
+public static class SharedWriteCoordinator
+{
+    /// <summary>
+    /// Prepare a sealed physical publication program over the latest committed base without ever holding a publication
+    /// gate across a transaction wait or replaying accepted semantic callbacks/AutoNumbers (II-09 §24).
+    /// </summary>
+    public static PrepareProgramResult PreparePublicationProgram(SharedWritePreparationRequest request)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ILockScheduler scheduler = request.Scheduler ?? ThreadLockScheduler.System;
+
+        if (request.Mode == SharedWriteMode.External)
+        {
+            if (request.Profile is null || request.NativeAdapter is null)
+            {
+                return new PrepareProgramResult(
+                    PrepareProgramStatus.Unqualified,
+                    FailureDetail: "NotModelled.UnqualifiedSharingProfile: External shared write requires a qualified NativeSharingProfile and INativeRangeAdapter.");
+            }
+            if (!request.Profile.EditAndUpdateRecipes.IsQualified
+                || !request.Profile.StructuralAndAllocationRecipes.IsQualified
+                || !request.Profile.PublicationAndRollbackRecipes.IsQualified)
+            {
+                return new PrepareProgramResult(
+                    PrepareProgramStatus.Unqualified,
+                    FailureDetail: "NotModelled.UnqualifiedSharingProfile: External write/structural/publication recipes lack supporting captures.");
+            }
+        }
+
+        // Step 1: Preflight local claims & lock budget (never silently committing or dropping grants on 3035).
+        IReadOnlyCollection<LockResource> heldTxLocks = request.ExistingHeldTransactionLocks ?? [];
+        List<LockResource> missingLocalClaims = ComputeMissingLocalClaims(request.LocalLocks, request.LockerId, request.PreflightLocalClaims);
+
+        if (missingLocalClaims.Count > 0)
+        {
+            if (request.ExistingPrivateGate is { IsReleased: false } existingGate)
+            {
+                existingGate.ReleaseForReplan();
+                return new PrepareProgramResult(
+                    PrepareProgramStatus.ReplanPhysicalPreparation,
+                    FailureDetail: "Preflight local claims missing while participant already held a private publication gate; released gate for replanning without dropping transaction grants or receipts.",
+                    GateReleasedForReplan: true,
+                    TransactionGrantsRetained: true,
+                    SemanticReceiptsPreserved: true);
+            }
+
+            LockBudgetOutcome budgetCheck = request.LockBudget.TryReserve(request.LockerId, missingLocalClaims.Count, heldTxLocks);
+            if (budgetCheck.Exceeded)
+            {
+                return new PrepareProgramResult(
+                    PrepareProgramStatus.Failure,
+                    Error: new MutationError(LockBudgetPolicy.MaxLocksPerFileDaoError, MutationErrorSource.Database),
+                    FailureDetail: budgetCheck.Detail,
+                    TransactionGrantsRetained: true,
+                    SemanticReceiptsPreserved: true);
+            }
+
+            LockAcquisition localAcq = request.LocalLocks.Acquire(
+                request.LockerId,
+                [.. missingLocalClaims],
+                LockLifetime.Transaction,
+                request.WaitPolicy,
+                scheduler);
+
+            if (!localAcq.Granted)
+            {
+                int err = request.Mode == SharedWriteMode.External ? 3260 : MutationError.LockedBySession;
+                return new PrepareProgramResult(
+                    PrepareProgramStatus.Failure,
+                    Error: new MutationError(err, MutationErrorSource.Database),
+                    FailureDetail: localAcq.Conflict is { } c
+                        ? $"Local conflict on page {c.Resource.Page} held by locker {c.Holder.Value} ({c.HolderLifetime})."
+                        : "Local lock acquisition failed.",
+                    TransactionGrantsRetained: true,
+                    SemanticReceiptsPreserved: true);
+            }
+        }
+
+        // Step 2: Acquire missing native roles in External mode outside local latches.
+        HeldGrantSet? nativeGrants = null;
+        if (request.Mode == SharedWriteMode.External && request.PreflightNativeTargets.Count > 0)
+        {
+            if (request.ExistingPrivateGate is { IsReleased: false } existingGate)
+            {
+                existingGate.ReleaseForReplan();
+                return new PrepareProgramResult(
+                    PrepareProgramStatus.ReplanPhysicalPreparation,
+                    FailureDetail: "Preflight external native roles missing while holding a private gate; released gate for replanning.",
+                    GateReleasedForReplan: true,
+                    TransactionGrantsRetained: true,
+                    SemanticReceiptsPreserved: true);
+            }
+
+            (bool rolesOk, HeldGrantSet? acquiredSet, PrepareProgramStatus roleFailStatus, int? roleError, string? roleDetail) =
+                AcquireExternalRoles(request, scheduler);
+            if (!rolesOk)
+            {
+                return new PrepareProgramResult(
+                    roleFailStatus,
+                    Error: roleError is int code ? new MutationError(code, MutationErrorSource.Database) : null,
+                    FailureDetail: roleDetail,
+                    TransactionGrantsRetained: true,
+                    SemanticReceiptsPreserved: true,
+                    RetainedReleaseObligations: acquiredSet?.RemainingReleaseObligations);
+            }
+            nativeGrants = acquiredSet;
+        }
+
+        // Step 3: Enter per-file publication gate for this ResolutionAttempt (never across another locker's transaction).
+        if (!request.PublicationGate.TryEnterBounded(
+                request.AttemptSerial,
+                request.LockerId,
+                request.WaitPolicy,
+                scheduler,
+                new LockResource(0, LockPurpose.TableDef),
+                out ExternalPublicationGateLease? gateLease,
+                out string? gateFailure)
+            || gateLease is null)
+        {
+            IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
+            return new PrepareProgramResult(
+                PrepareProgramStatus.Failure,
+                OpenReason: MutationOpen.Publication,
+                FailureDetail: gateFailure,
+                TransactionGrantsRetained: true,
+                SemanticReceiptsPreserved: true,
+                RetainedReleaseObligations: retained);
+        }
+
+        try
+        {
+            // Step 4: Refresh latest committed closure; verify external certificate freshness if supplied.
+            if (request.Mode == SharedWriteMode.External && request.ExternalReadCertificate is { IsLive: false } staleCert)
+            {
+                request.PublicationGate.Release(gateLease);
+                IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
+                return new PrepareProgramResult(
+                    PrepareProgramStatus.Failure,
+                    OpenReason: MutationOpen.Publication,
+                    FailureDetail: $"External NativeReadCertificate is no longer live: {staleCert.RevocationReason}",
+                    TransactionGrantsRetained: true,
+                    SemanticReceiptsPreserved: true,
+                    RetainedReleaseObligations: retained);
+            }
+
+            Dictionary<ulong, byte[]> workingPages = LoadFreshCommittedPages(request);
+
+            // Step 5: Compare optimistic originals (R-LOCK-4 WRITE-ORIGINAL).
+            foreach (AcceptedMutationDelta delta in request.AcceptedDeltas)
+            {
+                if (delta.OptimisticOriginal is { IsOptimistic: true } orig)
+                {
+                    if (!workingPages.TryGetValue(delta.DataPage, out byte[]? pageBytes))
+                    {
+                        request.PublicationGate.Release(gateLease);
+                        IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
+                        return new PrepareProgramResult(
+                            PrepareProgramStatus.Failure,
+                            OpenReason: MutationOpen.Publication,
+                            FailureDetail: $"Fresh data page {delta.DataPage} is missing during original comparison.",
+                            RetainedReleaseObligations: retained);
+                    }
+
+                    ReadOnlySpan<byte> storedSlice = pageBytes.AsSpan(orig.RowOffset, orig.OriginalRowBytes.Length);
+                    if (!storedSlice.SequenceEqual(orig.OriginalRowBytes) && !orig.ConflictAlreadyReported)
+                    {
+                        orig.ConflictAlreadyReported = true;
+                        orig.EditMode = 1; // R-LOCK-4 WRITE-ORIGINAL: first Update fails 3197 keeping EditMode=1
+                        request.PublicationGate.Release(gateLease);
+                        IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
+                        return new PrepareProgramResult(
+                            PrepareProgramStatus.Failure,
+                            Error: new MutationError(MutationError.WriteConflict, MutationErrorSource.Recordset),
+                            FailureDetail: $"Optimistic original-row mismatch on row ({delta.RowRoot.Page},{delta.RowRoot.Row}); first Update fails 3197 keeping EditMode=1.",
+                            TransactionGrantsRetained: true,
+                            SemanticReceiptsPreserved: true,
+                            RetainedReleaseObligations: retained);
+                    }
+                    // Either equal (including changed-then-restored) or second explicit Update after 3197: proceed.
+                }
+            }
+
+            // Step 6: Rebase accepted effect-free page deltas & allocator bitmaps onto fresh committed images (T-LOCK-42/43).
+            foreach (AcceptedMutationDelta delta in request.AcceptedDeltas)
+            {
+                if (!ApplyPageDeltasOntoFresh(request, delta, workingPages, out string? rebaseFailure))
+                {
+                    request.PublicationGate.Release(gateLease);
+                    IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
+                    return new PrepareProgramResult(
+                        PrepareProgramStatus.Failure,
+                        Error: new MutationError(MutationError.WriteConflict, MutationErrorSource.Database),
+                        FailureDetail: rebaseFailure,
+                        TransactionGrantsRetained: true,
+                        SemanticReceiptsPreserved: true,
+                        RetainedReleaseObligations: retained);
+                }
+
+                if (delta.AllocationReservations.Count > 0)
+                {
+                    byte[] freshGlobal = workingPages[delta.GlobalMapPage];
+                    byte[] freshOwner = workingPages[delta.OwnerMapPage];
+                    AllocatorRebaseResult allocRebase = SharedAllocatorRebase.RebaseAllocations(freshGlobal, freshOwner, delta.AllocationReservations);
+                    if (!allocRebase.Succeeded)
+                    {
+                        request.PublicationGate.Release(gateLease);
+                        IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
+                        return new PrepareProgramResult(
+                            PrepareProgramStatus.Failure,
+                            Error: new MutationError(MutationError.WriteConflict, MutationErrorSource.Database),
+                            FailureDetail: allocRebase.Conflict?.Detail ?? "Allocation rebase conflict.",
+                            TransactionGrantsRetained: true,
+                            SemanticReceiptsPreserved: true,
+                            RetainedReleaseObligations: retained);
+                    }
+                    workingPages[delta.GlobalMapPage] = allocRebase.RebasedGlobalPage!;
+                    workingPages[delta.OwnerMapPage] = allocRebase.RebasedOwnerPage!;
+                }
+            }
+
+            // Step 7: Late structural/resource discovery check before effects (T-LOCK-45).
+            if (request.LateClosureDiscovery is { } discover)
+            {
+                IReadOnlyList<LateDiscoveredResource> discovered = discover(workingPages);
+                if (discovered.Count > 0)
+                {
+                    // Check whether any discovered resource lacks a local claim or conflicts with retained lock order.
+                    bool needsReplan = false;
+                    string? replanReason = null;
+                    int highestPreflightRank = HighestProfileRank(request.Profile, request.PreflightNativeTargets);
+                    foreach (LateDiscoveredResource item in discovered)
+                    {
+                        if (!HasLocalClaim(request.LocalLocks, request.LockerId, item.LocalResource))
+                        {
+                            needsReplan = true;
+                            replanReason = item.Reason;
+                            break;
+                        }
+                        if (item.NativeTarget is { } nt
+                            && request.Profile is { } profile
+                            && profile.TryResolveRecipe(nt.RequiredRole, out NativeResourceRecipe? recipe)
+                            && recipe is not null
+                            && recipe.OrderRank < highestPreflightRank)
+                        {
+                            needsReplan = true;
+                            replanReason = $"Late native role {nt.RequiredRole} (rank {recipe.OrderRank}) precedes retained lock order rank {highestPreflightRank}: {item.Reason}";
+                            break;
+                        }
+                    }
+
+                    if (needsReplan)
+                    {
+                        // Zero native effects submitted: release all still-private gates, retain transaction grants & receipts!
+                        request.ExistingPrivateGate?.ReleaseForReplan();
+                        request.PublicationGate.ReleaseForReplan(gateLease);
+                        IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
+                        return new PrepareProgramResult(
+                            PrepareProgramStatus.ReplanPhysicalPreparation,
+                            FailureDetail: replanReason,
+                            GateReleasedForReplan: true,
+                            TransactionGrantsRetained: true,
+                            SemanticReceiptsPreserved: true,
+                            RetainedReleaseObligations: retained);
+                    }
+                }
+            }
+
+            // Step 8: Expand structural index closure onto fresh committed leaves and revalidate uniqueness (T-LOCK-44).
+            foreach (AcceptedMutationDelta delta in request.AcceptedDeltas)
+            {
+                foreach (IndexClosureDelta idxDelta in delta.IndexDeltas)
+                {
+                    uint resolvedLeafPage = idxDelta.TargetLeafPage;
+                    if (idxDelta.TraverseFromRoot || resolvedLeafPage == 0)
+                    {
+                        var nav = new IndexNavigator(request.Cache, request.Format, idxDelta.PhysicalIndex, idxDelta.TableDefPage);
+                        IndexPosition? found = nav.LowerBound(KeyBound.Low(idxDelta.NewKeyBytes));
+                        if (nav.LastFailure is { } navFail)
+                        {
+                            request.PublicationGate.Release(gateLease);
+                            IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
+                            return new PrepareProgramResult(
+                                PrepareProgramStatus.Failure,
+                                OpenReason: MutationOpen.Conflict,
+                                FailureDetail: $"Index tree traversal failed on physical index {idxDelta.PhysicalIndex.Number}: {navFail.Predicate}",
+                                RetainedReleaseObligations: retained);
+                        }
+                        if (found is not { } pos)
+                        {
+                            IndexPosition? last = nav.Last();
+                            if (last is null)
+                            {
+                                request.PublicationGate.Release(gateLease);
+                                IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
+                                return new PrepareProgramResult(
+                                    PrepareProgramStatus.Failure,
+                                    OpenReason: MutationOpen.Conflict,
+                                    FailureDetail: $"Fresh leaf page could not be resolved for physical index {idxDelta.PhysicalIndex.Number}.",
+                                    RetainedReleaseObligations: retained);
+                            }
+                            resolvedLeafPage = last.Value.Leaf;
+                        }
+                        else
+                        {
+                            resolvedLeafPage = pos.Leaf;
+                        }
+                    }
+
+                    if (!workingPages.TryGetValue(resolvedLeafPage, out byte[]? leafBytes))
+                    {
+                        PinResult leafPin = request.Cache.Pin(resolvedLeafPage);
+                        if (!leafPin.Succeeded || leafPin.Pin is null)
+                        {
+                            request.PublicationGate.Release(gateLease);
+                            IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
+                            return new PrepareProgramResult(
+                                PrepareProgramStatus.Failure,
+                                OpenReason: MutationOpen.Conflict,
+                                FailureDetail: $"Fresh index leaf page {resolvedLeafPage} is not available.",
+                                RetainedReleaseObligations: retained);
+                        }
+                        using (leafPin.Pin)
+                        {
+                            leafBytes = leafPin.Pin.Bytes.ToArray();
+                            workingPages[resolvedLeafPage] = leafBytes;
+                        }
+                    }
+
+                    if (idxDelta.IsUnique)
+                    {
+                        LockConflict? leafConflict = request.LocalLocks.Probe(
+                            request.LockerId,
+                            [new LockResource(resolvedLeafPage, LockPurpose.IndexLeaf)]);
+                        if (leafConflict is not null)
+                        {
+                            int lockErr = request.Mode == SharedWriteMode.External ? 3260 : MutationError.LockedBySession;
+                            request.PublicationGate.Release(gateLease);
+                            IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
+                            return new PrepareProgramResult(
+                                PrepareProgramStatus.Failure,
+                                Error: new MutationError(lockErr, MutationErrorSource.Database),
+                                FailureDetail: $"Index leaf {resolvedLeafPage} is locked by locker {leafConflict.Value.Holder.Value} during uniqueness revalidation.",
+                                TransactionGrantsRetained: true,
+                                SemanticReceiptsPreserved: true,
+                                RetainedReleaseObligations: retained);
+                        }
+                    }
+
+                    if (!ApplyIndexDeltaOntoFreshLeaf(leafBytes, resolvedLeafPage, idxDelta, request.Format, out int? idxError, out string? idxFailure))
+                    {
+                        request.PublicationGate.Release(gateLease);
+                        IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
+                        return new PrepareProgramResult(
+                            PrepareProgramStatus.Failure,
+                            Error: idxError is int code ? new MutationError(code, MutationErrorSource.Database) : null,
+                            OpenReason: idxError is null ? MutationOpen.Conflict : MutationOpen.None,
+                            FailureDetail: idxFailure,
+                            TransactionGrantsRetained: true,
+                            SemanticReceiptsPreserved: true,
+                            RetainedReleaseObligations: retained);
+                    }
+                }
+            }
+
+            // Step 9: Seal PreparedUnit + NativeProgram, then clear EditMode on admitted optimistic writes.
+            List<PreparedRevision> revisions = [];
+            int revId = 0;
+            ulong maxPagePlusOne = request.Cache.KnownExtentPages;
+            foreach (KeyValuePair<ulong, byte[]> kvp in workingPages.OrderBy(k => k.Key))
+            {
+                PageRole role = request.PageRoles is not null && request.PageRoles.TryGetValue(kvp.Key, out PageRole r)
+                    ? r
+                    : PageRole.Unclassified;
+                revisions.Add(new PreparedRevision(revId++, kvp.Key, kvp.Value) { Role = role });
+                if (kvp.Key + 1UL > maxPagePlusOne)
+                {
+                    maxPagePlusOne = kvp.Key + 1UL;
+                }
+            }
+
+            ulong fileExtentBytes = checked(maxPagePlusOne * (ulong)request.Format.PageSize);
+            var unit = new PreparedUnit(request.Format.PageSize, revisions);
+            ProgramPolicy policy = request.ProgramPolicy ?? PublicationPolicy.Ordinary;
+            ProgramCompilation compilation = NativeProgram.Compile(unit, policy, request.Cache.FileIncarnation, fileExtentBytes);
+            if (!compilation.Succeeded || compilation.Program is null)
+            {
+                request.PublicationGate.Release(gateLease);
+                IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
+                return new PrepareProgramResult(
+                    PrepareProgramStatus.Failure,
+                    OpenReason: MutationOpen.Publication,
+                    FailureDetail: compilation.Failure ?? "NativeProgram compilation failed.",
+                    RetainedReleaseObligations: retained);
+            }
+
+            foreach (AcceptedMutationDelta delta in request.AcceptedDeltas)
+            {
+                if (delta.OptimisticOriginal is { } orig)
+                {
+                    orig.EditMode = 0;
+                }
+            }
+
+            var prepared = new PreparedParticipantProgram
+            {
+                Unit = unit,
+                Program = compilation.Program,
+                GateLease = gateLease,
+                NativeGrants = nativeGrants,
+                BaseCertificate = request.ExternalReadCertificate,
+                RebasedPageImages = workingPages,
+                Receipts = request.Receipts,
+                FileExtent = fileExtentBytes,
+            };
+            return new PrepareProgramResult(PrepareProgramStatus.Prepared, prepared);
+        }
+        catch
+        {
+            request.PublicationGate.Release(gateLease);
+            ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Export crash-cut images for independent native opener verification across the selected writer policies
+    /// (II-09 §23, T-LOCK-48).
+    /// </summary>
+    public static CrashCutEnumeration ExportCrashCuts(
+        ReadOnlyMemory<byte> baseImage,
+        PreparedParticipantProgram prepared,
+        IReadOnlyList<ProgramPolicy> policies,
+        ulong fileIncarnation,
+        CrashCutModel? model = null,
+        CrashCutContext? context = null)
+    {
+        ArgumentNullException.ThrowIfNull(prepared);
+        ArgumentNullException.ThrowIfNull(policies);
+        return CrashCutExporter.EnumerateBranches(baseImage, prepared.Unit, policies, fileIncarnation, model, context);
+    }
+
+    /// <summary>
+    /// Roll back a local or effectful scope (II-09 §25, T-LOCK-46). Purely private rollback never writes whole
+    /// before-pages to disk and preserves sibling committed rows and allocator bits; effectful rollback delegates to
+    /// <see cref="ResolutionAttempt"/> scoped compensation.
+    /// </summary>
+    public static LocalScopeRollbackResult RollbackLocalScope(LocalScopeRollbackRequest request)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+
+        if (request.HasNativeEffects)
+        {
+            if (request.CompensateEffectfulScope is null)
+            {
+                return new LocalScopeRollbackResult(
+                    Succeeded: false,
+                    WroteNativeRestorePages: false,
+                    DelegatedToEffectfulCompensation: true,
+                    CompensationReceipt: null,
+                    RetainedTransactionPages: request.LocalLocks.HeldBy(request.LockerId),
+                    Detail: "Effectful rollback requires a scoped ResolutionAttempt compensation handler; unconditional whole-page restore is forbidden.");
+            }
+
+            ResolutionReceipt receipt = request.CompensateEffectfulScope();
+            bool ok = receipt.LogicalScopeOutcome is ResolutionLogicalOutcome.RolledBack;
+            return new LocalScopeRollbackResult(
+                Succeeded: ok,
+                WroteNativeRestorePages: false,
+                DelegatedToEffectfulCompensation: true,
+                CompensationReceipt: receipt,
+                RetainedTransactionPages: request.LocalLocks.HeldBy(request.LockerId),
+                Detail: ok
+                    ? "Effectful rollback delegated to ResolutionAttempt scoped compensation preserving unrelated committed bytes."
+                    : $"Effectful compensation retained outcome {receipt.LogicalScopeOutcome}: {receipt.PrimaryError}");
+        }
+
+        // Purely private rollback: discard only this scope's overlay deltas and private allocations; zero native writes.
+        if (request.Overlay.Depth > 0)
+        {
+            request.Overlay.RollbackScope();
+        }
+        else
+        {
+            request.Overlay.Rollback();
+        }
+
+        request.PrivateAllocationReservations?.Clear();
+        request.RebuildSurvivingOuterDeltas?.Invoke();
+
+        if (request.ReleasePendingEditLocks)
+        {
+            request.LocalLocks.ReleaseAll(request.LockerId, LockLifetime.PendingEdit);
+        }
+        if (request.ReleaseTransactionLocks)
+        {
+            request.LocalLocks.ReleaseAll(request.LockerId, LockLifetime.Transaction);
+        }
+        else if (request.ScopeEndedLocalClaims.Count > 0)
+        {
+            request.LocalLocks.Release(request.LockerId, [.. request.ScopeEndedLocalClaims], LockLifetime.Transaction);
+        }
+
+        return new LocalScopeRollbackResult(
+            Succeeded: true,
+            WroteNativeRestorePages: false,
+            DelegatedToEffectfulCompensation: false,
+            CompensationReceipt: null,
+            RetainedTransactionPages: request.LocalLocks.HeldBy(request.LockerId),
+            Detail: "Purely private scope rolled back without native writes; sibling committed rows and bitmap bits preserved.");
+    }
+
+    private static List<LockResource> ComputeMissingLocalClaims(
+        LocalLockManager locks,
+        LockerId locker,
+        IReadOnlyList<LockResource> required)
+    {
+        var missing = new List<LockResource>();
+        foreach (LockResource res in required)
+        {
+            if (!HasLocalClaim(locks, locker, res))
+            {
+                missing.Add(res);
+            }
+        }
+        return missing;
+    }
+
+    private static bool HasLocalClaim(LocalLockManager locks, LockerId locker, LockResource resource) =>
+        locks.Holding(resource.Page) is { } held && held.Holder == locker;
+
+    private static (bool Ok, HeldGrantSet? Grants, PrepareProgramStatus FailStatus, int? ErrorCode, string? Detail) AcquireExternalRoles(
+        SharedWritePreparationRequest request,
+        ILockScheduler scheduler)
+    {
+        NativeSharingProfile profile = request.Profile!;
+        INativeRangeAdapter adapter = request.NativeAdapter!;
+        SharedLockRequestCoordinator coordinator = request.RequestCoordinator ?? new SharedLockRequestCoordinator();
+
+        var orderedRequests = new List<(int Rank, NativeRangeRequest Req, NativeResourceRecipe Recipe)>();
+        ulong seq = 0;
+        foreach (ExternalResourceTarget target in request.PreflightNativeTargets)
+        {
+            if (!profile.TryResolveRecipe(target.RequiredRole, out NativeResourceRecipe? recipe) || recipe is null || !recipe.IsQualified)
+            {
+                return (false, null, PrepareProgramStatus.Unqualified, null,
+                    $"NotModelled.UnqualifiedRole: no qualified recipe for {target.RequiredRole}.");
+            }
+            (ulong offset, ulong length) = recipe.OffsetAndLengthRule(target);
+            orderedRequests.Add((recipe.OrderRank, new NativeRangeRequest
+            {
+                RequestId = ++seq,
+                Generation = profile.ProfileGeneration,
+                LogicalOwnerId = request.LockerId,
+                ParentAttemptId = request.AttemptSerial,
+                FileSessionIncarnation = request.Cache.FileIncarnation,
+                ResourceNamespace = recipe.NativeHandleRole,
+                Offset = offset,
+                Length = length,
+                SharedOrExclusive = recipe.Mode,
+            }, recipe));
+        }
+
+        orderedRequests.Sort((a, b) => a.Rank.CompareTo(b.Rank));
+        NativeRangeRequest[] nativePlan = [.. orderedRequests.Select(x => x.Req)];
+        LockRequest lockReq = coordinator.ReserveRequest(
+            request.LockerId,
+            $"Attempt-{request.AttemptSerial}",
+            request.OwnerIncarnation,
+            request.Cache.FileIncarnation,
+            profile.EffectiveObservedSetting,
+            [],
+            [],
+            nativePlan,
+            profile.ProfileGeneration,
+            request.WaitPolicy);
+
+        LockRequestResult result = coordinator.AcquireResources(
+            lockReq,
+            request.LocalLocks,
+            LockLifetime.Transaction,
+            scheduler,
+            adapter,
+            budgetPolicy: request.LockBudget,
+            existingHeldLocalLocks: request.ExistingHeldTransactionLocks);
+
+        if (!result.Succeeded)
+        {
+            return (false, result.Grants, PrepareProgramStatus.Failure, result.DaoError ?? 3260, result.FailureDetail);
+        }
+        return (true, result.Grants, PrepareProgramStatus.Prepared, null, null);
+    }
+
+    private static Dictionary<ulong, byte[]> LoadFreshCommittedPages(SharedWritePreparationRequest request)
+    {
+        var pages = new Dictionary<ulong, byte[]>();
+        void LoadPage(ulong pageNumber)
+        {
+            if (pages.ContainsKey(pageNumber))
+            {
+                return;
+            }
+            PinResult pin = request.Cache.Pin(pageNumber);
+            if (!pin.Succeeded || pin.Pin is null)
+            {
+                throw new InvalidOperationException($"Fresh committed page {pageNumber} could not be pinned: {pin.Failure} {pin.Detail}");
+            }
+            using (pin.Pin)
+            {
+                pages[pageNumber] = pin.Pin.Bytes.ToArray();
+            }
+        }
+
+        foreach (ulong p in request.Overlay.ChangedPages)
+        {
+            LoadPage(p);
+        }
+        foreach (AcceptedMutationDelta delta in request.AcceptedDeltas)
+        {
+            LoadPage(delta.DataPage);
+            if (delta.AllocationReservations.Count > 0)
+            {
+                LoadPage(delta.GlobalMapPage);
+                LoadPage(delta.OwnerMapPage);
+            }
+            foreach (IndexClosureDelta idx in delta.IndexDeltas)
+            {
+                if (!idx.TraverseFromRoot && idx.TargetLeafPage != 0)
+                {
+                    LoadPage(idx.TargetLeafPage);
+                }
+            }
+        }
+        return pages;
+    }
+
+    private static bool ApplyPageDeltasOntoFresh(
+        SharedWritePreparationRequest request,
+        AcceptedMutationDelta delta,
+        Dictionary<ulong, byte[]> workingPages,
+        out string? failure)
+    {
+        if (delta.PageDeltas.Count == 0)
+        {
+            failure = null;
+            return true;
+        }
+
+        byte[] pageBytes = workingPages[delta.DataPage];
+        bool allowOverwrite = delta.OptimisticOriginal is { ConflictAlreadyReported: true };
+        if (!allowOverwrite && delta.BasePageBytes is { } baseBytes)
+        {
+            foreach (IPageDelta pageDelta in delta.PageDeltas)
+            {
+                DeltaFootprint fp = pageDelta.Footprint;
+                if (!fp.IsNone && fp.Length > 0)
+                {
+                    ReadOnlySpan<byte> expected = baseBytes.AsSpan(fp.Offset, fp.Length);
+                    ReadOnlySpan<byte> current = pageBytes.AsSpan(fp.Offset, fp.Length);
+                    for (int i = 0; i < fp.Length; i++)
+                    {
+                        if (((expected[i] ^ current[i]) & fp.Mask) != 0)
+                        {
+                            failure = $"Rebase conflict on page {delta.DataPage} at offset 0x{fp.Offset:X} (length {fp.Length}, mask 0x{fp.Mask:X2}): another locker committed overlapping bytes.";
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+
+        foreach (IPageDelta pageDelta in delta.PageDeltas)
+        {
+            pageDelta.Apply(pageBytes);
+        }
+        failure = null;
+        return true;
+    }
+
+    private static bool ApplyIndexDeltaOntoFreshLeaf(
+        byte[] leafBytes,
+        uint resolvedLeafPage,
+        IndexClosureDelta delta,
+        FormatDescriptor format,
+        out int? daoError,
+        out string? failure)
+    {
+        if (IndexPages.Decode(leafBytes, format, out string? decodeFailure) is not { } leaf)
+        {
+            daoError = null;
+            failure = decodeFailure ?? "Invalid index leaf page.";
+            return false;
+        }
+
+        List<byte[]> existing = [.. IndexPages.Entries(leaf)];
+        if (delta.IsUnique)
+        {
+            foreach (byte[] entry in existing)
+            {
+                if (delta.OldEntry is not null && entry.AsSpan().SequenceEqual(delta.OldEntry))
+                {
+                    continue;
+                }
+                if (entry.Length >= 4 && entry.AsSpan(0, entry.Length - 4).SequenceEqual(delta.NewKeyBytes))
+                {
+                    daoError = MutationError.Duplicate;
+                    failure = $"Duplicate key in unique index #{delta.PhysicalIndex.Number} (3022) discovered on refreshed leaf {resolvedLeafPage}.";
+                    return false;
+                }
+            }
+        }
+
+        bool ok = delta.OldEntry is { } oldEntry
+            ? IndexEntryReplacement.TryApply(leafBytes, oldEntry, delta.NewEntry, format, out failure)
+            : IndexEntryInsert.TryApply(leafBytes, delta.NewEntry, format, out failure);
+
+        daoError = null;
+        return ok;
+    }
+
+    private static int HighestProfileRank(NativeSharingProfile? profile, IReadOnlyList<ExternalResourceTarget> targets)
+    {
+        if (profile is null)
+        {
+            return int.MinValue;
+        }
+        int highest = int.MinValue;
+        foreach (ExternalResourceTarget target in targets)
+        {
+            if (profile.TryResolveRecipe(target.RequiredRole, out NativeResourceRecipe? recipe) && recipe is not null)
+            {
+                highest = Math.Max(highest, recipe.OrderRank);
+            }
+        }
+        return highest;
+    }
+
+    private static IReadOnlyList<NativeGrant>? ReleaseNativeGrantsIfOwned(HeldGrantSet? grants, INativeRangeAdapter? adapter, LockerId locker)
+    {
+        if (grants is null || adapter is null)
+        {
+            return null;
+        }
+        for (int i = grants.ExactNativeGrantHandles.Count - 1; i >= 0; i--)
+        {
+            NativeGrant grant = grants.ExactNativeGrantHandles[i];
+            NativeRangeReleaseResult rel = adapter is PortableNativeRangeAdapter portable
+                ? portable.Release(grant, locker)
+                : adapter.Release(grant);
+            if (rel.Succeeded)
+            {
+                grants.RemoveSettledObligation(grant);
+            }
+            else
+            {
+                grants.RecordRemainingReleaseObligation(grant);
+            }
+        }
+        return grants.RemainingReleaseObligations.Count > 0 ? [.. grants.RemainingReleaseObligations] : null;
+    }
+}
+
+/// <summary>Lock granularity observed on a connection/database open (<c>R-LOCK-4 WRITE-TIMING</c>).</summary>
+public enum ExternalLockGranularity : byte
+{
+    PageMode = 0,
+    RowMode = 1,
+}
+
+/// <summary>Result of a SQL or Recordset operation against <see cref="ExternalWriteLifecycle"/>.</summary>
+public readonly record struct ExternalOperationOutcome(
+    bool Succeeded,
+    int RecordsAffected,
+    int? DaoError = null,
+    string? ErrorMessage = null);
+
+/// <summary>
+/// Portable model of multi-participant pessimistic <c>Edit</c>, <c>CancelUpdate</c>, <c>Update</c>,
+/// <c>Recordset.Close</c>, <c>Database.Close</c>, and killed-holder OS lock recovery grounded in
+/// <c>R-LOCK-4 WRITE-TIMING</c> and <c>WRITE-FAIL</c> (<c>evidence/r-q71-rlock4/write-fail-cancel-vs-close-release</c>,
+/// <c>evidence/r-q71-rlock4/write-fail-kill-and-fast-reacquire</c>).
+/// </summary>
+public sealed class ExternalWriteLifecycle
+{
+    private readonly Lock _latch = new();
+    private readonly LocalLockManager _localLocks = new();
+    private readonly PortableNativeRangeAdapter _nativeAdapter = new();
+    private readonly NativeSharingProfile _profile;
+    private readonly Dictionary<LockerId, ParticipantSession> _sessions = [];
+    private readonly Dictionary<ExternalCursorLifetime, PendingEditBuffer> _pendingEdits = [];
+    private readonly Dictionary<ulong, byte[]> _diskPages = [];
+    private ulong _nativeRequestSeq;
+    private ulong _databaseIncarnationSeq;
+
+    public ExternalWriteLifecycle(IReadOnlyDictionary<ulong, byte[]> initialDiskPages, NativeSharingProfile profile)
+    {
+        ArgumentNullException.ThrowIfNull(initialDiskPages);
+        ArgumentNullException.ThrowIfNull(profile);
+        _profile = profile;
+        foreach ((ulong page, byte[] bytes) in initialDiskPages)
+        {
+            _diskPages[page] = bytes.ToArray();
+        }
+    }
+
+    private int _highWaterProcessSlots;
+
+    public bool LockFileExists
+    {
+        get
+        {
+            lock (_latch)
+            {
+                return _sessions.Count > 0;
+            }
+        }
+    }
+
+    public int LockFileSizeBytes
+    {
+        get
+        {
+            lock (_latch)
+            {
+                return _sessions.Count == 0 ? 0 : _highWaterProcessSlots * 64;
+            }
+        }
+    }
+
+    public IReadOnlyList<NativeGrant> ActiveNativeGrants => _nativeAdapter.ActiveGrants;
+
+    public ReadOnlySpan<byte> ReadCommittedDiskPage(ulong pageNumber)
+    {
+        lock (_latch)
+        {
+            return _diskPages[pageNumber];
+        }
+    }
+
+    public int ReadCommittedInt32(ulong pageNumber, int byteOffset)
+    {
+        lock (_latch)
+        {
+            return BinaryPrimitives.ReadInt32LittleEndian(_diskPages[pageNumber].AsSpan(byteOffset, 4));
+        }
+    }
+
+    public ExternalDatabaseLifetime OpenDatabase(LockerId locker, int processId)
+    {
+        lock (_latch)
+        {
+            if (_sessions.TryGetValue(locker, out ParticipantSession? existing))
+            {
+                return existing.Database;
+            }
+            var db = new ExternalDatabaseLifetime(++_databaseIncarnationSeq, _localLocks);
+            _sessions[locker] = new ParticipantSession(locker, processId, db);
+            int distinctProcs = _sessions.Values.Select(static s => s.ProcessId).Distinct().Count();
+            if (distinctProcs > _highWaterProcessSlots)
+            {
+                _highWaterProcessSlots = distinctProcs;
+            }
+            return db;
+        }
+    }
+
+    public ExternalCursorLifetime OpenRecordset(LockerId locker, ExternalCursorKind kind)
+    {
+        lock (_latch)
+        {
+            if (!_sessions.TryGetValue(locker, out ParticipantSession? session))
+            {
+                throw new InvalidOperationException($"Locker {locker.Value} has no open Database.");
+            }
+            ExternalCursorLifetime cursor = session.Database.OpenCursor(locker, kind);
+            session.Cursors.Add(cursor);
+            return cursor;
+        }
+    }
+
+    public ExternalOperationOutcome BeginPessimisticEdit(
+        ExternalCursorLifetime cursor,
+        ulong dataPage,
+        int valueOffset,
+        int newValue)
+    {
+        ArgumentNullException.ThrowIfNull(cursor);
+        lock (_latch)
+        {
+            if (!cursor.TryValidateUsable(out int? err, out string? msg))
+            {
+                return new ExternalOperationOutcome(false, 0, err, msg);
+            }
+            if (!_sessions.TryGetValue(cursor.LockerId, out ParticipantSession? session))
+            {
+                return new ExternalOperationOutcome(false, 0, ExternalCoherentErrors.ObjectInvalidOrNoLongerSet, "Object invalid or no longer set.");
+            }
+
+            if (!TryCreateNativeEditRequest(session, dataPage, out NativeRangeRequest? req, out string? profileRefusal))
+            {
+                return new ExternalOperationOutcome(false, 0, null, profileRefusal);
+            }
+
+            bool sameProcessHolder = IsSameProcessLocalConflict(session, dataPage);
+            NativeRangeAcquireResult native = _nativeAdapter.Acquire(req!, canonicalAliasGroup: $"page-{dataPage}");
+            if (!native.Granted || native.Grant is null)
+            {
+                int conflictErr = sameProcessHolder ? MutationError.LockedBySession : 3260;
+                return new ExternalOperationOutcome(false, 0, conflictErr, native.FailureDetail);
+            }
+
+            if (!cursor.TryEnterPendingEdit([new LockResource(dataPage, LockPurpose.DataPage)]))
+            {
+                _nativeAdapter.Release(native.Grant, cursor.LockerId);
+                int conflictErr = sameProcessHolder ? MutationError.LockedBySession : 3260;
+                return new ExternalOperationOutcome(false, 0, conflictErr, "Could not update; currently locked.");
+            }
+
+            _pendingEdits[cursor] = new PendingEditBuffer(session, cursor, dataPage, valueOffset, newValue, native.Grant);
+            // Zero uncommitted bytes leak to disk during Edit / field assignment (r-q71-rlock4).
+            return new ExternalOperationOutcome(true, 0);
+        }
+    }
+
+    public int GetEditMode(ExternalCursorLifetime cursor)
+    {
+        lock (_latch)
+        {
+            return _pendingEdits.ContainsKey(cursor) ? 1 : 0;
+        }
+    }
+
+    public ExternalOperationOutcome CancelUpdate(ExternalCursorLifetime cursor)
+    {
+        ArgumentNullException.ThrowIfNull(cursor);
+        lock (_latch)
+        {
+            if (!cursor.TryValidateUsable(out int? err, out string? msg))
+            {
+                return new ExternalOperationOutcome(false, 0, err, msg);
+            }
+            if (_pendingEdits.Remove(cursor, out PendingEditBuffer? pending))
+            {
+                ReleasePendingBufferLocked(pending);
+            }
+            return new ExternalOperationOutcome(true, 0);
+        }
+    }
+
+    public ExternalOperationOutcome Update(ExternalCursorLifetime cursor)
+    {
+        ArgumentNullException.ThrowIfNull(cursor);
+        lock (_latch)
+        {
+            if (!cursor.TryValidateUsable(out int? err, out string? msg))
+            {
+                return new ExternalOperationOutcome(false, 0, err, msg);
+            }
+            if (!_pendingEdits.Remove(cursor, out PendingEditBuffer? pending))
+            {
+                return new ExternalOperationOutcome(false, 0, MutationError.NoEdit, "Update or CancelUpdate without AddNew or Edit.");
+            }
+
+            // Persist the pending change cleanly to disk and release PendingEdit + native EditOwner immediately.
+            BinaryPrimitives.WriteInt32LittleEndian(_diskPages[pending.DataPage].AsSpan(pending.ValueOffset, 4), pending.NewValue);
+            ReleasePendingBufferLocked(pending);
+            return new ExternalOperationOutcome(true, 1);
+        }
+    }
+
+    public void CloseRecordset(ExternalCursorLifetime cursor)
+    {
+        ArgumentNullException.ThrowIfNull(cursor);
+        lock (_latch)
+        {
+            if (_pendingEdits.Remove(cursor, out PendingEditBuffer? pending))
+            {
+                ReleasePendingBufferLocked(pending);
+            }
+            if (_sessions.TryGetValue(cursor.LockerId, out ParticipantSession? session))
+            {
+                session.Cursors.Remove(cursor);
+            }
+            cursor.Close();
+        }
+    }
+
+    public void CloseDatabase(LockerId locker)
+    {
+        lock (_latch)
+        {
+            if (!_sessions.Remove(locker, out ParticipantSession? session))
+            {
+                return;
+            }
+            foreach (ExternalCursorLifetime cursor in session.Cursors.ToArray())
+            {
+                if (_pendingEdits.Remove(cursor, out PendingEditBuffer? pending))
+                {
+                    ReleasePendingBufferLocked(pending);
+                }
+            }
+            foreach (NativeGrant grant in session.TxNativeGrants.ToArray())
+            {
+                _nativeAdapter.Release(grant, locker);
+            }
+            session.TxNativeGrants.Clear();
+            session.TxWrites.Clear();
+            session.TxPages.Clear();
+            _localLocks.ReleaseAll(locker, LockLifetime.PendingEdit);
+            _localLocks.ReleaseAll(locker, LockLifetime.Transaction);
+            session.Database.CloseDatabase();
+            _highWaterProcessSlots = _sessions.Count == 0
+                ? 0
+                : _sessions.Values.Select(static s => s.ProcessId).Distinct().Count();
+        }
+    }
+
+    public void BeginTransaction(LockerId locker)
+    {
+        lock (_latch)
+        {
+            if (!_sessions.TryGetValue(locker, out ParticipantSession? session))
+            {
+                throw new InvalidOperationException($"Locker {locker.Value} has no open Database.");
+            }
+            session.InTransaction = true;
+        }
+    }
+
+    public ExternalOperationOutcome ExecuteUpdate(
+        LockerId caller,
+        ulong dataPage,
+        int valueOffset,
+        int delta,
+        ExternalLockGranularity granularity = ExternalLockGranularity.PageMode)
+    {
+        lock (_latch)
+        {
+            if (!_sessions.TryGetValue(caller, out ParticipantSession? session))
+            {
+                return new ExternalOperationOutcome(false, 0, ExternalCoherentErrors.ObjectInvalidOrNoLongerSet, "Database is not open.");
+            }
+
+            // Check profile-qualified native range conflict against other process holders first (3260/3218); same-process conflicts map to 3188.
+            if (!TryCreateNativeEditRequest(session, dataPage, out NativeRangeRequest? probeReq, out string? profileRefusal))
+            {
+                return new ExternalOperationOutcome(false, 0, null, profileRefusal);
+            }
+            bool sameProcessHolder = IsSameProcessLocalConflict(session, dataPage);
+            NativeRangeAcquireResult acquired = _nativeAdapter.Acquire(probeReq!, canonicalAliasGroup: $"page-{dataPage}");
+            if (!acquired.Granted || acquired.Grant is null)
+            {
+                int err = sameProcessHolder
+                    ? MutationError.LockedBySession
+                    : granularity == ExternalLockGranularity.RowMode ? 3218 : 3260;
+                return new ExternalOperationOutcome(
+                    false,
+                    0,
+                    err,
+                    sameProcessHolder
+                        ? "Could not update; currently locked by another session on this machine."
+                        : "Could not update; currently locked by user 'admin' on machine 'TEST'.");
+            }
+
+            if (session.InTransaction)
+            {
+                // Keep transaction write private in memory (0 B on disk) and retain native grant until Commit/Rollback/Kill.
+                session.TxNativeGrants.Add(acquired.Grant);
+                session.TxPages.Add(dataPage);
+                int current = session.TxWrites.TryGetValue((dataPage, valueOffset), out int staged)
+                    ? staged
+                    : BinaryPrimitives.ReadInt32LittleEndian(_diskPages[dataPage].AsSpan(valueOffset, 4));
+                session.TxWrites[(dataPage, valueOffset)] = current + delta;
+                return new ExternalOperationOutcome(true, 1);
+            }
+
+            // Auto-commit SQL statement: write to committed disk image and release native grant immediately.
+            int existing = BinaryPrimitives.ReadInt32LittleEndian(_diskPages[dataPage].AsSpan(valueOffset, 4));
+            BinaryPrimitives.WriteInt32LittleEndian(_diskPages[dataPage].AsSpan(valueOffset, 4), existing + delta);
+            _nativeAdapter.Release(acquired.Grant, caller);
+            return new ExternalOperationOutcome(true, 1);
+        }
+    }
+
+    public ExternalOperationOutcome CommitTransaction(LockerId locker)
+    {
+        lock (_latch)
+        {
+            if (!_sessions.TryGetValue(locker, out ParticipantSession? session) || !session.InTransaction)
+            {
+                return new ExternalOperationOutcome(false, 0, MutationError.NoTransaction, "No active transaction.");
+            }
+            foreach (((ulong page, int offset), int val) in session.TxWrites)
+            {
+                BinaryPrimitives.WriteInt32LittleEndian(_diskPages[page].AsSpan(offset, 4), val);
+            }
+            session.TxWrites.Clear();
+            session.TxPages.Clear();
+            session.InTransaction = false;
+            foreach (NativeGrant grant in session.TxNativeGrants.ToArray())
+            {
+                _nativeAdapter.Release(grant, locker);
+            }
+            session.TxNativeGrants.Clear();
+            return new ExternalOperationOutcome(true, 0);
+        }
+    }
+
+    /// <summary>
+    /// Simulate OS termination (<c>TerminateProcess</c>, <c>0xDEAD</c>) of <paramref name="holder"/>:
+    /// OS immediately releases all native byte-range grants owned by the process, zero uncommitted transaction or
+    /// pending-Edit bytes remain on disk, and <c>.laccdb</c> stays at 128 B while surviving sessions stay open
+    /// (<c>evidence/r-q71-rlock4/write-fail-kill-and-fast-reacquire</c>).
+    /// </summary>
+    public void KillHolderProcess(LockerId holder)
+    {
+        lock (_latch)
+        {
+            if (!_sessions.Remove(holder, out ParticipantSession? session))
+            {
+                return;
+            }
+            foreach (ExternalCursorLifetime cursor in session.Cursors.ToArray())
+            {
+                if (_pendingEdits.Remove(cursor, out PendingEditBuffer? pending))
+                {
+                    _nativeAdapter.Release(pending.NativeGrant, holder);
+                }
+                cursor.Close();
+            }
+            foreach (NativeGrant grant in session.TxNativeGrants.ToArray())
+            {
+                _nativeAdapter.Release(grant, holder);
+            }
+            session.TxNativeGrants.Clear();
+            session.TxWrites.Clear();
+            session.TxPages.Clear();
+            session.InTransaction = false;
+            _localLocks.ReleaseAll(holder, LockLifetime.PendingEdit);
+            _localLocks.ReleaseAll(holder, LockLifetime.Transaction);
+            session.Database.CloseDatabase();
+            if (_sessions.Count == 0)
+            {
+                _highWaterProcessSlots = 0;
+            }
+        }
+    }
+
+    private bool IsSameProcessLocalConflict(ParticipantSession caller, ulong dataPage)
+    {
+        if (_localLocks.Holding(dataPage) is { } held && held.Holder != caller.Locker
+            && _sessions.TryGetValue(held.Holder, out ParticipantSession? holderSession))
+        {
+            return holderSession.ProcessId == caller.ProcessId;
+        }
+        foreach (ParticipantSession other in _sessions.Values)
+        {
+            if (other.Locker != caller.Locker && other.ProcessId == caller.ProcessId)
+            {
+                if (other.TxPages.Contains(dataPage)
+                    || _pendingEdits.Values.Any(p => p.Session.Locker == other.Locker && p.DataPage == dataPage))
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private bool TryCreateNativeEditRequest(
+        ParticipantSession session,
+        ulong dataPage,
+        out NativeRangeRequest? request,
+        out string? refusalReason)
+    {
+        if (!_profile.EditAndUpdateRecipes.IsQualified
+            || !_profile.TryResolveRecipe(NativeIntentRole.EditOwner, out NativeResourceRecipe? recipe)
+            || recipe is null
+            || !recipe.IsQualified)
+        {
+            request = null;
+            refusalReason = "NotModelled.UnqualifiedSharingProfile: EditOwner native recipe lacks supporting oracle captures.";
+            return false;
+        }
+
+        var target = new ExternalResourceTarget(
+            ExternalReferenceKind.DataRootPage,
+            dataPage,
+            Slot: null,
+            ExpectedOwnerPage: null,
+            RequiredRole: NativeIntentRole.EditOwner);
+        (ulong offset, ulong length) = recipe.OffsetAndLengthRule(target);
+        request = new NativeRangeRequest
+        {
+            RequestId = ++_nativeRequestSeq,
+            Generation = _profile.ProfileGeneration,
+            LogicalOwnerId = session.Locker,
+            FileSessionIncarnation = 1,
+            TargetHandleOwner = $"proc-{session.ProcessId}",
+            ResourceNamespace = recipe.NativeHandleRole,
+            Offset = offset,
+            Length = length,
+            SharedOrExclusive = recipe.Mode,
+        };
+        refusalReason = null;
+        return true;
+    }
+
+    private void ReleasePendingBufferLocked(PendingEditBuffer pending)
+    {
+        _nativeAdapter.Release(pending.NativeGrant, pending.Session.Locker);
+        _localLocks.Release(pending.Session.Locker, [new LockResource(pending.DataPage, LockPurpose.DataPage)], LockLifetime.PendingEdit);
+    }
+
+    private sealed class ParticipantSession(LockerId locker, int processId, ExternalDatabaseLifetime database)
+    {
+        public LockerId Locker { get; } = locker;
+        public int ProcessId { get; } = processId;
+        public ExternalDatabaseLifetime Database { get; } = database;
+        public List<ExternalCursorLifetime> Cursors { get; } = [];
+        public List<NativeGrant> TxNativeGrants { get; } = [];
+        public HashSet<ulong> TxPages { get; } = [];
+        public Dictionary<(ulong Page, int Offset), int> TxWrites { get; } = [];
+        public bool InTransaction { get; set; }
+    }
+
+    private sealed record PendingEditBuffer(
+        ParticipantSession Session,
+        ExternalCursorLifetime Cursor,
+        ulong DataPage,
+        int ValueOffset,
+        int NewValue,
+        NativeGrant NativeGrant);
+}
