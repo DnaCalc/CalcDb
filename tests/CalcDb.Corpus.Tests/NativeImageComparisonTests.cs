@@ -1119,4 +1119,98 @@ public sealed class NativeImageComparisonTests(ITestOutputHelper output)
         Assert.Contains(cmp.Differences, diff => diff.Kind == "files" && diff.Actual.Contains("candidate-unresolved-standalone: NotModelled.Encryption at ", StringComparison.Ordinal));
         Assert.DoesNotContain(cmp.Differences, diff => diff.Actual.Contains("candidate-structural-fault:", StringComparison.Ordinal));
     }
+
+    [Fact]
+    public void Uk_english_0809_locale_spellings_fixture_validates_cleanly_while_invalid_0xffff_remains_unresolved()
+    {
+        // evidence/r-sort-3/create-locale-spellings: r-sort-3-locale-4.accdb (;LANGID=0x0809, UkEnglishId 2057) encodes via full GeneralLegacy.
+        byte[] ukAccdb = Bytes("46f8344560e2cf2b7cac377043bc4358fe309c7978eae8eac443e928f50ee34c");
+        NativeImageReport ukReport = NativeImageInspector.VerifyStandalone(ukAccdb);
+        Assert.True(ukReport.IsValid, string.Join("; ", ukReport.Findings.Select(f => $"{f.Code}@{f.Path}: {f.Message}")));
+        Assert.Empty(ukReport.Findings);
+
+        // evidence/r-dao-1-err-1/create-workspace-route: r-dao-1-err-1-badlocale.accdb (;LANGID=0xFFFF) leaves InvalidId 65535/0 cleanly Unresolved (not Fault).
+        byte[] badLocale = Bytes("4c9af0872fad7eacb15feaddd8a42f82102e2cf10cbe158ba3373acb21cf0ccd");
+        NativeImageReport badReport = NativeImageInspector.VerifyStandalone(badLocale);
+        Assert.DoesNotContain(badReport.Findings, f => f.Severity == StructuralSeverity.Fault);
+        Assert.Contains(badReport.Findings, f => f.Severity == StructuralSeverity.Unresolved && f.Code == "NotModelled.SortOrder");
+        Assert.False(badReport.IsValid);
+    }
+
+    [Fact]
+    public void R_fmt_1_unknown_and_corrupt_database_layouts_produce_explicit_outcomes_without_crashing()
+    {
+        FormatDescriptor d = FormatDescriptor.Jet4Family;
+        byte[] valid = Bytes(FmtEmpty);
+
+        // 1. Empty / short / unaligned database lengths.
+        NativeImageReport emptyReport = NativeImageInspector.VerifyStandalone(Array.Empty<byte>(), d);
+        Assert.Equal(ProfileRefusal.TooShort, emptyReport.ProfileRefusal);
+        Assert.Contains(emptyReport.Findings, f => f.Severity == StructuralSeverity.Fault && f.Code == "OpaqueHeaderInvalidExtent");
+
+        byte[] unaligned = [.. valid, 0xAA];
+        NativeImageReport unalignedReport = NativeImageInspector.VerifyStandalone(unaligned, d);
+        Assert.Equal(ProfileRefusal.TooShort, unalignedReport.ProfileRefusal);
+        Assert.Contains(unalignedReport.Findings, f => f.Severity == StructuralSeverity.Fault && f.Code == "OpaqueHeaderInvalidExtent");
+
+        // 2. Truncated Jet 3 2048-byte database still surfaces Jet3Excluded refusal alongside extent fault.
+        byte[] jet3Short = new byte[2048];
+        d.Header.MagicBytes.CopyTo(jet3Short);
+        d.Header.JetSignature.CopyTo(jet3Short.AsSpan(d.Header.SignatureOffset));
+        jet3Short[d.Header.Version.Offset] = 0;
+        NativeImageReport jet3Report = NativeImageInspector.VerifyStandalone(jet3Short, d);
+        Assert.Equal(ProfileRefusal.Jet3Excluded, jet3Report.ProfileRefusal);
+        Assert.Contains(jet3Report.Findings, f => f.Code == "OpaqueHeaderInvalidExtent");
+        Assert.Contains(jet3Report.Findings, f => f.Code == "OpaqueHeaderProfileRefused");
+
+        // 3. Unknown version byte and garbage magic of page-aligned length.
+        byte[] unknownVersion = (byte[])valid.Clone();
+        unknownVersion[d.Header.Version.Offset] = 0x7F;
+        NativeImageReport unknownReport = NativeImageInspector.VerifyStandalone(unknownVersion, d);
+        Assert.Equal(ProfileRefusal.UnknownVersion, unknownReport.ProfileRefusal);
+        Assert.Contains(unknownReport.Findings, f => f.Severity == StructuralSeverity.Fault && f.Code == "OpaqueHeaderProfileRefused");
+
+        byte[] garbage = new byte[d.PageSize];
+        garbage[0] = 0x5A;
+        NativeImageReport garbageReport = NativeImageInspector.VerifyStandalone(garbage, d);
+        Assert.Equal(ProfileRefusal.BadMagic, garbageReport.ProfileRefusal);
+        Assert.Contains(garbageReport.Findings, f => f.Severity == StructuralSeverity.Fault && f.Code == "OpaqueHeaderProfileRefused");
+
+        // 4. Invalid descriptor PageSize (0 and too-small for header) never crashes with DivideByZeroException/out-of-range.
+        FormatDescriptor zeroPage = d with { PageSize = 0 };
+        NativeImageReport zeroPageReport = NativeImageInspector.VerifyStandalone(valid, zeroPage);
+        Assert.False(zeroPageReport.IsValid);
+        Assert.Contains(zeroPageReport.Findings, f => f.Code == "OpaqueHeaderInvalidExtent");
+
+        FormatDescriptor tinyPage = d with { PageSize = 64 };
+        NativeImageReport tinyPageReport = NativeImageInspector.VerifyStandalone(valid, tinyPage);
+        Assert.False(tinyPageReport.IsValid);
+        Assert.Contains(tinyPageReport.Findings, f => f.Code == "OpaqueHeaderInvalidExtent");
+
+        // 5. NativeImageComparison.Compare never silently returns Matched even if maxFindings is 0.
+        NativeImageVerdict truncatedVerdict = NativeImageComparison.Compare(garbage, garbage, d, maxFindings: 0);
+        Assert.Equal(ComparisonStatus.Mismatched, truncatedVerdict.Status);
+        Assert.True(truncatedVerdict.FindingsTruncated);
+        Assert.Empty(truncatedVerdict.Findings);
+
+        // 6. FileImageComparison handles identical unknown/corrupt layouts, profile mismatches, out-of-range slice offsets, and invalid page sizes explicitly.
+        FileImageVerdict equalUnknown = FileImageComparison.Compare(unknownVersion, unknownVersion);
+        Assert.True(equalUnknown.EqualOutsideClock);
+        Assert.Contains(equalUnknown.Notes, n => n.Contains("compared strictly", StringComparison.Ordinal) && n.Contains("UnknownVersion", StringComparison.Ordinal));
+
+        byte[] mdb = Bytes("2d6aaa96fc19907e35fd6f4aec902fadd895345b74eac46955089e05ec8f83f6");
+        byte[] sameGarbage = new byte[valid.Length];
+        ClockFieldMap mdbMap = AceClockFields.Find(mdb, out _)!;
+        ClockFieldMap validMap = AceClockFields.Find(valid, out _)!;
+        FileImageVerdict formatMismatchEqualSlice = FileImageComparison.CompareSliceFromMaps(0, sameGarbage.AsSpan(0, 64), sameGarbage.AsSpan(0, 64), validMap, mdbMap);
+        Assert.True(formatMismatchEqualSlice.EqualOutsideClock);
+        Assert.Contains(formatMismatchEqualSlice.Notes, n => n.Contains("profile mismatch", StringComparison.Ordinal));
+        FileImageVerdict oobSlice = FileImageComparison.CompareSliceFromMaps(valid.Length + 4096, valid.AsSpan(0, 64), valid.AsSpan(0, 64), validMap, validMap);
+        Assert.True(oobSlice.EqualOutsideClock);
+        Assert.Contains(oobSlice.Notes, n => n.Contains("outside normalized map extents", StringComparison.Ordinal));
+
+        FileImageVerdict badPageSlice = FileImageComparison.CompareSliceFromMaps(0, valid.AsSpan(0, 64), garbage.AsSpan(0, 64), validMap with { PageSize = 0 }, validMap);
+        Assert.False(badPageSlice.EqualOutsideClock);
+        Assert.Equal("page size", badPageSlice.Difference);
+    }
 }

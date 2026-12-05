@@ -752,7 +752,13 @@ public static unsafe class ActionExecutor
         SqlFailure? lateReadFailure = null;
         try
         {
-            using (SelectCursor? source = SelectCursor.Open(plan.SourceSelect, database, ResultKind.Snapshot, nullableParams, out SqlFailure? selectFail))
+            // r-fix-cursor-dao/create-pages & pages-traverse-storage-order: an unfiltered, unordered single-table
+            // INSERT INTO ... SELECT traverses the source table in Dynaset index/PK order (e.g. IX_M2 ascending ID),
+            // matching ACE's storage insertion order rather than Snapshot physical page order.
+            ResultKind sourceKind = ShouldUseInsertSelectDynasetScan(plan.SourceSelect)
+                ? ResultKind.Dynaset
+                : ResultKind.Snapshot;
+            using (SelectCursor? source = SelectCursor.Open(plan.SourceSelect, database, sourceKind, nullableParams, out SqlFailure? selectFail))
             {
                 if (source is null)
                 {
@@ -1025,6 +1031,50 @@ public static unsafe class ActionExecutor
                 ClearAll(row);
             }
         }
+    }
+
+    private static bool ShouldUseInsertSelectDynasetScan(BoundSelect source)
+    {
+        if (source.IsUnion
+            || source.IsCrosstab
+            || source.Tree is not null
+            || source.Sources.Count != 1
+            || source.Sources[0].Subquery is not null
+            || source.Where is not null
+            || source.Grouped
+            || source.Order.Count > 0
+            || source.Predicate == SelectPredicate.Distinct
+            || source.Top is not null
+            || source.Subqueries.Count > 0
+            || source.ComplexExpansionList.Count > 0)
+        {
+            return false;
+        }
+        for (int i = 0; i < source.ColumnList.Count; i++)
+        {
+            if (source.ColumnList[i].Program.UsesSubqueries)
+            {
+                return false;
+            }
+        }
+        TableDefinition table = source.Sources[0].Table;
+        if (table.PhysicalIndexes.Count == 0 || table.LogicalIndexes.Count == 0)
+        {
+            return false;
+        }
+        IndexDescriptorRules idxRules = FormatDescriptor.Jet4Family.IndexDescriptor;
+        foreach (LogicalIndex li in table.LogicalIndexes)
+        {
+            if (li.IndexType == idxRules.PrimaryKeyType && table.PhysicalOf(li) is { } pkPhys)
+            {
+                return !pkPhys.IgnoreNulls(idxRules);
+            }
+        }
+        if (table.LogicalIndexes.Count == 1 && table.PhysicalOf(table.LogicalIndexes[0]) is { } onlyPhys)
+        {
+            return onlyPhys.Columns.Count == 1 && !onlyPhys.IgnoreNulls(idxRules);
+        }
+        return false;
     }
 
     // ---- UPDATE ... SET ... [WHERE ...] --------------------------------------------------------------------------------

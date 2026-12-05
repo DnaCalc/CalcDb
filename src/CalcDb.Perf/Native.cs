@@ -37,11 +37,11 @@ internal struct ExcepInfo
 /// <summary>Bindings by documented signatures; the client side of the measured calls.</summary>
 internal static unsafe partial class Native
 {
-    public const ushort VtEmpty = 0, VtI2 = 2, VtI4 = 3, VtBstr = 8, VtError = 10, VtBool = 11;
+    public const ushort VtEmpty = 0, VtI2 = 2, VtI4 = 3, VtBstr = 8, VtError = 10, VtBool = 11, VtVariant = 12, VtArray = 0x2000;
 
     /// <summary>An omitted optional argument: VT_ERROR DISP_E_PARAMNOTFOUND.</summary>
     public static Variant Missing => new() { Vt = VtError, Int64 = unchecked((int)0x80020004) };
-    public const ushort DispatchMethod = 1, DispatchPropertyGet = 2;
+    public const ushort DispatchMethod = 1, DispatchPropertyGet = 2, DispatchPropertyPut = 4;
 
     public static readonly Guid IidIDispatch = new("00020400-0000-0000-C000-000000000046");
 
@@ -71,6 +71,24 @@ internal static unsafe partial class Native
 
     [LibraryImport("oleaut32.dll")]
     public static partial void SysFreeString(nint bstr);
+
+    [LibraryImport("oleaut32.dll")]
+    public static partial uint SafeArrayGetDim(nint psa);
+
+    [LibraryImport("oleaut32.dll")]
+    public static partial int SafeArrayGetLBound(nint psa, uint dim, out int lBound);
+
+    [LibraryImport("oleaut32.dll")]
+    public static partial int SafeArrayGetUBound(nint psa, uint dim, out int uBound);
+
+    [LibraryImport("oleaut32.dll")]
+    public static partial int SafeArrayAccessData(nint psa, out nint pvData);
+
+    [LibraryImport("oleaut32.dll")]
+    public static partial int SafeArrayUnaccessData(nint psa);
+
+    [LibraryImport("oleaut32.dll")]
+    public static partial int SafeArrayDestroy(nint psa);
 
     [LibraryImport("kernel32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -147,7 +165,15 @@ internal static unsafe partial class Native
         {
             rev[args.Length - 1 - i] = args[i];
         }
-        var p = new DispParams { Args = args.Length == 0 ? null : rev, ArgCount = (uint)args.Length };
+        int putId = -3; // DISPID_PROPERTYPUT required by OLE Automation IDispatch::Invoke for property puts
+        bool isPropertyPut = (flags & DispatchPropertyPut) != 0 && args.Length > 0;
+        var p = new DispParams
+        {
+            Args = args.Length == 0 ? null : rev,
+            ArgCount = (uint)args.Length,
+            NamedArgs = isPropertyPut ? &putId : null,
+            NamedArgCount = isPropertyPut ? 1u : 0u,
+        };
         ExcepInfo info = default;
         uint argError = 0;
         Guid nullIid = Guid.Empty;

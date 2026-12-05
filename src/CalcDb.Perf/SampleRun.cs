@@ -72,7 +72,8 @@ internal static unsafe class SampleRun
             config = Configuration(implementation, engineModule, o.Get("desktop") ?? "unknown");
 
             long t0 = Native.Qpc();
-            db = InvokeObject(engine, "OpenDatabase", [Bstr(copy.Destination), Bool(false), Bool(true)]);
+            bool readOnly = c.Body != "edit-loop";
+            db = InvokeObject(engine, "OpenDatabase", [Bstr(copy.Destination), Bool(false), Bool(readOnly)]);
             rs = InvokeObject(db, "OpenRecordset", [Bstr(c.Table), I4(c.RecordsetType)]);
             long t1 = Native.Qpc();
             open = new Interval(t0, t1);

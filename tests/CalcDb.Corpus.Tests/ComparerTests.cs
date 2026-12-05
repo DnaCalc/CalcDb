@@ -134,4 +134,95 @@ public sealed class ComparerTests
         Assert.True(r.DifferencesTruncated);
         Assert.Equal("row[0].field[0]", r.FirstDifference!.Path);
     }
+
+    private static CapturedValue NullVal() => new() { Vt = 1 };
+
+    private static CapturedValue Str(string s) => new() { Vt = 8, Bytes = Convert.ToHexStringLower(System.Text.Encoding.Unicode.GetBytes(s)), ByteLength = s.Length * 2 };
+
+    [Fact]
+    public void Spilled_multiset_matches_in_memory_parity_with_duplicates_nulls_collisions_and_zero_temp_leak()
+    {
+        var left = new List<IReadOnlyList<CapturedValue>>();
+        var right = new List<IReadOnlyList<CapturedValue>>();
+
+        // Permuted duplicates, Nulls, and variable-width strings spanning many spill runs.
+        for (int i = 0; i < 60; i++)
+        {
+            IReadOnlyList<CapturedValue> row = i % 5 == 0
+                ? [I4(i / 2), NullVal()]
+                : [I4(i / 2), Str($"val-{i % 13:D2}-{new string('x', (i % 7) * 5)}")];
+            left.Add(row);
+        }
+        // Shuffle right differently from left, plus test multiplicity/missing/excess differences below.
+        for (int i = left.Count - 1; i >= 0; i--)
+        {
+            right.Add(left[i]);
+        }
+
+        string spillParent = Path.Combine(Path.GetTempPath(), $"calcdb-test-spill-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(spillParent);
+        try
+        {
+            var spillOptions = new RowComparisonOptions(MaxInMemoryBytes: 256, TempDirectory: spillParent);
+
+            // 1. Exact match parity under constant colliding digest.
+            ComparisonRecord inMemMatch = RowComparer.CompareMultiset("m", "o", "k", left, right, static _ => 0xDEAD_BEEFUL);
+            ComparisonRecord spilledMatch = RowComparer.CompareMultiset("m", "o", "k", left, right, static _ => 0xDEAD_BEEFUL, maxDifferences: 16, spillOptions);
+            Assert.Equal(ComparisonStatus.Matched, inMemMatch.Status);
+            Assert.Equal(inMemMatch.Status, spilledMatch.Status);
+            Assert.Empty(spilledMatch.Differences);
+            Assert.Empty(Directory.GetFileSystemEntries(spillParent));
+
+            // 2. Mismatch parity (multiplicity + missing-in-candidate + excess-in-candidate + truncation bound).
+            var rightMismatch = new List<IReadOnlyList<CapturedValue>>(right);
+            rightMismatch.RemoveAt(0); // missing row
+            rightMismatch.RemoveAll(r => r[0].Integer == "1"); // drop duplicate group
+            rightMismatch.Add([I4(999), NullVal()]); // excess with Null
+            rightMismatch.Add([I4(2), Str("extra-a")]);
+            rightMismatch.Add([I4(3), Str("extra-b")]);
+
+            ComparisonRecord inMemDiff = RowComparer.CompareMultiset("d", "o", "k", left, rightMismatch, RowComparer.Sha256Digest, maxDifferences: 3);
+            ComparisonRecord spilledDiff = RowComparer.CompareMultiset("d", "o", "k", left, rightMismatch, RowComparer.Sha256Digest, maxDifferences: 3, spillOptions);
+            Assert.Equal(inMemDiff.Status, spilledDiff.Status);
+            Assert.Equal(inMemDiff.DifferencesTruncated, spilledDiff.DifferencesTruncated);
+            Assert.Equal(inMemDiff.Differences.Count, spilledDiff.Differences.Count);
+            Assert.Equal(inMemDiff.Notes, spilledDiff.Notes);
+            for (int i = 0; i < inMemDiff.Differences.Count; i++)
+            {
+                Assert.Equal(inMemDiff.Differences[i].Path, spilledDiff.Differences[i].Path);
+                Assert.Equal(inMemDiff.Differences[i].Kind, spilledDiff.Differences[i].Kind);
+                Assert.Equal(inMemDiff.Differences[i].Expected, spilledDiff.Differences[i].Expected);
+                Assert.Equal(inMemDiff.Differences[i].Actual, spilledDiff.Differences[i].Actual);
+            }
+            Assert.Empty(Directory.GetFileSystemEntries(spillParent));
+
+            // 3. Exception after first chunk already spilled to temp files still leaves zero leaked files/dirs.
+            int seen = 0;
+            Assert.Throws<InvalidOperationException>(() =>
+                RowComparer.CompareMultiset("err", "o", "k", left, right, _ =>
+                {
+                    if (++seen == 25)
+                    {
+                        throw new InvalidOperationException("simulated failure mid-spill");
+                    }
+                    return (ulong)seen;
+                }, maxDifferences: 16, spillOptions));
+            Assert.Empty(Directory.GetFileSystemEntries(spillParent));
+            // 4. More than MaxSpillMergeFanIn (64) single-row runs triggers multi-pass compaction cleanly with zero leak.
+            var fanInLeft = Enumerable.Range(0, 140).Select(i => (IReadOnlyList<CapturedValue>)[I4(i % 45), Str($"r-{i}")]).ToList();
+            var fanInRight = Enumerable.Range(0, 140).Reverse().Select(i => (IReadOnlyList<CapturedValue>)[I4(i % 45), Str($"r-{i}")]).ToList();
+            var oneRowRuns = new RowComparisonOptions(MaxInMemoryBytes: 1, TempDirectory: spillParent);
+            ComparisonRecord multiPass = RowComparer.CompareMultiset("mp", "o", "k", fanInLeft, fanInRight, RowComparer.Sha256Digest, maxDifferences: 16, oneRowRuns);
+            Assert.Equal(ComparisonStatus.Matched, multiPass.Status);
+            Assert.Empty(multiPass.Differences);
+            Assert.Empty(Directory.GetFileSystemEntries(spillParent));
+        }
+        finally
+        {
+            if (Directory.Exists(spillParent))
+            {
+                Directory.Delete(spillParent, recursive: true);
+            }
+        }
+    }
 }

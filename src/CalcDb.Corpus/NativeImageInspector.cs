@@ -114,6 +114,23 @@ public static class NativeImageInspector
         ReadOnlySpan<byte> bytes = imageBytes.Span;
         var findings = new List<StructuralFinding>();
         var notes = new List<string>();
+        int minHeaderBytes = Math.Max(d.Header.MaskStart + d.Header.MaskLength, DatabaseHeaderEncoder.PasswordOffset + DatabaseHeaderEncoder.PasswordBytes);
+        if (d.PageSize <= 0 || d.PageSize < minHeaderBytes)
+        {
+            findings.Add(new StructuralFinding(
+                StructuralView.AllocationAndOpaque,
+                "OpaqueHeaderInvalidExtent",
+                "file",
+                $"Format descriptor page size {d.PageSize} is invalid (must be at least {minHeaderBytes} bytes)."));
+            return new NativeImageReport
+            {
+                ProfileRefusal = ProfileRefusal.TooShort,
+                Length = bytes.Length,
+                PageCount = 0,
+                Findings = findings,
+            };
+        }
+
         int pageCount = bytes.Length / d.PageSize;
 
         // View 4 (prefix): File extent and page-0 header / opaque signature invariants.
@@ -124,9 +141,37 @@ public static class NativeImageInspector
                 "OpaqueHeaderInvalidExtent",
                 "file",
                 $"Database length {bytes.Length} is {(bytes.Length < d.PageSize ? $"shorter than one {d.PageSize}-byte page" : $"not a multiple of {d.PageSize} (trailing {bytes.Length % d.PageSize} bytes)")}."));
+
+            ProfileRefusal partialRefusal = ProfileRefusal.TooShort;
+            if (bytes.Length >= 8 && bytes.Slice(0, 8).SequenceEqual((ReadOnlySpan<byte>)[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]))
+            {
+                findings.Add(new StructuralFinding(
+                    StructuralView.AllocationAndOpaque,
+                    "NotModelled.Encryption",
+                    "page[0]",
+                    "CFBF-encrypted ACCDB container is not plaintext.",
+                    Severity: StructuralSeverity.Unresolved));
+                partialRefusal = ProfileRefusal.BadMagic;
+            }
+            else if (bytes.Length >= ProfileSelector.MinimumPrefix)
+            {
+                ProfileRefusal probedRefusal = ProfileSelector.Select(bytes[..Math.Min(bytes.Length, d.PageSize)], out _, d);
+                if (probedRefusal != ProfileRefusal.None)
+                {
+                    partialRefusal = probedRefusal;
+                    findings.Add(new StructuralFinding(
+                        StructuralView.AllocationAndOpaque,
+                        "OpaqueHeaderProfileRefused",
+                        "page[0]",
+                        $"Database header profile refused: {probedRefusal}.",
+                        Expected: "Jet4/Ace2007/Ace2010/Ace2016/Ace2019",
+                        Actual: probedRefusal.ToString()));
+                }
+            }
+
             return new NativeImageReport
             {
-                ProfileRefusal = ProfileRefusal.TooShort,
+                ProfileRefusal = partialRefusal,
                 Length = bytes.Length,
                 PageCount = pageCount,
                 Findings = findings,
@@ -403,10 +448,19 @@ public static class NativeImageInspector
         out ushort codePage,
         out bool hasNonEmptyPassword)
     {
-        byte[] decoded = HeaderMask.Decode(page0, d);
-        sortOrder = TextSortOrder.Read(decoded, d.Header);
-        codePage = BinaryPrimitives.ReadUInt16LittleEndian(decoded.AsSpan(DatabaseHeaderEncoder.CodePageOffset));
-        hasNonEmptyPassword = CheckNonEmptyHeaderPassword(decoded);
+        try
+        {
+            byte[] decoded = HeaderMask.Decode(page0, d);
+            sortOrder = TextSortOrder.Read(decoded, d.Header);
+            codePage = BinaryPrimitives.ReadUInt16LittleEndian(decoded.AsSpan(DatabaseHeaderEncoder.CodePageOffset));
+            hasNonEmptyPassword = CheckNonEmptyHeaderPassword(decoded);
+        }
+        catch (FormatViolationException)
+        {
+            sortOrder = default;
+            codePage = 0;
+            hasNonEmptyPassword = false;
+        }
     }
 
     private static bool CheckNonEmptyHeaderPassword(ReadOnlySpan<byte> decodedHeader)
@@ -460,8 +514,24 @@ public static class NativeImageInspector
             }
         }
 
-        byte[] decoded = HeaderMask.Decode(page0, d);
-        sortOrder = TextSortOrder.Read(decoded, d.Header);
+        byte[] decoded;
+        try
+        {
+            decoded = HeaderMask.Decode(page0, d);
+            sortOrder = TextSortOrder.Read(decoded, d.Header);
+        }
+        catch (FormatViolationException ex)
+        {
+            sortOrder = default;
+            codePage = 0;
+            hasNonEmptyPassword = false;
+            findings.Add(new StructuralFinding(
+                StructuralView.AllocationAndOpaque,
+                "OpaqueHeaderProfileRefused",
+                "page[0]",
+                $"Database header could not be decoded: {ex.Message}"));
+            return;
+        }
         codePage = BinaryPrimitives.ReadUInt16LittleEndian(decoded.AsSpan(DatabaseHeaderEncoder.CodePageOffset));
         hasNonEmptyPassword = CheckNonEmptyHeaderPassword(decoded);
         if (hasNonEmptyPassword)
@@ -1331,12 +1401,22 @@ public static class NativeImageInspector
                 keyColumns[c] = col;
                 if (unmodelledCodecReason is null && IndexKeys.CodecFor(col, out KeyCodecRefusal codecRefusal, phys.Columns[c].Ascending) is null)
                 {
-                    unmodelledCodecCode = codecRefusal == KeyCodecRefusal.SortOrderNotModelled
-                        ? "NotModelled.SortOrder"
-                        : "NotModelled.KeyCodec";
-                    unmodelledCodecReason = $"{unmodelledCodecCode}: column '{col.Name}' " + (codecRefusal == KeyCodecRefusal.SortOrderNotModelled
-                        ? $"sort order {col.TextSort}"
-                        : $"type {col.TypeCode}");
+                    // r-sort-3b/create-lu (d4311d5e), lu-seek-ops (d2d78e1dbe.a1), locale-russian (853de104),
+                    // r-q66-ready-gate/schema-accept-fr-and-lu-unique-accdb (216d483f43.a1), r-sort-3/create-locale-spellings:
+                    // UkEnglishId (0x0809), RussianId (0x0419), and GreekId (0x0408) share the full GeneralLegacy weight
+                    // table in IndexEntryInsert.EncodeKey without locale overrides; other non-General LCIDs remain
+                    // partial/unmodelled and report NotModelled.SortOrder (Unresolved).
+                    bool fullGeneralEquivalentLocale = codecRefusal == KeyCodecRefusal.SortOrderNotModelled
+                        && col.TextSort is { Reserved: 0, Version: 0, Identifier: LocaleTextKeys.UkEnglishId or LocaleTextKeys.RussianId or LocaleTextKeys.GreekId };
+                    if (!fullGeneralEquivalentLocale)
+                    {
+                        unmodelledCodecCode = codecRefusal == KeyCodecRefusal.SortOrderNotModelled
+                            ? "NotModelled.SortOrder"
+                            : "NotModelled.KeyCodec";
+                        unmodelledCodecReason = $"{unmodelledCodecCode}: column '{col.Name}' " + (codecRefusal == KeyCodecRefusal.SortOrderNotModelled
+                            ? $"sort order {col.TextSort}"
+                            : $"type {col.TypeCode}");
+                    }
                 }
             }
             if (!allColumnsValid)
