@@ -101,8 +101,8 @@ public static class DatabaseCompactor
     private const string MdbToAccdbSecurityErrorTable = "MSysACEs";
 
     // Fixed system table IDs (equal to their TableDef page numbers).
-    private static readonly HashSet<int> CoreSystemTableIds = [2, 3, 4, 5];
-    private static readonly HashSet<int> AccdbComplexSystemTableIds = [18, 23, 25, 27, 29, 31, 33, 35, 37, 39];
+    internal static readonly HashSet<int> CoreSystemTableIds = [2, 3, 4, 5];
+    internal static readonly HashSet<int> AccdbComplexSystemTableIds = [18, 23, 25, 27, 29, 31, 33, 35, 37, 39];
 
     private static readonly int[] AccdbComplexSystemTableIdOrder = [18, 23, 25, 27, 29, 31, 33, 35, 37, 39];
 
@@ -293,11 +293,65 @@ public static class DatabaseCompactor
         bool dstJet4Encrypt = !dstIsAccdb && !request.DecryptJet4
             && (request.EncryptJet4 || (!srcIsAccdb && srcProtection!.Kind == DatabaseProtectionKind.Jet4Encrypted));
 
-        // 6. Initialize target page list with fixed base pages.
-        uint sortTypeInfo = NewDatabaseSynthesizer.PackSortOrder(targetSort);
+        // 6. Initialize target page list and build destination image.
         ulong creationDateBits = request.CreationDateBits != 0
             ? request.CreationDateBits
             : unchecked((ulong)BitConverter.DoubleToInt64Bits(DateTime.Now.ToOADate()));
+
+        byte[]? dstJet4EncKey = !dstIsAccdb && (dstPassword is { Length: > 0 } || dstJet4Encrypt)
+            ? (dstJet4Encrypt ? (request.Jet4EncodingKey ?? DatabaseProtection.CreateRandomEncodingKey()) : [])
+            : null;
+
+        return BuildImageFromModel(
+            d,
+            effectiveTargetFormat,
+            targetSort,
+            targetCodePage,
+            creationDateBits,
+            request.WorkingDirectory,
+            srcIsAccdb,
+            dstIsAccdb,
+            isMdbToAccdb,
+            dstPassword,
+            dstJet4Encrypt,
+            dstJet4EncKey,
+            request.AccdbEncryptionMaterial,
+            srcObjects!,
+            srcAces!,
+            srcQueriesDef!,
+            srcQueries!,
+            srcRelsDef!,
+            srcRels!,
+            srcComplexColsDef,
+            srcComplexCols,
+            userTables);
+    }
+
+    internal static CompactResult BuildImageFromModel(
+        FormatDescriptor d,
+        FileFormat effectiveTargetFormat,
+        TextSortOrder targetSort,
+        ushort targetCodePage,
+        ulong creationDateBits,
+        string? workingDirectory,
+        bool srcIsAccdb,
+        bool dstIsAccdb,
+        bool isMdbToAccdb,
+        string? dstPassword,
+        bool dstJet4Encrypt,
+        byte[]? dstJet4EncKey,
+        AgileEncryptionMaterial? accdbEncryptionMaterial,
+        List<SourceObjectRow> srcObjects,
+        List<SourceAceRow> srcAces,
+        TableDefinition srcQueriesDef,
+        List<SourceRawRow> srcQueries,
+        TableDefinition srcRelsDef,
+        List<SourceRawRow> srcRels,
+        TableDefinition? srcComplexColsDef,
+        List<SourceRawRow> srcComplexCols,
+        List<SourceUserTable> userTables)
+    {
+        uint sortTypeInfo = NewDatabaseSynthesizer.PackSortOrder(targetSort);
 
         int basePageCount = dstIsAccdb ? 41 : 18;
         var pages = new List<byte[]>(Math.Max(64, basePageCount + 32));
@@ -309,10 +363,8 @@ public static class DatabaseCompactor
         // Page 0: Target header + target SID keystream.
         byte[] dstSidKeystream = new byte[2];
         DatabaseHeaderEncoder.Encode(pages[0], effectiveTargetFormat, targetSort, targetCodePage, creationDateBits, d, dstSidKeystream);
-        byte[]? dstJet4EncKey = null;
-        if (!dstIsAccdb && (dstPassword is { Length: > 0 } || dstJet4Encrypt))
+        if (!dstIsAccdb && dstJet4EncKey is not null)
         {
-            dstJet4EncKey = dstJet4Encrypt ? (request.Jet4EncodingKey ?? DatabaseProtection.CreateRandomEncodingKey()) : [];
             DatabaseProtection.ApplyJet4HeaderProtection(pages[0], dstPassword, dstJet4EncKey, d, dstSidKeystream);
         }
 
@@ -436,7 +488,7 @@ public static class DatabaseCompactor
 
         // 12. Build target MSysObjects rows and MSysACEs rows.
         List<TargetObjectRow> dstObjects = BuildTargetObjects(
-            srcObjects!, idMap, srcIsAccdb, dstIsAccdb, isMdbToAccdb, compactErrorTdefPage, creationDateBits, request.WorkingDirectory);
+            srcObjects, idMap, srcIsAccdb, dstIsAccdb, isMdbToAccdb, compactErrorTdefPage, creationDateBits, workingDirectory);
 
         List<TargetAceRow> dstAces = BuildTargetAces(
             srcAces!, dstObjects, idMap, srcIsAccdb, dstIsAccdb, isMdbToAccdb, compactErrorTdefPage);
@@ -470,7 +522,7 @@ public static class DatabaseCompactor
         }
         else if (dstIsAccdb && dstPassword is { Length: > 0 })
         {
-            dstCipher = DatabaseProtection.ApplyAccdbAgileHeaderProtection(pages[0], dstPassword, d, request.AccdbEncryptionMaterial);
+            dstCipher = DatabaseProtection.ApplyAccdbAgileHeaderProtection(pages[0], dstPassword, d, accdbEncryptionMaterial);
         }
 
         byte[] image = new byte[pages.Count * d.PageSize];
@@ -499,7 +551,7 @@ public static class DatabaseCompactor
         return CompactResult.Ok(image);
     }
 
-    private static bool HasComplexOrCalculatedColumn(SourceUserTable table)
+    internal static bool HasComplexOrCalculatedColumn(SourceUserTable table)
     {
         foreach (ColumnDescriptor col in table.Definition.Columns)
         {
@@ -522,7 +574,7 @@ public static class DatabaseCompactor
     // Source reading helpers
     // -------------------------------------------------------------------------
 
-    private static bool TryReadTable(PageCache cache, FormatDescriptor d, uint tdefPage, ulong pageCount, out TableDefinition? table, out string? failure)
+    internal static bool TryReadTable(PageCache cache, FormatDescriptor d, uint tdefPage, ulong pageCount, out TableDefinition? table, out string? failure)
     {
         table = null;
         TableDefSegmentView? view = TableDefSegmentView.Open(tdefPage, p => CatalogBootstrap.Page(cache, p), d, 64, out failure);
@@ -534,7 +586,7 @@ public static class DatabaseCompactor
         return table is not null;
     }
 
-    private sealed record SourceObjectRow(
+    internal sealed record SourceObjectRow(
         int Id,
         int ParentId,
         string Name,
@@ -553,13 +605,13 @@ public static class DatabaseCompactor
         byte[]? RmtInfoLongPayload,
         byte[]? RmtInfoShortBytes);
 
-    private sealed record SourceAceRow(int ObjectId, int Acm, bool Inheritable, byte[] SidUnmasked);
+    internal sealed record SourceAceRow(int ObjectId, int Acm, bool Inheritable, byte[] SidUnmasked);
 
-    private sealed record SourceRawRow(Dictionary<int, SourceFieldData> FieldsByPhysicalNumber);
+    internal sealed record SourceRawRow(Dictionary<int, SourceFieldData> FieldsByPhysicalNumber);
 
-    private readonly record struct SourceFieldData(bool IsNull, bool Boolean, byte[]? RawBytes, bool IsLvalPayload);
+    internal readonly record struct SourceFieldData(bool IsNull, bool Boolean, byte[]? RawBytes, bool IsLvalPayload);
 
-    private sealed record SourceUserTable(SourceObjectRow Object, TableDefinition Definition, List<SourceRawRow> Rows);
+    internal sealed record SourceUserTable(SourceObjectRow Object, TableDefinition Definition, List<SourceRawRow> Rows);
 
     private sealed record BuiltUserTable(
         uint TdefPage,
@@ -743,25 +795,25 @@ public static class DatabaseCompactor
         return true;
     }
 
-    private static int ReadInt32(SourceRawRow row, ColumnDescriptor col) =>
+    internal static int ReadInt32(SourceRawRow row, ColumnDescriptor col) =>
         row.FieldsByPhysicalNumber.TryGetValue(col.PhysicalNumber, out SourceFieldData f) && !f.IsNull && f.RawBytes is { Length: >= 4 }
             ? BinaryPrimitives.ReadInt32LittleEndian(f.RawBytes)
             : 0;
 
-    private static short ReadInt16(SourceRawRow row, ColumnDescriptor col) =>
+    internal static short ReadInt16(SourceRawRow row, ColumnDescriptor col) =>
         row.FieldsByPhysicalNumber.TryGetValue(col.PhysicalNumber, out SourceFieldData f) && !f.IsNull && f.RawBytes is { Length: >= 2 }
             ? BinaryPrimitives.ReadInt16LittleEndian(f.RawBytes)
             : (short)0;
 
-    private static ulong ReadUInt64(SourceRawRow row, ColumnDescriptor col) =>
+    internal static ulong ReadUInt64(SourceRawRow row, ColumnDescriptor col) =>
         row.FieldsByPhysicalNumber.TryGetValue(col.PhysicalNumber, out SourceFieldData f) && !f.IsNull && f.RawBytes is { Length: >= 8 }
             ? BinaryPrimitives.ReadUInt64LittleEndian(f.RawBytes)
             : 0;
 
-    private static byte[]? ReadBytes(SourceRawRow row, ColumnDescriptor col) =>
+    internal static byte[]? ReadBytes(SourceRawRow row, ColumnDescriptor col) =>
         row.FieldsByPhysicalNumber.TryGetValue(col.PhysicalNumber, out SourceFieldData f) && !f.IsNull ? f.RawBytes : null;
 
-    private static string? ReadText(SourceRawRow row, ColumnDescriptor col)
+    internal static string? ReadText(SourceRawRow row, ColumnDescriptor col)
     {
         byte[]? raw = ReadBytes(row, col);
         if (raw is null)
@@ -771,7 +823,7 @@ public static class DatabaseCompactor
         return DecodeJetText(raw);
     }
 
-    private static string DecodeJetText(ReadOnlySpan<byte> raw)
+    internal static string DecodeJetText(ReadOnlySpan<byte> raw)
     {
         if (raw.Length >= 2 && raw[0] == 0xFF && raw[1] == 0xFE)
         {
@@ -806,7 +858,7 @@ public static class DatabaseCompactor
         return Encoding.Unicode.GetString(raw);
     }
 
-    private static byte[] XorSid(ReadOnlySpan<byte> sid, ReadOnlySpan<byte> keystream)
+    internal static byte[] XorSid(ReadOnlySpan<byte> sid, ReadOnlySpan<byte> keystream)
     {
         byte[] output = sid.ToArray();
         for (int i = 0; i < output.Length && i < keystream.Length; i++)
@@ -1314,7 +1366,7 @@ public static class DatabaseCompactor
         return true;
     }
 
-    private static bool TryEncodeIndexField(
+    internal static bool TryEncodeIndexField(
         ColumnDescriptor col,
         SourceFieldData field,
         bool ascending,
