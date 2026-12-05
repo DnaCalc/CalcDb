@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Runtime.InteropServices;
 
+using CalcDb.Catalog;
 using CalcDb.Expressions;
 using CalcDb.Format;
 using CalcDb.Foundation;
@@ -2831,23 +2832,45 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             failure = null;
             parentReader.Position(parentRow);
             int width = plan.ComplexExpansionList.Count;
-            var perColumn = new List<NativeVariant>[width];
+            // Group expansions sharing the same (SourceIndex, ComplexColumn.Ordinal) so multiple child
+            // projections of one complex column (e.g. Att.FileName, Att.FileType, Att.FileData) iterate
+            // its flat table in lockstep per child row rather than forming a cross product.
+            var groups = new List<(ComplexValueExpansion First, List<int> Indices)>();
+            var groupByCol = new Dictionary<(int SourceIndex, int ColumnOrdinal), int>();
             for (int i = 0; i < width; i++)
             {
                 ComplexValueExpansion exp = plan.ComplexExpansionList[i];
-                FieldResult fkRead = parentReader.Read(exp.ComplexColumn);
-                var vals = new List<NativeVariant>();
+                var key = (exp.SourceIndex, exp.ComplexColumn.Ordinal);
+                if (!groupByCol.TryGetValue(key, out int gIdx))
+                {
+                    gIdx = groups.Count;
+                    groupByCol[key] = gIdx;
+                    groups.Add((exp, [i]));
+                }
+                else
+                {
+                    groups[gIdx].Indices.Add(i);
+                }
+            }
+
+            var perGroup = new List<NativeVariant[]>[groups.Count];
+            for (int g = 0; g < groups.Count; g++)
+            {
+                ComplexValueExpansion leader = groups[g].First;
+                List<int> indices = groups[g].Indices;
+                var tuples = new List<NativeVariant[]>();
+                FieldResult fkRead = parentReader.Read(leader.ComplexColumn);
                 if (fkRead.Succeeded && fkRead.Value.Kind == NativeKind.Long)
                 {
                     int fkId = (int)fkRead.Value.Integer;
-                    RowReader? flatReader = database.OpenRows(exp.FlatTable, out string? flatFail);
+                    RowReader? flatReader = database.OpenRows(leader.FlatTable, out string? flatFail);
                     if (flatReader is null)
                     {
-                        foreach (List<NativeVariant> list in perColumn)
+                        for (int k = 0; k < g; k++)
                         {
-                            if (list is not null)
+                            foreach (NativeVariant[] tuple in perGroup[k])
                             {
-                                ClearSlots(list);
+                                ClearTuple(tuple);
                             }
                         }
                         failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Storage", flatFail ?? "cannot read complex flat table");
@@ -2860,33 +2883,61 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         for (RowId? cr = flatReader.Scan.Next(null); cr is { } childRow; cr = flatReader.Scan.Next(childRow))
                         {
                             flatReader.Position(childRow);
-                            FieldResult childFk = flatReader.Read(exp.FkColumn);
-                            if (childFk.Succeeded && childFk.Value.Kind == NativeKind.Long && (int)childFk.Value.Integer == fkId)
+                            FieldResult childFk = flatReader.Read(leader.FkColumn);
+                            if (!childFk.Succeeded || childFk.Value.Kind != NativeKind.Long || (int)childFk.Value.Integer != fkId)
                             {
-                                if (exp.ValueReader.Evaluate(evalRow))
+                                continue;
+                            }
+                            var tuple = new NativeVariant[indices.Count];
+                            for (int m = 0; m < indices.Count; m++)
+                            {
+                                tuple[m] = EvaluateExpansionValue(plan.ComplexExpansionList[indices[m]], evalRow);
+                            }
+                            tuples.Add(tuple);
+                        }
+                        if (flatReader.Scan.LastFailure is { } scanFail)
+                        {
+                            foreach (NativeVariant[] tuple in tuples)
+                            {
+                                ClearTuple(tuple);
+                            }
+                            for (int k = 0; k < g; k++)
+                            {
+                                foreach (NativeVariant[] tuple in perGroup[k])
                                 {
-                                    vals.Add(Copy(exp.ValueReader.Value));
+                                    ClearTuple(tuple);
                                 }
                             }
+                            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Storage", scanFail.Predicate);
+                            return false;
                         }
                     }
                 }
-                if (vals.Count == 0)
+                if (tuples.Count == 0)
                 {
-                    vals.Add(new NativeVariant { Vt = (ushort)VarType.Null });
+                    var nullTuple = new NativeVariant[indices.Count];
+                    for (int m = 0; m < indices.Count; m++)
+                    {
+                        nullTuple[m] = new NativeVariant { Vt = (ushort)VarType.Null };
+                    }
+                    tuples.Add(nullTuple);
                 }
-                perColumn[i] = vals;
+                perGroup[g] = tuples;
             }
 
-            bool EmitTuple(int depth, NativeVariant[] chosen, out SqlFailure? innerFail)
+            bool EmitTuple(int groupDepth, NativeVariant[] chosen, out SqlFailure? innerFail)
             {
                 innerFail = null;
-                if (depth < width)
+                if (groupDepth < groups.Count)
                 {
-                    foreach (NativeVariant item in perColumn[depth])
+                    List<int> indices = groups[groupDepth].Indices;
+                    foreach (NativeVariant[] tuple in perGroup[groupDepth])
                     {
-                        chosen[depth] = item;
-                        if (!EmitTuple(depth + 1, chosen, out innerFail))
+                        for (int m = 0; m < indices.Count; m++)
+                        {
+                            chosen[indices[m]] = tuple[m];
+                        }
+                        if (!EmitTuple(groupDepth + 1, chosen, out innerFail))
                         {
                             return false;
                         }
@@ -2929,11 +2980,54 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
 
             var current = new NativeVariant[width];
             bool ok = EmitTuple(0, current, out failure);
-            for (int i = 0; i < width; i++)
+            for (int g = 0; g < groups.Count; g++)
             {
-                ClearSlots(perColumn[i]);
+                foreach (NativeVariant[] tuple in perGroup[g])
+                {
+                    ClearTuple(tuple);
+                }
             }
             return ok;
+        }
+
+        private static void ClearTuple(NativeVariant[] tuple)
+        {
+            for (int i = 0; i < tuple.Length; i++)
+            {
+                SelectValues.Clear(ref tuple[i]);
+            }
+        }
+
+        private static NativeVariant EvaluateExpansionValue(ComplexValueExpansion exp, SingleReaderRow evalRow)
+        {
+            if (!exp.ValueReader.Evaluate(evalRow))
+            {
+                return new NativeVariant { Vt = (ushort)VarType.Null };
+            }
+            NativeVariant evalVal = exp.ValueReader.Value;
+            if (exp.Info.ComplexTypeObjectId == ComplexColumnsCatalog.ComplexTypeAttachmentObjectId
+                && exp.ValueColumn.TypeCode == NativeTypes.Ole
+                && string.Equals(exp.ValueColumn.Name, "FileData", StringComparison.OrdinalIgnoreCase)
+                && evalVal.Vt == (ushort)(VarType.Array | VarType.UI1)
+                && evalVal.Pointer != 0)
+            {
+                // evidence/r-cplx-rebuild/read-cx-ado a4 (f6ba571307.a1), read-cx-sql-surface a2 (ef2074a655.a1):
+                // SQL projections of Att.FileData return the decoded 20B wrapper + raw payload (AttachmentBlobCodec.DecodeForDaoValue).
+                (int lower, int count) = SafeArrays.Shape(evalVal.Pointer)[0];
+                if (count > 0)
+                {
+                    byte[] decoded = AttachmentBlobCodec.DecodeForDaoValue(
+                        new ReadOnlySpan<byte>(SafeArrays.ElementPointer(evalVal.Pointer, lower), count));
+                    if (decoded.Length > 0)
+                    {
+                        nint arr = SafeArrays.Create(VarType.UI1, (0, decoded.Length));
+                        decoded.CopyTo(new Span<byte>(SafeArrays.ElementPointer(arr, 0), decoded.Length));
+                        return new NativeVariant { Vt = (ushort)(VarType.Array | VarType.UI1), Pointer = arr };
+                    }
+                }
+                return new NativeVariant { Vt = (ushort)VarType.Null };
+            }
+            return Copy(evalVal);
         }
 
         private static readonly byte[] NonNullAscendingPrefix = [0x7F];

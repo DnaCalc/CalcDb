@@ -3606,7 +3606,8 @@ public sealed class BoundSelect : IDisposable
                 isBool ? StaticType.Boolean : StaticType.Value,
                 OperandOrigin.Derived,
                 daoType == 26,
-                IsGuid: daoType == 15);
+                IsGuid: daoType == 15,
+                AllowBareBinary: daoType == 11);
         }
 
         private SqlFailure? BindPlainPositionKey(ResultColumn target, OrderItem o, out BoundExpression? key, out SyntaxNode keyRoot)

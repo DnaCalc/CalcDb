@@ -146,7 +146,14 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             return null;
         }
 
-        AdoFieldDescriptor[] columns = [.. table.Columns.Select(c => AdoFieldDescriptor.FromTableColumn(c))];
+        IReadOnlyList<ComplexColumnInfo>? complexInfos = session.Sql.ComplexColumns(tableName, table, out _);
+        AdoFieldDescriptor[] columns = [.. table.Columns.Select(c =>
+        {
+            ComplexColumnInfo? info = c.TypeCode == NativeTypes.Complex
+                ? complexInfos?.FirstOrDefault(i => string.Equals(i.ColumnName, c.Name, StringComparison.OrdinalIgnoreCase))
+                : null;
+            return AdoFieldDescriptor.FromTableColumn(c, complexInfo: info);
+        })];
         ColumnDescriptor[] columnMap = [.. table.Columns];
         return new KeysetRowSource(session, tableName, table, columns, columnMap, rowIds, reader, overlay, editContext, lockPessimistic, fromTable: true, fromSavedQuery: false);
     }
@@ -216,13 +223,19 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
                 return null;
             }
 
+            IReadOnlyList<ComplexColumnInfo>? complexInfos = session.Sql.ComplexColumns(tableName, table, out _);
+            ComplexColumnInfo? ResolveComplex(string tblName, string colName) =>
+                string.Equals(tblName, tableName, StringComparison.OrdinalIgnoreCase)
+                    ? complexInfos?.FirstOrDefault(ci => string.Equals(ci.ColumnName, colName, StringComparison.OrdinalIgnoreCase))
+                    : null;
+
             int colCount = select.Columns.Count;
             var columns = new AdoFieldDescriptor[colCount];
             var columnMap = new ColumnDescriptor[colCount];
             for (int i = 0; i < colCount; i++)
             {
                 int? daoType = select.FieldType(i, out string? typeOpen);
-                columns[i] = AdoFieldDescriptor.FromSelectColumn(select.Columns[i], daoType, typeOpen, null, plan.Sources);
+                columns[i] = AdoFieldDescriptor.FromSelectColumn(select.Columns[i], daoType, typeOpen, null, plan.Sources, ResolveComplex);
                 columnMap[i] = select.Columns[i].SourceColumn!.Column;
             }
 
@@ -374,6 +387,11 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             return OwnedVariant.Empty();
         }
         AdoFieldDescriptor desc = _columns[ordinal];
+        if (desc.MetadataRefusal is { } metaRefusal)
+        {
+            failure = metaRefusal;
+            return null;
+        }
         ColumnDescriptor col = _columnMap[ordinal];
         FieldResult raw = _frame is not null && _frame.Mode != EditMode.None
             ? _frame.Read(col)
@@ -382,6 +400,10 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         {
             failure = MapReadFailure(raw);
             return null;
+        }
+        if (col.TypeCode == NativeTypes.Complex)
+        {
+            return SelectRowSource.ReadComplexFieldValue(_session, desc, raw.Value, out failure);
         }
         return AdoFieldValues.FromNative(raw.Value, desc, isClientCursor, out failure);
     }
@@ -399,11 +421,21 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             return null;
         }
         AdoFieldDescriptor desc = _columns[ordinal];
-        FieldResult raw = ReadStored(_columnMap[ordinal]);
+        if (desc.MetadataRefusal is { } metaRefusal)
+        {
+            failure = metaRefusal;
+            return null;
+        }
+        ColumnDescriptor col = _columnMap[ordinal];
+        FieldResult raw = ReadStored(col);
         if (!raw.Succeeded)
         {
             failure = MapReadFailure(raw);
             return null;
+        }
+        if (col.TypeCode == NativeTypes.Complex)
+        {
+            return SelectRowSource.ReadComplexFieldValue(_session, desc, raw.Value, out failure);
         }
         return AdoFieldValues.FromNative(raw.Value, desc, isClientCursor, out failure);
     }
@@ -1017,7 +1049,14 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
                     : ReadStored(_columnMap[i]);
                 if (raw.Succeeded)
                 {
-                    snap[i] = AdoFieldValues.FromNative(raw.Value, _columns[i], isClientCursor: false, out _) ?? OwnedVariant.Null();
+                    if (_columnMap[i].TypeCode == NativeTypes.Complex)
+                    {
+                        snap[i] = SelectRowSource.ReadComplexFieldValue(_session, _columns[i], raw.Value, out _) ?? OwnedVariant.Null();
+                    }
+                    else
+                    {
+                        snap[i] = AdoFieldValues.FromNative(raw.Value, _columns[i], isClientCursor: false, out _) ?? OwnedVariant.Null();
+                    }
                 }
                 else
                 {

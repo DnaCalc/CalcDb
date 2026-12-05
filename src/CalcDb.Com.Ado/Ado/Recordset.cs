@@ -99,6 +99,7 @@ internal enum AdoRecordCountSource : byte
 /// <summary>Server-side row source over <see cref="SelectCursor"/> (shared through <see cref="CalcDb.Sql"/>).</summary>
 internal sealed unsafe class SelectRowSource : IAdoRowSource
 {
+    private readonly AdoOpenSession _session;
     private readonly BoundSelect _plan;
     private readonly SelectCursor _cursor;
     private readonly AdoFieldDescriptor[] _columns;
@@ -110,6 +111,7 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
     private int _knownCount;
 
     private SelectRowSource(
+        AdoOpenSession session,
         BoundSelect plan,
         SelectCursor cursor,
         AdoFieldDescriptor[] columns,
@@ -119,6 +121,7 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
         AdoSelectShape shape,
         bool isSavedQuery)
     {
+        _session = session;
         _plan = plan;
         _cursor = cursor;
         _columns = columns;
@@ -244,18 +247,18 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
             {
                 // r-q53-conv-abspos-subq-loc/subq-grp-decagg-ado-* (3354, Overflow 6), r-q52-ddl-make-domain/domain-ado-* (3078, 3061, 3075):
                 // ACE retains the prepared column schema on Recordset.Fields when execution fails after prepare.
-                failedOpenColumns = BuildSelectColumns(effectiveSql, plan, cursor: null, out _);
+                failedOpenColumns = BuildSelectColumns(session, effectiveSql, plan, cursor: null, out _);
             }
             plan.Dispose();
             providerError = AdoSqlErrors.TryMap(failure!, isSavedQuery, out refusal, isSelect: true);
             return null;
         }
 
-        AdoFieldDescriptor[] columns = BuildSelectColumns(effectiveSql, plan, cursor, out AdoSelectShape shape);
+        AdoFieldDescriptor[] columns = BuildSelectColumns(session, effectiveSql, plan, cursor, out AdoSelectShape shape);
 
         string[] heldTables = [.. plan.Sources.Where(s => s.TableName.Length > 0).Select(s => s.TableName).Distinct(StringComparer.OrdinalIgnoreCase)];
         int knownCount = cursor.Eof ? 0 : -1;
-        return new SelectRowSource(plan, cursor, columns, heldTables, knownCount, context, shape, isSavedQuery);
+        return new SelectRowSource(session, plan, cursor, columns, heldTables, knownCount, context, shape, isSavedQuery);
     }
 
     internal static bool TryPrepareColumns(AdoOpenSession session, string sql, out AdoFieldDescriptor[] columns)
@@ -266,16 +269,28 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
         {
             return false;
         }
-        columns = BuildSelectColumns(sql, plan, cursor: null, out _);
+        columns = BuildSelectColumns(session, sql, plan, cursor: null, out _);
         return true;
     }
 
-    private static AdoFieldDescriptor[] BuildSelectColumns(string sql, BoundSelect plan, SelectCursor? cursor, out AdoSelectShape shape)
+    private static AdoFieldDescriptor[] BuildSelectColumns(AdoOpenSession session, string sql, BoundSelect plan, SelectCursor? cursor, out AdoSelectShape shape)
     {
         IReadOnlyList<ResultColumn> resultCols = cursor is not null ? cursor.Columns : plan.Columns;
         int colCount = resultCols.Count;
         var columns = new AdoFieldDescriptor[colCount];
         SelectSyntax? parsedSelect = SqlParser.Parse(sql, out _);
+        Dictionary<string, IReadOnlyList<ComplexColumnInfo>?>? complexCache = null;
+        ComplexColumnInfo? ResolveComplexColumn(string tableName, string columnName)
+        {
+            complexCache ??= new Dictionary<string, IReadOnlyList<ComplexColumnInfo>?>(StringComparer.OrdinalIgnoreCase);
+            if (!complexCache.TryGetValue(tableName, out IReadOnlyList<ComplexColumnInfo>? infos))
+            {
+                TableDefinition? tbl = session.Sql.Table(tableName);
+                infos = tbl is null ? null : session.Sql.ComplexColumns(tableName, tbl, out _);
+                complexCache[tableName] = infos;
+            }
+            return infos?.FirstOrDefault(i => string.Equals(i.ColumnName, columnName, StringComparison.OrdinalIgnoreCase));
+        }
         try
         {
             shape = ClassifySelectShape(plan, parsedSelect);
@@ -301,7 +316,7 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
                     && canIndexItems
                     ? parsedSelect!.Items[i].Expression?.Syntax.Root
                     : null;
-                columns[i] = AdoFieldDescriptor.FromSelectColumn(resultCols[i], daoType, typeOpen, exprRoot, plan.Sources);
+                columns[i] = AdoFieldDescriptor.FromSelectColumn(resultCols[i], daoType, typeOpen, exprRoot, plan.Sources, ResolveComplexColumn);
             }
             return columns;
         }
@@ -572,6 +587,11 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
     {
         failure = null;
         AdoFieldDescriptor desc = _columns[ordinal];
+        if (desc.MetadataRefusal is { } metaRefusal)
+        {
+            failure = metaRefusal;
+            return null;
+        }
         if (desc.IsBaseTableColumn && desc.AdoType is 204 or 205
             && !IsRecordedBinaryOrOleRead(desc.AdoType, out failure))
         {
@@ -580,10 +600,11 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
 
         bool ok = _cursor.Read(ordinal, out NativeVariant sqlVal, out SqlFailure? sqlFail);
 
-        // Base table Guid or Precision-38 Decimal columns: SelectCursor.Read already stood
+        // Base table Guid, Precision-38 Decimal, or Complex columns: SelectCursor.Read already stood
         // on the row before evaluating BoundExpression, so read directly through the positioned IRecordCursor.
         // Base table Binary (204) and OLE (205) columns now flow through CalcDb.Sql -> AdoFieldValues.FromSqlVariant.
-        if (desc.IsBaseTableColumn && desc.BaseColumn is { } baseCol && baseCol.TypeCode is NativeTypes.Guid or NativeTypes.Numeric)
+        if (desc.IsBaseTableColumn && desc.BaseColumn is { } baseCol
+            && baseCol.TypeCode is NativeTypes.Guid or NativeTypes.Numeric or NativeTypes.Complex)
         {
             if (!ok && sqlFail is { Number: 3021 })
             {
@@ -607,6 +628,10 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
                     ? AdoSqlErrors.RecordIsDeleted().ComFailure
                     : Failure.NotImplemented($"ADO Field.Value raw read failed: {raw.Failure} {raw.Detail}");
                 return null;
+            }
+            if (baseCol.TypeCode == NativeTypes.Complex)
+            {
+                return ReadComplexFieldValue(_session, desc, raw.Value, out failure);
             }
             return AdoFieldValues.FromNative(raw.Value, desc, isClientCursor, out failure);
         }
@@ -643,7 +668,7 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
             return null;
         }
 
-        if (!desc.IsBaseTableColumn && (VarType)sqlVal.Vt == (VarType.Array | VarType.UI1))
+        if (!desc.IsBaseTableColumn && !desc.IsComplexChildValue && (VarType)sqlVal.Vt == (VarType.Array | VarType.UI1))
         {
             failure = Failure.NotModelled(
                 "NotModelled.AdoSqlBinaryNonBaseColumn",
@@ -686,6 +711,110 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
         }
 
         return AdoFieldValues.FromSqlVariant(sqlVal, desc, isClientCursor, out failure);
+    }
+
+    internal static OwnedVariant? ReadComplexFieldValue(
+        AdoOpenSession session,
+        AdoFieldDescriptor desc,
+        NativeValue rawValue,
+        out Failure? failure)
+    {
+        failure = null;
+        if (desc.MetadataRefusal is { } metaRefusal)
+        {
+            failure = metaRefusal;
+            return null;
+        }
+        if (desc.ComplexInfo is not { } cxInfo)
+        {
+            failure = Failure.NotModelled(
+                "NotModelled.AdoComplexFieldType",
+                $"ADO Field.Value for complex column '{desc.Name}' (unidentified complex metadata) is not recorded");
+            return null;
+        }
+        if (rawValue.Kind == NativeKind.Null)
+        {
+            return OwnedVariant.Null();
+        }
+        if (rawValue.Kind != NativeKind.Long)
+        {
+            failure = Failure.NotImplemented($"ADO complex FK value had unexpected kind {rawValue.Kind}");
+            return null;
+        }
+        return ReadComplexDisplayValue(session, cxInfo, (int)rawValue.Integer, out failure);
+    }
+
+    internal static OwnedVariant? ReadComplexDisplayValue(
+        AdoOpenSession session,
+        ComplexColumnInfo cxInfo,
+        int fkId,
+        out Failure? failure)
+    {
+        failure = null;
+        TableDefinition? flatTable = session.Sql.OpenComplexFlatTable(cxInfo.FlatTableId, out string? flatFail);
+        if (flatTable is null)
+        {
+            failure = Failure.NotImplemented($"ADO complex flat table '{cxInfo.FlatTableName}' open failed: {flatFail}");
+            return null;
+        }
+        ColumnDescriptor? fkCol = flatTable.Columns.FirstOrDefault(c => (c.ExtendedFlags & 0x08) != 0);
+        if (fkCol is null)
+        {
+            failure = Failure.NotImplemented($"ADO complex flat table '{cxInfo.FlatTableName}' has no FK column");
+            return null;
+        }
+        ColumnDescriptor? displayCol = cxInfo.DaoComplexType == 101
+            ? flatTable.Columns.FirstOrDefault(c => string.Equals(c.Name, "FileName", StringComparison.OrdinalIgnoreCase))
+            : flatTable.Columns.FirstOrDefault(ComplexColumnsCatalog.IsValueColumn);
+        if (displayCol is null)
+        {
+            failure = Failure.NotModelled(
+                "NotModelled.AdoComplexFieldType",
+                $"ADO complex flat table '{cxInfo.FlatTableName}' display column for DAO type {cxInfo.DaoComplexType} is not recorded");
+            return null;
+        }
+        RowReader? flatReader = session.Sql.OpenRows(flatTable, out string? readerFail);
+        if (flatReader is null)
+        {
+            failure = Failure.NotImplemented($"ADO complex flat table '{cxInfo.FlatTableName}' read failed: {readerFail}");
+            return null;
+        }
+        var values = new List<string>();
+        using (flatReader)
+        {
+            for (RowId? cr = flatReader.Scan.Next(null); cr is { } childRow; cr = flatReader.Scan.Next(childRow))
+            {
+                flatReader.Position(childRow);
+                FieldResult fkRead = flatReader.Read(fkCol);
+                if (!fkRead.Succeeded || fkRead.Value.Kind != NativeKind.Long || (int)fkRead.Value.Integer != fkId)
+                {
+                    continue;
+                }
+                FieldResult valRead = flatReader.Read(displayCol);
+                if (!valRead.Succeeded)
+                {
+                    failure = Failure.NotImplemented($"ADO complex child read failed: {valRead.Failure} {valRead.Detail}");
+                    return null;
+                }
+                if (valRead.Value.Kind == NativeKind.Null)
+                {
+                    continue;
+                }
+                if (valRead.Value.Kind != NativeKind.Text)
+                {
+                    failure = Failure.NotModelled(
+                        "NotModelled.AdoComplexFieldType",
+                        $"ADO complex child display value kind {valRead.Value.Kind} is not recorded");
+                    return null;
+                }
+                values.Add(valRead.Value.Text ?? "");
+            }
+        }
+        // evidence/r-cplx-rebuild/read-cx-ado a1/a2/a5 (f6ba571307.a1):
+        // Through ADO, bare complex columns surface semicolon-joined text in storage scan order, or VT_NULL when empty.
+        return values.Count == 0
+            ? OwnedVariant.Null()
+            : OwnedVariant.FromText(string.Join(";", values));
     }
 
     private bool IsRecordedBinaryOrOleRead(int adoType, out Failure? refusal)
@@ -742,6 +871,7 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
 /// <summary>Server-side row source over a local table's <see cref="TableCursor"/> (<c>adCmdTableDirect</c>).</summary>
 internal sealed class TableRowSource : IAdoRowSource
 {
+    private readonly AdoOpenSession _session;
     private readonly TableDefinition _table;
     private readonly TableCursor _cursor;
     private readonly AdoFieldDescriptor[] _columns;
@@ -750,8 +880,9 @@ internal sealed class TableRowSource : IAdoRowSource
     private readonly bool _fullyScanned;
     private int _currentIndex = -1;
 
-    private TableRowSource(TableDefinition table, TableCursor cursor, AdoFieldDescriptor[] columns, string tableName, List<RowId> rowIds, bool fullyScanned)
+    private TableRowSource(AdoOpenSession session, TableDefinition table, TableCursor cursor, AdoFieldDescriptor[] columns, string tableName, List<RowId> rowIds, bool fullyScanned)
     {
+        _session = session;
         _table = table;
         _cursor = cursor;
         _columns = columns;
@@ -782,7 +913,14 @@ internal sealed class TableRowSource : IAdoRowSource
             return null;
         }
 
-        AdoFieldDescriptor[] columns = [.. table.Columns.Select(c => AdoFieldDescriptor.FromTableColumn(c))];
+        IReadOnlyList<ComplexColumnInfo>? complexInfos = session.Sql.ComplexColumns(tableName, table, out _);
+        AdoFieldDescriptor[] columns = [.. table.Columns.Select(c =>
+        {
+            ComplexColumnInfo? info = c.TypeCode == NativeTypes.Complex
+                ? complexInfos?.FirstOrDefault(i => string.Equals(i.ColumnName, c.Name, StringComparison.OrdinalIgnoreCase))
+                : null;
+            return AdoFieldDescriptor.FromTableColumn(c, complexInfo: info);
+        })];
         var rowIds = new List<RowId>();
         bool fullyScanned = false;
         if (cursor.Eof)
@@ -793,7 +931,7 @@ internal sealed class TableRowSource : IAdoRowSource
         {
             rowIds.Add(first);
         }
-        return new TableRowSource(table, cursor, columns, tableName, rowIds, fullyScanned);
+        return new TableRowSource(session, table, cursor, columns, tableName, rowIds, fullyScanned);
     }
 
     public AdoFieldDescriptor[] Columns => _columns;
@@ -866,6 +1004,11 @@ internal sealed class TableRowSource : IAdoRowSource
     {
         failure = null;
         AdoFieldDescriptor desc = _columns[ordinal];
+        if (desc.MetadataRefusal is { } metaRefusal)
+        {
+            failure = metaRefusal;
+            return null;
+        }
         FieldResult raw = _cursor.Read(_table.Columns[ordinal]);
         if (!raw.Succeeded)
         {
@@ -873,6 +1016,10 @@ internal sealed class TableRowSource : IAdoRowSource
                 ? AdoSqlErrors.RecordIsDeleted().ComFailure
                 : Failure.NotImplemented($"ADO Field.Value table read failed: {raw.Failure} {raw.Detail}");
             return null;
+        }
+        if (_table.Columns[ordinal].TypeCode == NativeTypes.Complex)
+        {
+            return SelectRowSource.ReadComplexFieldValue(_session, desc, raw.Value, out failure);
         }
         return AdoFieldValues.FromNative(raw.Value, desc, isClientCursor, out failure);
     }
@@ -1067,11 +1214,11 @@ internal sealed class MemoryRowSource : IAdoRowSource
                     OwnedVariant? val = inner.ReadValue(c, isClientCursor, out Failure? cellFail);
                     if (val is null)
                     {
-                        // Finding 5: Opening a recordset must not fail because of an unrecorded Binary or OLE column.
+                        // Finding 5: Opening a recordset must not fail because of an unrecorded Binary, OLE, or complex column.
                         // Keep a per-cell refusal sentinel so Open()/Execute() succeed and metadata, RecordCount,
                         // and other columns remain readable while reading this cell refuses by name.
-                        if (columns[c].IsBaseTableColumn
-                            && columns[c].AdoType is 204 or 205
+                        if ((columns[c].MetadataRefusal is not null
+                                || ((columns[c].IsBaseTableColumn || columns[c].IsComplexChildValue) && columns[c].AdoType is 204 or 205))
                             && cellFail is { Kind: FailureKind.NotModelled })
                         {
                             cells[c] = new MemoryCell(null, cellFail);
@@ -7863,7 +8010,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 "Field.GetChunk at BOF, EOF, or without a current row is not recorded"));
         }
         AdoFieldDescriptor desc = _rows!.Columns[ordinal];
-        if (!desc.IsBaseTableColumn || desc.AdoType is not (205 or 203))
+        if (!desc.IsBaseTableColumn || desc.AdoType is not (205 or 203) || desc.BaseColumn?.TypeCode == NativeTypes.Complex)
         {
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.AdoGetChunkFieldType",
@@ -8096,6 +8243,13 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 return field.Fail(AdoErrors.NoCurrentRecord);
             }
             ClientRow targetRow = cb.ActiveRow!;
+            AdoFieldDescriptor cbDesc = _rows.Columns[ordinal];
+            if (cbDesc.BaseColumn?.TypeCode == NativeTypes.Complex || cbDesc.IsComplexChildValue)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AdoComplexWrite",
+                    $"Writing ADO complex field '{cbDesc.Name}' is not recorded"));
+            }
             if (targetRow.State is ClientRowState.Deleted or ClientRowState.Purged)
             {
                 MappedProviderError delErr = AdoSqlErrors.ClientDeletedRowHandle();
@@ -8139,6 +8293,13 @@ internal sealed unsafe class RecordsetObject : AdoObject
             ClearConnectionErrors();
             return field.Fail(AdoErrors.UpdatingNotSupported);
         }
+        AdoFieldDescriptor targetDesc = _rows!.Columns[ordinal];
+        if (targetDesc.BaseColumn?.TypeCode == NativeTypes.Complex || targetDesc.IsComplexChildValue)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoComplexWrite",
+                $"Writing ADO complex field '{targetDesc.Name}' is not recorded"));
+        }
         if (IsReadOnlyLock)
         {
             return NotImplemented($"Field.Value put on a read-only server cursor ({_effectiveCursorType}, {_effectiveLockType}) (not recorded)");
@@ -8159,6 +8320,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
         if (!IsEditingNew && !TrySeekView(_position, out Failure? seekFail))
         {
             return seekFail is not null ? CallResult.Fail(seekFail) : field.Fail(AdoErrors.NoCurrentRecord);
+        }
+        if (targetDesc.MetadataRefusal is { } writeMetaRefusal)
+        {
+            return CallResult.Fail(writeMetaRefusal);
         }
         // r-q2-ado-misc/ado-events-recordset-edit, r-q2-wire/events-ado-recordset, r-q2-cursor-dao/errnest-ado-recordset-event-error:
         // First field write on an unmodified row wraps WillChangeField/FieldChangeComplete in
