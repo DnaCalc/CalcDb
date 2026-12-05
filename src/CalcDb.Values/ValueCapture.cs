@@ -37,7 +37,7 @@ public static unsafe class ValueCapture
             {
                 return Refused(null, CaptureFailureKind.InvalidSource, "A ByRef source needs the member's alias path; this contract allows by-value captures only.");
             }
-            if (!TryDereference(source, out view, out string? why))
+            if (!ByRefVariants.TryDereference(source, out view, out string? why))
             {
                 return Refused(null, CaptureFailureKind.InvalidSource, why!);
             }
@@ -70,62 +70,6 @@ public static unsafe class ValueCapture
     }
 
     private static CaptureResult Refused(CaptureBranch? branch, CaptureFailureKind kind, string detail) => new(branch, null, new CaptureFailure(kind, detail));
-
-    /// <summary>One bounded level of dereferencing for the ByRef forms a by-value snapshot supports.</summary>
-    private static bool TryDereference(NativeVariant* source, out NativeVariant view, out string? why)
-    {
-        VarType referentType = source->Type & ~VarType.ByRef;
-        nint referent = source->Pointer;
-        NativeVariant local = default;
-        view = default;
-        why = null;
-        if (referent == 0)
-        {
-            why = "A ByRef source with a null referent.";
-            return false;
-        }
-        if (referentType == VarType.Variant)
-        {
-            NativeVariant* inner = (NativeVariant*)referent;
-            if (VarTypes.IsByRef(inner->Type))
-            {
-                why = "Nested ByRef beyond one level is not dereferenced.";
-                return false;
-            }
-            view = *inner;
-            return true;
-        }
-        if (VarTypes.IsArray(referentType) || VarTypes.Base(referentType) is VarType.Bstr or VarType.Dispatch or VarType.Unknown)
-        {
-            local.Pointer = *(nint*)referent;
-        }
-        else if (VarTypes.Base(referentType) == VarType.Decimal)
-        {
-            Buffer.MemoryCopy((void*)referent, &local, 16, 16);
-        }
-        else if (ScalarWidth(referentType) is int width and > 0)
-        {
-            Buffer.MemoryCopy((void*)referent, &local.Int64, 8, width);
-        }
-        else
-        {
-            why = $"ByRef {referentType} has no by-value snapshot recipe.";
-            return false;
-        }
-        local.Vt = (ushort)referentType;
-        view = local;
-        return true;
-    }
-
-    private static int ScalarWidth(VarType type) => VarTypes.Base(type) switch
-    {
-        VarType.I1 or VarType.UI1 => 1,
-        VarType.I2 or VarType.UI2 or VarType.Bool => 2,
-        VarType.I4 or VarType.UI4 or VarType.R4 or VarType.Error or VarType.Int or VarType.UInt => 4,
-        VarType.I8 or VarType.UI8 or VarType.R8 or VarType.Currency or VarType.Date => 8,
-        VarType.Empty or VarType.Null => 0,
-        _ => -1,
-    };
 
     /// <summary>Bounded inspection of the active form, with no foreign call. Null means refused (<paramref name="refusal"/>).</summary>
     private static CaptureBranch? Classify(NativeVariant* v, int depth, CaptureContract contract, out CaptureFailure? refusal)

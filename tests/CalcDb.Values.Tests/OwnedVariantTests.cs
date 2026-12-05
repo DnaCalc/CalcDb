@@ -5,6 +5,7 @@ using CalcDb.Values;
 namespace CalcDb.Values.Tests;
 
 /// <summary>W-02/native-declarations-values: ownership states and exact values (T-INT-25, T-INT-34..36, T-INT-39, T-INT-40).</summary>
+[Collection("PendingCleanup")]
 public sealed unsafe class OwnedVariantTests
 {
     [Fact]

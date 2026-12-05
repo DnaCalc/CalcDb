@@ -19,6 +19,7 @@ internal static unsafe partial class Kernel32
     public const uint LockfileFailImmediately = 0x1;
     public const uint LockfileExclusiveLock = 0x2;
 
+    public const int ErrorInvalidHandle = 6;
     public const int ErrorPathNotFound = 3;
     public const int ErrorSharingViolation = 32;
     public const int ErrorLockViolation = 33;

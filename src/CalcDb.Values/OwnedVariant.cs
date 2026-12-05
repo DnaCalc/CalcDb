@@ -29,6 +29,8 @@ public enum OwnershipState
 public sealed unsafe class OwnedVariant : IDisposable
 {
     private NativeVariant* _cell;
+    private int _settling;
+    private int _queuedForCleanup;
 
     private OwnedVariant()
     {
@@ -362,13 +364,16 @@ public sealed unsafe class OwnedVariant : IDisposable
     /// </summary>
     public void Dispose()
     {
-        if (_cell is null)
+        if (_cell is null || Volatile.Read(ref _queuedForCleanup) != 0)
         {
             return;
         }
         if (Clear() != OleAut.S_OK)
         {
-            PendingCleanup.Add(this);
+            if (Interlocked.CompareExchange(ref _queuedForCleanup, 1, 0) == 0)
+            {
+                PendingCleanup.Add(this);
+            }
             return;
         }
         NativeMemory.AlignedFree(_cell);
@@ -379,13 +384,24 @@ public sealed unsafe class OwnedVariant : IDisposable
     /// <summary>Finally free a cell held by <see cref="PendingCleanup"/> once its clear succeeds.</summary>
     internal bool TrySettle()
     {
-        if (Clear() != OleAut.S_OK)
+        if (Interlocked.CompareExchange(ref _settling, 1, 0) != 0)
         {
             return false;
         }
-        NativeMemory.AlignedFree(_cell);
-        _cell = null;
-        return true;
+        try
+        {
+            if (_cell is null || Clear() != OleAut.S_OK)
+            {
+                return false;
+            }
+            NativeMemory.AlignedFree(_cell);
+            _cell = null;
+            return true;
+        }
+        finally
+        {
+            Volatile.Write(ref _settling, 0);
+        }
     }
 }
 

@@ -7,6 +7,9 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="CalcDb.Storage.Tests" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="..\CalcDb.Storage\CalcDb.Storage.csproj" />
   </ItemGroup>
 </Project>

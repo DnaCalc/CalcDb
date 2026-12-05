@@ -79,6 +79,62 @@ public sealed unsafe class WindowsFile : IPositionedFile
     /// <summary>Open an existing file with the admission's access and share flags; a sharing conflict is a typed failure.</summary>
     public static OpenResult Open(string path, Admission admission) => OpenCore(path, admission, Kernel32.OpenExisting);
 
+    /// <summary>Wrap an already-opened <c>FILE_FLAG_OVERLAPPED</c> handle (unassociated with any IOCP) for tests.</summary>
+    internal static WindowsFile FromOverlappedHandle(SafeFileHandle handle, string path, Admission admission)
+    {
+        ArgumentNullException.ThrowIfNull(handle);
+        if (handle.IsInvalid)
+        {
+            throw new ArgumentException("An overlapped handle must be valid.", nameof(handle));
+        }
+        return new WindowsFile(handle, path, admission);
+    }
+
+    /// <summary>Open an overlapped Win32 handle directly via <c>CreateFileW</c> for tests (unassociated with any IOCP).</summary>
+    internal static SafeFileHandle CreateOverlappedHandleForTest(string path)
+    {
+        SafeFileHandle handle = Kernel32.CreateFile(
+            path,
+            Kernel32.GenericRead | Kernel32.GenericWrite,
+            0,
+            0,
+            Kernel32.OpenExisting,
+            Kernel32.FileAttributeNormal | Kernel32.FileFlagOverlapped,
+            0);
+        if (handle.IsInvalid)
+        {
+            int err = Marshal.GetLastPInvokeError();
+            handle.Dispose();
+            throw new IOException($"CreateFileW on '{path}' failed with Win32 error {err}.");
+        }
+        return handle;
+    }
+
+    /// <summary>Test hook invoked on the submitting thread immediately after <c>ERROR_IO_PENDING</c> before waiting.</summary>
+    internal Action<ulong>? OnIoPending { get; set; }
+
+    internal int OutstandingCount
+    {
+        get
+        {
+            lock (_admission)
+            {
+                return _outstanding;
+            }
+        }
+    }
+
+    internal bool IsClosing
+    {
+        get
+        {
+            lock (_admission)
+            {
+                return _closing;
+            }
+        }
+    }
+
     /// <summary>Open the file, creating it empty when it does not exist (a lock file, W-10/native-readers-only).</summary>
     public static OpenResult OpenOrCreate(string path, Admission admission) => OpenCore(path, admission, Kernel32.OpenAlways);
 
@@ -138,7 +194,7 @@ public sealed unsafe class WindowsFile : IPositionedFile
         ulong requestId = (ulong)Interlocked.Increment(ref s_requests);
         if (!Admit())
         {
-            return Receipt(requestId, 0, attempted, TransferStatus.Failed, null, 0, null, error: 6 /* ERROR_INVALID_HANDLE: closing */);
+            return Receipt(requestId, 0, attempted, TransferStatus.Failed, null, 0, null, error: Kernel32.ErrorInvalidHandle /* closing */);
         }
         RequestSlot slot = _slots.TryTake(out RequestSlot? idle) ? idle : new RequestSlot();
         try
@@ -152,6 +208,10 @@ public sealed unsafe class WindowsFile : IPositionedFile
             uint count = 0;
             if (ok || error == Kernel32.ErrorIoPending)
             {
+                if (!ok && error == Kernel32.ErrorIoPending)
+                {
+                    OnIoPending?.Invoke(requestId);
+                }
                 // Pending or immediate: either way the same request settles through GetOverlappedResult. The
                 // registration is disposed before the slot is reused, so a late cancel cannot hit another request.
                 using (cancellation.Register(() => Kernel32.CancelIoEx(_handle, slot.Overlapped)))
@@ -204,7 +264,7 @@ public sealed unsafe class WindowsFile : IPositionedFile
     {
         if (!Admit())
         {
-            return new FileOperationResult(false, 6, "FlushFileBuffers");
+            return new FileOperationResult(false, Kernel32.ErrorInvalidHandle, "FlushFileBuffers");
         }
         try
         {
@@ -225,7 +285,7 @@ public sealed unsafe class WindowsFile : IPositionedFile
     {
         if (!Admit())
         {
-            return new FileOperationResult(false, 6, "SetFileInformationByHandle(FileEndOfFileInfo)");
+            return new FileOperationResult(false, Kernel32.ErrorInvalidHandle, "SetFileInformationByHandle(FileEndOfFileInfo)");
         }
         try
         {
@@ -248,7 +308,7 @@ public sealed unsafe class WindowsFile : IPositionedFile
     {
         if (!Admit())
         {
-            return new LockReceipt(LockOutcome.Failed, offset, length, exclusive, 6);
+            return new LockReceipt(LockOutcome.Failed, offset, length, exclusive, Kernel32.ErrorInvalidHandle);
         }
         RequestSlot slot = _slots.TryTake(out RequestSlot? idle) ? idle : new RequestSlot();
         try
@@ -293,6 +353,11 @@ public sealed unsafe class WindowsFile : IPositionedFile
         {
             throw new InvalidOperationException("Only a granted range is released.");
         }
+        if (!Admit())
+        {
+            Marshal.SetLastPInvokeError(Kernel32.ErrorInvalidHandle);
+            return false;
+        }
         RequestSlot slot = _slots.TryTake(out RequestSlot? idle) ? idle : new RequestSlot();
         try
         {
@@ -302,6 +367,7 @@ public sealed unsafe class WindowsFile : IPositionedFile
         finally
         {
             _slots.Add(slot);
+            Settle();
         }
     }
 
