@@ -137,15 +137,34 @@ public abstract unsafe class DispatchObject : ComObject
 
     protected DispatchObject(InterfaceDecl declaration, nint vtable) : base(vtable, SupportErrorInfo.Vtable)
     {
-        Declaration = declaration;
+        try
+        {
+            ArgumentNullException.ThrowIfNull(declaration);
+            Declaration = declaration;
+        }
+        catch
+        {
+            AbortConstruction();
+            throw;
+        }
     }
 
     protected DispatchObject(InterfaceDecl declaration, nint vtable, ConnectionPointHub connectionPoints)
         : base(vtable, SupportErrorInfo.Vtable, ConnectionPointContainerVtable.Vtable)
     {
-        Declaration = declaration;
-        _connectionPoints = connectionPoints;
-        connectionPoints.AttachOwner(this);
+        try
+        {
+            ArgumentNullException.ThrowIfNull(declaration);
+            ArgumentNullException.ThrowIfNull(connectionPoints);
+            Declaration = declaration;
+            _connectionPoints = connectionPoints;
+            connectionPoints.AttachOwner(this);
+        }
+        catch
+        {
+            AbortConstruction();
+            throw;
+        }
     }
 
     public InterfaceDecl Declaration { get; }

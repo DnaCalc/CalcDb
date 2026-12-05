@@ -165,10 +165,14 @@ internal static class PerUserRegistration
             Write(module, plan);
             return HResults.S_OK;
         }
-        catch (Exception e) when (e is UnauthorizedAccessException or IOException or System.Security.SecurityException)
+        catch (Exception e)
         {
             _ = Unregister();
-            return e.HResult < 0 ? e.HResult : HResults.E_UNEXPECTED;
+            if (e is UnauthorizedAccessException or IOException or System.Security.SecurityException)
+            {
+                return e.HResult < 0 ? e.HResult : HResults.E_UNEXPECTED;
+            }
+            throw;
         }
     }
 
@@ -255,30 +259,67 @@ internal static class PerUserRegistration
         string[] segments = path.Split('\\');
         RegistryKey current = classes;
         string sofar = "";
-        for (int i = 0; i < segments.Length; i++)
+        try
         {
-            sofar = i == 0 ? segments[0] : sofar + @"\" + segments[i];
-            RegistryKey? next = current.OpenSubKey(segments[i], writable: true);
-            bool last = i == segments.Length - 1;
-            if (next is null)
+            for (int i = 0; i < segments.Length; i++)
             {
-                next = current.CreateSubKey(segments[i], writable: true);
-                created.Add(sofar);
-                record.SetValue(KeysValue, created.ToArray(), RegistryValueKind.MultiString);
-                next.SetValue(Marker, id);
+                sofar = i == 0 ? segments[0] : sofar + @"\" + segments[i];
+                RegistryKey? next = current.OpenSubKey(segments[i], writable: true);
+                bool last = i == segments.Length - 1;
+                if (next is null)
+                {
+                    next = current.CreateSubKey(segments[i], writable: true);
+                    try
+                    {
+                        next.SetValue(Marker, id);
+                        created.Add(sofar);
+                        record.SetValue(KeysValue, created.ToArray(), RegistryValueKind.MultiString);
+                    }
+                    catch
+                    {
+                        next.Dispose();
+                        try
+                        {
+                            current.DeleteSubKey(segments[i], throwOnMissingSubKey: false);
+                        }
+                        catch
+                        {
+                        }
+                        if (created.Count > 0 && created[^1] == sofar)
+                        {
+                            created.RemoveAt(created.Count - 1);
+                            try
+                            {
+                                record.SetValue(KeysValue, created.ToArray(), RegistryValueKind.MultiString);
+                            }
+                            catch
+                            {
+                            }
+                        }
+                        throw;
+                    }
+                }
+                else if (last && next.GetValue(Marker) as string != id)
+                {
+                    next.Dispose();
+                    throw new IOException($@"HKCU\{Classes}\{sofar} exists and is not CalcDb's: it is never written");
+                }
+                if (!ReferenceEquals(current, classes))
+                {
+                    current.Dispose();
+                }
+                current = next;
             }
-            else if (last && next.GetValue(Marker) as string != id)
-            {
-                next.Dispose();
-                throw new IOException($@"HKCU\{Classes}\{sofar} exists and is not CalcDb's: it is never written");
-            }
+            return current;
+        }
+        catch
+        {
             if (!ReferenceEquals(current, classes))
             {
                 current.Dispose();
             }
-            current = next;
+            throw;
         }
-        return current;
     }
 
     private static bool Exists(RegistryKey root, string path)

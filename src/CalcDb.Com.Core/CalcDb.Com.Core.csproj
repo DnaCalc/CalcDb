@@ -11,6 +11,9 @@
     <InvariantGlobalization>false</InvariantGlobalization>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="CalcDb.Com.Tests" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="..\CalcDb.Foundation\CalcDb.Foundation.csproj" />
     <ProjectReference Include="..\CalcDb.Values\CalcDb.Values.csproj" />
     <ProjectReference Include="..\CalcDb.Values.Windows\CalcDb.Values.Windows.csproj" />

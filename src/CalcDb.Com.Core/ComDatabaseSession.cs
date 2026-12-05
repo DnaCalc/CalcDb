@@ -222,26 +222,47 @@ public sealed class ComDatabaseSession : IPublicationTarget
     /// </summary>
     public void AttachFileCoordinator(InProcessFileCoordinator coordinator, EngineKind kind)
     {
-        _fileCoordinator = coordinator;
-        coordinator.RegisterSession(this, kind, Exclusive, ReadOnly);
-        if (_file is { } file)
+        ArgumentNullException.ThrowIfNull(coordinator);
+        ObjectDisposedException.ThrowIf(_file is null, this);
+        if (_fileCoordinator is not null)
         {
-            file.OnPagesWritten = (pages, extentPages) => coordinator.RecordDiskWrite(this, pages, extentPages);
+            throw new InvalidOperationException("This session is already attached to a file coordinator.");
         }
-        Cache.OnWriteLockAcquired = (_, resources) =>
+
+        coordinator.RegisterSession(this, kind, Exclusive, ReadOnly);
+        try
         {
-            if (resources.Count == 0)
+            _fileCoordinator = coordinator;
+            if (_file is { } file)
             {
-                return;
+                file.OnPagesWritten = (pages, extentPages) => coordinator.RecordDiskWrite(this, pages, extentPages);
             }
-            ulong[] targets = new ulong[resources.Count + 1];
-            targets[0] = 0;
-            for (int i = 0; i < resources.Count; i++)
+            Cache.OnWriteLockAcquired = (_, resources) =>
             {
-                targets[i + 1] = resources[i].Page;
+                if (resources.Count == 0)
+                {
+                    return;
+                }
+                ulong[] targets = new ulong[resources.Count + 1];
+                targets[0] = 0;
+                for (int i = 0; i < resources.Count; i++)
+                {
+                    targets[i + 1] = resources[i].Page;
+                }
+                RefreshExternallyModifiedPages(targets);
+            };
+        }
+        catch
+        {
+            if (_file is { } file)
+            {
+                file.OnPagesWritten = null;
             }
-            RefreshExternallyModifiedPages(targets);
-        };
+            Cache.OnWriteLockAcquired = null;
+            _fileCoordinator = null;
+            FileSessionPool.UnregisterSession(coordinator, this);
+            throw;
+        }
     }
 
     /// <summary>
@@ -495,8 +516,14 @@ public sealed class ComDatabaseSession : IPublicationTarget
         _relationships = null;
         _checkConstraints = null;
         _relationshipContext = null;
-        onCatalogReloaded?.Invoke();
-        InvalidateEditContexts(isTableHeld);
+        try
+        {
+            onCatalogReloaded?.Invoke();
+        }
+        finally
+        {
+            InvalidateEditContexts(isTableHeld);
+        }
         return null;
     }
 
@@ -588,20 +615,28 @@ public sealed class ComDatabaseSession : IPublicationTarget
             _ruleBinder,
             Format.IndexDescriptor,
             CheckConstraintCatalog.ForTable(checkConstraints, entry.Name));
-        _relationshipContext ??= new CatalogRelationshipContext(Cache, Format, relationships, PageCount, ResolveEditContextByName);
-        IRelationshipProbe? relProbe = _relationshipContext.ForTable(entry.Name, table);
-        // The table's footprints over this session's cache: the local lock manager and the physical compiler (W-05/local-lockers-rebase, W-05/same-width-mutation, W-05/growth-structural-closure).
-        var context = new TableEditContext(semantics, new StoredUniqueProbe(Cache, Format, table, PageCount), SessionLocale.Lcid, relProbe is not null, new TableFootprints(Cache, Format, table, PageCount), relProbe);
-        if (semantics.HasAppendOnlyColumns)
+        try
         {
-            IMutationRuleBinder binder = _ruleBinder;
-            int tableId = entry.Id;
-            context.AfterRowMutation = (ws, kind, newVals, oldVals) =>
-                ComplexVersionHistory.RecordIfNeeded(Cache, Format, Catalog, PageCount, SessionLocale.Lcid, semantics, tableId, binder, ws, kind, newVals, oldVals);
+            _relationshipContext ??= new CatalogRelationshipContext(Cache, Format, relationships, PageCount, ResolveEditContextByName);
+            IRelationshipProbe? relProbe = _relationshipContext.ForTable(entry.Name, table);
+            // The table's footprints over this session's cache: the local lock manager and the physical compiler (W-05/local-lockers-rebase, W-05/same-width-mutation, W-05/growth-structural-closure).
+            var context = new TableEditContext(semantics, new StoredUniqueProbe(Cache, Format, table, PageCount), SessionLocale.Lcid, relProbe is not null, new TableFootprints(Cache, Format, table, PageCount), relProbe);
+            if (semantics.HasAppendOnlyColumns)
+            {
+                IMutationRuleBinder binder = _ruleBinder;
+                int tableId = entry.Id;
+                context.AfterRowMutation = (ws, kind, newVals, oldVals) =>
+                    ComplexVersionHistory.RecordIfNeeded(Cache, Format, Catalog, PageCount, SessionLocale.Lcid, semantics, tableId, binder, ws, kind, newVals, oldVals);
+            }
+            _onEditContextCreated?.Invoke(context, entry, table);
+            _editContexts.Add(entry.Id, context);
+            return context;
         }
-        _onEditContextCreated?.Invoke(context, entry, table);
-        _editContexts.Add(entry.Id, context);
-        return context;
+        catch
+        {
+            semantics.Dispose();
+            throw;
+        }
     }
 
     private TableEditContext? ResolveEditContextByName(string tableName)
@@ -643,8 +678,14 @@ public sealed class ComDatabaseSession : IPublicationTarget
         _relationships = null;
         _checkConstraints = null;
         _relationshipContext = null;
-        onCatalogReloaded?.Invoke();
-        InvalidateEditContexts(isTableHeld);
+        try
+        {
+            onCatalogReloaded?.Invoke();
+        }
+        finally
+        {
+            InvalidateEditContexts(isTableHeld);
+        }
         return null;
     }
 
@@ -672,52 +713,146 @@ public sealed class ComDatabaseSession : IPublicationTarget
 
     public void DisposeFile()
     {
-        if (_file is { } file)
+        SessionFile? file = _file;
+        _file = null;
+        InProcessFileCoordinator? coordinator = _fileCoordinator;
+        _fileCoordinator = null;
+        Cache.OnWriteLockAcquired = null;
+
+        Exception? firstFailure = null;
+        if (file is not null)
         {
             file.OnPagesWritten = null;
-            file.Dispose();
-            _file = null;
+            try
+            {
+                file.Dispose();
+            }
+            catch (Exception ex)
+            {
+                firstFailure = ex;
+            }
         }
-        if (_fileCoordinator is { } coordinator)
+        if (coordinator is not null)
         {
-            _fileCoordinator = null;
-            FileSessionPool.UnregisterSession(coordinator, this);
+            try
+            {
+                FileSessionPool.UnregisterSession(coordinator, this);
+            }
+            catch (Exception ex)
+            {
+                firstFailure = firstFailure is null ? ex : new AggregateException(firstFailure, ex);
+            }
+        }
+        if (firstFailure is not null)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(firstFailure).Throw();
         }
     }
 
     public void DisposeLockFile()
     {
-        _writerLockFile?.Dispose();
+        LockFile? writerLock = _writerLockFile;
         _writerLockFile = null;
-        _lockFile?.Dispose();
+        LockFile? lockFile = _lockFile;
         _lockFile = null;
+
+        Exception? firstFailure = null;
+        if (writerLock is not null)
+        {
+            try
+            {
+                writerLock.Dispose();
+            }
+            catch (Exception ex)
+            {
+                firstFailure = ex;
+            }
+        }
+        if (lockFile is not null)
+        {
+            try
+            {
+                lockFile.Dispose();
+            }
+            catch (Exception ex)
+            {
+                firstFailure = firstFailure is null ? ex : new AggregateException(firstFailure, ex);
+            }
+        }
+        if (firstFailure is not null)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(firstFailure).Throw();
+        }
     }
 
     public void DisposeEditContexts()
     {
-        if (_editContexts is { } contexts)
+        Dictionary<int, TableEditContext>? contexts = _editContexts;
+        _editContexts = null;
+        List<MutationSemantics>? retired = _retiredSemantics;
+        _retiredSemantics = null;
+
+        List<Exception>? failures = null;
+        if (contexts is not null)
         {
             foreach (TableEditContext context in contexts.Values)
             {
-                context.Semantics.Dispose();
+                try
+                {
+                    context.Semantics.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    (failures ??= []).Add(ex);
+                }
             }
-            _editContexts = null;
         }
-        if (_retiredSemantics is { } retired)
+        if (retired is not null)
         {
             foreach (MutationSemantics semantics in retired)
             {
-                semantics.Dispose();
+                try
+                {
+                    semantics.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    (failures ??= []).Add(ex);
+                }
             }
-            _retiredSemantics = null;
+        }
+        if (failures is { Count: 1 })
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failures[0]).Throw();
+        }
+        if (failures is { Count: > 1 })
+        {
+            throw new AggregateException(failures);
         }
     }
 
     public void DisposeAll()
     {
-        DisposeEditContexts();
-        DisposeLockFile();
-        DisposeFile();
+        List<Exception>? failures = null;
+        foreach (Action step in new Action[] { DisposeEditContexts, DisposeLockFile, DisposeFile })
+        {
+            try
+            {
+                step();
+            }
+            catch (Exception ex)
+            {
+                (failures ??= []).Add(ex);
+            }
+        }
+        if (failures is { Count: 1 })
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failures[0]).Throw();
+        }
+        if (failures is { Count: > 1 })
+        {
+            throw new AggregateException(failures);
+        }
     }
 
     private void InvalidateEditContexts(Func<string, bool> isTableHeld)

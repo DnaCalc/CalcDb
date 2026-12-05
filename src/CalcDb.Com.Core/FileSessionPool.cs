@@ -546,11 +546,25 @@ public static class FileSessionPool
     /// <summary>Pool a session this thread and host binding just opened with the mode of its first binding.</summary>
     public static PooledFileSession Register(string fullPath, ulong bindingIdentity, ComDatabaseSession session, FileBinding first)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(fullPath);
+        ArgumentNullException.ThrowIfNull(session);
+        if (session.Closed)
+        {
+            throw new ObjectDisposedException(nameof(ComDatabaseSession), "Cannot register a closed database session in FileSessionPool.");
+        }
         int thread = Environment.CurrentManagedThreadId;
+        var key = new Key(fullPath, thread, bindingIdentity);
         var pooled = new PooledFileSession(fullPath, session, first, thread, bindingIdentity);
         lock (Gate)
         {
-            Open.TryAdd(new Key(fullPath, thread, bindingIdentity), pooled);
+            if (Open.TryGetValue(key, out PooledFileSession? existing))
+            {
+                if (!existing.Session.Closed)
+                {
+                    throw new InvalidOperationException($"A live pooled session is already registered for '{fullPath}' on thread {thread} and binding {bindingIdentity}.");
+                }
+            }
+            Open[key] = pooled;
         }
         return pooled;
     }
@@ -574,6 +588,10 @@ public static class FileSessionPool
     {
         lock (Gate)
         {
+            if (pooled.Holders <= 0)
+            {
+                return false;
+            }
             if (isOwnWriter && pooled.ActiveWriters > 0)
             {
                 pooled.ActiveWriters--;

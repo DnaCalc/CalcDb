@@ -41,16 +41,45 @@ public static unsafe partial class TypeLibrary
     /// <summary>Build and save the image of every library into <paramref name="directory"/>; the first failure, or S_OK.</summary>
     public static int SaveImages(string directory)
     {
+        var written = new List<string>();
         foreach (LibraryDecl decl in DeclarationIndex.Libraries)
         {
-            int hr = Build(decl, Path.Combine(directory, ImageFile(decl)), out nint built);
+            string targetPath = Path.Combine(directory, ImageFile(decl));
+            bool existedBefore = File.Exists(targetPath);
+            int hr = Build(decl, targetPath, out nint built);
             if (hr < 0)
             {
+                if (!existedBefore && File.Exists(targetPath))
+                {
+                    TryDeleteFile(targetPath);
+                }
+                foreach (string prior in written)
+                {
+                    TryDeleteFile(prior);
+                }
                 return hr;
+            }
+            if (!existedBefore)
+            {
+                written.Add(targetPath);
             }
             Release(built);
         }
         return HResults.S_OK;
+    }
+
+    private static void TryDeleteFile(string path)
+    {
+        try
+        {
+            File.Delete(path);
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
     }
 
     /// <summary>The ITypeInfo of an interface's dispatch view, retained for the caller, or the failure HRESULT.</summary>
@@ -70,19 +99,22 @@ public static unsafe partial class TypeLibrary
     {
         lock (Gate)
         {
-            if (!Loaded.TryGetValue(decl, out (nint Library, int Failure) loaded))
+            if (Loaded.TryGetValue(decl, out (nint Library, int Failure) cached) && cached.Library != 0)
             {
-                string path = Path.Combine(ImageDirectory, ImageFile(decl));
-                loaded.Failure = OleAut.LoadTypeLibEx(path, 2 /* REGKIND_NONE */, out loaded.Library);
-                if (loaded.Failure < 0)
-                {
-                    loaded.Library = 0;
-                    BuildFailureStep = $"LoadTypeLibEx {path} failed with 0x{loaded.Failure:X8}";
-                }
-                Loaded[decl] = loaded;
+                failure = cached.Failure;
+                return cached.Library;
             }
-            failure = loaded.Failure;
-            return loaded.Library;
+            string path = Path.Combine(ImageDirectory, ImageFile(decl));
+            int hr = OleAut.LoadTypeLibEx(path, 2 /* REGKIND_NONE */, out nint library);
+            if (hr < 0 || library == 0)
+            {
+                BuildFailureStep = $"LoadTypeLibEx {path} failed with 0x{hr:X8}";
+                failure = hr < 0 ? hr : HResults.E_UNEXPECTED;
+                return 0;
+            }
+            Loaded[decl] = (library, hr);
+            failure = hr;
+            return library;
         }
     }
 

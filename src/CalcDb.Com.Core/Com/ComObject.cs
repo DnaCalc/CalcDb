@@ -23,6 +23,7 @@ public static class ModuleLifetime
     private static long _objects;
     private static long _locks;
     private static long _lockUnderflows;
+    private static long _abortedConstructions;
 
     public static long Objects => Interlocked.Read(ref _objects);
 
@@ -31,9 +32,14 @@ public static class ModuleLifetime
     /// <summary>LockServer(FALSE) calls with no lock outstanding; kept visible, never forced to zero.</summary>
     public static long LockUnderflows => Interlocked.Read(ref _lockUnderflows);
 
+    /// <summary>Number of failed <see cref="ComObject"/> constructions cleanly rolled back via <see cref="ComObject.AbortConstruction"/>.</summary>
+    public static long AbortedConstructions => Interlocked.Read(ref _abortedConstructions);
+
     public static void ObjectCreated() => Interlocked.Increment(ref _objects);
 
     public static void ObjectFreed() => Interlocked.Decrement(ref _objects);
+
+    public static void ConstructionAborted() => Interlocked.Increment(ref _abortedConstructions);
 
     public static void Lock() => Interlocked.Increment(ref _locks);
 
@@ -75,7 +81,15 @@ public abstract unsafe class ComObject
     {
         _headCount = vtables.Length;
         _heads = (InterfaceHead*)NativeMemory.AllocZeroed((nuint)(sizeof(InterfaceHead) * _headCount));
-        _self = GCHandle.Alloc(this);
+        try
+        {
+            _self = GCHandle.Alloc(this);
+        }
+        catch
+        {
+            NativeMemory.Free(_heads);
+            throw;
+        }
         for (int i = 0; i < _headCount; i++)
         {
             _heads[i].Vtable = vtables[i];
@@ -219,6 +233,19 @@ public abstract unsafe class ComObject
         _references = 1;
         ModuleLifetime.ObjectCreated();
     }
+
+    /// <summary>Roll back base construction accounting and native allocations if a subclass constructor throws.</summary>
+    protected void AbortConstruction()
+    {
+        if (_self.IsAllocated)
+        {
+            ModuleLifetime.ObjectFreed();
+            ModuleLifetime.ConstructionAborted();
+            Discard();
+        }
+    }
+
+    internal bool HasLiveHandle => _self.IsAllocated;
 
     /// <summary>Free the heads and the handle: at the final release, or when a parent drops a parked wrapper.</summary>
     public void Discard()

@@ -3,18 +3,6 @@ using CalcDb.Com.Com;
 
 namespace CalcDb.Com.Host;
 
-/// <summary>Where the process host anchor is (II-13 §23).</summary>
-internal enum HostLifecycle
-{
-    /// <summary>No host has bootstrapped: compatibility creation is refused.</summary>
-    Absent,
-
-    Active,
-
-    /// <summary>The host began shutdown: no new compatibility creation; issued objects keep their binding.</summary>
-    Stopping,
-}
-
 /// <summary>
 /// The bootstrap offer, contract 1.0 (I-HOST-1 HOST-ABI): fixed-width fields only. The 16-byte header (size, version,
 /// target ABI) is validated before anything after it is read; a later minor version may be longer, and only this
@@ -44,19 +32,6 @@ internal struct BootstrapResult
     public ulong GrantedCapabilities;
 }
 
-/// <summary>Named bootstrap outcomes (FACILITY_ITF, CalcDb's own range).</summary>
-internal static class HostResults
-{
-    public const int HeaderTooSmall = unchecked((int)0x80040A01);
-    public const int MajorMismatch = unchecked((int)0x80040A02);
-    public const int TargetAbiMismatch = unchecked((int)0x80040A03);
-    public const int TailMissing = unchecked((int)0x80040A04);
-    public const int MissingCapability = unchecked((int)0x80040A05);
-    public const int AlreadyBound = unchecked((int)0x80040A06);
-    public const int HostStopping = unchecked((int)0x80040A07);
-    public const int NotTheActiveBinding = unchecked((int)0x80040A08);
-}
-
 /// <summary>
 /// The process host anchor (I-HOST-1 HOST-BOOT): the host loads and pins the module, bootstraps outside DllMain, and
 /// only then are compatibility identities served. The binding is built completely before it is published; nothing
@@ -64,22 +39,31 @@ internal static class HostResults
 /// </summary>
 internal static unsafe class HostAnchor
 {
-    public const ushort ContractMajor = 1;
-    public const ushort ContractMinor = 0;
+    public const ushort ContractMajor = HostBootstrapSpec.ContractMajor;
+    public const ushort ContractMinor = HostBootstrapSpec.ContractMinor;
 
     /// <summary>The Windows x64 target (W-02/target-declarations, TargetDeclarations.WindowsX64).</summary>
-    public const uint WindowsX64 = 1;
+    public const uint WindowsX64 = HostBootstrapSpec.WindowsX64;
 
     /// <summary>Capabilities this build can honour when a host requires them: none yet.</summary>
     public const ulong KnownCapabilities = 0;
 
-    private const int HeaderBytes = 16;
     private static readonly Lock Gate = new();
     private static ulong _nextIdentity = 1;
     private static HostBinding? _active;
     private static HostBinding? _standalone;
+    private static HostLifecycle _state = HostLifecycle.Absent;
 
-    public static HostLifecycle State { get; private set; } = HostLifecycle.Absent;
+    public static HostLifecycle State
+    {
+        get
+        {
+            lock (Gate)
+            {
+                return _state;
+            }
+        }
+    }
 
     /// <summary>The Active binding, or null when the anchor is Absent or Stopping.</summary>
     public static HostBinding? Active
@@ -88,7 +72,7 @@ internal static unsafe class HostAnchor
         {
             lock (Gate)
             {
-                return State == HostLifecycle.Active ? _active : null;
+                return _state == HostLifecycle.Active ? _active : null;
             }
         }
     }
@@ -112,7 +96,8 @@ internal static unsafe class HostAnchor
             return HResults.E_POINTER;
         }
         uint size = offer->Size;
-        if (size < HeaderBytes || result->Size < 8)
+        uint resultSize = result->Size;
+        if (size < HostBootstrapSpec.HeaderBytes || resultSize < 8)
         {
             return HostResults.HeaderTooSmall;
         }
@@ -136,20 +121,24 @@ internal static unsafe class HostAnchor
         HostBinding binding;
         lock (Gate)
         {
-            if (State == HostLifecycle.Active)
+            if (_state == HostLifecycle.Active)
             {
                 return HostResults.AlreadyBound;
             }
-            if (State == HostLifecycle.Stopping)
+            if (_state == HostLifecycle.Preparing)
+            {
+                return HostResults.AlreadyPreparing;
+            }
+            if (_state is HostLifecycle.Stopping or HostLifecycle.Settling or HostLifecycle.Residual or HostLifecycle.Detached)
             {
                 return HostResults.HostStopping;
             }
             binding = new HostBinding(_nextIdentity++, false, prefix.HostIncarnation, prefix.Major, Math.Min(prefix.Minor, ContractMinor), WindowsX64, prefix.OfferedCapabilities & KnownCapabilities);
             _active = binding;
-            State = HostLifecycle.Active;
+            _state = HostLifecycle.Active;
         }
-        BootstrapResult answer = new() { Size = result->Size, Major = ContractMajor, Minor = ContractMinor, BindingIdentity = binding.Identity, GrantedCapabilities = binding.Capabilities };
-        uint writable = Math.Min(result->Size, (uint)sizeof(BootstrapResult));
+        BootstrapResult answer = new() { Size = resultSize, Major = ContractMajor, Minor = ContractMinor, BindingIdentity = binding.Identity, GrantedCapabilities = binding.Capabilities };
+        uint writable = Math.Min(resultSize, (uint)sizeof(BootstrapResult));
         Buffer.MemoryCopy(&answer, result, writable, writable);
         return HResults.S_OK;
     }
@@ -159,11 +148,11 @@ internal static unsafe class HostAnchor
     {
         lock (Gate)
         {
-            if (State != HostLifecycle.Active || _active?.Identity != bindingIdentity)
+            if (_state != HostLifecycle.Active || _active?.Identity != bindingIdentity)
             {
                 return HostResults.NotTheActiveBinding;
             }
-            State = HostLifecycle.Stopping;
+            _state = HostLifecycle.Stopping;
             return HResults.S_OK;
         }
     }

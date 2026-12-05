@@ -259,11 +259,12 @@ public sealed unsafe partial class ComDispatchInvokerOwner : IHostInvokerOwner
         ArgumentNullException.ThrowIfNull(metadata);
         ArgumentException.ThrowIfNullOrWhiteSpace(providerIdentity);
 
+        HostApartmentContext resolvedApartment = apartmentContext ?? CurrentApartmentContext();
         _lease = new DispatchLease(dispatch, addRef);
         Metadata = metadata;
         ProviderIdentity = providerIdentity;
         ProviderIncarnation = Math.Max(1, providerIncarnation);
-        ApartmentContext = apartmentContext ?? CurrentApartmentContext();
+        ApartmentContext = resolvedApartment;
     }
 
     private ComDispatchInvokerOwner(
@@ -1016,20 +1017,31 @@ public static unsafe class ComDispatchTypeInfoImporter
 
         var registered = new List<FunctionDescriptor>(members.Count);
         HostApartmentContext apt = options.ApartmentContext ?? CurrentApartmentContext();
-        foreach (ImportedComDispatchMember member in members)
+        try
         {
-            using var tempOwner = new ComDispatchInvokerOwner(
-                dispatch,
-                member.Metadata,
-                options.ProviderIdentity,
-                options.ProviderIncarnation,
-                apt,
-                addRef: true);
+            foreach (ImportedComDispatchMember member in members)
+            {
+                using var tempOwner = new ComDispatchInvokerOwner(
+                    dispatch,
+                    member.Metadata,
+                    options.ProviderIdentity,
+                    options.ProviderIncarnation,
+                    apt,
+                    addRef: true);
 
-            FunctionRegistration reg = member.CreateRegistration(tempOwner);
-            registered.Add(registry.Register(reg, replaceExisting));
+                FunctionRegistration reg = member.CreateRegistration(tempOwner);
+                registered.Add(registry.Register(reg, replaceExisting));
+            }
+            return registered;
         }
-        return registered;
+        catch
+        {
+            for (int i = registered.Count - 1; i >= 0; i--)
+            {
+                _ = registry.UnregisterByIdentity(registered[i].FunctionIdentity);
+            }
+            throw;
+        }
     }
 
     private static ImportedComDispatchMember? ImportFuncDesc(
@@ -1408,21 +1420,35 @@ public sealed class ComHostExtensionSession : IDisposable
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentNullException.ThrowIfNull(options);
 
+        SandboxPolicy priorPolicy = PolicyPublisher.Current;
         IReadOnlyList<FunctionDescriptor> registered = ComDispatchTypeInfoImporter.ImportAndRegister(
             Registry,
             dispatch,
             options,
             replaceExisting);
 
-        for (int i = 0; i < registered.Count; i++)
+        try
         {
-            FunctionDescriptor desc = registered[i];
-            if (desc.SemanticFamily == FunctionSemanticFamily.OptInDnaHost)
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+            for (int i = 0; i < registered.Count; i++)
             {
-                _ = PolicyPublisher.GrantCapability(desc.PolicyCapabilityIdentity);
+                FunctionDescriptor desc = registered[i];
+                if (desc.SemanticFamily == FunctionSemanticFamily.OptInDnaHost)
+                {
+                    _ = PolicyPublisher.GrantCapability(desc.PolicyCapabilityIdentity);
+                }
             }
+            return registered;
         }
-        return registered;
+        catch
+        {
+            for (int i = registered.Count - 1; i >= 0; i--)
+            {
+                _ = Registry.UnregisterByIdentity(registered[i].FunctionIdentity);
+            }
+            _ = PolicyPublisher.Publish(priorPolicy);
+            throw;
+        }
     }
 
     public IReadOnlyList<FunctionDescriptor> RegisterDispatch(
@@ -1454,8 +1480,14 @@ public sealed class ComHostExtensionSession : IDisposable
     {
         if (Interlocked.Exchange(ref _disposed, 1) == 0)
         {
-            _ = OperationScope.RequestClose();
-            Registry.Dispose();
+            try
+            {
+                _ = OperationScope.RequestClose();
+            }
+            finally
+            {
+                Registry.Dispose();
+            }
         }
     }
 }

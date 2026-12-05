@@ -350,9 +350,19 @@ public sealed class SessionFile : IPositionedFile
         {
             throw new InvalidOperationException("The session already has its cache.");
         }
-        _pageSize = pageSize;
-        _spill = TemporarySpillFile.Deferred(pageSize);
-        return new PageCache(new FilePageSource(this, (uint)pageSize, 0xFFFFFF, uint.MaxValue), Incarnation, pageSize, frames, spill: _spill, locks: locks);
+        TemporarySpillFile spill = TemporarySpillFile.Deferred(pageSize);
+        try
+        {
+            var cache = new PageCache(new FilePageSource(this, (uint)pageSize, 0xFFFFFF, uint.MaxValue), Incarnation, pageSize, frames, spill: spill, locks: locks);
+            _pageSize = pageSize;
+            _spill = spill;
+            return cache;
+        }
+        catch
+        {
+            spill.Dispose();
+            throw;
+        }
     }
 
     /// <summary>
@@ -371,10 +381,23 @@ public sealed class SessionFile : IPositionedFile
         {
             throw new InvalidOperationException("The session already has its cache.");
         }
-        _pageSize = pageSize;
-        _spill = TemporarySpillFile.Deferred(pageSize);
-        encryptedFile = new EncryptedDatabaseFile(this, new FilePageSource(this, (uint)pageSize, 0xFFFFFF, uint.MaxValue), pageSize, initialCipher);
-        return new PageCache(encryptedFile, Incarnation, pageSize, frames, spill: _spill, locks: locks);
+        TemporarySpillFile spill = TemporarySpillFile.Deferred(pageSize);
+        EncryptedDatabaseFile? enc = null;
+        try
+        {
+            enc = new EncryptedDatabaseFile(this, new FilePageSource(this, (uint)pageSize, 0xFFFFFF, uint.MaxValue), pageSize, initialCipher);
+            var cache = new PageCache(enc, Incarnation, pageSize, frames, spill: spill, locks: locks);
+            _pageSize = pageSize;
+            _spill = spill;
+            encryptedFile = enc;
+            return cache;
+        }
+        catch
+        {
+            enc?.Dispose();
+            spill.Dispose();
+            throw;
+        }
     }
 
     /// <summary>The path of the session's spill file, once <see cref="CreateCache"/> chose it (the file exists from the first spill).</summary>
@@ -436,8 +459,15 @@ public sealed class SessionFile : IPositionedFile
             _disposed = true;
             bool heldLease = _holdsWriterLease;
             _holdsWriterLease = false;
-            _backing.Release(heldLease);
-            _spill?.Dispose();
+            try
+            {
+                _backing.Release(heldLease);
+            }
+            finally
+            {
+                _spill?.Dispose();
+                _spill = null;
+            }
         }
     }
 
