@@ -1,0 +1,2804 @@
+using System.Buffers.Binary;
+using System.Security.Cryptography;
+using System.Text;
+using CalcDb.Format;
+using CalcDb.Isam;
+using CalcDb.Storage;
+
+namespace CalcDb.Catalog.Repair;
+
+/// <summary>
+/// One audited claim on a physical page by a catalog or user object (II-14 §25, F-175).
+/// </summary>
+internal sealed record PageOwnerClaim(int ObjectId, string ObjectName, string Role, int? IndexNumber = null);
+
+/// <summary>
+/// Audited state of one local table discovered during conservative repair inspection.
+/// </summary>
+internal sealed class AuditedTable
+{
+    public required DatabaseCompactor.SourceObjectRow ObjectRow { get; init; }
+    public TableDefinition? Definition { get; set; }
+    public List<(DatabaseCompactor.SourceRawRow Row, RowId Root)> VerifiedRows { get; } = [];
+    public bool AllRowsVerifiedComplete { get; set; }
+    public bool HasDataDamage { get; set; }
+    public bool HasOwnershipConflict { get; set; }
+    public bool IsSuppressed { get; set; }
+    public List<int> DamagedIndexPhysicalNumbers { get; } = [];
+    public List<int> UnsupportedOrCorruptIndexPhysicalNumbers { get; } = [];
+    public List<uint> ClaimedPages { get; } = [];
+}
+
+/// <summary>
+/// Complete deterministic structural audit over an immutable database image snapshot (II-14 §25, T-PLAT-49).
+/// </summary>
+public sealed class DamageAuditReport
+{
+    public required FileFormat? Format { get; init; }
+    public TextSortOrder SortOrder { get; init; }
+    public ushort CodePage { get; init; }
+    public ulong CreationDateBits { get; init; }
+    public byte[] SidKeystream { get; init; } = [];
+    public required long SourceLength { get; init; }
+    public required string SourceSha256 { get; init; }
+    public required uint PageCount { get; init; }
+    public required bool IsUnrecoverable { get; init; }
+    public required bool IsEncryptedOrProtected { get; init; }
+    public required bool HasAnyDamage { get; init; }
+    public required IReadOnlyList<SalvageEntry> Entries { get; init; }
+    public required int RebuiltIndexCount { get; init; }
+    public required int SuppressedObjectCount { get; init; }
+
+    internal List<DatabaseCompactor.SourceObjectRow> SourceObjects { get; init; } = [];
+    internal List<DatabaseCompactor.SourceAceRow> SourceAces { get; init; } = [];
+    internal TableDefinition? QueriesDef { get; init; }
+    internal List<DatabaseCompactor.SourceRawRow> QueriesRows { get; init; } = [];
+    internal TableDefinition? RelationshipsDef { get; init; }
+    internal List<DatabaseCompactor.SourceRawRow> RelationshipsRows { get; init; } = [];
+    internal TableDefinition? ComplexColsDef { get; init; }
+    internal List<DatabaseCompactor.SourceRawRow> ComplexColsRows { get; init; } = [];
+    internal List<AuditedTable> AuditedTables { get; init; } = [];
+    internal HashSet<int> SuppressedObjectIds { get; init; } = [];
+    internal HashSet<string> SuppressedTableNames { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+    internal HashSet<int> SuppressedQueryIds { get; init; } = [];
+    internal bool SystemIndexNeedsRebuild { get; init; }
+}
+
+/// <summary>
+/// Deterministic, bounded, cycle-safe ownership and structural classifier over an immutable source snapshot
+/// (<c>ReadOnlyMemory&lt;byte&gt;</c>) covering every Figure F-175 row (II-14 §25, T-PLAT-49).
+/// Never mutates source bytes and never executes macros, modules, default expressions, or UDFs.
+/// </summary>
+public static class DamageClassifier
+{
+    private const int SystemGlobalOwnerId = 1;
+    private const string SystemGlobalOwnerName = "<GlobalMap>";
+    private const int HeaderOwnerId = 0;
+    private const string HeaderOwnerName = "<DatabaseHeader>";
+
+    public static DamageAuditReport Audit(
+        ReadOnlyMemory<byte> sourceImage,
+        RepairPolicy? policy = null,
+        FormatDescriptor? descriptor = null)
+    {
+        policy ??= RepairPolicy.Default;
+        policy.Validate();
+        FormatDescriptor d = descriptor ?? FormatDescriptor.Jet4Family;
+
+        ReadOnlySpan<byte> bytes = sourceImage.Span;
+        string sha256 = Convert.ToHexStringLower(SHA256.HashData(bytes));
+        var entries = new List<SalvageEntry>();
+        int rebuiltIndexCount = 0;
+        int suppressedObjectCount = 0;
+
+        // 1. Header and file-extent bounds (CorruptHeaderOrPageBounds).
+        if (bytes.Length < d.PageSize)
+        {
+            entries.Add(new SalvageEntry(
+                StartOffset: 0,
+                Length: bytes.Length,
+                PageNumbers: bytes.Length > 0 ? [0u] : [],
+                NativeObjectId: null,
+                ObjectName: null,
+                DamageClass: DamageClass.CorruptHeaderOrPageBounds,
+                OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
+                RecoveryAction: "RefuseTruncatedHeader",
+                DestinationAssociation: null,
+                DefectEvidence: $"Source length {bytes.Length} is shorter than one {d.PageSize}-byte page."));
+            return UnrecoverableReport(null, bytes.Length, sha256, 0, isEncrypted: false, entries, suppressedObjectCount);
+        }
+
+        uint pageCount = (uint)(bytes.Length / d.PageSize);
+        int trailingBytes = bytes.Length % d.PageSize;
+        if (trailingBytes != 0)
+        {
+            long trailingOffset = (long)pageCount * d.PageSize;
+            entries.Add(new SalvageEntry(
+                StartOffset: trailingOffset,
+                Length: trailingBytes,
+                PageNumbers: [pageCount],
+                NativeObjectId: null,
+                ObjectName: null,
+                DamageClass: DamageClass.CorruptHeaderOrPageBounds,
+                OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
+                RecoveryAction: "DropIncompleteTrailingPage",
+                DestinationAssociation: null,
+                DefectEvidence: $"Source has {trailingBytes} trailing bytes past page {pageCount - 1}."));
+        }
+
+        ReadOnlySpan<byte> srcPage0 = bytes[..d.PageSize];
+        ProfileRefusal refusal = ProfileSelector.Select(srcPage0, out FileProfile? profile, d);
+        if (refusal != ProfileRefusal.None || profile is null)
+        {
+            entries.Add(new SalvageEntry(
+                StartOffset: 0,
+                Length: d.PageSize,
+                PageNumbers: [0u],
+                NativeObjectId: null,
+                ObjectName: null,
+                DamageClass: DamageClass.CorruptHeaderOrPageBounds,
+                OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
+                RecoveryAction: "RefuseUnrecognizedHeader",
+                DestinationAssociation: null,
+                DefectEvidence: $"Header profile selection failed: {refusal}."));
+            return UnrecoverableReport(null, bytes.Length, sha256, pageCount, isEncrypted: false, entries, suppressedObjectCount);
+        }
+
+        if (profile.Format is not (FileFormat.Ace2007 or FileFormat.Jet4))
+        {
+            entries.Add(new SalvageEntry(
+                StartOffset: 0,
+                Length: d.PageSize,
+                PageNumbers: [0u],
+                NativeObjectId: null,
+                ObjectName: null,
+                DamageClass: DamageClass.CorruptHeaderOrPageBounds,
+                OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
+                RecoveryAction: "RefuseUnsupportedFormatProfile",
+                DestinationAssociation: null,
+                DefectEvidence: $"Format profile {profile.Format} is outside the plaintext ACCDB (Ace2007) / Jet 4 (Jet4) salvage boundary."));
+            return UnrecoverableReport(profile.Format, bytes.Length, sha256, pageCount, isEncrypted: false, entries, suppressedObjectCount);
+        }
+
+        DatabaseProtectionInfo? protection = DatabaseProtection.Inspect(srcPage0, d);
+        if (protection is null || protection.Kind != DatabaseProtectionKind.None)
+        {
+            entries.Add(new SalvageEntry(
+                StartOffset: 0,
+                Length: d.PageSize,
+                PageNumbers: [0u],
+                NativeObjectId: null,
+                ObjectName: null,
+                DamageClass: DamageClass.CorruptHeaderOrPageBounds,
+                OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
+                RecoveryAction: "RefuseEncryptedOrProtectedSource",
+                DestinationAssociation: null,
+                DefectEvidence: protection?.FailureDetail ?? $"Source uses protection mode {protection?.Kind}; plaintext/decrypted input is required."));
+            return UnrecoverableReport(profile.Format, bytes.Length, sha256, pageCount, isEncrypted: true, entries, suppressedObjectCount);
+        }
+
+        DatabaseHeader srcHeader = DatabaseHeader.Decode(srcPage0, d);
+        byte[] decodedPage0 = HeaderMask.Decode(srcPage0, d);
+        ushort srcCodePage = BinaryPrimitives.ReadUInt16LittleEndian(decodedPage0.AsSpan(DatabaseHeaderEncoder.CodePageOffset));
+        ulong creationDateBits = BinaryPrimitives.ReadUInt64LittleEndian(decodedPage0.AsSpan(DatabaseHeaderEncoder.CreationDateOffset));
+        byte[] srcSidKeystream = new byte[2];
+        DatabaseHeaderEncoder.DeriveSidKeystream(decodedPage0, srcSidKeystream);
+
+        uint catalogRoot = d.Catalog.ObjectTableRoot;
+        if (pageCount <= catalogRoot)
+        {
+            entries.Add(new SalvageEntry(
+                StartOffset: 0,
+                Length: bytes.Length,
+                PageNumbers: [0u],
+                NativeObjectId: (int)catalogRoot,
+                ObjectName: "MSysObjects",
+                DamageClass: DamageClass.CorruptHeaderOrPageBounds,
+                OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
+                RecoveryAction: "RefuseMissingCatalogRoot",
+                DestinationAssociation: null,
+                DefectEvidence: $"File has only {pageCount} pages; catalog root page {catalogRoot} is missing."));
+            return UnrecoverableReport(profile.Format, bytes.Length, sha256, pageCount, isEncrypted: false, entries, suppressedObjectCount);
+        }
+
+        ReadOnlySpan<byte> page2Span = PageSpan(bytes, catalogRoot, d);
+        if (page2Span[d.DataPage.Kind.Offset] != 0x02)
+        {
+            entries.Add(new SalvageEntry(
+                StartOffset: (long)catalogRoot * d.PageSize,
+                Length: d.PageSize,
+                PageNumbers: [catalogRoot],
+                NativeObjectId: (int)catalogRoot,
+                ObjectName: "MSysObjects",
+                DamageClass: DamageClass.CorruptHeaderOrPageBounds,
+                OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
+                RecoveryAction: "RefuseNonPlaintextOrCorruptCatalogRoot",
+                DestinationAssociation: null,
+                DefectEvidence: $"Catalog root page {catalogRoot} has kind 0x{page2Span[d.DataPage.Kind.Offset]:X2}, expected 0x02 (TableDef)."));
+            return UnrecoverableReport(profile.Format, bytes.Length, sha256, pageCount, isEncrypted: false, entries, suppressedObjectCount);
+        }
+
+        // Physical page ownership map: every page -> all competing owner claims (deduplicated).
+        var pageOwnership = new Dictionary<uint, List<PageOwnerClaim>>();
+        void AddClaim(uint p, int objId, string objName, string role, int? indexNumber = null)
+        {
+            if (p >= pageCount) return;
+            if (!pageOwnership.TryGetValue(p, out List<PageOwnerClaim>? list))
+            {
+                list = [];
+                pageOwnership[p] = list;
+            }
+            var claim = new PageOwnerClaim(objId, objName, role, indexNumber);
+            if (!list.Contains(claim))
+            {
+                list.Add(claim);
+            }
+        }
+
+        AddClaim(0, HeaderOwnerId, HeaderOwnerName, "Header");
+        AddClaim(d.Map.GlobalMapPage, SystemGlobalOwnerId, SystemGlobalOwnerName, "GlobalMap");
+
+        // 2. Audit Page 1 global allocation map.
+        var globalFreePages = new HashSet<uint>();
+        var globalMapBitmaps = new HashSet<uint>();
+        bool globalMapValid = AuditGlobalAllocationMap(
+            sourceImage, pageCount, d, globalFreePages, globalMapBitmaps, entries);
+        foreach (uint bmp in globalMapBitmaps)
+        {
+            AddClaim(bmp, SystemGlobalOwnerId, SystemGlobalOwnerName, "GlobalMapBitmap");
+        }
+
+        // 3. Decode & audit MSysObjects (page 2).
+        long totalSalvageBudget = policy.MaxTotalSalvageBytes;
+        TableDefinition? objectsDef = TryDecodeTableDef(sourceImage, catalogRoot, pageCount, d, out string? objTdefFail);
+        if (objectsDef is null)
+        {
+            entries.Add(new SalvageEntry(
+                StartOffset: (long)catalogRoot * d.PageSize,
+                Length: d.PageSize,
+                PageNumbers: [catalogRoot],
+                NativeObjectId: (int)catalogRoot,
+                ObjectName: "MSysObjects",
+                DamageClass: DamageClass.CorruptHeaderOrPageBounds,
+                OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
+                RecoveryAction: "RefuseCorruptCatalogTableDef",
+                DestinationAssociation: null,
+                DefectEvidence: $"MSysObjects TableDef decode failed: {objTdefFail}."));
+            AuditOrphanPages(sourceImage, pageCount, d, claimedPages: [0u, 1u, catalogRoot, .. globalMapBitmaps], globalFreePages, entries, ref suppressedObjectCount);
+            return UnrecoverableReport(profile.Format, bytes.Length, sha256, pageCount, isEncrypted: false, entries, suppressedObjectCount);
+        }
+
+        // Record ownership of MSysObjects and audit its rows (handling per-row/LVAL damage conservatively).
+        var srcObjects = new List<DatabaseCompactor.SourceObjectRow>();
+        var suppressedObjectIds = new HashSet<int>();
+        var suppressedTableNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var suppressedQueryIds = new HashSet<int>();
+        bool systemIndexNeedsRebuild = false;
+
+        bool msysObjectsReadable = AuditMSysObjectsTable(
+            sourceImage, pageCount, objectsDef, srcHeader.SortOrder, srcSidKeystream, policy, d,
+            ref totalSalvageBudget, AddClaim, entries, srcObjects, suppressedObjectIds,
+            ref rebuiltIndexCount, ref suppressedObjectCount, out bool msysObjectsIndexRebuilt);
+        if (msysObjectsIndexRebuilt)
+        {
+            systemIndexNeedsRebuild = true;
+        }
+        if (!msysObjectsReadable)
+        {
+            AuditOrphanPages(sourceImage, pageCount, d, [.. pageOwnership.Keys], globalFreePages, entries, ref suppressedObjectCount);
+            return UnrecoverableReport(profile.Format, bytes.Length, sha256, pageCount, isEncrypted: false, entries, suppressedObjectCount);
+        }
+
+        // 4. Audit remaining core system tables: MSysACEs (3), MSysQueries (4), MSysRelationships (5), MSysComplexColumns (18).
+        bool srcIsAccdb = profile.Format == FileFormat.Ace2007;
+        TableDefinition? acesDef = TryDecodeTableDef(sourceImage, 3, pageCount, d, out string? acesTdefFail);
+        string? acesColFail = null;
+        var srcAces = new List<DatabaseCompactor.SourceAceRow>();
+        if (acesDef is null || !HasRequiredUniqueColumns(acesDef, out acesColFail, "ObjectId", "ACM", "FInheritable", "SID"))
+        {
+            entries.Add(new SalvageEntry(
+                StartOffset: 3L * d.PageSize,
+                Length: d.PageSize,
+                PageNumbers: [3u],
+                NativeObjectId: 3,
+                ObjectName: "MSysACEs",
+                DamageClass: DamageClass.CorruptHeaderOrPageBounds,
+                OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
+                RecoveryAction: "RefuseCorruptSystemTableDef",
+                DestinationAssociation: null,
+                DefectEvidence: $"MSysACEs TableDef invalid: {acesTdefFail ?? acesColFail}."));
+            return UnrecoverableReport(profile.Format, bytes.Length, sha256, pageCount, isEncrypted: false, entries, suppressedObjectCount);
+        }
+        if (!AuditCoreSystemTable(
+                sourceImage, pageCount, acesDef, 3, "MSysACEs", srcHeader.SortOrder, policy, d,
+                ref totalSalvageBudget, AddClaim, entries, out List<(DatabaseCompactor.SourceRawRow Row, RowId Root)> aceRawRows,
+                ref rebuiltIndexCount, out bool acesIndexRebuilt))
+        {
+            return UnrecoverableReport(profile.Format, bytes.Length, sha256, pageCount, isEncrypted: false, entries, suppressedObjectCount);
+        }
+        if (acesIndexRebuilt) systemIndexNeedsRebuild = true;
+        PopulateSourceAces(acesDef, aceRawRows, srcSidKeystream, srcAces);
+
+        TableDefinition? queriesDef = TryDecodeTableDef(sourceImage, 4, pageCount, d, out string? qTdefFail);
+        string? qColFail = null;
+        var srcQueries = new List<DatabaseCompactor.SourceRawRow>();
+        if (queriesDef is null || !HasRequiredUniqueColumns(queriesDef, out qColFail, "ObjectId", "Attribute", "Expression"))
+        {
+            entries.Add(new SalvageEntry(
+                StartOffset: 4L * d.PageSize,
+                Length: d.PageSize,
+                PageNumbers: [4u],
+                NativeObjectId: 4,
+                ObjectName: "MSysQueries",
+                DamageClass: DamageClass.CorruptHeaderOrPageBounds,
+                OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
+                RecoveryAction: "SuppressDamagedSystemQueriesTable",
+                DestinationAssociation: null,
+                DefectEvidence: $"MSysQueries TableDef invalid: {qTdefFail ?? qColFail}."));
+            return UnrecoverableReport(profile.Format, bytes.Length, sha256, pageCount, isEncrypted: false, entries, suppressedObjectCount);
+        }
+        AuditMSysQueriesTable(
+            sourceImage, pageCount, queriesDef, srcHeader.SortOrder, policy, d,
+            ref totalSalvageBudget, AddClaim, entries, srcQueries, suppressedQueryIds,
+            ref rebuiltIndexCount, ref suppressedObjectCount, out bool qIndexRebuilt);
+        if (qIndexRebuilt) systemIndexNeedsRebuild = true;
+
+        TableDefinition? relsDef = TryDecodeTableDef(sourceImage, 5, pageCount, d, out string? rTdefFail);
+        string? rColFail = null;
+        var srcRels = new List<DatabaseCompactor.SourceRawRow>();
+        if (relsDef is null || !HasRequiredUniqueColumns(relsDef, out rColFail, "szRelationship", "szObject", "szColumn", "szReferencedObject", "szReferencedColumn", "grbit", "icolumn", "ccolumn"))
+        {
+            entries.Add(new SalvageEntry(
+                StartOffset: 5L * d.PageSize,
+                Length: d.PageSize,
+                PageNumbers: [5u],
+                NativeObjectId: 5,
+                ObjectName: "MSysRelationships",
+                DamageClass: DamageClass.CorruptHeaderOrPageBounds,
+                OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
+                RecoveryAction: "RefuseCorruptSystemRelationshipsTable",
+                DestinationAssociation: null,
+                DefectEvidence: $"MSysRelationships TableDef invalid: {rTdefFail ?? rColFail}."));
+            return UnrecoverableReport(profile.Format, bytes.Length, sha256, pageCount, isEncrypted: false, entries, suppressedObjectCount);
+        }
+        if (!AuditCoreSystemTable(
+                sourceImage, pageCount, relsDef, 5, "MSysRelationships", srcHeader.SortOrder, policy, d,
+                ref totalSalvageBudget, AddClaim, entries, out List<(DatabaseCompactor.SourceRawRow Row, RowId Root)> relRawRows,
+                ref rebuiltIndexCount, out bool relIndexRebuilt))
+        {
+            return UnrecoverableReport(profile.Format, bytes.Length, sha256, pageCount, isEncrypted: false, entries, suppressedObjectCount);
+        }
+        if (relIndexRebuilt) systemIndexNeedsRebuild = true;
+        foreach ((DatabaseCompactor.SourceRawRow r, _) in relRawRows)
+        {
+            srcRels.Add(r);
+        }
+
+        TableDefinition? complexColsDef = null;
+        var srcComplexCols = new List<DatabaseCompactor.SourceRawRow>();
+        if (srcIsAccdb)
+        {
+            foreach (DatabaseCompactor.SourceObjectRow obj in srcObjects)
+            {
+                if (obj.Type != d.Catalog.LocalTableType) continue;
+                if (!DatabaseCompactor.AccdbComplexSystemTableIds.Contains(obj.Id)) continue;
+                if (!obj.Name.StartsWith("MSysComplex", StringComparison.Ordinal)) continue;
+
+                TableDefinition? cdef = TryDecodeTableDef(sourceImage, (uint)obj.Id, pageCount, d, out string? cFail);
+                if (cdef is null || (obj.Id == 18 && obj.Name == "MSysComplexColumns" && !HasRequiredUniqueColumns(cdef, out _)))
+                {
+                    entries.Add(new SalvageEntry(
+                        StartOffset: (long)obj.Id * d.PageSize,
+                        Length: d.PageSize,
+                        PageNumbers: [(uint)obj.Id],
+                        NativeObjectId: obj.Id,
+                        ObjectName: obj.Name,
+                        DamageClass: DamageClass.CorruptHeaderOrPageBounds,
+                        OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
+                        RecoveryAction: "RecordDamagedComplexSystemTable",
+                        DestinationAssociation: null,
+                        DefectEvidence: $"Complex system table '{obj.Name}' (page {obj.Id}) decode failed: {cFail}."));
+                    continue;
+                }
+                if (AuditCoreSystemTable(
+                        sourceImage, pageCount, cdef, obj.Id, obj.Name, srcHeader.SortOrder, policy, d,
+                        ref totalSalvageBudget, AddClaim, entries, out List<(DatabaseCompactor.SourceRawRow Row, RowId Root)> cRawRows,
+                        ref rebuiltIndexCount, out bool cIndexRebuilt))
+                {
+                    if (cIndexRebuilt) systemIndexNeedsRebuild = true;
+                    if (obj.Id == 18 && obj.Name == "MSysComplexColumns")
+                    {
+                        complexColsDef = cdef;
+                        foreach ((DatabaseCompactor.SourceRawRow r, _) in cRawRows)
+                        {
+                            srcComplexCols.Add(r);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Audit all user local tables referenced in MSysObjects.
+        var auditedTables = new List<AuditedTable>();
+        foreach (DatabaseCompactor.SourceObjectRow obj in srcObjects)
+        {
+            if (obj.Type != d.Catalog.LocalTableType) continue;
+            if (DatabaseCompactor.CoreSystemTableIds.Contains(obj.Id)) continue;
+            if (srcIsAccdb && DatabaseCompactor.AccdbComplexSystemTableIds.Contains(obj.Id) && obj.Name.StartsWith("MSysComplex", StringComparison.Ordinal)) continue;
+            if (suppressedObjectIds.Contains(obj.Id)) continue;
+
+            AuditedTable audited = AuditUserTable(
+                sourceImage, pageCount, obj, srcHeader.SortOrder, policy, d,
+                ref totalSalvageBudget, AddClaim, entries, ref suppressedObjectCount);
+            auditedTables.Add(audited);
+        }
+
+        // 6. Cross-object duplicate physical page ownership audit (F-175: preserve ALL competing claims, never traversal-first!).
+        var contestedObjects = new HashSet<int>();
+        var contestedIndexKeys = new HashSet<(int ObjectId, int IndexNumber)>();
+        foreach ((uint pageNum, List<PageOwnerClaim> claims) in pageOwnership.OrderBy(static kv => kv.Key))
+        {
+            if (claims.Count <= 1) continue;
+
+            // Distinct owners: either different ObjectIds, OR different non-overlapping roles/indexes on the same object.
+            // Note: Table.OwnedMap may include its own Table's LVAL/Index pages per RowResolver.Scan, so we only
+            // emit Data claims when a page is not an LVAL/Index page of that same table. Any remaining multi-claim is genuine conflict.
+            bool hasDistinctConflict = HasCompetingOwnershipConflict(claims);
+            if (!hasDistinctConflict) continue;
+
+            string competingSummary = string.Join("; ", claims
+                .OrderBy(static c => c.ObjectId)
+                .ThenBy(static c => c.ObjectName, StringComparer.Ordinal)
+                .ThenBy(static c => c.Role, StringComparer.Ordinal)
+                .Select(static c => c.IndexNumber is int ix ? $"{c.ObjectName}(id={c.ObjectId},{c.Role}#{ix})" : $"{c.ObjectName}(id={c.ObjectId},{c.Role})"));
+
+            foreach (PageOwnerClaim claim in claims
+                .OrderBy(static c => c.ObjectId)
+                .ThenBy(static c => c.ObjectName, StringComparer.Ordinal)
+                .ThenBy(static c => c.Role, StringComparer.Ordinal)
+                .ThenBy(static c => c.IndexNumber ?? -1))
+            {
+                entries.Add(new SalvageEntry(
+                    StartOffset: (long)pageNum * d.PageSize,
+                    Length: d.PageSize,
+                    PageNumbers: [pageNum],
+                    NativeObjectId: claim.ObjectId,
+                    ObjectName: claim.ObjectName,
+                    DamageClass: DamageClass.DuplicatePageOwnership,
+                    OutcomeKind: SalvageOutcomeKind.Uncertain,
+                    RecoveryAction: "PreserveCompetingOwnershipClaims",
+                    DestinationAssociation: null,
+                    DefectEvidence: $"Physical page {pageNum} has competing ownership claims [{competingSummary}]; first traversal order is not trusted."));
+
+                if (claim.Role is "Data" or "Lval" or "TableDef" or "UsageMap" or "UsageBitmap")
+                {
+                    contestedObjects.Add(claim.ObjectId);
+                }
+                else if (claim.Role == "Index" && claim.IndexNumber is int ixNum)
+                {
+                    contestedIndexKeys.Add((claim.ObjectId, ixNum));
+                }
+            }
+        }
+
+        // Apply ownership conflict results to audited tables BEFORE deciding index rebuilds!
+        foreach (AuditedTable at in auditedTables)
+        {
+            if (contestedObjects.Contains(at.ObjectRow.Id))
+            {
+                at.HasOwnershipConflict = true;
+                at.AllRowsVerifiedComplete = false;
+                if (!at.IsSuppressed)
+                {
+                    at.IsSuppressed = true;
+                    suppressedObjectCount++;
+                }
+                suppressedObjectIds.Add(at.ObjectRow.Id);
+                suppressedTableNames.Add(at.ObjectRow.Name);
+            }
+            else if (at.Definition is not null)
+            {
+                foreach (PhysicalIndex phys in at.Definition.PhysicalIndexes)
+                {
+                    if (contestedIndexKeys.Contains((at.ObjectRow.Id, phys.Number)))
+                    {
+                        at.HasOwnershipConflict = true;
+                        if (!at.UnsupportedOrCorruptIndexPhysicalNumbers.Contains(phys.Number))
+                        {
+                            at.UnsupportedOrCorruptIndexPhysicalNumbers.Add(phys.Number);
+                        }
+                    }
+                }
+            }
+
+            if (at.IsSuppressed)
+            {
+                suppressedObjectIds.Add(at.ObjectRow.Id);
+                suppressedTableNames.Add(at.ObjectRow.Name);
+            }
+        }
+
+        // 7. Decide damaged index rebuilds ONLY when AllRowsVerifiedComplete && !HasDataDamage && !HasOwnershipConflict on table data!
+        foreach (AuditedTable at in auditedTables)
+        {
+            if (at.IsSuppressed || at.Definition is null) continue;
+            foreach (int physNum in at.DamagedIndexPhysicalNumbers)
+            {
+                if (contestedIndexKeys.Contains((at.ObjectRow.Id, physNum)))
+                {
+                    // Contested index page: suppress index rather than silently resolving ownership.
+                    suppressedObjectCount++;
+                    continue;
+                }
+
+                PhysicalIndex phys = at.Definition.PhysicalIndexes[physNum];
+                string logicalNames = string.Join(",",
+                    at.Definition.LogicalIndexes
+                        .Where(li => li.PhysicalNumber == physNum)
+                        .Select(li => li.Name)
+                        .Order(StringComparer.Ordinal));
+                if (string.IsNullOrEmpty(logicalNames))
+                {
+                    logicalNames = $"phys#{physNum}";
+                }
+
+                uint[] ixPages = at.ClaimedPages.Count > 0 && phys.RootPage > 0 && phys.RootPage < pageCount
+                    ? [phys.RootPage]
+                    : [(uint)at.ObjectRow.Id];
+
+                if (at.AllRowsVerifiedComplete && !at.HasDataDamage && policy.AllowIndexRebuildOnVerifiedRows)
+                {
+                    rebuiltIndexCount++;
+                    entries.Add(new SalvageEntry(
+                        StartOffset: (long)ixPages[0] * d.PageSize,
+                        Length: d.PageSize,
+                        PageNumbers: ixPages,
+                        NativeObjectId: at.ObjectRow.Id,
+                        ObjectName: at.ObjectRow.Name,
+                        DamageClass: DamageClass.DamagedIndexWithVerifiedRows,
+                        OutcomeKind: SalvageOutcomeKind.VerifiedRetained,
+                        RecoveryAction: "RebuildIndexFromVerifiedRows",
+                        DestinationAssociation: $"table:{at.ObjectRow.Name};index:{logicalNames}",
+                        DefectEvidence: $"Physical index {physNum} ({logicalNames}) on table '{at.ObjectRow.Name}' was damaged while all {at.VerifiedRows.Count} table rows verified complete."));
+                }
+                else
+                {
+                    // Data rows also damaged or rebuild disabled -> do NOT claim complete verified rows!
+                    suppressedObjectCount++;
+                    if (!at.UnsupportedOrCorruptIndexPhysicalNumbers.Contains(physNum))
+                    {
+                        at.UnsupportedOrCorruptIndexPhysicalNumbers.Add(physNum);
+                    }
+                    entries.Add(new SalvageEntry(
+                        StartOffset: (long)ixPages[0] * d.PageSize,
+                        Length: d.PageSize,
+                        PageNumbers: ixPages,
+                        NativeObjectId: at.ObjectRow.Id,
+                        ObjectName: at.ObjectRow.Name,
+                        DamageClass: DamageClass.DamagedIndexWithVerifiedRows,
+                        OutcomeKind: SalvageOutcomeKind.Uncertain,
+                        RecoveryAction: "SuppressDamagedIndexWithoutCompleteRowClaim",
+                        DestinationAssociation: null,
+                        DefectEvidence: $"Physical index {physNum} ({logicalNames}) on table '{at.ObjectRow.Name}' is damaged and table rows are not independently verified complete; index not rebuilt as complete."));
+                }
+            }
+        }
+
+        // 8. Check Global Free Map discrepancies against claimed pages & unvisited allocated pages / orphan catalog links.
+        if (globalMapValid)
+        {
+            foreach (uint freePage in globalFreePages.Order())
+            {
+                if (pageOwnership.TryGetValue(freePage, out List<PageOwnerClaim>? claimants))
+                {
+                    string who = string.Join(", ", claimants.Select(c => $"{c.ObjectName}({c.Role})"));
+                    entries.Add(new SalvageEntry(
+                        StartOffset: (long)freePage * d.PageSize,
+                        Length: d.PageSize,
+                        PageNumbers: [freePage],
+                        NativeObjectId: claimants[0].ObjectId,
+                        ObjectName: claimants[0].ObjectName,
+                        DamageClass: DamageClass.AllocationMismatch,
+                        OutcomeKind: SalvageOutcomeKind.Uncertain,
+                        RecoveryAction: "ReportOwnedPageMarkedFreeInGlobalMap",
+                        DestinationAssociation: null,
+                        DefectEvidence: $"Page {freePage} is marked free in Page 1 global map yet claimed by {who}."));
+                }
+            }
+        }
+
+        // 9. Audit unvisited pages: recognizable orphan TDEF/data pages -> BrokenCatalogLink (Uncertain),
+        //    other unvisited allocated pages -> AllocationMismatch (Uncertain, never blindly assumed free!).
+        AuditOrphanPages(sourceImage, pageCount, d, [.. pageOwnership.Keys], globalFreePages, entries, ref suppressedObjectCount);
+
+        bool hasAnyDamage = entries.Count > 0;
+        return new DamageAuditReport
+        {
+            Format = profile.Format,
+            SortOrder = srcHeader.SortOrder,
+            CodePage = srcCodePage,
+            CreationDateBits = creationDateBits,
+            SidKeystream = srcSidKeystream,
+            SourceLength = bytes.Length,
+            SourceSha256 = sha256,
+            PageCount = pageCount,
+            IsUnrecoverable = false,
+            IsEncryptedOrProtected = false,
+            HasAnyDamage = hasAnyDamage,
+            Entries = entries,
+            RebuiltIndexCount = rebuiltIndexCount,
+            SuppressedObjectCount = suppressedObjectCount,
+            SourceObjects = srcObjects,
+            SourceAces = srcAces,
+            QueriesDef = queriesDef,
+            QueriesRows = srcQueries,
+            RelationshipsDef = relsDef,
+            RelationshipsRows = srcRels,
+            ComplexColsDef = complexColsDef,
+            ComplexColsRows = srcComplexCols,
+            AuditedTables = auditedTables,
+            SuppressedObjectIds = suppressedObjectIds,
+            SuppressedTableNames = suppressedTableNames,
+            SuppressedQueryIds = suppressedQueryIds,
+            SystemIndexNeedsRebuild = systemIndexNeedsRebuild,
+        };
+    }
+
+    private static DamageAuditReport UnrecoverableReport(
+        FileFormat? format,
+        long sourceLength,
+        string sha256,
+        uint pageCount,
+        bool isEncrypted,
+        List<SalvageEntry> entries,
+        int suppressedObjectCount) =>
+        new()
+        {
+            Format = format,
+            SourceLength = sourceLength,
+            SourceSha256 = sha256,
+            PageCount = pageCount,
+            IsUnrecoverable = true,
+            IsEncryptedOrProtected = isEncrypted,
+            HasAnyDamage = true,
+            Entries = entries,
+            RebuiltIndexCount = 0,
+            SuppressedObjectCount = suppressedObjectCount,
+        };
+
+    private static ReadOnlySpan<byte> PageSpan(ReadOnlySpan<byte> bytes, uint pageNumber, FormatDescriptor d) =>
+        bytes.Slice((int)((long)pageNumber * d.PageSize), d.PageSize);
+
+    private static bool HasRequiredUniqueColumns(TableDefinition table, out string? failure, params string[] requiredNames)
+    {
+        failure = null;
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (ColumnDescriptor col in table.Columns)
+        {
+            if (!seen.Add(col.Name))
+            {
+                failure = $"duplicate column '{col.Name}'";
+                return false;
+            }
+        }
+        foreach (string req in requiredNames)
+        {
+            if (!seen.Contains(req))
+            {
+                failure = $"missing required column '{req}'";
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static bool HasCompetingOwnershipConflict(List<PageOwnerClaim> claims)
+    {
+        int firstObj = claims[0].ObjectId;
+        string firstName = claims[0].ObjectName;
+        string firstRole = claims[0].Role;
+        int? firstIx = claims[0].IndexNumber;
+        foreach (PageOwnerClaim c in claims)
+        {
+            if (c.ObjectId != firstObj
+                || !string.Equals(c.ObjectName, firstName, StringComparison.Ordinal)
+                || !string.Equals(c.Role, firstRole, StringComparison.Ordinal)
+                || c.IndexNumber != firstIx)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool AuditGlobalAllocationMap(
+        ReadOnlyMemory<byte> image,
+        uint pageCount,
+        FormatDescriptor d,
+        HashSet<uint> freePages,
+        HashSet<uint> bitmapPages,
+        List<SalvageEntry> entries)
+    {
+        ReadOnlySpan<byte> page1 = PageSpan(image.Span, d.Map.GlobalMapPage, d);
+        if (page1[d.DataPage.Kind.Offset] != 0x01 || DataPages.IsLvalPage(page1, d) || d.DataPage.Owner.Read(page1) != 1)
+        {
+            entries.Add(new SalvageEntry(
+                StartOffset: (long)d.Map.GlobalMapPage * d.PageSize,
+                Length: d.PageSize,
+                PageNumbers: [d.Map.GlobalMapPage],
+                NativeObjectId: SystemGlobalOwnerId,
+                ObjectName: SystemGlobalOwnerName,
+                DamageClass: DamageClass.AllocationMismatch,
+                OutcomeKind: SalvageOutcomeKind.Uncertain,
+                RecoveryAction: "AuditGlobalMapFallbackToObjectOwnership",
+                DestinationAssociation: null,
+                DefectEvidence: $"Page {d.Map.GlobalMapPage} header is invalid for global usage map (kind 0x{page1[d.DataPage.Kind.Offset]:X2}, owner {d.DataPage.Owner.Read(page1)})."));
+            return false;
+        }
+
+        if (!ResolveUsageMap(image, new RowLocator(d.Map.GlobalMapPage, d.Map.GlobalFreeSlot), pageCount, d,
+                bitmapPages, out List<uint> resolvedFree, out List<uint> outOfRange, out string? mapFail))
+        {
+            entries.Add(new SalvageEntry(
+                StartOffset: (long)d.Map.GlobalMapPage * d.PageSize,
+                Length: d.PageSize,
+                PageNumbers: [d.Map.GlobalMapPage, .. bitmapPages],
+                NativeObjectId: SystemGlobalOwnerId,
+                ObjectName: SystemGlobalOwnerName,
+                DamageClass: DamageClass.AllocationMismatch,
+                OutcomeKind: SalvageOutcomeKind.Uncertain,
+                RecoveryAction: "AuditGlobalMapFallbackToObjectOwnership",
+                DestinationAssociation: null,
+                DefectEvidence: $"Global allocation map slot {d.Map.GlobalFreeSlot} failed validation: {mapFail}."));
+            return false;
+        }
+
+        foreach (uint fp in resolvedFree)
+        {
+            freePages.Add(fp);
+        }
+        // Note: ACE sets trailing bits >= pageCount up to inline capacity (e.g. [pageCount..512)) in Page 1 slot 0;
+        // those are expected unused capacity bits, not out-of-range errors.
+        _ = outOfRange;
+        return true;
+    }
+
+    private static bool ResolveUsageMap(
+        ReadOnlyMemory<byte> image,
+        RowLocator locator,
+        uint pageCount,
+        FormatDescriptor d,
+        HashSet<uint> bitmapPagesOut,
+        out List<uint> pagesInBounds,
+        out List<uint> pagesOutOfBounds,
+        out string? failure)
+    {
+        pagesInBounds = [];
+        pagesOutOfBounds = [];
+        failure = null;
+
+        if (locator.Page == 0 || locator.Page >= pageCount)
+        {
+            failure = $"map page {locator.Page} is outside [1, {pageCount})";
+            return false;
+        }
+
+        ReadOnlySpan<byte> bytes = image.Span;
+        ReadOnlySpan<byte> mapPage = PageSpan(bytes, locator.Page, d);
+        if (mapPage[d.DataPage.Kind.Offset] != 0x01 || DataPages.IsLvalPage(mapPage, d))
+        {
+            failure = $"map page {locator.Page} is not a map/data page (kind 0x{mapPage[d.DataPage.Kind.Offset]:X2})";
+            return false;
+        }
+
+        SlotView? slot = DataPages.CheckedSlot(mapPage, locator.Row, d, out string? slotFailure);
+        if (slot is not { } s)
+        {
+            failure = $"map slot ({locator.Page},{locator.Row}): {slotFailure}";
+            return false;
+        }
+
+        MapDeclaration? decl = MapDeclaration.Decode(mapPage.Slice(s.Start, s.Length), d, out string? declFailure);
+        if (decl is null)
+        {
+            failure = $"map declaration ({locator.Page},{locator.Row}): {declFailure}";
+            return false;
+        }
+
+        if (decl.IsInline)
+        {
+            for (long bit = 0; bit < decl.InlineBitmap.Length * 8L; bit++)
+            {
+                if ((decl.InlineBitmap[bit / 8] & (1 << (int)(bit % 8))) != 0)
+                {
+                    ulong pg = decl.InlineBase + (ulong)bit;
+                    if (pg < pageCount)
+                    {
+                        pagesInBounds.Add((uint)pg);
+                    }
+                    else
+                    {
+                        pagesOutOfBounds.Add((uint)Math.Min(pg, uint.MaxValue));
+                    }
+                }
+            }
+            return true;
+        }
+
+        long perBitmap = (long)(d.PageSize - d.Map.BitmapPageBodyOffset) * 8;
+        for (int i = 0; i < decl.BitmapPages.Count; i++)
+        {
+            uint bmpPageNum = decl.BitmapPages[i];
+            if (bmpPageNum == 0 || bmpPageNum >= pageCount)
+            {
+                failure = $"reference bitmap page {bmpPageNum} is outside [1, {pageCount})";
+                return false;
+            }
+            if (!bitmapPagesOut.Add(bmpPageNum))
+            {
+                failure = $"reference bitmap page {bmpPageNum} is referenced more than once (cycle/duplicate)";
+                return false;
+            }
+            ReadOnlySpan<byte> bmp = PageSpan(bytes, bmpPageNum, d);
+            if (bmp[d.DataPage.Kind.Offset] != 0x05 || bmp[1] != 0x01)
+            {
+                failure = $"bitmap page {bmpPageNum} has kind/subtype 0x{bmp[0]:X2} 0x{bmp[1]:X2}, expected 0x05 0x01";
+                return false;
+            }
+            ReadOnlySpan<byte> body = bmp[d.Map.BitmapPageBodyOffset..];
+            long basePage = i * perBitmap;
+            for (int bit = 0; bit < body.Length * 8; bit++)
+            {
+                if ((body[bit / 8] & (1 << (bit % 8))) != 0)
+                {
+                    long pg = basePage + bit;
+                    if ((ulong)pg < pageCount)
+                    {
+                        pagesInBounds.Add((uint)pg);
+                    }
+                    else
+                    {
+                        pagesOutOfBounds.Add((uint)Math.Min(pg, int.MaxValue));
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    private static TableDefinition? TryDecodeTableDef(
+        ReadOnlyMemory<byte> image,
+        uint tdefPage,
+        uint pageCount,
+        FormatDescriptor d,
+        out string? failure)
+    {
+        if (tdefPage == 0 || tdefPage >= pageCount)
+        {
+            failure = $"TableDef page {tdefPage} is outside [1, {pageCount})";
+            return null;
+        }
+        ReadOnlyMemory<byte>? PageAt(uint p) => p < pageCount ? image.Slice((int)((long)p * d.PageSize), d.PageSize) : null;
+        TableDefSegmentView? view = TableDefSegmentView.Open(tdefPage, PageAt, d, 64, out failure);
+        if (view is null)
+        {
+            return null;
+        }
+        return TableDefDecoder.Decode(view, tdefPage, d, out failure);
+    }
+
+    private static bool AuditMSysObjectsTable(
+        ReadOnlyMemory<byte> image,
+        uint pageCount,
+        TableDefinition table,
+        TextSortOrder sortOrder,
+        ReadOnlySpan<byte> srcSidKeystream,
+        RepairPolicy policy,
+        FormatDescriptor d,
+        ref long totalSalvageBudget,
+        Action<uint, int, string, string, int?> addClaim,
+        List<SalvageEntry> entries,
+        List<DatabaseCompactor.SourceObjectRow> objectsOut,
+        HashSet<int> suppressedObjectIds,
+        ref int rebuiltIndexCount,
+        ref int suppressedObjectCount,
+        out bool indexRebuilt)
+    {
+        indexRebuilt = false;
+        RegisterTableDefAndMapOwnership(image, pageCount, table, (int)table.FirstPage, "MSysObjects", addClaim, entries, d,
+            out List<uint> dataOwnedPages, out HashSet<uint> lvalOwnedPages, out _);
+
+        ReadOnlySpan<byte> bytes = image.Span;
+        ColumnDescriptor? FindCol(string name) => table.Columns.SingleOrDefault(c => c.Name == name);
+        ColumnDescriptor? colId = FindCol("Id");
+        ColumnDescriptor? colParent = FindCol("ParentId");
+        ColumnDescriptor? colName = FindCol("Name");
+        ColumnDescriptor? colType = FindCol("Type");
+        ColumnDescriptor? colFlags = FindCol("Flags");
+        if (colId is null || colParent is null || colName is null || colType is null || colFlags is null)
+        {
+            entries.Add(new SalvageEntry(
+                StartOffset: (long)table.FirstPage * d.PageSize,
+                Length: d.PageSize,
+                PageNumbers: [table.FirstPage],
+                NativeObjectId: (int)table.FirstPage,
+                ObjectName: "MSysObjects",
+                DamageClass: DamageClass.CorruptHeaderOrPageBounds,
+                OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
+                RecoveryAction: "RefuseMissingRequiredCatalogColumns",
+                DestinationAssociation: null,
+                DefectEvidence: "MSysObjects is missing one or more required columns (Id, ParentId, Name, Type, Flags)."));
+            return false;
+        }
+
+        ColumnDescriptor? colDateCreate = FindCol("DateCreate");
+        ColumnDescriptor? colDateUpdate = FindCol("DateUpdate");
+        ColumnDescriptor? colOwner = FindCol("Owner");
+        ColumnDescriptor? colConnect = FindCol("Connect");
+        ColumnDescriptor? colDatabase = FindCol("Database");
+        ColumnDescriptor? colForeignName = FindCol("ForeignName");
+        ColumnDescriptor? colLv = FindCol("Lv");
+        ColumnDescriptor? colLvExtra = FindCol("LvExtra");
+        ColumnDescriptor? colLvModule = FindCol("LvModule");
+        ColumnDescriptor? colLvProp = FindCol("LvProp");
+        ColumnDescriptor? colRmtLong = FindCol("RmtInfoLong");
+        ColumnDescriptor? colRmtShort = FindCol("RmtInfoShort");
+
+        bool allRowsVerified = true;
+        var verifiedRows = new List<(DatabaseCompactor.SourceRawRow Row, RowId Root)>();
+        var indexOwnedGuess = new HashSet<uint>();
+        foreach (PhysicalIndex phys in table.PhysicalIndexes)
+        {
+            if (ResolveUsageMap(image, phys.OwnedMap, pageCount, d, new HashSet<uint>(), out List<uint> ixPages, out _, out _))
+            {
+                foreach (uint p in ixPages) indexOwnedGuess.Add(p);
+            }
+        }
+
+        foreach (uint dp in dataOwnedPages)
+        {
+            if (dp == 0 || dp >= pageCount)
+            {
+                allRowsVerified = false;
+                continue;
+            }
+            ReadOnlySpan<byte> page = PageSpan(bytes, dp, d);
+            byte kind = page[d.DataPage.Kind.Offset];
+            if (kind == 0x01 && DataPages.IsLvalPage(page, d) && lvalOwnedPages.Contains(dp))
+            {
+                continue;
+            }
+            if ((kind == 0x03 || kind == 0x04) && indexOwnedGuess.Contains(dp))
+            {
+                continue;
+            }
+            if (kind != 0x01 || DataPages.IsLvalPage(page, d))
+            {
+                allRowsVerified = false;
+                entries.Add(new SalvageEntry(
+                    StartOffset: (long)dp * d.PageSize,
+                    Length: d.PageSize,
+                    PageNumbers: [dp],
+                    NativeObjectId: (int)table.FirstPage,
+                    ObjectName: "MSysObjects",
+                    DamageClass: kind == d.DataPage.ReleasedDataKind ? DamageClass.AllocationMismatch : DamageClass.CorruptHeaderOrPageBounds,
+                    OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
+                    RecoveryAction: "SuppressInvalidDataPage",
+                    DestinationAssociation: null,
+                    DefectEvidence: $"MSysObjects OwnedMap page {dp} has unexpected kind 0x{kind:X2} (not an ordinary data page)."));
+                continue;
+            }
+            uint owner = (uint)d.DataPage.Owner.Read(page);
+            if (owner != table.FirstPage)
+            {
+                allRowsVerified = false;
+                entries.Add(new SalvageEntry(
+                    StartOffset: (long)dp * d.PageSize,
+                    Length: d.PageSize,
+                    PageNumbers: [dp],
+                    NativeObjectId: (int)table.FirstPage,
+                    ObjectName: "MSysObjects",
+                    DamageClass: DamageClass.BrokenCatalogLink,
+                    OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
+                    RecoveryAction: "RejectForeignCatalogDataPage",
+                    DestinationAssociation: null,
+                    DefectEvidence: $"Catalog data page {dp} has owner {owner}, expected {table.FirstPage}."));
+                continue;
+            }
+            addClaim(dp, (int)table.FirstPage, "MSysObjects", "Data", null);
+
+            int rowCount = (int)d.DataPage.RowCount.Read(page);
+            if (rowCount > d.DataPage.ReaderSlotCapacity)
+            {
+                allRowsVerified = false;
+                entries.Add(new SalvageEntry(
+                    StartOffset: (long)dp * d.PageSize,
+                    Length: d.PageSize,
+                    PageNumbers: [dp],
+                    NativeObjectId: (int)table.FirstPage,
+                    ObjectName: "MSysObjects",
+                    DamageClass: DamageClass.CorruptHeaderOrPageBounds,
+                    OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
+                    RecoveryAction: "RefuseCorruptCatalogPageSlotCount",
+                    DestinationAssociation: null,
+                    DefectEvidence: $"MSysObjects data page {dp} has {rowCount} slots exceeding {d.DataPage.ReaderSlotCapacity}."));
+                return false;
+            }
+
+            for (int slotIdx = 0; slotIdx < rowCount; slotIdx++)
+            {
+                var root = new RowId(dp, (byte)slotIdx);
+                if (!TryResolveRowBody(image, pageCount, table.FirstPage, root, d, out byte[]? body, out bool deleted, out List<uint> overflowPages, out string? resFail))
+                {
+                    allRowsVerified = false;
+                    entries.Add(new SalvageEntry(
+                        StartOffset: (long)dp * d.PageSize,
+                        Length: d.PageSize,
+                        PageNumbers: [dp, .. overflowPages],
+                        NativeObjectId: (int)table.FirstPage,
+                        ObjectName: "MSysObjects",
+                        DamageClass: DamageClass.CorruptHeaderOrPageBounds,
+                        OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
+                        RecoveryAction: "SuppressUnreadableCatalogRow",
+                        DestinationAssociation: null,
+                        DefectEvidence: $"MSysObjects row {root} overflow/slot resolution failed: {resFail}."));
+                    suppressedObjectCount++;
+                    continue;
+                }
+                if (deleted || body is null) continue;
+                foreach (uint op in overflowPages)
+                {
+                    addClaim(op, (int)table.FirstPage, "MSysObjects", "Data", null);
+                }
+
+                if (!RowEnvelope.TryOpen(body, d, out RowEnvelope env, out string? envFail))
+                {
+                    allRowsVerified = false;
+                    entries.Add(new SalvageEntry(
+                        StartOffset: (long)dp * d.PageSize,
+                        Length: d.PageSize,
+                        PageNumbers: [dp],
+                        NativeObjectId: (int)table.FirstPage,
+                        ObjectName: "MSysObjects",
+                        DamageClass: DamageClass.CorruptHeaderOrPageBounds,
+                        OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
+                        RecoveryAction: "SuppressCorruptCatalogRowEnvelope",
+                        DestinationAssociation: null,
+                        DefectEvidence: $"MSysObjects row {root} envelope failed: {envFail}."));
+                    suppressedObjectCount++;
+                    continue;
+                }
+
+                int knownFixedEnd = RowEnvelope.KnownFixedEnd(table.Columns, env.ColumnCount, d);
+                var fields = new Dictionary<int, DatabaseCompactor.SourceFieldData>(table.Columns.Count);
+                var lvalIssues = new List<(ColumnDescriptor Col, byte[]? Fragment, List<uint> Pages, string Failure, bool IsCycle)>();
+                bool scalarFailed = false;
+                string? scalarFailReason = null;
+
+                foreach (ColumnDescriptor col in table.Columns)
+                {
+                    FieldRead read = env.ReadField(col, knownFixedEnd);
+                    switch (read.Outcome)
+                    {
+                        case FieldOutcome.Null:
+                            fields[col.PhysicalNumber] = new DatabaseCompactor.SourceFieldData(true, false, null, false);
+                            break;
+                        case FieldOutcome.Boolean:
+                            fields[col.PhysicalNumber] = new DatabaseCompactor.SourceFieldData(false, read.Value, null, false);
+                            break;
+                        case FieldOutcome.Bytes:
+                        {
+                            ReadOnlySpan<byte> slice = body.AsSpan(read.Start, read.End - read.Start);
+                            if (col.TypeCode is NativeTypes.Memo or NativeTypes.Ole)
+                            {
+                                if (AuditLongValue(image, pageCount, slice, policy, d, ref totalSalvageBudget,
+                                        out byte[]? payload, out byte[]? frag, out List<uint> lvPages, out string? lvFail, out bool isCycle))
+                                {
+                                    foreach (uint lvp in lvPages)
+                                    {
+                                        addClaim(lvp, (int)table.FirstPage, "MSysObjects", "Lval", null);
+                                        if (!lvalOwnedPages.Contains(lvp))
+                                        {
+                                            entries.Add(new SalvageEntry(
+                                                StartOffset: (long)lvp * d.PageSize,
+                                                Length: d.PageSize,
+                                                PageNumbers: [lvp],
+                                                NativeObjectId: (int)table.FirstPage,
+                                                ObjectName: "MSysObjects",
+                                                DamageClass: DamageClass.AllocationMismatch,
+                                                OutcomeKind: SalvageOutcomeKind.Uncertain,
+                                                RecoveryAction: "RecordUnlistedLvalPage",
+                                                DestinationAssociation: null,
+                                                DefectEvidence: $"MSysObjects row {root} col '{col.Name}' LVAL page {lvp} is not listed in LVAL OwnedMap."));
+                                        }
+                                    }
+                                    fields[col.PhysicalNumber] = new DatabaseCompactor.SourceFieldData(false, false, payload, true);
+                                }
+                                else
+                                {
+                                    lvalIssues.Add((col, frag, lvPages, lvFail!, isCycle));
+                                    fields[col.PhysicalNumber] = new DatabaseCompactor.SourceFieldData(true, false, null, true);
+                                }
+                            }
+                            else
+                            {
+                                fields[col.PhysicalNumber] = new DatabaseCompactor.SourceFieldData(false, false, slice.ToArray(), false);
+                            }
+                            break;
+                        }
+                        default:
+                            scalarFailed = true;
+                            scalarFailReason = $"col '{col.Name}': {read.Failure}";
+                            break;
+                    }
+                }
+
+                if (scalarFailed)
+                {
+                    allRowsVerified = false;
+                    entries.Add(new SalvageEntry(
+                        StartOffset: (long)dp * d.PageSize,
+                        Length: d.PageSize,
+                        PageNumbers: [dp],
+                        NativeObjectId: (int)table.FirstPage,
+                        ObjectName: "MSysObjects",
+                        DamageClass: DamageClass.CorruptHeaderOrPageBounds,
+                        OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
+                        RecoveryAction: "SuppressCorruptCatalogRow",
+                        DestinationAssociation: null,
+                        DefectEvidence: $"MSysObjects row {root}: {scalarFailReason}."));
+                    suppressedObjectCount++;
+                    continue;
+                }
+
+                var rawRow = new DatabaseCompactor.SourceRawRow(fields);
+                int id = DatabaseCompactor.ReadInt32(rawRow, colId);
+                int parentId = DatabaseCompactor.ReadInt32(rawRow, colParent);
+                string name = DatabaseCompactor.ReadText(rawRow, colName) ?? "";
+                short type = DatabaseCompactor.ReadInt16(rawRow, colType);
+                int flags = DatabaseCompactor.ReadInt32(rawRow, colFlags);
+                ulong dateCreate = colDateCreate is not null ? DatabaseCompactor.ReadUInt64(rawRow, colDateCreate) : 0;
+                ulong dateUpdate = colDateUpdate is not null ? DatabaseCompactor.ReadUInt64(rawRow, colDateUpdate) : 0;
+                byte[]? ownerMasked = colOwner is not null ? DatabaseCompactor.ReadBytes(rawRow, colOwner) : null;
+                byte[]? ownerUnmasked = ownerMasked is null ? null : DatabaseCompactor.XorSid(ownerMasked, srcSidKeystream);
+
+                bool isOpaqueFrontEnd = type < 0 || IsOpaqueFrontEndName(name);
+                byte[]? lvPropPayload = colLvProp is not null ? DatabaseCompactor.ReadBytes(rawRow, colLvProp) : null;
+
+                if (lvalIssues.Count > 0)
+                {
+                    allRowsVerified = false;
+                    foreach ((ColumnDescriptor col, byte[]? frag, List<uint> lvPages, string lvFail, bool isCycle) in lvalIssues)
+                    {
+                        uint[] errPages = lvPages.Count > 0 ? [dp, .. lvPages] : [dp];
+                        if (isOpaqueFrontEnd)
+                        {
+                            entries.Add(new SalvageEntry(
+                                StartOffset: (long)errPages[0] * d.PageSize,
+                                Length: d.PageSize,
+                                PageNumbers: errPages,
+                                NativeObjectId: id,
+                                ObjectName: name,
+                                DamageClass: DamageClass.OpaqueFrontEndDamage,
+                                OutcomeKind: isCycle ? SalvageOutcomeKind.Uncertain : SalvageOutcomeKind.EvidencedLoss,
+                                RecoveryAction: "PreserveOpaqueSourceBytesAndReportUnresolved",
+                                DestinationAssociation: null,
+                                DefectEvidence: $"Opaque front-end object '{name}' (id={id}, type={type}) column '{col.Name}' LVAL damaged: {lvFail}. No macros/modules executed.",
+                                RetainedFragmentBytes: policy.PreserveOpaqueFrontEndBytes ? frag : null));
+                        }
+                        else
+                        {
+                            entries.Add(new SalvageEntry(
+                                StartOffset: (long)errPages[0] * d.PageSize,
+                                Length: d.PageSize,
+                                PageNumbers: errPages,
+                                NativeObjectId: id,
+                                ObjectName: name,
+                                DamageClass: DamageClass.TruncatedLongValueChain,
+                                OutcomeKind: isCycle ? SalvageOutcomeKind.Uncertain : SalvageOutcomeKind.EvidencedLoss,
+                                RecoveryAction: "RetainVerifiedLvalPrefixAndSuppressDamagedBlob",
+                                DestinationAssociation: $"msysobjects:{name}:{col.Name}",
+                                DefectEvidence: $"MSysObjects '{name}' (id={id}) column '{col.Name}' LVAL failed: {lvFail}. Prefix not published as intact.",
+                                RetainedFragmentBytes: frag));
+                        }
+                    }
+
+                    if (isOpaqueFrontEnd)
+                    {
+                        // Suppress broken front-end object whose opaque blob chain failed, preserving raw bytes in manifest.
+                        suppressedObjectIds.Add(id);
+                        suppressedObjectCount++;
+                        continue;
+                    }
+                    if (type == 6 && lvalIssues.Any(i => i.Col.Name is "Connect" or "Database"))
+                    {
+                        suppressedObjectIds.Add(id);
+                        suppressedObjectCount++;
+                        continue;
+                    }
+                    suppressedObjectCount++;
+                }
+
+                // Check readable opaque front-end LvProp blob integrity (without ever executing macros/modules/UDFs).
+                if (isOpaqueFrontEnd && lvPropPayload is { Length: > 0 })
+                {
+                    if (PropertyBlob.Read(lvPropPayload, out string? propFail) is null)
+                    {
+                        entries.Add(new SalvageEntry(
+                            StartOffset: (long)dp * d.PageSize,
+                            Length: d.PageSize,
+                            PageNumbers: [dp],
+                            NativeObjectId: id,
+                            ObjectName: name,
+                            DamageClass: DamageClass.OpaqueFrontEndDamage,
+                            OutcomeKind: SalvageOutcomeKind.Uncertain,
+                            RecoveryAction: "PreserveOpaqueSourceBytesAndReportUnresolved",
+                            DestinationAssociation: $"msysobjects:{name}",
+                            DefectEvidence: $"Opaque front-end object '{name}' (id={id}, type={type}) carries damaged/non-MR2 LvProp payload ({propFail}); source bytes preserved unresolved without execution.",
+                            RetainedFragmentBytes: policy.PreserveOpaqueFrontEndBytes ? lvPropPayload : null));
+                    }
+                }
+
+                verifiedRows.Add((rawRow, root));
+                objectsOut.Add(new DatabaseCompactor.SourceObjectRow(
+                    Id: id,
+                    ParentId: parentId,
+                    Name: name,
+                    Type: type,
+                    DateCreateBits: dateCreate,
+                    DateUpdateBits: dateUpdate,
+                    Flags: flags,
+                    OwnerUnmasked: ownerUnmasked,
+                    ConnectPayload: colConnect is not null ? DatabaseCompactor.ReadBytes(rawRow, colConnect) : null,
+                    DatabasePayload: colDatabase is not null ? DatabaseCompactor.ReadBytes(rawRow, colDatabase) : null,
+                    ForeignNameBytes: colForeignName is not null ? DatabaseCompactor.ReadBytes(rawRow, colForeignName) : null,
+                    LvPayload: colLv is not null ? DatabaseCompactor.ReadBytes(rawRow, colLv) : null,
+                    LvExtraPayload: colLvExtra is not null ? DatabaseCompactor.ReadBytes(rawRow, colLvExtra) : null,
+                    LvModulePayload: colLvModule is not null ? DatabaseCompactor.ReadBytes(rawRow, colLvModule) : null,
+                    LvPropPayload: lvPropPayload,
+                    RmtInfoLongPayload: colRmtLong is not null ? DatabaseCompactor.ReadBytes(rawRow, colRmtLong) : null,
+                    RmtInfoShortBytes: colRmtShort is not null ? DatabaseCompactor.ReadBytes(rawRow, colRmtShort) : null));
+            }
+        }
+
+        // Audit MSysObjects B-tree indexes.
+        foreach (PhysicalIndex phys in table.PhysicalIndexes)
+        {
+            bool ixOk = AuditPhysicalIndex(
+                image, pageCount, table, phys, verifiedRows, allRowsVerified,
+                sortOrder, policy, d, out List<uint> ixPages, out string? ixFail);
+            foreach (uint p in ixPages)
+            {
+                addClaim(p, (int)table.FirstPage, "MSysObjects", "Index", phys.Number);
+            }
+            if (!ixOk)
+            {
+                uint errPage = phys.RootPage > 0 && phys.RootPage < pageCount ? phys.RootPage : table.FirstPage;
+                if (allRowsVerified && policy.AllowIndexRebuildOnVerifiedRows)
+                {
+                    rebuiltIndexCount++;
+                    indexRebuilt = true;
+                    entries.Add(new SalvageEntry(
+                        StartOffset: (long)errPage * d.PageSize,
+                        Length: d.PageSize,
+                        PageNumbers: ixPages.Count > 0 ? ixPages : [errPage],
+                        NativeObjectId: (int)table.FirstPage,
+                        ObjectName: "MSysObjects",
+                        DamageClass: DamageClass.DamagedIndexWithVerifiedRows,
+                        OutcomeKind: SalvageOutcomeKind.VerifiedRetained,
+                        RecoveryAction: "RebuildIndexFromVerifiedRows",
+                        DestinationAssociation: $"table:MSysObjects;index:phys#{phys.Number}",
+                        DefectEvidence: $"MSysObjects physical index {phys.Number} damaged ({ixFail}); rebuilt from {verifiedRows.Count} verified catalog rows."));
+                }
+                else
+                {
+                    entries.Add(new SalvageEntry(
+                        StartOffset: (long)errPage * d.PageSize,
+                        Length: d.PageSize,
+                        PageNumbers: ixPages.Count > 0 ? ixPages : [errPage],
+                        NativeObjectId: (int)table.FirstPage,
+                        ObjectName: "MSysObjects",
+                        DamageClass: DamageClass.DamagedIndexWithVerifiedRows,
+                        OutcomeKind: SalvageOutcomeKind.Uncertain,
+                        RecoveryAction: "RebuildCatalogIndexAfterPartialCatalogAudit",
+                        DestinationAssociation: "table:MSysObjects",
+                        DefectEvidence: $"MSysObjects physical index {phys.Number} damaged ({ixFail}) alongside partial catalog damage."));
+                }
+            }
+        }
+
+        return objectsOut.Count > 0;
+    }
+
+    private static bool IsOpaqueFrontEndName(string name) =>
+        name.StartsWith("MSysAccess", StringComparison.OrdinalIgnoreCase)
+        || name.StartsWith("MSysNavPane", StringComparison.OrdinalIgnoreCase)
+        || name.StartsWith("MSysIMEX", StringComparison.OrdinalIgnoreCase);
+
+    private static bool AuditCoreSystemTable(
+        ReadOnlyMemory<byte> image,
+        uint pageCount,
+        TableDefinition table,
+        int objectId,
+        string tableName,
+        TextSortOrder sortOrder,
+        RepairPolicy policy,
+        FormatDescriptor d,
+        ref long totalSalvageBudget,
+        Action<uint, int, string, string, int?> addClaim,
+        List<SalvageEntry> entries,
+        out List<(DatabaseCompactor.SourceRawRow Row, RowId Root)> rowsOut,
+        ref int rebuiltIndexCount,
+        out bool indexRebuilt)
+    {
+        indexRebuilt = false;
+        rowsOut = [];
+        RegisterTableDefAndMapOwnership(image, pageCount, table, objectId, tableName, addClaim, entries, d,
+            out List<uint> dataOwnedPages, out HashSet<uint> lvalOwnedPages, out _);
+
+        bool allRowsOk = ReadTableDataRows(
+            image, pageCount, table, objectId, tableName, dataOwnedPages, lvalOwnedPages, policy, d,
+            ref totalSalvageBudget, addClaim, entries, rowsOut, out bool anyRowFailed);
+
+        foreach (PhysicalIndex phys in table.PhysicalIndexes)
+        {
+            bool ixOk = AuditPhysicalIndex(
+                image, pageCount, table, phys, rowsOut, allRowsOk && !anyRowFailed,
+                sortOrder, policy, d, out List<uint> ixPages, out string? ixFail);
+            foreach (uint p in ixPages)
+            {
+                addClaim(p, objectId, tableName, "Index", phys.Number);
+            }
+            if (!ixOk)
+            {
+                uint errPage = phys.RootPage > 0 && phys.RootPage < pageCount ? phys.RootPage : (uint)objectId;
+                if (allRowsOk && !anyRowFailed && policy.AllowIndexRebuildOnVerifiedRows)
+                {
+                    rebuiltIndexCount++;
+                    indexRebuilt = true;
+                    entries.Add(new SalvageEntry(
+                        StartOffset: (long)errPage * d.PageSize,
+                        Length: d.PageSize,
+                        PageNumbers: ixPages.Count > 0 ? ixPages : [errPage],
+                        NativeObjectId: objectId,
+                        ObjectName: tableName,
+                        DamageClass: DamageClass.DamagedIndexWithVerifiedRows,
+                        OutcomeKind: SalvageOutcomeKind.VerifiedRetained,
+                        RecoveryAction: "RebuildIndexFromVerifiedRows",
+                        DestinationAssociation: $"table:{tableName};index:phys#{phys.Number}",
+                        DefectEvidence: $"{tableName} physical index {phys.Number} damaged ({ixFail}); rebuilt from {rowsOut.Count} verified rows."));
+                }
+            }
+        }
+
+        return !anyRowFailed || rowsOut.Count > 0 || dataOwnedPages.Count == 0;
+    }
+
+    private static void AuditMSysQueriesTable(
+        ReadOnlyMemory<byte> image,
+        uint pageCount,
+        TableDefinition table,
+        TextSortOrder sortOrder,
+        RepairPolicy policy,
+        FormatDescriptor d,
+        ref long totalSalvageBudget,
+        Action<uint, int, string, string, int?> addClaim,
+        List<SalvageEntry> entries,
+        List<DatabaseCompactor.SourceRawRow> queriesOut,
+        HashSet<int> suppressedQueryIds,
+        ref int rebuiltIndexCount,
+        ref int suppressedObjectCount,
+        out bool indexRebuilt)
+    {
+        indexRebuilt = false;
+        RegisterTableDefAndMapOwnership(image, pageCount, table, 4, "MSysQueries", addClaim, entries, d,
+            out List<uint> dataOwnedPages, out HashSet<uint> lvalOwnedPages, out _);
+
+        var rawRows = new List<(DatabaseCompactor.SourceRawRow Row, RowId Root)>();
+        ColumnDescriptor? colObj = table.Columns.SingleOrDefault(c => c.Name == "ObjectId");
+        var damagedQueryIds = new HashSet<int>();
+        bool anyUnidentifiedRowFailed = false;
+        bool allRowsOk = ReadTableDataRows(
+            image, pageCount, table, 4, "MSysQueries", dataOwnedPages, lvalOwnedPages, policy, d,
+            ref totalSalvageBudget, addClaim, entries, rawRows, out bool anyRowFailed,
+            damagedFields =>
+            {
+                if (colObj is not null && damagedFields.TryGetValue(colObj.PhysicalNumber, out DatabaseCompactor.SourceFieldData f)
+                    && !f.IsNull && f.RawBytes is { Length: >= 4 })
+                {
+                    damagedQueryIds.Add(BinaryPrimitives.ReadInt32LittleEndian(f.RawBytes));
+                }
+                else
+                {
+                    anyUnidentifiedRowFailed = true;
+                }
+            });
+
+        foreach (int qid in damagedQueryIds)
+        {
+            if (suppressedQueryIds.Add(qid))
+            {
+                suppressedObjectCount++;
+            }
+        }
+        if (anyUnidentifiedRowFailed && damagedQueryIds.Count == 0)
+        {
+            suppressedObjectCount++;
+        }
+
+        foreach ((DatabaseCompactor.SourceRawRow r, _) in rawRows)
+        {
+            if (colObj is not null)
+            {
+                int qid = DatabaseCompactor.ReadInt32(r, colObj);
+                if (suppressedQueryIds.Contains(qid)) continue;
+            }
+            queriesOut.Add(r);
+        }
+
+        foreach (PhysicalIndex phys in table.PhysicalIndexes)
+        {
+            bool ixOk = AuditPhysicalIndex(
+                image, pageCount, table, phys, rawRows, allRowsOk && !anyRowFailed,
+                sortOrder, policy, d, out List<uint> ixPages, out string? ixFail);
+            foreach (uint p in ixPages)
+            {
+                addClaim(p, 4, "MSysQueries", "Index", phys.Number);
+            }
+            if (!ixOk)
+            {
+                uint errPage = phys.RootPage > 0 && phys.RootPage < pageCount ? phys.RootPage : 4u;
+                if (allRowsOk && !anyRowFailed && policy.AllowIndexRebuildOnVerifiedRows)
+                {
+                    rebuiltIndexCount++;
+                    indexRebuilt = true;
+                    entries.Add(new SalvageEntry(
+                        StartOffset: (long)errPage * d.PageSize,
+                        Length: d.PageSize,
+                        PageNumbers: ixPages.Count > 0 ? ixPages : [errPage],
+                        NativeObjectId: 4,
+                        ObjectName: "MSysQueries",
+                        DamageClass: DamageClass.DamagedIndexWithVerifiedRows,
+                        OutcomeKind: SalvageOutcomeKind.VerifiedRetained,
+                        RecoveryAction: "RebuildIndexFromVerifiedRows",
+                        DestinationAssociation: $"table:MSysQueries;index:phys#{phys.Number}",
+                        DefectEvidence: $"MSysQueries physical index {phys.Number} damaged ({ixFail}); rebuilt from {rawRows.Count} verified rows."));
+                }
+            }
+        }
+    }
+
+    private static void PopulateSourceAces(
+        TableDefinition table,
+        List<(DatabaseCompactor.SourceRawRow Row, RowId Root)> rawRows,
+        ReadOnlySpan<byte> srcSidKeystream,
+        List<DatabaseCompactor.SourceAceRow> acesOut)
+    {
+        ColumnDescriptor colObj = table.Columns.Single(c => c.Name == "ObjectId");
+        ColumnDescriptor colAcm = table.Columns.Single(c => c.Name == "ACM");
+        ColumnDescriptor colInh = table.Columns.Single(c => c.Name == "FInheritable");
+        ColumnDescriptor colSid = table.Columns.Single(c => c.Name == "SID");
+
+        foreach ((DatabaseCompactor.SourceRawRow r, _) in rawRows)
+        {
+            int objId = DatabaseCompactor.ReadInt32(r, colObj);
+            int acm = DatabaseCompactor.ReadInt32(r, colAcm);
+            bool inh = r.FieldsByPhysicalNumber.TryGetValue(colInh.PhysicalNumber, out DatabaseCompactor.SourceFieldData inhField) && inhField.Boolean;
+            byte[] sidMasked = DatabaseCompactor.ReadBytes(r, colSid) ?? [];
+            acesOut.Add(new DatabaseCompactor.SourceAceRow(objId, acm, inh, DatabaseCompactor.XorSid(sidMasked, srcSidKeystream)));
+        }
+    }
+
+    private static AuditedTable AuditUserTable(
+        ReadOnlyMemory<byte> image,
+        uint pageCount,
+        DatabaseCompactor.SourceObjectRow obj,
+        TextSortOrder sortOrder,
+        RepairPolicy policy,
+        FormatDescriptor d,
+        ref long totalSalvageBudget,
+        Action<uint, int, string, string, int?> addClaim,
+        List<SalvageEntry> entries,
+        ref int suppressedObjectCount)
+    {
+        var result = new AuditedTable { ObjectRow = obj };
+
+        if (obj.Id <= 0 || (uint)obj.Id >= pageCount)
+        {
+            result.IsSuppressed = true;
+            result.HasDataDamage = true;
+            suppressedObjectCount++;
+            entries.Add(new SalvageEntry(
+                StartOffset: 0,
+                Length: 0,
+                PageNumbers: [],
+                NativeObjectId: obj.Id,
+                ObjectName: obj.Name,
+                DamageClass: DamageClass.BrokenCatalogLink,
+                OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
+                RecoveryAction: "SuppressDanglingCatalogTable",
+                DestinationAssociation: null,
+                DefectEvidence: $"MSysObjects entry '{obj.Name}' (id={obj.Id}) points outside file bounds [1, {pageCount})."));
+            return result;
+        }
+
+        ReadOnlySpan<byte> tdefPageSpan = PageSpan(image.Span, (uint)obj.Id, d);
+        if (tdefPageSpan[d.DataPage.Kind.Offset] != 0x02)
+        {
+            result.IsSuppressed = true;
+            result.HasDataDamage = true;
+            suppressedObjectCount++;
+            entries.Add(new SalvageEntry(
+                StartOffset: (long)obj.Id * d.PageSize,
+                Length: d.PageSize,
+                PageNumbers: [(uint)obj.Id],
+                NativeObjectId: obj.Id,
+                ObjectName: obj.Name,
+                DamageClass: DamageClass.BrokenCatalogLink,
+                OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
+                RecoveryAction: "SuppressDanglingCatalogTable",
+                DestinationAssociation: null,
+                DefectEvidence: $"MSysObjects entry '{obj.Name}' points to page {obj.Id} with kind 0x{tdefPageSpan[d.DataPage.Kind.Offset]:X2}, expected 0x02 (TableDef)."));
+            return result;
+        }
+
+        TableDefinition? tdef = TryDecodeTableDef(image, (uint)obj.Id, pageCount, d, out string? tdefFail);
+        if (tdef is null)
+        {
+            addClaim((uint)obj.Id, obj.Id, obj.Name, "TableDef", null);
+            result.IsSuppressed = true;
+            result.HasDataDamage = true;
+            suppressedObjectCount++;
+            entries.Add(new SalvageEntry(
+                StartOffset: (long)obj.Id * d.PageSize,
+                Length: d.PageSize,
+                PageNumbers: [(uint)obj.Id],
+                NativeObjectId: obj.Id,
+                ObjectName: obj.Name,
+                DamageClass: DamageClass.CorruptHeaderOrPageBounds,
+                OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
+                RecoveryAction: "SuppressCorruptTableDefinition",
+                DestinationAssociation: null,
+                DefectEvidence: $"Table '{obj.Name}' (page {obj.Id}) TableDef decode failed: {tdefFail}."));
+            return result;
+        }
+
+        result.Definition = tdef;
+        RegisterTableDefAndMapOwnership(image, pageCount, tdef, obj.Id, obj.Name, addClaim, entries, d,
+            out List<uint> dataOwnedPages, out HashSet<uint> lvalOwnedPages, out bool mapHadMismatch);
+
+        bool allRowsOk = ReadTableDataRows(
+            image, pageCount, tdef, obj.Id, obj.Name, dataOwnedPages, lvalOwnedPages, policy, d,
+            ref totalSalvageBudget, addClaim, entries, result.VerifiedRows, out bool anyRowFailed);
+
+        if (IsOpaqueFrontEndName(obj.Name) && anyRowFailed)
+        {
+            // Front-end system table (e.g. MSysAccessStorage) damage -> also record OpaqueFrontEndDamage.
+            entries.Add(new SalvageEntry(
+                StartOffset: (long)obj.Id * d.PageSize,
+                Length: d.PageSize,
+                PageNumbers: [(uint)obj.Id],
+                NativeObjectId: obj.Id,
+                ObjectName: obj.Name,
+                DamageClass: DamageClass.OpaqueFrontEndDamage,
+                OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
+                RecoveryAction: "PreserveOpaqueSourceBytesAndReportUnresolved",
+                DestinationAssociation: null,
+                DefectEvidence: $"Opaque front-end table '{obj.Name}' had row/LVAL damage; raw fragments retained without executing macros/modules."));
+        }
+
+        result.HasDataDamage = anyRowFailed || !allRowsOk || mapHadMismatch;
+        result.AllRowsVerifiedComplete = allRowsOk && !anyRowFailed && !mapHadMismatch;
+
+        if (anyRowFailed)
+        {
+            suppressedObjectCount++;
+        }
+
+        // Audit every physical index of this table.
+        foreach (PhysicalIndex phys in tdef.PhysicalIndexes)
+        {
+            bool ixOk = AuditPhysicalIndex(
+                image, pageCount, tdef, phys, result.VerifiedRows, result.AllRowsVerifiedComplete,
+                sortOrder, policy, d, out List<uint> ixPages, out string? ixFail);
+            foreach (uint p in ixPages)
+            {
+                addClaim(p, obj.Id, obj.Name, "Index", phys.Number);
+                result.ClaimedPages.Add(p);
+            }
+            if (!ixOk)
+            {
+                result.DamagedIndexPhysicalNumbers.Add(phys.Number);
+            }
+        }
+
+        return result;
+    }
+
+    private static void RegisterTableDefAndMapOwnership(
+        ReadOnlyMemory<byte> image,
+        uint pageCount,
+        TableDefinition table,
+        int objectId,
+        string objectName,
+        Action<uint, int, string, string, int?> addClaim,
+        List<SalvageEntry> entries,
+        FormatDescriptor d,
+        out List<uint> dataOwnedPages,
+        out HashSet<uint> lvalOwnedPages,
+        out bool mapHadMismatch)
+    {
+        mapHadMismatch = false;
+        dataOwnedPages = [];
+        lvalOwnedPages = [];
+
+        foreach (StreamSegment seg in table.Segments)
+        {
+            addClaim(seg.Page, objectId, objectName, "TableDef", null);
+        }
+
+        // OwnedMap
+        var ownedBitmaps = new HashSet<uint>();
+        if (table.OwnedMap.Page != 0)
+        {
+            addClaim(table.OwnedMap.Page, objectId, objectName, "UsageMap", null);
+        }
+        if (!ResolveUsageMap(image, table.OwnedMap, pageCount, d, ownedBitmaps,
+                out List<uint> ownedPages, out List<uint> ownedOob, out string? ownedFail))
+        {
+            mapHadMismatch = true;
+            entries.Add(new SalvageEntry(
+                StartOffset: (long)Math.Min(table.OwnedMap.Page, pageCount - 1) * d.PageSize,
+                Length: d.PageSize,
+                PageNumbers: [table.OwnedMap.Page],
+                NativeObjectId: objectId,
+                ObjectName: objectName,
+                DamageClass: DamageClass.AllocationMismatch,
+                OutcomeKind: SalvageOutcomeKind.Uncertain,
+                RecoveryAction: "RecordInvalidTableOwnedMap",
+                DestinationAssociation: null,
+                DefectEvidence: $"Table '{objectName}' OwnedMap ({table.OwnedMap.Page},{table.OwnedMap.Row}) failed: {ownedFail}."));
+        }
+        else
+        {
+            dataOwnedPages = ownedPages;
+            foreach (uint bmp in ownedBitmaps) addClaim(bmp, objectId, objectName, "UsageBitmap", null);
+            if (ownedOob.Count > 0)
+            {
+                mapHadMismatch = true;
+                entries.Add(new SalvageEntry(
+                    StartOffset: (long)table.OwnedMap.Page * d.PageSize,
+                    Length: d.PageSize,
+                    PageNumbers: [table.OwnedMap.Page],
+                    NativeObjectId: objectId,
+                    ObjectName: objectName,
+                    DamageClass: DamageClass.AllocationMismatch,
+                    OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
+                    RecoveryAction: "RejectOutOfBoundsMapPages",
+                    DestinationAssociation: null,
+                    DefectEvidence: $"Table '{objectName}' OwnedMap references out-of-range pages [{string.Join(",", ownedOob.Take(8))}] >= {pageCount}."));
+            }
+        }
+
+        // FreeMap
+        var freeBitmaps = new HashSet<uint>();
+        if (table.FreeMap.Page != 0)
+        {
+            addClaim(table.FreeMap.Page, objectId, objectName, "UsageMap", null);
+        }
+        if (!ResolveUsageMap(image, table.FreeMap, pageCount, d, freeBitmaps,
+                out List<uint> freePages, out List<uint> freeOob, out string? freeFail))
+        {
+            mapHadMismatch = true;
+            entries.Add(new SalvageEntry(
+                StartOffset: (long)Math.Min(table.FreeMap.Page, pageCount - 1) * d.PageSize,
+                Length: d.PageSize,
+                PageNumbers: [table.FreeMap.Page],
+                NativeObjectId: objectId,
+                ObjectName: objectName,
+                DamageClass: DamageClass.AllocationMismatch,
+                OutcomeKind: SalvageOutcomeKind.Uncertain,
+                RecoveryAction: "RecordInvalidTableFreeMap",
+                DestinationAssociation: null,
+                DefectEvidence: $"Table '{objectName}' FreeMap ({table.FreeMap.Page},{table.FreeMap.Row}) failed: {freeFail}."));
+        }
+        else
+        {
+            foreach (uint bmp in freeBitmaps) addClaim(bmp, objectId, objectName, "UsageBitmap", null);
+            var ownedSet = new HashSet<uint>(dataOwnedPages);
+            foreach (uint fp in freePages)
+            {
+                if (!ownedSet.Contains(fp))
+                {
+                    mapHadMismatch = true;
+                    entries.Add(new SalvageEntry(
+                        StartOffset: (long)fp * d.PageSize,
+                        Length: d.PageSize,
+                        PageNumbers: [fp],
+                        NativeObjectId: objectId,
+                        ObjectName: objectName,
+                        DamageClass: DamageClass.AllocationMismatch,
+                        OutcomeKind: SalvageOutcomeKind.Uncertain,
+                        RecoveryAction: "AuditFreeMapPageOutsideOwnedMap",
+                        DestinationAssociation: null,
+                        DefectEvidence: $"Table '{objectName}' FreeMap lists page {fp} not present in its OwnedMap."));
+                }
+            }
+            if (freeOob.Count > 0)
+            {
+                mapHadMismatch = true;
+                entries.Add(new SalvageEntry(
+                    StartOffset: (long)table.FreeMap.Page * d.PageSize,
+                    Length: d.PageSize,
+                    PageNumbers: [table.FreeMap.Page],
+                    NativeObjectId: objectId,
+                    ObjectName: objectName,
+                    DamageClass: DamageClass.AllocationMismatch,
+                    OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
+                    RecoveryAction: "RejectOutOfBoundsMapPages",
+                    DestinationAssociation: null,
+                    DefectEvidence: $"Table '{objectName}' FreeMap references out-of-range pages [{string.Join(",", freeOob.Take(8))}] >= {pageCount}."));
+            }
+        }
+
+        // LvalColumnMaps
+        foreach (LvalColumnMapSpec lm in table.LongValueMaps)
+        {
+            if (lm.OwnedMap.Page != 0) addClaim(lm.OwnedMap.Page, objectId, objectName, "UsageMap", null);
+            if (lm.FreeMap.Page != 0) addClaim(lm.FreeMap.Page, objectId, objectName, "UsageMap", null);
+
+            var lmBitmaps = new HashSet<uint>();
+            if (ResolveUsageMap(image, lm.OwnedMap, pageCount, d, lmBitmaps,
+                    out List<uint> lmPages, out List<uint> lmOob, out string? lmFail))
+            {
+                foreach (uint bmp in lmBitmaps) addClaim(bmp, objectId, objectName, "UsageBitmap", null);
+                foreach (uint lp in lmPages)
+                {
+                    lvalOwnedPages.Add(lp);
+                    addClaim(lp, objectId, objectName, "Lval", null);
+                }
+                if (lmOob.Count > 0)
+                {
+                    mapHadMismatch = true;
+                    entries.Add(new SalvageEntry(
+                        StartOffset: (long)lm.OwnedMap.Page * d.PageSize,
+                        Length: d.PageSize,
+                        PageNumbers: [lm.OwnedMap.Page],
+                        NativeObjectId: objectId,
+                        ObjectName: objectName,
+                        DamageClass: DamageClass.AllocationMismatch,
+                        OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
+                        RecoveryAction: "RejectOutOfBoundsMapPages",
+                        DestinationAssociation: null,
+                        DefectEvidence: $"Table '{objectName}' LVAL OwnedMap (col {lm.PhysicalNumber}) references out-of-range pages [{string.Join(",", lmOob.Take(8))}] >= {pageCount}."));
+                }
+            }
+            else
+            {
+                mapHadMismatch = true;
+                entries.Add(new SalvageEntry(
+                    StartOffset: (long)Math.Min(lm.OwnedMap.Page, pageCount - 1) * d.PageSize,
+                    Length: d.PageSize,
+                    PageNumbers: [lm.OwnedMap.Page],
+                    NativeObjectId: objectId,
+                    ObjectName: objectName,
+                    DamageClass: DamageClass.AllocationMismatch,
+                    OutcomeKind: SalvageOutcomeKind.Uncertain,
+                    RecoveryAction: "RecordInvalidLvalOwnedMap",
+                    DestinationAssociation: null,
+                    DefectEvidence: $"Table '{objectName}' LVAL OwnedMap (col {lm.PhysicalNumber}) failed: {lmFail}."));
+            }
+
+            var lmFreeBitmaps = new HashSet<uint>();
+            if (!ResolveUsageMap(image, lm.FreeMap, pageCount, d, lmFreeBitmaps,
+                    out List<uint> lmFreePages, out List<uint> lmFreeOob, out string? lmFreeFail))
+            {
+                mapHadMismatch = true;
+                entries.Add(new SalvageEntry(
+                    StartOffset: (long)Math.Min(lm.FreeMap.Page, pageCount - 1) * d.PageSize,
+                    Length: d.PageSize,
+                    PageNumbers: [lm.FreeMap.Page],
+                    NativeObjectId: objectId,
+                    ObjectName: objectName,
+                    DamageClass: DamageClass.AllocationMismatch,
+                    OutcomeKind: SalvageOutcomeKind.Uncertain,
+                    RecoveryAction: "RecordInvalidLvalFreeMap",
+                    DestinationAssociation: null,
+                    DefectEvidence: $"Table '{objectName}' LVAL FreeMap (col {lm.PhysicalNumber}) failed: {lmFreeFail}."));
+            }
+            else
+            {
+                foreach (uint bmp in lmFreeBitmaps) addClaim(bmp, objectId, objectName, "UsageBitmap", null);
+                foreach (uint fp in lmFreePages)
+                {
+                    if (!lvalOwnedPages.Contains(fp))
+                    {
+                        mapHadMismatch = true;
+                        entries.Add(new SalvageEntry(
+                            StartOffset: (long)fp * d.PageSize,
+                            Length: d.PageSize,
+                            PageNumbers: [fp],
+                            NativeObjectId: objectId,
+                            ObjectName: objectName,
+                            DamageClass: DamageClass.AllocationMismatch,
+                            OutcomeKind: SalvageOutcomeKind.Uncertain,
+                            RecoveryAction: "AuditLvalFreeMapPageOutsideOwnedMap",
+                            DestinationAssociation: null,
+                            DefectEvidence: $"Table '{objectName}' LVAL FreeMap (col {lm.PhysicalNumber}) lists page {fp} outside LVAL OwnedMap."));
+                    }
+                }
+                if (lmFreeOob.Count > 0)
+                {
+                    mapHadMismatch = true;
+                }
+            }
+        }
+
+        // PhysicalIndexes OwnedMap registration
+        foreach (PhysicalIndex phys in table.PhysicalIndexes)
+        {
+            if (phys.OwnedMap.Page != 0) addClaim(phys.OwnedMap.Page, objectId, objectName, "UsageMap", null);
+            var ixBitmaps = new HashSet<uint>();
+            if (ResolveUsageMap(image, phys.OwnedMap, pageCount, d, ixBitmaps,
+                    out List<uint> ixOwnedPages, out List<uint> ixOob, out string? ixMapFail))
+            {
+                foreach (uint bmp in ixBitmaps) addClaim(bmp, objectId, objectName, "UsageBitmap", null);
+                foreach (uint ip in ixOwnedPages)
+                {
+                    addClaim(ip, objectId, objectName, "Index", phys.Number);
+                }
+                if (ixOob.Count > 0)
+                {
+                    mapHadMismatch = true;
+                    entries.Add(new SalvageEntry(
+                        StartOffset: (long)phys.OwnedMap.Page * d.PageSize,
+                        Length: d.PageSize,
+                        PageNumbers: [phys.OwnedMap.Page],
+                        NativeObjectId: objectId,
+                        ObjectName: objectName,
+                        DamageClass: DamageClass.AllocationMismatch,
+                        OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
+                        RecoveryAction: "RejectOutOfBoundsMapPages",
+                        DestinationAssociation: null,
+                        DefectEvidence: $"Table '{objectName}' Index #{phys.Number} OwnedMap references out-of-range pages [{string.Join(",", ixOob.Take(8))}] >= {pageCount}."));
+                }
+            }
+            else
+            {
+                mapHadMismatch = true;
+                entries.Add(new SalvageEntry(
+                    StartOffset: (long)Math.Min(phys.OwnedMap.Page, pageCount - 1) * d.PageSize,
+                    Length: d.PageSize,
+                    PageNumbers: [phys.OwnedMap.Page],
+                    NativeObjectId: objectId,
+                    ObjectName: objectName,
+                    DamageClass: DamageClass.AllocationMismatch,
+                    OutcomeKind: SalvageOutcomeKind.Uncertain,
+                    RecoveryAction: "RecordInvalidIndexOwnedMap",
+                    DestinationAssociation: null,
+                    DefectEvidence: $"Table '{objectName}' Index #{phys.Number} OwnedMap failed: {ixMapFail}."));
+            }
+        }
+    }
+
+    private static bool ReadTableDataRows(
+        ReadOnlyMemory<byte> image,
+        uint pageCount,
+        TableDefinition table,
+        int objectId,
+        string tableName,
+        IReadOnlyList<uint> dataOwnedPages,
+        HashSet<uint> lvalOwnedPages,
+        RepairPolicy policy,
+        FormatDescriptor d,
+        ref long totalSalvageBudget,
+        Action<uint, int, string, string, int?> addClaim,
+        List<SalvageEntry> entries,
+        List<(DatabaseCompactor.SourceRawRow Row, RowId Root)> rowsOut,
+        out bool anyRowOrPageFailed,
+        Action<Dictionary<int, DatabaseCompactor.SourceFieldData>>? onDamagedRowFields = null)
+    {
+        anyRowOrPageFailed = false;
+        ReadOnlySpan<byte> bytes = image.Span;
+        var indexOwnedGuess = new HashSet<uint>();
+        foreach (PhysicalIndex phys in table.PhysicalIndexes)
+        {
+            if (ResolveUsageMap(image, phys.OwnedMap, pageCount, d, new HashSet<uint>(), out List<uint> ixPages, out _, out _))
+            {
+                foreach (uint p in ixPages) indexOwnedGuess.Add(p);
+            }
+        }
+
+        foreach (uint dp in dataOwnedPages)
+        {
+            if (dp == 0 || dp >= pageCount)
+            {
+                anyRowOrPageFailed = true;
+                continue;
+            }
+            ReadOnlySpan<byte> page = PageSpan(bytes, dp, d);
+            byte kind = page[d.DataPage.Kind.Offset];
+            if (kind == 0x01 && DataPages.IsLvalPage(page, d) && lvalOwnedPages.Contains(dp))
+            {
+                continue; // Same table's OwnedMap may include its own LVAL pages.
+            }
+            if ((kind == 0x03 || kind == 0x04) && indexOwnedGuess.Contains(dp))
+            {
+                continue; // Same table's OwnedMap may include its own index pages.
+            }
+            if (kind != 0x01 || DataPages.IsLvalPage(page, d))
+            {
+                anyRowOrPageFailed = true;
+                entries.Add(new SalvageEntry(
+                    StartOffset: (long)dp * d.PageSize,
+                    Length: d.PageSize,
+                    PageNumbers: [dp],
+                    NativeObjectId: objectId,
+                    ObjectName: tableName,
+                    DamageClass: kind == d.DataPage.ReleasedDataKind ? DamageClass.AllocationMismatch : DamageClass.CorruptHeaderOrPageBounds,
+                    OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
+                    RecoveryAction: "SuppressInvalidDataPage",
+                    DestinationAssociation: null,
+                    DefectEvidence: $"Table '{tableName}' OwnedMap page {dp} has unexpected kind 0x{kind:X2} (not an ordinary data page)."));
+                continue;
+            }
+
+            uint owner = (uint)d.DataPage.Owner.Read(page);
+            if (owner != table.FirstPage)
+            {
+                anyRowOrPageFailed = true;
+                addClaim(dp, objectId, tableName, "Data", null);
+                entries.Add(new SalvageEntry(
+                    StartOffset: (long)dp * d.PageSize,
+                    Length: d.PageSize,
+                    PageNumbers: [dp],
+                    NativeObjectId: objectId,
+                    ObjectName: tableName,
+                    DamageClass: DamageClass.BrokenCatalogLink,
+                    OutcomeKind: SalvageOutcomeKind.Uncertain,
+                    RecoveryAction: "RejectMismatchedDataPageOwner",
+                    DestinationAssociation: null,
+                    DefectEvidence: $"Data page {dp} claimed by table '{tableName}' (tdef={table.FirstPage}) carries owner={owner}."));
+                continue;
+            }
+
+            addClaim(dp, objectId, tableName, "Data", null);
+
+            int rowCount = (int)d.DataPage.RowCount.Read(page);
+            if (rowCount > d.DataPage.ReaderSlotCapacity)
+            {
+                anyRowOrPageFailed = true;
+                entries.Add(new SalvageEntry(
+                    StartOffset: (long)dp * d.PageSize,
+                    Length: d.PageSize,
+                    PageNumbers: [dp],
+                    NativeObjectId: objectId,
+                    ObjectName: tableName,
+                    DamageClass: DamageClass.CorruptHeaderOrPageBounds,
+                    OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
+                    RecoveryAction: "SuppressOverfullDataPageSlots",
+                    DestinationAssociation: null,
+                    DefectEvidence: $"Data page {dp} of '{tableName}' declares {rowCount} slots exceeding {d.DataPage.ReaderSlotCapacity}."));
+                continue;
+            }
+
+            for (int slotIdx = 0; slotIdx < rowCount; slotIdx++)
+            {
+                var root = new RowId(dp, (byte)slotIdx);
+                if (!TryResolveRowBody(image, pageCount, table.FirstPage, root, d, out byte[]? body, out bool deleted, out List<uint> overflowPages, out string? resFail))
+                {
+                    anyRowOrPageFailed = true;
+                    entries.Add(new SalvageEntry(
+                        StartOffset: (long)dp * d.PageSize,
+                        Length: d.PageSize,
+                        PageNumbers: [dp, .. overflowPages],
+                        NativeObjectId: objectId,
+                        ObjectName: tableName,
+                        DamageClass: DamageClass.CorruptHeaderOrPageBounds,
+                        OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
+                        RecoveryAction: "SuppressUnreadableDataRow",
+                        DestinationAssociation: null,
+                        DefectEvidence: $"Table '{tableName}' row {root} failed resolution: {resFail}."));
+                    continue;
+                }
+                if (deleted || body is null) continue;
+                foreach (uint op in overflowPages) addClaim(op, objectId, tableName, "Data", null);
+
+                if (!RowEnvelope.TryOpen(body, d, out RowEnvelope env, out string? envFail))
+                {
+                    anyRowOrPageFailed = true;
+                    entries.Add(new SalvageEntry(
+                        StartOffset: (long)dp * d.PageSize,
+                        Length: d.PageSize,
+                        PageNumbers: [dp],
+                        NativeObjectId: objectId,
+                        ObjectName: tableName,
+                        DamageClass: DamageClass.CorruptHeaderOrPageBounds,
+                        OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
+                        RecoveryAction: "SuppressCorruptRowEnvelope",
+                        DestinationAssociation: null,
+                        DefectEvidence: $"Table '{tableName}' row {root} envelope failed: {envFail}."));
+                    continue;
+                }
+
+                int knownFixedEnd = RowEnvelope.KnownFixedEnd(table.Columns, env.ColumnCount, d);
+                var fields = new Dictionary<int, DatabaseCompactor.SourceFieldData>(table.Columns.Count);
+                bool rowHasError = false;
+
+                foreach (ColumnDescriptor col in table.Columns)
+                {
+                    FieldRead read = env.ReadField(col, knownFixedEnd);
+                    switch (read.Outcome)
+                    {
+                        case FieldOutcome.Null:
+                            fields[col.PhysicalNumber] = new DatabaseCompactor.SourceFieldData(true, false, null, false);
+                            break;
+                        case FieldOutcome.Boolean:
+                            fields[col.PhysicalNumber] = new DatabaseCompactor.SourceFieldData(false, read.Value, null, false);
+                            break;
+                        case FieldOutcome.Bytes:
+                        {
+                            ReadOnlySpan<byte> slice = body.AsSpan(read.Start, read.End - read.Start);
+                            if (col.TypeCode is NativeTypes.Memo or NativeTypes.Ole)
+                            {
+                                if (AuditLongValue(image, pageCount, slice, policy, d, ref totalSalvageBudget,
+                                        out byte[]? payload, out byte[]? frag, out List<uint> lvPages, out string? lvFail, out bool isCycle))
+                                {
+                                    foreach (uint lvp in lvPages)
+                                    {
+                                        addClaim(lvp, objectId, tableName, "Lval", null);
+                                        if (!lvalOwnedPages.Contains(lvp))
+                                        {
+                                            entries.Add(new SalvageEntry(
+                                                StartOffset: (long)lvp * d.PageSize,
+                                                Length: d.PageSize,
+                                                PageNumbers: [lvp],
+                                                NativeObjectId: objectId,
+                                                ObjectName: tableName,
+                                                DamageClass: DamageClass.AllocationMismatch,
+                                                OutcomeKind: SalvageOutcomeKind.Uncertain,
+                                                RecoveryAction: "RecordUnlistedLvalPage",
+                                                DestinationAssociation: null,
+                                                DefectEvidence: $"Table '{tableName}' row {root} col '{col.Name}' LVAL page {lvp} is not listed in LVAL OwnedMap."));
+                                        }
+                                    }
+                                    fields[col.PhysicalNumber] = new DatabaseCompactor.SourceFieldData(false, false, payload, true);
+                                }
+                                else
+                                {
+                                    rowHasError = true;
+                                    anyRowOrPageFailed = true;
+                                    uint[] errPages = lvPages.Count > 0 ? [dp, .. lvPages] : [dp];
+                                    entries.Add(new SalvageEntry(
+                                        StartOffset: (long)errPages[0] * d.PageSize,
+                                        Length: d.PageSize,
+                                        PageNumbers: errPages,
+                                        NativeObjectId: objectId,
+                                        ObjectName: tableName,
+                                        DamageClass: DamageClass.TruncatedLongValueChain,
+                                        OutcomeKind: isCycle ? SalvageOutcomeKind.Uncertain : SalvageOutcomeKind.EvidencedLoss,
+                                        RecoveryAction: "RetainVerifiedPrefixFragmentsAndSuppressDamagedRow",
+                                        DestinationAssociation: null,
+                                        DefectEvidence: $"Table '{tableName}' row {root} col '{col.Name}' LVAL failed: {lvFail}. Prefix not zero-padded or published as intact.",
+                                        RetainedFragmentBytes: frag));
+                                }
+                            }
+                            else
+                            {
+                                fields[col.PhysicalNumber] = new DatabaseCompactor.SourceFieldData(false, false, slice.ToArray(), false);
+                            }
+                            break;
+                        }
+                        default:
+                            rowHasError = true;
+                            anyRowOrPageFailed = true;
+                            entries.Add(new SalvageEntry(
+                                StartOffset: (long)dp * d.PageSize,
+                                Length: d.PageSize,
+                                PageNumbers: [dp],
+                                NativeObjectId: objectId,
+                                ObjectName: tableName,
+                                DamageClass: DamageClass.CorruptHeaderOrPageBounds,
+                                OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
+                                RecoveryAction: "SuppressCorruptRowField",
+                                DestinationAssociation: null,
+                                DefectEvidence: $"Table '{tableName}' row {root} col '{col.Name}': {read.Failure}."));
+                            break;
+                    }
+                }
+
+                if (!rowHasError)
+                {
+                    rowsOut.Add((new DatabaseCompactor.SourceRawRow(fields), root));
+                }
+                else
+                {
+                    onDamagedRowFields?.Invoke(fields);
+                }
+            }
+        }
+
+        return !anyRowOrPageFailed;
+    }
+
+    private static bool TryResolveRowBody(
+        ReadOnlyMemory<byte> image,
+        uint pageCount,
+        uint tableDefPage,
+        RowId root,
+        FormatDescriptor d,
+        out byte[]? body,
+        out bool deleted,
+        out List<uint> overflowPages,
+        out string? failure)
+    {
+        body = null;
+        deleted = false;
+        overflowPages = [];
+        failure = null;
+
+        ReadOnlySpan<byte> bytes = image.Span;
+        Span<RowId> seen = stackalloc RowId[RowResolver.MaxOverflowHops + 1];
+        RowId at = root;
+        bool atRoot = true;
+
+        for (int hop = 0; hop <= RowResolver.MaxOverflowHops; hop++)
+        {
+            if (seen[..hop].Contains(at))
+            {
+                failure = $"overflow cycle at {at}";
+                return false;
+            }
+            seen[hop] = at;
+
+            if (at.Page == 0 || at.Page >= pageCount)
+            {
+                failure = $"overflow target page {at.Page} outside [1, {pageCount})";
+                return false;
+            }
+            ReadOnlySpan<byte> page = PageSpan(bytes, at.Page, d);
+            if (atRoot && page[d.DataPage.Kind.Offset] == d.DataPage.ReleasedDataKind)
+            {
+                deleted = true;
+                return true;
+            }
+            if (page[d.DataPage.Kind.Offset] != 0x01 || DataPages.IsLvalPage(page, d))
+            {
+                failure = $"page {at.Page} is not an ordinary data page";
+                return false;
+            }
+            if ((uint)d.DataPage.Owner.Read(page) != tableDefPage)
+            {
+                failure = $"page {at.Page} owner is {d.DataPage.Owner.Read(page)}, expected {tableDefPage}";
+                return false;
+            }
+            SlotView? slot = DataPages.CheckedSlot(page, at.Row, d, out string? slotFail);
+            if (slot is not { } s)
+            {
+                failure = slotFail;
+                return false;
+            }
+            if (atRoot && s.Deleted)
+            {
+                deleted = true;
+                return true;
+            }
+            if (!atRoot)
+            {
+                overflowPages.Add(at.Page);
+            }
+            if (!s.Overflow)
+            {
+                body = page.Slice(s.Start, s.Length).ToArray();
+                return true;
+            }
+            if (s.Length < 4)
+            {
+                failure = $"overflow slot {at} of {s.Length} bytes cannot hold a locator";
+                return false;
+            }
+            RowLocator next = RowLocator.Decode(page.Slice(s.Start, 4));
+            at = RowId.From(next);
+            atRoot = false;
+        }
+        failure = $"exceeded {RowResolver.MaxOverflowHops} overflow hops";
+        return false;
+    }
+
+    private static bool AuditLongValue(
+        ReadOnlyMemory<byte> image,
+        uint pageCount,
+        ReadOnlySpan<byte> fieldSlice,
+        RepairPolicy policy,
+        FormatDescriptor d,
+        ref long totalSalvageBudget,
+        out byte[]? fullPayload,
+        out byte[]? fragmentBytes,
+        out List<uint> visitedPages,
+        out string? failure,
+        out bool isCycle)
+    {
+        fullPayload = null;
+        fragmentBytes = null;
+        visitedPages = [];
+        failure = null;
+        isCycle = false;
+
+        LongValuePlan? plan = LongValuePlan.Inspect(fieldSlice, out string? planFail);
+        if (plan is null)
+        {
+            failure = planFail ?? "invalid long-value descriptor";
+            fragmentBytes = CaptureCappedFragment(fieldSlice, ref totalSalvageBudget);
+            return false;
+        }
+
+        if (plan.Length > policy.MaxTotalSalvageBytes)
+        {
+            failure = $"declared LVAL length {plan.Length} exceeds policy MaxTotalSalvageBytes ({policy.MaxTotalSalvageBytes})";
+            return false;
+        }
+
+        if (plan.Form == LongValueForm.Inline)
+        {
+            fullPayload = fieldSlice.Slice(plan.InlineStart, (int)plan.Length).ToArray();
+            return true;
+        }
+
+        ReadOnlySpan<byte> bytes = image.Span;
+        if (plan.Form == LongValueForm.SingleRow)
+        {
+            uint p = plan.First.Page;
+            if (p == 0 || p >= pageCount)
+            {
+                failure = $"single-row LVAL page {p} is outside [1, {pageCount})";
+                return false;
+            }
+            visitedPages.Add(p);
+            ReadOnlySpan<byte> page = PageSpan(bytes, p, d);
+            if (page[d.DataPage.Kind.Offset] != 0x01 || !DataPages.IsLvalPage(page, d))
+            {
+                failure = $"page {p} is not an LVAL page (kind 0x{page[d.DataPage.Kind.Offset]:X2})";
+                return false;
+            }
+            SlotView? slot = DataPages.CheckedSlot(page, plan.First.Row, d, out string? slotFail);
+            if (slot is not { } s)
+            {
+                failure = $"LVAL slot ({p},{plan.First.Row}): {slotFail}";
+                return false;
+            }
+            if (s.Deleted || s.Overflow)
+            {
+                failure = $"LVAL slot ({p},{plan.First.Row}) is deleted or overflow";
+                return false;
+            }
+            ReadOnlySpan<byte> row = page.Slice(s.Start, s.Length);
+            if (row.Length != plan.Length)
+            {
+                failure = $"single-row LVAL holds {row.Length} of declared {plan.Length} bytes";
+                fragmentBytes = CaptureCappedFragment(row, ref totalSalvageBudget);
+                return false;
+            }
+            fullPayload = row.ToArray();
+            return true;
+        }
+
+        // Chained LVAL: bounded, cycle-safe traversal retaining verified prefix fragments without zero-padding.
+        var seen = new HashSet<RowId>();
+        var accumulated = new List<byte>((int)Math.Min(plan.Length, 4096));
+        RowId at = RowId.From(plan.First);
+
+        for (int step = 0; step < policy.MaxLvalChainPages; step++)
+        {
+            if (at.Page == 0 || at.Page >= pageCount)
+            {
+                failure = $"chained LVAL page {at.Page} is outside [1, {pageCount}) after {accumulated.Count} of {plan.Length} bytes";
+                fragmentBytes = FinalizeFragment(accumulated, ref totalSalvageBudget);
+                return false;
+            }
+            if (!seen.Add(at))
+            {
+                isCycle = true;
+                failure = $"LVAL chain cycle detected at ({at.Page},{at.Row}) after {accumulated.Count} of {plan.Length} bytes";
+                fragmentBytes = FinalizeFragment(accumulated, ref totalSalvageBudget);
+                return false;
+            }
+            visitedPages.Add(at.Page);
+
+            ReadOnlySpan<byte> page = PageSpan(bytes, at.Page, d);
+            if (page[d.DataPage.Kind.Offset] != 0x01 || !DataPages.IsLvalPage(page, d))
+            {
+                failure = $"chained LVAL page {at.Page} is not an LVAL page (kind 0x{page[d.DataPage.Kind.Offset]:X2}) after {accumulated.Count} of {plan.Length} bytes";
+                fragmentBytes = FinalizeFragment(accumulated, ref totalSalvageBudget);
+                return false;
+            }
+            SlotView? slot = DataPages.CheckedSlot(page, at.Row, d, out string? slotFail);
+            if (slot is not { } s)
+            {
+                failure = $"chained LVAL slot ({at.Page},{at.Row}): {slotFail} after {accumulated.Count} of {plan.Length} bytes";
+                fragmentBytes = FinalizeFragment(accumulated, ref totalSalvageBudget);
+                return false;
+            }
+            if (s.Deleted || s.Overflow)
+            {
+                failure = $"chained LVAL slot ({at.Page},{at.Row}) is deleted or overflow after {accumulated.Count} of {plan.Length} bytes";
+                fragmentBytes = FinalizeFragment(accumulated, ref totalSalvageBudget);
+                return false;
+            }
+
+            ReadOnlySpan<byte> row = page.Slice(s.Start, s.Length);
+            if (row.Length < 4)
+            {
+                failure = $"chained LVAL row ({at.Page},{at.Row}) of {row.Length} bytes has no next locator";
+                fragmentBytes = FinalizeFragment(accumulated, ref totalSalvageBudget);
+                return false;
+            }
+
+            RowLocator next = RowLocator.Decode(row[..4]);
+            ReadOnlySpan<byte> payload = row[4..];
+            long remaining = plan.Length - accumulated.Count;
+            if (payload.Length > remaining)
+            {
+                failure = $"chained LVAL chunk on page {at.Page} carries {payload.Length} bytes exceeding remaining {remaining}";
+                fragmentBytes = FinalizeFragment(accumulated, ref totalSalvageBudget);
+                return false;
+            }
+            if (accumulated.Count + payload.Length > policy.MaxTotalSalvageBytes)
+            {
+                failure = $"LVAL chain exceeded MaxTotalSalvageBytes ({policy.MaxTotalSalvageBytes})";
+                fragmentBytes = FinalizeFragment(accumulated, ref totalSalvageBudget);
+                return false;
+            }
+
+            accumulated.AddRange(payload);
+            if (accumulated.Count == plan.Length)
+            {
+                fullPayload = [.. accumulated];
+                return true;
+            }
+            if (payload.Length == 0)
+            {
+                failure = $"chained LVAL row ({at.Page},{at.Row}) carries 0 payload bytes (no progress) after {accumulated.Count} of {plan.Length} bytes";
+                fragmentBytes = FinalizeFragment(accumulated, ref totalSalvageBudget);
+                return false;
+            }
+            if (next.Page == 0)
+            {
+                failure = $"chained LVAL terminated early after {accumulated.Count} of {plan.Length} declared bytes";
+                fragmentBytes = FinalizeFragment(accumulated, ref totalSalvageBudget);
+                return false;
+            }
+
+            at = RowId.From(next);
+        }
+
+        isCycle = true;
+        failure = $"chained LVAL exceeded MaxLvalChainPages ({policy.MaxLvalChainPages}) after {accumulated.Count} of {plan.Length} bytes";
+        fragmentBytes = FinalizeFragment(accumulated, ref totalSalvageBudget);
+        return false;
+    }
+
+    private static byte[]? CaptureCappedFragment(ReadOnlySpan<byte> span, ref long budget)
+    {
+        if (span.IsEmpty || budget <= 0) return null;
+        int take = (int)Math.Min(span.Length, budget);
+        budget -= take;
+        return span[..take].ToArray();
+    }
+
+    private static byte[]? FinalizeFragment(List<byte> accumulated, ref long budget)
+    {
+        if (accumulated.Count == 0 || budget <= 0) return null;
+        int take = (int)Math.Min(accumulated.Count, budget);
+        budget -= take;
+        return accumulated.GetRange(0, take).ToArray();
+    }
+
+    private static bool AuditPhysicalIndex(
+        ReadOnlyMemory<byte> image,
+        uint pageCount,
+        TableDefinition table,
+        PhysicalIndex phys,
+        List<(DatabaseCompactor.SourceRawRow Row, RowId Root)> verifiedRows,
+        bool allRowsVerifiedComplete,
+        TextSortOrder sortOrder,
+        RepairPolicy policy,
+        FormatDescriptor d,
+        out List<uint> visitedPages,
+        out string? failure)
+    {
+        visitedPages = [];
+        failure = null;
+
+        if (phys.RootPage == 0 || phys.RootPage >= pageCount)
+        {
+            failure = $"index root page {phys.RootPage} is outside [1, {pageCount})";
+            return false;
+        }
+
+        ReadOnlySpan<byte> bytes = image.Span;
+        var visited = new HashSet<uint>();
+        var queue = new Queue<(uint Page, int Depth, int? ExpectedLevel)>();
+        queue.Enqueue((phys.RootPage, 0, null));
+
+        var leafEntries = new List<(byte[] Key, RowId Row)>();
+        var decodedPages = new Dictionary<uint, IndexPage>();
+        var leafPages = new List<uint>();
+
+        while (queue.Count > 0)
+        {
+            (uint pg, int depth, int? expectedLevel) = queue.Dequeue();
+            if (depth >= policy.MaxBTreeDepth)
+            {
+                failure = $"B-tree depth {depth} reached MaxBTreeDepth ({policy.MaxBTreeDepth})";
+                return false;
+            }
+            if (!visited.Add(pg))
+            {
+                failure = $"B-tree cycle or shared page at page {pg}";
+                return false;
+            }
+            visitedPages.Add(pg);
+
+            if (pg == 0 || pg >= pageCount)
+            {
+                failure = $"index page {pg} is outside [1, {pageCount})";
+                return false;
+            }
+            IndexPage? decoded = IndexPages.Decode(PageSpan(bytes, pg, d), d, out string? decFail);
+            if (decoded is null)
+            {
+                failure = $"index page {pg} decode failed: {decFail}";
+                return false;
+            }
+            if (decoded.Owner != table.FirstPage)
+            {
+                failure = $"index page {pg} has owner {decoded.Owner}, expected {table.FirstPage}";
+                return false;
+            }
+            if (expectedLevel is int expLvl && decoded.Level != expLvl)
+            {
+                failure = $"index page {pg} has level {decoded.Level}, expected {expLvl}";
+                return false;
+            }
+            if (decoded.IsLeaf != (decoded.Level == 0))
+            {
+                failure = $"index page {pg} leaf flag ({decoded.IsLeaf}) disagrees with level {decoded.Level}";
+                return false;
+            }
+
+            decodedPages[pg] = decoded;
+
+            // Validate peer pointers when present.
+            if (decoded.PreviousPeer != 0)
+            {
+                if (decoded.PreviousPeer >= pageCount)
+                {
+                    failure = $"index page {pg} PreviousPeer {decoded.PreviousPeer} out of bounds";
+                    return false;
+                }
+                IndexPage? prev = IndexPages.Decode(PageSpan(bytes, decoded.PreviousPeer, d), d, out string? pf);
+                if (prev is null || prev.Owner != table.FirstPage || prev.Level != decoded.Level || prev.NextPeer != pg)
+                {
+                    failure = $"index page {pg} PreviousPeer {decoded.PreviousPeer} invalid or non-reciprocal ({pf})";
+                    return false;
+                }
+            }
+            if (decoded.NextPeer != 0)
+            {
+                if (decoded.NextPeer >= pageCount)
+                {
+                    failure = $"index page {pg} NextPeer {decoded.NextPeer} out of bounds";
+                    return false;
+                }
+                IndexPage? next = IndexPages.Decode(PageSpan(bytes, decoded.NextPeer, d), d, out string? nf);
+                if (next is null || next.Owner != table.FirstPage || next.Level != decoded.Level || next.PreviousPeer != pg)
+                {
+                    failure = $"index page {pg} NextPeer {decoded.NextPeer} invalid or non-reciprocal ({nf})";
+                    return false;
+                }
+            }
+
+            // Validate entry ordering on this page.
+            byte[]? prevEntryFull = null;
+            for (int i = 0; i < decoded.Count; i++)
+            {
+                IndexEntryView e = decoded.Entry(i);
+                byte[] full = e.FullBytes();
+                ReadOnlySpan<byte> cmpSpan = decoded.IsLeaf ? full : full.AsSpan(0, full.Length - 4);
+                if (prevEntryFull is not null && IndexKeys.Compare(prevEntryFull, cmpSpan) >= 0)
+                {
+                    failure = $"index page {pg} entry {i} is out of key order";
+                    return false;
+                }
+                prevEntryFull = cmpSpan.ToArray();
+
+                if (decoded.IsLeaf)
+                {
+                    uint dataPg = e.DataPage;
+                    byte rowSlot = e.RowSlot;
+                    if (dataPg == 0 || dataPg >= pageCount)
+                    {
+                        failure = $"index leaf {pg} entry {i} references out-of-range data page {dataPg}";
+                        return false;
+                    }
+                    ReadOnlySpan<byte> dataPageSpan = PageSpan(bytes, dataPg, d);
+                    if (dataPageSpan[d.DataPage.Kind.Offset] != 0x01 || DataPages.IsLvalPage(dataPageSpan, d)
+                        || (uint)d.DataPage.Owner.Read(dataPageSpan) != table.FirstPage)
+                    {
+                        failure = $"index leaf {pg} entry {i} references invalid data page {dataPg}";
+                        return false;
+                    }
+                    SlotView? slot = DataPages.CheckedSlot(dataPageSpan, rowSlot, d, out string? sf);
+                    if (slot is null || slot.Value.Deleted)
+                    {
+                        failure = $"index leaf {pg} entry {i} references missing/deleted row ({dataPg},{rowSlot}): {sf}";
+                        return false;
+                    }
+                    leafEntries.Add((e.Key.ToArray(), new RowId(dataPg, rowSlot)));
+                }
+                else
+                {
+                    if (e.ChildPage is not uint child || child == 0 || child >= pageCount)
+                    {
+                        failure = $"index interior {pg} entry {i} has invalid child page";
+                        return false;
+                    }
+                    queue.Enqueue((child, depth + 1, decoded.Level - 1));
+                }
+            }
+
+            if (decoded.IsLeaf)
+            {
+                leafPages.Add(pg);
+            }
+            else
+            {
+                if (decoded.Count == 0 && decoded.TailChild == 0)
+                {
+                    failure = $"index interior page {pg} has 0 entries and 0 TailChild";
+                    return false;
+                }
+                if (decoded.TailChild != 0)
+                {
+                    if (decoded.TailChild >= pageCount)
+                    {
+                        failure = $"index interior {pg} TailChild {decoded.TailChild} out of bounds";
+                        return false;
+                    }
+                    queue.Enqueue((decoded.TailChild, depth + 1, decoded.Level - 1));
+                }
+            }
+        }
+
+        // Cross-check completeness against verified rows when all table rows are known complete.
+        if (allRowsVerifiedComplete)
+        {
+            bool ignoreNulls = (phys.Flags & 0x02) != 0;
+            var colByPhys = table.Columns.ToDictionary(c => c.PhysicalNumber);
+            var expectedRows = new HashSet<RowId>();
+            var expectedKeysByRow = new Dictionary<RowId, byte[]>();
+            byte[] keyBuf = new byte[8192];
+            bool allKeysEncoded = true;
+
+            foreach ((DatabaseCompactor.SourceRawRow row, RowId rowId) in verifiedRows)
+            {
+                bool allNull = true;
+                foreach (IndexColumn ic in phys.Columns)
+                {
+                    if (row.FieldsByPhysicalNumber.TryGetValue(ic.PhysicalNumber, out DatabaseCompactor.SourceFieldData f) && !f.IsNull)
+                    {
+                        allNull = false;
+                        break;
+                    }
+                }
+                if (ignoreNulls && allNull) continue;
+
+                expectedRows.Add(rowId);
+                if (allKeysEncoded)
+                {
+                    int pos = 0;
+                    foreach (IndexColumn ic in phys.Columns)
+                    {
+                        if (!colByPhys.TryGetValue(ic.PhysicalNumber, out ColumnDescriptor? col) || keyBuf.Length - pos < 520)
+                        {
+                            allKeysEncoded = false;
+                            break;
+                        }
+                        row.FieldsByPhysicalNumber.TryGetValue(col.PhysicalNumber, out DatabaseCompactor.SourceFieldData f);
+                        if (!DatabaseCompactor.TryEncodeIndexField(col, f, ic.Ascending, sortOrder, keyBuf.AsSpan(pos), out int w, out _))
+                        {
+                            allKeysEncoded = false;
+                            break;
+                        }
+                        pos += w;
+                    }
+                    if (allKeysEncoded)
+                    {
+                        int finalLen = IndexKeys.FinishComposite(keyBuf, pos);
+                        expectedKeysByRow[rowId] = keyBuf.AsSpan(0, finalLen).ToArray();
+                    }
+                }
+            }
+
+            if (leafEntries.Count != expectedRows.Count)
+            {
+                failure = $"index leaf entry count {leafEntries.Count} disagrees with verified row count {expectedRows.Count}";
+                return false;
+            }
+
+            var seenRows = new HashSet<RowId>();
+            foreach ((byte[] key, RowId rid) in leafEntries)
+            {
+                if (!expectedRows.Contains(rid) || !seenRows.Add(rid))
+                {
+                    failure = $"index leaf references unexpected or duplicate row {rid}";
+                    return false;
+                }
+                if (allKeysEncoded && expectedKeysByRow.TryGetValue(rid, out byte[]? expectedKey) && !key.AsSpan().SequenceEqual(expectedKey))
+                {
+                    failure = $"index leaf key for row {rid} disagrees with encoded column value";
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    private static void AuditOrphanPages(
+        ReadOnlyMemory<byte> image,
+        uint pageCount,
+        FormatDescriptor d,
+        HashSet<uint> claimedPages,
+        HashSet<uint> globalFreePages,
+        List<SalvageEntry> entries,
+        ref int suppressedObjectCount)
+    {
+        ReadOnlySpan<byte> bytes = image.Span;
+        var orphanTdefPages = new List<uint>();
+        var orphanClaimedSubPages = new HashSet<uint>();
+
+        // 1. Discover recognizable orphan TableDef pages (kind 0x02) not referenced by MSysObjects.
+        for (uint p = 2; p < pageCount; p++)
+        {
+            if (claimedPages.Contains(p) || globalFreePages.Contains(p)) continue;
+            ReadOnlySpan<byte> page = PageSpan(bytes, p, d);
+            if (page[d.DataPage.Kind.Offset] != 0x02) continue;
+
+            TableDefinition? orphanDef = TryDecodeTableDef(image, p, pageCount, d, out _);
+            if (orphanDef is not null)
+            {
+                orphanTdefPages.Add(p);
+                var pagesForOrphan = new List<uint>();
+                var orphanMapBitmaps = new HashSet<uint>();
+                foreach (StreamSegment seg in orphanDef.Segments)
+                {
+                    pagesForOrphan.Add(seg.Page);
+                    orphanClaimedSubPages.Add(seg.Page);
+                }
+                if (orphanDef.OwnedMap.Page > 0 && orphanDef.OwnedMap.Page < pageCount)
+                {
+                    pagesForOrphan.Add(orphanDef.OwnedMap.Page);
+                    orphanClaimedSubPages.Add(orphanDef.OwnedMap.Page);
+                    if (ResolveUsageMap(image, orphanDef.OwnedMap, pageCount, d, orphanMapBitmaps, out List<uint> dataPages, out _, out _))
+                    {
+                        foreach (uint dp in dataPages)
+                        {
+                            pagesForOrphan.Add(dp);
+                            orphanClaimedSubPages.Add(dp);
+                        }
+                    }
+                }
+                if (orphanDef.FreeMap.Page > 0 && orphanDef.FreeMap.Page < pageCount)
+                {
+                    orphanClaimedSubPages.Add(orphanDef.FreeMap.Page);
+                    ResolveUsageMap(image, orphanDef.FreeMap, pageCount, d, orphanMapBitmaps, out _, out _, out _);
+                }
+                foreach (LvalColumnMapSpec lm in orphanDef.LongValueMaps)
+                {
+                    if (lm.OwnedMap.Page > 0 && lm.OwnedMap.Page < pageCount)
+                    {
+                        orphanClaimedSubPages.Add(lm.OwnedMap.Page);
+                        if (ResolveUsageMap(image, lm.OwnedMap, pageCount, d, orphanMapBitmaps, out List<uint> lvPages, out _, out _))
+                        {
+                            foreach (uint lp in lvPages)
+                            {
+                                pagesForOrphan.Add(lp);
+                                orphanClaimedSubPages.Add(lp);
+                            }
+                        }
+                    }
+                    if (lm.FreeMap.Page > 0 && lm.FreeMap.Page < pageCount)
+                    {
+                        orphanClaimedSubPages.Add(lm.FreeMap.Page);
+                        ResolveUsageMap(image, lm.FreeMap, pageCount, d, orphanMapBitmaps, out _, out _, out _);
+                    }
+                }
+                foreach (PhysicalIndex pix in orphanDef.PhysicalIndexes)
+                {
+                    if (pix.OwnedMap.Page > 0 && pix.OwnedMap.Page < pageCount)
+                    {
+                        orphanClaimedSubPages.Add(pix.OwnedMap.Page);
+                        if (ResolveUsageMap(image, pix.OwnedMap, pageCount, d, orphanMapBitmaps, out List<uint> ixPages, out _, out _))
+                        {
+                            foreach (uint ip in ixPages)
+                            {
+                                pagesForOrphan.Add(ip);
+                                orphanClaimedSubPages.Add(ip);
+                            }
+                        }
+                    }
+                    if (pix.RootPage > 0 && pix.RootPage < pageCount)
+                    {
+                        pagesForOrphan.Add(pix.RootPage);
+                        orphanClaimedSubPages.Add(pix.RootPage);
+                    }
+                }
+                foreach (uint bmp in orphanMapBitmaps)
+                {
+                    orphanClaimedSubPages.Add(bmp);
+                }
+
+                suppressedObjectCount++;
+                entries.Add(new SalvageEntry(
+                    StartOffset: (long)p * d.PageSize,
+                    Length: d.PageSize,
+                    PageNumbers: [.. pagesForOrphan.Distinct().Order()],
+                    NativeObjectId: null,
+                    ObjectName: null,
+                    DamageClass: DamageClass.BrokenCatalogLink,
+                    OutcomeKind: SalvageOutcomeKind.Uncertain,
+                    RecoveryAction: "RecordCandidateOrphanAssociationWithoutSynthesizingCatalogObject",
+                    DestinationAssociation: $"candidate-orphan-tdef-page:{p}",
+                    DefectEvidence: $"Recognizable uncatalogued TableDef at page {p} ({orphanDef.Columns.Count} columns, declared RowCount={orphanDef.RowCount}) has no MSysObjects link; object name, security, and complete ownership cannot be inferred."));
+            }
+        }
+
+        // 2. Discover recognizable orphan non-LVAL data pages (kind 0x01) not tied to any orphan TDEF already recorded,
+        //    and remaining unvisited allocated pages -> AllocationMismatch (never assumed free!).
+        for (uint p = 2; p < pageCount; p++)
+        {
+            if (claimedPages.Contains(p) || globalFreePages.Contains(p) || orphanClaimedSubPages.Contains(p))
+            {
+                continue;
+            }
+            ReadOnlySpan<byte> page = PageSpan(bytes, p, d);
+            byte kind = page[d.DataPage.Kind.Offset];
+            if (kind == 0x01 && !DataPages.IsLvalPage(page, d))
+            {
+                uint owner = (uint)d.DataPage.Owner.Read(page);
+                int rowCount = (int)d.DataPage.RowCount.Read(page);
+                bool hasValidSlot = rowCount > 0 && rowCount <= d.DataPage.ReaderSlotCapacity
+                    && DataPages.CheckedSlot(page, 0, d, out _) is not null;
+                if (hasValidSlot)
+                {
+                    suppressedObjectCount++;
+                    entries.Add(new SalvageEntry(
+                        StartOffset: (long)p * d.PageSize,
+                        Length: d.PageSize,
+                        PageNumbers: [p],
+                        NativeObjectId: null,
+                        ObjectName: null,
+                        DamageClass: DamageClass.BrokenCatalogLink,
+                        OutcomeKind: SalvageOutcomeKind.Uncertain,
+                        RecoveryAction: "RecordCandidateOrphanAssociationWithoutSynthesizingCatalogObject",
+                        DestinationAssociation: $"candidate-orphan-data-page:{p};declared-owner:{owner}",
+                        DefectEvidence: $"Recognizable uncatalogued data page {p} (declared owner page {owner}, {rowCount} slots) has no MSysObjects link; object name and ownership remain uncertain."));
+                    continue;
+                }
+            }
+
+            entries.Add(new SalvageEntry(
+                StartOffset: (long)p * d.PageSize,
+                Length: d.PageSize,
+                PageNumbers: [p],
+                NativeObjectId: null,
+                ObjectName: null,
+                DamageClass: DamageClass.AllocationMismatch,
+                OutcomeKind: SalvageOutcomeKind.Uncertain,
+                RecoveryAction: "AuditUnvisitedAllocatedPageWithoutAssumingFree",
+                DestinationAssociation: null,
+                DefectEvidence: $"Allocated page {p} (kind 0x{kind:X2}, not free in Page 1 global map) was unvisited by any catalog object; never assumed free."));
+        }
+    }
+}
