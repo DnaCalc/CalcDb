@@ -561,6 +561,12 @@ internal sealed class AdoSqlViewDatabase(AdoOpenSession session) : ISqlDatabase
     public ExpressionContext Context => session.Sql.Context;
 
     public bool IsSystemTable(string name, TableDefinition table) => ((ISqlDatabase)session.Sql).IsSystemTable(name, table);
+
+    public IReadOnlyList<ComplexColumnInfo>? ComplexColumns(string tableName, TableDefinition table, out string? failure) =>
+        session.Sql.ComplexColumns(tableName, table, out failure);
+
+    public TableDefinition? OpenComplexFlatTable(int flatTableId, out string? failure) =>
+        session.Sql.OpenComplexFlatTable(flatTableId, out failure);
 }
 
 /// <summary>

@@ -385,7 +385,9 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(file, default, _pageCount);
         }
-        if (workspace.Depth > 0 || workspace.IsExclusiveSession(_cache) || route != SchemaRoute.Dao)
+        if (workspace.Depth > 0
+            || route != SchemaRoute.Dao
+            || (workspace.IsExclusiveSession(_cache) && f.Type is not (NewFieldType.ComplexText or NewFieldType.ComplexLong or NewFieldType.Attachment)))
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"adding complex or AppendOnly field '{f.Name}' inside BeginTrans, exclusive session, or on {route} is not recorded"), default, _pageCount);
         }

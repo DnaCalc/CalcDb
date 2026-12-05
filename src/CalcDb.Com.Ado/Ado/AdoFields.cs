@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using CalcDb.Catalog;
 using CalcDb.Com.Com;
 using CalcDb.Com.Declarations;
 using CalcDb.Expressions;
@@ -27,7 +28,9 @@ internal sealed record AdoFieldDescriptor(
     ColumnDescriptor? BaseColumn,
     int BaseSourceIndex,
     bool DecimalActualSize19OnServer = false,
-    Failure? MetadataRefusal = null)
+    Failure? MetadataRefusal = null,
+    ComplexColumnInfo? ComplexInfo = null,
+    bool IsComplexChildValue = false)
 {
     // FieldAttributeEnum bit combinations observed in r-ado-1b/fields-meta-mdb & fields-meta-expressions:
     //   2 (adFldMayDefer) | 8 (adFldUnknownUpdatable) | 16 (adFldFixed) | 32 (adFldIsNullable) | 64 (adFldMayBeNull) | 128 (adFldLong)
@@ -41,10 +44,28 @@ internal sealed record AdoFieldDescriptor(
     private const int AttrExprLong = 226;          // 2 | 32 | 64 | 128 (string / long expr)
 
     /// <summary>Build ADO metadata for a base table column (direct table open or base-column SELECT projection).</summary>
-    public static AdoFieldDescriptor FromTableColumn(ColumnDescriptor col, string? aliasName = null, int sourceIndex = 0)
+    public static AdoFieldDescriptor FromTableColumn(
+        ColumnDescriptor col,
+        string? aliasName = null,
+        int sourceIndex = 0,
+        ComplexColumnInfo? complexInfo = null)
     {
         string name = aliasName ?? col.Name;
         byte typeCode = col.CalculatedResultType ?? col.TypeCode;
+        if (typeCode == NativeTypes.Complex)
+        {
+            if (complexInfo is { DaoComplexType: 109 or 101 })
+            {
+                // evidence/r-cplx-rebuild/read-cx-ado (f6ba571307.a1) calls 23-32 (a1/a2) and 50-54 (a5):
+                // Through ADO, complex columns (dbComplexText 109, dbAttachment 101) report adLongVarWChar (203),
+                // DefinedSize=536870910, Precision=255, NumericScale=255, Attributes=234 (AttrBaseLongNullable).
+                return new(name, 203, 536870910, 255, 255, AttrBaseLongNullable, true, col, sourceIndex, ComplexInfo: complexInfo);
+            }
+            return Refused(
+                name,
+                "NotModelled.AdoComplexFieldType",
+                $"ADO Field metadata for complex column '{name}' (DAO complex type {complexInfo?.DaoComplexType?.ToString() ?? "unidentified"}) is not recorded");
+        }
         return typeCode switch
         {
             NativeTypes.Boolean => new(name, 11, 2, 255, 255, AttrBaseFixedNotNull, true, col, sourceIndex),
@@ -90,11 +111,26 @@ internal sealed record AdoFieldDescriptor(
         int? daoType,
         string? typeOpen,
         SyntaxNode? expressionRoot = null,
-        IReadOnlyList<SourceSlot>? sources = null)
+        IReadOnlyList<SourceSlot>? sources = null,
+        Func<string, string, ComplexColumnInfo?>? resolveComplexColumn = null)
     {
         if (col.Origin == ColumnOrigin.BaseColumn && col.SourceColumn is { } src)
         {
-            return FromTableColumn(src.Column, col.Name, src.SourceIndex);
+            ComplexColumnInfo? info = null;
+            if (src.Column.TypeCode == NativeTypes.Complex
+                && resolveComplexColumn is not null
+                && sources is not null
+                && src.SourceIndex >= 0
+                && src.SourceIndex < sources.Count)
+            {
+                info = resolveComplexColumn(sources[src.SourceIndex].TableName, src.Column.Name);
+            }
+            return FromTableColumn(src.Column, col.Name, src.SourceIndex, info);
+        }
+
+        if (col.Origin == ColumnOrigin.BaseColumn && col.SourceColumn is null)
+        {
+            return FromComplexChildColumn(col, daoType, resolveComplexColumn);
         }
 
         if (col.Origin == ColumnOrigin.GroupKey && col.SourceColumn is { } groupSrc)
@@ -281,6 +317,57 @@ internal sealed record AdoFieldDescriptor(
             }
         }
         return found is { TypeCode: NativeTypes.Numeric, CalculatedResultType: null } ? found : null;
+    }
+
+    private static AdoFieldDescriptor FromComplexChildColumn(
+        ResultColumn col,
+        int? daoType,
+        Func<string, string, ComplexColumnInfo?>? resolveComplexColumn)
+    {
+        ComplexColumnInfo? cxInfo = null;
+        string propName = "";
+        if (resolveComplexColumn is not null
+            && !string.IsNullOrEmpty(col.SourceTable)
+            && !string.IsNullOrEmpty(col.SourceField))
+        {
+            int dot = col.SourceField.IndexOf('.');
+            if (dot > 0)
+            {
+                cxInfo = resolveComplexColumn(col.SourceTable, col.SourceField[..dot]);
+                propName = col.SourceField[(dot + 1)..];
+            }
+        }
+
+        if (cxInfo?.DaoComplexType == 109
+            && string.Equals(propName, "Value", StringComparison.OrdinalIgnoreCase)
+            && daoType == 10)
+        {
+            // evidence/r-cplx-rebuild/read-cx-ado (f6ba571307.a1) calls 42-43 (a3): Tags.Value reports adVarWChar (202).
+            return new(col.Name, 202, col.Size is int mvSz and > 0 ? mvSz : 255, 255, 255, AttrBaseVarNullable, false, null, -1, IsComplexChildValue: true);
+        }
+
+        if (cxInfo?.DaoComplexType == 101
+            && (string.Equals(propName, "FileName", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(propName, "FileType", StringComparison.OrdinalIgnoreCase))
+            && daoType == 10)
+        {
+            // evidence/r-cplx-rebuild/read-cx-ado (f6ba571307.a1) calls 46-47 (a4): Att.FileName and Att.FileType report adVarWChar (202).
+            return new(col.Name, 202, col.Size is int attSz and > 0 ? attSz : 255, 255, 255, AttrBaseVarNullable, false, null, -1, IsComplexChildValue: true);
+        }
+
+        if (cxInfo?.DaoComplexType == 101
+            && string.Equals(propName, "FileData", StringComparison.OrdinalIgnoreCase)
+            && daoType == 11)
+        {
+            // evidence/r-cplx-rebuild/read-cx-ado (f6ba571307.a1) calls 46-47 (a4): Att.FileData reports adLongVarBinary (205).
+            return new(col.Name, 205, 1073741823, 255, 255, AttrBaseLongNullable, false, null, -1, IsComplexChildValue: true);
+        }
+
+        return Refused(
+            col.Name,
+            "NotModelled.AdoComplexChildField",
+            $"ADO Field metadata for complex child column '{col.SourceField ?? col.Name}' (DAO complex type {cxInfo?.DaoComplexType?.ToString() ?? "unidentified"}) is not recorded")
+            with { IsComplexChildValue = true };
     }
 
     private static AdoFieldDescriptor Refused(string name, string predicate, string detail) =>

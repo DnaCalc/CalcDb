@@ -33,7 +33,7 @@ public readonly record struct ColumnBinding(int Source, ColumnDescriptor Column)
 /// result, W-06/parser-binder-scan): its slot in <see cref="IExpressionRow.Slot"/>, its declared type, its static type,
 /// and its operand origin.
 /// </summary>
-public readonly record struct SlotBinding(int Slot, VarType Declared, StaticType Type, OperandOrigin Origin = OperandOrigin.Field, bool IsExtendedDateTime = false, bool IsGuid = false);
+public readonly record struct SlotBinding(int Slot, VarType Declared, StaticType Type, OperandOrigin Origin = OperandOrigin.Field, bool IsExtendedDateTime = false, bool IsGuid = false, bool AllowBareBinary = false);
 
 /// <summary>The 8 SQL domain aggregate functions (II-10 §27; qualified.md R-EXPR-1 DomainFunction).</summary>
 public enum DomainFunction : byte
@@ -1910,7 +1910,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
         {
             if (schema.Substitute(node) is { } slot)
             {
-                if ((slot.Declared == (VarType.Array | VarType.UI1) && !slot.IsExtendedDateTime) || slot.IsGuid)
+                if (((!allowBinary || !slot.AllowBareBinary) && slot.Declared == (VarType.Array | VarType.UI1) && !slot.IsExtendedDateTime) || slot.IsGuid)
                 {
                     throw Open("NotModelled.FieldType", $"derived or slot field {node.Text} of {(slot.IsGuid ? "GUID" : "binary")} type in an expression");
                 }
