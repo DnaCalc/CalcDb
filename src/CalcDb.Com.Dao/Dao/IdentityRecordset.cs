@@ -141,6 +141,8 @@ internal sealed unsafe class IdentityRecordsetObject : DaoObject, IDatabaseRecor
 
     protected override OperationTable Table => Operations;
 
+    protected override bool IsCollectionPropertyGet(MemberDecl member) => member.Name == "Fields";
+
     string IDatabaseRecordset.RecordsetName => "";
 
     public TableHold Holds(string table) => TableHold.None;

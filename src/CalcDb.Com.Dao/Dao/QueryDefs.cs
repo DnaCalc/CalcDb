@@ -187,6 +187,9 @@ internal sealed unsafe class QueryDefObject : DaoObject
 
     protected override OperationTable Table => Operations;
 
+    protected override bool IsCollectionPropertyGet(MemberDecl member) =>
+        member.Name is "Fields" or "Parameters" or "Properties";
+
     /// <summary>
     /// Mark this saved QueryDef as deleted by <c>QueryDefs.Delete</c>: every subsequent member access on this
     /// wrapper and on its held <c>Parameters</c>, <c>Parameter</c>, <c>Fields</c>, <c>Field</c>, and <c>Properties</c>

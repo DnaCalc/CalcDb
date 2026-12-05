@@ -680,6 +680,9 @@ internal sealed unsafe class TableDefObject : DaoObject
 
     protected override OperationTable Table => Operations;
 
+    protected override bool IsCollectionPropertyGet(MemberDecl member) =>
+        member.Name is "Fields" or "Indexes" or "Properties";
+
     protected override Failure? ScalarArgumentRefusal(MemberDecl member, int parameter, Foundation.VarType sourceType) =>
         member.Kind == InvokeKind.PropertyPut && member.Name is "ValidationRule" or "ValidationText" or "Name" && sourceType != Foundation.VarType.Bstr
             ? Failure.NotImplemented($"TableDef.{member.Name} put of variant type {sourceType} (not recorded)")
@@ -1312,6 +1315,8 @@ internal sealed unsafe class IndexObject : DaoObject
     private IndexDescriptorRules Rules => _owner.Database.Format.IndexDescriptor;
 
     protected override OperationTable Table => Operations;
+
+    protected override bool IsCollectionPropertyGet(MemberDecl member) => member.Name == "Fields";
 
     private static CallResult Live(ComObject self, Func<IndexObject, CallResult> op)
     {

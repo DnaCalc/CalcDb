@@ -132,6 +132,9 @@ internal sealed unsafe class NewTableDefObject : DaoObject
 
     protected override OperationTable Table => Operations;
 
+    protected override bool IsCollectionPropertyGet(MemberDecl member) =>
+        member.Name is "Fields" or "Indexes" or "Properties";
+
     protected override Failure? ScalarArgumentRefusal(MemberDecl member, int parameter, VarType sourceType) =>
         _attachedTableDef is not null
         && member.Kind == InvokeKind.PropertyPut

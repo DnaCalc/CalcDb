@@ -46,6 +46,8 @@ internal sealed unsafe class ContainerObject : DaoObject
 
     protected override OperationTable Table => Operations;
 
+    protected override bool IsCollectionPropertyGet(MemberDecl member) => member.Name == "Documents";
+
     private static CallResult Live(ComObject self, Func<ContainerObject, CallResult> op)
     {
         var c = (ContainerObject)self;
@@ -235,6 +237,8 @@ internal sealed unsafe class RelationObject : DaoObject
     public override bool Invalid => _owner.Database.Closed;
 
     protected override OperationTable Table => Operations;
+
+    protected override bool IsCollectionPropertyGet(MemberDecl member) => member.Name == "Fields";
 
     private static CallResult Live(ComObject self, Func<RelationObject, CallResult> op)
     {

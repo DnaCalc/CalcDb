@@ -512,6 +512,8 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
 
     protected override OperationTable Table => Operations;
 
+    protected override bool IsCollectionPropertyGet(MemberDecl member) => member.Name == "Fields";
+
     protected override Failure? ArgumentCountFailure(MemberDecl member) => InvalidArgumentCount();
 
     /// <summary>

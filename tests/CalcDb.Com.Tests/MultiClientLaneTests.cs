@@ -402,7 +402,7 @@ Sub Main()
     Do While Not rs.EOF
         rowNum = rowNum + 1
         Set flds = rs.Fields
-        Debug.Print "row=" & rowNum & ";S=" & flds.Item("S").Value
+        Debug.Print "row=" & rowNum & ";S=" & flds.Item("S").Value & ";rsFields=" & rs.Fields("S").Value & ";rsIdx=" & rs.Fields(0).Value
         rs.MoveNext
     Loop
     rs.Close
@@ -417,7 +417,7 @@ Sub Main()
     Dim adoFlds As Object
     Do While Not adoRs.EOF
         Set adoFlds = adoRs.Fields
-        Debug.Print "ado=" & adoFlds.Item(0).Value & ":" & adoFlds.Item(1).Value
+        Debug.Print "ado=" & adoFlds.Item(0).Value & ":" & adoFlds.Item(1).Value & ";adoFields=" & adoRs.Fields("S").Value & ";adoIdx=" & adoRs.Fields(0).Value
         adoRs.MoveNext
     Loop
     adoRs.Close
@@ -434,11 +434,11 @@ End Sub
         log.WriteLine($"=== CalcVBA ({backend}) ===\n{output}");
         Assert.True(exit == 0, $"CalcVBA ({backend}) failed ({exit}): {output}");
         Assert.Contains("eng.Version=16.0", output, StringComparison.Ordinal);
-        Assert.Contains("row=1;S=alpha", output, StringComparison.Ordinal);
-        Assert.Contains("row=2;S=Bä€", output, StringComparison.Ordinal);
+        Assert.Contains("row=1;S=alpha;rsFields=alpha;rsIdx=1", output, StringComparison.Ordinal);
+        Assert.Contains("row=2;S=Bä€;rsFields=Bä€;rsIdx=2", output, StringComparison.Ordinal);
         Assert.Contains("conn.Version=10.0", output, StringComparison.Ordinal);
-        Assert.Contains("ado=1:alpha", output, StringComparison.Ordinal);
-        Assert.Contains("ado=2:Bä€", output, StringComparison.Ordinal);
+        Assert.Contains("ado=1:alpha;adoFields=alpha;adoIdx=1", output, StringComparison.Ordinal);
+        Assert.Contains("ado=2:Bä€;adoFields=Bä€;adoIdx=2", output, StringComparison.Ordinal);
     }
 
     private static (int ExitCode, string Output) RunProcess(

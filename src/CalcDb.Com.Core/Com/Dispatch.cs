@@ -438,16 +438,23 @@ public abstract unsafe class DispatchObject : ComObject
         }
         if (count > declared)
         {
-            if (named == 0 && member.Kind == InvokeKind.PropertyGet && ExtraArgumentGet(member) is { } extra)
+            if (named == 0 && member.Kind == InvokeKind.PropertyGet)
             {
-                // The arguments go to the returned object's default member (DBEngine.Workspaces(0)); positional only.
-                Span<nint> extraArgs = stackalloc nint[(int)count];
-                NativeVariant* given = (NativeVariant*)parameters->Args;
-                for (uint i = 0; i < count; i++)
+                if (ExtraArgumentGet(member) is { } extra)
                 {
-                    extraArgs[(int)i] = (nint)(given + (count - 1 - i));
+                    // The arguments go to the returned object's default member (DBEngine.Workspaces(0)); positional only.
+                    Span<nint> extraArgs = stackalloc nint[(int)count];
+                    NativeVariant* given = (NativeVariant*)parameters->Args;
+                    for (uint i = 0; i < count; i++)
+                    {
+                        extraArgs[(int)i] = (nint)(given + (count - 1 - i));
+                    }
+                    return Publish(RunOperation(extra, extraArgs), result, info);
                 }
-                return Publish(RunOperation(extra, extraArgs), result, info);
+                if (IsCollectionPropertyGet(member))
+                {
+                    return Publish(RunCollectionItemGet(member, parameters, count), result, info);
+                }
             }
             return ArgumentCount(member, HResults.DISP_E_BADPARAMCOUNT, info);
         }
@@ -572,6 +579,108 @@ public abstract unsafe class DispatchObject : ComObject
     /// Workspace); the operation receives the positional arguments in declaration order, unconverted.
     /// </summary>
     protected virtual Operation? ExtraArgumentGet(MemberDecl member) => null;
+
+    /// <summary>
+    /// Whether <paramref name="member"/> is a zero-parameter collection property get (e.g., <c>Fields</c>,
+    /// <c>TableDefs</c>, <c>Properties</c>) whose extra positional single argument forwards to the returned
+    /// collection's <c>Item</c> member.
+    /// </summary>
+    protected virtual bool IsCollectionPropertyGet(MemberDecl member) => false;
+
+    private CallResult RunCollectionItemGet(MemberDecl propertyMember, DispParams* parameters, uint count)
+    {
+        if (count != 1)
+        {
+            Failure arity = Failure.NotImplemented($"{Declaration.Name}.{propertyMember.Name} with {count} index arguments (only one is recorded)");
+            OnFailure(arity);
+            return CallResult.Fail(arity);
+        }
+        CallResult collectionResult;
+        try
+        {
+            if (Find(propertyMember) is not { } getCollection)
+            {
+                Failure missing = Failure.NotImplemented($"{Declaration.Name}.{propertyMember.Name}");
+                OnFailure(missing);
+                return CallResult.Fail(missing);
+            }
+            collectionResult = getCollection(this, []);
+        }
+        catch (Exception e)
+        {
+            Failure defect = Failure.Defect(e);
+            OnFailure(defect);
+            return CallResult.Fail(defect);
+        }
+        if (collectionResult.Failure is { } getFailure)
+        {
+            OnFailure(getFailure);
+            return collectionResult;
+        }
+
+        nint dispatch = 0;
+        OwnedVariant? owned = collectionResult.Value;
+        try
+        {
+            if (owned is not null)
+            {
+                if (owned.Type == VarType.Dispatch)
+                {
+                    dispatch = owned.Pointer->Pointer;
+                }
+            }
+            else if (collectionResult.HasScalar && collectionResult.Scalar.Vt == (ushort)VarType.Dispatch)
+            {
+                dispatch = collectionResult.Scalar.Pointer;
+            }
+            if (dispatch == 0)
+            {
+                Failure notColl = Failure.NotImplemented($"{Declaration.Name}.{propertyMember.Name} did not return a Dispatch collection");
+                OnFailure(notColl);
+                return CallResult.Fail(notColl);
+            }
+            DispatchObject collection = Recover<DispatchObject>(dispatch);
+            MemberDecl? itemMember = FindItemMember(collection.Declaration);
+            if (itemMember is null || collection.Find(itemMember) is not { } itemOp)
+            {
+                Failure noItem = Failure.NotImplemented($"{collection.Declaration.Name}.Item");
+                OnFailure(noItem);
+                return CallResult.Fail(noItem);
+            }
+            nint indexArg = (nint)(NativeVariant*)parameters->Args;
+            ReadOnlySpan<nint> itemArgs = [indexArg];
+            return collection.RunOperation(itemOp, itemArgs);
+        }
+        catch (Exception e)
+        {
+            Failure defect = Failure.Defect(e);
+            OnFailure(defect);
+            return CallResult.Fail(defect);
+        }
+        finally
+        {
+            owned?.Dispose();
+            if (owned is null && collectionResult.HasScalar)
+            {
+                collectionResult.ReleaseUntaken();
+            }
+        }
+    }
+
+    private static MemberDecl? FindItemMember(InterfaceDecl declaration)
+    {
+        IReadOnlyList<MemberDecl> members = declaration.Members;
+        for (int i = 0; i < members.Count; i++)
+        {
+            MemberDecl m = members[i];
+            if (string.Equals(m.Name, "Item", StringComparison.OrdinalIgnoreCase)
+                && m.Kind is InvokeKind.PropertyGet or InvokeKind.Method)
+            {
+                return m;
+            }
+        }
+        return null;
+    }
 
     private CallResult RunOperation(Operation op, ReadOnlySpan<nint> args)
     {

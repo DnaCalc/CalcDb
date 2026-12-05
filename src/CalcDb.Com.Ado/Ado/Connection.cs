@@ -800,6 +800,9 @@ internal sealed unsafe class ConnectionObject : AdoObject
 
     protected override OperationTable Table => Operations;
 
+    protected override bool IsCollectionPropertyGet(MemberDecl member) =>
+        member.Name is "Errors" or "Properties";
+
     public bool IsOpen => _session is not null || _isPersistenceOpen;
 
     public bool IsPersistenceOpen => _isPersistenceOpen;

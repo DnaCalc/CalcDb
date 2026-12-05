@@ -1,6 +1,7 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using CalcDb.Com.Com;
+using CalcDb.Com.Dao;
 using CalcDb.Com.Declarations;
 using CalcDb.Com.Host;
 using CalcDb.Expressions;
@@ -627,6 +628,268 @@ public sealed unsafe partial class ComHostExtensionTests
         }
     }
 
+    [Fact]
+    public void I_HOST_1_ComHostExtensionSession_attaches_to_Database_preserves_standalone_3085_evaluates_Select_FindFirst_ByRef_and_releases_on_Close()
+    {
+        string tempDir = Directory.CreateTempSubdirectory("calcdb-host-ext-").FullName;
+        string dbPath = Path.Combine(tempDir, "host-ext.accdb");
+        bool finalReleased = false;
+        nint dispatch = 0;
+        try
+        {
+            using var tlb = TestUdfTypeLib.Create();
+            var hostCom = new TestComUdfHost(tlb.TypeInfo, onFinalRelease: () => finalReleased = true);
+            Assert.Equal(HResults.S_OK, hostCom.Publish(ComIids.IDispatch, &dispatch));
+
+            var binding = new HostBinding(0xD15A_7701, Standalone: true, 0, 0, 0, 0, 0);
+            nint engPtr = 0;
+            Assert.Equal(HResults.S_OK, DBEngineObject.Create(binding, 0, ComIids.IDispatch, &engPtr));
+            try
+            {
+                DBEngineObject eng = ComObject.Recover<DBEngineObject>(engPtr);
+                Assert.Null(eng.HostContext);
+
+                // Create and seed a database via COM DBEngine.
+                nint vPath = Marshal.StringToBSTR(dbPath);
+                nint vLoc = Marshal.StringToBSTR(";LANGID=0x0409;CP=1252;COUNTRY=0");
+                NativeVariant pPath = new() { Vt = (ushort)VarType.Bstr, Pointer = vPath };
+                NativeVariant pLoc = new() { Vt = (ushort)VarType.Bstr, Pointer = vLoc };
+                NativeVariant pOpt = new() { Vt = (ushort)VarType.I4, Int64 = 128 };
+                NativeVariant* createArgs = stackalloc NativeVariant[3];
+                createArgs[2] = pPath;
+                createArgs[1] = pLoc;
+                createArgs[0] = pOpt;
+                Guid iidNull = Guid.Empty;
+                DispParams createDp = new() { Args = (nint)createArgs, ArgCount = 3 };
+                NativeVariant dbVar = default;
+                ExcepInfo ex = default;
+                Assert.Equal(HResults.S_OK, ((delegate* unmanaged<nint, int, Guid*, uint, ushort, DispParams*, NativeVariant*, ExcepInfo*, uint*, int>)(*(nint**)engPtr)[6])(
+                    engPtr, GetDispId(engPtr, "CreateDatabase"), &iidNull, 1033, (ushort)InvokeKind.Method, &createDp, &dbVar, &ex, null));
+                SysFreeString(vPath);
+                SysFreeString(vLoc);
+
+                nint dbPtr = dbVar.Pointer;
+                DatabaseObject db = ComObject.Recover<DatabaseObject>(dbPtr);
+                try
+                {
+                    Assert.Null(db.HostContext);
+                    ExecuteSql(dbPtr, "CREATE TABLE T (ID COUNTER CONSTRAINT PK_T PRIMARY KEY, S TEXT(20))");
+                    ExecuteSql(dbPtr, "INSERT INTO T (S) VALUES ('alpha')");
+                    ExecuteSql(dbPtr, "INSERT INTO T (S) VALUES ('beta')");
+
+                    // Open SELECT dynaset before attaching host extension.
+                    nint rsPtr = OpenSelectRecordset(dbPtr, "SELECT ID, S FROM T ORDER BY ID", 2);
+                    try
+                    {
+                        // 1. Standalone default: FindFirst fails NotModelled.Function (DISP_E_EXCEPTION with scode E_NOTIMPL) and Query expression fails ACE 3085 cleanly.
+                        int findFirstId = GetDispId(rsPtr, "FindFirst");
+                        NativeVariant critVar = new() { Vt = (ushort)VarType.Bstr, Pointer = SysAllocString("CalcDbEcho(ID) = 2") };
+                        DispParams findDp = new() { Args = (nint)(&critVar), ArgCount = 1 };
+                        ExcepInfo findEx = default;
+                        int hrStandalone = ((delegate* unmanaged<nint, int, Guid*, uint, ushort, DispParams*, NativeVariant*, ExcepInfo*, uint*, int>)(*(nint**)rsPtr)[6])(
+                            rsPtr, findFirstId, &iidNull, 1033, (ushort)InvokeKind.Method, &findDp, null, &findEx, null);
+                        Assert.Equal(HResults.DISP_E_EXCEPTION, hrStandalone);
+                        Assert.Equal(HResults.E_NOTIMPL, findEx.Scode);
+                        FreeExcepInfo(ref findEx);
+
+                        using (BoundExpression? missingNz = db.CompileExpression("Nz('a', 'b')", Schema, ExpressionUse.Query, out ExpressionFailure? nzFail))
+                        {
+                            Assert.Null(missingNz);
+                            Assert.Equal(3085, nzFail!.Number);
+                        }
+                        using (BoundExpression? missingHostExpr = db.CompileExpression("CalcDbEcho(42)", Schema, ExpressionUse.Query, out ExpressionFailure? standaloneFail))
+                        {
+                            Assert.Null(missingHostExpr);
+                            Assert.True(standaloneFail!.IsNotModelled);
+                        }
+
+                        // 2. Opt-in ComHostExtensionSession attached to Database executes UDF on Select.FindFirst and direct CompileExpression.
+                        var session = new ComHostExtensionSession(HostExpressionRoute.OptInDnaHost);
+                        IReadOnlyList<FunctionDescriptor> registered = session.RegisterDispatch(dispatch, "ComUdf.Host");
+                        Assert.NotEmpty(registered);
+
+                        // Drop caller's COM ref now so only ComHostExtensionSession retains the COM IDispatch pointer.
+                        uint afterRegRelease = ReleaseCom(dispatch);
+                        Assert.True(afterRegRelease >= 1);
+                        dispatch = 0;
+                        Assert.False(finalReleased);
+
+                        db.AttachHostExtension(session);
+                        Assert.Same(session.Context, db.HostContext);
+
+                        int hrHosted = ((delegate* unmanaged<nint, int, Guid*, uint, ushort, DispParams*, NativeVariant*, ExcepInfo*, uint*, int>)(*(nint**)rsPtr)[6])(
+                            rsPtr, findFirstId, &iidNull, 1033, (ushort)InvokeKind.Method, &findDp, null, &findEx, null);
+                        SysFreeString(critVar.Pointer);
+                        Assert.Equal(HResults.S_OK, hrHosted);
+
+                        // Confirm cursor moved to row 2 ('beta').
+                        nint fldsPtr = GetDispatchProp(rsPtr, "Fields");
+                        nint fldSPtr = GetFieldByName(fldsPtr, "S");
+                        Assert.Equal("beta", GetBstrProp(fldSPtr, "Value"));
+                        _ = ReleaseCom(fldSPtr);
+                        _ = ReleaseCom(fldsPtr);
+
+                        // Direct CompileExpression + ByRef mutation through host session.
+                        using (BoundExpression hostedExpr = db.CompileExpression("CalcDbEcho(42)", Schema, ExpressionUse.Query, out ExpressionFailure? hostedFail)!)
+                        {
+                            Assert.Null(hostedFail);
+                            Assert.True(hostedExpr.Evaluate(EmptyRow.Instance));
+                            Assert.Equal(42, (int)hostedExpr.Value.Int64);
+                        }
+
+                        FunctionDescriptor pairDesc = Assert.Single(registered, d => d.CanonicalName == "MutatePair");
+                        using var sharedVar = new ByRefAliasCell(1, "v", VarType.I4, OwnedVariant.FromInt32(5));
+                        using HostInvocationOutcome pairOut = HostInvocation.PrepareAndExecute(
+                            pairDesc,
+                            session.Registry,
+                            session.PolicyPublisher,
+                            session.OperationScope,
+                            [HostCallInput.Alias(sharedVar, 1), HostCallInput.Alias(sharedVar, 2)],
+                            HostExpressionRoute.OptInDnaHost,
+                            1033);
+                        Assert.True(pairOut.Succeeded);
+                        Assert.Equal("5->15", Marshal.PtrToStringBSTR(pairOut.Value!.Pointer->Pointer));
+                        Assert.Equal(15, sharedVar.CurrentValue.AsInt32());
+                    }
+                    finally
+                    {
+                        InvokeNoArgs(rsPtr, "Close");
+                        _ = ReleaseCom(rsPtr);
+                    }
+
+                    // 3. Database.Close disposes attached ComHostExtensionSession and releases all retained COM refs to 0.
+                    InvokeNoArgs(dbPtr, "Close");
+                    Assert.Null(db.HostContext);
+                    Assert.True(finalReleased);
+                }
+                finally
+                {
+                    _ = ReleaseCom(dbPtr);
+                }
+            }
+            finally
+            {
+                _ = ReleaseCom(engPtr);
+            }
+        }
+        finally
+        {
+            if (dispatch != 0)
+            {
+                _ = ReleaseCom(dispatch);
+            }
+            if (Directory.Exists(tempDir))
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+    }
+
+    private static int GetDispId(nint dispatch, string name)
+    {
+        nint pName = Marshal.StringToHGlobalUni(name);
+        try
+        {
+            char* namePtr = (char*)pName;
+            Guid iidNull = Guid.Empty;
+            int dispId = -1;
+            Assert.Equal(HResults.S_OK, ((delegate* unmanaged<nint, Guid*, char**, uint, uint, int*, int>)(*(nint**)dispatch)[5])(
+                dispatch, &iidNull, &namePtr, 1, 1033, &dispId));
+            return dispId;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(pName);
+        }
+    }
+
+    private static void ExecuteSql(nint dbPtr, string sql)
+    {
+        NativeVariant sqlVar = new() { Vt = (ushort)VarType.Bstr, Pointer = SysAllocString(sql) };
+        DispParams dp = new() { Args = (nint)(&sqlVar), ArgCount = 1 };
+        ExcepInfo ex = default;
+        Guid iidNull = Guid.Empty;
+        int hr = ((delegate* unmanaged<nint, int, Guid*, uint, ushort, DispParams*, NativeVariant*, ExcepInfo*, uint*, int>)(*(nint**)dbPtr)[6])(
+            dbPtr, GetDispId(dbPtr, "Execute"), &iidNull, 1033, (ushort)InvokeKind.Method, &dp, null, &ex, null);
+        SysFreeString(sqlVar.Pointer);
+        FreeExcepInfo(ref ex);
+        Assert.Equal(HResults.S_OK, hr);
+    }
+
+    private static nint OpenSelectRecordset(nint dbPtr, string sql, int type)
+    {
+        NativeVariant* args = stackalloc NativeVariant[2];
+        args[1] = new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = SysAllocString(sql) };
+        args[0] = new NativeVariant { Vt = (ushort)VarType.I4, Int64 = type };
+        DispParams dp = new() { Args = (nint)args, ArgCount = 2 };
+        NativeVariant res = default;
+        ExcepInfo ex = default;
+        Guid iidNull = Guid.Empty;
+        int hr = ((delegate* unmanaged<nint, int, Guid*, uint, ushort, DispParams*, NativeVariant*, ExcepInfo*, uint*, int>)(*(nint**)dbPtr)[6])(
+            dbPtr, GetDispId(dbPtr, "OpenRecordset"), &iidNull, 1033, (ushort)InvokeKind.Method, &dp, &res, &ex, null);
+        SysFreeString(args[1].Pointer);
+        FreeExcepInfo(ref ex);
+        Assert.Equal(HResults.S_OK, hr);
+        return res.Pointer;
+    }
+
+    private static void InvokeNoArgs(nint dispatch, string name)
+    {
+        DispParams dp = default;
+        ExcepInfo ex = default;
+        Guid iidNull = Guid.Empty;
+        int hr = ((delegate* unmanaged<nint, int, Guid*, uint, ushort, DispParams*, NativeVariant*, ExcepInfo*, uint*, int>)(*(nint**)dispatch)[6])(
+            dispatch, GetDispId(dispatch, name), &iidNull, 1033, (ushort)InvokeKind.Method, &dp, null, &ex, null);
+        FreeExcepInfo(ref ex);
+        Assert.Equal(HResults.S_OK, hr);
+    }
+
+    private static nint GetDispatchProp(nint dispatch, string name)
+    {
+        DispParams dp = default;
+        NativeVariant res = default;
+        ExcepInfo ex = default;
+        Guid iidNull = Guid.Empty;
+        Assert.Equal(HResults.S_OK, ((delegate* unmanaged<nint, int, Guid*, uint, ushort, DispParams*, NativeVariant*, ExcepInfo*, uint*, int>)(*(nint**)dispatch)[6])(
+            dispatch, GetDispId(dispatch, name), &iidNull, 1033, (ushort)InvokeKind.PropertyGet, &dp, &res, &ex, null));
+        return res.Pointer;
+    }
+
+    private static nint GetFieldByName(nint fieldsPtr, string name)
+    {
+        NativeVariant nameVar = new() { Vt = (ushort)VarType.Bstr, Pointer = SysAllocString(name) };
+        DispParams dp = new() { Args = (nint)(&nameVar), ArgCount = 1 };
+        NativeVariant res = default;
+        ExcepInfo ex = default;
+        Guid iidNull = Guid.Empty;
+        int hr = ((delegate* unmanaged<nint, int, Guid*, uint, ushort, DispParams*, NativeVariant*, ExcepInfo*, uint*, int>)(*(nint**)fieldsPtr)[6])(
+            fieldsPtr, GetDispId(fieldsPtr, "Item"), &iidNull, 1033, (ushort)InvokeKind.PropertyGet, &dp, &res, &ex, null);
+        SysFreeString(nameVar.Pointer);
+        Assert.Equal(HResults.S_OK, hr);
+        return res.Pointer;
+    }
+
+    private static string GetBstrProp(nint dispatch, string name)
+    {
+        DispParams dp = default;
+        NativeVariant res = default;
+        ExcepInfo ex = default;
+        Guid iidNull = Guid.Empty;
+        Assert.Equal(HResults.S_OK, ((delegate* unmanaged<nint, int, Guid*, uint, ushort, DispParams*, NativeVariant*, ExcepInfo*, uint*, int>)(*(nint**)dispatch)[6])(
+            dispatch, GetDispId(dispatch, name), &iidNull, 1033, (ushort)InvokeKind.PropertyGet, &dp, &res, &ex, null));
+        string text = Marshal.PtrToStringBSTR(res.Pointer);
+        SysFreeString(res.Pointer);
+        return text;
+    }
+
+    private static void FreeExcepInfo(ref ExcepInfo ex)
+    {
+        if (ex.Source != 0) SysFreeString(ex.Source);
+        if (ex.Description != 0) SysFreeString(ex.Description);
+        if (ex.HelpFile != 0) SysFreeString(ex.HelpFile);
+        ex = default;
+    }
+
     private static uint ReleaseCom(nint unknown) =>
         ((delegate* unmanaged<nint, uint>)(*(nint**)unknown)[2])(unknown);
 
@@ -956,15 +1219,17 @@ public sealed unsafe partial class ComHostExtensionTests
         private readonly nint _typeInfo;
         private readonly Action? _onReentrantCall;
         private readonly Action<int>? _onInvokeThread;
+        private readonly Action? _onFinalRelease;
         private readonly nint* _indirectReturnCell;
 
-        public TestComUdfHost(nint typeInfo, Action? onReentrantCall = null, Action<int>? onInvokeThread = null)
+        public TestComUdfHost(nint typeInfo, Action? onReentrantCall = null, Action<int>? onInvokeThread = null, Action? onFinalRelease = null)
             : base(DispatchVtable)
         {
             _ = ((delegate* unmanaged<nint, uint>)(*(nint**)typeInfo)[1])(typeInfo); // AddRef
             _typeInfo = typeInfo;
             _onReentrantCall = onReentrantCall;
             _onInvokeThread = onInvokeThread;
+            _onFinalRelease = onFinalRelease;
             _indirectReturnCell = (nint*)NativeMemory.AllocZeroed(1, (nuint)sizeof(nint));
         }
 
@@ -994,6 +1259,7 @@ public sealed unsafe partial class ComHostExtensionTests
             }
             NativeMemory.Free(_indirectReturnCell);
             _ = ReleaseCom(_typeInfo);
+            _onFinalRelease?.Invoke();
             base.OnFinalRelease();
         }
 

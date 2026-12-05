@@ -4,6 +4,7 @@ using CalcDb.Catalog;
 using CalcDb.Com.Com;
 using CalcDb.Com.Declarations;
 using CalcDb.Com.Host;
+using CalcDb.Expressions.Host;
 using CalcDb.Format;
 using CalcDb.Foundation;
 using CalcDb.Isam.Edit;
@@ -123,6 +124,54 @@ internal sealed class EngineState(HostBinding binding) : IPublicationTarget
     /// <summary>True once <c>DBEngine.Idle</c> has been called since the last <c>CreateQueryDef</c> deferred commit (<c>r-q54-excl-ddl-ix-cmd/dao-dbengine-idle-*</c>).</summary>
     internal bool IdleCalledForDeferredQueryDef { get; set; }
 
+    /// <summary>Opt-in host extension context attached to this engine (null keeps standalone ACE 3085 behavior; W-06/host-extension I-HOST-1).</summary>
+    public ExpressionHostContext? HostContext { get; set; }
+
+    private List<ComHostExtensionSession>? _hostExtensionSessions;
+    private int _liveEngines;
+
+    public void IncrementLiveEngines() => Interlocked.Increment(ref _liveEngines);
+
+    public void DecrementLiveEngines()
+    {
+        if (Interlocked.Decrement(ref _liveEngines) <= 0)
+        {
+            ReleaseHostExtensionsIfUnused();
+        }
+    }
+
+    public void AttachHostExtension(ComHostExtensionSession session, bool setAsHostContext = true)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+        _hostExtensionSessions ??= [];
+        if (!_hostExtensionSessions.Contains(session))
+        {
+            _hostExtensionSessions.Add(session);
+        }
+        if (setAsHostContext)
+        {
+            HostContext = session.Context;
+        }
+    }
+
+    public void ReleaseHostExtensionsIfUnused()
+    {
+        if (Volatile.Read(ref _liveEngines) > 0 || Sessions.Count > 0)
+        {
+            return;
+        }
+        HostContext = null;
+        if (_hostExtensionSessions is { Count: > 0 } sessions)
+        {
+            for (int i = 0; i < sessions.Count; i++)
+            {
+                sessions[i].Dispose();
+            }
+            sessions.Clear();
+            _hostExtensionSessions = null;
+        }
+    }
+
     /// <summary>Monotonic sequence for ordering recordset opens against Workspace BeginTrans frames (<c>r-txn-1b/ws2-reader-after-other-rollback</c>).</summary>
     public ulong NextSequence() => ++_nextSeq;
 
@@ -232,9 +281,20 @@ internal sealed unsafe class DBEngineObject : DaoObject
     private DBEngineObject(EngineState state, Apartment apartment) : base(Decl, Vtable, state, "DAO.DbEngine")
     {
         _apartment = apartment;
+        Engine.IncrementLiveEngines();
     }
 
     protected override OperationTable Table => Operations;
+
+    /// <summary>Opt-in host extension context (null keeps standalone ACE 3085 behavior; W-06/host-extension I-HOST-1).</summary>
+    public ExpressionHostContext? HostContext
+    {
+        get => Engine.HostContext;
+        set => Engine.HostContext = value;
+    }
+
+    public void AttachHostExtension(ComHostExtensionSession session, bool setAsHostContext = true) =>
+        Engine.AttachHostExtension(session, setAsHostContext);
 
     /// <summary>An argument-count or conversion failure of DBEngine's transaction members is not recorded (the Workspace's is); CreateDatabase and CreateWorkspace report 3001 from DAO.DbEngine with IErrorInfo (r-wire/opt-createdatabase, r-dao-1-err-1/err-bind-arity-member call 8).</summary>
     protected override Failure? ArgumentCountFailure(MemberDecl member) => member.Name switch
@@ -1139,6 +1199,7 @@ internal sealed unsafe class DBEngineObject : DaoObject
         _apartment.Live.Remove(Engine.Binding.Identity);
         _workspaces?.Release();
         _properties?.Release();
+        Engine.DecrementLiveEngines();
     }
 }
 
@@ -1238,6 +1299,8 @@ internal sealed unsafe class WorkspaceObject : DaoObject
     public override bool Invalid => _closed;
 
     protected override OperationTable Table => Operations;
+
+    protected override bool IsCollectionPropertyGet(MemberDecl member) => member.Name == "Databases";
 
     /// <summary>
     /// BeginTrans(1), CommitTrans(0, 0) and Rollback(1) are 3001 "Invalid argument." from DAO.Workspace with an IErrorInfo

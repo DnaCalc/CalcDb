@@ -92,6 +92,8 @@ internal sealed unsafe class NewIndexObject : DaoObject
 
     protected override OperationTable Table => Operations;
 
+    protected override bool IsCollectionPropertyGet(MemberDecl member) => member.Name == "Fields";
+
     public static CallResult Create(EngineState engine, nint nameArg)
     {
         string indexName = nameArg == 0 ? "" : Args.Text(nameArg) ?? "";

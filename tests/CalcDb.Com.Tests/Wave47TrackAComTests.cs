@@ -640,4 +640,100 @@ public sealed unsafe class Wave47TrackAComTests : IDisposable
         result.ReleaseUntaken();
         return bytes;
     }
+
+    [Fact]
+    public void Linked_table_wrong_file_and_missing_file_fail_3343_and_3024_on_select()
+    {
+        // evidence/r-q-ado-misc/link-open-wrong-file (a97ef6c80a.a1 calls 26-91).
+        DBEngineObject eng = Engine();
+        string srcPath = TempPath("scratch-lw-src.accdb");
+        string hostPath = TempPath("scratch-lw-host.accdb");
+
+        DatabaseObject srcDb = CreateDb(eng, srcPath);
+        Ok(Method(srcDb, "Execute", "CREATE TABLE T1 (ID LONG CONSTRAINT PK_T1 PRIMARY KEY, V TEXT(20))", 128));
+        Ok(Method(srcDb, "Execute", "INSERT INTO T1 (ID, V) VALUES (1, 'ok')", 128));
+        Ok(Method(srcDb, "Close"));
+
+        DatabaseObject hostInit = CreateDb(eng, hostPath);
+        DispatchObject lk = Recover<DispatchObject>(Method(hostInit, "CreateTableDef", "LK", 0, "T1", $";DATABASE={srcPath}"));
+        Ok(Method(Recover<DefinitionCollection>(Get(hostInit, "TableDefs")), "Append", lk));
+        Ok(Method(hostInit, "Close"));
+
+        // Overwrite linked target file with 22-byte plain text (call 26 / call 48).
+        File.WriteAllText(srcPath, "not an access database");
+        DatabaseObject htext = OpenDb(eng, hostPath);
+        Failure f22 = Fail(Method(htext, "OpenRecordset", "SELECT * FROM LK", 4));
+        Assert.Equal(3343, f22.Number);
+        Assert.Equal(unchecked((int)0x800A0D0F), f22.Scode);
+        Assert.Equal("DAO.Database", f22.Source);
+        Assert.Equal($"Unrecognized database format '{srcPath}'.", f22.Description);
+        Assert.False(f22.PublishesErrorInfo);
+
+        TableDefObject tdText = Recover<TableDefObject>(Method(Recover<DefinitionCollection>(Get(htext, "TableDefs")), "Item", "LK"));
+        Failure fRefresh = Fail(Method(tdText, "RefreshLink"));
+        Assert.Equal(3343, fRefresh.Number);
+        Assert.Equal("DAO.TableDef", fRefresh.Source);
+        Ok(Method(htext, "Close"));
+
+        // Overwrite with 16 bytes (call 62 / call 84).
+        File.WriteAllBytes(srcPath, new byte[16]);
+        DatabaseObject h16 = OpenDb(eng, hostPath);
+        Failure f16 = Fail(Method(h16, "OpenRecordset", "SELECT * FROM LK", 4));
+        Assert.Equal(3343, f16.Number);
+        Assert.Equal("DAO.Database", f16.Source);
+        Assert.Equal($"Unrecognized database format '{srcPath}'.", f16.Description);
+        Ok(Method(h16, "Close"));
+
+        // Missing file -> 3024.
+        File.Delete(srcPath);
+        DatabaseObject hMissing = OpenDb(eng, hostPath);
+        Failure fMissing = Fail(Method(hMissing, "OpenRecordset", "SELECT * FROM LK", 4));
+        Assert.Equal(3024, fMissing.Number);
+        Ok(Method(hMissing, "Close"));
+    }
+
+    [Fact]
+    public void Linked_keyless_duplicate_rows_select_dynaset_edit_targets_exact_row()
+    {
+        // evidence/r-q-ado-misc/link-identity-duplicates (d0912dfdb7.a1 calls 1-58).
+        DBEngineObject eng = Engine();
+        string srcPath = TempPath("scratch-nd-src.accdb");
+        string hostPath = TempPath("scratch-nd-host.accdb");
+
+        DatabaseObject srcDb = CreateDb(eng, srcPath);
+        Ok(Method(srcDb, "Execute", "CREATE TABLE ND (A LONG, B TEXT(10))", 128));
+        Ok(Method(srcDb, "Execute", "INSERT INTO ND (A, B) VALUES (1, 'x')", 128));
+        Ok(Method(srcDb, "Execute", "INSERT INTO ND (A, B) VALUES (2, 'y')", 128));
+        Ok(Method(srcDb, "Execute", "INSERT INTO ND (A, B) VALUES (2, 'y')", 128));
+        Ok(Method(srcDb, "Execute", "INSERT INTO ND (A, B) VALUES (2, 'z')", 128));
+        Ok(Method(srcDb, "Close"));
+
+        DatabaseObject hostDb = CreateDb(eng, hostPath);
+        DispatchObject lk = Recover<DispatchObject>(Method(hostDb, "CreateTableDef", "LK", 0, "ND", $";DATABASE={srcPath}"));
+        Ok(Method(Recover<DefinitionCollection>(Get(hostDb, "TableDefs")), "Append", lk));
+
+        SelectRecordsetObject rs = Recover<SelectRecordsetObject>(Method(hostDb, "OpenRecordset", "SELECT A, B FROM LK", 2));
+        Assert.True(BoolValue(Get(rs, "Updatable")));
+        Ok(Method(rs, "MoveNext"));
+        Ok(Method(rs, "MoveNext"));
+        // Positioned on 3rd row (2, 'y').
+        Ok(Method(rs, "Edit"));
+        Ok(Put(FieldItem(rs, "B"), "Value", "Y2"));
+        Ok(Method(rs, "Update"));
+
+        // Verify 2nd row remained (2, 'y') while 3rd row updated to (2, 'Y2').
+        Ok(Method(rs, "MoveFirst"));
+        Ok(Method(rs, "MoveNext"));
+        Assert.Equal("y", TextValue(Get(FieldItem(rs, "B"), "Value")));
+        Ok(Method(rs, "MoveNext"));
+        Assert.Equal("Y2", TextValue(Get(FieldItem(rs, "B"), "Value")));
+
+        Ok(Method(rs, "MoveLast"));
+        Ok(Method(rs, "Delete"));
+        Ok(Method(rs, "Close"));
+
+        Ok(Method(hostDb, "Execute", "UPDATE LK SET B = 'U' WHERE A = 2", 128));
+        Assert.Equal(2, Int32Value(Get(hostDb, "RecordsAffected")));
+        Ok(Method(hostDb, "Close"));
+    }
 }

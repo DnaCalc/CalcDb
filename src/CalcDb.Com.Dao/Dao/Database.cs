@@ -1,10 +1,12 @@
 using CalcDb.Catalog;
 using CalcDb.Com.Com;
 using CalcDb.Com.Declarations;
+using CalcDb.Com.Host;
 using CalcDb.Format;
 using CalcDb.Foundation;
 using CalcDb.Foundation.Diagnostics;
 using CalcDb.Expressions;
+using CalcDb.Expressions.Host;
 using CalcDb.Isam;
 using CalcDb.Isam.Edit;
 using CalcDb.Isam.Transactions;
@@ -88,6 +90,8 @@ internal sealed unsafe class DatabaseObject : DaoObject
     private readonly ComDatabaseSession _session;
     private readonly List<IDatabaseRecordset> _recordsets = [];
     private bool _closed;
+    private ExpressionHostContext? _hostContext;
+    private List<ComHostExtensionSession>? _hostExtensionSessions;
     private DefinitionCollection? _tableDefs;
     private DefinitionCollection? _queryDefs;
     private DefinitionCollection? _containers;
@@ -514,6 +518,33 @@ internal sealed unsafe class DatabaseObject : DaoObject
     /// </summary>
     public ExpressionContext CreateExpressionContext(ExpressionUse use) => _session.CreateExpressionContext(use);
 
+    /// <summary>Opt-in host extension context attached to this Database (null inherits DBEngine or standalone ACE 3085 behavior; W-06/host-extension I-HOST-1).</summary>
+    public ExpressionHostContext? HostContext
+    {
+        get => _hostContext;
+        set => _hostContext = value;
+    }
+
+    /// <summary>Effective opt-in host extension context for this Database (Database override first, else Engine).</summary>
+    internal ExpressionHostContext? EffectiveHostContext => _hostContext ?? Engine.HostContext;
+
+    public void AttachHostExtension(ComHostExtensionSession session, bool setAsHostContext = true)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+        _hostExtensionSessions ??= [];
+        if (!_hostExtensionSessions.Contains(session))
+        {
+            _hostExtensionSessions.Add(session);
+        }
+        if (setAsHostContext)
+        {
+            _hostContext = session.Context;
+        }
+    }
+
+    public BoundExpression? CompileExpression(string source, ExpressionSchema schema, ExpressionUse use, out ExpressionFailure? failure) =>
+        BoundExpression.Compile(source, schema, CreateExpressionContext(use), EffectiveHostContext, out failure);
+
     public bool Closed => _closed || _session.Closed;
 
     public override bool Invalid => Closed;
@@ -589,21 +620,13 @@ internal sealed unsafe class DatabaseObject : DaoObject
         _ => null,
     };
 
-    private static readonly Operation TableDefsItem = static (self, args) =>
-    {
-        if (args.Length != 1)
-        {
-            return CallResult.Fail(Failure.NotImplemented($"Database.TableDefs with {args.Length} index arguments (only one is recorded)"));
-        }
-        nint index = args[0];
-        return Live(self, d => d.TableDefsCollection().Item(index));
-    };
-
     /// <summary>
-    /// <c>Database.TableDefs(Index)</c>: a get of TableDefs with one index argument forwards to <c>TableDefs.Item</c>
+    /// Collection properties on <c>Database</c> (<c>TableDefs</c>, <c>QueryDefs</c>, <c>Relations</c>, <c>Containers</c>,
+    /// <c>Properties</c>) forward a single extra index argument to the collection's <c>Item</c> member
     /// (r-dao-1-err-1/err-bind-arity-member call 20: <c>db.TableDefs(VT_I4 0)</c> returns the first TableDef).
     /// </summary>
-    protected override Operation? ExtraArgumentGet(MemberDecl member) => member.Name == "TableDefs" ? TableDefsItem : null;
+    protected override bool IsCollectionPropertyGet(MemberDecl member) =>
+        member.Name is "TableDefs" or "QueryDefs" or "Relations" or "Containers" or "Properties";
 
     private static CallResult Live(ComObject self, Func<DatabaseObject, CallResult> op)
     {
@@ -5045,6 +5068,17 @@ internal sealed unsafe class DatabaseObject : DaoObject
         _recordsetsCollection = null;
         _properties?.Release();
         _properties = null;
+        _hostContext = null;
+        if (_hostExtensionSessions is { Count: > 0 } hostSessions)
+        {
+            for (int i = 0; i < hostSessions.Count; i++)
+            {
+                hostSessions[i].Dispose();
+            }
+            hostSessions.Clear();
+            _hostExtensionSessions = null;
+        }
+        Engine.ReleaseHostExtensionsIfUnused();
         return closing;
     }
 

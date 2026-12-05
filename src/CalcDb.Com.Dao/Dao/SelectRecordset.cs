@@ -319,10 +319,11 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         _isDerived = isDerived;
         _name = name ?? "";
         _openLevels = [.. database.Workspace.Transactions.Frames];
-        _openOverlay = database.Workspace.Transactions.OverlayOf(database.Cache);
+        ComDatabaseSession primarySession = PrimarySession;
+        _openOverlay = database.Workspace.Transactions.OverlayOf(primarySession.Cache);
         _snapshotView = snapshotView;
         _snapshotOverlay = snapshotOverlay;
-        _openPublishedSerial = database.Cache.PublishedSerial;
+        _openPublishedSerial = primarySession.Cache.PublishedSerial;
         _isSingleTableRowSelect = singleTableRowSelect;
         _hasOrderBy = hasOrderBy;
         _isMaterializedSnapshot = recordsetType == 4 && IsMaterializedPlan(plan);
@@ -407,8 +408,9 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return CallResult.Fail(Failure.Dao(3021, "DAO.Field", DaoErrors.NoCurrentRecord) with { PublishesErrorInfo = true });
         }
-        ulong extent = PageAllocator.ExtentOf(Database.Cache, Database.PageCount, Database.Workspace.Transactions.OverlayOf(Database.Cache));
-        _appendOnlyReader ??= RowReader.Open(new PageSource(Database.Cache, Database.Workspace.Transactions), Database.Format, table, extent, out _);
+        ComDatabaseSession primarySession = PrimarySession;
+        ulong extent = PageAllocator.ExtentOf(primarySession.Cache, primarySession.PageCount, Database.Workspace.Transactions.OverlayOf(primarySession.Cache));
+        _appendOnlyReader ??= RowReader.Open(new PageSource(primarySession.Cache, Database.Workspace.Transactions), primarySession.Format, table, extent, out _);
         if (_appendOnlyReader is not { } reader)
         {
             return CallResult.Fail(Failure.NotImplemented("Field.Value on an appended SELECT recordset row when the table reader could not be opened"));
@@ -592,7 +594,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.Txn.SelectAfterCommit", $"{member}: {commitLevelWhy}"));
         }
-        PrivateOverlay? currentOverlay = Database.Workspace.Transactions.OverlayOf(Database.Cache);
+        ComDatabaseSession primarySession = PrimarySession;
+        PrivateOverlay? currentOverlay = Database.Workspace.Transactions.OverlayOf(primarySession.Cache);
         if (RecordsetType == 8)
         {
             if (_openOverlay is not null && !ReferenceEquals(_openOverlay, currentOverlay))
@@ -607,7 +610,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             {
                 return CallResult.Fail(Failure.NotModelled("NotModelled.Edit.ForwardOnlySelectOverlay", $"{member}: a forward-only SELECT recordset while its Workspace has an active overlay (not recorded)"));
             }
-            if (Database.Cache.PublishedSerial != _openPublishedSerial)
+            if (primarySession.Cache.PublishedSerial != _openPublishedSerial)
             {
                 return CallResult.Fail(Failure.NotModelled("NotModelled.Edit.ForwardOnlySelectOverlay", $"{member}: a forward-only SELECT recordset after a committed write to its Database (not recorded)"));
             }
@@ -638,17 +641,22 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             {
                 return CallResult.Fail(Failure.NotModelled("NotModelled.Edit.SnapshotAfterPublish", $"{member}: an unordered SELECT snapshot while its Workspace has an active overlay (not recorded)"));
             }
-            if (!_isMaterializedSnapshot && _snapshotView is null && !_isLazyUnorderedSnapshot && Database.Cache.PublishedSerial != _openPublishedSerial)
+            if (!_isMaterializedSnapshot && _snapshotView is null && !_isLazyUnorderedSnapshot && primarySession.Cache.PublishedSerial != _openPublishedSerial)
             {
                 return CallResult.Fail(Failure.NotModelled("NotModelled.Edit.SnapshotAfterPublish", $"{member}: a row-backed SELECT snapshot after a write was published to its Database (not recorded)"));
             }
         }
-        foreach (SourceSlot source in Plan.Sources)
+        for (int i = 0; i < Plan.Sources.Count; i++)
         {
-            if (source.TableName.Length > 0
-                && Database.Engine.Changes.Visible(Database.Workspace.Transactions, Database.Name, source.TableName, own: null, readsOverlayOf: Database.Cache))
+            SourceSlot source = Plan.Sources[i];
+            if (source.TableName.Length > 0)
             {
-                return EditPublication.Unpublished(source.TableName, member);
+                ComDatabaseSession srcSession = SessionOfSource(i, out CatalogEntry? srcEntry);
+                string srcDb = SourceDatabaseName(i, srcSession, srcEntry, out string srcTable);
+                if (Database.Engine.Changes.Visible(Database.Workspace.Transactions, srcDb, srcTable, own: null, readsOverlayOf: srcSession.Cache))
+                {
+                    return EditPublication.Unpublished(source.TableName, member);
+                }
             }
         }
         return null;
@@ -770,10 +778,11 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         _tableBlobs ??= new Dictionary<string, (PropertyBlob?, string?)>(StringComparer.OrdinalIgnoreCase);
         if (!_tableBlobs.TryGetValue(tableName, out (PropertyBlob? Blob, string? Failure) cached))
         {
-            CatalogEntry? entry = Database.Catalog.LocalTables(Database.Format)
-                .FirstOrDefault(e => string.Equals(e.Name, tableName, StringComparison.OrdinalIgnoreCase));
+            ComDatabaseSession srcSession = SessionOfTableName(tableName, out CatalogEntry? entry);
             string? err = null;
-            PropertyBlob? read = entry is null ? null : Database.Blob(entry, out err);
+            PropertyBlob? read = entry is null
+                ? null
+                : (!ReferenceEquals(srcSession, Database.Session) ? srcSession.Blob(entry, out err) : Database.Blob(entry, out err));
             cached = (read, err);
             _tableBlobs[tableName] = cached;
         }
@@ -902,6 +911,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     public CollectionNames FieldNames => _fieldNames ??= new CollectionNames([.. Cursor.Columns.Select(c => c.Name)]);
 
     protected override OperationTable Table => Operations;
+
+    protected override bool IsCollectionPropertyGet(MemberDecl member) => member.Name == "Fields";
 
     protected override Failure? ArgumentCountFailure(MemberDecl member) => InvalidArgumentCount();
 
@@ -2041,8 +2052,9 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         }
         if (_isSingleTableRowSelect && _addedRows is { Count: > 0 } && Plan.Sources[0].Table is { } table)
         {
-            ulong extent = PageAllocator.ExtentOf(Database.Cache, Database.PageCount, Database.Workspace.Transactions.OverlayOf(Database.Cache));
-            if (RowReader.Open(new PageSource(Database.Cache, Database.Workspace.Transactions), Database.Format, table, extent, out TraversalFailure? openFailure) is not { } reader)
+            ComDatabaseSession primarySession = PrimarySession;
+            ulong extent = PageAllocator.ExtentOf(primarySession.Cache, primarySession.PageCount, Database.Workspace.Transactions.OverlayOf(primarySession.Cache));
+            if (RowReader.Open(new PageSource(primarySession.Cache, Database.Workspace.Transactions), primarySession.Format, table, extent, out TraversalFailure? openFailure) is not { } reader)
             {
                 return CallResult.Fail(Failure.NotImplemented("FindFirst when the table reader cannot be opened: " + openFailure?.Predicate));
             }
@@ -2097,7 +2109,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         _schema ??= new SelectFindSchema(Plan, Cursor.Columns);
         _context ??= Database.CreateExpressionContext(ExpressionUse.Find);
         string textStr = text.ToString();
-        BoundExpression? bound = BoundExpression.Compile(textStr, _schema, _context, out failure);
+        BoundExpression? bound = BoundExpression.Compile(textStr, _schema, _context, Database.EffectiveHostContext, out failure);
         if (bound is null)
         {
             return null;
@@ -2838,7 +2850,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             && _openLevels.Length <= 1
             && _deletedRows is not { Count: > 0 }
             && _addedRows is not { Count: > 0 }
-            && Database.Cache.PublishedSerial == _openPublishedSerial)
+            && PrimarySession.Cache.PublishedSerial == _openPublishedSerial)
         {
             // r-dao-1-err-1/life-recordset-querydef-release call 6; r-q-cursor-dao/life-clone-population-order calls 11, 19, 30;
             // r-def-cursor-dao/delete-by-other-cursor-current-row calls 122-161 (depth 1):
@@ -3028,12 +3040,13 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         SelectCursor previousCursor = Cursor;
         PrivateOverlay? previousSnapshotOverlay = _snapshotOverlay;
         ReadView? previousSnapshotView = _snapshotView;
+        ComDatabaseSession primarySession = PrimarySession;
         Cursor = next;
         _snapshotView = nextSnapshotView;
         _snapshotOverlay = nextSnapshotOverlay;
-        _openOverlay = Database.Workspace.Transactions.OverlayOf(Database.Cache);
+        _openOverlay = Database.Workspace.Transactions.OverlayOf(primarySession.Cache);
         _openOverlaySnapshot = RecordsetType == 4 && _openOverlay is { } overlay ? CaptureOverlayPages(overlay) : null;
-        _openPublishedSerial = Database.Cache.PublishedSerial;
+        _openPublishedSerial = primarySession.Cache.PublishedSerial;
         if (_selectFamily is { } fam)
         {
             fam.Live.Remove(this);
@@ -3063,7 +3076,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         previousSnapshotView?.Dispose();
         if (RecordsetType == 4)
         {
-            Database.Workspace.Transactions.EndLazyBurst(Database.Cache);
+            Database.Workspace.Transactions.EndLazyBurst(primarySession.Cache);
         }
         _childBookmarkEpoch++;
         CaptureSeeChangesRow();
@@ -3325,7 +3338,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return;
         }
-        _seeChangesReader ??= RowReader.Open(new PageSource(Database.Cache), Database.Format, table, Math.Max(Database.PageCount, Database.Cache.KnownExtentPages), out _);
+        ComDatabaseSession primarySession = PrimarySession;
+        _seeChangesReader ??= RowReader.Open(new PageSource(primarySession.Cache), primarySession.Format, table, Math.Max(primarySession.PageCount, primarySession.Cache.KnownExtentPages), out _);
         if (_seeChangesReader is not { } reader)
         {
             return;
@@ -3344,20 +3358,21 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         }
         _seeChangesRow = row;
         _seeChangesValues = values;
-        _seeChangesSerial = Database.Cache.PublishedSerial;
+        _seeChangesSerial = primarySession.Cache.PublishedSerial;
     }
 
     private bool HasSeeChangesConflict(TableDefinition table)
     {
+        ComDatabaseSession primarySession = PrimarySession;
         if (!RecordsetOptions.HasSeeChanges(_options)
             || _seeChangesRow is not { } row
             || _seeChangesValues is not { } snapshot
-            || Database.Cache.PublishedSerial == _seeChangesSerial)
+            || primarySession.Cache.PublishedSerial == _seeChangesSerial)
         {
             return false;
         }
         _seeChangesReader?.Dispose();
-        _seeChangesReader = RowReader.Open(new PageSource(Database.Cache), Database.Format, table, Math.Max(Database.PageCount, Database.Cache.KnownExtentPages), out _);
+        _seeChangesReader = RowReader.Open(new PageSource(primarySession.Cache), primarySession.Format, table, Math.Max(primarySession.PageCount, primarySession.Cache.KnownExtentPages), out _);
         if (_seeChangesReader is not { } reader)
         {
             return false;
@@ -3384,13 +3399,13 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         }
         if (!changed)
         {
-            _seeChangesSerial = Database.Cache.PublishedSerial;
+            _seeChangesSerial = primarySession.Cache.PublishedSerial;
             return false;
         }
         if (allRead)
         {
             _seeChangesValues = refreshed;
-            _seeChangesSerial = Database.Cache.PublishedSerial;
+            _seeChangesSerial = primarySession.Cache.PublishedSerial;
         }
         else
         {
@@ -3398,6 +3413,57 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             _seeChangesValues = null;
         }
         return true;
+    }
+
+    private ComDatabaseSession SessionOfSource(int sourceIndex, out CatalogEntry? entry)
+    {
+        if ((uint)sourceIndex < (uint)Plan.Sources.Count
+            && Plan.Sources[sourceIndex].Table is { } table
+            && Database.Sql.TryGetLinkedTarget(table, out ComDatabaseSession? linkedSession, out CatalogEntry? linkedEntry)
+            && linkedSession is not null)
+        {
+            entry = linkedEntry;
+            return linkedSession;
+        }
+        string tableName = (uint)sourceIndex < (uint)Plan.Sources.Count ? Plan.Sources[sourceIndex].TableName : string.Empty;
+        entry = tableName.Length > 0
+            ? Database.Catalog.LocalTables(Database.Format).FirstOrDefault(e => string.Equals(e.Name, tableName, StringComparison.OrdinalIgnoreCase))
+            : null;
+        return Database.Session;
+    }
+
+    private ComDatabaseSession SessionOfTableName(string tableName, out CatalogEntry? entry)
+    {
+        for (int i = 0; i < Plan.Sources.Count; i++)
+        {
+            if (string.Equals(Plan.Sources[i].TableName, tableName, StringComparison.OrdinalIgnoreCase))
+            {
+                return SessionOfSource(i, out entry);
+            }
+        }
+        entry = Database.Catalog.LocalTables(Database.Format)
+            .FirstOrDefault(e => string.Equals(e.Name, tableName, StringComparison.OrdinalIgnoreCase));
+        return Database.Session;
+    }
+
+    internal ComDatabaseSession PrimarySession => Plan.Sources.Count > 0 ? SessionOfSource(0, out _) : Database.Session;
+
+    private string SourceDatabaseName(int sourceIndex, ComDatabaseSession session, CatalogEntry? entry, out string tableName)
+    {
+        if (entry is not null)
+        {
+            tableName = entry.Name;
+            return session.FilePath ?? Database.Name;
+        }
+        tableName = Plan.Sources[sourceIndex].TableName;
+        return Database.Name;
+    }
+
+    private bool IsCounterAhead(int sourceIndex, AutoNumberCounter counter)
+    {
+        ComDatabaseSession srcSession = SessionOfSource(sourceIndex, out CatalogEntry? srcEntry);
+        string srcDb = SourceDatabaseName(sourceIndex, srcSession, srcEntry, out string srcTable);
+        return Database.Engine.Changes.CounterAhead(srcDb, srcTable, counter);
     }
 
     /// <summary>
@@ -3493,20 +3559,22 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             return existingJoin;
         }
         SourceSlot source = Plan.Sources[sourceIndex];
-        CatalogEntry? entry = Database.Catalog.LocalTables(Database.Format)
-            .FirstOrDefault(e => string.Equals(e.Name, source.TableName, StringComparison.OrdinalIgnoreCase));
+        ComDatabaseSession session = SessionOfSource(sourceIndex, out CatalogEntry? entry);
         if (entry is null)
         {
             refused = CallResult.Fail(Failure.NotImplemented($"{member} on SELECT source '{source.TableName}', which the catalog does not list"));
             return null;
         }
-        if (Database.EditContext(entry, out string? contextFailure) is not { } context)
+        TableEditContext? context = ReferenceEquals(session, Database.Session)
+            ? Database.EditContext(entry, out string? contextFailure)
+            : session.EditContext(entry, out contextFailure);
+        if (context is null)
         {
             refused = CallResult.Fail(Failure.NotImplemented($"{member} when table '{source.TableName}' edit semantics cannot be compiled: {contextFailure}"));
             return null;
         }
-        ulong editExtent = PageAllocator.ExtentOf(Database.Cache, Database.PageCount, Database.Workspace.Transactions.OverlayOf(Database.Cache));
-        if (RowReader.Open(new PageSource(Database.Cache, Database.Workspace.Transactions), Database.Format, table, editExtent, out TraversalFailure? openFailure) is not { } reader)
+        ulong editExtent = PageAllocator.ExtentOf(session.Cache, session.PageCount, Database.Workspace.Transactions.OverlayOf(session.Cache));
+        if (RowReader.Open(new PageSource(session.Cache, Database.Workspace.Transactions), session.Format, table, editExtent, out TraversalFailure? openFailure) is not { } reader)
         {
             refused = CallResult.Fail(Failure.NotImplemented($"{member} when table '{source.TableName}' cannot be opened for edit: {openFailure?.Predicate}"));
             return null;
@@ -3791,14 +3859,14 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 return joinRefused;
             }
             if (parentFrame.Updatable && parentFrame.Table.Counter is { } parentCounter
-                && Database.Engine.Changes.CounterAhead(Database.Name, Plan.Sources[0].TableName, parentCounter))
+                && IsCounterAhead(0, parentCounter))
             {
                 return CallResult.Fail(Failure.NotModelled(
                     "NotModelled.Edit.UnpublishedCounter",
                     $"another Database of this engine issued AutoNumber values of '{Plan.Sources[0].TableName}' that the file's counter does not hold yet"));
             }
             if (childFrame.Updatable && childFrame.Table.Counter is { } joinCounter
-                && Database.Engine.Changes.CounterAhead(Database.Name, Plan.Sources[_joinChildSource].TableName, joinCounter))
+                && IsCounterAhead(_joinChildSource, joinCounter))
             {
                 return CallResult.Fail(Failure.NotModelled(
                     "NotModelled.Edit.UnpublishedCounter",
@@ -3836,7 +3904,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             return refused;
         }
         if (frame.Updatable && frame.Table.Counter is { } counter
-            && Database.Engine.Changes.CounterAhead(Database.Name, Plan.Sources[0].TableName, counter))
+            && IsCounterAhead(0, counter))
         {
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.Edit.UnpublishedCounter",
@@ -4085,10 +4153,11 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return true;
         }
-        PrivateOverlay? overlay = Database.Workspace.Transactions.OverlayOf(Database.Cache);
-        var source = new PageSource(Database.Cache, overlay);
-        ulong extent = PageAllocator.ExtentOf(Database.Cache, Database.PageCount, overlay);
-        using TableCursor? cursor = TableCursor.Open(source, Database.Format, parentTable, extent, 0, out TraversalFailure? _);
+        ComDatabaseSession parentSession = SessionOfSource(0, out _);
+        PrivateOverlay? overlay = Database.Workspace.Transactions.OverlayOf(parentSession.Cache);
+        var source = new PageSource(parentSession.Cache, overlay);
+        ulong extent = PageAllocator.ExtentOf(parentSession.Cache, parentSession.PageCount, overlay);
+        using TableCursor? cursor = TableCursor.Open(source, parentSession.Format, parentTable, extent, 0, out TraversalFailure? _);
         if (cursor is null || cursor.SetIndex(parentIdx.Name) != IndexRefusal.None)
         {
             return true;

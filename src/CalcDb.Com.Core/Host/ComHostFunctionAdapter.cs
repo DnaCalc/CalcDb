@@ -1357,3 +1357,105 @@ public static unsafe class ComDispatchTypeInfoImporter
             ? HostApartmentContext.CurrentSta("com-dispatch-sta")
             : new HostApartmentContext(ApartmentKind.Mta, Environment.CurrentManagedThreadId, "com-dispatch-mta");
 }
+
+/// <summary>
+/// Opt-in COM/CalcVBA host-extension session bridging <see cref="ComDispatchTypeInfoImporter"/>,
+/// <see cref="HostFunctionRegistry"/>, <see cref="SandboxPolicyPublisher"/>, and <see cref="ExpressionHostContext"/>
+/// (II-10 §§22–26, <c>W-06/host-extension</c>, <c>I-HOST-1</c>).
+/// Disposing the session closes its <see cref="HostOperationScope"/> and releases every retained COM <c>IDispatch</c>
+/// pointer cleanly outside registry locks.
+/// </summary>
+public sealed class ComHostExtensionSession : IDisposable
+{
+    private int _disposed;
+
+    public ComHostExtensionSession(
+        HostExpressionRoute route = HostExpressionRoute.OptInDnaHost,
+        SandboxPolicy? initialPolicy = null,
+        DomainDatabaseBinding? databaseBinding = null)
+    {
+        Route = route;
+        Registry = new HostFunctionRegistry();
+        OperationScope = new HostOperationScope();
+        SandboxPolicy seedPolicy = initialPolicy ?? (route == HostExpressionRoute.OptInDnaHost
+            ? SandboxPolicy.CreateOptInDnaHost([])
+            : SandboxPolicy.CreateAccessHostDefault());
+        PolicyPublisher = new SandboxPolicyPublisher(seedPolicy);
+        Context = new ExpressionHostContext(
+            route,
+            PolicyPublisher,
+            Registry,
+            databaseBinding,
+            OperationScope,
+            allowImplicitSqlParameters: route != HostExpressionRoute.AccessApplicationEval);
+    }
+
+    public HostExpressionRoute Route { get; }
+
+    public HostFunctionRegistry Registry { get; }
+
+    public SandboxPolicyPublisher PolicyPublisher { get; }
+
+    public HostOperationScope OperationScope { get; }
+
+    public ExpressionHostContext Context { get; }
+
+    public IReadOnlyList<FunctionDescriptor> RegisterDispatch(
+        nint dispatch,
+        ComDispatchImportOptions options,
+        bool replaceExisting = false)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        ArgumentNullException.ThrowIfNull(options);
+
+        IReadOnlyList<FunctionDescriptor> registered = ComDispatchTypeInfoImporter.ImportAndRegister(
+            Registry,
+            dispatch,
+            options,
+            replaceExisting);
+
+        for (int i = 0; i < registered.Count; i++)
+        {
+            FunctionDescriptor desc = registered[i];
+            if (desc.SemanticFamily == FunctionSemanticFamily.OptInDnaHost)
+            {
+                _ = PolicyPublisher.GrantCapability(desc.PolicyCapabilityIdentity);
+            }
+        }
+        return registered;
+    }
+
+    public IReadOnlyList<FunctionDescriptor> RegisterDispatch(
+        nint dispatch,
+        string providerIdentity,
+        string? moduleQualifier = null,
+        NameQualificationPolicy qualificationPolicy = NameQualificationPolicy.UnqualifiedOnly,
+        bool includePropertyPutters = false,
+        bool replaceExisting = false)
+    {
+        FunctionSemanticFamily family = Route == HostExpressionRoute.OptInDnaHost
+            ? FunctionSemanticFamily.OptInDnaHost
+            : FunctionSemanticFamily.AccessHost;
+
+        return RegisterDispatch(
+            dispatch,
+            new ComDispatchImportOptions
+            {
+                ProviderIdentity = providerIdentity,
+                SemanticFamily = family,
+                ModuleQualifier = moduleQualifier,
+                QualificationPolicy = qualificationPolicy,
+                IncludePropertyPutters = includePropertyPutters,
+            },
+            replaceExisting);
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) == 0)
+        {
+            _ = OperationScope.RequestClose();
+            Registry.Dispose();
+        }
+    }
+}
