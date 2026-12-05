@@ -188,6 +188,35 @@ public sealed class NativeGrant
         }
     }
 
+    /// <summary>Transition this grant to <see cref="NativeGrantReleaseState.Releasing"/> before invoking native unlock.</summary>
+    public void MarkReleasing()
+    {
+        lock (_borrowLatch)
+        {
+            ReleaseState = NativeGrantReleaseState.Releasing;
+        }
+    }
+
+    /// <summary>Transition this grant to <see cref="NativeGrantReleaseState.Released"/> after native unlock succeeds.</summary>
+    public void MarkReleased()
+    {
+        lock (_borrowLatch)
+        {
+            ReleaseState = NativeGrantReleaseState.Released;
+            RetainedErrorContext = null;
+        }
+    }
+
+    /// <summary>Retain this grant in <see cref="NativeGrantReleaseState.ReleaseFailedRetained"/> with diagnostic error context.</summary>
+    public void MarkReleaseFailedRetained(string? errorContext)
+    {
+        lock (_borrowLatch)
+        {
+            ReleaseState = NativeGrantReleaseState.ReleaseFailedRetained;
+            RetainedErrorContext = errorContext;
+        }
+    }
+
     public bool Intersects(NativeResourceNamespace ns, ulong offset, ulong length)
     {
         if (ns != ResourceNamespace
@@ -207,7 +236,8 @@ public readonly record struct NativeRangeAcquireResult(
     NativeRangeOutcome Outcome,
     bool BorrowedExisting = false,
     string? FailureDetail = null,
-    int? NativeError = null);
+    int? NativeError = null,
+    bool GrantedAfterCancellation = false);
 
 /// <summary>Outcome of releasing one exact <see cref="NativeGrant"/> (never merged with adjacent grants).</summary>
 public readonly record struct NativeRangeReleaseResult(
@@ -222,6 +252,12 @@ public interface INativeRangeAdapter
     NativeRangeAcquireResult Acquire(NativeRangeRequest request, string? canonicalAliasGroup = null, CancellationToken cancellation = default);
 
     NativeRangeReleaseResult Release(NativeGrant grant);
+
+    /// <summary>
+    /// Release one logical borrower registration (defaulting to <see cref="Release(NativeGrant)"/> for adapters
+    /// without per-borrower tracking).
+    /// </summary>
+    NativeRangeReleaseResult Release(NativeGrant grant, LockerId? borrower) => Release(grant);
 }
 
 /// <summary>
@@ -970,9 +1006,7 @@ public sealed class ExternalReadWindow : IDisposable
         for (int i = _acquired.Count - 1; i >= 0; i--)
         {
             NativeGrant grant = _acquired[i].Grant;
-            NativeRangeReleaseResult release = _adapter is PortableNativeRangeAdapter portable
-                ? portable.Release(grant, _owner)
-                : _adapter.Release(grant);
+            NativeRangeReleaseResult release = _adapter.Release(grant, _owner);
             if (release.Succeeded)
             {
                 if (release.State == NativeGrantReleaseState.Released && !_releasedGrantIds.Contains(grant.GrantId))

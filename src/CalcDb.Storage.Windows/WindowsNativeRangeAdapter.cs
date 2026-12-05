@@ -1,0 +1,536 @@
+using System.Runtime.InteropServices;
+
+namespace CalcDb.Storage.Windows;
+
+/// <summary>
+/// Live Windows kernel <c>LockFileEx</c> / <c>UnlockFileEx</c> implementation of <see cref="INativeRangeAdapter"/>
+/// (W-11/W-12, II-09 §§7–9, 20–28; F-70, F-78). Maps <c>(TargetHandleOwner, NativeResourceNamespace)</c> to real
+/// <see cref="WindowsFile"/> / <see cref="LockFile"/> handles so distinct OS handles contend through the Windows kernel
+/// while retaining exact per-grant <see cref="LockReceipt"/> identity without coalescing adjacent ranges on unlock.
+/// </summary>
+public sealed class WindowsNativeRangeAdapter : INativeRangeAdapter, IDisposable
+{
+    private const int ErrorInvalidHandle = 6;
+
+    private readonly Lock _latch = new();
+    private readonly object _inFlightReleaseGate = new();
+    private readonly Dictionary<(string TargetHandleOwner, NativeResourceNamespace Namespace), HandleRegistration> _handles = [];
+    private readonly List<GrantEntry> _active = [];
+    private readonly Dictionary<NativeGrant, GrantEntry> _entriesByGrant = new(ReferenceEqualityComparer.Instance);
+    private ulong _nextGrantId;
+    private ulong _sequence;
+    private int _inFlightReleases;
+    private bool _disposed;
+
+    public WindowsNativeRangeAdapter()
+    {
+    }
+
+    public WindowsNativeRangeAdapter(
+        WindowsFile? databaseFile,
+        WindowsFile? lockFile = null,
+        string targetHandleOwner = "default",
+        bool disposeHandlesOnDispose = false)
+    {
+        RegisterSession(databaseFile, lockFile, targetHandleOwner, disposeHandlesOnDispose);
+    }
+
+    public WindowsNativeRangeAdapter(
+        WindowsFile? databaseFile,
+        LockFile? lockFile,
+        string targetHandleOwner = "default",
+        bool disposeHandlesOnDispose = false)
+    {
+        RegisterSession(databaseFile, lockFile, targetHandleOwner, disposeHandlesOnDispose);
+    }
+
+    /// <summary>Snapshot of grants currently tracked by this adapter (including <see cref="NativeGrantReleaseState.ReleaseFailedRetained"/>).</summary>
+    public IReadOnlyList<NativeGrant> ActiveGrants
+    {
+        get
+        {
+            lock (_latch)
+            {
+                return [.. _active.Select(static e => e.Grant)];
+            }
+        }
+    }
+
+    /// <summary>Register a <see cref="WindowsFile"/> handle for <paramref name="targetHandleOwner"/> in <paramref name="resourceNamespace"/>.</summary>
+    public void RegisterHandle(
+        NativeResourceNamespace resourceNamespace,
+        WindowsFile file,
+        string targetHandleOwner = "default",
+        bool disposeWithAdapter = false)
+    {
+        ArgumentNullException.ThrowIfNull(file);
+        ArgumentException.ThrowIfNullOrWhiteSpace(targetHandleOwner);
+
+        lock (_latch)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            var key = (targetHandleOwner, resourceNamespace);
+            if (_handles.ContainsKey(key))
+            {
+                throw new InvalidOperationException($"A handle is already registered for owner '{targetHandleOwner}' in namespace {resourceNamespace}.");
+            }
+            _handles[key] = new HandleRegistration(file, LockFile: null, disposeWithAdapter);
+        }
+    }
+
+    /// <summary>Register an open <see cref="LockFile"/> handle under <see cref="NativeResourceNamespace.LockFile"/>.</summary>
+    public void RegisterLockFile(
+        LockFile lockFile,
+        string targetHandleOwner = "default",
+        bool disposeWithAdapter = false)
+    {
+        ArgumentNullException.ThrowIfNull(lockFile);
+        ArgumentException.ThrowIfNullOrWhiteSpace(targetHandleOwner);
+
+        lock (_latch)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            var key = (targetHandleOwner, NativeResourceNamespace.LockFile);
+            if (_handles.ContainsKey(key))
+            {
+                throw new InvalidOperationException($"A handle is already registered for owner '{targetHandleOwner}' in namespace {NativeResourceNamespace.LockFile}.");
+            }
+            _handles[key] = new HandleRegistration(lockFile.File, lockFile, disposeWithAdapter);
+        }
+    }
+
+    /// <summary>Register optional database and lock-file <see cref="WindowsFile"/> handles for one session owner.</summary>
+    public void RegisterSession(
+        WindowsFile? databaseFile,
+        WindowsFile? lockFile = null,
+        string targetHandleOwner = "default",
+        bool disposeWithAdapter = false)
+    {
+        if (databaseFile is not null)
+        {
+            RegisterHandle(NativeResourceNamespace.DatabaseFile, databaseFile, targetHandleOwner, disposeWithAdapter);
+        }
+        if (lockFile is not null)
+        {
+            RegisterHandle(NativeResourceNamespace.LockFile, lockFile, targetHandleOwner, disposeWithAdapter);
+        }
+    }
+
+    /// <summary>Register optional database <see cref="WindowsFile"/> and <see cref="LockFile"/> handles for one session owner.</summary>
+    public void RegisterSession(
+        WindowsFile? databaseFile,
+        LockFile? lockFile,
+        string targetHandleOwner = "default",
+        bool disposeWithAdapter = false)
+    {
+        if (databaseFile is not null)
+        {
+            RegisterHandle(NativeResourceNamespace.DatabaseFile, databaseFile, targetHandleOwner, disposeWithAdapter);
+        }
+        if (lockFile is not null)
+        {
+            RegisterLockFile(lockFile, targetHandleOwner, disposeWithAdapter);
+        }
+    }
+
+    /// <summary>
+    /// Unregister the handle for <paramref name="targetHandleOwner"/> in <paramref name="resourceNamespace"/>.
+    /// Any active grants on that handle will transition to <see cref="NativeGrantReleaseState.ReleaseFailedRetained"/>
+    /// if released while the handle is absent unless re-registered.
+    /// </summary>
+    public bool UnregisterHandle(
+        NativeResourceNamespace resourceNamespace,
+        string targetHandleOwner = "default",
+        bool disposeIfOwned = false)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(targetHandleOwner);
+
+        HandleRegistration? removed;
+        lock (_latch)
+        {
+            if (!_handles.Remove((targetHandleOwner, resourceNamespace), out removed))
+            {
+                return false;
+            }
+        }
+
+        if (disposeIfOwned && removed.DisposeWithAdapter)
+        {
+            DisposeRegistration(removed);
+        }
+        return true;
+    }
+
+    public NativeRangeAcquireResult Acquire(
+        NativeRangeRequest request,
+        string? canonicalAliasGroup = null,
+        CancellationToken cancellation = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+
+        if (!NativeRangeAddress.TryComputeEnd(request.Offset, request.Length, out _))
+        {
+            request.Outcome = NativeRangeOutcome.Failed;
+            request.FailureDetail = $"Invalid 64-bit native range offset=0x{request.Offset:X} length=0x{request.Length:X}.";
+            return new NativeRangeAcquireResult(false, null, NativeRangeOutcome.Failed, FailureDetail: request.FailureDetail);
+        }
+
+        request.Outcome = NativeRangeOutcome.Submitted;
+        if (cancellation.IsCancellationRequested || request.CancellationRequested)
+        {
+            request.CancellationRequested = true;
+            request.Outcome = NativeRangeOutcome.Aborted;
+            request.FailureDetail = "Range acquisition cancelled before native grant.";
+            return new NativeRangeAcquireResult(false, null, NativeRangeOutcome.Aborted, FailureDetail: request.FailureDetail);
+        }
+
+        WindowsFile file;
+        lock (_latch)
+        {
+            if (_disposed)
+            {
+                request.Outcome = NativeRangeOutcome.Failed;
+                request.FailureError = ErrorInvalidHandle;
+                request.FailureDetail = "WindowsNativeRangeAdapter is disposed.";
+                return new NativeRangeAcquireResult(false, null, NativeRangeOutcome.Failed, FailureDetail: request.FailureDetail, NativeError: ErrorInvalidHandle);
+            }
+
+            if (!_handles.TryGetValue((request.TargetHandleOwner, request.ResourceNamespace), out HandleRegistration? reg))
+            {
+                request.Outcome = NativeRangeOutcome.Failed;
+                request.FailureError = ErrorInvalidHandle;
+                request.FailureDetail = $"No WindowsFile handle registered for owner '{request.TargetHandleOwner}' in namespace {request.ResourceNamespace}.";
+                return new NativeRangeAcquireResult(false, null, NativeRangeOutcome.Failed, FailureDetail: request.FailureDetail, NativeError: ErrorInvalidHandle);
+            }
+
+            // Canonical alias borrowing applies only within the same (TargetHandleOwner, ResourceNamespace); distinct
+            // handle owners always contend through Windows LockFileEx.
+            if (canonicalAliasGroup is not null)
+            {
+                foreach (GrantEntry existingEntry in _active)
+                {
+                    NativeGrant existing = existingEntry.Grant;
+                    if (existing.ReleaseState != NativeGrantReleaseState.Active)
+                    {
+                        continue;
+                    }
+                    if (string.Equals(existing.CanonicalAliasGroup, canonicalAliasGroup, StringComparison.Ordinal)
+                        && string.Equals(existing.TargetHandleOwner, request.TargetHandleOwner, StringComparison.Ordinal)
+                        && existing.ResourceNamespace == request.ResourceNamespace)
+                    {
+                        bool sameOwner = existing.HasBorrower(request.LogicalOwnerId);
+                        bool compatibleMode = existing.ExactNativeMode == NativeLockMode.Shared
+                            ? request.SharedOrExclusive == NativeLockMode.Shared
+                            : sameOwner;
+                        if (compatibleMode)
+                        {
+                            existing.AddBorrower(request.LogicalOwnerId);
+                            request.Outcome = NativeRangeOutcome.Granted;
+                            return new NativeRangeAcquireResult(true, existing, NativeRangeOutcome.Granted, BorrowedExisting: true);
+                        }
+                        request.Outcome = NativeRangeOutcome.Failed;
+                        request.FailureDetail = $"Canonical alias group '{canonicalAliasGroup}' conflicts with {existing.ExactNativeMode} grant {existing.GrantId}.";
+                        return new NativeRangeAcquireResult(false, null, NativeRangeOutcome.Failed, FailureDetail: request.FailureDetail);
+                    }
+                }
+            }
+
+            file = reg.File;
+            request.Outcome = request.WaitIntent == NativeWaitIntent.Wait
+                ? NativeRangeOutcome.Pending
+                : NativeRangeOutcome.Submitted;
+        }
+
+        // Submit the kernel LockFileEx request outside _latch so blocking Wait calls never stall concurrent Release/Acquire.
+        bool exclusive = request.SharedOrExclusive == NativeLockMode.Exclusive;
+        bool failImmediately = request.WaitIntent == NativeWaitIntent.Immediate;
+        LockReceipt receipt = file.Lock(request.Offset, request.Length, exclusive, failImmediately, cancellation);
+
+        if (receipt.Outcome == LockOutcome.Granted)
+        {
+            if (receipt.GrantedAfterCancellation)
+            {
+                request.CancellationRequested = true;
+            }
+
+            NativeGrant grant;
+            bool disposedWhilePending;
+            lock (_latch)
+            {
+                disposedWhilePending = _disposed;
+                grant = new NativeGrant
+                {
+                    GrantId = ++_nextGrantId,
+                    OriginalRequestId = request.RequestId,
+                    TargetHandleOwner = request.TargetHandleOwner,
+                    ResourceNamespace = request.ResourceNamespace,
+                    ExactOffset = request.Offset,
+                    ExactLength = request.Length,
+                    ExactNativeMode = request.SharedOrExclusive,
+                    AcquisitionSequence = ++_sequence,
+                    CanonicalAliasGroup = canonicalAliasGroup,
+                };
+                grant.AddBorrower(request.LogicalOwnerId);
+                if (!disposedWhilePending)
+                {
+                    var entry = new GrantEntry(grant, file, receipt);
+                    _active.Add(entry);
+                    _entriesByGrant.Add(grant, entry);
+                }
+            }
+
+            if (disposedWhilePending)
+            {
+                // Never return a fabricated never-acquired result while a kernel lock remains held (II-09 §8).
+                bool unlocked = TryUnlockSafe(file, receipt, out int? unlockErr, out string? unlockDetail);
+                if (unlocked)
+                {
+                    grant.MarkReleased();
+                    request.Outcome = NativeRangeOutcome.Failed;
+                    request.FailureError = unlockErr ?? ErrorInvalidHandle;
+                    request.FailureDetail = "WindowsNativeRangeAdapter was disposed while LockFileEx was pending.";
+                    return new NativeRangeAcquireResult(
+                        false,
+                        null,
+                        NativeRangeOutcome.Failed,
+                        FailureDetail: request.FailureDetail,
+                        NativeError: request.FailureError,
+                        GrantedAfterCancellation: receipt.GrantedAfterCancellation);
+                }
+
+                string retainedDetail = unlockDetail ?? "Adapter disposed while pending lock succeeded and cleanup unlock failed.";
+                grant.MarkReleaseFailedRetained(retainedDetail);
+                lock (_latch)
+                {
+                    var failedEntry = new GrantEntry(grant, file, receipt);
+                    _active.Add(failedEntry);
+                    _entriesByGrant.Add(grant, failedEntry);
+                }
+                request.Outcome = NativeRangeOutcome.Failed;
+                request.FailureError = unlockErr ?? ErrorInvalidHandle;
+                request.FailureDetail = $"WindowsNativeRangeAdapter was disposed while LockFileEx was pending; cleanup unlock failed: {retainedDetail}";
+                return new NativeRangeAcquireResult(
+                    false,
+                    grant,
+                    NativeRangeOutcome.Failed,
+                    FailureDetail: request.FailureDetail,
+                    NativeError: request.FailureError,
+                    GrantedAfterCancellation: receipt.GrantedAfterCancellation);
+            }
+
+            request.Outcome = NativeRangeOutcome.Granted;
+            return new NativeRangeAcquireResult(
+                true,
+                grant,
+                NativeRangeOutcome.Granted,
+                BorrowedExisting: false,
+                FailureDetail: null,
+                NativeError: null,
+                GrantedAfterCancellation: receipt.GrantedAfterCancellation);
+        }
+
+        if (receipt.Outcome == LockOutcome.Cancelled)
+        {
+            request.CancellationRequested = true;
+            request.Outcome = NativeRangeOutcome.Aborted;
+            request.FailureError = receipt.NativeError;
+            request.FailureDetail = $"Range [0x{request.Offset:X}, +0x{request.Length:X}) in {request.ResourceNamespace} cancelled in LockFileEx (Win32 error={receipt.NativeError}).";
+            return new NativeRangeAcquireResult(false, null, NativeRangeOutcome.Aborted, FailureDetail: request.FailureDetail, NativeError: receipt.NativeError);
+        }
+
+        request.Outcome = NativeRangeOutcome.Failed;
+        request.FailureError = receipt.NativeError;
+        request.FailureDetail = receipt.Outcome == LockOutcome.Denied
+            ? $"Range [0x{request.Offset:X}, +0x{request.Length:X}) in {request.ResourceNamespace} denied by Windows LockFileEx (ERROR_LOCK_VIOLATION={receipt.NativeError})."
+            : $"Range [0x{request.Offset:X}, +0x{request.Length:X}) in {request.ResourceNamespace} failed in Windows LockFileEx (Win32 error={receipt.NativeError}).";
+        return new NativeRangeAcquireResult(false, null, NativeRangeOutcome.Failed, FailureDetail: request.FailureDetail, NativeError: receipt.NativeError);
+    }
+
+    public NativeRangeReleaseResult Release(NativeGrant grant)
+    {
+        ArgumentNullException.ThrowIfNull(grant);
+        return Release(grant, borrower: null);
+    }
+
+    /// <summary>
+    /// Release one borrower from <paramref name="grant"/> (or force-release immediately when
+    /// <paramref name="borrower"/> is null), issuing <c>UnlockFileEx</c> for the exact unmerged range once the last
+    /// borrower leaves.
+    /// </summary>
+    public NativeRangeReleaseResult Release(NativeGrant grant, LockerId? borrower)
+    {
+        ArgumentNullException.ThrowIfNull(grant);
+
+        GrantEntry entry;
+        lock (_latch)
+        {
+            if (!_entriesByGrant.TryGetValue(grant, out GrantEntry? found))
+            {
+                return new NativeRangeReleaseResult(
+                    grant.ReleaseState == NativeGrantReleaseState.Released,
+                    grant.ReleaseState,
+                    grant.RetainedErrorContext);
+            }
+
+            if (borrower is { } b && grant.RemoveBorrower(b) > 0)
+            {
+                return new NativeRangeReleaseResult(true, grant.ReleaseState);
+            }
+
+            if (found.InFlightRelease)
+            {
+                return new NativeRangeReleaseResult(false, grant.ReleaseState, "Release already in flight for this grant.");
+            }
+
+            if (!_handles.TryGetValue((grant.TargetHandleOwner, grant.ResourceNamespace), out HandleRegistration? reg)
+                || !ReferenceEquals(reg.File, found.File))
+            {
+                string missingReason = $"Handle '{grant.TargetHandleOwner}' in {grant.ResourceNamespace} is no longer registered for grant {grant.GrantId}.";
+                grant.MarkReleasing();
+                grant.MarkReleaseFailedRetained(missingReason);
+                return new NativeRangeReleaseResult(false, NativeGrantReleaseState.ReleaseFailedRetained, missingReason, ErrorInvalidHandle);
+            }
+
+            entry = found;
+            entry.InFlightRelease = true;
+            grant.MarkReleasing();
+        }
+
+        lock (_inFlightReleaseGate)
+        {
+            _inFlightReleases++;
+        }
+
+        bool unlocked;
+        int? nativeError;
+        string? failureDetail;
+        try
+        {
+            unlocked = TryUnlockSafe(entry.File, entry.Receipt, out nativeError, out failureDetail);
+        }
+        finally
+        {
+            lock (_inFlightReleaseGate)
+            {
+                _inFlightReleases--;
+                if (_inFlightReleases == 0)
+                {
+                    Monitor.PulseAll(_inFlightReleaseGate);
+                }
+            }
+        }
+
+        lock (_latch)
+        {
+            entry.InFlightRelease = false;
+            if (unlocked)
+            {
+                _active.Remove(entry);
+                _entriesByGrant.Remove(grant);
+                grant.MarkReleased();
+                return new NativeRangeReleaseResult(true, NativeGrantReleaseState.Released);
+            }
+
+            grant.MarkReleaseFailedRetained(failureDetail);
+            return new NativeRangeReleaseResult(false, NativeGrantReleaseState.ReleaseFailedRetained, failureDetail, nativeError);
+        }
+    }
+
+    public void Dispose()
+    {
+        List<GrantEntry> toRelease;
+        List<HandleRegistration> toDispose;
+        lock (_latch)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+            _disposed = true;
+            toRelease = [.. _active.OrderByDescending(static e => e.Grant.AcquisitionSequence)];
+            toDispose = [.. _handles.Values.Where(static h => h.DisposeWithAdapter)];
+        }
+
+        foreach (GrantEntry entry in toRelease)
+        {
+            Release(entry.Grant);
+        }
+
+        // Wait for any concurrent Release(grant) UnlockFileEx calls to finish before clearing handles or disposing files.
+        lock (_inFlightReleaseGate)
+        {
+            while (_inFlightReleases > 0)
+            {
+                Monitor.Wait(_inFlightReleaseGate);
+            }
+        }
+
+        lock (_latch)
+        {
+            _handles.Clear();
+        }
+
+        var disposedObjects = new HashSet<object>(ReferenceEqualityComparer.Instance);
+        foreach (HandleRegistration reg in toDispose)
+        {
+            if (reg.LockFile is not null)
+            {
+                if (disposedObjects.Add(reg.LockFile))
+                {
+                    disposedObjects.Add(reg.File);
+                    reg.LockFile.Dispose();
+                }
+            }
+            else if (disposedObjects.Add(reg.File))
+            {
+                reg.File.Dispose();
+            }
+        }
+    }
+
+    private static bool TryUnlockSafe(WindowsFile file, LockReceipt receipt, out int? nativeError, out string? failureDetail)
+    {
+        try
+        {
+            if (file.Unlock(receipt))
+            {
+                nativeError = null;
+                failureDetail = null;
+                return true;
+            }
+
+            int err = Marshal.GetLastPInvokeError();
+            nativeError = err != 0 ? err : null;
+            failureDetail = $"Windows UnlockFileEx failed for [0x{receipt.Offset:X}, +0x{receipt.Length:X}) (Win32 error={err}).";
+            return false;
+        }
+        catch (ObjectDisposedException ex)
+        {
+            nativeError = ErrorInvalidHandle;
+            failureDetail = $"WindowsFile handle was disposed before unlocking [0x{receipt.Offset:X}, +0x{receipt.Length:X}): {ex.Message}";
+            return false;
+        }
+    }
+
+    private static void DisposeRegistration(HandleRegistration reg)
+    {
+        if (reg.LockFile is not null)
+        {
+            reg.LockFile.Dispose();
+        }
+        else
+        {
+            reg.File.Dispose();
+        }
+    }
+
+    private sealed record HandleRegistration(WindowsFile File, LockFile? LockFile, bool DisposeWithAdapter);
+
+    private sealed class GrantEntry(NativeGrant grant, WindowsFile file, LockReceipt receipt)
+    {
+        public NativeGrant Grant { get; } = grant;
+        public WindowsFile File { get; } = file;
+        public LockReceipt Receipt { get; } = receipt;
+        public bool InFlightRelease { get; set; }
+    }
+}

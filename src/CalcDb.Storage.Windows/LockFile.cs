@@ -35,6 +35,9 @@ public sealed class LockFile : IDisposable
 
     public string Path { get; }
 
+    /// <summary>The underlying <see cref="WindowsFile"/> handle holding this session's lock-file slot.</summary>
+    public WindowsFile File => _file;
+
     /// <summary>The slot this session holds, from 1.</summary>
     public int Slot { get; }
 
@@ -121,7 +124,7 @@ public sealed class LockFile : IDisposable
         {
             try
             {
-                File.Delete(Path);
+                System.IO.File.Delete(Path);
             }
             catch (IOException)
             {

@@ -841,7 +841,9 @@ public static class SharedWriteCoordinator
 
         if (!result.Succeeded)
         {
-            return (false, result.Grants, PrepareProgramStatus.Failure, result.DaoError ?? 3260, result.FailureDetail);
+            // Map Win32 ERROR_LOCK_VIOLATION (33) from native LockFileEx to DAO 3260 (r-q71-rlock4).
+            int daoError = result.DaoError is null or 33 ? 3260 : result.DaoError.Value;
+            return (false, result.Grants, PrepareProgramStatus.Failure, daoError, result.FailureDetail);
         }
         return (true, result.Grants, PrepareProgramStatus.Prepared, null, null);
     }
@@ -999,9 +1001,7 @@ public static class SharedWriteCoordinator
         for (int i = grants.ExactNativeGrantHandles.Count - 1; i >= 0; i--)
         {
             NativeGrant grant = grants.ExactNativeGrantHandles[i];
-            NativeRangeReleaseResult rel = adapter is PortableNativeRangeAdapter portable
-                ? portable.Release(grant, locker)
-                : adapter.Release(grant);
+            NativeRangeReleaseResult rel = adapter.Release(grant, locker);
             if (rel.Succeeded)
             {
                 grants.RemoveSettledObligation(grant);
@@ -1039,7 +1039,9 @@ public sealed class ExternalWriteLifecycle
 {
     private readonly Lock _latch = new();
     private readonly LocalLockManager _localLocks = new();
-    private readonly PortableNativeRangeAdapter _nativeAdapter = new();
+    private readonly INativeRangeAdapter _nativeAdapter;
+    private readonly List<NativeGrant> _trackedNativeGrants = [];
+    private readonly Dictionary<NativeGrant, int> _trackedGrantRefs = new(ReferenceEqualityComparer.Instance);
     private readonly NativeSharingProfile _profile;
     private readonly Dictionary<LockerId, ParticipantSession> _sessions = [];
     private readonly Dictionary<ExternalCursorLifetime, PendingEditBuffer> _pendingEdits = [];
@@ -1047,11 +1049,15 @@ public sealed class ExternalWriteLifecycle
     private ulong _nativeRequestSeq;
     private ulong _databaseIncarnationSeq;
 
-    public ExternalWriteLifecycle(IReadOnlyDictionary<ulong, byte[]> initialDiskPages, NativeSharingProfile profile)
+    public ExternalWriteLifecycle(
+        IReadOnlyDictionary<ulong, byte[]> initialDiskPages,
+        NativeSharingProfile profile,
+        INativeRangeAdapter? nativeAdapter = null)
     {
         ArgumentNullException.ThrowIfNull(initialDiskPages);
         ArgumentNullException.ThrowIfNull(profile);
         _profile = profile;
+        _nativeAdapter = nativeAdapter ?? new PortableNativeRangeAdapter();
         foreach ((ulong page, byte[] bytes) in initialDiskPages)
         {
             _diskPages[page] = bytes.ToArray();
@@ -1082,7 +1088,20 @@ public sealed class ExternalWriteLifecycle
         }
     }
 
-    public IReadOnlyList<NativeGrant> ActiveNativeGrants => _nativeAdapter.ActiveGrants;
+    public IReadOnlyList<NativeGrant> ActiveNativeGrants
+    {
+        get
+        {
+            if (_nativeAdapter is PortableNativeRangeAdapter portable)
+            {
+                return portable.ActiveGrants;
+            }
+            lock (_latch)
+            {
+                return [.. _trackedNativeGrants];
+            }
+        }
+    }
 
     public ReadOnlySpan<byte> ReadCommittedDiskPage(ulong pageNumber)
     {
@@ -1163,10 +1182,11 @@ public sealed class ExternalWriteLifecycle
                 int conflictErr = sameProcessHolder ? MutationError.LockedBySession : 3260;
                 return new ExternalOperationOutcome(false, 0, conflictErr, native.FailureDetail);
             }
+            TrackNativeGrantLocked(native.Grant);
 
             if (!cursor.TryEnterPendingEdit([new LockResource(dataPage, LockPurpose.DataPage)]))
             {
-                _nativeAdapter.Release(native.Grant, cursor.LockerId);
+                ReleaseNativeGrantLocked(native.Grant, cursor.LockerId);
                 int conflictErr = sameProcessHolder ? MutationError.LockedBySession : 3260;
                 return new ExternalOperationOutcome(false, 0, conflictErr, "Could not update; currently locked.");
             }
@@ -1257,7 +1277,7 @@ public sealed class ExternalWriteLifecycle
             }
             foreach (NativeGrant grant in session.TxNativeGrants.ToArray())
             {
-                _nativeAdapter.Release(grant, locker);
+                ReleaseNativeGrantLocked(grant, locker);
             }
             session.TxNativeGrants.Clear();
             session.TxWrites.Clear();
@@ -1317,6 +1337,7 @@ public sealed class ExternalWriteLifecycle
                         ? "Could not update; currently locked by another session on this machine."
                         : "Could not update; currently locked by user 'admin' on machine 'TEST'.");
             }
+            TrackNativeGrantLocked(acquired.Grant);
 
             if (session.InTransaction)
             {
@@ -1333,7 +1354,7 @@ public sealed class ExternalWriteLifecycle
             // Auto-commit SQL statement: write to committed disk image and release native grant immediately.
             int existing = BinaryPrimitives.ReadInt32LittleEndian(_diskPages[dataPage].AsSpan(valueOffset, 4));
             BinaryPrimitives.WriteInt32LittleEndian(_diskPages[dataPage].AsSpan(valueOffset, 4), existing + delta);
-            _nativeAdapter.Release(acquired.Grant, caller);
+            ReleaseNativeGrantLocked(acquired.Grant, caller);
             return new ExternalOperationOutcome(true, 1);
         }
     }
@@ -1355,7 +1376,7 @@ public sealed class ExternalWriteLifecycle
             session.InTransaction = false;
             foreach (NativeGrant grant in session.TxNativeGrants.ToArray())
             {
-                _nativeAdapter.Release(grant, locker);
+                ReleaseNativeGrantLocked(grant, locker);
             }
             session.TxNativeGrants.Clear();
             return new ExternalOperationOutcome(true, 0);
@@ -1380,13 +1401,13 @@ public sealed class ExternalWriteLifecycle
             {
                 if (_pendingEdits.Remove(cursor, out PendingEditBuffer? pending))
                 {
-                    _nativeAdapter.Release(pending.NativeGrant, holder);
+                    ReleaseNativeGrantLocked(pending.NativeGrant, holder);
                 }
                 cursor.Close();
             }
             foreach (NativeGrant grant in session.TxNativeGrants.ToArray())
             {
-                _nativeAdapter.Release(grant, holder);
+                ReleaseNativeGrantLocked(grant, holder);
             }
             session.TxNativeGrants.Clear();
             session.TxWrites.Clear();
@@ -1464,8 +1485,49 @@ public sealed class ExternalWriteLifecycle
 
     private void ReleasePendingBufferLocked(PendingEditBuffer pending)
     {
-        _nativeAdapter.Release(pending.NativeGrant, pending.Session.Locker);
+        ReleaseNativeGrantLocked(pending.NativeGrant, pending.Session.Locker);
         _localLocks.Release(pending.Session.Locker, [new LockResource(pending.DataPage, LockPurpose.DataPage)], LockLifetime.PendingEdit);
+    }
+
+    private void TrackNativeGrantLocked(NativeGrant grant)
+    {
+        if (_nativeAdapter is PortableNativeRangeAdapter)
+        {
+            return;
+        }
+        if (_trackedGrantRefs.TryGetValue(grant, out int count))
+        {
+            _trackedGrantRefs[grant] = count + 1;
+        }
+        else
+        {
+            _trackedGrantRefs[grant] = 1;
+            _trackedNativeGrants.Add(grant);
+        }
+    }
+
+    private void ReleaseNativeGrantLocked(NativeGrant grant, LockerId locker)
+    {
+        if (_nativeAdapter is PortableNativeRangeAdapter portable)
+        {
+            portable.Release(grant, locker);
+            return;
+        }
+        if (_trackedGrantRefs.TryGetValue(grant, out int count))
+        {
+            if (count > 1)
+            {
+                _trackedGrantRefs[grant] = count - 1;
+                _nativeAdapter.Release(grant, locker);
+                return;
+            }
+            _trackedGrantRefs.Remove(grant);
+        }
+        NativeRangeReleaseResult rel = _nativeAdapter.Release(grant, locker);
+        if (rel.Succeeded && grant.ReleaseState != NativeGrantReleaseState.Active)
+        {
+            _trackedNativeGrants.Remove(grant);
+        }
     }
 
     private sealed class ParticipantSession(LockerId locker, int processId, ExternalDatabaseLifetime database)
