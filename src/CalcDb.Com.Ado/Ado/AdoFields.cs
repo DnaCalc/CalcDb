@@ -225,6 +225,9 @@ internal sealed record AdoFieldDescriptor(
         {
             (ResultAggregateKind.CountRows or ResultAggregateKind.Count, 4) =>
                 new(col.Name, 3, 4, 10, 255, AttrBaseFixedNullable, false, null, -1),
+            // r-q-wire/thread-ado-data-read-main-sta & -new-mta (#N/#MX): MAX(ID) on Long (4) -> VT_I4; fixed Long metadata matches Count(4) (r-ado-1b/fields-meta-expressions).
+            (ResultAggregateKind.Min or ResultAggregateKind.Max, 4) =>
+                new(col.Name, 3, 4, 10, 255, AttrBaseFixedNullable, false, null, -1),
             (ResultAggregateKind.Sum, 7) =>
                 new(col.Name, 5, 8, 15, 255, AttrBaseFixedNullable, false, null, -1),
             (ResultAggregateKind.Sum, 5) =>

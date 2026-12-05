@@ -199,12 +199,43 @@ internal static class AceProperties
         return false;
     }
 
-    public static PropertySlot[] CreateClosed(int? modeOverride = null)
+    /// <summary>
+    /// Closed DBPROPSET_DBINIT inventory for default provider MSDASQL (14 items, Attributes = 1537):
+    /// r-str-ado-act/ado-open-provider-property (#14[0..13], #20[0..13], #42[0..13], #62[0..13]),
+    /// r-fix-wire-ado/ado-provider-pin-isolated (#23).
+    /// </summary>
+    private static readonly (string Name, int Type, int Attributes, Func<OwnedVariant> Value)[] MsdasqlInitInventory =
+    [
+        ("Password", 8, ReadWriteAttr, static () => OwnedVariant.Empty()),
+        ("Persist Security Info", 11, ReadWriteAttr, static () => OwnedVariant.Empty()),
+        ("User ID", 8, ReadWriteAttr, static () => OwnedVariant.Empty()),
+        ("Data Source", 8, ReadWriteAttr, static () => OwnedVariant.Empty()),
+        ("Window Handle", 20, ReadWriteAttr, static () => OwnedVariant.Empty()),
+        ("Location", 8, ReadWriteAttr, static () => OwnedVariant.Empty()),
+        ("Mode", 3, ReadWriteAttr, static () => OwnedVariant.Empty()),
+        ("Prompt", 2, ReadWriteAttr, static () => OwnedVariant.FromInt16(4)),
+        ("Connect Timeout", 3, ReadWriteAttr, static () => OwnedVariant.FromInt32(15)),
+        ("Extended Properties", 8, ReadWriteAttr, static () => OwnedVariant.Empty()),
+        ("Locale Identifier", 3, ReadWriteAttr, static () => OwnedVariant.FromInt32(unchecked((int)SessionLocale.Lcid))),
+        ("Initial Catalog", 8, ReadWriteAttr, static () => OwnedVariant.Empty()),
+        ("OLE DB Services", 3, ReadWriteAttr, static () => OwnedVariant.FromInt32(-5)),
+        ("General Timeout", 3, ReadWriteAttr, static () => OwnedVariant.Empty()),
+    ];
+
+    public static PropertySlot[] CreateClosed(int? modeOverride = null) =>
+        BuildClosedInitSlots(InitInventory, modeOverride);
+
+    public static PropertySlot[] CreateClosedMsdasql(int? modeOverride = null) =>
+        BuildClosedInitSlots(MsdasqlInitInventory, modeOverride);
+
+    private static PropertySlot[] BuildClosedInitSlots(
+        (string Name, int Type, int Attributes, Func<OwnedVariant> Value)[] inventory,
+        int? modeOverride)
     {
-        var slots = new PropertySlot[InitInventory.Length];
-        for (int i = 0; i < InitInventory.Length; i++)
+        var slots = new PropertySlot[inventory.Length];
+        for (int i = 0; i < inventory.Length; i++)
         {
-            var e = InitInventory[i];
+            var e = inventory[i];
             OwnedVariant value = modeOverride is int m && e.Name == "Mode"
                 ? OwnedVariant.FromInt32(m)
                 : e.Value();

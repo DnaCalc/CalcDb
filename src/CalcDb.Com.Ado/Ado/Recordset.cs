@@ -2092,13 +2092,14 @@ internal sealed unsafe class RecordsetObject : AdoObject
         public CommandObject? SourceCommand { get; init; }
         public bool AsyncNonBlockingFetch { get; init; }
         public bool IsCanceled { get; set; }
+        public bool CompletionRequested { get; set; }
         public bool Resolved { get; set; }
 
         bool ConnectionObject.IConnectionAsyncOperation.TryPoll(out bool stillExecuting, out Failure? failure) =>
             Recordset.TryPollAsyncExecute(out stillExecuting, out failure);
 
         void ConnectionObject.IConnectionAsyncOperation.Cancel(out Failure? failure) =>
-            Recordset.CancelAsyncExecute(out failure);
+            Recordset.CancelAsyncExecute(out failure, abort: false);
     }
 
     internal static RecordsetObject CreatePendingForAsyncExecute(
@@ -2136,8 +2137,8 @@ internal sealed unsafe class RecordsetObject : AdoObject
             _asyncExecute = null;
             return true;
         }
-        double minPendingMs = op.OpenedFromOpen ? 80.0 : 25.0;
-        if (!op.Task.IsCompleted || (!op.IsCanceled && ElapsedMs(op.StartTimestamp) < minPendingMs))
+        const double minPendingMs = 80.0;
+        if (!op.Task.IsCompleted || (!op.IsCanceled && !op.CompletionRequested && ElapsedMs(op.StartTimestamp) < minPendingMs))
         {
             stillExecuting = true;
             return false;
@@ -2270,15 +2271,24 @@ internal sealed unsafe class RecordsetObject : AdoObject
         return true;
     }
 
-    internal void CancelAsyncExecute(out Failure? failure)
+    internal void CancelAsyncExecute(out Failure? failure, bool abort = true)
     {
         failure = null;
         if (_asyncExecute is not { } op)
         {
             return;
         }
-        op.IsCanceled = true;
-        op.Cts.Cancel();
+        if (abort || op.OpenedFromOpen)
+        {
+            op.IsCanceled = true;
+            op.Cts.Cancel();
+        }
+        else
+        {
+            // r-str-ado-act/ado-async (#10-19): Connection.Cancel() on a running row-returning
+            // Connection.Execute(..., adAsyncExecute) completes and keeps the query's result rows (EOF = 0).
+            op.CompletionRequested = true;
+        }
         op.Task.GetAwaiter().GetResult();
         TryPollAsyncExecute(out _, out failure);
     }
