@@ -2,6 +2,7 @@ using System.Globalization;
 
 using CalcDb.Corpus;
 using CalcDb.Evidence;
+using CalcDb.Expressions;
 using CalcDb.Isam;
 using CalcDb.Foundation;
 using CalcDb.Values;
@@ -156,6 +157,8 @@ public sealed class SelectReplayTests(ITestOutputHelper output)
             return t.StartsWith("SELECT", StringComparison.OrdinalIgnoreCase) || t.StartsWith('(') || t.StartsWith("PARAMETERS", StringComparison.OrdinalIgnoreCase);
         }
 
+        private DateTime _captureLocal;
+
         public void Run()
         {
             EvidenceRecord r = EvidenceJson.Read<EvidenceRecord>(Path.Combine(SqlFixture.Root(), "evidence", record));
@@ -165,6 +168,10 @@ public sealed class SelectReplayTests(ITestOutputHelper output)
             }
             IReadOnlyList<CaptureEvent> events = capture.Events;
             IReadOnlyList<FileObservation> inputs = events.OfType<FilesEvent>().FirstOrDefault()?.Files ?? [];
+            _captureLocal = capture.Environment?.UserDefaultLcid == 7177
+                ? TimeZoneInfo.ConvertTimeBySystemTimeZoneId(r.RetainedUtc.UtcDateTime, "South Africa Standard Time")
+                : r.RetainedUtc.ToLocalTime().DateTime;
+            using IDisposable clockScope = BoundExpression.PushClock(() => _captureLocal);
             foreach (InvokeEvent e in events.OfType<InvokeEvent>())
             {
                 if (e.Member == "OpenDatabase" && e.Bind is { } dbName && e.ExcepInfo is null)
@@ -974,10 +981,84 @@ public sealed class SelectReplayTests(ITestOutputHelper output)
             {
                 Matched++;
             }
+            else if (IsPriorCaptureWindowClockSkew(e.Result, mine, rc.Root, out string? clockNote))
+            {
+                Open.Add($"{where}: {clockNote}");
+            }
             else
             {
                 Mismatches.Add($"{where}: ACE {d.Expected}, CalcDb {d.Actual}");
             }
+        }
+
+        private bool IsPriorCaptureWindowClockSkew(CapturedValue? expected, CapturedValue actual, SyntaxNode? root, out string? note)
+        {
+            note = null;
+            if (expected?.Vt != 7 || actual.Vt != 7 || !UsesClockCall(root)
+                || !TryDecodeOADate(expected, out DateTime aceDt)
+                || !TryDecodeOADate(actual, out DateTime calcDt))
+            {
+                return false;
+            }
+            double deltaSeconds = (calcDt - aceDt).TotalSeconds;
+            if (deltaSeconds is >= 0.0 and <= 60.0)
+            {
+                note = $"NotModelled.HostClockReplay: ACE VT_DATE {aceDt:O} precedes capture seal clock {calcDt:O} by {deltaSeconds:F0}s (per-call clock not captured)";
+                return true;
+            }
+            return false;
+        }
+
+        private static bool TryDecodeOADate(CapturedValue value, out DateTime dt)
+        {
+            dt = default;
+            if (value.Bits is not { Length: 16 } hex)
+            {
+                return false;
+            }
+            byte[] bytes;
+            try
+            {
+                bytes = Convert.FromHexString(hex);
+            }
+            catch (FormatException)
+            {
+                return false;
+            }
+            double oa = BitConverter.ToDouble(bytes);
+            if (oa is < -657434.0 or >= 2958466.0)
+            {
+                return false;
+            }
+            dt = DateTime.FromOADate(oa);
+            return true;
+        }
+
+        private static bool UsesClockCall(SyntaxNode? node)
+        {
+            if (node is null)
+            {
+                return false;
+            }
+            if (node.Kind == SyntaxKind.Call && node.Text is { } name
+                && (name.Equals("Now", StringComparison.OrdinalIgnoreCase)
+                    || name.Equals("Time", StringComparison.OrdinalIgnoreCase)
+                    || name.Equals("Date", StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+            if (UsesClockCall(node.Left) || UsesClockCall(node.Right))
+            {
+                return true;
+            }
+            for (int i = 0; i < node.Items.Count; i++)
+            {
+                if (UsesClockCall(node.Items[i]))
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         private void Check<T>(string where, T expected, T actual)

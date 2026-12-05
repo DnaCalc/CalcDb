@@ -951,6 +951,429 @@ public sealed unsafe partial class ComHostExtensionTests
         }
     }
 
+    [Fact]
+    public void Criteria_and_QueryDef_plan_caches_invalidate_across_HostContext_attach_and_detach()
+    {
+        static ExpressionHostContext CreateHostMultiplier(double multiplier)
+        {
+            var registry = new HostFunctionRegistry();
+            var publisher = new SandboxPolicyPublisher(SandboxPolicy.CreateOptInDnaHost(["dna.host.comcache.hostdouble"]));
+            var owner = new ComTestInvokerOwner("ComCacheHost", req =>
+            {
+                double v = req.Arguments[0].ReadBorrowedVariant().Double;
+                return HostInvokeOutcome.Success(OwnedVariant.FromDouble(v * multiplier));
+            });
+            registry.Register(new FunctionRegistration
+            {
+                CanonicalName = "HostDouble",
+                ProviderIdentity = "ComCacheHost",
+                SemanticFamily = FunctionSemanticFamily.OptInDnaHost,
+                ArgumentContracts = [ArgumentContract.ByValTyped("x", 0, VarType.R8)],
+                PolicyCapabilityIdentity = "dna.host.comcache.hostdouble",
+                InvokerOwner = owner,
+            });
+            return ExpressionHostContext.OptInDnaHost(registry, publisher);
+        }
+
+        string tempDir = Directory.CreateTempSubdirectory("calcdb-host-cache-").FullName;
+        string dbPath = Path.Combine(tempDir, "host-cache.accdb");
+        try
+        {
+            var binding = new HostBinding(0xD15A_7705, Standalone: true, 0, 0, 0, 0, 0);
+            nint engPtr = 0;
+            Assert.Equal(HResults.S_OK, DBEngineObject.Create(binding, 0, ComIids.IDispatch, &engPtr));
+            DBEngineObject eng = ComObject.Recover<DBEngineObject>(engPtr);
+            try
+            {
+                nint vPath = Marshal.StringToBSTR(dbPath);
+                nint vLoc = Marshal.StringToBSTR(";LANGID=0x0409;CP=1252;COUNTRY=0");
+                NativeVariant* createArgs = stackalloc NativeVariant[3];
+                createArgs[2] = new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = vPath };
+                createArgs[1] = new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = vLoc };
+                createArgs[0] = new NativeVariant { Vt = (ushort)VarType.I4, Int64 = 128 };
+                Guid iidNull = Guid.Empty;
+                DispParams createDp = new() { Args = (nint)createArgs, ArgCount = 3 };
+                NativeVariant dbVar = default;
+                ExcepInfo createEx = default;
+                Assert.Equal(HResults.S_OK, ((delegate* unmanaged<nint, int, Guid*, uint, ushort, DispParams*, NativeVariant*, ExcepInfo*, uint*, int>)(*(nint**)engPtr)[6])(
+                    engPtr, GetDispId(engPtr, "CreateDatabase"), &iidNull, 1033, (ushort)InvokeKind.Method, &createDp, &dbVar, &createEx, null));
+                SysFreeString(vPath);
+                SysFreeString(vLoc);
+
+                nint dbPtr = dbVar.Pointer;
+                DatabaseObject db = ComObject.Recover<DatabaseObject>(dbPtr);
+                try
+                {
+                    ExecuteSql(dbPtr, "CREATE TABLE T1 (ID LONG CONSTRAINT PK_T1 PRIMARY KEY, V DOUBLE)");
+                    ExecuteSql(dbPtr, "INSERT INTO T1 (ID, V) VALUES (1, 10)");
+                    ExecuteSql(dbPtr, "INSERT INTO T1 (ID, V) VALUES (2, 20)");
+                    ExecuteSql(dbPtr, "INSERT INTO T1 (ID, V) VALUES (3, 30)");
+
+                    ExpressionHostContext hostX2 = CreateHostMultiplier(2.0);
+                    ExpressionHostContext hostX3 = CreateHostMultiplier(3.0);
+
+                    static int TryInvokeStr1(nint target, string method, string arg, out ExcepInfo ex)
+                    {
+                        NativeVariant argVar = new() { Vt = (ushort)VarType.Bstr, Pointer = SysAllocString(arg) };
+                        DispParams dp = new() { Args = (nint)(&argVar), ArgCount = 1 };
+                        ExcepInfo localEx = default;
+                        Guid iid = Guid.Empty;
+                        int hr = ((delegate* unmanaged<nint, int, Guid*, uint, ushort, DispParams*, NativeVariant*, ExcepInfo*, uint*, int>)(*(nint**)target)[6])(
+                            target, GetDispId(target, method), &iid, 1033, (ushort)InvokeKind.Method, &dp, null, &localEx, null);
+                        SysFreeString(argVar.Pointer);
+                        ex = localEx;
+                        return hr;
+                    }
+
+                    static int ReadFieldInt32(nint rsPtr, string fieldName)
+                    {
+                        nint flds = GetDispatchProp(rsPtr, "Fields");
+                        try
+                        {
+                            nint fld = GetFieldByName(flds, fieldName);
+                            try
+                            {
+                                NativeVariant v = GetVariantProp(fld, "Value");
+                                return (int)v.Int64;
+                            }
+                            finally { _ = ReleaseCom(fld); }
+                        }
+                        finally { _ = ReleaseCom(flds); }
+                    }
+
+                    static double ReadFieldDouble(nint rsPtr, string fieldName)
+                    {
+                        nint flds = GetDispatchProp(rsPtr, "Fields");
+                        try
+                        {
+                            nint fld = GetFieldByName(flds, fieldName);
+                            try
+                            {
+                                return GetVariantProp(fld, "Value").Double;
+                            }
+                            finally { _ = ReleaseCom(fld); }
+                        }
+                        finally { _ = ReleaseCom(flds); }
+                    }
+
+                    // 1. Table/Dynaset RecordsetObject.FindFirst + _criteria cache invalidation across Database.HostContext & Engine.HostContext.
+                    nint tableRs = OpenSelectRecordset(dbPtr, "T1", 2); // dbOpenDynaset on base table -> RecordsetObject
+                    try
+                    {
+                        // Detached -> FindFirst fails NotModelled.Function cleanly.
+                        Assert.Equal(HResults.DISP_E_EXCEPTION, TryInvokeStr1(tableRs, "FindFirst", "HostDouble(V) = 40", out ExcepInfo detFindEx));
+                        FreeExcepInfo(ref detFindEx);
+
+                        // Attach x2 on Database -> FindFirst binds & positions on ID = 2 (20 * 2 = 40).
+                        db.HostContext = hostX2;
+                        Assert.Equal(HResults.S_OK, TryInvokeStr1(tableRs, "FindFirst", "HostDouble(V) = 40", out ExcepInfo x2FindEx));
+                        FreeExcepInfo(ref x2FindEx);
+                        Assert.False(GetBoolProp(tableRs, "NoMatch"));
+                        Assert.Equal(2, ReadFieldInt32(tableRs, "ID"));
+
+                        // Detach -> SAME criteria text MUST invalidate _criteria cache and refuse rather than serving stale binding.
+                        db.HostContext = null;
+                        Assert.Equal(HResults.DISP_E_EXCEPTION, TryInvokeStr1(tableRs, "FindFirst", "HostDouble(V) = 40", out ExcepInfo detAfterEx));
+                        FreeExcepInfo(ref detAfterEx);
+
+                        // Attach x3 on Engine (fallback via EffectiveHostContext) -> SAME criteria text "HostDouble(V) = 40" rebinds (10/20/30 * 3 != 40 -> NoMatch),
+                        // while "HostDouble(V) = 60" hits ID = 2.
+                        eng.HostContext = hostX3;
+                        Assert.Equal(HResults.S_OK, TryInvokeStr1(tableRs, "FindFirst", "HostDouble(V) = 40", out ExcepInfo x3MissEx));
+                        FreeExcepInfo(ref x3MissEx);
+                        Assert.True(GetBoolProp(tableRs, "NoMatch"));
+
+                        Assert.Equal(HResults.S_OK, TryInvokeStr1(tableRs, "FindFirst", "HostDouble(V) = 60", out ExcepInfo x3HitEx));
+                        FreeExcepInfo(ref x3HitEx);
+                        Assert.False(GetBoolProp(tableRs, "NoMatch"));
+                        Assert.Equal(2, ReadFieldInt32(tableRs, "ID"));
+                        eng.HostContext = null;
+                    }
+                    finally
+                    {
+                        InvokeNoArgs(tableRs, "Close");
+                        _ = ReleaseCom(tableRs);
+                    }
+
+                    // 2. SelectRecordsetObject.FindFirst + _criteria cache invalidation across HostContext attach/detach/swap.
+                    nint selRs = OpenSelectRecordset(dbPtr, "SELECT ID, V FROM T1 ORDER BY ID", 2);
+                    try
+                    {
+                        db.HostContext = null;
+                        Assert.Equal(HResults.DISP_E_EXCEPTION, TryInvokeStr1(selRs, "FindFirst", "HostDouble(V) = 40", out ExcepInfo sDetEx));
+                        FreeExcepInfo(ref sDetEx);
+
+                        db.HostContext = hostX2;
+                        Assert.Equal(HResults.S_OK, TryInvokeStr1(selRs, "FindFirst", "HostDouble(V) = 40", out ExcepInfo sX2Ex));
+                        FreeExcepInfo(ref sX2Ex);
+                        Assert.False(GetBoolProp(selRs, "NoMatch"));
+                        Assert.Equal(2, ReadFieldInt32(selRs, "ID"));
+
+                        db.HostContext = null;
+                        Assert.Equal(HResults.DISP_E_EXCEPTION, TryInvokeStr1(selRs, "FindFirst", "HostDouble(V) = 40", out ExcepInfo sDetAfterEx));
+                        Assert.StartsWith("NotModelled.Function:", Marshal.PtrToStringBSTR(sDetAfterEx.Description));
+                        FreeExcepInfo(ref sDetAfterEx);
+
+                        // Swap to x3 -> SAME text "HostDouble(V) = 40" rebinds (10/20/30 * 3 != 40 -> non-empty SELECT NoMatch is NotModelled.QueryRecordsetFindNoMatch).
+                        db.HostContext = hostX3;
+                        Assert.Equal(HResults.DISP_E_EXCEPTION, TryInvokeStr1(selRs, "FindFirst", "HostDouble(V) = 40", out ExcepInfo sX3MissEx));
+                        Assert.StartsWith("NotModelled.QueryRecordsetFindNoMatch:", Marshal.PtrToStringBSTR(sX3MissEx.Description));
+                        FreeExcepInfo(ref sX3MissEx);
+
+                        Assert.Equal(HResults.S_OK, TryInvokeStr1(selRs, "FindFirst", "HostDouble(V) = 90", out ExcepInfo sX3HitEx));
+                        FreeExcepInfo(ref sX3HitEx);
+                        Assert.False(GetBoolProp(selRs, "NoMatch"));
+                        Assert.Equal(3, ReadFieldInt32(selRs, "ID"));
+                        db.HostContext = null;
+                    }
+                    finally
+                    {
+                        InvokeNoArgs(selRs, "Close");
+                        _ = ReleaseCom(selRs);
+                    }
+
+                    // 3. QueryDef.Plan() cache invalidation across HostContext attach/detach/swap (SELECT + Parameter preservation + Action).
+                    static nint CreateQueryDef(nint dbDispatch, string qName, string qSql)
+                    {
+                        NativeVariant* qArgs = stackalloc NativeVariant[2];
+                        qArgs[1] = new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = SysAllocString(qName) };
+                        qArgs[0] = new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = SysAllocString(qSql) };
+                        DispParams qDp = new() { Args = (nint)qArgs, ArgCount = 2 };
+                        NativeVariant qRes = default;
+                        ExcepInfo qEx = default;
+                        Guid iid = Guid.Empty;
+                        int hr = ((delegate* unmanaged<nint, int, Guid*, uint, ushort, DispParams*, NativeVariant*, ExcepInfo*, uint*, int>)(*(nint**)dbDispatch)[6])(
+                            dbDispatch, GetDispId(dbDispatch, "CreateQueryDef"), &iid, 1033, (ushort)InvokeKind.Method, &qDp, &qRes, &qEx, null);
+                        SysFreeString(qArgs[1].Pointer);
+                        SysFreeString(qArgs[0].Pointer);
+                        FreeExcepInfo(ref qEx);
+                        Assert.Equal(HResults.S_OK, hr);
+                        return qRes.Pointer;
+                    }
+
+                    nint qdfSel = CreateQueryDef(dbPtr, "", "PARAMETERS p LONG; SELECT ID, HostDouble(V) + p AS R FROM T1 WHERE ID = 1");
+                    try
+                    {
+                        // Detached -> OpenRecordset fails 3085 (caches _planFailure under _planHostContext = null).
+                        db.HostContext = null;
+                        DispParams openDp = default;
+                        NativeVariant rsRes = default;
+                        ExcepInfo openEx = default;
+                        Assert.Equal(HResults.DISP_E_EXCEPTION, ((delegate* unmanaged<nint, int, Guid*, uint, ushort, DispParams*, NativeVariant*, ExcepInfo*, uint*, int>)(*(nint**)qdfSel)[6])(
+                            qdfSel, GetDispId(qdfSel, "OpenRecordset"), &iidNull, 1033, (ushort)InvokeKind.Method, &openDp, &rsRes, &openEx, null));
+                        FreeExcepInfo(ref openEx);
+
+                        // Attach x2 -> OpenRecordset invalidates cached failure; set parameter p = 5, returns 10*2 + 5 = 25.
+                        db.HostContext = hostX2;
+                        nint prms = GetDispatchProp(qdfSel, "Parameters");
+                        try
+                        {
+                            nint pObj = GetFieldByName(prms, "p");
+                            try
+                            {
+                                NativeVariant pVal = new() { Vt = (ushort)VarType.I4, Int64 = 5 };
+                                DispParams putDp = new() { Args = (nint)(&pVal), ArgCount = 1 };
+                                int dispIdNamed = -3; // DISPID_PROPERTYPUT
+                                putDp.NamedArgs = (nint)(&dispIdNamed);
+                                putDp.NamedArgCount = 1;
+                                ExcepInfo putEx = default;
+                                Assert.Equal(HResults.S_OK, ((delegate* unmanaged<nint, int, Guid*, uint, ushort, DispParams*, NativeVariant*, ExcepInfo*, uint*, int>)(*(nint**)pObj)[6])(
+                                    pObj, GetDispId(pObj, "Value"), &iidNull, 1033, (ushort)InvokeKind.PropertyPut, &putDp, null, &putEx, null));
+                            }
+                            finally { _ = ReleaseCom(pObj); }
+                        }
+                        finally { _ = ReleaseCom(prms); }
+
+                        Assert.Equal(HResults.S_OK, ((delegate* unmanaged<nint, int, Guid*, uint, ushort, DispParams*, NativeVariant*, ExcepInfo*, uint*, int>)(*(nint**)qdfSel)[6])(
+                            qdfSel, GetDispId(qdfSel, "OpenRecordset"), &iidNull, 1033, (ushort)InvokeKind.Method, &openDp, &rsRes, &openEx, null));
+                        FreeExcepInfo(ref openEx);
+                        try
+                        {
+                            Assert.Equal(25.0, ReadFieldDouble(rsRes.Pointer, "R"));
+                        }
+                        finally
+                        {
+                            InvokeNoArgs(rsRes.Pointer, "Close");
+                            _ = ReleaseCom(rsRes.Pointer);
+                        }
+
+                        // Direct swap to x3 -> OpenRecordset rebinds cleanly and preserves p=5 -> returns 10*3 + 5 = 35.
+                        db.HostContext = hostX3;
+                        Assert.Equal(HResults.S_OK, ((delegate* unmanaged<nint, int, Guid*, uint, ushort, DispParams*, NativeVariant*, ExcepInfo*, uint*, int>)(*(nint**)qdfSel)[6])(
+                            qdfSel, GetDispId(qdfSel, "OpenRecordset"), &iidNull, 1033, (ushort)InvokeKind.Method, &openDp, &rsRes, &openEx, null));
+                        FreeExcepInfo(ref openEx);
+                        try
+                        {
+                            Assert.Equal(35.0, ReadFieldDouble(rsRes.Pointer, "R"));
+                        }
+                        finally
+                        {
+                            InvokeNoArgs(rsRes.Pointer, "Close");
+                            _ = ReleaseCom(rsRes.Pointer);
+                        }
+
+                        // Detach -> OpenRecordset MUST fail 3085 instead of reusing cached x3 plan.
+                        db.HostContext = null;
+                        Assert.Equal(HResults.DISP_E_EXCEPTION, ((delegate* unmanaged<nint, int, Guid*, uint, ushort, DispParams*, NativeVariant*, ExcepInfo*, uint*, int>)(*(nint**)qdfSel)[6])(
+                            qdfSel, GetDispId(qdfSel, "OpenRecordset"), &iidNull, 1033, (ushort)InvokeKind.Method, &openDp, &rsRes, &openEx, null));
+                        FreeExcepInfo(ref openEx);
+
+                        // Re-attach x2 after detached failure -> Parameters collection invalidates stale Gap and rebinds cleanly.
+                        db.HostContext = hostX2;
+                        nint prms2 = GetDispatchProp(qdfSel, "Parameters");
+                        try
+                        {
+                            nint pObj2 = GetFieldByName(prms2, "p");
+                            try
+                            {
+                                NativeVariant pVal2 = new() { Vt = (ushort)VarType.I4, Int64 = 7 };
+                                DispParams putDp2 = new() { Args = (nint)(&pVal2), ArgCount = 1 };
+                                int dispIdNamed2 = -3;
+                                putDp2.NamedArgs = (nint)(&dispIdNamed2);
+                                putDp2.NamedArgCount = 1;
+                                ExcepInfo putEx2 = default;
+                                Assert.Equal(HResults.S_OK, ((delegate* unmanaged<nint, int, Guid*, uint, ushort, DispParams*, NativeVariant*, ExcepInfo*, uint*, int>)(*(nint**)pObj2)[6])(
+                                    pObj2, GetDispId(pObj2, "Value"), &iidNull, 1033, (ushort)InvokeKind.PropertyPut, &putDp2, null, &putEx2, null));
+                            }
+                            finally { _ = ReleaseCom(pObj2); }
+                        }
+                        finally { _ = ReleaseCom(prms2); }
+
+                        Assert.Equal(HResults.S_OK, ((delegate* unmanaged<nint, int, Guid*, uint, ushort, DispParams*, NativeVariant*, ExcepInfo*, uint*, int>)(*(nint**)qdfSel)[6])(
+                            qdfSel, GetDispId(qdfSel, "OpenRecordset"), &iidNull, 1033, (ushort)InvokeKind.Method, &openDp, &rsRes, &openEx, null));
+                        FreeExcepInfo(ref openEx);
+                        try
+                        {
+                            Assert.Equal(27.0, ReadFieldDouble(rsRes.Pointer, "R"));
+                        }
+                        finally
+                        {
+                            InvokeNoArgs(rsRes.Pointer, "Close");
+                            _ = ReleaseCom(rsRes.Pointer);
+                        }
+                        db.HostContext = null;
+                    }
+                    finally
+                    {
+                        InvokeNoArgs(qdfSel, "Close");
+                        _ = ReleaseCom(qdfSel);
+                    }
+
+                    nint qdfAct = CreateQueryDef(dbPtr, "", "UPDATE T1 SET V = HostDouble(V) WHERE ID = 1");
+                    try
+                    {
+                        DispParams execDp = default;
+                        ExcepInfo execEx = default;
+
+                        // Detached -> Execute fails 3085.
+                        db.HostContext = null;
+                        Assert.Equal(HResults.DISP_E_EXCEPTION, ((delegate* unmanaged<nint, int, Guid*, uint, ushort, DispParams*, NativeVariant*, ExcepInfo*, uint*, int>)(*(nint**)qdfAct)[6])(
+                            qdfAct, GetDispId(qdfAct, "Execute"), &iidNull, 1033, (ushort)InvokeKind.Method, &execDp, null, &execEx, null));
+                        FreeExcepInfo(ref execEx);
+
+                        // Attach x2 -> Execute updates ID = 1 from 10 to 20.
+                        db.HostContext = hostX2;
+                        Assert.Equal(HResults.S_OK, ((delegate* unmanaged<nint, int, Guid*, uint, ushort, DispParams*, NativeVariant*, ExcepInfo*, uint*, int>)(*(nint**)qdfAct)[6])(
+                            qdfAct, GetDispId(qdfAct, "Execute"), &iidNull, 1033, (ushort)InvokeKind.Method, &execDp, null, &execEx, null));
+                        FreeExcepInfo(ref execEx);
+
+                        // Detach -> Execute MUST NOT reuse stale _action plan; fails 3085.
+                        db.HostContext = null;
+                        Assert.Equal(HResults.DISP_E_EXCEPTION, ((delegate* unmanaged<nint, int, Guid*, uint, ushort, DispParams*, NativeVariant*, ExcepInfo*, uint*, int>)(*(nint**)qdfAct)[6])(
+                            qdfAct, GetDispId(qdfAct, "Execute"), &iidNull, 1033, (ushort)InvokeKind.Method, &execDp, null, &execEx, null));
+                        FreeExcepInfo(ref execEx);
+
+                        nint checkRs = OpenSelectRecordset(dbPtr, "SELECT V FROM T1 WHERE ID = 1", 4);
+                        try
+                        {
+                            Assert.Equal(20.0, ReadFieldDouble(checkRs, "V"));
+                        }
+                        finally
+                        {
+                            InvokeNoArgs(checkRs, "Close");
+                            _ = ReleaseCom(checkRs);
+                        }
+                    }
+                    finally
+                    {
+                        InvokeNoArgs(qdfAct, "Close");
+                        _ = ReleaseCom(qdfAct);
+                    }
+
+                    // 4. QueryDef.Fields pre-open cache invalidates across HostContext attach/detach/swap.
+                    nint qdfFields = CreateQueryDef(dbPtr, "", "SELECT ID, HostDouble(V) AS D FROM T1 WHERE ID = 1");
+                    try
+                    {
+                        DispParams fGetDp = default;
+                        NativeVariant fRes = default;
+                        ExcepInfo fEx = default;
+
+                        db.HostContext = hostX2;
+                        Assert.Equal(HResults.S_OK, ((delegate* unmanaged<nint, int, Guid*, uint, ushort, DispParams*, NativeVariant*, ExcepInfo*, uint*, int>)(*(nint**)qdfFields)[6])(
+                            qdfFields, GetDispId(qdfFields, "Fields"), &iidNull, 1033, (ushort)InvokeKind.PropertyGet, &fGetDp, &fRes, &fEx, null));
+                        FreeExcepInfo(ref fEx);
+                        try
+                        {
+                            Assert.Equal(2, (short)GetVariantProp(fRes.Pointer, "Count").Int64);
+                        }
+                        finally { _ = ReleaseCom(fRes.Pointer); }
+
+                        // Detach -> pre-open QueryDef.Fields MUST invalidate stale _preOpenFieldColumns instead of returning Count = 2.
+                        db.HostContext = null;
+                        fRes = default;
+                        Assert.NotEqual(HResults.S_OK, ((delegate* unmanaged<nint, int, Guid*, uint, ushort, DispParams*, NativeVariant*, ExcepInfo*, uint*, int>)(*(nint**)qdfFields)[6])(
+                            qdfFields, GetDispId(qdfFields, "Fields"), &iidNull, 1033, (ushort)InvokeKind.PropertyGet, &fGetDp, &fRes, &fEx, null));
+                        FreeExcepInfo(ref fEx);
+
+                        // Re-attach x3 -> QueryDef.Fields rebinds cleanly.
+                        db.HostContext = hostX3;
+                        fRes = default;
+                        Assert.Equal(HResults.S_OK, ((delegate* unmanaged<nint, int, Guid*, uint, ushort, DispParams*, NativeVariant*, ExcepInfo*, uint*, int>)(*(nint**)qdfFields)[6])(
+                            qdfFields, GetDispId(qdfFields, "Fields"), &iidNull, 1033, (ushort)InvokeKind.PropertyGet, &fGetDp, &fRes, &fEx, null));
+                        FreeExcepInfo(ref fEx);
+                        try
+                        {
+                            Assert.Equal(2, (short)GetVariantProp(fRes.Pointer, "Count").Int64);
+                        }
+                        finally { _ = ReleaseCom(fRes.Pointer); }
+                        db.HostContext = null;
+                    }
+                    finally
+                    {
+                        InvokeNoArgs(qdfFields, "Close");
+                        _ = ReleaseCom(qdfFields);
+                    }
+                }
+                finally
+                {
+                    InvokeNoArgs(dbPtr, "Close");
+                    _ = ReleaseCom(dbPtr);
+                }
+            }
+            finally
+            {
+                _ = ReleaseCom(engPtr);
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+    }
+
+    private sealed class ComTestInvokerOwner(string provider, Func<HostInvokeRequest, HostInvokeOutcome> invoke) : IHostInvokerOwner
+    {
+        public string ProviderIdentity => provider;
+        public long ProviderIncarnation => 1;
+        public HostApartmentContext ApartmentContext => HostApartmentContext.Portable;
+        public IHostInvokerOwner Retain() => this;
+        public HostInvokeOutcome Invoke(HostInvokeRequest request) => invoke(request);
+        public void Dispose() { }
+    }
+
     private static int TryOpenSelectRecordset(nint dbPtr, string sql, int type, out nint rsPtr, out ExcepInfo ex)
     {
         rsPtr = 0;

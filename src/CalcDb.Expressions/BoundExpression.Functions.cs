@@ -184,14 +184,18 @@ public sealed unsafe partial class BoundExpression
             }
             case ExprFunction.Now:
             {
+                // evidence/r-wire/expr-clock-random calls 5/10: ACE Now() drops sub-second ticks (whole-second VT_DATE).
                 DateTime now = s_localClock.Value?.Invoke() ?? DateTime.Now;
-                result = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Date, Double = now.ToOADate() });
+                var wholeSecond = new DateTime(now.Year, now.Month, now.Day, now.Hour, now.Minute, now.Second);
+                result = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Date, Double = wholeSecond.ToOADate() });
                 return true;
             }
             case ExprFunction.Time:
             {
+                // evidence/r-wire/expr-clock-random calls 5/10: ACE Time() drops sub-second ticks (whole-second VT_DATE).
                 DateTime now = s_localClock.Value?.Invoke() ?? DateTime.Now;
-                result = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Date, Double = now.TimeOfDay.TotalDays });
+                var wholeTime = new TimeSpan(now.Hour, now.Minute, now.Second);
+                result = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Date, Double = wholeTime.TotalDays });
                 return true;
             }
             case ExprFunction.Rnd:

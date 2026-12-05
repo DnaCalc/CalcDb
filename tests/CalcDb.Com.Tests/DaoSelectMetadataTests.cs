@@ -310,6 +310,71 @@ public sealed unsafe class DaoSelectMetadataTests : IDisposable
     }
 
     [Fact]
+    public void SelectField_metadata_query_field_metadata_expressions_and_field_metadata_rw_A1_to_A14_match_oracle()
+    {
+        // Replays full 14-column SQL from evidence/r-def-cursor-dao/query-field-metadata-expressions (call 5, 7[0..13].*,
+        // readOnly: true) and evidence/r-fix-cursor-dao/field-metadata-rw (call 22, 24[0..13].*, readOnly: false).
+        const string sql = "SELECT N + 1 AS A1, N * 1.5 AS A2, S & 'x' AS A3, IIf(N > 20, 'a', 'b') AS A4, CInt(N) AS A5, CDbl(N) AS A6, Format(D, 'yyyy') AS A7, Now() AS A8, Null AS A9, True AS A10, 'lit' AS A11, 7 AS A12, 7.5 AS A13, #1/1/2020# AS A14 FROM T WHERE ID = 1";
+        var fixedNow = new DateTime(2026, 4, 5, 13, 45, 29, 0);
+        using IDisposable clock = CalcDb.Expressions.BoundExpression.PushClock(() => fixedNow);
+
+        (string Name, short Type, int Size, int Attr, string SrcTable, string SrcField, int Collate)[] expected =
+        [
+            ("A1", 4, 4, 1, "T", "N", 1033),
+            ("A2", 20, 16, 1, "T", "N", 28),
+            ("A3", 10, 0, 2, "T", "S", 1033),
+            ("A4", 10, 0, 2, "T", "N", 1033),
+            ("A5", 3, 2, 1, "T", "N", 1033),
+            ("A6", 7, 8, 1, "T", "N", 1033),
+            ("A7", 10, 0, 2, "T", "D", 1033),
+            ("A8", 8, 8, 1, "", "", 1033),
+            ("A9", 9, 0, 1, "", "", 1033),
+            ("A10", 3, 2, 1, "", "", 1033),
+            ("A11", 10, 0, 2, "", "", 1033),
+            ("A12", 4, 4, 1, "", "", 1033),
+            ("A13", 20, 16, 1, "", "", 28),
+            ("A14", 8, 8, 1, "", "", 1033),
+        ];
+
+        foreach (bool readOnly in (bool[])[true, false])
+        {
+            DatabaseObject db = Open(DefCursorMain, readOnly);
+            SelectRecordsetObject rs = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset", sql, 4)));
+            SelectFieldsObject fields = Object<SelectFieldsObject>(rs, "Fields");
+            Assert.Equal(14, Int16Value(Ok(Get(fields, "Count"))));
+
+            for (int i = 0; i < expected.Length; i++)
+            {
+                var exp = expected[i];
+                AssertField(fields, i, exp.Name, exp.Attr, dataUpdatable: false, exp.SrcTable, exp.SrcField, required: false);
+                SelectFieldObject f = Object<SelectFieldObject>(fields, "Item", i);
+                Assert.Equal(exp.Type, Int16Value(Ok(Get(f, "Type"))));
+                Assert.Equal(exp.Size, Int32Value(Ok(Get(f, "Size"))));
+                Assert.Equal((short)i, Int16Value(Ok(Get(f, "OrdinalPosition"))));
+                Assert.Equal(exp.Collate, Int32Value(Ok(Get(f, "CollatingOrder"))));
+                Assert.False(BoolValue(Ok(Get(f, "AllowZeroLength"))));
+                Assert.Equal("", TextValue(Ok(Get(f, "ValidationRule"))));
+                Assert.Equal("", TextValue(Ok(Get(f, "ValidationText"))));
+                Assert.Equal("", TextValue(Ok(Get(f, "DefaultValue"))));
+                Assert.Equal((short)i, Int16Value(Ok(Get(f, "CollectionIndex"))));
+                AssertDaoError(Get(f, "ForeignName"), 3219, "DAO.Field");
+                Assert.Equal("", TextValue(Ok(Get(f, "Expression"))));
+                Assert.False(BoolValue(Ok(Get(f, "ValidateOnSet"))));
+            }
+
+            // A8 (Now()): verify deterministic VT_DATE value matches the injected clock.
+            SelectFieldObject a8 = Object<SelectFieldObject>(fields, "Item", 7);
+            CallResult a8Val = Ok(Get(a8, "Value"));
+            NativeVariant a8Raw = a8Val.HasScalar ? a8Val.Scalar : *a8Val.Value!.Pointer;
+            Assert.Equal(VarType.Date, (VarType)a8Raw.Vt);
+            Assert.Equal(fixedNow.ToOADate(), a8Raw.Double);
+            a8Val.ReleaseUntaken();
+
+            Ok(Method(rs, "Close"));
+        }
+    }
+
+    [Fact]
     public void SelectField_Properties_matches_recordset_field_properties_and_field_metadata_rw()
     {
         // Both r-def-cursor-dao/recordset-field-properties (read-only) and r-fix-cursor-dao/field-metadata-rw (writable)

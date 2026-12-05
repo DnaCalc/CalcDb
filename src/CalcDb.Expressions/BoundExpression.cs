@@ -2320,12 +2320,16 @@ public sealed unsafe partial class BoundExpression : IDisposable
                         PortabilityOrigin.DomainCall(node.Text!, node.Offset),
                         $"{fn}: dynamic domain expression/target/criteria argument"));
                 }
-                else if (hostContext.DatabaseBinding?.IsAccessHostSelected == true || hostContext.Route == HostExpressionRoute.AccessApplicationEval)
+                else
                 {
-                    PortabilityDependencies.Add(PortabilityDependency.AccessHost(
-                        "Access.Host",
-                        HostCapabilityIds.Domain(fn.ToString()),
-                        PortabilityOrigin.DomainCall(node.Text!, node.Offset)));
+                    if (hostContext.DatabaseBinding?.IsAccessHostSelected == true || hostContext.Route == HostExpressionRoute.AccessApplicationEval)
+                    {
+                        PortabilityDependencies.Add(PortabilityDependency.AccessHost(
+                            "Access.Host",
+                            HostCapabilityIds.Domain(fn.ToString()),
+                            PortabilityOrigin.DomainCall(node.Text!, node.Offset)));
+                    }
+                    InspectLiteralDomainFragmentPortability(node, fn);
                 }
             }
             Program.Add(new Instruction(Op.DomainCall, n, node.Offset, Domain: fn));
@@ -2333,6 +2337,47 @@ public sealed unsafe partial class BoundExpression : IDisposable
                 ? StaticType.Value
                 : StaticType.Unknown;
             return new Bound(staticType, OperandContract.FunctionResult, depth);
+        }
+
+        private void InspectLiteralDomainFragmentPortability(SyntaxNode node, DomainFunction fn)
+        {
+            string domainLabel = node.Items[1] is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text, Text: { Length: > 0 } domText }
+                ? domText
+                : fn.ToString();
+
+            if (node.Items[0] is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text, Text: { Length: > 0 } projText }
+                && !(fn == DomainFunction.DCount && projText.AsSpan().Trim().SequenceEqual("*")))
+            {
+                InspectLiteralFragment(projText, domainLabel);
+            }
+
+            if (node.Items.Count == 3
+                && node.Items[2] is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text, Text: { Length: > 0 } critText }
+                && !string.IsNullOrWhiteSpace(critText))
+            {
+                InspectLiteralFragment(critText, domainLabel);
+            }
+        }
+
+        private void InspectLiteralFragment(string text, string domainLabel)
+        {
+            using ExpressionSyntax fragSyntax = ExpressionSyntax.Parse(text);
+            if (fragSyntax.Failure is not null || fragSyntax.Root is null)
+            {
+                return;
+            }
+            List<string> referencedFunctions = [];
+            List<FunctionDescriptor> resolvedHostFunctions = [];
+            List<string> hostNamespaces = [];
+            DomainCallPlan.InspectNode(
+                fragSyntax.Root,
+                domainLabel,
+                use,
+                hostContext,
+                referencedFunctions,
+                resolvedHostFunctions,
+                hostNamespaces,
+                PortabilityDependencies);
         }
 
         private int _iifDepth;
@@ -2428,9 +2473,9 @@ public sealed unsafe partial class BoundExpression : IDisposable
             {
                 throw Open("NotModelled.CalculatedColumnFunction", $"function '{node.Text}' in a calculated column");
             }
-            if (fn is ExprFunction.Date or ExprFunction.Now or ExprFunction.Time && use != ExpressionUse.DefaultValue)
+            if (fn is ExprFunction.Date or ExprFunction.Now or ExprFunction.Time && use == ExpressionUse.ValidationRule)
             {
-                throw Open("NotModelled.Function", $"host-clock function {node.Text}() outside DefaultValue stays NotModelled.Function until host-clock replay design lands (ActionExecutionTests.cs:185)");
+                throw Open("NotModelled.Function", $"host-clock function {node.Text}() in ValidationRule stays NotModelled.Function (not recorded)");
             }
             if (fn == ExprFunction.GenGUID && use != ExpressionUse.DefaultValue)
             {

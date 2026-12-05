@@ -1,3 +1,4 @@
+using CalcDb.Expressions.Host;
 using CalcDb.Isam;
 using CalcDb.Values.Scalar;
 
@@ -28,9 +29,14 @@ public sealed class FindCriteria : IRowPredicate, IDisposable
         : _expression.LastFailure;
 
     /// <summary>Parse, bind and admit a criteria; null with ACE's error (3077, 3070, 3072, 3001) or a named case.</summary>
-    public static FindCriteria? Bind(string text, ExpressionSchema schema, ExpressionContext context, out ExpressionFailure? failure)
+    public static FindCriteria? Bind(
+        string text,
+        ExpressionSchema schema,
+        ExpressionContext context,
+        out ExpressionFailure? failure,
+        ExpressionHostContext? hostContext = null)
     {
-        BoundExpression? bound = BoundExpression.Compile(text, schema, context, out failure);
+        BoundExpression? bound = BoundExpression.Compile(text, schema, context, hostContext, out failure);
         if (bound is null)
         {
             return null;
