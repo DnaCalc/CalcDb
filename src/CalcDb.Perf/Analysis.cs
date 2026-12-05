@@ -31,6 +31,50 @@ public sealed record VariantSummary(string Variant, int Samples, int Eligible, I
 
 public sealed record PassSummary(int Pass, double? MedianNsPerRow, IReadOnlyList<double> RawNsPerRow, IReadOnlyDictionary<string, double>? MedianCostPerRow);
 
+/// <summary>
+/// Paired cold-versus-warm comparison between two client lanes (<c>T-INT-63</c>: .NET 4.8, .NET 10, CalcVBA)
+/// using whole-block geometric-mean paired bootstrap intervals over wall time and resource counters.
+/// </summary>
+public sealed record ClientLaneComparison(
+    string Schema,
+    string RunId,
+    string Case,
+    string BaselineLane,
+    string CandidateLane,
+    int Blocks,
+    IReadOnlyList<LanePhaseComparison> ColdWarmPhases,
+    IReadOnlyList<ClientLaneSummary> Lanes,
+    IReadOnlyList<string> Checks,
+    IReadOnlyList<string> Excluded,
+    string Disposition)
+{
+    public const string CurrentSchema = "calcdb.perf-lane-comparison/1";
+}
+
+/// <summary>Paired whole-block comparison for one phase (<c>cold</c> or <c>warm</c>) of a pass index.</summary>
+public sealed record LanePhaseComparison(
+    string Phase,
+    int Pass,
+    int EligibleBlocks,
+    double? TimeRatio,
+    double? IntervalLow,
+    double? IntervalHigh,
+    double? CrossingsRatio,
+    double? AllocationsRatio,
+    double? CopyBytesRatio,
+    double? PageWorkRatio,
+    double? PeakRetainedBytesRatio,
+    string Uncertainty);
+
+/// <summary>Per-lane cold/warm medians and post-close retained-memory median.</summary>
+public sealed record ClientLaneSummary(
+    string Lane,
+    int Samples,
+    int Eligible,
+    double? ColdMedianNsPerRow,
+    double? WarmMedianNsPerRow,
+    double? MedianPostCloseRetainedBytes);
+
 internal static class Analysis
 {
     public const int MinimumBlocksForInterval = 5;
@@ -112,6 +156,10 @@ internal static class Analysis
                 {
                     why ??= $"pass {p.Index} made {p.ClientEntries} member entries, the declared expansion {c.DeclaredExpansion} gives {c.DeclaredEntries(p.Rows)}";
                 }
+                if (p.Cost.SqlPlan is { IsActualExecutedPath: false } est)
+                {
+                    why ??= $"pass {p.Index}: prior plan estimate '{est.Graph}' cannot substitute for the measured execution path (T-EVID-38)";
+                }
                 if (p.Cost.Counters.FirstOrDefault(r => r.Name == entryCounter) is { } counted)
                 {
                     if (counted.Delta != p.ClientEntries)
@@ -168,11 +216,18 @@ internal static class Analysis
             {
                 List<double> raw = mine.Select(s => NsPerRow(s, pass)).ToList();
                 Dictionary<string, double>? cost = null;
-                if (mine.Count > 0 && mine[0].Passes[pass].Cost.Counters.Count > 0)
+                if (mine.Count > 0)
                 {
-                    cost = mine[0].Passes[pass].Cost.Counters.Select(r => r.Name).ToDictionary(
-                        name => name,
-                        name => Median(mine.Select(s => (double)s.Passes[pass].Cost.Counters.First(r => r.Name == name).Delta / Math.Max(1, s.Passes[pass].Rows))) ?? 0);
+                    var counterNames = mine.SelectMany(s => s.Passes[pass].Cost.Counters.Select(r => r.Name)).Distinct(StringComparer.Ordinal).ToList();
+                    if (counterNames.Count > 0)
+                    {
+                        cost = counterNames.ToDictionary(
+                            name => name,
+                            name => Median(mine
+                                .Select(s => (Reading: s.Passes[pass].Cost.Counters.FirstOrDefault(r => r.Name == name), s.Passes[pass].Rows))
+                                .Where(x => x.Reading is not null)
+                                .Select(x => (double)x.Reading!.Delta / Math.Max(1, x.Rows))) ?? 0);
+                    }
                 }
                 summaries.Add(new PassSummary(pass, Median(raw), raw, cost));
             }
@@ -190,6 +245,162 @@ internal static class Analysis
     {
         Pass p = s.Passes[pass];
         return p.Interval.Ticks * 1e9 / s.QpcFrequency / Math.Max(1, p.Rows);
+    }
+
+    public static double NsPerRow(ClientLaneSample s, int pass)
+    {
+        ClientLanePass p = s.Passes[pass];
+        return p.Interval.Ticks * 1e9 / s.QpcFrequency / Math.Max(1, p.Rows);
+    }
+
+    /// <summary>
+    /// Compare client caller lanes (<c>T-INT-63</c>: e.g. <c>net48</c>, <c>net10</c>, <c>calcvba-vm3</c>, <c>calcvba-jit</c>)
+    /// using paired whole-block bootstrap intervals, keeping cold pass (<c>IsColdPass == true</c>) separate from warm
+    /// passes and accounting boundary crossings, allocations, copied bytes, page work, and retained memory separately.
+    /// </summary>
+    public static ClientLaneComparison CompareClientLanes(
+        PerformanceCase c,
+        string runId,
+        IReadOnlyList<ClientLaneSample> samples,
+        string baselineLane,
+        string candidateLane,
+        int resamples,
+        int seed)
+    {
+        var checks = new List<string>();
+        var excluded = new List<string>();
+        List<ClientLaneSample> completed = samples.Where(s => s.Outcome == "completed" && s.Passes.Count == c.Passes && s.Passes.Count > 0).ToList();
+        foreach (ClientLaneSample s in samples.Except(completed))
+        {
+            excluded.Add($"b{s.Block} p{s.Position} {s.Lane}: {s.Outcome} {s.Failure}");
+        }
+
+        (long Rows, long Sink) agreed = completed
+            .SelectMany(s => s.Passes)
+            .GroupBy(p => (p.Rows, p.Sink))
+            .OrderByDescending(g => g.Count())
+            .Select(g => g.Key)
+            .FirstOrDefault();
+
+        var eligible = new List<ClientLaneSample>();
+        foreach (ClientLaneSample s in completed)
+        {
+            string? why = null;
+            foreach (ClientLanePass p in s.Passes)
+            {
+                if ((p.Rows, p.Sink) != agreed)
+                {
+                    why ??= $"pass {p.Index} consumed rows {p.Rows} sink {p.Sink}, agreed rows {agreed.Rows} sink {agreed.Sink}";
+                }
+                if (p.ClientEntries != c.DeclaredEntries(p.Rows))
+                {
+                    why ??= $"pass {p.Index} made {p.ClientEntries} member entries, expected {c.DeclaredEntries(p.Rows)} ({c.DeclaredExpansion})";
+                }
+                if (p.Index == 0 && !p.IsColdPass)
+                {
+                    why ??= "pass 0 must mark IsColdPass = true to preserve cold/warm separation (T-INT-63)";
+                }
+                if (p.Index > 0 && p.IsColdPass)
+                {
+                    why ??= $"pass {p.Index} cannot mark IsColdPass = true (T-INT-63 cold/warm separation)";
+                }
+                if (p.Cost.SqlPlan is { IsActualExecutedPath: false } est)
+                {
+                    why ??= $"pass {p.Index}: prior plan estimate '{est.Graph}' cannot substitute for the measured execution path (T-EVID-38)";
+                }
+            }
+            if (why is null)
+            {
+                eligible.Add(s);
+            }
+            else
+            {
+                excluded.Add($"b{s.Block} p{s.Position} {s.Lane}: {why}");
+            }
+        }
+
+        checks.Add($"consumption: {eligible.Count} of {samples.Count} lane samples consumed rows {agreed.Rows} with sink {agreed.Sink} (typed oracle {c.SemanticTwin})");
+        checks.Add($"trace-arithmetic: {c.DeclaredExpansion} checks body trace expansion only, not benchmark claims (T-INT-63)");
+        checks.Add("cold-warm: pass 0 is cold-session cost and passes >= 1 are warm-resident costs; crossings, allocations, copies, page work, and retained memory remain separate");
+
+        var phases = new List<LanePhaseComparison>();
+        for (int pass = 0; pass < c.Passes; pass++)
+        {
+            string phase = pass == 0 ? "cold" : "warm";
+            var pairs = new List<(ClientLaneSample A, ClientLaneSample B)>();
+            foreach (int block in eligible.Select(s => s.Block).Distinct().Order())
+            {
+                ClientLaneSample? a = eligible.FirstOrDefault(s => s.Block == block && s.Lane == baselineLane);
+                ClientLaneSample? b = eligible.FirstOrDefault(s => s.Block == block && s.Lane == candidateLane);
+                if (a is not null && b is not null)
+                {
+                    pairs.Add((a, b));
+                }
+            }
+            if (pairs.Count == 0)
+            {
+                phases.Add(new LanePhaseComparison(phase, pass, 0, null, null, null, null, null, null, null, null, "no eligible pair"));
+                continue;
+            }
+            List<(double A, double B)> timePairs = pairs.Select(p => (NsPerRow(p.A, pass), NsPerRow(p.B, pass))).ToList();
+            (double Low, double High)? interval = BootstrapInterval(timePairs, resamples, seed + pass);
+            phases.Add(new LanePhaseComparison(
+                phase,
+                pass,
+                pairs.Count,
+                GeometricMeanRatio(timePairs),
+                interval?.Low,
+                interval?.High,
+                PositiveMetricRatio(pairs, p => p.Passes[pass].BoundaryCrossings),
+                PositiveMetricRatio(pairs, p => p.Passes[pass].Allocations),
+                PositiveMetricRatio(pairs, p => p.Passes[pass].CopyBytes),
+                PositiveMetricRatio(pairs, p => p.Passes[pass].PageWork),
+                PositiveMetricRatio(pairs, p => p.Passes[pass].PeakRetainedBytes),
+                interval is null ? $"too few independent blocks ({pairs.Count}) for an interval" : $"paired percentile bootstrap over whole blocks, {resamples} resamples, seed {seed + pass}, 95%"));
+        }
+
+        IReadOnlyList<string> laneOrder = samples.Select(s => s.Lane).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
+        var laneSummaries = new List<ClientLaneSummary>(laneOrder.Count);
+        foreach (string lane in laneOrder)
+        {
+            List<ClientLaneSample> mine = eligible.Where(s => s.Lane == lane).OrderBy(s => s.Block).ToList();
+            double? coldMed = Median(mine.Select(s => NsPerRow(s, 0)));
+            double? warmMed = c.Passes > 1
+                ? Median(mine.SelectMany(s => Enumerable.Range(1, c.Passes - 1).Select(p => NsPerRow(s, p))))
+                : null;
+            double? postCloseRetained = Median(mine.Where(s => s.PostCloseRetainedBytes is not null).Select(s => (double)s.PostCloseRetainedBytes!.Value));
+            laneSummaries.Add(new ClientLaneSummary(lane, samples.Count(s => s.Lane == lane), mine.Count, coldMed, warmMed, postCloseRetained));
+        }
+
+        int blockCount = samples.Select(s => s.Block).Distinct().Count();
+        return new ClientLaneComparison(
+            ClientLaneComparison.CurrentSchema,
+            runId,
+            c.Name,
+            baselineLane,
+            candidateLane,
+            blockCount,
+            phases,
+            laneSummaries,
+            checks,
+            excluded,
+            "reported per lane and cold/warm phase (T-INT-63)");
+    }
+
+    private static double? PositiveMetricRatio(IReadOnlyList<(ClientLaneSample A, ClientLaneSample B)> pairs, Func<ClientLaneSample, long> selector)
+    {
+        var positive = new List<(double A, double B)>(pairs.Count);
+        foreach ((ClientLaneSample a, ClientLaneSample b) in pairs)
+        {
+            long av = selector(a);
+            long bv = selector(b);
+            if (av <= 0 || bv <= 0)
+            {
+                return null;
+            }
+            positive.Add((av, bv));
+        }
+        return positive.Count == 0 ? null : GeometricMeanRatio(positive);
     }
 
     private static double Microseconds(Sample s, Interval i) => i.Ticks * 1e6 / s.QpcFrequency;

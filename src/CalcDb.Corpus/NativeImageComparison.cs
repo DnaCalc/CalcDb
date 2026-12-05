@@ -55,8 +55,18 @@ public static class NativeImageComparison
 
         var findings = new List<StructuralFinding>();
         bool truncated = false;
+        bool hasFault = false;
+        bool hasUnresolved = false;
         void AddFinding(StructuralFinding f)
         {
+            if (f.Severity == StructuralSeverity.Fault)
+            {
+                hasFault = true;
+            }
+            else if (f.Severity == StructuralSeverity.Unresolved)
+            {
+                hasUnresolved = true;
+            }
             if (findings.Count < maxFindings)
             {
                 findings.Add(f);
@@ -90,13 +100,22 @@ public static class NativeImageComparison
             CompareCatalogAndSchema(oracle, candidate, d, AddFinding);
             CompareLogicalRowMultisets(oracle, candidate, digest, AddFinding, notes);
         }
+        else if (!hasFault && !hasUnresolved)
+        {
+            hasFault = true;
+        }
+
+        if (!hasFault && !hasUnresolved && (oracle.ProfileRefusal != ProfileRefusal.None || candidate.ProfileRefusal != ProfileRefusal.None))
+        {
+            hasFault = true;
+        }
 
         ComparisonStatus status;
-        if (findings.Any(f => f.Severity == StructuralSeverity.Fault))
+        if (hasFault)
         {
             status = ComparisonStatus.Mismatched;
         }
-        else if (findings.Any(f => f.Severity == StructuralSeverity.Unresolved))
+        else if (hasUnresolved)
         {
             status = ComparisonStatus.Unresolved;
         }

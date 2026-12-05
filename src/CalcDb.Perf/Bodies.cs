@@ -26,6 +26,16 @@ internal unsafe interface ILane
     void Seek(nint comparison, Variant* key);
 
     bool NoMatch();
+
+    void GetRows(int numRows, Variant* result);
+
+    void Requery();
+
+    void Edit();
+
+    void PutValue(nint field, Variant* value);
+
+    void Update();
 }
 
 /// <summary>
@@ -98,13 +108,59 @@ internal unsafe struct VtableLane(nint recordset) : ILane
         int hr = ((delegate* unmanaged<nint, short*, int>)Entry(recordset, 184))(recordset, &noMatch);
         return hr < 0 ? throw new MeasuredCallException("NoMatch", hr) : noMatch != 0;
     }
+
+    public void GetRows(int numRows, Variant* result)
+    {
+        var count = new Variant { Vt = Native.VtI4, Int64 = numRows };
+        int hr = ((delegate* unmanaged<nint, Variant, Variant*, int>)Entry(recordset, 576))(recordset, count, result);
+        if (hr < 0)
+        {
+            throw new MeasuredCallException("GetRows", hr);
+        }
+    }
+
+    public void Requery()
+    {
+        int hr = ((delegate* unmanaged<nint, Variant, int>)Entry(recordset, 512))(recordset, Native.Missing);
+        if (hr < 0)
+        {
+            throw new MeasuredCallException("Requery", hr);
+        }
+    }
+
+    public void Edit()
+    {
+        int hr = ((delegate* unmanaged<nint, int>)Entry(recordset, 416))(recordset);
+        if (hr < 0)
+        {
+            throw new MeasuredCallException("Edit", hr);
+        }
+    }
+
+    public void PutValue(nint field, Variant* value)
+    {
+        int hr = ((delegate* unmanaged<nint, Variant, int>)Entry(field, 144))(field, *value);
+        if (hr < 0)
+        {
+            throw new MeasuredCallException("PutValue", hr);
+        }
+    }
+
+    public void Update()
+    {
+        int hr = ((delegate* unmanaged<nint, int, short, int>)Entry(recordset, 712))(recordset, 1, 0);
+        if (hr < 0)
+        {
+            throw new MeasuredCallException("Update", hr);
+        }
+    }
 }
 
 /// <summary>IDispatch::Invoke with the DISPIDs resolved once at setup (GetIDsOfNames is outside the loop).</summary>
 internal unsafe struct DispatchLane : ILane
 {
     private readonly nint _recordset;
-    private readonly int _eof, _moveNext, _fields, _seek, _noMatch;
+    private readonly int _eof, _moveNext, _fields, _seek, _noMatch, _getRows, _requery, _edit, _update;
 
     public DispatchLane(nint recordset)
     {
@@ -114,6 +170,10 @@ internal unsafe struct DispatchLane : ILane
         Check(Native.GetId(recordset, "Fields", out _fields), "GetIDsOfNames Fields");
         Check(Native.GetId(recordset, "Seek", out _seek), "GetIDsOfNames Seek");
         Check(Native.GetId(recordset, "NoMatch", out _noMatch), "GetIDsOfNames NoMatch");
+        Check(Native.GetId(recordset, "GetRows", out _getRows), "GetIDsOfNames GetRows");
+        Check(Native.GetId(recordset, "Requery", out _requery), "GetIDsOfNames Requery");
+        Check(Native.GetId(recordset, "Edit", out _edit), "GetIDsOfNames Edit");
+        Check(Native.GetId(recordset, "Update", out _update), "GetIDsOfNames Update");
     }
 
     private static void Check(int hr, string what)
@@ -170,6 +230,40 @@ internal unsafe struct DispatchLane : ILane
         Check(Native.Invoke(_recordset, _noMatch, Native.DispatchPropertyGet, [], &r), "NoMatch");
         return (short)r.Int64 != 0;
     }
+
+    public void GetRows(int numRows, Variant* result)
+    {
+        Variant count = new() { Vt = Native.VtI4, Int64 = numRows };
+        Check(Native.Invoke(_recordset, _getRows, Native.DispatchMethod, [count], result), "GetRows");
+    }
+
+    public void Requery()
+    {
+        Variant r = default;
+        Check(Native.Invoke(_recordset, _requery, Native.DispatchMethod, [], &r), "Requery");
+        _ = Native.VariantClear(&r);
+    }
+
+    public void Edit()
+    {
+        Variant r = default;
+        Check(Native.Invoke(_recordset, _edit, Native.DispatchMethod, [], &r), "Edit");
+        _ = Native.VariantClear(&r);
+    }
+
+    public void PutValue(nint field, Variant* value)
+    {
+        Variant r = default;
+        Check(Native.Invoke(field, 0, Native.DispatchPropertyPut, [*value], &r), "PutValue");
+        _ = Native.VariantClear(&r);
+    }
+
+    public void Update()
+    {
+        Variant r = default;
+        Check(Native.Invoke(_recordset, _update, Native.DispatchMethod, [], &r), "Update");
+        _ = Native.VariantClear(&r);
+    }
 }
 
 /// <summary>What one timed pass consumed: rows, sink, text units and the client's own exact call counts.</summary>
@@ -184,10 +278,19 @@ internal static unsafe class Bodies
     public static PassResult Run<TLane>(ref TLane lane, PerformanceCase c, nint cachedField, nint cachedFields, Variant* index)
         where TLane : struct, ILane
     {
-        if (c.Body == "seek")
+        return c.Body switch
         {
-            return RunSeek(ref lane, c, cachedField);
-        }
+            "seek" => RunSeek(ref lane, c, cachedField),
+            "getrows" => RunGetRows(ref lane, c),
+            "invalidation-requery" => RunInvalidationRequery(ref lane, c, cachedField),
+            "edit-loop" => RunEditLoop(ref lane, c, cachedField),
+            _ => RunScan(ref lane, c, cachedField, cachedFields, index),
+        };
+    }
+
+    private static PassResult RunScan<TLane>(ref TLane lane, PerformanceCase c, nint cachedField, nint cachedFields, Variant* index)
+        where TLane : struct, ILane
+    {
         Variant v = default;
         long rows = 0, sink = 0, units = 0, entries = 0, releases = 0;
         bool clng = c.Consumer == "xor-clng";
@@ -291,6 +394,161 @@ internal static unsafe class Bodies
         {
             _ = Native.VariantClear(&v);
             Native.SysFreeString(equal);
+        }
+        return new PassResult(rows, sink, units, entries, 0);
+    }
+
+    /// <summary>
+    /// Bulk GetRows workload (T-OBJ-75, T-INT-63): checks EOF, fetches up to <see cref="PerformanceCase.BatchSize"/>
+    /// rows per call into a column-major 2D SAFEARRAY, consumes the target field column, and frees each SAFEARRAY.
+    /// </summary>
+    private static PassResult RunGetRows<TLane>(ref TLane lane, PerformanceCase c)
+        where TLane : struct, ILane
+    {
+        Variant batch = default;
+        long rows = 0, sink = 0, units = 0, entries = 0;
+        bool clng = c.Consumer == "xor-clng";
+        try
+        {
+            while (true)
+            {
+                entries++;
+                if (lane.Eof() || rows >= c.MaxRows)
+                {
+                    break;
+                }
+                int want = (int)Math.Min(c.BatchSize, c.MaxRows - rows);
+                _ = Native.VariantClear(&batch);
+                lane.GetRows(want, &batch);
+                entries++;
+                if ((batch.Vt & Native.VtArray) == 0 || batch.Pointer == 0)
+                {
+                    break;
+                }
+                nint psa = batch.Pointer;
+                if (Native.SafeArrayGetDim(psa) != 2)
+                {
+                    throw new MeasuredCallException("GetRows SAFEARRAY rank != 2", unchecked((int)0x80004005));
+                }
+                CheckSa(Native.SafeArrayGetLBound(psa, 1, out int colL), "SafeArrayGetLBound(dim 1)");
+                CheckSa(Native.SafeArrayGetUBound(psa, 1, out int colU), "SafeArrayGetUBound(dim 1)");
+                CheckSa(Native.SafeArrayGetLBound(psa, 2, out int rowL), "SafeArrayGetLBound(dim 2)");
+                CheckSa(Native.SafeArrayGetUBound(psa, 2, out int rowU), "SafeArrayGetUBound(dim 2)");
+                int numCols = colU - colL + 1;
+                int numRows = rowU - rowL + 1;
+                if (numRows <= 0 || numCols <= 0 || c.FieldOrdinal < 0 || c.FieldOrdinal >= numCols)
+                {
+                    break;
+                }
+                int hrAccess = Native.SafeArrayAccessData(psa, out nint pvData);
+                if (hrAccess < 0)
+                {
+                    throw new MeasuredCallException("SafeArrayAccessData", hrAccess);
+                }
+                try
+                {
+                    Variant* cells = (Variant*)pvData;
+                    for (int r = 0; r < numRows && rows < c.MaxRows; r++)
+                    {
+                        Consume(&cells[(r * numCols) + c.FieldOrdinal], clng, ref sink, ref units);
+                        rows++;
+                    }
+                }
+                finally
+                {
+                    _ = Native.SafeArrayUnaccessData(psa);
+                }
+            }
+        }
+        finally
+        {
+            _ = Native.VariantClear(&batch);
+        }
+        return new PassResult(rows, sink, units, entries, 0);
+    }
+
+    private static void CheckSa(int hr, string what)
+    {
+        if (hr < 0)
+        {
+            throw new MeasuredCallException(what, hr);
+        }
+    }
+
+    /// <summary>
+    /// Invalidation / Requery loop (T-OBJ-75, T-INT-63): calls Requery, verifies not EOF, and reads retained Field.
+    /// Like <see cref="RunSeek"/>, hitting EOF before <see cref="PerformanceCase.MaxRows"/> fails the sample so
+    /// <see cref="PassResult.Entries"/> always matches <c>3n</c>.
+    /// </summary>
+    private static PassResult RunInvalidationRequery<TLane>(ref TLane lane, PerformanceCase c, nint cachedField)
+        where TLane : struct, ILane
+    {
+        Variant v = default;
+        long rows = 0, sink = 0, units = 0, entries = 0;
+        bool clng = c.Consumer == "xor-clng";
+        try
+        {
+            for (long k = 0; k < c.MaxRows; k++)
+            {
+                lane.Requery();
+                entries++;
+                bool eof = lane.Eof();
+                entries++;
+                if (eof)
+                {
+                    throw new MeasuredCallException($"Requery hit EOF at iteration {k} before MaxRows {c.MaxRows}", unchecked((int)0x80004005));
+                }
+                _ = Native.VariantClear(&v);
+                lane.Value(cachedField, &v);
+                entries++;
+                Consume(&v, clng, ref sink, ref units);
+                rows++;
+            }
+        }
+        finally
+        {
+            _ = Native.VariantClear(&v);
+        }
+        return new PassResult(rows, sink, units, entries, 0);
+    }
+
+    /// <summary>
+    /// Row-by-row Edit / PutValue / Update loop (T-OBJ-75): EOF, Edit, assign Field.Value, Update, MoveNext per row.
+    /// </summary>
+    private static PassResult RunEditLoop<TLane>(ref TLane lane, PerformanceCase c, nint cachedField)
+        where TLane : struct, ILane
+    {
+        Variant v = default;
+        long rows = 0, sink = 0, units = 0, entries = 0;
+        bool clng = c.Consumer == "xor-clng";
+        try
+        {
+            while (true)
+            {
+                entries++;
+                if (lane.Eof() || rows >= c.MaxRows)
+                {
+                    break;
+                }
+                lane.Edit();
+                entries++;
+                _ = Native.VariantClear(&v);
+                v = clng
+                    ? new Variant { Vt = Native.VtI4, Int64 = (int)((rows & 0x7FFF) + 1) }
+                    : new Variant { Vt = Native.VtBstr, Pointer = Native.SysAllocString($"edit-{(rows & 0xFF):D3}") };
+                lane.PutValue(cachedField, &v);
+                entries++;
+                Consume(&v, clng, ref sink, ref units);
+                lane.Update();
+                entries++;
+                rows++;
+                lane.MoveNext();
+                entries++;
+            }
+        }
+        finally
+        {
+            _ = Native.VariantClear(&v);
         }
         return new PassResult(rows, sink, units, entries, 0);
     }

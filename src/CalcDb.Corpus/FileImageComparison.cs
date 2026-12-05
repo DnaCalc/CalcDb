@@ -33,12 +33,12 @@ public static class FileImageComparison
         {
             string why = FormatRefusal(e is null ? expectedRefusal : null, a is null ? actualRefusal : null);
             string note = $"compared strictly ({why})";
-            return First(0, expected.Span, actual.Span, 4096, note, [note]) ?? new(true, null, "", "", []);
+            return First(0, expected.Span, actual.Span, 4096, note, [note]) ?? new(true, null, "", "", [note]);
         }
         if (e.Format != a.Format)
         {
             string note = $"compared strictly (profile mismatch: expected {e.Format}, actual {a.Format})";
-            return First(0, expected.Span, actual.Span, 4096, note, [note]) ?? new(true, null, "", "", []);
+            return First(0, expected.Span, actual.Span, 4096, note, [note]) ?? new(true, null, "", "", [note]);
         }
         return CompareMaps(0, expected.Span, actual.Span, e.PageSize, e.Fields, e.Normalized, a.PageSize, a.Fields, a.Normalized);
     }
@@ -61,12 +61,12 @@ public static class FileImageComparison
                 expectedContext is null ? "no ACE clock page context" : null,
                 actualContext is null ? "no ACE clock page context" : null);
             string note = $"compared strictly ({why})";
-            return First(fileOffset, expected.Span, actual.Span, 4096, note, [note]) ?? new(true, null, "", "", []);
+            return First(fileOffset, expected.Span, actual.Span, 4096, note, [note]) ?? new(true, null, "", "", [note]);
         }
         if (expectedContext.Format != actualContext.Format)
         {
             string note = $"compared strictly (profile mismatch: expected {expectedContext.Format}, actual {actualContext.Format})";
-            return First(fileOffset, expected.Span, actual.Span, 4096, note, [note]) ?? new(true, null, "", "", []);
+            return First(fileOffset, expected.Span, actual.Span, 4096, note, [note]) ?? new(true, null, "", "", [note]);
         }
         ClockFieldMap? e = AceClockFields.FindInSlice(fileOffset, expected, expectedContext, out string? expectedRefusal);
         ClockFieldMap? a = AceClockFields.FindInSlice(fileOffset, actual, actualContext, out string? actualRefusal);
@@ -74,7 +74,7 @@ public static class FileImageComparison
         {
             string why = FormatRefusal(e is null ? expectedRefusal : null, a is null ? actualRefusal : null);
             string note = $"compared strictly ({why})";
-            return First(fileOffset, expected.Span, actual.Span, 4096, note, [note]) ?? new(true, null, "", "", []);
+            return First(fileOffset, expected.Span, actual.Span, 4096, note, [note]) ?? new(true, null, "", "", [note]);
         }
         return CompareMaps(fileOffset, expected.Span, actual.Span, e.PageSize, e.Fields, e.Normalized, a.PageSize, a.Fields, a.Normalized);
     }
@@ -93,7 +93,17 @@ public static class FileImageComparison
         if (expectedMap.Format != actualMap.Format)
         {
             string note = $"compared strictly (profile mismatch: expected {expectedMap.Format}, actual {actualMap.Format})";
-            return First(fileOffset, expectedSlice, actualSlice, 4096, note, [note]) ?? new(true, null, "", "", []);
+            return First(fileOffset, expectedSlice, actualSlice, 4096, note, [note]) ?? new(true, null, "", "", [note]);
+        }
+        if (fileOffset < 0
+            || fileOffset > expectedMap.Normalized.Length
+            || fileOffset > actualMap.Normalized.Length
+            || expectedSlice.Length > expectedMap.Normalized.Length - fileOffset
+            || actualSlice.Length > actualMap.Normalized.Length - fileOffset)
+        {
+            string note = string.Create(CultureInfo.InvariantCulture, $"compared strictly (slice [{fileOffset}..{fileOffset + Math.Max(expectedSlice.Length, actualSlice.Length)}) outside normalized map extents {expectedMap.Normalized.Length}/{actualMap.Normalized.Length})");
+            int fallbackPageSize = expectedMap.PageSize > 0 ? expectedMap.PageSize : 4096;
+            return First(fileOffset, expectedSlice, actualSlice, fallbackPageSize, note, [note]) ?? new(true, null, "", "", [note]);
         }
         long end = fileOffset + expectedSlice.Length;
         ClockField[] eFields = [.. expectedMap.Fields.Where(f => f.Offset >= fileOffset && f.Offset + f.Length <= end)];
@@ -107,6 +117,10 @@ public static class FileImageComparison
         int expectedPageSize, IReadOnlyList<ClockField> expectedFields, ReadOnlySpan<byte> expectedNormalized,
         int actualPageSize, IReadOnlyList<ClockField> actualFields, ReadOnlySpan<byte> actualNormalized)
     {
+        if (expectedPageSize <= 0 || actualPageSize <= 0 || expectedPageSize != actualPageSize)
+        {
+            return new(false, "page size", expectedPageSize.ToString(CultureInfo.InvariantCulture), actualPageSize.ToString(CultureInfo.InvariantCulture), ["unknown or mismatched page size"]);
+        }
         for (int i = 0; i < Math.Max(expectedFields.Count, actualFields.Count); i++)
         {
             ClockField? x = i < expectedFields.Count ? expectedFields[i] : null;
@@ -172,7 +186,9 @@ public static class FileImageComparison
         }
         int end = Math.Min(Math.Min(x.Length, y.Length), at + 8);
         long pos = fileOffset + at;
-        string where = string.Create(CultureInfo.InvariantCulture, $"page {pos / pageSize} offset 0x{pos % pageSize:X} ({context})");
+        string where = pageSize > 0 && pos >= 0
+            ? string.Create(CultureInfo.InvariantCulture, $"page {pos / pageSize} offset 0x{pos % pageSize:X} ({context})")
+            : string.Create(CultureInfo.InvariantCulture, $"byte {pos} ({context})");
         return new(false, where, Convert.ToHexString(x[at..end]), Convert.ToHexString(y[at..end]), notes ?? []);
     }
 }
