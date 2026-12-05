@@ -69,7 +69,7 @@ public readonly ref struct RowEnvelope
         return true;
     }
 
-    public bool MaskBit(int physical) => physical < ColumnCount && (_body[MaskStart + (physical / 8)] & (1 << (physical % 8))) != 0;
+    public bool MaskBit(int physical) => physical >= 0 && physical < ColumnCount && (_body[MaskStart + (physical / 8)] & (1 << (physical % 8))) != 0;
 
     /// <summary>
     /// ReadFieldBytes (II-04 §4.1). <paramref name="knownFixedEnd"/> is the end of the active fixed storage below C, from

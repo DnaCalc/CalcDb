@@ -172,13 +172,14 @@ public sealed class PropertyBlob
                 failure = $"a section header at {cursor} runs past the blob";
                 return null;
             }
-            int length = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(raw[cursor..]));
+            uint rawLength = BinaryPrimitives.ReadUInt32LittleEndian(raw[cursor..]);
             ushort kind = BinaryPrimitives.ReadUInt16LittleEndian(raw[(cursor + 4)..]);
-            if (length < 6 || length > raw.Length - cursor)
+            if (rawLength < 6 || rawLength > (uint)(raw.Length - cursor))
             {
-                failure = $"section at {cursor} declares {length} bytes";
+                failure = $"section at {cursor} declares {rawLength} bytes";
                 return null;
             }
+            int length = (int)rawLength;
             ReadOnlySpan<byte> section = raw.Slice(cursor, length);
             switch ((PropertySectionKind)kind)
             {
@@ -244,12 +245,13 @@ public sealed class PropertyBlob
             failure = "a value section without its map-name block";
             return null;
         }
-        int blockLength = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(body));
-        if (blockLength < 6 || blockLength > body.Length)
+        uint rawBlockLength = BinaryPrimitives.ReadUInt32LittleEndian(body);
+        if (rawBlockLength < 6 || rawBlockLength > (uint)body.Length)
         {
-            failure = $"a map-name block of {blockLength} bytes";
+            failure = $"a map-name block of {rawBlockLength} bytes";
             return null;
         }
+        int blockLength = (int)rawBlockLength;
         int nameBytes = BinaryPrimitives.ReadUInt16LittleEndian(body[4..]);
         if (nameBytes % 2 != 0 || 6 + nameBytes > blockLength)
         {

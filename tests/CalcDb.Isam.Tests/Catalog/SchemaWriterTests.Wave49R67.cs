@@ -450,6 +450,73 @@ public sealed partial class SchemaWriterTests
         }
     }
 
+    [Fact]
+    public void R_q67_CreateTable_interior_free_pages_on_rq2_main_matches_ace_open_and_close_page1()
+    {
+        // evidence/r-q67-ready-gate/coll-append-and-enum-mutation-accdb (9757512bd7.a1.json pge_in -> pge_open -> pge_close):
+        // r-q2-cursor-dao-main.accdb (192 pages, interior free 125..127 at offset 4047 = 0xE0) allocates 125 & 126
+        // (4047 -> 0x80, keeping 127 free) and reserves tail pages 211..223 (4056..4059 -> FF FF 07 00) while open,
+        // then restores 4058..4059 -> FF FF at Database.Close().
+        byte[] pgeIn = Kept.ReadHandle(R67CollQuestion, "pge_in", R67Card);
+        byte[] pgeOpen = Kept.ReadHandle(R67CollQuestion, "pge_open", R67Card);
+        byte[] pgeClose = Kept.ReadHandle(R67CollQuestion, "pge_close", R67Card);
+        (ulong aceCreated, ulong aceUpdated) = AceDates(pgeClose, "EnumAdd");
+
+        using (var s = new Session(pgeIn, exclusive: false))
+        {
+            SchemaOutcome create = s.Writer().CreateTable(
+                s.Workspace,
+                new CreateTableRequest("EnumAdd", [Long("A")], SchemaRoute.Sql),
+                aceCreated,
+                aceUpdated);
+            Assert.True(create.Succeeded, create.Refused?.NotWritten ?? create.Accepted.Detail);
+            Assert.Equal(192UL, s.Pages);
+
+            byte[] openSnap = s.File.Snapshot();
+            Assert.Equal(pgeOpen.Length, openSnap.Length);
+            Assert.Equal(pgeOpen.AsSpan(D.PageSize, D.PageSize).ToArray(), openSnap.AsSpan(D.PageSize, D.PageSize).ToArray());
+            Assert.Equal((byte)0x80, openSnap[D.PageSize + 4047]);
+            Assert.Equal([0xFF, 0xFF, 0x07, 0x00], openSnap.AsSpan(D.PageSize + 4056, 4).ToArray());
+
+            SchemaOutcome dup = s.Writer().CreateTable(
+                s.Workspace,
+                new CreateTableRequest("EnumAdd", [Long("A")], SchemaRoute.Sql),
+                aceCreated,
+                aceUpdated);
+            Assert.False(dup.Succeeded);
+            Assert.Equal(3010, dup.Refused?.Error);
+            Assert.Equal(pgeOpen.AsSpan(D.PageSize, D.PageSize).ToArray(), s.File.Snapshot().AsSpan(D.PageSize, D.PageSize).ToArray());
+
+            s.Close();
+            byte[] closeSnap = s.File.Snapshot();
+            Assert.Equal(pgeClose.Length, closeSnap.Length);
+            Assert.Equal(pgeClose.AsSpan(D.PageSize, D.PageSize).ToArray(), closeSnap.AsSpan(D.PageSize, D.PageSize).ToArray());
+            Assert.Equal((byte)0x80, closeSnap[D.PageSize + 4047]);
+            Assert.Equal([0xFF, 0xFF, 0xFF, 0xFF], closeSnap.AsSpan(D.PageSize + 4056, 4).ToArray());
+            Assert.Empty(Inspector.Inspect(closeSnap, D).Problems);
+
+            IReadOnlyList<uint>? interiorFreeAfter = MapPages.InlinePages(closeSnap.AsSpan(D.PageSize, D.PageSize), D.Map.GlobalFreeSlot, D, out string? mapFail);
+            Assert.Null(mapFail);
+            Assert.NotNull(interiorFreeAfter);
+            Assert.Contains(127u, interiorFreeAfter);
+            Assert.DoesNotContain(125u, interiorFreeAfter);
+            Assert.DoesNotContain(126u, interiorFreeAfter);
+        }
+
+        // Unrecorded 3-page interior allocation stays refused without writing.
+        using (var sRefuse = new Session(pgeIn, exclusive: false))
+        {
+            SchemaOutcome wideCreate = sRefuse.Writer().CreateTable(
+                sRefuse.Workspace,
+                new CreateTableRequest("EnumWide", [.. Enumerable.Range(0, 150).Select(i => Long($"C{i}"))], SchemaRoute.Sql),
+                aceCreated,
+                aceUpdated);
+            Assert.False(wideCreate.Succeeded);
+            Assert.False(wideCreate.PublishedAny);
+            Assert.Equal(pgeIn, sRefuse.File.Snapshot());
+        }
+    }
+
     private static ulong ReadCatalogObjectDateUpdate(byte[] image, string objectName)
     {
         using var f = new MemoryDatabaseFile(image, D.PageSize);

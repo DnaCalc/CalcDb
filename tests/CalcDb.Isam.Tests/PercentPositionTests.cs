@@ -251,6 +251,45 @@ public sealed class PercentPositionTests
         Assert.Equal(CursorFailure.NoCurrentRecord, lastFail);
     }
 
+    [Fact]
+    public void Indexed_table_cursor_percent_position_at_bof_matches_normal_vs_deleted_retreat()
+    {
+        // r-def-cursor-dao/mdb-pos-table (#45-#49): MoveFirst -> MovePrevious -> BOF reads PercentPosition 0f.
+        // r-q68-ready-gate/mdb-pos-create-pages-and-date-append-accdb (#35-#40): MoveLast -> Delete -> PercentPosition (3021)
+        // -> MovePrevious -> BOF keeps NoCurrentRecord (3021).
+        const string mdbDef = "af2f812ccca59485010332dfa1dea88a41aec02f070d61373c18905ec48d8c06";
+        using var fixture = new ReplayFixture(mdbDef);
+        (TableDefinition table, TableEditContext ctx) = fixture.Table("T")!.Value;
+        using var ws = new TransactionCoordinator(new LockerId(1)) { Publisher = fixture, Scheduler = new CountingScheduler(), Clock = static () => TimeSpan.Zero };
+        var source = new PageSource(fixture.Cache, ws);
+        using var rs = TableCursor.Open(source, D, table, fixture.Image.PageCount, 1, out _)!;
+        Assert.Equal(IndexRefusal.None, rs.SetIndex("PK_T"));
+        using var frame = new EditFrame(ctx, rs, ws);
+
+        Assert.Equal(MoveOutcome.Moved, rs.MoveFirst());
+        Assert.Equal(MoveOutcome.ReachedBoundary, rs.MovePrevious());
+        Assert.True(rs.Bof);
+        Assert.False(rs.Eof);
+        Assert.Equal(0f, rs.PercentPosition(out CursorFailure? normalBofFail));
+        Assert.Null(normalBofFail);
+
+        // Retreat after deleting the last row stays 3021 at BOF; moving forward clears the retreat marker.
+        Assert.Equal(MoveOutcome.Moved, rs.MoveLast());
+        Assert.True(frame.Delete().Succeeded);
+        Assert.Null(rs.PercentPosition(out CursorFailure? delLastFail));
+        Assert.Equal(CursorFailure.NoCurrentRecord, delLastFail);
+        Assert.Equal(MoveOutcome.ReachedBoundary, rs.MovePrevious());
+        Assert.True(rs.Bof);
+        Assert.Null(rs.PercentPosition(out CursorFailure? retreatedBofFail));
+        Assert.Equal(CursorFailure.NoCurrentRecord, retreatedBofFail);
+
+        Assert.Equal(MoveOutcome.Moved, rs.MoveFirst());
+        Assert.Equal(MoveOutcome.ReachedBoundary, rs.MovePrevious());
+        Assert.True(rs.Bof);
+        Assert.Equal(0f, rs.PercentPosition(out CursorFailure? freshBofFail));
+        Assert.Null(freshBofFail);
+    }
+
     private static ReadOnlyMemory<byte> Copy(PagePin pin)
     {
         using (pin)

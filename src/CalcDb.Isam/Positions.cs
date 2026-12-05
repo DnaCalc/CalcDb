@@ -117,6 +117,7 @@ public sealed class PositionState<T> where T : struct
     private T? _deletedAnchor;
     private bool _deletedAnchorAtSuccessor;
     private bool _deletedAnchorLostToBof;
+    private bool _beforeFromDeletedRetreat;
     private T? _invalidAnchor;
 
     public PositionState(IOrderedSource<T> source, bool forwardOnly)
@@ -149,6 +150,8 @@ public sealed class PositionState<T> where T : struct
 
     /// <summary>True when <see cref="DeletedAnchor"/> was already stepped onto its index successor by a deleted-row PercentPosition check.</summary>
     internal bool DeletedAnchorAtSuccessor => Tag == PositionTag.Deleted && _deletedAnchorAtSuccessor;
+
+    internal bool BofFromDeletedRetreat => Tag == PositionTag.Before && _beforeFromDeletedRetreat;
 
     /// <summary>The occurrence held when a sibling deleted the current row (<see cref="PositionTag.DeletedBySibling"/>), or null.</summary>
     public T? DeletedBySiblingAnchor => Tag == PositionTag.DeletedBySibling ? _deletedAnchor : null;
@@ -505,7 +508,9 @@ public sealed class PositionState<T> where T : struct
         }
         if (Tag == PositionTag.Deleted && _deletedAnchorLostToBof)
         {
-            return Step(null, PositionTag.Before);
+            MoveOutcome outcome = Step(null, PositionTag.Before);
+            _beforeFromDeletedRetreat = true;
+            return outcome;
         }
         T? previous = Tag switch
         {
@@ -576,6 +581,7 @@ public sealed class PositionState<T> where T : struct
         _deletedAnchor = null;
         _deletedAnchorAtSuccessor = false;
         _deletedAnchorLostToBof = false;
+        _beforeFromDeletedRetreat = false;
         if (to is null)
         {
             Tag = boundary;
@@ -593,6 +599,7 @@ public sealed class PositionState<T> where T : struct
         _deletedAnchor = null;
         _deletedAnchorAtSuccessor = false;
         _deletedAnchorLostToBof = false;
+        _beforeFromDeletedRetreat = false;
         if (to is null)
         {
             Tag = ifNone;

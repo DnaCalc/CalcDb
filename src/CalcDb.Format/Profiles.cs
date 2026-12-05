@@ -95,7 +95,9 @@ public static class ProfileSelector
 /// The mask is the RC4 keystream of the reference's four-byte key (a format fact of the pinned reference, S-JACK-FMT).
 /// Its first byte is B5, as II-03 §1.2 states (DescriptionTests). Mask bytes 0x56–0x57 (header 0x6E–0x6F) are confirmed
 /// natively: the sort identifier they decode equals the Database.CollatingOrder ACE answered for every retained fixture
-/// whose questions read it (R-FMT-1 FMT1-COLLATING; HeaderFieldTests). The other mask bytes stay unconfirmed until a
+/// whose questions read it (R-FMT-1 FMT1-COLLATING; HeaderFieldTests). Decoded header bytes in [0x18..0x98) are also
+/// cross-checked natively against r-fmt-1.create-accdb-empty, r-fmt-1/create-mdb-empty, and password/encoding fixtures
+/// (NewDatabaseImageTests, DatabaseProtectionTests). The remaining unconfirmed version bytes stay unconfirmed until a
 /// field decoded with them is cross-checked the same way.
 /// </remarks>
 public static class HeaderMask
@@ -147,6 +149,10 @@ public static class HeaderMask
         HeaderRules h = (descriptor ?? FormatDescriptor.Jet4Family).Header;
         int start = h.MaskStart;
         byte[] result = header.ToArray();
+        if (start < 0 || h.MaskLength <= 0)
+        {
+            return result;
+        }
         byte[] mask = Bytes(h.MaskLength);
         for (int i = 0; i < mask.Length && start + i < result.Length; i++)
         {
@@ -168,6 +174,30 @@ public sealed record DatabaseHeader(TextSortOrder SortOrder)
         FormatDescriptor d = descriptor ?? FormatDescriptor.Jet4Family;
         byte[] decoded = HeaderMask.Decode(storedHeader, d);
         return new DatabaseHeader(TextSortOrder.Read(decoded, d.Header));
+    }
+
+    /// <summary>Decode page-0 fields when the header holds the masked sort descriptor; false with failure otherwise.</summary>
+    public static bool TryDecode(ReadOnlySpan<byte> storedHeader, FormatDescriptor? descriptor, out DatabaseHeader? header, out string? failure)
+    {
+        header = null;
+        failure = null;
+        FormatDescriptor d = descriptor ?? FormatDescriptor.Jet4Family;
+        int required = Math.Max(d.Header.MaskStart + d.Header.MaskLength, d.Header.SortVersion.Offset + d.Header.SortVersion.Width);
+        if (storedHeader.Length < required)
+        {
+            failure = $"stored header of {storedHeader.Length} bytes is shorter than {required}";
+            return false;
+        }
+        try
+        {
+            header = Decode(storedHeader, d);
+            return true;
+        }
+        catch (FormatViolationException ex)
+        {
+            failure = ex.Message;
+            return false;
+        }
     }
 
     /// <summary>Whether stored page 0 selects an ACE (.accdb) profile.</summary>

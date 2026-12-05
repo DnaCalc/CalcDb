@@ -10310,7 +10310,7 @@ public sealed partial class SchemaWriter
         uint firstFreeBefore = 0;
         byte[] globalMapBefore = [];
         bool captureForExtent = useSessionExtentReservation && !allocator.HasSessionReservedPages;
-        if (captureForExtent && !allocator.TryCaptureGlobalFreeMap(p.Overlay, out firstFreeBefore, out globalMapBefore, out string? captureFailure, allowFreeInsideExtent: request.IsMakeTable))
+        if (captureForExtent && !allocator.TryCaptureGlobalFreeMap(p.Overlay, out firstFreeBefore, out globalMapBefore, out string? captureFailure, allowFreeInsideExtent: true))
         {
             return NotWritten(captureFailure);
         }
@@ -10575,27 +10575,57 @@ public sealed partial class SchemaWriter
             }
         }
         List<uint> reservedExtentPages = [];
-        uint reserveAnchor = (request.IsMakeTable && firstFreeBefore < _pageCount && allocator.AllocatedPages.Any(pg => pg >= _pageCount))
-            ? (uint)_pageCount
-            : firstFreeBefore;
-        if (captureForExtent && allocator.AllocatedCount > 0 && CanReserveWithinBlock(allocator, reserveAnchor, globalMapBefore))
+        if (captureForExtent && allocator.AllocatedCount > 0)
         {
-            List<PageEdit> reserveEdits = [];
-            List<uint> reserved = [];
-            if (!allocator.TryReserveExtent(reserveAnchor, globalMapBefore, reserveEdits, reserved, out string? reserveFailure, allowCrossByteWithinBlock: true))
+            if (firstFreeBefore < _pageCount && !request.IsMakeTable)
             {
-                work.Fail(reserveFailure!);
-                return work.NotWritten();
-            }
-            foreach (PageEdit edit in reserveEdits)
-            {
-                if (!work.Apply(edit))
+                if (allocator.AllocatedPages.Any(pg => pg >= _pageCount))
                 {
+                    work.Fail($"CREATE TABLE starting at interior free page {firstFreeBefore} (< {_pageCount}) and spilling past file extent {_pageCount} is only recorded for SELECT ... INTO (r-q58-ready-gate/maintain-accdb-mid-vs-close-pages)");
                     return work.NotWritten();
                 }
+                List<PageEdit> reserveEdits = [];
+                List<uint> reserved = [];
+                if (!allocator.TryReserveInteriorCreateTableTail(firstFreeBefore, globalMapBefore, reserveEdits, reserved, out string? reserveFailure))
+                {
+                    work.Fail(reserveFailure!);
+                    return work.NotWritten();
+                }
+                foreach (PageEdit edit in reserveEdits)
+                {
+                    if (!work.Apply(edit))
+                    {
+                        return work.NotWritten();
+                    }
+                }
+                reservedExtentPages.AddRange(reserved);
+                releasedAtClose.AddRange(reserved);
             }
-            reservedExtentPages.AddRange(reserved);
-            releasedAtClose.AddRange(reserved);
+            else
+            {
+                uint reserveAnchor = (request.IsMakeTable && firstFreeBefore < _pageCount && allocator.AllocatedPages.Any(pg => pg >= _pageCount))
+                    ? (uint)_pageCount
+                    : firstFreeBefore;
+                if (CanReserveWithinBlock(allocator, reserveAnchor, globalMapBefore))
+                {
+                    List<PageEdit> reserveEdits = [];
+                    List<uint> reserved = [];
+                    if (!allocator.TryReserveExtent(reserveAnchor, globalMapBefore, reserveEdits, reserved, out string? reserveFailure, allowCrossByteWithinBlock: true))
+                    {
+                        work.Fail(reserveFailure!);
+                        return work.NotWritten();
+                    }
+                    foreach (PageEdit edit in reserveEdits)
+                    {
+                        if (!work.Apply(edit))
+                        {
+                            return work.NotWritten();
+                        }
+                    }
+                    reservedExtentPages.AddRange(reserved);
+                    releasedAtClose.AddRange(reserved);
+                }
+            }
         }
         if (allocator.NewlyReservedExtentPages.Count > 0)
         {

@@ -291,10 +291,16 @@ public static class TableDefDecoder
         try
         {
             int columns = (int)stream.Read(t.ColumnCount);
-            int realIndexes = (int)stream.Read(t.RealIndexCount);
+            uint realIndexesRaw = (uint)stream.Read(t.RealIndexCount);
+            if (realIndexesRaw > 1000)
+            {
+                failure = $"{columns} columns and {realIndexesRaw} real indexes do not fit the {stream.Length}-byte stream";
+                return null;
+            }
+            int realIndexes = (int)realIndexesRaw;
             long columnsStart = t.RealIndexRecordsOffset + ((long)t.RealIndexRecordBytes * realIndexes);
             long namesStart = columnsStart + ((long)c.BlockBytes * columns);
-            if (realIndexes > 1000 || namesStart > stream.Length)
+            if (namesStart > stream.Length)
             {
                 failure = $"{columns} columns and {realIndexes} real indexes do not fit the {stream.Length}-byte stream";
                 return null;
@@ -316,12 +322,13 @@ public static class TableDefDecoder
             {
                 return null;
             }
-            int logicalIndexes = (int)stream.Read(t.LogicalIndexCount);
-            if (logicalIndexes > 1000)
+            uint logicalIndexesRaw = (uint)stream.Read(t.LogicalIndexCount);
+            if (logicalIndexesRaw > 1000)
             {
-                failure = $"{logicalIndexes} logical indexes do not fit the {stream.Length}-byte stream";
+                failure = $"{logicalIndexesRaw} logical indexes do not fit the {stream.Length}-byte stream";
                 return null;
             }
+            int logicalIndexes = (int)logicalIndexesRaw;
             (List<PhysicalIndex> physical, List<LogicalIndex> logical)? indexes = ReadIndexes(stream, d, realIndexes, logicalIndexes, ref position, out failure);
             if (indexes is null)
             {
@@ -530,26 +537,26 @@ public static class TableDefUpdater
     public static bool TryReadEntryCount(ReadOnlySpan<byte> firstPage, int physicalIndexNumber, FormatDescriptor d, out uint value)
     {
         value = 0;
-        int offset = EntryCountOffset(physicalIndexNumber, d);
+        long offset = d.TableDef.RealIndexRecordsOffset + ((long)physicalIndexNumber * d.TableDef.RealIndexRecordBytes) + d.IndexDescriptor.EntryCount.Offset;
         FieldRule rule = d.IndexDescriptor.EntryCount;
-        if (physicalIndexNumber < 0 || firstPage.Length != d.PageSize || offset + rule.Width > d.PageSize)
+        if (physicalIndexNumber < 0 || firstPage.Length != d.PageSize || offset < 0 || offset + rule.Width > d.PageSize)
         {
             return false;
         }
-        value = (uint)new FieldRule(rule.Id, rule.Structure, offset, rule.Width, rule.Order, rule.Meaning, rule.Evidence).Read(firstPage);
+        value = (uint)new FieldRule(rule.Id, rule.Structure, (int)offset, rule.Width, rule.Order, rule.Meaning, rule.Evidence).Read(firstPage);
         return true;
     }
 
     public static bool TryReadUniqueEntryCount(ReadOnlySpan<byte> firstPage, int physicalIndexNumber, FormatDescriptor d, out uint value)
     {
         value = 0;
-        int offset = UniqueEntryCountOffset(physicalIndexNumber, d);
+        long offset = d.TableDef.RealIndexRecordsOffset + ((long)physicalIndexNumber * d.TableDef.RealIndexRecordBytes) + d.IndexDescriptor.UniqueEntryCount.Offset;
         FieldRule rule = d.IndexDescriptor.UniqueEntryCount;
-        if (physicalIndexNumber < 0 || firstPage.Length != d.PageSize || offset + rule.Width > d.PageSize)
+        if (physicalIndexNumber < 0 || firstPage.Length != d.PageSize || offset < 0 || offset + rule.Width > d.PageSize)
         {
             return false;
         }
-        value = (uint)new FieldRule(rule.Id, rule.Structure, offset, rule.Width, rule.Order, rule.Meaning, rule.Evidence).Read(firstPage);
+        value = (uint)new FieldRule(rule.Id, rule.Structure, (int)offset, rule.Width, rule.Order, rule.Meaning, rule.Evidence).Read(firstPage);
         return true;
     }
 
@@ -575,9 +582,9 @@ public static class TableDefUpdater
         for (int i = 0; i < incrementUniqueEntryCounts.Count; i++)
         {
             int idx = incrementUniqueEntryCounts[i];
-            int w0Off = EntryCountOffset(idx, d);
-            int w1Off = UniqueEntryCountOffset(idx, d);
-            if (idx < 0 || w0Off + ix.EntryCount.Width > d.PageSize || w1Off + ix.UniqueEntryCount.Width > d.PageSize)
+            long w0Off = t.RealIndexRecordsOffset + ((long)idx * t.RealIndexRecordBytes) + ix.EntryCount.Offset;
+            long w1Off = t.RealIndexRecordsOffset + ((long)idx * t.RealIndexRecordBytes) + ix.UniqueEntryCount.Offset;
+            if (idx < 0 || w0Off < 0 || w1Off < 0 || w0Off + ix.EntryCount.Width > d.PageSize || w1Off + ix.UniqueEntryCount.Width > d.PageSize)
             {
                 failure = $"physical index {idx} counter at logical offset {w1Off} does not lie on the TableDef's first page";
                 return false;
@@ -586,9 +593,9 @@ public static class TableDefUpdater
         for (int i = 0; i < decrementEntryCounts.Count; i++)
         {
             int idx = decrementEntryCounts[i];
-            int w0Off = EntryCountOffset(idx, d);
-            int w1Off = UniqueEntryCountOffset(idx, d);
-            if (idx < 0 || w0Off + ix.EntryCount.Width > d.PageSize || w1Off + ix.UniqueEntryCount.Width > d.PageSize)
+            long w0Off = t.RealIndexRecordsOffset + ((long)idx * t.RealIndexRecordBytes) + ix.EntryCount.Offset;
+            long w1Off = t.RealIndexRecordsOffset + ((long)idx * t.RealIndexRecordBytes) + ix.UniqueEntryCount.Offset;
+            if (idx < 0 || w0Off < 0 || w1Off < 0 || w0Off + ix.EntryCount.Width > d.PageSize || w1Off + ix.UniqueEntryCount.Width > d.PageSize)
             {
                 failure = $"physical index {idx} counter at logical offset {w0Off} does not lie on the TableDef's first page";
                 return false;

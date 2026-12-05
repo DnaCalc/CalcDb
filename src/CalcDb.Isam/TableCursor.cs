@@ -861,7 +861,10 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
         }
         if (_position.Bof)
         {
-            if (_index is not null && _position.Tag == PositionTag.Before)
+            // r-def-cursor-dao/mdb-pos-table #49: MoveFirst -> MovePrevious -> BOF returns 0f.
+            // r-q68-ready-gate/mdb-pos-create-pages-and-date-append-accdb #40: MoveLast -> Delete -> PercentPosition
+            // -> MovePrevious -> BOF (retreated deleted last-row anchor) still fails 3021 (NoCurrentRecord).
+            if (_index is not null && _position.BofFromDeletedRetreat)
             {
                 failure = CursorFailure.NoCurrentRecord;
                 return null;

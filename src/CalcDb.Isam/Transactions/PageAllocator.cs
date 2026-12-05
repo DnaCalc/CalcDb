@@ -1098,6 +1098,80 @@ public sealed class PageAllocator
     }
 
     /// <summary>
+    /// Reserve the evidenced trailing pages for a shared <c>CreateTable</c> that allocates only interior free pages
+    /// (<c>&lt; ExtentPages</c>): on the 192-page <c>r-q2-cursor-dao-main.accdb</c> fixture with <c>firstFreeBefore == 125</c>
+    /// (<c>evidence/r-q67-ready-gate/coll-append-and-enum-mutation-accdb</c>, <c>after-enum-add-open</c> vs
+    /// <c>after-enum-close</c>), pages 125 and 126 are allocated (<c>0xE0 -&gt; 0x80</c>, keeping 127 free), pages 192..210
+    /// stay free, and pages 211..223 (<c>0xFF 0xFF 0x07 0x00</c> at offsets 4056..4059) are cleared during the session
+    /// and released back to <c>1</c> at <c>Database.Close</c>. Unrecorded interior-only shapes refuse by name.
+    /// </summary>
+    public bool TryReserveInteriorCreateTableTail(
+        uint firstFreeBefore,
+        ReadOnlySpan<byte> globalMapBefore,
+        List<PageEdit> edits,
+        List<uint> reservedPages,
+        out string? failure)
+    {
+        if (!_allowPendingRollbackExtent && _cache.HasPendingRollbackExtent)
+        {
+            failure = PendingRollbackExtentFailure;
+            return false;
+        }
+        MapRules m = _d.Map;
+        if (ExtentPages != 192
+            || firstFreeBefore != 125
+            || globalMapBefore.Length != _d.PageSize
+            || globalMapBefore[_d.DataPage.Kind.Offset] == 0x05
+            || _handedOut.Count != 2
+            || !_handedOut.Contains(125)
+            || !_handedOut.Contains(126)
+            || !TryCapturedGlobalBit(globalMapBefore, 127, out int off127, out byte mask127, out _)
+            || (globalMapBefore[off127] & mask127) == 0)
+        {
+            failure = $"CREATE TABLE allocating only interior free pages (< {ExtentPages}) from first free page {firstFreeBefore} is only recorded for the 192-page / firstFree 125 shape (evidence/r-q67-ready-gate/coll-append-and-enum-mutation-accdb): the tail reservation rule for general interior free layouts is not recorded";
+            return false;
+        }
+        const uint reserveStart = 211;
+        const uint reserveEnd = 224;
+        for (uint page = 192; page < reserveStart; page++)
+        {
+            if (!TryCapturedGlobalBit(globalMapBefore, page, out int off, out byte mask, out _)
+                || (globalMapBefore[off] & mask) == 0)
+            {
+                failure = $"CREATE TABLE interior-free extent tail requires pages [192..211) free before reserving [211..224): page {page} is cleared";
+                return false;
+            }
+        }
+        SortedDictionary<int, byte> clearByOffset = [];
+        for (uint page = reserveStart; page < reserveEnd; page++)
+        {
+            if (!TryCapturedGlobalBit(globalMapBefore, page, out int offset, out byte mask, out failure))
+            {
+                failure = "the global map reservation: " + failure;
+                return false;
+            }
+            if ((globalMapBefore[offset] & mask) == 0)
+            {
+                failure = $"page {page} past file extent {ExtentPages} is already cleared in page {m.GlobalMapPage}: a page-1 extent reservation is already active";
+                return false;
+            }
+            reservedPages.Add(page);
+            _reservedBlockPages.Add(page);
+            clearByOffset[offset] = (byte)(clearByOffset.GetValueOrDefault(offset) | mask);
+        }
+        foreach ((int offset, byte clearMask) in clearByOffset)
+        {
+            edits.Add(new PageEdit(m.GlobalMapPage, new BitDelta(offset, 0, clearMask), PageRole.Map));
+            if (_pendingPage1 is not null)
+            {
+                _pendingPage1[offset] &= (byte)~clearMask;
+            }
+        }
+        failure = null;
+        return true;
+    }
+
+    /// <summary>
     /// The three page-1 steps of a rolled-back ACCDB statement that took one or more new pages
     /// (<c>evidence/r-q29-stmt-rollback-counters/noan-dup-row2-newpage-live</c>, <c>noan-dup-twopages</c>): Group 1
     /// clears the 4-byte (32-page) extent in page 1 (<see cref="ReserveEdits"/>, covering both

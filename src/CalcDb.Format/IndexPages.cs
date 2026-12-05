@@ -430,6 +430,12 @@ public sealed record MapDeclaration(byte Type, uint InlineBase, byte[] InlineBit
         }
         if (type == 1)
         {
+            if (declaration.Length < m.ReferencePointersOffset + m.ReferencePointerBytes
+                || (declaration.Length - m.ReferencePointersOffset) % m.ReferencePointerBytes != 0)
+            {
+                failure = "reference map declaration is truncated or unaligned";
+                return null;
+            }
             var pages = new List<uint>();
             for (int at = m.ReferencePointersOffset; at + m.ReferencePointerBytes <= declaration.Length; at += m.ReferencePointerBytes)
             {
