@@ -133,20 +133,26 @@ public sealed unsafe class Wave59P1DaoCatalogTailsTests : IDisposable
         Ok(Method(tds, "Refresh"));
         Assert.Equal(3376, Fail(Method(db, "Execute", "DROP TABLE Q2NoSuchMarker")).Number);
 
-        // On r-q2-cursor-dao-main.accdb (192 pages, interior free pages 125..127 < 192), DDL allocation stops cleanly
-        // at PageAllocator (unowned CalcDb.Isam) with NotModelled.SchemaAccept.Publication.
-        Failure addRefusal = default!;
+        // evidence/r-q2-cursor-dao/enum-mutation-add-during-walk: CREATE TABLE EnumAdd now succeeds on r-q2-cursor-dao-main.accdb
+        // via PageAllocator.TryReserveInteriorCreateTableTail (192-page / firstFree 125).
+        List<int> counts = [];
         List<string> walked = WalkEnum(tds, i =>
         {
+            counts.Add(Int16Value(Ok(Get(tds, "Count"))));
+            CallResult exec = Method(db, "Execute", "CREATE TABLE EnumAdd (A LONG)");
             if (i == 0)
             {
-                addRefusal = Fail(Method(db, "Execute", "CREATE TABLE EnumAdd (A LONG)"));
+                Ok(exec);
+            }
+            else
+            {
+                Assert.Equal(3010, Fail(exec).Number);
             }
         });
-        Assert.Equal(FailureKind.NotModelled, addRefusal.Kind);
-        Assert.Equal(HResults.E_NOTIMPL, addRefusal.Scode);
-        Assert.Contains("NotModelled.SchemaAccept.Publication", addRefusal.Description);
         Assert.Equal(["Big", "CH", "IbA", "IbB", "MSysACEs", "MSysComplexColumns", "MSysObjects", "MSysQueries", "MSysRelationships", "PA", "Sm", "T"], walked);
+        Assert.All(counts, c => Assert.Equal(12, c));
+        Ok(Method(tds, "Refresh"));
+        Assert.Equal(13, Int16Value(Ok(Get(tds, "Count"))));
     }
 
     [Fact]
@@ -185,11 +191,14 @@ public sealed unsafe class Wave59P1DaoCatalogTailsTests : IDisposable
         DatabaseObject db = OpenDaoPath(path, readOnly: false);
 
         Assert.Equal(3376, Fail(Method(db, "Execute", "DROP TABLE Q2NoSuchMarker")).Number);
-        // Setup CREATE TABLE on r-q2-cursor-dao-main.accdb stops honestly at PageAllocator (125 < 192).
-        Failure f = Fail(Method(db, "Execute", "CREATE TABLE ZDn1 (A LONG)"));
+        // ZDn1 succeeds via TryReserveInteriorCreateTableTail; ZDn2 then stops honestly because non-contiguous reuse
+        // of the session's reserved page-1 extent (next reserved 211 > file extent 192) is not recorded.
+        Ok(Method(db, "Execute", "CREATE TABLE ZDn1 (A LONG)"));
+        Failure f = Fail(Method(db, "Execute", "CREATE TABLE ZDn2 (A LONG)"));
         Assert.Equal(FailureKind.NotModelled, f.Kind);
         Assert.Equal(HResults.E_NOTIMPL, f.Scode);
         Assert.Contains("NotModelled.SchemaAccept.Publication", f.Description);
+        Assert.Contains("211 is not contiguous with file extent 192", f.Description);
     }
 
     [Fact]
@@ -225,10 +234,20 @@ public sealed unsafe class Wave59P1DaoCatalogTailsTests : IDisposable
 
         Assert.Equal(3376, Fail(Method(db, "Execute", "DROP TABLE Q2NoSuchMarker")).Number);
         DatabaseObject db2 = OpenDaoPath(path, readOnly: false);
-        Failure f = Fail(Method(db2, "Execute", "CREATE TABLE Rf1 (A LONG)"));
-        Assert.Equal(FailureKind.NotModelled, f.Kind);
-        Assert.Equal(HResults.E_NOTIMPL, f.Scode);
-        Assert.Contains("NotModelled.SchemaAccept.Publication", f.Description);
+        DispatchObject tds = Recover<DispatchObject>(Ok(Get(db, "TableDefs")));
+        Ok(Method(tds, "Refresh"));
+        Ok(Method(db2, "Execute", "CREATE TABLE Rf1 (A LONG)"));
+
+        List<int> counts = [];
+        List<string> walked = WalkEnum(tds, _ =>
+        {
+            Ok(Method(tds, "Refresh"));
+            counts.Add(Int16Value(Ok(Get(tds, "Count"))));
+        });
+        Assert.Equal(["Big", "CH", "IbA", "IbB", "MSysACEs", "MSysComplexColumns", "MSysObjects", "MSysQueries", "MSysRelationships", "PA", "Sm", "T", "Rf1"], walked);
+        Assert.All(counts, c => Assert.Equal(13, c));
+        Ok(Method(tds, "Refresh"));
+        Assert.Equal(13, Int16Value(Ok(Get(tds, "Count"))));
     }
 
     [Fact]
