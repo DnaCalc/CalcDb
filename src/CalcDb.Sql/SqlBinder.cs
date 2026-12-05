@@ -2,6 +2,7 @@ using System.Globalization;
 
 using CalcDb.Catalog;
 using CalcDb.Expressions;
+using CalcDb.Expressions.Host;
 using CalcDb.Format;
 using CalcDb.Foundation;
 using CalcDb.Isam;
@@ -39,6 +40,9 @@ public interface ISqlDatabase
     IndexNavigator? OpenIndex(TableDefinition table, PhysicalIndex index, out string? failure);
 
     ExpressionContext Context { get; }
+
+    /// <summary>Optional opt-in host extension context for non-portable UDF execution (null for standalone behavior).</summary>
+    ExpressionHostContext? HostContext => null;
 
     /// <summary>
     /// Whether the local table <paramref name="name"/> is a system table whose rows SQL <c>SELECT</c> cannot read
@@ -111,6 +115,9 @@ public sealed class SourceSlot
 
     /// <summary>The bound derived table when this slot is <c>(SELECT …)</c>; null for a base table.</summary>
     internal BoundSelect? Subquery { get; }
+
+    /// <summary>Saved query name when this derived slot was expanded from a saved SELECT view.</summary>
+    internal string? SavedQueryName { get; init; }
 
     /// <summary>For a derived-table slot, which output columns of <see cref="Subquery"/> are referenced by the outer query.</summary>
     internal bool[]? ReferencedColumns { get; }
@@ -749,12 +756,13 @@ public sealed class BoundSelect : IDisposable
     private readonly SelectSyntax _syntax;
     private readonly bool _ownsSyntax;
 
-    private BoundSelect(SelectSyntax syntax, ExpressionContext context, List<QueryParameter> parameters, bool ownsSyntax)
+    private BoundSelect(SelectSyntax syntax, ExpressionContext context, List<QueryParameter> parameters, bool ownsSyntax, ExpressionHostContext? hostContext = null)
     {
         _syntax = syntax;
         Context = context;
         ParameterList = parameters;
         _ownsSyntax = ownsSyntax;
+        HostContext = hostContext;
     }
 
     public string Source => _syntax.Source;
@@ -762,6 +770,12 @@ public sealed class BoundSelect : IDisposable
     internal SelectSyntax Syntax => _syntax;
 
     public ExpressionContext Context { get; }
+
+    /// <summary>Optional host extension context attached when binding this query (null for standalone behavior).</summary>
+    public ExpressionHostContext? HostContext { get; }
+
+    /// <summary>Query-level portability summary aggregated across all bound clauses, subqueries, and derived views (II-10 §22, RQ-EXPR-03).</summary>
+    public PortabilityRequirements Portability { get; private set; } = PortabilityRequirements.Portable;
 
     public IReadOnlyList<SourceSlot> Sources => SourceList;
 
@@ -1147,18 +1161,18 @@ public sealed class BoundSelect : IDisposable
     internal bool WithOwnerAccess => _syntax.WithOwnerAccess;
 
     /// <summary>Parse and bind a statement.</summary>
-    public static BoundSelect? Prepare(string sql, ISqlDatabase database, out SqlFailure? failure, bool ansi92Like = false)
+    public static BoundSelect? Prepare(string sql, ISqlDatabase database, out SqlFailure? failure, bool ansi92Like = false, ExpressionHostContext? hostContext = null)
     {
         SelectSyntax? syntax = SqlParser.Parse(sql, out failure);
-        return syntax is null ? null : Bind(syntax, database, out failure, ansi92Like);
+        return syntax is null ? null : Bind(syntax, database, out failure, ansi92Like, hostContext);
     }
 
     /// <summary>
     /// Bind a parsed statement; it takes the syntax over (disposed with the binding, or at once on failure). The
     /// declarations bind first (II-11 §2), then the arms, each in its own scope, then a union's output shape (§15).
     /// </summary>
-    public static BoundSelect? Bind(SelectSyntax syntax, ISqlDatabase database, out SqlFailure? failure, bool ansi92Like = false) =>
-        Bind(syntax, database, ownsSyntax: true, parameters: [], out failure, ansi92Like: ansi92Like);
+    public static BoundSelect? Bind(SelectSyntax syntax, ISqlDatabase database, out SqlFailure? failure, bool ansi92Like = false, ExpressionHostContext? hostContext = null) =>
+        Bind(syntax, database, ownsSyntax: true, parameters: [], out failure, ansi92Like: ansi92Like, hostContext: hostContext);
 
     internal static BoundSelect? BindWithParameters(
         SelectSyntax syntax,
@@ -1167,8 +1181,9 @@ public sealed class BoundSelect : IDisposable
         out SqlFailure? failure,
         bool allowRepeatedSingleSourceColumn = false,
         bool allowDuplicateOutputNames = false,
-        bool ansi92Like = false) =>
-        Bind(syntax, database, ownsSyntax: false, parameters, out failure, allowRepeatedSingleSourceColumn, allowDuplicateOutputNames: allowDuplicateOutputNames, ansi92Like: ansi92Like);
+        bool ansi92Like = false,
+        ExpressionHostContext? hostContext = null) =>
+        Bind(syntax, database, ownsSyntax: false, parameters, out failure, allowRepeatedSingleSourceColumn, allowDuplicateOutputNames: allowDuplicateOutputNames, ansi92Like: ansi92Like, hostContext: hostContext);
 
     internal static BoundSelect? BindSubquery(
         SelectSyntax syntax,
@@ -1176,8 +1191,9 @@ public sealed class BoundSelect : IDisposable
         List<QueryParameter> parameters,
         OuterScopeChain outerChain,
         out SqlFailure? failure,
-        bool ansi92Like = false) =>
-        Bind(syntax, database, ownsSyntax: false, parameters, out failure, allowRepeatedSingleSourceColumn: false, outerChain: outerChain, ansi92Like: ansi92Like);
+        bool ansi92Like = false,
+        ExpressionHostContext? hostContext = null) =>
+        Bind(syntax, database, ownsSyntax: false, parameters, out failure, allowRepeatedSingleSourceColumn: false, outerChain: outerChain, ansi92Like: ansi92Like, hostContext: hostContext);
 
     private static BoundSelect? Bind(
         SelectSyntax syntax,
@@ -1190,10 +1206,12 @@ public sealed class BoundSelect : IDisposable
         bool allowDuplicateOutputNames = false,
         bool allowViewExpansion = true,
         HashSet<string>? expandingViews = null,
-        bool ansi92Like = false)
+        bool ansi92Like = false,
+        ExpressionHostContext? hostContext = null)
     {
         ExpressionContext context = ansi92Like ? database.Context.WithAnsi92Like(true) : database.Context;
-        var bound = new BoundSelect(syntax, context, parameters, ownsSyntax);
+        ExpressionHostContext? effectiveHostContext = hostContext ?? database.HostContext;
+        var bound = new BoundSelect(syntax, context, parameters, ownsSyntax, effectiveHostContext);
         failure = bound.Declare(syntax.Parameters);
         if (failure is null && ownsSyntax && CountSelects(syntax) > 50)
         {
@@ -1215,7 +1233,85 @@ public sealed class BoundSelect : IDisposable
             return null;
         }
         bound.CheckParameterCount();
+        bound.Portability = bound.ComputePortability();
         return bound;
+    }
+
+    private PortabilityRequirements ComputePortability()
+    {
+        PortabilityRequirements acc = PortabilityRequirements.Portable;
+        if (Arms is not null)
+        {
+            foreach (BoundSelect arm in Arms)
+            {
+                acc = acc.Union(arm.Portability);
+            }
+        }
+        foreach (ResultColumn c in ColumnList)
+        {
+            acc = acc.Union(c.Program.Portability);
+        }
+        if (Tree is not null)
+        {
+            acc = acc.Union(TreePortability(Tree));
+        }
+        if (Where is not null)
+        {
+            acc = acc.Union(Where.Portability);
+        }
+        if (Having is not null)
+        {
+            acc = acc.Union(Having.Portability);
+        }
+        foreach (BoundExpression k in Keys)
+        {
+            acc = acc.Union(k.Portability);
+        }
+        foreach (AggregateSpec a in Aggregates)
+        {
+            if (a.Argument is not null)
+            {
+                acc = acc.Union(a.Argument.Portability);
+            }
+        }
+        foreach (OrderKey o in Order)
+        {
+            acc = acc.Union(o.Program.Portability);
+        }
+        if (Crosstab is not null)
+        {
+            acc = acc.Union(Crosstab.Transform.Portability).Union(Crosstab.Pivot.Portability);
+        }
+        foreach (SourceSlot s in SourceList)
+        {
+            if (s.Subquery is not null)
+            {
+                PortabilityRequirements subPort = s.SavedQueryName is not null
+                    ? s.Subquery.Portability.WithParentProvenance(PortabilityOrigin.SavedQuery(s.SavedQueryName))
+                    : s.Subquery.Portability;
+                acc = acc.Union(subPort);
+            }
+        }
+        foreach (BoundSubquery sub in Subqueries)
+        {
+            acc = acc.Union(sub.Plan.Portability);
+            foreach (OuterBinding ob in sub.OuterBindings)
+            {
+                acc = acc.Union(ob.Expression.Portability);
+            }
+        }
+        foreach (ComplexValueExpansion exp in ComplexExpansionList)
+        {
+            acc = acc.Union(exp.ValueReader.Portability);
+        }
+        return acc;
+
+        static PortabilityRequirements TreePortability(SourceNode node) => node switch
+        {
+            JoinNode j => TreePortability(j.Left).Union(TreePortability(j.Right)).Union(j.On?.Portability),
+            CrossNode c => PortabilityRequirements.UnionAll(c.Items.Select(TreePortability)),
+            _ => PortabilityRequirements.Portable,
+        };
     }
 
     private static int CountSelects(SelectSyntax syntax)
@@ -1305,12 +1401,13 @@ public sealed class BoundSelect : IDisposable
         }
         foreach (SelectSyntax s in syntaxes)
         {
-            var arm = new BoundSelect(s, Context, ParameterList, ownsSyntax: false);
+            var arm = new BoundSelect(s, Context, ParameterList, ownsSyntax: false, HostContext);
             Arms.Add(arm);
             if (new Binder(arm, s, database, allowRepeatedSingleSourceColumn: false, outerChain: outerChain).Run() is { } armFailure)
             {
                 return armFailure;
             }
+            arm.Portability = arm.ComputePortability();
         }
         int width = Arms[0].ColumnList.Count;
         if (Arms.Any(a => a.ColumnList.Count != width))
@@ -1332,7 +1429,7 @@ public sealed class BoundSelect : IDisposable
             UnionConversion conversion = conversions[i];
             int? size = sizes[i];
             var slotSchema = new FixedDerivedSlot(new SlotBinding(i, conversion.Target, conversion.DaoType == 1 ? StaticType.Boolean : StaticType.Value, OperandOrigin.Derived));
-            BoundExpression program = BoundExpression.Bind(new SyntaxNode { Kind = SyntaxKind.Name, Text = Arms[0].ColumnList[i].Name }, slotSchema, Context, out ExpressionFailure? f)!;
+            BoundExpression program = BoundExpression.Bind(new SyntaxNode { Kind = SyntaxKind.Name, Text = Arms[0].ColumnList[i].Name }, slotSchema, Context, HostContext, out ExpressionFailure? f)!;
             if (f is not null)
             {
                 return SqlFailure.Of(f, SqlPhase.Bind, Source, 0, Source.Length);
@@ -1381,7 +1478,7 @@ public sealed class BoundSelect : IDisposable
                         // 1-based ordinal selects slot (pos - 1) directly (safe even with duplicate output column names).
                         UnionConversion conv = conversions[pos - 1];
                         var posSchema = new FixedDerivedSlot(new SlotBinding(pos - 1, conv.Target, conv.DaoType == 1 ? StaticType.Boolean : StaticType.Value, OperandOrigin.Derived));
-                        BoundExpression? posKey = BoundExpression.Bind(new SyntaxNode { Kind = SyntaxKind.Name, Text = Arms[0].ColumnList[pos - 1].Name }, posSchema, Context, out ExpressionFailure? pf);
+                        BoundExpression? posKey = BoundExpression.Bind(new SyntaxNode { Kind = SyntaxKind.Name, Text = Arms[0].ColumnList[pos - 1].Name }, posSchema, Context, HostContext, out ExpressionFailure? pf);
                         if (pf is not null)
                         {
                             return SqlFailure.Of(pf, SqlPhase.Bind, Source, o.Expression.Start, o.Expression.End);
@@ -1400,7 +1497,7 @@ public sealed class BoundSelect : IDisposable
                 string compacted = CompactExpressionQuote(o.Expression.Text(Source).Trim());
                 return SqlFailure.Ace(SqlPhase.Bind, 3351, $"The ORDER BY expression ({compacted}) includes fields that are not selected by the query. Only those fields requested in the first query can be included in an ORDER BY expression.");
             }
-            BoundExpression? key = BoundExpression.Bind(o.Expression.Syntax.Root!, output, Context, out ExpressionFailure? f);
+            BoundExpression? key = BoundExpression.Bind(o.Expression.Syntax.Root!, output, Context, HostContext, out ExpressionFailure? f);
             if (f is not null)
             {
                 return SqlFailure.Of(f, SqlPhase.Bind, Source, o.Expression.Start, o.Expression.End);
@@ -1657,7 +1754,7 @@ public sealed class BoundSelect : IDisposable
     /// Captures outer correlated column/slot references from an enclosing query scope into <see cref="OuterSlot0"/>
     /// slots for an embedded subquery (supports arbitrary nesting depth and shadowing; R-SQL-1 SQL-SUB-03/04).
     /// </summary>
-    internal sealed class OuterScopeChain(ExpressionSchema outerScope, ExpressionContext context, List<OuterBinding> bindings)
+    internal sealed class OuterScopeChain(ExpressionSchema outerScope, ExpressionContext context, List<OuterBinding> bindings, ExpressionHostContext? hostContext = null)
     {
         private readonly Dictionary<string, (int Slot, VarType Declared, StaticType Type, bool IsExtendedDateTime)> _cache =
             new(StringComparer.OrdinalIgnoreCase);
@@ -1708,8 +1805,9 @@ public sealed class BoundSelect : IDisposable
                 new SyntaxNode { Kind = SyntaxKind.Name, Text = name, Offset = node.Offset },
                 outerScope,
                 context,
-                allowBareBinary: true,
-                out ExpressionFailure? err);
+                hostContext,
+                out ExpressionFailure? err,
+                allowBareBinary: true);
             if (expr is null || err is not null)
             {
                 expr?.Dispose();
@@ -2200,6 +2298,7 @@ public sealed class BoundSelect : IDisposable
     private sealed class Binder(BoundSelect bound, SelectSyntax syntax, ISqlDatabase database, bool allowRepeatedSingleSourceColumn = false, OuterScopeChain? outerChain = null, bool allowDuplicateOutputNames = false, bool allowViewExpansion = true, HashSet<string>? expandingViews = null)
     {
         private readonly ExpressionContext _context = bound.Context;
+        private readonly ExpressionHostContext? _hostContext = bound.HostContext;
         private SourceScope _scope = null!;
         private SqlFailure? _deferredSystemTableFailure;
 
@@ -2598,11 +2697,11 @@ public sealed class BoundSelect : IDisposable
                                     }
                                     if (!viewSyntax.WithOwnerAccess)
                                     {
-                                        BoundSelect? viewInner = Bind(viewSyntax, database, ownsSyntax: true, parameters: [], out SqlFailure? viewBindFail, allowViewExpansion: true, expandingViews: activeViews, ansi92Like: _context.Ansi92Like);
+                                        BoundSelect? viewInner = Bind(viewSyntax, database, ownsSyntax: true, parameters: [], out SqlFailure? viewBindFail, allowViewExpansion: true, expandingViews: activeViews, ansi92Like: _context.Ansi92Like, hostContext: _hostContext);
                                         if (viewBindFail is null && viewInner is not null && viewInner.ParameterList.Count == 0)
                                         {
                                             int viewIndex = bound.SourceList.Count;
-                                            bound.SourceList.Add(new SourceSlot(viewIndex, named.ScopeName, viewInner));
+                                            bound.SourceList.Add(new SourceSlot(viewIndex, named.ScopeName, viewInner) { SavedQueryName = named.Name });
                                             node = new TableNode(viewIndex);
                                             return null;
                                         }
@@ -2641,7 +2740,7 @@ public sealed class BoundSelect : IDisposable
                     node = new TableNode(index);
                     return null;
                 case SubquerySource sub:
-                    BoundSelect? inner = Bind(sub.Query, database, ownsSyntax: false, parameters: [], out SqlFailure? subFailure, ansi92Like: _context.Ansi92Like);
+                    BoundSelect? inner = Bind(sub.Query, database, ownsSyntax: false, parameters: [], out SqlFailure? subFailure, ansi92Like: _context.Ansi92Like, hostContext: _hostContext);
                     if (subFailure is not null)
                     {
                         return subFailure;
@@ -3301,7 +3400,7 @@ public sealed class BoundSelect : IDisposable
 
         private SqlFailure? Program(SyntaxNode node, Fragment fragment, ExpressionSchema scope, out BoundExpression? program, bool allowBareBinary = false, bool allowBareGuid = false, bool allowBareComplex = false)
         {
-            program = BoundExpression.Bind(node, scope, _context, allowBareBinary, out ExpressionFailure? failure, allowBareGuid, allowBareComplex);
+            program = BoundExpression.Bind(node, scope, _context, _hostContext, out ExpressionFailure? failure, allowBareBinary, allowBareGuid, allowBareComplex);
             if (failure is null)
             {
                 return null;
@@ -3587,8 +3686,9 @@ public sealed class BoundSelect : IDisposable
                     new SyntaxNode { Kind = SyntaxKind.Name, Text = valCol.Name },
                     readerSchema,
                     _context,
-                    allowBareBinary: true,
+                    _hostContext,
                     out ExpressionFailure? bindFail,
+                    allowBareBinary: true,
                     allowBareGuid: true);
                 if (valReader is null || bindFail is not null)
                 {
@@ -3628,7 +3728,7 @@ public sealed class BoundSelect : IDisposable
             {
                 keyRoot = new SyntaxNode { Kind = SyntaxKind.Name, Text = bf.Column.Name };
                 var schema = new FixedField(bf);
-                key = BoundExpression.Bind(keyRoot, schema, _context, allowBareBinary: bf.Column.TypeCode == NativeTypes.Binary, out ExpressionFailure? f, allowBareGuid: true);
+                key = BoundExpression.Bind(keyRoot, schema, _context, _hostContext, out ExpressionFailure? f, allowBareBinary: bf.Column.TypeCode == NativeTypes.Binary, allowBareGuid: true);
                 return f is not null ? SqlFailure.Of(f, SqlPhase.Bind, syntax.Source, o.Expression.Start, o.Expression.End) : null;
             }
             if (target.Program.BareSlot is int derivedSlot && derivedSlot >= DerivedSlot0 && derivedSlot < ComplexSlot0)
@@ -3637,7 +3737,7 @@ public sealed class BoundSelect : IDisposable
                 keyRoot = new SyntaxNode { Kind = SyntaxKind.Name, Text = target.Name };
                 bool isBool = innerCol.FieldType == 1;
                 var schema = new FixedDerivedSlot(new SlotBinding(derivedSlot, isBool ? VarType.Bool : DeclaredVarTypeOfFieldType(innerCol.FieldType), isBool ? StaticType.Boolean : StaticType.Value, OperandOrigin.Derived, innerCol.FieldType == 26, IsGuid: innerCol.FieldType == 15));
-                key = BoundExpression.Bind(keyRoot, schema, _context, allowBareBinary: true, out ExpressionFailure? f, allowBareGuid: true);
+                key = BoundExpression.Bind(keyRoot, schema, _context, _hostContext, out ExpressionFailure? f, allowBareBinary: true, allowBareGuid: true);
                 return f is not null ? SqlFailure.Of(f, SqlPhase.Bind, syntax.Source, o.Expression.Start, o.Expression.End) : null;
             }
             if (target.Program.BareSlot is int complexSlot && complexSlot >= ComplexSlot0 && complexSlot < ParameterSlot0)
@@ -3647,7 +3747,7 @@ public sealed class BoundSelect : IDisposable
                 keyRoot = new SyntaxNode { Kind = SyntaxKind.Name, Text = target.Name };
                 bool isBool = ft == 1;
                 var schema = new FixedDerivedSlot(new SlotBinding(complexSlot, isBool ? VarType.Bool : DeclaredVarTypeOfFieldType(ft), isBool ? StaticType.Boolean : StaticType.Value, OperandOrigin.Derived, ft == 26, IsGuid: ft == 15));
-                key = BoundExpression.Bind(keyRoot, schema, _context, allowBareBinary: true, out ExpressionFailure? f, allowBareGuid: true);
+                key = BoundExpression.Bind(keyRoot, schema, _context, _hostContext, out ExpressionFailure? f, allowBareBinary: true, allowBareGuid: true);
                 return f is not null ? SqlFailure.Of(f, SqlPhase.Bind, syntax.Source, o.Expression.Start, o.Expression.End) : null;
             }
             keyRoot = o.Expression.Syntax.Root!;
@@ -5011,7 +5111,7 @@ public sealed class BoundSelect : IDisposable
                         bool isBool = innerCol.FieldType == 1 || innerCol.Program.Type == StaticType.Boolean;
                         var slotBinding = new SlotBinding(DerivedSlot0 + i, isBool ? VarType.Bool : DeclaredVarTypeOfFieldType(innerCol.FieldType), isBool ? StaticType.Boolean : StaticType.Value, OperandOrigin.Derived, innerCol.FieldType == 26, IsGuid: innerCol.FieldType == 15);
                         var schema = new FixedDerivedSlot(slotBinding);
-                        BoundExpression program = BoundExpression.Bind(new SyntaxNode { Kind = SyntaxKind.Name, Text = innerCol.Name }, schema, _context, allowBareBinary: true, out ExpressionFailure? failure, allowBareGuid: true)!;
+                        BoundExpression program = BoundExpression.Bind(new SyntaxNode { Kind = SyntaxKind.Name, Text = innerCol.Name }, schema, _context, _hostContext, out ExpressionFailure? failure, allowBareBinary: true, allowBareGuid: true)!;
                         if (failure is not null)
                         {
                             return SqlFailure.Of(failure, SqlPhase.Bind, syntax.Source, item.Offset, item.Offset + 1);
@@ -5039,7 +5139,7 @@ public sealed class BoundSelect : IDisposable
                         continue;
                     }
                     var schema = new FixedField(new ColumnBinding(s.Index, c));
-                    BoundExpression program = BoundExpression.Bind(new SyntaxNode { Kind = SyntaxKind.Name, Text = c.Name }, schema, _context, allowBareBinary: true, out ExpressionFailure? failure, allowBareGuid: true, allowBareComplex: true)!;
+                    BoundExpression program = BoundExpression.Bind(new SyntaxNode { Kind = SyntaxKind.Name, Text = c.Name }, schema, _context, _hostContext, out ExpressionFailure? failure, allowBareBinary: true, allowBareGuid: true, allowBareComplex: true)!;
                     if (failure is not null)
                     {
                         return SqlFailure.Of(failure, SqlPhase.Bind, syntax.Source, item.Offset, item.Offset + 1);
@@ -5830,7 +5930,7 @@ public sealed class BoundSelect : IDisposable
         }
 
         private (SubqueryBinding? Binding, ExpressionFailure? Failure) BindEmbeddedSubquery(SyntaxNode node, ExpressionSchema enclosingScope, OperandContract leftContract) =>
-            BindEmbeddedSubqueryCore(node, enclosingScope, leftContract, bound.ParameterList, bound.Subqueries, database, _context.Ansi92Like);
+            BindEmbeddedSubqueryCore(node, enclosingScope, leftContract, bound.ParameterList, bound.Subqueries, database, _context.Ansi92Like, _hostContext);
 
         /// <summary>
         /// The result of an aggregate over an expression or a derived-table column, by its kind and the argument's DAO type:
@@ -5944,7 +6044,8 @@ public sealed class BoundSelect : IDisposable
         List<QueryParameter> parameters,
         List<BoundSubquery> subqueries,
         ISqlDatabase database,
-        bool ansi92Like = false)
+        bool ansi92Like = false,
+        ExpressionHostContext? hostContext = null)
     {
         if (node.Subquery is not SelectSyntax subSyntax)
         {
@@ -5965,8 +6066,9 @@ public sealed class BoundSelect : IDisposable
         };
         var outerBindings = new List<OuterBinding>();
         ExpressionContext chainCtx = ansi92Like ? database.Context.WithAnsi92Like(true) : database.Context;
-        var chain = new OuterScopeChain(enclosingScope, chainCtx, outerBindings);
-        BoundSelect? subPlan = BindSubquery(subSyntax, database, parameters, chain, out SqlFailure? subFailure, ansi92Like: ansi92Like);
+        ExpressionHostContext? effectiveHostContext = hostContext ?? database.HostContext;
+        var chain = new OuterScopeChain(enclosingScope, chainCtx, outerBindings, effectiveHostContext);
+        BoundSelect? subPlan = BindSubquery(subSyntax, database, parameters, chain, out SqlFailure? subFailure, ansi92Like: ansi92Like, hostContext: effectiveHostContext);
         if (subPlan is null)
         {
             foreach (OuterBinding ob in outerBindings)
@@ -6055,13 +6157,15 @@ public sealed class BoundSelect : IDisposable
         return (new SubqueryBinding(id, resultDeclared, staticType, isBooleanResult), null);
     }
 
-    internal sealed class DomainPlan(BoundExpression? exprProgram, BoundExpression? criteriaProgram, List<BoundSubquery> subqueries) : IDisposable
+    internal sealed class DomainPlan(BoundExpression? exprProgram, BoundExpression? criteriaProgram, List<BoundSubquery> subqueries, PortabilityRequirements portability) : IDisposable
     {
         public BoundExpression? ExprProgram { get; } = exprProgram;
 
         public BoundExpression? CriteriaProgram { get; } = criteriaProgram;
 
         public List<BoundSubquery> Subqueries { get; } = subqueries;
+
+        public PortabilityRequirements Portability { get; } = portability;
 
         public void Dispose()
         {
@@ -6084,10 +6188,12 @@ public sealed class BoundSelect : IDisposable
         SyntaxNode? criteriaRoot,
         ISqlDatabase database,
         out DomainPlan? plan,
-        out SqlFailure? failure)
+        out SqlFailure? failure,
+        ExpressionHostContext? hostContext = null)
     {
         plan = null;
         failure = null;
+        ExpressionHostContext? effectiveHostContext = hostContext ?? database.HostContext;
         var sources = new List<SourceSlot>(1) { new(0, tableName, tableName, table) };
         var parameters = new List<QueryParameter>();
         var subqueries = new List<BoundSubquery>();
@@ -6097,7 +6203,7 @@ public sealed class BoundSelect : IDisposable
             parameters,
             "",
             outerChain: null,
-            (node, enclosing, left) => BindEmbeddedSubqueryCore(node, enclosing, left, parameters, subqueries, database, database.Context.Ansi92Like));
+            (node, enclosing, left) => BindEmbeddedSubqueryCore(node, enclosing, left, parameters, subqueries, database, database.Context.Ansi92Like, effectiveHostContext));
 
         BoundExpression? exprProgram = null;
         BoundExpression? criteriaProgram = null;
@@ -6106,7 +6212,7 @@ public sealed class BoundSelect : IDisposable
             if (exprRoot is not null)
             {
                 scope.InWhere = false;
-                exprProgram = BoundExpression.Bind(exprRoot, scope, database.Context, allowBareBinary: true, out ExpressionFailure? exprErr);
+                exprProgram = BoundExpression.Bind(exprRoot, scope, database.Context, effectiveHostContext, out ExpressionFailure? exprErr, allowBareBinary: true);
                 if (exprErr is not null)
                 {
                     failure = SqlFailure.Of(exprErr, SqlPhase.Bind, exprText, 0, exprText.Length) with { FromDomainFunction = true };
@@ -6116,7 +6222,7 @@ public sealed class BoundSelect : IDisposable
             if (criteriaRoot is not null)
             {
                 scope.InWhere = true;
-                criteriaProgram = BoundExpression.Bind(criteriaRoot, scope, database.Context, allowBareBinary: false, out ExpressionFailure? critErr);
+                criteriaProgram = BoundExpression.Bind(criteriaRoot, scope, database.Context, effectiveHostContext, out ExpressionFailure? critErr, allowBareBinary: false);
                 if (critErr is not null)
                 {
                     failure = SqlFailure.Of(critErr, SqlPhase.Bind, criteriaText, 0, criteriaText.Length) with { FromDomainFunction = true };
@@ -6130,7 +6236,12 @@ public sealed class BoundSelect : IDisposable
                 failure = SqlFailure.Ace(SqlPhase.Bind, 3061, SqlMessages.TooFewParameters(parameters.Count)) with { FromDomainFunction = true };
                 return false;
             }
-            plan = new DomainPlan(exprProgram, criteriaProgram, subqueries);
+            PortabilityRequirements portability = PortabilityRequirements.UnionAll([
+                exprProgram?.Portability,
+                criteriaProgram?.Portability,
+                ..subqueries.Select(s => s.Plan.Portability),
+            ]);
+            plan = new DomainPlan(exprProgram, criteriaProgram, subqueries, portability);
             exprProgram = null;
             criteriaProgram = null;
             subqueries = [];
