@@ -3207,6 +3207,7 @@ public sealed partial class SchemaWriter
         // existing physical index, ACE aliases that physical index (adds only a LogicalIndex entry, 0 pages allocated).
         // Attached DAO Indexes.Append commits with ACE's lazy burst window (R-TXN-1 TXN-FLUSH-BEHIND: +1 when no active
         // burst or >= 1.0 s after an earlier SQL DML/burst commit, +0 within < 0.5 s of the preceding write).
+        DeferredCatalogCommitKind? allowedNoOpTableDef = AllowedNoOpTableDef(workspace, !fromDraftTableCreate && request.Route == SchemaRoute.Dao);
         if (request.Route == SchemaRoute.Dao && !index.PrimaryKey
             && TryFindMatchingPhysicalIndex(table, index, out int aliasedPhysicalNumber))
         {
@@ -3215,7 +3216,12 @@ public sealed partial class SchemaWriter
                 _cache,
                 ObjectSemantics,
                 p => CompileCreateAliasedIndex(p, entry, table, index, (uint)aliasedPhysicalNumber, dateUpdateBits),
+                allowPendingDeferredKind: allowedNoOpTableDef,
                 commitMode: aliasBurstCommit ? CommitMode.LazyBurst : CommitMode.Immediate);
+            if (Published(aliasAccepted) && allowedNoOpTableDef is not null)
+            {
+                workspace.ClearDeferredCatalogCommit(_cache);
+            }
             return new SchemaOutcome(null, aliasAccepted, _pageCount, PublishedAny: Published(aliasAccepted));
         }
         if (!BuildIndexLeaf(table, index, out byte[] leafBytes, out List<byte[]>? sortedEntries, out uint entryCount, out uint uniqueEntryCount, out bool duplicateUnique, out bool duplicateMemoUnique, out bool nullInDisallowOrPrimary, out string? buildFailure))
@@ -3444,7 +3450,12 @@ public sealed partial class SchemaWriter
             _cache,
             ObjectSemantics,
             p => CompileCreateIndex(p, entry, table, index, leafBytes, sortedEntries, entryCount, uniqueEntryCount, dateUpdateBits, sessionReserved, useSessionExtentReservation, out extent, absorbRolledBack, reusableExtentSession: workspace.Depth == 0 && !workspace.IsExclusiveSession(_cache) && workspace.HasReusableExtentSession(_cache)),
+            allowPendingDeferredKind: allowedNoOpTableDef,
             commitMode: daoBurstCommit ? CommitMode.LazyBurst : CommitMode.Immediate);
+        if (Published(accepted) && allowedNoOpTableDef is not null)
+        {
+            workspace.ClearDeferredCatalogCommit(_cache);
+        }
         if (Published(accepted) && absorbRolledBack.Count > 0)
         {
             workspace.RemoveReleasedAtClose(_cache, absorbRolledBack);
@@ -3774,14 +3785,7 @@ public sealed partial class SchemaWriter
         IReadOnlyList<uint> sessionReserved = workspace.SessionReservedPages(_cache);
         bool useExtentReservation = workspace.Depth == 0 && !workspace.IsExclusiveSession(_cache) && !workspace.HasGlobalMapActivity(_cache);
         IReadOnlyList<PageEdit> deferredCloseEdits = isDao ? workspace.PeekDeferredCloseEdits(_cache) : [];
-        DeferredCatalogCommitKind? allowedNoOpTableDef =
-            isDao
-            && workspace.Depth == 0
-            && workspace.TryPeekDeferredCatalogCommit(_cache, out DeferredCatalogCommit? priorTableDef)
-            && priorTableDef!.Kind == DeferredCatalogCommitKind.TableDefAppend
-            && priorTableDef.Edits.All(e => e.Delta is NoOpPageDelta)
-                ? DeferredCatalogCommitKind.TableDefAppend
-                : null;
+        DeferredCatalogCommitKind? allowedNoOpTableDef = AllowedNoOpTableDef(workspace, isDao);
         ulong extent = _pageCount;
         AcceptOutcome accepted = workspace.AcceptSchemaChange(
             _cache,
@@ -3811,6 +3815,15 @@ public sealed partial class SchemaWriter
         }
         return new SchemaOutcome(null, accepted, accepted.Accepted ? extent : _pageCount, PublishedAny: publishedMain || publishedAny);
     }
+
+    private DeferredCatalogCommitKind? AllowedNoOpTableDef(TransactionCoordinator workspace, bool isDao) =>
+        isDao
+        && workspace.Depth == 0
+        && workspace.TryPeekDeferredCatalogCommit(_cache, out DeferredCatalogCommit? priorTableDef)
+        && priorTableDef!.Kind == DeferredCatalogCommitKind.TableDefAppend
+        && priorTableDef.Edits.All(e => e.Delta is NoOpPageDelta)
+            ? DeferredCatalogCommitKind.TableDefAppend
+            : null;
 
     /// <summary>
     /// DAO <c>Relations.Delete(Name)</c> on an ACCDB or Jet 4 MDB database (W-07 / R-CAT-1, R-DAO-1;
@@ -11317,21 +11330,42 @@ public sealed partial class SchemaWriter
                 }
                 if (!DataPages.IsEmpty(oldCopy, _d, lval: true))
                 {
-                    work.Fail($"MSysObjects.LvProp LVAL page {oldPage} still holds other live slots after deleting slot {oldSlot}: growing a shared single-row MSysObjects LVAL page into a chain is not recorded");
-                    return false;
+                    using PagePin? freeMapPin = source.Pin(lvMaps.FreeMap.Page).Pin;
+                    if (freeMapPin is null)
+                    {
+                        work.Fail($"MSysObjects.LvProp FreeMap page {lvMaps.FreeMap.Page} could not be pinned");
+                        return false;
+                    }
+                    if (!MapPages.TryInlineBit(freeMapPin.Bytes, lvMaps.FreeMap.Row, oldPage, _d, out int freeOff, out byte freeMask, out string? freeBitFailure))
+                    {
+                        work.Fail(freeBitFailure!);
+                        return false;
+                    }
+                    if ((freeMapPin.Bytes[freeOff] & freeMask) == 0)
+                    {
+                        work.Fail($"MSysObjects.LvProp LVAL page {oldPage} still holds other live slots after deleting slot {oldSlot} and is not marked free in FreeMap: growing a non-free shared single-row MSysObjects LVAL page into a chain is not recorded");
+                        return false;
+                    }
+                    if (!work.Apply(new PageEdit(oldPage, new LvalDeleteDelta(oldSlot, _d), PageRole.Data)))
+                    {
+                        return false;
+                    }
                 }
-                if (allocator.Free(overlay, oldPage, out string? freeFailure) is null)
+                else
                 {
-                    work.Fail(freeFailure!);
-                    return false;
+                    if (allocator.Free(overlay, oldPage, out string? freeFailure) is null)
+                    {
+                        work.Fail(freeFailure!);
+                        return false;
+                    }
+                    if (!work.Apply(new PageEdit(oldPage, new LvalDeleteAndReleaseDelta(oldSlot, _d), PageRole.Data))
+                        || !ApplyMapBit(work, overlay, lvMaps.OwnedMap, oldPage, member: false, out _)
+                        || !ApplyMapBit(work, overlay, lvMaps.FreeMap, oldPage, member: false, out _))
+                    {
+                        return false;
+                    }
+                    releasedAtClose.Add(oldPage);
                 }
-                if (!work.Apply(new PageEdit(oldPage, new LvalDeleteAndReleaseDelta(oldSlot, _d), PageRole.Data))
-                    || !ApplyMapBit(work, overlay, lvMaps.OwnedMap, oldPage, member: false, out _)
-                    || !ApplyMapBit(work, overlay, lvMaps.FreeMap, oldPage, member: false, out _))
-                {
-                    return false;
-                }
-                releasedAtClose.Add(oldPage);
             }
             int chunkMax = LongValuePlan.ChainChunkPayloadMax;
             int chainPagesCount = (blob.Length + chunkMax - 1) / chunkMax;
