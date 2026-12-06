@@ -524,4 +524,55 @@ public sealed partial class SchemaWriterTests
         CatalogSnapshot cat = CatalogBootstrap.Open(c, D, f.PageCount, out _)!;
         return cat.Entries.Single(e => e.Name == objectName).DateUpdateBits!.Value;
     }
+
+    [Fact]
+    public void R_sort_3_v256_1033_1_CREATE_INDEX_orders_ASCII_index_names_matching_ACE_and_refuses_non_ASCII()
+    {
+        // evidence/r-sort-3/create-version-256 (25badaea18.a2, artifact f1d9fdb0) and
+        // evidence/r-q67-ready-gate/fgi-fgp-fold-and-locale-extra-accdb (2beab66e9a.a1 q67-v256):
+        // Under General 1033/1 (Ace2010 v256), CREATE TABLE T (... PRIMARY KEY PK_T) + CREATE INDEX IX_K orders IX_K < PK_T.
+        ulong ts = BitConverter.DoubleToUInt64Bits(new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc).ToOADate());
+        byte[] empty = NewDatabaseSynthesizer.SynthesizeImage(
+            new NewDatabaseRequest(FileFormat.Ace2010, NewDatabaseRequest.GeneralSort, 1252, ts), D);
+
+        using var s = new Session(empty);
+        s.Create(
+            new CreateTableRequest(
+                "T",
+                [Long("ID"), Text("K", 255), Text("G", 16)],
+                SchemaRoute.Sql,
+                Indexes: [new NewIndex("PK_T", ["ID"], PrimaryKey: true)]),
+            ts,
+            ts);
+
+        s.CreateIndex(
+            new CreateIndexRequest("T", new NewIndex("IX_K", ["K"], PrimaryKey: false), SchemaRoute.Sql),
+            ts);
+        s.SyncExtent();
+        s.Close();
+
+        CatalogSnapshot cat = CatalogBootstrap.Open(s.Cache, D, s.Pages, out _)!;
+        uint tPg = (uint)cat.LocalTables(D).Single(e => e.Name == "T").Id;
+        TableDefinition tDef = TableDefDecoder.Decode(TableDefSegmentView.Open(tPg, p => CopyPage(s.Cache, p), D, 8, out _)!, tPg, D, out _)!;
+
+        byte[] oracleBytes = ArtifactStore.ForRepository(ReplayFixture.Root()).ReadAll("f1d9fdb0baebb4a30cf4ac4f8d7d435cf383c533819e434a4efd9eeece25884f");
+        using var fO = new MemoryDatabaseFile(oracleBytes, D.PageSize);
+        var cO = new PageCache(fO, fO.Incarnation, D.PageSize, 256);
+        CatalogSnapshot catO = CatalogBootstrap.Open(cO, D, fO.PageCount, out _)!;
+        uint tPgO = (uint)catO.LocalTables(D).Single(e => e.Name == "T").Id;
+        TableDefinition tDefO = TableDefDecoder.Decode(TableDefSegmentView.Open(tPgO, p => CopyPage(cO, p), D, 8, out _)!, tPgO, D, out _)!;
+
+        Assert.Equal(tDefO.LogicalIndexes.Select(l => l.Name), tDef.LogicalIndexes.Select(l => l.Name));
+        Assert.Equal(["IX_K", "PK_T"], tDef.LogicalIndexes.Select(l => l.Name).ToArray());
+
+        // Non-[A-Za-z0-9_] logical index name under 1033/1 stays honestly refused.
+        using var sRefuse = new Session(s.File.Snapshot(), exclusive: false);
+        SchemaOutcome nonAsciiIx = sRefuse.Writer().CreateIndex(
+            sRefuse.Workspace,
+            new CreateIndexRequest("T", new NewIndex("IX_ä", ["G"], PrimaryKey: false), SchemaRoute.Sql),
+            ts);
+        Assert.False(nonAsciiIx.Succeeded);
+        Assert.NotNull(nonAsciiIx.Refused);
+        Assert.Contains("FMT1-INDEX-ENUM Open", nonAsciiIx.Refused.Value.NotWritten, StringComparison.Ordinal);
+    }
 }

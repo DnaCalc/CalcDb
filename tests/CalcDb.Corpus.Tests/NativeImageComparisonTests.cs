@@ -4,7 +4,11 @@ using CalcDb.Catalog;
 using CalcDb.Evidence;
 using CalcDb.Format;
 using CalcDb.Isam;
+using CalcDb.Isam.Edit;
+using CalcDb.Isam.Transactions;
 using CalcDb.Oracle.Runner;
+using CalcDb.Storage;
+using CalcDb.Values;
 using Xunit.Abstractions;
 
 namespace CalcDb.Corpus.Tests;
@@ -329,14 +333,33 @@ public sealed class NativeImageComparisonTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public void Non_general_collation_fixture_emits_honest_unresolved_instead_of_false_fault()
+    public void Non_general_collation_fixture_validates_recorded_German_and_emits_unresolved_for_unrecorded_char()
     {
-        // Non-General LCID index key ordering is outside S1-S7 scope and refuses cleanly via NotModelled.SortOrder (Unresolved), never a false Fault.
+        // evidence/r-sort-3/compact-accdb-to-accdb-german (067c40ba) proves all characters in 6724a04c (r-sort-3b-locale-german, 1031/0)
+        // encode via GeneralLegacy, so 6724a04c passes cleanly; mutating '漢' (U+6F22) in the row payload to unrecorded U+05D0
+        // resolves honestly as NotModelled.SortOrder (Unresolved), never a false BTreeKeyEncodeFailed Fault.
         byte[] german = Bytes("6724a04ce9fdd8012863119d239a22aeca39032908d1091dc7811d27cfb07296");
         NativeImageReport report = NativeImageInspector.VerifyStandalone(german);
-        Assert.DoesNotContain(report.Findings, f => f.Severity == StructuralSeverity.Fault);
-        Assert.Contains(report.Findings, f => f.Severity == StructuralSeverity.Unresolved && f.Code == "NotModelled.SortOrder");
-        Assert.False(report.IsValid);
+        Assert.True(report.IsValid, string.Join("; ", report.Findings.Select(f => $"{f.Code}@{f.Path}: {f.Message}")));
+
+        byte[] unrecordedGerman = (byte[])german.Clone();
+        InspectedTable tTable = report.UserTables.Single(t => t.Entry.Name == "T");
+        int hanRowIdx = tTable.Rows.ToList().FindIndex(r => r.Values.Any(v => v.Kind == NativeKind.Text && v.Text == "漢"));
+        Assert.True(hanRowIdx >= 0);
+        RowId hanRid = tTable.Rows[hanRowIdx].Root;
+        FormatDescriptor d = FormatDescriptor.Jet4Family;
+        int pageOff = (int)(hanRid.Page * (long)d.PageSize);
+        SlotView slot = DataPages.CheckedSlot(unrecordedGerman.AsSpan(pageOff, d.PageSize), hanRid.Row, d, out _)!.Value;
+        Span<byte> rowSpan = unrecordedGerman.AsSpan(pageOff + slot.Start, slot.Length);
+        int hanPos = rowSpan.IndexOf(new byte[] { 0x22, 0x6F });
+        Assert.True(hanPos >= 0);
+        rowSpan[hanPos] = 0xD0;
+        rowSpan[hanPos + 1] = 0x05;
+
+        NativeImageReport unresolvedReport = NativeImageInspector.VerifyStandalone(unrecordedGerman, d);
+        Assert.False(unresolvedReport.IsValid);
+        Assert.DoesNotContain(unresolvedReport.Findings, f => f.Severity == StructuralSeverity.Fault);
+        Assert.Contains(unresolvedReport.Findings, f => f.Severity == StructuralSeverity.Unresolved && f.Code == "NotModelled.SortOrder");
     }
 
     [Theory]
@@ -1212,5 +1235,225 @@ public sealed class NativeImageComparisonTests(ITestOutputHelper output)
         FileImageVerdict badPageSlice = FileImageComparison.CompareSliceFromMaps(0, valid.AsSpan(0, 64), garbage.AsSpan(0, 64), validMap with { PageSize = 0 }, validMap);
         Assert.False(badPageSlice.EqualOutsideClock);
         Assert.Equal("page size", badPageSlice.Difference);
+    }
+
+    [Fact]
+    public void Complex_hidden_flat_table_and_index_GUIDs_canonicalize_while_missing_or_wrong_linkage_still_fails()
+    {
+        // Deliverable 1 (evidence/r-q2-ado-misc/create-cx, 7391ca9d): ACE assigns independent random 32-hex GUIDs to
+        // f_<32hex>_<Field> and <Field>_<32hex>. Canonicalizing via MSysComplexColumns + Complex column index must match
+        // across distinct GUIDs while catching missing MSysComplexColumns linkage, mismatched metadata, or wrong flat rows.
+        FormatDescriptor d = FormatDescriptor.Jet4Family;
+        byte[] buildComplexImage(Guid flatGuid)
+        {
+            var localTs = new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc);
+            ulong ts = BitConverter.DoubleToUInt64Bits(localTs.ToOADate());
+            byte[] img = NewDatabaseSynthesizer.SynthesizeImage(NewDatabaseRequest.AccdbGeneral(localTs), d);
+            using var file = new MemoryDatabaseFile(img, d.PageSize);
+            var cache = new PageCache(file, file.Incarnation, d.PageSize, 256);
+            var pub = new DirectPublicationTarget(file);
+            using var ws = new TransactionCoordinator(new LockerId(1)) { Publisher = pub, Clock = static () => TimeSpan.Zero };
+
+            ulong pages = file.PageCount;
+            CatalogSnapshot cat0 = CatalogBootstrap.Open(cache, d, pages, out _)!;
+            var writer = new SchemaWriter(cache, d, cat0, pages, NewDatabaseRequest.GeneralLegacySort);
+
+            SchemaOutcome create = writer.CreateTable(
+                ws,
+                new CreateTableRequest(
+                    "T",
+                    [new NewField("ID", NewFieldType.Long), new NewField("Name", NewFieldType.Text, Size: 50)],
+                    SchemaRoute.Dao,
+                    Indexes: [new NewIndex("PK_T", ["ID"], PrimaryKey: true)]),
+                ts,
+                ts);
+            Assert.True(create.Succeeded, create.Refused?.NotWritten ?? create.Accepted.Detail);
+            pages = create.ExtentPages;
+
+            CatalogSnapshot cat1 = CatalogBootstrap.Open(cache, d, pages, out _)!;
+            var writer2 = new SchemaWriter(cache, d, cat1, pages, NewDatabaseRequest.GeneralLegacySort);
+            SchemaOutcome appendCx = writer2.AddField(
+                ws,
+                new AddFieldRequest("T", new NewField("Tags", NewFieldType.ComplexText, Size: 255), SchemaRoute.Dao, ComplexFlatGuid: flatGuid),
+                ts);
+            Assert.True(appendCx.Succeeded, appendCx.Refused?.NotWritten ?? appendCx.Accepted.Detail);
+            if (ws.NeedsCloseCommit(cache))
+            {
+                Assert.Equal(MutationOpen.None, ws.PublishCloseCommit(cache).Open);
+            }
+            return file.Snapshot();
+        }
+
+        byte[] left = buildComplexImage(Guid.Parse("01FC41F8-22EC-46FB-B2AA-258B0BE6F2F9"));
+        byte[] right = buildComplexImage(Guid.Parse("593A5006-346B-4EF5-AC2F-531E29A5B160"));
+        NativeImageVerdict matched = NativeImageComparison.Compare(left, right, d);
+        Assert.True(matched.Status == ComparisonStatus.Matched, string.Join("; ", matched.Findings.Select(f => $"{f.Code}@{f.Path}: {f.Message}")));
+        Assert.Empty(matched.Findings);
+
+        // Real ACE complex table with populated rows (evidence/r-q2-ado-misc/create-cx, 7391ca9d):
+        // VerifyStandalone passes, schema matches `right` despite different GUIDs (failing only on the 3 missing rows in both T and flat table),
+        // and mutating a hidden flat table row fails View 2.
+        byte[] cxOracle = Bytes("7391ca9d00849fadfc817b9cada3e6bbac51f544df98522eba5fa5e4ec447bf1");
+        NativeImageReport cxOracleReport = NativeImageInspector.VerifyStandalone(cxOracle, d);
+        Assert.True(cxOracleReport.IsValid, string.Join("; ", cxOracleReport.Findings.Select(f => $"{f.Code}@{f.Path}: {f.Message}")));
+
+        NativeImageVerdict schemaMatchesAcrossGuids = NativeImageComparison.Compare(cxOracle, right, d);
+        Assert.Equal(ComparisonStatus.Mismatched, schemaMatchesAcrossGuids.Status);
+        Assert.DoesNotContain(schemaMatchesAcrossGuids.Findings, f => f.Code is "SchemaMissingTable" or "SchemaExtraTable" or "SchemaMissingIndex" or "SchemaExtraIndex" or "SchemaMissingComplexColumn" or "SchemaExtraComplexColumn" or "SchemaComplexColumnMismatch");
+        Assert.Contains(schemaMatchesAcrossGuids.Findings, f => f.View == StructuralView.LogicalRows && f.Path.Contains("f_01FC41F822EC46FBB2AA258B0BE6F2F9_Tags", StringComparison.Ordinal));
+
+        byte[] wrongFlatRow = (byte[])cxOracle.Clone();
+        InspectedTable flatTable = cxOracleReport.UserTables.Single(t => t.Entry.Name.StartsWith("f_", StringComparison.Ordinal));
+        RowId flatRid = flatTable.Rows[0].Root;
+        int flatOff = (int)(flatRid.Page * (long)d.PageSize);
+        SlotView flatSlot = DataPages.CheckedSlot(wrongFlatRow.AsSpan(flatOff, d.PageSize), flatRid.Row, d, out _)!.Value;
+        Span<byte> flatRowSpan = wrongFlatRow.AsSpan(flatOff + flatSlot.Start, flatSlot.Length);
+        int alphaPos = flatRowSpan.IndexOf(System.Text.Encoding.Unicode.GetBytes("alpha"));
+        Assert.True(alphaPos >= 0);
+        System.Text.Encoding.Unicode.GetBytes("gamma").CopyTo(flatRowSpan[alphaPos..]);
+        NativeImageVerdict rowMismatch = NativeImageComparison.Compare(cxOracle, wrongFlatRow, d);
+        Assert.Equal(ComparisonStatus.Mismatched, rowMismatch.Status);
+        Assert.Contains(rowMismatch.Findings, f => f.View == StructuralView.LogicalRows && f.Severity == StructuralSeverity.Fault);
+
+        // Wrong MSysComplexColumns linkage metadata must stop cleanly and emit Faults.
+        byte[] brokenLink = (byte[])right.Clone();
+        NativeImageReport rightReport = NativeImageInspector.VerifyStandalone(brokenLink, d);
+        InspectedTable cc = rightReport.SystemTables.Single(t => t.Entry.Name == "MSysComplexColumns");
+        RowId ccRid = cc.Rows[0].Root;
+        int ccOff = (int)(ccRid.Page * (long)d.PageSize);
+        SlotView ccSlot = DataPages.CheckedSlot(brokenLink.AsSpan(ccOff, d.PageSize), ccRid.Row, d, out _)!.Value;
+        Span<byte> ccRowBytes = brokenLink.AsSpan(ccOff + ccSlot.Start, ccSlot.Length);
+        BinaryPrimitives.WriteInt32LittleEndian(ccRowBytes[(2 + 4)..], 99);
+        NativeImageVerdict linkMismatch = NativeImageComparison.Compare(left, brokenLink, d);
+        Assert.Equal(ComparisonStatus.Mismatched, linkMismatch.Status);
+        Assert.Contains(linkMismatch.Findings, f => f.Code == "SchemaComplexColumnsDangling" && f.Severity == StructuralSeverity.Fault);
+        Assert.Contains(linkMismatch.Findings, f => f.Code == "SchemaMissingComplexColumn" && f.Severity == StructuralSeverity.Fault);
+    }
+
+    [Theory]
+    [InlineData("12e34cd24301812f8078ad3e9cc8383d8cfd604ddbe7f204d292d09d1134a214", "czech-1029")]
+    [InlineData("067c40ba1c54687d42d202f5b3da231cd8d704f8878d79acee92e58b0e47766d", "german-1031")]
+    [InlineData("dabd64cc71c83c015fd66e9fb7085a8bb3115ae25e300837850a74791523543b", "japanese-1041")]
+    [InlineData("27de8234e14d56eef2259febed0715b01fa647f36e9e25f0bd20471f55dde1f4", "swedish-1053")]
+    public void Retained_r_sort_3_compacted_locale_databases_validate_cleanly_and_compact_roundtrips(string sha, string label)
+    {
+        byte[] oracleBytes = Bytes(sha);
+        NativeImageReport report = NativeImageInspector.VerifyStandalone(oracleBytes);
+        Assert.True(report.IsValid, $"{label}: " + string.Join("; ", report.Findings.Select(f => $"{f.Code}@{f.Path}: {f.Message}")));
+
+        ulong ts = BitConverter.DoubleToUInt64Bits(new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc).ToOADate());
+        byte[] srcCorpus = Bytes("433b610ae464f91cac0b1c0fe1b261b3db57b1e01e0177cd2045591ead422f3a");
+        CompactResult compacted = DatabaseCompactor.Compact(
+            srcCorpus,
+            new CompactRequest(FileFormat.Ace2007, TargetSortOrder: report.SortOrder, TargetCodePage: report.CodePage, CreationDateBits: ts));
+        Assert.True(compacted.Succeeded, $"{label} compact failed: {compacted.Detail}");
+
+        NativeImageVerdict cmp = NativeImageComparison.Compare(oracleBytes, compacted.Image!);
+        Assert.Equal(ComparisonStatus.Matched, cmp.Status);
+    }
+
+    [Fact]
+    public void Danish_0406_empty_database_validates_MSysObjects_index_without_NotModelled_SortOrder()
+    {
+        var ts = new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc);
+        byte[] danish = NewDatabaseSynthesizer.SynthesizeImage(
+            NewDatabaseRequest.Accdb(NewDatabaseRequest.DanishSort, 1252, ts));
+        NativeImageReport report = NativeImageInspector.VerifyStandalone(danish);
+        Assert.True(report.IsValid, string.Join("; ", report.Findings.Select(f => $"{f.Code}@{f.Path}: {f.Message}")));
+    }
+
+    [Fact]
+    public void Agile_encrypted_accdb_decrypts_cleanly_with_trace_password_and_stays_unresolved_without_it()
+    {
+        FormatDescriptor d = FormatDescriptor.Jet4Family;
+        var ts = new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc);
+        byte[] plain = NewDatabaseSynthesizer.SynthesizeImage(NewDatabaseRequest.AccdbGeneral(ts), d);
+        byte[] encrypted = (byte[])plain.Clone();
+        IFormatPageCipher cipher = DatabaseProtection.ApplyAccdbAgileHeaderProtection(encrypted.AsSpan(0, d.PageSize), "pwl", d);
+        int pageCount = encrypted.Length / d.PageSize;
+        for (int p = 1; p < pageCount; p++)
+        {
+            int off = p * d.PageSize;
+            cipher.Encode((uint)p, plain.AsSpan(off, d.PageSize), encrypted.AsSpan(off, d.PageSize));
+        }
+
+        // Without password (or with wrong password): stays honestly Unresolved (NotModelled.Encryption, 0 Faults).
+        NativeImageReport noPwd = NativeImageInspector.VerifyStandalone(encrypted, d);
+        Assert.Empty(noPwd.Faults);
+        Assert.Contains(noPwd.Findings, f => f.Severity == StructuralSeverity.Unresolved && f.Code == "NotModelled.Encryption");
+
+        NativeImageReport wrongPwd = NativeImageInspector.VerifyStandalone(encrypted, d, new NativeImageInspectionOptions(Passwords: ["wrong"]));
+        Assert.Empty(wrongPwd.Faults);
+        Assert.Contains(wrongPwd.Findings, f => f.Severity == StructuralSeverity.Unresolved && f.Code == "NotModelled.Encryption");
+
+        // With trace password: authenticates and verifies all 4 views cleanly.
+        NativeImageReport withPwd = NativeImageInspector.VerifyStandalone(encrypted, d, new NativeImageInspectionOptions(Passwords: ["pwl"]));
+        Assert.True(withPwd.IsValid, string.Join("; ", withPwd.Findings.Select(f => $"{f.Code}@{f.Path}: {f.Message}")));
+        Assert.Contains(withPwd.Notes, n => n.Contains("decrypted-image", StringComparison.Ordinal));
+
+        // CallTraceComparison.StructuralRule extracts NewPassword / OpenDatabase ;pwd= from trace.
+        string encSha = Convert.ToHexStringLower(SHA256.HashData(encrypted));
+        Capture makeCap(string dir, string sha) => new()
+        {
+            AttemptId = dir + ".a1",
+            WorkerGeneration = 1,
+            QuestionKey = "qk1-enc-test",
+            Execution = "ReturnedSuccess",
+            CaptureErrors = [],
+            Environment = ((EnvironmentReceipt)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(EnvironmentReceipt)))
+                with { AttemptDirectory = @"C:\runs\" + dir },
+            Events =
+            [
+                new InvokeEvent
+                {
+                    Seq = 1,
+                    ProgramPath = "0",
+                    Target = "d",
+                    Member = "NewPassword",
+                    Flags = 1,
+                    Args = [new CapturedValue { Vt = 8, Text = "" }, new CapturedValue { Vt = 8, Text = "pwl" }],
+                    InvokeHresult = "0x00000000",
+                },
+                new FilesEvent
+                {
+                    Seq = 2,
+                    ProgramPath = "1",
+                    Label = "after-close",
+                    Files =
+                    [
+                        new FileObservation
+                        {
+                            RelativePath = "work/scratch-life.accdb",
+                            Length = encrypted.Length,
+                            Sha256 = sha,
+                            ArtifactRole = "output:work/scratch-life.accdb",
+                        },
+                    ],
+                },
+            ],
+            Artifacts = [new ArtifactRef("output:work/scratch-life.accdb", "output-file", "work/scratch-life.accdb", encrypted.Length, sha)],
+        };
+
+        ComparisonRecord cmp = CallTraceComparison.Compare(
+            "r-q-ado-misc/enc-life-held-cursor-accdb",
+            "oracle.a1",
+            makeCap("o-enc", "0001"),
+            "cand.a1",
+            makeCap("c-enc", encSha),
+            candidateModule: null,
+            CallTraceComparison.StructuralRule,
+            oracleFiles: _ => null,
+            candidateFiles: sha => sha == encSha ? encrypted : null);
+        Assert.Contains(cmp.Differences, diff => CallTraceComparison.IsValidStandaloneFileDifference(diff));
+        Assert.DoesNotContain(cmp.Differences, diff => diff.Actual.Contains("NotModelled.Encryption", StringComparison.Ordinal));
+    }
+
+    private sealed class DirectPublicationTarget(IPositionedFile file) : IPublicationTarget
+    {
+        public IPositionedFile? Writable(PageCache cache, IReadOnlyCollection<ulong> pages, out string? failure)
+        {
+            failure = null;
+            return file;
+        }
     }
 }

@@ -97,8 +97,10 @@ public static class NativeImageComparison
         }
         if (oracle.Profile is not null && candidate.Profile is not null)
         {
-            CompareCatalogAndSchema(oracle, candidate, d, AddFinding);
-            CompareLogicalRowMultisets(oracle, candidate, digest, AddFinding, notes);
+            ComplexCatalogMap oracleComplex = ExtractComplexCatalogMap(oracle);
+            ComplexCatalogMap candidateComplex = ExtractComplexCatalogMap(candidate);
+            CompareCatalogAndSchema(oracle, candidate, oracleComplex, candidateComplex, d, AddFinding);
+            CompareLogicalRowMultisets(oracle, candidate, oracleComplex, candidateComplex, digest, AddFinding, notes);
         }
         else if (!hasFault && !hasUnresolved)
         {
@@ -134,6 +136,8 @@ public static class NativeImageComparison
     private static void CompareCatalogAndSchema(
         NativeImageReport oracle,
         NativeImageReport candidate,
+        ComplexCatalogMap oracleComplex,
+        ComplexCatalogMap candidateComplex,
         FormatDescriptor d,
         Action<StructuralFinding> addFinding)
     {
@@ -170,12 +174,12 @@ public static class NativeImageComparison
 
         ComparePropertyBlobs("MSysDb.Properties", oracle.DatabaseProperties, candidate.DatabaseProperties, addFinding);
 
-        var oraclePageToName = ToSafeLookup(oracle.UserTables, t => t.Definition.FirstPage, t => t.Entry.Name);
-        var candidatePageToName = ToSafeLookup(candidate.UserTables, t => t.Definition.FirstPage, t => t.Entry.Name);
+        var oraclePageToName = ToSafeLookup(oracle.UserTables, t => t.Definition.FirstPage, oracleComplex.CanonicalTableName);
+        var candidatePageToName = ToSafeLookup(candidate.UserTables, t => t.Definition.FirstPage, candidateComplex.CanonicalTableName);
 
-        var oracleByName = ToSafeLookup(oracle.UserTables, t => t.Entry.Name, StringComparer.OrdinalIgnoreCase,
+        var oracleByName = ToSafeLookup(oracle.UserTables, oracleComplex.CanonicalTableName, StringComparer.OrdinalIgnoreCase,
             dup => addFinding(new StructuralFinding(StructuralView.CatalogAndSchema, "SchemaDuplicateTableName", $"oracle.table[{dup.Entry.Name}]", $"Oracle catalog contains duplicate user table name '{dup.Entry.Name}'.")));
-        var candidateByName = ToSafeLookup(candidate.UserTables, t => t.Entry.Name, StringComparer.OrdinalIgnoreCase,
+        var candidateByName = ToSafeLookup(candidate.UserTables, candidateComplex.CanonicalTableName, StringComparer.OrdinalIgnoreCase,
             dup => addFinding(new StructuralFinding(StructuralView.CatalogAndSchema, "SchemaDuplicateTableName", $"table[{dup.Entry.Name}]", $"Candidate catalog contains duplicate user table name '{dup.Entry.Name}'.")));
 
         foreach (string name in oracleByName.Keys.Union(candidateByName.Keys, StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase))
@@ -205,7 +209,10 @@ public static class NativeImageComparison
                 continue;
             }
 
-            if (!string.Equals(ot!.Entry.Name, ct!.Entry.Name, StringComparison.Ordinal))
+            bool isCanonicalComplexFlat = oracleComplex.IsCanonicalFlatTable(ot!.Entry.Id) && candidateComplex.IsCanonicalFlatTable(ct!.Entry.Id);
+            if (isCanonicalComplexFlat
+                ? !string.Equals(ot!.Entry.Name[35..], ct!.Entry.Name[35..], StringComparison.Ordinal)
+                : !string.Equals(ot!.Entry.Name, ct!.Entry.Name, StringComparison.Ordinal))
             {
                 addFinding(new StructuralFinding(
                     StructuralView.CatalogAndSchema,
@@ -219,6 +226,8 @@ public static class NativeImageComparison
             CompareTableSchema(ot, ct, d, oraclePageToName, candidatePageToName, addFinding);
             ComparePropertyBlobs($"table[{ot.Entry.Name}].Properties", ot.Properties, ct.Properties, addFinding);
         }
+
+        CompareComplexColumns(oracleComplex, candidateComplex, addFinding);
 
         CompareQueries(oracle.Queries, candidate.Queries, addFinding);
         CompareRelationships(oracle.Relationships, candidate.Relationships, addFinding);
@@ -289,10 +298,11 @@ public static class NativeImageComparison
             }
         }
 
-        // Compare logical indexes by canonical Name (physical/logical index ordinals and random hex unnamed-PK names may differ across ACE and CalcDb).
-        var oIndexes = ToSafeLookup(od.LogicalIndexes, CanonicalIndexName, StringComparer.OrdinalIgnoreCase,
+        // Compare logical indexes by canonical Name (physical/logical index ordinals, random hex unnamed-PK names,
+        // and random 32-hex complex column index names may differ across ACE and CalcDb).
+        var oIndexes = ToSafeLookup(od.LogicalIndexes, l => CanonicalIndexName(od, l), StringComparer.OrdinalIgnoreCase,
             dup => addFinding(new StructuralFinding(StructuralView.CatalogAndSchema, "SchemaDuplicateIndexName", $"oracle.{tablePath}.index[{dup.Name}]", $"Oracle table '{ot.Entry.Name}' has duplicate index name '{dup.Name}'.")));
-        var cIndexes = ToSafeLookup(cd.LogicalIndexes, CanonicalIndexName, StringComparer.OrdinalIgnoreCase,
+        var cIndexes = ToSafeLookup(cd.LogicalIndexes, l => CanonicalIndexName(cd, l), StringComparer.OrdinalIgnoreCase,
             dup => addFinding(new StructuralFinding(StructuralView.CatalogAndSchema, "SchemaDuplicateIndexName", $"{tablePath}.index[{dup.Name}]", $"Candidate table '{ot.Entry.Name}' has duplicate index name '{dup.Name}'.")));
         var oColsByPhys = ToSafeLookup(od.Columns, c => c.PhysicalNumber, c => c.Name);
         var cColsByPhys = ToSafeLookup(cd.Columns, c => c.PhysicalNumber, c => c.Name);
@@ -326,8 +336,8 @@ public static class NativeImageComparison
 
             PhysicalIndex? op = od.PhysicalOf(ol!);
             PhysicalIndex? cp = cd.PhysicalOf(cl!);
-            string expSig = IndexSignature(ol!, op, oColsByPhys, oraclePageToName, d);
-            string actSig = IndexSignature(cl!, cp, cColsByPhys, candidatePageToName, d);
+            string expSig = IndexSignature(od, ol!, op, oColsByPhys, oraclePageToName, d);
+            string actSig = IndexSignature(cd, cl!, cp, cColsByPhys, candidatePageToName, d);
             if (expSig != actSig)
             {
                 addFinding(new StructuralFinding(
@@ -347,6 +357,7 @@ public static class NativeImageComparison
             $"ord={c.Ordinal};name={c.Name};type={c.TypeCode};flags=0x{c.Flags:X2};ext=0x{c.ExtendedFlags:X2};fixed={c.IsFixed};auto={c.IsAutoNumber};fixOff={c.FixedOffset};varIdx={c.VariableIndex};len={c.Length};prec={c.NumericPrecision};scale={c.NumericScale};calc={c.CalculatedResultType?.ToString(CultureInfo.InvariantCulture) ?? "-"};sort={c.TextSort?.Identifier.ToString(CultureInfo.InvariantCulture) ?? "-"}/{c.TextSort?.Reserved.ToString(CultureInfo.InvariantCulture) ?? "-"}/{c.TextSort?.Version.ToString(CultureInfo.InvariantCulture) ?? "-"}");
 
     private static string IndexSignature(
+        TableDefinition table,
         LogicalIndex l,
         PhysicalIndex? p,
         Dictionary<int, string> colsByPhys,
@@ -362,11 +373,309 @@ public static class NativeImageComparison
         bool required = p?.Required(d.IndexDescriptor) ?? false;
         return string.Create(
             CultureInfo.InvariantCulture,
-            $"name={CanonicalIndexName(l)};type={l.IndexType};unique={unique};ignoreNulls={ignoreNulls};disallowNull={required};relType={l.RelatedTableType};relTable={relTable};upd=0x{l.UpdateAction:X2};del=0x{l.DeleteAction:X2};cols=[{cols}]");
+            $"name={CanonicalIndexName(table, l)};type={l.IndexType};unique={unique};ignoreNulls={ignoreNulls};disallowNull={required};relType={l.RelatedTableType};relTable={relTable};upd=0x{l.UpdateAction:X2};del=0x{l.DeleteAction:X2};cols=[{cols}]");
     }
 
-    private static string CanonicalIndexName(LogicalIndex index) =>
-        IsGeneratedUnnamedPrimaryKeyName(index.Name) ? "(unnamed-primary-key)" : index.Name;
+    private static string CanonicalIndexName(TableDefinition table, LogicalIndex index)
+    {
+        if (IsGeneratedUnnamedPrimaryKeyName(index.Name))
+        {
+            return "(unnamed-primary-key)";
+        }
+        if (TryGetComplexIndexColumnName(table, index, out string? columnName))
+        {
+            return $"(complex-index:{columnName})";
+        }
+        return index.Name;
+    }
+
+    private static bool TryGetComplexIndexColumnName(TableDefinition table, LogicalIndex index, out string? columnName)
+    {
+        columnName = null;
+        if (index.IndexType != 0)
+        {
+            return false;
+        }
+        PhysicalIndex? phys = table.PhysicalOf(index);
+        if (phys is null || phys.Columns.Count != 1)
+        {
+            return false;
+        }
+        int physCol = phys.Columns[0].PhysicalNumber;
+        ColumnDescriptor? col = null;
+        for (int i = 0; i < table.Columns.Count; i++)
+        {
+            if (table.Columns[i].PhysicalNumber == physCol)
+            {
+                col = table.Columns[i];
+                break;
+            }
+        }
+        if (col is null || col.TypeCode != NativeTypes.Complex || !IsGeneratedComplexColumnIndexName(index.Name, col.Name))
+        {
+            return false;
+        }
+        columnName = col.Name;
+        return true;
+    }
+
+    /// <summary>
+    /// Generated hidden index name for a complex column: <c>{ColumnName}_{32-HEX}</c> truncated to 64 characters
+    /// (<c>evidence/r-q2-ado-misc/create-cx</c>: e.g. <c>Tags_B55F6569CB0546C6A58DBE66FCB74779</c>).
+    /// </summary>
+    internal static bool IsGeneratedComplexColumnIndexName(string indexName, string columnName)
+    {
+        if (columnName.Length == 0 || indexName.Length <= columnName.Length + 1 || indexName.Length > 64)
+        {
+            return false;
+        }
+        if (!indexName.StartsWith(columnName, StringComparison.OrdinalIgnoreCase) || indexName[columnName.Length] != '_')
+        {
+            return false;
+        }
+        int hexStart = columnName.Length + 1;
+        int hexLen = indexName.Length - hexStart;
+        int expectedHexLen = Math.Min(32, 64 - hexStart);
+        if (hexLen != expectedHexLen || hexLen == 0)
+        {
+            return false;
+        }
+        for (int i = hexStart; i < indexName.Length; i++)
+        {
+            if (!Uri.IsHexDigit(indexName[i]))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Generated hidden flat backing table name for a complex column: <c>f_{32-HEX}_{ColumnName}</c> truncated to 64
+    /// characters (<c>evidence/r-q2-ado-misc/create-cx</c>: e.g. <c>f_01FC41F822EC46FBB2AA258B0BE6F2F9_Tags</c>).
+    /// </summary>
+    internal static bool IsGeneratedComplexFlatTableName(string tableName, string columnName)
+    {
+        const int PrefixLen = 35; // "f_" (2) + 32 hex + "_" (1)
+        if (columnName.Length == 0 || tableName.Length <= PrefixLen || tableName.Length > 64)
+        {
+            return false;
+        }
+        if (!tableName.StartsWith("f_", StringComparison.Ordinal) || tableName[34] != '_')
+        {
+            return false;
+        }
+        for (int i = 2; i < 34; i++)
+        {
+            if (!Uri.IsHexDigit(tableName[i]))
+            {
+                return false;
+            }
+        }
+        int expectedLen = Math.Min(64, PrefixLen + columnName.Length);
+        if (tableName.Length != expectedLen)
+        {
+            return false;
+        }
+        return columnName.AsSpan(0, expectedLen - PrefixLen).Equals(tableName.AsSpan(PrefixLen), StringComparison.OrdinalIgnoreCase);
+    }
+
+    private sealed record ComplexColumnEntry(
+        string Key,
+        string CanonicalFlatName,
+        string Signature);
+
+    private sealed class ComplexCatalogMap
+    {
+        public Dictionary<int, string> CanonicalFlatNamesById { get; } = [];
+        public Dictionary<string, ComplexColumnEntry> EntriesByKey { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public List<(string ErrorCode, string Path, string Message)> MalformedEntries { get; } = [];
+
+        public string CanonicalTableName(InspectedTable table) =>
+            CanonicalFlatNamesById.TryGetValue(table.Entry.Id, out string? canonical) ? canonical : table.Entry.Name;
+
+        public bool IsCanonicalFlatTable(int tableId) => CanonicalFlatNamesById.ContainsKey(tableId);
+    }
+
+    private static ComplexCatalogMap ExtractComplexCatalogMap(NativeImageReport report)
+    {
+        var map = new ComplexCatalogMap();
+        InspectedTable? cc = null;
+        for (int i = 0; i < report.SystemTables.Count; i++)
+        {
+            if (string.Equals(report.SystemTables[i].Entry.Name, "MSysComplexColumns", StringComparison.OrdinalIgnoreCase))
+            {
+                cc = report.SystemTables[i];
+                break;
+            }
+        }
+        if (cc is null)
+        {
+            return map;
+        }
+
+        int conceptualIdx = FindColumnValueIndex(cc.Definition, "ConceptualTableID");
+        int flatIdx = FindColumnValueIndex(cc.Definition, "FlatTableID");
+        int colNameIdx = FindColumnValueIndex(cc.Definition, "ColumnName");
+        int complexIdIdx = FindColumnValueIndex(cc.Definition, "ComplexID");
+        int complexTypeIdx = FindColumnValueIndex(cc.Definition, "ComplexTypeObjectID");
+        if (conceptualIdx < 0 || flatIdx < 0 || colNameIdx < 0 || complexIdIdx < 0 || complexTypeIdx < 0)
+        {
+            map.MalformedEntries.Add(("SchemaComplexColumnsMalformed", "MSysComplexColumns", "MSysComplexColumns is missing expected schema columns."));
+            return map;
+        }
+
+        var userTablesById = new Dictionary<int, InspectedTable>();
+        foreach (InspectedTable ut in report.UserTables)
+        {
+            userTablesById[ut.Entry.Id] = ut;
+        }
+
+        foreach (InspectedRow row in cc.Rows)
+        {
+            NativeValue vConc = row.Values[conceptualIdx];
+            NativeValue vFlat = row.Values[flatIdx];
+            NativeValue vCol = row.Values[colNameIdx];
+            NativeValue vCid = row.Values[complexIdIdx];
+            NativeValue vType = row.Values[complexTypeIdx];
+            if (vConc.Kind != NativeKind.Long || vFlat.Kind != NativeKind.Long || vCol.Kind != NativeKind.Text || string.IsNullOrEmpty(vCol.Text)
+                || vCid.Kind != NativeKind.Long || vType.Kind != NativeKind.Long)
+            {
+                map.MalformedEntries.Add((
+                    "SchemaComplexColumnsMalformed",
+                    "MSysComplexColumns",
+                    $"MSysComplexColumns contains a row with unexpected value types (conc={vConc.Kind}, flat={vFlat.Kind}, col={vCol.Kind}, cid={vCid.Kind}, type={vType.Kind})."));
+                continue;
+            }
+
+            int conceptualId = (int)vConc.Integer;
+            int flatId = (int)vFlat.Integer;
+            string colName = vCol.Text;
+            long complexId = vCid.Integer;
+            long complexTypeId = vType.Integer;
+
+            if (!userTablesById.TryGetValue(conceptualId, out InspectedTable? parentTable)
+                || !userTablesById.TryGetValue(flatId, out InspectedTable? flatTable))
+            {
+                map.MalformedEntries.Add(("SchemaComplexColumnsDangling", "MSysComplexColumns", $"MSysComplexColumns entry for '{colName}' (conceptual={conceptualId}, flat={flatId}) does not resolve to user tables."));
+                continue;
+            }
+
+            ColumnDescriptor? complexCol = null;
+            foreach (ColumnDescriptor cd in parentTable.Definition.Columns)
+            {
+                if (string.Equals(cd.Name, colName, StringComparison.OrdinalIgnoreCase) && cd.TypeCode == NativeTypes.Complex)
+                {
+                    complexCol = cd;
+                    break;
+                }
+            }
+            if (complexCol is null)
+            {
+                map.MalformedEntries.Add((
+                    "SchemaComplexColumnsMissingColumn",
+                    $"MSysComplexColumns[{parentTable.Entry.Name}.{colName}]",
+                    $"Conceptual table '{parentTable.Entry.Name}' has no Complex column '{colName}' for MSysComplexColumns entry."));
+                continue;
+            }
+            if ((long)complexCol.TypeInfo != complexId)
+            {
+                map.MalformedEntries.Add((
+                    "SchemaComplexColumnsIdMismatch",
+                    $"MSysComplexColumns[{parentTable.Entry.Name}.{colName}]",
+                    $"Complex column '{parentTable.Entry.Name}.{colName}' has TypeInfo={complexCol.TypeInfo}, expected MSysComplexColumns ComplexID={complexId}."));
+                continue;
+            }
+            if (!IsGeneratedComplexFlatTableName(flatTable.Entry.Name, colName))
+            {
+                map.MalformedEntries.Add((
+                    "SchemaComplexColumnsBadFlatName",
+                    $"MSysComplexColumns[{parentTable.Entry.Name}.{colName}]",
+                    $"Flat table '{flatTable.Entry.Name}' does not match expected generated f_<32hex>_{colName} name."));
+                continue;
+            }
+
+            string canonicalFlat = $"(complex-flat:{parentTable.Entry.Name}.{colName})";
+            string key = $"{parentTable.Entry.Name}.{colName}";
+            string sig = string.Create(
+                CultureInfo.InvariantCulture,
+                $"parent={parentTable.Entry.Name};col={colName};complexId={complexId};typeObjId={complexTypeId};flat={canonicalFlat}");
+            if (!map.CanonicalFlatNamesById.TryAdd(flatId, canonicalFlat))
+            {
+                map.MalformedEntries.Add(("SchemaComplexColumnsDuplicate", $"MSysComplexColumns[{key}]", $"Duplicate MSysComplexColumns flat table id {flatId}."));
+                continue;
+            }
+            if (!map.EntriesByKey.TryAdd(key, new ComplexColumnEntry(key, canonicalFlat, sig)))
+            {
+                map.MalformedEntries.Add(("SchemaComplexColumnsDuplicate", $"MSysComplexColumns[{key}]", $"Duplicate MSysComplexColumns entry '{key}'."));
+            }
+        }
+        return map;
+    }
+
+    private static int FindColumnValueIndex(TableDefinition def, string name)
+    {
+        for (int i = 0; i < def.Columns.Count; i++)
+        {
+            if (string.Equals(def.Columns[i].Name, name, StringComparison.OrdinalIgnoreCase))
+            {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static void CompareComplexColumns(
+        ComplexCatalogMap oracle,
+        ComplexCatalogMap candidate,
+        Action<StructuralFinding> addFinding)
+    {
+        foreach ((string code, string path, string msg) in oracle.MalformedEntries)
+        {
+            addFinding(new StructuralFinding(StructuralView.CatalogAndSchema, code, $"oracle.{path}", msg));
+        }
+        foreach ((string code, string path, string msg) in candidate.MalformedEntries)
+        {
+            addFinding(new StructuralFinding(StructuralView.CatalogAndSchema, code, path, msg));
+        }
+        foreach (string key in oracle.EntriesByKey.Keys.Union(candidate.EntriesByKey.Keys, StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase))
+        {
+            bool hasO = oracle.EntriesByKey.TryGetValue(key, out ComplexColumnEntry? oe);
+            bool hasC = candidate.EntriesByKey.TryGetValue(key, out ComplexColumnEntry? ce);
+            if (!hasO)
+            {
+                addFinding(new StructuralFinding(
+                    StructuralView.CatalogAndSchema,
+                    "SchemaExtraComplexColumn",
+                    $"MSysComplexColumns[{ce!.Key}]",
+                    $"Candidate has extra MSysComplexColumns binding '{ce.Key}'.",
+                    Expected: "(absent)",
+                    Actual: ce.Signature));
+                continue;
+            }
+            if (!hasC)
+            {
+                addFinding(new StructuralFinding(
+                    StructuralView.CatalogAndSchema,
+                    "SchemaMissingComplexColumn",
+                    $"MSysComplexColumns[{oe!.Key}]",
+                    $"Candidate is missing MSysComplexColumns binding '{oe.Key}'.",
+                    Expected: oe.Signature,
+                    Actual: "(absent)"));
+                continue;
+            }
+            if (!string.Equals(oe!.Signature, ce!.Signature, StringComparison.Ordinal))
+            {
+                addFinding(new StructuralFinding(
+                    StructuralView.CatalogAndSchema,
+                    "SchemaComplexColumnMismatch",
+                    $"MSysComplexColumns[{oe.Key}]",
+                    $"MSysComplexColumns binding '{oe.Key}' differs.",
+                    Expected: oe.Signature,
+                    Actual: ce.Signature));
+            }
+        }
+    }
 
     internal static bool IsGeneratedUnnamedPrimaryKeyName(string name)
     {
@@ -627,14 +936,17 @@ public static class NativeImageComparison
     private static void CompareLogicalRowMultisets(
         NativeImageReport oracle,
         NativeImageReport candidate,
+        ComplexCatalogMap oracleComplex,
+        ComplexCatalogMap candidateComplex,
         RowDigest digest,
         Action<StructuralFinding> addFinding,
         List<string> notes)
     {
-        var candidateByName = candidate.UserTables.ToDictionary(t => t.Entry.Name, StringComparer.OrdinalIgnoreCase);
-        foreach (InspectedTable ot in oracle.UserTables.OrderBy(t => t.Entry.Name, StringComparer.OrdinalIgnoreCase))
+        var candidateByName = ToSafeLookup(candidate.UserTables, candidateComplex.CanonicalTableName, StringComparer.OrdinalIgnoreCase);
+        foreach (InspectedTable ot in oracle.UserTables.OrderBy(oracleComplex.CanonicalTableName, StringComparer.OrdinalIgnoreCase))
         {
-            if (!candidateByName.TryGetValue(ot.Entry.Name, out InspectedTable? ct))
+            string canonName = oracleComplex.CanonicalTableName(ot);
+            if (!candidateByName.TryGetValue(canonName, out InspectedTable? ct))
             {
                 continue;
             }

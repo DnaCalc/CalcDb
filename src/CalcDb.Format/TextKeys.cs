@@ -366,7 +366,14 @@ internal static class TextKeys
                 {
                     dest[p++] = ov.Primary1;
                 }
-                secondary[s++] = ov.Secondary;
+                if (ov.PrimaryLength > 2)
+                {
+                    dest[p++] = ov.Primary2;
+                }
+                for (int si = 0; si < ov.SecondaryCount; si++)
+                {
+                    secondary[s++] = ov.Secondary;
+                }
                 offset++;
                 idx += ov.AdvanceChars - 1;
                 continue;
@@ -451,13 +458,16 @@ internal static class TextKeys
                     // II-05 §5: the modifier adds to the preceding secondary; with none, it starts a tracked prefix
                     // holding the modifier itself (ACE: U+0301 alone is 7F 01 0C 00 under General – Legacy,
                     // r-sort-3/create-corpus-accdb), which a later position counts.
+                    byte modifier = localeOrder is { } modLoc && LocaleTextKeys.TryGetModifierOverride(modLoc, c, out byte modOverride)
+                        ? modOverride
+                        : r.Modifier;
                     if (s > 0)
                     {
-                        secondary[s - 1] += r.Modifier;
+                        secondary[s - 1] += modifier;
                     }
                     else
                     {
-                        secondary[s++] = r.Modifier;
+                        secondary[s++] = modifier;
                         offset++;
                     }
                     break;

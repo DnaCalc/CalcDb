@@ -612,7 +612,8 @@ public sealed partial class SchemaWriterTests
             Assert.Contains(csCat.LocalTables(D), e => e.Name == "T");
         }
 
-        // Check DatabaseCompactor on r-sort-3-corpus-accdb into CzechSort (currently expected NotModelled.SortOrder for unrecorded corpus chars unless recorded).
+        // evidence/r-sort-3/compact-accdb-to-accdb-czech (12e34cd2) and r-q65-ready-gate q65-czech (61637487c6.a1):
+        // DatabaseCompactor on r-sort-3-corpus-accdb into CzechSort 0x0405 now succeeds with exact ACE key parity.
         string corpusSha = "433b610ae464f91cac0b1c0fe1b261b3db57b1e01e0177cd2045591ead422f3a";
         byte[] corpusBytes = ArtifactStore.ForRepository(ReplayFixture.Root()).ReadAll(corpusSha);
         byte[] decodedCs0 = HeaderMask.Decode(pgcs.AsSpan(0, D.PageSize), D);
@@ -621,9 +622,9 @@ public sealed partial class SchemaWriterTests
             corpusBytes,
             new CompactRequest(FileFormat.Ace2007, TargetSortOrder: NewDatabaseRequest.CzechSort, TargetCodePage: 1250, CreationDateBits: csTs),
             D);
-        // Report explicitly that NotModelled.SortOrder remains for unrecorded Czech corpus chars.
-        Assert.False(czechCompact.Succeeded);
-        Assert.Equal("NotModelled.SortOrder", czechCompact.NotModelledTag);
+        Assert.True(czechCompact.Succeeded, czechCompact.Detail);
+        Assert.Equal(pgcs.Length, czechCompact.Image!.Length);
+        Assert.Empty(Inspector.Inspect(czechCompact.Image, D).Problems);
     }
 
     private static TableEditContext CreateEditContext(Session s, TableDefinition table)

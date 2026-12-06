@@ -30,7 +30,7 @@ public static class LocaleTextKeys
     public const ushort DutchId = 1043;       // 0x0413
     public const ushort InvalidId = 0xFFFF;
 
-    internal readonly record struct OverrideWeight(byte Primary0, byte Primary1, byte PrimaryLength, byte Secondary, int AdvanceChars);
+    internal readonly record struct OverrideWeight(byte Primary0, byte Primary1, byte PrimaryLength, byte Secondary, int AdvanceChars, byte Primary2 = 0, byte SecondaryCount = 1);
 
     /// <summary>Whether <paramref name="order"/> is one of the recorded version-0 non-General sort orders.</summary>
     public static bool IsSupported(TextSortOrder order) =>
@@ -142,6 +142,24 @@ public static class LocaleTextKeys
     private static bool IsRecordedGerman0407Extra(char c) =>
         c is 'ø' or 'α' or 'ά' or 'β' or 'ς' or 'σ' or 'а' or 'б' or 'в' or 'е' or 'ё' or 'я' or 'Я';
 
+    // Exact 112 non-ASCII UTF-16 code units proved in evidence/r-sort-3/compact-accdb-to-accdb-{czech,german,japanese,swedish}
+    // (12e34cd2, 067c40ba, dabd64cc, 27de8234). Any non-ASCII unit outside the recorded sets stays refused.
+    private static bool IsRecordedRSort3CorpusChar(char c) =>
+        c is '\u0080' or '\u009F' or '\u00A0' or '\u00A9' or '\u00AD' or '\u00B2' or '\u00B5' or '\u00BD'
+            or '\u00C5' or '\u00C6' or '\u00C9' or '\u00D6' or '\u00D8' or '\u00DC' or '\u00DF' or '\u00E5'
+            or '\u00E6' or '\u00E8' or '\u00E9' or '\u00EA' or '\u00EB' or '\u00F1' or '\u00F6' or '\u00F8'
+            or '\u00FC' or '\u0113' or '\u0130' or '\u0131' or '\u0132' or '\u0133' or '\u0152' or '\u0153'
+            or '\u017F' or '\u01C4' or '\u01C5' or '\u01C6' or '\u0300' or '\u0301' or '\u0303' or '\u0308'
+            or '\u030A' or '\u0323' or '\u0338' or '\u0345' or '\u03A9' or '\u1E9E' or '\u2003' or '\u200B'
+            or '\u2028' or '\u2122' or '\u2126' or '\u212A' or '\u212B' or '\u2160' or '\u2460' or '\u3000'
+            or '\u3041' or '\u3042' or '\u3044' or '\u3046' or '\u30A1' or '\u30A2' or '\u30A4' or '\u30A6'
+            or '\u30FC' or '\u338F' or '\u3400' or '\u4E00' or '\u4E01' or '\u4E09' or '\u4E2D' or '\u4E8C'
+            or '\u56FD' or '\u570B' or '\u6C49' or '\u6F22' or '\u9FFF' or '\uAC00' or '\uAC01' or '\uD7FF'
+            or '\uD800' or '\uD834' or '\uD835' or '\uD83D' or '\uD840' or '\uDBFF' or '\uDC00' or '\uDC01'
+            or '\uDD1E' or '\uDE00' or '\uDFFF' or '\uE000' or '\uF900' or '\uFB00' or '\uFB01' or '\uFB02'
+            or '\uFB03' or '\uFEFF' or '\uFF11' or '\uFF21' or '\uFF22' or '\uFF23' or '\uFF41' or '\uFF42'
+            or '\uFF43' or '\uFF70' or '\uFF71' or '\uFF72' or '\uFF73' or '\uFFFD' or '\uFFFE' or '\uFFFF';
+
     private static bool ValidateAndCheck(TextSortOrder order, ReadOnlySpan<char> units)
     {
         ushort id = order.Identifier;
@@ -152,12 +170,23 @@ public static class LocaleTextKeys
         {
             return true;
         }
-        bool isFullLocale = id is GermanId or FrenchId or SwedishId or CzechId or JapaneseId or SpanishId;
+        if (id is GermanId or SwedishId or CzechId or JapaneseId)
+        {
+            foreach (char c in units)
+            {
+                if (c >= 0x80 && !(IsRecordedExtendedRepertoire(c) || IsRecordedRSort3CorpusChar(c) || (id == GermanId && IsRecordedGerman0407Extra(c))))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+        bool isFullLocale = id is FrenchId or SpanishId;
         if (isFullLocale)
         {
             foreach (char c in units)
             {
-                if (c >= 0x80 && !(IsRecordedExtendedRepertoire(c) || (id == GermanId && IsRecordedGerman0407Extra(c))))
+                if (c >= 0x80 && !IsRecordedExtendedRepertoire(c))
                 {
                     return false;
                 }
@@ -231,6 +260,18 @@ public static class LocaleTextKeys
         return true;
     }
 
+    internal static bool TryGetModifierOverride(TextSortOrder order, char c, out byte modifier)
+    {
+        // evidence/r-sort-3/compact-accdb-to-accdb-czech (12e34cd2): U+0308 alone encodes as 7F 01 03 00 and o+U+0308 as 7F 64 01 05 00.
+        if (order.Identifier == CzechId && c == '\u0308')
+        {
+            modifier = 0x03;
+            return true;
+        }
+        modifier = 0;
+        return false;
+    }
+
     internal static bool TryGetOverride(TextSortOrder order, ReadOnlySpan<char> units, int index, out OverrideWeight weight)
     {
         char c = units[index];
@@ -238,8 +279,9 @@ public static class LocaleTextKeys
 
         if (id == SwedishId)
         {
-            // r-q53-conv-abspos-subq-loc/createdb-swedish-041d-*, r-q63-ready-gate/sort-non-general-collation-keys-accdb (sv-041D):
-            // w/W -> 71 (sec 03), ü/Ü -> 76 (sec 7B), å/Å -> 79 05, ä/Ä -> 79 07, ö/Ö -> 79 08.
+            // r-q53-conv-abspos-subq-loc/createdb-swedish-041d-*, r-q63-ready-gate/sort-non-general-collation-keys-accdb (sv-041D),
+            // and r-sort-3/compact-accdb-to-accdb-swedish (27de8234):
+            // w/W -> 71 (sec 03), ü/Ü -> 76 (sec 7B), å/Å -> 79 05, ä/Ä -> 79 07, ö/Ö -> 79 08, ø/Ø -> 79 08 (sec 1E).
             switch (c)
             {
                 case 'w' or 'W': weight = new OverrideWeight(0x71, 0x00, 1, 0x03, 1); return true;
@@ -247,6 +289,7 @@ public static class LocaleTextKeys
                 case 'å' or 'Å': weight = new OverrideWeight(0x79, 0x05, 2, 0x02, 1); return true;
                 case 'ä' or 'Ä': weight = new OverrideWeight(0x79, 0x07, 2, 0x02, 1); return true;
                 case 'ö' or 'Ö': weight = new OverrideWeight(0x79, 0x08, 2, 0x02, 1); return true;
+                case 'ø' or 'Ø': weight = new OverrideWeight(0x79, 0x08, 2, 0x1E, 1); return true;
             }
         }
         else if (id == DanishId)
@@ -285,8 +328,10 @@ public static class LocaleTextKeys
         }
         else if (id == CzechId)
         {
-            // r-q60-ready-gate, r-q61-ready-gate (384812b39c.a1 cz-1250-128), r-q63-ready-gate (0185fad55b.a1 cz-0405):
-            // ch/Ch/CH -> 58 03, č/Č -> 4E 03, ř -> 6A 04, š -> 6C 07, ä/ö/ü -> GeneralLegacy primary with sec 0x05.
+            // r-q60-ready-gate, r-q61-ready-gate (384812b39c.a1 cz-1250-128), r-q63-ready-gate (0185fad55b.a1 cz-0405),
+            // and r-sort-3/compact-accdb-to-accdb-czech (12e34cd2):
+            // ch/Ch/CH -> 58 03, č/Č -> 4E 03, ř -> 6A 04, š -> 6C 07, ë -> 51 sec 05, İ -> 59 sec 04,
+            // Ǆ/ǅ/ǆ -> 4F 79 05 (2 placeholders), ä/ö/ü -> GeneralLegacy primary with sec 0x05.
             if ((c is 'c' or 'C') && index + 1 < units.Length && (units[index + 1] is 'h' or 'H'))
             {
                 weight = new OverrideWeight(0x58, 0x03, 2, 0x02, 2);
@@ -298,8 +343,11 @@ public static class LocaleTextKeys
                 case 'ř': weight = new OverrideWeight(0x6A, 0x04, 2, 0x02, 1); return true;
                 case 'š': weight = new OverrideWeight(0x6C, 0x07, 2, 0x02, 1); return true;
                 case 'ä' or 'Ä': weight = new OverrideWeight(0x4A, 0x00, 1, 0x05, 1); return true;
+                case 'ë': weight = new OverrideWeight(0x51, 0x00, 1, 0x05, 1); return true;
+                case 'İ': weight = new OverrideWeight(0x59, 0x00, 1, 0x04, 1); return true;
                 case 'ö' or 'Ö': weight = new OverrideWeight(0x64, 0x00, 1, 0x05, 1); return true;
                 case 'ü' or 'Ü': weight = new OverrideWeight(0x6F, 0x00, 1, 0x05, 1); return true;
+                case 'Ǆ' or 'ǅ' or 'ǆ': weight = new OverrideWeight(0x4F, 0x79, 3, 0x02, 1, Primary2: 0x05, SecondaryCount: 2); return true;
             }
         }
         else if (id == SpanishId)
@@ -324,11 +372,20 @@ public static class LocaleTextKeys
         }
         else if (id == JapaneseId)
         {
-            // r-q61-ready-gate (384812b39c.a1 jp-932-128), r-q63-ready-gate (0185fad55b.a1 jp-0411): 亜 -> 81 08.
-            if (c == '亜')
+            // r-q61-ready-gate (384812b39c.a1 jp-932-128), r-q63-ready-gate (0185fad55b.a1 jp-0411),
+            // and r-sort-3/compact-accdb-to-accdb-japanese (dabd64cc):
+            switch (c)
             {
-                weight = new OverrideWeight(0x81, 0x08, 2, 0x02, 1);
-                return true;
+                case '亜': weight = new OverrideWeight(0x81, 0x08, 2, 0x02, 1); return true;
+                case '一': weight = new OverrideWeight(0x81, 0x56, 2, 0x02, 1); return true;
+                case '漢': weight = new OverrideWeight(0x82, 0xB6, 2, 0x02, 1); return true;
+                case '国': weight = new OverrideWeight(0x84, 0xDC, 2, 0x02, 1); return true;
+                case '三': weight = new OverrideWeight(0x85, 0x61, 2, 0x02, 1); return true;
+                case '中': weight = new OverrideWeight(0x88, 0xBA, 2, 0x02, 1); return true;
+                case '丁': weight = new OverrideWeight(0x88, 0xD1, 2, 0x02, 1); return true;
+                case '二': weight = new OverrideWeight(0x89, 0xF6, 2, 0x02, 1); return true;
+                case '國': weight = new OverrideWeight(0x8F, 0x47, 2, 0x02, 1); return true;
+                case '豈': weight = new OverrideWeight(0x98, 0x6A, 2, 0x02, 1); return true;
             }
         }
         else if (id == TurkishId)

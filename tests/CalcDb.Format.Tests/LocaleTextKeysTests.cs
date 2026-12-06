@@ -115,4 +115,47 @@ public sealed class LocaleTextKeysTests
         Assert.True(IndexKeys.TryWriteField(buf, codec, ascending: true, KeyValue.OfText("あ".AsMemory()), out int kanaLen));
         Assert.Equal([0x7F, 0x7F, 0x02, 0x01, 0x01, 0x01, 0xFF, 0x02, 0x80, 0xFF, 0x80, 0x00], buf[..kanaLen]);
     }
+
+    [Fact]
+    public void Czech_Swedish_Japanese_and_German_r_sort_3_overrides_match_ACE_bytes()
+    {
+        // evidence/r-sort-3/compact-accdb-to-accdb-czech (12e34cd2): U+0308 modifier 0x03, ë (51 sec 05), İ (59 sec 04), Ǆ/ǅ/ǆ (4F 79 05).
+        TextSortOrder cz = new(LocaleTextKeys.CzechId, 0, 0);
+        Assert.Equal([0x7F, 0x01, 0x03, 0x00], EncodeLocale(cz, "\u0308"));
+        Assert.Equal([0x7F, 0x64, 0x01, 0x05, 0x00], EncodeLocale(cz, "o\u0308"));
+        Assert.Equal([0x7F, 0x51, 0x01, 0x05, 0x00], EncodeLocale(cz, "ë"));
+        Assert.Equal([0x7F, 0x59, 0x01, 0x04, 0x00], EncodeLocale(cz, "İ"));
+        Assert.Equal([0x7F, 0x4F, 0x79, 0x05, 0x01, 0x00], EncodeLocale(cz, "Ǆ"));
+        Assert.Equal([0x80, 0xB0, 0x86, 0xFA, 0xFE, 0xFF, 0x00], EncodeLocale(cz, "ǅ", ascending: false));
+        Assert.Equal([0x7F, 0x4F, 0x79, 0x05, 0x01, 0x00], EncodeLocale(cz, "ǆ"));
+
+        // evidence/r-sort-3/compact-accdb-to-accdb-swedish (27de8234): ø/Ø -> 79 08 (sec 1E).
+        TextSortOrder sv = new(LocaleTextKeys.SwedishId, 0, 0);
+        Assert.Equal([0x7F, 0x79, 0x08, 0x01, 0x1E, 0x00], EncodeLocale(sv, "ø"));
+        Assert.Equal([0x7F, 0x79, 0x08, 0x01, 0x1E, 0x00], EncodeLocale(sv, "Ø"));
+        Assert.Equal([0x80, 0x86, 0xF7, 0xFE, 0xE1, 0xFF, 0x00], EncodeLocale(sv, "ø", ascending: false));
+
+        // evidence/r-sort-3/compact-accdb-to-accdb-japanese (dabd64cc): recorded Kanji weights + multi-char "一二".
+        TextSortOrder jp = new(LocaleTextKeys.JapaneseId, 0, 0);
+        Assert.Equal([0x7F, 0x81, 0x56, 0x01, 0x00], EncodeLocale(jp, "一"));
+        Assert.Equal([0x7F, 0x81, 0x56, 0x89, 0xF6, 0x01, 0x00], EncodeLocale(jp, "一二"));
+        Assert.Equal([0x7F, 0x82, 0xB6, 0x01, 0x00], EncodeLocale(jp, "漢"));
+        Assert.Equal([0x80, 0x7D, 0x49, 0xFE, 0xFF, 0x00], EncodeLocale(jp, "漢", ascending: false));
+        Assert.Equal([0x7F, 0x84, 0xDC, 0x01, 0x00], EncodeLocale(jp, "国"));
+        Assert.Equal([0x7F, 0x85, 0x61, 0x01, 0x00], EncodeLocale(jp, "三"));
+        Assert.Equal([0x7F, 0x88, 0xBA, 0x01, 0x00], EncodeLocale(jp, "中"));
+        Assert.Equal([0x7F, 0x88, 0xD1, 0x01, 0x00], EncodeLocale(jp, "丁"));
+        Assert.Equal([0x7F, 0x89, 0xF6, 0x01, 0x00], EncodeLocale(jp, "二"));
+        Assert.Equal([0x7F, 0x8F, 0x47, 0x01, 0x00], EncodeLocale(jp, "國"));
+        Assert.Equal([0x7F, 0x98, 0x6A, 0x01, 0x00], EncodeLocale(jp, "豈"));
+
+        // evidence/r-sort-3/compact-accdb-to-accdb-german (067c40ba): r-sort-3 corpus chars encode via GeneralLegacy; unrecorded tokens stay refused.
+        TextSortOrder de = new(LocaleTextKeys.GermanId, 0, 0);
+        Assert.Equal([0x7F, 0xC0, 0xB6, 0x01, 0x00], EncodeLocale(de, "漢"));
+        byte[] buf = new byte[64];
+        Assert.False(LocaleTextKeys.TryEncode(cz, "\u05D0", true, buf, out _));
+        Assert.False(LocaleTextKeys.TryEncode(sv, "\u05D0", true, buf, out _));
+        Assert.False(LocaleTextKeys.TryEncode(jp, "\u05D0", true, buf, out _));
+        Assert.False(LocaleTextKeys.TryEncode(de, "\u05D0", true, buf, out _));
+    }
 }

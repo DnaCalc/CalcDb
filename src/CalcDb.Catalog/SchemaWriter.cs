@@ -1189,7 +1189,7 @@ public sealed partial class SchemaWriter
                 }
                 if (!SupportsLogicalIndexNameSortOrder())
                 {
-                    return new SchemaRefusal(null, $"CREATE TABLE with multiple indexes under sort order {_sortOrder}: logical index name sort order is recorded only for General Legacy (1033/0) and supported LocaleTextKeys sort orders (FMT1-INDEX-ENUM)");
+                    return new SchemaRefusal(null, $"CREATE TABLE with multiple indexes under sort order {_sortOrder}: logical index name sort order is recorded only for General (1033/0, 1033/1) and supported LocaleTextKeys sort orders (FMT1-INDEX-ENUM)");
                 }
                 switch (FieldNameComparison.ConstraintNameLookupClashOf(pk.Name, uq.Name, _sortOrder, out string? idxNameUndecided))
                 {
@@ -6186,7 +6186,7 @@ public sealed partial class SchemaWriter
         }
         if (!SupportsLogicalIndexNameSortOrder())
         {
-            return new SchemaOutcome(new SchemaRefusal(null, $"RenameIndex under sort order {_sortOrder}: logical index name sort order is recorded only for General Legacy (1033/0) and supported LocaleTextKeys sort orders"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, $"RenameIndex under sort order {_sortOrder}: logical index name sort order is recorded only for General (1033/0, 1033/1) and supported LocaleTextKeys sort orders"), default, _pageCount);
         }
         if (!CanCompareLogicalIndexName(request.NewName))
         {
@@ -12387,7 +12387,7 @@ public sealed partial class SchemaWriter
         }
         if (!SupportsLogicalIndexNameSortOrder())
         {
-            return new SchemaRefusal(null, $"FOREIGN KEY '{fk.Name}' under sort order {_sortOrder}: logical index name sort order is recorded only for General Legacy (1033/0) and supported LocaleTextKeys sort orders (FMT1-INDEX-ENUM)");
+            return new SchemaRefusal(null, $"FOREIGN KEY '{fk.Name}' under sort order {_sortOrder}: logical index name sort order is recorded only for General (1033/0, 1033/1) and supported LocaleTextKeys sort orders (FMT1-INDEX-ENUM)");
         }
         if (!fk.DontEnforce && !CanCompareLogicalIndexName(fk.Name))
         {
@@ -14969,7 +14969,7 @@ public sealed partial class SchemaWriter
         }
         if (!SupportsLogicalIndexNameSortOrder())
         {
-            return new SchemaRefusal(null, $"CREATE INDEX {newIndex.Name} on a table with existing indexes under sort order {_sortOrder}: logical index name sort order is recorded only for General Legacy (1033/0) and supported LocaleTextKeys sort orders (FMT1-INDEX-ENUM)");
+            return new SchemaRefusal(null, $"CREATE INDEX {newIndex.Name} on a table with existing indexes under sort order {_sortOrder}: logical index name sort order is recorded only for General (1033/0, 1033/1) and supported LocaleTextKeys sort orders (FMT1-INDEX-ENUM)");
         }
         int count = table.LogicalIndexes.Count;
         bool[] seenLogical = new bool[count];
@@ -15038,13 +15038,13 @@ public sealed partial class SchemaWriter
         return null;
     }
 
-    private SortDescriptor? GeneralLegacySort() =>
-        _sortOrder is { Identifier: TextSortOrder.GeneralIdentifier, Reserved: 0, Version: 0 }
+    private SortDescriptor? GeneralIndexNameSort() =>
+        _sortOrder is { Identifier: TextSortOrder.GeneralIdentifier, Reserved: 0, Version: 0 or 1 }
             ? SortDescriptors.For(_sortOrder, out _)
             : null;
 
     private bool SupportsLogicalIndexNameSortOrder() =>
-        GeneralLegacySort() is not null
+        GeneralIndexNameSort() is not null
         || (_sortOrder is { Reserved: 0, Version: 0 } && LocaleTextKeys.IsSupported(_sortOrder));
 
     private bool CanCompareLogicalIndexName(string name)
@@ -15053,7 +15053,7 @@ public sealed partial class SchemaWriter
         {
             return false;
         }
-        if (GeneralLegacySort() is not null)
+        if (GeneralIndexNameSort() is not null)
         {
             return true;
         }
@@ -15067,7 +15067,7 @@ public sealed partial class SchemaWriter
 
     private int CompareLogicalIndexNames(string left, string right)
     {
-        if (GeneralLegacySort() is { } sort)
+        if (GeneralIndexNameSort() is { } sort)
         {
             return TextOrder.Compare(sort, left, right);
         }

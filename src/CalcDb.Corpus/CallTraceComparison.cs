@@ -442,9 +442,10 @@ public static class CallTraceComparison
                 // still verify the candidate image standalone so structural faults are surfaced separately from missing oracle bytes.
                 string? detail = DescribeReconstructionFailure(xOutcome, ReadReconstructionOutcome.Reconstructed, bothMissing: false);
                 bool candidateOpen = HasCompanionLockFile(a, relPath);
+                IReadOnlyList<string> tracePasswords = ExtractTracePasswords(actualEvents, expectedEvents, eventIndex);
                 NativeImageReport standalone = NativeImageInspector.VerifyStandalone(
                     yb,
-                    options: new NativeImageInspectionOptions(AllowDeferredGlobalFreeOnOpenDatabase: candidateOpen));
+                    options: new NativeImageInspectionOptions(AllowDeferredGlobalFreeOnOpenDatabase: candidateOpen, Passwords: tracePasswords));
                 x.Remove("pageHashes");
                 y.Remove("pageHashes");
                 if (xLength != yLength)
@@ -493,10 +494,11 @@ public static class CallTraceComparison
 
             blockFiles[relPath] = new VerifiedFilePair(xb, yb);
             bool bothOpen = HasCompanionLockFile(e, relPath) && HasCompanionLockFile(a, relPath);
+            IReadOnlyList<string> pairPasswords = ExtractTracePasswords(actualEvents, expectedEvents, eventIndex);
             NativeImageVerdict verdict = NativeImageComparison.Compare(
                 xb,
                 yb,
-                options: new NativeImageInspectionOptions(AllowDeferredGlobalFreeOnOpenDatabase: bothOpen));
+                options: new NativeImageInspectionOptions(AllowDeferredGlobalFreeOnOpenDatabase: bothOpen, Passwords: pairPasswords));
             x.Remove("pageHashes");
             y.Remove("pageHashes");
             if (verdict.Matched)
@@ -562,6 +564,77 @@ public static class CallTraceComparison
             }
         }
         return false;
+    }
+
+    private static IReadOnlyList<string> ExtractTracePasswords(CaptureEvent[] primaryEvents, CaptureEvent[] secondaryEvents, int upToIndex)
+    {
+        var list = new List<string>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        CollectTracePasswords(primaryEvents, upToIndex, seen, list);
+        CollectTracePasswords(secondaryEvents, upToIndex, seen, list);
+        return list;
+    }
+
+    private static void CollectTracePasswords(CaptureEvent[] events, int upToIndex, HashSet<string> seen, List<string> list)
+    {
+        int limit = Math.Min(upToIndex, events.Length - 1);
+        for (int i = 0; i <= limit; i++)
+        {
+            if (events[i] is not InvokeEvent inv)
+            {
+                continue;
+            }
+            if (inv.InvokeHresult is { } hr && !string.Equals(hr, EvidenceSlim.SOk, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            if (string.Equals(inv.Member, "NewPassword", StringComparison.OrdinalIgnoreCase)
+                && inv.Args.Count >= 2
+                && inv.Args[1].Text is { Length: > 0 } newPwd
+                && seen.Add(newPwd))
+            {
+                list.Add(newPwd);
+            }
+            foreach (CapturedValue arg in inv.Args)
+            {
+                if (arg.Text is { Length: > 0 } text)
+                {
+                    ExtractConnectStringPasswords(text, seen, list);
+                }
+            }
+        }
+    }
+
+    private static void ExtractConnectStringPasswords(string text, HashSet<string> seen, List<string> list)
+    {
+        if (!text.Contains('='))
+        {
+            return;
+        }
+        foreach (string part in text.Split(';'))
+        {
+            int eq = part.IndexOf('=');
+            if (eq <= 0)
+            {
+                continue;
+            }
+            ReadOnlySpan<char> key = part.AsSpan(0, eq).Trim();
+            if (key.Equals("pwd", StringComparison.OrdinalIgnoreCase)
+                || key.Equals("password", StringComparison.OrdinalIgnoreCase)
+                || key.Equals("jet oledb:database password", StringComparison.OrdinalIgnoreCase))
+            {
+                ReadOnlySpan<char> rawVal = part.AsSpan(eq + 1).Trim();
+                if (rawVal.Length >= 2 && ((rawVal[0] == '\'' && rawVal[^1] == '\'') || (rawVal[0] == '"' && rawVal[^1] == '"')))
+                {
+                    rawVal = rawVal[1..^1];
+                }
+                string value = rawVal.ToString();
+                if (value.Length > 0 && seen.Add(value))
+                {
+                    list.Add(value);
+                }
+            }
+        }
     }
 
     /// <summary>

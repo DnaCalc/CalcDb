@@ -324,9 +324,10 @@ public sealed class NativeTextKeyTests(ITestOutputHelper output)
                     Assert.Null(SortDescriptors.Family(first.TextSort!.Value, out _));
                     TableCursor cursor = TableCursor.Open(db.Cache, D, table, db.PageCount, 1, out _)!;
                     Assert.Equal(IndexRefusal.None, cursor.SetIndex(logical.Name));
-                    // 1029 (Czech), 1053 (Swedish), 1041 (Japanese), 1031 (German) encode recorded tokens and refuse unrecorded
-                    // tokens (e.g. U+6F22) with SortOrderNotModelled, whereas 2057 (UK English, r-sort-3b/lu-seek-ops d2d78e1dbe.a1)
-                    // and 1049 (Russian, 216d483f43.a1) use the full GeneralLegacy repertoire including U+6F22.
+                    // 1029 (Czech), 1053 (Swedish), 1041 (Japanese), 1031 (German) encode recorded tokens (including the
+                    // 112 non-ASCII units proved by r-sort-3/compact-accdb-to-accdb-*) and refuse unrecorded tokens
+                    // (e.g. U+05D0) with SortOrderNotModelled, whereas 2057 (UK English, r-sort-3b/lu-seek-ops d2d78e1dbe.a1)
+                    // and 1049 (Russian, 216d483f43.a1) use the full GeneralLegacy repertoire including U+05D0.
                     if (LocaleTextKeys.IsSupported(first.TextSort!.Value))
                     {
                         Assert.Equal(IndexRefusal.None, cursor.Seek(SeekOperator.GreaterOrEqual, [new SeekKey(KeyValue.OfText("a".AsMemory()))], out _));
@@ -339,7 +340,7 @@ public sealed class NativeTextKeyTests(ITestOutputHelper output)
                     }
                     else
                     {
-                        string refusedSeekToken = LocaleTextKeys.IsSupported(first.TextSort!.Value) ? "\u6F22" : "a";
+                        string refusedSeekToken = LocaleTextKeys.IsSupported(first.TextSort!.Value) ? "\u05D0" : "a";
                         RowToken? before = cursor.Current;
                         long counted = CalcDb.Foundation.Diagnostics.CostCounters.Current.SortOrderTextSeekRefusals;
                         Assert.Equal(IndexRefusal.SortOrderNotModelled, cursor.Seek(SeekOperator.Equal, [new SeekKey(KeyValue.OfText(refusedSeekToken.AsMemory()))], out bool found));

@@ -333,7 +333,7 @@ public sealed class Wave45R63SortCollationTests(ITestOutputHelper output)
         Assert.Equal(IndexRefusal.None, cur.SetIndex("IX_KD"));
         Assert.Equal(IndexRefusal.None, cur.Seek(SeekOperator.Equal, [new SeekKey(KeyValue.OfText(seekText.AsMemory()))], out bool descFound));
         Assert.Equal(expectedFound, descFound);
-        Assert.Equal(IndexRefusal.SortOrderNotModelled, cur.Seek(SeekOperator.Equal, [new SeekKey(KeyValue.OfText("\u6F22".AsMemory()))], out _));
+        Assert.Equal(IndexRefusal.SortOrderNotModelled, cur.Seek(SeekOperator.Equal, [new SeekKey(KeyValue.OfText("\u05D0".AsMemory()))], out _));
 
         // 2-level IX_KBig (root P52 -> leaves P53..P54/P55)
         CatalogEntry bEnt = cat.LocalTables(d).Single(e => e.Name == "TBig");

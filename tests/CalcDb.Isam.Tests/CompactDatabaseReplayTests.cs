@@ -141,12 +141,12 @@ public sealed class CompactDatabaseReplayTests
         Assert.False(bufA[..lenA].SequenceEqual(bufB[..lenB]));
         Assert.Equal(lenB + 1, lenA);
 
-        // r-q63-ready-gate 0185fad55b (sv-041D P44): Swedish 'w'/'W' shares primary 0x71 with secondary 0x03; unrecorded U+6F22 refused.
+        // r-q63-ready-gate 0185fad55b (sv-041D P44): Swedish 'w'/'W' shares primary 0x71 with secondary 0x03; unrecorded U+05D0 refused.
         Assert.True(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.SwedishSort, "w", true, bufA, out int swLen));
         Assert.Equal([0x7F, 0x71, 0x01, 0x03, 0x00], bufA[..swLen].ToArray());
         Assert.True(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.SwedishSort, "W", true, bufA, out _));
         Assert.True(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.SwedishSort, "åw", true, bufA, out _));
-        Assert.False(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.SwedishSort, "\u6F22", true, bufA, out _));
+        Assert.False(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.SwedishSort, "\u05D0", true, bufA, out _));
     }
 
     [Theory]
@@ -383,7 +383,7 @@ public sealed class CompactDatabaseReplayTests
     {
         Span<byte> buf = stackalloc byte[64];
 
-        // Czech: 'č' -> 4E 03, 'ch' -> 58 03, 'Ch' -> 58 03 (r-q63 0185fad55b), 'ř' -> 6A 04; unrecorded U+6F22 refused.
+        // Czech: 'č' -> 4E 03, 'ch' -> 58 03, 'Ch' -> 58 03 (r-q63 0185fad55b), 'ř' -> 6A 04; unrecorded U+05D0 refused.
         Assert.True(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.CzechSort, "č", true, buf, out int czLen));
         Assert.Equal([0x7F, 0x4E, 0x03, 0x01, 0x00], buf[..czLen].ToArray());
         Assert.True(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.CzechSort, "ch", true, buf, out int czChLen));
@@ -391,12 +391,12 @@ public sealed class CompactDatabaseReplayTests
         Assert.True(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.CzechSort, "Ch", true, buf, out _));
         Assert.True(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.CzechSort, "ř", true, buf, out int czRLen));
         Assert.Equal([0x7F, 0x6A, 0x04, 0x01, 0x00], buf[..czRLen].ToArray());
-        Assert.False(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.CzechSort, "\u6F22", true, buf, out _));
+        Assert.False(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.CzechSort, "\u05D0", true, buf, out _));
 
-        // Japanese: '亜' primary 81 08, GeneralLegacy chars allowed; other kanji like '漢' refused.
+        // Japanese: '亜' primary 81 08, r-sort-3 kanji/kana chars allowed; unrecorded U+05D0 refused.
         Assert.True(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.JapaneseSort, "亜", true, buf, out int jpLen));
         Assert.Equal([0x7F, 0x81, 0x08, 0x01, 0x00], buf[..jpLen].ToArray());
-        Assert.False(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.JapaneseSort, "漢", true, buf, out _));
+        Assert.False(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.JapaneseSort, "\u05D0", true, buf, out _));
 
         // German & Swedish admit the recorded non-native test tokens ('å', 'č', 'ß', 'あ', 'ア', '亜').
         Assert.True(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.GermanSort, "亜", true, buf, out _));

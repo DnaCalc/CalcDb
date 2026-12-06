@@ -148,9 +148,8 @@ public sealed class AccdbV256AndExtraLocalesTests
         Assert.True(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.DanishSort, "aa", true, buf, out int daAaLen));
         Assert.Equal([0x7F, 0x79, 0x09, 0x01, 0x03, 0x00], buf[..daAaLen].ToArray());
         Assert.False(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.DanishSort, "ž", true, buf, out _));
-        // "あ" uses GeneralLegacy weights per r-q61-ready-gate/compact-locales-and-sortorder-accdb-mdb (384812b39c.a1);
-        // other unrecorded kanji like "漢" remain refused.
-        Assert.False(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.JapaneseSort, "漢", true, buf, out _));
+        // "あ" and r-sort-3 kanji ("漢" etc.) use recorded weights; unrecorded characters like "\u05D0" remain refused.
+        Assert.False(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.JapaneseSort, "\u05D0", true, buf, out _));
     }
 
     private static byte[] ReadCaptureBytes(int readEventIndex)

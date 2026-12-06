@@ -49,7 +49,8 @@ public sealed record InspectedTable(
 /// <summary>Options controlling standalone 4-view verification (<see cref="NativeImageInspector.VerifyStandalone"/>).</summary>
 public sealed record NativeImageInspectionOptions(
     bool RequireExactTableDefRowCount = false,
-    bool AllowDeferredGlobalFreeOnOpenDatabase = false)
+    bool AllowDeferredGlobalFreeOnOpenDatabase = false,
+    IReadOnlyList<string>? Passwords = null)
 {
     public static NativeImageInspectionOptions Default { get; } = new();
 
@@ -216,6 +217,39 @@ public static class NativeImageInspector
             };
         }
 
+        bool authenticatedProtection = false;
+        if (opts.Passwords is { Count: > 0 } candidatePasswords
+            && DatabaseProtection.Inspect(page0, d) is { } protInfo
+            && (protInfo.RequiresPassword || protInfo.Kind == DatabaseProtectionKind.Jet4Encrypted)
+            && protInfo.Kind is DatabaseProtectionKind.Jet4PasswordOnly or DatabaseProtectionKind.Jet4Encrypted or DatabaseProtectionKind.AccdbAgileEncrypted)
+        {
+            foreach (string pwd in candidatePasswords)
+            {
+                if (string.IsNullOrEmpty(pwd))
+                {
+                    continue;
+                }
+                if (DatabaseProtection.TryAuthenticate(page0, pwd, out _, out IFormatPageCipher cipher, out _, d))
+                {
+                    authenticatedProtection = true;
+                    if (cipher.Transforms(1))
+                    {
+                        byte[] decrypted = imageBytes.ToArray();
+                        for (int p = 1; p < pageCount; p++)
+                        {
+                            int off = p * d.PageSize;
+                            cipher.Decode((uint)p, bytes.Slice(off, d.PageSize), decrypted.AsSpan(off, d.PageSize));
+                        }
+                        imageBytes = decrypted;
+                        bytes = decrypted;
+                        page0 = bytes[..d.PageSize];
+                    }
+                    notes.Add($"decrypted-image ({protInfo.Kind})");
+                    break;
+                }
+            }
+        }
+
         var image = new ImagePageSource(imageBytes, d.PageSize);
         var cache = new PageCache(image, 1, d.PageSize, Math.Max(64, Math.Min(pageCount + 8, 2048)));
         var source = new PageSource(cache);
@@ -225,7 +259,7 @@ public static class NativeImageInspector
         if (catalog is null)
         {
             VerifyPage0HeaderMeta(page0, d, out TextSortOrder earlySort, out ushort earlyCp, out bool hasPassword);
-            bool isEncrypted = catalogFailure?.Kind == CatalogFailureKind.NotPlaintext || hasPassword;
+            bool isEncrypted = catalogFailure?.Kind == CatalogFailureKind.NotPlaintext || (hasPassword && !authenticatedProtection);
             findings.Add(new StructuralFinding(
                 StructuralView.CatalogAndSchema,
                 isEncrypted ? "NotModelled.Encryption" : "CatalogMalformed",
@@ -244,7 +278,7 @@ public static class NativeImageInspector
             };
         }
 
-        VerifyPage0OpaqueRegions(page0, d, findings, out TextSortOrder sortOrder, out ushort codePage, out _);
+        VerifyPage0OpaqueRegions(page0, d, findings, authenticatedProtection, out TextSortOrder sortOrder, out ushort codePage, out _);
 
         // View 4: Global usage map on page 1.
         var pageOwnership = new OwnershipTracker(pageCount);
@@ -488,6 +522,7 @@ public static class NativeImageInspector
         ReadOnlySpan<byte> page0,
         FormatDescriptor d,
         List<StructuralFinding> findings,
+        bool allowAuthenticatedHeaderPassword,
         out TextSortOrder sortOrder,
         out ushort codePage,
         out bool hasNonEmptyPassword)
@@ -534,7 +569,7 @@ public static class NativeImageInspector
         }
         codePage = BinaryPrimitives.ReadUInt16LittleEndian(decoded.AsSpan(DatabaseHeaderEncoder.CodePageOffset));
         hasNonEmptyPassword = CheckNonEmptyHeaderPassword(decoded);
-        if (hasNonEmptyPassword)
+        if (hasNonEmptyPassword && !allowAuthenticatedHeaderPassword)
         {
             findings.Add(new StructuralFinding(
                 StructuralView.AllocationAndOpaque,
@@ -1401,14 +1436,14 @@ public static class NativeImageInspector
                 keyColumns[c] = col;
                 if (unmodelledCodecReason is null && IndexKeys.CodecFor(col, out KeyCodecRefusal codecRefusal, phys.Columns[c].Ascending) is null)
                 {
-                    // r-sort-3b/create-lu (d4311d5e), lu-seek-ops (d2d78e1dbe.a1), locale-russian (853de104),
-                    // r-q66-ready-gate/schema-accept-fr-and-lu-unique-accdb (216d483f43.a1), r-sort-3/create-locale-spellings:
-                    // UkEnglishId (0x0809), RussianId (0x0419), and GreekId (0x0408) share the full GeneralLegacy weight
-                    // table in IndexEntryInsert.EncodeKey without locale overrides; other non-General LCIDs remain
-                    // partial/unmodelled and report NotModelled.SortOrder (Unresolved).
-                    bool fullGeneralEquivalentLocale = codecRefusal == KeyCodecRefusal.SortOrderNotModelled
-                        && col.TextSort is { Reserved: 0, Version: 0, Identifier: LocaleTextKeys.UkEnglishId or LocaleTextKeys.RussianId or LocaleTextKeys.GreekId };
-                    if (!fullGeneralEquivalentLocale)
+                    // Supported LocaleTextKeys version-0 sort orders encode via LocaleTextKeys.TryEncodeField inside
+                    // IndexEntryInsert.EncodeKey; any unrecorded character in a row value resolves below as
+                    // NotModelled.SortOrder (Unresolved) rather than a false fault.
+                    bool supportedLocale = codecRefusal == KeyCodecRefusal.SortOrderNotModelled
+                        && col.TextSort is { Reserved: 0, Version: 0 } localeSort
+                        && localeSort.Identifier != LocaleTextKeys.InvalidId
+                        && LocaleTextKeys.IsSupported(localeSort);
+                    if (!supportedLocale)
                     {
                         unmodelledCodecCode = codecRefusal == KeyCodecRefusal.SortOrderNotModelled
                             ? "NotModelled.SortOrder"
@@ -1439,6 +1474,7 @@ public static class NativeImageInspector
             bool disallowNull = phys.Required(d.IndexDescriptor);
             byte[]? previousKey = null;
             bool previousRowHasNull = false;
+            bool reportedUnrecordedSortValue = false;
 
             foreach ((uint leafPage, IndexPage leaf, byte[][] leafEntries) in leavesInOrder)
             {
@@ -1504,11 +1540,27 @@ public static class NativeImageInspector
                         byte[]? expectedKey = IndexEntryInsert.EncodeKey(keyColumns, phys.Columns, rowValues, out string? keyFail, valuesByColumnOrdinal: true);
                         if (expectedKey is null)
                         {
-                            findings.Add(new StructuralFinding(
-                                StructuralView.BTreeIndexes,
-                                "BTreeKeyEncodeFailed",
-                                $"{idxPath}.leaf[{leafPage}][{i}]",
-                                keyFail ?? $"Failed to encode expected key for RID {rid}."));
+                            if (TryDescribeUnrecordedLocaleKeyValue(keyColumns, rowValues, out string? sortReason))
+                            {
+                                if (!reportedUnrecordedSortValue)
+                                {
+                                    reportedUnrecordedSortValue = true;
+                                    findings.Add(new StructuralFinding(
+                                        StructuralView.BTreeIndexes,
+                                        "NotModelled.SortOrder",
+                                        idxPath,
+                                        sortReason!,
+                                        Severity: StructuralSeverity.Unresolved));
+                                }
+                            }
+                            else
+                            {
+                                findings.Add(new StructuralFinding(
+                                    StructuralView.BTreeIndexes,
+                                    "BTreeKeyEncodeFailed",
+                                    $"{idxPath}.leaf[{leafPage}][{i}]",
+                                    keyFail ?? $"Failed to encode expected key for RID {rid}."));
+                            }
                         }
                         else if (!actualKey.AsSpan().SequenceEqual(expectedKey))
                         {
@@ -1580,6 +1632,32 @@ public static class NativeImageInspector
                 }
             }
         }
+    }
+
+    private static bool TryDescribeUnrecordedLocaleKeyValue(ColumnDescriptor[] keyColumns, NativeValue[] rowValues, out string? reason)
+    {
+        byte[] probe = new byte[1 + LocaleTextKeys.MaxPayloadBytes()];
+        for (int c = 0; c < keyColumns.Length; c++)
+        {
+            ColumnDescriptor col = keyColumns[c];
+            if (!IndexKeys.IsText(col.TypeCode)
+                || IndexKeys.CodecFor(col, out KeyCodecRefusal refusal, ascending: true) is not null
+                || refusal != KeyCodecRefusal.SortOrderNotModelled
+                || col.TextSort is not { Reserved: 0, Version: 0 } sortOrder
+                || !LocaleTextKeys.IsSupported(sortOrder))
+            {
+                continue;
+            }
+            NativeValue v = rowValues[col.Ordinal];
+            if (EntryKeys.ValueOf(v) is { } kv
+                && !LocaleTextKeys.TryEncodeField(sortOrder, kv, ascending: true, probe, out _, TextKeyExtent.IndexedPrefix))
+            {
+                reason = $"NotModelled.SortOrder: column '{col.Name}' sort order {sortOrder} contains an unrecorded text character.";
+                return true;
+            }
+        }
+        reason = null;
+        return false;
     }
 
     private static bool TraverseAndCheckSubtree(
