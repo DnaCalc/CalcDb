@@ -2170,32 +2170,56 @@ public sealed partial class SchemaWriter
             if (refused.Error == 3010 && request.Route == SchemaRoute.Sql
                 && workspace.Depth == 0
                 && !workspace.TryPeekDeferredCatalogCommit(_cache, out _)
-                && !workspace.HasGlobalMapAllocationOrReservation(_cache)
-                && sessionReserved.Count == 0
                 && (acceptsError is null || acceptsError(3010)))
             {
-                // evidence/r-q66-ready-gate/value-diff-defaults-and-dup-create-sql-accdb (69b549cbae.a1.json calls 125-144, 159-179):
-                // shared ACCDB/MDB SQL CREATE TABLE 3010 reserves the 32-page GlobalMap extent (+1 on 0xE02) and frees it at Close (+1 on 0xE02);
-                // exclusive ACCDB/MDB SQL CREATE TABLE 3010 writes +1 counter commit and +1 at Close (+2 total on 0xE00).
-                if (exclusiveSession)
+                if (!workspace.HasGlobalMapAllocationOrReservation(_cache) && sessionReserved.Count == 0)
                 {
-                    (MutationOpen c1Open, string? c1Detail) = workspace.PublishCounterCommit(_cache);
-                    if (c1Open != MutationOpen.None)
+                    // evidence/r-q66-ready-gate/value-diff-defaults-and-dup-create-sql-accdb (69b549cbae.a1.json calls 125-144, 159-179):
+                    // shared ACCDB/MDB SQL CREATE TABLE 3010 reserves the 32-page GlobalMap extent (+1 on 0xE02) and frees it at Close (+1 on 0xE02);
+                    // exclusive ACCDB/MDB SQL CREATE TABLE 3010 writes +1 counter commit and +1 at Close (+2 total on 0xE00).
+                    if (exclusiveSession)
                     {
-                        return new SchemaOutcome(null, new AcceptOutcome(false, null, c1Open, c1Detail), _pageCount, PublishedAny: false);
+                        (MutationOpen c1Open, string? c1Detail) = workspace.PublishCounterCommit(_cache);
+                        if (c1Open != MutationOpen.None)
+                        {
+                            return new SchemaOutcome(null, new AcceptOutcome(false, null, c1Open, c1Detail), _pageCount, PublishedAny: false);
+                        }
+                        workspace.MarkCloseCommitRequired(_cache);
+                        return new SchemaOutcome(refused, default, _pageCount, PublishedAny: true);
                     }
-                    workspace.MarkCloseCommitRequired(_cache);
-                    return new SchemaOutcome(refused, default, _pageCount, PublishedAny: true);
+                    AcceptOutcome reserveStep = workspace.AcceptSchemaChange(
+                        _cache,
+                        ObjectSemantics,
+                        p => CompileRelationMismatch3368Rollback(p, [], sessionReserved, reserveExtent: true, pagesToRollBack: 0, []));
+                    if (!Published(reserveStep))
+                    {
+                        return new SchemaOutcome(null, reserveStep, _pageCount);
+                    }
+                    return new SchemaOutcome(refused, reserveStep, _pageCount, PublishedAny: true);
                 }
-                AcceptOutcome reserveStep = workspace.AcceptSchemaChange(
-                    _cache,
-                    ObjectSemantics,
-                    p => CompileRelationMismatch3368Rollback(p, [], sessionReserved, reserveExtent: true, pagesToRollBack: 0, []));
-                if (!Published(reserveStep))
+                IReadOnlyList<uint> priorSqlRolledBack = workspace.PendingRolledBackPages(_cache);
+                if (!exclusiveSession && !IsJet4Mdb(PinCopy(0) ?? []) && (sessionReserved.Count > 0 || priorSqlRolledBack.Count > 0))
                 {
-                    return new SchemaOutcome(null, reserveStep, _pageCount);
+                    // evidence/r-q67-ready-gate/coll-append-and-enum-mutation-accdb (9757512bd7.a1.json calls 63[1..11]):
+                    // repeated SQL CREATE TABLE 3010 after an active extent reservation frees prior PendingRolledBackPages,
+                    // consumes 2 pages per failure (spilling interior tail -> next 32-page extent), and queues those 2
+                    // pages in PendingRolledBackPages for the next failure or Close.
+                    List<uint> newlyRolledBack = [];
+                    AcceptOutcome sqlDupStep = workspace.AcceptSchemaChange(
+                        _cache,
+                        ObjectSemantics,
+                        p => CompileSql3010LoopRollback(p, priorSqlRolledBack, sessionReserved, newlyRolledBack));
+                    if (!Published(sqlDupStep))
+                    {
+                        return new SchemaOutcome(null, sqlDupStep, _pageCount);
+                    }
+                    if (priorSqlRolledBack.Count > 0)
+                    {
+                        workspace.RemoveReleasedAtClose(_cache, priorSqlRolledBack);
+                    }
+                    workspace.SetPendingRolledBackPages(_cache, newlyRolledBack);
+                    return new SchemaOutcome(refused, sqlDupStep, _pageCount, PublishedAny: true);
                 }
-                return new SchemaOutcome(refused, reserveStep, _pageCount, PublishedAny: true);
             }
             return new SchemaOutcome(refused, default, _pageCount);
         }
@@ -2284,7 +2308,7 @@ public sealed partial class SchemaWriter
             && preparedFk is null
             && !hasExtendedType
             && workspace.TryPeekDeferredCatalogCommit(_cache, out DeferredCatalogCommit? sqlPriorDeferred)
-            && sqlPriorDeferred!.Kind == DeferredCatalogCommitKind.QueryDef)
+            && sqlPriorDeferred!.Kind is DeferredCatalogCommitKind.QueryDef or DeferredCatalogCommitKind.TableDefAppend)
         {
             // evidence/r-q54-excl-ddl-ix-cmd/qd-deferred-then-ddl-accdb, qd-deferred-then-ddl-mdb (after-qd1-then-sql-ddl):
             // SQL CREATE TABLE immediately after CreateQueryDef flushes the deferred QueryDef commit (+1, MSysQueries
@@ -3102,10 +3126,6 @@ public sealed partial class SchemaWriter
         if (request.Route is not (SchemaRoute.Sql or SchemaRoute.Ado or SchemaRoute.Dao))
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"CREATE INDEX on {request.Route} route (only SQL, ADO, and DAO Indexes.Append are recorded: r-q11, r-q21-ddl-types, r-q34-ddl-sweep, r-q52-ddl-make-domain)"), default, _pageCount);
-        }
-        if (request.Route == SchemaRoute.Dao && isJet4Mdb && workspace.IsExclusiveSession(_cache))
-        {
-            return new SchemaOutcome(new SchemaRefusal(null, "DAO Indexes.Append in an exclusive Jet 4 MDB session is not recorded (evidence/r-q56-dao-ddl-props/dao-idx-append-exclusive-accdb records ACCDB)"), default, _pageCount);
         }
         if (isJet4Mdb && request.Route == SchemaRoute.Ado)
         {
@@ -7464,7 +7484,7 @@ public sealed partial class SchemaWriter
 
         if (reserveExtent)
         {
-            if (!allocator.TryCaptureGlobalFreeMap(p.Overlay, out uint firstFreeBefore, out byte[] globalMapBefore, out string? captureFailure))
+            if (!allocator.TryCaptureGlobalFreeMap(p.Overlay, out uint firstFreeBefore, out byte[] globalMapBefore, out string? captureFailure, allowFreeInsideExtent: true))
             {
                 return NotWritten(captureFailure);
             }
@@ -7539,6 +7559,42 @@ public sealed partial class SchemaWriter
             hasReservedExtent: reservedExtentPages.Count > 0,
             reservedExtentPages: reservedExtentPages,
             consumedReservedPages: consumedReserved);
+    }
+
+    private CompiledChange CompileSql3010LoopRollback(
+        FileParticipant p,
+        IReadOnlyList<uint> priorRolledBack,
+        IReadOnlyList<uint> sessionReserved,
+        List<uint> newlyRolledBack)
+    {
+        var work = new Work(p);
+        var allocator = new PageAllocator(_cache, _d, _pageCount, sessionReserved, allowNonContiguousReserved: true, reusableExtentSession: true, allowInteriorReserved: true, allowPastExtentGap: true);
+        foreach (uint freed in priorRolledBack)
+        {
+            if (allocator.Free(p.Overlay, freed, out string? freeFail) is not { } freeEdit)
+            {
+                return NotWritten(freeFail);
+            }
+            if (!work.Apply(freeEdit))
+            {
+                return work.NotWritten();
+            }
+        }
+        if (work.Allocate(allocator, allowInteriorReserved: true, allowFreeInsideExtent: true) is not { } pg0
+            || work.Allocate(allocator, allowInteriorReserved: true, allowFreeInsideExtent: true) is not { } pg1)
+        {
+            return work.NotWritten();
+        }
+        newlyRolledBack.Add(pg0);
+        newlyRolledBack.Add(pg1);
+        List<uint> reservedExtentPages = [.. allocator.NewlyReservedExtentPages];
+        List<uint> releasedAtClose = [.. allocator.NewlyReservedExtentPages];
+        return work.Change(
+            _cache,
+            releasedAtClose,
+            hasReservedExtent: reservedExtentPages.Count > 0,
+            reservedExtentPages: reservedExtentPages,
+            consumedReservedPages: allocator.ConsumedReservedPages);
     }
 
     /// <summary>
@@ -8985,15 +9041,17 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(file, default, _pageCount);
         }
-        if (workspace.Depth > 0)
+        bool isExclusiveSession = workspace.IsExclusiveSession(_cache);
+        if (workspace.Depth > 1 || (workspace.Depth > 0 && (isJet4Mdb || isExclusiveSession)))
         {
-            return new SchemaOutcome(new SchemaRefusal(null, $"mutating user property '{propertyName}' on {objectLabel} inside BeginTrans is not recorded (evidence/r-q51-codecs-props-compact/prop-db-lifecycle-accdb)"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, $"mutating user property '{propertyName}' on {objectLabel} inside BeginTrans is not recorded (evidence/r-q51-codecs-props-compact/prop-db-lifecycle-accdb, r-q72-q2)"), default, _pageCount);
         }
 
         TableDefinition objects = _catalog.ObjectTable;
         ColumnDescriptor idCol = objects.Columns[Ordinal(objects, "Id")];
         ColumnDescriptor lvPropCol = objects.Columns[Ordinal(objects, "LvProp")];
-        using RowView? objResolved = RowResolver.Resolve(_cache, _d, objectRow, out TraversalFailure? objFailure);
+        var readSource = new PageSource(_cache, workspace.OverlayOf(_cache));
+        using RowView? objResolved = RowResolver.Resolve(readSource, _d, objectRow, out TraversalFailure? objFailure);
         if (objResolved is not { } objRow)
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"{objectLabel} MSysObjects row {objectRow} cannot be read: {objFailure?.Predicate ?? "deleted"}"), default, _pageCount);
@@ -9034,7 +9092,7 @@ public sealed partial class SchemaWriter
                 return new SchemaOutcome(new SchemaRefusal(null, $"mutating user property '{propertyName}' on {objectLabel} with a chained MSysObjects.LvProp in Jet 4 MDB is not recorded (evidence/r-q56-dao-ddl-props/prop-db-chained-lvprop-accdb)"), default, _pageCount);
             }
             existingForm = inspected.Form;
-            NativeValue lvValue = FieldDecoder.Read(objRow, objects, lvPropCol, _cache, _d);
+            NativeValue lvValue = FieldDecoder.Read(objRow, objects, lvPropCol, readSource, _d);
             if (lvValue.Kind != NativeKind.LongBinary || lvValue.Bytes is not { } rawBlob)
             {
                 return new SchemaOutcome(new SchemaRefusal(null, $"{objectLabel} MSysObjects.LvProp could not be decoded ({lvValue.Kind}: {lvValue.Failure})"), default, _pageCount);
@@ -9190,16 +9248,22 @@ public sealed partial class SchemaWriter
                 flushedPriorDeferred = true;
             }
         }
-        IReadOnlyList<uint> sessionReserved = workspace.SessionReservedPages(_cache);
         bool isExclusive = workspace.IsExclusiveSession(_cache);
-        IReadOnlyList<uint> priorRetiredChainPages = (hasOldChain && !isExclusive) ? workspace.PendingRetiredChainPages(_cache) : [];
+        bool inTxn = workspace.Depth > 0;
+        IReadOnlyList<uint> sessionReserved = inTxn ? [] : workspace.SessionReservedPages(_cache);
+        IReadOnlyList<uint> priorRetiredChainPages = (hasOldChain && !isExclusive && !workspace.HasPropertyTxnFreedRetiredChain(_cache))
+            ? workspace.PendingRetiredChainPages(_cache)
+            : [];
         // evidence/r-q56-dao-ddl-props/prop-db-chained-lvprop-accdb (step 5 pg4 -> pg5): when a chained LvProp mutation
         // runs after prior reusable-extent allocations exhaust sessionReserved, ACE reserves the next 32-page block.
         // r-q58-ready-gate/prop-db-excl-singlerow-to-chain-accdb: exclusive ACCDB defers all retired SingleRow/Chain
         // pages until Database.Close() rather than freeing priorRetiredChainPages mid-session.
         bool useSessionExtentReservation = !isExclusive
+            && !inTxn
             && (!workspace.HasGlobalMapActivity(_cache)
                 || (hasOldChain && workspace.HasReusableExtentSession(_cache) && sessionReserved.Count == 0));
+        IReadOnlyCollection<uint>? inTxnFreedPages = inTxn ? workspace.PropertyTxnFreedPages(_cache) : null;
+        uint? inTxnAnchorBlockEnd = inTxn ? workspace.PropertyTxnAnchorBlockEnd(_cache) : null;
         ulong extent = _pageCount;
         PropertyMap[] finalMaps = [.. updatedMaps];
         AcceptOutcome accepted = workspace.AcceptSchemaChange(
@@ -9212,14 +9276,18 @@ public sealed partial class SchemaWriter
                 finalMaps,
                 sessionReserved,
                 useSessionExtentReservation,
-                allowChainedReplacement: hasOldChain && !isJet4Mdb,
+                allowChainedReplacement: !isJet4Mdb,
                 allowSingleRowToChain: !isJet4Mdb,
                 isExclusiveSession: isExclusive,
+                inTxn: inTxn,
+                inTxnFreedPages: inTxnFreedPages,
+                inTxnAnchorBlockEnd: inTxnAnchorBlockEnd,
                 priorRetiredChainPages,
                 longValueTicks,
                 absorbedQueryDeferred,
                 out extent),
-            allowPendingDeferredKind: allowedPendingKind);
+            allowPendingDeferredKind: allowedPendingKind,
+            allowDepth1ExtentInRollback: inTxn);
         bool published = Published(accepted);
         if (published && absorbedQueryDeferred is not null)
         {
@@ -9238,6 +9306,9 @@ public sealed partial class SchemaWriter
         bool allowChainedReplacement,
         bool allowSingleRowToChain,
         bool isExclusiveSession,
+        bool inTxn,
+        IReadOnlyCollection<uint>? inTxnFreedPages,
+        uint? inTxnAnchorBlockEnd,
         IReadOnlyList<uint> priorRetiredChainPages,
         uint? longValueTicks,
         DeferredCatalogCommit? priorQueryDeferred,
@@ -9255,10 +9326,21 @@ public sealed partial class SchemaWriter
                 }
             }
         }
-        var allocator = new PageAllocator(_cache, _d, _pageCount, sessionReserved);
+        var allocator = new PageAllocator(_cache, _d, _pageCount, sessionReserved, allowInteriorReserved: !isExclusiveSession, skipFreePages: inTxnFreedPages);
+        if (inTxn && (!allocator.TryCheckGlobalFreeInline(p.Overlay, out bool isInlineGlobalMap, out string? gmFail) || !isInlineGlobalMap))
+        {
+            return NotWritten(gmFail ?? "MutateUserProperty inside BeginTrans on non-inline GlobalMap (0x05) is not recorded (r-q72-q2)");
+        }
         List<uint> releasedAtClose = [];
         List<uint> reservedExtentPages = [];
-        List<uint>? retiredChainPages = isExclusiveSession ? null : [];
+        List<uint>? retiredChainPages = (isExclusiveSession || inTxn) ? null : [];
+        uint txnFreeBefore = 0;
+        byte[] txnMapBefore = [];
+        bool captureForTxnSpill = inTxn && inTxnAnchorBlockEnd is not null && sessionReserved.Count == 0;
+        if (captureForTxnSpill && !allocator.TryCaptureGlobalFreeMap(p.Overlay, out txnFreeBefore, out txnMapBefore, out string? txnCapFail, allowFreeInsideExtent: !isExclusiveSession))
+        {
+            return NotWritten(txnCapFail);
+        }
         if (!ApplyObjectProperties(
             work,
             p.Overlay,
@@ -9279,11 +9361,43 @@ public sealed partial class SchemaWriter
             updateDateUpdate: false,
             allowMultiPageChain: allowChainedReplacement,
             allowSingleRowToChain: allowSingleRowToChain,
-            allowInteriorReservedPages: allowChainedReplacement && !isExclusiveSession,
+            allowInteriorReservedPages: !isExclusiveSession,
             retiredChainPages: retiredChainPages,
-            isExclusiveSession: isExclusiveSession))
+            isExclusiveSession: isExclusiveSession,
+            allowFreeInsideExtent: !isExclusiveSession))
         {
             return work.NotWritten();
+        }
+        if (inTxn && sessionReserved.Count == 0 && inTxnAnchorBlockEnd is null && allocator.AllocatedPages.Any(ap => ap >= _pageCount))
+        {
+            work.Fail("MutateUserProperty inside BeginTrans spilling past file extent without an interior anchor block is not recorded (r-q72-q2)");
+            return work.NotWritten();
+        }
+        if (captureForTxnSpill && allocator.AllocatedPages.Any(ap => ap >= _pageCount))
+        {
+            List<PageEdit> txnReserveEdits = [];
+            List<uint> txnReserved = [];
+            if (!allocator.TryReserveExtent(
+                txnFreeBefore,
+                txnMapBefore,
+                txnReserveEdits,
+                txnReserved,
+                out string? txnResFail,
+                allowCrossByteWithinBlock: true,
+                maxBlockEnd: inTxnAnchorBlockEnd))
+            {
+                work.Fail(txnResFail!);
+                return work.NotWritten();
+            }
+            foreach (PageEdit edit in txnReserveEdits)
+            {
+                if (!work.Apply(edit))
+                {
+                    return work.NotWritten();
+                }
+            }
+            reservedExtentPages.AddRange(txnReserved);
+            releasedAtClose.AddRange(txnReserved);
         }
         if (priorRetiredChainPages.Count > 0)
         {
@@ -9300,13 +9414,30 @@ public sealed partial class SchemaWriter
                 }
             }
         }
+        if (allocator.NewlyReservedExtentPages.Count > 0)
+        {
+            foreach (uint pRes in allocator.NewlyReservedExtentPages)
+            {
+                if (!reservedExtentPages.Contains(pRes))
+                {
+                    reservedExtentPages.Add(pRes);
+                }
+                if (!releasedAtClose.Contains(pRes))
+                {
+                    releasedAtClose.Add(pRes);
+                }
+            }
+        }
         extent = PageAllocator.ExtentOf(_cache, Math.Max(_pageCount, allocator.ExtentPages), p.Overlay);
+        bool unreservedAlloc = allocator.AllocatedCount > allocator.ConsumedReservedPages.Count;
         return work.Change(
             _cache,
             releasedAtClose,
             hasReservedExtent: reservedExtentPages.Count > 0,
             reservedExtentPages: reservedExtentPages,
             consumedReservedPages: allocator.ConsumedReservedPages,
+            allocatedGlobalMapPages: inTxn && unreservedAlloc ? [.. allocator.AllocatedPages] : null,
+            baseExtentPages: inTxn && unreservedAlloc ? Math.Max(_pageCount, allocator.ExtentPages) : 0,
             releasedFromPendingClose: priorRetiredChainPages,
             replacesPendingRetiredChain: (retiredChainPages is { Count: > 0 }) || priorRetiredChainPages.Count > 0,
             nextPendingRetiredChainPages: retiredChainPages);
@@ -10297,7 +10428,7 @@ public sealed partial class SchemaWriter
         // r-q62-ready-gate/cross-session-refresh-cache-idle8-accdb (dcc762e017.a1 call 136 M_Dao2): on Jet 4 MDB, an
         // in-process peer session (M_Ado2) can extend the file past this session's still-reserved page-1 extent block;
         // reuse of those already-zeroed interior reserved pages remains valid inside the extended file.
-        bool allowInteriorReserved = reusableExtentSession && IsJet4Mdb(PinCopy(0) ?? []);
+        bool allowInteriorReserved = reusableExtentSession;
         var allocator = new PageAllocator(
             _cache,
             _d,
@@ -10314,8 +10445,8 @@ public sealed partial class SchemaWriter
         {
             return NotWritten(captureFailure);
         }
-        if (work.Allocate(allocator, allowInteriorReserved: allowInteriorReserved) is not { } allocatedTdef
-            || work.Allocate(allocator, allowInteriorReserved: allowInteriorReserved) is not { } allocatedMap)
+        if (work.Allocate(allocator, allowInteriorReserved: allowInteriorReserved, allowFreeInsideExtent: allowInteriorReserved) is not { } allocatedTdef
+            || work.Allocate(allocator, allowInteriorReserved: allowInteriorReserved, allowFreeInsideExtent: allowInteriorReserved) is not { } allocatedMap)
         {
             return work.NotWritten();
         }
@@ -10330,7 +10461,7 @@ public sealed partial class SchemaWriter
         List<uint> leaves = [];
         for (int i = 0; i < initialIndexCount; i++)
         {
-            if (work.Allocate(allocator, allowInteriorReserved: allowInteriorReserved) is not { } leaf)
+            if (work.Allocate(allocator, allowInteriorReserved: allowInteriorReserved, allowFreeInsideExtent: allowInteriorReserved) is not { } leaf)
             {
                 return work.NotWritten();
             }
@@ -10346,7 +10477,7 @@ public sealed partial class SchemaWriter
         List<uint> tdefPageNumbers = [tdefPage];
         for (int i = 1; i < tdefPageCount; i++)
         {
-            if (work.Allocate(allocator, allowInteriorReserved: allowInteriorReserved) is not { } contPage)
+            if (work.Allocate(allocator, allowInteriorReserved: allowInteriorReserved, allowFreeInsideExtent: allowInteriorReserved) is not { } contPage)
             {
                 return work.NotWritten();
             }
@@ -10577,16 +10708,21 @@ public sealed partial class SchemaWriter
         List<uint> reservedExtentPages = [];
         if (captureForExtent && allocator.AllocatedCount > 0)
         {
-            if (firstFreeBefore < _pageCount && !request.IsMakeTable)
+            if (firstFreeBefore < _pageCount && !request.IsMakeTable
+                && (!CanReserveWithinBlock(allocator, firstFreeBefore, globalMapBefore)
+                    || allocator.AllocatedPages.Count(pg => pg < _pageCount) > 2))
             {
-                if (allocator.AllocatedPages.Any(pg => pg >= _pageCount))
-                {
-                    work.Fail($"CREATE TABLE starting at interior free page {firstFreeBefore} (< {_pageCount}) and spilling past file extent {_pageCount} is only recorded for SELECT ... INTO (r-q58-ready-gate/maintain-accdb-mid-vs-close-pages)");
-                    return work.NotWritten();
-                }
+                work.Fail($"CREATE TABLE starting at interior free page {firstFreeBefore} (< {_pageCount}) with unrecorded spill or >2 interior pages is not recorded (r-q67/EnumWide, r-q72-q1, r-q72-q6)");
+                return work.NotWritten();
+            }
+            uint reserveAnchor = (request.IsMakeTable && firstFreeBefore < _pageCount && allocator.AllocatedPages.Any(pg => pg >= _pageCount))
+                ? (uint)_pageCount
+                : firstFreeBefore;
+            if (CanReserveWithinBlock(allocator, reserveAnchor, globalMapBefore))
+            {
                 List<PageEdit> reserveEdits = [];
                 List<uint> reserved = [];
-                if (!allocator.TryReserveInteriorCreateTableTail(firstFreeBefore, globalMapBefore, reserveEdits, reserved, out string? reserveFailure))
+                if (!allocator.TryReserveExtent(reserveAnchor, globalMapBefore, reserveEdits, reserved, out string? reserveFailure, allowCrossByteWithinBlock: true))
                 {
                     work.Fail(reserveFailure!);
                     return work.NotWritten();
@@ -10600,31 +10736,6 @@ public sealed partial class SchemaWriter
                 }
                 reservedExtentPages.AddRange(reserved);
                 releasedAtClose.AddRange(reserved);
-            }
-            else
-            {
-                uint reserveAnchor = (request.IsMakeTable && firstFreeBefore < _pageCount && allocator.AllocatedPages.Any(pg => pg >= _pageCount))
-                    ? (uint)_pageCount
-                    : firstFreeBefore;
-                if (CanReserveWithinBlock(allocator, reserveAnchor, globalMapBefore))
-                {
-                    List<PageEdit> reserveEdits = [];
-                    List<uint> reserved = [];
-                    if (!allocator.TryReserveExtent(reserveAnchor, globalMapBefore, reserveEdits, reserved, out string? reserveFailure, allowCrossByteWithinBlock: true))
-                    {
-                        work.Fail(reserveFailure!);
-                        return work.NotWritten();
-                    }
-                    foreach (PageEdit edit in reserveEdits)
-                    {
-                        if (!work.Apply(edit))
-                        {
-                            return work.NotWritten();
-                        }
-                    }
-                    reservedExtentPages.AddRange(reserved);
-                    releasedAtClose.AddRange(reserved);
-                }
             }
         }
         if (allocator.NewlyReservedExtentPages.Count > 0)
@@ -10898,7 +11009,8 @@ public sealed partial class SchemaWriter
         bool allowSingleRowToChain = false,
         bool allowInteriorReservedPages = false,
         List<uint>? retiredChainPages = null,
-        bool isExclusiveSession = false)
+        bool isExclusiveSession = false,
+        bool allowFreeInsideExtent = false)
     {
         TableDefinition objects = _catalog.ObjectTable;
         var source = new PageSource(_cache, overlay);
@@ -11409,7 +11521,7 @@ public sealed partial class SchemaWriter
                 reservedExtentPages,
                 out uint[] pages,
                 allowInteriorReserved: allowInteriorReservedPages,
-                allowFreeInsideExtent: allowInteriorReservedPages || (allowSingleRowToChain && !isExclusiveSession),
+                allowFreeInsideExtent: allowFreeInsideExtent || allowInteriorReservedPages || (allowSingleRowToChain && !isExclusiveSession),
                 allowCrossByteWithinBlock: allowMultiPageChain || allowSingleRowToChain || allowInteriorReservedPages))
             {
                 return false;
@@ -11658,12 +11770,11 @@ public sealed partial class SchemaWriter
         {
             for (int i = 0; i < count; i++)
             {
-                if (!allocator.TryAllocateFromReserved(overlay, out uint reservedPage, out string? reserveFailure, allowInteriorReserved))
+                if (work.Allocate(allocator, skipFirstFree && i == 0, allowInteriorReserved, allowFreeInsideExtent) is not { } reservedOrSpilled)
                 {
-                    work.Fail(reserveFailure!);
                     return false;
                 }
-                pages[i] = reservedPage;
+                pages[i] = reservedOrSpilled;
             }
             return true;
         }
@@ -11679,7 +11790,7 @@ public sealed partial class SchemaWriter
         }
         for (int i = 0; i < count; i++)
         {
-            if (work.Allocate(allocator, skipFirstFree && i == 0) is not { } allocated)
+            if (work.Allocate(allocator, skipFirstFree && i == 0, allowInteriorReserved, allowFreeInsideExtent) is not { } allocated)
             {
                 return false;
             }
@@ -15488,7 +15599,7 @@ public sealed partial class SchemaWriter
             return true;
         }
 
-        public uint? Allocate(PageAllocator allocator, bool skipFirstFree = false, bool allowInteriorReserved = false)
+        public uint? Allocate(PageAllocator allocator, bool skipFirstFree = false, bool allowInteriorReserved = false, bool allowFreeInsideExtent = false)
         {
             if (allocator.HasSessionReservedPages)
             {
@@ -15501,7 +15612,7 @@ public sealed partial class SchemaWriter
             List<PageEdit> mapEdits = [];
             if (allocator.HadSessionReservedPages)
             {
-                if (!allocator.TryAllocateNextExtent(participant.Overlay, mapEdits, out uint nextPage, out _failure))
+                if (!allocator.TryAllocateNextExtent(participant.Overlay, mapEdits, out uint nextPage, out _failure, allowFreeInsideExtent: allowFreeInsideExtent))
                 {
                     return null;
                 }

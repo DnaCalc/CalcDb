@@ -488,9 +488,9 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(file, default, _pageCount);
         }
-        if (workspace.Depth > 0 || workspace.IsExclusiveSession(_cache))
+        if (workspace.Depth > 0)
         {
-            return new SchemaOutcome(new SchemaRefusal(null, "setting Field.AppendOnly inside BeginTrans or an exclusive session is not recorded"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, "setting Field.AppendOnly inside BeginTrans is not recorded"), default, _pageCount);
         }
         if (workspace.HasDeferredDeleteCounts(_cache))
         {
