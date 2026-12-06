@@ -109,7 +109,9 @@ internal static unsafe partial class CoexistenceClient
         FinalReleaseElsewhere(OwnDBEngine, IidDBEngine, p => VtableText(p, VersionSlot), "16.0");
         Console.WriteLine("calcdb CalcDb.DBEngine final release from MTA: freed");
 
-        // The same for CalcDb's ADO Connection (W-09/construction-policy): name, provenance, proxy and final release.
+        // CalcDb's ADO Connection (W-09/construction-policy; evidence/r-q2-wire/act-ado-clsctx-iids,
+        // evidence/r-q-wire/thread-ado-data-read-new-mta): ADODB.Connection aggregates CoCreateFreeThreadedMarshaler
+        // (IID_IMarshal), so cross-apartment MTA access returns the direct interface pointer (no IClientSecurity proxy).
         Assert.Equal(0, CLSIDFromProgID("CalcDb.Connection", out Guid connectionClsid));
         Assert.Equal(OwnConnection, connectionClsid);
         Assert.Equal(0, Create(connectionClsid, 0, ClsctxInprocServer, IidIDispatch, out nint connection));
@@ -117,9 +119,9 @@ internal static unsafe partial class CoexistenceClient
         Assert.Equal("10.0", GetText(connection, "Version"));
         Release(connection);
         Console.WriteLine("calcdb CalcDb.Connection " + connectionClsid.ToString("B") + " CalcDb.dll");
-        Assert.Equal("proxy 10.0", OnMta(() => MtaCreate(OwnConnection, IidConnection, DispatchVersion)));
-        Console.WriteLine("calcdb CalcDb.Connection from MTA: proxy");
-        FinalReleaseElsewhere(OwnConnection, IidConnection, DispatchVersion, "10.0");
+        Assert.Equal("direct 10.0", OnMta(() => MtaCreate(OwnConnection, IidConnection, DispatchVersion)));
+        Console.WriteLine("calcdb CalcDb.Connection from MTA: direct");
+        FinalReleaseElsewhere(OwnConnection, IidConnection, DispatchVersion, "10.0", expectProxy: false);
         Console.WriteLine("calcdb CalcDb.Connection final release from MTA: freed");
 
         Console.WriteLine("loaded ACEDAO.DLL " + IsLoaded("ACEDAO.DLL") + ", msado15.dll " + IsLoaded("msado15.dll") + ", ACEOLEDB.DLL " + IsLoaded("ACEOLEDB.DLL"));
@@ -168,7 +170,7 @@ internal static unsafe partial class CoexistenceClient
     /// while this STA pumps (Join): the module's object count returns to its value before the creation, and this STA
     /// still answers afterwards.
     /// </summary>
-    private static void FinalReleaseElsewhere(Guid clsid, Guid iid, Func<nint, string?> version, string expected)
+    private static void FinalReleaseElsewhere(Guid clsid, Guid iid, Func<nint, string?> version, string expected, bool expectProxy = true)
     {
         long before = Counts().Objects;
         Assert.Equal(0, Create(clsid, 0, ClsctxInprocServer, iid, out nint p));
@@ -204,7 +206,7 @@ internal static unsafe partial class CoexistenceClient
         {
             throw new InvalidOperationException("MTA step failed", failure);
         }
-        Assert.True(proxy);
+        Assert.Equal(expectProxy, proxy);
         Assert.Equal(expected, seen);
         _ = Pump(() => Counts().Objects == before, TimeSpan.FromSeconds(10)); // the final Release is delivered to this STA
         Assert.Equal(before, Counts().Objects);
