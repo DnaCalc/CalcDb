@@ -98,16 +98,16 @@ public sealed class Wave23CatSqlIdxDdlTests
         }
         else
         {
-            // Post-activity 3058 page bytes on DISALLOW NULL remain unrecorded (r-q50-jk44-ddl-vis; here
-            // CompileRelationMismatch3368Rollback also refuses capturing a reservation when free pages lie inside extent),
-            // so DISALLOW NULL refuses cleanly with NotModelled.SchemaAccept.Publication rather than 3022.
+            // evidence/r-q72-polish-ready-gate/interior-free-multi-ddl-and-index-accdb (r-q72-q1.a1.json calls 32, 37, 42):
+            // failed DISALLOW NULL 3058 over 1..2 interior free pages (125..127 < 192) returns ACE 3058, transiently marks
+            // page 1:4047 while open, and restores page 1 at Close with clean PublishCloseCommit.
             ActionOutcome postActivityDisallow = ActionExecutor.Execute(
                 $"CREATE UNIQUE INDEX {disallowNullIndex} ON {table} (A, B) WITH DISALLOW NULL",
                 sqlDb);
             Assert.False(postActivityDisallow.Succeeded);
-            Assert.Equal("NotModelled.SchemaAccept.Publication", postActivityDisallow.Failure?.NotModelled);
-            Assert.Contains("lies inside the file extent", postActivityDisallow.Failure?.Message, StringComparison.Ordinal);
-            Assert.Equal(startBytes, sqlDb.Image.Snapshot());
+            Assert.False(postActivityDisallow.Failure?.IsNotModelled);
+            Assert.Equal(3058, postActivityDisallow.Failure?.Number);
+            Assert.Equal(default, sqlDb.Workspace.PublishCloseCommit(sqlDb.Cache).Open);
         }
     }
 
