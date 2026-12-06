@@ -142,7 +142,9 @@ public static class LocaleTextKeys
     private static bool IsRecordedGerman0407Extra(char c) =>
         c is 'ø' or 'α' or 'ά' or 'β' or 'ς' or 'σ' or 'а' or 'б' or 'в' or 'е' or 'ё' or 'я' or 'Я';
 
-    // Exact 112 non-ASCII UTF-16 code units proved in evidence/r-sort-3/compact-accdb-to-accdb-{czech,german,japanese,swedish}
+    // Exact 112 non-ASCII UTF-16 code units proved in evidence/r-sort-3/compact-accdb-to-accdb-czech,
+    // evidence/r-sort-3/compact-accdb-to-accdb-german, evidence/r-sort-3/compact-accdb-to-accdb-japanese,
+    // and evidence/r-sort-3/compact-accdb-to-accdb-swedish
     // (12e34cd2, 067c40ba, dabd64cc, 27de8234). Any non-ASCII unit outside the recorded sets stays refused.
     private static bool IsRecordedRSort3CorpusChar(char c) =>
         c is '\u0080' or '\u009F' or '\u00A0' or '\u00A9' or '\u00AD' or '\u00B2' or '\u00B5' or '\u00BD'
