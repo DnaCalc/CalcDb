@@ -648,4 +648,47 @@ public sealed class RelationshipTests(ITestOutputHelper output)
         values.Sort();
         return [.. values];
     }
+
+    [Fact]
+    public void DeleteEveryRow_failure_inside_outer_BeginTrans_aborts_ownStatement_without_partial_commit()
+    {
+        using var fixture = new ReplayFixture(CursorMainAccdb);
+        using var ws = NewWorkspace(fixture);
+
+        (TableDefinition chTable, TableEditContext chCtx) = fixture.Table("CH")!.Value;
+        (TableDefinition paTable, TableEditContext paCtx) = fixture.Table("PA")!.Value;
+        ColumnDescriptor paCol = Col(chTable, "PID");
+
+        // Delete only CH rows referencing PA_ID != 5, leaving PA row 1..4 unreferenced and PA row 5 referenced.
+        using (IRecordCursor chCursor = fixture.Open(chTable, 1)!)
+        using (var chFrame = new EditFrame(chCtx, chCursor, ws))
+        {
+            using StatementScope stmt = ws.BeginStatement();
+            for (chCursor.MoveFirst(); !chCursor.Eof; chCursor.MoveNext())
+            {
+                if (chCursor.Read(paCol).Value.Integer != 5)
+                {
+                    Assert.True(chFrame.Delete().Succeeded);
+                }
+            }
+            Assert.True(stmt.Complete().Succeeded);
+        }
+
+        int paCountBefore = CountRows(fixture, "PA");
+        Assert.True(paCountBefore >= 2);
+
+        // Inside outer BeginTrans: DeleteEveryRow deletes PA row 1..N-1 then fails 3200 on referenced row ->
+        // ownStatement must abort so zero PA rows stay deleted inside the enclosing BeginTrans.
+        Assert.Null(ws.BeginTrans());
+        using (IRecordCursor paCursor = fixture.Open(paTable, 1)!)
+        using (var paFrame = new EditFrame(paCtx, paCursor, ws))
+        {
+            UpdateOutcome blocked = paFrame.DeleteEveryRow(out int deleted);
+            Assert.False(blocked.Succeeded);
+            Assert.Equal(MutationError.RelatedRecordsExist, blocked.Error!.Value.Number);
+            Assert.Equal(0, deleted);
+        }
+        Assert.True(ws.CommitTrans().Succeeded);
+        Assert.Equal(paCountBefore, CountRows(fixture, "PA"));
+    }
 }

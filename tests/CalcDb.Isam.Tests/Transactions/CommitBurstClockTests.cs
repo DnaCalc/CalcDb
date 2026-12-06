@@ -308,4 +308,49 @@ public sealed class CommitBurstClockTests
         Assert.Equal(TimeSpan.FromMilliseconds(585), rig.Now);
         Assert.Equal(initial + 1, rig.File.Image.Snapshot()[D.Header.CommitCounter.Offset]);
     }
+
+    [Fact]
+    public void CommitBurstGap_then_statement_with_internal_BeginTrans_and_CommitTrans_publishes_and_keeps_burst_window()
+    {
+        using var rig = new Rig();
+        (EditFrame frame, TableCursor cursor, TableDefinition g) = rig.OpenG();
+        byte initial = rig.Before[D.Header.CommitCounter.Offset];
+
+        // 1. Write 1 at t = 0 -> publishes (+1 on page 0), starts lazy burst at t = 0.
+        SeekRowById(cursor, g, 1);
+        Assert.True(UpdateN(frame, g, 101).Succeeded);
+        Assert.Equal(initial + 1, rig.File.Image.Snapshot()[D.Header.CommitCounter.Offset]);
+
+        // 2. Write 2 at t = 600 ms -> hits CommitBurstGap [500 ms, 1000 ms), leaving depth-0 FileParticipant + _pending.
+        rig.Now = TimeSpan.FromMilliseconds(600);
+        UpdateOutcome gap = UpdateN(frame, g, 102);
+        Assert.Equal(MutationOpen.CommitBurstGap, gap.Open);
+        Assert.Single(rig.Coordinator.PendingPublication);
+        Assert.Single(rig.Coordinator.Participants);
+
+        // 3. At t = 1500 ms, run BeginStatement() -> internal BeginTrans() -> edit -> CommitTrans() -> statement.Complete().
+        // Must NOT throw BeginPublication InvalidOperationException, and must keepBurstWindow: true at EndStatement().
+        rig.Now = TimeSpan.FromMilliseconds(1500);
+        using (StatementScope stmt = rig.Coordinator.BeginStatement())
+        {
+            Assert.Null(rig.Coordinator.BeginTrans());
+            SeekRowById(cursor, g, 2);
+            Assert.True(UpdateN(frame, g, 202).Succeeded);
+            ResolutionOutcome innerCommit = rig.Coordinator.CommitTrans();
+            Assert.True(innerCommit.Succeeded, innerCommit.Detail);
+            ResolutionOutcome stmtCommit = stmt.Complete();
+            Assert.True(stmtCommit.Succeeded, stmtCommit.Detail);
+        }
+
+        Assert.Equal(0, rig.Coordinator.Depth);
+        Assert.Empty(rig.Coordinator.PendingPublication);
+        Assert.Empty(rig.Coordinator.Participants);
+        Assert.Equal(initial + 2, rig.File.Image.Snapshot()[D.Header.CommitCounter.Offset]);
+
+        // 4. Subsequent automatic edit within < 500 ms (t = 1700 ms) joins the kept burst window without bumping page 0.
+        rig.Now = TimeSpan.FromMilliseconds(1700);
+        SeekRowById(cursor, g, 1);
+        Assert.True(UpdateN(frame, g, 103).Succeeded);
+        Assert.Equal(initial + 2, rig.File.Image.Snapshot()[D.Header.CommitCounter.Offset]);
+    }
 }

@@ -114,6 +114,16 @@ public sealed class DataPageAppendDelta(byte[] rowBytes, byte expectedSlot, Form
 
     public void Apply(Span<byte> decodedPage)
     {
+        if (decodedPage.Length == d.PageSize
+            && decodedPage[d.DataPage.Kind.Offset] == 0x01
+            && !DataPages.IsLvalPage(decodedPage, d))
+        {
+            int count = (int)d.DataPage.RowCount.Read(decodedPage);
+            if (count != expectedSlot && count < d.DataPage.WriterSlotLimit)
+            {
+                throw new FormatViolationException($"Data page append: expected slot {expectedSlot}, landed at slot {count}");
+            }
+        }
         if (!DataPages.TryAppendRow(decodedPage, rowBytes, d, out byte actualSlot, out string? failure))
         {
             throw new FormatViolationException($"Data page append: {failure}");
@@ -134,6 +144,16 @@ public sealed class LvalAppendDelta(byte[] rowBytes, byte expectedSlot, FormatDe
 {
     public void Apply(Span<byte> decodedPage)
     {
+        if (decodedPage.Length == d.PageSize
+            && decodedPage[d.DataPage.Kind.Offset] == 0x01
+            && DataPages.IsLvalPage(decodedPage, d))
+        {
+            int count = (int)d.DataPage.RowCount.Read(decodedPage);
+            if (count != expectedSlot && count < d.DataPage.WriterSlotLimit)
+            {
+                throw new FormatViolationException($"LVAL page append: expected slot {expectedSlot}, landed at slot {count}");
+            }
+        }
         if (!DataPages.TryAppendRow(decodedPage, rowBytes, d, out byte actualSlot, out string? failure, lval: true) || actualSlot != expectedSlot)
         {
             throw new FormatViolationException($"LVAL page append: {failure ?? $"expected slot {expectedSlot}, landed at slot {actualSlot}"}");

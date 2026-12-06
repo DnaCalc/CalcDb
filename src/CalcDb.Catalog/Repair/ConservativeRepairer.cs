@@ -462,7 +462,7 @@ public static class ConservativeRepairer
         {
             if (dropPhysNums.Contains(phys.Number)) continue;
 
-            if (!CanBuildPhysicalIndex(def, phys, at.VerifiedRows, sortOrder, out bool uniqueViolation))
+            if (!CanBuildPhysicalIndex(def, phys, at.VerifiedRows, sortOrder, d, out bool uniqueViolation))
             {
                 dropPhysNums.Add(phys.Number);
                 suppressedCount++;
@@ -519,11 +519,12 @@ public static class ConservativeRepairer
         PhysicalIndex phys,
         List<(DatabaseCompactor.SourceRawRow Row, RowId Root)> rows,
         TextSortOrder sortOrder,
+        FormatDescriptor d,
         out bool uniqueViolation)
     {
         uniqueViolation = false;
-        bool isUnique = (phys.Flags & 0x01) != 0;
-        bool ignoreNulls = (phys.Flags & 0x02) != 0;
+        bool isUnique = phys.Unique(d.IndexDescriptor);
+        bool ignoreNulls = phys.IgnoreNulls(d.IndexDescriptor);
         var colByPhys = table.Columns.ToDictionary(c => c.PhysicalNumber);
         var seenKeys = isUnique ? new HashSet<string>(StringComparer.Ordinal) : null;
         byte[] keyBuf = new byte[8192];
@@ -531,6 +532,7 @@ public static class ConservativeRepairer
         foreach ((DatabaseCompactor.SourceRawRow row, _) in rows)
         {
             bool allNull = true;
+            bool anyNull = false;
             int pos = 0;
             foreach (IndexColumn ic in phys.Columns)
             {
@@ -539,7 +541,14 @@ public static class ConservativeRepairer
                     return false;
                 }
                 row.FieldsByPhysicalNumber.TryGetValue(col.PhysicalNumber, out DatabaseCompactor.SourceFieldData f);
-                if (!f.IsNull) allNull = false;
+                if (f.IsNull)
+                {
+                    anyNull = true;
+                }
+                else
+                {
+                    allNull = false;
+                }
                 if (!DatabaseCompactor.TryEncodeIndexField(col, f, ic.Ascending, sortOrder, keyBuf.AsSpan(pos), out int w, out _))
                 {
                     return false;
@@ -547,7 +556,7 @@ public static class ConservativeRepairer
                 pos += w;
             }
             if (ignoreNulls && allNull) continue;
-            if (seenKeys is not null)
+            if (seenKeys is not null && !anyNull)
             {
                 int finalLen = IndexKeys.FinishComposite(keyBuf, pos);
                 string hexKey = Convert.ToHexString(keyBuf.AsSpan(0, finalLen));

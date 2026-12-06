@@ -3073,7 +3073,7 @@ public sealed class BoundSelect : IDisposable
                 && high is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text, Text: { } ht })
             {
                 return _context.DatabaseOrder is { } order
-                    ? order.Compare(lt, ht) <= 0
+                    ? order.TryCompare(lt, ht, out int cmp) && cmp <= 0
                     : string.Compare(lt, ht, StringComparison.OrdinalIgnoreCase) <= 0;
             }
             if (low is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Boolean }

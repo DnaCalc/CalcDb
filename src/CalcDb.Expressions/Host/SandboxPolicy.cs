@@ -148,7 +148,7 @@ public sealed class SandboxPolicy
 
     /// <summary>
     /// Evaluate capability admission (II-10 §23): unknown/empty capability metadata is denied rather than granted;
-    /// explicit blocks take precedence over allowed capabilities.
+    /// explicit blocks (including family wildcards) take precedence over allowed capabilities.
     /// </summary>
     public SandboxAdmissionCause EvaluateCapability(
         string? capabilityIdentity,
@@ -160,7 +160,7 @@ public sealed class SandboxPolicy
             return SandboxAdmissionCause.UnknownCapabilityMetadata;
         }
 
-        if (_blockedCapabilities.Contains(capabilityIdentity))
+        if (IsCapabilityListed(_blockedCapabilities, capabilityIdentity))
         {
             return SandboxAdmissionCause.PolicyDenied;
         }
@@ -173,7 +173,7 @@ public sealed class SandboxPolicy
         switch (family)
         {
             case FunctionSemanticFamily.Builtin:
-                if (_allowedCapabilities.Contains(capabilityIdentity) || capabilityIdentity.StartsWith("builtin.", StringComparison.OrdinalIgnoreCase))
+                if (IsCapabilityListed(_allowedCapabilities, capabilityIdentity) || capabilityIdentity.StartsWith("builtin.", StringComparison.OrdinalIgnoreCase))
                 {
                     return SandboxAdmissionCause.Allowed;
                 }
@@ -184,7 +184,7 @@ public sealed class SandboxPolicy
                 {
                     return SandboxAdmissionCause.PolicyDenied;
                 }
-                if (_allowedCapabilities.Count == 0 || _allowedCapabilities.Contains(capabilityIdentity) || _allowedCapabilities.Contains("domain.*"))
+                if (IsCapabilityListed(_allowedCapabilities, capabilityIdentity))
                 {
                     return SandboxAdmissionCause.Allowed;
                 }
@@ -199,7 +199,7 @@ public sealed class SandboxPolicy
                 {
                     return SandboxAdmissionCause.PolicyDenied;
                 }
-                if (_allowedCapabilities.Contains(capabilityIdentity) || _allowedCapabilities.Contains("access.host.*"))
+                if (IsCapabilityListed(_allowedCapabilities, capabilityIdentity))
                 {
                     return SandboxAdmissionCause.Allowed;
                 }
@@ -210,7 +210,7 @@ public sealed class SandboxPolicy
                 {
                     return SandboxAdmissionCause.PolicyDenied;
                 }
-                if (_allowedCapabilities.Contains(capabilityIdentity) || _allowedCapabilities.Contains("dna.host.*"))
+                if (IsCapabilityListed(_allowedCapabilities, capabilityIdentity))
                 {
                     return SandboxAdmissionCause.Allowed;
                 }
@@ -219,6 +219,28 @@ public sealed class SandboxPolicy
             default:
                 return SandboxAdmissionCause.UnknownCapabilityMetadata;
         }
+    }
+
+    private static bool IsCapabilityListed(HashSet<string> set, string capabilityIdentity)
+    {
+        if (set.Count == 0)
+        {
+            return false;
+        }
+        if (set.Contains(capabilityIdentity) || set.Contains("*"))
+        {
+            return true;
+        }
+        int dot = capabilityIdentity.IndexOf('.');
+        while (dot >= 0)
+        {
+            if (set.Contains(string.Concat(capabilityIdentity.AsSpan(0, dot), ".*")))
+            {
+                return true;
+            }
+            dot = capabilityIdentity.IndexOf('.', dot + 1);
+        }
+        return false;
     }
 
     public bool IsCapabilityAllowed(

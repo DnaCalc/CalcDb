@@ -416,6 +416,8 @@ public sealed class ExplicitFrame
 
     internal HashSet<PageCache>? SchemaChangedCaches { get; private set; }
 
+    internal List<FileParticipant>? BaselineScopedParticipants { get; set; }
+
     internal HashSet<PageCache>? SchemaAllocatedCaches { get; private set; }
 
     internal Dictionary<PageCache, int>? SchemaCatalogAllocCounts { get; private set; }
@@ -2063,7 +2065,18 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         {
             _statementHasOwnLevel = true;
         }
-        if (_frames.Count > 1)
+        if (_frames.Count == 1)
+        {
+            if (_participants.Count > 0)
+            {
+                frame.BaselineScopedParticipants = [.. _participants.Values];
+                foreach (FileParticipant p in frame.BaselineScopedParticipants)
+                {
+                    p.Overlay.BeginScope();
+                }
+            }
+        }
+        else if (_frames.Count > 1)
         {
             foreach (FileParticipant p in _participants.Values)
             {
@@ -2101,7 +2114,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 e.DropForRollback();
             }
             ReleaseLocks(LockLifetime.Transaction);
-            ReleaseParticipants();
+            RestoreOrReleaseParticipants(top, _statementScopedParticipants);
             _sideEffectRoles.Clear();
             _pendingCloseCommit.Clear();
         }
@@ -2174,6 +2187,16 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         }
         _frames.RemoveAt(_frames.Count - 1);
         int resolved = top.Changes.Count;
+        if (_frames.Count == 0 && top.BaselineScopedParticipants is { Count: > 0 } baselineScoped)
+        {
+            foreach (FileParticipant p in baselineScoped)
+            {
+                if (_participants.TryGetValue(p.Cache, out FileParticipant? current) && ReferenceEquals(current, p))
+                {
+                    p.Overlay.CommitScope();
+                }
+            }
+        }
         if (_frames.Count > 0)
         {
             // Inner commit: the level's deltas and tickets move to the parent; each overlay merges its innermost scope
@@ -2254,6 +2277,22 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         if (top.RolledBackNonAutoCloseCommits is { Count: > 0 } outerNonAutoClose)
         {
             _closeCommitRequired.UnionWith(outerNonAutoClose);
+        }
+        if (_statement is not null)
+        {
+            foreach (PageCache file in _locked)
+            {
+                file.Locks.Convert(Locker, LockLifetime.Transaction, LockLifetime.UntilPublished);
+            }
+            ConvertStatementLocks(LockLifetime.Transaction, LockLifetime.UntilPublished);
+            top.ApplyPendingCounterReseed();
+            _statementHasOwnLevel = false;
+            foreach (PopulationFamily pop in _populations)
+            {
+                pop.OnTransactionCommit(top);
+            }
+            NotifyTableCursorsCommit(_frames.Count);
+            return new ResolutionOutcome(ResolvedChanges: resolved);
         }
         bool pages = _participants.Values.Any(p => p.Overlay.ChangedPages.Count > 0);
         if (!pages && top.Changes.Count == 0)
@@ -4902,7 +4941,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         }
         // Purely private changes: no native restore, only this locker's grants end (II-09 §25, T-TXN-31).
         ReleaseLocks(LockLifetime.Transaction);
-        ReleaseParticipants();
+        RestoreOrReleaseParticipants(top, _statementScopedParticipants);
         foreach (PopulationFamily pop in _populations)
         {
             pop.OnTransactionRollback(top);
@@ -5489,7 +5528,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             e.DropForRollback();
         }
         ReleaseLocks(LockLifetime.Transaction);
-        ReleaseParticipants();
+        RestoreOrReleaseParticipants(top, _statementScopedParticipants);
         _sideEffectRoles.Clear();
         _pendingCloseCommit.Clear();
         if (limitation is not null)
@@ -6239,7 +6278,17 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             _frames.RemoveAt(_frames.Count - 1);
             own.RestoreExplicitCounters();
             UnindexChanges(own.Changes);
-            if (hadOwnOverlayScope && scopedParticipants is not null)
+            if (own.BaselineScopedParticipants is { Count: > 0 } ownBaseline)
+            {
+                foreach (FileParticipant p in ownBaseline)
+                {
+                    if (_participants.TryGetValue(p.Cache, out FileParticipant? current) && ReferenceEquals(current, p))
+                    {
+                        p.Overlay.RollbackScope();
+                    }
+                }
+            }
+            else if (hadOwnOverlayScope && scopedParticipants is not null)
             {
                 foreach (FileParticipant p in scopedParticipants)
                 {
@@ -6710,58 +6759,69 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         {
             return new AcceptOutcome(false, refused);
         }
-        CompiledChange compiled = compile(op.Enlist(file));
-        if (compiled.Change is not { } physical)
+        CompiledChange compiled;
+        PhysicalChange physical;
+        try
         {
-            op.Abandon();
-            return new AcceptOutcome(false, null, MutationOpen.Publication, compiled.NotWritten);
-        }
-        if (TouchesGlobalMapPage(physical.Edits) && file.HasPendingRollbackExtent)
-        {
-            op.Abandon();
-            return new AcceptOutcome(
-                false,
-                null,
-                MutationOpen.Publication,
-                file.HasOtherRollbackExtentOwner(Locker) ? OtherWorkspaceRollbackExtentDetail : PendingRollbackExtentWriteDetail);
-        }
-        bool exhaustsPriorBlock = physical.ConsumedReservedPages.Count > 0 && ExhaustsSessionReservedExtent(file, physical.ConsumedReservedPages);
-        if (AllocatesGlobalMapPage(physical)
-            && !(allowDepth1ExtentInRollback && _frames.Count == 1)
-            && ((HasActiveExtentReservation(file) && !exhaustsPriorBlock)
-                || (_reusableExtentSession.Contains(file) && physical.ReservedExtentPages.Count == 0)))
-        {
-            op.Abandon();
-            return new AcceptOutcome(false, null, MutationOpen.Publication, "allocating a page while a page-1 extent reservation is pending in this session is not recorded (R-CRASH-1 extent reservation Open)");
-        }
-        if (physical.ReservedExtentPages.Count > 0 || physical.ConsumedReservedPages.Count > 0)
-        {
-            if (_frames.Count > 0 && physical.ReservedExtentPages.Count > 0 && !(allowDepth1ExtentInRollback && _frames.Count == 1))
+            compiled = compile(op.Enlist(file));
+            if (compiled.Change is not { } compiledPhysical)
             {
                 op.Abandon();
-                return new AcceptOutcome(false, null, MutationOpen.Publication, "taking a session page-1 extent reservation inside BeginTrans is not recorded (r-q37-valrule-put)");
+                return new AcceptOutcome(false, null, MutationOpen.Publication, compiled.NotWritten);
             }
-            if (physical.ReservedExtentPages.Count > 0 && HasActiveExtentReservation(file) && !exhaustsPriorBlock && !(allowDepth1ExtentInRollback && _frames.Count == 1))
+            physical = compiledPhysical;
+            if (TouchesGlobalMapPage(physical.Edits) && file.HasPendingRollbackExtent)
             {
                 op.Abandon();
-                return new AcceptOutcome(false, null, MutationOpen.Publication, "taking a second session page-1 extent reservation while unused reserved pages remain is not recorded (r-q54-excl-ddl-ix-cmd/second-32page-extent-*)");
+                return new AcceptOutcome(
+                    false,
+                    null,
+                    MutationOpen.Publication,
+                    file.HasOtherRollbackExtentOwner(Locker) ? OtherWorkspaceRollbackExtentDetail : PendingRollbackExtentWriteDetail);
             }
-            if (physical.ConsumedReservedPages.Count > 0)
+            bool exhaustsPriorBlock = physical.ConsumedReservedPages.Count > 0 && ExhaustsSessionReservedExtent(file, physical.ConsumedReservedPages);
+            if (AllocatesGlobalMapPage(physical)
+                && !(allowDepth1ExtentInRollback && _frames.Count == 1)
+                && ((HasActiveExtentReservation(file) && !exhaustsPriorBlock)
+                    || (_reusableExtentSession.Contains(file) && physical.ReservedExtentPages.Count == 0)))
             {
-                if (ValidateConsumedReservedPages(file, physical.ConsumedReservedPages) is { } reserveError)
+                op.Abandon();
+                return new AcceptOutcome(false, null, MutationOpen.Publication, "allocating a page while a page-1 extent reservation is pending in this session is not recorded (R-CRASH-1 extent reservation Open)");
+            }
+            if (physical.ReservedExtentPages.Count > 0 || physical.ConsumedReservedPages.Count > 0)
+            {
+                if (_frames.Count > 0 && physical.ReservedExtentPages.Count > 0 && !(allowDepth1ExtentInRollback && _frames.Count == 1))
                 {
                     op.Abandon();
-                    return new AcceptOutcome(false, null, MutationOpen.Publication, reserveError);
+                    return new AcceptOutcome(false, null, MutationOpen.Publication, "taking a session page-1 extent reservation inside BeginTrans is not recorded (r-q37-valrule-put)");
+                }
+                if (physical.ReservedExtentPages.Count > 0 && HasActiveExtentReservation(file) && !exhaustsPriorBlock && !(allowDepth1ExtentInRollback && _frames.Count == 1))
+                {
+                    op.Abandon();
+                    return new AcceptOutcome(false, null, MutationOpen.Publication, "taking a second session page-1 extent reservation while unused reserved pages remain is not recorded (r-q54-excl-ddl-ix-cmd/second-32page-extent-*)");
+                }
+                if (physical.ConsumedReservedPages.Count > 0)
+                {
+                    if (ValidateConsumedReservedPages(file, physical.ConsumedReservedPages) is { } reserveError)
+                    {
+                        op.Abandon();
+                        return new AcceptOutcome(false, null, MutationOpen.Publication, reserveError);
+                    }
                 }
             }
+            LockResource[] footprint = [.. physical.Footprint];
+            if (footprint.Length > 0 && Lock(file, footprint, ChangeLifetime).Conflict is { } conflict)
+            {
+                op.Abandon();
+                return new AcceptOutcome(false, null, MutationOpen.Conflict, $"page {conflict.Resource.Page} ({conflict.Resource.Purpose}) is held by locker {conflict.Holder.Value}: a catalog change beside another Workspace's change is R-LOCK-4 WRITE-DDL's");
+            }
+            op.Complete(new AcceptedRowChange(catalogTable, RowChangeKind.Insert, null, [], [], null, compiled));
         }
-        LockResource[] footprint = [.. physical.Footprint];
-        if (footprint.Length > 0 && Lock(file, footprint, ChangeLifetime).Conflict is { } conflict)
+        catch
         {
             op.Abandon();
-            return new AcceptOutcome(false, null, MutationOpen.Conflict, $"page {conflict.Resource.Page} ({conflict.Resource.Purpose}) is held by locker {conflict.Holder.Value}: a catalog change beside another Workspace's change is R-LOCK-4 WRITE-DDL's");
+            throw;
         }
-        op.Complete(new AcceptedRowChange(catalogTable, RowChangeKind.Insert, null, [], [], null, compiled));
         if (_frames.Count > 0)
         {
             ExplicitFrame activeFrame = _frames[^1];
@@ -6786,7 +6846,6 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 if (schemaEdits[ei].Page == objectsRoot && schemaEdits[ei].Delta is TableDefCountsDelta { RowCountDelta: > 0 })
                 {
                     activeFrame.IncrementSchemaCatalogAlloc(file);
-                    break;
                 }
             }
             return new AcceptOutcome(true);
@@ -7400,6 +7459,52 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         foreach (PageCache file in _locked)
         {
             file.Locks.ReleaseAll(Locker, lifetime);
+        }
+    }
+
+    private void RestoreOrReleaseParticipants(ExplicitFrame poppedFrame, IReadOnlyCollection<FileParticipant>? keepScoped = null)
+    {
+        if (poppedFrame.BaselineScopedParticipants is { Count: > 0 } baseline)
+        {
+            var kept = new HashSet<FileParticipant>(baseline, ReferenceEqualityComparer.Instance);
+            foreach (FileParticipant p in baseline)
+            {
+                if (_participants.TryGetValue(p.Cache, out FileParticipant? current) && ReferenceEquals(current, p))
+                {
+                    p.Overlay.RollbackScope();
+                }
+            }
+            if (keepScoped is { Count: > 0 })
+            {
+                foreach (FileParticipant p in keepScoped)
+                {
+                    kept.Add(p);
+                }
+            }
+            foreach (FileParticipant p in _participants.Values.ToArray())
+            {
+                if (!kept.Contains(p) && !_unresolved.Contains(p.Cache))
+                {
+                    p.Dispose();
+                    _participants.Remove(p.Cache);
+                }
+            }
+        }
+        else if (keepScoped is { Count: > 0 })
+        {
+            var kept = new HashSet<FileParticipant>(keepScoped, ReferenceEqualityComparer.Instance);
+            foreach (FileParticipant p in _participants.Values.ToArray())
+            {
+                if (!kept.Contains(p) && !_unresolved.Contains(p.Cache))
+                {
+                    p.Dispose();
+                    _participants.Remove(p.Cache);
+                }
+            }
+        }
+        else
+        {
+            ReleaseParticipants();
         }
     }
 

@@ -1099,4 +1099,123 @@ public sealed class ConservativeRepairTests
         Assert.Null(result.DestinationImage);
         Assert.Contains(result.Manifest.Entries, e => e.DamageClass == DamageClass.CorruptHeaderOrPageBounds);
     }
+
+    [Fact]
+    public void Salvage_retains_unique_index_with_multiple_null_keys_and_checks_SchemaWriter_CheckConstraint_fixes()
+    {
+        byte[] empty = NewDatabaseSynthesizer.SynthesizeImage(NewDatabaseRequest.AccdbGeneral(FixedTimestamp), D);
+        ulong dateBits = BitConverter.DoubleToUInt64Bits(FixedTimestamp.ToOADate());
+        using var session = new MemorySession(empty);
+
+        // 1. Verify FormC-equivalent CHECK constraint column name in SchemaWriter.CreateTable + AcceptSchemaChange exception recovery.
+        var formCReq = new CreateTableRequest(
+            "T_Chk",
+            [new NewField("F\u00e9", NewFieldType.Long)],
+            SchemaRoute.Ado,
+            Indexes: [new NewIndex("PK_T_Chk", ["F\u00e9"], PrimaryKey: true)],
+            CheckConstraint: new NewCheckConstraint("CK_1", "Fe\u0301", "[F\u00e9] > 0"));
+        SchemaWriter writerChk = session.Writer();
+        Assert.Null(writerChk.Check(formCReq));
+        SchemaOutcome chkOut = writerChk.CreateTable(session.Workspace, formCReq, dateBits, dateBits);
+        Assert.True(chkOut.Succeeded, chkOut.Refused?.NotWritten ?? chkOut.Accepted.Detail);
+        session.Close();
+
+        // Guard: ADO CREATE TABLE ... CHECK inside BeginTrans refuses cleanly without mutating overlay.
+        Assert.Null(session.Workspace.BeginTrans());
+        SchemaOutcome inTxnChk = session.Writer().CreateTable(
+            session.Workspace,
+            new CreateTableRequest(
+                "T_Chk_Txn",
+                [new NewField("ID", NewFieldType.Long)],
+                SchemaRoute.Ado,
+                Indexes: [new NewIndex("PK_T_Chk_Txn", ["ID"], PrimaryKey: true)],
+                CheckConstraint: new NewCheckConstraint("CK_Txn", "ID", "[ID] > 0")),
+            dateBits,
+            dateBits);
+        Assert.False(inTxnChk.Succeeded);
+        Assert.NotNull(inTxnChk.Refused);
+        Assert.Empty(session.Workspace.Participants);
+        Assert.True(session.Workspace.Rollback().Succeeded);
+
+        // AcceptSchemaChange must call op.Abandon() on unexpected exception so the Workspace does not wedge.
+        Assert.Throws<InvalidOperationException>(() =>
+            session.Workspace.AcceptSchemaChange(session.Cache, default!, _ => throw new InvalidOperationException("compile boom")));
+        OperationFrame? opAfter = session.Workspace.BeginOperation(out MutationError? opErr);
+        Assert.Null(opErr);
+        Assert.NotNull(opAfter);
+        opAfter!.Abandon();
+
+        // 2. BUG-REV-009: Table T with unique non-PK index on Code holding multiple Null rows (1, NULL), (2, NULL), (3, "a").
+        Assert.True(session.Writer().CreateTable(
+            session.Workspace,
+            new CreateTableRequest(
+                "T_NullUq",
+                [new NewField("ID", NewFieldType.Long), new NewField("Code", NewFieldType.Text, Size: 20)],
+                SchemaRoute.Sql,
+                Indexes:
+                [
+                    new NewIndex("PK_T_NullUq", ["ID"], PrimaryKey: true),
+                    new NewIndex("UQ_T_NullUq_Code", ["Code"], PrimaryKey: false, Unique: true),
+                ]),
+            dateBits,
+            dateBits).Succeeded);
+        session.Close();
+
+        Assert.True(session.Writer().CreateTable(
+            session.Workspace,
+            new CreateTableRequest(
+                "Damaged",
+                [new NewField("ID", NewFieldType.Long)],
+                SchemaRoute.Sql,
+                Indexes: [new NewIndex("PK_Damaged", ["ID"], PrimaryKey: true)]),
+            dateBits,
+            dateBits).Succeeded);
+        session.Close();
+
+        (TableDefinition uqDef, TableEditContext uqCtx, _) = session.OpenTable("T_NullUq");
+        ColumnDescriptor idCol = uqDef.Columns.Single(c => c.Name == "ID");
+        ColumnDescriptor codeCol = uqDef.Columns.Single(c => c.Name == "Code");
+        var cleanup = new List<OwnedVariant>();
+        try
+        {
+            using var cursor = TableCursor.Open(new PageSource(session.Cache), D, uqDef, session.Pages, 1, out _)!;
+            using var frame = new EditFrame(uqCtx, cursor, session.Workspace);
+            for (int rowId = 1; rowId <= 3; rowId++)
+            {
+                Assert.True(frame.AddNew().Succeeded);
+                Assert.True(frame.Assign(idCol, I4(rowId)).Succeeded);
+                if (rowId == 3)
+                {
+                    Assert.True(frame.Assign(codeCol, Bstr("a", cleanup)).Succeeded);
+                }
+                Assert.True(frame.Update().Succeeded);
+            }
+        }
+        finally
+        {
+            foreach (OwnedVariant ov in cleanup) ov.Dispose();
+        }
+        session.Close();
+
+        // Corrupt Damaged's PK index page so Salvage runs full repair path.
+        byte[] source = session.Snapshot();
+        (TableDefinition dmgDef, _, _) = session.OpenTable("Damaged");
+        uint dmgIxRoot = dmgDef.PhysicalIndexes[0].RootPage;
+        byte[] damaged = [.. source];
+        BinaryPrimitives.WriteUInt32LittleEndian(damaged.AsSpan((int)(dmgIxRoot * D.PageSize) + D.IndexPage.Owner.Offset), 9999u);
+
+        ConservativeRepairResult result = ConservativeRepairer.Salvage(damaged);
+        Assert.NotNull(result.DestinationImage);
+        Assert.DoesNotContain(result.Manifest.Entries, e => e.ObjectName == "T_NullUq");
+
+        using var salvagedMem = new MemoryDatabaseFile(result.DestinationImage!, D.PageSize);
+        var salvagedCache = new PageCache(salvagedMem, salvagedMem.Incarnation, D.PageSize, 64);
+        CatalogSnapshot salvagedCat = CatalogBootstrap.Open(salvagedCache, D, salvagedMem.PageCount, out _, readProperties: false)!;
+        CatalogEntry salvagedEntry = salvagedCat.LocalTables(D).Single(t => t.Name == "T_NullUq");
+        TableDefinition salvagedDef = TableDefDecoder.Decode(
+            TableDefSegmentView.Open((uint)salvagedEntry.Id, p => result.DestinationImage!.AsMemory((int)(p * D.PageSize), D.PageSize), D, 16, out _)!,
+            (uint)salvagedEntry.Id, D, out _)!;
+        Assert.Equal(2, salvagedDef.PhysicalIndexes.Count);
+        Assert.Contains(salvagedDef.LogicalIndexes, l => l.Name == "UQ_T_NullUq_Code");
+    }
 }

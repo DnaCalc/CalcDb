@@ -2274,6 +2274,10 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, "CREATE TABLE with FOREIGN KEY inside BeginTrans is not recorded (evidence/r-q34-ddl-sweep/fk-* run outside BeginTrans)"), default, _pageCount);
         }
+        if (request.CheckConstraint is not null && workspace.Depth > 0)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, "CREATE TABLE with CHECK constraint inside BeginTrans is not recorded (evidence/r-q34-ddl-sweep/alt-check-empty-accdb-ado, evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-accdb)"), default, _pageCount);
+        }
         if (request.Route == SchemaRoute.Dao && request.AllIndexes.Count > 0 && workspace.Depth > 0)
         {
             return new SchemaOutcome(new SchemaRefusal(null, "DAO TableDefs.Append with draft indexes inside BeginTrans is not recorded (4nfc)"), default, _pageCount);
@@ -10684,7 +10688,13 @@ public sealed partial class SchemaWriter
             {
                 nextNegId++;
             }
-            string canonicalChkCol = request.Fields.First(f => string.Equals(f.Name, chk.ColumnName, StringComparison.OrdinalIgnoreCase)).Name;
+            string[] fieldNames = [.. request.Fields.Select(f => f.Name)];
+            if (!TryMatchFieldName(chk.ColumnName, fieldNames, out int chkColIdx, out string? chkColUndecided) || chkColIdx < 0)
+            {
+                work.Fail(chkColUndecided ?? $"CHECK constraint '{chk.Name}' names column '{chk.ColumnName}', which table '{request.Name}' does not have");
+                return work.NotWritten();
+            }
+            string canonicalChkCol = request.Fields[chkColIdx].Name;
             string dbText = $"\u0001{(char)request.Name.Length}{request.Name}\u0001{(char)canonicalChkCol.Length}{canonicalChkCol}";
             string? connFail = null;
             if (!TryEncodeCompressedLatin1Text(dbText, out byte[]? dbPayload, out string? dbFail)
@@ -12317,7 +12327,7 @@ public sealed partial class SchemaWriter
         RowId newRowId = new(dataPage, expectedSlot);
 
         int[] allPhys = [.. Enumerable.Range(0, objects.PhysicalIndexes.Count)];
-        if (!work.Apply(new PageEdit(objects.FirstPage, new TableDefUniqueCountsDelta(allPhys, _d, rowCountDelta: 1), PageRole.Catalog)))
+        if (!work.Apply(new PageEdit(objects.FirstPage, new TableDefCountsDelta(1, autoNumberFloor: null, allPhys, _d), PageRole.Catalog)))
         {
             return false;
         }

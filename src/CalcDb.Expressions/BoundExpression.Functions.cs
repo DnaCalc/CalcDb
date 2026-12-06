@@ -385,8 +385,7 @@ public sealed unsafe partial class BoundExpression
                 if ((short)b.Value.Int64 != 0)
                 {
                     int valIndex = first + (i * 2) + 1;
-                    Slot chosen = _stack[valIndex];
-                    _stack[valIndex].Owned = false;
+                    Slot chosen = _stack[valIndex].Detach();
                     ReleaseArgs(ref sp, first);
                     _stack[sp] = chosen;
                     sp++;
@@ -441,8 +440,7 @@ public sealed unsafe partial class BoundExpression
                 return true;
             }
             int pick = first + (int)trunc;
-            Slot chosen = _stack[pick];
-            _stack[pick].Owned = false;
+            Slot chosen = _stack[pick].Detach();
             ReleaseArgs(ref sp, first);
             _stack[sp] = chosen;
             sp++;
@@ -1706,7 +1704,14 @@ public sealed unsafe partial class BoundExpression
                 result = ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.TextCompareMode, site, ScalarOperation.Mid));
                 return true;
             }
-            int matches = CountReplaceMatches(tail, find, count, textOrder);
+            if (!TryCountReplaceMatches(tail, find, count, textOrder, out int matches))
+            {
+                LastFailure = ExpressionFailure.Open(
+                    ExpressionPhase.Evaluate,
+                    "NotModelled.SortOrder",
+                    $"Replace text compare outside recorded non-General repertoire ({textOrder?.Identity})");
+                return false;
+            }
             if (matches == 0)
             {
                 result = MakeBstr(tail);
@@ -1735,28 +1740,40 @@ public sealed unsafe partial class BoundExpression
         }
     }
 
-    private static int FindNextMatch(ReadOnlySpan<char> slice, ReadOnlySpan<char> find, TextCollation? textOrder)
+    private static bool TryFindNextMatch(ReadOnlySpan<char> slice, ReadOnlySpan<char> find, TextCollation? textOrder, out int matchIndex)
     {
         if (textOrder is null)
         {
-            return slice.IndexOf(find, StringComparison.Ordinal);
+            matchIndex = slice.IndexOf(find, StringComparison.Ordinal);
+            return true;
         }
         for (int i = 0; i + find.Length <= slice.Length; i++)
         {
-            if (textOrder.Compare(slice.Slice(i, find.Length), find) == 0)
+            if (!textOrder.TryCompare(slice.Slice(i, find.Length), find, out int cmp))
             {
-                return i;
+                matchIndex = -1;
+                return false;
+            }
+            if (cmp == 0)
+            {
+                matchIndex = i;
+                return true;
             }
         }
-        return -1;
+        matchIndex = -1;
+        return true;
     }
 
-    private static int CountReplaceMatches(ReadOnlySpan<char> tail, ReadOnlySpan<char> find, int maxCount, TextCollation? textOrder)
+    private static bool TryCountReplaceMatches(ReadOnlySpan<char> tail, ReadOnlySpan<char> find, int maxCount, TextCollation? textOrder, out int matches)
     {
-        int matches = 0, pos = 0;
+        matches = 0;
+        int pos = 0;
         while ((maxCount < 0 || matches < maxCount) && pos + find.Length <= tail.Length)
         {
-            int rel = FindNextMatch(tail[pos..], find, textOrder);
+            if (!TryFindNextMatch(tail[pos..], find, textOrder, out int rel))
+            {
+                return false;
+            }
             if (rel < 0)
             {
                 break;
@@ -1764,7 +1781,7 @@ public sealed unsafe partial class BoundExpression
             matches++;
             pos += rel + find.Length;
         }
-        return matches;
+        return true;
     }
 
     private readonly ref struct ReplaceFillState
@@ -1789,8 +1806,7 @@ public sealed unsafe partial class BoundExpression
             int srcPos = 0, dstPos = 0, replaced = 0;
             while ((_maxCount < 0 || replaced < _maxCount) && srcPos + _find.Length <= _tail.Length)
             {
-                int rel = FindNextMatch(_tail[srcPos..], _find, _textOrder);
-                if (rel < 0)
+                if (!TryFindNextMatch(_tail[srcPos..], _find, _textOrder, out int rel) || rel < 0)
                 {
                     break;
                 }
