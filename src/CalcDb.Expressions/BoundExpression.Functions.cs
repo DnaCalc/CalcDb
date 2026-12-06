@@ -198,6 +198,16 @@ public sealed unsafe partial class BoundExpression
                 result = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Date, Double = wholeTime.TotalDays });
                 return true;
             }
+            case ExprFunction.Timer:
+            {
+                // r-expr-1b/info-result-vartype-text-date #184 (VarType=4, TypeName="Single"), r-wire/expr-clock-random
+                // #5/#10 (Single-quantized VT_R8 in SELECT), r-q72-q4 #87/#92 (VT_R4 DefaultValue on Single):
+                // seconds since local midnight as Single (VT_R4).
+                DateTime now = s_localClock.Value?.Invoke() ?? DateTime.Now;
+                float seconds = (float)now.TimeOfDay.TotalSeconds;
+                result = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R4, Int64 = BitConverter.SingleToUInt32Bits(seconds) });
+                return true;
+            }
             case ExprFunction.Rnd:
                 result = EvalRnd(ref sp, ins);
                 return true;

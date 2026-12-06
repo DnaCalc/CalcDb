@@ -245,7 +245,7 @@ public sealed class PartCFunctionsTests
     }
 
     [Fact]
-    public void Host_clock_Date_Now_Time_evaluate_deterministically_in_Query_and_Find_while_Timer_and_ValidationRule_stay_refused()
+    public void Host_clock_Date_Now_Time_and_Timer_evaluate_deterministically_while_nonTimer_ValidationRule_stays_refused()
     {
         // evidence/r-wire/expr-clock-random (calls 4..5, 9..10), r-expr-1b/info-result-vartype-text-date (calls 171..182):
         // Date(), Now(), Time() bind in Query and Find and return VT_DATE (VarType 7, TypeName "Date").
@@ -295,7 +295,7 @@ public sealed class PartCFunctionsTests
             Assert.Equal("NotModelled.FunctionArity", badFindFail?.NotModelled);
         }
 
-        // ExpressionUse.ValidationRule has no clock record and stays NotModelled.Function.
+        // ExpressionUse.ValidationRule keeps Date()/Now()/Time() as NotModelled.Function (no ValidationRule clock record for them).
         var vrCtx = new ExpressionContext(
             1033,
             TextCompareMode.Database,
@@ -310,13 +310,74 @@ public sealed class PartCFunctionsTests
             Assert.Equal("NotModelled.Function", vrFail?.NotModelled);
         }
 
-        // Timer() stays honestly refused (Find, ADO, full DAO Field metadata, and DefaultValue records are missing).
-        foreach (ExpressionContext ctx in (ExpressionContext[])[FreshQueryContext(), FreshFindContext()])
+        // r-q72-polish-ready-gate/timer-find-ado-dao-defaults-accdb (#19/#27/#36/#41-#45/#58/#62/#74/#82-#93),
+        // r-wire/expr-clock-random (#5/#10), r-expr-1b/info-result-vartype-text-date (#184):
+        // 0-arity Timer() returns Single (VT_R4, VarType 4, TypeName "Single") seconds elapsed since local midnight
+        // in Query, Find, DefaultValue, and ValidationRule.
+        AssertInt32("VarType(Timer())", 4);
+        AssertText("TypeName(Timer())", "Single");
+        float expectedTimer = (float)fixedNow.TimeOfDay.TotalSeconds;
+        using (BoundExpression timerExpr = Bind("Timer()"))
         {
-            using ExpressionSyntax timerSyntax = ExpressionSyntax.Parse("Timer()");
-            using BoundExpression? timerExpr = BoundExpression.Bind(timerSyntax, Schema, ctx, out ExpressionFailure? timerFail);
-            Assert.Null(timerExpr);
-            Assert.Equal("NotModelled.Function", timerFail?.NotModelled);
+            Assert.True(timerExpr.Evaluate(EmptyRow.Instance), timerExpr.LastFailure?.ToString());
+            Assert.Equal((ushort)VarType.R4, timerExpr.Value.Vt);
+            Assert.Equal(expectedTimer, BitConverter.UInt32BitsToSingle((uint)timerExpr.Value.Int64));
+        }
+        using (BoundExpression.PushClock(() => new DateTime(2026, 4, 5, 4, 11, 22, 683)))
+        {
+            using BoundExpression fracExpr = Bind("Timer()");
+            Assert.True(fracExpr.Evaluate(EmptyRow.Instance), fracExpr.LastFailure?.ToString());
+            Assert.Equal((ushort)VarType.R4, fracExpr.Value.Vt);
+            float expectedFrac = (float)new TimeSpan(0, 4, 11, 22, 683).TotalSeconds;
+            Assert.Equal(expectedFrac, BitConverter.UInt32BitsToSingle((uint)fracExpr.Value.Int64));
+        }
+
+        foreach ((string critText, bool expectedMatch) in new[]
+        {
+            ("Timer() >= 0", true),
+            ("Timer() < 0", false),
+            ($"Timer() = {expectedTimer.ToString(System.Globalization.CultureInfo.InvariantCulture)}", true),
+        })
+        {
+            using FindCriteria? crit = FindCriteria.Bind(critText, Schema, FreshFindContext(), out ExpressionFailure? critFail);
+            Assert.Null(critFail);
+            Assert.NotNull(crit);
+            Assert.Equal(expectedMatch ? RowTest.Match : RowTest.NoMatch, crit.Test(EmptyCursor.Instance));
+        }
+
+        // Wrong-arity Timer(1): 3075 in Query, 3077 ("Wrong number of arguments used with function in expression.") in Find.
+        AssertBindAce("Timer(1)", 3075, FreshQueryContext());
+        using (ExpressionSyntax badTimerFindSyntax = ExpressionSyntax.Parse("Timer(1) >= 0"))
+        {
+            using BoundExpression? badTimerFind = BoundExpression.Bind(badTimerFindSyntax, Schema, FreshFindContext(), out ExpressionFailure? badTimerFindFail);
+            Assert.Null(badTimerFind);
+            Assert.NotNull(badTimerFindFail);
+            Assert.False(badTimerFindFail!.IsNotModelled);
+            Assert.Equal(3077, badTimerFindFail.Number);
+            Assert.Equal(ExpressionMessages.WrongArgumentCount, badTimerFindFail.Message);
+        }
+
+        // DefaultValue and ValidationRule admit 0-arity Timer().
+        var dvCtx = new ExpressionContext(
+            1033,
+            TextCompareMode.Database,
+            DatabaseCollation.For(new TextSortOrder(0x0409, 0, 0)),
+            ExpressionUse.DefaultValue,
+            HostTextOrder(1033));
+        using (ExpressionSyntax dvSyntax = ExpressionSyntax.Parse("Timer()"))
+        {
+            using BoundExpression? dvExpr = BoundExpression.Bind(dvSyntax, Schema, dvCtx, out ExpressionFailure? dvFail);
+            Assert.Null(dvFail);
+            Assert.NotNull(dvExpr);
+            Assert.True(dvExpr.Evaluate(EmptyRow.Instance));
+            Assert.Equal((ushort)VarType.R4, dvExpr.Value.Vt);
+            Assert.Equal(expectedTimer, BitConverter.UInt32BitsToSingle((uint)dvExpr.Value.Int64));
+        }
+        using (ExpressionSyntax vrTimerSyntax = ExpressionSyntax.Parse("Timer() >= 0"))
+        {
+            using BoundExpression? vrTimerExpr = BoundExpression.Bind(vrTimerSyntax, Schema, vrCtx, out ExpressionFailure? vrTimerFail);
+            Assert.Null(vrTimerFail);
+            Assert.NotNull(vrTimerExpr);
         }
     }
 

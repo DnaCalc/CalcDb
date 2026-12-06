@@ -35,8 +35,8 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         // r-def-cursor-dao/recordset-closed-member-inventory (call 28): Recordset.Fields still returns its Fields
         // collection object after Close; subsequent Fields.Count/Item fail 3420 from DAO.Recordset.
         .Get("Fields", (self, args) => Object(((RecordsetObject)self).FieldsCollection))
-        .Method("MoveFirst", (self, args) => Moving(self, "MoveFirst", r => r.Moved(r.Cursor.MoveFirst())))
-        .Method("MoveLast", (self, args) => args.Length > 0 && args[0] != 0 ? CallResult.Fail(Failure.NotImplemented("MoveLast with Options")) : Moving(self, "MoveLast", r => r.MoveLastTableBoundary()))
+        .Method("MoveFirst", (self, args) => Moving(self, "MoveFirst", r => r.MoveTableBoundary(first: true)))
+        .Method("MoveLast", (self, args) => args.Length > 0 && args[0] != 0 ? CallResult.Fail(Failure.NotImplemented("MoveLast with Options")) : Moving(self, "MoveLast", r => r.MoveTableBoundary(first: false)))
         .Method("MoveNext", (self, args) => Moving(self, "MoveNext", r => r.Moved(r.Cursor.MoveNext())))
         .Method("MovePrevious", (self, args) => Moving(self, "MovePrevious", r => r.Moved(r.Cursor.MovePrevious())))
         .Method("Move", (self, args) => { nint rows = args[0], start = args.Length > 1 ? args[1] : 0; return Moving(self, "Move", (r, wasAddNew) => r.Move(rows, start, wasAddNew)); })
@@ -469,13 +469,14 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     public IRecordCursor Cursor { get; private set; }
 
     /// <summary>
-    /// MoveLast on a table-type or population cursor; if a storage-order depth-0 ACCDB table-type cursor was opened
-    /// on an empty table and rows were subsequently inserted into that table, reopen the <see cref="TableCursor"/>
-    /// against the current extent so MoveLast sees the newly populated pages (<c>r-cursor-1b/requery-empty-to-populated</c> call 26).
+    /// MoveFirst or MoveLast on a table-type or population cursor; if a storage-order depth-0 ACCDB table-type cursor was
+    /// opened on an empty table and rows were subsequently inserted into that table, reopen the <see cref="TableCursor"/>
+    /// against the current extent so boundary navigation sees the newly populated pages
+    /// (<c>r-cursor-1b/requery-empty-to-populated</c> call 26, <c>r-q72-polish-ready-gate/timer-find-ado-dao-defaults-accdb</c> call 91).
     /// </summary>
-    private CallResult MoveLastTableBoundary()
+    private CallResult MoveTableBoundary(bool first)
     {
-        MoveOutcome outcome = Cursor.MoveLast();
+        MoveOutcome outcome = first ? Cursor.MoveFirst() : Cursor.MoveLast();
         if (outcome == MoveOutcome.NoCurrentRecord
             && Cursor is TableCursor tc
             && _indexName.Length == 0
@@ -490,11 +491,11 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             TableCursor? fresh = TableCursor.Open(source, StorageFormat, tc.Table, extent, (ulong)_entry.Id, out TraversalFailure? failure);
             if (fresh is null)
             {
-                return CallResult.Fail(Failure.NotImplemented("MoveLast when the table cannot be traversed: " + failure?.Predicate));
+                return CallResult.Fail(Failure.NotImplemented($"{(first ? "MoveFirst" : "MoveLast")} when the table cannot be traversed: " + failure?.Predicate));
             }
             tc.Dispose();
             Cursor = fresh;
-            outcome = fresh.MoveLast();
+            outcome = first ? fresh.MoveFirst() : fresh.MoveLast();
         }
         return Moved(outcome);
     }

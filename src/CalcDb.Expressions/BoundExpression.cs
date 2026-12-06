@@ -234,9 +234,9 @@ public sealed unsafe partial class BoundExpression : IDisposable
     private static readonly AsyncLocal<Func<DateTime>?> s_localClock = new();
 
     /// <summary>
-    /// Overrides the local wall clock used by <c>Date()</c>, <c>Now()</c>, and <c>Time()</c> on the current async
-    /// flow so evidence replay runs deterministically against historical capture dates without changing production
-    /// calls (<see cref="DateTime.Now"/>).
+    /// Overrides the local wall clock used by <c>Date()</c>, <c>Now()</c>, <c>Time()</c>, and <c>Timer()</c> on the
+    /// current async flow so evidence replay runs deterministically against historical capture dates/times without
+    /// changing production calls (<see cref="DateTime.Now"/>).
     /// </summary>
     public static IDisposable PushClock(Func<DateTime> localNow)
     {
@@ -2045,11 +2045,14 @@ public sealed unsafe partial class BoundExpression : IDisposable
         /// <summary>
         /// A call with an argument count its function does not take: in a query 3075 "Wrong number of arguments used with
         /// function in query expression" (r-expr-1b, r-fix-expr-sql cdec-argument-forms: one-argument CDec, IIf(), Choose(1));
-        /// in a Find criteria ACE's message is not recorded.
+        /// in a Find criteria Timer(1) fails 3077 (0x800A0C05, r-q72-polish-ready-gate/timer-find-ado-dao-defaults-accdb #45);
+        /// other functions in Find stay NotModelled.FunctionArity.
         /// </summary>
         private BindError WrongArity(string name, int arity, int site) => Query
             ? new BindError(ExpressionFailure.Ace(ExpressionPhase.Bind, 3075, ExpressionMessages.WrongArgumentCount) with { Site = site, Subject = name })
-            : Open("NotModelled.FunctionArity", $"{name} with {arity} arguments in a criteria (ACE's message there is not recorded)");
+            : use == ExpressionUse.Find && name.Equals("Timer", StringComparison.OrdinalIgnoreCase)
+                ? new BindError(ExpressionFailure.Ace(ExpressionPhase.Bind, 3077, ExpressionMessages.WrongArgumentCount) with { Site = site, Subject = name })
+                : Open("NotModelled.FunctionArity", $"{name} with {arity} arguments in a criteria (ACE's message there is not recorded)");
 
         private static readonly OperandContract BooleanExpression = OperandContract.BooleanExpression;
 
@@ -2858,7 +2861,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     }
                     break;
                 case ExprFunction.IMEStatus or ExprFunction.GenGUID
-                    or ExprFunction.Date or ExprFunction.Now or ExprFunction.Time:
+                    or ExprFunction.Date or ExprFunction.Now or ExprFunction.Time or ExprFunction.Timer:
                     if (n != 0)
                     {
                         throw WrongArity(node.Text!, n, node.Offset);
@@ -3069,7 +3072,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     break;
                 case ExprFunction.IMEStatus
                     or ExprFunction.IsMissing or ExprFunction.IsObject
-                    or ExprFunction.Date or ExprFunction.Now or ExprFunction.Time:
+                    or ExprFunction.Date or ExprFunction.Now or ExprFunction.Time or ExprFunction.Timer:
                     break;
             }
             Program.Add(new Instruction(Op.CallFunction, n, first, Function: fn));

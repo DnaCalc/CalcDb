@@ -93,6 +93,7 @@ internal enum ExprFunction : byte
     Date,
     Now,
     Time,
+    Timer,
     Rnd,
     StrConv,
     AscB,
@@ -162,7 +163,7 @@ public static class FunctionInventory
 
         static string BuiltinCapability(string name) => name.ToUpperInvariant() switch
         {
-            "DATE" or "NOW" or "TIME" => HostCapabilityIds.BuiltinClock,
+            "DATE" or "NOW" or "TIME" or "TIMER" => HostCapabilityIds.BuiltinClock,
             "RND" => HostCapabilityIds.BuiltinRnd,
             "GENGUID" => HostCapabilityIds.BuiltinGuid,
             "IMESTATUS" => HostCapabilityIds.BuiltinIme,
@@ -273,9 +274,10 @@ public static class FunctionInventory
         Expr("Date", ExprFunction.Date);
         Expr("Now", ExprFunction.Now);
         Expr("Time", ExprFunction.Time);
-        // Timer() stays refused as NotModelled.Function (3859 in CalculatedColumn): Query VarType=4/"Single" & Type=7
-        // exist in r-expr-1b/info-result-vartype-text-date & r-wire/expr-clock-random, but Find, ADO, full DAO Field
-        // metadata, and DefaultValue/ValidationRule records are missing.
+        // r-q72-polish-ready-gate/timer-find-ado-dao-defaults-accdb, r-wire/expr-clock-random,
+        // r-expr-1b/info-result-vartype-text-date: 0-arity Timer() returns Single (VT_R4) seconds since local midnight
+        // in Query, Find, DefaultValue, ValidationRule; stays refused (3859) in CalculatedColumn.
+        Expr("Timer", ExprFunction.Timer);
         Expr("Rnd", ExprFunction.Rnd);
         Expr("StrConv", ExprFunction.StrConv);
         Expr("AscB", ExprFunction.AscB);

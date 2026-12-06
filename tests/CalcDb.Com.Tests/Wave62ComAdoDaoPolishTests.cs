@@ -11,6 +11,7 @@ using CalcDb.Values;
 
 using AdoConnectionObject = CalcDb.Com.Ado.ConnectionObject;
 using AdoRecordsetObject = CalcDb.Com.Ado.RecordsetObject;
+using DaoRecordsetObject = CalcDb.Com.Dao.RecordsetObject;
 
 namespace CalcDb.Com.Tests;
 
@@ -71,6 +72,10 @@ public sealed unsafe class Wave62ComAdoDaoPolishTests : IDisposable
             if (v->Vt == (ushort)VarType.Bstr && v->Pointer != 0)
             {
                 Marshal.FreeBSTR(v->Pointer);
+            }
+            else if (v->Vt == (ushort)VarType.Dispatch && v->Pointer != 0)
+            {
+                Marshal.Release(v->Pointer);
             }
             NativeMemory.Free(v);
         }
@@ -269,6 +274,169 @@ public sealed unsafe class Wave62ComAdoDaoPolishTests : IDisposable
         Ok(Method(cw, "Close"));
     }
 
+    [Fact]
+    public void Deliverable4_TimerEndToEnd_R_q72_q4()
+    {
+        // Replays evidence/r-q72-polish-ready-gate/timer-find-ado-dao-defaults-accdb (r-q72-q4.a1.json):
+        // #19/#27 ADO SELECT Timer() AS T1 (CursorLocation=2 & 3), #36 DAO SELECT Timer() AS T1,
+        // #41-#45 DAO FindFirst Timer() & Timer(1)->3077, #58/#62/#74/#82-#93 DefaultValue/ValidationRule.
+        var fixedNow = new DateTime(2026, 12, 5, 2, 53, 48, 900);
+        float expectedSingle = (float)fixedNow.TimeOfDay.TotalSeconds;
+        double expectedDouble = expectedSingle;
+        using IDisposable clock = CalcDb.Expressions.BoundExpression.PushClock(() => fixedNow);
+
+        string path = NewTempAccdbPath();
+        DatabaseObject seedDb = Recover<DatabaseObject>(Ok(Method(OpenEngine(), "CreateDatabase", path, ";LANGID=0x0409;CP=1252;COUNTRY=0", 128)));
+        _databases.Add(seedDb);
+        Ok(Method(seedDb, "Execute", "CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY, V TEXT(10))", 128));
+        Ok(Method(seedDb, "Execute", "INSERT INTO T VALUES (1, 'a')", 128));
+        Ok(Method(seedDb, "Close"));
+
+        // 1. ADO SELECT Timer() AS T1 under CursorLocation=2 (server) & CursorLocation=3 (client): Type=5, DefinedSize=8, Precision=15, NumericScale=255, Attributes=114, ActualSize=8, VT_R8.
+        AdoConnectionObject cn = OpenAdoPath(path);
+        foreach (int cursorLocation in new[] { 2, 3 })
+        {
+            AdoRecordsetObject rs = Recover<AdoRecordsetObject>(Ok(Method(cn, "Execute", "SELECT Timer() AS T1 FROM T WHERE ID = 1")));
+            if (cursorLocation == 3)
+            {
+                Ok(Method(rs, "Close"));
+                Ok(Put(cn, "CursorLocation", 3));
+                rs = Recover<AdoRecordsetObject>(Ok(Method(cn, "Execute", "SELECT Timer() AS T1 FROM T WHERE ID = 1")));
+            }
+            Assert.Equal(0, BoolValue(Ok(Get(rs, "EOF"))));
+            DispatchObject flds = Recover<DispatchObject>(Ok(Get(rs, "Fields")));
+            DispatchObject f = Item(flds, 0);
+            Assert.Equal("T1", TextValue(Ok(Get(f, "Name"))));
+            Assert.Equal(5, Int32Value(Ok(Get(f, "Type"))));
+            Assert.Equal(8, Int32Value(Ok(Get(f, "DefinedSize"))));
+            Assert.Equal(15, ByteValue(Ok(Get(f, "Precision"))));
+            Assert.Equal(255, ByteValue(Ok(Get(f, "NumericScale"))));
+            Assert.Equal(114, Int32Value(Ok(Get(f, "Attributes"))));
+            Assert.Equal(8, Int32Value(Ok(Get(f, "ActualSize"))));
+            Assert.Equal(expectedDouble, DoubleValue(Ok(Get(f, "Value"))));
+            Ok(Method(rs, "Close"));
+        }
+        Ok(Method(cn, "Close"));
+
+        // 2. DAO SELECT Timer() AS T1 (#36) & FindFirst (#41-#45).
+        DatabaseObject daoDb = Recover<DatabaseObject>(Ok(Method(OpenEngine(), "OpenDatabase", path, false, false)));
+        _databases.Add(daoDb);
+
+        SelectRecordsetObject qRs = Recover<SelectRecordsetObject>(Ok(Method(daoDb, "OpenRecordset", "SELECT Timer() AS T1 FROM T WHERE ID = 1", 4)));
+        DispatchObject qFlds = Recover<DispatchObject>(Ok(Get(qRs, "Fields")));
+        DispatchObject qFld = Item(qFlds, 0);
+        Assert.Equal("T1", TextValue(Ok(Get(qFld, "Name"))));
+        Assert.Equal(7, Int16Value(Ok(Get(qFld, "Type"))));
+        Assert.Equal(8, Int32Value(Ok(Get(qFld, "Size"))));
+        Assert.Equal(1, Int32Value(Ok(Get(qFld, "Attributes"))));
+        Assert.Equal(0, BoolValue(Ok(Get(qFld, "DataUpdatable"))));
+        Assert.Equal("", TextValue(Ok(Get(qFld, "SourceTable"))));
+        Assert.Equal("", TextValue(Ok(Get(qFld, "SourceField"))));
+        Assert.Equal(1033, Int32Value(Ok(Get(qFld, "CollatingOrder"))));
+        Assert.Equal(0, BoolValue(Ok(Get(qFld, "Required"))));
+        Assert.Equal(0, Int16Value(Ok(Get(qFld, "OrdinalPosition"))));
+        Assert.Equal(expectedDouble, DoubleValue(Ok(Get(qFld, "Value"))));
+        Ok(Method(qRs, "Close"));
+
+        DaoRecordsetObject findRs = Recover<DaoRecordsetObject>(Ok(Method(daoDb, "OpenRecordset", "T", 2)));
+        Ok(Method(findRs, "FindFirst", "Timer() >= 0"));
+        Assert.Equal(0, BoolValue(Ok(Get(findRs, "NoMatch"))));
+        Ok(Method(findRs, "FindFirst", "Timer() < 0"));
+        Assert.Equal(-1, BoolValue(Ok(Get(findRs, "NoMatch"))));
+        Failure badFind = Fail(Method(findRs, "FindFirst", "Timer(1) >= 0"));
+        Assert.Equal(unchecked((int)0x800A0C05), badFind.Scode);
+        Assert.Equal("DAO.Recordset", badFind.Source);
+        Assert.Equal("Wrong number of arguments used with function in expression.", badFind.Description);
+        Assert.Equal("jeterr40.chm", badFind.HelpFile);
+        Assert.Equal(5003077, badFind.HelpContext);
+        Assert.False(badFind.PublishesErrorInfo);
+        Ok(Method(findRs, "Close"));
+
+        // 3. DAO DefaultValue="Timer()" (Single VT_R4 & Text VT_BSTR pre/post-Update) and ValidationRule="<= Timer()".
+        NewTableDefObject td = Recover<NewTableDefObject>(Ok(Method(daoDb, "CreateTableDef", "D")));
+        NewFieldsObject tdFlds = Recover<NewFieldsObject>(Ok(Get(td, "Fields")));
+        NewFieldObject fId = Recover<NewFieldObject>(Ok(Method(td, "CreateField", "ID", 4)));
+        NewFieldObject fS1 = Recover<NewFieldObject>(Ok(Method(td, "CreateField", "S1", 6)));
+        Ok(Put(fS1, "DefaultValue", "Timer()"));
+        NewFieldObject fT1 = Recover<NewFieldObject>(Ok(Method(td, "CreateField", "T1", 10, 40)));
+        Ok(Put(fT1, "DefaultValue", "Timer()"));
+        NewFieldObject fX = Recover<NewFieldObject>(Ok(Method(td, "CreateField", "X", 6)));
+        Ok(Put(fX, "ValidationRule", "<= Timer()"));
+        Ok(Method(tdFlds, "Append", fId));
+        Ok(Method(tdFlds, "Append", fS1));
+        Ok(Method(tdFlds, "Append", fT1));
+        Ok(Method(tdFlds, "Append", fX));
+        DefinitionCollection tds = Recover<DefinitionCollection>(Ok(Get(daoDb, "TableDefs")));
+        Ok(Method(tds, "Append", td));
+
+        DaoRecordsetObject dRs = Recover<DaoRecordsetObject>(Ok(Method(daoDb, "OpenRecordset", "D", 1)));
+        FieldsObject dFlds = Recover<FieldsObject>(Ok(Get(dRs, "Fields")));
+        FieldObject rsId = Recover<FieldObject>(Ok(Get(dFlds, "Item", "ID")));
+        FieldObject rsS1 = Recover<FieldObject>(Ok(Get(dFlds, "Item", "S1")));
+        FieldObject rsT1 = Recover<FieldObject>(Ok(Get(dFlds, "Item", "T1")));
+        FieldObject rsX = Recover<FieldObject>(Ok(Get(dFlds, "Item", "X")));
+
+        string expectedBstr = expectedSingle.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        Ok(Method(dRs, "AddNew"));
+        Assert.Equal(expectedSingle, SingleValue(Ok(Get(rsS1, "Value"))));
+        Assert.Equal(expectedBstr, TextValue(Ok(Get(rsT1, "Value"))));
+        Ok(Put(rsId, "Value", 1));
+        Ok(Put(rsX, "Value", 100f));
+        Ok(Method(dRs, "Update"));
+        Ok(Method(dRs, "MoveFirst"));
+        Assert.Equal(expectedSingle, SingleValue(Ok(Get(rsS1, "Value"))));
+        Assert.Equal(expectedBstr, TextValue(Ok(Get(rsT1, "Value"))));
+
+        // ValidationRule = "<= Timer()" rejects values strictly above Timer() on Update (3317).
+        Ok(Method(dRs, "AddNew"));
+        Ok(Put(rsId, "Value", 2));
+        Ok(Put(rsX, "Value", 20000f));
+        Failure ruleFail = Fail(Method(dRs, "Update"));
+        Assert.Equal(unchecked((int)0x800A0CF5), ruleFail.Scode);
+        Assert.Equal("DAO.Recordset", ruleFail.Source);
+        Ok(Method(dRs, "CancelUpdate"));
+
+        Ok(Method(dRs, "Close"));
+        Ok(Method(daoDb, "Close"));
+    }
+
+    [Fact]
+    public void Deliverable5_AdoIMarshalFreeThreadedMarshaler()
+    {
+        // Replays r-q2-wire/act-ado-clsctx-iids #6 & r-q64-ready-gate/dao-ado-event-sinks-and-activation-accdb #6, #11:
+        // ADODB.Connection and ADODB.Recordset answer QI for IID_IMarshal via CoCreateFreeThreadedMarshaler and
+        // preserve outer identity; DAO.DBEngine continues refusing IID_IMarshal with E_NOINTERFACE.
+        AdoConnectionObject cn = CreateAdoConnection();
+        nint cnMarshal = 0;
+        Assert.Equal(HResults.S_OK, cn.QueryInterface(ComIids.IMarshal, &cnMarshal));
+        Assert.NotEqual((nint)0, cnMarshal);
+        Guid iidDisp = ComIids.IDispatch;
+        nint cnDispFromMarshal = 0;
+        Assert.Equal(HResults.S_OK, ((delegate* unmanaged<nint, Guid*, nint*, int>)(*(nint**)cnMarshal)[0])(cnMarshal, &iidDisp, &cnDispFromMarshal));
+        Assert.Equal(cn.Identity, cnDispFromMarshal);
+        Marshal.Release(cnDispFromMarshal);
+        Marshal.Release(cnMarshal);
+
+        string path = CopyFixture(AdoMiscMainAccdb, ".accdb");
+        AdoConnectionObject cnOpen = OpenAdoPath(path);
+        AdoRecordsetObject rs = Recover<AdoRecordsetObject>(Ok(Method(cnOpen, "Execute", "SELECT 1 AS X")));
+        nint rsMarshal = 0;
+        Assert.Equal(HResults.S_OK, rs.QueryInterface(ComIids.IMarshal, &rsMarshal));
+        Assert.NotEqual((nint)0, rsMarshal);
+        nint rsDispFromMarshal = 0;
+        Assert.Equal(HResults.S_OK, ((delegate* unmanaged<nint, Guid*, nint*, int>)(*(nint**)rsMarshal)[0])(rsMarshal, &iidDisp, &rsDispFromMarshal));
+        Assert.Equal(rs.Identity, rsDispFromMarshal);
+        Marshal.Release(rsDispFromMarshal);
+        Marshal.Release(rsMarshal);
+        Ok(Method(rs, "Close"));
+        Ok(Method(cnOpen, "Close"));
+
+        DBEngineObject eng = OpenEngine();
+        nint daoMarshal = 0;
+        Assert.Equal(HResults.E_NOINTERFACE, eng.QueryInterface(ComIids.IMarshal, &daoMarshal));
+        Assert.Equal((nint)0, daoMarshal);
+    }
+
     private string NewTempAccdbPath()
     {
         string path = Path.Combine(Path.GetTempPath(), $"calcdb-w62-{Guid.NewGuid():N}.accdb");
@@ -350,9 +518,23 @@ public sealed unsafe class Wave62ComAdoDaoPolishTests : IDisposable
             case null:
                 cell->Vt = (ushort)VarType.Empty;
                 break;
+            case bool b:
+                cell->Vt = (ushort)VarType.Bool;
+                cell->Int64 = b ? -1 : 0;
+                break;
             case int i:
                 cell->Vt = (ushort)VarType.I4;
                 cell->Int64 = i;
+                break;
+            case float f:
+                cell->Vt = (ushort)VarType.R4;
+                cell->Int64 = BitConverter.SingleToUInt32Bits(f);
+                break;
+            case ComObject obj:
+                cell->Vt = (ushort)VarType.Dispatch;
+                nint disp;
+                Assert.Equal(HResults.S_OK, obj.QueryInterface(ComIids.IDispatch, &disp));
+                cell->Pointer = disp;
                 break;
             case string str:
                 cell->Vt = (ushort)VarType.Bstr;
@@ -398,6 +580,33 @@ public sealed unsafe class Wave62ComAdoDaoPolishTests : IDisposable
         NativeVariant v = result.HasScalar ? result.Scalar : *result.Value!.Pointer;
         Assert.Equal(VarType.UI1, (VarType)v.Vt);
         byte val = unchecked((byte)v.Int64);
+        result.ReleaseUntaken();
+        return val;
+    }
+
+    private static short Int16Value(CallResult result)
+    {
+        NativeVariant v = result.HasScalar ? result.Scalar : *result.Value!.Pointer;
+        Assert.Equal(VarType.I2, (VarType)v.Vt);
+        short val = unchecked((short)v.Int64);
+        result.ReleaseUntaken();
+        return val;
+    }
+
+    private static float SingleValue(CallResult result)
+    {
+        NativeVariant v = result.HasScalar ? result.Scalar : *result.Value!.Pointer;
+        Assert.Equal(VarType.R4, (VarType)v.Vt);
+        float val = BitConverter.UInt32BitsToSingle(unchecked((uint)v.Int64));
+        result.ReleaseUntaken();
+        return val;
+    }
+
+    private static double DoubleValue(CallResult result)
+    {
+        NativeVariant v = result.HasScalar ? result.Scalar : *result.Value!.Pointer;
+        Assert.Equal(VarType.R8, (VarType)v.Vt);
+        double val = v.Double;
         result.ReleaseUntaken();
         return val;
     }

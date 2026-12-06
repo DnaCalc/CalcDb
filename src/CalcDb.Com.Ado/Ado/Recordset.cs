@@ -1508,6 +1508,10 @@ internal sealed class MemoryRowSource : IAdoRowSource
 internal sealed unsafe class RecordsetObject : AdoObject
 {
     private static readonly InterfaceDecl Decl = AdoTypes.Recordset;
+
+    // r-q2-wire/act-ado-clsctx-iids #6 & r-q64-ready-gate/dao-ado-event-sinks-and-activation-accdb #6/#11:
+    // ADODB.Recordset aggregates the free-threaded marshaler (IID_IMarshal).
+    protected override bool SupportsFreeThreadedMarshaler => true;
     private static delegate* unmanaged<nint, int, Guid*, uint, ushort, DispParams*, NativeVariant*, ExcepInfo*, uint*, int> _baseInvoke;
     private static readonly nint Vtable = BuildVtable();
 

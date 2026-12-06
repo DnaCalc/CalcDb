@@ -591,6 +591,10 @@ internal sealed unsafe class ConnectionObject : AdoObject
     // ADODB.Connection answers QueryInterface / CoCreateInstance for Connection15_Deprecated ({00000515-0000-0010-8000-00AA006D2EA4}),
     // whose vtable slots 0..288 match Connection15 at the primary head.
     protected override bool SupportsExtraInterface(in Guid iid) => iid == AdoTypes.Connection15_Deprecated.Iid;
+
+    // r-q2-wire/act-ado-clsctx-iids #6 & r-q64-ready-gate/dao-ado-event-sinks-and-activation-accdb #6/#11:
+    // ADODB.Connection aggregates the free-threaded marshaler (IID_IMarshal).
+    protected override bool SupportsFreeThreadedMarshaler => true;
     private const int DynamicRollbackDispId = 1000;
     private static delegate* unmanaged<nint, Guid*, char**, uint, uint, int*, int> _baseGetIDsOfNames;
     private static delegate* unmanaged<nint, int, Guid*, uint, ushort, DispParams*, NativeVariant*, ExcepInfo*, uint*, int> _baseInvoke;

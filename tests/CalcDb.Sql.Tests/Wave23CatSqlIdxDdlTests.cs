@@ -301,6 +301,43 @@ public sealed class Wave23CatSqlIdxDdlTests
         Assert.True(rows >= 2);
     }
 
+    [Fact]
+    public void Timer_sql_select_projects_field_type_7_double_and_wrong_arity_fails_3075()
+    {
+        // evidence/r-wire/expr-clock-random #5/#10 & evidence/r-q72-polish-ready-gate/timer-find-ado-dao-defaults-accdb #19/#27/#36:
+        // SELECT Timer() AS T1 projects FieldType=7 (dbDouble, Size=8, CollatingOrder=1033, no SourceTable/SourceField)
+        // with Single-quantized Double values; Timer(1) fails bind with ACE 3075.
+        var db = new SqlFixture(Rado1bMainSha);
+
+        using BoundSelect? badPlan = BoundSelect.Prepare("SELECT Timer(1) AS T1 FROM T WHERE ID = 1", db, out SqlFailure? badFail);
+        Assert.Null(badPlan);
+        Assert.NotNull(badFail);
+        Assert.False(badFail!.IsNotModelled);
+        Assert.Equal(3075, badFail.Number);
+
+        var fixedNow = new DateTime(2026, 12, 5, 2, 53, 48, 827);
+        double expected = (double)(float)fixedNow.TimeOfDay.TotalSeconds;
+        using IDisposable clock = CalcDb.Expressions.BoundExpression.PushClock(() => fixedNow);
+
+        using BoundSelect? plan = BoundSelect.Prepare("SELECT Timer() AS T1 FROM T ORDER BY ID", db, out SqlFailure? prepFail);
+        Assert.Null(prepFail);
+        Assert.NotNull(plan);
+        Assert.Single(plan.Columns);
+        Assert.Equal("T1", plan.Columns[0].Name);
+        Assert.Equal(7, plan.Columns[0].FieldType);
+        Assert.Null(plan.Columns[0].Size);
+        Assert.Equal("", plan.Columns[0].SourceTable);
+        Assert.Equal("", plan.Columns[0].SourceField);
+
+        using SelectCursor? cur = SelectCursor.Open(plan, db, ResultKind.Snapshot, null, out SqlFailure? openFail);
+        Assert.Null(openFail);
+        Assert.NotNull(cur);
+        Assert.Equal(MoveOutcome.Moved, cur.MoveNext());
+        Assert.True(cur.Read(0, out NativeVariant v, out _));
+        Assert.Equal(VarType.R8, v.Type);
+        Assert.Equal(expected, v.Double);
+    }
+
     public static TheoryData<string, string, string[]> RowOrderSnapshotStopCases() => new()
     {
         { "r-sort-3b/mix-order-c", Sort3bMixSha, ["SELECT ID FROM MC ORDER BY K, V1", "SELECT ID FROM MC ORDER BY V1, K", "SELECT ID FROM MC ORDER BY K DESC, V1", "SELECT ID FROM MC ORDER BY K, V1 DESC", "SELECT ID FROM MC ORDER BY K DESC, V1 DESC"] },

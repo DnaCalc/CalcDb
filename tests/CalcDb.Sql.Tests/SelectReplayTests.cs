@@ -994,20 +994,52 @@ public sealed class SelectReplayTests(ITestOutputHelper output)
         private bool IsPriorCaptureWindowClockSkew(CapturedValue? expected, CapturedValue actual, SyntaxNode? root, out string? note)
         {
             note = null;
-            if (expected?.Vt != 7 || actual.Vt != 7 || !UsesClockCall(root)
-                || !TryDecodeOADate(expected, out DateTime aceDt)
-                || !TryDecodeOADate(actual, out DateTime calcDt))
+            if (expected?.Vt == 7 && actual.Vt == 7 && UsesClockCall(root)
+                && TryDecodeOADate(expected, out DateTime aceDt)
+                && TryDecodeOADate(actual, out DateTime calcDt))
             {
+                double deltaSeconds = (calcDt - aceDt).TotalSeconds;
+                if (deltaSeconds is >= 0.0 and <= 60.0)
+                {
+                    note = $"NotModelled.HostClockReplay: ACE VT_DATE {aceDt:O} precedes capture seal clock {calcDt:O} by {deltaSeconds:F0}s (per-call clock not captured)";
+                    return true;
+                }
                 return false;
             }
-            double deltaSeconds = (calcDt - aceDt).TotalSeconds;
-            if (deltaSeconds is >= 0.0 and <= 60.0)
+            if (expected?.Vt == 5 && actual.Vt == 5 && UsesTimerCall(root)
+                && TryDecodeDouble(expected, out double aceSec)
+                && TryDecodeDouble(actual, out double calcSec))
             {
-                note = $"NotModelled.HostClockReplay: ACE VT_DATE {aceDt:O} precedes capture seal clock {calcDt:O} by {deltaSeconds:F0}s (per-call clock not captured)";
-                return true;
+                double deltaSeconds = calcSec - aceSec;
+                if (deltaSeconds is >= 0.0 and <= 60.0)
+                {
+                    note = $"NotModelled.HostClockReplay: ACE Timer VT_R8 {aceSec:F3}s precedes capture seal clock {calcSec:F3}s by {deltaSeconds:F1}s (per-call clock not captured)";
+                    return true;
+                }
             }
             return false;
         }
+
+        private static bool TryDecodeDouble(CapturedValue value, out double d)
+        {
+            d = default;
+            if (value.Bits is not { Length: 16 } hex)
+            {
+                return false;
+            }
+            try
+            {
+                d = BitConverter.ToDouble(Convert.FromHexString(hex));
+                return true;
+            }
+            catch (FormatException)
+            {
+                return false;
+            }
+        }
+
+        private static bool UsesTimerCall(SyntaxNode? node) =>
+            ContainsCall(node, static name => name.Equals("Timer", StringComparison.OrdinalIgnoreCase));
 
         private static bool TryDecodeOADate(CapturedValue value, out DateTime dt)
         {
@@ -1034,26 +1066,28 @@ public sealed class SelectReplayTests(ITestOutputHelper output)
             return true;
         }
 
-        private static bool UsesClockCall(SyntaxNode? node)
+        private static bool UsesClockCall(SyntaxNode? node) =>
+            ContainsCall(node, static name => name.Equals("Now", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("Time", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("Date", StringComparison.OrdinalIgnoreCase));
+
+        private static bool ContainsCall(SyntaxNode? node, Func<string, bool> predicate)
         {
             if (node is null)
             {
                 return false;
             }
-            if (node.Kind == SyntaxKind.Call && node.Text is { } name
-                && (name.Equals("Now", StringComparison.OrdinalIgnoreCase)
-                    || name.Equals("Time", StringComparison.OrdinalIgnoreCase)
-                    || name.Equals("Date", StringComparison.OrdinalIgnoreCase)))
+            if (node.Kind == SyntaxKind.Call && node.Text is { } name && predicate(name))
             {
                 return true;
             }
-            if (UsesClockCall(node.Left) || UsesClockCall(node.Right))
+            if (ContainsCall(node.Left, predicate) || ContainsCall(node.Right, predicate))
             {
                 return true;
             }
             for (int i = 0; i < node.Items.Count; i++)
             {
-                if (UsesClockCall(node.Items[i]))
+                if (ContainsCall(node.Items[i], predicate))
                 {
                     return true;
                 }

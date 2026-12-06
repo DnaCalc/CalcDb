@@ -4052,6 +4052,12 @@ public sealed class BoundSelect : IDisposable
                     // r-expr-1b/meta-conversion-field-types (Rnd), r-expr-1/runtime-rnd-now (Rnd): 7 (Double); inner is VT_R4.
                     return new(OperandKind.Single, 7, false);
                 }
+                if (name.Equals("Timer", StringComparison.OrdinalIgnoreCase))
+                {
+                    // r-q72-polish-ready-gate/timer-find-ado-dao-defaults-accdb #19/#27/#36, r-wire/expr-clock-random #5/#10,
+                    // r-expr-1b/info-result-vartype-text-date #184: DAO Field Type=7 (dbDouble), ADO Type=5 (adDouble); inner is VT_R4.
+                    return new(OperandKind.Single, 7, false);
+                }
                 if (name.Equals("IMEStatus", StringComparison.OrdinalIgnoreCase))
                 {
                     // r-expr-1b/sandbox-vba-library (#520/#526/#527): IMEStatus() is DAO Field.Type 4 (Long), VT_I4 0;

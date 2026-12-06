@@ -64,7 +64,7 @@ public static class ModuleLifetime
 /// aggregated wrapper allocates that head; a wrapper without an outer pays one field test per call.
 /// </para>
 /// </summary>
-public abstract unsafe class ComObject
+public abstract unsafe partial class ComObject
 {
     private readonly InterfaceHead* _heads;
     private readonly int _headCount;
@@ -76,6 +76,9 @@ public abstract unsafe class ComObject
 
     /// <summary>The nondelegating IUnknown head of an aggregated wrapper; null when not aggregated.</summary>
     private InterfaceHead* _inner;
+
+    /// <summary>Cached inner IUnknown from <c>CoCreateFreeThreadedMarshaler</c> when <see cref="SupportsFreeThreadedMarshaler"/> is true.</summary>
+    private nint _ftm;
 
     protected ComObject(params ReadOnlySpan<nint> vtables)
     {
@@ -106,6 +109,9 @@ public abstract unsafe class ComObject
     /// <summary>The head that answers <paramref name="iid"/>, or -1. Never opens a resource or changes over the lifetime.</summary>
     protected abstract int HeadFor(in Guid iid);
 
+    /// <summary>True when this COM class aggregates the OLE free-threaded marshaler (<c>IID_IMarshal</c>).</summary>
+    protected virtual bool SupportsFreeThreadedMarshaler => false;
+
     public static T Recover<T>(nint head) where T : ComObject =>
         (T)GCHandle.FromIntPtr(((InterfaceHead*)head)->Owner).Target!;
 
@@ -116,6 +122,10 @@ public abstract unsafe class ComObject
         {
             Guid wanted = iid;
             return ((delegate* unmanaged<nint, Guid*, nint*, int>)(*(nint**)_outer)[0])(_outer, &wanted, result);
+        }
+        if (iid == ComIids.IMarshal && SupportsFreeThreadedMarshaler)
+        {
+            return QueryFreeThreadedMarshaler(result);
         }
         int index = iid == ComIids.IUnknown ? 0 : HeadFor(iid);
         if (index < 0)
@@ -185,6 +195,10 @@ public abstract unsafe class ComObject
             *result = (nint)_inner;
             return HResults.S_OK;
         }
+        if (iid == ComIids.IMarshal && SupportsFreeThreadedMarshaler)
+        {
+            return QueryFreeThreadedMarshaler(result);
+        }
         int index = HeadFor(iid);
         if (index < 0)
         {
@@ -250,6 +264,7 @@ public abstract unsafe class ComObject
     /// <summary>Free the heads and the handle: at the final release, or when a parent drops a parked wrapper.</summary>
     public void Discard()
     {
+        ReleaseFreeThreadedMarshaler();
         _self.Free();
         NativeMemory.Free(_heads);
         if (_inner is not null)
@@ -259,6 +274,46 @@ public abstract unsafe class ComObject
             _outer = 0;
         }
     }
+
+    private int QueryFreeThreadedMarshaler(nint* result)
+    {
+        nint ftm = Volatile.Read(ref _ftm);
+        if (ftm == 0)
+        {
+            nint punkOuter = _outer != 0 ? _outer : Identity;
+            nint created = 0;
+            int hr = CoCreateFreeThreadedMarshaler(punkOuter, &created);
+            if (hr < 0 || created == 0)
+            {
+                *result = 0;
+                return HResults.E_NOINTERFACE;
+            }
+            nint existing = Interlocked.CompareExchange(ref _ftm, created, 0);
+            if (existing != 0)
+            {
+                ((delegate* unmanaged<nint, uint>)(*(nint**)created)[2])(created);
+                ftm = existing;
+            }
+            else
+            {
+                ftm = created;
+            }
+        }
+        Guid wanted = ComIids.IMarshal;
+        return ((delegate* unmanaged<nint, Guid*, nint*, int>)(*(nint**)ftm)[0])(ftm, &wanted, result);
+    }
+
+    private void ReleaseFreeThreadedMarshaler()
+    {
+        nint ftm = Interlocked.Exchange(ref _ftm, 0);
+        if (ftm != 0)
+        {
+            ((delegate* unmanaged<nint, uint>)(*(nint**)ftm)[2])(ftm);
+        }
+    }
+
+    [LibraryImport("ole32.dll")]
+    private static partial int CoCreateFreeThreadedMarshaler(nint punkOuter, nint* ppunkMarshal);
 
     /// <summary>Hand out the controlling identity or another head for a requested IID, as a creation result.</summary>
     public int Publish(in Guid iid, nint* result)
@@ -276,6 +331,7 @@ public abstract unsafe class ComObject
 public static class ComIids
 {
     public static readonly Guid IUnknown = new("00000000-0000-0000-C000-000000000046");
+    public static readonly Guid IMarshal = new("00000003-0000-0000-C000-000000000046");
     public static readonly Guid IDispatch = new("00020400-0000-0000-C000-000000000046");
     public static readonly Guid IClassFactory = new("00000001-0000-0000-C000-000000000046");
     public static readonly Guid IErrorInfo = new("1CF2B120-547D-101B-8E65-08002B2BD119");
