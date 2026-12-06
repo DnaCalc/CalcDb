@@ -292,18 +292,18 @@ public sealed unsafe class Wave47TrackBComTests : IDisposable
         Assert.Equal([5, 6, 7], ReadQueryIds(d1, "SELECT ID FROM TL WHERE K >= 'i' AND K < 'k' ORDER BY K, ID"));
         Ok(Method(d1, "Close"));
 
-        // Czech 0x0405 CompactDatabase on an empty/ASCII DB succeeds; on general corpus fixture refuses NotModelled.SortOrder
-        // for unrecorded non-ASCII corpus characters (61637487c6.a1 calls 66-74; kept honest in Open).
+        // Czech 0x0405 CompactDatabase on r-sort-3-corpus-accdb succeeds per evidence/r-sort-3/compact-accdb-to-accdb-czech (12e34cd2).
         ArtifactStore store = ArtifactStore.ForRepository(DeclarationGenerationTests.Root());
         string corpusSrc = TempPath("sort3-src.accdb");
         File.WriteAllBytes(corpusSrc, store.ReadAll("433b610ae464f91cac0b1c0fe1b261b3db57b1e01e0177cd2045591ead422f3a"));
-        string czDst = TempPath("czech-0405.accdb");
-        CallResult compactRes = Method(eng, "CompactDatabase", corpusSrc, czDst, DbLangCzech, DbVersion120);
-        Assert.NotNull(compactRes.Failure);
-        Assert.Equal(FailureKind.NotModelled, compactRes.Failure!.Kind);
-        Assert.StartsWith("NotModelled.SortOrder", compactRes.Failure.Description, StringComparison.Ordinal);
+        string czCorpusDst = TempPath("czech-corpus-0405.accdb");
+        Ok(Method(eng, "CompactDatabase", corpusSrc, czCorpusDst, DbLangCzech, DbVersion120));
+        DatabaseObject dczCorpus = OpenDb(eng, czCorpusDst, readOnly: true);
+        Assert.Equal(1029, Int32Value(Get(dczCorpus, "CollatingOrder")));
+        Ok(Method(dczCorpus, "Close"));
 
         string czSimpleSrc = TempPath("czech-simple-src.accdb");
+        string czDst = TempPath("czech-0405.accdb");
         DatabaseObject dcs0 = CreateDb(eng, czSimpleSrc);
         Ok(Method(dcs0, "Execute", "CREATE TABLE TC (ID LONG CONSTRAINT PK_TC PRIMARY KEY, K TEXT(20))", 128));
         Ok(Method(dcs0, "Execute", "CREATE INDEX IX_K ON TC (K)", 128));
