@@ -51,7 +51,7 @@ public static class CallTraceComparison
         AcceptedDifferences =
         [
             new(AdoApartment, "Owner, 2026-11-20 (register; II-13 §18): CalcDb's ADO is apartment-threaded on top of CalcDb with correct COM apartment contracts; ACE's ADO objects aggregate the free-threaded marshaler although registered Apartment (ACT-THREAD MTA-CREATE).",
-                "On an object created from an ADODB class, or obtained through one, the QueryInterface answers for the marshaling and proxy interfaces (IMarshal, IMarshal2, IAgileObject, IClientSecurity, IMultiQI, IRpcOptions, IProxyManager) in an interfaces event (revision 7).",
+                "On an object created from an ADODB class, or obtained through one, the QueryInterface answers for the marshaling and proxy interfaces (IMarshal, IMarshal2, IAgileObject, IClientSecurity, IMultiQI, IRpcOptions, IProxyManager) in an interfaces event (revision 7), and direct activation of an ADODB class requesting one of those interfaces (plus the unbound cleanup Release when it was never used).",
                 "Every other interface of the same event, every DAO object's answers and everything after the event are compared as before.", ["II-13 §18", "R-ACT-1 ACT-THREAD"]),
         ],
     };
@@ -183,12 +183,16 @@ public static class CallTraceComparison
         differences.AddRange(candidateModule is null ? NativeProvenance(oracle, candidate) : Provenance(candidate, candidateModule));
         CaptureEvent[] expected = oracle.Events.Where(e => e is not ModulesEvent).ToArray();
         CaptureEvent[] actual = candidate.Events.Where(e => e is not ModulesEvent).ToArray();
+        // Accepted differences describe CalcDb against ACE; two native runs (OR-REUSE) have none.
+        var accepted = new List<string>();
+        if (candidateModule is not null)
+        {
+            SetAsideAdoApartmentActivations(ref expected, ref actual, accepted);
+        }
         JsonNode[] expectedNodes = HeldIdentities([.. expected.Select(e => Normalized(e, oracle.Environment.AttemptDirectory))]);
         JsonNode[] actualNodes = HeldIdentities([.. actual.Select(e => Normalized(e, candidate.Environment.AttemptDirectory))]);
         bool truncated = false;
-        // Accepted differences describe CalcDb against ACE; two native runs (OR-REUSE) have none.
         HashSet<string> adoBindings = candidateModule is null ? [] : AdoBindings(expected);
-        var accepted = new List<string>();
         var normalized = new List<string>();
         var blockFiles = new Dictionary<string, VerifiedFilePair>(StringComparer.OrdinalIgnoreCase);
         bool anyUnresolvedStructural = false;
@@ -1063,6 +1067,211 @@ public static class CallTraceComparison
             e.Remove(iid);
             a.Remove(iid);
         }
+    }
+
+    private static void SetAsideAdoApartmentActivations(
+        ref CaptureEvent[] expected,
+        ref CaptureEvent[] actual,
+        List<string> accepted)
+    {
+        var adoUnboundTargets = new Dictionary<string, bool>(StringComparer.Ordinal);
+        CaptureEvent[]? expCopy = null;
+        CaptureEvent[]? actCopy = null;
+        for (int i = 0; i < Math.Min(expected.Length, actual.Length); i++)
+        {
+            if (expected[i] is ActivationEvent ea && actual[i] is ActivationEvent aa
+                && TryNormalizeAdoApartmentActivation(ea, aa, out ActivationEvent normEa, out ActivationEvent normAa, out string? note, out string? boundTarget, out bool boundOnExpected))
+            {
+                expCopy ??= [.. expected];
+                actCopy ??= [.. actual];
+                expCopy[i] = normEa;
+                actCopy[i] = normAa;
+                accepted.Add(note!);
+                if (boundTarget is not null)
+                {
+                    adoUnboundTargets[boundTarget] = boundOnExpected;
+                }
+            }
+        }
+        if (adoUnboundTargets.Count == 0 && expCopy is null)
+        {
+            return;
+        }
+        expected = expCopy!;
+        actual = actCopy!;
+
+        for (int i = 0; i < Math.Min(expected.Length, actual.Length); i++)
+        {
+            if (expected[i] is ReleaseEvent er && !er.Implicit
+                && actual[i] is SkippedEvent askip
+                && adoUnboundTargets.TryGetValue(er.Target, out bool boundOnExpected) && boundOnExpected
+                && er.ProgramPath == askip.ProgramPath
+                && string.Equals(askip.Reason, $"Release of unbound '{er.Target}'.", StringComparison.Ordinal))
+            {
+                var normRel = new ReleaseEvent { Seq = er.Seq, ProgramPath = er.ProgramPath, Target = er.Target, ReturnedCount = 0, Implicit = false };
+                expected[i] = normRel;
+                actual[i] = normRel with { Seq = askip.Seq };
+            }
+            else if (actual[i] is ReleaseEvent ar && !ar.Implicit
+                && expected[i] is SkippedEvent eskip
+                && adoUnboundTargets.TryGetValue(ar.Target, out bool boundOnExp2) && !boundOnExp2
+                && ar.ProgramPath == eskip.ProgramPath
+                && string.Equals(eskip.Reason, $"Release of unbound '{ar.Target}'.", StringComparison.Ordinal))
+            {
+                var normRel = new ReleaseEvent { Seq = ar.Seq, ProgramPath = ar.ProgramPath, Target = ar.Target, ReturnedCount = 0, Implicit = false };
+                expected[i] = normRel with { Seq = eskip.Seq };
+                actual[i] = normRel;
+            }
+        }
+
+        var dropFromExpected = new HashSet<string>(StringComparer.Ordinal);
+        var dropFromActual = new HashSet<string>(StringComparer.Ordinal);
+        foreach ((string target, bool boundOnExpected) in adoUnboundTargets)
+        {
+            CaptureEvent[] boundSide = boundOnExpected ? expected : actual;
+            CaptureEvent[] refusedSide = boundOnExpected ? actual : expected;
+            if (boundSide.Any(e => e is ReleaseEvent r && r.Implicit && string.Equals(r.Target, target, StringComparison.Ordinal))
+                && !refusedSide.Any(e => e is ReleaseEvent r && string.Equals(r.Target, target, StringComparison.Ordinal)))
+            {
+                (boundOnExpected ? dropFromExpected : dropFromActual).Add(target);
+            }
+        }
+        if (dropFromExpected.Count > 0)
+        {
+            expected = DropImplicitReleasesAndShiftSeq(expected, dropFromExpected);
+        }
+        if (dropFromActual.Count > 0)
+        {
+            actual = DropImplicitReleasesAndShiftSeq(actual, dropFromActual);
+        }
+    }
+
+    private static CaptureEvent[] DropImplicitReleasesAndShiftSeq(CaptureEvent[] events, HashSet<string> targets)
+    {
+        var droppedSeqs = new List<int>();
+        var kept = new List<CaptureEvent>(events.Length);
+        foreach (CaptureEvent e in events)
+        {
+            if (e is ReleaseEvent r && r.Implicit && targets.Contains(r.Target))
+            {
+                droppedSeqs.Add(e.Seq);
+            }
+            else
+            {
+                kept.Add(e);
+            }
+        }
+        for (int i = 0; i < kept.Count; i++)
+        {
+            int shift = 0;
+            int seq = kept[i].Seq;
+            foreach (int d in droppedSeqs)
+            {
+                if (d < seq)
+                {
+                    shift++;
+                }
+            }
+            if (shift > 0)
+            {
+                kept[i] = kept[i] with { Seq = seq - shift };
+            }
+        }
+        return [.. kept];
+    }
+
+    private static bool TryNormalizeAdoApartmentActivation(
+        ActivationEvent expected,
+        ActivationEvent actual,
+        out ActivationEvent normExpected,
+        out ActivationEvent normActual,
+        out string? note,
+        out string? boundTarget,
+        out bool boundOnExpected)
+    {
+        normExpected = expected;
+        normActual = actual;
+        note = null;
+        boundTarget = null;
+        boundOnExpected = false;
+
+        if (expected.ProgramPath != actual.ProgramPath
+            || !expected.Class.StartsWith("ADODB.", StringComparison.OrdinalIgnoreCase)
+            || !string.Equals(expected.Class, actual.Class, StringComparison.OrdinalIgnoreCase)
+            || !string.Equals(expected.Route, actual.Route, StringComparison.OrdinalIgnoreCase)
+            || !string.Equals(expected.Clsid, actual.Clsid, StringComparison.OrdinalIgnoreCase)
+            || expected.ClsCtx != actual.ClsCtx
+            || !AdoApartmentIids.Contains(expected.Iid)
+            || !string.Equals(expected.Iid, actual.Iid, StringComparison.OrdinalIgnoreCase)
+            || expected.Aggregate != actual.Aggregate)
+        {
+            return false;
+        }
+        if ((expected.OuterQueries is null) != (actual.OuterQueries is null)
+            || (expected.OuterQueries is not null && !expected.OuterQueries.SequenceEqual(actual.OuterQueries!)))
+        {
+            return false;
+        }
+        int stepIdx = -1;
+        string? verb = null;
+        int minSteps = Math.Min(expected.Steps.Count, actual.Steps.Count);
+        for (int i = 0; i < minSteps; i++)
+        {
+            string es = expected.Steps[i];
+            string asStep = actual.Steps[i];
+            if (es == asStep)
+            {
+                continue;
+            }
+            string? candidateVerb = es.StartsWith("CoCreateInstance ", StringComparison.Ordinal) ? "CoCreateInstance"
+                : es.StartsWith("CreateInstance ", StringComparison.Ordinal) ? "CreateInstance"
+                : null;
+            if (candidateVerb is not null && asStep.StartsWith(candidateVerb + " ", StringComparison.Ordinal))
+            {
+                stepIdx = i;
+                verb = candidateVerb;
+            }
+            break;
+        }
+        if (stepIdx < 0 || verb is null)
+        {
+            return false;
+        }
+        string expStep = expected.Steps[stepIdx];
+        string actStep = actual.Steps[stepIdx];
+        bool expOk = expStep == $"{verb} {EvidenceSlim.SOk}";
+        bool actOk = actStep == $"{verb} {EvidenceSlim.SOk}";
+        bool expNoIf = expStep == $"{verb} 0x80004002";
+        bool actNoIf = actStep == $"{verb} 0x80004002";
+        if (!((expOk && actNoIf) || (actOk && expNoIf)))
+        {
+            return false;
+        }
+        ActivationEvent refused = expNoIf ? expected : actual;
+        ActivationEvent activated = expNoIf ? actual : expected;
+        if (refused.Object is not null || refused.Bind is not null)
+        {
+            return false;
+        }
+        if (activated.Steps.Count < refused.Steps.Count)
+        {
+            return false;
+        }
+        for (int j = stepIdx + 1; j < refused.Steps.Count; j++)
+        {
+            if (refused.Steps[j] != activated.Steps[j])
+            {
+                return false;
+            }
+        }
+        string[] normSteps = [.. refused.Steps];
+        normSteps[stepIdx] = $"{verb} {AdoApartment}";
+        normExpected = expected with { Steps = normSteps, Object = null, Bind = null };
+        normActual = actual with { Steps = normSteps, Object = null, Bind = null };
+        note = $"accepted difference {AdoApartment} at {expected.ProgramPath} {expected.Class} {expected.Iid}: expected {expStep}, actual {actStep}";
+        boundTarget = activated.Bind;
+        boundOnExpected = ReferenceEquals(activated, expected);
+        return true;
     }
 
     private static IEnumerable<Difference> Provenance(Capture candidate, string candidateModule)

@@ -1507,11 +1507,9 @@ internal sealed class MemoryRowSource : IAdoRowSource
 /// </summary>
 internal sealed unsafe class RecordsetObject : AdoObject
 {
+    // II-13 §18 (AdoApartment, BUG-REV-013): ADODB.Recordset is registered ThreadingModel="Apartment" over unsynchronized
+    // engine state, so IID_IMarshal stays E_NOINTERFACE to preserve standard STA proxy marshaling.
     private static readonly InterfaceDecl Decl = AdoTypes.Recordset;
-
-    // r-q2-wire/act-ado-clsctx-iids #6 & r-q64-ready-gate/dao-ado-event-sinks-and-activation-accdb #6/#11:
-    // ADODB.Recordset aggregates the free-threaded marshaler (IID_IMarshal).
-    protected override bool SupportsFreeThreadedMarshaler => true;
     private static delegate* unmanaged<nint, int, Guid*, uint, ushort, DispParams*, NativeVariant*, ExcepInfo*, uint*, int> _baseInvoke;
     private static readonly nint Vtable = BuildVtable();
 
@@ -2098,6 +2096,17 @@ internal sealed unsafe class RecordsetObject : AdoObject
         public bool IsCanceled { get; set; }
         public bool CompletionRequested { get; set; }
         public bool Resolved { get; set; }
+        private int _connectionEntered;
+
+        public void MarkConnectionEntered() => Interlocked.Exchange(ref _connectionEntered, 1);
+
+        public void LeaveConnectionOnce()
+        {
+            if (Interlocked.Exchange(ref _connectionEntered, 0) != 0)
+            {
+                Connection.LeaveAsyncRecordset(this);
+            }
+        }
 
         bool ConnectionObject.IConnectionAsyncOperation.TryPoll(out bool stillExecuting, out Failure? failure) =>
             Recordset.TryPollAsyncExecute(out stillExecuting, out failure);
@@ -2148,15 +2157,27 @@ internal sealed unsafe class RecordsetObject : AdoObject
             return false;
         }
 
-        AsyncExecuteOutcome outcome = op.Task.GetAwaiter().GetResult();
-        op.Resolved = true;
-        _asyncExecute = null;
-        op.Connection.ClearAsyncExecuteIfSame(op);
-        op.Cts.Dispose();
+        AsyncExecuteOutcome outcome;
+        try
+        {
+            outcome = op.Task.GetAwaiter().GetResult();
+        }
+        finally
+        {
+            op.Resolved = true;
+            _asyncExecute = null;
+            op.LeaveConnectionOnce();
+            op.Connection.ClearAsyncExecuteIfSame(op);
+            op.Cts.Dispose();
+        }
 
         if (op.IsCanceled || outcome.Canceled)
         {
             outcome.RowSource?.Dispose();
+            if (op.OpenedFromOpen)
+            {
+                return true;
+            }
             MemoryRowSource empty = MemoryRowSource.FromRows(op.FallbackColumns, []);
             return InstallForExecuteRows(empty, op.SelectContext, isCanceledEmpty: true, out failure);
         }
@@ -2206,6 +2227,31 @@ internal sealed unsafe class RecordsetObject : AdoObject
         return InstallForExecuteRows(outcome.RowSource, op.SelectContext, isCanceledEmpty: false, out failure);
     }
 
+    internal void WaitAsyncTaskForTest() => _asyncExecute?.Task.GetAwaiter().GetResult();
+
+    internal bool InstallForAsyncOpenForTest(
+        IAdoRowSource rowSource,
+        AdoOpenSession session,
+        ConnectionObject connection,
+        AdoSelectContext selectContext,
+        out Failure? failure) =>
+        InstallForAsyncOpen(
+            rowSource,
+            session,
+            connection,
+            selectContext,
+            originalSource: "T",
+            effectiveSource: "select * from T",
+            effCursor: selectContext.CursorType,
+            effLock: selectContext.LockType,
+            hasBookmarks: true,
+            supported: 0,
+            cmdType: AdoSqlText.AdCmdTable,
+            openedFromCommand: false,
+            sourceCommand: null,
+            asyncNonBlockingFetch: false,
+            out failure);
+
     private bool InstallForAsyncOpen(
         IAdoRowSource rowSource,
         AdoOpenSession session,
@@ -2223,6 +2269,12 @@ internal sealed unsafe class RecordsetObject : AdoObject
         bool asyncNonBlockingFetch,
         out Failure? failure)
     {
+        if (!connection.IsOpen || !ReferenceEquals(connection.OpenSession, session))
+        {
+            rowSource.Dispose();
+            failure = FailAdo(AdoErrors.ObjectClosed).Failure!;
+            return false;
+        }
         failure = null;
         bool isClient = selectContext.CursorLocation == 3;
         AdoSelectContext? openedSelect = rowSource is SelectRowSource srs
@@ -6438,35 +6490,29 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 AsyncNonBlockingFetch = asyncNonBlockingFetch,
             };
             ConnectionObject activeConn = _activeConnection;
-            activeConn.EnterAsyncRecordset();
-            _asyncExecute = op;
             op.Task = Task.Run(() =>
             {
-                try
-                {
-                    IAdoRowSource? asyncRows = OpenRowSource(
-                        session,
-                        originalSource,
-                        sourceSnapshot,
-                        cmdType,
-                        selectContext,
-                        out MappedProviderError? asyncProvErr,
-                        out Failure? asyncRefusal,
-                        out _,
-                        out _,
-                        preferKeyset,
-                        updatableKeyset,
-                        lockPessimistic,
-                        preferClientBatch,
-                        clientBatchOptimistic,
-                        cancellationToken: cts.Token);
-                    return new AsyncExecuteOutcome(asyncRows, asyncProvErr, asyncRefusal, cts.IsCancellationRequested);
-                }
-                finally
-                {
-                    activeConn.LeaveAsyncRecordset();
-                }
+                IAdoRowSource? asyncRows = OpenRowSource(
+                    session,
+                    originalSource,
+                    sourceSnapshot,
+                    cmdType,
+                    selectContext,
+                    out MappedProviderError? asyncProvErr,
+                    out Failure? asyncRefusal,
+                    out _,
+                    out _,
+                    preferKeyset,
+                    updatableKeyset,
+                    lockPessimistic,
+                    preferClientBatch,
+                    clientBatchOptimistic,
+                    cancellationToken: cts.Token);
+                return new AsyncExecuteOutcome(asyncRows, asyncProvErr, asyncRefusal, cts.IsCancellationRequested);
             });
+            activeConn.EnterAsyncRecordset(op);
+            op.MarkConnectionEntered();
+            _asyncExecute = op;
             return CallResult.Nothing;
         }
 
@@ -7225,6 +7271,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
 
     private CallResult Close()
     {
+        bool canceledPendingOpen = false;
         if (_asyncExecute is { } pendingOp)
         {
             bool closedAfterOpen = pendingOp.OpenedFromOpen;
@@ -7233,6 +7280,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 if (stillExecuting)
                 {
                     CancelAsyncExecute(out asyncFail);
+                    canceledPendingOpen = closedAfterOpen && asyncFail is null && !IsOpen;
                 }
                 if (asyncFail is not null && !closedAfterOpen)
                 {
@@ -7242,7 +7290,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         }
         if (!IsOpen)
         {
-            return FailAdo(AdoErrors.ObjectClosed);
+            return canceledPendingOpen ? CallResult.Nothing : FailAdo(AdoErrors.ObjectClosed);
         }
         if (IsEditing || (_rows is KeysetRowSource ks && ks.HasPendingFailedDelete))
         {

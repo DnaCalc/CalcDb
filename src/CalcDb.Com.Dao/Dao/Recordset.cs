@@ -2792,7 +2792,10 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
                 Database.Forget(_family.Root);
             }
         }
+        _properties?.Release();
+        _properties = null;
         _fields?.Release();
+        _fields = null;
         Database.Release();
     }
 }
@@ -2827,6 +2830,8 @@ internal sealed unsafe class FieldsObject : DaoObject, IDaoEnumerableCollection
     }
 
     public RecordsetObject Recordset { get; }
+
+    public override bool Invalid => Recordset.Closed;
 
     public bool HeldBeforeRollback => _heldBeforeRollback;
 
@@ -2879,7 +2884,7 @@ internal sealed unsafe class FieldsObject : DaoObject, IDaoEnumerableCollection
         {
             return AfterRollbackNamed("Fields.Item");
         }
-        int? ordinal = CollectionLookup.Find(index, Recordset.FieldNames, out bool objectIndex);
+        int? ordinal = CollectionLookup.FindWithBracketFallback(index, Recordset.FieldNames, out bool objectIndex);
         if (objectIndex)
         {
             return CallResult.Fail(Failure.NotImplemented("Fields.Item with an object index (ACE: 3001 and 3421)"));
@@ -2994,7 +2999,7 @@ internal sealed unsafe class FieldObject : DaoObject
         .Get("OriginalValue", (self, args) => Live(self, f => f.Recordset.FrameIfMade is { Mode: not EditMode.None }
             ? CallResult.Fail(Failure.NotModelled("NotModelled.OriginalValueDuringEdit", "Field.OriginalValue with an edit pending (not recorded)"))
             : f.Fail(3251, DaoErrors.NotSupportedForType)))
-        .Get("FieldSize", (self, args) => Live(self, f => f.FieldSize()))
+        .Get("FieldSize", (self, args) => ((FieldObject)self).FieldSizeWithClosedCheck())
         .Method("GetChunk", (self, args) =>
         {
             var field = (FieldObject)self;
@@ -3022,6 +3027,8 @@ internal sealed unsafe class FieldObject : DaoObject
     private RecordsetObject Recordset => _fields.Recordset;
 
     private ColumnDescriptor Column => Recordset.Cursor.Table.Columns[_ordinal];
+
+    public override bool Invalid => Recordset.Closed;
 
     protected override OperationTable Table => Operations;
 
@@ -3086,6 +3093,17 @@ internal sealed unsafe class FieldObject : DaoObject
     /// field of any other type is 3259; a Null Memo is 0 (r-fmt-2b/mm-null-to-1page). A stored OLE value, a long value during an edit and a read failure
     /// are not recorded and are named.
     /// </summary>
+    private CallResult FieldSizeWithClosedCheck()
+    {
+        if (Recordset.Closed)
+        {
+            return Recordset.RecordsetType is 2 or 4 or 8
+                ? Fail(3267, DaoErrors.RecordsetFieldOnly)
+                : Fail(3420, DaoErrors.ObjectInvalid);
+        }
+        return Live(this, f => f.FieldSize());
+    }
+
     private CallResult FieldSize()
     {
         ColumnDescriptor column = Column;

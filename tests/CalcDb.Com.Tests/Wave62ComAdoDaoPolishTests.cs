@@ -405,33 +405,23 @@ public sealed unsafe class Wave62ComAdoDaoPolishTests : IDisposable
     }
 
     [Fact]
-    public void Deliverable5_AdoIMarshalFreeThreadedMarshaler()
+    public void Deliverable5_AdoIMarshalApartmentContract()
     {
-        // Replays r-q2-wire/act-ado-clsctx-iids #6 & r-q64-ready-gate/dao-ado-event-sinks-and-activation-accdb #6, #11:
-        // ADODB.Connection and ADODB.Recordset answer QI for IID_IMarshal via CoCreateFreeThreadedMarshaler and
-        // preserve outer identity; DAO.DBEngine continues refusing IID_IMarshal with E_NOINTERFACE.
+        // Honest Apartment contract (II-13 §18, CallTraceComparison.AdoApartment, BUG-REV-013; compare
+        // r-q2-wire/act-ado-clsctx-iids #6 & r-q64-ready-gate/dao-ado-event-sinks-and-activation-accdb #6, #11):
+        // ADODB.Connection, ADODB.Recordset, and DAO.DBEngine are registered ThreadingModel="Apartment" over
+        // unsynchronized engine state, so all three refuse IID_IMarshal with E_NOINTERFACE (0x80004002).
         AdoConnectionObject cn = CreateAdoConnection();
         nint cnMarshal = 0;
-        Assert.Equal(HResults.S_OK, cn.QueryInterface(ComIids.IMarshal, &cnMarshal));
-        Assert.NotEqual((nint)0, cnMarshal);
-        Guid iidDisp = ComIids.IDispatch;
-        nint cnDispFromMarshal = 0;
-        Assert.Equal(HResults.S_OK, ((delegate* unmanaged<nint, Guid*, nint*, int>)(*(nint**)cnMarshal)[0])(cnMarshal, &iidDisp, &cnDispFromMarshal));
-        Assert.Equal(cn.Identity, cnDispFromMarshal);
-        Marshal.Release(cnDispFromMarshal);
-        Marshal.Release(cnMarshal);
+        Assert.Equal(HResults.E_NOINTERFACE, cn.QueryInterface(ComIids.IMarshal, &cnMarshal));
+        Assert.Equal((nint)0, cnMarshal);
 
         string path = CopyFixture(AdoMiscMainAccdb, ".accdb");
         AdoConnectionObject cnOpen = OpenAdoPath(path);
         AdoRecordsetObject rs = Recover<AdoRecordsetObject>(Ok(Method(cnOpen, "Execute", "SELECT 1 AS X")));
         nint rsMarshal = 0;
-        Assert.Equal(HResults.S_OK, rs.QueryInterface(ComIids.IMarshal, &rsMarshal));
-        Assert.NotEqual((nint)0, rsMarshal);
-        nint rsDispFromMarshal = 0;
-        Assert.Equal(HResults.S_OK, ((delegate* unmanaged<nint, Guid*, nint*, int>)(*(nint**)rsMarshal)[0])(rsMarshal, &iidDisp, &rsDispFromMarshal));
-        Assert.Equal(rs.Identity, rsDispFromMarshal);
-        Marshal.Release(rsDispFromMarshal);
-        Marshal.Release(rsMarshal);
+        Assert.Equal(HResults.E_NOINTERFACE, rs.QueryInterface(ComIids.IMarshal, &rsMarshal));
+        Assert.Equal((nint)0, rsMarshal);
         Ok(Method(rs, "Close"));
         Ok(Method(cnOpen, "Close"));
 

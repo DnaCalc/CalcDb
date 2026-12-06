@@ -1452,14 +1452,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 databaseOrder: databaseOrder);
         if (cursor is null)
         {
-            if (traversal?.Predicate is { } predicate && predicate.StartsWith("NotModelled.DynasetOrder", StringComparison.Ordinal))
-            {
-                int colon = predicate.IndexOf(':');
-                string name = colon > 0 ? predicate[..colon] : predicate;
-                string detail = colon > 0 ? predicate[(colon + 1)..].TrimStart() : predicate;
-                return CallResult.Fail(Failure.NotModelled(name, detail));
-            }
-            return CallResult.Fail(Failure.NotImplemented("OpenRecordset when the table cannot be traversed: " + traversal?.Predicate));
+            return MapTraversalFailure(traversal, "OpenRecordset when the table cannot be traversed: ");
         }
         if (recordsetType == 4)
         {
@@ -2297,7 +2290,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
             databaseOrder: databaseOrder);
         if (cursor is null)
         {
-            return CallResult.Fail(Failure.NotImplemented("OpenRecordset when the linked table cannot be traversed: " + traversal?.Predicate));
+            return MapTraversalFailure(traversal, "OpenRecordset when the linked table cannot be traversed: ");
         }
         if (recordsetType == 4)
         {
@@ -2313,6 +2306,18 @@ internal sealed unsafe class DatabaseObject : DaoObject
         CallResult result = Object(recordset);
         recordset.Release();
         return result;
+    }
+
+    private static CallResult MapTraversalFailure(TraversalFailure? traversal, string fallbackPrefix)
+    {
+        if (traversal?.Predicate is { } predicate && predicate.StartsWith("NotModelled.DynasetOrder", StringComparison.Ordinal))
+        {
+            int colon = predicate.IndexOf(':');
+            string name = colon > 0 ? predicate[..colon] : predicate;
+            string detail = colon > 0 ? predicate[(colon + 1)..].TrimStart() : predicate;
+            return CallResult.Fail(Failure.NotModelled(name, detail));
+        }
+        return CallResult.Fail(Failure.NotImplemented(fallbackPrefix + traversal?.Predicate));
     }
 
     internal (TableDefinition? Definition, PropertyBlob? Blob, LinkedTargetError Error, string? Failure, string FullPath) InspectLinkedTable(string databasePath, string sourceTableName)

@@ -62,7 +62,9 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         .Put("Filter", (self, args) => { nint value = args[^1]; return Live(self, r => r.SetText(ref r._filter, value)); })
         .Get("Sort", (self, args) => Live(self, r => Text(r._sort)))
         .Put("Sort", (self, args) => { nint value = args[^1]; return Live(self, r => r.SetText(ref r._sort, value)); })
-        .Get("Fields", (self, args) => Live(self, r => Object(r.FieldsCollection)))
+        // r-def-cursor-dao/recordset-closed-member-inventory (call 28): Recordset.Fields still returns its Fields
+        // collection object after Close; subsequent Fields.Count/Item fail 3420 from DAO.Recordset.
+        .Get("Fields", (self, args) => Object(((SelectRecordsetObject)self).FieldsCollection))
         .Method("MoveFirst", (self, args) => Live(self, r => r.DiscardPendingEdit() ?? r.MoveFirst()))
         .Method("MoveLast", (self, args) => args.Length > 0 && args[0] != 0 ? CallResult.Fail(Failure.NotImplemented("MoveLast with Options")) : Live(self, r => r.DiscardPendingEdit() ?? r.MoveLast()))
         .Method("MoveNext", (self, args) => Live(self, r => r.DiscardPendingEdit() ?? r.MoveNext()))
@@ -931,9 +933,20 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     }
 
     /// <summary>
-    /// Refuse unrecorded Move(Rows) and AbsolutePosition put source VarTypes before IDispatch coercion, matching
-    /// Dao.RecordsetObject (r-cursor-1b/move-argument-forms, r-q53-conv-abspos-subq-loc/abspos-get-put-read-accdb,
-    /// abspos-get-put-read-mdb).
+    /// By-reference scalar arguments (typed VT_BYREF|T and VT_BYREF|VT_VARIANT) behave as by-value on ACCDB for
+    /// Move(Rows), FindFirst/FindLast/FindNext/FindPrevious(Criteria), and PercentPosition put
+    /// (r-q2-cursor-dao/byref-dao-move-seek calls 9, 26; r-q35-byref-args/dao-rs-percentposition, dao-rs-findlast),
+    /// matching Dao.RecordsetObject. MDB ByRef forms are not recorded and stay refused by name.
+    /// </summary>
+    protected override bool AdmitsByRefScalarArgument(MemberDecl member, int parameter, ReadOnlySpan<nint> args) =>
+        !IsMdb && parameter == 0 && (
+            member.Name is "Move" or "FindFirst" or "FindLast" or "FindNext" or "FindPrevious"
+            || (member.Name == "PercentPosition" && member.Kind == InvokeKind.PropertyPut));
+
+    /// <summary>
+    /// Refuse unrecorded Move(Rows), AbsolutePosition put, PercentPosition put, and Find* source VarTypes before
+    /// IDispatch coercion, matching Dao.RecordsetObject (r-cursor-1b/move-argument-forms,
+    /// r-q53-conv-abspos-subq-loc/abspos-get-put-read-accdb, abspos-get-put-read-mdb, r-wire/opt-find-criteria).
     /// </summary>
     protected override Failure? ScalarArgumentRefusal(MemberDecl member, int parameter, VarType sourceType) => (member.Name, parameter) switch
     {
@@ -953,16 +966,23 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             Failure.NotModelled(
                 "NotModelled.PercentPositionArgumentType",
                 $"Recordset.PercentPosition put with {sourceType} argument (only I4, R4, R8, BSTR, Empty and Null are recorded)"),
-        ("FindFirst" or "FindNext", 0) when sourceType != VarType.Bstr =>
+        ("FindFirst" or "FindNext", 0) when sourceType is not (
+            VarType.Bstr or VarType.Empty or VarType.Null or VarType.I4 or VarType.R8 or VarType.Bool) =>
             Failure.NotModelled(
                 "NotModelled.FindCriteriaType",
-                $"Recordset.{member.Name} criteria with {sourceType} argument (only BSTR is recorded on SELECT recordsets)"),
-        ("FindPrevious", 0) when sourceType is not (VarType.Bstr or VarType.Null) =>
+                $"Recordset.{member.Name} criteria with {sourceType} argument (only BSTR, Empty, Null, I4, R8 and Bool are recorded)"),
+        ("FindLast" or "FindPrevious", 0) when sourceType is not (VarType.Bstr or VarType.Null) =>
             Failure.NotModelled(
                 "NotModelled.FindCriteriaType",
-                $"Recordset.FindPrevious criteria with {sourceType} argument (only BSTR and Null are recorded on SELECT recordsets)"),
+                $"Recordset.{member.Name} criteria with {sourceType} argument (only BSTR and Null are recorded)"),
         _ => null,
     };
+
+    /// <summary>The FindFirst/FindNext criteria coerces a VT_BOOL as "True" (VARIANT_ALPHABOOL; R-CURSOR-1 CUR-FIND).</summary>
+    protected override ushort CoercionFlags(MemberDecl member, int parameter) =>
+        parameter == 0 && member.Name is "FindFirst" or "FindNext" ? VariantAlphaBool : (ushort)0;
+
+    private const ushort VariantAlphaBool = 0x2;
 
     protected override Failure? ArgumentConversionFailure(MemberDecl member, ArgumentConversion conversion) => conversion.Reason switch
     {
@@ -3170,6 +3190,9 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         }
     }
 
+    internal EditFrame? FrameIfMadeForSource(int sourceIndex) =>
+        sourceIndex == 0 && _isSingleTableRowSelect ? _frame : null;
+
     internal EditFrame? FrameForSourceIfEditing(int sourceIndex) => sourceIndex switch
     {
         0 when _isSingleTableRowSelect => _frame is { Mode: not EditMode.None } f ? f : null,
@@ -4767,13 +4790,16 @@ internal static unsafe class SqlResults
 /// Fields of a SELECT recordset: one collection object per recordset, its columns in select-list order. A Field wrapper
 /// is shared while a client holds it (R-DAO-1 DAO-ID); lookup follows DAO-COLL.
 /// </summary>
-internal sealed unsafe class SelectFieldsObject : DaoObject
+internal sealed unsafe class SelectFieldsObject : DaoObject, IDaoEnumerableCollection
 {
     private static readonly InterfaceDecl Decl = DaoTypes.Fields;
     private static readonly nint Vtable = DualEntries.Build(Decl);
     private static readonly OperationTable Operations = new OperationTable(Decl)
         .Get("Count", (self, args) => Live(self, f => Int16(f.Recordset.Cursor.Columns.Count)))
         .Get("Item", static (self, args) => (SelectFieldsObject)self is { Recordset.Closed: true } closed ? closed.Recordset.Fail(3420, DaoErrors.ObjectInvalid) : ((SelectFieldsObject)self).Item(args[0]))
+        .Method("_NewEnum", (self, args) => Live(self, f => NewEnumResult(f)))
+        .Method("Append", (self, args) => Live(self, f => f.Fail(3273, DaoErrors.MethodNotApplicable)))
+        .Method("Delete", (self, args) => Live(self, f => f.Fail(3273, DaoErrors.MethodNotApplicable)))
         .Method("Refresh", (self, args) => Live(self, f => CallResult.Nothing));
 
     private readonly Dictionary<int, SelectFieldObject> _held = [];
@@ -4784,6 +4810,8 @@ internal sealed unsafe class SelectFieldsObject : DaoObject
     }
 
     public SelectRecordsetObject Recordset { get; }
+
+    public override bool Invalid => Recordset.Closed;
 
     protected override OperationTable Table => Operations;
 
@@ -4796,16 +4824,10 @@ internal sealed unsafe class SelectFieldsObject : DaoObject
 
     private CallResult Item(nint index)
     {
-        int? ordinal = CollectionLookup.Find(index, Recordset.FieldNames, out bool objectIndex);
+        int? ordinal = CollectionLookup.FindWithBracketFallback(index, Recordset.FieldNames, out bool objectIndex);
         if (objectIndex)
         {
             return CallResult.Fail(Failure.NotImplemented("Fields.Item with an object index (ACE: 3001 and 3421)"));
-        }
-        // A whole name in brackets names the column (r-def-cursor-dao/fields-lookup-forms-on-recordset: "[N]" finds N;
-        // " N", "N ", "T.N" and "!N" find nothing).
-        if (ordinal is null && index != 0 && Args.TypeOf(index) == VarType.Bstr && Args.Text(index) is ['[', .. string inner, ']'])
-        {
-            ordinal = Recordset.FieldNames.Find(inner);
         }
         if (ordinal is not int i)
         {
@@ -4823,6 +4845,27 @@ internal sealed unsafe class SelectFieldsObject : DaoObject
     }
 
     public void Released(int ordinal) => _held.Remove(ordinal);
+
+    bool IDaoEnumerableCollection.IsEnumInvalid => Recordset.Closed;
+    string IDaoEnumerableCollection.EnumClosedSource => Recordset.Source;
+    int IDaoEnumerableCollection.EnumCount => Recordset.Cursor.Columns.Count;
+    void IDaoEnumerableCollection.AddRefCollection() => AddRef();
+    void IDaoEnumerableCollection.ReleaseCollection() => Release();
+
+    nint IDaoEnumerableCollection.EnumDispatchAt(int index)
+    {
+        nint dispatch;
+        if (_held.TryGetValue(index, out SelectFieldObject? held))
+        {
+            held.QueryInterface(ComIids.IDispatch, &dispatch);
+            return dispatch;
+        }
+        var field = new SelectFieldObject(this, index);
+        _held[index] = field;
+        field.QueryInterface(ComIids.IDispatch, &dispatch);
+        field.Release();
+        return dispatch;
+    }
 }
 
 /// <summary>
@@ -4853,9 +4896,12 @@ internal sealed unsafe class SelectFieldObject : DaoObject
         .Get("ValidationText", (self, args) => Live(self, f => f.DirectUnsetColumnProperty("ValidationText", Text(""))))
         .Get("DefaultValue", (self, args) => Live(self, f => f.DirectUnsetColumnProperty("DefaultValue", Text(""))))
         .Get("CollectionIndex", (self, args) => Live(self, f => Int16(f._ordinal)))
+        .Get("ComplexType", (self, args) => Live(self, f => f.Fail(3219, DaoErrors.InvalidOperation)))
         .Get("ForeignName", (self, args) => Live(self, f => f.Fail(3219, DaoErrors.InvalidOperation)))
         .Get("Expression", (self, args) => Live(self, f => f.DirectUnsetColumnProperty("Expression", Text(""))))
-        .Get("ValidateOnSet", (self, args) => Live(self, f => Bool(false)))
+        .Get("AppendOnly", (self, args) => Live(self, f => f.AppendOnly()))
+        .Get("ValidateOnSet", (self, args) => Live(self, f => f.GetValidateOnSet()))
+        .Put("ValidateOnSet", (self, args) => { nint value = args[^1]; return Live(self, f => f.SetValidateOnSet(value)); })
         .Get("Precision", (self, args) => Live(self, f => f.DirectPrecision()))
         .Get("Scale", (self, args) => Live(self, f => f.DirectScale()))
         .Get("IsComplex", (self, args) => Live(self, f => Bool(f.Column.SourceColumn?.Column.TypeCode == NativeTypes.Complex)))
@@ -5572,7 +5618,7 @@ internal sealed unsafe class SelectFieldObject : DaoObject
             PropertySpec.BuiltIn("Size", Long),
             PropertySpec.BuiltIn("SourceField", Memo),
             PropertySpec.BuiltIn("SourceTable", Memo),
-            PropertySpec.BuiltIn("ValidateOnSet", Boolean, owner => Live(owner, _ => Bool(false))),
+            PropertySpec.BuiltIn("ValidateOnSet", Boolean, owner => Live(owner, f => f.GetValidateOnSet())),
             PropertySpec.BuiltIn("DataUpdatable", Boolean),
             PropertySpec.BuiltIn("ForeignName", Memo, owner => Live(owner, f => f.Fail(3219, DaoErrors.InvalidOperation))),
             PropertySpec.BuiltIn("DefaultValue", Memo, owner => Live(owner, _ => Text(""))),
@@ -5607,6 +5653,58 @@ internal sealed unsafe class SelectFieldObject : DaoObject
     /// <c>groupby-expr-decagg-dao-mdb</c> calls 108[0], 122[0]; <c>r-def-cursor-dao/recordset-field-properties</c>).</item>
     /// </list>
     /// </summary>
+    private CallResult AppendOnly()
+    {
+        if (Column.SourceColumn is { } sc && sc.Column.CalculatedResultType is not null)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.FieldProperties.CalculatedColumn",
+                $"Field.AppendOnly of the calculated column {Column.Name} (not recorded)"));
+        }
+        if (Recordset.Cursor.FieldType(_ordinal, out string? typeOpen) is not int fieldType)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                typeOpen ?? "NotModelled.FieldProperties.FieldType",
+                $"Field.AppendOnly of the column {Column.Name}, whose type is not identified"));
+        }
+        if (fieldType == 12)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.FieldProperties.AppendOnly",
+                $"Field.AppendOnly of Memo column {Column.Name} (not recorded)"));
+        }
+        return DirectUnsetColumnProperty("AppendOnly", Bool(false));
+    }
+
+    private CallResult GetValidateOnSet()
+    {
+        if (Column.Origin == ColumnOrigin.BaseColumn && Column.SourceColumn is { } sc
+            && Recordset.FrameIfMadeForSource(sc.SourceIndex) is { } frame)
+        {
+            return Bool(frame.ValidateOnSet(sc.Column));
+        }
+        return Bool(false);
+    }
+
+    private CallResult SetValidateOnSet(nint value)
+    {
+        if (Column.Origin != ColumnOrigin.BaseColumn || Column.SourceColumn is not { } sc
+            || !(Recordset.IsSingleTableRowSelect && sc.SourceIndex == 0))
+        {
+            return (Recordset.Options & 4) != 0 || Recordset.Database.ReadOnly
+                ? CallResult.Fail(Failure.NotModelled("NotModelled.Edit.ReadOnlyValidateOnSet", "ValidateOnSet put on a read-only SELECT recordset (not recorded)"))
+                : CallResult.Fail(Failure.NotModelled("NotModelled.QueryFieldValidateOnSetColumnOrigin", $"Field.ValidateOnSet put on {Column.Origin} column {Column.Name} of a SELECT recordset (not recorded)"));
+        }
+        if (Recordset.EditFrameForSource("Field.ValidateOnSet", sc.SourceIndex, out CallResult refused) is not { } frame)
+        {
+            return (Recordset.Options & 4) != 0 || Recordset.Database.ReadOnly
+                ? CallResult.Fail(Failure.NotModelled("NotModelled.Edit.ReadOnlyValidateOnSet", "ValidateOnSet put on a dbReadOnly SELECT recordset (not recorded)"))
+                : refused;
+        }
+        frame.SetValidateOnSet(sc.Column, Args.Bool(value, omitted: false) ?? false);
+        return CallResult.Nothing;
+    }
+
     private CallResult DirectUnsetColumnProperty(string member, CallResult unset)
     {
         if (Column.SourceColumn is { } sc)

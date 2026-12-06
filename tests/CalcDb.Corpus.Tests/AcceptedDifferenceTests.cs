@@ -79,4 +79,134 @@ public sealed class AcceptedDifferenceTests
         ComparisonRecord r = CallTraceComparison.Compare("case", "fresh", Run("fresh", "ADODB.Command", "0x00000000", "0x00000000", null), "reused", Run("reused", "ADODB.Command", "0x80004002", "0x00000000", null), candidateModule: null);
         Assert.Equal(ComparisonStatus.Mismatched, r.Status);
     }
+
+    private static Capture ActivationRun(
+        string dir,
+        string progClass,
+        string iid,
+        bool marshalSucceeded,
+        string? implementation,
+        bool includeExplicitRelease = false,
+        bool includeInvokeOnMarshal = false)
+    {
+        var events = new List<CaptureEvent>
+        {
+            new ActivationEvent
+            {
+                Seq = 1,
+                ProgramPath = "0",
+                Route = "cocreate",
+                Class = progClass,
+                Clsid = "{00000514-0000-0010-8000-00AA006D2EA4}",
+                ClsCtx = 1,
+                Iid = iid,
+                Aggregate = false,
+                Steps = marshalSucceeded
+                    ? ["CLSIDFromProgID 0x00000000", "CoCreateInstance 0x00000000", "QueryInterface(IDispatch) 0x00000000", "Release 1"]
+                    : ["CLSIDFromProgID 0x00000000", "CoCreateInstance 0x80004002"],
+                Object = marshalSucceeded ? new CapturedValue { Vt = 9, Object = "c5", Identity = "u1", TypeName = "_Connection" } : null,
+                Bind = marshalSucceeded ? "c5" : null,
+            },
+            new ActivationEvent
+            {
+                Seq = 2,
+                ProgramPath = "1",
+                Route = "cocreate",
+                Class = "ADODB.Connection",
+                Clsid = "{00000514-0000-0010-8000-00AA006D2EA4}",
+                ClsCtx = 23,
+                Iid = IDispatch,
+                Aggregate = false,
+                Steps = ["CLSIDFromProgID 0x00000000", "CoCreateInstance 0x00000000", "QueryInterface(IDispatch) 0x00000000", "Release 1"],
+                Object = new CapturedValue { Vt = 9, Object = "c7", Identity = marshalSucceeded ? "u2" : "u1", TypeName = "_Connection" },
+                Bind = "c7",
+            },
+        };
+        int seq = 3;
+        if (includeInvokeOnMarshal)
+        {
+            events.Add(marshalSucceeded
+                ? new InvokeEvent { Seq = seq++, ProgramPath = "2", Target = "c5", Member = "Version", Flags = 2, Args = [], InvokeHresult = "0x00000000" }
+                : new SkippedEvent { Seq = seq++, ProgramPath = "2", Reason = "Target 'c5' is not bound." });
+        }
+        if (includeExplicitRelease)
+        {
+            events.Add(marshalSucceeded
+                ? new ReleaseEvent { Seq = seq++, ProgramPath = "3", Target = "c5", ReturnedCount = 0, Implicit = false }
+                : new SkippedEvent { Seq = seq++, ProgramPath = "3", Reason = "Release of unbound 'c5'." });
+        }
+        events.Add(new ReleaseEvent { Seq = seq++, ProgramPath = "end", Target = "c7", ReturnedCount = 0, Implicit = true });
+        if (!includeExplicitRelease && marshalSucceeded)
+        {
+            events.Add(new ReleaseEvent { Seq = seq++, ProgramPath = "end", Target = "c5", ReturnedCount = 0, Implicit = true });
+        }
+        events.Add(new ModulesEvent
+        {
+            Seq = seq,
+            ProgramPath = "end",
+            Label = "end",
+            Complete = true,
+            BytesNeeded = 8,
+            BytesProvided = 8,
+            ModulePaths = implementation is null ? [] : [@"C:\deploy\" + CalcDbModule],
+            Identities = [],
+        });
+        return new()
+        {
+            AttemptId = dir + ".a1",
+            WorkerGeneration = 1,
+            QuestionKey = "qk1-synthetic",
+            Environment = ((EnvironmentReceipt)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(EnvironmentReceipt)))
+                with { AttemptDirectory = @"C:\runs\" + dir, Implementation = implementation },
+            Events = events,
+            Artifacts = [],
+            Execution = "ReturnedSuccess",
+            CaptureErrors = [],
+        };
+    }
+
+    [Fact]
+    public void Direct_ADO_CoCreateInstance_IMarshal_with_implicit_release_is_accepted_and_preserves_subsequent_identities()
+    {
+        ComparisonRecord r = Compare(
+            ActivationRun("ace", "ADODB.Connection", IMarshal, marshalSucceeded: true, implementation: null),
+            ActivationRun("calcdb", "ADODB.Connection", IMarshal, marshalSucceeded: false, implementation: "calcdb"));
+        Assert.Equal(ComparisonStatus.AcceptedDifference, r.Status);
+        Assert.Empty(r.Differences);
+        Assert.Contains(r.Notes, n => n.Contains(CallTraceComparison.AdoApartment, StringComparison.Ordinal) && n.Contains(IMarshal, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Direct_ADO_CoCreateInstance_IMarshal_with_explicit_release_is_accepted_while_later_use_still_mismatches()
+    {
+        ComparisonRecord explicitRel = Compare(
+            ActivationRun("ace", "ADODB.Recordset", IMarshal, marshalSucceeded: true, implementation: null, includeExplicitRelease: true),
+            ActivationRun("calcdb", "ADODB.Recordset", IMarshal, marshalSucceeded: false, implementation: "calcdb", includeExplicitRelease: true));
+        Assert.Equal(ComparisonStatus.AcceptedDifference, explicitRel.Status);
+        Assert.Empty(explicitRel.Differences);
+
+        ComparisonRecord laterUse = Compare(
+            ActivationRun("ace", "ADODB.Connection", IMarshal, marshalSucceeded: true, implementation: null, includeInvokeOnMarshal: true),
+            ActivationRun("calcdb", "ADODB.Connection", IMarshal, marshalSucceeded: false, implementation: "calcdb", includeInvokeOnMarshal: true));
+        Assert.Equal(ComparisonStatus.Mismatched, laterUse.Status);
+        Assert.Contains(laterUse.Notes, n => n.Contains(CallTraceComparison.AdoApartment, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Direct_DAO_and_two_native_runs_CoCreateInstance_IMarshal_differences_still_mismatch()
+    {
+        ComparisonRecord dao = Compare(
+            ActivationRun("ace", "DAO.DBEngine.120", IMarshal, marshalSucceeded: true, implementation: null),
+            ActivationRun("calcdb", "DAO.DBEngine.120", IMarshal, marshalSucceeded: false, implementation: "calcdb"));
+        Assert.Equal(ComparisonStatus.Mismatched, dao.Status);
+
+        ComparisonRecord native = CallTraceComparison.Compare(
+            "case",
+            "fresh",
+            ActivationRun("fresh", "ADODB.Connection", IMarshal, marshalSucceeded: true, implementation: null),
+            "reused",
+            ActivationRun("reused", "ADODB.Connection", IMarshal, marshalSucceeded: false, implementation: null),
+            candidateModule: null);
+        Assert.Equal(ComparisonStatus.Mismatched, native.Status);
+    }
 }

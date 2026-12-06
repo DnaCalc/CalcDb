@@ -123,9 +123,13 @@ public sealed unsafe class DispatchScalarCoercionTests : IDisposable
             AssertInvokeNotModelled(memo, "GetChunk", InvokeKind.Method, "NotModelled.GetChunkArgumentType", RawInt32(0), bad);
         }
 
-        // SelectRecordsetObject.Move also refuses unrecorded source VarTypes (including ByRef) before coercion.
+        // SelectRecordsetObject.Move admits ACCDB ByRef I4 (BUG-CRB-004, matching Dao.RecordsetObject per
+        // r-q2-cursor-dao/byref-dao-move-seek call 9), while refusing unrecorded source VarTypes (R4, ByRef R4, nested ByRef).
+        int byRefMoveBack = -1;
+        AssertInvokeOk(rs, "Move", InvokeKind.Method, RawByRef(VarType.I4, (nint)(&byRefMoveBack)));
         AssertInvokeNotModelled(rs, "Move", InvokeKind.Method, "NotModelled.MoveArgumentType", RawSingle(1.0f));
-        AssertInvokeNotModelled(rs, "Move", InvokeKind.Method, "NotModelled.MoveArgumentType", RawByRef(VarType.I4, (nint)(&byRefI4Value)));
+        AssertInvokeNotModelled(rs, "Move", InvokeKind.Method, "NotModelled.MoveArgumentType", RawByRef(VarType.R4, (nint)(&byRefR4)));
+        AssertInvokeNotModelled(rs, "Move", InvokeKind.Method, "NotModelled.MoveArgumentType", RawByRef(VarType.Variant, (nint)(&nestedByRefI4)));
 
         Ok(Method(rs, "Close"));
     }

@@ -429,6 +429,22 @@ internal static unsafe class CollectionLookup
         return d >= 0 && d < count ? (int)d : null;
     }
 
+    /// <summary>
+    /// Looks up via <see cref="Find"/>, and when a BSTR index misses, strips one pair of surrounding <c>[...]</c>
+    /// (r-def-cursor-dao/fields-lookup-forms-on-recordset: <c>"[N]"</c> finds <c>N</c>).
+    /// </summary>
+    public static int? FindWithBracketFallback(nint index, CollectionNames names, out bool objectIndex)
+    {
+        int? ordinal = Find(index, names, out objectIndex);
+        if (ordinal is null && !objectIndex && index != 0
+            && ((VarType)Args.Cell(index)->Vt & ~VarType.ByRef) == VarType.Bstr
+            && Args.Text(index) is ['[', .. string inner, ']'])
+        {
+            ordinal = names.Find(inner);
+        }
+        return ordinal;
+    }
+
     private static long Value(NativeVariant* v) => ((VarType)v->Vt & VarType.ByRef) != 0 ? *(short*)v->Pointer : v->Int64;
 }
 

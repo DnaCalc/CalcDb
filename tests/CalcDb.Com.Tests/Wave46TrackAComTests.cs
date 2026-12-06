@@ -91,20 +91,13 @@ public sealed unsafe class Wave46TrackAComTests
             Assert.Equal(HResults.E_NOINTERFACE, Create(OwnConnection, 0, ClsctxInprocServer, IidRecordset, out nint wrong));
             Assert.Equal(0, wrong);
 
-            // d39a26c9a3.a1 #6 & deaec11688.a1 #6, #11: ADODB.Connection and ADODB.Recordset expose IID_IMarshal (FTM).
-            Assert.Equal(HResults.S_OK, Create(OwnConnection, 0, ClsctxInprocServer, IidIMarshal, out nint cnMarshal));
-            Assert.NotEqual((nint)0, cnMarshal);
-            Assert.Equal(HResults.S_OK, QueryInterface(cnMarshal, IidConnection, out nint cnViaMarshal));
-            Assert.NotEqual((nint)0, cnViaMarshal);
-            Release(cnViaMarshal);
-            Release(cnMarshal);
+            // II-13 §18 (AdoApartment, BUG-REV-013): ADODB.Connection, ADODB.Recordset, and DAO.DBEngine
+            // refuse IID_IMarshal with E_NOINTERFACE to preserve standard STA proxy marshaling.
+            Assert.Equal(HResults.E_NOINTERFACE, Create(OwnConnection, 0, ClsctxInprocServer, IidIMarshal, out nint cnMarshal));
+            Assert.Equal(0, cnMarshal);
 
-            Assert.Equal(HResults.S_OK, Create(OwnRecordset, 0, ClsctxInprocServer, IidIMarshal, out nint rsMarshal));
-            Assert.NotEqual((nint)0, rsMarshal);
-            Assert.Equal(HResults.S_OK, QueryInterface(rsMarshal, IidRecordset, out nint rsViaMarshal));
-            Assert.NotEqual((nint)0, rsViaMarshal);
-            Release(rsViaMarshal);
-            Release(rsMarshal);
+            Assert.Equal(HResults.E_NOINTERFACE, Create(OwnRecordset, 0, ClsctxInprocServer, IidIMarshal, out nint rsMarshal));
+            Assert.Equal(0, rsMarshal);
 
             // deaec11688.a1 #15-#16: DAO.DBEngine refuses IMarshal and _Connection with E_NOINTERFACE.
             Assert.Equal(HResults.E_NOINTERFACE, Create(OwnDbEngine, 0, ClsctxInprocServer, IidIMarshal, out nint daoMarshal));

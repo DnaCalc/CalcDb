@@ -590,11 +590,9 @@ internal sealed unsafe class ConnectionObject : AdoObject
     // r-q2-wire/act-ado-clsctx-iids #2 & r-q64-ready-gate/dao-ado-event-sinks-and-activation-accdb #2:
     // ADODB.Connection answers QueryInterface / CoCreateInstance for Connection15_Deprecated ({00000515-0000-0010-8000-00AA006D2EA4}),
     // whose vtable slots 0..288 match Connection15 at the primary head.
+    // II-13 §18 (AdoApartment, BUG-REV-013): ADODB.Connection is registered ThreadingModel="Apartment" over unsynchronized
+    // engine state, so IID_IMarshal stays E_NOINTERFACE to preserve standard STA proxy marshaling.
     protected override bool SupportsExtraInterface(in Guid iid) => iid == AdoTypes.Connection15_Deprecated.Iid;
-
-    // r-q2-wire/act-ado-clsctx-iids #6 & r-q64-ready-gate/dao-ado-event-sinks-and-activation-accdb #6/#11:
-    // ADODB.Connection aggregates the free-threaded marshaler (IID_IMarshal).
-    protected override bool SupportsFreeThreadedMarshaler => true;
     private const int DynamicRollbackDispId = 1000;
     private static delegate* unmanaged<nint, Guid*, char**, uint, uint, int*, int> _baseGetIDsOfNames;
     private static delegate* unmanaged<nint, int, Guid*, uint, ushort, DispParams*, NativeVariant*, ExcepInfo*, uint*, int> _baseInvoke;
@@ -793,7 +791,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
     private readonly ConnectionPoint _events;
     private AsyncConnectOperation? _asyncConnect;
     private IConnectionAsyncOperation? _asyncExecute;
-    private int _activeAsyncRecordsets;
+    private readonly List<IConnectionAsyncOperation> _activeAsyncRecordsets = [];
     private bool _pendingConnectComplete;
 
     private ConnectionObject() : this(new ConnectionPoint(AdoTypes.ConnectionEventsMeta.Guid))
@@ -885,9 +883,46 @@ internal sealed unsafe class ConnectionObject : AdoObject
     private static double ElapsedMs(long startTimestamp) =>
         (System.Diagnostics.Stopwatch.GetTimestamp() - startTimestamp) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
 
-    internal void EnterAsyncRecordset() => Interlocked.Increment(ref _activeAsyncRecordsets);
+    internal void EnterAsyncRecordset(IConnectionAsyncOperation op)
+    {
+        lock (_activeAsyncRecordsets)
+        {
+            if (!_activeAsyncRecordsets.Contains(op))
+            {
+                _activeAsyncRecordsets.Add(op);
+            }
+        }
+    }
 
-    internal void LeaveAsyncRecordset() => Interlocked.Decrement(ref _activeAsyncRecordsets);
+    internal void LeaveAsyncRecordset(IConnectionAsyncOperation op)
+    {
+        lock (_activeAsyncRecordsets)
+        {
+            _activeAsyncRecordsets.Remove(op);
+        }
+    }
+
+    private bool HasExecutingAsyncRecordsets()
+    {
+        IConnectionAsyncOperation[] snapshot;
+        lock (_activeAsyncRecordsets)
+        {
+            if (_activeAsyncRecordsets.Count == 0)
+            {
+                return false;
+            }
+            snapshot = [.. _activeAsyncRecordsets];
+        }
+        bool anyExecuting = false;
+        foreach (IConnectionAsyncOperation op in snapshot)
+        {
+            if (!op.TryPoll(out bool stillExecuting, out _) && stillExecuting)
+            {
+                anyExecuting = true;
+            }
+        }
+        return anyExecuting;
+    }
 
     internal bool CheckNotExecuting(out CallResult? result, bool propagateFailure = true)
     {
@@ -913,7 +948,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 _asyncExecute = null;
             }
         }
-        if (Volatile.Read(ref _activeAsyncRecordsets) > 0)
+        if (HasExecutingAsyncRecordsets())
         {
             result = Fail(AdoErrors.CannotPerformWhileExecuting);
             return true;
@@ -1013,6 +1048,19 @@ internal sealed unsafe class ConnectionObject : AdoObject
             if (cancelFail is not null)
             {
                 return CallResult.Fail(cancelFail);
+            }
+        }
+        IConnectionAsyncOperation[] asyncRecordsets;
+        lock (_activeAsyncRecordsets)
+        {
+            asyncRecordsets = _activeAsyncRecordsets.Count > 0 ? [.. _activeAsyncRecordsets] : [];
+        }
+        foreach (IConnectionAsyncOperation op in asyncRecordsets)
+        {
+            op.Cancel(out Failure? rsCancelFail);
+            if (rsCancelFail is not null)
+            {
+                return CallResult.Fail(rsCancelFail);
             }
         }
         return CallResult.Nothing;
@@ -2752,7 +2800,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
             }
             _asyncExecute = null;
         }
-        if (Volatile.Read(ref _activeAsyncRecordsets) > 0)
+        if (HasExecutingAsyncRecordsets())
         {
             return Fail(AdoErrors.CannotPerformWhileExecuting);
         }
