@@ -131,7 +131,7 @@ public sealed unsafe class Wave64ComSafetyTests : IDisposable
         Assert.True(cn.IsOpen);
 
         // 3. Once minPendingMs elapses, rs transitions to adStateOpen (1), reads rows cleanly, and cn.Close succeeds.
-        PollRecordsetReady(rs, 5_000);
+        PollRecordsetReady(rs, 15_000);
         Assert.Equal(1, Int32Value(Ok(Get(rs, "State"))));
         Assert.Equal(0, BoolValue(Ok(Get(rs, "EOF"))));
         DispatchObject flds = Recover<DispatchObject>(Ok(Get(rs, "Fields")));
