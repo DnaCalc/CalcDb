@@ -3523,10 +3523,10 @@ internal sealed unsafe class DatabaseObject : DaoObject
     /// <c>evidence/r-cat-1/rename-column</c> and <c>evidence/r-cat-1b/rename-table-dependent-query</c>
     /// (<c>evidence/r-q54-excl-ddl-ix-cmd/qd-deferred-then-ddl-accdb</c>).
     /// </summary>
-    private CallResult? FlushPendingDeferredQueryDefForSchemaWrite()
+    private CallResult? FlushPendingDeferredQueryDefForSchemaWrite(bool allowExclusive = false)
     {
         if (_workspace.Transactions.Depth == 0
-            && !_workspace.Transactions.IsExclusiveSession(Cache)
+            && (allowExclusive || !_workspace.Transactions.IsExclusiveSession(Cache))
             && Profile.IsAce
             && _workspace.Transactions.TryPeekDeferredCatalogCommit(Cache, out DeferredCatalogCommit? pending)
             && pending is { Kind: DeferredCatalogCommitKind.QueryDef })
@@ -3721,7 +3721,9 @@ internal sealed unsafe class DatabaseObject : DaoObject
             && !NamesEqual(oldName, newName)
             && !tablesContainerEntries.Any(e => NamesEqual(e.Name, newName)))
         {
-            if (FlushPendingDeferredQueryDefForSchemaWrite() is { } deferredOpen)
+            // evidence/r-q72-polish-ready-gate/rename-deferred-counts-and-mdb-interior-spill (calls 7-25):
+            // exclusive CreateDatabase -> CreateQueryDef -> TableDef.Name put flushes pending deferred QueryDef.
+            if (FlushPendingDeferredQueryDefForSchemaWrite(allowExclusive: true) is { } deferredOpen)
             {
                 return deferredOpen;
             }
@@ -4855,9 +4857,14 @@ internal sealed unsafe class DatabaseObject : DaoObject
             return InheritedWriteRefusal($"Property mutation on {objectLabel}");
         }
         TransactionCoordinator workspace = _workspace.Transactions;
-        if (workspace.Depth > 0)
+        // evidence/r-q72-polish-ready-gate/lvprop-3page-chain-and-second-extent-accdb (calls 39-56):
+        // shared ACCDB depth-1 Database (MSysDb) user-property mutations are admitted inside BeginTrans and
+        // stay visible on the open handle across Rollback while disk MSysObjects.LvProp rolls back cleanly;
+        // depth > 1, MDB, exclusive sessions, and non-Database objects stay refused as NotModelled.UserPropertyInTransaction.
+        if (workspace.Depth > 1
+            || (workspace.Depth > 0 && (workspace.IsExclusiveSession(Cache) || !Profile.IsAce || !string.Equals(objectLabel, "Database (MSysDb)", StringComparison.Ordinal))))
         {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.UserPropertyInTransaction", $"mutating user property '{propertyName}' on {objectLabel} inside a transaction is not recorded (evidence/r-q51-codecs-props-compact)"));
+            return CallResult.Fail(Failure.NotModelled("NotModelled.UserPropertyInTransaction", $"mutating user property '{propertyName}' on {objectLabel} inside a transaction is not recorded (evidence/r-q51-codecs-props-compact, evidence/r-q72-polish-ready-gate/lvprop-3page-chain-and-second-extent-accdb)"));
         }
         if (OpenSchemaWriter(out string? writerFailure) is not { } writer)
         {

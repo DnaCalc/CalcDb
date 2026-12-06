@@ -360,7 +360,9 @@ public sealed unsafe class Wave59P1DaoCatalogTailsTests : IDisposable
         Assert.Equal("short", TextValue(Ok(Get(Item(ep, "PMemo"), "Value"))));
         Assert.Equal(3270, Fail(Get(ep, "Item", "PText")).Number);
 
-        // Part 3: Call 38 inside BeginTrans stays honestly refused (NotModelled.UserPropertyInTransaction).
+        // Part 3: Calls 37-56 & Close/Reopen (evidence/r-q72-polish-ready-gate/lvprop-3page-chain-and-second-extent-accdb):
+        // depth-1 BeginTrans -> PLong.Value = 999 + Append(PInTransaction) -> Rollback stays visible on the open handle
+        // while disk MSysObjects.LvProp rolls back cleanly on Close/reopen; depth-2 BeginTrans stays refused.
         string pathTx = CopyFixture(RCat1PropertiesAccdb, ".accdb");
         DatabaseObject dbTx = OpenDaoPath(pathTx, readOnly: false);
         DispatchObject wss = Recover<DispatchObject>(Ok(Get(OpenEngine(), "Workspaces")));
@@ -368,11 +370,28 @@ public sealed unsafe class Wave59P1DaoCatalogTailsTests : IDisposable
         DispatchObject dpTx = Recover<DispatchObject>(Ok(Get(dbTx, "Properties")));
         DispatchObject pl = Item(dpTx, "PLong");
         Ok(Method(ws, "BeginTrans"));
-        Failure f38 = Fail(Put(pl, "Value", 999));
-        Assert.Equal(FailureKind.NotModelled, f38.Kind);
-        Assert.Equal(HResults.E_NOTIMPL, f38.Scode);
-        Assert.Contains("NotModelled.UserPropertyInTransaction", f38.Description);
+        Ok(Put(pl, "Value", 999));
+        DispatchObject pInTx = Recover<DispatchObject>(Ok(Method(dbTx, "CreateProperty", "PInTransaction", 10, "in transaction")));
+        Ok(Method(dpTx, "Append", pInTx));
         Ok(Method(ws, "Rollback"));
+        Assert.Equal(999, Int32Value(Ok(Get(pl, "Value"))));
+        Assert.Equal("in transaction", TextValue(Ok(Get(Item(dpTx, "PInTransaction"), "Value"))));
+
+        // Depth-2 BeginTrans stays refused
+        Ok(Method(ws, "BeginTrans"));
+        Ok(Method(ws, "BeginTrans"));
+        Failure fDepth2 = Fail(Put(pl, "Value", 1000));
+        Assert.Equal(FailureKind.NotModelled, fDepth2.Kind);
+        Assert.Contains("NotModelled.UserPropertyInTransaction", fDepth2.Description);
+        Ok(Method(ws, "Rollback"));
+        Ok(Method(ws, "Rollback"));
+        Ok(Method(dbTx, "Close"));
+
+        DatabaseObject dbTxReopen = OpenDaoPath(pathTx, readOnly: true);
+        DispatchObject dpTxReopen = Recover<DispatchObject>(Ok(Get(dbTxReopen, "Properties")));
+        Assert.Equal(123456, Int32Value(Ok(Get(Item(dpTxReopen, "PLong"), "Value"))));
+        Assert.Equal(3270, Fail(Get(dpTxReopen, "Item", "PInTransaction")).Number);
+        Ok(Method(dbTxReopen, "Close"));
     }
 
     [Fact]

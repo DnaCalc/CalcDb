@@ -33,6 +33,8 @@ namespace CalcDb.Com.Tests;
 public sealed unsafe class Wave62ComAdoDaoPolishTests : IDisposable
 {
     private const string AdoMiscMainAccdb = "8ce44b486c3496e0903cdeae890bbe83fc1709ca82f353ca7c0175c34a91fbea"; // r-q-ado-misc-main.accdb
+    private const string EmptyAccdbSha = "ea467b4c6d6472bc6819b0ddbe535612db76cc9d6bf2bf581d08f149c3765df8"; // r-cat-1-accdb-empty.accdb
+    private const string Sort3KeysMdbSha = "c5f0617ab966c6d48ccfb8043bfff93c513b43cbc663b3d1a8f4b85e0a101919"; // r-sort-3-keys-mdb.mdb
     private const string AceProvider = "Microsoft.ACE.OLEDB.12.0";
 
     private static int s_nextIdentity;
@@ -84,6 +86,8 @@ public sealed unsafe class Wave62ComAdoDaoPolishTests : IDisposable
             try { if (File.Exists(path)) { File.Delete(path); } } catch { }
             string laccdb = Path.ChangeExtension(path, ".laccdb");
             try { if (File.Exists(laccdb)) { File.Delete(laccdb); } } catch { }
+            string ldb = Path.ChangeExtension(path, ".ldb");
+            try { if (File.Exists(ldb)) { File.Delete(ldb); } } catch { }
         }
     }
 
@@ -437,11 +441,152 @@ public sealed unsafe class Wave62ComAdoDaoPolishTests : IDisposable
         Assert.Equal((nint)0, daoMarshal);
     }
 
-    private string NewTempAccdbPath()
+    [Fact]
+    public void Deliverable6_ExclMdbIndexAppend_ExclAppendOnly_5CalcSpill_And_Dx1Null3058_R_q72_q5()
     {
-        string path = Path.Combine(Path.GetTempPath(), $"calcdb-w62-{Guid.NewGuid():N}.accdb");
+        // Replays evidence/r-q72-polish-ready-gate/excl-mdb-index-append-and-calc-spill-accdb:
+        // 1. Exclusive Jet 4 MDB NP9: Indexes.Append(IX) on K (Unique, Required, IgnoreNulls).
+        string mdbPath = NewTempPath(".mdb");
+        DatabaseObject mdb = CreateDaoDatabase(mdbPath, 64);
+        Ok(Method(mdb, "Execute", "CREATE TABLE NP9 (K TEXT(20), N LONG)", 128));
+        DispatchObject np9Tds = Recover<DispatchObject>(Ok(Get(mdb, "TableDefs")));
+        DispatchObject np9 = Item(np9Tds, "NP9");
+        DispatchObject np9Ix = Recover<DispatchObject>(Ok(Method(np9, "CreateIndex", "IX")));
+        DispatchObject np9IxFlds = Recover<DispatchObject>(Ok(Get(np9Ix, "Fields")));
+        Ok(Method(np9IxFlds, "Append", Recover<DispatchObject>(Ok(Method(np9Ix, "CreateField", "K")))));
+        Ok(Put(np9Ix, "Unique", true));
+        Ok(Put(np9Ix, "Required", true));
+        Ok(Put(np9Ix, "IgnoreNulls", true));
+        DispatchObject np9Ixs = Recover<DispatchObject>(Ok(Get(np9, "Indexes")));
+        Ok(Method(np9Ixs, "Append", np9Ix));
+        Ok(Method(mdb, "Close"));
+
+        DatabaseObject mdbReopen = OpenDaoPath(mdbPath, exclusive: false, readOnly: true);
+        DispatchObject np9ReopenIxs = Recover<DispatchObject>(Ok(Get(Item(Recover<DispatchObject>(Ok(Get(mdbReopen, "TableDefs"))), "NP9"), "Indexes")));
+        Assert.Equal("IX", TextValue(Ok(Get(Item(np9ReopenIxs, "IX"), "Name"))));
+        Ok(Method(mdbReopen, "Close"));
+
+        // 2. Exclusive ACCDB H: AppendOnly=True on existing Memo column + UPDATE.
+        string hPath = NewTempAccdbPath();
+        DatabaseObject hDb = CreateDaoDatabase(hPath, 128);
+        Ok(Method(hDb, "Execute", "CREATE TABLE H (ID COUNTER CONSTRAINT PK_H PRIMARY KEY, M MEMO)", 128));
+        Ok(Method(hDb, "Execute", "INSERT INTO H (M) VALUES ('v1')", 128));
+        DispatchObject hFldM = Item(Recover<DispatchObject>(Ok(Get(Item(Recover<DispatchObject>(Ok(Get(hDb, "TableDefs"))), "H"), "Fields"))), "M");
+        Ok(Put(Item(Recover<DispatchObject>(Ok(Get(hFldM, "Properties"))), "AppendOnly"), "Value", true));
+        Ok(Method(hDb, "Execute", "UPDATE H SET M = 'v2' WHERE ID = 1", 128));
+        Ok(Method(hDb, "Close"));
+
+        DatabaseObject hReopen = OpenDaoPath(hPath, exclusive: false, readOnly: true);
+        DispatchObject hReopenM = Item(Recover<DispatchObject>(Ok(Get(Item(Recover<DispatchObject>(Ok(Get(hReopen, "TableDefs"))), "H"), "Fields"))), "M");
+        Assert.Equal(-1, BoolValue(Ok(Get(Item(Recover<DispatchObject>(Ok(Get(hReopenM, "Properties"))), "AppendOnly"), "Value"))));
+        Ok(Method(hReopen, "Close"));
+
+        // 3. Shared ACCDB: 5-calculated-field CTT GlobalMap spill + DX1 PK(IgnoreNulls) NULL -> 3058 with AutoNumber S = 1 -> 2.
+        string accdbPath = CopyFixture(EmptyAccdbSha, ".accdb");
+        DatabaseObject sharedDb = OpenDaoPath(accdbPath, exclusive: false, readOnly: false);
+        NewTableDefObject ctt = Recover<NewTableDefObject>(Ok(Method(sharedDb, "CreateTableDef", "CTT")));
+        NewFieldsObject cttFlds = Recover<NewFieldsObject>(Ok(Get(ctt, "Fields")));
+        Ok(Method(cttFlds, "Append", Recover<NewFieldObject>(Ok(Method(ctt, "CreateField", "B", 10, 20)))));
+        for (int i = 1; i <= 5; i++)
+        {
+            NewFieldObject cf = Recover<NewFieldObject>(Ok(Method(ctt, "CreateField", $"C{i}", 10, 255)));
+            Ok(Put(cf, "Expression", $"[B] & \"-c{i}-" + new string((char)('a' + i - 1), 100) + "\""));
+            Ok(Method(cttFlds, "Append", cf));
+        }
+        DefinitionCollection cttTds = Recover<DefinitionCollection>(Ok(Get(sharedDb, "TableDefs")));
+        Ok(Method(cttTds, "Append", ctt));
+
+        Ok(Method(sharedDb, "Execute", "CREATE TABLE DX1 (S COUNTER, K TEXT(20), N LONG)", 128));
+        Ok(Method(cttTds, "Refresh"));
+        DispatchObject dx1 = Item(cttTds, "DX1");
+        DispatchObject dx1Ix = Recover<DispatchObject>(Ok(Method(dx1, "CreateIndex", "IX")));
+        Ok(Method(Recover<DispatchObject>(Ok(Get(dx1Ix, "Fields"))), "Append", Recover<DispatchObject>(Ok(Method(dx1Ix, "CreateField", "K")))));
+        Ok(Put(dx1Ix, "Primary", true));
+        Ok(Put(dx1Ix, "IgnoreNulls", true));
+        Ok(Method(Recover<DispatchObject>(Ok(Get(dx1, "Indexes"))), "Append", dx1Ix));
+
+        Failure dx1Null = Fail(Method(sharedDb, "Execute", "INSERT INTO DX1 (K, N) VALUES (NULL, NULL)", 128));
+        Assert.Equal(3058, dx1Null.Number);
+        Ok(Method(sharedDb, "Execute", "INSERT INTO DX1 (K, N) VALUES ('a', 1)", 128));
+        DispatchObject dx1Rs = Recover<DispatchObject>(Ok(Method(sharedDb, "OpenRecordset", "SELECT S, K, N FROM DX1", 4)));
+        Assert.Equal(2, Int32Value(Ok(Get(Item(Recover<DispatchObject>(Ok(Get(dx1Rs, "Fields"))), "S"), "Value"))));
+        Ok(Method(dx1Rs, "Close"));
+        Ok(Method(sharedDb, "Close"));
+
+        DatabaseObject sharedReopen = OpenDaoPath(accdbPath, exclusive: false, readOnly: true);
+        DispatchObject sharedTds = Recover<DispatchObject>(Ok(Get(sharedReopen, "TableDefs")));
+        Assert.Equal("CTT", TextValue(Ok(Get(Item(sharedTds, "CTT"), "Name"))));
+        Assert.Equal("IX", TextValue(Ok(Get(Item(Recover<DispatchObject>(Ok(Get(Item(sharedTds, "DX1"), "Indexes"))), "IX"), "Name"))));
+        Ok(Method(sharedReopen, "Close"));
+    }
+
+    [Fact]
+    public void Deliverable7_RenameTablePendingAndMdbInteriorSpill_R_q72_q6()
+    {
+        // Replays evidence/r-q72-polish-ready-gate/rename-deferred-counts-and-mdb-interior-spill:
+        // 1. ACCDB: R1/R2(FK)/R3 + QR3 query + rename R1->R1x, R3->R3x; reopen shared, INSERT/DELETE on R3x,
+        //    CREATE/DROP TempDel, then RenameTable R3x->R3y persists across Close/reopen.
+        string accdbPath = NewTempAccdbPath();
+        DatabaseObject db = CreateDaoDatabase(accdbPath, 128);
+        Ok(Method(db, "Execute", "CREATE TABLE R1 (ID LONG CONSTRAINT PK_R1 PRIMARY KEY, V TEXT(20))", 128));
+        Ok(Method(db, "Execute", "CREATE TABLE R2 (ID LONG CONSTRAINT PK_R2 PRIMARY KEY, R1ID LONG CONSTRAINT FK_R2_R1 REFERENCES R1(ID))", 128));
+        Ok(Method(db, "Execute", "CREATE TABLE R3 (ID LONG CONSTRAINT PK_R3 PRIMARY KEY, V TEXT(20))", 128));
+        _ = Recover<DispatchObject>(Ok(Method(db, "CreateQueryDef", "QR3", "SELECT * FROM R3;")));
+        DispatchObject tds = Recover<DispatchObject>(Ok(Get(db, "TableDefs")));
+        Ok(Put(Item(tds, "R1"), "Name", "R1x"));
+        Ok(Put(Item(tds, "R3"), "Name", "R3x"));
+        Ok(Method(db, "Close"));
+
+        DatabaseObject sharedDb = OpenDaoPath(accdbPath, exclusive: false, readOnly: false);
+        Ok(Method(sharedDb, "Execute", "INSERT INTO R3x (ID, V) VALUES (1, 'one')", 128));
+        Ok(Method(sharedDb, "Execute", "INSERT INTO R3x (ID, V) VALUES (2, 'two')", 128));
+        Ok(Method(sharedDb, "Execute", "DELETE FROM R3x WHERE ID = 1", 128));
+        Ok(Method(sharedDb, "Execute", "CREATE TABLE TempDel (ID LONG CONSTRAINT PK_TempDel PRIMARY KEY)", 128));
+        Ok(Method(sharedDb, "Execute", "DROP TABLE TempDel", 128));
+        DispatchObject sharedTds = Recover<DispatchObject>(Ok(Get(sharedDb, "TableDefs")));
+        Ok(Put(Item(sharedTds, "R3x"), "Name", "R3y"));
+        Ok(Method(sharedDb, "Close"));
+
+        DatabaseObject reopen = OpenDaoPath(accdbPath, exclusive: false, readOnly: true);
+        DispatchObject reopenTds = Recover<DispatchObject>(Ok(Get(reopen, "TableDefs")));
+        Assert.Equal("R3y", TextValue(Ok(Get(Item(reopenTds, "R3y"), "Name"))));
+        Assert.Equal(3265, Fail(Get(reopenTds, "Item", "R3x")).Number);
+        Ok(Method(reopen, "Close"));
+
+        // 2. Shared Jet 4 MDB (r-sort-3-keys-mdb): CREATE TABLE LUR + CREATE UNIQUE INDEX UX interior spill.
+        string mdbPath = CopyFixture(Sort3KeysMdbSha, ".mdb");
+        DatabaseObject mdb = OpenDaoPath(mdbPath, exclusive: false, readOnly: false);
+        Ok(Method(mdb, "Execute", "CREATE TABLE LUR (S COUNTER CONSTRAINT PK_LUR PRIMARY KEY, ID LONG, K TEXT(255), N LONG)", 128));
+        Ok(Method(mdb, "Execute", "CREATE UNIQUE INDEX UX ON LUR (K, N)", 128));
+        Ok(Method(mdb, "Close"));
+
+        DatabaseObject mdbReopen = OpenDaoPath(mdbPath, exclusive: false, readOnly: true);
+        DispatchObject lur = Item(Recover<DispatchObject>(Ok(Get(mdbReopen, "TableDefs"))), "LUR");
+        Assert.Equal("UX", TextValue(Ok(Get(Item(Recover<DispatchObject>(Ok(Get(lur, "Indexes"))), "UX"), "Name"))));
+        Ok(Method(mdbReopen, "Close"));
+    }
+
+    private string NewTempAccdbPath() => NewTempPath(".accdb");
+
+    private string NewTempPath(string extension)
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"calcdb-w62-{Guid.NewGuid():N}{extension}");
         _files.Add(path);
         return path;
+    }
+
+    private DatabaseObject CreateDaoDatabase(string path, int option)
+    {
+        DatabaseObject db = Recover<DatabaseObject>(Ok(Method(OpenEngine(), "CreateDatabase", path, ";LANGID=0x0409;CP=1252;COUNTRY=0", option)));
+        _databases.Add(db);
+        return db;
+    }
+
+    private DatabaseObject OpenDaoPath(string path, bool exclusive = false, bool readOnly = false)
+    {
+        DatabaseObject db = Recover<DatabaseObject>(Ok(Method(OpenEngine(), "OpenDatabase", path, exclusive, readOnly)));
+        _databases.Add(db);
+        return db;
     }
 
     private string CopyFixture(string sha256, string extension)

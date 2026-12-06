@@ -8612,7 +8612,7 @@ public sealed partial class SchemaWriter
             return new SchemaOutcome(new SchemaRefusal(null, $"setting Field.{property} on '{tableName}.{columnName}' is not recorded (69ae3fe147.a1 records persisted calculated Expression -> 3191)"), default, _pageCount);
         }
         if (workspace.IsExclusiveSession(_cache)
-            && property is not (FieldMetadataProperty.DefaultValue or FieldMetadataProperty.Required))
+            && property is not (FieldMetadataProperty.DefaultValue or FieldMetadataProperty.Required or FieldMetadataProperty.AppendOnly))
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"setting Field.{property} in an exclusive session is not recorded (evidence/r-q56-dao-ddl-props/field-default-required-put-accdb)"), default, _pageCount);
         }
