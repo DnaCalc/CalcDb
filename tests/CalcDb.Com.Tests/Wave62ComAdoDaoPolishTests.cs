@@ -444,7 +444,7 @@ public sealed unsafe class Wave62ComAdoDaoPolishTests : IDisposable
     [Fact]
     public void Deliverable6_ExclMdbIndexAppend_ExclAppendOnly_5CalcSpill_And_Dx1Null3058_R_q72_q5()
     {
-        // Replays evidence/r-q72-polish-ready-gate/excl-mdb-index-append-and-calc-spill-accdb:
+        // Replays evidence/r-q72-polish-ready-gate/excl-mdb-index-append-appendonly-and-calc-spill:
         // 1. Exclusive Jet 4 MDB NP9: Indexes.Append(IX) on K (Unique, Required, IgnoreNulls).
         string mdbPath = NewTempPath(".mdb");
         DatabaseObject mdb = CreateDaoDatabase(mdbPath, 64);
