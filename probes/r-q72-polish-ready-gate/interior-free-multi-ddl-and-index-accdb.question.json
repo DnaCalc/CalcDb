@@ -1,0 +1,85 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q72-polish-ready-gate/interior-free-multi-ddl-and-index-accdb",
+  "bookRefs": ["R-FMT-1", "R-CAT-1", "R-DAO-1", "II-04", "II-06", "II-05"],
+  "description": "Keep-pages probe on 2 copies of r-q2-cursor-dao-main.accdb (1473d5a4c263..., 192 pages with interior free pages): copy 1 before/after CREATE TABLE ZDn1, ZDn2, ZDn3 (A LONG) and Close; copy 2 before/after failed CREATE UNIQUE INDEX UxA ON IbA (A, B) WITH DISALLOW NULL, UxB ON IbB (A, B) WITH DISALLOW NULL, and Close.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "c1",
+      "fileName": "r-q2-cursor-dao-main-c1.accdb",
+      "sha256": "1473d5a4c26300ae8206b5c014d9179b424cca71dfbb02144ed21ce064d473c2",
+      "length": 786432,
+      "provenance": "r-q2-cursor-dao.create-main.05ea7b34fc.a1 qk1-05ea7b34fc2f38a65b95662ffe98f14aaf03e29857bb840f086986d4cc8fc474 output:r-q2-cursor-dao-main.accdb"
+    },
+    {
+      "role": "c2",
+      "fileName": "r-q2-cursor-dao-main-c2.accdb",
+      "sha256": "1473d5a4c26300ae8206b5c014d9179b424cca71dfbb02144ed21ce064d473c2",
+      "length": 786432,
+      "provenance": "r-q2-cursor-dao.create-main.05ea7b34fc.a1 qk1-05ea7b34fc2f38a65b95662ffe98f14aaf03e29857bb840f086986d4cc8fc474 output:r-q2-cursor-dao-main.accdb"
+    }
+  ],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p0a", "file": "input:c1", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p0a", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p0a"},
+    {"op": "nativeOpen", "bind": "p0b", "file": "input:c2", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p0b", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p0b"},
+
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "c1"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db1"},
+    {"op": "invoke", "target": "db1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE ZDn1 (A LONG)"}]},
+    {"op": "observeFiles", "label": "after-zdn1", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p1", "file": "input:c1", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p1", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p1"},
+
+    {"op": "invoke", "target": "db1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE ZDn2 (A LONG)"}]},
+    {"op": "observeFiles", "label": "after-zdn2", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p2", "file": "input:c1", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p2", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p2"},
+
+    {"op": "invoke", "target": "db1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE ZDn3 (A LONG)"}]},
+    {"op": "observeFiles", "label": "after-zdn3", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p3", "file": "input:c1", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p3", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p3"},
+
+    {"op": "invoke", "target": "db1", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db1"},
+    {"op": "observeFiles", "label": "after-c1-close", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p4", "file": "input:c1", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p4", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p4"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "c2"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db2"},
+    {"op": "invoke", "target": "db2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE UNIQUE INDEX UxA ON IbA (A, B) WITH DISALLOW NULL"}]},
+    {"op": "observeFiles", "label": "after-uxa", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p5", "file": "input:c2", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p5", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p5"},
+
+    {"op": "invoke", "target": "db2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE UNIQUE INDEX UxB ON IbB (A, B) WITH DISALLOW NULL"}]},
+    {"op": "observeFiles", "label": "after-uxb", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p6", "file": "input:c2", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p6", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p6"},
+
+    {"op": "invoke", "target": "db2", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db2"},
+    {"op": "observeFiles", "label": "after-c2-close", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p7", "file": "input:c2", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p7", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p7"},
+    {"op": "release", "target": "eng"}
+  ]
+}
