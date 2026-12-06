@@ -3900,9 +3900,11 @@ public sealed partial class SchemaWriterTests
         using var mdbExcl = new Session(FixtureMdb(), exclusive: true);
         mdbExcl.Create(new("T", [Long("ID"), Long("K")], SchemaRoute.Sql), 1, 1);
         byte[] mdbBefore = mdbExcl.File.Snapshot();
+        // r-q72-polish-ready-gate/excl-mdb-index-append-appendonly-and-calc-spill (r-q72-q5.a1.json q72-mdb-ix.mdb):
+        // exclusive Jet 4 MDB DAO Indexes.Append is now recorded and allocates the index leaf page immediately.
         SchemaOutcome idxExclMdb = mdbExcl.Writer().CreateIndex(mdbExcl.Workspace, new("T", new("IX_K", ["K"], PrimaryKey: false), SchemaRoute.Dao), 2);
-        Assert.False(idxExclMdb.Succeeded);
-        Assert.False(idxExclMdb.PublishedAny);
+        Assert.True(idxExclMdb.Succeeded, idxExclMdb.Accepted.Detail ?? idxExclMdb.Refused?.NotWritten);
+        Assert.True(idxExclMdb.PublishedAny);
         RowId mdbRow = ReadCatalogObjectRow(mdbBefore, "MSysDb", 2).Root;
         // r-q65-ready-gate/schemawriter-mdb-props-and-validation-accdb-mdb (4b4dd3ec69.a1 calls 8-22, q65-mdb-base.mdb):
         // exclusive Jet 4 MDB Properties.Append on Database & TableDef is valid and writes LvProp bytes.

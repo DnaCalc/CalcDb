@@ -453,10 +453,12 @@ public sealed partial class SchemaWriterTests
     [Fact]
     public void R_q67_CreateTable_interior_free_pages_on_rq2_main_matches_ace_open_and_close_page1()
     {
-        // evidence/r-q67-ready-gate/coll-append-and-enum-mutation-accdb (9757512bd7.a1.json pge_in -> pge_open -> pge_close):
-        // r-q2-cursor-dao-main.accdb (192 pages, interior free 125..127 at offset 4047 = 0xE0) allocates 125 & 126
-        // (4047 -> 0x80, keeping 127 free) and reserves tail pages 211..223 (4056..4059 -> FF FF 07 00) while open,
-        // then restores 4058..4059 -> FF FF at Database.Close().
+        // evidence/r-q67-ready-gate/coll-append-and-enum-mutation-accdb (9757512bd7.a1.json pge_in -> pge_open -> pge_close)
+        // combined with evidence/r-q72-polish-ready-gate/interior-free-multi-ddl-and-index-accdb/r-q72-q1.a1.json:
+        // initial EnumAdd allocates interior 125 & 126 and reserves 127 (4047 -> 0x00, ZDn1-matched); then the 11 SQL
+        // duplicate-table 3010 failures each consume 2 reserved pages (spilling 127, 192 -> 193..223) and free the
+        // prior 2 rolled-back pages, reaching 4047 -> 0x80 and 4056..4059 -> FF FF 07 00 at pge_open, and restoring
+        // 4056..4059 -> FF FF FF FF at Database.Close().
         byte[] pgeIn = Kept.ReadHandle(R67CollQuestion, "pge_in", R67Card);
         byte[] pgeOpen = Kept.ReadHandle(R67CollQuestion, "pge_open", R67Card);
         byte[] pgeClose = Kept.ReadHandle(R67CollQuestion, "pge_close", R67Card);
@@ -471,21 +473,24 @@ public sealed partial class SchemaWriterTests
                 aceUpdated);
             Assert.True(create.Succeeded, create.Refused?.NotWritten ?? create.Accepted.Detail);
             Assert.Equal(192UL, s.Pages);
+            Assert.Equal((byte)0x00, s.File.Snapshot()[D.PageSize + 4047]);
+
+            for (int dupTry = 0; dupTry < 11; dupTry++)
+            {
+                SchemaOutcome dup = s.Writer().CreateTable(
+                    s.Workspace,
+                    new CreateTableRequest("EnumAdd", [Long("A")], SchemaRoute.Sql),
+                    aceCreated,
+                    aceUpdated);
+                Assert.False(dup.Succeeded);
+                Assert.True(dup.Refused?.Error == 3010, $"dupTry={dupTry}: expected 3010, got refused={dup.Refused?.Error} ({dup.Refused?.NotWritten}), accepted=({dup.Accepted.Open}: {dup.Accepted.Detail})");
+            }
 
             byte[] openSnap = s.File.Snapshot();
             Assert.Equal(pgeOpen.Length, openSnap.Length);
             Assert.Equal(pgeOpen.AsSpan(D.PageSize, D.PageSize).ToArray(), openSnap.AsSpan(D.PageSize, D.PageSize).ToArray());
             Assert.Equal((byte)0x80, openSnap[D.PageSize + 4047]);
             Assert.Equal([0xFF, 0xFF, 0x07, 0x00], openSnap.AsSpan(D.PageSize + 4056, 4).ToArray());
-
-            SchemaOutcome dup = s.Writer().CreateTable(
-                s.Workspace,
-                new CreateTableRequest("EnumAdd", [Long("A")], SchemaRoute.Sql),
-                aceCreated,
-                aceUpdated);
-            Assert.False(dup.Succeeded);
-            Assert.Equal(3010, dup.Refused?.Error);
-            Assert.Equal(pgeOpen.AsSpan(D.PageSize, D.PageSize).ToArray(), s.File.Snapshot().AsSpan(D.PageSize, D.PageSize).ToArray());
 
             s.Close();
             byte[] closeSnap = s.File.Snapshot();

@@ -426,6 +426,17 @@ public sealed class ExplicitFrame
 
     internal HashSet<PageCache>? DaoCreatedTableCaches { get; private set; }
 
+    internal Dictionary<PageCache, PropertyTxnRollbackPlan>? PropertyTxnRollbacks { get; private set; }
+
+    internal sealed class PropertyTxnRollbackPlan
+    {
+        public List<PageEdit> GlobalMapEdits { get; } = [];
+        public List<uint> NewlyClearedPages { get; } = [];
+        public HashSet<uint> FreedInTxnPages { get; } = [];
+        public uint? AnchorPage { get; set; }
+        public bool FreedPendingRetiredChain { get; set; }
+    }
+
     internal bool HasAnySchemaChanges => SchemaChangedCaches is { Count: > 0 };
 
     internal bool HasSchemaChangesFor(PageCache cache) => SchemaChangedCaches is not null && SchemaChangedCaches.Contains(cache);
@@ -465,6 +476,55 @@ public sealed class ExplicitFrame
         {
             DaoCreatedTableCaches ??= new HashSet<PageCache>(ReferenceEqualityComparer.Instance);
             DaoCreatedTableCaches.Add(cache);
+        }
+    }
+
+    internal void RecordPropertyTxnOverlay(PageCache cache, PhysicalChange physical)
+    {
+        PropertyTxnRollbacks ??= new Dictionary<PageCache, PropertyTxnRollbackPlan>(ReferenceEqualityComparer.Instance);
+        if (!PropertyTxnRollbacks.TryGetValue(cache, out PropertyTxnRollbackPlan? plan))
+        {
+            PropertyTxnRollbacks[cache] = plan = new PropertyTxnRollbackPlan();
+        }
+        uint globalMapPage = FormatDescriptor.Jet4Family.Map.GlobalMapPage;
+        for (int i = 0; i < physical.Edits.Count; i++)
+        {
+            if (physical.Edits[i].Page == globalMapPage && physical.Edits[i].Role == PageRole.Map)
+            {
+                plan.GlobalMapEdits.Add(physical.Edits[i]);
+            }
+        }
+        HashSet<uint> consumed = [.. physical.ConsumedReservedPages];
+        foreach (uint ap in physical.AllocatedGlobalMapPages)
+        {
+            AnchorPageIfMissing(plan, ap);
+            if (!consumed.Contains(ap) && !plan.NewlyClearedPages.Contains(ap))
+            {
+                plan.NewlyClearedPages.Add(ap);
+            }
+        }
+        foreach (uint rp in physical.ReservedExtentPages)
+        {
+            if (!plan.NewlyClearedPages.Contains(rp))
+            {
+                plan.NewlyClearedPages.Add(rp);
+            }
+        }
+        foreach (uint freed in physical.ReleasedFromPendingClose)
+        {
+            plan.FreedInTxnPages.Add(freed);
+        }
+        if (physical.ReleasedFromPendingClose.Count > 0)
+        {
+            plan.FreedPendingRetiredChain = true;
+        }
+    }
+
+    private static void AnchorPageIfMissing(PropertyTxnRollbackPlan plan, uint ap)
+    {
+        if (plan.AnchorPage is null || ap < plan.AnchorPage.Value)
+        {
+            plan.AnchorPage = ap;
         }
     }
 
@@ -1576,6 +1636,31 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     /// <summary>Whether this session has taken a reusable 32-page page-1 extent on <paramref name="cache"/> (even if its current block is exhausted).</summary>
     public bool HasReusableExtentSession(PageCache cache) => _reusableExtentSession.Contains(cache);
 
+    /// <summary>Whether the active depth-1 BeginTrans level already freed <see cref="PendingRetiredChainPages"/> in its overlay for <paramref name="cache"/>.</summary>
+    public bool HasPropertyTxnFreedRetiredChain(PageCache cache) =>
+        _frames.Count == 1
+        && _frames[0].PropertyTxnRollbacks is { } plans
+        && plans.TryGetValue(cache, out ExplicitFrame.PropertyTxnRollbackPlan? plan)
+        && plan.FreedPendingRetiredChain;
+
+    /// <summary>Pages already freed inside the active depth-1 BeginTrans property transaction on <paramref name="cache"/> (r-q72-q2: skipped by subsequent allocations in the same txn).</summary>
+    public IReadOnlyCollection<uint>? PropertyTxnFreedPages(PageCache cache) =>
+        _frames.Count == 1
+        && _frames[0].PropertyTxnRollbacks is { } plans
+        && plans.TryGetValue(cache, out ExplicitFrame.PropertyTxnRollbackPlan? plan)
+        && plan.FreedInTxnPages.Count > 0
+            ? plan.FreedInTxnPages
+            : null;
+
+    /// <summary>32-page reservation block end anchored at the first allocated page of the active depth-1 BeginTrans property txn on <paramref name="cache"/> (r-q72-q2: 61 -> 88, capping 4042 at 87).</summary>
+    public uint? PropertyTxnAnchorBlockEnd(PageCache cache) =>
+        _frames.Count == 1
+        && _frames[0].PropertyTxnRollbacks is { } plans
+        && plans.TryGetValue(cache, out ExplicitFrame.PropertyTxnRollbackPlan? plan)
+        && plan.AnchorPage is { } anchor
+            ? ((anchor / 8) * 8) + 32
+            : null;
+
     private bool HasActiveExtentReservation(PageCache cache) =>
         (_reservedExtent.Contains(cache) && !_reusableExtentSession.Contains(cache))
         || (_sessionReservedExtent.TryGetValue(cache, out List<uint>? pool) && pool.Count > 0)
@@ -2174,6 +2259,10 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         if (!pages && top.Changes.Count == 0)
         {
             return ResolveEmptyCommit(top, options == 1);
+        }
+        if (top.PropertyTxnRollbacks is { Count: > 0 })
+        {
+            return new ResolutionOutcome(null, MutationOpen.Publication, "committing user-property mutations inside BeginTrans is not recorded (r-q72-q2)", resolved);
         }
         // 4nfc (evidence/r-q28-schema-write-open/txn-*-commit, evidence/r-q53-conv-abspos-subq-loc/txnddl-commit-rollback-*,
         // dao-ddl-begintrans-*): committing a depth-1 transactional DDL level that allocated pages on a shared file with
@@ -4631,6 +4720,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             return new ResolutionOutcome(null, MutationOpen.Publication, "rolling back a transactional DDL level that also consumed AutoNumbers is not recorded (4nfc)", top.Changes.Count);
         }
         List<(PageCache Cache, List<PageEdit> ReserveEdits, List<uint> ReservedPages, List<PageEdit> CatalogCountEdits, bool SplitClose)>? ddlRollbackPlans = null;
+        List<(PageCache Cache, ExplicitFrame.PropertyTxnRollbackPlan Plan)>? propertyTxnRollbackPlans = null;
         List<PageCache>? daoReservedRollbackCounterCaches = null;
         (PageCache File, uint TableDefPage, TableDefCounterSnapshotDelta Snapshot)? depth1NonAutoCloseEdit = null;
         List<(PageCache File, List<PageEdit> Edits)>? outerNonAutoCloseEdits = null;
@@ -4643,6 +4733,19 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             {
                 if (!top.HasSchemaChangesFor(p.Cache))
                 {
+                    continue;
+                }
+                if (top.PropertyTxnRollbacks is { } propRollbacks && propRollbacks.TryGetValue(p.Cache, out ExplicitFrame.PropertyTxnRollbackPlan? propPlan))
+                {
+                    if (top.SchemaCatalogAllocCountFor(p.Cache) > 0 || top.TxnCreatedTables?.ContainsKey(p.Cache) == true)
+                    {
+                        return new ResolutionOutcome(null, MutationOpen.Publication, "rolling back a BeginTrans level that mixes user-property mutations with catalog DDL is not recorded (r-q72-q2)", top.Changes.Count);
+                    }
+                    if (propPlan.GlobalMapEdits.Count == 0 && propPlan.NewlyClearedPages.Count == 0)
+                    {
+                        return new ResolutionOutcome(null, MutationOpen.Publication, "rolling back a BeginTrans user-property level that performed no page-1 map work is not recorded (r-q72-q2)", top.Changes.Count);
+                    }
+                    (propertyTxnRollbackPlans ??= []).Add((p.Cache, propPlan));
                     continue;
                 }
                 if (top.HasSchemaPageAllocationFor(p.Cache))
@@ -4811,6 +4914,58 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         if (write is { } words)
         {
             return WriteRolledBackAutoNumbers(words, top.Changes.Count);
+        }
+        if (propertyTxnRollbackPlans is { Count: > 0 })
+        {
+            foreach ((PageCache propCache, ExplicitFrame.PropertyTxnRollbackPlan propPlan) in propertyTxnRollbackPlans)
+            {
+                LockResource[] footprint = propPlan.GlobalMapEdits.Count > 0
+                    ? [new LockResource(FormatDescriptor.Jet4Family.Map.GlobalMapPage, LockPurpose.Map)]
+                    : [];
+                (MutationOpen rbOpen, string? rbDetail) = PublishNonTransactional(
+                    propCache,
+                    propPlan.GlobalMapEdits,
+                    footprint,
+                    CommitMode.Immediate,
+                    MutationErrorSource.Workspace,
+                    out MutationError? rbError);
+                if (rbError is not null)
+                {
+                    return new ResolutionOutcome(rbError, ResolvedChanges: top.Changes.Count);
+                }
+                if (rbOpen != MutationOpen.None)
+                {
+                    return new ResolutionOutcome(null, rbOpen, rbDetail, top.Changes.Count);
+                }
+                if (propPlan.FreedPendingRetiredChain)
+                {
+                    _pendingRetiredChainPages.Remove(propCache);
+                }
+                if (propPlan.FreedInTxnPages.Count > 0 && _releaseAtClose.TryGetValue(propCache, out List<uint>? priorCloseList))
+                {
+                    priorCloseList.RemoveAll(pg => propPlan.FreedInTxnPages.Contains(pg));
+                    if (priorCloseList.Count == 0)
+                    {
+                        _releaseAtClose.Remove(propCache);
+                    }
+                }
+                if (propPlan.NewlyClearedPages.Count > 0)
+                {
+                    _reservedExtent.Add(propCache);
+                    _reusableExtentSession.Add(propCache);
+                    if (!_releaseAtClose.TryGetValue(propCache, out List<uint>? relList))
+                    {
+                        _releaseAtClose[propCache] = relList = [];
+                    }
+                    foreach (uint pg in propPlan.NewlyClearedPages)
+                    {
+                        if (!relList.Contains(pg))
+                        {
+                            relList.Add(pg);
+                        }
+                    }
+                }
+            }
         }
         if (ddlRollbackPlans is { Count: > 0 })
         {
@@ -6530,7 +6685,8 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         DeferredCatalogCommitKind? allowPendingDeferredKind = null,
         bool skipCommitCounter = false,
         ulong baseExtentPages = 0,
-        CommitMode commitMode = CommitMode.Immediate)
+        CommitMode commitMode = CommitMode.Immediate,
+        bool allowDepth1ExtentInRollback = false)
     {
         if (IsOrdinaryAdmissionClosed)
         {
@@ -6571,6 +6727,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         }
         bool exhaustsPriorBlock = physical.ConsumedReservedPages.Count > 0 && ExhaustsSessionReservedExtent(file, physical.ConsumedReservedPages);
         if (AllocatesGlobalMapPage(physical)
+            && !(allowDepth1ExtentInRollback && _frames.Count == 1)
             && ((HasActiveExtentReservation(file) && !exhaustsPriorBlock)
                 || (_reusableExtentSession.Contains(file) && physical.ReservedExtentPages.Count == 0)))
         {
@@ -6579,12 +6736,12 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         }
         if (physical.ReservedExtentPages.Count > 0 || physical.ConsumedReservedPages.Count > 0)
         {
-            if (_frames.Count > 0 && physical.ReservedExtentPages.Count > 0)
+            if (_frames.Count > 0 && physical.ReservedExtentPages.Count > 0 && !(allowDepth1ExtentInRollback && _frames.Count == 1))
             {
                 op.Abandon();
                 return new AcceptOutcome(false, null, MutationOpen.Publication, "taking a session page-1 extent reservation inside BeginTrans is not recorded (r-q37-valrule-put)");
             }
-            if (physical.ReservedExtentPages.Count > 0 && HasActiveExtentReservation(file) && !exhaustsPriorBlock)
+            if (physical.ReservedExtentPages.Count > 0 && HasActiveExtentReservation(file) && !exhaustsPriorBlock && !(allowDepth1ExtentInRollback && _frames.Count == 1))
             {
                 op.Abandon();
                 return new AcceptOutcome(false, null, MutationOpen.Publication, "taking a second session page-1 extent reservation while unused reserved pages remain is not recorded (r-q54-excl-ddl-ix-cmd/second-32page-extent-*)");
@@ -6609,6 +6766,10 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         {
             ExplicitFrame activeFrame = _frames[^1];
             activeFrame.MarkSchemaChanged(file);
+            if (allowDepth1ExtentInRollback && _frames.Count == 1)
+            {
+                activeFrame.RecordPropertyTxnOverlay(file, physical);
+            }
             if (baseExtentPages > 0)
             {
                 activeFrame.SchemaBaseExtent ??= new Dictionary<PageCache, ulong>(ReferenceEqualityComparer.Instance);
@@ -6820,6 +6981,17 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             {
                 if ((!hasSharedState || sharedConsumed is null || !sharedConsumed.Contains(page))
                     && !SharedSessionExtent.IsConsumed(cache, page)
+                    && !releasedPages.Contains(page))
+                {
+                    releasedPages.Add(page);
+                }
+            }
+        }
+        if (_pendingRolledBackPages.TryGetValue(cache, out List<uint>? rolledBack))
+        {
+            foreach (uint page in rolledBack)
+            {
+                if ((!hasSharedState || sharedConsumed is null || !sharedConsumed.Contains(page))
                     && !releasedPages.Contains(page))
                 {
                     releasedPages.Add(page);

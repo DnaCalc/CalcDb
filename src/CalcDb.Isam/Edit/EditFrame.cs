@@ -1092,9 +1092,77 @@ public sealed class EditFrame : IDisposable
                 && _table.Writer is { } nullWriter
                 && _workspace.Publisher is not null)
             {
-                if (s.AutoNumber is not null)
+                if (s.AutoNumber is { } nullAuto)
                 {
-                    return new UpdateOutcome(null, MutationOpen.CounterWrite, $"a 3058 Null-in-index refusal on AutoNumber table {s.TableName} is not recorded (r-fix-fmt-sort/sort3b-nulls-refusals)");
+                    if (_workspace.Depth > 0
+                        || nullPhys != 0
+                        || _cells[nullAuto.Ordinal].Assigned
+                        || _table.Counter is not { Increment: 1 } nullCounter
+                        || !nullWriter.IsAccdb(_workspace.OverlayOf(nullWriter.File))
+                        || s.Table.RowCount != 0)
+                    {
+                        return new UpdateOutcome(null, MutationOpen.CounterWrite, $"a 3058 Null-in-index refusal on AutoNumber table {s.TableName} is not recorded (r-fix-fmt-sort/sort3b-nulls-refusals, r-q72-q5)");
+                    }
+                    IReadOnlyList<uint> reservedPool = _workspace.SessionReservedPages(nullWriter.File);
+                    if (reservedPool.Count == 0)
+                    {
+                        return new UpdateOutcome(null, MutationOpen.CounterWrite, $"a 3058 Null-in-index refusal on AutoNumber table {s.TableName} without an active session extent reservation is not recorded (r-q72-q5)");
+                    }
+                    // R-FMT-2 / R-EDIT-1 / R-TXN-1 (evidence/r-q72-polish-ready-gate/excl-mdb-index-append-appendonly-and-calc-spill/r-q72-q5.a1.json DX1):
+                    // shared ACCDB depth-0 generated unit-increment AutoNumber 3058 on empty table DX1 persists AutoNumber
+                    // floor 0 -> 1 on TableDef and consumes 1 reserved page into PendingRolledBackPages so the next valid
+                    // insert gets S=2 and allocates the following page.
+                    var autoCandidateValues = new NativeValue[_cells.Length];
+                    for (int i = 0; i < autoCandidateValues.Length; i++)
+                    {
+                        autoCandidateValues[i] = CandidateValue(i);
+                    }
+                    if (autoCandidateValues[nullAuto.Ordinal].Kind != NativeKind.Long)
+                    {
+                        return new UpdateOutcome(null, MutationOpen.CounterWrite, $"a 3058 Null-in-index refusal on non-Long AutoNumber table {s.TableName} is not recorded (r-q72-q5)");
+                    }
+                    uint? autoFloor = AutoNumberFloor(autoCandidateValues[nullAuto.Ordinal].Integer, reseed: false);
+                    CompiledChange autoSideEffect = nullWriter.CompileRefusedUniqueInsert(
+                        s,
+                        autoCandidateValues,
+                        nullPhys,
+                        autoFloor,
+                        _workspace.OverlayOf(nullWriter.File),
+                        reseedAutoNumber: false);
+                    if (autoSideEffect.Change is not { } autoCompiled)
+                    {
+                        return new UpdateOutcome(null, MutationOpen.Publication, autoSideEffect.NotWritten);
+                    }
+                    (MutationOpen autoOpen, string? autoDetail) = _workspace.InStatement
+                        ? _workspace.RecordStatementSideEffect(
+                            nullWriter.File,
+                            autoCompiled.Edits,
+                            autoCompiled.Footprint,
+                            ConflictSource,
+                            out MutationError? autoPubError,
+                            allowJet4Mdb: false,
+                            targetHasAutoNumber: true)
+                        : _workspace.PublishNonTransactional(
+                            nullWriter.File,
+                            autoCompiled.Edits,
+                            autoCompiled.Footprint,
+                            CommitMode.Immediate,
+                            ConflictSource,
+                            out autoPubError);
+                    if (autoPubError is not null)
+                    {
+                        return new UpdateOutcome(autoPubError);
+                    }
+                    if (autoOpen != MutationOpen.None)
+                    {
+                        return new UpdateOutcome(null, autoOpen, autoDetail);
+                    }
+                    if (_workspace.InStatement)
+                    {
+                        _workspace.SaveStatementCounterBefore(nullCounter, _counterBeforeAddNew);
+                    }
+                    nullCounter.Observe(autoCandidateValues[nullAuto.Ordinal].Integer);
+                    _workspace.RecordReservedPageRollback(nullWriter.File, [reservedPool[0]], []);
                 }
                 if (nullPhys > 0)
                 {

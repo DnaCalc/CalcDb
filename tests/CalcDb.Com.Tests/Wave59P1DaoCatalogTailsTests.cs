@@ -77,13 +77,17 @@ public sealed unsafe class Wave59P1DaoCatalogTailsTests : IDisposable
         Ok(Method(tds, "Refresh"));
         Assert.Equal(3376, Fail(Method(db, "Execute", "DROP TABLE Q2NoSuchMarker")).Number);
 
-        // On r-q2-cursor-dao-main.accdb (192 pages, interior free pages 125..127 < 192; e4f81f44ca.a1.json kept no pages),
-        // index creation stays honestly refused at PageAllocator (CalcDb.Isam, NotModelled.SchemaAccept.Publication).
+        // evidence/r-q2-cursor-dao/index-null-sorts-after-duplicate (call #11) and
+        // evidence/r-q72-polish-ready-gate/interior-free-multi-ddl-and-index-accdb (calls 32, 37, 42):
+        // UxA and UxB fail with ACE 3058 (Null in DISALLOW NULL index), and Close completes cleanly.
         Failure f11 = Fail(Method(db, "Execute", "CREATE UNIQUE INDEX UxA ON IbA (A, B) WITH DISALLOW NULL"));
-        Assert.Equal(FailureKind.NotModelled, f11.Kind);
-        Assert.Equal(HResults.E_NOTIMPL, f11.Scode);
-        Assert.Contains("NotModelled.SchemaAccept.Publication", f11.Description);
-        Assert.Contains("lies inside the file extent", f11.Description);
+        Assert.Equal(3058, f11.Number);
+        Assert.Equal("DAO.Database", f11.Source);
+
+        Failure f22 = Fail(Method(db, "Execute", "CREATE UNIQUE INDEX UxB ON IbB (A, B) WITH DISALLOW NULL"));
+        Assert.Equal(3058, f22.Number);
+        Assert.Equal("DAO.Database", f22.Source);
+        Ok(Method(db, "Close"));
     }
 
     [Fact]
@@ -191,14 +195,32 @@ public sealed unsafe class Wave59P1DaoCatalogTailsTests : IDisposable
         DatabaseObject db = OpenDaoPath(path, readOnly: false);
 
         Assert.Equal(3376, Fail(Method(db, "Execute", "DROP TABLE Q2NoSuchMarker")).Number);
-        // ZDn1 succeeds via TryReserveInteriorCreateTableTail; ZDn2 then stops honestly because non-contiguous reuse
-        // of the session's reserved page-1 extent (next reserved 211 > file extent 192) is not recorded.
+        // evidence/r-q2-cursor-dao/enum-mutation-remove-during-walk (calls 8..13) and
+        // evidence/r-q72-polish-ready-gate/interior-free-multi-ddl-and-index-accdb (calls 10..25):
+        // ZDn1..ZDn3 succeed across interior free pages 125..127 and pages 192..194, then DROP ZDn3 during WalkEnum.
         Ok(Method(db, "Execute", "CREATE TABLE ZDn1 (A LONG)"));
-        Failure f = Fail(Method(db, "Execute", "CREATE TABLE ZDn2 (A LONG)"));
-        Assert.Equal(FailureKind.NotModelled, f.Kind);
-        Assert.Equal(HResults.E_NOTIMPL, f.Scode);
-        Assert.Contains("NotModelled.SchemaAccept.Publication", f.Description);
-        Assert.Contains("211 is not contiguous with file extent 192", f.Description);
+        Ok(Method(db, "Execute", "CREATE TABLE ZDn2 (A LONG)"));
+        Ok(Method(db, "Execute", "CREATE TABLE ZDn3 (A LONG)"));
+
+        DispatchObject tds = Recover<DispatchObject>(Ok(Get(db, "TableDefs")));
+        Ok(Method(tds, "Refresh"));
+        List<string> walked = WalkEnum(tds, i =>
+        {
+            CallResult exec = Method(db, "Execute", "DROP TABLE ZDn3");
+            if (i == 0)
+            {
+                Ok(exec);
+            }
+            else
+            {
+                Assert.Equal(3376, Fail(exec).Number);
+            }
+        });
+
+        Assert.Equal(["Big", "CH", "IbA", "IbB", "MSysACEs", "MSysComplexColumns", "MSysObjects", "MSysQueries", "MSysRelationships", "PA", "Sm", "T", "ZDn1", "ZDn2", "ZDn3"], walked);
+        Ok(Method(tds, "Refresh"));
+        Assert.Equal(14, Int16Value(Ok(Get(tds, "Count"))));
+        Ok(Method(db, "Close"));
     }
 
     [Fact]
@@ -275,9 +297,8 @@ public sealed unsafe class Wave59P1DaoCatalogTailsTests : IDisposable
     [Fact]
     public void R_cat_1_property_edits()
     {
-        // Part 1: Calls 8-16 on r-cat-1-accdb-properties.accdb. Calls 10, 12, 14 succeed and consume 21 of the
-        // 24 reserved pages in [48..79]; Call 16 ("s") needs 7 chained pages with only 3 left in [48..79] and
-        // unrecorded interior free pages [49..67, 72..73], so it stops honestly at PageAllocator.
+        // Part 1: Calls 8-16 on r-cat-1-accdb-properties.accdb; Call 16 ("s") now succeeds across the second
+        // 32-page extent spill per evidence/r-q72-polish-ready-gate/lvprop-3page-chain-and-second-extent-accdb.
         string pathExhaust = CopyFixture(RCat1PropertiesAccdb, ".accdb");
         DatabaseObject dbExhaust = OpenDaoPath(pathExhaust, readOnly: false);
         DispatchObject dpExhaust = Recover<DispatchObject>(Ok(Get(dbExhaust, "Properties")));
@@ -291,11 +312,8 @@ public sealed unsafe class Wave59P1DaoCatalogTailsTests : IDisposable
         Ok(Put(ptExhaust, "Value", "a longer text value than before"));
         Assert.Equal("a longer text value than before", TextValue(Ok(Get(ptExhaust, "Value"))));
 
-        Failure f16 = Fail(Put(ptExhaust, "Value", "s"));
-        Assert.Equal(FailureKind.NotModelled, f16.Kind);
-        Assert.Equal(HResults.E_NOTIMPL, f16.Scode);
-        Assert.Contains("NotModelled.Edit.Publication", f16.Description);
-        Assert.Contains("reserved page-1 extent has no pages left", f16.Description);
+        Ok(Put(ptExhaust, "Value", "s"));
+        Assert.Equal("s", TextValue(Ok(Get(ptExhaust, "Value"))));
 
         // Part 2: Calls 18-35 & reopen on a fresh copy of r-cat-1-accdb-properties.accdb (without burning 3 chains first).
         string path = CopyFixture(RCat1PropertiesAccdb, ".accdb");
