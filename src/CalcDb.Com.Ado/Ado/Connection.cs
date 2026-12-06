@@ -131,6 +131,9 @@ internal readonly record struct EffectiveProvider(ProviderRoute Route, string Na
     /// <summary>ADO's default provider when none is named (ADO-CONN: a new Connection reports "MSDASQL").</summary>
     public const string Default = "MSDASQL";
 
+    /// <summary>Versioned MSDASQL ProgID pinned once Connection.Properties is accessed (r-str-ado-act/ado-open-provider-property #17, r-fix-wire-ado/ado-provider-pin-isolated #29).</summary>
+    public const string DefaultPinned = "MSDASQL.1";
+
     public static EffectiveProvider Classify(string name, string why)
     {
         if (AceNames.Contains(name, StringComparer.Ordinal))
@@ -1462,8 +1465,9 @@ internal sealed unsafe class ConnectionObject : AdoObject
             : "Connection.Properties while open on a Jet 4 MDB with Mode=16 (open property inventory and Jet OLEDB:Database Locking Mode are not recorded)";
 
     /// <summary>
-    /// Properties: same COM identity across closed (31) -> open (101) -> closed (31). Reading Properties while closed
-    /// pins an admitted ACE provider; non-ACE routes return NotModelled.AdoProvider without pinning.
+    /// Properties: same COM identity across closed -> open -> closed. Reading Properties while closed pins an admitted
+    /// ACE provider (31 slots) or the default <c>MSDASQL</c> provider (14 <c>DBPROPSET_DBINIT</c> slots, pinned to
+    /// <c>MSDASQL.1</c>); other non-ACE routes return <c>NotModelled.AdoProvider</c> without pinning.
     /// </summary>
     private CallResult GetProperties()
     {
@@ -1497,6 +1501,28 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 return Object(_properties ??= CreateProperties(AceProperties.CreateClosed(_mode == 0 ? null : _mode)));
             case ProviderRoute.Persistence:
                 return NotImplemented("Connection.Properties of the MSPersist route (ADO-PERSIST, W-09/events-persistence-inventory)");
+            case ProviderRoute.Refused when effective.Name is EffectiveProvider.Default or EffectiveProvider.DefaultPinned:
+                // r-str-ado-act/ado-open-provider-property (#13-20, #41-62), r-fix-wire-ado/ado-provider-pin-isolated (#21-29),
+                // r-q67-ready-gate/ado-provider-async-and-errors-accdb (#25-32): MSDASQL exposes its 14 DBPROPSET_DBINIT
+                // properties and pins the Connection to "MSDASQL.1", while Connection.Open stays NotModelled.AdoProvider.
+                _pinned = new EffectiveProvider(ProviderRoute.Refused, EffectiveProvider.DefaultPinned, effective.Why);
+                if (string.IsNullOrEmpty(_connectionString))
+                {
+                    if (_failedOpenModeRefreshPending && _mode != 0)
+                    {
+                        if (TryFormatMode(_mode) is not { } modeName)
+                        {
+                            return NotImplemented($"Connection.Properties materializing ConnectionString with Mode={_mode} (not asked)");
+                        }
+                        _connectionString = $"Provider={EffectiveProvider.DefaultPinned};Mode={modeName};";
+                        _failedOpenModeRefreshPending = false;
+                    }
+                    else
+                    {
+                        _connectionString = $"Provider={EffectiveProvider.DefaultPinned}";
+                    }
+                }
+                return Object(_properties ??= CreateProperties(AceProperties.CreateClosedMsdasql(_mode == 0 ? null : _mode)));
             case ProviderRoute.Refused:
                 return CallResult.Fail(effective.Refusal("Connection.Properties"));
             default:

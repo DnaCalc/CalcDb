@@ -129,11 +129,22 @@ public sealed unsafe class AdoConstructionTests
     /// </summary>
     private static void ProviderRoutesAndPin()
     {
-        // Properties of the default provider are refused, and nothing is pinned: Provider can still be assigned.
+        // Reading Provider/State/ConnectionString/Mode does not pin MSDASQL; Provider = ACE still succeeds (r-fix-wire-ado/ado-provider-pin-isolated).
+        nint unpinned = New(OwnConnection);
+        Assert.Equal("MSDASQL", Get(unpinned, "Provider"));
+        Assert.Equal(0, Get(unpinned, "State"));
+        Assert.Null(Put(unpinned, "Provider", Ace).Failure);
+        Assert.Equal(Ace, Get(unpinned, "Provider"));
+        Release(unpinned);
+
+        // Properties of the default provider MSDASQL returns its 14 DBPROPSET_DBINIT slots and pins MSDASQL.1 (r-str-ado-act/ado-open-provider-property, r-fix-wire-ado/ado-provider-pin-isolated).
         nint fresh = New(OwnConnection);
-        AssertRefused(Invoke(fresh, "Properties", 2));
-        Assert.Null(Put(fresh, "Provider", Ace).Failure);
-        Assert.Equal(Ace, Get(fresh, "Provider"));
+        nint freshProps = (nint)Get(fresh, "Properties")!;
+        Assert.Equal(14, Get(freshProps, "Count"));
+        AssertAdoError(Put(fresh, "Provider", Ace), unchecked((int)0x800A0C94), "ADODB.Connection", 1241171, IidConnection);
+        Assert.Equal("MSDASQL.1", Get(fresh, "Provider"));
+        Assert.Equal("Provider=MSDASQL.1", Get(fresh, "ConnectionString"));
+        Release(freshProps);
         Release(fresh);
 
         // The Provider getter shows the connection string's key as written, quotes kept.
