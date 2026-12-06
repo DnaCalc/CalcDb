@@ -268,4 +268,45 @@ public sealed unsafe class BooleanComparisonTests
             _ = ScalarKernel.Apply(eqField, yt, two, GeneralCtx);
         }
     }
+
+    private sealed class UnrecordedCharCollation : TextCollation
+    {
+        public override string Identity => "1036/0";
+
+        public override int Compare(ReadOnlySpan<char> left, ReadOnlySpan<char> right) =>
+            throw new InvalidOperationException("Compare must not be called directly when TryCompare is available.");
+
+        public override bool TryCompare(ReadOnlySpan<char> left, ReadOnlySpan<char> right, out int order)
+        {
+            if (left.Contains('☺') || right.Contains('☺'))
+            {
+                order = 0;
+                return false;
+            }
+            order = left.SequenceCompareTo(right);
+            return true;
+        }
+    }
+
+    [WindowsFact]
+    public void Unrecorded_character_in_text_collation_returns_SortOrder_without_throwing()
+    {
+        var dbCtx = new ExpressionContext(1036, TextCompareMode.Database, new UnrecordedCharCollation());
+        var textCtx = new ExpressionContext(1036, TextCompareMode.Text, null, ExpressionUse.Query, new UnrecordedCharCollation());
+        using OwnedVariant a = OwnedVariant.FromText("abc");
+        using OwnedVariant unrecorded = OwnedVariant.FromText("☺");
+
+        Assert.Equal(
+            NotModelledCase.SortOrder,
+            Eval(ScalarOperation.Equal, OperandContract.Literal, *unrecorded.Pointer, OperandContract.Literal, *a.Pointer, dbCtx).Failure.Case);
+        Assert.Equal(
+            NotModelledCase.SortOrder,
+            Eval(ScalarOperation.Less, OperandContract.Literal, *a.Pointer, OperandContract.Literal, *unrecorded.Pointer, textCtx).Failure.Case);
+        Assert.Equal(
+            NotModelledCase.SortOrder,
+            Eval(ScalarOperation.Less, OperandContract.BooleanLiteral, BoolLiteral(false), OperandContract.Literal, *unrecorded.Pointer, dbCtx).Failure.Case);
+        Assert.Equal(
+            NotModelledCase.SortOrder,
+            Eval(ScalarOperation.Equal, OperandContract.BooleanExpression, BoolLiteral(true), OperandContract.Literal, *unrecorded.Pointer, dbCtx).Failure.Case);
+    }
 }

@@ -2131,7 +2131,12 @@ public sealed class EditFrame : IDisposable
             {
                 _workspace.Rollback();
             }
-            ownStatement?.Dispose();
+            if (ownStatement is not null)
+            {
+                ownStatement.Abort();
+                ownStatement.Dispose();
+                ownStatement = null;
+            }
         }
     }
 

@@ -254,7 +254,8 @@ public sealed class AutonumberTxnReplayTests
             Assert.True(db.Workspace.CommitTrans().Succeeded);
         }
 
-        // 6. Jet 4 MDB 3022 statement rollback inside BeginTrans and on an existing page: refused (CounterWrite).
+        // 6. Jet 4 MDB 3022 statement rollback inside BeginTrans and on an existing page: refused (CounterWrite),
+        // and inside BeginTrans the NotModelled statement aborts cleanly so outer Rollback succeeds (BUG-CRB-008).
         RecordPlan mdbDupPlan = LoadPlan("ins-dup-fail-mdb", FirstA1("ins-dup-fail-mdb"));
         using (var db = new KeptSetupDatabase(mdbDupPlan.SetupImage, mdbDupPlan.Question))
         {
@@ -263,7 +264,7 @@ public sealed class AutonumberTxnReplayTests
             Assert.False(inTxnMdbDup.Succeeded);
             Assert.True(inTxnMdbDup.Failure!.IsNotModelled, inTxnMdbDup.Failure.ToString());
             Assert.Equal("NotModelled.Edit.CounterWrite", inTxnMdbDup.Failure.NotModelled);
-            Assert.Equal(MutationOpen.CounterWrite, db.Workspace.Rollback().Open);
+            Assert.True(db.Workspace.Rollback().Succeeded);
         }
         using (var db = new KeptSetupDatabase(mdbDupPlan.SetupImage, mdbDupPlan.Question))
         {

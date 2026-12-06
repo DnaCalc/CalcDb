@@ -79,16 +79,11 @@ public static unsafe class RelationalOrder
             }
             ReadOnlySpan<char> sa = Bstrs.Chars(a.Pointer);
             ReadOnlySpan<char> sb = Bstrs.Chars(b.Pointer);
-            if (collation is DatabaseCollation dbCol)
+            if (!collation.TryCompare(sa, sb, out int cmp))
             {
-                if (!dbCol.TryCompare(sa, sb, out int cmp))
-                {
-                    return false;
-                }
-                order = Math.Sign(cmp);
-                return true;
+                return false;
             }
-            order = Math.Sign(collation.Compare(sa, sb));
+            order = Math.Sign(cmp);
             return true;
         }
         if (Integral(a, out long x) && Integral(b, out long y))
@@ -170,17 +165,12 @@ public static unsafe class RelationalOrder
             {
                 sb = sb[..maxUnits];
             }
-            if (collation is DatabaseCollation dbCol)
+            if (!collation.TryCompare(sa, sb, out int cmp))
             {
-                if (!dbCol.TryCompare(sa, sb, out int cmp))
-                {
-                    order = 0;
-                    return false;
-                }
-                order = Math.Sign(cmp);
-                return true;
+                order = 0;
+                return false;
             }
-            order = Math.Sign(collation.Compare(sa, sb));
+            order = Math.Sign(cmp);
             return true;
         }
         return TryCompare(a, b, collation, out order);

@@ -169,6 +169,9 @@ public enum NotModelledCase : byte
 
     /// <summary>A Date from a parameter or a function result against text: literals order, a stored field fails 3464, these are not recorded.</summary>
     DateAgainstText,
+
+    /// <summary>Text comparison in a non-General database sort order encountered an unrecorded character (<c>r-q63-ready-gate/sort-non-general-collation-keys-accdb</c>).</summary>
+    SortOrder,
 }
 
 /// <summary>

@@ -573,6 +573,21 @@ public sealed class Wave22IsamEditIdxTests
         Assert.Null(agreedFail);
         Assert.Equal(1, ReadId(agreed));
 
+        // Throwing IComparer<string> (e.g. non-General DatabaseCollation.Compare wrapper) or TryCompare == false
+        // must refuse NameTieBreakCollation rather than propagating InvalidOperationException.
+        LogicalIndex ixUnrec = big.LogicalIndexes[0] with { Name = "IX_\u263A", Number = 0, PhysicalNumber = 0, IndexType = 0 };
+        TableDefinition unrecTable = big with { LogicalIndexes = [ixUnrec, ixB], PhysicalIndexes = [phys0, phys1] };
+
+        IComparer<string> throwingComparer = Comparer<string>.Create(static (_, _) => throw new InvalidOperationException("Unrecorded character"));
+        Assert.Null(PopulationCursor.Open(source, D, unrecTable, pages, forwardOnly: false, out TraversalFailure? throwFail, snapshot: false, databaseOrder: throwingComparer));
+        Assert.NotNull(throwFail);
+        Assert.StartsWith("NotModelled.DynasetOrder.NameTieBreakCollation:", throwFail.Predicate);
+
+        DatabaseCollation french = DatabaseCollation.For(new TextSortOrder(LocaleTextKeys.FrenchId, 0, 0))!;
+        Assert.Null(PopulationCursor.Open(source, D, unrecTable, pages, forwardOnly: false, out TraversalFailure? tryFail, snapshot: false, databaseOrder: french));
+        Assert.NotNull(tryFail);
+        Assert.StartsWith("NotModelled.DynasetOrder.NameTieBreakCollation:", tryFail.Predicate);
+
         // IndexNavigator.BeforeDeleted clamps safely when a deleted ordinal exceeds the current leaf count.
         var nav = new IndexNavigator(source, D, pk, big.FirstPage);
         IndexPosition second = nav.Next(nav.First()!.Value)!.Value;

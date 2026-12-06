@@ -278,7 +278,6 @@ public static unsafe class ActionExecutor
             ClearAll(paramValues);
             return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.AdoRecordsetOpenAction", "Action SQL in Recordset.Open (only the failing case is recorded in r-ado-1b/errors-by-route #49-50)"));
         }
-        int externalDepth = database.Workspace.Depth;
         // R-TXN-1 TXN-STMT (task sjws): the statement publishes once, at its end, what it changed, also the rows before a
         // failure; inside a BeginTrans level its changes join the level. When a failure is unmodelled or the caller
         // refuses to answer it, abort the statement cleanly so nothing is written or left staged.
@@ -310,18 +309,6 @@ public static unsafe class ActionExecutor
                     statement.Abort();
                     return outcome;
                 }
-                if (fail.IsNotModelled)
-                {
-                    if (externalDepth == 0)
-                    {
-                        statement.Abort();
-                    }
-                    else
-                    {
-                        _ = statement.Complete();
-                    }
-                    return outcome;
-                }
             }
             if (cancellationToken.IsCancellationRequested)
             {
@@ -340,7 +327,7 @@ public static unsafe class ActionExecutor
     }
 
     private static bool CallerAcceptsFailure(SqlFailure failure, Func<SqlFailure, bool>? acceptsFailure) =>
-        acceptsFailure is null || (!failure.IsNotModelled && acceptsFailure(failure));
+        !failure.IsNotModelled && (acceptsFailure is null || acceptsFailure(failure));
 
     // ---- SELECT ... INTO target FROM ... (MakeTable) -------------------------------------------------------------------
 

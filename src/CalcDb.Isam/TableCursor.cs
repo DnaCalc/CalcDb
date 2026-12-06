@@ -2,6 +2,7 @@ using CalcDb.Format;
 using CalcDb.Foundation.Diagnostics;
 using CalcDb.Isam.Transactions;
 using CalcDb.Storage;
+using CalcDb.Values.Scalar;
 
 namespace CalcDb.Isam;
 
@@ -1998,8 +1999,19 @@ internal sealed class PopulationFamily : IDisposable
         {
             return true;
         }
-        return Math.Sign(string.Compare(a, b, StringComparison.OrdinalIgnoreCase))
-            != Math.Sign(databaseOrder.Compare(a, b));
+        int ord = Math.Sign(string.Compare(a, b, StringComparison.OrdinalIgnoreCase));
+        if (databaseOrder is TextCollation textOrder)
+        {
+            return !textOrder.TryCompare(a, b, out int cmp) || ord != Math.Sign(cmp);
+        }
+        try
+        {
+            return ord != Math.Sign(databaseOrder.Compare(a, b));
+        }
+        catch (InvalidOperationException)
+        {
+            return true;
+        }
     }
 
     private static bool CountDistinctKeys(IndexNavigator nav, out long count, out TraversalFailure? failure)

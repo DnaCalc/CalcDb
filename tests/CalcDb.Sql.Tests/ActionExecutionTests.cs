@@ -861,4 +861,66 @@ public sealed class ActionExecutionTests
         Assert.Empty(db.Workspace.Publications);
         Assert.Equal(before, db.Image.Snapshot());
     }
+
+    [Fact]
+    public void Action_executor_NotModelled_failure_with_null_acceptsFailure_aborts_at_depth_zero_and_inside_begintrans()
+    {
+        using var db = new WritableSqlFixture(ActAccdb);
+        Assert.True(ActionExecutor.Execute("CREATE TABLE TNm (ID LONG CONSTRAINT PK_TNm PRIMARY KEY, A LONG, B TEXT(10))", db, options: 128).Succeeded);
+        Assert.True(ActionExecutor.Execute("INSERT INTO TNm (ID, A, B) VALUES (1, 10, '20')", db, options: 128).Succeeded);
+        Assert.True(ActionExecutor.Execute("INSERT INTO TNm (ID, A, B) VALUES (2, 30, 'bad')", db, options: 128).Succeeded);
+        Assert.True(ActionExecutor.Execute("CREATE TABLE AuNm (ID COUNTER CONSTRAINT PK_AuNm PRIMARY KEY, V SHORT)", db, options: 128).Succeeded);
+        Assert.True(ActionExecutor.Execute("CREATE TABLE SrcNm (N LONG, X DOUBLE)", db, options: 128).Succeeded);
+        Assert.True(ActionExecutor.Execute("INSERT INTO SrcNm (N, X) VALUES (1, 10)", db, options: 128).Succeeded);
+        Assert.True(ActionExecutor.Execute("INSERT INTO SrcNm (N, X) VALUES (2, 100000)", db, options: 128).Succeeded);
+        if (db.Workspace.NeedsCloseCommit(db.Cache))
+        {
+            Assert.Equal(MutationOpen.None, db.Workspace.PublishCloseCommit(db.Cache).Open);
+        }
+
+        // 1. Inside BeginTrans with acceptsFailure: null -> NotModelled aborts statement cleanly (row 1 not staged).
+        Assert.Null(db.Workspace.BeginTrans());
+        ActionOutcome updOut = ActionExecutor.Execute("UPDATE TNm SET A = A + 1, B = CLng(B)", db, options: 0);
+        Assert.False(updOut.Succeeded);
+        Assert.True(updOut.Failure!.IsNotModelled);
+        Assert.Equal("NotModelled.MultiAssignmentErrorWithoutFailOnError", updOut.Failure.NotModelled);
+        Assert.True(db.Workspace.CommitTrans().Succeeded);
+        Assert.Equal("10", db.ReadSelect("SELECT A FROM TNm WHERE ID = 1")[0][0].Integer);
+
+        // 2. At depth 0 with acceptsFailure: null -> NotModelled skips Group-1 rollback flush and aborts cleanly.
+        byte[] beforeIns = db.Image.Snapshot();
+        int pubsBefore = db.Workspace.Publications.Count;
+        ActionOutcome insOut = ActionExecutor.Execute("INSERT INTO AuNm (V) SELECT X FROM SrcNm ORDER BY N", db, options: 128);
+        Assert.False(insOut.Succeeded);
+        Assert.True(insOut.Failure!.IsNotModelled);
+        Assert.Equal(pubsBefore, db.Workspace.Publications.Count);
+        Assert.False(db.Workspace.NeedsCloseCommit(db.Cache));
+        Assert.Equal(beforeIns, db.Image.Snapshot());
+        Assert.Equal(0, db.EditContext("AuNm", out _)!.Counter!.Last);
+
+        Assert.True(ActionExecutor.Execute("INSERT INTO AuNm (V) VALUES (42)", db, options: 128).Succeeded);
+        Assert.Equal("1", db.ReadSelect("SELECT ID FROM AuNm")[0][0].Integer);
+    }
+
+    [Fact]
+    public unsafe void SelectCursor_OpenSubquery_with_implicit_aggregate_parameter_returns_NotModelled_without_copying()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        using var db = new WritableSqlFixture(ActAccdb);
+        using BoundSelect? plan = BoundSelect.Prepare("SELECT SUM(p) FROM T", db, out SqlFailure? bindFail);
+        Assert.Null(bindFail);
+        Assert.NotNull(plan);
+        Assert.True(plan!.HasImplicitAggregateParameter);
+
+        using OwnedVariant paramText = OwnedVariant.FromText("p-val");
+        using OwnedVariant outerText = OwnedVariant.FromText("outer-val");
+        SelectCursor? sub = SelectCursor.OpenSubquery(plan, db, [*paramText.Pointer], [*outerText.Pointer], out SqlFailure? openFail);
+        Assert.Null(sub);
+        Assert.NotNull(openFail);
+        Assert.True(openFail!.IsNotModelled);
+        Assert.Equal("NotModelled.AggregateArgumentType", openFail.NotModelled);
+    }
 }

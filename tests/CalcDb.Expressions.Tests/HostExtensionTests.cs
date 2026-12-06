@@ -1290,4 +1290,154 @@ public sealed unsafe class HostExtensionTests
         public TextFieldRead ReadText(ColumnDescriptor column) => default;
         public void Dispose() { }
     }
+
+    [Fact]
+    public void Switch_and_Choose_preserve_HostCall_OwnedVariant_BSTR_and_SAFEARRAY_without_use_after_free()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        using var registry = new HostFunctionRegistry();
+        using var strOwner = new DelegateInvokerOwner("TestHost", 1, _ => HostInvokeOutcome.Success(OwnedVariant.FromText("hello_from_host")));
+        using var arrOwner = new DelegateInvokerOwner("TestHost", 1, _ =>
+            HostInvokeOutcome.Success(new ByteSafeArrayProjection(false, 0, [11, 22, 33]).ToOwnedVariant()));
+        registry.Register(new FunctionRegistration
+        {
+            CanonicalName = "HostStr",
+            ProviderIdentity = "TestHost",
+            SemanticFamily = FunctionSemanticFamily.OptInDnaHost,
+            PolicyCapabilityIdentity = "dna.host.testhost.hoststr",
+            InvokerOwner = strOwner,
+        });
+        registry.Register(new FunctionRegistration
+        {
+            CanonicalName = "HostBytes",
+            ProviderIdentity = "TestHost",
+            SemanticFamily = FunctionSemanticFamily.OptInDnaHost,
+            PolicyCapabilityIdentity = "dna.host.testhost.hostbytes",
+            InvokerOwner = arrOwner,
+        });
+
+        var publisher = new SandboxPolicyPublisher(SandboxPolicy.CreateOptInDnaHost(["dna.host.testhost.*"]));
+        var host = ExpressionHostContext.OptInDnaHost(registry, publisher);
+
+        using (BoundExpression chooseBstr = BoundExpression.Compile("Choose(1, HostStr(), 'other') & '!'", Schema, QueryContext, host, out ExpressionFailure? f1)!)
+        {
+            Assert.Null(f1);
+            Assert.True(chooseBstr.Evaluate(EmptyRow.Instance), chooseBstr.LastFailure?.ToString());
+            Assert.Equal("hello_from_host!", Bstrs.Chars(chooseBstr.Value.Pointer).ToString());
+        }
+
+        using (BoundExpression switchBstr = BoundExpression.Compile("Switch(False, 'a', True, HostStr(), True, 'c') & '!'", Schema, QueryContext, host, out ExpressionFailure? f2)!)
+        {
+            Assert.Null(f2);
+            Assert.True(switchBstr.Evaluate(EmptyRow.Instance), switchBstr.LastFailure?.ToString());
+            Assert.Equal("hello_from_host!", Bstrs.Chars(switchBstr.Value.Pointer).ToString());
+        }
+
+        using (BoundExpression chooseArr = BoundExpression.Compile("Choose(1, HostBytes(), Null)", Schema, QueryContext, host, out ExpressionFailure? f3)!)
+        {
+            Assert.Null(f3);
+            Assert.True(chooseArr.Evaluate(EmptyRow.Instance), chooseArr.LastFailure?.ToString());
+            Assert.Equal((ushort)(VarType.Array | VarType.UI1), chooseArr.Value.Vt);
+            Assert.Equal([(0, 3)], SafeArrays.Shape(chooseArr.Value.Pointer));
+            Assert.Equal(11, *(byte*)SafeArrays.ElementPointer(chooseArr.Value.Pointer, 0));
+            Assert.Equal(22, *(byte*)SafeArrays.ElementPointer(chooseArr.Value.Pointer, 1));
+            Assert.Equal(33, *(byte*)SafeArrays.ElementPointer(chooseArr.Value.Pointer, 2));
+        }
+
+        using (BoundExpression switchArr = BoundExpression.Compile("Switch(False, Null, True, HostBytes())", Schema, QueryContext, host, out ExpressionFailure? f4)!)
+        {
+            Assert.Null(f4);
+            Assert.True(switchArr.Evaluate(EmptyRow.Instance), switchArr.LastFailure?.ToString());
+            Assert.Equal((ushort)(VarType.Array | VarType.UI1), switchArr.Value.Vt);
+            Assert.Equal([(0, 3)], SafeArrays.Shape(switchArr.Value.Pointer));
+            Assert.Equal(11, *(byte*)SafeArrays.ElementPointer(switchArr.Value.Pointer, 0));
+            Assert.Equal(22, *(byte*)SafeArrays.ElementPointer(switchArr.Value.Pointer, 1));
+            Assert.Equal(33, *(byte*)SafeArrays.ElementPointer(switchArr.Value.Pointer, 2));
+        }
+    }
+
+    [Fact]
+    public void SandboxPolicy_revocation_is_monotone_and_wildcard_blocks_override_allows()
+    {
+        // 1. Revoking the last allowed capability must never widen empty-allowlist domain access.
+        var pub = new SandboxPolicyPublisher(new SandboxPolicy(
+            SandboxMode.Mode2,
+            "t",
+            1,
+            HostKind.Standalone,
+            allowedCapabilities: ["domain.dlookup"]));
+        Assert.Equal(
+            SandboxAdmissionCause.Allowed,
+            pub.Current.EvaluateCapability("domain.dlookup", FunctionSemanticFamily.Database, HostExpressionRoute.StandaloneDao));
+        Assert.Equal(
+            SandboxAdmissionCause.PolicyDenied,
+            pub.Current.EvaluateCapability("domain.dsum", FunctionSemanticFamily.Database, HostExpressionRoute.StandaloneDao));
+
+        pub.RevokeCapability("domain.dlookup");
+        Assert.Equal(
+            SandboxAdmissionCause.PolicyDenied,
+            pub.Current.EvaluateCapability("domain.dlookup", FunctionSemanticFamily.Database, HostExpressionRoute.StandaloneDao));
+        Assert.Equal(
+            SandboxAdmissionCause.PolicyDenied,
+            pub.Current.EvaluateCapability("domain.dsum", FunctionSemanticFamily.Database, HostExpressionRoute.StandaloneDao));
+
+        // 2. Null/empty allowlist denies domain functions unless "domain.*" is explicitly granted.
+        var emptyAllowed = new SandboxPolicy(SandboxMode.Mode2, "empty", 1, HostKind.Standalone);
+        Assert.Equal(
+            SandboxAdmissionCause.PolicyDenied,
+            emptyAllowed.EvaluateCapability("domain.dlookup", FunctionSemanticFamily.Database, HostExpressionRoute.StandaloneDao));
+
+        // 3. Explicit wildcard blocks take precedence over wildcard/exact allows across all families.
+        var blockedDomain = new SandboxPolicy(
+            SandboxMode.Mode2,
+            "blk-dom",
+            1,
+            HostKind.Standalone,
+            allowedCapabilities: ["domain.*", "domain.dlookup"],
+            blockedCapabilities: ["domain.*"]);
+        Assert.Equal(
+            SandboxAdmissionCause.PolicyDenied,
+            blockedDomain.EvaluateCapability("domain.dlookup", FunctionSemanticFamily.Database, HostExpressionRoute.StandaloneDao));
+
+        var blockedAccess = new SandboxPolicy(
+            SandboxMode.Mode3,
+            "blk-acc",
+            1,
+            HostKind.AccessHost,
+            allowedCapabilities: ["access.host.*"],
+            blockedCapabilities: ["access.host.*"],
+            allowAccessHostFunctions: true);
+        Assert.Equal(
+            SandboxAdmissionCause.PolicyDenied,
+            blockedAccess.EvaluateCapability("access.host.nz", FunctionSemanticFamily.AccessHost, HostExpressionRoute.AccessApplicationEval));
+
+        var blockedDna = new SandboxPolicy(
+            SandboxMode.Mode2,
+            "blk-dna",
+            1,
+            HostKind.OptInDnaHost,
+            allowedCapabilities: ["dna.host.*"],
+            blockedCapabilities: ["dna.host.prov.*"],
+            allowOptInDnaHostFunctions: true);
+        Assert.Equal(
+            SandboxAdmissionCause.PolicyDenied,
+            blockedDna.EvaluateCapability("dna.host.prov.fn", FunctionSemanticFamily.OptInDnaHost, HostExpressionRoute.OptInDnaHost));
+        Assert.Equal(
+            SandboxAdmissionCause.Allowed,
+            blockedDna.EvaluateCapability("dna.host.other.fn", FunctionSemanticFamily.OptInDnaHost, HostExpressionRoute.OptInDnaHost));
+
+        var blockedBuiltin = new SandboxPolicy(
+            SandboxMode.Mode2,
+            "blk-builtin",
+            1,
+            HostKind.Standalone,
+            allowedCapabilities: ["builtin.scalar"],
+            blockedCapabilities: ["builtin.*"]);
+        Assert.Equal(
+            SandboxAdmissionCause.PolicyDenied,
+            blockedBuiltin.EvaluateCapability("builtin.scalar", FunctionSemanticFamily.Builtin, HostExpressionRoute.StandaloneDao));
+    }
 }

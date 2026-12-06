@@ -1019,6 +1019,30 @@ public sealed class ExpressionFunctionsTests
         Assert.True(collation.Order.Version == 0);
     }
 
+    [Theory]
+    [InlineData("'☺' = 'abc'")]
+    [InlineData("False < '☺'")]
+    [InlineData("CBool(1) = '☺'")]
+    [InlineData("InStr(1, 'a☺b', '☺', 1)")]
+    [InlineData("Replace('a☺b', '☺', 'x', 1, -1, 1)")]
+    public void Non_general_database_collation_unrecorded_character_returns_NotModelled_SortOrder(string expr)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        // r-q63-ready-gate/sort-non-general-collation-keys-accdb: unrecorded characters in non-General locales
+        // must refuse cleanly as NotModelled.SortOrder without throwing InvalidOperationException.
+        DatabaseCollation french = DatabaseCollation.For(new TextSortOrder(LocaleTextKeys.FrenchId, 0, 0))!;
+        var ctx = new ExpressionContext(LocaleTextKeys.FrenchId, TextCompareMode.Database, french, ExpressionUse.Query, french);
+        using BoundExpression bound = BoundExpression.Compile(expr, Schema, ctx, out ExpressionFailure? bindFail)!;
+        Assert.Null(bindFail);
+        Assert.False(bound.Evaluate(new SingleCursorRow(new DecimalStubCursor(default))));
+        Assert.NotNull(bound.LastFailure);
+        Assert.True(bound.LastFailure!.IsNotModelled);
+        Assert.Equal("NotModelled.SortOrder", bound.LastFailure.NotModelled);
+    }
+
     private sealed class MultiColumnSchema(IReadOnlyList<ColumnDescriptor> columns) : ExpressionSchema
     {
         public override ColumnBinding? Resolve(string name, out ExpressionFailure? failure)

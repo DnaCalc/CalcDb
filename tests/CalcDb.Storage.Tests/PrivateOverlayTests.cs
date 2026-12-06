@@ -384,4 +384,49 @@ public sealed class PrivateOverlayTests
     }
 
     private static int Row(ReadOnlySpan<byte> page, int payload) => BinaryPrimitives.ReadInt32LittleEndian(page[payload..]);
+
+    private sealed class MutateThenThrowDelta : IPageDelta
+    {
+        public void Apply(Span<byte> decodedPage)
+        {
+            decodedPage[0] = 0xAA;
+            throw new InvalidOperationException("Simulated delta failure after partial write.");
+        }
+    }
+
+    [Fact]
+    public void Throwing_delta_on_in_place_and_copy_paths_releases_lease_and_reserved_frame_without_tearing_bytes()
+    {
+        var file = new ControlledFile(PageSize);
+        var cache = new PageCache(file, 1, PageSize, 4);
+
+        using (PrivateOverlay o = cache.CreateOverlay(A))
+        {
+            // Copy path: fresh page 7 with throwing delta must return the reserved frame cleanly.
+            Assert.Throws<ArgumentException>(() => o.Edit(7, new WholePage(new byte[10])));
+            Assert.Equal(0, cache.Counters.ReservedFrames);
+            Assert.Null(o.PrivateImage(7));
+            Conservation.Conserved(cache);
+
+            // In-place path: establish a MutablePrivate revision, then throw after mutating scratch.
+            Assert.True(o.Edit(7, new BytePatch(0, [1])).Succeeded);
+            Assert.Throws<InvalidOperationException>(() => o.Edit(7, new MutateThenThrowDelta()));
+
+            // Frame bytes must remain untouched ([1], not 0xAA) and Delta list must stay consistent.
+            using (PagePin pin = o.Pin(7).Pin!)
+            {
+                Assert.Equal(1, pin.Bytes[0]);
+            }
+
+            o.Rollback();
+            Conservation.Quiescent(cache);
+        }
+
+        // Cache must be able to reclaim all 4 frames without NoFrame.
+        for (ulong p = 100; p < 104; p++)
+        {
+            using PagePin? pin = cache.Pin(p).Pin;
+            Assert.NotNull(pin);
+        }
+    }
 }

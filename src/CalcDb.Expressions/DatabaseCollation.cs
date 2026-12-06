@@ -74,7 +74,7 @@ public sealed class DatabaseCollation : TextCollation
 
     public override string Identity { get; }
 
-    public bool TryCompare(ReadOnlySpan<char> left, ReadOnlySpan<char> right, out int order)
+    public override bool TryCompare(ReadOnlySpan<char> left, ReadOnlySpan<char> right, out int order)
     {
         if (_sort is { } sort)
         {

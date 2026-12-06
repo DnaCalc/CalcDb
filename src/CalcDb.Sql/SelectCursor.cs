@@ -440,6 +440,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         NativeVariant[]? outerValues,
         out SqlFailure? failure)
     {
+        if (plan.HasImplicitAggregateParameter)
+        {
+            failure = SqlFailure.Open(SqlPhase.Bind, "NotModelled.AggregateArgumentType", $"aggregate over implicit parameter in subquery with {plan.Parameters.Count} parameter(s) bound");
+            return null;
+        }
         var values = new NativeVariant[plan.Parameters.Count];
         for (int i = 0; i < values.Length; i++)
         {
@@ -451,11 +456,6 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         for (int i = 0; i < outerCopy.Length; i++)
         {
             outerCopy[i] = SelectValues.Copy(outerValues![i]);
-        }
-        if (plan.HasImplicitAggregateParameter)
-        {
-            failure = SqlFailure.Open(SqlPhase.Bind, "NotModelled.AggregateArgumentType", $"aggregate over implicit parameter in subquery with {plan.Parameters.Count} parameter(s) bound");
-            return null;
         }
         var readers = new RowReader?[plan.Sources.Count];
         for (int s = 0; s < readers.Length; s++)
@@ -2472,20 +2472,12 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     for (int j = i + 1; j < tied.Count; j++)
                     {
                         int ord = Math.Sign(string.Compare(tied[i].Logical.Name, tied[j].Logical.Name, StringComparison.OrdinalIgnoreCase));
-                        int gen;
-                        if (databaseOrder is DatabaseCollation dbOrder)
+                        if (!databaseOrder.TryCompare(tied[i].Logical.Name, tied[j].Logical.Name, out int cmp))
                         {
-                            if (!dbOrder.TryCompare(tied[i].Logical.Name, tied[j].Logical.Name, out int cmp))
-                            {
-                                collationDisagrees = true;
-                                return best;
-                            }
-                            gen = Math.Sign(cmp);
+                            collationDisagrees = true;
+                            return best;
                         }
-                        else
-                        {
-                            gen = Math.Sign(databaseOrder.Compare(tied[i].Logical.Name, tied[j].Logical.Name));
-                        }
+                        int gen = Math.Sign(cmp);
                         if (ord != gen)
                         {
                             collationDisagrees = true;

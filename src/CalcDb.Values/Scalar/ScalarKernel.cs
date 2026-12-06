@@ -542,9 +542,14 @@ public static unsafe partial class ScalarKernel
             return Open(d, NotModelledCase.DatabaseCollationMissing);
         }
         ReadOnlySpan<char> otherText = Bstrs.Chars(textOp->Pointer);
-        int order = boolIsLeft
-            ? Math.Sign(order0.Compare(boolText, otherText))
-            : Math.Sign(order0.Compare(otherText, boolText));
+        bool compared = boolIsLeft
+            ? order0.TryCompare(boolText, otherText, out int rawOrder)
+            : order0.TryCompare(otherText, boolText, out rawOrder);
+        if (!compared)
+        {
+            return Open(d, NotModelledCase.SortOrder);
+        }
+        int order = Math.Sign(rawOrder);
         return Boolean(Holds(d.Operation, order));
     }
 
@@ -598,12 +603,20 @@ public static unsafe partial class ScalarKernel
                 order = Math.Sign(left.SequenceCompareTo(right));
                 return null;
             case TextCompareMode.Database when c.DatabaseOrder is { } order0:
-                order = Math.Sign(order0.Compare(left, right));
+                if (!order0.TryCompare(left, right, out int rawDbOrder))
+                {
+                    return Open(d, NotModelledCase.SortOrder);
+                }
+                order = Math.Sign(rawDbOrder);
                 return null;
             case TextCompareMode.Database:
                 return Open(d, NotModelledCase.DatabaseCollationMissing);
             case TextCompareMode.Text when c.TextOrder is { } textOrder:
-                order = Math.Sign(textOrder.Compare(left, right));
+                if (!textOrder.TryCompare(left, right, out int rawTextOrder))
+                {
+                    return Open(d, NotModelledCase.SortOrder);
+                }
+                order = Math.Sign(rawTextOrder);
                 return null;
             default:
                 return Open(d, NotModelledCase.TextCompareMode);

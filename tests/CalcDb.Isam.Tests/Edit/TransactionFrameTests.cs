@@ -318,4 +318,53 @@ public sealed class TransactionFrameTests
             return null;
         }
     }
+
+    [Fact]
+    public void Depth_zero_pending_edit_survives_BeginTrans_and_Rollback()
+    {
+        PageCache a = File(1, 17, 7), b = File(2, 21, 100);
+        // No Publisher: depth-0 change stays in _pending and _participants[a] at Depth 0.
+        using var ws = new TransactionCoordinator(new LockerId(1)) { Clock = static () => TimeSpan.Zero };
+        using MutationSemantics tableA = MinimalSemantics("A");
+
+        Assert.True(ws.Lock(a, [new LockResource(17, LockPurpose.DataPage)], LockLifetime.UntilPublished).Granted);
+        OperationFrame op0 = ws.BeginOperation(out MutationError? r0)!;
+        Assert.Null(r0);
+        var patch0 = new BytePatch(Offset, [42]);
+        Assert.True(op0.Enlist(a).Edit(17, patch0).Succeeded);
+        op0.Complete(new AcceptedRowChange(tableA, RowChangeKind.Insert, null, [], [], null,
+            new CompiledChange(new PhysicalChange(a, [new PageEdit(17, patch0, PageRole.Data)], []), null)));
+
+        Assert.Single(ws.PendingPublication);
+        Assert.Equal(42, Visible(ws, a, 17));
+
+        // BeginTrans -> edit A17 and enlist new file B21 -> Rollback must keep A17 = 42 and remove B21.
+        Assert.Null(ws.BeginTrans());
+        Change(ws, a, 17, 99);
+        Change(ws, b, 21, 200);
+        Assert.Equal((99, 200), (Visible(ws, a, 17), Visible(ws, b, 21)));
+
+        Assert.True(ws.Rollback().Succeeded);
+        Assert.Equal(0, ws.Depth);
+        Assert.Single(ws.PendingPublication);
+        Assert.Single(ws.Participants);
+        Assert.Equal(42, Visible(ws, a, 17));
+        Assert.Equal(100, Visible(ws, b, 21));
+    }
+
+    [Fact]
+    public void DataPageAppendDelta_checks_expected_slot_before_mutating_page_bytes()
+    {
+        CalcDb.Format.FormatDescriptor d = CalcDb.Format.FormatDescriptor.Jet4Family;
+        byte[] page = new byte[PageSize];
+        page[0] = 0x01;
+        page[1] = 0x01;
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(page.AsSpan(2), (ushort)(PageSize - d.DataPage.SlotBase));
+        byte[] snapshot = [.. page];
+        byte[] rowBytes = [0x01, 0x00, 0x07, 0x00, 0x00, 0x00, 0x01];
+
+        var delta = new DataPageAppendDelta(rowBytes, expectedSlot: 1, d);
+        Assert.Throws<CalcDb.Format.FormatViolationException>(() => delta.Apply(page));
+        Assert.Equal(snapshot, page);
+    }
 }

@@ -297,6 +297,7 @@ public sealed partial class PageCache
     {
         ImageId? copyFrom;
         ImageId baseImage;
+        ImageId leasedImage = default;
         bool create;
         Memory<byte>? lease = null;
         lock (_latch)
@@ -327,13 +328,42 @@ public sealed partial class PageCache
                     Seal(page.Current);
                 }
                 lease = TryLease(page.Current);
+                if (lease is not null)
+                {
+                    leasedImage = page.Current;
+                }
                 copyFrom = lease is null ? page.Current : null;
             }
         }
 
         if (lease is { } inPlace)
         {
-            byte[]? seenInPlace = AcceptDelta(pageNumber, inPlace.Span, delta);
+            int length = inPlace.Length;
+            byte[]? scratch = null;
+            byte[]? seenInPlace;
+            try
+            {
+                scratch = ArrayPool<byte>.Shared.Rent(length);
+                Span<byte> scratchSpan = scratch.AsSpan(0, length);
+                inPlace.Span.CopyTo(scratchSpan);
+                seenInPlace = AcceptDelta(pageNumber, scratchSpan, delta);
+                scratchSpan.CopyTo(inPlace.Span);
+            }
+            catch
+            {
+                lock (_latch)
+                {
+                    ReturnLease(leasedImage);
+                }
+                throw;
+            }
+            finally
+            {
+                if (scratch is not null)
+                {
+                    ArrayPool<byte>.Shared.Return(scratch);
+                }
+            }
             lock (_latch)
             {
                 OverlayPage page = overlay.Pages[pageNumber];
@@ -370,7 +400,19 @@ public sealed partial class PageCache
         {
             output.Clear();
         }
-        byte[]? seen = AcceptDelta(pageNumber, output, delta);
+        byte[]? seen;
+        try
+        {
+            seen = AcceptDelta(pageNumber, output, delta);
+        }
+        catch
+        {
+            lock (_latch)
+            {
+                Unreserve(slot.Value);
+            }
+            throw;
+        }
         lock (_latch)
         {
             if (_closed)

@@ -461,6 +461,17 @@ public sealed unsafe partial class BoundExpression : IDisposable
 
         /// <summary>Owned resource returned by a host invocation when it holds a BSTR, array, or object.</summary>
         public OwnedVariant? OwnedResource;
+
+        public Slot Detach()
+        {
+            Slot copy = this;
+            Owned = false;
+            OwnedResource = null;
+            Value = default;
+            BooleanTag = false;
+            ExtendedDateTimeTag = false;
+            return copy;
+        }
     }
 
     /// <summary>
@@ -1384,7 +1395,14 @@ public sealed unsafe partial class BoundExpression : IDisposable
                         "InStr text compare with halfwidth/fullwidth form (r-def-expr-sql/str-stored-instr-strcomp)");
                     return false;
                 }
-                pos = IndexOfText(s1, s2, start, textOrder);
+                if (!TryIndexOfText(s1, s2, start, textOrder, out pos))
+                {
+                    LastFailure = ExpressionFailure.Open(
+                        ExpressionPhase.Evaluate,
+                        "NotModelled.SortOrder",
+                        $"InStr text compare outside recorded non-General repertoire ({textOrder.Identity})");
+                    return false;
+                }
             }
             else
             {
@@ -1499,20 +1517,13 @@ public sealed unsafe partial class BoundExpression : IDisposable
                         "StrComp text compare with U+0000 in a non-empty comparison (r-def-expr-sql/str-stored-instr-strcomp)");
                     return false;
                 }
-                if (textOrder is DatabaseCollation dbOrder)
+                if (!textOrder.TryCompare(s1, s2, out cmp))
                 {
-                    if (!dbOrder.TryCompare(s1, s2, out cmp))
-                    {
-                        LastFailure = ExpressionFailure.Open(
-                            ExpressionPhase.Evaluate,
-                            "NotModelled.SortOrder",
-                            $"StrComp database compare outside recorded non-General repertoire ({dbOrder.Order})");
-                        return false;
-                    }
-                }
-                else
-                {
-                    cmp = textOrder.Compare(s1, s2);
+                    LastFailure = ExpressionFailure.Open(
+                        ExpressionPhase.Evaluate,
+                        "NotModelled.SortOrder",
+                        $"StrComp database compare outside recorded non-General repertoire ({textOrder.Identity})");
+                    return false;
                 }
             }
             else
@@ -1548,16 +1559,23 @@ public sealed unsafe partial class BoundExpression : IDisposable
         return false;
     }
 
-    private static int IndexOfText(ReadOnlySpan<char> haystack, ReadOnlySpan<char> needle, int start, TextCollation textOrder)
+    private static bool TryIndexOfText(ReadOnlySpan<char> haystack, ReadOnlySpan<char> needle, int start, TextCollation textOrder, out int position)
     {
         for (int i = start - 1; i + needle.Length <= haystack.Length; i++)
         {
-            if (textOrder.Compare(haystack.Slice(i, needle.Length), needle) == 0)
+            if (!textOrder.TryCompare(haystack.Slice(i, needle.Length), needle, out int cmp))
             {
-                return i + 1;
+                position = 0;
+                return false;
+            }
+            if (cmp == 0)
+            {
+                position = i + 1;
+                return true;
             }
         }
-        return 0;
+        position = 0;
+        return true;
     }
 
     /// <summary>CUR-FIND indexed Text: a non-ASCII subject under an indexed Like may take a collation range (R-SORT-3 LIKE-RANGE-01/05).</summary>

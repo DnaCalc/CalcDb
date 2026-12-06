@@ -29,13 +29,25 @@ public enum ExpressionUse : byte
 /// by the layer or host adapter that owns the implementation; when absent, the corresponding mode reports
 /// <see cref="NotModelledCase.DatabaseCollationMissing"/> or <see cref="NotModelledCase.TextCompareMode"/>.
 /// </summary>
-public abstract class TextCollation
+public abstract class TextCollation : IComparer<string>
 {
     /// <summary>The collation's identity (for example "1033/1" General or "win-text/1033"), retained by a bound plan.</summary>
     public abstract string Identity { get; }
 
     /// <summary>Negative, zero or positive, as <paramref name="left"/> sorts before, with or after <paramref name="right"/>.</summary>
     public abstract int Compare(ReadOnlySpan<char> left, ReadOnlySpan<char> right);
+
+    /// <summary>
+    /// Compare <paramref name="left"/> and <paramref name="right"/> without throwing when a non-General database sort
+    /// order encounters an unrecorded character; returns <c>false</c> in that case.
+    /// </summary>
+    public virtual bool TryCompare(ReadOnlySpan<char> left, ReadOnlySpan<char> right, out int order)
+    {
+        order = Compare(left, right);
+        return true;
+    }
+
+    int IComparer<string>.Compare(string? x, string? y) => Compare(x.AsSpan(), y.AsSpan());
 }
 
 /// <summary>
