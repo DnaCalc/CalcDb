@@ -478,7 +478,7 @@ internal sealed unsafe class StreamObject : AdoObject
             return NotModelled("NotModelled.AdoStreamWriteTextOption", $"Stream.WriteText Options={options} is not recorded");
         }
 
-        if (!IsUnicodeCharset(_charset))
+        if (!IsUnicodeCharset(_charset) && !IsUtf8Charset(_charset))
         {
             return NotModelled("NotModelled.AdoStreamWriteTextCharset", $"Stream.WriteText under Charset='{_charset}' is not recorded");
         }
@@ -492,7 +492,14 @@ internal sealed unsafe class StreamObject : AdoObject
             ? text + (_lineSeparator == AdLf ? "\n" : "\r\n")
             : text;
 
-        WriteUnicodeTextCore(payload);
+        if (IsUtf8Charset(_charset))
+        {
+            WriteUtf8TextCore(payload);
+        }
+        else
+        {
+            WriteUnicodeTextCore(payload);
+        }
         return CallResult.Nothing;
     }
 
@@ -615,16 +622,19 @@ internal sealed unsafe class StreamObject : AdoObject
         }
         byte[] slice = new byte[_bytes.Count - start];
         _bytes.CopyTo(start, slice, 0, slice.Length);
+        string decoded;
         try
         {
-            _ = StrictUtf8.GetString(slice);
+            decoded = StrictUtf8.GetString(slice);
         }
         catch (DecoderFallbackException)
         {
             // r-str-ado-act/ado-stream #24, r-q-ado-misc/stream-text-ops #32: Provider 0x80070057 "The parameter is incorrect."
             return CallResult.Fail(ProviderFailure(HResultInvalidArg, "The parameter is incorrect.", Decl.Iid));
         }
-        return NotModelled("NotModelled.AdoStreamReadValidUtf8", "Stream.ReadText on valid UTF-8 bytes under Charset='utf-8' is not recorded");
+        // r-q74-lab-ready-gate/com-stream-dao-readonly-find-olechunk-accdb 09ce34c140.a1 calls 19, 45, 55.
+        _position = _bytes.Count;
+        return Text(decoded);
     }
 
     private CallResult ReadAsciiText(int numChars)
@@ -693,31 +703,126 @@ internal sealed unsafe class StreamObject : AdoObject
             }
             charNumber = parsed;
         }
-        if (charNumber != AdReadAll)
+        if (charNumber < AdReadAll)
         {
             return NotModelled("NotModelled.AdoStreamCopyToCount", $"Stream.CopyTo with CharNumber={charNumber} is not recorded");
         }
 
-        if (_type != AdTypeText || dest._type != AdTypeText)
+        if (_type == AdTypeBinary && dest._type == AdTypeBinary)
         {
-            return NotModelled("NotModelled.AdoStreamCopyToTypes", "Stream.CopyTo outside text-to-text streams is not recorded");
-        }
-        if (!IsAsciiCharset(_charset) || !IsUnicodeCharset(dest._charset))
-        {
-            return NotModelled(
-                "NotModelled.AdoStreamCopyToCharsets",
-                $"Stream.CopyTo from Charset='{_charset}' to Charset='{dest._charset}' is not recorded (only ascii -> Unicode in r-q-ado-misc/stream-text-ops)");
+            if (charNumber != AdReadAll)
+            {
+                return NotModelled("NotModelled.AdoStreamCopyToCount", $"Stream.CopyTo with bounded Count={charNumber} on binary streams is not recorded");
+            }
+            if (dest._position < dest._bytes.Count)
+            {
+                return NotModelled("NotModelled.AdoStreamWriteTextOverwrite", "Stream.CopyTo overwriting destination at Position < Size is not recorded");
+            }
+            int avail = Math.Max(0, _bytes.Count - _position);
+            if (avail > 0)
+            {
+                byte[] chunk = new byte[avail];
+                _bytes.CopyTo(_position, chunk, 0, avail);
+                _position += avail;
+                dest.WriteRawBytes(chunk);
+            }
+            return CallResult.Nothing;
         }
 
-        // r-q-ado-misc/stream-text-ops #46-47: 3 ascii bytes copied into open Unicode stream -> Size 8 (2B BOM + 6B UTF-16LE).
+        if (_type != AdTypeText || dest._type != AdTypeText)
+        {
+            return NotModelled("NotModelled.AdoStreamCopyToTypes", "Stream.CopyTo between mixed binary and text streams is not recorded");
+        }
+
         if (dest._position < dest._bytes.Count)
         {
             return NotModelled("NotModelled.AdoStreamWriteTextOverwrite", "Stream.CopyTo overwriting destination at Position < Size is not recorded");
         }
-        string text = DecodeAscii(_position, _bytes.Count - _position);
-        _position = _bytes.Count;
-        dest.WriteUnicodeTextCore(text);
-        return CallResult.Nothing;
+
+        if (IsAsciiCharset(_charset) && IsUnicodeCharset(dest._charset))
+        {
+            if (charNumber != AdReadAll)
+            {
+                return NotModelled("NotModelled.AdoStreamCopyToCount", $"Stream.CopyTo with CharNumber={charNumber} from Charset='{_charset}' to Charset='{dest._charset}' is not recorded");
+            }
+            // r-q-ado-misc/stream-text-ops #46-47: 3 ascii bytes copied into open Unicode stream -> Size 8 (2B BOM + 6B UTF-16LE).
+            string text = DecodeAscii(_position, _bytes.Count - _position);
+            _position = _bytes.Count;
+            dest.WriteUnicodeTextCore(text);
+            return CallResult.Nothing;
+        }
+
+        if (IsUtf8Charset(_charset) && IsUtf8Charset(dest._charset))
+        {
+            // r-q74-lab-ready-gate/com-stream-dao-readonly-find-olechunk-accdb 09ce34c140.a1 calls 14-19.
+            if (_position == 0 && _bytes.Count >= 3 && _bytes[0] == 0xEF && _bytes[1] == 0xBB && _bytes[2] == 0xBF)
+            {
+                _position = 3;
+            }
+            int remaining = Math.Max(0, _bytes.Count - _position);
+            byte[] slice = new byte[remaining];
+            if (remaining > 0)
+            {
+                _bytes.CopyTo(_position, slice, 0, remaining);
+            }
+            string decoded;
+            try
+            {
+                decoded = StrictUtf8.GetString(slice);
+            }
+            catch (DecoderFallbackException)
+            {
+                return CallResult.Fail(ProviderFailure(HResultInvalidArg, "The parameter is incorrect.", Decl.Iid));
+            }
+            if (charNumber == AdReadAll)
+            {
+                _position = _bytes.Count;
+                if (decoded.Length > 0)
+                {
+                    dest.WriteUtf8TextCore(decoded);
+                }
+            }
+            else
+            {
+                int take = Math.Min(charNumber, decoded.Length);
+                if (take > 0 && take < decoded.Length && char.IsHighSurrogate(decoded[take - 1]) && char.IsLowSurrogate(decoded[take]))
+                {
+                    return NotModelled("NotModelled.AdoStreamCopyToSplitSurrogate", "Stream.CopyTo splitting a UTF-16 surrogate pair by CharNumber is not recorded");
+                }
+                if (take > 0)
+                {
+                    string chunk = decoded[..take];
+                    _position += Encoding.UTF8.GetByteCount(chunk);
+                    dest.WriteUtf8TextCore(chunk);
+                }
+            }
+            return CallResult.Nothing;
+        }
+
+        if (IsUnicodeCharset(_charset) && IsUnicodeCharset(dest._charset))
+        {
+            if (charNumber != AdReadAll)
+            {
+                return NotModelled("NotModelled.AdoStreamCopyToCount", $"Stream.CopyTo with CharNumber={charNumber} under Unicode is not recorded");
+            }
+            if (_position == 0 && _bytes.Count >= 2 && _bytes[0] == 0xFF && _bytes[1] == 0xFE)
+            {
+                _position = 2;
+            }
+            int remainingBytes = Math.Max(0, _bytes.Count - _position);
+            int availChars = remainingBytes / 2;
+            string decoded = DecodeUtf16Le(_position, availChars);
+            _position = _bytes.Count;
+            if (decoded.Length > 0)
+            {
+                dest.WriteUnicodeTextCore(decoded);
+            }
+            return CallResult.Nothing;
+        }
+
+        return NotModelled(
+            "NotModelled.AdoStreamCopyToCharsets",
+            $"Stream.CopyTo from Charset='{_charset}' to Charset='{dest._charset}' is not recorded");
     }
 
     private CallResult SaveToFile(ReadOnlySpan<nint> args)
@@ -765,17 +870,20 @@ internal sealed unsafe class StreamObject : AdoObject
         else if (IsUtf8Charset(_charset))
         {
             // r-str-ado-act/ado-stream #25-26: text stream with Charset="utf-8" writes UTF-8 BOM EF BB BF prepended
-            // to raw buffer bytes (14B Unicode buffer -> 17B file sha256 a802d5ea9691...).
+            // when absent (14B Unicode buffer -> 17B file); when BOM is already present, preserves exact bytes (09ce34c140.a1 call 28).
             bool hasUtf8Bom = _bytes.Count >= 3 && _bytes[0] == 0xEF && _bytes[1] == 0xBB && _bytes[2] == 0xBF;
             if (hasUtf8Bom)
             {
-                return NotModelled("NotModelled.AdoStreamSaveUtf8WithExistingBom", "Stream.SaveToFile on a utf-8 text stream whose buffer already starts with EF BB BF is not recorded");
+                output = [.. _bytes];
             }
-            output = new byte[_bytes.Count + 3];
-            output[0] = 0xEF;
-            output[1] = 0xBB;
-            output[2] = 0xBF;
-            _bytes.CopyTo(output, 3);
+            else
+            {
+                output = new byte[_bytes.Count + 3];
+                output[0] = 0xEF;
+                output[1] = 0xBB;
+                output[2] = 0xBF;
+                _bytes.CopyTo(output, 3);
+            }
         }
         else
         {
@@ -811,9 +919,9 @@ internal sealed unsafe class StreamObject : AdoObject
         {
             return NotModelled("NotModelled.AdoStreamLoadFromFilePath", "Stream.LoadFromFile with empty or non-text FileName is not recorded");
         }
-        if (_type != AdTypeBinary)
+        if (_type != AdTypeBinary && !IsUtf8Charset(_charset))
         {
-            return NotModelled("NotModelled.AdoStreamLoadFromFileText", "Stream.LoadFromFile on a text stream is not recorded");
+            return NotModelled("NotModelled.AdoStreamLoadFromFileText", $"Stream.LoadFromFile on a text stream with Charset='{_charset}' is not recorded");
         }
         if (!File.Exists(fileName))
         {
@@ -831,6 +939,18 @@ internal sealed unsafe class StreamObject : AdoObject
             byte[] data = new byte[(int)fs.Length];
             fs.ReadExactly(data);
             _bytes.Clear();
+            if (_type == AdTypeText && IsUtf8Charset(_charset))
+            {
+                // r-q74-lab-ready-gate/com-stream-dao-readonly-find-olechunk-accdb 09ce34c140.a1 calls 42-55:
+                // text UTF-8 LoadFromFile preserves an existing UTF-8 BOM and prepends EF BB BF when absent (6B -> Size 9).
+                bool hasBom = data.Length >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF;
+                if (!hasBom)
+                {
+                    _bytes.Add(0xEF);
+                    _bytes.Add(0xBB);
+                    _bytes.Add(0xBF);
+                }
+            }
             _bytes.AddRange(data);
             _position = 0;
             return CallResult.Nothing;
@@ -853,6 +973,24 @@ internal sealed unsafe class StreamObject : AdoObject
         if (text.Length > 0)
         {
             byte[] encoded = Encoding.Unicode.GetBytes(text);
+            WriteRawBytes(encoded);
+        }
+    }
+
+    private void WriteUtf8TextCore(string text)
+    {
+        if (_position == 0 && _bytes.Count == 0)
+        {
+            // r-q74-lab-ready-gate/com-stream-dao-readonly-find-olechunk-accdb 09ce34c140.a1 calls 6-8, 26-27:
+            // first UTF-8 write emits UTF-8 BOM EF BB BF.
+            _bytes.Add(0xEF);
+            _bytes.Add(0xBB);
+            _bytes.Add(0xBF);
+            _position = 3;
+        }
+        if (text.Length > 0)
+        {
+            byte[] encoded = Encoding.UTF8.GetBytes(text);
             WriteRawBytes(encoded);
         }
     }

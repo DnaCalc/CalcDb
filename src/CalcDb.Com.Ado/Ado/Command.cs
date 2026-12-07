@@ -117,7 +117,7 @@ internal sealed unsafe class CommandObject : AdoObject
         return CallResult.Nothing;
     }
 
-    /// <summary>r-q-ado-misc/results-timeout-values #67: independent of Connection.CommandTimeout; negative values are not recorded.</summary>
+    /// <summary>r-q-ado-misc/results-timeout-values #67; r-q74-lab-ready-gate 09ce34c140.a1 call 129: negative values fail 0x800A0BB9 leaving value unchanged.</summary>
     private CallResult PutCommandTimeout(nint arg)
     {
         if (AdoArgs.Int32(arg) is not int seconds)
@@ -126,7 +126,7 @@ internal sealed unsafe class CommandObject : AdoObject
         }
         if (seconds < 0)
         {
-            return NotImplemented("Command.CommandTimeout < 0 (not recorded)");
+            return Fail(AdoErrors.ArgumentsWrongType);
         }
         _commandTimeout = seconds;
         return CallResult.Nothing;

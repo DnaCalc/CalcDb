@@ -1064,7 +1064,10 @@ public sealed unsafe class AdoReadViewBulkAndPropsTests
             Assert.Null(Put(cmd, "CommandTimeout", 3).Failure);
             Assert.Equal(3, Get(cmd, "CommandTimeout"));
             Assert.Equal(7, Get(cn, "CommandTimeout"));
-            Assert.Equal(HResults.E_NOTIMPL, Put(cmd, "CommandTimeout", -1).Failure!.Value.Scode);
+            var cmdTimeoutNeg = Put(cmd, "CommandTimeout", -1).Failure!.Value;
+            Assert.Equal(unchecked((int)0x800A0BB9), cmdTimeoutNeg.Scode);
+            Assert.Equal("ADODB.Command", cmdTimeoutNeg.Source);
+            Assert.Equal(3, Get(cmd, "CommandTimeout"));
             Assert.Equal(HResults.E_NOTIMPL, Put(cmd, "ActiveConnection", new Dispatch(0)).Failure!.Value.Scode);
 
             // Recordset.Open(cmd, Missing, 1, 1) with adCmdStoredProc (4) against saved query "QAll" on r-ado-1b-main.accdb;

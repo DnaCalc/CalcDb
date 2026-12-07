@@ -28,8 +28,8 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         .Get("Type", (self, args) => Live(self, r => Int16(r.RecordsetType)))
         // r-cursor-1/pos-empty-singleton (#295 empty -> 0, #587 1-row forward-only at EOF -> -1).
         .Get("RecordCount", (self, args) => Read(self, "RecordCount", r => Int32(r.RecordsetType == 8 && r.Cursor.Eof && r.Cursor.RecordCount > 0 ? -1 : (int)r.Cursor.RecordCount)))
-        .Get("EOF", (self, args) => Read(self, "EOF", r => Bool(r.Cursor.Eof)))
-        .Get("BOF", (self, args) => Read(self, "BOF", r => Bool(r.Cursor.Bof)))
+        .Get("EOF", (self, args) => Read(self, "EOF", r => Bool(!r._noCurrentAfterDeletedBookmark && r.Cursor.Eof)))
+        .Get("BOF", (self, args) => Read(self, "BOF", r => Bool(!r._noCurrentAfterDeletedBookmark && r.Cursor.Bof)))
         .Get("NoMatch", (self, args) => Read(self, "NoMatch", r => Bool(r.Cursor.NoMatch)))
         .Get("Name", (self, args) => Live(self, r => Text(r.TableName)))
         // r-def-cursor-dao/recordset-closed-member-inventory (call 28): Recordset.Fields still returns its Fields
@@ -37,8 +37,8 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         .Get("Fields", (self, args) => Object(((RecordsetObject)self).FieldsCollection))
         .Method("MoveFirst", (self, args) => Moving(self, "MoveFirst", r => r.MoveTableBoundary(first: true)))
         .Method("MoveLast", (self, args) => args.Length > 0 && args[0] != 0 ? CallResult.Fail(Failure.NotImplemented("MoveLast with Options")) : Moving(self, "MoveLast", r => r.MoveTableBoundary(first: false)))
-        .Method("MoveNext", (self, args) => Moving(self, "MoveNext", r => r.Moved(r.Cursor.MoveNext())))
-        .Method("MovePrevious", (self, args) => Moving(self, "MovePrevious", r => r.Moved(r.Cursor.MovePrevious())))
+        .Method("MoveNext", (self, args) => Moving(self, "MoveNext", r => r._noCurrentAfterDeletedBookmark ? CallResult.Fail(Failure.NotModelled("NotModelled.MoveAfterDeletedBookmark", "MoveNext after Bookmark put failed with 3167 (not recorded)")) : r.Moved(r.Cursor.MoveNext())))
+        .Method("MovePrevious", (self, args) => Moving(self, "MovePrevious", r => r._noCurrentAfterDeletedBookmark ? CallResult.Fail(Failure.NotModelled("NotModelled.MoveAfterDeletedBookmark", "MovePrevious after Bookmark put failed with 3167 (not recorded)")) : r.Moved(r.Cursor.MovePrevious())))
         .Method("Move", (self, args) => { nint rows = args[0], start = args.Length > 1 ? args[1] : 0; return Moving(self, "Move", (r, wasAddNew) => r.Move(rows, start, wasAddNew)); })
         .Get("AbsolutePosition", (self, args) => Read(self, "AbsolutePosition", r => r.AbsolutePosition()))
         .Put("AbsolutePosition", (self, args) => { nint value = args[^1]; return Read(self, "AbsolutePosition", r => r.SetAbsolutePosition(value)); })
@@ -148,6 +148,21 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
 
         /// <summary>True when any member moved after the Edit+Update in <see cref="EditedInFrame"/> (excluding a no-op MoveFirst by the non-editor already on row 0).</summary>
         public bool MovedAfterEdit { get; set; }
+
+        private HashSet<string>? _deletedBookmarks;
+
+        public void RecordDeletedBookmark(ReadOnlySpan<byte> bookmark)
+        {
+            if (bookmark.Length > 0)
+            {
+                (_deletedBookmarks ??= new HashSet<string>(StringComparer.Ordinal)).Add(Convert.ToHexString(bookmark));
+            }
+        }
+
+        public bool ContainsDeletedBookmark(ReadOnlySpan<byte> bookmark) =>
+            _deletedBookmarks is { Count: > 0 } set && set.Contains(Convert.ToHexString(bookmark));
+
+        public void ClearDeletedBookmarks() => _deletedBookmarks?.Clear();
 
         public void ResetEditTracking(ExplicitFrame? frame)
         {
@@ -1196,7 +1211,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         }
         if (RecordsetType is 1 or 2 && !Updatable)
         {
-            refused = ReadOnlyByOption
+            refused = ReadOnlyByOption || Database.ReadOnly
                 ? Fail(MutationError.ReadOnly, "Cannot update. Database or object is read-only.")
                 : CallResult.Fail(Failure.NotModelled("NotModelled.Edit.ReadOnlyRecordset", "an edit member of a table-type or dynaset recordset that is not updatable (dbForwardOnly or a read-only Database): ACE's errors are not recorded"));
             return null;
@@ -1224,6 +1239,9 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     internal void MarkChunkAppend(int ordinal) => (_chunkAppendOrdinals ??= []).Add(ordinal);
 
     private bool _explicitAutoNumberInAddNew;
+    private bool _noCurrentAfterDeletedBookmark;
+
+    internal bool NoCurrentAfterDeletedBookmark => _noCurrentAfterDeletedBookmark;
 
     internal void MarkExplicitAutoNumberInAddNew() => _explicitAutoNumberInAddNew = true;
 
@@ -1538,6 +1556,10 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         {
             return refused;
         }
+        if (_noCurrentAfterDeletedBookmark)
+        {
+            return Fail(3021, DaoErrors.NoCurrentRecord);
+        }
         if (frame.Updatable && UnpublishedRead("Edit", frame.Table.Semantics) is { } unpublished)
         {
             return unpublished;
@@ -1579,6 +1601,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         if (addResult.Failure is null)
         {
             _readsNullAfterAddNewMoveZero = false;
+            _noCurrentAfterDeletedBookmark = false;
             ClearChunkAppends();
         }
         return addResult;
@@ -2128,14 +2151,24 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         {
             return refused;
         }
+        if (_noCurrentAfterDeletedBookmark)
+        {
+            return Fail(3021, DaoErrors.NoCurrentRecord);
+        }
         if (frame.Updatable && UnpublishedRead("Delete", frame.Table.Semantics) is { } unpublished)
         {
             return unpublished;
         }
+        byte[]? deletedBookmark = RecordsetType == 2 ? Cursor.GetBookmark(out _) : null;
         CallResult result = EditPublication.Of(frame.Delete(), Database);
         if (result.Failure is null)
         {
             _readsNullAfterAddNewMoveZero = false;
+            _noCurrentAfterDeletedBookmark = false;
+            if (deletedBookmark is not null)
+            {
+                _family.RecordDeletedBookmark(deletedBookmark);
+            }
             if (Database.Workspace.Transactions.Depth > 0)
             {
                 _family.DeletedInFrame = Database.Workspace.Transactions.Frames[0];
@@ -2149,6 +2182,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     {
         if (outcome is MoveOutcome.Moved or MoveOutcome.ReachedBoundary)
         {
+            _noCurrentAfterDeletedBookmark = false;
             CaptureSeeChangesRow();
         }
         return outcome switch
@@ -2446,8 +2480,10 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         _family.DeletedInFrame = null;
         _family.NestedInFrame = null;
         _family.ResetEditTracking(null);
+        _family.ClearDeletedBookmarks();
         _frame?.Discard();
         _readsNullAfterAddNewMoveZero = false;
+        _noCurrentAfterDeletedBookmark = false;
         foreach (RecordsetObject member in _family.Live)
         {
             member._staleEditModeAfterCloneCloseAbort = false;
@@ -2556,6 +2592,10 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             }
             return Moved(rows.Value == int.MaxValue ? Cursor.MoveLast() : Cursor.MoveFirst());
         }
+        if (!hasStartBookmark && _noCurrentAfterDeletedBookmark)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.MoveAfterDeletedBookmark", "relative Move after Bookmark put failed with 3167 (not recorded)"));
+        }
         CallResult moveResult = Moved(Cursor.Move(rows.Value));
         if (wasAddNew && rows.Value == 0 && !hasStartBookmark && moveResult.Failure is null)
         {
@@ -2577,6 +2617,10 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         if (!Bookmarkable)
         {
             return CallResult.Fail(Failure.NotImplemented("Bookmark of a recordset opened with dbForwardOnly (its cursor is not modelled)"));
+        }
+        if (_noCurrentAfterDeletedBookmark)
+        {
+            return Fail(3021, DaoErrors.NoCurrentRecord);
         }
         byte[]? bookmark = Cursor.GetBookmark(out CursorFailure? failure);
         if (bookmark is null)
@@ -2657,6 +2701,11 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         {
             if (pop.BookmarksInvalidatedByDelete)
             {
+                if (_family.ContainsDeletedBookmark(bytes))
+                {
+                    _noCurrentAfterDeletedBookmark = true;
+                    return Fail(3167, DaoErrors.RecordDeleted);
+                }
                 return CallResult.Fail(Failure.NotModelled("NotModelled.BookmarkAfterDelete", "Bookmark put on a dynaset after a cursor Delete shifted the keyset (not recorded)"));
             }
             if (_family.BookmarkBaseRefusal is { } refusal)
@@ -2671,6 +2720,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         }
         if (failure is null)
         {
+            _noCurrentAfterDeletedBookmark = false;
             CaptureSeeChangesRow();
         }
         return failure switch
@@ -3271,6 +3321,10 @@ internal sealed unsafe class FieldObject : DaoObject
         {
             return unpublished;
         }
+        if (recordset.NoCurrentAfterDeletedBookmark)
+        {
+            return FieldFailure(3021, DaoErrors.NoCurrentRecord);
+        }
         if (recordset.ReadsNullAfterAddNewMoveZero)
         {
             return CallResult.Of(OwnedVariant.Null());
@@ -3338,11 +3392,48 @@ internal sealed unsafe class FieldObject : DaoObject
                 "NotModelled.GetChunkNonLvType",
                 $"Field.GetChunk of non-LV type {type} ({column.Name}) on {(Recordset.Database.Profile.IsAce ? "ACCDB" : "MDB")} type {Recordset.RecordsetType} recordset (not recorded)"));
         }
-        if (type != 12)
+        if (type == 11)
         {
-            return CallResult.Fail(Failure.NotModelled(
-                "NotModelled.TableGetChunkOle",
-                $"Field.GetChunk of OLE column {column.Name} on local table recordset (not recorded)"));
+            if (Recordset.RecordsetType is not (1 or 2))
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.TableGetChunkOle",
+                    $"Field.GetChunk of OLE column {column.Name} on type {Recordset.RecordsetType} local table recordset (not recorded)"));
+            }
+            if (Recordset.FrameIfMade is { Mode: not EditMode.None } oleFrame)
+            {
+                FieldResult buffered = oleFrame.Read(column);
+                if (!buffered.Succeeded)
+                {
+                    return CallResult.Fail(Failure.NotImplemented($"Field.GetChunk when edit buffer cannot be read: {buffered.Failure} {buffered.Detail}"));
+                }
+                return DaoLongValueChunks.GetChunkFromBuffered(11, buffered.Value, offset, bytes, column.Name);
+            }
+            if (Recordset.UnpublishedRead("Field.GetChunk") is { } oleUnpublished)
+            {
+                return oleUnpublished;
+            }
+            if (Recordset.NoCurrentAfterDeletedBookmark)
+            {
+                return Fail(3021, DaoErrors.NoCurrentRecord);
+            }
+            FieldResult oleRead = Recordset.Cursor.Read(column);
+            if (!oleRead.Succeeded)
+            {
+                if (offset < 0 || bytes < 0)
+                {
+                    return CallResult.Fail(Failure.NotModelled(
+                        "NotModelled.GetChunkNegativeState",
+                        $"Field.GetChunk with a negative argument when Cursor.Read failed with {oleRead.Failure} (not recorded)"));
+                }
+                return oleRead.Failure switch
+                {
+                    CursorFailure.NoCurrentRecord => Fail(3021, DaoErrors.NoCurrentRecord),
+                    CursorFailure.DeletedRecord => Fail(3167, DaoErrors.RecordDeleted),
+                    _ => CallResult.Fail(Failure.NotImplemented($"Field.GetChunk when the row cannot be read: {oleRead.Failure} {oleRead.Detail}")),
+                };
+            }
+            return DaoLongValueChunks.GetChunkFromBuffered(11, oleRead.Value, offset, bytes, column.Name);
         }
         if (Recordset.FrameIfMade is { Mode: not EditMode.None } frame)
         {
@@ -3356,6 +3447,10 @@ internal sealed unsafe class FieldObject : DaoObject
         if (Recordset.UnpublishedRead("Field.GetChunk") is { } unpublished)
         {
             return unpublished;
+        }
+        if (Recordset.NoCurrentAfterDeletedBookmark)
+        {
+            return Fail(3021, DaoErrors.NoCurrentRecord);
         }
         TextFieldRead text = Recordset.Cursor.ReadText(column);
         if (text.HasText)

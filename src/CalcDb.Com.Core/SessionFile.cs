@@ -335,6 +335,35 @@ public sealed class SessionFile : IPositionedFile
     public static SessionFile? CreateNewExclusive(string path, out OpenResult opened) =>
         SharedBacking.CreateExclusive(path, out opened) is { } backing ? new SessionFile(backing) : null;
 
+    /// <summary>Write synthesized initial database pages to a newly created exclusive <see cref="SessionFile"/>.</summary>
+    public static bool WriteNewDatabasePages(SessionFile file, FormatDescriptor format, byte[][] synthesizedPages, out string? error)
+    {
+        var revisions = new PreparedRevision[synthesizedPages.Length];
+        for (int i = 0; i < synthesizedPages.Length; i++)
+        {
+            revisions[i] = new PreparedRevision(i + 1, (ulong)i, synthesizedPages[i])
+            {
+                Initialize = true,
+                Purpose = WritePurpose.Initialize,
+            };
+        }
+        var unit = new PreparedUnit(format.PageSize, revisions);
+        ProgramCompilation compiled = NativeProgram.Compile(unit, ProgramPolicy.CrashOrderData, file.Incarnation, extent: 0);
+        if (!compiled.Succeeded)
+        {
+            error = "native program compilation failed: " + compiled.Failure;
+            return false;
+        }
+        NativeOutcome outcome = NativeProgramExecutor.Run(compiled.Program!, file);
+        if (!outcome.Completed)
+        {
+            error = $"write failed ({outcome.Kind}): {outcome.Cause}";
+            return false;
+        }
+        error = null;
+        return true;
+    }
+
     /// <summary>Optional callback invoked whenever <see cref="WriteAt"/> writes complete page bytes to the OS file, with the written page numbers and current extent in pages.</summary>
     public Action<IReadOnlyCollection<ulong>, ulong>? OnPagesWritten { get; set; }
 

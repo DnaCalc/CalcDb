@@ -124,9 +124,9 @@ internal readonly record struct EffectiveProvider(ProviderRoute Route, string Na
 {
     /// <summary>
     /// The public ACE provider names CalcDb admits (II-12 §16: the captured inventory; a name merely resembling ACE does
-    /// not establish that identity). Only this spelling was asked.
+    /// not establish that identity). Both 12.0 and 16.0 (<c>r-q74-lab-ready-gate</c> <c>8cfe58fbd6.a1</c> / <c>09ce34c140.a1</c>) are recorded.
     /// </summary>
-    public static readonly string[] AceNames = ["Microsoft.ACE.OLEDB.12.0"];
+    public static readonly string[] AceNames = ["Microsoft.ACE.OLEDB.12.0", "Microsoft.ACE.OLEDB.16.0"];
 
     /// <summary>ADO's default provider when none is named (ADO-CONN: a new Connection reports "MSDASQL").</summary>
     public const string Default = "MSDASQL";
@@ -1756,6 +1756,33 @@ internal sealed unsafe class ConnectionObject : AdoObject
     /// an ACE database natively through CalcDb's ISAM (W-09/native-read-query). Non-ACE providers are refused with
     /// NotModelled.AdoProvider leaving the Connection closed and Errors untouched.
     /// </summary>
+    internal static CallResult CreateOpenedAceConnection(string connectionString, out ConnectionObject? connection)
+    {
+        var candidate = new ConnectionObject();
+        EffectiveProvider effective = candidate.Effective(connectionString);
+        if (effective.Route == ProviderRoute.Refused)
+        {
+            candidate.Release();
+            connection = null;
+            return CallResult.Fail(effective.Refusal("Connection.Open"));
+        }
+        if (effective.Route != ProviderRoute.Ace)
+        {
+            candidate.Release();
+            connection = null;
+            return NotImplemented("Connection.Open: " + effective.Why);
+        }
+        CallResult result = candidate.OpenAceCore(connectionString, null, null, -1, effective);
+        if (result.Failure is not null)
+        {
+            candidate.Release();
+            connection = null;
+            return result;
+        }
+        connection = candidate;
+        return CallResult.Nothing;
+    }
+
     private CallResult Open(ReadOnlySpan<nint> args)
     {
         if (CheckNotConnecting(out CallResult? connRes))
@@ -1887,6 +1914,11 @@ internal sealed unsafe class ConnectionObject : AdoObject
             return NotImplemented($"Connection.Open with Options={options} (not asked)");
         }
 
+        return OpenAceCore(openText, userArg, passwordArg, options, effective);
+    }
+
+    private CallResult OpenAceCore(string? openText, string? userArg, string? passwordArg, int options, EffectiveProvider effective)
+    {
         var initValues = new Dictionary<string, OwnedVariant>(StringComparer.Ordinal);
         bool propsModeModified = false;
         int propsModeValue = 16;

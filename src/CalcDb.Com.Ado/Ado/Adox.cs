@@ -4,6 +4,7 @@ using CalcDb.Com.Declarations;
 using CalcDb.Com.Host;
 using CalcDb.Format;
 using CalcDb.Foundation;
+using CalcDb.Storage.Windows;
 using CalcDb.Values;
 
 namespace CalcDb.Com.Ado;
@@ -25,6 +26,18 @@ internal static class AdoxRegistration
         NativeVariant raw = ByRefValues.Dereference(Args.Cell(arg));
         return raw.Type is VarType.I2 or VarType.I4 or VarType.I1 or VarType.UI1 or VarType.UI2 or VarType.UI4 or VarType.I8 or VarType.UI8;
     }
+
+    internal static CallResult ItemNotFound(string source) =>
+        CallResult.Fail(new Failure(
+            FailureKind.Ado,
+            unchecked((int)(0x800A0000u | (uint)AdoErrors.ItemNotFound.Code)),
+            source,
+            AdoErrors.ItemNotFound.Description,
+            AdoErrors.HelpFile,
+            AdoErrors.ItemNotFound.HelpContext)
+        {
+            PublishesErrorInfo = false,
+        });
 }
 
 /// <summary>
@@ -37,12 +50,16 @@ internal sealed unsafe class AdoxCatalogObject : AdoObject
     private static readonly nint Vtable = DualEntries.Build(Decl);
     private static readonly OperationTable Operations = new OperationTable(Decl)
         .Get("Tables", static (self, _) => ((AdoxCatalogObject)self).GetTables())
+        .Get("Views", static (self, _) => ((AdoxCatalogObject)self).GetViews())
         .Get("ActiveConnection", static (self, _) => ((AdoxCatalogObject)self).GetActiveConnection())
         .Put("ActiveConnection", static (self, args) => ((AdoxCatalogObject)self).PutActiveConnection(args[0]))
-        .PutRef("ActiveConnection", static (self, args) => ((AdoxCatalogObject)self).PutActiveConnection(args[0]));
+        .PutRef("ActiveConnection", static (self, args) => ((AdoxCatalogObject)self).PutActiveConnection(args[0]))
+        .Method("Create", static (self, args) => ((AdoxCatalogObject)self).CreateDatabase(args[0]));
 
     private ConnectionObject? _activeConnection;
     private AdoxTablesObject? _tables;
+    private AdoxViewsObject? _views;
+    internal bool IsReleased { get; private set; }
 
     private AdoxCatalogObject() : base(Decl, Vtable, "ADOX.Catalog")
     {
@@ -59,6 +76,132 @@ internal sealed unsafe class AdoxCatalogObject : AdoObject
     {
         _tables ??= new AdoxTablesObject(this);
         return Object(_tables);
+    }
+
+    private CallResult GetViews()
+    {
+        _views ??= new AdoxViewsObject(this);
+        return Object(_views);
+    }
+
+    private CallResult CreateDatabase(nint arg)
+    {
+        if (Args.Text(arg) is not { } connectString)
+        {
+            return CallResult.Fail(Failure.NotImplemented("ADOX.Catalog.Create requires a BSTR connection string"));
+        }
+        ConnectionText parsed = ConnectionText.Parse(connectString);
+        if (parsed.Keys.Count == 0 || parsed.Keys.Any(static k => !k.HasEquals))
+        {
+            // r-q74-lab-ready-gate/adox-types-create-views-delete-and-parentcatalog-accdb 8cfe58fbd6.a1 call 3:
+            // bare file paths fail 0x80040E73 with Null EXCEPINFO Source and absent IErrorInfo.
+            return CallResult.Fail(new Failure(
+                FailureKind.Ado,
+                unchecked((int)0x80040E73),
+                "",
+                "Format of the initialization string does not conform to the OLE DB specification.")
+            {
+                PublishesErrorInfo = false,
+                NullExcepSource = true,
+            });
+        }
+        foreach (ConnectionKey key in parsed.Keys)
+        {
+            if (!string.Equals(key.Key, "Provider", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(key.Key, "Data Source", StringComparison.OrdinalIgnoreCase))
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AdoxCatalogCreateOptions",
+                    $"ADOX.Catalog.Create option '{key.Key}' is not recorded"));
+            }
+        }
+        ConnectionKey[] providerKeys = parsed.Named("Provider", out bool providerCaseVariant);
+        if (providerCaseVariant)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoxCatalogCreateProvider",
+                "ADOX.Catalog.Create with non-canonical Provider key casing is not recorded"));
+        }
+        string[] providers = [.. providerKeys.Select(static k => k.Value).Distinct(StringComparer.Ordinal)];
+        if (providers.Length != 1 || !EffectiveProvider.AceNames.Contains(providers[0], StringComparer.Ordinal))
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoxCatalogCreateProvider",
+                $"ADOX.Catalog.Create requires an ACE OLE DB Provider ({string.Join(", ", EffectiveProvider.AceNames)})"));
+        }
+        ConnectionKey[] dsKeys = parsed.Named("Data Source", out bool dsCaseVariant);
+        if (dsCaseVariant)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoxCatalogCreateDataSource",
+                "ADOX.Catalog.Create with non-canonical Data Source key casing is not recorded"));
+        }
+        string[] dataSources = [.. dsKeys.Select(static k => k.Value).Distinct(StringComparer.Ordinal)];
+        if (dataSources.Length != 1 || string.IsNullOrWhiteSpace(dataSources[0]))
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoxCatalogCreateDataSource",
+                "ADOX.Catalog.Create requires a single non-empty Data Source"));
+        }
+        string fullPath;
+        try
+        {
+            fullPath = Path.GetFullPath(dataSources[0]);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxCatalogCreatePath", ex.Message));
+        }
+        if (!fullPath.EndsWith(".accdb", StringComparison.OrdinalIgnoreCase))
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoxCatalogCreateNonAccdb",
+                "ADOX.Catalog.Create is recorded only for .accdb targets"));
+        }
+        string? directory = Path.GetDirectoryName(fullPath);
+        if (!string.IsNullOrEmpty(directory) && !Directory.Exists(directory))
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoxCatalogCreateMissingDirectory",
+                $"Directory '{directory}' does not exist"));
+        }
+
+        FormatDescriptor format = FormatDescriptor.Jet4Family;
+        NewDatabaseRequest request = NewDatabaseRequest.Accdb(NewDatabaseRequest.GeneralLegacySort);
+        byte[][] synthesizedPages = NewDatabaseSynthesizer.SynthesizePages(request, format);
+        if (SessionFile.CreateNewExclusive(fullPath, out OpenResult opened) is not { } file)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                opened.AlreadyExists ? "NotModelled.AdoxCatalogCreateAlreadyExists" : "NotModelled.AdoxCatalogCreateFileError",
+                $"ADOX.Catalog.Create could not create '{fullPath}' (alreadyExists={opened.AlreadyExists}, pathNotFound={opened.PathNotFound}, win32={opened.NativeError})"));
+        }
+
+        bool created = true;
+        try
+        {
+            bool written = SessionFile.WriteNewDatabasePages(file, format, synthesizedPages, out string? writeError);
+            file.Dispose();
+            if (!written)
+            {
+                return CallResult.Fail(Failure.NotImplemented("ADOX.Catalog.Create write failed: " + writeError));
+            }
+            CallResult openRes = ConnectionObject.CreateOpenedAceConnection(connectString, out ConnectionObject? cn);
+            if (openRes.Failure is not null || cn is null)
+            {
+                return openRes.Failure is not null ? openRes : CallResult.Fail(Failure.NotImplemented("ADOX.Catalog.Create open failed"));
+            }
+            created = false;
+            _activeConnection?.Release();
+            _activeConnection = cn;
+            return Object(cn);
+        }
+        finally
+        {
+            if (created)
+            {
+                try { File.Delete(fullPath); } catch { }
+            }
+        }
     }
 
     private CallResult GetActiveConnection() =>
@@ -92,9 +235,13 @@ internal sealed unsafe class AdoxCatalogObject : AdoObject
 
     protected override void OnFinalRelease()
     {
+        IsReleased = true;
         _tables?.InvalidateOwner();
         _tables?.Release();
         _tables = null;
+        _views?.InvalidateOwner();
+        _views?.Release();
+        _views = null;
         _activeConnection?.Release();
         _activeConnection = null;
         base.OnFinalRelease();
@@ -110,9 +257,11 @@ internal sealed unsafe class AdoxTablesObject : AdoObject
         .Get("Count", static (self, _) => ((AdoxTablesObject)self).GetCount())
         .Method("Refresh", static (self, _) => ((AdoxTablesObject)self).Refresh())
         .Get("Item", static (self, args) => ((AdoxTablesObject)self).Item(args[0]))
-        .Method("Append", static (self, args) => ((AdoxTablesObject)self).Append(args[0]));
+        .Method("Append", static (self, args) => ((AdoxTablesObject)self).Append(args[0]))
+        .Method("Delete", static (self, args) => ((AdoxTablesObject)self).Delete(args[0]));
 
     private AdoxCatalogObject? _catalog;
+    private readonly Dictionary<string, AdoxTableObject> _tableObjects = new(StringComparer.OrdinalIgnoreCase);
 
     public AdoxTablesObject(AdoxCatalogObject catalog) : base(Decl, Vtable, "ADOX.Tables")
     {
@@ -122,6 +271,17 @@ internal sealed unsafe class AdoxTablesObject : AdoObject
     protected override OperationTable Table => Operations;
 
     internal void InvalidateOwner() => _catalog = null;
+
+    protected override void OnFinalRelease()
+    {
+        _catalog = null;
+        foreach (AdoxTableObject table in _tableObjects.Values)
+        {
+            table.Release();
+        }
+        _tableObjects.Clear();
+        base.OnFinalRelease();
+    }
 
     private AdoOpenSession? ActiveSession(out Failure? refusal)
     {
@@ -136,10 +296,38 @@ internal sealed unsafe class AdoxTablesObject : AdoObject
         return session;
     }
 
-    private static List<CatalogEntry> UserTables(AdoOpenSession session) =>
-        [.. session.Catalog.LocalTables(session.Format).Where(static e =>
-            !e.Name.StartsWith("MSys", StringComparison.OrdinalIgnoreCase)
-            && !e.Name.StartsWith('~'))];
+    private sealed record ListedTableEntry(CatalogEntry Entry, string TableType);
+
+    private static List<ListedTableEntry> CatalogTables(AdoOpenSession session)
+    {
+        var entries = new List<ListedTableEntry>();
+        if (session.Catalog.TablesContainer is int container)
+        {
+            foreach (CatalogEntry entry in session.Catalog.Entries)
+            {
+                if (entry.ParentId != container)
+                {
+                    continue;
+                }
+                if (entry.Type == session.Format.Catalog.LocalTableType)
+                {
+                    if ((entry.Flags & 0x00030000) == 0x00030000)
+                    {
+                        continue;
+                    }
+                    entries.Add(new ListedTableEntry(entry, AdoSchema.ClassifyLocalTableType(entry)));
+                }
+                else if (entry.Type == 5
+                    && session.FindSavedQuery(entry.Name) is { } sq
+                    && AdoSchema.IsZeroParamView(session, sq))
+                {
+                    entries.Add(new ListedTableEntry(entry, "VIEW"));
+                }
+            }
+        }
+        entries.Sort(static (a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Entry.Name, b.Entry.Name));
+        return entries;
+    }
 
     private CallResult GetCount()
     {
@@ -147,17 +335,54 @@ internal sealed unsafe class AdoxTablesObject : AdoObject
         {
             return CallResult.Fail(refusal!);
         }
-        return Int32(UserTables(session).Count);
+        return Int32(CatalogTables(session).Count);
     }
 
     private CallResult Refresh()
     {
-        if (ActiveSession(out Failure? refusal) is null)
+        if (ActiveSession(out Failure? refusal) is not { } session)
         {
             return CallResult.Fail(refusal!);
         }
+        List<ListedTableEntry> current = CatalogTables(session);
+        var currentByName = new Dictionary<string, ListedTableEntry>(StringComparer.OrdinalIgnoreCase);
+        foreach (ListedTableEntry item in current)
+        {
+            currentByName[item.Entry.Name] = item;
+        }
+        foreach (KeyValuePair<string, AdoxTableObject> pair in _tableObjects.ToArray())
+        {
+            if (currentByName.TryGetValue(pair.Key, out ListedTableEntry? live))
+            {
+                pair.Value.SetTableType(live.TableType);
+            }
+            else
+            {
+                pair.Value.Release();
+                _tableObjects.Remove(pair.Key);
+            }
+        }
         return CallResult.Nothing;
     }
+
+    private static int MapNativeTypeToDataType(byte typeCode) => typeCode switch
+    {
+        NativeTypes.Boolean => 11,
+        NativeTypes.Byte => 17,
+        NativeTypes.Integer => 2,
+        NativeTypes.Long => 3,
+        NativeTypes.Currency => 6,
+        NativeTypes.Single => 4,
+        NativeTypes.Double => 5,
+        NativeTypes.DateTime => 7,
+        NativeTypes.Binary => 204,
+        NativeTypes.Text => 202,
+        NativeTypes.Ole => 205,
+        NativeTypes.Memo => 203,
+        NativeTypes.Guid => 72,
+        NativeTypes.Numeric => 131,
+        _ => 0,
+    };
 
     private CallResult Item(nint arg)
     {
@@ -165,8 +390,8 @@ internal sealed unsafe class AdoxTablesObject : AdoObject
         {
             return CallResult.Fail(refusal!);
         }
-        List<CatalogEntry> tables = UserTables(session);
-        CatalogEntry? target = null;
+        List<ListedTableEntry> tables = CatalogTables(session);
+        ListedTableEntry? target = null;
         if (AdoxRegistration.IsIntegerVariant(arg))
         {
             if (AdoArgs.Int32(arg) is int index && index >= 0 && index < tables.Count)
@@ -176,33 +401,34 @@ internal sealed unsafe class AdoxTablesObject : AdoObject
         }
         else if (Args.Text(arg) is { } name)
         {
-            target = tables.FirstOrDefault(t => string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase));
+            target = tables.FirstOrDefault(t => string.Equals(t.Entry.Name, name, StringComparison.OrdinalIgnoreCase));
         }
         if (target is null)
         {
-            return CallResult.Fail(Failure.NotModelled(
-                "NotModelled.AdoxTablesItemMissing",
-                "ADOX.Tables.Item not found or unrecorded index form"));
+            return AdoxRegistration.ItemNotFound("ADOX.Tables");
         }
-        var table = new AdoxTableObject(target.Name, _catalog);
-        if (session.Definition(target, out _) is { } def)
+        if (_tableObjects.TryGetValue(target.Entry.Name, out AdoxTableObject? cached))
+        {
+            return Object(cached);
+        }
+        var table = new AdoxTableObject(target.Entry.Name, _catalog, target.TableType);
+        if (target.TableType != "VIEW" && session.Definition(target.Entry, out _) is { } def)
         {
             foreach (ColumnDescriptor col in def.Columns)
             {
-                int dataType = col.TypeCode switch
+                int dataType = MapNativeTypeToDataType(col.TypeCode);
+                bool nullable = (col.Flags & 0x02) != 0;
+                int definedSize = col.TypeCode switch
                 {
-                    NativeTypes.Long => 3,
-                    NativeTypes.Text => 202,
-                    NativeTypes.Guid => 72,
+                    NativeTypes.Text => col.Length / 2,
+                    NativeTypes.Binary => col.Length,
                     _ => 0,
                 };
-                bool nullable = (col.Flags & 0x02) != 0;
-                table.PopulateExistingColumn(col.Name, dataType, col.TypeCode == NativeTypes.Text ? col.Length / 2 : 0, col.IsAutoNumber, !nullable);
+                table.PopulateExistingColumn(col.Name, dataType, definedSize, col.IsAutoNumber, !nullable);
             }
         }
-        CallResult res = Object(table);
-        table.Release();
-        return res;
+        _tableObjects[target.Entry.Name] = table;
+        return Object(table);
     }
 
     private CallResult Append(nint arg)
@@ -275,8 +501,246 @@ internal sealed unsafe class AdoxTablesObject : AdoObject
                 "NotModelled.AdoxCreateTableAcceptedError",
                 mutErr.Describe()));
         }
+        // Preserve draft object identity and "" Type until Tables.Refresh() (8cfe58fbd6.a1 calls 113-117).
+        draft.AddRef();
+        if (_tableObjects.Remove(draft.TableName, out AdoxTableObject? oldCached))
+        {
+            oldCached.Release();
+        }
+        _tableObjects[draft.TableName] = draft;
         return CallResult.Nothing;
     }
+
+    private CallResult Delete(nint arg)
+    {
+        if (ActiveSession(out Failure? refusal) is not { } session)
+        {
+            return CallResult.Fail(refusal!);
+        }
+        List<ListedTableEntry> tables = CatalogTables(session);
+        ListedTableEntry? target = null;
+        if (AdoxRegistration.IsIntegerVariant(arg))
+        {
+            if (AdoArgs.Int32(arg) is int index && index >= 0 && index < tables.Count)
+            {
+                target = tables[index];
+            }
+        }
+        else if (Args.Text(arg) is { } name)
+        {
+            target = tables.FirstOrDefault(t => string.Equals(t.Entry.Name, name, StringComparison.OrdinalIgnoreCase));
+        }
+        if (target is null)
+        {
+            // r-q74-lab-ready-gate/adox-types-create-views-delete-and-parentcatalog-accdb 8cfe58fbd6.a1 call 127.
+            return AdoxRegistration.ItemNotFound("ADOX.Tables");
+        }
+        if (session.ReadOnly)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoxReadOnly",
+                "ADOX.Tables.Delete on a read-only Connection is not recorded"));
+        }
+        if (!session.Profile.IsAce)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoxNonAccdb",
+                "ADOX.Tables.Delete on a non-ACCDB file is not recorded"));
+        }
+        if (session.Transactions.Depth != 0)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoxInsideTransaction",
+                "ADOX.Tables.Delete inside a transaction is not recorded"));
+        }
+        if (target.TableType is not ("TABLE" or "VIEW"))
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoxDeleteSystemTable",
+                $"ADOX.Tables.Delete on '{target.Entry.Name}' ({target.TableType}) is not recorded"));
+        }
+        if (session.OpenSchemaWriter(out string? writerFailure) is not { } writer)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.SchemaWriter",
+                writerFailure ?? "SchemaWriter unavailable"));
+        }
+        SchemaOutcome outcome = target.TableType == "VIEW"
+            ? writer.DeleteQueryDef(session.Transactions, target.Entry.Name, out _, isAdoDdl: true)
+            : writer.DropTable(session.Transactions, new DropTableRequest(target.Entry.Name, SchemaRoute.Ado));
+        if (outcome.PublishedAny || outcome.Succeeded)
+        {
+            session.SqlSchemaPublished(outcome.ExtentPages);
+        }
+        if (outcome.Refused is { } refused)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoxDeleteRefused",
+                refused.NotWritten ?? $"ADOX delete '{target.Entry.Name}' refused with ACE error {refused.Error}"));
+        }
+        if (outcome.Accepted.Error is { } mutErr)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoxDeleteAcceptedError",
+                mutErr.Describe()));
+        }
+        if (_tableObjects.Remove(target.Entry.Name, out AdoxTableObject? removed))
+        {
+            removed.Release();
+        }
+        return CallResult.Nothing;
+    }
+}
+
+/// <summary>ADOX.Views collection on <see cref="AdoxCatalogObject"/>.</summary>
+internal sealed unsafe class AdoxViewsObject : AdoObject
+{
+    private static readonly InterfaceDecl Decl = AdoxRegistration.Use(AdoxTypes.Views);
+    private static readonly nint Vtable = DualEntries.Build(Decl);
+    private static readonly OperationTable Operations = new OperationTable(Decl)
+        .Get("Count", static (self, _) => ((AdoxViewsObject)self).GetCount())
+        .Method("Refresh", static (self, _) => ((AdoxViewsObject)self).Refresh())
+        .Get("Item", static (self, args) => ((AdoxViewsObject)self).Item(args[0]))
+        .Method("Append", static (_, _) => CallResult.Fail(Failure.NotModelled("NotModelled.AdoxViewsAppend", "ADOX.Views.Append is not recorded")))
+        .Method("Delete", static (_, _) => CallResult.Fail(Failure.NotModelled("NotModelled.AdoxViewsDelete", "ADOX.Views.Delete is not recorded")));
+
+    private AdoxCatalogObject? _catalog;
+    private readonly Dictionary<string, AdoxViewObject> _viewObjects = new(StringComparer.OrdinalIgnoreCase);
+
+    public AdoxViewsObject(AdoxCatalogObject catalog) : base(Decl, Vtable, "ADOX.Views")
+    {
+        _catalog = catalog;
+    }
+
+    protected override OperationTable Table => Operations;
+
+    internal void InvalidateOwner() => _catalog = null;
+
+    protected override void OnFinalRelease()
+    {
+        _catalog = null;
+        foreach (AdoxViewObject view in _viewObjects.Values)
+        {
+            view.Release();
+        }
+        _viewObjects.Clear();
+        base.OnFinalRelease();
+    }
+
+    private AdoOpenSession? ActiveSession(out Failure? refusal)
+    {
+        if (_catalog is null || _catalog.ActiveConnection is not { IsOpen: true, OpenSession: { } session })
+        {
+            refusal = Failure.NotModelled(
+                "NotModelled.AdoxNoActiveConnection",
+                "ADOX.Views requires an open CalcDb ADODB.Connection assigned to Catalog.ActiveConnection");
+            return null;
+        }
+        refusal = null;
+        return session;
+    }
+
+    private static List<CatalogEntry> CatalogViews(AdoOpenSession session)
+    {
+        var views = new List<CatalogEntry>();
+        if (session.Catalog.TablesContainer is int container)
+        {
+            foreach (CatalogEntry entry in session.Catalog.Entries)
+            {
+                if (entry.ParentId == container
+                    && entry.Type == 5
+                    && session.FindSavedQuery(entry.Name) is { } sq
+                    && AdoSchema.IsZeroParamView(session, sq))
+                {
+                    views.Add(entry);
+                }
+            }
+        }
+        views.Sort(static (a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name));
+        return views;
+    }
+
+    private CallResult GetCount()
+    {
+        if (ActiveSession(out Failure? refusal) is not { } session)
+        {
+            return CallResult.Fail(refusal!);
+        }
+        return Int32(CatalogViews(session).Count);
+    }
+
+    private CallResult Refresh()
+    {
+        if (ActiveSession(out Failure? refusal) is not { } session)
+        {
+            return CallResult.Fail(refusal!);
+        }
+        var currentNames = new HashSet<string>(CatalogViews(session).Select(static e => e.Name), StringComparer.OrdinalIgnoreCase);
+        foreach (KeyValuePair<string, AdoxViewObject> pair in _viewObjects.ToArray())
+        {
+            if (!currentNames.Contains(pair.Key))
+            {
+                pair.Value.Release();
+                _viewObjects.Remove(pair.Key);
+            }
+        }
+        return CallResult.Nothing;
+    }
+
+    private CallResult Item(nint arg)
+    {
+        if (ActiveSession(out Failure? refusal) is not { } session)
+        {
+            return CallResult.Fail(refusal!);
+        }
+        List<CatalogEntry> views = CatalogViews(session);
+        CatalogEntry? target = null;
+        if (AdoxRegistration.IsIntegerVariant(arg))
+        {
+            if (AdoArgs.Int32(arg) is int index && index >= 0 && index < views.Count)
+            {
+                target = views[index];
+            }
+        }
+        else if (Args.Text(arg) is { } name)
+        {
+            target = views.FirstOrDefault(v => string.Equals(v.Name, name, StringComparison.OrdinalIgnoreCase));
+        }
+        if (target is null)
+        {
+            return AdoxRegistration.ItemNotFound("ADOX.Views");
+        }
+        if (_viewObjects.TryGetValue(target.Name, out AdoxViewObject? cached))
+        {
+            return Object(cached);
+        }
+        var view = new AdoxViewObject(target.Name);
+        _viewObjects[target.Name] = view;
+        return Object(view);
+    }
+}
+
+/// <summary>ADOX.View object in <see cref="AdoxViewsObject"/>.</summary>
+internal sealed unsafe class AdoxViewObject : AdoObject
+{
+    private static readonly InterfaceDecl Decl = AdoxRegistration.Use(AdoxTypes.View);
+    private static readonly nint Vtable = DualEntries.Build(Decl);
+    private static readonly OperationTable Operations = new OperationTable(Decl)
+        .Get("Name", static (self, _) => Text(((AdoxViewObject)self)._name))
+        .Get("Command", static (_, _) => CallResult.Fail(Failure.NotModelled("NotModelled.AdoxViewCommand", "ADOX.View.Command is not recorded")))
+        .Put("Command", static (_, _) => CallResult.Fail(Failure.NotModelled("NotModelled.AdoxViewCommand", "ADOX.View.Command is not recorded")))
+        .PutRef("Command", static (_, _) => CallResult.Fail(Failure.NotModelled("NotModelled.AdoxViewCommand", "ADOX.View.Command is not recorded")))
+        .Get("DateCreated", static (_, _) => CallResult.Fail(Failure.NotModelled("NotModelled.AdoxViewDates", "ADOX.View.DateCreated is not recorded")))
+        .Get("DateModified", static (_, _) => CallResult.Fail(Failure.NotModelled("NotModelled.AdoxViewDates", "ADOX.View.DateModified is not recorded")));
+
+    private readonly string _name;
+
+    public AdoxViewObject(string name) : base(Decl, Vtable, "ADOX.View")
+    {
+        _name = name;
+    }
+
+    protected override OperationTable Table => Operations;
 }
 
 /// <summary>ADOX.Table object (coclass CLSID {00000609-0000-0010-8000-00AA006D2EA4}, default interface _Table).</summary>
@@ -288,20 +752,21 @@ internal sealed unsafe class AdoxTableObject : AdoObject
         .Get("Columns", static (self, _) => ((AdoxTableObject)self).GetColumns())
         .Get("Name", static (self, _) => Text(((AdoxTableObject)self).TableName))
         .Put("Name", static (self, args) => ((AdoxTableObject)self).PutName(args[0]))
-        .Get("Type", static (_, _) => Text("TABLE"))
+        .Get("Type", static (self, _) => Text(((AdoxTableObject)self)._tableType))
         .Get("ParentCatalog", static (self, _) => ((AdoxTableObject)self).GetParentCatalog())
         .Put("ParentCatalog", static (self, args) => ((AdoxTableObject)self).PutParentCatalog(args[0]))
         .PutRef("ParentCatalog", static (self, args) => ((AdoxTableObject)self).PutParentCatalog(args[0]));
 
     private readonly AdoxColumnsObject _columns;
-    private AdoxCatalogObject? _parentCatalog;
+    private WeakReference<AdoxCatalogObject>? _parentCatalog;
     private string _name;
+    private string _tableType;
 
-    public AdoxTableObject(string name = "", AdoxCatalogObject? parentCatalog = null) : base(Decl, Vtable, "ADOX.Table")
+    public AdoxTableObject(string name = "", AdoxCatalogObject? parentCatalog = null, string tableType = "") : base(Decl, Vtable, "ADOX.Table")
     {
         _name = name;
-        _parentCatalog = parentCatalog;
-        _parentCatalog?.AddRef();
+        _tableType = tableType;
+        _parentCatalog = parentCatalog is { IsReleased: false } ? new WeakReference<AdoxCatalogObject>(parentCatalog) : null;
         _columns = new AdoxColumnsObject(this);
     }
 
@@ -312,7 +777,10 @@ internal sealed unsafe class AdoxTableObject : AdoObject
 
     internal string TableName => _name;
 
-    internal AdoxCatalogObject? ParentCatalog => _parentCatalog;
+    internal void SetTableType(string tableType) => _tableType = tableType;
+
+    internal AdoxCatalogObject? ParentCatalog =>
+        _parentCatalog is not null && _parentCatalog.TryGetTarget(out AdoxCatalogObject? cat) && !cat.IsReleased ? cat : null;
 
     internal IReadOnlyList<AdoxColumnObject> ColumnsCollection => _columns.Items;
 
@@ -334,14 +802,17 @@ internal sealed unsafe class AdoxTableObject : AdoObject
     }
 
     private CallResult GetParentCatalog() =>
-        _parentCatalog is { } cat ? Object(cat) : CallResult.Of(OwnedVariant.Empty());
+        ParentCatalog is { } cat ? Object(cat) : CallResult.Of(OwnedVariant.Empty());
 
     private CallResult PutParentCatalog(nint arg)
     {
         if (arg == 0 || (AdoArgs.IsObject(arg) && Args.Cell(arg)->Pointer == 0))
         {
-            _parentCatalog?.Release();
             _parentCatalog = null;
+            foreach (AdoxColumnObject col in _columns.Items)
+            {
+                col.ClearParentCatalog();
+            }
             return CallResult.Nothing;
         }
         if (Args.ObjectOf<AdoxCatalogObject>(arg) is not { } catalog)
@@ -350,15 +821,16 @@ internal sealed unsafe class AdoxTableObject : AdoObject
                 "NotModelled.AdoxTableParentCatalog",
                 "ADOX.Table.ParentCatalog requires a CalcDb ADOX.Catalog"));
         }
-        catalog.AddRef();
-        _parentCatalog?.Release();
-        _parentCatalog = catalog;
+        _parentCatalog = new WeakReference<AdoxCatalogObject>(catalog);
+        foreach (AdoxColumnObject col in _columns.Items)
+        {
+            col.SetParentCatalog(catalog);
+        }
         return CallResult.Nothing;
     }
 
     protected override void OnFinalRelease()
     {
-        _parentCatalog?.Release();
         _parentCatalog = null;
         _columns.InvalidateTable();
         _columns.Release();
@@ -505,9 +977,13 @@ internal sealed unsafe class AdoxColumnObject : AdoObject
         .Put("Name", static (self, args) => ((AdoxColumnObject)self).PutName(args[0]))
         .Get("DefinedSize", static (self, _) => Int32(((AdoxColumnObject)self)._definedSize))
         .Put("DefinedSize", static (self, args) => ((AdoxColumnObject)self).PutDefinedSize(args[0]))
+        .Get("NumericScale", static (self, _) => CallResult.OfScalar(VarType.UI1, ((AdoxColumnObject)self)._numericScale))
+        .Put("NumericScale", static (self, args) => ((AdoxColumnObject)self).PutNumericScale(args[0]))
+        .Get("Precision", static (self, _) => Int32(((AdoxColumnObject)self)._precision))
+        .Put("Precision", static (self, args) => ((AdoxColumnObject)self).PutPrecision(args[0]))
         .Get("Type", static (self, _) => Int32(((AdoxColumnObject)self)._dataType))
         .Put("Type", static (self, args) => ((AdoxColumnObject)self).PutDataType(args[0]))
-        .Get("Properties", static (self, _) => Object(((AdoxColumnObject)self)._properties))
+        .Get("Properties", static (self, _) => ((AdoxColumnObject)self).GetProperties())
         .Get("ParentCatalog", static (self, _) => ((AdoxColumnObject)self).GetParentCatalog());
 
     private static readonly (string Name, int Type)[] ColumnPropertyDefs =
@@ -529,44 +1005,49 @@ internal sealed unsafe class AdoxColumnObject : AdoObject
         ("Jet OLEDB:Hyperlink", 11),
     ];
 
-    private readonly PropertySlot[] _slots;
-    private readonly PropertiesObject _properties;
-    private AdoxCatalogObject? _parentCatalog;
+    private PropertySlot[]? _slots;
+    private PropertiesObject? _properties;
+    private Dictionary<string, bool>? _initialBools;
+    private WeakReference<AdoxCatalogObject>? _parentCatalog;
     private string _name;
     private int _dataType;
     private int _definedSize;
+    private int _precision;
+    private byte _numericScale;
 
     public AdoxColumnObject(string name, int dataType, int definedSize, AdoxCatalogObject? parentCatalog) : base(Decl, Vtable, "ADOX.Column")
     {
         _name = name;
         _dataType = dataType;
         _definedSize = definedSize;
-        _parentCatalog = parentCatalog;
-        _parentCatalog?.AddRef();
-        _slots = new PropertySlot[ColumnPropertyDefs.Length];
-        for (int i = 0; i < ColumnPropertyDefs.Length; i++)
-        {
-            (string propName, int propType) = ColumnPropertyDefs[i];
-            _slots[i] = new PropertySlot(new PropertyDescriptor(propName, propType, ReadWriteAttr), OwnedVariant.Empty(), PropertySlotKind.ClosedInit);
-        }
-        _properties = new PropertiesObject(_slots, static () => { }, static _ => { });
+        _parentCatalog = parentCatalog is { IsReleased: false } ? new WeakReference<AdoxCatalogObject>(parentCatalog) : null;
     }
 
     protected override OperationTable Table => Operations;
 
     internal string ColumnName => _name;
 
-    internal AdoxCatalogObject? ParentCatalog => _parentCatalog;
+    internal AdoxCatalogObject? ParentCatalog =>
+        _parentCatalog is not null && _parentCatalog.TryGetTarget(out AdoxCatalogObject? cat) && !cat.IsReleased ? cat : null;
 
     internal void SetParentCatalog(AdoxCatalogObject catalog)
     {
-        catalog.AddRef();
-        _parentCatalog?.Release();
-        _parentCatalog = catalog;
+        _parentCatalog = new WeakReference<AdoxCatalogObject>(catalog);
+    }
+
+    internal void ClearParentCatalog()
+    {
+        _parentCatalog = null;
     }
 
     internal void SetInitialBool(string name, bool value)
     {
+        if (_slots is null)
+        {
+            _initialBools ??= new Dictionary<string, bool>(StringComparer.Ordinal);
+            _initialBools[name] = value;
+            return;
+        }
         foreach (PropertySlot slot in _slots)
         {
             if (string.Equals(slot.Descriptor.Name, name, StringComparison.Ordinal))
@@ -579,18 +1060,54 @@ internal sealed unsafe class AdoxColumnObject : AdoObject
         }
     }
 
+    private CallResult GetProperties()
+    {
+        if (_properties is null)
+        {
+            if (ParentCatalog is null)
+            {
+                // r-q74-lab-ready-gate/adox-types-create-views-delete-and-parentcatalog-accdb 8cfe58fbd6.a1 calls 48-68:
+                // accessing Column.Properties before ParentCatalog is bound permanently binds an empty 0-item Properties handle.
+                _properties = new PropertiesObject([], static () => { }, static _ => { });
+            }
+            else
+            {
+                _slots = new PropertySlot[ColumnPropertyDefs.Length];
+                for (int i = 0; i < ColumnPropertyDefs.Length; i++)
+                {
+                    (string propName, int propType) = ColumnPropertyDefs[i];
+                    if (_initialBools is not null && _initialBools.TryGetValue(propName, out bool initVal))
+                    {
+                        var slot = new PropertySlot(new PropertyDescriptor(propName, propType, ReadWriteAttr), OwnedVariant.FromBoolean(initVal), PropertySlotKind.ClosedInit);
+                        slot.Modified = true;
+                        _slots[i] = slot;
+                    }
+                    else
+                    {
+                        _slots[i] = new PropertySlot(new PropertyDescriptor(propName, propType, ReadWriteAttr), OwnedVariant.Empty(), PropertySlotKind.ClosedInit);
+                    }
+                }
+                _properties = new PropertiesObject(_slots, static () => { }, static _ => { });
+            }
+        }
+        return Object(_properties);
+    }
+
     internal NewField? ToNewField(out string? notModelled)
     {
-        foreach (PropertySlot slot in _slots)
+        if (_slots is not null)
         {
-            if (!slot.Modified)
+            foreach (PropertySlot slot in _slots)
             {
-                continue;
-            }
-            if (slot.Descriptor.Name is not ("Autoincrement" or "Nullable" or "Jet OLEDB:AutoGenerate" or "Jet OLEDB:Compressed UNICODE Strings"))
-            {
-                notModelled = $"ADOX.Column property '{slot.Descriptor.Name}' is not modelled";
-                return null;
+                if (!slot.Modified)
+                {
+                    continue;
+                }
+                if (slot.Descriptor.Name is not ("Autoincrement" or "Nullable" or "Jet OLEDB:AutoGenerate" or "Jet OLEDB:Compressed UNICODE Strings"))
+                {
+                    notModelled = $"ADOX.Column property '{slot.Descriptor.Name}' is not modelled";
+                    return null;
+                }
             }
         }
         bool autoIncrement = ReadModifiedBool("Autoincrement") ?? false;
@@ -598,9 +1115,19 @@ internal sealed unsafe class AdoxColumnObject : AdoObject
         bool autoGenerate = ReadModifiedBool("Jet OLEDB:AutoGenerate") ?? false;
         bool unicodeCompression = ReadModifiedBool("Jet OLEDB:Compressed UNICODE Strings") ?? true;
         bool required = nullable is bool n ? !n : true;
+        bool requiredOther = nullable == false;
+
+        if (_dataType is not (3 or 72) && (autoIncrement || autoGenerate))
+        {
+            notModelled = $"ADOX DataTypeEnum {_dataType} with Autoincrement or AutoGenerate is not recorded";
+            return null;
+        }
 
         switch (_dataType)
         {
+            case 2: // adSmallInt
+                notModelled = null;
+                return new NewField(_name, NewFieldType.Short, Required: requiredOther);
             case 3: // adInteger
                 if (autoGenerate)
                 {
@@ -614,15 +1141,24 @@ internal sealed unsafe class AdoxColumnObject : AdoObject
                 }
                 notModelled = null;
                 return new NewField(_name, NewFieldType.Long, Required: required);
-            case 202: // adVarWChar
-                if (autoIncrement || autoGenerate)
-                {
-                    notModelled = "ADOX adVarWChar column with Autoincrement or AutoGenerate is not recorded";
-                    return null;
-                }
-                int size = _definedSize > 0 ? _definedSize : 255;
+            case 4: // adSingle
                 notModelled = null;
-                return new NewField(_name, NewFieldType.Text, Size: size, Required: required, UnicodeCompression: unicodeCompression);
+                return new NewField(_name, NewFieldType.Single, Required: requiredOther);
+            case 5: // adDouble
+                notModelled = null;
+                return new NewField(_name, NewFieldType.Double, Required: requiredOther);
+            case 6: // adCurrency
+                notModelled = null;
+                return new NewField(_name, NewFieldType.Currency, Required: requiredOther);
+            case 7: // adDate
+                notModelled = null;
+                return new NewField(_name, NewFieldType.DateTime, Required: requiredOther);
+            case 11: // adBoolean
+                notModelled = null;
+                return new NewField(_name, NewFieldType.YesNo, Required: requiredOther);
+            case 17: // adUnsignedTinyInt
+                notModelled = null;
+                return new NewField(_name, NewFieldType.Byte, Required: requiredOther);
             case 72: // adGUID
                 if (autoIncrement)
                 {
@@ -636,6 +1172,39 @@ internal sealed unsafe class AdoxColumnObject : AdoObject
                 }
                 notModelled = null;
                 return new NewField(_name, NewFieldType.Guid, Required: required);
+            case 131: // adNumeric
+                if (_precision > 28)
+                {
+                    notModelled = $"ADOX Decimal Precision {_precision} > 28 is not modelled";
+                    return null;
+                }
+                notModelled = null;
+                byte prec = _precision > 0 ? (byte)_precision : (byte)18;
+                return new NewField(
+                    _name,
+                    NewFieldType.Decimal,
+                    Precision: prec,
+                    Scale: _numericScale,
+                    Required: requiredOther,
+                    ImplicitDecimalPrecision: _precision == 0);
+            case 202: // adVarWChar
+            {
+                int size = _definedSize > 0 ? _definedSize : 255;
+                notModelled = null;
+                return new NewField(_name, NewFieldType.Text, Size: size, Required: required, UnicodeCompression: unicodeCompression);
+            }
+            case 203: // adLongVarWChar
+                notModelled = null;
+                return new NewField(_name, NewFieldType.Memo, Required: required, UnicodeCompression: unicodeCompression);
+            case 204: // adVarBinary
+            {
+                int binSize = _definedSize > 0 ? _definedSize : 510;
+                notModelled = null;
+                return new NewField(_name, NewFieldType.VarBinary, Size: binSize, Required: requiredOther);
+            }
+            case 205: // adLongVarBinary
+                notModelled = null;
+                return new NewField(_name, NewFieldType.Ole, Required: requiredOther);
             default:
                 notModelled = $"ADOX DataTypeEnum {_dataType} is not modelled";
                 return null;
@@ -644,6 +1213,10 @@ internal sealed unsafe class AdoxColumnObject : AdoObject
 
     private bool? ReadModifiedBool(string name)
     {
+        if (_slots is null)
+        {
+            return _initialBools is not null && _initialBools.TryGetValue(name, out bool b) ? b : null;
+        }
         foreach (PropertySlot slot in _slots)
         {
             if (slot.Modified && string.Equals(slot.Descriptor.Name, name, StringComparison.Ordinal))
@@ -674,6 +1247,26 @@ internal sealed unsafe class AdoxColumnObject : AdoObject
         return CallResult.Nothing;
     }
 
+    private CallResult PutNumericScale(nint arg)
+    {
+        if (AdoArgs.Int32(arg) is not int scale || scale is < 0 or > 255)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxColumnNumericScale", "ADOX.Column.NumericScale requires a Byte (0..255)"));
+        }
+        _numericScale = (byte)scale;
+        return CallResult.Nothing;
+    }
+
+    private CallResult PutPrecision(nint arg)
+    {
+        if (AdoArgs.Int32(arg) is not int prec || prec is < 0 or > 255)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoxColumnPrecision", "ADOX.Column.Precision requires a non-negative Byte (0..255)"));
+        }
+        _precision = prec;
+        return CallResult.Nothing;
+    }
+
     private CallResult PutDataType(nint arg)
     {
         if (AdoArgs.Int32(arg) is not int dt)
@@ -685,14 +1278,14 @@ internal sealed unsafe class AdoxColumnObject : AdoObject
     }
 
     private CallResult GetParentCatalog() =>
-        _parentCatalog is { } cat ? Object(cat) : CallResult.Of(OwnedVariant.Empty());
+        ParentCatalog is { } cat ? Object(cat) : CallResult.Of(OwnedVariant.Empty());
 
     protected override void OnFinalRelease()
     {
-        _parentCatalog?.Release();
         _parentCatalog = null;
-        _properties.Invalidate();
-        _properties.Release();
+        _properties?.Invalidate();
+        _properties?.Release();
+        _properties = null;
         base.OnFinalRelease();
     }
 }

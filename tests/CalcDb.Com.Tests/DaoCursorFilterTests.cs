@@ -358,7 +358,10 @@ public sealed unsafe class DaoCursorFilterTests : IDisposable
         Ok(Method(rsDerDyn, "FindNext", "ID >= 2"));
         Assert.False(BoolValue(Ok(Get(rsDerDyn, "NoMatch"))));
         Assert.Equal(3, Int32Value(Ok(FieldValue(rsDerDyn, "ID"))));
-        AssertNotModelled(Method(rsDerDyn, "FindNext", "ID = 999"), "NotModelled.QueryRecordsetFindNoMatch");
+        // BUG-HRV-022 (09ce34c140.a1 calls 271-275): FindNext NoMatch restores prior position with NoMatch = True.
+        Ok(Method(rsDerDyn, "FindNext", "ID = 999"));
+        Assert.True(BoolValue(Ok(Get(rsDerDyn, "NoMatch"))));
+        Assert.Equal(3, Int32Value(Ok(FieldValue(rsDerDyn, "ID"))));
         Ok(Method(rsDerDyn, "Close"));
 
         // Table-qualified Filter ("Items.ID > 2") -> 3061 Expected 2.

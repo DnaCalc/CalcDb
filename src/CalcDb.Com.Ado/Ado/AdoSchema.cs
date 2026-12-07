@@ -159,7 +159,7 @@ internal static class AdoSchema
         (entry.Flags & unchecked((int)0x80000002)) != 0
         || entry.Name.StartsWith("MSys", StringComparison.OrdinalIgnoreCase);
 
-    private static string ClassifyLocalTableType(CatalogEntry entry)
+    internal static string ClassifyLocalTableType(CatalogEntry entry)
     {
         if ((entry.Flags & unchecked((int)0x80000000)) != 0)
         {
@@ -196,7 +196,7 @@ internal static class AdoSchema
     private static bool IsSelectViewCandidate(SavedQuery query) =>
         query.Family == QueryFamily.Select && query.DeclaredParameters.Count == 0;
 
-    private static bool IsZeroParamView(AdoOpenSession session, SavedQuery query)
+    internal static bool IsZeroParamView(AdoOpenSession session, SavedQuery query)
     {
         if (!IsSelectViewCandidate(query))
         {

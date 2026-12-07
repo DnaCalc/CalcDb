@@ -51,6 +51,9 @@ public sealed record Failure(FailureKind Kind, int Scode, string Source, string 
     /// </summary>
     public bool NullExcepStrings { get; init; }
 
+    /// <summary>When true, <see cref="ErrorPublication.ToExcepInfo"/> leaves <c>bstrSource</c> as null (<c>0</c>) while keeping <c>bstrDescription</c> (e.g. ADOX.Catalog.Create 0x80040E73).</summary>
+    public bool NullExcepSource { get; init; }
+
     /// <summary>The DAO error number (Error.Number): the scode's low word.</summary>
     public int Number => Scode & 0xFFFF;
 
@@ -107,7 +110,7 @@ public static unsafe partial class ErrorPublication
         if (info is not null)
         {
             *info = default;
-            info->Source = failure.NullExcepStrings ? 0 : Bstr(failure.Source);
+            info->Source = failure.NullExcepStrings || failure.NullExcepSource ? 0 : Bstr(failure.Source);
             info->Description = failure.NullExcepStrings ? 0 : Bstr(failure.Description);
             info->HelpFile = failure.HelpFile is null ? 0 : Bstr(failure.HelpFile);
             info->HelpContext = (uint)failure.HelpContext;

@@ -863,14 +863,14 @@ public sealed unsafe class AdoStreamAndPersistTests
             }
             Assert.Null(Call(st, "Close").Failure);
 
-            // F11: valid UTF-8 bytes under Charset="utf-8" refuse ReadText by name (only invalid UTF-8 -> 0x80070057 is recorded).
+            // BUG-SMP-031 (09ce34c140.a1 calls 19, 45, 55): valid UTF-8 ReadText(-1) decodes cleanly.
             Assert.Null(Put(st, "Type", 1).Failure);
             Assert.Null(Call(st, "Open").Failure);
             Assert.Null(Call(st, "Write", "hello"u8.ToArray()).Failure);
             Assert.Null(Put(st, "Position", 0).Failure);
             Assert.Null(Put(st, "Type", 2).Failure);
             Assert.Null(Put(st, "Charset", "utf-8").Failure);
-            AssertNotModelled(Call(st, "ReadText", -1), "NotModelled.AdoStreamReadValidUtf8");
+            Assert.Equal("hello", Call(st, "ReadText", -1).Value);
             Assert.Null(Call(st, "Close").Failure);
 
             // F11: Recordset.Open from closed Stream refuses by name.
