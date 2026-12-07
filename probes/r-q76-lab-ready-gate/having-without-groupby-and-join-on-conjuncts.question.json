@@ -1,0 +1,91 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q76-lab-ready-gate/having-without-groupby-and-join-on-conjuncts",
+  "bookRefs": ["R-SQL-1", "R-DAO-1", "II-11"],
+  "description": "Self-contained ACE 16 keep-pages probe for BUG-REV-045 & BUG-SMP-085: (1) non-grouped SELECT ... HAVING (1=0, V>2, V>20, ID>1, WHERE+HAVING, NoSuchCol=1, 1/0=1) via DAO OpenRecordset and SELECT INTO Execute; (2) parenthesized vs unparenthesized JOIN ... ON conjuncts across LEFT JOIN and INNER JOIN (with single-sided and two-sided predicates), capturing nativeRead keep: true before/after DDL and Close.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q76-q1.accdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "d0"},
+    {"op": "invoke", "target": "d0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY, V LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "d0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T VALUES (1, 10)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "d0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T VALUES (2, 20)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "d0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T VALUES (3, 30)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "d0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Customers (CustomerID LONG CONSTRAINT PK_Cust PRIMARY KEY, CustName TEXT(20), City TEXT(20))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "d0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Customers VALUES (1, 'Alice', 'Paris')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "d0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Customers VALUES (2, 'Bob', 'Lyon')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "d0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Customers VALUES (3, 'Cara', 'Paris')"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "d0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Orders (OrderID LONG CONSTRAINT PK_Ord PRIMARY KEY, CustomerID LONG, Freight CURRENCY, Shipped YESNO)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "d0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Orders VALUES (101, 1, 20.00, True)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "d0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Orders VALUES (102, 1, 10.00, False)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "d0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Orders VALUES (103, 2, 30.00, False)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "d0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Orders VALUES (104, 3, 25.00, True)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "d0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE PairA (Id LONG, F LONG, Tag TEXT(10))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "d0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO PairA VALUES (1, 10, 'a1')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "d0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO PairA VALUES (1, 20, 'a2')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "d0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE PairB (Id LONG, F LONG, Val TEXT(10))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "d0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO PairB VALUES (1, 10, 'b1')"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "d0", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "d0"},
+    {"op": "observeFiles", "label": "after-setup-close", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p0", "file": "work:q76-q1.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p0"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q76-q1.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T HAVING 1 = 0"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T HAVING V > 2"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T HAVING V > 20"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T HAVING ID > 1"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T WHERE ID > 1 HAVING ID < 3"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T HAVING NoSuchCol = 1"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM T HAVING 1/0 = 1"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID INTO THavOut FROM T HAVING ID > 1"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID INTO THavErr FROM T HAVING NoSuchCol = 1"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT c.CustomerID, c.CustName, o.OrderID FROM Customers AS c LEFT JOIN Orders AS o ON (c.CustomerID = o.CustomerID AND o.Shipped = True) ORDER BY c.CustomerID, o.OrderID"}, {"type": "i4", "value": 4}], "bind": "rj1"},
+    {"op": "invoke", "target": "rj1", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "rj1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rj1"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT c.CustomerID, c.CustName, o.OrderID FROM Customers AS c LEFT JOIN Orders AS o ON c.CustomerID = o.CustomerID AND o.Shipped = True ORDER BY c.CustomerID, o.OrderID"}, {"type": "i4", "value": 4}]},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT c.CustomerID, c.CustName, o.OrderID FROM Customers AS c LEFT JOIN Orders AS o ON (c.CustomerID = o.CustomerID AND o.Freight > 15) ORDER BY c.CustomerID, o.OrderID"}, {"type": "i4", "value": 4}], "bind": "rj2"},
+    {"op": "invoke", "target": "rj2", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "rj2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rj2"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT c.CustomerID, c.CustName, o.OrderID FROM Customers AS c LEFT JOIN Orders AS o ON (c.CustomerID = o.CustomerID AND c.City = 'Paris') ORDER BY c.CustomerID, o.OrderID"}, {"type": "i4", "value": 4}], "bind": "rj3"},
+    {"op": "invoke", "target": "rj3", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "rj3", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rj3"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT c.CustomerID, c.CustName, o.OrderID FROM Customers AS c INNER JOIN Orders AS o ON (c.CustomerID = o.CustomerID AND o.Shipped = True) ORDER BY c.CustomerID, o.OrderID"}, {"type": "i4", "value": 4}], "bind": "rj4"},
+    {"op": "invoke", "target": "rj4", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "rj4", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rj4"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT a.CustomerID AS Id1, b.CustomerID AS Id2, a.City FROM Customers AS a INNER JOIN Customers AS b ON (a.City = b.City AND a.CustomerID < b.CustomerID) ORDER BY a.City, a.CustomerID, b.CustomerID"}, {"type": "i4", "value": 4}], "bind": "rj5"},
+    {"op": "invoke", "target": "rj5", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "rj5", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rj5"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT a.Id, a.F, a.Tag, b.Val FROM PairA AS a INNER JOIN PairB AS b ON a.Id = b.Id AND a.F = b.F ORDER BY a.Id, a.F"}, {"type": "i4", "value": 4}], "bind": "rj6"},
+    {"op": "invoke", "target": "rj6", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "rj6", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rj6"},
+
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db"},
+    {"op": "observeFiles", "label": "after-close", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p1", "file": "work:q76-q1.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p1", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p1"},
+
+    {"op": "release", "target": "eng"}
+  ]
+}
