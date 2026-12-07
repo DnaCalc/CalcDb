@@ -492,6 +492,166 @@ public sealed partial class SchemaWriterTests
         public void Dispose() { }
     }
 
+    private sealed class FailOnPage0PossibleEffectFile(IPositionedFile inner, int pageSize) : IPositionedFile, IPageSource
+    {
+        private bool _page1Written;
+
+        public ulong Incarnation => inner.Incarnation;
+
+        public FileIdentity Identity => inner.Identity;
+
+        public PageLoad Load(ImageId image, Memory<byte> frame, CancellationToken unwanted) =>
+            ((IPageSource)inner).Load(image, frame, unwanted);
+
+        public TransferReceipt ReadAt(ulong offset, Memory<byte> buffer, CancellationToken cancellation = default) =>
+            inner.ReadAt(offset, buffer, cancellation);
+
+        public TransferReceipt WriteAt(ulong offset, ReadOnlyMemory<byte> buffer, CancellationToken cancellation = default)
+        {
+            if (offset == (ulong)pageSize)
+            {
+                _page1Written = true;
+            }
+            TransferReceipt receipt = inner.WriteAt(offset, buffer, cancellation);
+            if (_page1Written && offset == 0)
+            {
+                // newPage0 landed on disk, then the driver reports an uncertain failure on page 0 -> NeedsResolution.
+                return new TransferReceipt
+                {
+                    FileIncarnation = Incarnation,
+                    RequestId = receipt.RequestId,
+                    RequestGeneration = receipt.RequestGeneration,
+                    Attempted = new ByteRange(offset, (ulong)buffer.Length),
+                    Status = TransferStatus.Failed,
+                    ProvenPrefixBytes = 0,
+                    PossibleEffect = new ByteRange(offset, (ulong)buffer.Length),
+                };
+            }
+            return receipt;
+        }
+
+        public FileOperationResult Flush() => inner.Flush();
+
+        public ulong GetExtent() => inner.GetExtent();
+
+        public FileOperationResult SetExtent(ulong extent) => inner.SetExtent(extent);
+
+        public void Dispose() { }
+    }
+
+    [Fact]
+    public void Wave46R64_bug_crb_098_accdb_page0_flush_failure_keeps_new_cipher_and_jet4_preflight_refuses_deferred()
+    {
+        // BUG-CRB-098: When newPage0 already landed on disk and the page-0 write/flush hits NeedsResolution,
+        // ChangeAccdbPassword must NOT revert EncryptedDatabaseFile.SwapCipher(oldCipher) or re-encrypt pages 1..N.
+        byte[] pga2 = ReadR64Handle("database-newpassword-and-encryption-accdb-mdb", "pga2");
+        Assert.True(DatabaseProtection.TryAuthenticate(pga2.AsSpan(0, D.PageSize), "pwl", out _, out IFormatPageCipher oldCipher, out _, D));
+
+        using (var inner = new MemoryDatabaseFile([.. pga2], D.PageSize))
+        {
+            var failingPage0 = new FailOnPage0PossibleEffectFile(inner, D.PageSize);
+            using var enc = new EncryptedDatabaseFile(failingPage0, failingPage0, D.PageSize, oldCipher);
+            using var ws = new TransactionCoordinator(new LockerId(1)) { Publisher = new FileTarget(enc) };
+            var cache = new PageCache(enc, enc.Incarnation, D.PageSize, 128);
+            CatalogSnapshot cat = CatalogBootstrap.Open(cache, D, inner.PageCount, out _)!;
+
+            NewPasswordOutcome unresolved = DatabasePasswordService.ChangePassword(
+                cache, ws, cat, inner.PageCount, D, readOnly: false, exclusiveSession: true, "pwl", "pw2", enc);
+            Assert.False(unresolved.Succeeded);
+            Assert.Equal(MutationOpen.Publication, unresolved.Accepted.Open);
+            Assert.True(ws.UnresolvedAttempts.ContainsKey(cache));
+
+            // Active cipher on live EncryptedDatabaseFile stays newCipher; disk authenticates under "pw2" cleanly.
+            byte[] diskAfter = inner.Snapshot();
+            Assert.True(DatabaseProtection.TryAuthenticate(diskAfter.AsSpan(0, D.PageSize), "pw2", out _, out IFormatPageCipher newCipher, out _, D));
+            using var inner2 = new MemoryDatabaseFile(diskAfter, D.PageSize);
+            using var enc2 = new EncryptedDatabaseFile(inner2, inner2, D.PageSize, newCipher);
+            var cache2 = new PageCache(enc2, enc2.Incarnation, D.PageSize, 128);
+            CatalogSnapshot? reopenedCat = CatalogBootstrap.Open(cache2, D, inner2.PageCount, out CatalogFailure? openFail);
+            Assert.NotNull(reopenedCat);
+            Assert.Null(openFail);
+            TableDefinition tDef2 = OpenTableFromCache(cache2, reopenedCat!, "T");
+            using var c2 = TableCursor.Open(cache2, D, tDef2, inner2.PageCount, 1, out _)!;
+            Assert.Equal(MoveOutcome.Moved, c2.MoveFirst());
+        }
+
+        // BUG-CRB-098 (review fix): Prior committed LastResolutionReceipt on workspace must NOT prevent
+        // ChangeAccdbPassword from reverting SwapCipher + disk pages when AcceptSchemaChange fails pre-publish.
+        using (var inner = new MemoryDatabaseFile([.. pga2], D.PageSize))
+        {
+            using var enc = new EncryptedDatabaseFile(inner, inner, D.PageSize, oldCipher);
+            using var ws = new TransactionCoordinator(new LockerId(1)) { Publisher = new FileTarget(enc) };
+            using var wsOther = new TransactionCoordinator(new LockerId(2)) { Publisher = new FileTarget(enc) };
+            var cache = new PageCache(enc, enc.Incarnation, D.PageSize, 128);
+            CatalogSnapshot cat = CatalogBootstrap.Open(cache, D, inner.PageCount, out _)!;
+
+            // Leave a prior Committed LastResolutionReceipt on ws.
+            Assert.Null(ws.BeginTrans());
+            Assert.True(ws.CommitTrans().Succeeded);
+            Assert.Equal(ResolutionLogicalOutcome.Committed, ws.LastResolutionReceipt?.LogicalScopeOutcome);
+
+            // Hold a page-0 TableDef lock on another workspace so AcceptSchemaChange refuses pre-publish.
+            LockAcquisition lock0 = wsOther.Lock(cache, [new LockResource(0, LockPurpose.TableDef)], LockLifetime.Transaction);
+            Assert.Null(lock0.Conflict);
+
+            NewPasswordOutcome blocked = DatabasePasswordService.ChangePassword(
+                cache, ws, cat, inner.PageCount, D, readOnly: false, exclusiveSession: true, "pwl", "pw2", enc);
+            Assert.False(blocked.Succeeded);
+            Assert.False(blocked.Accepted.Accepted);
+            Assert.Equal(MutationOpen.Conflict, blocked.Accepted.Open);
+
+            // Cipher on enc and disk pages 1..N must have been cleanly reverted to oldCipher ("pwl").
+            byte[] diskAfter = inner.Snapshot();
+            Assert.True(DatabaseProtection.TryAuthenticate(diskAfter.AsSpan(0, D.PageSize), "pwl", out _, out _, out _, D));
+            using var innerCheck = new MemoryDatabaseFile(diskAfter, D.PageSize);
+            using var encCheck = new EncryptedDatabaseFile(innerCheck, innerCheck, D.PageSize, oldCipher);
+            var cacheCheck = new PageCache(encCheck, encCheck.Incarnation, D.PageSize, 128);
+            CatalogSnapshot? reopenedCat = CatalogBootstrap.Open(cacheCheck, D, innerCheck.PageCount, out CatalogFailure? openFail);
+            Assert.NotNull(reopenedCat);
+            Assert.Null(openFail);
+            TableDefinition tDef = OpenTableFromCache(cacheCheck, reopenedCat!, "T");
+            using var cursor = TableCursor.Open(cacheCheck, D, tDef, innerCheck.PageCount, 1, out _)!;
+            Assert.Equal(MoveOutcome.Moved, cursor.MoveFirst());
+            wsOther.Dispose();
+        }
+
+        // BUG-CRB-098: Jet 4 ChangePassword inside BeginTrans refuses cleanly and depth-0 PreFlightNonDeferredSchemaChange refuses pending deferred QueryDef commit.
+        byte[] pgm0 = ReadR64Handle("database-newpassword-and-encryption-accdb-mdb", "pgm0");
+        using (var sm = new Session(pgm0, exclusive: true))
+        {
+            Assert.Null(sm.Workspace.BeginTrans());
+            OperationFrame? op = sm.Workspace.BeginOperation(out MutationError? opErr);
+            Assert.Null(opErr);
+            Assert.True(op!.Enlist(sm.Cache).Edit(0, new BytePatch(DatabaseHeaderEncoder.TrailingTableOffset, [0x01])).Succeeded);
+            op.Complete(null);
+
+            CatalogSnapshot catM = CatalogBootstrap.Open(sm.Cache, D, sm.Pages, out _)!;
+            NewPasswordOutcome blocked = DatabasePasswordService.ChangePassword(
+                sm.Cache, sm.Workspace, catM, sm.Pages, D, readOnly: false, exclusiveSession: true, "", "pw-a");
+            Assert.False(blocked.Succeeded);
+            Assert.Equal("NotModelled.NewPasswordInTransaction", blocked.NotModelledTag);
+            Assert.True(sm.Workspace.Rollback().Succeeded);
+
+            // At depth 0 with a deferred QueryDef commit pending on cache, Jet 4 ChangePassword refuses via PreFlightNonDeferredSchemaChange.
+            QueryRow[] qRows =
+            [
+                new(default, 0, QueryAttributes.Start, null, 0, null, null, null, [0, 0, 0, 1]),
+                new(default, 0, QueryAttributes.End, null, null, null, null, null, [0, 0, 0, 1]),
+                new(default, 0, QueryAttributes.Source, null, null, null, "T", null, [0, 0, 0, 1]),
+                new(default, 0, QueryAttributes.Output, "ID", 0, null, null, null, [0, 0, 0, 1]),
+            ];
+            SchemaOutcome qd = sm.Writer().CreateQueryDef(
+                sm.Workspace,
+                new CreateQueryDefRequest("QPreflight", QueryFamily.Select, qRows),
+                0, 0, out _);
+            Assert.True(qd.Succeeded);
+            NewPasswordOutcome preflightRefused = DatabasePasswordService.ChangePassword(
+                sm.Cache, sm.Workspace, catM, sm.Pages, D, readOnly: false, exclusiveSession: true, "", "pw-a");
+            Assert.False(preflightRefused.Succeeded);
+            Assert.Equal(MutationOpen.Publication, preflightRefused.Accepted.Open);
+        }
+    }
+
     private sealed class FileTarget(IPositionedFile file) : IPublicationTarget
     {
         public IPositionedFile? Writable(PageCache cache, IReadOnlyCollection<ulong> pages, out string? failure)

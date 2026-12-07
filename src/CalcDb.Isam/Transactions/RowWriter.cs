@@ -3038,14 +3038,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             failure = "the TableDef names no long-value maps for the column";
             return null;
         }
-        bool isAccdb = true;
-        using (PagePin? page0 = Seen(seen).Pin(0).Pin)
-        {
-            if (page0 is not null)
-            {
-                isAccdb = DatabaseHeader.IsAccdb(page0.Bytes, _d);
-            }
-        }
+        bool isAccdb = IsAccdb(seen);
         if (!isAccdb && spilled)
         {
             failure = "spilling an inline Memo long value onto an LVAL page in an MDB file is not recorded (R-FMT-2 LV form selection Open)";
@@ -3215,13 +3208,16 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         if (plan.Form == LongValueForm.SingleRow)
         {
             RowLocator loc = plan.First;
+            bool isAccdb = IsAccdb(seen);
             IReadOnlyList<uint>? free = UsageMaps.Pages(Seen(seen), _d, maps.FreeMap, ExtentOf(seen), out TraversalFailure? freeFailure);
             if (free is null)
             {
                 failure = $"the long-value free map cannot be read: {freeFailure?.Predicate}";
                 return false;
             }
-            if (!free.Contains(loc.Page) || (clearedFreeLvalPages is not null && clearedFreeLvalPages.Contains(loc.Page)))
+            bool clearedInSameOp = clearedFreeLvalPages is not null && clearedFreeLvalPages.Contains(loc.Page);
+            bool inFreeMap = free.Contains(loc.Page) && !clearedInSameOp;
+            if (!inFreeMap && (catalogDelete || !isAccdb || clearedInSameOp))
             {
                 failure = $"single-row LVAL page {loc.Page} is not in the long-value free map: whether removing a row returns it to the free map is not recorded (R-FMT-2 LV form selection and Overflow / deletion Open)";
                 return false;
@@ -3244,7 +3240,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             {
                 return false;
             }
-            if (!catalogDelete && target.End != _d.PageSize)
+            if (!catalogDelete && !isAccdb && target.End != _d.PageSize)
             {
                 failure = $"single-row LVAL slot {loc.Row} on page {loc.Page} is not the top row (end {target.End} != {_d.PageSize}): deleting a non-top single LVAL row is not recorded (R-FMT-2 LV form selection and Overflow / deletion Open)";
                 return false;
@@ -3276,6 +3272,25 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                 releasedAtClose.Add(loc.Page);
                 failure = null;
                 return true;
+            }
+            if (!catalogDelete && isAccdb && !inFreeMap)
+            {
+                int remainingFree = (int)_d.DataPage.FreeCount.Read(copy);
+                if (remainingFree >= LvalFreeMapStaysAtOrAbove)
+                {
+                    // evidence/r-q75-lab-ready-gate/mdb-readonly-rollback-large-dynaset-and-lval-accdb (1ca78a405e.a1 pa2 page 43/46):
+                    // deleting non-top single-row LVAL slot(s) from a full ACCDB LVAL page returns the page to the LV free map once >= 264B are free.
+                    if (!TryApplyMapBit(maps.FreeMap, loc.Page, seen, edits, allocator: null, out failure, member: true))
+                    {
+                        failure = $"the long-value free map: {failure}";
+                        return false;
+                    }
+                }
+                else if (remainingFree > LvalFreeMapLeavesAtOrBelow)
+                {
+                    failure = $"LVAL page {loc.Page} after slot deletion would keep {remainingFree} free bytes (between {LvalFreeMapLeavesAtOrBelow + 1} and {LvalFreeMapStaysAtOrAbove - 1}): whether it rejoins the long-value free map is not recorded (R-FMT-2 LV form selection and Map ownership Open)";
+                    return false;
+                }
             }
             edits.Add(new PageEdit(loc.Page, new LvalDeleteDelta(loc.Row, _d), PageRole.Data));
             failure = null;

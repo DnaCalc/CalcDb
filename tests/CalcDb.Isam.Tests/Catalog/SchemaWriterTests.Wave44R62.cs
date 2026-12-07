@@ -168,7 +168,9 @@ public sealed partial class SchemaWriterTests
         Assert.True(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.NorwegianSort, "aa", true, buf, out int noAaLen));
         Assert.Equal([0x7F, 0x79, 0x09, 0x01, 0x03, 0x00], buf[..noAaLen].ToArray());
         Assert.False(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.NorwegianSort, "ž", true, buf, out _));
-        Assert.False(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.DutchSort, "ij", true, buf, out _));
+        // r-q75-lab-ready-gate/non-english-collations-keys-accdb (7c93677578.a1): Dutch 'ij' encodes as separate Latin primaries 59 5B.
+        Assert.True(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.DutchSort, "ij", true, buf, out int nlIjLen));
+        Assert.Equal([0x7F, 0x59, 0x5B, 0x01, 0x00], buf[..nlIjLen].ToArray());
         // r-q73-lab-ready-gate/textkeys-general-modifier-prolonged-and-polish-accdb-mdb (r-q73-q2.a1 after-polish-close p45):
         // Polish 'ł' encodes as 7F 5F 05 01 00 while unrecorded Polish diacritics (e.g. 'ę') remain refused.
         Assert.True(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.PolishSort, "ł", true, buf, out int plLen));

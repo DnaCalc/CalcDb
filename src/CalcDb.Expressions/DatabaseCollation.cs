@@ -61,6 +61,8 @@ public sealed class DatabaseCollation : TextCollation
             LocaleTextKeys.SpanishId or
             LocaleTextKeys.DanishId or
             LocaleTextKeys.NorwegianId or
+            LocaleTextKeys.TurkishId or
+            LocaleTextKeys.DutchId or
             LocaleTextKeys.PolishId or
             LocaleTextKeys.LithuanianId)
         {

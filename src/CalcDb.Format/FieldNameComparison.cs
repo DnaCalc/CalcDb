@@ -31,7 +31,7 @@ public static class FieldNameComparison
 {
     private static bool IsRecordedExtraLocale(TextSortOrder order) =>
         order is { Reserved: 0, Version: 0 }
-        && order.Identifier is 1029 or 1030 or 1032 or 1034 or 1036 or 1041 or 1044 or 1045 or 1049 or 1053 or 1055 or 1063 or 2057;
+        && order.Identifier is 1029 or 1030 or 1032 or 1034 or 1036 or 1041 or 1043 or 1044 or 1045 or 1049 or 1053 or 1055 or 1063 or 2057;
 
     private static bool IsRecordedLocaleNonAsciiClash(string a, string b, TextSortOrder so, out bool isDuplicate)
     {

@@ -42,6 +42,7 @@ public static class QueryDefinitionCompiler
     private const short OptionPercent = 0x0020;
     private const short JoinInnerFlag = 1;
     private const short JoinLeftFlag = 2;
+    private const short JoinRightFlag = 3;
     private const short OptionUnionDistinct = 0x0003;
     private const short OptionUnionAll = 0x0001;
 
@@ -192,10 +193,6 @@ public static class QueryDefinitionCompiler
 
     private static QueryDefinitionCompilation CompileSelect(SelectSyntax select, short startFlag = 0)
     {
-        if (select.GroupBy.Count > 1)
-        {
-            return Open("NotModelled.QueryDefGroupBy", $"CreateQueryDef with {select.GroupBy.Count} GROUP BY terms (only single-term GROUP BY is recorded in r-cat-1/querydefs)");
-        }
         if (select.Having is not null && select.GroupBy.Count == 0)
         {
             return Open("NotModelled.QueryDefHaving", "CreateQueryDef with HAVING without GROUP BY (undecided in r-q39 / r-cat-1)");
@@ -251,7 +248,7 @@ public static class QueryDefinitionCompiler
         {
             return Open("NotModelled.QueryDefOwnerAccess", "CreateQueryDef combining WITH OWNERACCESS OPTION with other clauses or JOIN (only plain SELECT WITH OWNERACCESS OPTION is observed in r-q50-jk44-ddl-vis/ddl-view-create-drop-*)");
         }
-        if (ValidateSelectFrom(select, out string? leftTable, out string? rightTable, out short? joinFlag, out string? joinOn) is { } fromRefusal)
+        if (ValidateFrom(select, out List<QuerySourceSpec> sources, out List<QueryJoinSpec> joins) is { } fromRefusal)
         {
             return fromRefusal;
         }
@@ -266,18 +263,7 @@ public static class QueryDefinitionCompiler
             }
             b.Add(QueryAttributes.Output, flag: 0, name1: item.Alias, expression: item.Expression!.Text(src));
         }
-        if (joinFlag is { } jf)
-        {
-            // r-cat-1/querydefs QOuter (`LEFT JOIN`), QDistinctRow (`INNER JOIN`), and r-cat-1b/qd-updatable-by-shape QU2:
-            // Join(0x07, Flag=1|2, Name1=left, Name2=right, Expression=on) followed by both Source(0x05) rows in order.
-            b.Add(QueryAttributes.Join, flag: jf, name1: leftTable, name2: rightTable, expression: joinOn);
-            b.Add(QueryAttributes.Source, name1: leftTable);
-            b.Add(QueryAttributes.Source, name1: rightTable);
-        }
-        else
-        {
-            b.Add(QueryAttributes.Source, name1: leftTable);
-        }
+        EmitFrom(b, sources, joins);
         if (select.WithOwnerAccess)
         {
             // r-q50-jk44-ddl-vis/ddl-view-create-drop-accdb, ddl-view-create-drop-mdb V2: Options(0x03, Flag=0x0004).
@@ -287,10 +273,11 @@ public static class QueryDefinitionCompiler
         {
             b.Add(QueryAttributes.Where, expression: where.Text(src));
         }
-        if (select.GroupBy.Count == 1)
+        foreach (Fragment group in select.GroupBy)
         {
-            // r-cat-1/querydefs QGroup: GroupBy(0x09, Flag=0, Expression) followed by optional Having(0x0A).
-            b.Add(QueryAttributes.GroupBy, flag: 0, expression: select.GroupBy[0].Text(src));
+            // r-cat-1/querydefs QGroup & r-q75-lab-ready-gate/createquerydef-params-joins-groupby-accdb (0d71580177.a1 QGroupMulti):
+            // GroupBy(0x09, Flag=0, Expression) in encounter order followed by optional Having(0x0A).
+            b.Add(QueryAttributes.GroupBy, flag: 0, expression: group.Text(src));
         }
         if (select.Having is { } having)
         {
@@ -320,46 +307,126 @@ public static class QueryDefinitionCompiler
         return QueryDefinitionCompilation.Ok(QueryFamily.Select, b.Build());
     }
 
-    private static QueryDefinitionCompilation? ValidateSelectFrom(
+    private readonly record struct QuerySourceSpec(string Name, string? Alias);
+
+    private readonly record struct QueryJoinSpec(short Flag, string LeftKey, string RightKey, string On);
+
+    private static QueryDefinitionCompilation? ValidateFrom(
         SelectSyntax select,
-        out string? leftTable,
-        out string? rightTable,
-        out short? joinFlag,
-        out string? joinOn)
+        out List<QuerySourceSpec> sources,
+        out List<QueryJoinSpec> joins)
     {
-        leftTable = null;
-        rightTable = null;
-        joinFlag = null;
-        joinOn = null;
+        sources = [];
+        joins = [];
         if (select.From.Count != 1)
         {
-            return Open("NotModelled.QueryDefMultipleSources", $"CreateQueryDef with {select.From.Count} FROM sources (only one source or recorded single JOIN is modelled)");
+            return Open("NotModelled.QueryDefMultipleSources", $"CreateQueryDef with {select.From.Count} FROM sources (only one source or JOIN tree is modelled)");
         }
-        if (select.From[0] is JoinSource join)
+        return CollectFromNode(select.From[0], select.Source, sources, joins, out _);
+    }
+
+    private static QueryDefinitionCompilation? CollectFromNode(
+        SourceSyntax node,
+        string sourceText,
+        List<QuerySourceSpec> sources,
+        List<QueryJoinSpec> joins,
+        out List<string> keys)
+    {
+        keys = [];
+        switch (node)
         {
-            if (join.Left is not NamedSource { Alias: null } leftSrc || join.Right is not NamedSource { Alias: null } rightSrc)
-            {
-                return Open("NotModelled.QueryDefJoin", "CreateQueryDef JOIN with aliased, nested, or non-table source (only unaliased two-table JOIN is recorded in r-cat-1/querydefs)");
-            }
-            if (join.Kind is not (JoinKind.Inner or JoinKind.Left))
-            {
-                return Open("NotModelled.QueryDefJoin", $"CreateQueryDef with {join.Kind} JOIN (only INNER and LEFT JOIN are recorded in r-cat-1/querydefs / r-cat-1b/qd-updatable-by-shape)");
-            }
-            if (ValidatePlainIdentifier(leftSrc.Name, "JOIN left source") is { } leftRefusal)
-            {
-                return leftRefusal;
-            }
-            if (ValidatePlainIdentifier(rightSrc.Name, "JOIN right source") is { } rightRefusal)
-            {
-                return rightRefusal;
-            }
-            leftTable = leftSrc.Name;
-            rightTable = rightSrc.Name;
-            joinFlag = join.Kind == JoinKind.Inner ? JoinInnerFlag : JoinLeftFlag;
-            joinOn = join.On.Text(select.Source);
+            case NamedSource named:
+                if (!string.IsNullOrEmpty(named.ExternalConnect))
+                {
+                    return Open("NotModelled.QueryDefSource", "CreateQueryDef with external connect string on FROM source");
+                }
+                if (ValidatePlainIdentifier(named.Name, "FROM source") is { } nameRefusal)
+                {
+                    return nameRefusal;
+                }
+                if (ValidatePlainIdentifier(named.Alias, "FROM alias") is { } aliasRefusal)
+                {
+                    return aliasRefusal;
+                }
+                sources.Add(new QuerySourceSpec(named.Name, named.Alias));
+                keys.Add(named.ScopeName);
+                return null;
+
+            case JoinSource join:
+                if (CollectFromNode(join.Left, sourceText, sources, joins, out List<string> leftKeys) is { } leftFailure)
+                {
+                    return leftFailure;
+                }
+                if (CollectFromNode(join.Right, sourceText, sources, joins, out List<string> rightKeys) is { } rightFailure)
+                {
+                    return rightFailure;
+                }
+                string? leftKey = join.Left is NamedSource lNamed ? lNamed.ScopeName : FindEndpointKey(join.On.Syntax.Root, leftKeys);
+                string? rightKey = join.Right is NamedSource rNamed ? rNamed.ScopeName : FindEndpointKey(join.On.Syntax.Root, rightKeys);
+                if (leftKey is null || rightKey is null)
+                {
+                    return Open("NotModelled.QueryDefJoin", "CreateQueryDef nested JOIN whose ON clause does not identify the joined side by qualifier");
+                }
+                short joinFlag = join.Kind switch
+                {
+                    JoinKind.Inner => JoinInnerFlag,
+                    JoinKind.Left => JoinLeftFlag,
+                    _ => JoinRightFlag,
+                };
+                joins.Add(new QueryJoinSpec(joinFlag, leftKey, rightKey, join.On.Text(sourceText)));
+                keys.AddRange(leftKeys);
+                keys.AddRange(rightKeys);
+                return null;
+
+            case SubquerySource:
+                return Open("NotModelled.QueryDefSubquery", "CreateQueryDef with a subquery in FROM (undecided in r-q39)");
+
+            default:
+                return Open("NotModelled.QueryDefSource", "CreateQueryDef with an unrecorded FROM source shape");
+        }
+    }
+
+    private static string? FindEndpointKey(CalcDb.Expressions.SyntaxNode? root, List<string> candidateKeys)
+    {
+        if (root is null)
+        {
             return null;
         }
-        return ValidateSingleSource(select, out leftTable);
+        foreach (CalcDb.Expressions.SyntaxNode cur in BoundSelect.Walk(root))
+        {
+            if (cur.Kind == CalcDb.Expressions.SyntaxKind.Name && cur.Text is { } name)
+            {
+                int dot = name.IndexOf('.');
+                if (dot > 0)
+                {
+                    string q = name[..dot];
+                    if (q.Length >= 2 && q[0] == '[' && q[^1] == ']')
+                    {
+                        q = q[1..^1];
+                    }
+                    foreach (string k in candidateKeys)
+                    {
+                        if (string.Equals(q, k, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return k;
+                        }
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private static void EmitFrom(RowBuilder b, List<QuerySourceSpec> sources, List<QueryJoinSpec> joins)
+    {
+        foreach (QueryJoinSpec j in joins)
+        {
+            b.Add(QueryAttributes.Join, flag: j.Flag, name1: j.LeftKey, name2: j.RightKey, expression: j.On);
+        }
+        foreach (QuerySourceSpec s in sources)
+        {
+            b.Add(QueryAttributes.Source, name1: s.Name, name2: s.Alias);
+        }
     }
 
     private static QueryDefinitionCompilation CompileSelectInto(SelectSyntax select)
@@ -619,10 +686,6 @@ public static class QueryDefinitionCompiler
         {
             return Open("NotModelled.QueryDefCrosstabClause", "CreateQueryDef of a crosstab with DISTINCT/TOP/HAVING/ORDER BY or GROUP BY count other than 1 (only single-term GROUP BY is recorded in r-q39/crosstab-accdb)");
         }
-        if (string.IsNullOrEmpty(xtab.TransformAlias))
-        {
-            return Open("NotModelled.QueryDefCrosstabUnaliasedTransform", "CreateQueryDef of a crosstab without an AS alias on TRANSFORM (only aliased TRANSFORM is recorded in r-q39/crosstab-accdb)");
-        }
         if (ValidatePlainIdentifier(xtab.TransformAlias, "TRANSFORM alias") is { } xtabAliasRefusal)
         {
             return xtabAliasRefusal;
@@ -631,13 +694,13 @@ public static class QueryDefinitionCompiler
         {
             return Open("NotModelled.QueryDefCrosstabStar", "CreateQueryDef of a crosstab with * (undecided in r-q39)");
         }
-        if (ValidateSingleSource(select, out string? tableName) is { } sourceRefusal)
+        if (ValidateFrom(select, out List<QuerySourceSpec> sources, out List<QueryJoinSpec> joins) is { } sourceRefusal)
         {
             return sourceRefusal;
         }
 
-        // r-q39-querydef-bytes/crosstab-accdb:
-        // [0x00, 0xFF, 0x01(6), 0x06(0, Name1=alias, Expr=transform), 0x06(2, Expr=rowHeader)*, 0x05(T), 0x08?, 0x09(2, Expr=group), 0x09(1, Expr=pivot), 0x06(1, Expr=pivot)].
+        // r-q39-querydef-bytes/crosstab-accdb & r-q75-lab-ready-gate/createquerydef-params-joins-groupby-accdb (0d71580177.a1 QXtUnaliased):
+        // [0x00, 0xFF, 0x01(6), 0x06(0, Name1=alias?, Expr=transform), 0x06(2, Expr=rowHeader)*, 0x07*, 0x05+, 0x08?, 0x09(2, Expr=group), 0x09(1, Expr=pivot), 0x06(1, Expr=pivot)].
         string src = select.Source;
         var b = new RowBuilder();
         b.Add(QueryAttributes.Type, flag: TypeCrosstab);
@@ -650,7 +713,7 @@ public static class QueryDefinitionCompiler
             }
             b.Add(QueryAttributes.Output, flag: CrosstabGroupFlag, name1: item.Alias, expression: item.Expression!.Text(src));
         }
-        b.Add(QueryAttributes.Source, name1: tableName);
+        EmitFrom(b, sources, joins);
         if (select.Where is { } where)
         {
             b.Add(QueryAttributes.Where, expression: where.Text(src));
@@ -713,21 +776,44 @@ public static class QueryDefinitionCompiler
     {
         foreach (ParameterDeclaration p in parameters)
         {
-            if (ValidatePlainIdentifier(p.Name, "parameter name") is { } nameRefusal)
+            if (ValidateParameterName(p.Name) is { } nameRefusal)
             {
                 return nameRefusal;
             }
-            if (p.DaoType is NativeTypes.Long or NativeTypes.Integer && p.TextSize is null)
+            if (p.DaoType is NativeTypes.Boolean or NativeTypes.Integer or NativeTypes.Long or NativeTypes.Currency or NativeTypes.Double or NativeTypes.DateTime
+                && p.FieldType == p.DaoType
+                && p.TextSize is null)
             {
                 continue;
             }
-            if (p.DaoType == NativeTypes.Text && p.TextSize is > 0)
+            if (p.DaoType == NativeTypes.Text && p.FieldType == NativeTypes.Text && p.TextSize is > 0)
             {
                 continue;
             }
-            return Open("NotModelled.QueryDefParameterType", $"CreateQueryDef PARAMETERS type {p.DaoType} (size {p.TextSize?.ToString() ?? "none"}): only Long, Short, and Text(n) are recorded in r-q39/select-params-* and r-cat-1/create-accdb-queries");
+            return Open("NotModelled.QueryDefParameterType", $"CreateQueryDef PARAMETERS type {p.DaoType} (field {p.FieldType?.ToString() ?? "null"}, size {p.TextSize?.ToString() ?? "none"}): not recorded in r-q39/r-q75");
         }
         return null;
+    }
+
+    private static QueryDefinitionCompilation? ValidateParameterName(string name)
+    {
+        if (name.Length >= 3 && name[0] == '[' && name[^1] == ']')
+        {
+            ReadOnlySpan<char> inner = name.AsSpan(1, name.Length - 2);
+            if (inner.IsWhiteSpace())
+            {
+                return Open("NotModelled.QueryDefDelimitedIdentifier", $"CreateQueryDef parameter name '{name}' is whitespace-only");
+            }
+            foreach (char c in inner)
+            {
+                if (c is '[' or ']' || char.IsControl(c))
+                {
+                    return Open("NotModelled.QueryDefDelimitedIdentifier", $"CreateQueryDef parameter name '{name}' contains disallowed control/bracket characters");
+                }
+            }
+            return null;
+        }
+        return ValidatePlainIdentifier(name, "parameter name");
     }
 
     private static readonly HashSet<string> ReservedSqlKeywords = new(StringComparer.OrdinalIgnoreCase)

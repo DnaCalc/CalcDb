@@ -623,9 +623,16 @@ public sealed class ActionReplayTests(ITestOutputHelper output)
                     MarkFileDirty(db.File, $"NotModelled.DenyTableLock: {where}");
                     return;
                 }
-                if (db.File?.ActionCount > 0 && e.Args.Count > 0 && e.Args[0].Text is { } rsSql && IsSelectText(rsSql))
+                if (e.Args.Count > 0 && e.Args[0].Text is { } rsSql && IsSelectText(rsSql))
                 {
-                    OpenSelectRecordset(e, db, rsSql, where);
+                    if (db.File?.ActionCount > 0)
+                    {
+                        OpenSelectRecordset(e, db, rsSql, where);
+                    }
+                    else if (e.ExcepInfo is null && db.File is { Dirty: null } && e.Bind is not null)
+                    {
+                        TrackPreActionOpenRecordset(e, db, rsSql);
+                    }
                 }
             }
         }
@@ -938,6 +945,32 @@ public sealed class ActionReplayTests(ITestOutputHelper output)
             if (Check(where, $"{e.ExcepInfo.Scode} {expected}", $"{scode} {actual}"))
             {
                 ActionsMatched++;
+            }
+        }
+
+        private void TrackPreActionOpenRecordset(InvokeEvent e, DatabaseState db, string sql)
+        {
+            int type = e.Args.Count > 1 && e.Args[1].Integer is { } t ? int.Parse(t, CultureInfo.InvariantCulture) : 2;
+            if (type is not (2 or 4 or 8))
+            {
+                return;
+            }
+            BoundSelect? plan = BoundSelect.Prepare(sql, db, out _);
+            SelectCursor? cursor = null;
+            if (plan is not null)
+            {
+                cursor = SelectCursor.Open(plan, db, type switch { 2 => ResultKind.Dynaset, 4 => ResultKind.Snapshot, _ => ResultKind.ForwardOnly }, out _);
+            }
+            if (plan is not null && cursor is not null)
+            {
+                var rs = new RecordsetState { Plan = plan, Cursor = cursor };
+                _recordsets.Add(rs);
+                Bind(e, rs);
+            }
+            else
+            {
+                cursor?.Dispose();
+                plan?.Dispose();
             }
         }
 

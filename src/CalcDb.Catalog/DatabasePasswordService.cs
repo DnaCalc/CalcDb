@@ -120,6 +120,11 @@ public static class DatabasePasswordService
         DatabaseProtectionInfo info,
         string newPassword)
     {
+        if (workspace.PreFlightNonDeferredSchemaChange(cache) is { } preFail)
+        {
+            return new NewPasswordOutcome(null, null, Accepted: new AcceptOutcome(false, null, MutationOpen.Publication, preFail));
+        }
+
         byte[] oldDecoded = HeaderMask.Decode(currentPage0, d);
         Span<byte> oldSidKeystream = stackalloc byte[2];
         DatabaseHeaderEncoder.DeriveSidKeystream(oldDecoded, oldSidKeystream);
@@ -145,9 +150,10 @@ public static class DatabasePasswordService
             new(0, LockPurpose.TableDef),
         };
 
+        var source = new PageSource(cache, workspace);
         if ((xor0 | xor1) != 0)
         {
-            if (!TryCollectSidPatches(cache, catalog, catalog.ObjectTable, "Owner", pageCount, d, xor0, xor1, edits, footprint, out string? objFail))
+            if (!TryCollectSidPatches(source, catalog, catalog.ObjectTable, "Owner", pageCount, d, xor0, xor1, edits, footprint, out string? objFail))
             {
                 return new NewPasswordOutcome(null, null, "NotModelled.NewPassword", objFail);
             }
@@ -155,12 +161,12 @@ public static class DatabasePasswordService
                 && catalog.ByName(tablesContainer, "MSysACEs").Single is { } acesEntry
                 && TableDefSegmentView.Open((uint)acesEntry.Id, p =>
                 {
-                    using PagePin? pin = cache.Pin(p).Pin;
+                    using PagePin? pin = source.Pin(p).Pin;
                     return pin?.Bytes.ToArray();
                 }, d, 64, out _) is { } acesView
                 && TableDefDecoder.Decode(acesView, (uint)acesEntry.Id, d, out _) is { } acesTable)
             {
-                if (!TryCollectSidPatches(cache, catalog, acesTable, "SID", pageCount, d, xor0, xor1, edits, footprint, out string? aceFail))
+                if (!TryCollectSidPatches(source, catalog, acesTable, "SID", pageCount, d, xor0, xor1, edits, footprint, out string? aceFail))
                 {
                     return new NewPasswordOutcome(null, null, "NotModelled.NewPassword", aceFail);
                 }
@@ -201,7 +207,7 @@ public static class DatabasePasswordService
     }
 
     private static bool TryCollectSidPatches(
-        PageCache cache,
+        PageSource source,
         CatalogSnapshot catalog,
         TableDefinition table,
         string columnName,
@@ -222,7 +228,6 @@ public static class DatabasePasswordService
         }
         var seenPages = new HashSet<ulong>();
         var scanFailures = new List<TraversalFailure>();
-        var source = new PageSource(cache);
         foreach (RowView row in RowResolver.Scan(source, d, table, pageCount, scanFailures))
         {
             using (row)
@@ -249,7 +254,7 @@ public static class DatabasePasswordService
                 {
                     continue;
                 }
-                using PagePin? pagePin = cache.Pin(row.Data.Page).Pin;
+                using PagePin? pagePin = source.Pin(row.Data.Page).Pin;
                 if (pagePin is null || DataPages.CheckedSlot(pagePin.Bytes, row.Data.Row, d, out failure) is not { } slot)
                 {
                     failure ??= $"could not pin page {row.Data.Page}";
@@ -310,10 +315,11 @@ public static class DatabasePasswordService
             }
         }
 
+        var source = new PageSource(cache, workspace);
         // Verify all pages 0..pageCount-1 are readable via the active cipher before modifying any disk page.
         for (ulong pg = 1; pg < pageCount; pg++)
         {
-            using PagePin? pin = cache.Pin(pg).Pin;
+            using PagePin? pin = source.Pin(pg).Pin;
             if (pin is null)
             {
                 return new NewPasswordOutcome(null, null, "NotModelled.NewPassword", $"could not read page {pg} during ACCDB NewPassword");
@@ -334,7 +340,7 @@ public static class DatabasePasswordService
             // PageCache frames stay plaintext under EncryptedDatabaseFile, keeping held Dynasets valid (R-ENC-1 ENC-LIFE).
             for (ulong pg = 1; pg < pageCount; pg++)
             {
-                using (PagePin? pin = cache.Pin(pg).Pin)
+                using (PagePin? pin = source.Pin(pg).Pin)
                 {
                     if (pin is null)
                     {
@@ -383,6 +389,7 @@ public static class DatabasePasswordService
                 null,
                 NoPasswordMutationRules.Instance,
                 d.IndexDescriptor);
+            ResolutionReceipt? priorReceipt = workspace.LastResolutionReceipt;
             AcceptOutcome accepted = workspace.AcceptSchemaChange(
                 cache,
                 objectSemantics,
@@ -402,8 +409,37 @@ public static class DatabasePasswordService
                 });
             if (!accepted.Accepted || accepted.Error is not null || accepted.Open != MutationOpen.None)
             {
-                encryptedFile.SwapCipher(oldCipher);
-                RestoreDiskPages(encryptedFile.InnerFile, pageSize, lastWrittenPage, newCipher, oldCipher);
+                // BUG-CRB-098: Never revert SwapCipher or re-encrypt pages 1..N back to oldCipher if newPage0
+                // already landed on disk (NeedsResolution after page-0 write/flush fault or post-publish
+                // return error where newPage0 is committed on disk and in PageCache).
+                // Compare receipt identity against priorReceipt so a committed receipt from an earlier
+                // unrelated operation on this workspace never suppresses pre-publish rollback.
+                ResolutionReceipt? currentReceipt = workspace.LastResolutionReceipt;
+                bool thisAttemptCommitted = currentReceipt is not null
+                    && !ReferenceEquals(currentReceipt, priorReceipt)
+                    && currentReceipt.LogicalScopeOutcome == ResolutionLogicalOutcome.Committed;
+                bool canSafelyRevertToOldCipher = false;
+                if (!workspace.UnresolvedAttempts.ContainsKey(cache)
+                    && !thisAttemptCommitted)
+                {
+                    byte[] diskPage0 = ArrayPool<byte>.Shared.Rent(pageSize);
+                    try
+                    {
+                        TransferReceipt read0 = encryptedFile.InnerFile.ReadAt(0, diskPage0.AsMemory(0, pageSize));
+                        canSafelyRevertToOldCipher = read0.Status == TransferStatus.Complete
+                            && read0.ProvenPrefixBytes == (ulong)pageSize
+                            && diskPage0.AsSpan(0, pageSize).SequenceEqual(currentPage0);
+                    }
+                    finally
+                    {
+                        ArrayPool<byte>.Shared.Return(diskPage0, clearArray: true);
+                    }
+                }
+                if (canSafelyRevertToOldCipher)
+                {
+                    encryptedFile.SwapCipher(oldCipher);
+                    RestoreDiskPages(encryptedFile.InnerFile, pageSize, lastWrittenPage, newCipher, oldCipher);
+                }
                 return new NewPasswordOutcome(null, null, Accepted: accepted);
             }
             return new NewPasswordOutcome(null, null, Accepted: accepted);

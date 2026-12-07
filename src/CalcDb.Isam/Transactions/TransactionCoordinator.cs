@@ -622,7 +622,8 @@ public sealed class ExplicitFrame
             existing.Reseed || mark.Reseed,
             existing.Explicit || mark.Explicit,
             existing.Unrecorded ?? mark.Unrecorded,
-            existing.CheckConstraintRollbackOnly || mark.CheckConstraintRollbackOnly);
+            existing.CheckConstraintRollbackOnly || mark.CheckConstraintRollbackOnly,
+            existing.PlainInsertDuplicateRefusal || mark.PlainInsertDuplicateRefusal);
     }
 
     /// <summary>
@@ -717,7 +718,8 @@ internal readonly record struct AutoNumberMark(
     bool Reseed,
     bool Explicit,
     string? Unrecorded,
-    bool CheckConstraintRollbackOnly = false)
+    bool CheckConstraintRollbackOnly = false,
+    bool PlainInsertDuplicateRefusal = false)
 {
     /// <summary>Whether <see cref="Value"/> lies beyond <paramref name="stored"/> in the increment's direction.</summary>
     public bool IsBeyond(uint stored) =>
@@ -1015,6 +1017,12 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     /// opened its own <c>dbFailOnError</c> statement level (<c>Depth == 2</c>).
     /// </summary>
     internal bool InExplicitTxnFailOnErrorStatementLevel => _statement is not null && _statementExternalDepth == 1 && _statementHasOwnLevel && _frames.Count == 2;
+
+    /// <summary>
+    /// Whether the active SQL action statement started inside a depth-1 explicit transaction (<c>Depth == 1</c>)
+    /// without opening its own <c>dbFailOnError</c> statement level.
+    /// </summary>
+    internal bool InExplicitTxnPlainStatement => _statement is not null && _statementExternalDepth == 1 && !_statementHasOwnLevel && _frames.Count == 1;
 
     /// <summary>Whether the active statement's current transaction level already allocated a GlobalMap page on <paramref name="cache"/>.</summary>
     internal bool HasStatementGlobalMapAllocation(PageCache cache) => _frames.Count > 0 && TookGlobalMapPage(_frames[^1], cache);
@@ -2660,7 +2668,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         }
         if (!allowPendingDeferredCatalogCommit && _deferredCatalogCommit.TryGetValue(cache, out DeferredCatalogCommit? pendingDeferred))
         {
-            if (pendingDeferred.Kind == DeferredCatalogCommitKind.TableDefAppend
+            if (pendingDeferred.Kind is DeferredCatalogCommitKind.TableDefAppend or DeferredCatalogCommitKind.QueryDef
                 && _frames.Count == 0
                 && !_participants.ContainsKey(cache))
             {
@@ -2868,12 +2876,13 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         bool reseed,
         string? unrecorded,
         bool isExplicit = false,
-        bool checkConstraintRollbackOnly = false)
+        bool checkConstraintRollbackOnly = false,
+        bool isPlainInsertDuplicateRefusal = false)
     {
         if (_frames.Count > 0)
         {
             ExplicitFrame top = _frames[^1];
-            top.RecordAutoNumber(cache, tableDefPage, new AutoNumberMark(value, increment, reseed, isExplicit, unrecorded, checkConstraintRollbackOnly));
+            top.RecordAutoNumber(cache, tableDefPage, new AutoNumberMark(value, increment, reseed, isExplicit, unrecorded, checkConstraintRollbackOnly, isPlainInsertDuplicateRefusal));
             if (_statement is null)
             {
                 top.HasNonInsertSelectWork = true;
@@ -2935,7 +2944,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         }
         if (_deferredCatalogCommit.TryGetValue(cache, out DeferredCatalogCommit? pendingDeferred))
         {
-            if (pendingDeferred.Kind == DeferredCatalogCommitKind.TableDefAppend
+            if (pendingDeferred.Kind is DeferredCatalogCommitKind.TableDefAppend or DeferredCatalogCommitKind.QueryDef
                 && _frames.Count == 0
                 && !_participants.ContainsKey(cache))
             {
@@ -5380,16 +5389,21 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             bool cacheTookPage = TookGlobalMapPage(top, cache);
             if (isJet4Mdb)
             {
+                // Record Jet 4 MDB Rollback AutoNumber cases:
+                // - single clean SQL INSERT ... SELECT taking a new page (evidence/r-q27-autonumber-txn/ins-txn-rb-mdb),
+                // - single-row SQL INSERT ... VALUES taking a new page in depth-1 BeginTrans
+                //   (evidence/r-q75-lab-ready-gate/mdb-readonly-rollback-large-dynaset-and-lval-accdb 1ca78a405e.a1 calls 80-83), or
+                // - existing-page depth-1 BeginTrans followed by a plain-INSERT 3022 duplicate refusal
+                //   (1ca78a405e.a1 calls 52-64).
                 bool recordedJet4Mdb = top.Level == 1
                     && marks.Count == 1
                     && mark.Increment == 1
                     && !mark.Reseed
                     && mark.Unrecorded is null
-                    && cacheTookPage
-                    && top.StatementCount == 1
-                    && !top.HasNonInsertSelectWork
                     && top.Changes.Count > 0
-                    && top.Changes.TrueForAll(c => c.Kind == RowChangeKind.Insert && c.Table.Table.FirstPage == tdefPage && ReferenceEquals(c.Physical?.File, cache));
+                    && top.Changes.TrueForAll(c => c.Kind == RowChangeKind.Insert && c.Table.Table.FirstPage == tdefPage && ReferenceEquals(c.Physical?.File, cache))
+                    && ((cacheTookPage && top.StatementCount == 1 && (!top.HasNonInsertSelectWork || (!mark.Explicit && top.Changes.Count == 1)))
+                        || (!cacheTookPage && !mark.Explicit && mark.PlainInsertDuplicateRefusal));
                 if (!recordedJet4Mdb)
                 {
                     return new ResolutionOutcome(
@@ -6596,7 +6610,9 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 }
                 if (_deferredCatalogCommit.TryGetValue(physical.File, out DeferredCatalogCommit? pendingDeferred))
                 {
-                    if (pendingDeferred.Kind is DeferredCatalogCommitKind.TableDefAppend or DeferredCatalogCommitKind.DaoDropColumn
+                    // evidence/r-q75-lab-ready-gate/createquerydef-params-joins-groupby-accdb (0d71580177.a1 calls 76-82, 120-125):
+                    // non-transactional data write flushes pending QueryDef deferred catalog commit before writing.
+                    if (pendingDeferred.Kind is DeferredCatalogCommitKind.TableDefAppend or DeferredCatalogCommitKind.DaoDropColumn or DeferredCatalogCommitKind.QueryDef
                         && _frames.Count == 0
                         && !_participants.ContainsKey(physical.File))
                     {
@@ -6798,6 +6814,18 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         if (file.HasPendingRollbackExtent)
         {
             return file.HasOtherRollbackExtentOwner(Locker) ? OtherWorkspaceRollbackExtentDetail : PendingRollbackExtentWriteDetail;
+        }
+        if (HasDeferredDeleteCounts(file))
+        {
+            return "deferred delete count edits are pending on this file";
+        }
+        if (PeekDeferredCloseEdits(file).Count > 0)
+        {
+            return "deferred close edits are pending on this file";
+        }
+        if (_participants.TryGetValue(file, out FileParticipant? participant) && participant.Overlay.ChangedPages.Count > 0)
+        {
+            return "unpublished overlay edits are pending on this file";
         }
         return null;
     }

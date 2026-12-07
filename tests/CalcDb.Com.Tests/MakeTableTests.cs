@@ -205,13 +205,13 @@ public sealed unsafe class MakeTableTests : IDisposable
         DBEngineObject eng = CreateDaoEngine();
         DatabaseObject db = CreateSeededDatabase(eng, fileName, version);
 
-        // Populated MakeTable with variable-layout computed scalars refuses cleanly before creating the table
-        // until CalcDb.Isam.FieldEncoder supports variable-flagged Long/Currency/Double/DateTime/Numeric.
+        // Populated MakeTable with variable-layout computed scalars is now admitted per
+        // evidence/r-q75-lab-ready-gate/maketable-computed-join-aggs-and-derived-join-accdb (f3a72f48de.a1 calls 35-42).
         CallResult popExpr = Call(db, "Execute",
             "SELECT ID, Qty * 2 AS DblQty INTO MT_ExprPop FROM Items WHERE Qty IS NOT NULL",
             DbFailOnError);
-        Assert.NotNull(popExpr.Failure);
-        Assert.Equal(FailureKind.NotModelled, popExpr.Failure!.Kind);
+        Assert.Null(popExpr.Failure);
+        Assert.Equal(3, Int32Of(Get(db, "RecordsAffected")));
 
         // Empty (WHERE 1 = 0) MakeTable creates the exact ACE schema including Attributes=2 for computed 4+B scalars
         // and Attributes=1 for Integer comparisons (maketable-expr-agg-dao-accdb, maketable-expr-agg-dao-mdb).
@@ -228,10 +228,10 @@ public sealed unsafe class MakeTableTests : IDisposable
         DispatchObject tds = Unwrap<DispatchObject>(Get(db, "TableDefs"));
         Assert.Null(Call(tds, "Refresh").Failure);
 
-        // MT_ExprPop must not exist after pre-create NotModelled refusal.
-        CallResult missingPop = Get(tds, "Item", "MT_ExprPop");
-        Assert.NotNull(missingPop.Failure);
-        Assert.Equal(3265, missingPop.Failure!.Number);
+        // MT_ExprPop exists with ID (4, 4, 17) and DblQty (4, 4, 2).
+        TableDefObject popTd = Unwrap<TableDefObject>(Get(tds, "Item", "MT_ExprPop"));
+        DispatchObject popTdFields = Unwrap<DispatchObject>(Get(popTd, "Fields"));
+        Assert.Equal(2, Int32Of(Get(popTdFields, "Count")));
 
         TableDefObject exprTd = Unwrap<TableDefObject>(Get(tds, "Item", "MT_Expr"));
         DispatchObject exprFields = Unwrap<DispatchObject>(Get(exprTd, "Fields"));

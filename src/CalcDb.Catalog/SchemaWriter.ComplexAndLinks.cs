@@ -1375,7 +1375,8 @@ public sealed partial class SchemaWriter
                 {
                     return NotWritten($"{entry.Name} VersionHistory column {vhColBase} missing from decoded TableDef");
                 }
-                IReadOnlyList<uint>? ownedPages = UsageMaps.Pages(_cache, _d, table.OwnedMap, _pageCount, out TraversalFailure? ownedFail);
+                var pSource = new PageSource(_cache, p.Overlay);
+                IReadOnlyList<uint>? ownedPages = UsageMaps.Pages(pSource, _d, table.OwnedMap, _pageCount, out TraversalFailure? ownedFail);
                 if (ownedPages is null)
                 {
                     return NotWritten($"{entry.Name} OwnedMap could not be read: {ownedFail?.Predicate}");
@@ -1411,7 +1412,7 @@ public sealed partial class SchemaWriter
                         {
                             return NotWritten($"{entry.Name} AppendOnly on overflow row ({pageNum}, {slot}) is not recorded");
                         }
-                        using RowView? resolved = RowResolver.Resolve(_cache, _d, new RowId(pageNum, (byte)slot), out TraversalFailure? rowFail);
+                        using RowView? resolved = RowResolver.Resolve(pSource, _d, new RowId(pageNum, (byte)slot), out TraversalFailure? rowFail);
                         if (resolved is not { } rowView || rowView.Data != rowView.Root)
                         {
                             return NotWritten($"{entry.Name} row ({pageNum}, {slot}) could not be resolved as an in-page row: {rowFail?.Predicate}");
