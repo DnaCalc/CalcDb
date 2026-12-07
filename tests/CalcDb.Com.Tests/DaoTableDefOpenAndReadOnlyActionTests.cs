@@ -273,10 +273,16 @@ public sealed unsafe class DaoTableDefOpenAndReadOnlyActionTests : IDisposable
         NewTableDefObject draft = Recover<NewTableDefObject>(Ok(Method(db, "CreateTableDef", "DraftT")));
         FailsNotModelled(Method(draft, "OpenRecordset", 4), "NotModelled.DraftTableDefOpenRecordset");
 
-        // Unrecorded Type and Options forms refuse by name.
-        FailsNotModelled(Method(t1, "OpenRecordset"), "NotModelled.TableDefOpenRecordsetType");
-        FailsNotModelled(Method(t1, "OpenRecordset", 1), "NotModelled.TableDefOpenRecordsetType");
-        FailsNotModelled(Method(t1, "OpenRecordset", 2), "NotModelled.TableDefOpenRecordsetType");
+        // BUG-SMP-058: omitted/dbOpenTable (1)/dbOpenDynaset (2) are admitted on TableDef.OpenRecordset; unrecorded Type and Options refuse by name.
+        RecordsetObject tDefDefault = Recover<RecordsetObject>(Ok(Method(t1, "OpenRecordset")));
+        Assert.Equal(1, (short)Ok(Get(tDefDefault, "Type")).Scalar.Int64);
+        Ok(Method(tDefDefault, "Close"));
+        RecordsetObject tDefTable = Recover<RecordsetObject>(Ok(Method(t1, "OpenRecordset", 1)));
+        Assert.Equal(1, (short)Ok(Get(tDefTable, "Type")).Scalar.Int64);
+        Ok(Method(tDefTable, "Close"));
+        RecordsetObject tDefDyn = Recover<RecordsetObject>(Ok(Method(t1, "OpenRecordset", 2)));
+        Assert.Equal(2, (short)Ok(Get(tDefDyn, "Type")).Scalar.Int64);
+        Ok(Method(tDefDyn, "Close"));
         FailsNotModelled(Method(t1, "OpenRecordset", 8), "NotModelled.TableDefOpenRecordsetType");
         FailsNotModelled(Method(t1, "OpenRecordset", "4"), "NotModelled.TableDefOpenRecordsetArguments");
         FailsNotModelled(Method(t1, "OpenRecordset", (object?)null), "NotModelled.TableDefOpenRecordsetArguments");

@@ -233,7 +233,8 @@ public sealed unsafe class Wave66ComAdoDaoFixesTests : ComManagedTestBase
         Ok(PutRef(cat, "ActiveConnection", cn));
 
         DispatchObject tables = Recover<DispatchObject>(Ok(Get(cat, "Tables")));
-        Assert.Equal(2, Int32Value(Ok(Get(tables, "Count"))));
+        // BUG-HRV-058 (r-q74-lab-ready-gate 8cfe58fbd6.a1 call 35): ADOX.Tables includes the 5 MSys* SYSTEM TABLE entries alongside Alpha/Beta.
+        Assert.Equal(7, Int32Value(Ok(Get(tables, "Count"))));
 
         DispatchObject tbl0 = Item(tables, 0);
         DispatchObject tbl1 = Item(tables, 1);
@@ -419,8 +420,10 @@ public sealed unsafe class Wave66ComAdoDaoFixesTests : ComManagedTestBase
         Ok(Method(rs, "Delete"));
         Assert.Equal(3, Int32Value(Ok(Get(rs, "RecordCount"))));
 
+        // BUG-SMP-037 (r-q74-lab-ready-gate 09ce34c140.a1 calls 254-256): Bookmark put onto deleted row fails DAO 3167.
         Failure deletedBmFail = Fail(Put(rs, "Bookmark", bm3));
-        Assert.Contains("NotModelled.QueryRecordsetBookmarkDeleted", deletedBmFail.Description);
+        Assert.Equal(3167, deletedBmFail.Number);
+        Assert.Equal("Record is deleted.", deletedBmFail.Description);
 
         Ok(Put(rs, "Bookmark", bm4));
         Assert.Equal(4, Int32Value(Ok(Get(Item(flds, "ID"), "Value"))));

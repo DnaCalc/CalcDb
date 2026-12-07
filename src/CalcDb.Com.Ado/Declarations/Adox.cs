@@ -35,6 +35,42 @@ internal static unsafe partial class AdoxTypes
         new(8, "SetObjectOwner", (InvokeKind)1, 136, 0x0, "VT_HRESULT", [new("ObjectName", "VT_BSTR", 0x1), new("ObjectType", "USERDEFINED ObjectTypeEnum", 0x1), new("UserName", "VT_BSTR", 0x1), new("ObjectTypeId", "VT_VARIANT", 0x11)]),
     ], &Fill_Catalog);
 
+    public static readonly InterfaceDecl Views = new("Views", new Guid("00000614-0000-0010-8000-00AA006D2EA4"), 104, "IDispatch", 0x10C0, 0x11C0,
+    [
+        new(1610743808, "Count", (InvokeKind)2, 56, "VT_I4", []),
+        new(-4, "_NewEnum", (InvokeKind)1, 64, "VT_UNKNOWN", []),
+        new(1610743810, "Refresh", (InvokeKind)1, 72, "VT_VOID", []),
+        new(0, "Item", (InvokeKind)2, 80, "PTR USERDEFINED View", [new("Item", "VT_VARIANT", 0x1)]),
+        new(1610809345, "Append", (InvokeKind)1, 88, "VT_VOID", [new("Name", "VT_BSTR", 0x1), new("Command", "VT_DISPATCH", 0x1)]),
+        new(1610809346, "Delete", (InvokeKind)1, 96, "VT_VOID", [new("Item", "VT_VARIANT", 0x1)]),
+    ],
+    [
+        new(1610743808, "Count", (InvokeKind)2, 56, 0x0, "VT_HRESULT", [new("c", "PTR VT_I4", 0xA)]),
+        new(-4, "_NewEnum", (InvokeKind)1, 64, 0x1, "VT_HRESULT", [new("ppvObject", "PTR VT_UNKNOWN", 0xA)]),
+        new(1610743810, "Refresh", (InvokeKind)1, 72, 0x0, "VT_HRESULT", []),
+        new(0, "Item", (InvokeKind)2, 80, 0x0, "VT_HRESULT", [new("Item", "VT_VARIANT", 0x1), new("ppvObject", "PTR PTR USERDEFINED View", 0xA)]),
+        new(1610809345, "Append", (InvokeKind)1, 88, 0x0, "VT_HRESULT", [new("Name", "VT_BSTR", 0x1), new("Command", "VT_DISPATCH", 0x1)]),
+        new(1610809346, "Delete", (InvokeKind)1, 96, 0x0, "VT_HRESULT", [new("Item", "VT_VARIANT", 0x1)]),
+    ], &Fill_Views);
+
+    public static readonly InterfaceDecl View = new("View", new Guid("00000613-0000-0010-8000-00AA006D2EA4"), 104, "IDispatch", 0x10C0, 0x11C0,
+    [
+        new(0, "Command", (InvokeKind)2, 56, "VT_VARIANT", []),
+        new(0, "Command", (InvokeKind)4, 64, "VT_VOID", [new("", "VT_VARIANT", 0x1)]),
+        new(0, "Command", (InvokeKind)8, 72, "VT_VOID", [new("", "VT_DISPATCH", 0x1)]),
+        new(1, "Name", (InvokeKind)2, 80, "VT_BSTR", []),
+        new(2, "DateCreated", (InvokeKind)2, 88, "VT_VARIANT", []),
+        new(3, "DateModified", (InvokeKind)2, 96, "VT_VARIANT", []),
+    ],
+    [
+        new(0, "Command", (InvokeKind)2, 56, 0x0, "VT_HRESULT", [new("pVal", "PTR VT_VARIANT", 0xA)]),
+        new(0, "Command", (InvokeKind)4, 64, 0x0, "VT_HRESULT", [new("pVal", "VT_VARIANT", 0x1)]),
+        new(0, "Command", (InvokeKind)8, 72, 0x0, "VT_HRESULT", [new("pVal", "VT_DISPATCH", 0x1)]),
+        new(1, "Name", (InvokeKind)2, 80, 0x0, "VT_HRESULT", [new("pVal", "PTR VT_BSTR", 0xA)]),
+        new(2, "DateCreated", (InvokeKind)2, 88, 0x0, "VT_HRESULT", [new("pVal", "PTR VT_VARIANT", 0xA)]),
+        new(3, "DateModified", (InvokeKind)2, 96, 0x0, "VT_HRESULT", [new("pVal", "PTR VT_VARIANT", 0xA)]),
+    ], &Fill_View);
+
     public static readonly InterfaceDecl Tables = new("Tables", new Guid("00000611-0000-0010-8000-00AA006D2EA4"), 104, "IDispatch", 0x10C0, 0x11C0,
     [
         new(1610743808, "Count", (InvokeKind)2, 56, "VT_I4", []),
@@ -162,8 +198,8 @@ internal static unsafe partial class AdoxTypes
     public static readonly CoclassDecl ColumnClass = new("Column", new Guid("0000061B-0000-0010-8000-00AA006D2EA4"), 0x2, [("_Column", 1)]);
 
     public static readonly LibraryDecl Library = new("ADOX", new Guid("00000600-0000-0010-8000-00AA006D2EA4"), 6, 0, 0,
-        new(3, 8, "Microsoft ADO Ext. 6.0 for DDL and Security", ["_Catalog", "Tables", "_Table", "Columns", "_Column", "Catalog", "Table", "Column", "DataTypeEnum", "ColumnAttributesEnum", "SortOrderEnum", "ObjectTypeEnum"], []),
-        [Catalog, Tables, Table, Columns, Column],
+        new(3, 8, "Microsoft ADO Ext. 6.0 for DDL and Security", ["_Catalog", "Tables", "Views", "View", "_Table", "Columns", "_Column", "Catalog", "Table", "Column", "DataTypeEnum", "ColumnAttributesEnum", "SortOrderEnum", "ObjectTypeEnum"], []),
+        [Catalog, Tables, Views, View, Table, Columns, Column],
         [DataTypeEnumDecl, ColumnAttributesEnumDecl, SortOrderEnumDecl, ObjectTypeEnumDecl],
         [CatalogClass, TableClass, ColumnClass]);
 
@@ -478,4 +514,75 @@ internal static unsafe partial class AdoxTypes
     {
         ulong* raw = stackalloc ulong[1]; raw[0] = (ulong)a0; return Com.TypedCall.Run(self, Column, 26, raw, 1, 0);
     }
+
+    private static void Fill_Views(nint* table)
+    {
+        table[7] = (nint)(delegate* unmanaged<nint, nint, int>)&U_Views_7;
+        table[8] = (nint)(delegate* unmanaged<nint, nint, int>)&U_Views_8;
+        table[9] = (nint)(delegate* unmanaged<nint, int>)&U_Views_9;
+        table[10] = (nint)(delegate* unmanaged<nint, nint, nint, int>)&U_Views_10;
+        table[11] = (nint)(delegate* unmanaged<nint, nint, nint, int>)&U_Views_11;
+        table[12] = (nint)(delegate* unmanaged<nint, nint, int>)&U_Views_12;
+    }
+
+    [UnmanagedCallersOnly]
+    private static int U_Views_7(nint self, nint r) => Com.TypedCall.Run(self, Views, 7, null, 0, r);
+
+    [UnmanagedCallersOnly]
+    private static int U_Views_8(nint self, nint r) => Com.TypedCall.Run(self, Views, 8, null, 0, r);
+
+    [UnmanagedCallersOnly]
+    private static int U_Views_9(nint self) => Com.TypedCall.Run(self, Views, 9, null, 0, 0);
+
+    [UnmanagedCallersOnly]
+    private static int U_Views_10(nint self, nint a0, nint r)
+    {
+        ulong* raw = stackalloc ulong[1]; raw[0] = (ulong)a0; return Com.TypedCall.Run(self, Views, 10, raw, 1, r);
+    }
+
+    [UnmanagedCallersOnly]
+    private static int U_Views_11(nint self, nint a0, nint a1)
+    {
+        ulong* raw = stackalloc ulong[2]; raw[0] = (ulong)a0; raw[1] = (ulong)a1; return Com.TypedCall.Run(self, Views, 11, raw, 2, 0);
+    }
+
+    [UnmanagedCallersOnly]
+    private static int U_Views_12(nint self, nint a0)
+    {
+        ulong* raw = stackalloc ulong[1]; raw[0] = (ulong)a0; return Com.TypedCall.Run(self, Views, 12, raw, 1, 0);
+    }
+
+    private static void Fill_View(nint* table)
+    {
+        table[7] = (nint)(delegate* unmanaged<nint, nint, int>)&U_View_7;
+        table[8] = (nint)(delegate* unmanaged<nint, nint, int>)&U_View_8;
+        table[9] = (nint)(delegate* unmanaged<nint, nint, int>)&U_View_9;
+        table[10] = (nint)(delegate* unmanaged<nint, nint, int>)&U_View_10;
+        table[11] = (nint)(delegate* unmanaged<nint, nint, int>)&U_View_11;
+        table[12] = (nint)(delegate* unmanaged<nint, nint, int>)&U_View_12;
+    }
+
+    [UnmanagedCallersOnly]
+    private static int U_View_7(nint self, nint r) => Com.TypedCall.Run(self, View, 7, null, 0, r);
+
+    [UnmanagedCallersOnly]
+    private static int U_View_8(nint self, nint a0)
+    {
+        ulong* raw = stackalloc ulong[1]; raw[0] = (ulong)a0; return Com.TypedCall.Run(self, View, 8, raw, 1, 0);
+    }
+
+    [UnmanagedCallersOnly]
+    private static int U_View_9(nint self, nint a0)
+    {
+        ulong* raw = stackalloc ulong[1]; raw[0] = (ulong)a0; return Com.TypedCall.Run(self, View, 9, raw, 1, 0);
+    }
+
+    [UnmanagedCallersOnly]
+    private static int U_View_10(nint self, nint r) => Com.TypedCall.Run(self, View, 10, null, 0, r);
+
+    [UnmanagedCallersOnly]
+    private static int U_View_11(nint self, nint r) => Com.TypedCall.Run(self, View, 11, null, 0, r);
+
+    [UnmanagedCallersOnly]
+    private static int U_View_12(nint self, nint r) => Com.TypedCall.Run(self, View, 12, null, 0, r);
 }

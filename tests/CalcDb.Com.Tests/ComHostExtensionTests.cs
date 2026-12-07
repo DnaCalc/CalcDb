@@ -1114,11 +1114,12 @@ public sealed unsafe partial class ComHostExtensionTests
                         Assert.StartsWith("NotModelled.Function:", Marshal.PtrToStringBSTR(sDetAfterEx.Description));
                         FreeExcepInfo(ref sDetAfterEx);
 
-                        // Swap to x3 -> SAME text "HostDouble(V) = 40" rebinds (10/20/30 * 3 != 40 -> non-empty SELECT NoMatch is NotModelled.QueryRecordsetFindNoMatch).
+                        // Swap to x3 -> SAME text "HostDouble(V) = 40" rebinds (10/20/30 * 3 != 40 -> NoMatch=True, row 0).
                         db.HostContext = hostX3;
-                        Assert.Equal(HResults.DISP_E_EXCEPTION, TryInvokeStr1(selRs, "FindFirst", "HostDouble(V) = 40", out ExcepInfo sX3MissEx));
-                        Assert.StartsWith("NotModelled.QueryRecordsetFindNoMatch:", Marshal.PtrToStringBSTR(sX3MissEx.Description));
+                        Assert.Equal(HResults.S_OK, TryInvokeStr1(selRs, "FindFirst", "HostDouble(V) = 40", out ExcepInfo sX3MissEx));
                         FreeExcepInfo(ref sX3MissEx);
+                        Assert.True(GetBoolProp(selRs, "NoMatch"));
+                        Assert.Equal(1, ReadFieldInt32(selRs, "ID"));
 
                         Assert.Equal(HResults.S_OK, TryInvokeStr1(selRs, "FindFirst", "HostDouble(V) = 90", out ExcepInfo sX3HitEx));
                         FreeExcepInfo(ref sX3HitEx);

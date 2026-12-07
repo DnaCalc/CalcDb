@@ -1097,12 +1097,13 @@ internal sealed unsafe class TableDefObject : DaoObject
     }
 
     /// <summary>
-    /// <c>_TableDef.OpenRecordset(Type, Options)</c> (dispid 1610809362; W-08 / R-DAO-1 / R-FMT-1): opens a snapshot
-    /// (<c>VT_I4 4</c>, omitted <c>Options</c>) over a live local table via <see cref="DatabaseObject.OpenLocalTableRecordset"/>
+    /// <c>_TableDef.OpenRecordset(Type, Options)</c> (dispid 1610809362; W-08 / R-DAO-1 / R-FMT-1): opens a recordset
+    /// (omitted default / <c>dbOpenTable (1)</c> / <c>dbOpenDynaset (2)</c> / <c>dbOpenSnapshot (4)</c>, omitted
+    /// <c>Options</c>) over a live local table via <see cref="DatabaseObject.OpenLocalTableRecordset"/>
     /// (<c>r-fmt-1/read-accdb-*</c>, <c>r-fmt-1/read-mdb-*</c>, <c>r-wire/ident-tabledef-vs-recordset</c> call 15,
-    /// <c>r-fix-fmt-sort/fmt1-*</c>; system tables fail 3112 from <c>DAO.Database</c>). Deleted/stale TableDefs,
-    /// omitted or non-<c>dbOpenSnapshot</c> <c>Type</c>, non-numeric <c>Type</c>, and explicit <c>Options</c> have no
-    /// retained ACE record and stay refused by name.
+    /// <c>r-fix-fmt-sort/fmt1-*</c>, <c>r-q74-lab-ready-gate/com-stream-dao-readonly-find-olechunk-accdb</c> calls 232-233; system tables fail 3112
+    /// from <c>DAO.Database</c>). Deleted/stale TableDefs, <c>Type</c> outside <c>1|2|4</c>, non-numeric <c>Type</c>, and
+    /// explicit <c>Options</c> stay refused by name.
     /// </summary>
     private CallResult OpenRecordset(nint typeArg, nint optionsArg)
     {
@@ -1126,27 +1127,26 @@ internal sealed unsafe class TableDefObject : DaoObject
                 "NotModelled.TableDefOpenRecordsetOptions",
                 $"TableDef.OpenRecordset with explicit Options ({Args.TypeOf(optionsArg)}) is not recorded (only omitted Options is recorded)"));
         }
-        if (typeArg == 0 || TypedCall.IsMissing(Args.Cell(typeArg)))
+        int? recordsetType = null;
+        if (typeArg != 0 && !TypedCall.IsMissing(Args.Cell(typeArg)))
         {
-            return CallResult.Fail(Failure.NotModelled(
-                "NotModelled.TableDefOpenRecordsetType",
-                "TableDef.OpenRecordset with omitted Type is not recorded (only VT_I4 dbOpenSnapshot (4) is recorded)"));
+            Foundation.VarType typeVt = Args.TypeOf(typeArg);
+            if (typeVt != Foundation.VarType.I4)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.TableDefOpenRecordsetArguments",
+                    $"TableDef.OpenRecordset with Type of variant type {typeVt} is not recorded (only VT_I4 1, 2, or 4 is recorded)"));
+            }
+            int requestedType = (int)Args.Cell(typeArg)->Int64;
+            if (requestedType is not (1 or 2 or 4))
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.TableDefOpenRecordsetType",
+                    $"TableDef.OpenRecordset with Type {requestedType} is not recorded (only 1, 2, or 4 is recorded)"));
+            }
+            recordsetType = requestedType;
         }
-        Foundation.VarType typeVt = Args.TypeOf(typeArg);
-        if (typeVt != Foundation.VarType.I4)
-        {
-            return CallResult.Fail(Failure.NotModelled(
-                "NotModelled.TableDefOpenRecordsetArguments",
-                $"TableDef.OpenRecordset with Type of variant type {typeVt} is not recorded (only VT_I4 dbOpenSnapshot (4) is recorded)"));
-        }
-        int recordsetType = (int)Args.Cell(typeArg)->Int64;
-        if (recordsetType != 4)
-        {
-            return CallResult.Fail(Failure.NotModelled(
-                "NotModelled.TableDefOpenRecordsetType",
-                $"TableDef.OpenRecordset with Type {recordsetType} is not recorded (only dbOpenSnapshot (4) is recorded)"));
-        }
-        return _owner.Database.OpenLocalTableRecordset(liveEntry, type: 4, options: 0, lockEdit: null, fromTableDef: true);
+        return _owner.Database.OpenLocalTableRecordset(liveEntry, type: recordsetType, options: 0, lockEdit: null, fromTableDef: true);
     }
 
     protected override void OnFinalRelease()

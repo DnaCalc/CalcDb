@@ -1852,7 +1852,26 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 "NotModelled.QueryRecordsetBookmarkValue",
                 "Recordset.Bookmark put with invalid bookmark bytes on a SELECT dynaset (not recorded)"));
         }
+        if (_deletedOrdinals is { Count: > 0 } && _deletedOrdinals.Contains(target))
+        {
+            // r-q74-lab-ready-gate/com-stream-dao-readonly-find-olechunk-accdb 09ce34c140.a1 calls 244-257:
+            // Bookmark put targeting a row deleted by a sibling Clone fails DAO 3167 and leaves no current record (3021),
+            // including when the Clone has not moved/populated its own cursor before the sibling deleted the row.
+            _frame?.Discard();
+            _deletedCurrent = true;
+            _deletedCursorOrdinal = target;
+            _deletedAddedRowIndex = -1;
+            _addedRowIndex = -1;
+            _addedRowEof = false;
+            _noMatch = false;
+            return Fail(3167, DaoErrors.RecordDeleted);
+        }
         long cursorCount = Cursor.RecordCount;
+        if (cursorCount == 0 && !_movedSinceOpen && Cursor.MoveFirst() is MoveOutcome.Moved or MoveOutcome.ReachedBoundary)
+        {
+            cursorCount = Cursor.RecordCount;
+            _ = Cursor.MovePrevious();
+        }
         if (target < cursorCount)
         {
             _frame?.Discard();
@@ -1867,10 +1886,12 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             }
             if (_deletedRows is not null && CurrentCursorSingleTableRowId() is RowId targetRowId && _deletedRows.Contains(targetRowId))
             {
+                // r-q74-lab-ready-gate/com-stream-dao-readonly-find-olechunk-accdb 09ce34c140.a1 calls 244-257:
+                // Bookmark put targeting a row deleted by a sibling Clone fails DAO 3167 and leaves no current record (3021).
                 _deletedCurrent = true;
-                return CallResult.Fail(Failure.NotModelled(
-                    "NotModelled.QueryRecordsetBookmarkDeleted",
-                    "Recordset.Bookmark put targeting a deleted row on a SELECT dynaset (not recorded)"));
+                _deletedCursorOrdinal = target;
+                _deletedAddedRowIndex = -1;
+                return Fail(3167, DaoErrors.RecordDeleted);
             }
             _selectOrdinal = target;
             _movedSinceOpen = true;
@@ -1883,9 +1904,9 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             if (_keyset.SlotAt(addedIdx) is null)
             {
                 _deletedCurrent = true;
-                return CallResult.Fail(Failure.NotModelled(
-                    "NotModelled.QueryRecordsetBookmarkDeleted",
-                    "Recordset.Bookmark put targeting a deleted row on a SELECT dynaset (not recorded)"));
+                _deletedCursorOrdinal = -1;
+                _deletedAddedRowIndex = addedIdx;
+                return Fail(3167, DaoErrors.RecordDeleted);
             }
             _frame?.Discard();
             _deletedCurrent = false;
@@ -1956,12 +1977,11 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 "NotModelled.QueryRecordsetFind",
                 $"Recordset.Find{direction} on a non-dynaset or complex SELECT recordset (only single-table dynaset, ordered single-table snapshot and keyed 2-table join dynasets are recorded)"));
         }
-        if (direction is not (FindDirection.First or FindDirection.Next)
-            && !(direction == FindDirection.Previous && recordedSnapshotFind && !IsOnAddedRow && !IsAtEof))
+        if (_isUpdatableJoin && direction is not (FindDirection.First or FindDirection.Next))
         {
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.QueryRecordsetFindDirection",
-                $"Recordset.Find{direction} on this SELECT recordset shape or state (only FindFirst/FindNext, and FindPrevious on ordered single-table snapshots, are recorded)"));
+                $"Recordset.Find{direction} on a keyed 2-table join SELECT recordset (only FindFirst and FindNext are recorded)"));
         }
         ReadOnlySpan<char> text = argument != 0 && Args.TypeOf(argument) == VarType.Bstr
             ? Bstrs.Chars(Args.Cell(argument)->Pointer)
@@ -1982,216 +2002,468 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             _joinCurrentChildAbsent = false;
             _joinAddNew = false;
         }
+        bool savedAtBof = IsAtBof;
+        bool savedAtEof = IsAtEof;
         int savedOrdinal = _selectOrdinal;
+        bool savedDeletedCurrent = _deletedCurrent;
+        int savedDeletedCursorOrd = _deletedCursorOrdinal;
+        int savedDeletedAddedIdx = _deletedAddedRowIndex;
         bool savedAtAddedRow = IsOnAddedRow;
         int savedAddedIndex = _addedRowIndex;
-        if (direction == FindDirection.Previous)
+        bool savedAddedEof = _addedRowEof;
+
+        if (direction is FindDirection.First or FindDirection.Next)
         {
-            if (IsAtBof || _selectOrdinal <= 0)
+            if (direction == FindDirection.Next && savedAtEof)
             {
-                return CallResult.Fail(Failure.NotModelled(
-                    "NotModelled.QueryRecordsetFindNoMatch",
-                    "Recordset.FindPrevious at BOF/row 0 on a SELECT recordset (not recorded)"));
+                _noMatch = true;
+                return CallResult.Nothing;
             }
-            int prevOrd = _selectOrdinal - 1;
-            MoveOutcome prevOutcome = Cursor.MovePrevious();
-            if (Cursor.FetchFailure is { } fetchPrev)
+            if (direction == FindDirection.Next && savedDeletedCurrent && savedDeletedAddedIdx >= 0)
             {
-                return CallResult.Fail(fetchPrev.IsNotModelled ? Failure.NotModelled(fetchPrev.NotModelled!, fetchPrev.Message) : Failure.Dao(fetchPrev.Number, Source, fetchPrev.Message));
+                savedAtAddedRow = true;
+                savedAddedIndex = savedDeletedAddedIdx;
             }
-            while (prevOutcome is MoveOutcome.Moved or MoveOutcome.ReachedBoundary && !Cursor.Bof && !Cursor.Eof)
+            int curOrdForNext = savedDeletedCurrent ? savedDeletedCursorOrd : savedOrdinal;
+            int startOrd = direction == FindDirection.Next
+                ? (savedAtBof ? 0 : curOrdForNext + 1)
+                : 0;
+            MoveOutcome startOutcome;
+            int ord;
+            if (startOrd == 0)
             {
-                bool skip = false;
-                if (_isSingleTableRowSelect)
-                {
-                    if (_deletedOrdinals is { Count: > 0 } && _deletedOrdinals.Contains(prevOrd))
-                    {
-                        skip = true;
-                    }
-                    else if (CurrentCursorSingleTableRowId() is { } r && _deletedRows is not null && _deletedRows.Contains(r))
-                    {
-                        skip = true;
-                    }
-                }
-                if (!skip)
-                {
-                    RowTest tested = criteria.Test((IExpressionRow)Cursor);
-                    if (tested == RowTest.Match)
-                    {
-                        _deletedCurrent = false;
-                        _addedRowIndex = -1;
-                        _addedRowEof = false;
-                        _noMatch = false;
-                        _selectOrdinal = prevOrd;
-                        _movedSinceOpen = true;
-                        CaptureSeeChangesRow();
-                        return CallResult.Nothing;
-                    }
-                    if (tested == RowTest.Failed && criteria.LastFailure is { } evalFailure)
-                    {
-                        return evalFailure.IsNotModelled
-                            ? CallResult.Fail(Failure.NotModelled(evalFailure.NotModelled!, evalFailure.Message))
-                            : Fail(evalFailure.Number, evalFailure.Message);
-                    }
-                }
-                prevOutcome = Cursor.MovePrevious();
-                if (Cursor.FetchFailure is { } fetchBack)
-                {
-                    return CallResult.Fail(fetchBack.IsNotModelled ? Failure.NotModelled(fetchBack.NotModelled!, fetchBack.Message) : Failure.Dao(fetchBack.Number, Source, fetchBack.Message));
-                }
-                prevOrd--;
+                startOutcome = Cursor.MoveFirst();
+                ord = 0;
             }
-            return CallResult.Fail(Failure.NotModelled(
-                "NotModelled.QueryRecordsetFindNoMatch",
-                "Recordset.FindPrevious NoMatch position on a SELECT recordset (not recorded)"));
-        }
-        if (direction == FindDirection.Next && _deletedCurrent && _deletedAddedRowIndex >= 0)
-        {
-            savedAtAddedRow = true;
-            savedAddedIndex = _deletedAddedRowIndex;
-        }
-        int curOrdForNext = _deletedCurrent ? _deletedCursorOrdinal : _selectOrdinal;
-        int startOrd = direction == FindDirection.Next
-            ? (IsAtEof ? int.MaxValue : IsAtBof ? 0 : curOrdForNext + 1)
-            : 0;
-        if (direction == FindDirection.Next && IsAtEof)
-        {
-            return CallResult.Fail(Failure.NotModelled(
-                "NotModelled.QueryRecordsetFindNoMatch",
-                "Recordset.FindNext at EOF on a SELECT recordset (not recorded)"));
-        }
-        // Scan Cursor rows from startOrd, then any _addedRows.
-        MoveOutcome startOutcome;
-        int ord;
-        if (startOrd == 0)
-        {
-            startOutcome = Cursor.MoveFirst();
-            ord = 0;
-        }
-        else if (!savedAtAddedRow)
-        {
-            startOutcome = Cursor.MoveNext();
-            ord = startOrd;
-        }
-        else
-        {
-            startOutcome = MoveOutcome.NoCurrentRecord;
-            ord = startOrd;
-        }
-        if (Cursor.FetchFailure is { } fetchFirst)
-        {
-            return CallResult.Fail(fetchFirst.IsNotModelled ? Failure.NotModelled(fetchFirst.NotModelled!, fetchFirst.Message) : Failure.Dao(fetchFirst.Number, Source, fetchFirst.Message));
-        }
-        if (startOutcome is MoveOutcome.Moved or MoveOutcome.ReachedBoundary)
-        {
-            while (!Cursor.Eof)
+            else if (!savedAtAddedRow)
             {
-                bool skip = false;
-                if (_isSingleTableRowSelect)
+                if (savedDeletedCurrent)
                 {
-                    if (_deletedOrdinals is { Count: > 0 } && _deletedOrdinals.Contains(ord))
+                    if (!MoveCursorToFindStart(startOrd, out startOutcome, out CallResult? moveFailure))
                     {
-                        skip = true;
-                    }
-                    else if (CurrentCursorSingleTableRowId() is { } r && _deletedRows is not null && _deletedRows.Contains(r))
-                    {
-                        skip = true;
+                        return moveFailure!.Value;
                     }
                 }
                 else
                 {
-                    PositionJoinCursorSources();
-                    if (_deletedJoinChildRows is not null
-                        && (((IExpressionRow)Cursor).Source(_joinChildSource) as RowReader)?.Current is { } childRid
-                        && _deletedJoinChildRows.Contains(childRid))
-                    {
-                        skip = true;
-                    }
+                    startOutcome = Cursor.MoveNext();
                 }
-                if (!skip)
-                {
-                    RowTest tested = criteria.Test((IExpressionRow)Cursor);
-                    if (tested == RowTest.Match)
-                    {
-                        _deletedCurrent = false;
-                        _addedRowIndex = -1;
-                        _addedRowEof = false;
-                        _noMatch = false;
-                        _selectOrdinal = ord;
-                        _movedSinceOpen = true;
-                        CaptureSeeChangesRow();
-                        return CallResult.Nothing;
-                    }
-                    if (tested == RowTest.Failed && criteria.LastFailure is { } evalFailure)
-                    {
-                        return evalFailure.IsNotModelled
-                            ? CallResult.Fail(Failure.NotModelled(evalFailure.NotModelled!, evalFailure.Message))
-                            : Fail(evalFailure.Number, evalFailure.Message);
-                    }
-                }
-                MoveOutcome nextOutcome = Cursor.MoveNext();
-                if (Cursor.FetchFailure is { } fetchNext)
-                {
-                    return CallResult.Fail(fetchNext.IsNotModelled ? Failure.NotModelled(fetchNext.NotModelled!, fetchNext.Message) : Failure.Dao(fetchNext.Number, Source, fetchNext.Message));
-                }
-                if (nextOutcome is not (MoveOutcome.Moved or MoveOutcome.ReachedBoundary))
-                {
-                    break;
-                }
-                ord++;
+                ord = startOrd;
             }
-        }
-        if (_isSingleTableRowSelect && _keyset.HasLiveAddedRows && Plan.Sources[0].Table is { } table)
-        {
-            ComDatabaseSession primarySession = PrimarySession;
-            ulong extent = PageAllocator.ExtentOf(primarySession.Cache, primarySession.PageCount, Database.Workspace.Transactions.OverlayOf(primarySession.Cache));
-            if (RowReader.Open(new PageSource(primarySession.Cache, Database.Workspace.Transactions), primarySession.Format, table, extent, out TraversalFailure? openFailure) is not { } reader)
+            else
             {
-                return CallResult.Fail(Failure.NotImplemented("FindFirst when the table reader cannot be opened: " + openFailure?.Predicate));
+                startOutcome = MoveOutcome.NoCurrentRecord;
+                ord = startOrd;
             }
-            try
+            if (Cursor.FetchFailure is { } fetchFirst)
+            {
+                return CallResult.Fail(fetchFirst.IsNotModelled ? Failure.NotModelled(fetchFirst.NotModelled!, fetchFirst.Message) : Failure.Dao(fetchFirst.Number, Source, fetchFirst.Message));
+            }
+            if (startOutcome is MoveOutcome.Moved or MoveOutcome.ReachedBoundary)
+            {
+                while (!Cursor.Eof)
+                {
+                    if (TestCurrentFindCursorRow(criteria, ord, out bool matched, out CallResult? rowFailure))
+                    {
+                        if (rowFailure is { } failRes)
+                        {
+                            return failRes;
+                        }
+                        if (matched)
+                        {
+                            return CallResult.Nothing;
+                        }
+                    }
+                    MoveOutcome nextOutcome = Cursor.MoveNext();
+                    if (Cursor.FetchFailure is { } fetchNext)
+                    {
+                        return CallResult.Fail(fetchNext.IsNotModelled ? Failure.NotModelled(fetchNext.NotModelled!, fetchNext.Message) : Failure.Dao(fetchNext.Number, Source, fetchNext.Message));
+                    }
+                    if (nextOutcome is not (MoveOutcome.Moved or MoveOutcome.ReachedBoundary))
+                    {
+                        break;
+                    }
+                    ord++;
+                }
+            }
+            if (_isSingleTableRowSelect && _keyset.HasLiveAddedRows && Plan.Sources[0].Table is { } addTable)
             {
                 int addedStart = direction == FindDirection.Next && savedAtAddedRow ? savedAddedIndex + 1 : 0;
-                for (int i = addedStart; i < _keyset.SlotCount; i++)
+                if (TryFindInAddedRows(criteria, addTable, addedStart, step: 1, out CallResult? addFailure))
                 {
-                    if (_keyset.SlotAt(i) is not { } slot)
-                    {
-                        continue;
-                    }
-                    reader.Position(slot.Primary);
-                    RowTest tested = criteria.Test(reader);
-                    if (tested == RowTest.Match)
-                    {
-                        _deletedCurrent = false;
-                        _addedRowIndex = i;
-                        _addedRowEof = false;
-                        _noMatch = false;
-                        _selectOrdinal = (int)Math.Max(0, Cursor.RecordCount) + i;
-                        _movedSinceOpen = true;
-                        CaptureSeeChangesRow();
-                        return CallResult.Nothing;
-                    }
-                    if (tested == RowTest.Failed && criteria.LastFailure is { } evalFailure)
-                    {
-                        return evalFailure.IsNotModelled
-                            ? CallResult.Fail(Failure.NotModelled(evalFailure.NotModelled!, evalFailure.Message))
-                            : Fail(evalFailure.Number, evalFailure.Message);
-                    }
+                    return addFailure ?? CallResult.Nothing;
                 }
             }
-            finally
+        }
+        else
+        {
+            if (direction == FindDirection.Previous && savedAtBof)
             {
-                reader.Dispose();
+                _noMatch = true;
+                return CallResult.Nothing;
+            }
+
+            if (_isSingleTableRowSelect && _keyset.HasLiveAddedRows && Plan.Sources[0].Table is { } addTable)
+            {
+                int? addedStart = direction == FindDirection.Last || savedAtEof
+                    ? _keyset.SlotCount - 1
+                    : savedAtAddedRow
+                        ? savedAddedIndex - 1
+                        : (savedDeletedCurrent && savedDeletedAddedIdx >= 0 ? savedDeletedAddedIdx - 1 : null);
+                if (addedStart is int startAdded && TryFindInAddedRows(criteria, addTable, startAdded, step: -1, out CallResult? addFailure))
+                {
+                    return addFailure ?? CallResult.Nothing;
+                }
+            }
+
+            MoveOutcome backOutcome;
+            int backOrd;
+            if (direction == FindDirection.Last || savedAtEof || savedAtAddedRow || (savedDeletedCurrent && savedDeletedAddedIdx >= 0))
+            {
+                backOutcome = Cursor.MoveLast();
+                backOrd = (int)Math.Max(0, Cursor.RecordCount - 1);
+            }
+            else
+            {
+                int curOrdForPrev = savedDeletedCurrent ? savedDeletedCursorOrd : savedOrdinal;
+                if (curOrdForPrev <= 0)
+                {
+                    backOutcome = MoveOutcome.NoCurrentRecord;
+                    backOrd = -1;
+                }
+                else if (savedDeletedCurrent)
+                {
+                    backOrd = curOrdForPrev - 1;
+                    if (!MoveCursorToFindStart(backOrd, out backOutcome, out CallResult? moveBackFailure))
+                    {
+                        return moveBackFailure!.Value;
+                    }
+                    if (Cursor.Eof && Cursor.RecordCount > 0)
+                    {
+                        backOutcome = Cursor.MoveLast();
+                        backOrd = (int)Math.Max(0, Cursor.RecordCount - 1);
+                    }
+                }
+                else
+                {
+                    backOutcome = Cursor.MovePrevious();
+                    backOrd = curOrdForPrev - 1;
+                }
+            }
+            if (Cursor.FetchFailure is { } fetchBackStart)
+            {
+                return CallResult.Fail(fetchBackStart.IsNotModelled ? Failure.NotModelled(fetchBackStart.NotModelled!, fetchBackStart.Message) : Failure.Dao(fetchBackStart.Number, Source, fetchBackStart.Message));
+            }
+            if (backOutcome is MoveOutcome.Moved or MoveOutcome.ReachedBoundary)
+            {
+                while (!Cursor.Bof && !Cursor.Eof)
+                {
+                    if (TestCurrentFindCursorRow(criteria, backOrd, out bool matched, out CallResult? rowFailure))
+                    {
+                        if (rowFailure is { } failRes)
+                        {
+                            return failRes;
+                        }
+                        if (matched)
+                        {
+                            return CallResult.Nothing;
+                        }
+                    }
+                    backOutcome = Cursor.MovePrevious();
+                    if (Cursor.FetchFailure is { } fetchBackNext)
+                    {
+                        return CallResult.Fail(fetchBackNext.IsNotModelled ? Failure.NotModelled(fetchBackNext.NotModelled!, fetchBackNext.Message) : Failure.Dao(fetchBackNext.Number, Source, fetchBackNext.Message));
+                    }
+                    if (backOutcome is not (MoveOutcome.Moved or MoveOutcome.ReachedBoundary))
+                    {
+                        break;
+                    }
+                    backOrd--;
+                }
             }
         }
-        if (Cursor.Eof && !_keyset.HasLiveAddedRows && startOutcome == MoveOutcome.NoCurrentRecord && direction == FindDirection.First)
+
+        // r-q74-lab-ready-gate 09ce34c140.a1 calls 271-293: NoMatch restores prior position for FindNext/FindPrevious,
+        // first row for FindFirst, or last row for FindLast (empty stays at boundary) and returns S_OK with NoMatch = True.
+        RestoreNoMatchPosition(
+            direction,
+            savedAtBof,
+            savedAtEof,
+            savedOrdinal,
+            savedDeletedCurrent,
+            savedDeletedCursorOrd,
+            savedDeletedAddedIdx,
+            savedAtAddedRow,
+            savedAddedIndex,
+            savedAddedEof);
+        return CallResult.Nothing;
+    }
+
+    private bool MoveCursorToFindStart(int target, out MoveOutcome outcome, out CallResult? failure)
+    {
+        failure = null;
+        outcome = Cursor.MoveFirst();
+        if (Cursor.FetchFailure is { } fetch1)
         {
-            _noMatch = true;
-            return CallResult.Nothing;
+            failure = CallResult.Fail(fetch1.IsNotModelled ? Failure.NotModelled(fetch1.NotModelled!, fetch1.Message) : Failure.Dao(fetch1.Number, Source, fetch1.Message));
+            return false;
         }
-        return CallResult.Fail(Failure.NotModelled(
-            "NotModelled.QueryRecordsetFindNoMatch",
-            $"Recordset.Find{direction} NoMatch position on a SELECT recordset (not recorded)"));
+        if (outcome is not (MoveOutcome.Moved or MoveOutcome.ReachedBoundary) || target <= 0)
+        {
+            return true;
+        }
+        outcome = Cursor.Move(target);
+        if (Cursor.FetchFailure is { } fetch2)
+        {
+            failure = CallResult.Fail(fetch2.IsNotModelled ? Failure.NotModelled(fetch2.NotModelled!, fetch2.Message) : Failure.Dao(fetch2.Number, Source, fetch2.Message));
+            return false;
+        }
+        return true;
+    }
+
+    private bool TestCurrentFindCursorRow(BoundExpression criteria, int ord, out bool matched, out CallResult? failureResult)
+    {
+        matched = false;
+        failureResult = null;
+        if (_isSingleTableRowSelect)
+        {
+            // Position SelectCursor's underlying RowReader onto the current ordinal unconditionally before criteria.Test
+            // (CurrentCursorSingleTableRowId calls Cursor.Read -> Stand(row)); short-circuiting when _deletedRows is null
+            // would leave _readers[0] positioned at whatever row was last read or scanned.
+            RowId? currentRowId = CurrentCursorSingleTableRowId();
+            if ((_deletedOrdinals is { Count: > 0 } && _deletedOrdinals.Contains(ord))
+                || (currentRowId is { } rid && _deletedRows is { Count: > 0 } && _deletedRows.Contains(rid)))
+            {
+                return false;
+            }
+        }
+        else
+        {
+            PositionJoinCursorSources();
+            if (_deletedJoinChildRows is not null
+                && (((IExpressionRow)Cursor).Source(_joinChildSource) as RowReader)?.Current is { } childRid
+                && _deletedJoinChildRows.Contains(childRid))
+            {
+                return false;
+            }
+        }
+        RowTest tested = criteria.Test((IExpressionRow)Cursor);
+        if (tested == RowTest.Match)
+        {
+            _deletedCurrent = false;
+            _deletedCursorOrdinal = -1;
+            _deletedAddedRowIndex = -1;
+            _addedRowIndex = -1;
+            _addedRowEof = false;
+            _noMatch = false;
+            _selectOrdinal = ord;
+            _movedSinceOpen = true;
+            CaptureSeeChangesRow();
+            CaptureNewlyPopulatedSnapshotRows(ord);
+            matched = true;
+            return true;
+        }
+        if (tested == RowTest.Failed && criteria.LastFailure is { } evalFailure)
+        {
+            failureResult = evalFailure.IsNotModelled
+                ? CallResult.Fail(Failure.NotModelled(evalFailure.NotModelled!, evalFailure.Message))
+                : Fail(evalFailure.Number, evalFailure.Message);
+            return true;
+        }
+        return false;
+    }
+
+    private bool TryFindInAddedRows(BoundExpression criteria, TableDefinition table, int startIndex, int step, out CallResult? failureResult)
+    {
+        failureResult = null;
+        if (startIndex < 0 || startIndex >= _keyset.SlotCount)
+        {
+            return false;
+        }
+        ComDatabaseSession primarySession = PrimarySession;
+        ulong extent = PageAllocator.ExtentOf(primarySession.Cache, primarySession.PageCount, Database.Workspace.Transactions.OverlayOf(primarySession.Cache));
+        if (RowReader.Open(new PageSource(primarySession.Cache, Database.Workspace.Transactions), primarySession.Format, table, extent, out TraversalFailure? openFailure) is not { } reader)
+        {
+            failureResult = CallResult.Fail(Failure.NotImplemented("Find when the table reader cannot be opened: " + openFailure?.Predicate));
+            return true;
+        }
+        try
+        {
+            for (int i = startIndex; i >= 0 && i < _keyset.SlotCount; i += step)
+            {
+                if (_keyset.SlotAt(i) is not { } slot)
+                {
+                    continue;
+                }
+                reader.Position(slot.Primary);
+                RowTest tested = criteria.Test(reader);
+                if (tested == RowTest.Match)
+                {
+                    _deletedCurrent = false;
+                    _deletedCursorOrdinal = -1;
+                    _deletedAddedRowIndex = -1;
+                    _addedRowIndex = i;
+                    _addedRowEof = false;
+                    _noMatch = false;
+                    _selectOrdinal = (int)Math.Max(0, Cursor.RecordCount) + i;
+                    _movedSinceOpen = true;
+                    CaptureSeeChangesRow();
+                    return true;
+                }
+                if (tested == RowTest.Failed && criteria.LastFailure is { } evalFailure)
+                {
+                    failureResult = evalFailure.IsNotModelled
+                        ? CallResult.Fail(Failure.NotModelled(evalFailure.NotModelled!, evalFailure.Message))
+                        : Fail(evalFailure.Number, evalFailure.Message);
+                    return true;
+                }
+            }
+            return false;
+        }
+        finally
+        {
+            reader.Dispose();
+        }
+    }
+
+    private void RestoreNoMatchPosition(
+        FindDirection direction,
+        bool savedAtBof,
+        bool savedAtEof,
+        int savedOrdinal,
+        bool savedDeletedCurrent,
+        int savedDeletedCursorOrd,
+        int savedDeletedAddedIdx,
+        bool savedAtAddedRow,
+        int savedAddedIndex,
+        bool savedAddedEof)
+    {
+        if (direction == FindDirection.First)
+        {
+            MoveOutcome firstOutcome = StepCursorFirstNonDeleted(out int firstOrd);
+            if (firstOutcome is MoveOutcome.Moved or MoveOutcome.ReachedBoundary && !Cursor.Bof && !Cursor.Eof)
+            {
+                _deletedCurrent = false;
+                _deletedCursorOrdinal = -1;
+                _deletedAddedRowIndex = -1;
+                _addedRowIndex = -1;
+                _addedRowEof = false;
+                _selectOrdinal = firstOrd;
+                _movedSinceOpen = true;
+                _noMatch = true;
+                CaptureSeeChangesRow();
+                CaptureNewlyPopulatedSnapshotRows(firstOrd);
+                return;
+            }
+            if (Cursor.Eof && Cursor.FetchFailure is null && _keyset.FirstLiveIndex() is int firstAdded)
+            {
+                _deletedCurrent = false;
+                _deletedCursorOrdinal = -1;
+                _deletedAddedRowIndex = -1;
+                _addedRowIndex = firstAdded;
+                _addedRowEof = false;
+                _selectOrdinal = (int)Math.Max(0, Cursor.RecordCount) + firstAdded;
+                _movedSinceOpen = true;
+                _noMatch = true;
+                CaptureSeeChangesRow();
+                return;
+            }
+            _noMatch = true;
+            return;
+        }
+
+        if (direction == FindDirection.Last)
+        {
+            if (_keyset.LastLiveIndex() is int lastAdded)
+            {
+                _ = Cursor.MoveLast();
+                _deletedCurrent = false;
+                _deletedCursorOrdinal = -1;
+                _deletedAddedRowIndex = -1;
+                _addedRowIndex = lastAdded;
+                _addedRowEof = false;
+                _selectOrdinal = (int)Math.Max(0, Cursor.RecordCount) + lastAdded;
+                _movedSinceOpen = true;
+                _noMatch = true;
+                CaptureSeeChangesRow();
+                return;
+            }
+            MoveOutcome lastOutcome = StepCursorLastNonDeleted(out int lastOrd);
+            if (lastOutcome is MoveOutcome.Moved or MoveOutcome.ReachedBoundary && !Cursor.Bof && !Cursor.Eof)
+            {
+                _deletedCurrent = false;
+                _deletedCursorOrdinal = -1;
+                _deletedAddedRowIndex = -1;
+                _addedRowIndex = -1;
+                _addedRowEof = false;
+                _selectOrdinal = lastOrd;
+                _movedSinceOpen = true;
+                _noMatch = true;
+                CaptureSeeChangesRow();
+                CaptureNewlyPopulatedSnapshotRows(lastOrd);
+                return;
+            }
+            _noMatch = true;
+            return;
+        }
+
+        _noMatch = true;
+        if (savedAtAddedRow && savedAddedIndex >= 0)
+        {
+            _deletedCurrent = false;
+            _deletedCursorOrdinal = -1;
+            _deletedAddedRowIndex = -1;
+            _addedRowIndex = savedAddedIndex;
+            _addedRowEof = false;
+            _selectOrdinal = savedOrdinal;
+            CaptureSeeChangesRow();
+            return;
+        }
+        if (savedDeletedCurrent)
+        {
+            if (savedDeletedCursorOrd >= 0)
+            {
+                _ = MoveCursorToOrdinal(savedDeletedCursorOrd);
+            }
+            _deletedCurrent = true;
+            _deletedCursorOrdinal = savedDeletedCursorOrd;
+            _deletedAddedRowIndex = savedDeletedAddedIdx;
+            _addedRowIndex = -1;
+            _addedRowEof = savedAddedEof;
+            _selectOrdinal = savedOrdinal;
+            return;
+        }
+        if (savedAtBof)
+        {
+            _ = Cursor.MoveFirst();
+            _ = Cursor.MovePrevious();
+            _deletedCurrent = false;
+            _addedRowIndex = -1;
+            _addedRowEof = false;
+            _selectOrdinal = -1;
+            return;
+        }
+        if (savedAtEof)
+        {
+            _ = Cursor.MoveLast();
+            _ = Cursor.MoveNext();
+            _deletedCurrent = false;
+            _addedRowIndex = -1;
+            _addedRowEof = _keyset.HasLiveAddedRows;
+            _selectOrdinal = savedOrdinal;
+            return;
+        }
+        if (savedOrdinal >= 0)
+        {
+            _ = MoveCursorToOrdinal(savedOrdinal);
+            _deletedCurrent = false;
+            _deletedCursorOrdinal = -1;
+            _deletedAddedRowIndex = -1;
+            _addedRowIndex = -1;
+            _addedRowEof = false;
+            _selectOrdinal = savedOrdinal;
+            CaptureSeeChangesRow();
+        }
     }
 
     private BoundExpression? BindSelectCriteria(ReadOnlySpan<char> text, out ExpressionFailure? failure)
@@ -5602,6 +5874,19 @@ internal sealed unsafe class SelectFieldObject : DaoObject
                 26 => Int32(42),
                 _ => CallResult.Fail(Failure.NotModelled("NotModelled.FieldSize.ExpressionType", $"Field.Size of an expression column of DAO type {type} ({Column.Name}: not recorded)")),
             };
+        }
+        if (Column.Origin == ColumnOrigin.Union)
+        {
+            if (Recordset.Cursor.FieldType(_ordinal, out string? open) is not int unionType)
+            {
+                return CallResult.Fail(Failure.NotModelled(open ?? "NotModelled.FieldSize", $"Field.Size of the union column {Column.Name}, whose type is not identified"));
+            }
+            if (unionType == 10)
+            {
+                // r-q74-lab-ready-gate BUG-HRV-017: UNION dbText (10) columns report Size = 255.
+                return Int32(255);
+            }
+            return CallResult.Fail(Failure.NotModelled("NotModelled.FieldSize", $"Field.Size of union column {Column.Name} of DAO type {unionType}"));
         }
         return CallResult.Fail(Failure.NotModelled("NotModelled.FieldSize", $"Field.Size of the computed column {Column.Name}"));
     }

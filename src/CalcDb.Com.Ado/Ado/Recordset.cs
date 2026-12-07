@@ -4473,11 +4473,6 @@ internal sealed unsafe class RecordsetObject : AdoObject
             return CallResult.Nothing;
         }
 
-        if (_sortSpec is not null && _rows is not ClientBatchRowSource)
-        {
-            return NotImplemented("Recordset.Filter combined with active Recordset.Sort on a non-batch cursor (not recorded)");
-        }
-
         AdoFilterExpression? parsed = AdoFilterExpression.Parse(
             text, _rows!.Columns, singleClauseOnly: false, out AdoError? adoErr, out Failure? refusal);
         if (parsed is null)
@@ -4563,13 +4558,8 @@ internal sealed unsafe class RecordsetObject : AdoObject
 
         if (!IsClientCursor)
         {
-            // evidence/r-ado-1b/view-sort-server: every server cursor refuses Sort with 0x800A0CB3.
+            // evidence/r-ado-1b/view-sort-server, r-q74-lab-ready-gate 09ce34c140.a1 call 171: every server cursor refuses Sort with 0x800A0CB3.
             return FailAdo(AdoErrors.SortOrFilterNotSupported);
-        }
-
-        if (text.Length > 0 && _filterExpr is not null && _rows is not ClientBatchRowSource)
-        {
-            return NotImplemented("Recordset.Sort combined with active Recordset.Filter on a non-batch cursor (not recorded)");
         }
 
         AdoSortSpec? parsed = AdoSortSpec.Parse(
@@ -4618,14 +4608,6 @@ internal sealed unsafe class RecordsetObject : AdoObject
         if (HasActiveChunkState)
         {
             return FailChunkNavigation("Find");
-        }
-        if (!IsClientCursor)
-        {
-            return NotImplemented("Recordset.Find on a server cursor (not recorded)");
-        }
-        if ((_filterExpr is not null || _sortSpec is not null) && _rows is not ClientBatchRowSource)
-        {
-            return NotImplemented("Recordset.Find on a filtered or sorted non-batch Recordset (not recorded)");
         }
         if (_rows is ClientBatchRowSource cbFind)
         {
@@ -4691,6 +4673,39 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 return FailAdo(AdoErrors.ArgumentsWrongType);
             }
             dir = d;
+        }
+        if (!IsClientCursor)
+        {
+            if (CurrentCursorType != 1)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AdoFindServerCursorType",
+                    $"Recordset.Find on a server cursor of type {CurrentCursorType} is not recorded (only adOpenKeyset (1) is recorded)"));
+            }
+            if (_openedCommandType == 2)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AdoFindServerTable",
+                    "Recordset.Find on a server cursor opened with adCmdTable (2) is not recorded"));
+            }
+        }
+
+        if (!IsClientCursor && _viewMap is null && (_eof || (startArg != 0 && Args.TypeOf(startArg) is VarType.I2 or VarType.I4 && AdoArgs.Int32(startArg) == 2)))
+        {
+            MappedProviderError? countProvErr = null;
+            Failure? countFail = null;
+            while (TrySeekView(_rows!.KnownCount, out countProvErr, out countFail))
+            {
+            }
+            if (countFail is not null)
+            {
+                return CallResult.Fail(countFail);
+            }
+            if (countProvErr is { } err)
+            {
+                _activeConnection?.SetProviderError(err.ErrorEntry);
+                return CallResult.Fail(err.ComFailure);
+            }
         }
 
         int count = ViewKnownCount;
@@ -4762,9 +4777,8 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 idx += dir;
             }
         }
-        else
+        else if (_rows is MemoryRowSource mem)
         {
-            var mem = (MemoryRowSource)_rows;
             while (idx >= 0 && idx < count)
             {
                 int baseRow = _viewMap is not null ? _viewMap[idx] : idx;
@@ -4786,6 +4800,61 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 }
                 idx += dir;
             }
+        }
+        else
+        {
+            // r-q74-lab-ready-gate/com-stream-dao-readonly-find-olechunk-accdb 09ce34c140.a1 calls 169-180:
+            // non-ForwardOnly server cursor Find (with or without Filter) scans rows via TrySeekView + MatchesRowSource.
+            while (idx >= 0)
+            {
+                if (!TrySeekView(idx, out MappedProviderError? seekProvErr, out Failure? seekFail))
+                {
+                    if (seekFail is not null)
+                    {
+                        return CallResult.Fail(seekFail);
+                    }
+                    if (seekProvErr is { } err)
+                    {
+                        _activeConnection?.SetProviderError(err.ErrorEntry);
+                        return CallResult.Fail(err.ComFailure);
+                    }
+                    break;
+                }
+                bool matched = expr.MatchesRowSource(this, out Failure? evalFail);
+                if (evalFail is not null)
+                {
+                    return CallResult.Fail(evalFail);
+                }
+                if (matched)
+                {
+                    ResetServerValueReadState();
+                    _bof = false;
+                    _eof = false;
+                    _bothBofEofAfterForwardMove = false;
+                    _suspendedAfterForwardMoveLast = false;
+                    _position = idx;
+                    return CallResult.Nothing;
+                }
+                idx += dir;
+            }
+            if (_viewMap is null)
+            {
+                MappedProviderError? tailProvErr = null;
+                Failure? tailFail = null;
+                while (TrySeekView(_rows!.KnownCount, out tailProvErr, out tailFail))
+                {
+                }
+                if (tailFail is not null)
+                {
+                    return CallResult.Fail(tailFail);
+                }
+                if (tailProvErr is { } err)
+                {
+                    _activeConnection?.SetProviderError(err.ErrorEntry);
+                    return CallResult.Fail(err.ComFailure);
+                }
+            }
+            count = ViewKnownCount;
         }
 
         // No match: forward lands at EOF, backward lands at BOF (evidence/r-ado-1b/view-find-client).
