@@ -366,6 +366,41 @@ public sealed class ComDatabaseSession : IPublicationTarget
         return cached0 is not null && !cached0.Bytes.SequenceEqual(diskPage0);
     }
 
+    /// <summary>Record a cross-engine lock conflict against <see cref="PageCache.LastConflictHolder"/> so pages written by that holder's commit invalidate our clean cache.</summary>
+    public void RecordCrossEngineLockConflict()
+    {
+        if (Cache.LastConflictHolder is { } id)
+        {
+            _fileCoordinator?.RecordCrossEngineLockConflict(this, id);
+        }
+    }
+
+    /// <summary>Notify the process-local coordinator that this session's outermost transaction settled (<c>CommitTrans</c>/<c>RollbackTrans</c>).</summary>
+    public void NotifyTransactionSettled() =>
+        _fileCoordinator?.ClearLockConflictWatchersForWriter(this);
+
+    /// <summary>
+    /// Evict clean cached pages invalidated by a conflicting lock holder's subsequent disk commit (BUG-SMP-026),
+    /// leaving all unrelated peer writes stale until <c>DBEngine.Idle(dbRefreshCache)</c>.
+    /// </summary>
+    public void RefreshConflictInvalidatedPages()
+    {
+        if (_fileCoordinator is null)
+        {
+            return;
+        }
+        ulong[] pages = _fileCoordinator.TakeConflictInvalidatedPages(this, out ulong diskExtent);
+        if (diskExtent > _extentPages)
+        {
+            _extentPages = diskExtent;
+            Cache.NoteExtent(diskExtent);
+        }
+        if (pages.Length > 0)
+        {
+            Cache.RefreshFromFile(pages);
+        }
+    }
+
     /// <summary>
     /// Refresh page 0 (commit counters) and any externally modified pages before a publication or DDL write so this
     /// session does not clobber another in-process session's committed page-0 slot or page bytes.
@@ -528,14 +563,27 @@ public sealed class ComDatabaseSession : IPublicationTarget
     }
 
     /// <summary>A catalog table's decoded TableDef, read through the cache (null with the reason when it cannot be read).</summary>
-    public TableDefinition? Definition(CatalogEntry entry, out string? failure)
+    public TableDefinition? Definition(CatalogEntry entry, out string? failure) =>
+        DecodeTableDefinition(new PageSource(Cache), Format, entry, () => Blob(entry, out _), out failure);
+
+    /// <summary>Shared TableDef decoder + calculated-column binder over an arbitrary <see cref="PageSource"/> (base cache or uncommitted overlay).</summary>
+    public static TableDefinition? DecodeTableDefinition(
+        PageSource source,
+        FormatDescriptor format,
+        CatalogEntry entry,
+        Func<PropertyBlob?> readBlob,
+        out string? failure)
     {
-        TableDefSegmentView? view = TableDefSegmentView.Open((uint)entry.Id, p => Cache.Pin(p).Pin is { } pin ? Copy(pin) : null, Format, 64, out failure);
-        TableDefinition? table = view is null ? null : TableDefDecoder.Decode(view, (uint)entry.Id, Format, out failure);
+        TableDefSegmentView? view = TableDefSegmentView.Open((uint)entry.Id, p =>
+        {
+            using PagePin? pin = source.Pin(p).Pin;
+            return pin is null ? null : Copy(pin);
+        }, format, 64, out failure);
+        TableDefinition? table = view is null ? null : TableDefDecoder.Decode(view, (uint)entry.Id, format, out failure);
         // A calculated column reads by its ResultType property (II-04 §5.6, CAT-P); an unreadable blob leaves it unbound.
-        return table is null || !table.Columns.Any(c => ScalarCodecs.IsCalculated(c, Format.Payload))
+        return table is null || !table.Columns.Any(c => ScalarCodecs.IsCalculated(c, format.Payload))
             ? table
-            : ScalarCodecs.BindCalculatedResults(table, Blob(entry, out _), Format.Payload);
+            : ScalarCodecs.BindCalculatedResults(table, readBlob(), format.Payload);
     }
 
     /// <summary>A catalog object's MR2 property blob (CAT-P), or null when it stores none; a blob that does not frame is a failure.</summary>
@@ -543,6 +591,56 @@ public sealed class ComDatabaseSession : IPublicationTarget
     {
         failure = null;
         return entry.Properties is { Length: > 0 } raw ? PropertyBlob.Read(raw, out failure) : null;
+    }
+
+    /// <summary>
+    /// Resolve the DAO <c>DataTypeEnum</c> (<c>101</c> <c>dbAttachment</c> or <c>102..109</c> <c>dbComplex*</c>) for a
+    /// <see cref="NativeTypes.Complex"/> column on <paramref name="tableId"/> via <c>MSysComplexColumns</c> and
+    /// <c>MSysComplexType_*</c> (BUG-HRV-005), returning null when catalog metadata is absent or unmapped.
+    /// </summary>
+    public int? ResolveComplexColumnDaoType(int tableId, string columnName, PrivateOverlay? overlay = null) =>
+        ResolveComplexColumnDaoType(Cache, Format, Catalog, PageCount, tableId, columnName, overlay);
+
+    public static int? ResolveComplexColumnDaoType(
+        PageCache cache,
+        FormatDescriptor format,
+        CatalogSnapshot catalog,
+        ulong pageCount,
+        int tableId,
+        string columnName,
+        PrivateOverlay? overlay = null)
+    {
+        IReadOnlyList<ComplexColumnInfo>? infos = ComplexColumnsCatalog.ReadForTable(
+            cache,
+            format,
+            catalog,
+            pageCount,
+            tableId,
+            out _,
+            overlay);
+        ComplexColumnInfo? info = infos?.FirstOrDefault(i => string.Equals(i.ColumnName, columnName, StringComparison.OrdinalIgnoreCase));
+        if (info is null)
+        {
+            return null;
+        }
+        if (info.DaoComplexType is int known)
+        {
+            return known;
+        }
+        string? typeTableName = catalog.Entries.FirstOrDefault(e => e.Id == info.ComplexTypeObjectId)?.Name;
+        return typeTableName switch
+        {
+            "MSysComplexType_Attachment" => 101,
+            "MSysComplexType_UnsignedByte" => 102,
+            "MSysComplexType_Short" => 103,
+            "MSysComplexType_Long" => 104,
+            "MSysComplexType_Currency" => 105,
+            "MSysComplexType_IEEESingle" => 106,
+            "MSysComplexType_IEEEDouble" => 107,
+            "MSysComplexType_GUID" => 108,
+            "MSysComplexType_Text" => 109,
+            _ => null,
+        };
     }
 
     /// <summary>MSysRelationships, read once per session at first use; null with the reason when it cannot be read.</summary>

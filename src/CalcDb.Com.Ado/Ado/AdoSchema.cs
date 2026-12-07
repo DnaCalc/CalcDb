@@ -128,14 +128,77 @@ internal static class AdoSchema
     // Catalog classification helpers
     // -------------------------------------------------------------------------
 
+    private sealed class SchemaRowsetBuilder : IDisposable
+    {
+        private readonly List<MemoryCell[]> _ownedRows = [];
+        private bool _committed;
+
+        public MemoryCell[] Track(MemoryCell[] row)
+        {
+            _ownedRows.Add(row);
+            return row;
+        }
+
+        public MemoryRowSource Commit(AdoFieldDescriptor[] columns, List<MemoryCell[]> sortedRows)
+        {
+            _committed = true;
+            return MemoryRowSource.FromRows(columns, sortedRows);
+        }
+
+        public void Dispose()
+        {
+            if (!_committed)
+            {
+                MemoryRowSource.DisposeRows(_ownedRows);
+            }
+            _ownedRows.Clear();
+        }
+    }
+
     private static bool IsSystemTable(CatalogEntry entry) =>
         (entry.Flags & unchecked((int)0x80000002)) != 0
         || entry.Name.StartsWith("MSys", StringComparison.OrdinalIgnoreCase);
 
+    private static string ClassifyLocalTableType(CatalogEntry entry)
+    {
+        if ((entry.Flags & unchecked((int)0x80000000)) != 0)
+        {
+            return "SYSTEM TABLE";
+        }
+        if ((entry.Flags & 0x02) != 0)
+        {
+            return "ACCESS TABLE";
+        }
+        return entry.Name.StartsWith("MSys", StringComparison.OrdinalIgnoreCase)
+            ? "SYSTEM TABLE"
+            : "TABLE";
+    }
+
+    private static bool IsComplexBackingIndex(TableDefinition def, PhysicalIndex phys)
+    {
+        if ((phys.ExtendedFlags & 0x02) != 0)
+        {
+            return true;
+        }
+        foreach (IndexColumn ixCol in phys.Columns)
+        {
+            foreach (ColumnDescriptor col in def.Columns)
+            {
+                if (col.PhysicalNumber == ixCol.PhysicalNumber && col.TypeCode == NativeTypes.Complex)
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static bool IsSelectViewCandidate(SavedQuery query) =>
+        query.Family == QueryFamily.Select && query.DeclaredParameters.Count == 0;
+
     private static bool IsZeroParamView(AdoOpenSession session, SavedQuery query)
     {
-        if (query.Family is not (QueryFamily.Select or QueryFamily.Union)
-            || query.DeclaredParameters.Count != 0)
+        if (!IsSelectViewCandidate(query))
         {
             return false;
         }
@@ -249,7 +312,7 @@ internal static class AdoSchema
                     {
                         continue;
                     }
-                    string tableType = IsSystemTable(entry) ? "SYSTEM TABLE" : "TABLE";
+                    string tableType = ClassifyLocalTableType(entry);
                     entries.Add((entry.Name, tableType, entry));
                 }
                 else if (entry.Type == 6)
@@ -335,6 +398,7 @@ internal static class AdoSchema
     private static MemoryRowSource? BuildColumns(AdoOpenSession session, out Failure? refusal)
     {
         refusal = null;
+        using var builder = new SchemaRowsetBuilder();
         var items = new List<(string TableName, string ColumnName, MemoryCell[] Row)>();
 
         // Local user tables
@@ -364,17 +428,16 @@ internal static class AdoSchema
                 {
                     return null;
                 }
-                items.Add((entry.Name, col.Name, row));
+                items.Add((entry.Name, col.Name, builder.Track(row)));
             }
         }
 
-        // Views (saved zero-parameter SELECT/UNION queries)
+        // Views (saved zero-parameter SELECT queries; UNION queries excluded per BUG-HRV-011)
         if (session.Queries is not null)
         {
             foreach (SavedQuery sq in session.Queries.Queries)
             {
-                if (sq.Family is not (QueryFamily.Select or QueryFamily.Union)
-                    || sq.DeclaredParameters.Count != 0)
+                if (!IsSelectViewCandidate(sq))
                 {
                     continue;
                 }
@@ -413,7 +476,7 @@ internal static class AdoSchema
                     {
                         return null;
                     }
-                    items.Add((sq.Name, rc.Name, row));
+                    items.Add((sq.Name, rc.Name, builder.Track(row)));
                 }
             }
         }
@@ -429,7 +492,7 @@ internal static class AdoSchema
         {
             rows.Add(item.Row);
         }
-        return MemoryRowSource.FromRows(ColumnsSchemaColumns, rows);
+        return builder.Commit(ColumnsSchemaColumns, rows);
     }
 
     private static MemoryCell[]? BuildColumnRow(
@@ -468,11 +531,11 @@ internal static class AdoSchema
         }
 
         int dataType;
-        MemoryCell charMax = CellNull();
-        MemoryCell charOctet = CellNull();
-        MemoryCell numPrec = CellNull();
-        MemoryCell numScale = CellNull();
-        MemoryCell dtPrec = CellNull();
+        MemoryCell? charMax = null;
+        MemoryCell? charOctet = null;
+        MemoryCell? numPrec = null;
+        MemoryCell? numScale = null;
+        MemoryCell? dtPrec = null;
 
         switch (typeCode)
         {
@@ -558,11 +621,11 @@ internal static class AdoSchema
             CellBool(isNullable),                // 10 IS_NULLABLE
             CellInt32(dataType),                 // 11 DATA_TYPE (declared 18, runtime VT_I4)
             CellNull(),                          // 12 TYPE_GUID
-            charMax,                             // 13 CHARACTER_MAXIMUM_LENGTH (declared 19, runtime VT_R8)
-            charOctet,                           // 14 CHARACTER_OCTET_LENGTH (declared 19, runtime VT_R8)
-            numPrec,                             // 15 NUMERIC_PRECISION (declared 18, runtime VT_I4)
-            numScale,                            // 16 NUMERIC_SCALE (declared 2, runtime VT_I2)
-            dtPrec,                              // 17 DATETIME_PRECISION (declared 19, runtime VT_R8)
+            charMax ?? CellNull(),               // 13 CHARACTER_MAXIMUM_LENGTH (declared 19, runtime VT_R8)
+            charOctet ?? CellNull(),             // 14 CHARACTER_OCTET_LENGTH (declared 19, runtime VT_R8)
+            numPrec ?? CellNull(),               // 15 NUMERIC_PRECISION (declared 18, runtime VT_I4)
+            numScale ?? CellNull(),              // 16 NUMERIC_SCALE (declared 2, runtime VT_I2)
+            dtPrec ?? CellNull(),                // 17 DATETIME_PRECISION (declared 19, runtime VT_R8)
             CellNull(),                          // 18 CHARACTER_SET_CATALOG
             CellNull(),                          // 19 CHARACTER_SET_SCHEMA
             CellNull(),                          // 20 CHARACTER_SET_NAME
@@ -612,6 +675,7 @@ internal static class AdoSchema
     private static MemoryRowSource? BuildIndexes(AdoOpenSession session, out Failure? refusal)
     {
         refusal = null;
+        using var builder = new SchemaRowsetBuilder();
         var items = new List<(bool IsPk, bool IsUnique, string TableName, string IndexName, int Ordinal, MemoryCell[] Row)>();
         IndexDescriptorRules ixRules = session.Format.IndexDescriptor;
 
@@ -635,6 +699,10 @@ internal static class AdoSchema
                 {
                     continue;
                 }
+                if (IsComplexBackingIndex(def, phys))
+                {
+                    continue;
+                }
                 if (phys.IgnoreNulls(ixRules))
                 {
                     refusal = Failure.NotModelled(
@@ -653,7 +721,7 @@ internal static class AdoSchema
                     short collation = ixCol.Ascending ? (short)1 : (short)2;
                     int ord = k + 1;
 
-                    MemoryCell[] row =
+                    MemoryCell[] row = builder.Track(
                     [
                         CellNull(),                          // 0 TABLE_CATALOG
                         CellNull(),                          // 1 TABLE_SCHEMA
@@ -680,23 +748,23 @@ internal static class AdoSchema
                         CellInt32(1),                        // 22 PAGES
                         CellNull(),                          // 23 FILTER_CONDITION
                         CellBool(true),                      // 24 INTEGRATED
-                    ];
+                    ]);
                     items.Add((isPk, isUnique, entry.Name, logical.Name, ord, row));
                 }
             }
         }
 
-        // Ordering verified in ado-openschema-{accdb,mdb} and r-oledb-odbc/schema-keys-indexes:
-        // PRIMARY_KEY desc, UNIQUE desc, TABLE_NAME asc, INDEX_NAME asc, ORDINAL_POSITION asc.
+        // Ordering (BUG-SMP-007 / lab-smp-b2, r-oledb-odbc/schema-keys-indexes):
+        // PRIMARY_KEY desc, UNIQUE desc, INDEX_NAME asc, TABLE_NAME asc, ORDINAL_POSITION asc.
         items.Sort((a, b) =>
         {
             int cmp = b.IsPk.CompareTo(a.IsPk);
             if (cmp != 0) return cmp;
             cmp = b.IsUnique.CompareTo(a.IsUnique);
             if (cmp != 0) return cmp;
-            cmp = StringComparer.OrdinalIgnoreCase.Compare(a.TableName, b.TableName);
-            if (cmp != 0) return cmp;
             cmp = StringComparer.OrdinalIgnoreCase.Compare(a.IndexName, b.IndexName);
+            if (cmp != 0) return cmp;
+            cmp = StringComparer.OrdinalIgnoreCase.Compare(a.TableName, b.TableName);
             if (cmp != 0) return cmp;
             return a.Ordinal.CompareTo(b.Ordinal);
         });
@@ -706,7 +774,7 @@ internal static class AdoSchema
         {
             rows.Add(item.Row);
         }
-        return MemoryRowSource.FromRows(IndexesColumns, rows);
+        return builder.Commit(IndexesColumns, rows);
     }
 
     // -------------------------------------------------------------------------
@@ -727,7 +795,7 @@ internal static class AdoSchema
 
     private static MemoryRowSource BuildPrimaryKeys(AdoOpenSession session)
     {
-        var items = new List<(string TableName, int Ordinal, MemoryCell[] Row)>();
+        var items = new List<(string TableName, string ColumnName, int Ordinal, MemoryCell[] Row)>();
         byte pkType = session.Format.IndexDescriptor.PrimaryKeyType;
 
         foreach (CatalogEntry entry in GetUserTables(session))
@@ -751,7 +819,7 @@ internal static class AdoSchema
             {
                 string colName = colByPhys.TryGetValue(phys.Columns[k].PhysicalNumber, out ColumnDescriptor? cd) ? cd.Name : "";
                 int ord = k + 1;
-                items.Add((entry.Name, ord,
+                items.Add((entry.Name, colName, ord,
                 [
                     CellNull(),
                     CellNull(),
@@ -765,9 +833,12 @@ internal static class AdoSchema
             }
         }
 
+        // BUG-SMP-007 (lab-smp-b2 / OLE DB DBSCHEMA_PRIMARY_KEYS): ordered by (TABLE_NAME ASC, COLUMN_NAME ASC).
         items.Sort((a, b) =>
         {
             int cmp = StringComparer.OrdinalIgnoreCase.Compare(a.TableName, b.TableName);
+            if (cmp != 0) return cmp;
+            cmp = StringComparer.OrdinalIgnoreCase.Compare(a.ColumnName, b.ColumnName);
             return cmp != 0 ? cmp : a.Ordinal.CompareTo(b.Ordinal);
         });
 
@@ -805,21 +876,79 @@ internal static class AdoSchema
         ColSmall("DEFERRABILITY"),
     ];
 
+    private static string? ResolveReferencedUniqueIndexName(
+        TableDefinition parentDef,
+        Relationship rel,
+        IndexDescriptorRules ixRules)
+    {
+        var physByColName = new Dictionary<string, int>(parentDef.Columns.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (ColumnDescriptor col in parentDef.Columns)
+        {
+            physByColName[col.Name] = col.PhysicalNumber;
+        }
+        var refColNums = new int[rel.Columns.Count];
+        for (int i = 0; i < rel.Columns.Count; i++)
+        {
+            if (!physByColName.TryGetValue(rel.Columns[i].Referenced, out int physNum))
+            {
+                return null;
+            }
+            refColNums[i] = physNum;
+        }
+        var physByNum = parentDef.PhysicalIndexes.ToDictionary(static p => p.Number);
+        string? uniqueFallback = null;
+        foreach (LogicalIndex ix in parentDef.LogicalIndexes)
+        {
+            if (ix.Name.StartsWith('.') || ix.IndexType == ixRules.ForeignKeyType)
+            {
+                continue;
+            }
+            if (!physByNum.TryGetValue(ix.PhysicalNumber, out PhysicalIndex? phys) || phys.Columns.Count != refColNums.Length)
+            {
+                continue;
+            }
+            bool isPk = ix.IndexType == ixRules.PrimaryKeyType;
+            if (!isPk && !phys.Unique(ixRules))
+            {
+                continue;
+            }
+            bool matchesInOrder = true;
+            for (int k = 0; k < refColNums.Length; k++)
+            {
+                if (phys.Columns[k].PhysicalNumber != refColNums[k])
+                {
+                    matchesInOrder = false;
+                    break;
+                }
+            }
+            if (!matchesInOrder)
+            {
+                continue;
+            }
+            if (isPk)
+            {
+                return ix.Name;
+            }
+            uniqueFallback ??= ix.Name;
+        }
+        return uniqueFallback;
+    }
+
     private static MemoryRowSource? BuildForeignKeys(AdoOpenSession session, out Failure? refusal)
     {
         refusal = null;
-        var items = new List<(string PkTable, string FkTable, string FkName, int Ordinal, MemoryCell[] Row)>();
+        using var builder = new SchemaRowsetBuilder();
+        var items = new List<(string FkTable, string FkName, int Ordinal, MemoryCell[] Row)>();
         IReadOnlyList<Relationship>? rels = session.Relationships(out _);
         if (rels is not null)
         {
-            byte pkType = session.Format.IndexDescriptor.PrimaryKeyType;
-            var pkNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            IndexDescriptorRules ixRules = session.Format.IndexDescriptor;
+            var parentDefs = new Dictionary<string, TableDefinition>(StringComparer.OrdinalIgnoreCase);
             foreach (CatalogEntry entry in GetUserTables(session))
             {
-                if (session.Definition(entry, out _) is { } def
-                    && def.LogicalIndexes.FirstOrDefault(ix => ix.IndexType == pkType) is { } pk)
+                if (session.Definition(entry, out _) is { } def)
                 {
-                    pkNames[entry.Name] = pk.Name;
+                    parentDefs[entry.Name] = def;
                 }
             }
 
@@ -836,13 +965,15 @@ internal static class AdoSchema
                 }
                 const string updateRule = "NO ACTION";
                 const string deleteRule = "NO ACTION";
-                string? pkName = pkNames.GetValueOrDefault(rel.Table);
+                string? pkName = parentDefs.TryGetValue(rel.Table, out TableDefinition? parentDef)
+                    ? ResolveReferencedUniqueIndexName(parentDef, rel, ixRules)
+                    : null;
 
                 for (int k = 0; k < rel.Columns.Count; k++)
                 {
                     RelationshipColumn col = rel.Columns[k];
                     int ord = k + 1;
-                    items.Add((rel.Table, rel.ForeignTable, rel.Name, ord,
+                    items.Add((rel.ForeignTable, rel.Name, ord, builder.Track(
                     [
                         CellNull(),                  // 0 PK_TABLE_CATALOG
                         CellNull(),                  // 1 PK_TABLE_SCHEMA
@@ -862,16 +993,15 @@ internal static class AdoSchema
                         CellText(pkName),            // 15 PK_NAME
                         CellText(rel.Name),          // 16 FK_NAME
                         CellNull(),                  // 17 DEFERRABILITY
-                    ]));
+                    ])));
                 }
             }
         }
 
+        // BUG-SMP-007 (lab-smp-b2): ordered by (FK_TABLE_NAME ASC, FK_NAME ASC, ORDINAL ASC).
         items.Sort((a, b) =>
         {
-            int cmp = StringComparer.OrdinalIgnoreCase.Compare(a.PkTable, b.PkTable);
-            if (cmp != 0) return cmp;
-            cmp = StringComparer.OrdinalIgnoreCase.Compare(a.FkTable, b.FkTable);
+            int cmp = StringComparer.OrdinalIgnoreCase.Compare(a.FkTable, b.FkTable);
             if (cmp != 0) return cmp;
             cmp = StringComparer.OrdinalIgnoreCase.Compare(a.FkName, b.FkName);
             if (cmp != 0) return cmp;
@@ -883,7 +1013,7 @@ internal static class AdoSchema
         {
             rows.Add(item.Row);
         }
-        return MemoryRowSource.FromRows(ForeignKeysColumns, rows);
+        return builder.Commit(ForeignKeysColumns, rows);
     }
 
     // -------------------------------------------------------------------------
@@ -1012,8 +1142,7 @@ internal static class AdoSchema
                 {
                     continue;
                 }
-                if (sq.Family is not (QueryFamily.Select or QueryFamily.Union)
-                    || sq.DeclaredParameters.Count != 0)
+                if (!IsSelectViewCandidate(sq))
                 {
                     continue;
                 }
@@ -1367,11 +1496,15 @@ internal static class AdoSchema
                 {
                     continue;
                 }
+                if (IsComplexBackingIndex(def, phys))
+                {
+                    continue;
+                }
                 if (logical.IndexType == ixRules.PrimaryKeyType)
                 {
                     yield return (entry.Name, logical.Name, "PRIMARY KEY", def, phys);
                 }
-                else if (phys.Unique(ixRules))
+                else if (logical.IndexType != ixRules.ForeignKeyType && phys.Unique(ixRules))
                 {
                     yield return (entry.Name, logical.Name, "UNIQUE", def, phys);
                 }
@@ -1543,6 +1676,7 @@ internal static class AdoSchema
     private static MemoryRowSource? BuildReferentialConstraints(AdoOpenSession session, out Failure? refusal)
     {
         refusal = null;
+        using var builder = new SchemaRowsetBuilder();
         var items = new List<(string Name, MemoryCell[] Row)>();
         if (session.Relationships(out _) is { } rels)
         {
@@ -1552,7 +1686,7 @@ internal static class AdoSchema
                 {
                     return null;
                 }
-                items.Add((rel.Name,
+                items.Add((rel.Name, builder.Track(
                 [
                     CellNull(),
                     CellNull(),
@@ -1564,7 +1698,7 @@ internal static class AdoSchema
                     CellText("NO ACTION"),
                     CellText("NO ACTION"),
                     CellNull(),
-                ]));
+                ])));
             }
         }
         items.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name));
@@ -1573,7 +1707,7 @@ internal static class AdoSchema
         {
             rows.Add(item.Row);
         }
-        return MemoryRowSource.FromRows(ReferentialConstraintsColumns, rows);
+        return builder.Commit(ReferentialConstraintsColumns, rows);
     }
 
     // -------------------------------------------------------------------------

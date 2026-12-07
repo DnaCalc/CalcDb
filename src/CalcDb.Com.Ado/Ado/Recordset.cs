@@ -1484,7 +1484,7 @@ internal sealed class MemoryRowSource : IAdoRowSource
         }
     }
 
-    private static void DisposeRows(List<MemoryCell[]> rows)
+    internal static void DisposeRows(List<MemoryCell[]> rows)
     {
         foreach (MemoryCell[] row in rows)
         {
@@ -1789,6 +1789,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
     private string? _lastSavedFilePath;
     private int _lastSavedFormat;
     private AsyncExecuteOperation? _asyncExecute;
+    private Failure? _pendingAsyncFailure;
 
     private RecordsetObject() : this(new ConnectionPoint(AdoTypes.RecordsetEventsMeta.Guid))
     {
@@ -2143,11 +2144,23 @@ internal sealed unsafe class RecordsetObject : AdoObject
         failure = null;
         if (_asyncExecute is not { } op)
         {
+            if (_pendingAsyncFailure is { } pending)
+            {
+                _pendingAsyncFailure = null;
+                failure = pending;
+                return false;
+            }
             return true;
         }
         if (op.Resolved)
         {
             _asyncExecute = null;
+            if (_pendingAsyncFailure is { } pending)
+            {
+                _pendingAsyncFailure = null;
+                failure = pending;
+                return false;
+            }
             return true;
         }
         const double minPendingMs = 80.0;
@@ -2201,12 +2214,12 @@ internal sealed unsafe class RecordsetObject : AdoObject
             {
                 failure = outcome.Refusal!;
             }
+            _pendingAsyncFailure = failure;
             return false;
         }
 
-        if (op.OpenedFromOpen)
-        {
-            return InstallForAsyncOpen(
+        bool installed = op.OpenedFromOpen
+            ? InstallForAsyncOpen(
                 outcome.RowSource,
                 op.Session,
                 op.Connection,
@@ -2221,10 +2234,13 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 op.OpenedFromCommand,
                 op.SourceCommand,
                 op.AsyncNonBlockingFetch,
-                out failure);
+                out failure)
+            : InstallForExecuteRows(outcome.RowSource, op.SelectContext, isCanceledEmpty: false, out failure);
+        if (!installed)
+        {
+            _pendingAsyncFailure = failure;
         }
-
-        return InstallForExecuteRows(outcome.RowSource, op.SelectContext, isCanceledEmpty: false, out failure);
+        return installed;
     }
 
     internal void WaitAsyncTaskForTest() => _asyncExecute?.Task.GetAwaiter().GetResult();
@@ -2347,6 +2363,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         }
         op.Task.GetAwaiter().GetResult();
         TryPollAsyncExecute(out _, out failure);
+        _pendingAsyncFailure = null;
     }
 
     private CallResult GetState()
@@ -6116,15 +6133,19 @@ internal sealed unsafe class RecordsetObject : AdoObject
 
     private CallResult Open(ReadOnlySpan<nint> args)
     {
-        if (_asyncExecute is not null)
+        if (_asyncExecute is not null || _pendingAsyncFailure is not null)
         {
             if (!TryPollAsyncExecute(out bool stillExecuting, out Failure? prevFail))
             {
-                return stillExecuting
-                    ? FailAdo(AdoErrors.CannotPerformWhileExecuting)
-                    : CallResult.Fail(prevFail!);
+                if (stillExecuting)
+                {
+                    return FailAdo(AdoErrors.CannotPerformWhileExecuting);
+                }
+                _pendingAsyncFailure = null;
+                return CallResult.Fail(prevFail!);
             }
         }
+        _pendingAsyncFailure = null;
         if (IsOpen)
         {
             return FailAdo(AdoErrors.ObjectOpen);
@@ -7288,6 +7309,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 }
             }
         }
+        _pendingAsyncFailure = null;
         if (!IsOpen)
         {
             return canceledPendingOpen ? CallResult.Nothing : FailAdo(AdoErrors.ObjectClosed);

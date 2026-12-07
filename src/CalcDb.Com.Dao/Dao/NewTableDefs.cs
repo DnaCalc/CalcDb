@@ -305,7 +305,18 @@ internal sealed unsafe class NewFieldObject : DaoObject
     private static readonly OperationTable Operations = new OperationTable(Decl)
         .Get("Name", (self, args) => ForwardOrDraft(self, "Name", InvokeKind.PropertyGet, args, f => Text(f.Name)))
         .Put("Name", (self, args) => { nint value = args[^1]; return ForwardOrDraft(self, "Name", InvokeKind.PropertyPut, args, f => f.PutDraftName(value)); })
-        .Get("Type", (self, args) => ForwardOrDraft(self, "Type", InvokeKind.PropertyGet, args, f => Int16(f.Type)))
+        .Get("Type", (self, args) =>
+        {
+            var f = (NewFieldObject)self;
+            if (f._attachedField is not null && !f._refreshed && f.Type is DbComplexText or DbComplexLong or DbAttachment)
+            {
+                // r-q63-ready-gate/complex-fields-and-column-history-accdb calls 53[2..3].1:
+                // immediately after Fields.Append on the same TableDef before Refresh/reopen, ACE reports raw Complex code 18;
+                // once TableDef.Fields.Refresh() runs, it resolves to 101..109 via DefinitionFieldObject.
+                return Int16(NativeTypes.Complex);
+            }
+            return ForwardOrDraft(self, "Type", InvokeKind.PropertyGet, args, x => Int16(x.Type));
+        })
         .Get("Size", (self, args) => ForwardOrDraft(self, "Size", InvokeKind.PropertyGet, args, f => Int32(f.Size)))
         // r-q61-ready-gate/dao-draft-setters-after-attach-txn-accdb call 35: Field.Size put on an attached field returns 3219 ("Invalid operation.", DAO.Field).
         .Put("Size", (self, args) => { nint val = args[^1]; return ForwardOrDraft(self, "Size", InvokeKind.PropertyPut, args, f => f.SetSize(val)); })
@@ -352,11 +363,14 @@ internal sealed unsafe class NewFieldObject : DaoObject
         .Put("Required", (self, args) => { nint val = args[^1]; return ForwardOrDraft(self, "Required", InvokeKind.PropertyPut, args, f => f.SetRequired(val)); })
         .Put("AllowZeroLength", (self, args) => { nint val = args[^1]; return ForwardOrDraft(self, "AllowZeroLength", InvokeKind.PropertyPut, args, f => f.SetAllowZeroLength(val)); });
 
+    private bool _refreshed;
     private int _attributes;
     private bool? _appendOnly;
     private DefinitionCollection? _attachedOwner;
     private DefinitionFieldObject? _attachedField;
     private PropertiesObject? _properties;
+
+    internal void MarkRefreshed() => _refreshed = true;
 
     /// <summary>The draft Fields this field was appended to, or null.</summary>
     public NewFieldsObject? AppendedTo { get; set; }

@@ -163,13 +163,14 @@ public sealed unsafe class Wave45ComAdoDaoR63Tests : IDisposable
         Ok(Method(rSp, "Close"));
 
         // Calls 81..95 (d02599cf7d.a1): ADO CREATE TABLE inside BeginTrans + RollbackTrans / CommitTrans;
-        // ALTER TABLE T_Txn inside BeginTrans cannot resolve uncommitted overlay table via AdoSql (ACE 3078 -> NotModelled.AdoProviderError),
-        // while ALTER TABLE T on committed table inside BeginTrans stays cleanly refused as NotModelled.TransactionalDdlOverlay.
+        // BUG-CRB-083 Slice 1 makes uncommitted overlay tables (T_Txn) visible via AdoOpenSession.Catalog, so ALTER TABLE T_Txn
+        // now binds cleanly and hits the same CalcDb.Sql 4nfc transactional-DDL refusal (NotModelled.TransactionalDdlOverlay) as ALTER TABLE T
+        // (ACE 16 d02599cf7d seq 84 returns S_OK; AlterAddColumn inside depth-1 txn remains Open in CalcDb.Sql Track 1).
         Assert.Equal(1, Int32Value(Ok(Method(cn, "BeginTrans"))));
         Ok(Method(cn, "Execute", "CREATE TABLE T_Txn (ID LONG CONSTRAINT PK_TT PRIMARY KEY)"));
         Failure alterInTxn = Fail(Method(cn, "Execute", "ALTER TABLE T_Txn ADD COLUMN X TEXT(10)"));
         Assert.Equal(FailureKind.NotModelled, alterInTxn.Kind);
-        Assert.StartsWith("NotModelled.AdoProviderError:", alterInTxn.Description);
+        Assert.Contains("NotModelled.TransactionalDdlOverlay", alterInTxn.Description);
         Failure alterCommittedInTxn = Fail(Method(cn, "Execute", "ALTER TABLE T ADD COLUMN X TEXT(10)"));
         Assert.Equal(FailureKind.NotModelled, alterCommittedInTxn.Kind);
         Assert.Contains("NotModelled.TransactionalDdlOverlay", alterCommittedInTxn.Description);

@@ -1103,7 +1103,15 @@ internal static unsafe class AdoCommandParameters
                 }
                 else
                 {
-                    bound[i] = CopyVariant(in incoming);
+                    if (!TryCopyVariant(in incoming, out NativeVariant copied, out int hr))
+                    {
+                        Release(bound);
+                        refusal = Failure.NotModelled(
+                            "NotModelled.AdoCommandParameterVariantCopy",
+                            $"Command parameter copy failed (HRESULT 0x{hr:X8})");
+                        return null;
+                    }
+                    bound[i] = copied;
                 }
             }
         }
@@ -1164,8 +1172,7 @@ internal static unsafe class AdoCommandParameters
         {
             return false;
         }
-        using OwnedVariant owned = OwnedVariant.FromInt32(parsedInt);
-        coerced = *owned.Pointer;
+        coerced = new NativeVariant { Vt = (ushort)VarType.I4, Int64 = (uint)parsedInt };
         return true;
     }
 
@@ -1185,14 +1192,17 @@ internal static unsafe class AdoCommandParameters
         }
     }
 
-    private static NativeVariant CopyVariant(in NativeVariant source)
+    private static bool TryCopyVariant(in NativeVariant source, out NativeVariant copy, out int hr)
     {
-        NativeVariant copy = default;
+        NativeVariant localCopy = default;
         NativeVariant src = source;
-        if (OleAut.VariantCopy(&copy, &src) == 0)
+        hr = OleAut.VariantCopy(&localCopy, &src);
+        if (hr < 0)
         {
-            return copy;
+            copy = default;
+            return false;
         }
-        return source;
+        copy = localCopy;
+        return true;
     }
 }

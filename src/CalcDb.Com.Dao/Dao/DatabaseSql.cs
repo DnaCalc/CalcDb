@@ -477,6 +477,7 @@ internal static unsafe class SelectRoute
         snapshotOverlay = null;
         failure = null;
         viewRefusal = null;
+        database.Session.RefreshConflictInvalidatedPages();
         ResultKind kind = recordsetType switch { 2 => ResultKind.Dynaset, 4 => ResultKind.Snapshot, _ => ResultKind.ForwardOnly };
         // Single-table row-backed SELECT dynasets read through the Workspace's live overlay while active and committed
         // pages before the first write and after the level ends (task dqtr; r-txn-1b/rs-position-after-rollback,

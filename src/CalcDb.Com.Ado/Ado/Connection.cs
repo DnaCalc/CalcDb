@@ -302,6 +302,11 @@ internal sealed class AdoOpenSession : ISqlSessionHost
     private AdoSqlViewDatabase? _sqlWithViews;
     private QueryCatalog? _queries;
     private string? _queriesFailure;
+    private CatalogSnapshot? _overlayCatalog;
+    private IReadOnlyList<Relationship>? _overlayRelationships;
+    private Dictionary<int, TableEditContext>? _overlayEditContexts;
+    private CatalogRelationshipContext? _overlayRelationshipContext;
+    private ExpressionRuleBinder? _overlayRuleBinder;
     private bool _released;
 
     public AdoOpenSession(
@@ -327,7 +332,7 @@ internal sealed class AdoOpenSession : ISqlSessionHost
             Publisher = readOnly ? null : shared.Core,
             WaitPolicy = LockWaitPolicy.Default,
         };
-        shared.Core.FileCoordinator?.RegisterLocker(Transactions.Locker, EngineKind.Ado, "Admin");
+        shared.Core.FileCoordinator?.RegisterLocker(Transactions.Locker, EngineKind.Ado, "Admin", shared.Core);
         shared.Attach(this);
     }
 
@@ -343,9 +348,25 @@ internal sealed class AdoOpenSession : ISqlSessionHost
 
     public TextSortOrder? SortOrder => Header.SortOrder;
 
-    public CatalogSnapshot Catalog => _shared.Core.Catalog;
+    private bool HasActiveOverlaySchema =>
+        Transactions.HasSchemaChanges(_shared.Core.Cache) && Transactions.OverlayOf(_shared.Core.Cache) is not null;
 
-    public ulong PageCount => _shared.Core.PageCount;
+    private ulong OverlayExtentPages =>
+        PageAllocator.ExtentOf(_shared.Core.Cache, _shared.Core.PageCount, Transactions.OverlayOf(_shared.Core.Cache));
+
+    public CatalogSnapshot Catalog => HasActiveOverlaySchema
+        ? _overlayCatalog ??= CatalogBootstrap.Open(
+            Cache,
+            Format,
+            PageCount,
+            out _,
+            readProperties: true,
+            overlay: Transactions.OverlayOf(Cache)) ?? _shared.Core.Catalog
+        : _shared.Core.Catalog;
+
+    public ulong PageCount => Transactions.OverlayOf(_shared.Core.Cache) is { } overlay
+        ? PageAllocator.ExtentOf(_shared.Core.Cache, _shared.Core.PageCount, overlay)
+        : _shared.Core.PageCount;
 
     public bool ReadOnly { get; }
 
@@ -379,7 +400,7 @@ internal sealed class AdoOpenSession : ISqlSessionHost
         {
             if (_queries is null && _queriesFailure is null)
             {
-                _queries = QueryCatalog.Read(_shared.Core.Cache, _shared.Core.Format, _shared.Core.Catalog, _shared.Core.PageCount, out _queriesFailure);
+                _queries = QueryCatalog.Read(Cache, Format, Catalog, PageCount, out _queriesFailure);
             }
             return _queries;
         }
@@ -394,17 +415,133 @@ internal sealed class AdoOpenSession : ISqlSessionHost
         return use == ExpressionUse.Query ? ctx.WithAnsi92Like(true) : ctx;
     }
 
-    public TableDefinition? Definition(CatalogEntry entry, out string? failure) => _shared.Core.Definition(entry, out failure);
+    public TableDefinition? Definition(CatalogEntry entry, out string? failure) =>
+        HasActiveOverlaySchema
+            ? ComDatabaseSession.DecodeTableDefinition(new PageSource(Cache, Transactions.OverlayOf(Cache)), Format, entry, () => Blob(entry, out _), out failure)
+            : _shared.Core.Definition(entry, out failure);
 
     public PropertyBlob? Blob(CatalogEntry entry, out string? failure) => _shared.Core.Blob(entry, out failure);
 
-    public IReadOnlyList<Relationship>? Relationships(out string? failure) => _shared.Core.Relationships(out failure);
+    public IReadOnlyList<Relationship>? Relationships(out string? failure)
+    {
+        if (!HasActiveOverlaySchema)
+        {
+            return _shared.Core.Relationships(out failure);
+        }
+        failure = null;
+        if (_overlayRelationships is null)
+        {
+            _overlayRelationships = RelationshipCatalog.Read(Cache, Format, Catalog, PageCount, out failure, Transactions.OverlayOf(Cache));
+            if (_overlayRelationships is null)
+            {
+                failure = "MSysRelationships cannot be read: " + failure;
+            }
+        }
+        return _overlayRelationships;
+    }
 
-    public IReadOnlyList<CheckConstraintCatalogEntry>? CheckConstraints(out string? failure) => _shared.Core.CheckConstraints(out failure);
+    public IReadOnlyList<CheckConstraintCatalogEntry>? CheckConstraints(out string? failure) =>
+        _shared.Core.CheckConstraints(out failure);
 
-    public TableEditContext? EditContext(CatalogEntry entry, out string? failure) => _shared.Core.EditContext(entry, out failure);
+    public TableEditContext? EditContext(CatalogEntry entry, out string? failure)
+    {
+        if (!HasActiveOverlaySchema)
+        {
+            return _shared.Core.EditContext(entry, out failure);
+        }
+        failure = null;
+        if ((_overlayEditContexts ??= []).TryGetValue(entry.Id, out TableEditContext? known))
+        {
+            return known;
+        }
+        if (Definition(entry, out failure) is not { } table)
+        {
+            return null;
+        }
+        PropertyBlob? blob = Blob(entry, out failure);
+        if (failure is not null)
+        {
+            return null;
+        }
+        if (Relationships(out failure) is not { } relationships)
+        {
+            return null;
+        }
+        if (CheckConstraints(out failure) is not { } checkConstraints)
+        {
+            return null;
+        }
+        ulong extent = OverlayExtentPages;
+        _overlayRuleBinder ??= new ExpressionRuleBinder(CreateExpressionContext(ExpressionUse.Query));
+        var semantics = MutationSemantics.Compile(
+            entry.Name,
+            table,
+            blob,
+            _overlayRuleBinder,
+            Format.IndexDescriptor,
+            CheckConstraintCatalog.ForTable(checkConstraints, entry.Name));
+        try
+        {
+            _overlayRelationshipContext ??= new CatalogRelationshipContext(Cache, Format, relationships, extent, ResolveOverlayEditContextByName);
+            IRelationshipProbe? relProbe = _overlayRelationshipContext.ForTable(entry.Name, table);
+            var context = new TableEditContext(semantics, new StoredUniqueProbe(Cache, Format, table, extent), SessionLocale.Lcid, relProbe is not null, new TableFootprints(Cache, Format, table, extent), relProbe);
+            if (semantics.HasAppendOnlyColumns)
+            {
+                IMutationRuleBinder binder = _overlayRuleBinder;
+                int tableId = entry.Id;
+                CatalogSnapshot snap = Catalog;
+                ulong ext = extent;
+                context.AfterRowMutation = (ws, kind, newVals, oldVals) =>
+                    ComplexVersionHistory.RecordIfNeeded(Cache, Format, snap, ext, SessionLocale.Lcid, semantics, tableId, binder, ws, kind, newVals, oldVals);
+            }
+            _overlayEditContexts.Add(entry.Id, context);
+            return context;
+        }
+        catch
+        {
+            semantics.Dispose();
+            throw;
+        }
+    }
 
-    public SchemaWriter? OpenSchemaWriter(out string? failure) => _shared.Core.OpenSchemaWriter(out failure);
+    private TableEditContext? ResolveOverlayEditContextByName(string tableName)
+    {
+        CatalogEntry? entry = Catalog.LocalTables(Format).FirstOrDefault(e => CatalogRelationshipContext.NamesEqual(e.Name, tableName));
+        return entry is null ? null : EditContext(entry, out _);
+    }
+
+    public SchemaWriter? OpenSchemaWriter(out string? failure)
+    {
+        if (Transactions.OverlayOf(Cache) is { } overlay)
+        {
+            if (SchemaFailure is { } stale)
+            {
+                failure = stale;
+                return null;
+            }
+            failure = null;
+            return new SchemaWriter(Cache, Format, Catalog, PageCount, Header.SortOrder, overlay);
+        }
+        return _shared.Core.OpenSchemaWriter(out failure);
+    }
+
+    public void ClearOverlaySchemaCache()
+    {
+        _overlayCatalog = null;
+        _overlayRelationships = null;
+        _queries = null;
+        _queriesFailure = null;
+        if (_overlayEditContexts is not null)
+        {
+            foreach (TableEditContext ctx in _overlayEditContexts.Values)
+            {
+                ctx.Semantics.Dispose();
+            }
+            _overlayEditContexts = null;
+        }
+        _overlayRelationshipContext = null;
+        _overlayRuleBinder = null;
+    }
 
     public void InvalidateSql()
     {
@@ -414,8 +551,16 @@ internal sealed class AdoOpenSession : ISqlSessionHost
         _queriesFailure = null;
     }
 
-    public void SqlSchemaPublished(ulong extentPages) =>
+    public void SqlSchemaPublished(ulong extentPages)
+    {
+        if (Transactions.Depth > 0)
+        {
+            ClearOverlaySchemaCache();
+            _shared.InvalidateAllSql();
+            return;
+        }
         _shared.Core.SqlSchemaPublished(extentPages, _shared.IsTableHeldByAnyServerCursor, onCatalogReloaded: _shared.InvalidateAllSql);
+    }
 
     /// <summary>
     /// Refresh clean cached pages modified on disk by another in-process session and reload the catalog snapshot
@@ -534,6 +679,7 @@ internal sealed class AdoOpenSession : ISqlSessionHost
         }
         _boundCommands.Clear();
         _shared.Core.FileCoordinator?.UnregisterLocker(Transactions.Locker);
+        ClearOverlaySchemaCache();
         Transactions.Dispose();
         AdoFilePool.Release(_shared, this);
         foreach (OwnedVariant value in OpenInitValues.Values)
@@ -902,8 +1048,9 @@ internal sealed unsafe class ConnectionObject : AdoObject
         }
     }
 
-    private bool HasExecutingAsyncRecordsets()
+    private bool HasExecutingAsyncRecordsets(out Failure? firstFailure)
     {
+        firstFailure = null;
         IConnectionAsyncOperation[] snapshot;
         lock (_activeAsyncRecordsets)
         {
@@ -916,9 +1063,16 @@ internal sealed unsafe class ConnectionObject : AdoObject
         bool anyExecuting = false;
         foreach (IConnectionAsyncOperation op in snapshot)
         {
-            if (!op.TryPoll(out bool stillExecuting, out _) && stillExecuting)
+            if (!op.TryPoll(out bool stillExecuting, out Failure? rsFail))
             {
-                anyExecuting = true;
+                if (stillExecuting)
+                {
+                    anyExecuting = true;
+                }
+                else if (rsFail is not null)
+                {
+                    firstFailure ??= rsFail;
+                }
             }
         }
         return anyExecuting;
@@ -948,9 +1102,14 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 _asyncExecute = null;
             }
         }
-        if (HasExecutingAsyncRecordsets())
+        if (HasExecutingAsyncRecordsets(out Failure? rsFail))
         {
             result = Fail(AdoErrors.CannotPerformWhileExecuting);
+            return true;
+        }
+        if (propagateFailure && rsFail is not null)
+        {
+            result = CallResult.Fail(rsFail);
             return true;
         }
         return false;
@@ -1041,13 +1200,14 @@ internal sealed unsafe class ConnectionObject : AdoObject
             _pendingConnectComplete = false;
             AdoEvents.ConnectComplete(_events, null, AdoEventStatus.Ok, this);
         }
+        Failure? firstFailure = null;
         if (_asyncExecute is { } exec)
         {
             exec.Cancel(out Failure? cancelFail);
             _asyncExecute = null;
             if (cancelFail is not null)
             {
-                return CallResult.Fail(cancelFail);
+                firstFailure ??= cancelFail;
             }
         }
         IConnectionAsyncOperation[] asyncRecordsets;
@@ -1060,10 +1220,10 @@ internal sealed unsafe class ConnectionObject : AdoObject
             op.Cancel(out Failure? rsCancelFail);
             if (rsCancelFail is not null)
             {
-                return CallResult.Fail(rsCancelFail);
+                firstFailure ??= rsCancelFail;
             }
         }
-        return CallResult.Nothing;
+        return firstFailure is not null ? CallResult.Fail(firstFailure) : CallResult.Nothing;
     }
 
     internal void EmitWillExecute(
@@ -2501,11 +2661,20 @@ internal sealed unsafe class ConnectionObject : AdoObject
         }
         if (hadSchemaChanges && tx.Depth == 0)
         {
+            _session.ClearOverlaySchemaCache();
             _session.SqlSchemaPublished(_session.Core.Cache.KnownExtentPages);
         }
         else
         {
+            if (tx.Depth == 0)
+            {
+                _session.ClearOverlaySchemaCache();
+            }
             _session.InvalidateSql();
+        }
+        if (tx.Depth == 0)
+        {
+            _session.Core.NotifyTransactionSettled();
         }
         _session.NotifyTransactionCommitted(tx.Depth);
         if (_attributes == (131072 | 262144) && tx.BeginTrans() is { } retainErr)
@@ -2563,7 +2732,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 "NotModelled.AdoGetChunkNavigation",
                 "Connection.RollbackTrans while an open Recordset has active Field.GetChunk state is not recorded"));
         }
-        bool hadSchemaChanges = tx.Depth == 1 && tx.HasSchemaChanges(_session.Core.Cache);
+        bool hadSchemaChanges = tx.HasSchemaChanges(_session.Core.Cache);
         ResolutionOutcome res = tx.Rollback();
         if (res.Error is { } mutErr)
         {
@@ -2579,9 +2748,14 @@ internal sealed unsafe class ConnectionObject : AdoObject
         {
             return CallResult.Fail(AdoEditErrors.MapOpen(res.Open, res.Detail));
         }
+        _session.ClearOverlaySchemaCache();
         if (hadSchemaChanges)
         {
             _session.InvalidateSql();
+        }
+        if (tx.Depth == 0)
+        {
+            _session.Core.NotifyTransactionSettled();
         }
         _session.NotifyTransactionRolledBack(tx.Depth);
         if (_attributes == (131072 | 262144) && tx.BeginTrans() is { } retainErr)
@@ -2800,9 +2974,13 @@ internal sealed unsafe class ConnectionObject : AdoObject
             }
             _asyncExecute = null;
         }
-        if (HasExecutingAsyncRecordsets())
+        if (HasExecutingAsyncRecordsets(out Failure? rsFail))
         {
             return Fail(AdoErrors.CannotPerformWhileExecuting);
+        }
+        if (rsFail is not null)
+        {
+            return CallResult.Fail(rsFail);
         }
         bool isConnectionExecute = string.Equals(callerName, "Connection.Execute", StringComparison.Ordinal);
         if (!AdoSqlText.TryDecodeOptions(options, callerName, allowNoRecords: true, out int cmdType, out bool noRecords, out bool isAsyncExecute, out _, out Failure? optRefusal, allowAsyncExecute: isConnectionExecute, allowAsyncFetch: isConnectionExecute))
