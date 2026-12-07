@@ -780,10 +780,6 @@ public static class QueryDefinitionCompiler
             {
                 return nameRefusal;
             }
-            if (IsValueParameter(p))
-            {
-                continue;
-            }
             if (p.DaoType is NativeTypes.Boolean or NativeTypes.Integer or NativeTypes.Long or NativeTypes.Currency or NativeTypes.Double or NativeTypes.DateTime
                 && p.FieldType == p.DaoType
                 && p.TextSize is null)
@@ -799,14 +795,15 @@ public static class QueryDefinitionCompiler
         return null;
     }
 
-    private static bool IsValueParameter(ParameterDeclaration p) =>
-        p.DaoType == NativeTypes.Text && p.FieldType is null && p.TextSize is null;
-
     private static QueryDefinitionCompilation? ValidateParameterName(string name)
     {
         if (name.Length >= 3 && name[0] == '[' && name[^1] == ']')
         {
             ReadOnlySpan<char> inner = name.AsSpan(1, name.Length - 2);
+            if (inner.IsWhiteSpace())
+            {
+                return Open("NotModelled.QueryDefDelimitedIdentifier", $"CreateQueryDef parameter name '{name}' is whitespace-only");
+            }
             foreach (char c in inner)
             {
                 if (c is '[' or ']' || char.IsControl(c))
@@ -856,8 +853,7 @@ public static class QueryDefinitionCompiler
     {
         foreach (ParameterDeclaration p in parameters)
         {
-            short flag = IsValueParameter(p) ? (short)0 : (short)p.DaoType;
-            b.AddParameter(p.Name, flag, p.TextSize);
+            b.AddParameter(p.Name, (short)p.DaoType, p.TextSize);
         }
     }
 

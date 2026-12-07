@@ -342,12 +342,24 @@ public sealed class Wave68R75SqlTests
             db.OnSchemaPublished(createOutcome.ExtentPages);
         }
 
-        // Value parameter querydef (temp querydef in 0d71580177.a1 calls 88-98):
+        // Value parameter querydef (temp querydef in 0d71580177.a1 calls 88-98: executes via SelectCursor without MSysQueries persistence; saved Compile remains refused):
         QueryDefinitionCompilation valCompiled = QueryDefinitionCompiler.Compile("PARAMETERS pVal Value; SELECT pVal AS OutVal FROM A WHERE Id = 1");
-        Assert.True(valCompiled.Succeeded, valCompiled.Failure?.ToString());
-        QueryRow valParamRow = Assert.Single(valCompiled.Rows!, r => r.Attribute == QueryAttributes.Parameter);
-        Assert.Equal("pVal", valParamRow.Name1);
-        Assert.Equal((short)0, valParamRow.Flag);
+        Assert.False(valCompiled.Succeeded);
+        Assert.Equal("NotModelled.QueryDefParameterType", valCompiled.Failure?.NotModelled);
+        nint bstrAnyVal = Marshal.StringToBSTR("AnyVal");
+        try
+        {
+            List<CapturedValue[]> valRows = ReadSelectWithParams(
+                db,
+                "PARAMETERS pVal Value; SELECT pVal AS OutVal FROM A WHERE Id = 1",
+                [new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = bstrAnyVal }]);
+            CapturedValue[] valRow = Assert.Single(valRows);
+            Assert.Equal("AnyVal", valRow[0].Text);
+        }
+        finally
+        {
+            Marshal.FreeBSTR(bstrAnyVal);
+        }
 
         // Execute QParamsSel with positional parameters matching PARAMETERS order (call 55-66 -> single row (1, 'N', 100m, 1.5d, true, 2025-01-10)):
         nint bstrN = Marshal.StringToBSTR("N");

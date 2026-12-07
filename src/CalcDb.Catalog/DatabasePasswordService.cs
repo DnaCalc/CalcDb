@@ -389,6 +389,7 @@ public static class DatabasePasswordService
                 null,
                 NoPasswordMutationRules.Instance,
                 d.IndexDescriptor);
+            ResolutionReceipt? priorReceipt = workspace.LastResolutionReceipt;
             AcceptOutcome accepted = workspace.AcceptSchemaChange(
                 cache,
                 objectSemantics,
@@ -411,9 +412,15 @@ public static class DatabasePasswordService
                 // BUG-CRB-098: Never revert SwapCipher or re-encrypt pages 1..N back to oldCipher if newPage0
                 // already landed on disk (NeedsResolution after page-0 write/flush fault or post-publish
                 // return error where newPage0 is committed on disk and in PageCache).
+                // Compare receipt identity against priorReceipt so a committed receipt from an earlier
+                // unrelated operation on this workspace never suppresses pre-publish rollback.
+                ResolutionReceipt? currentReceipt = workspace.LastResolutionReceipt;
+                bool thisAttemptCommitted = currentReceipt is not null
+                    && !ReferenceEquals(currentReceipt, priorReceipt)
+                    && currentReceipt.LogicalScopeOutcome == ResolutionLogicalOutcome.Committed;
                 bool canSafelyRevertToOldCipher = false;
                 if (!workspace.UnresolvedAttempts.ContainsKey(cache)
-                    && workspace.LastResolutionReceipt?.LogicalScopeOutcome != ResolutionLogicalOutcome.Committed)
+                    && !thisAttemptCommitted)
                 {
                     byte[] diskPage0 = ArrayPool<byte>.Shared.Rent(pageSize);
                     try

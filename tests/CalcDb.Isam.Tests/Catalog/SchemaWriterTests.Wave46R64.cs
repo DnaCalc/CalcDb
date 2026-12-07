@@ -575,7 +575,47 @@ public sealed partial class SchemaWriterTests
             Assert.Equal(MoveOutcome.Moved, c2.MoveFirst());
         }
 
-        // BUG-CRB-098: Jet 4 ChangePassword runs PreFlightNonDeferredSchemaChange and refuses while uncommitted overlay writes exist.
+        // BUG-CRB-098 (review fix): Prior committed LastResolutionReceipt on workspace must NOT prevent
+        // ChangeAccdbPassword from reverting SwapCipher + disk pages when AcceptSchemaChange fails pre-publish.
+        using (var inner = new MemoryDatabaseFile([.. pga2], D.PageSize))
+        {
+            using var enc = new EncryptedDatabaseFile(inner, inner, D.PageSize, oldCipher);
+            using var ws = new TransactionCoordinator(new LockerId(1)) { Publisher = new FileTarget(enc) };
+            using var wsOther = new TransactionCoordinator(new LockerId(2)) { Publisher = new FileTarget(enc) };
+            var cache = new PageCache(enc, enc.Incarnation, D.PageSize, 128);
+            CatalogSnapshot cat = CatalogBootstrap.Open(cache, D, inner.PageCount, out _)!;
+
+            // Leave a prior Committed LastResolutionReceipt on ws.
+            Assert.Null(ws.BeginTrans());
+            Assert.True(ws.CommitTrans().Succeeded);
+            Assert.Equal(ResolutionLogicalOutcome.Committed, ws.LastResolutionReceipt?.LogicalScopeOutcome);
+
+            // Hold a page-0 TableDef lock on another workspace so AcceptSchemaChange refuses pre-publish.
+            LockAcquisition lock0 = wsOther.Lock(cache, [new LockResource(0, LockPurpose.TableDef)], LockLifetime.Transaction);
+            Assert.Null(lock0.Conflict);
+
+            NewPasswordOutcome blocked = DatabasePasswordService.ChangePassword(
+                cache, ws, cat, inner.PageCount, D, readOnly: false, exclusiveSession: true, "pwl", "pw2", enc);
+            Assert.False(blocked.Succeeded);
+            Assert.False(blocked.Accepted.Accepted);
+            Assert.Equal(MutationOpen.Conflict, blocked.Accepted.Open);
+
+            // Cipher on enc and disk pages 1..N must have been cleanly reverted to oldCipher ("pwl").
+            byte[] diskAfter = inner.Snapshot();
+            Assert.True(DatabaseProtection.TryAuthenticate(diskAfter.AsSpan(0, D.PageSize), "pwl", out _, out _, out _, D));
+            using var innerCheck = new MemoryDatabaseFile(diskAfter, D.PageSize);
+            using var encCheck = new EncryptedDatabaseFile(innerCheck, innerCheck, D.PageSize, oldCipher);
+            var cacheCheck = new PageCache(encCheck, encCheck.Incarnation, D.PageSize, 128);
+            CatalogSnapshot? reopenedCat = CatalogBootstrap.Open(cacheCheck, D, innerCheck.PageCount, out CatalogFailure? openFail);
+            Assert.NotNull(reopenedCat);
+            Assert.Null(openFail);
+            TableDefinition tDef = OpenTableFromCache(cacheCheck, reopenedCat!, "T");
+            using var cursor = TableCursor.Open(cacheCheck, D, tDef, innerCheck.PageCount, 1, out _)!;
+            Assert.Equal(MoveOutcome.Moved, cursor.MoveFirst());
+            wsOther.Dispose();
+        }
+
+        // BUG-CRB-098: Jet 4 ChangePassword inside BeginTrans refuses cleanly and depth-0 PreFlightNonDeferredSchemaChange refuses pending deferred QueryDef commit.
         byte[] pgm0 = ReadR64Handle("database-newpassword-and-encryption-accdb-mdb", "pgm0");
         using (var sm = new Session(pgm0, exclusive: true))
         {
@@ -589,8 +629,26 @@ public sealed partial class SchemaWriterTests
             NewPasswordOutcome blocked = DatabasePasswordService.ChangePassword(
                 sm.Cache, sm.Workspace, catM, sm.Pages, D, readOnly: false, exclusiveSession: true, "", "pw-a");
             Assert.False(blocked.Succeeded);
-            Assert.False(blocked.Accepted.Accepted);
+            Assert.Equal("NotModelled.NewPasswordInTransaction", blocked.NotModelledTag);
             Assert.True(sm.Workspace.Rollback().Succeeded);
+
+            // At depth 0 with a deferred QueryDef commit pending on cache, Jet 4 ChangePassword refuses via PreFlightNonDeferredSchemaChange.
+            QueryRow[] qRows =
+            [
+                new(default, 0, QueryAttributes.Start, null, 0, null, null, null, [0, 0, 0, 1]),
+                new(default, 0, QueryAttributes.End, null, null, null, null, null, [0, 0, 0, 1]),
+                new(default, 0, QueryAttributes.Source, null, null, null, "T", null, [0, 0, 0, 1]),
+                new(default, 0, QueryAttributes.Output, "ID", 0, null, null, null, [0, 0, 0, 1]),
+            ];
+            SchemaOutcome qd = sm.Writer().CreateQueryDef(
+                sm.Workspace,
+                new CreateQueryDefRequest("QPreflight", QueryFamily.Select, qRows),
+                0, 0, out _);
+            Assert.True(qd.Succeeded);
+            NewPasswordOutcome preflightRefused = DatabasePasswordService.ChangePassword(
+                sm.Cache, sm.Workspace, catM, sm.Pages, D, readOnly: false, exclusiveSession: true, "", "pw-a");
+            Assert.False(preflightRefused.Succeeded);
+            Assert.Equal(MutationOpen.Publication, preflightRefused.Accepted.Open);
         }
     }
 

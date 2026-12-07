@@ -1591,7 +1591,7 @@ public sealed class SourceBatchOwner : IDisposable
         out SourceEncodedCell cell,
         out string? staleReason)
     {
-        if (_disposed || expectedGeneration != _batchGeneration)
+        if (_disposed || expectedGeneration <= 0 || expectedGeneration != _batchGeneration)
         {
             cell = default;
             staleReason = "Borrowed source batch was invalidated by a subsequent destructive fetch or Dispose.";
@@ -1622,7 +1622,7 @@ public sealed class SourceBatchOwner : IDisposable
 
     internal SourceRowToken? TryGetRowToken(long expectedGeneration, int rowIndex)
     {
-        if (_disposed || expectedGeneration != _batchGeneration || (uint)rowIndex >= (uint)_rows.Length)
+        if (_disposed || expectedGeneration <= 0 || expectedGeneration != _batchGeneration || (uint)rowIndex >= (uint)_rows.Length)
         {
             return null;
         }

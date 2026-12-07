@@ -489,6 +489,8 @@ public sealed class QueryDefBytesReplayTests
     [InlineData("SELECT ID FROM [My Table]", "NotModelled.QueryDefDelimitedIdentifier")]
     [InlineData("SELECT * FROM T WHERE ID > 1 ORDER BY ID", "NotModelled.QueryDefStarWithClauses")]
     [InlineData("TRANSFORM Count(ID) AS C SELECT V FROM T GROUP BY V, W PIVOT W", "NotModelled.QueryDefCrosstabClause")]
+    [InlineData("PARAMETERS pVal Value; SELECT ID FROM T", "NotModelled.QueryDefParameterType")]
+    [InlineData("PARAMETERS [   ] Long; SELECT ID FROM T", "NotModelled.QueryDefDelimitedIdentifier")]
     public void Undecided_shapes_refuse_by_name(string sql, string expectedNotModelled)
     {
         QueryDefinitionCompilation compiled = QueryDefinitionCompiler.Compile(sql);

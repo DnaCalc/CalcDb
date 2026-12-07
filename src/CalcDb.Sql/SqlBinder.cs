@@ -758,7 +758,16 @@ public sealed class BoundSelect : IDisposable
     }
 
     /// <summary>Encode a derived column slot for source <paramref name="sourceIndex"/> and column <paramref name="columnIndex"/>.</summary>
-    internal static int EncodeDerivedSlot(int sourceIndex, int columnIndex) => DerivedSlot0 + (sourceIndex * DerivedSlotStride) + columnIndex;
+    internal static int EncodeDerivedSlot(int sourceIndex, int columnIndex)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(sourceIndex);
+        ArgumentOutOfRangeException.ThrowIfNegative(columnIndex);
+        if (columnIndex >= DerivedSlotStride)
+        {
+            throw new ArgumentOutOfRangeException(nameof(columnIndex), columnIndex, $"Derived source column index must be less than {DerivedSlotStride}.");
+        }
+        return DerivedSlot0 + (sourceIndex * DerivedSlotStride) + columnIndex;
+    }
 
     /// <summary>The first slot number of a multi-valued complex property expansion (<c>Tags.Value</c>).</summary>
     internal const int ComplexSlot0 = DerivedSlot0 + (1 << 18);
