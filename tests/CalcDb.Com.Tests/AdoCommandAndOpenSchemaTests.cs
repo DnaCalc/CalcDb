@@ -197,7 +197,8 @@ public sealed unsafe class AdoCommandAndOpenSchemaTests
                 AppendParam(cmdIns, pins, "pD", 5, 1, Missing, 12.75);
                 AppendParam(cmdIns, pins, "pDt", 7, 1, Missing, new DateTime(2026, 4, 10));
                 AppendParam(cmdIns, pins, "pC", 6, 1, Missing, new CurrencyValue(45.5m));
-                AppendParam(cmdIns, pins, "pY", 11, 1, Missing, true);
+                nint pY = (nint)Call(cmdIns, "CreateParameter", "pY", 11, 1, Missing, true).Value!;
+                Assert.Null(Call(pins, "Append", new Dispatch(pY)).Failure);
 
                 nint pDc = (nint)Call(cmdIns, "CreateParameter", "pDc", 131, 1).Value!;
                 Assert.Null(Put(pDc, "Precision", (byte)18).Failure);
@@ -212,13 +213,16 @@ public sealed unsafe class AdoCommandAndOpenSchemaTests
                 Assert.Null(rIns1.Failure);
                 Assert.Equal(1, ra);
 
-                // Setting adNumeric (131) to VT_NULL -> 0x80040E07 (3464) on Execute, ra untouched (#62-81).
+                // Mutating adBoolean (11) to False and adNumeric (131) to VT_NULL -> 0x80040E07 (3464) on Execute, ra untouched (r-q54 #78-81; r-q76 c6bc00e0c6.a1 shows adBoolean reuse triggers the mismatch).
+                Assert.Null(Put(pY, "Value", false).Failure);
                 Assert.Null(Put(pDc, "Value", DBNull.Value).Failure);
                 ra = -99;
                 Outcome rInsNull = CallByRefInt32(cmdIns, "Execute", ref ra, Missing, 129);
                 AssertError(rInsNull, unchecked((int)0x80040E07), "Microsoft Access Database Engine", 5003071, IidOleDbCommand);
                 Assert.Equal(-99, ra);
                 AssertConnectionError(cn, unchecked((int)0x80040E07), "3464", -539888598);
+
+                Release(pY);
 
                 Release(pDc);
                 Release(pins);

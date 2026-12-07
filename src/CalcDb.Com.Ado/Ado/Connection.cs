@@ -1388,14 +1388,44 @@ internal sealed unsafe class ConnectionObject : AdoObject
             }
             _asyncExecute = null;
         }
+        if (HasExecutingAsyncRecordsets(out Failure? rsFail))
+        {
+            return Int32(5);
+        }
+        if (rsFail is not null)
+        {
+            return CallResult.Fail(rsFail);
+        }
         return Int32(IsOpen ? 1 : 0);
     }
 
     private CallResult Cancel()
     {
-        if (CheckNotConnecting(out CallResult? connRes))
+        if (_asyncConnect is { } pendingConnect)
         {
-            return connRes!.Value;
+            if (!PollAsyncConnect(out bool stillConnecting, out CallResult? connectFail))
+            {
+                if (stillConnecting)
+                {
+                    _asyncConnect = null;
+                    try
+                    {
+                        AsyncOpenOutcome outcome = pendingConnect.Task.GetAwaiter().GetResult();
+                        if (outcome.Shared is { } shared)
+                        {
+                            AdoFilePool.CancelAcquire(shared);
+                        }
+                    }
+                    finally
+                    {
+                        DisposeValues(pendingConnect.Request.InitValues);
+                    }
+                    _pendingConnectComplete = false;
+                    ErrorsCollection.Clear();
+                    return CallResult.Nothing;
+                }
+                return connectFail!.Value;
+            }
         }
         if (!IsOpen)
         {
@@ -1694,6 +1724,10 @@ internal sealed unsafe class ConnectionObject : AdoObject
     /// </summary>
     private CallResult PutProvider(nint arg)
     {
+        if (CheckNotConnecting(out CallResult? connRes))
+        {
+            return connRes!.Value;
+        }
         if (IsOpen)
         {
             return Fail(AdoErrors.ObjectOpen);
@@ -1709,8 +1743,11 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 ? NotImplemented("Connection.Provider = the pinned provider again (not asked)")
                 : Fail(AdoErrors.ProviderDifferent);
         }
-        if (!string.Equals(Unquoted(_providerProperty ?? ""), Unquoted(name), StringComparison.OrdinalIgnoreCase))
+        if (!string.Equals(Unquoted(_providerProperty ?? ""), Unquoted(name), StringComparison.OrdinalIgnoreCase)
+            && _properties is { } existingProps)
         {
+            existingProps.Invalidate();
+            existingProps.Release();
             _properties = null;
         }
         _providerProperty = name;
@@ -1719,6 +1756,10 @@ internal sealed unsafe class ConnectionObject : AdoObject
 
     private CallResult GetConnectionString()
     {
+        if (CheckNotConnecting(out CallResult? connRes))
+        {
+            return connRes!.Value;
+        }
         if (IsOpen)
         {
             if (_isPersistenceOpen)
@@ -1740,6 +1781,10 @@ internal sealed unsafe class ConnectionObject : AdoObject
     /// <summary>ConnectionString = text: 0x800A0E79 while open (conn-set-while-open); kept verbatim while closed.</summary>
     private CallResult PutConnectionString(nint arg)
     {
+        if (CheckNotConnecting(out CallResult? connRes))
+        {
+            return connRes!.Value;
+        }
         if (IsOpen)
         {
             return Fail(AdoErrors.ObjectOpen);
@@ -1757,6 +1802,10 @@ internal sealed unsafe class ConnectionObject : AdoObject
 
     private CallResult PutMode(nint arg)
     {
+        if (CheckNotConnecting(out CallResult? connRes))
+        {
+            return connRes!.Value;
+        }
         if (IsOpen)
         {
             return Fail(AdoErrors.ObjectOpen);
@@ -1843,6 +1892,10 @@ internal sealed unsafe class ConnectionObject : AdoObject
 
     private CallResult GetDefaultDatabase()
     {
+        if (CheckNotConnecting(out CallResult? connRes))
+        {
+            return connRes!.Value;
+        }
         if (_isPersistenceOpen)
         {
             return CallResult.Fail(Failure.NotModelled(
@@ -1858,6 +1911,10 @@ internal sealed unsafe class ConnectionObject : AdoObject
     /// </summary>
     private CallResult PutDefaultDatabase(nint arg)
     {
+        if (CheckNotConnecting(out CallResult? connRes))
+        {
+            return connRes!.Value;
+        }
         if (!IsOpen)
         {
             return Fail(AdoErrors.ObjectClosed);
@@ -1890,6 +1947,10 @@ internal sealed unsafe class ConnectionObject : AdoObject
     /// </summary>
     private CallResult GetProperties()
     {
+        if (CheckNotConnecting(out CallResult? connRes))
+        {
+            return connRes!.Value;
+        }
         if (IsOpen)
         {
             if (_isPersistenceOpen)
@@ -2645,6 +2706,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
             CatalogSnapshot? catalog = CatalogBootstrap.Open(cache, format, pages, out CatalogFailure? catalogFailure, readProperties: true);
             if (catalog is null)
             {
+                encryptedFile.Dispose();
                 file.Dispose();
                 FileSessionPool.ReleaseCoordinatorIfEmpty(coordinator);
                 DisposeValues(initValues);
@@ -2663,6 +2725,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 lockFile = LockFile.Join(full, Environment.MachineName, "Admin", out int? lockError);
                 if (lockFile is null)
                 {
+                    encryptedFile.Dispose();
                     file.Dispose();
                     FileSessionPool.ReleaseCoordinatorIfEmpty(coordinator);
                     DisposeValues(initValues);
@@ -4449,18 +4512,51 @@ internal sealed unsafe class ConnectionObject : AdoObject
     {
         if (_asyncExecute is { } activeExec)
         {
-            activeExec.Cancel(out _);
+            try
+            {
+                activeExec.Cancel(out _);
+            }
+            catch
+            {
+                // OnFinalRelease is invoked across [UnmanagedCallersOnly] IUnknown::Release and must never throw.
+            }
             _asyncExecute = null;
+        }
+        IConnectionAsyncOperation[] asyncRecordsets;
+        lock (_activeAsyncRecordsets)
+        {
+            asyncRecordsets = _activeAsyncRecordsets.Count > 0 ? [.. _activeAsyncRecordsets] : [];
+        }
+        foreach (IConnectionAsyncOperation op in asyncRecordsets)
+        {
+            try
+            {
+                op.Cancel(out _);
+            }
+            catch
+            {
+                // OnFinalRelease is invoked across [UnmanagedCallersOnly] IUnknown::Release and must never throw.
+            }
         }
         if (_asyncConnect is { } pendingConnect)
         {
             _asyncConnect = null;
-            AsyncOpenOutcome outcome = pendingConnect.Task.GetAwaiter().GetResult();
-            if (outcome.Shared is { } shared)
+            try
             {
-                AdoFilePool.CancelAcquire(shared);
+                AsyncOpenOutcome outcome = pendingConnect.Task.GetAwaiter().GetResult();
+                if (outcome.Shared is { } shared)
+                {
+                    AdoFilePool.CancelAcquire(shared);
+                }
             }
-            DisposeValues(pendingConnect.Request.InitValues);
+            catch
+            {
+                // Never propagate a faulted background open task across native IUnknown::Release.
+            }
+            finally
+            {
+                DisposeValues(pendingConnect.Request.InitValues);
+            }
         }
         _session?.ReleaseResources();
         _session = null;

@@ -409,11 +409,7 @@ internal static unsafe class AdoLookup
                 ordinal = (int)i;
                 return Outcome.Found;
             case VarType.Bstr:
-                string? name = Args.Text(index);
-                if (name is null)
-                {
-                    return Outcome.NotAsked;
-                }
+                string name = Args.Text(index) ?? "";
                 for (int k = 0; k < names.Count; k++)
                 {
                     if (string.Equals(names[k], name, StringComparison.Ordinal))

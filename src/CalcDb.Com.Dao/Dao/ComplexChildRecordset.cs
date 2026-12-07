@@ -537,7 +537,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
             return CallResult.Fail(Failure.Dao(3021, "DAO.Field", DaoErrors.NoCurrentRecord) with { PublishesErrorInfo = true });
         }
         RowId rowId = _rows[_pos];
-        using RowReader? reader = RowReader.Open(LiveSource(), _database.Format, _flatTable, LiveExtent(), out TraversalFailure? openFail);
+        using RowReader? reader = RowReader.Open(LiveSource(), _targetSession.Format, _flatTable, LiveExtent(), out TraversalFailure? openFail);
         if (reader is null)
         {
             return CallResult.Fail(Failure.NotImplemented($"Complex child row open failed: {openFail?.Predicate}"));
@@ -661,7 +661,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
             {
                 return Fail(3021, DaoErrors.NoCurrentRecord);
             }
-            using RowReader? reader = RowReader.Open(LiveSource(), _database.Format, _flatTable, LiveExtent(), out TraversalFailure? openFail);
+            using RowReader? reader = RowReader.Open(LiveSource(), _targetSession.Format, _flatTable, LiveExtent(), out TraversalFailure? openFail);
             if (reader is null)
             {
                 return CallResult.Fail(Failure.NotImplemented($"Complex child row open failed: {openFail?.Predicate}"));

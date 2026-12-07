@@ -425,12 +425,14 @@ internal sealed unsafe class CommandObject : AdoObject
                         }
                         return NotImplemented("Command.Execute with an unset (VT_EMPTY) appended Parameter on a non-? command (not recorded)");
                     }
-                    if (p.Type == 131 && p.ValueVariant.Type == VarType.Null)
+                    if (p.Type == 11 && p.ValueVariant.Type == VarType.Bool && p.HasMutatedBoolAfterExecute)
                     {
-                        // r-q54-excl-ddl-ix-cmd/ado-cmd-exec-params-accdb #81, #96; r-q54-excl-ddl-ix-cmd/ado-cmd-exec-params-mdb #81: adNumeric (131) with VT_NULL fails 0x80040E07 (3464).
-                        MappedProviderError numNullErr = AdoSqlErrors.DataTypeMismatchOnCommand();
-                        _activeConnection.SetProviderError(numNullErr.ErrorEntry);
-                        return CallResult.Fail(numNullErr.ComFailure);
+                        // r-q76-lab-ready-gate/ado-param-reuse-and-stream-lineseparator c6bc00e0c6.a1 calls 46..59 (cmdL), 149..155 (cBl), 168..171 (cBl2);
+                        // r-q54-excl-ddl-ix-cmd/ado-cmd-exec-params-accdb #78-#81, #96: mutating an executed explicit adBoolean (11) parameter
+                        // to a non-null VT_BOOL fails 0x80040E07 (3464) on re-execute, while VT_NULL succeeds.
+                        MappedProviderError boolReuseErr = AdoSqlErrors.DataTypeMismatchOnCommand();
+                        _activeConnection.SetProviderError(boolReuseErr.ErrorEntry);
+                        return CallResult.Fail(boolReuseErr.ComFailure);
                     }
                     boundParams.Add(new AdoCommandParam(p.ValueVariant));
                 }
@@ -441,7 +443,7 @@ internal sealed unsafe class CommandObject : AdoObject
             }
         }
 
-        return _activeConnection.ExecuteCommandText(
+        CallResult execResult = _activeConnection.ExecuteCommandText(
             text,
             _commandType,
             recordsAffectedArg,
@@ -449,6 +451,17 @@ internal sealed unsafe class CommandObject : AdoObject
             "Command.Execute",
             explicitCommand: this,
             commandParameters: boundParams ?? (IReadOnlyList<AdoCommandParam>)Array.Empty<AdoCommandParam>());
+        if (execResult.Failure is null && parametersOmitted && _parameters is { Count: > 0 })
+        {
+            foreach (ParameterObject p in _parameters.Items)
+            {
+                if (p.Type == 11 && p.ValueVariant.Type == VarType.Bool)
+                {
+                    p.MarkBoolExecuted();
+                }
+            }
+        }
+        return execResult;
     }
 
     protected override void OnFinalRelease()
@@ -529,6 +542,10 @@ internal sealed class ParametersObject : AdoObject
         {
             _state = DerivationState.Pending;
             _executedSinceDerive = false;
+        }
+        foreach (ParameterObject p in _items)
+        {
+            p.ResetBoolExecutionState();
         }
     }
 
@@ -749,6 +766,7 @@ internal sealed class ParametersObject : AdoObject
                 ParameterObject removed = _items[ordinal];
                 _items.RemoveAt(ordinal);
                 removed.Appended = false;
+                removed.ResetBoolExecutionState();
                 removed.Release();
                 return CallResult.Nothing;
             case AdoLookup.Outcome.NotFound:
@@ -799,6 +817,8 @@ internal sealed unsafe class ParameterObject : AdoObject
     private byte _numericScale;
     private int _attributes;
     private OwnedVariant _value = OwnedVariant.Empty();
+    private bool _boolExecuted;
+    private bool _boolMutatedAfterExecute;
 
     public ParameterObject(string name, int type, int direction, int size, byte precision = 0, byte numericScale = 0, int attributes = 0)
         : base(Decl, Vtable, "ADODB.Parameter")
@@ -824,6 +844,16 @@ internal sealed unsafe class ParameterObject : AdoObject
 
     internal OwnedVariant ValueVariant => _value;
 
+    internal bool HasMutatedBoolAfterExecute => _boolMutatedAfterExecute;
+
+    internal void MarkBoolExecuted() => _boolExecuted = true;
+
+    internal void ResetBoolExecutionState()
+    {
+        _boolExecuted = false;
+        _boolMutatedAfterExecute = false;
+    }
+
     protected override OperationTable Table => Operations;
 
     private CallResult PutType(nint arg)
@@ -838,6 +868,10 @@ internal sealed unsafe class ParameterObject : AdoObject
             return NotImplemented($"Parameter.Type = {type.Value} (not recorded)");
         }
         // r-ado-1b/param-mutate-after-append #40: Type is mutable after Append.
+        if (Type != type.Value)
+        {
+            ResetBoolExecutionState();
+        }
         Type = type.Value;
         return CallResult.Nothing;
     }
@@ -1004,6 +1038,13 @@ internal sealed unsafe class ParameterObject : AdoObject
 
     private void Replace(OwnedVariant value)
     {
+        if (Type == 11
+            && _boolExecuted
+            && value.Type == VarType.Bool
+            && (_value.Type != VarType.Bool || (short)_value.Pointer->Int64 != (short)value.Pointer->Int64))
+        {
+            _boolMutatedAfterExecute = true;
+        }
         _value.Dispose();
         _value = value;
     }

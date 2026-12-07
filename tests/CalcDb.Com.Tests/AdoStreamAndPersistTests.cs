@@ -832,13 +832,17 @@ public sealed unsafe class AdoStreamAndPersistTests
 
     private static void UnrecordedEdgesRefusedByName(string dbPath, string tempDir)
     {
-        // Unrecorded Stream charsets, URL Open, LineSeparator on closed stream, non-text Open credentials,
-        // mid-stream WriteText overwrite, valid UTF-8 ReadText, multi-line ReadText(-2) without prior NUL, SkipLine before EOS, non-utf8 text SaveToFile.
+        // Unrecorded Stream charsets, URL Open, LineSeparator on binary stream, non-text Open credentials,
+        // mid-stream WriteText overwrite, valid UTF-8 ReadText, non-utf8 text SaveToFile.
         nint st = New(OwnStream);
         try
         {
             AssertNotModelled(Put(st, "Charset", "iso-8859-1"), "NotModelled.AdoStreamCharset");
+            Assert.Null(Put(st, "Type", 1).Failure);
             AssertNotModelled(Put(st, "LineSeparator", 10), "NotModelled.AdoStreamLineSeparatorContext");
+            Assert.Null(Put(st, "Type", 2).Failure);
+            Assert.Null(Put(st, "LineSeparator", 10).Failure);
+            Assert.Null(Put(st, "LineSeparator", -1).Failure);
             AssertNotModelled(Call(st, "Open", "file://temp.bin"), "NotModelled.AdoStreamOpenSource");
             AssertNotModelled(Call(st, "Open", Missing, 0, -1, 123), "NotModelled.AdoStreamOpenCredentials");
 
@@ -847,8 +851,11 @@ public sealed unsafe class AdoStreamAndPersistTests
             Assert.Null(Put(st, "LineSeparator", 10).Failure);
             Assert.Null(Put(st, "Position", 0).Failure);
             AssertNotModelled(Call(st, "WriteText", "ov", 0), "NotModelled.AdoStreamWriteTextOverwrite");
-            AssertNotModelled(Call(st, "ReadText", -2), "NotModelled.AdoStreamReadLineWithSeparator");
-            AssertNotModelled(Call(st, "SkipLine"), "NotModelled.AdoStreamSkipLine");
+            // BUG-SMP-083 (r-q76 c6bc00e0c6.a1): ReadText(-2) and SkipLine succeed with LineSeparator.
+            Assert.Equal("line1", Call(st, "ReadText", -2).Value);
+            Assert.Null(Call(st, "SkipLine").Failure);
+            Assert.Equal(true, Get(st, "EOS"));
+            Assert.Null(Put(st, "Position", 0).Failure);
             AssertNotModelled(Call(st, "SaveToFile", Path.Combine(tempDir, "unicode-text.bin"), 2), "NotModelled.AdoStreamSaveTextCharset");
             nint dest = New(OwnStream);
             try
@@ -873,11 +880,16 @@ public sealed unsafe class AdoStreamAndPersistTests
             Assert.Equal("hello", Call(st, "ReadText", -1).Value);
             Assert.Null(Call(st, "Close").Failure);
 
-            // F11: Recordset.Open from closed Stream refuses by name.
+            // BUG-SMP-078 (r-q76 b14a7ad016.a1 call 126): Recordset.Open from closed Stream fails 0x800A0BB9.
             nint rsClosedStream = New(OwnRecordset);
             try
             {
-                AssertNotModelled(Call(rsClosedStream, "Open", new Dispatch(st), Missing, 3, 1, Missing), "NotModelled.AdoRecordsetOpenClosedStream");
+                AssertAdoErr(
+                    Call(rsClosedStream, "Open", new Dispatch(st), Missing, 3, 1, Missing),
+                    unchecked((int)0x800A0BB9),
+                    "ADODB.Recordset",
+                    1240641,
+                    new Guid("00001556-0000-0010-8000-00AA006D2EA4"));
             }
             finally
             {

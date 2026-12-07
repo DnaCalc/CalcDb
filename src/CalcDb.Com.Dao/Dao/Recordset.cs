@@ -644,6 +644,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         {
             _readsNullAfterAddNewMoveZero = false;
             _indexName = raw;
+            CaptureSeeChangesRow();
             return CallResult.Nothing;
         }
         return refusal switch
@@ -733,6 +734,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         if (refusal == IndexRefusal.None)
         {
             _readsNullAfterAddNewMoveZero = false;
+            CaptureSeeChangesRow();
         }
         return refusal switch
         {
@@ -1501,6 +1503,10 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
                 {
                     break;
                 }
+            }
+            if (rows > 0)
+            {
+                CaptureSeeChangesRow();
             }
             nint array = rows == 0
                 ? SafeArrays.Create(VarType.Variant, (0, 0), (0, columns.Count))
@@ -2349,7 +2355,12 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             PopulationCursor p => p.SetPercentPosition(percent),
             _ => CursorFailure.NotObserved,
         };
-        return failure is null ? CallResult.Nothing : PositionFailure(failure, "PercentPosition put");
+        if (failure is null)
+        {
+            CaptureSeeChangesRow();
+            return CallResult.Nothing;
+        }
+        return PositionFailure(failure, "PercentPosition put");
     }
 
     private CallResult PositionFailure(CursorFailure? failure, string member) => failure switch

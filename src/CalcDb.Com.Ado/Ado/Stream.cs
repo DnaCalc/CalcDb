@@ -39,6 +39,7 @@ internal sealed unsafe class StreamObject : AdoObject
 
     private const int AdCrLf = -1;
     private const int AdLf = 10;
+    private const int AdCr = 13;
 
     private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
 
@@ -193,13 +194,13 @@ internal sealed unsafe class StreamObject : AdoObject
 
     private CallResult PutLineSeparator(nint arg)
     {
-        if (!_isOpen || _type != AdTypeText)
+        if (_type != AdTypeText)
         {
-            return NotModelled("NotModelled.AdoStreamLineSeparatorContext", "Stream.LineSeparator put on a closed or binary stream is not recorded");
+            return NotModelled("NotModelled.AdoStreamLineSeparatorContext", "Stream.LineSeparator put on a binary stream is not recorded");
         }
-        if (AdoArgs.Int32(arg) is not int sep || sep is not (AdCrLf or AdLf))
+        if (AdoArgs.Int32(arg) is not int sep || sep is not (AdCrLf or AdLf or AdCr))
         {
-            return NotModelled("NotModelled.AdoStreamLineSeparator", "Stream.LineSeparator outside adCRLF (-1) and adLF (10) is not recorded");
+            return NotModelled("NotModelled.AdoStreamLineSeparator", "Stream.LineSeparator outside adCRLF (-1), adLF (10), and adCR (13) is not recorded");
         }
         _lineSeparator = sep;
         return CallResult.Nothing;
@@ -478,7 +479,7 @@ internal sealed unsafe class StreamObject : AdoObject
             return NotModelled("NotModelled.AdoStreamWriteTextOption", $"Stream.WriteText Options={options} is not recorded");
         }
 
-        if (!IsUnicodeCharset(_charset) && !IsUtf8Charset(_charset))
+        if (!IsRecordedCharset(_charset))
         {
             return NotModelled("NotModelled.AdoStreamWriteTextCharset", $"Stream.WriteText under Charset='{_charset}' is not recorded");
         }
@@ -489,10 +490,21 @@ internal sealed unsafe class StreamObject : AdoObject
         }
 
         string payload = options == AdWriteLine
-            ? text + (_lineSeparator == AdLf ? "\n" : "\r\n")
+            ? text + LineSeparatorString
             : text;
 
-        if (IsUtf8Charset(_charset))
+        if (IsAsciiCharset(_charset))
+        {
+            foreach (char ch in payload)
+            {
+                if (ch > '\x7F')
+                {
+                    return NotModelled("NotModelled.AdoStreamWriteTextNonAscii", "Stream.WriteText with non-ASCII characters under Charset='ascii' is not recorded");
+                }
+            }
+            WriteAsciiTextCore(payload);
+        }
+        else if (IsUtf8Charset(_charset))
         {
             WriteUtf8TextCore(payload);
         }
@@ -583,17 +595,18 @@ internal sealed unsafe class StreamObject : AdoObject
         if (numChars == AdReadLine)
         {
             string all = DecodeUtf16Le(_position, availChars);
-            // r-q-ado-misc/stream-text-ops #21 ("a b...\0yL1\r\nL2\r\nL3\n" with LineSeparator=10 -> full string, Position=40)
-            // and r-q45-querydef-stream-rollback/stream-read-bounds #66 ("hello" -> "hello", Position=12):
-            // msado15 scans for LineSeparator up to the first embedded NUL; multi-line text with a separator before any NUL has no record.
+            // r-q-ado-misc/stream-text-ops #21, r-q45-querydef-stream-rollback/stream-read-bounds #66,
+            // r-q76-lab-ready-gate/ado-param-reuse-and-stream-lineseparator c6bc00e0c6.a1 calls 207..235:
+            // scan for LineSeparator up to the first embedded NUL; if found, return prefix and advance past separator, else consume to EOS.
             int nulIdx = all.IndexOf('\0');
             ReadOnlySpan<char> scanPrefix = nulIdx >= 0 ? all.AsSpan(0, nulIdx) : all.AsSpan();
-            string sep = _lineSeparator == AdLf ? "\n" : "\r\n";
-            if (scanPrefix.IndexOf(sep.AsSpan(), StringComparison.Ordinal) >= 0)
+            string sep = LineSeparatorString;
+            int sepIdx = scanPrefix.IndexOf(sep.AsSpan(), StringComparison.Ordinal);
+            if (sepIdx >= 0)
             {
-                return NotModelled(
-                    "NotModelled.AdoStreamReadLineWithSeparator",
-                    "Stream.ReadText(adReadLine) on text containing a line separator before any NUL is not recorded");
+                string line = all[..sepIdx];
+                _position += (sepIdx + sep.Length) * 2;
+                return Text(line);
             }
             _position = _bytes.Count;
             return Text(all);
@@ -611,17 +624,20 @@ internal sealed unsafe class StreamObject : AdoObject
 
     private CallResult ReadUtf8Text(int numChars)
     {
-        if (numChars != AdReadAll)
+        if (numChars is not (AdReadAll or AdReadLine))
         {
             return NotModelled("NotModelled.AdoStreamReadTextUtf8Count", $"Stream.ReadText({numChars}) under Charset='utf-8' is not recorded");
         }
-        int start = _position;
-        if (start == 0 && _bytes.Count >= 3 && _bytes[0] == 0xEF && _bytes[1] == 0xBB && _bytes[2] == 0xBF)
+        if (_position == 0 && _bytes.Count >= 3 && _bytes[0] == 0xEF && _bytes[1] == 0xBB && _bytes[2] == 0xBF)
         {
-            start = 3;
+            _position = 3;
         }
-        byte[] slice = new byte[_bytes.Count - start];
-        _bytes.CopyTo(start, slice, 0, slice.Length);
+        if (_position >= _bytes.Count)
+        {
+            return Text("");
+        }
+        byte[] slice = new byte[_bytes.Count - _position];
+        _bytes.CopyTo(_position, slice, 0, slice.Length);
         string decoded;
         try
         {
@@ -631,6 +647,20 @@ internal sealed unsafe class StreamObject : AdoObject
         {
             // r-str-ado-act/ado-stream #24, r-q-ado-misc/stream-text-ops #32: Provider 0x80070057 "The parameter is incorrect."
             return CallResult.Fail(ProviderFailure(HResultInvalidArg, "The parameter is incorrect.", Decl.Iid));
+        }
+        if (numChars == AdReadLine)
+        {
+            // r-q76-lab-ready-gate/ado-param-reuse-and-stream-lineseparator c6bc00e0c6.a1 call 246: ReadText(adReadLine) under utf-8.
+            int nulIdx = decoded.IndexOf('\0');
+            ReadOnlySpan<char> scanPrefix = nulIdx >= 0 ? decoded.AsSpan(0, nulIdx) : decoded.AsSpan();
+            string sep = LineSeparatorString;
+            int sepIdx = scanPrefix.IndexOf(sep.AsSpan(), StringComparison.Ordinal);
+            if (sepIdx >= 0)
+            {
+                string line = decoded[..sepIdx];
+                _position += Encoding.UTF8.GetByteCount(decoded.AsSpan(0, sepIdx + sep.Length));
+                return Text(line);
+            }
         }
         // r-q74-lab-ready-gate/com-stream-dao-readonly-find-olechunk-accdb 09ce34c140.a1 calls 19, 45, 55.
         _position = _bytes.Count;
@@ -668,7 +698,68 @@ internal sealed unsafe class StreamObject : AdoObject
             // r-q-ado-misc/stream-text-ops #23: SkipLine at EOS is a no-op.
             return CallResult.Nothing;
         }
-        return NotModelled("NotModelled.AdoStreamSkipLineBeforeEos", "Stream.SkipLine before EOS is not recorded");
+        if (IsUnicodeCharset(_charset))
+        {
+            if (_position == 0 && _bytes.Count >= 2 && _bytes[0] == 0xFF && _bytes[1] == 0xFE)
+            {
+                _position = 2;
+            }
+            if (_position >= _bytes.Count)
+            {
+                return CallResult.Nothing;
+            }
+            int availChars = (_bytes.Count - _position) / 2;
+            string all = DecodeUtf16Le(_position, availChars);
+            int nulIdx = all.IndexOf('\0');
+            ReadOnlySpan<char> scanPrefix = nulIdx >= 0 ? all.AsSpan(0, nulIdx) : all.AsSpan();
+            string sep = LineSeparatorString;
+            int sepIdx = scanPrefix.IndexOf(sep.AsSpan(), StringComparison.Ordinal);
+            if (sepIdx >= 0)
+            {
+                _position += (sepIdx + sep.Length) * 2;
+            }
+            else
+            {
+                _position = _bytes.Count;
+            }
+            return CallResult.Nothing;
+        }
+        if (IsUtf8Charset(_charset))
+        {
+            if (_position == 0 && _bytes.Count >= 3 && _bytes[0] == 0xEF && _bytes[1] == 0xBB && _bytes[2] == 0xBF)
+            {
+                _position = 3;
+            }
+            if (_position >= _bytes.Count)
+            {
+                return CallResult.Nothing;
+            }
+            byte[] slice = new byte[_bytes.Count - _position];
+            _bytes.CopyTo(_position, slice, 0, slice.Length);
+            string decoded;
+            try
+            {
+                decoded = StrictUtf8.GetString(slice);
+            }
+            catch (DecoderFallbackException)
+            {
+                return CallResult.Fail(ProviderFailure(HResultInvalidArg, "The parameter is incorrect.", Decl.Iid));
+            }
+            int nulIdx = decoded.IndexOf('\0');
+            ReadOnlySpan<char> scanPrefix = nulIdx >= 0 ? decoded.AsSpan(0, nulIdx) : decoded.AsSpan();
+            string sep = LineSeparatorString;
+            int sepIdx = scanPrefix.IndexOf(sep.AsSpan(), StringComparison.Ordinal);
+            if (sepIdx >= 0)
+            {
+                _position += Encoding.UTF8.GetByteCount(decoded.AsSpan(0, sepIdx + sep.Length));
+            }
+            else
+            {
+                _position = _bytes.Count;
+            }
+            return CallResult.Nothing;
+        }
+        return NotModelled("NotModelled.AdoStreamSkipLineBeforeEos", $"Stream.SkipLine before EOS under Charset='{_charset}' is not recorded");
     }
 
     private CallResult CopyTo(ReadOnlySpan<nint> args)
@@ -710,20 +801,17 @@ internal sealed unsafe class StreamObject : AdoObject
 
         if (_type == AdTypeBinary && dest._type == AdTypeBinary)
         {
-            if (charNumber != AdReadAll)
-            {
-                return NotModelled("NotModelled.AdoStreamCopyToCount", $"Stream.CopyTo with bounded Count={charNumber} on binary streams is not recorded");
-            }
             if (dest._position < dest._bytes.Count)
             {
                 return NotModelled("NotModelled.AdoStreamWriteTextOverwrite", "Stream.CopyTo overwriting destination at Position < Size is not recorded");
             }
             int avail = Math.Max(0, _bytes.Count - _position);
-            if (avail > 0)
+            int take = charNumber == AdReadAll ? avail : Math.Min(charNumber, avail);
+            if (take > 0)
             {
-                byte[] chunk = new byte[avail];
-                _bytes.CopyTo(_position, chunk, 0, avail);
-                _position += avail;
+                byte[] chunk = new byte[take];
+                _bytes.CopyTo(_position, chunk, 0, take);
+                _position += take;
                 dest.WriteRawBytes(chunk);
             }
             return CallResult.Nothing;
@@ -958,6 +1046,22 @@ internal sealed unsafe class StreamObject : AdoObject
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
             return Fail(AdoErrors.FileCouldNotBeOpened);
+        }
+    }
+
+    private string LineSeparatorString => _lineSeparator switch
+    {
+        AdLf => "\n",
+        AdCr => "\r",
+        _ => "\r\n",
+    };
+
+    private void WriteAsciiTextCore(string text)
+    {
+        if (text.Length > 0)
+        {
+            byte[] encoded = Encoding.ASCII.GetBytes(text);
+            WriteRawBytes(encoded);
         }
     }
 

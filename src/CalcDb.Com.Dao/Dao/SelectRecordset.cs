@@ -3238,6 +3238,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             _selectOrdinal = -1;
             _movedSinceOpen = true;
             SyncEmptyAllDeleted();
+            CaptureSeeChangesRow();
             reachedEnd = true;
             return true;
         }
@@ -3265,8 +3266,23 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             reachedEnd = false;
             return true;
         }
+        _deletedCurrent = false;
+        _deletedCursorOrdinal = -1;
+        _deletedAddedRowIndex = -1;
+        _noMatch = false;
         _selectOrdinal = Cursor.Bof || Cursor.Eof ? -1 : nextOrdinal;
+        _movedSinceOpen = true;
+        if (Cursor.Eof)
+        {
+            _familyPopulatedHere = true;
+            if (_selectFamily is not null)
+            {
+                _selectFamily.FullyPopulated = true;
+            }
+            SyncEmptyAllDeleted();
+        }
         CaptureNewlyPopulatedSnapshotRows(_selectOrdinal);
+        CaptureSeeChangesRow();
         reachedEnd = move is not (MoveOutcome.Moved or MoveOutcome.ReachedBoundary);
         return true;
     }

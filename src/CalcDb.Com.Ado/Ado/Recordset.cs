@@ -1718,6 +1718,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
 
     private int _requestedCursorType;     // adOpenForwardOnly (0)
     private int _requestedLockType = 1;   // adLockReadOnly (1)
+    private bool _lockTypeExplicit;
     private int _cursorLocation = 2;      // adUseServer (2)
     private bool _cursorLocationExplicit;
     private int _maxRecords;
@@ -2466,7 +2467,12 @@ internal sealed unsafe class RecordsetObject : AdoObject
         rs._cursorLocation = loc;
         rs._requestedCursorType = loc == 3 ? 3 : 0;
         rs._requestedLockType = 1;
-        return rs.InstallForExecuteRows(rowSource, selectContext with { CursorLocation = loc }, isCanceledEmpty: false, out refusal) ? rs : null;
+        if (!rs.InstallForExecuteRows(rowSource, selectContext with { CursorLocation = loc }, isCanceledEmpty: false, out refusal))
+        {
+            rs.Release();
+            return null;
+        }
+        return rs;
     }
 
     /// <summary>
@@ -5026,6 +5032,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             return NotImplemented("Recordset.LockType = a value outside 1..4 (not asked)");
         }
         _requestedLockType = value;
+        _lockTypeExplicit = true;
         return CallResult.Nothing;
     }
 
@@ -6258,7 +6265,9 @@ internal sealed unsafe class RecordsetObject : AdoObject
         nint lockArg = args.Length > 3 ? args[3] : 0;
         nint optionsArg = args.Length > 4 ? args[4] : 0;
 
-        int rawOptions = optionsArg == 0 ? AdoSqlText.AdCmdUnspecified : (AdoArgs.Int32(optionsArg) ?? int.MinValue);
+        int rawOptions = optionsArg == 0 || TypedCall.IsMissing(Args.Cell(optionsArg))
+            ? AdoSqlText.AdCmdUnspecified
+            : (AdoArgs.Int32(optionsArg) ?? int.MinValue);
         if (rawOptions == int.MinValue)
         {
             return NotImplemented("Recordset.Open with a non-numeric Options argument");
@@ -6362,7 +6371,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         }
 
         // CursorType / LockType arguments: record before executing so failed Open preserves them (r-str-ado-act/ado-rs-cursors #48-49, #78-79, #108-109).
-        if (cursorArg != 0)
+        if (cursorArg != 0 && !TypedCall.IsMissing(Args.Cell(cursorArg)))
         {
             if (AdoArgs.Int32(cursorArg) is not int c || c is < -1 or > 3)
             {
@@ -6373,7 +6382,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 _requestedCursorType = c;
             }
         }
-        if (lockArg != 0)
+        if (lockArg != 0 && !TypedCall.IsMissing(Args.Cell(lockArg)))
         {
             if (AdoArgs.Int32(lockArg) is not int l || (l != -1 && l is < 1 or > 4))
             {
@@ -6382,10 +6391,13 @@ internal sealed unsafe class RecordsetObject : AdoObject
             if (l > 0)
             {
                 _requestedLockType = l;
+                _lockTypeExplicit = true;
             }
         }
 
-        // Persisted Stream source (r-ado-1b/persist-stream-roundtrip #41, #56).
+        // Persisted Stream source (r-ado-1b/persist-stream-roundtrip #41, #56;
+        // r-q76-lab-ready-gate/ado-param-reuse-and-stream-lineseparator c6bc00e0c6.a1 calls 302..304, 351..352;
+        // r-q76-lab-ready-gate/union-null-param-and-insert-note-coercion b14a7ad016.a1 call 126).
         if (sourceStream is not null)
         {
             if (_activeConnection is not null)
@@ -6394,9 +6406,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             }
             if (!sourceStream.IsOpen)
             {
-                return CallResult.Fail(Failure.NotModelled(
-                    "NotModelled.AdoRecordsetOpenClosedStream",
-                    "Recordset.Open from a closed ADODB.Stream is not recorded"));
+                return FailAdo(AdoErrors.ArgumentsWrongType);
             }
             byte[] raw = sourceStream.ReadRemainingRawBytes();
             if (!AdoPersistence.TryDecodeBytes(raw, out PersistedRecordsetData? streamData, out Failure? streamErr))
@@ -6405,7 +6415,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             }
             using (streamData!)
             {
-                return OpenFromPersisted(streamData!, activeConnection: null, _requestedLockType);
+                return OpenFromPersisted(streamData!, activeConnection: null, _lockTypeExplicit ? _requestedLockType : 4);
             }
         }
 
@@ -6453,7 +6463,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             }
             using (fileData!)
             {
-                CallResult openRes = OpenFromPersisted(fileData!, _activeConnection, _requestedLockType);
+                CallResult openRes = OpenFromPersisted(fileData!, _activeConnection, _lockTypeExplicit ? _requestedLockType : 4);
                 if (openRes.Failure is null && _activeConnection is { IsPersistenceOpen: true })
                 {
                     _activeConnection.ClearErrors();

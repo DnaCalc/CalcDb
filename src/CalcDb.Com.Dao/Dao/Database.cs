@@ -1565,7 +1565,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
             return CallResult.Fail(Failure.NotModelled("NotModelled.OpenPassThroughConnect", $"OpenRecordset of PassThrough query '{query.Name}' with Connect '{connect}' (only ODBC;DSN=... is recorded in r-cat-1b/qd-passthrough-saved-run)"));
         }
         if (query.Family is not (QueryFamily.Select or QueryFamily.Crosstab)
-            && !(query.Family == QueryFamily.Union && type is 2 or 4 && options == 0 && Profile.IsAce))
+            && !(query.Family == QueryFamily.Union && (Profile.IsAce ? type is 2 or 4 : type == 4) && options == 0))
         {
             return CallResult.Fail(Failure.NotImplemented($"OpenRecordset of a saved {query.Family?.ToString() ?? "unclassified"} query (W-06/relational-spill, W-07)"));
         }

@@ -461,7 +461,7 @@ internal static class AdoSqlErrors
         0,
         AdoObject.IidCommand);
 
-    /// <summary>Command.Execute with adNumeric (131) VT_NULL parameter value (r-q54-excl-ddl-ix-cmd/ado-cmd-exec-params-accdb #81, r-q54-excl-ddl-ix-cmd/ado-cmd-exec-params-mdb #81).</summary>
+    /// <summary>Command.Execute after mutating an executed adBoolean (11) parameter value across True/False (BUG-HRV-084: r-q54-excl-ddl-ix-cmd/ado-cmd-exec-params-accdb #78-81, r-q76-lab-ready-gate/ado-param-reuse-and-stream-lineseparator c6bc00e0c6.a1).</summary>
     public static MappedProviderError DataTypeMismatchOnCommand() => Make(
         AdoObject.HResultCantConvertValue,
         "Data type mismatch in criteria expression.",

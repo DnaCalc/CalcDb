@@ -298,7 +298,7 @@ public sealed unsafe class Wave67ComFixesTests : ComManagedTestBase
         Assert.Equal("héllo", TextValue(Ok(Method(st5, "ReadText", -1))));
         Ok(Method(st5, "Close"));
 
-        // Binary CopyTo: unbounded AdReadAll (-1) succeeds; bounded Count stays honestly refused by name.
+        // Binary CopyTo: bounded positive Count and unbounded AdReadAll (-1) succeed (r-q76 BUG-SMP-083 c6bc00e0c6.a1 call 248); negative count < -1 stays refused.
         AdoStreamObject bSrc = CreateAdoStream();
         AdoStreamObject bDst = CreateAdoStream();
         Ok(Put(bSrc, "Type", 1));
@@ -307,8 +307,10 @@ public sealed unsafe class Wave67ComFixesTests : ComManagedTestBase
         Ok(Method(bDst, "Open"));
         Ok(Method(bSrc, "Write", new byte[] { 10, 20, 30, 40, 50 }));
         Ok(Put(bSrc, "Position", 1));
-        Failure boundedBin = Fail(Method(bSrc, "CopyTo", bDst, 3));
-        Assert.StartsWith("NotModelled.AdoStreamCopyToCount", boundedBin.Description, StringComparison.Ordinal);
+        Failure invalidCountBin = Fail(Method(bSrc, "CopyTo", bDst, -2));
+        Assert.StartsWith("NotModelled.AdoStreamCopyToCount", invalidCountBin.Description, StringComparison.Ordinal);
+        Ok(Method(bSrc, "CopyTo", bDst, 3));
+        Assert.Equal(3, Int32Value(Ok(Get(bDst, "Size"))));
         Ok(Method(bSrc, "CopyTo", bDst, -1));
         Assert.Equal(4, Int32Value(Ok(Get(bDst, "Size"))));
         Ok(Put(bDst, "Position", 0));

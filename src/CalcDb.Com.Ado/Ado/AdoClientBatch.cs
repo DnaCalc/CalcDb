@@ -750,10 +750,22 @@ internal sealed unsafe class ClientRowBuffer
         }
         if (_columnMap is null)
         {
-            refusal = Failure.NotModelled(
-                "NotModelled.AdoDisconnectedPersistedEdit",
-                $"Editing field '{_columns[ordinal].Name}' on a disconnected persisted Recordset is not recorded");
-            return false;
+            NativeVariant incomingDisc = ByRefValues.Dereference((NativeVariant*)rawArg);
+            OwnedVariant? coercedDisc = CoerceForDisconnectedColumn(in incomingDisc, _columns[ordinal], errorIid, out providerError, out refusal);
+            if (coercedDisc is null)
+            {
+                return false;
+            }
+            row.SetCurrent(ordinal, coercedDisc);
+            row.ModifiedColumns[ordinal] = true;
+            row.HasUnpostedPut = true;
+            row.ImmediateOk = false;
+            if (row.State == ClientRowState.Clean)
+            {
+                row.State = ClientRowState.Modified;
+                row.StagingOrder = ++_nextStagingOrder;
+            }
+            return true;
         }
 
         ColumnDescriptor col = _columnMap[ordinal];
@@ -1582,6 +1594,137 @@ internal sealed unsafe class ClientRowBuffer
             DisposePartial(current, original, underlying, filled);
             throw;
         }
+    }
+
+    private static OwnedVariant? CoerceForDisconnectedColumn(
+        in NativeVariant incoming,
+        AdoFieldDescriptor desc,
+        in Guid errorIid,
+        out MappedProviderError? providerError,
+        out Failure? refusal)
+    {
+        providerError = null;
+        refusal = null;
+        if (incoming.Type == VarType.Null)
+        {
+            return OwnedVariant.Null();
+        }
+        if (incoming.Type == VarType.Empty)
+        {
+            refusal = Failure.NotModelled(
+                "NotModelled.AdoAssignEmpty",
+                $"Disconnected Field.Value assignment of VT_EMPTY into column '{desc.Name}' is not recorded");
+            return null;
+        }
+        switch (desc.AdoType)
+        {
+            case 11:
+                return CoerceScalarForAdoType(in incoming, VarType.Bool, isByte: false, errorIid, out providerError);
+            case 17:
+                return CoerceScalarForAdoType(in incoming, VarType.UI1, isByte: true, errorIid, out providerError);
+            case 2:
+                return CoerceScalarForAdoType(in incoming, VarType.I2, isByte: false, errorIid, out providerError);
+            case 3:
+                return CoerceScalarForAdoType(in incoming, VarType.I4, isByte: false, errorIid, out providerError);
+            case 20:
+                return CoerceScalarForAdoType(in incoming, VarType.I8, isByte: false, errorIid, out providerError);
+            case 4:
+                return CoerceScalarForAdoType(in incoming, VarType.R4, isByte: false, errorIid, out providerError);
+            case 5:
+                return CoerceScalarForAdoType(in incoming, VarType.R8, isByte: false, errorIid, out providerError);
+            case 6:
+                return CoerceScalarForAdoType(in incoming, VarType.Currency, isByte: false, errorIid, out providerError);
+            case 7:
+                return CoerceScalarForAdoType(in incoming, VarType.Date, isByte: false, errorIid, out providerError);
+            case 131:
+                return CoerceScalarForAdoType(in incoming, VarType.Decimal, isByte: false, errorIid, out providerError);
+            case 202 or 203:
+            {
+                OwnedVariant? coercedText = incoming.Type == VarType.Bstr
+                    ? OwnedVariant.FromText(Args.Text((nint)System.Runtime.CompilerServices.Unsafe.AsPointer(ref System.Runtime.CompilerServices.Unsafe.AsRef(in incoming))) ?? "")
+                    : CoerceScalarForAdoType(in incoming, VarType.Bstr, isByte: false, errorIid, out providerError);
+                if (coercedText is null)
+                {
+                    return null;
+                }
+                if (desc.AdoType == 202 && desc.DefinedSize > 0)
+                {
+                    string text = Args.Text((nint)coercedText.Pointer) ?? "";
+                    if (text.Length > desc.DefinedSize)
+                    {
+                        coercedText.Dispose();
+                        providerError = AdoSqlErrors.MultipleStepOn(errorIid);
+                        return null;
+                    }
+                }
+                return coercedText;
+            }
+            case 204 or 205:
+                if (incoming.Type == (VarType.Array | VarType.UI1))
+                {
+                    nint psa = incoming.Pointer;
+                    if (psa == 0)
+                    {
+                        return OwnedVariant.Null();
+                    }
+                    int len = SafeArrays.Shape(psa)[0].Count;
+                    nint copy = SafeArrays.Create(VarType.UI1, (0, len));
+                    if (len > 0)
+                    {
+                        new ReadOnlySpan<byte>(SafeArrays.ElementPointer(psa, 0), len)
+                            .CopyTo(new Span<byte>(SafeArrays.ElementPointer(copy, 0), len));
+                    }
+                    return OwnedVariant.TakeArray(copy, VarType.UI1);
+                }
+                providerError = AdoSqlErrors.MultipleStepOn(errorIid);
+                return null;
+            case 72:
+                if (incoming.Type == VarType.Bstr)
+                {
+                    string text = Args.Text((nint)System.Runtime.CompilerServices.Unsafe.AsPointer(ref System.Runtime.CompilerServices.Unsafe.AsRef(in incoming))) ?? "";
+                    if (Guid.TryParse(text, out Guid g))
+                    {
+                        return OwnedVariant.FromText(g.ToString("B").ToUpperInvariant());
+                    }
+                }
+                providerError = AdoSqlErrors.MultipleStepOn(errorIid);
+                return null;
+            default:
+                refusal = Failure.NotModelled(
+                    "NotModelled.AdoDisconnectedPersistedEdit",
+                    $"Editing field '{desc.Name}' (ADO type {desc.AdoType}) on a disconnected persisted Recordset is not recorded");
+                return null;
+        }
+    }
+
+    private static OwnedVariant? CoerceScalarForAdoType(
+        in NativeVariant incoming,
+        VarType target,
+        bool isByte,
+        in Guid errorIid,
+        out MappedProviderError? providerError)
+    {
+        providerError = null;
+        NativeVariant copy = incoming;
+        OwnedVariant? converted = OwnedVariant.ChangeType(&copy, target, SessionLocale.Lcid, out int hr);
+        if (converted is not null)
+        {
+            return converted;
+        }
+        if (hr == AdoObject.HResultOutOfRange)
+        {
+            providerError = isByte
+                ? AdoSqlErrors.MultipleStepOn(errorIid)
+                : AdoSqlErrors.OutOfRangeOn(errorIid);
+            return null;
+        }
+        if (hr == AdoObject.HResultTypeMismatch)
+        {
+            providerError = AdoSqlErrors.TypeMismatchOn(errorIid);
+            return null;
+        }
+        providerError = AdoSqlErrors.MultipleStepOn(errorIid);
+        return null;
     }
 
     private static OwnedVariant? CoerceForFabricatedColumn(
