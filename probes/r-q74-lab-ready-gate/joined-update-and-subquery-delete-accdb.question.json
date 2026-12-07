@@ -1,0 +1,80 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q74-lab-ready-gate/joined-update-and-subquery-delete-accdb",
+  "bookRefs": ["R-SQL-2", "SQL-ACT", "R-CAT-1", "II-07", "II-09"],
+  "description": "Keep-pages probe for BUG-HRV-014: fresh dbVersion120 ACCDB with related tables P (Id LONG PK, Flag LONG) and C (Id LONG PK, PId LONG, Rate CURRENCY), multiple rows, UPDATE C INNER JOIN P ON C.PId = P.Id SET C.Rate = C.Rate + 1 WHERE P.Flag <= 5, and DELETE FROM C WHERE EXISTS (SELECT 1 FROM P WHERE P.Id = C.PId AND P.Id = (SELECT MIN(Id) FROM P)), with keep: true full pages after setup, after UPDATE, and after DELETE + Close.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q74-join-del.accdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "d0"},
+    {"op": "invoke", "target": "d0", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "d0"},
+    {"op": "observeFiles", "label": "after-create-db", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p0", "file": "work:q74-join-del.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p0"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q74-join-del.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db"},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE P (Id LONG CONSTRAINT PK_P PRIMARY KEY, Flag LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE C (Id LONG CONSTRAINT PK_C PRIMARY KEY, PId LONG, Rate CURRENCY)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "CreateRelation", "kind": "method", "args": [{"type": "bstr", "text": "FK_C_P"}, {"type": "bstr", "text": "P"}, {"type": "bstr", "text": "C"}, {"type": "i4", "value": 0}], "bind": "rel"},
+    {"op": "invoke", "target": "rel", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "relf"},
+    {"op": "invoke", "target": "rel", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "Id"}], "bind": "rf"},
+    {"op": "invoke", "target": "rf", "member": "ForeignName", "kind": "propertyPut", "args": [{"type": "bstr", "text": "PId"}]},
+    {"op": "invoke", "target": "relf", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "rf"}]},
+    {"op": "invoke", "target": "db", "member": "Relations", "kind": "propertyGet", "args": [], "bind": "rels"},
+    {"op": "invoke", "target": "rels", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "rel"}]},
+    {"op": "release", "target": "rf"}, {"op": "release", "target": "relf"}, {"op": "release", "target": "rel"}, {"op": "release", "target": "rels"},
+
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO P (Id, Flag) VALUES (1, 3)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO P (Id, Flag) VALUES (2, 5)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO P (Id, Flag) VALUES (3, 8)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO C (Id, PId, Rate) VALUES (10, 1, 10.50)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO C (Id, PId, Rate) VALUES (11, 1, 20.00)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO C (Id, PId, Rate) VALUES (12, 2, 30.25)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO C (Id, PId, Rate) VALUES (13, 3, 40.00)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db"},
+    {"op": "observeFiles", "label": "after-setup-close", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p1", "file": "work:q74-join-del.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p1", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p1"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q74-join-del.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db"},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "UPDATE C INNER JOIN P ON C.PId = P.Id SET C.Rate = C.Rate + 1 WHERE P.Flag <= 5"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "RecordsAffected", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Id, PId, Rate FROM C ORDER BY Id"}, {"type": "i4", "value": 4}], "bind": "r1"},
+    {"op": "invoke", "target": "r1", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 8}]},
+    {"op": "invoke", "target": "r1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "r1"},
+
+    {"op": "observeFiles", "label": "after-update", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p2", "file": "work:q74-join-del.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p2", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p2"},
+
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "DELETE FROM C WHERE EXISTS (SELECT 1 FROM P WHERE P.Id = C.PId AND P.Id = (SELECT MIN(Id) FROM P))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "RecordsAffected", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Id, PId, Rate FROM C ORDER BY Id"}, {"type": "i4", "value": 4}], "bind": "r2"},
+    {"op": "invoke", "target": "r2", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 8}]},
+    {"op": "invoke", "target": "r2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "r2"},
+
+    {"op": "observeFiles", "label": "after-delete-open", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p3", "file": "work:q74-join-del.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p3", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p3"},
+
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db"},
+    {"op": "observeFiles", "label": "after-close", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p4", "file": "work:q74-join-del.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p4", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p4"},
+
+    {"op": "release", "target": "eng"}
+  ]
+}
