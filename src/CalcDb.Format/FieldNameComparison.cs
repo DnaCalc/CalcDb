@@ -31,7 +31,7 @@ public static class FieldNameComparison
 {
     private static bool IsRecordedExtraLocale(TextSortOrder order) =>
         order is { Reserved: 0, Version: 0 }
-        && order.Identifier is 1029 or 1030 or 1032 or 1034 or 1036 or 1041 or 1044 or 1049 or 1053 or 1055 or 1063 or 2057;
+        && order.Identifier is 1029 or 1030 or 1032 or 1034 or 1036 or 1041 or 1044 or 1045 or 1049 or 1053 or 1055 or 1063 or 2057;
 
     private static bool IsRecordedLocaleNonAsciiClash(string a, string b, TextSortOrder so, out bool isDuplicate)
     {
@@ -286,6 +286,7 @@ public static class FieldNameComparison
                 1031 => ch is '\u00e4' or '\u00c4' or '\u00f6' or '\u00d6' or '\u00fc' or '\u00dc' or '\u00df' or '\u00e6' or '\u00c6',
                 1053 => ch is '\u00e6' or '\u00c6' or '\u00e5' or '\u00c5' or '\u00e4' or '\u00c4' or '\u00f6' or '\u00d6' or '\u00fc' or '\u00dc',
                 1034 => ch is '\u00f1' or '\u00d1',
+                1045 => ch is '\u0105' or '\u0107' or '\u0142' or '\u0141' or '\u00f3' or '\u015b' or '\u017a' or '\u017c' or '\u017b',
                 _ => false,
             };
             if (!ok)
@@ -314,6 +315,10 @@ public static class FieldNameComparison
                     break;
                 case '\u00df':
                     sb.Append("ss");
+                    break;
+                case '\u0142':
+                case '\u0141':
+                    sb.Append('l');
                     break;
                 default:
                     sb.Append(ch);

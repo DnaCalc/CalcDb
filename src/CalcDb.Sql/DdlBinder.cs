@@ -402,10 +402,12 @@ public static class DdlBinder
         {
             DdlColumnDef col = stmt.Columns[i];
             bool required = col.Nullability == DdlNullability.NotNull;
-            if (required && col.DataType.Kind is not (DdlTypeKind.Long or DdlTypeKind.Text or DdlTypeKind.Memo))
+            if (required
+                && col.DataType.Kind is not (DdlTypeKind.Long or DdlTypeKind.Text or DdlTypeKind.Memo)
+                && !(route == SchemaRoute.Sql && col.DataType.Kind is DdlTypeKind.DateTime or DdlTypeKind.YesNo))
             {
-                // evidence/r-q34-ddl-sweep/nn-* records NOT NULL on LONG, TEXT, and MEMO only.
-                return Fail(BindOpen("NotModelled.DdlColumnNotNull", $"NOT NULL on {col.DataType.Kind} column '{col.Name}' is not recorded (evidence/r-q34-ddl-sweep/nn-long-accdb-dao, nn-text-accdb-dao, nn-memo-accdb-dao)"), out failure);
+                // evidence/r-q34-ddl-sweep/nn-* records NOT NULL on LONG, TEXT, MEMO; r-q73-q1b.a1 adds SQL DATETIME and YESNO/BIT.
+                return Fail(BindOpen("NotModelled.DdlColumnNotNull", $"NOT NULL on {col.DataType.Kind} column '{col.Name}' on {route} route is not recorded (evidence/r-q34-ddl-sweep/nn-*, r-q73-lab-ready-gate/create-table-notnull-pk-lvprop-spill-accdb-mdb)"), out failure);
             }
             if (col.WithCompression && (route != SchemaRoute.Ado
                 || col.DataType.Kind is not (DdlTypeKind.Text or DdlTypeKind.Memo)
@@ -422,7 +424,7 @@ public static class DdlBinder
             switch (col.DataType.Kind)
             {
                 case DdlTypeKind.YesNo:
-                    boundField = new NewField(col.Name, NewFieldType.YesNo);
+                    boundField = new NewField(col.Name, NewFieldType.YesNo, Required: required);
                     break;
                 case DdlTypeKind.Byte:
                     boundField = new NewField(col.Name, NewFieldType.Byte);
@@ -462,7 +464,7 @@ public static class DdlBinder
                     boundField = new NewField(col.Name, NewFieldType.Double);
                     break;
                 case DdlTypeKind.DateTime:
-                    boundField = new NewField(col.Name, NewFieldType.DateTime);
+                    boundField = new NewField(col.Name, NewFieldType.DateTime, Required: required);
                     break;
                 case DdlTypeKind.Binary:
                 {
@@ -582,9 +584,9 @@ public static class DdlBinder
             {
                 return Fail(BindOpen("NotModelled.DdlPrimaryKeyShape", $"PRIMARY KEY with {pkCols.Count} columns is not modelled in SchemaWriter (evidence/r-q34-ddl-sweep/fk-table-2col-accdb-dao records 1-2 columns)"), out failure);
             }
-            if (pkCols.Count > 1 && (uniqueConstraints.Count > 0 || firstLvalIdx >= 0 || foreignKeys.Count > 0))
+            if (pkCols.Count > 1 && (uniqueConstraints.Count > 0 || firstLvalIdx >= 0 || foreignKeys.Count > 0 || (route != SchemaRoute.Ado && columns.Any(c => c.Nullability == DdlNullability.NotNull))))
             {
-                return Fail(BindOpen("NotModelled.DdlPrimaryKeyShape", "2-column PRIMARY KEY combined with UNIQUE, FOREIGN KEY, or Memo/LongBinary columns is not modelled in SchemaWriter"), out failure);
+                return Fail(BindOpen("NotModelled.DdlPrimaryKeyShape", "2-column PRIMARY KEY combined with UNIQUE, FOREIGN KEY, NOT NULL (non-ADO), or Memo/LongBinary columns is not modelled in SchemaWriter"), out failure);
             }
             var pkBoundCols = new List<string>(pkCols.Count);
             var pkBoundTypes = new List<DdlTypeKind>(pkCols.Count);
@@ -598,9 +600,11 @@ public static class DdlBinder
                 }
                 DdlColumnDef pkCol = columns[pkIdx];
                 pkBoundTypes.Add(pkCol.DataType.Kind);
-                if (pkCol.Nullability == DdlNullability.NotNull && route != SchemaRoute.Ado)
+                if (pkCol.Nullability == DdlNullability.NotNull
+                    && route != SchemaRoute.Ado
+                    && !(route == SchemaRoute.Sql && pkCols.Count == 1 && pkCol.DataType.Kind == DdlTypeKind.Long))
                 {
-                    return Fail(BindOpen("NotModelled.DdlColumnNotNull", $"NOT NULL on PRIMARY KEY column '{pkCol.Name}' on {route} route is not recorded (evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-* records ADO)"), out failure);
+                    return Fail(BindOpen("NotModelled.DdlColumnNotNull", $"NOT NULL on PRIMARY KEY column '{pkCol.Name}' on {route} route is not recorded (evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-* records ADO; r-q73-lab-ready-gate/create-table-notnull-pk-lvprop-spill-accdb-mdb records single-column SQL LONG PK)"), out failure);
                 }
                 pkBoundCols.Add(pkCol.Name);
                 if (firstPkIdx < 0)
@@ -612,11 +616,14 @@ public static class DdlBinder
                     lastIndexedIdx = pkIdx;
                 }
             }
+            bool isRecordedSingleTextPk = pkCols.Count == 1
+                && route == SchemaRoute.Sql
+                && pkBoundTypes[0] == DdlTypeKind.Text;
             bool isRecordedTextLongPairPk = pkCols.Count == 2
                 && route == SchemaRoute.Sql
                 && pkBoundTypes[0] == DdlTypeKind.Text
                 && pkBoundTypes[1] == DdlTypeKind.Long;
-            if (!isRecordedTextLongPairPk)
+            if (!isRecordedSingleTextPk && !isRecordedTextLongPairPk)
             {
                 for (int i = 0; i < pkBoundTypes.Count; i++)
                 {

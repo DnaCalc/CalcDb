@@ -169,7 +169,11 @@ public sealed partial class SchemaWriterTests
         Assert.Equal([0x7F, 0x79, 0x09, 0x01, 0x03, 0x00], buf[..noAaLen].ToArray());
         Assert.False(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.NorwegianSort, "ž", true, buf, out _));
         Assert.False(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.DutchSort, "ij", true, buf, out _));
-        Assert.False(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.PolishSort, "ł", true, buf, out _));
+        // r-q73-lab-ready-gate/textkeys-general-modifier-prolonged-and-polish-accdb-mdb (r-q73-q2.a1 after-polish-close p45):
+        // Polish 'ł' encodes as 7F 5F 05 01 00 while unrecorded Polish diacritics (e.g. 'ę') remain refused.
+        Assert.True(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.PolishSort, "ł", true, buf, out int plLen));
+        Assert.Equal([0x7F, 0x5F, 0x05, 0x01, 0x00], buf[..plLen].ToArray());
+        Assert.False(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.PolishSort, "ę", true, buf, out _));
     }
 
     [Theory]

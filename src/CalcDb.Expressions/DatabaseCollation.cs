@@ -61,6 +61,7 @@ public sealed class DatabaseCollation : TextCollation
             LocaleTextKeys.SpanishId or
             LocaleTextKeys.DanishId or
             LocaleTextKeys.NorwegianId or
+            LocaleTextKeys.PolishId or
             LocaleTextKeys.LithuanianId)
         {
             return new DatabaseCollation(null, order, order.ToString());
@@ -216,11 +217,54 @@ internal sealed class CollationLikePrefix
         {
             return false;
         }
+        bool hasModifier = false;
         foreach (char c in prefix)
         {
-            if (classSource.ClassOf(c) == TextRecordClass.Unprintable || c is ProlongedMark or HalfwidthProlongedMark)
+            TextRecordClass cls = classSource.ClassOf(c);
+            if (cls == TextRecordClass.Unprintable || c is ProlongedMark or HalfwidthProlongedMark)
             {
                 return false;
+            }
+            if (cls == TextRecordClass.UnprintableModifier)
+            {
+                hasModifier = true;
+            }
+        }
+        if (hasModifier && collation.Sort is { } modSort)
+        {
+            // Refuse a leading 0x01 modifier whose trailing <= 0x02 secondary tail gets trimmed when no > 0x02 weight follows
+            // (e.g. "\u3099a*"), since TextKeys strips 0x01 in "\u3099a" while the '\u00E9' probe retains it (unprobed for indexed LIKE).
+            var codec = new FieldKeyCodec(NativeTypes.Text, modSort);
+            string probe = prefix + "\u00E9";
+            int cap = codec.MaxFieldBytesFor(probe.Length);
+            byte[]? rented = cap > StackKeyBytes ? ArrayPool<byte>.Shared.Rent(cap) : null;
+            Span<byte> buf = rented is null ? stackalloc byte[cap] : rented.AsSpan(0, cap);
+            try
+            {
+                if (!TryEncodePrefixKey(collation, codec, probe.AsMemory(), TextKeyExtent.WholeSeekArgument, buf, out int len)
+                    || len < 3
+                    || buf[0] != 0x7F)
+                {
+                    return false;
+                }
+                int pSep = buf[1..len].IndexOf((byte)0x01);
+                if (pSep < 0)
+                {
+                    return false;
+                }
+                int secStart = 1 + pSep + 1;
+                int secLen = SecondaryLength(buf[secStart..len]);
+                if (secLen < 1 || HasTrailingSubPlaceholder(buf.Slice(secStart, secLen - 1)))
+                {
+                    return false;
+                }
+            }
+            finally
+            {
+                if (rented is not null)
+                {
+                    ArrayPool<byte>.Shared.Return(rented);
+                }
             }
         }
         return true;
@@ -242,27 +286,29 @@ internal sealed class CollationLikePrefix
         SortDescriptor classSource = collation.Sort ?? SortDescriptors.GeneralLegacy;
         int offsetCount = 0;
         int flagCount = 0;
-        bool hasSecondary = false;
-        foreach (char c in prefix)
+        for (int idx = 0; idx < prefix.Length; idx++)
         {
+            char c = prefix[idx];
+            if (collation.Sort is null && LocaleTextKeys.TryGetOverrideAdvance(collation.Order, prefix, idx, out int advanceChars))
+            {
+                offsetCount++;
+                idx += advanceChars - 1;
+                continue;
+            }
             switch (classSource.ClassOf(c))
             {
                 case TextRecordClass.Simple:
+                    offsetCount += classSource.SimplePlaceholderCount(c);
+                    break;
                 case TextRecordClass.International:
                     offsetCount++;
-                    hasSecondary = true;
                     break;
                 case TextRecordClass.InternationalFlagged:
                     offsetCount++;
                     flagCount++;
-                    hasSecondary = true;
                     break;
                 case TextRecordClass.UnprintableModifier:
-                    if (!hasSecondary)
-                    {
-                        offsetCount++;
-                        hasSecondary = true;
-                    }
+                    // II-05 §5 (BUG-HRV-034, r-q73-q2.a1): a leading modifier starts secondary without advancing offset.
                     break;
             }
         }
@@ -290,7 +336,7 @@ internal sealed class CollationLikePrefix
             flags = new byte[flagCount];
             Array.Fill(flags, FlagDefault);
             int secStart1 = 1 + pSep1 + 1;
-            int secLen1 = buf1.AsSpan(secStart1, len1 - secStart1).IndexOfAny((byte)0x01, (byte)0x00);
+            int secLen1 = SecondaryLength(buf1.AsSpan(secStart1, len1 - secStart1));
             if (secLen1 < 0)
             {
                 return null;
@@ -329,12 +375,16 @@ internal sealed class CollationLikePrefix
             return null;
         }
         int secStart2 = 1 + pSep2 + 1;
-        int secLen2 = buf2.AsSpan(secStart2, len2 - secStart2).IndexOfAny((byte)0x01, (byte)0x00);
+        int secLen2 = SecondaryLength(buf2.AsSpan(secStart2, len2 - secStart2));
         if (secLen2 < 1)
         {
             return null;
         }
         byte[] secondary = buf2.AsSpan(secStart2, secLen2 - 1).ToArray();
+        if (HasTrailingSubPlaceholder(secondary))
+        {
+            return null;
+        }
         return new CollationLikePrefix(collation, codec, primary, secondary, flags, offsetCount);
     }
 
@@ -375,7 +425,7 @@ internal sealed class CollationLikePrefix
                 return false;
             }
             int secStart = 1 + pSep + 1;
-            int secLen = buf.Slice(secStart, written - secStart).IndexOfAny((byte)0x01, (byte)0x00);
+            int secLen = SecondaryLength(buf.Slice(secStart, written - secStart));
             if (secLen < 0)
             {
                 return false;
@@ -480,11 +530,39 @@ internal sealed class CollationLikePrefix
         {
             return false;
         }
-        if ((_offsetCount > 1 || _primary.Length > _offsetCount) && firstOffset < Math.Max(_offsetCount, _primary.Length))
+        if (_offsetCount > 1 && firstOffset < _offsetCount)
         {
             return null;
         }
         return true;
+    }
+
+    private static bool HasTrailingSubPlaceholder(ReadOnlySpan<byte> secondary)
+    {
+        for (int i = secondary.Length - 1; i >= 0 && secondary[i] <= SecondaryPlaceholder; i--)
+        {
+            if (secondary[i] < SecondaryPlaceholder)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static int SecondaryLength(ReadOnlySpan<byte> tail)
+    {
+        for (int i = 0; i < tail.Length; i++)
+        {
+            if (tail[i] == 0x00)
+            {
+                return i;
+            }
+            if (tail[i] == 0x01 && i + 1 < tail.Length && tail[i + 1] == 0x01)
+            {
+                return i;
+            }
+        }
+        return -1;
     }
 
     private static byte ReadPackedFlag(ReadOnlySpan<byte> packed, int index)

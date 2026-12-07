@@ -393,9 +393,9 @@ internal sealed class CatalogRelationshipProbe(
                 }
                 else
                 {
-                    // BUG-REV-020: count cascading relationships (not deduplicated child table names) so two
-                    // cascading FKs into the same child table are refused cleanly rather than misapplying cascades.
-                    cascadingTables.Add(r.ForeignTable);
+                    // r-q73-q4.a1 Part C: multiple cascading FKs onto distinct columns of the same child table
+                    // combine into a single child table update; different child tables stay refused cleanly.
+                    AddDistinct(cascadingTables, r.ForeignTable);
                 }
             }
         }
@@ -513,7 +513,7 @@ internal sealed class CatalogRelationshipProbe(
             }
             else
             {
-                cascadingTables.Add(r.ForeignTable);
+                AddDistinct(cascadingTables, r.ForeignTable);
             }
         }
 
@@ -594,6 +594,15 @@ internal sealed class CatalogRelationshipProbe(
                 openDetail = $"update cascade on '{r.Name}' meets child row {childRow} already changed by this Workspace (chained-key or overlapping cascade is not recorded)";
                 return false;
             }
+            CascadeStep? existingStep = cascades.FirstOrDefault(s =>
+                s.Kind == RowChangeKind.Modify
+                && ReferenceEquals(s.TargetContext, childCtx)
+                && s.TargetRow == childRow);
+            if (existingStep is not null)
+            {
+                existingStep.NewValues![fkCol.Ordinal] = newValues[0];
+                continue;
+            }
             using RowView? resolved = RowResolver.Resolve(source, context.Format, childRow, out TraversalFailure? resolveFailure);
             if (resolved is not { } rowView)
             {
@@ -652,6 +661,14 @@ internal sealed class CatalogRelationshipProbe(
             openDetail = $"multi-level delete cascade through child table '{childName}' on '{r.Name}' is not recorded";
             return false;
         }
+        foreach (RelationshipColumn rc in r.Columns)
+        {
+            if (context.HasOtherEnforcedChildRelationshipOnColumn(childName, r.Name, rc.Foreign))
+            {
+                openDetail = $"delete cascade into shared foreign-key column '{childName}.{rc.Foreign}' is not recorded";
+                return false;
+            }
+        }
         cascades ??= [];
         foreach (RowId childRow in childMatches)
         {
@@ -659,6 +676,10 @@ internal sealed class CatalogRelationshipProbe(
             {
                 openDetail = $"delete cascade on '{r.Name}' meets child row {childRow} already changed by this Workspace";
                 return false;
+            }
+            if (cascades.Any(s => s.Kind == RowChangeKind.Delete && ReferenceEquals(s.TargetContext, childCtx) && s.TargetRow == childRow))
+            {
+                continue;
             }
             cascades.Add(new CascadeStep(childCtx, childRow, RowChangeKind.Delete, null));
         }

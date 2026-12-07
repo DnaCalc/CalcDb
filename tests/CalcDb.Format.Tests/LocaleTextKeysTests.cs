@@ -158,4 +158,27 @@ public sealed class LocaleTextKeysTests
         Assert.False(LocaleTextKeys.TryEncode(jp, "\u05D0", true, buf, out _));
         Assert.False(LocaleTextKeys.TryEncode(de, "\u05D0", true, buf, out _));
     }
+
+    [Fact]
+    public void Polish_0x0415_weights_and_digraphs_match_r_q73_q2_ACE_bytes()
+    {
+        // evidence/r-q73-lab-ready-gate/textkeys-general-modifier-prolonged-and-polish-accdb-mdb (r-q73-q2.a1 after-polish-close p45/p46):
+        // BUG-HRV-050: Polish 1045/0 key bytes and ordering; ch/cz keep separate Latin primaries; unrecorded 'ę'/'ń' stay refused.
+        TextSortOrder pl = new(LocaleTextKeys.PolishId, 0, 0);
+        Assert.Equal([0x7F, 0x4B, 0x03, 0x01, 0x00], EncodeLocale(pl, "ą"));
+        Assert.Equal([0x7F, 0x4E, 0x02, 0x01, 0x00], EncodeLocale(pl, "ć"));
+        Assert.Equal([0x7F, 0x4D, 0x57, 0x01, 0x00], EncodeLocale(pl, "ch"));
+        Assert.Equal([0x7F, 0x4D, 0x78, 0x01, 0x00], EncodeLocale(pl, "cz"));
+        Assert.Equal([0x7F, 0x5F, 0x05, 0x01, 0x00], EncodeLocale(pl, "ł"));
+        Assert.Equal([0x7F, 0x65, 0x02, 0x01, 0x00], EncodeLocale(pl, "ó"));
+        Assert.Equal([0x7F, 0x6C, 0x07, 0x01, 0x00], EncodeLocale(pl, "ś"));
+        Assert.Equal([0x7F, 0x79, 0x03, 0x01, 0x00], EncodeLocale(pl, "ź"));
+        Assert.Equal([0x7F, 0x79, 0x04, 0x01, 0x00], EncodeLocale(pl, "ż"));
+        Assert.Equal([0x7F, 0x5F, 0x05, 0x65, 0x02, 0x4F, 0x79, 0x03, 0x01, 0x00], EncodeLocale(pl, "Łódź"));
+        Assert.Equal([0x7F, 0x79, 0x04, 0x65, 0x02, 0x5F, 0x05, 0x4E, 0x02, 0x01, 0x00], EncodeLocale(pl, "Żółć"));
+
+        byte[] buf = new byte[64];
+        Assert.False(LocaleTextKeys.TryEncode(pl, "ę", true, buf, out _));
+        Assert.False(LocaleTextKeys.TryEncode(pl, "ń", true, buf, out _));
+    }
 }

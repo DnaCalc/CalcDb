@@ -858,9 +858,10 @@ public sealed partial class SchemaWriter
                 }
                 else
                 {
-                    if (f.Type is not (NewFieldType.Long or NewFieldType.Text or NewFieldType.Memo))
+                    if (f.Type is not (NewFieldType.Long or NewFieldType.Text or NewFieldType.Memo)
+                        && !(request.Route == SchemaRoute.Sql && f.Type is NewFieldType.DateTime or NewFieldType.YesNo))
                     {
-                        return new SchemaRefusal(null, $"NOT NULL on {f.Type} field {f.Name} is not recorded (evidence/r-q34-ddl-sweep/nn-* records Long, Text, Memo)");
+                        return new SchemaRefusal(null, $"NOT NULL on {f.Type} field {f.Name} on {request.Route} route is not recorded (evidence/r-q34-ddl-sweep/nn-*, r-q73-lab-ready-gate/create-table-notnull-pk-lvprop-spill-accdb-mdb)");
                     }
                     requiredFields.Add(f);
                 }
@@ -1106,11 +1107,11 @@ public sealed partial class SchemaWriter
             {
                 return new SchemaRefusal(null, "CREATE TABLE with first index other than one SQL/ADO PRIMARY KEY constraint on 1-2 ascending Long, Counter, or (Text, Long) columns (r-q11, r-q34, r-q61 NP3)");
             }
-            if (pk.Fields.Count > 1 && (request.AllIndexes.Count > 1 || firstLvalIdx >= 0 || request.ForeignKey is not null))
+            if (pk.Fields.Count > 1 && (request.AllIndexes.Count > 1 || firstLvalIdx >= 0 || request.ForeignKey is not null || (requiredFields.Count > 0 && request.Route != SchemaRoute.Ado)))
             {
-                return new SchemaRefusal(null, "CREATE TABLE combining a 2-column PRIMARY KEY with UNIQUE, FOREIGN KEY, or Memo/Ole columns is not recorded (evidence/r-q34-ddl-sweep/fk-table-2col-accdb-dao records a standalone 2-column PRIMARY KEY)");
+                return new SchemaRefusal(null, "CREATE TABLE combining a 2-column PRIMARY KEY with UNIQUE, FOREIGN KEY, NOT NULL (non-ADO), or Memo/Ole columns is not recorded (evidence/r-q34-ddl-sweep/fk-table-2col-accdb-dao records a standalone 2-column PRIMARY KEY)");
             }
-            if (IndexRefusal(pk, fieldTypes, allowText: pk.Fields.Count == 2) is { } pkRefused)
+            if (IndexRefusal(pk, fieldTypes, allowText: pk.Fields.Count == 2 || (pk.Fields.Count == 1 && request.Route == SchemaRoute.Sql)) is { } pkRefused)
             {
                 return pkRefused;
             }
@@ -1126,9 +1127,11 @@ public sealed partial class SchemaWriter
                 {
                     return new SchemaRefusal(null, $"PRIMARY KEY index {pk.Name} on calculated column '{request.Fields[pkIdx].Name}' is not recorded");
                 }
-                if (request.Fields[pkIdx].Required && request.Route != SchemaRoute.Ado)
+                if (request.Fields[pkIdx].Required
+                    && request.Route != SchemaRoute.Ado
+                    && !(request.Route == SchemaRoute.Sql && pk.Fields.Count == 1 && request.Fields[pkIdx].Type == NewFieldType.Long))
                 {
-                    return new SchemaRefusal(null, $"NOT NULL on primary key column {request.Fields[pkIdx].Name} on {request.Route} route is not recorded (evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-* records ADO only)");
+                    return new SchemaRefusal(null, $"NOT NULL on primary key column {request.Fields[pkIdx].Name} on {request.Route} route is not recorded (evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-* records ADO; r-q73-lab-ready-gate/create-table-notnull-pk-lvprop-spill-accdb-mdb records single-column SQL LONG PK)");
                 }
                 if (request.Fields[pkIdx].UnicodeCompression)
                 {
@@ -1420,12 +1423,15 @@ public sealed partial class SchemaWriter
         if (request.Route is SchemaRoute.Sql or SchemaRoute.Ado && (requiredFields.Count > 0 || hasDefault || request.CheckConstraint is not null || request.IsAdox))
         {
             bool useMultiSteps = hasDefault || request.CheckConstraint is not null || request.IsAdox;
+            bool allowSingleSqlPkLvProp = request.Route == SchemaRoute.Sql
+                && request.ForeignKey is null
+                && (request.AllIndexes.Count == 0 || (request.AllIndexes.Count == 1 && request.AllIndexes[0].PrimaryKey && request.AllIndexes[0].Fields.Count == 1));
             List<DaoPropertyStep> sqlSteps = request.IsAdox
                 ? BuildAdoxPropertySteps(request.Fields)
                 : useMultiSteps
                     ? BuildSqlAdoPropertySteps(request.Fields, checkConstraint: request.CheckConstraint)
                     : BuildSinglePropertySteps(requiredFields, SqlFieldRequired);
-            if (CheckLvPropSteps(request, sqlSteps, allowMultiLvalWrite: useMultiSteps || sqlSteps.Count > 1, allowWithIndexesAndSharedLval: useMultiSteps, sessionReserved: sessionReserved) is { } sqlLvRefusal)
+            if (CheckLvPropSteps(request, sqlSteps, allowMultiLvalWrite: useMultiSteps || sqlSteps.Count > 1, allowWithIndexesAndSharedLval: useMultiSteps || allowSingleSqlPkLvProp, sessionReserved: sessionReserved) is { } sqlLvRefusal)
             {
                 return sqlLvRefusal;
             }
@@ -1867,7 +1873,8 @@ public sealed partial class SchemaWriter
         int lvalFree = 0;
         int lvalSlots = 0;
         int lvalPagesNeeded = 0;
-        string routeLabel = request.Route == SchemaRoute.Dao ? "DAO TableDefs.Append" : $"{request.Route} CREATE TABLE {(allowWithIndexesAndSharedLval ? "DEFAULT" : "NOT NULL")}";
+        bool isMultiStep = request.IsAdox || request.CheckConstraint is not null || request.Fields.Any(f => f.DefaultValue is not null);
+        string routeLabel = request.Route == SchemaRoute.Dao ? "DAO TableDefs.Append" : $"{request.Route} CREATE TABLE {(isMultiStep ? "DEFAULT" : "NOT NULL")}";
 
         bool anySpills = false;
         for (int k = 0; k < steps.Count; k++)
@@ -1972,7 +1979,7 @@ public sealed partial class SchemaWriter
                 }
                 if (allowWithIndexesAndSharedLval && lvalPagesNeeded > 1)
                 {
-                    return new SchemaRefusal(null, $"{routeLabel} would require more than one MSysObjects.LvProp LVAL page inside one ADO CREATE TABLE commit (not recorded)");
+                    return new SchemaRefusal(null, $"{routeLabel} would require more than one MSysObjects.LvProp LVAL page inside one CREATE TABLE commit (not recorded)");
                 }
                 lvalSlots = 1;
                 lvalFree = pageDataCapacity - needed;
@@ -2514,10 +2521,15 @@ public sealed partial class SchemaWriter
         ulong extent = _pageCount;
         uint tdefPage = 0;
         RowId objectRow = default;
+        bool allowSqlSinglePkSharedLval = request.Route == SchemaRoute.Sql
+            && request.ForeignKey is null
+            && !hasDefault
+            && request.CheckConstraint is null
+            && (request.AllIndexes.Count == 0 || (request.AllIndexes.Count == 1 && request.AllIndexes[0].PrimaryKey && request.AllIndexes[0].Fields.Count == 1));
         AcceptOutcome accepted = workspace.AcceptSchemaChange(
             _cache,
             ObjectSemantics,
-            p => CompileCreateTable(p, compileRequest, preparedFk, dateCreateBits, dateUpdateBits, initialLvProp: null, firstDaoStep: request.Route == SchemaRoute.Dao && daoSteps.Count > 0 ? daoSteps[0] : null, out tdefPage, out _, out objectRow, out _, out extent, absorbedDeferred, sessionReserved, useSessionExtentReservation, deferCatalogCounts: deferCatalogCounts, allowNonContiguousReserved: !isAdox && workspace.AllowNonContiguousReserved(_cache) && (allowSharedRollbackExtent || (!request.IsMakeTable && !exclusiveSession && (workspace.Depth == 0 ? request.Route is SchemaRoute.Sql or SchemaRoute.Ado : request.Route == SchemaRoute.Dao))), allowSharedLvalPage: exclusiveSession || isAdox, deferAcesCounts: deferAcesCounts, reusableExtentSession: !isAdox && workspace.Depth == 0 && !exclusiveSession && workspace.HasReusableExtentSession(_cache), allowPastExtentGap: !exclusiveSession),
+            p => CompileCreateTable(p, compileRequest, preparedFk, dateCreateBits, dateUpdateBits, initialLvProp: null, firstDaoStep: request.Route == SchemaRoute.Dao && daoSteps.Count > 0 ? daoSteps[0] : null, out tdefPage, out _, out objectRow, out _, out extent, absorbedDeferred, sessionReserved, useSessionExtentReservation, deferCatalogCounts: deferCatalogCounts, allowNonContiguousReserved: !isAdox && workspace.AllowNonContiguousReserved(_cache) && (allowSharedRollbackExtent || (!request.IsMakeTable && !exclusiveSession && (workspace.Depth == 0 ? request.Route is SchemaRoute.Sql or SchemaRoute.Ado : request.Route == SchemaRoute.Dao))), allowSharedLvalPage: exclusiveSession || isAdox || allowSqlSinglePkSharedLval, deferAcesCounts: deferAcesCounts, reusableExtentSession: !isAdox && workspace.Depth == 0 && !exclusiveSession && workspace.HasReusableExtentSession(_cache), allowPastExtentGap: !exclusiveSession),
             allowPendingDeferredKind: absorbedDeferred?.Kind,
             baseExtentPages: _pageCount);
         if (!accepted.Accepted)
@@ -7861,24 +7873,58 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, failure), default, _pageCount);
         }
-        if (table.Columns.Any(c => c.TypeCode == NativeTypes.Complex))
-        {
-            return new SchemaOutcome(new SchemaRefusal(null, $"DROP TABLE of '{entry.Name}' with Complex (0x12) columns is not recorded (BUG-CRB-061)"), default, _pageCount);
-        }
+        List<SystemRow> complexRowsToDelete = [];
+        List<(CatalogEntry FlatEntry, TableDefinition FlatTable)> complexBackingTables = [];
+        TableDefinition? complexColsTable = null;
         if (SystemTables.Read(_cache, _d, _catalog, _pageCount, "MSysComplexColumns", [("ConceptualTableID", NativeTypes.Long), ("FlatTableID", NativeTypes.Long)], out string? ccDropFail, _overlay) is { } ccDropRows)
         {
             foreach (SystemRow ccRow in ccDropRows)
             {
-                if ((ccRow[0].Kind == NativeKind.Long && ccRow[0].Integer == entry.Id)
-                    || (ccRow[1].Kind == NativeKind.Long && ccRow[1].Integer == entry.Id))
+                if (ccRow[1].Kind == NativeKind.Long && ccRow[1].Integer == entry.Id)
                 {
-                    return new SchemaOutcome(new SchemaRefusal(null, $"DROP TABLE of '{entry.Name}', which is referenced by MSysComplexColumns, is not recorded (BUG-CRB-061)"), default, _pageCount);
+                    return new SchemaOutcome(new SchemaRefusal(null, $"DROP TABLE of '{entry.Name}', which is referenced as FlatTableID in MSysComplexColumns, is not recorded (BUG-CRB-061)"), default, _pageCount);
+                }
+                if (ccRow[0].Kind == NativeKind.Long && ccRow[0].Integer == entry.Id)
+                {
+                    complexRowsToDelete.Add(ccRow);
                 }
             }
         }
         else if (ccDropFail is not null)
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"DROP TABLE of '{entry.Name}': MSysComplexColumns could not be read: {ccDropFail}"), default, _pageCount);
+        }
+        bool hasComplexColumns = table.Columns.Any(c => c.TypeCode == NativeTypes.Complex) || complexRowsToDelete.Count > 0;
+        if (hasComplexColumns)
+        {
+            if (workspace.Depth > 0)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"DROP TABLE of complex table '{entry.Name}' inside BeginTrans is not recorded (BUG-CRB-061 / 4nfc)"), default, _pageCount);
+            }
+            if (complexRowsToDelete.Count == 0 || SystemTable("MSysComplexColumns", out string? ccTblFail) is not { } resolvedCcTable)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"DROP TABLE of complex table '{entry.Name}' without readable MSysComplexColumns rows is not recorded"), default, _pageCount);
+            }
+            complexColsTable = resolvedCcTable;
+            HashSet<int> seenFlatIds = [];
+            foreach (SystemRow ccRow in complexRowsToDelete)
+            {
+                if (ccRow[1].Kind != NativeKind.Long)
+                {
+                    return new SchemaOutcome(new SchemaRefusal(null, $"DROP TABLE of complex table '{entry.Name}': MSysComplexColumns row has non-Long FlatTableID"), default, _pageCount);
+                }
+                int flatId = (int)ccRow[1].Integer;
+                if (!seenFlatIds.Add(flatId))
+                {
+                    return new SchemaOutcome(new SchemaRefusal(null, $"DROP TABLE of complex table '{entry.Name}': duplicate FlatTableID {flatId} in MSysComplexColumns is not recorded"), default, _pageCount);
+                }
+                CatalogEntry? flatEntry = _catalog.Entries.FirstOrDefault(e => e.Id == flatId);
+                if (flatEntry is null || Table(flatEntry, out string? flatFail) is not { } flatTable)
+                {
+                    return new SchemaOutcome(new SchemaRefusal(null, $"DROP TABLE of complex table '{entry.Name}': backing table {flatId} could not be opened"), default, _pageCount);
+                }
+                complexBackingTables.Add((flatEntry, flatTable));
+            }
         }
         if (workspace.Depth == 1 && (table.LongValueMaps.Count > 0 || (!isSameTxnCreated && (table.RowCount > 0 || table.Columns.Any(c => c.IsAutoNumber)))))
         {
@@ -7903,7 +7949,7 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"DROP TABLE of '{entry.Name}': MSysRelationships could not be read: {relReadFailure}"), default, _pageCount);
         }
-        if (table.RowCount > 0 && table.Columns.Any(c => c.IsAutoNumber))
+        if (!hasComplexColumns && table.RowCount > 0 && table.Columns.Any(c => c.IsAutoNumber))
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"DROP TABLE of populated table '{entry.Name}' with AutoNumber/COUNTER column is not recorded (evidence/r-q15-ddl-open/counter-drop-pages records empty Counter table; evidence/r-q54-excl-ddl-ix-cmd/drop-populated-indexed-lval-accdb and drop-populated-indexed-lval-mdb record non-Counter Long PK)"), default, _pageCount);
         }
@@ -7917,7 +7963,13 @@ public sealed partial class SchemaWriter
             { Form: LongValueForm.SingleRow } => workspace.Depth > 0,
             _ => true,
         };
-        if (externalLvalBlocked || dropLvMaps.Any(m => m.Kind != PropertySectionKind.ColumnValues))
+        bool unrecordedLvSection = dropLvMaps.Any(m =>
+            m.Kind != PropertySectionKind.ColumnValues
+            && !(hasComplexColumns
+                && m.Kind == PropertySectionKind.ObjectValues
+                && m.MapName.Length == 0
+                && m.Properties.All(p => string.Equals(p.Name, "AppendOnly", StringComparison.Ordinal))));
+        if (externalLvalBlocked || unrecordedLvSection)
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"DROP TABLE of '{entry.Name}' with external MSysObjects.LvProp LVAL pages or non-ColumnValues LvProp sections (e.g. CheckConstraints) is not recorded"), default, _pageCount);
         }
@@ -7927,7 +7979,10 @@ public sealed partial class SchemaWriter
         }
         bool inSameTxn = isSameTxnCreated;
         bool clearIndexMapBits = workspace.Depth > 0;
-        AcceptOutcome accepted = workspace.AcceptSchemaChange(_cache, ObjectSemantics, p => CompileDropTable(p, entry, table, inSameTxn, clearIndexMapBits));
+        AcceptOutcome accepted = workspace.AcceptSchemaChange(
+            _cache,
+            ObjectSemantics,
+            p => CompileDropTable(p, entry, table, inSameTxn, clearIndexMapBits, complexColsTable, complexRowsToDelete, complexBackingTables));
         if (accepted.Accepted && isSameTxnCreated)
         {
             workspace.RemoveTxnCreatedTable(_cache, entry.Name);
@@ -10793,7 +10848,7 @@ public sealed partial class SchemaWriter
                 List<NewField> requiredFields = [.. request.Fields.Where(f => f.Required)];
                 for (int k = 1; k <= requiredFields.Count; k++)
                 {
-                    if (!ApplyFieldProperties(work, p.Overlay, allocator, objectRow, requiredFields, k, SqlFieldRequired, dateUpdateBits, releasedAtClose))
+                    if (!ApplyFieldProperties(work, p.Overlay, allocator, objectRow, requiredFields, k, SqlFieldRequired, dateUpdateBits, releasedAtClose, allowSharedLvalPage: allowSharedLvalPage, deferExtentReservation: captureForExtent))
                     {
                         return work.NotWritten();
                     }
@@ -11090,14 +11145,25 @@ public sealed partial class SchemaWriter
         int fieldCount,
         StoredProperty property,
         ulong dateUpdateBits,
-        List<uint> releasedAtClose)
+        List<uint> releasedAtClose,
+        bool allowSharedLvalPage = false,
+        bool deferExtentReservation = false)
     {
         PropertyMap[] propMaps = new PropertyMap[fieldCount];
         for (int i = 0; i < fieldCount; i++)
         {
             propMaps[i] = new PropertyMap(PropertySectionKind.ColumnValues, fields[i].Name, [property]);
         }
-        return ApplyObjectProperties(work, overlay, allocator, objectRow, propMaps, dateUpdateBits, releasedAtClose);
+        return ApplyObjectProperties(
+            work,
+            overlay,
+            allocator,
+            objectRow,
+            propMaps,
+            dateUpdateBits,
+            releasedAtClose,
+            allowSharedLvalPage: allowSharedLvalPage,
+            deferExtentReservation: deferExtentReservation);
     }
 
     /// <summary>
@@ -13857,45 +13923,10 @@ public sealed partial class SchemaWriter
         {
             return NotWritten($"{entry.Name} has {lvalColumns} LVAL columns but {table.LongValueMaps.Count} decoded LVAL map entries");
         }
-        int expectedMapRows = 2 + table.PhysicalIndexes.Count + (table.LongValueMaps.Count * 2);
         ulong mapRowCount = _d.DataPage.RowCount.Read(mapPage);
-        bool mapsValid = table.OwnedMap.Row == 0 && table.FreeMap.Row == 1
-            && mapRowCount < MaxSinglePageMaps
-            && mapRowCount >= (ulong)expectedMapRows;
-        if (mapsValid)
+        if (!TryValidateSinglePageTableMaps(entry, table, mapPage, enforceMapRowLimit: true, out string? mapValidationFail))
         {
-            bool[] used = new bool[(int)mapRowCount];
-            used[0] = true;
-            used[1] = true;
-            static bool Claim(RowLocator loc, uint mapPageNum, bool[] usedSlots) =>
-                loc.Page == mapPageNum && loc.Row < usedSlots.Length && !usedSlots[loc.Row] && (usedSlots[loc.Row] = true);
-            foreach (PhysicalIndex phys in table.PhysicalIndexes)
-            {
-                mapsValid &= Claim(phys.OwnedMap, table.OwnedMap.Page, used);
-            }
-            foreach (LvalColumnMapSpec lval in table.LongValueMaps)
-            {
-                mapsValid &= Claim(lval.OwnedMap, table.OwnedMap.Page, used)
-                    && Claim(lval.FreeMap, table.OwnedMap.Page, used);
-            }
-            for (int slot = 0; mapsValid && slot < used.Length; slot++)
-            {
-                if (used[slot])
-                {
-                    if (DataPages.CheckedSlot(mapPage, (byte)slot, _d, out _) is not { Deleted: false })
-                    {
-                        mapsValid = false;
-                    }
-                }
-                else if (DataPages.CheckedSlot(mapPage, (byte)slot, _d, out _) is not { Deleted: true })
-                {
-                    mapsValid = false;
-                }
-            }
-        }
-        if (!mapsValid)
-        {
-            return NotWritten($"{entry.Name}'s map page holds {mapRowCount} maps (expected {expectedMapRows} live slots covering table owned/free, {table.PhysicalIndexes.Count} index(es) and {table.LongValueMaps.Count} LVAL column(s), below {MaxSinglePageMaps}: r-q11, r-q21, r-q34-ddl-sweep, r-q59-ready-gate/like-index-accdb)");
+            return NotWritten(mapValidationFail!);
         }
         byte mapSlot = (byte)mapRowCount;
         if (_d.DataPage.Owner.Read(mapPage) != 0)
@@ -14626,66 +14657,125 @@ public sealed partial class SchemaWriter
         return pages;
     }
 
-    private CompiledChange CompileDropTable(FileParticipant p, CatalogEntry entry, TableDefinition table, bool inSameTxn = false, bool clearIndexMapBits = false)
+    private bool TryValidateSinglePageTableMaps(
+        CatalogEntry entry,
+        TableDefinition table,
+        byte[] mapPage,
+        bool enforceMapRowLimit,
+        out string? failure)
     {
-        var work = new Work(p);
+        failure = null;
+        int expectedMapRows = 2 + table.PhysicalIndexes.Count + (table.LongValueMaps.Count * 2);
+        ulong mapRowCount = _d.DataPage.RowCount.Read(mapPage);
+        bool mapsValid = table.OwnedMap.Row == 0 && table.FreeMap.Row == 1
+            && _d.DataPage.Owner.Read(mapPage) == 0
+            && (!enforceMapRowLimit || mapRowCount < MaxSinglePageMaps)
+            && mapRowCount >= (ulong)expectedMapRows;
+        if (mapsValid)
+        {
+            bool[] used = new bool[(int)mapRowCount];
+            used[0] = true;
+            used[1] = true;
+            static bool Claim(RowLocator loc, uint mapPageNum, bool[] usedSlots) =>
+                loc.Page == mapPageNum && loc.Row < usedSlots.Length && !usedSlots[loc.Row] && (usedSlots[loc.Row] = true);
+            foreach (PhysicalIndex phys in table.PhysicalIndexes)
+            {
+                mapsValid &= Claim(phys.OwnedMap, table.OwnedMap.Page, used);
+            }
+            foreach (LvalColumnMapSpec lval in table.LongValueMaps)
+            {
+                mapsValid &= Claim(lval.OwnedMap, table.OwnedMap.Page, used)
+                    && Claim(lval.FreeMap, table.OwnedMap.Page, used);
+            }
+            for (int slot = 0; mapsValid && slot < used.Length; slot++)
+            {
+                if (used[slot])
+                {
+                    if (DataPages.CheckedSlot(mapPage, (byte)slot, _d, out _) is not { Deleted: false })
+                    {
+                        mapsValid = false;
+                    }
+                }
+                else if (DataPages.CheckedSlot(mapPage, (byte)slot, _d, out _) is not { Deleted: true })
+                {
+                    mapsValid = false;
+                }
+            }
+        }
+        if (!mapsValid)
+        {
+            failure = $"{entry.Name}'s map page holds {mapRowCount} maps (expected {expectedMapRows} live slots covering table owned/free, {table.PhysicalIndexes.Count} index(es) and {table.LongValueMaps.Count} LVAL column(s))";
+            return false;
+        }
+        return true;
+    }
+
+    private sealed record DropTableTargetPlan(
+        CatalogEntry Entry,
+        TableDefinition Table,
+        uint MapPage,
+        List<uint> OwnedPages,
+        List<byte> SecondaryOwnedSlots,
+        List<byte> SecondaryFreeSlots,
+        List<(int Offset, byte Mask)>? SameTxnIndexMapClears,
+        bool DeleteAces,
+        bool InSameTxn);
+
+    private bool TryPrepareSingleTableDropPlan(
+        CatalogEntry entry,
+        TableDefinition table,
+        bool inSameTxn,
+        bool clearIndexMapBits,
+        bool deleteAces,
+        out DropTableTargetPlan? plan,
+        out string? failure)
+    {
+        plan = null;
         uint mapPageNumber = table.OwnedMap.Page;
         if (table.FreeMap.Page != mapPageNumber || PinCopy(mapPageNumber) is not { } mapPage)
         {
-            return NotWritten($"{entry.Name}'s maps are not on one readable map page");
+            failure = $"{entry.Name}'s maps are not on one readable map page";
+            return false;
         }
-        uint mapRows = (uint)_d.DataPage.RowCount.Read(mapPage);
-        if (table.OwnedMap.Row != 0 || table.FreeMap.Row != 1 || _d.DataPage.Owner.Read(mapPage) != 0)
+        if (!TryValidateSinglePageTableMaps(entry, table, mapPage, enforceMapRowLimit: false, out failure))
         {
-            return NotWritten($"{entry.Name}'s map page {mapPageNumber} does not start with table OwnedMap=0, FreeMap=1 and Owner=0");
-        }
-        int expectedMapRows = 2 + table.PhysicalIndexes.Count + (table.LongValueMaps.Count * 2);
-        if (mapRows != expectedMapRows)
-        {
-            return NotWritten($"{entry.Name}'s map page holds {mapRows} maps (expected {expectedMapRows} for table, {table.PhysicalIndexes.Count} index(es) and {table.LongValueMaps.Count} LVAL column(s))");
+            return false;
         }
 
-        List<uint> releasedPages = [table.FirstPage, mapPageNumber];
-        HashSet<uint> releasedSet = [table.FirstPage, mapPageNumber];
-        void AddReleased(IReadOnlyList<uint> pages)
+        List<uint> ownedPages = [table.FirstPage, mapPageNumber];
+        HashSet<uint> ownedSet = [table.FirstPage, mapPageNumber];
+        void AddOwned(IReadOnlyList<uint> pages)
         {
             foreach (uint pg in pages)
             {
-                if (releasedSet.Add(pg))
+                if (ownedSet.Add(pg))
                 {
-                    releasedPages.Add(pg);
+                    ownedPages.Add(pg);
                 }
             }
         }
 
         if (ReadMapPagesForDrop(table.OwnedMap, out string? dataMapFail) is not { } dataPages)
         {
-            return NotWritten($"{entry.Name}'s OwnedMap: {dataMapFail}");
+            failure = $"{entry.Name}'s OwnedMap: {dataMapFail}";
+            return false;
         }
-        AddReleased(dataPages);
+        AddOwned(dataPages);
 
         List<byte> secondaryOwnedSlots = [];
         List<byte> secondaryFreeSlots = [];
         List<(int Offset, byte Mask)>? sameTxnIndexMapClears = null;
         foreach (PhysicalIndex pi in table.PhysicalIndexes)
         {
-            if (pi.OwnedMap.Page != mapPageNumber)
-            {
-                return NotWritten($"{entry.Name}'s index {pi.Number} map is on page {pi.OwnedMap.Page}, expected {mapPageNumber}");
-            }
             if (ReadMapPagesForDrop(pi.OwnedMap, out string? idxMapFail) is not { } idxPages)
             {
-                return NotWritten($"{entry.Name}'s index {pi.Number} OwnedMap: {idxMapFail}");
+                failure = $"{entry.Name}'s index {pi.Number} OwnedMap: {idxMapFail}";
+                return false;
             }
-            AddReleased(idxPages);
+            AddOwned(idxPages);
             secondaryOwnedSlots.Add(pi.OwnedMap.Row);
             if (inSameTxn || clearIndexMapBits)
             {
-                // evidence/r-q53-conv-abspos-subq-loc/txnddl-commit-rollback-accdb (page 47 0xF3C),
-                // evidence/r-q53-conv-abspos-subq-loc/txnddl-commit-rollback-mdb (page 24 0xF39),
-                // evidence/r-q58-ready-gate/dao-delete-rel-and-tdef-in-txn-accdb (page 68 +3902):
-                // when a table is dropped inside depth-1 BeginTrans, ACE clears the index OwnedMap page bits
-                // before deleting the map slot.
                 foreach (uint idxPg in idxPages)
                 {
                     if (MapPages.TryInlineBit(mapPage, pi.OwnedMap.Row, idxPg, _d, out int bitOff, out byte bitMask, out _))
@@ -14697,20 +14787,59 @@ public sealed partial class SchemaWriter
         }
         foreach (LvalColumnMapSpec lv in table.LongValueMaps)
         {
-            if (lv.OwnedMap.Page != mapPageNumber || lv.FreeMap.Page != mapPageNumber)
-            {
-                return NotWritten($"{entry.Name}'s LVAL column {lv.PhysicalNumber} maps are not on map page {mapPageNumber}");
-            }
             if (ReadMapPagesForDrop(lv.OwnedMap, out string? lvMapFail) is not { } lvPages)
             {
-                return NotWritten($"{entry.Name}'s LVAL column {lv.PhysicalNumber} OwnedMap: {lvMapFail}");
+                failure = $"{entry.Name}'s LVAL column {lv.PhysicalNumber} OwnedMap: {lvMapFail}";
+                return false;
             }
-            AddReleased(lvPages);
+            AddOwned(lvPages);
             secondaryOwnedSlots.Add(lv.OwnedMap.Row);
             secondaryFreeSlots.Add(lv.FreeMap.Row);
         }
         secondaryOwnedSlots.Sort();
         secondaryFreeSlots.Sort();
+
+        plan = new DropTableTargetPlan(
+            entry,
+            table,
+            mapPageNumber,
+            ownedPages,
+            secondaryOwnedSlots,
+            secondaryFreeSlots,
+            sameTxnIndexMapClears,
+            deleteAces,
+            inSameTxn);
+        return true;
+    }
+
+    private CompiledChange CompileDropTable(
+        FileParticipant p,
+        CatalogEntry entry,
+        TableDefinition table,
+        bool inSameTxn = false,
+        bool clearIndexMapBits = false,
+        TableDefinition? complexColsTable = null,
+        IReadOnlyList<SystemRow>? complexRowsToDelete = null,
+        IReadOnlyList<(CatalogEntry FlatEntry, TableDefinition FlatTable)>? complexBackingTables = null)
+    {
+        var work = new Work(p);
+        List<DropTableTargetPlan> plans = [];
+        if (complexBackingTables is { Count: > 0 })
+        {
+            foreach ((CatalogEntry flatEntry, TableDefinition flatTable) in complexBackingTables)
+            {
+                if (!TryPrepareSingleTableDropPlan(flatEntry, flatTable, inSameTxn: false, clearIndexMapBits: false, deleteAces: false, out DropTableTargetPlan? flatPlan, out string? flatFail))
+                {
+                    return NotWritten(flatFail!);
+                }
+                plans.Add(flatPlan!);
+            }
+        }
+        if (!TryPrepareSingleTableDropPlan(entry, table, inSameTxn, clearIndexMapBits, deleteAces: true, out DropTableTargetPlan? hostPlan, out string? hostFail))
+        {
+            return NotWritten(hostFail!);
+        }
+        plans.Add(hostPlan!);
 
         if (SystemTable("MSysACEs", out string? acesFailure) is not { } aces)
         {
@@ -14721,66 +14850,116 @@ public sealed partial class SchemaWriter
         {
             return NotWritten("MSysACEs: " + readFailure);
         }
-        // evidence/r-q54-excl-ddl-ix-cmd/qd-deferred-then-ddl-mdb (call 89 DROP TABLE T2):
-        // catalogDelete: true allows removing an MSysObjects row with inline LvProp on Jet 4 MDB as well as ACCDB.
-        if (!work.Delete(this, _catalog.ObjectTable, entry.Root, catalogDelete: true, releasedAtClose: releasedPages))
+
+        List<uint> releasedPages = [];
+        HashSet<uint> releasedSet = [];
+        void AddReleasedPage(uint pg)
         {
-            return work.NotWritten();
+            if (releasedSet.Add(pg))
+            {
+                releasedPages.Add(pg);
+            }
         }
-        foreach (SystemRow ace in aceRows.Where(r => r[0].Kind == NativeKind.Long && r[0].Integer == entry.Id))
+        foreach (DropTableTargetPlan plan in plans)
         {
-            if (!work.Delete(this, aces, ace.Root))
+            foreach (uint pg in plan.OwnedPages)
+            {
+                AddReleasedPage(pg);
+            }
+        }
+
+        if (complexColsTable is not null && complexRowsToDelete is { Count: > 0 })
+        {
+            foreach (SystemRow ccRow in complexRowsToDelete)
+            {
+                List<uint> ccReleased = [];
+                if (!work.Delete(this, complexColsTable, ccRow.Root, releasedAtClose: ccReleased))
+                {
+                    return work.NotWritten();
+                }
+                foreach (uint pg in ccReleased)
+                {
+                    AddReleasedPage(pg);
+                }
+            }
+        }
+
+        foreach (DropTableTargetPlan plan in plans)
+        {
+            List<uint> objReleased = [];
+            // evidence/r-q54-excl-ddl-ix-cmd/qd-deferred-then-ddl-mdb (call 89 DROP TABLE T2):
+            // catalogDelete: true allows removing an MSysObjects row with inline LvProp on Jet 4 MDB as well as ACCDB.
+            if (!work.Delete(this, _catalog.ObjectTable, plan.Entry.Root, catalogDelete: true, releasedAtClose: objReleased))
             {
                 return work.NotWritten();
             }
+            foreach (uint pg in objReleased)
+            {
+                AddReleasedPage(pg);
+            }
+            if (plan.DeleteAces)
+            {
+                foreach (SystemRow ace in aceRows.Where(r => r[0].Kind == NativeKind.Long && r[0].Integer == plan.Entry.Id))
+                {
+                    if (!work.Delete(this, aces, ace.Root))
+                    {
+                        return work.NotWritten();
+                    }
+                }
+            }
         }
+
         var allocator = new PageAllocator(_cache, _d, _pageCount);
         foreach (uint freed in releasedPages)
         {
             // Verify every owned page is currently allocated in page 1 without editing page 1 during the statement:
             // evidence/r-q15-ddl-open/counter-drop-pages, evidence/r-q54-excl-ddl-ix-cmd/drop-populated-indexed-lval-accdb,
-            // and r-q54-excl-ddl-ix-cmd/drop-populated-indexed-lval-mdb
+            // r-q54-excl-ddl-ix-cmd/drop-populated-indexed-lval-mdb, r-q73-lab-ready-gate/drop-table-after-drop-index-and-complex-drop-accdb:
             // leave page 1 untouched live and free all owned pages in page 1 at Close.
             if (allocator.Free(p.Overlay, freed, out string? freeFailure) is null)
             {
                 return NotWritten(freeFailure);
             }
         }
-        // evidence/r-q54-excl-ddl-ix-cmd/drop-populated-indexed-lval-accdb, r-q54-excl-ddl-ix-cmd/drop-populated-indexed-lval-mdb (page 43 / page 20):
-        // ACE deletes secondary OwnedMap slots in ascending slot order (e.g. PK=2, LVAL owned=3, IX=5), then
-        // secondary FreeMap slots (LVAL free=4), then table OwnedMap (0) and FreeMap (1).
-        if (sameTxnIndexMapClears is not null)
+
+        foreach (DropTableTargetPlan plan in plans)
         {
-            foreach ((int bitOff, byte bitMask) in sameTxnIndexMapClears)
+            // evidence/r-q54-excl-ddl-ix-cmd/drop-populated-indexed-lval-accdb, r-q54-excl-ddl-ix-cmd/drop-populated-indexed-lval-mdb (page 43 / page 20):
+            // ACE deletes secondary OwnedMap slots in ascending slot order (e.g. PK=2, LVAL owned=3, IX=5), then
+            // secondary FreeMap slots (LVAL free=4), then table OwnedMap (0) and FreeMap (1).
+            if (plan.SameTxnIndexMapClears is not null)
             {
-                if (!work.Apply(new PageEdit(mapPageNumber, new BitDelta(bitOff, 0, bitMask), PageRole.Map)))
+                foreach ((int bitOff, byte bitMask) in plan.SameTxnIndexMapClears)
+                {
+                    if (!work.Apply(new PageEdit(plan.MapPage, new BitDelta(bitOff, 0, bitMask), PageRole.Map)))
+                    {
+                        return work.NotWritten();
+                    }
+                }
+            }
+            foreach (byte slot in plan.SecondaryOwnedSlots)
+            {
+                if (!work.Apply(new PageEdit(plan.MapPage, new DataPageDeleteDelta(slot, _d), PageRole.Map)))
                 {
                     return work.NotWritten();
                 }
             }
-        }
-        foreach (byte slot in secondaryOwnedSlots)
-        {
-            if (!work.Apply(new PageEdit(mapPageNumber, new DataPageDeleteDelta(slot, _d), PageRole.Map)))
+            foreach (byte slot in plan.SecondaryFreeSlots)
+            {
+                if (!work.Apply(new PageEdit(plan.MapPage, new DataPageDeleteDelta(slot, _d), PageRole.Map)))
+                {
+                    return work.NotWritten();
+                }
+            }
+            IPageDelta tdefDropDelta = plan.InSameTxn
+                ? new BytePatch(0, BuildSameTxnDroppedTableDefPage(plan.MapPage))
+                : new BytePatch(_d.DataPage.Kind.Offset, [DroppedTableDefKind]);
+            if (!work.Apply(new PageEdit(plan.MapPage, new DataPageDeleteDelta(0, _d), PageRole.Map))
+                || !work.Apply(new PageEdit(plan.MapPage, new DataPageDeleteDelta(1, _d), PageRole.Map))
+                || !work.Apply(new PageEdit(plan.Table.FirstPage, tdefDropDelta, PageRole.Catalog)))
             {
                 return work.NotWritten();
             }
-        }
-        foreach (byte slot in secondaryFreeSlots)
-        {
-            if (!work.Apply(new PageEdit(mapPageNumber, new DataPageDeleteDelta(slot, _d), PageRole.Map)))
-            {
-                return work.NotWritten();
-            }
-        }
-        IPageDelta tdefDropDelta = inSameTxn
-            ? new BytePatch(0, BuildSameTxnDroppedTableDefPage(mapPageNumber))
-            : new BytePatch(_d.DataPage.Kind.Offset, [DroppedTableDefKind]);
-        if (!work.Apply(new PageEdit(mapPageNumber, new DataPageDeleteDelta(0, _d), PageRole.Map))
-            || !work.Apply(new PageEdit(mapPageNumber, new DataPageDeleteDelta(1, _d), PageRole.Map))
-            || !work.Apply(new PageEdit(table.FirstPage, tdefDropDelta, PageRole.Catalog)))
-        {
-            return work.NotWritten();
         }
         return work.Change(_cache, releasedPages);
     }

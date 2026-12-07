@@ -117,6 +117,26 @@ public sealed class SortDescriptor
     /// <summary>The record class of a code unit (for coverage checks, T-IDX-25: every one of the 65,536 units has one).</summary>
     public TextRecordClass ClassOf(char c) => RecordOf(c).Class;
 
+    /// <summary>
+    /// Number of positional offsets and secondary placeholders emitted for a <see cref="TextRecordClass.Simple"/> unit:
+    /// General – Legacy writes one per primary letter in a Latin expansion (0x4A..0x78), whereas 2-byte punctuation/symbol
+    /// weights (e.g. '_') and General (1033/1) write 1.
+    /// </summary>
+    public int SimplePlaceholderCount(char c) => SimplePlaceholderCount(in RecordOf(c));
+
+    internal int SimplePlaceholderCount(in TextRecord r)
+    {
+        if (Family == TextSortFamily.GeneralLegacy && r.InlineLength >= 2)
+        {
+            ReadOnlySpan<byte> inline = Payload(r.InlineStart, r.InlineLength);
+            if (inline[0] is >= 0x4A and <= 0x78 && inline[1] is >= 0x4A and <= 0x78)
+            {
+                return r.InlineLength;
+            }
+        }
+        return 1;
+    }
+
     /// <summary>The most bytes one Text field's payload can take (the marker excluded), from this table's widest records.</summary>
     public int MaxPayloadBytes => TextKeys.MaxPayloadBytes(this);
 

@@ -576,7 +576,9 @@ public sealed partial class SchemaWriterTests
         Assert.NotNull(w.Check(new("T", [Long("id"), Text("s")], SchemaRoute.Sql, [new("PK_T", ["id"], PrimaryKey: true), new("PK_T", ["s"], PrimaryKey: false, Unique: true)]))?.NotWritten);
         Assert.NotNull(w.Check(new("T", [new("d", NewFieldType.Double, Required: true)], SchemaRoute.Sql))?.NotWritten);
         Assert.NotNull(w.Check(new("T", [new("a", NewFieldType.Long, Required: true)], SchemaRoute.Dao))?.NotWritten);
-        Assert.NotNull(w.Check(new("T", [new("id", NewFieldType.Long, Required: true)], SchemaRoute.Sql, [new("PK_T", ["id"], PrimaryKey: true)]))?.NotWritten);
+        // BUG-HRV-003 (r-q73-q1b.a1 Orders2): single-col SQL LONG NOT NULL PK is admitted; 2-col SQL PK with NOT NULL stays refused.
+        Assert.Null(w.Check(new("T", [new("id", NewFieldType.Long, Required: true)], SchemaRoute.Sql, [new("PK_T", ["id"], PrimaryKey: true)])));
+        Assert.NotNull(w.Check(new("T", [new("a", NewFieldType.Long, Required: true), Long("b")], SchemaRoute.Sql, [new("PK_T", ["a", "b"], PrimaryKey: true)]))?.NotWritten);
         // 28 LVAL columns (2 + 56 = 58 > 57) and 27 LVAL + 2 indexes (2 + 2 + 54 = 58 > 57) exceed single-page map capacity.
         Assert.NotNull(w.Check(new("T", [.. Enumerable.Range(0, 28).Select(i => new NewField($"m{i}", NewFieldType.Memo))], SchemaRoute.Sql))?.NotWritten);
         Assert.NotNull(w.Check(new("T", [Long("id"), Text("s"), .. Enumerable.Range(0, 27).Select(i => new NewField($"m{i}", NewFieldType.Memo))], SchemaRoute.Sql, [new("PK_T", ["id"], PrimaryKey: true), new("UX_T", ["s"], PrimaryKey: false, Unique: true)]))?.NotWritten);
@@ -1489,17 +1491,12 @@ public sealed partial class SchemaWriterTests
             Assert.Null(w.Check(new("T", [new("aaaaaaaa", NewFieldType.Long, Required: true), new("b", NewFieldType.Long, Required: true)], SchemaRoute.Sql)));
             Assert.Null(w.Check(new("T", [new("a", NewFieldType.Long, Required: true), new("b", NewFieldType.Long, Required: true), new("c", NewFieldType.Long, Required: true)], SchemaRoute.Sql)));
 
-            // Spilling MSysObjects.LvProp to an LVAL page alongside CREATE TABLE indexes stays refused by name.
+            // BUG-SMP-002 / BUG-HRV-056 (r-q73-q1b.a1 Customers, Orders2, pa1..pa5, pm1..pm5):
+            // SQL/ADO spilling MSysObjects.LvProp to an LVAL page alongside CREATE TABLE PK is now admitted;
+            // chained (>3816 B) LvProp spill stays refused by name.
             NewIndex[] pk = [new("PK_T", ["ID"], PrimaryKey: true)];
-            SchemaRefusal? pkSpillOne = w.Check(new("T", [Long("ID"), new("SSSSSSSS", NewFieldType.Text, Size: 50, Required: true)], SchemaRoute.Sql, pk));
-            Assert.NotNull(pkSpillOne);
-            Assert.Null(pkSpillOne.Value.Error);
-            Assert.Contains("alongside 1 index", pkSpillOne.Value.NotWritten);
-
-            SchemaRefusal? pkSpillTwo = w.Check(new("T", [Long("ID"), new("A", NewFieldType.Long, Required: true), new("B", NewFieldType.Text, Size: 50, Required: true)], SchemaRoute.Sql, pk));
-            Assert.NotNull(pkSpillTwo);
-            Assert.Null(pkSpillTwo.Value.Error);
-            Assert.Contains("alongside 1 index", pkSpillTwo.Value.NotWritten);
+            Assert.Null(w.Check(new("T", [Long("ID"), new("SSSSSSSS", NewFieldType.Text, Size: 50, Required: true)], SchemaRoute.Sql, pk)));
+            Assert.Null(w.Check(new("T", [Long("ID"), new("A", NewFieldType.Long, Required: true), new("B", NewFieldType.Text, Size: 50, Required: true)], SchemaRoute.Sql, pk)));
 
             // LVAL column declared before PK or between PK and UNIQUE stays refused by name.
             SchemaRefusal? lvalBeforePk = w.Check(new("T", [new("M", NewFieldType.Memo), Long("ID")], SchemaRoute.Sql, pk));
