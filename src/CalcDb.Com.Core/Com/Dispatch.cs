@@ -1065,10 +1065,12 @@ public static unsafe class TypedCall
             *(NativeVariant*)retval = v;
             return;
         }
-        if (outcome.OwnsScalar && (VarType)v.Vt == VarType.Dispatch && returnType.StartsWith("PTR USERDEFINED ", StringComparison.Ordinal))
+        bool isObjectReturn = IsObjectReturnType(returnType);
+        bool isObjectVariant = (VarType)v.Vt is VarType.Dispatch or VarType.Unknown;
+        if (outcome.OwnsScalar && isObjectVariant && isObjectReturn)
         {
             // The declared interface is queried from the owned reference, which is then released.
-            StoreObject(declaration, returnType, v.Pointer, retval);
+            StoreInterface(declaration, returnType, v.Pointer, retval);
             outcome.ReleaseUntaken();
             return;
         }
@@ -1077,7 +1079,7 @@ public static unsafe class TypedCall
             outcome.ReleaseUntaken();
             throw new InvalidOperationException($"no typed return rule for an owned {(VarType)v.Vt} as {returnType}");
         }
-        if ((VarType)v.Vt == VarType.Dispatch && v.Pointer == 0 && returnType.StartsWith("PTR USERDEFINED ", StringComparison.Ordinal))
+        if (isObjectVariant && v.Pointer == 0 && isObjectReturn)
         {
             *(nint*)retval = 0; // a null object (Results.NullObject)
             return;
@@ -1094,7 +1096,7 @@ public static unsafe class TypedCall
                 *(int*)retval = (int)v.Int64;
                 return;
             case "VT_R8" or "VT_DATE" or "VT_CY":
-                *(long*)retval = v.Int64;
+                Store8ByteRealOrCurrency(&v, returnType, retval);
                 return;
             case "VT_I8":
                 // An ADO_LONGPTR on Windows x64: an I4 result widens with its sign.
@@ -1124,30 +1126,74 @@ public static unsafe class TypedCall
             case "VT_I4" or "VT_R4":
                 *(int*)retval = (int)v->Int64;
                 return;
-            case "VT_R8" or "VT_DATE" or "VT_CY" or "VT_I8":
+            case "VT_R8" or "VT_DATE" or "VT_CY":
+                Store8ByteRealOrCurrency(v, returnType, retval);
+                return;
+            case "VT_I8":
                 *(long*)retval = (VarType)v->Vt == VarType.I4 ? (int)v->Int64 : v->Int64;
                 return;
         }
-        if (returnType.StartsWith("PTR USERDEFINED ", StringComparison.Ordinal))
+        if (IsObjectReturnType(returnType) && (VarType)v->Vt is VarType.Dispatch or VarType.Unknown)
         {
-            StoreObject(declaration, returnType, v->Pointer, retval);
+            StoreInterface(declaration, returnType, v->Pointer, retval);
             return;
         }
         throw new InvalidOperationException($"no typed return rule for {returnType}");
     }
 
+    private static bool IsObjectReturnType(string returnType) =>
+        returnType.StartsWith("PTR USERDEFINED ", StringComparison.Ordinal) || returnType is "VT_UNKNOWN" or "VT_DISPATCH";
+
+    private static void Store8ByteRealOrCurrency(NativeVariant* v, string returnType, nint retval)
+    {
+        VarType targetVt = returnType switch
+        {
+            "VT_R8" => VarType.R8,
+            "VT_DATE" => VarType.Date,
+            _ => VarType.Currency,
+        };
+        if ((VarType)v->Vt == targetVt)
+        {
+            *(long*)retval = v->Int64;
+            return;
+        }
+        using OwnedVariant? converted = OwnedVariant.ChangeType(v, targetVt, 1033u, 0, out _);
+        if (converted is null)
+        {
+            throw new InvalidOperationException($"no typed return rule converting {(VarType)v->Vt} to {returnType}");
+        }
+        *(long*)retval = converted.Pointer->Int64;
+    }
+
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<LibraryDecl, System.Collections.Concurrent.ConcurrentDictionary<string, InterfaceDecl?>> DeclaredReturns =
         new(ReferenceEqualityComparer.Instance);
 
-    /// <summary>The declared interface of a returned object (a coclass name stands for its default interface), queried from <paramref name="unknown"/>.</summary>
-    private static void StoreObject(InterfaceDecl declaration, string returnType, nint unknown, nint retval)
+    /// <summary>The declared interface of a returned object (a coclass name stands for its default interface, or IUnknown/IDispatch), queried from <paramref name="unknown"/>.</summary>
+    private static void StoreInterface(InterfaceDecl declaration, string returnType, nint unknown, nint retval)
     {
-        // Resolved once per declared return type in the declaring library, not per call (task hdw6).
-        LibraryDecl library = DeclarationIndex.LibraryOf(declaration);
-        InterfaceDecl? declared = DeclaredReturns.GetOrAdd(library, static _ => new(StringComparer.Ordinal))
-            .GetOrAdd(returnType, static (t, l) => DeclarationIndex.Interface(l, t[16..]), library);
+        if (unknown == 0)
+        {
+            *(nint*)retval = 0;
+            return;
+        }
+        Guid iid;
+        if (returnType == "VT_UNKNOWN")
+        {
+            iid = ComIids.IUnknown;
+        }
+        else if (returnType == "VT_DISPATCH")
+        {
+            iid = ComIids.IDispatch;
+        }
+        else
+        {
+            // Resolved once per declared return type in the declaring library, not per call (task hdw6).
+            LibraryDecl library = DeclarationIndex.LibraryOf(declaration);
+            InterfaceDecl? declared = DeclaredReturns.GetOrAdd(library, static _ => new(StringComparer.Ordinal))
+                .GetOrAdd(returnType, static (t, l) => DeclarationIndex.Interface(l, t[16..]), library);
+            iid = declared?.Iid ?? ComIids.IDispatch;
+        }
         nint result = 0;
-        Guid iid = declared?.Iid ?? ComIids.IDispatch;
         int hr = ((delegate* unmanaged<nint, Guid*, nint*, int>)(*(nint**)unknown)[0])(unknown, &iid, &result);
         *(nint*)retval = hr >= 0 ? result : 0;
     }

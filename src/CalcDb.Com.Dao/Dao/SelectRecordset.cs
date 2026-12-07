@@ -1193,7 +1193,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
 
     private CallResult SetAbsolutePosition(nint value)
     {
-        if (RecordsetType == 8)
+        if (RecordsetType == 8 || (_options & 256) != 0)
         {
             return Fail(3219, DaoErrors.InvalidOperation);
         }
@@ -1276,7 +1276,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
 
     private CallResult OpenDerivedRecordset(nint typeArg, nint optionsArg)
     {
-        if (RecordsetType == 8)
+        if (RecordsetType == 8 || (_options & 256) != 0)
         {
             return Fail(3219, DaoErrors.InvalidOperation);
         }
@@ -1831,7 +1831,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 "NotModelled.QueryRecordsetBookmark",
                 $"Recordset.Bookmark put on a type {RecordsetType} non-single-table SELECT recordset (not recorded)"));
         }
-        NativeVariant* cell = Args.Cell(value);
+        NativeVariant deref = ByRefValues.Dereference(Args.Cell(value));
+        NativeVariant* cell = &deref;
         if ((VarType)cell->Vt != (VarType.Array | VarType.UI1) || cell->Pointer == 0)
         {
             return CallResult.Fail(Failure.NotModelled(
@@ -1874,25 +1875,39 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         }
         if (target < cursorCount)
         {
-            _frame?.Discard();
-            _deletedCurrent = false;
-            _addedRowIndex = -1;
-            _addedRowEof = false;
-            _noMatch = false;
+            int prevOrdinal = _selectOrdinal;
+            bool prevMoved = _movedSinceOpen;
             CallResult moveRes = MoveCursorToOrdinal(target);
             if (moveRes.Failure is not null)
             {
+                if (prevMoved && prevOrdinal >= 0 && prevOrdinal < cursorCount)
+                {
+                    _ = MoveCursorToOrdinal(prevOrdinal);
+                }
+                else if (!prevMoved && Cursor.RecordCount > 0 && Cursor.MoveFirst() == MoveOutcome.Moved)
+                {
+                    _ = Cursor.MovePrevious();
+                }
                 return moveRes;
             }
             if (_deletedRows is not null && CurrentCursorSingleTableRowId() is RowId targetRowId && _deletedRows.Contains(targetRowId))
             {
                 // r-q74-lab-ready-gate/com-stream-dao-readonly-find-olechunk-accdb 09ce34c140.a1 calls 244-257:
                 // Bookmark put targeting a row deleted by a sibling Clone fails DAO 3167 and leaves no current record (3021).
+                _frame?.Discard();
                 _deletedCurrent = true;
                 _deletedCursorOrdinal = target;
                 _deletedAddedRowIndex = -1;
+                _addedRowIndex = -1;
+                _addedRowEof = false;
+                _noMatch = false;
                 return Fail(3167, DaoErrors.RecordDeleted);
             }
+            _frame?.Discard();
+            _deletedCurrent = false;
+            _addedRowIndex = -1;
+            _addedRowEof = false;
+            _noMatch = false;
             _selectOrdinal = target;
             _movedSinceOpen = true;
             CaptureSeeChangesRow();
@@ -2291,11 +2306,11 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             for (int i = startIndex; i >= 0 && i < _keyset.SlotCount; i += step)
             {
-                if (_keyset.SlotAt(i) is not { } slot)
+                if (_keyset.SlotAt(i) is not { Primary: { } slotRow })
                 {
                     continue;
                 }
-                reader.Position(slot.Primary);
+                reader.Position(slotRow);
                 RowTest tested = criteria.Test(reader);
                 if (tested == RowTest.Match)
                 {
@@ -2517,8 +2532,13 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
 
         public SelectFindSchema(BoundSelect plan, IReadOnlyList<ResultColumn> columns)
         {
+            var projectedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (ResultColumn col in columns)
             {
+                if (col.Name.Length > 0)
+                {
+                    projectedNames.Add(col.Name);
+                }
                 if (col.Origin == ColumnOrigin.BaseColumn && col.SourceColumn is { } sc)
                 {
                     if (_bindings.TryGetValue(col.Name, out ColumnBinding existing)
@@ -2542,6 +2562,10 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 {
                     foreach (ColumnDescriptor c in table.Columns)
                     {
+                        if (projectedNames.Contains(c.Name))
+                        {
+                            continue;
+                        }
                         if (_bindings.TryGetValue(c.Name, out ColumnBinding existing))
                         {
                             if (existing.Source != s || existing.Column.PhysicalNumber != c.PhysicalNumber)
@@ -3869,7 +3893,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         return true;
     }
 
-    private ComDatabaseSession SessionOfSource(int sourceIndex, out CatalogEntry? entry)
+    internal ComDatabaseSession SessionOfSource(int sourceIndex, out CatalogEntry? entry)
     {
         if ((uint)sourceIndex < (uint)Plan.Sources.Count
             && Plan.Sources[sourceIndex].Table is { } table
@@ -4691,7 +4715,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             if (_joinAddNew && _joinKeys is { Kind: JoinKind.Left } leftJoin)
             {
                 // r-fix-cursor-dao/prov-outer-join-cancel-after-failed-update calls 48-59:
-                // AddNew on a LEFT JOIN dynaset with Null child join key fails 3101 before PK checks and keeps EditMode = 2 (AddNew).
+                // AddNew on a LEFT JOIN dynaset with Null child join key fails 3101 before PK checks and keeps EditMode = 2 (AddNew);
+                // non-Null child join key falls through to the unified join AddNew path (r-q75 f3a72f48de.a1 calls 81-90).
                 EditFrame leftChildFrame = _joinFrames?[_joinChildSource] ?? jf0;
                 ColumnDescriptor? childKeyCol = Plan.Sources[_joinChildSource].Table!.Columns
                     .FirstOrDefault(c => string.Equals(c.Name, leftJoin.RightColumn, StringComparison.OrdinalIgnoreCase));
@@ -4704,7 +4729,6 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 {
                     return JoinMissingParentError();
                 }
-                return CallResult.Fail(Failure.NotModelled("NotModelled.QueryRecordsetLeftJoinAddNew", "LEFT JOIN AddNew Update with non-Null child join key (not recorded)"));
             }
             if (_joinAddNew)
             {
@@ -4807,25 +4831,13 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 }
                 if (addUpdateRes.Failure is null)
                 {
-                    if ((insertedJoinParent is not null || insertedJoinChild is not null)
-                        && (insertedJoinParent ?? insertedJoinChild) is { } primaryJoinRow)
+                    if (insertedJoinParent is not null || insertedJoinChild is not null)
                     {
-                        int savedOrdinal = _selectOrdinal;
-                        bool hadCursorPos = !IsOnAddedRow && !Cursor.Bof && !Cursor.Eof && savedOrdinal >= 0;
-                        if (!Cursor.Eof)
+                        if (PopulateCursorCountPreservingPosition() is { } popFail)
                         {
-                            Cursor.MoveLast();
-                            _familyPopulatedHere = true;
-                            if (_selectFamily is not null)
-                            {
-                                _selectFamily.FullyPopulated = true;
-                            }
-                            if (hadCursorPos)
-                            {
-                                MoveCursorToOrdinal(savedOrdinal);
-                            }
+                            return popFail;
                         }
-                        int slotIndex = _keyset.AppendInserted(primaryJoinRow, insertedJoinParent is not null ? insertedJoinChild : null);
+                        int slotIndex = _keyset.AppendInserted(insertedJoinParent, insertedJoinChild);
                         _emptyAllDeleted = false;
                         _selectBeforeAndAfter = false;
                         int appendedOrdinal = (int)Cursor.RecordCount + slotIndex;
@@ -4913,20 +4925,9 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             {
                 // Populate full cursor count so LastModified bookmark matches ACE's appended keyset ordinal
                 // (select-dynaset-edit-accdb, -mdb call 96: 03020000), while keeping the current position unchanged.
-                int savedOrdinal = _selectOrdinal;
-                bool hadCursorPos = !IsOnAddedRow && !Cursor.Bof && !Cursor.Eof && savedOrdinal >= 0;
-                if (!Cursor.Eof)
+                if (PopulateCursorCountPreservingPosition() is { } popFail)
                 {
-                    Cursor.MoveLast();
-                    _familyPopulatedHere = true;
-                    if (_selectFamily is not null)
-                    {
-                        _selectFamily.FullyPopulated = true;
-                    }
-                    if (hadCursorPos)
-                    {
-                        MoveCursorToOrdinal(savedOrdinal);
-                    }
+                    return popFail;
                 }
                 int slotIndex = _keyset.AppendInserted(addedRow);
                 _emptyAllDeleted = false;
@@ -4955,6 +4956,51 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             ClearChunkAppends();
         }
         return result;
+    }
+
+    private CallResult? PopulateCursorCountPreservingPosition()
+    {
+        if (Cursor.Eof)
+        {
+            return null;
+        }
+        bool wasAtBof = Cursor.Bof;
+        bool wasDeletedCurrent = _deletedCurrent;
+        int savedOrdinal = _selectOrdinal;
+        int deletedOrdinal = _deletedCursorOrdinal;
+        bool hadCursorPos = !IsOnAddedRow && !wasAtBof && !wasDeletedCurrent && savedOrdinal >= 0;
+
+        MoveOutcome last = Cursor.MoveLast();
+        if (Cursor.FetchFailure is { } fetch)
+        {
+            return CallResult.Fail(fetch.IsNotModelled
+                ? Failure.NotModelled(fetch.NotModelled!, fetch.Message)
+                : Failure.Dao(fetch.Number, Source, fetch.Message));
+        }
+        _familyPopulatedHere = true;
+        if (_selectFamily is not null)
+        {
+            _selectFamily.FullyPopulated = true;
+        }
+        if (wasAtBof)
+        {
+            if (last == MoveOutcome.Moved && Cursor.MoveFirst() == MoveOutcome.Moved)
+            {
+                _ = Cursor.MovePrevious();
+            }
+        }
+        else if (wasDeletedCurrent)
+        {
+            if (deletedOrdinal >= 0)
+            {
+                _ = MoveCursorToOrdinal(deletedOrdinal);
+            }
+        }
+        else if (hadCursorPos)
+        {
+            _ = MoveCursorToOrdinal(savedOrdinal);
+        }
+        return null;
     }
 
     /// <summary>
@@ -4994,15 +5040,9 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         }
         if (frame.Mode == EditMode.None)
         {
-            if (!IsMdb)
-            {
-                // r-str-ado-act/str-edit-requery call 32 (depth 0), r-def-cursor-dao/edit-conflict-restore-value call 31 (depth 1):
-                // CancelUpdate without a pending Edit on an ACCDB SELECT dynaset fails 3020 from DAO.Recordset without IErrorInfo.
-                return Fail(MutationError.NoEdit, "Update or CancelUpdate without AddNew or Edit.");
-            }
-            return CallResult.Fail(Failure.NotModelled(
-                "NotModelled.QueryRecordsetCancelUpdateNoEdit",
-                "CancelUpdate without a pending Edit on an MDB SELECT dynaset (not recorded)"));
+            // r-str-ado-act/str-edit-requery call 32 (ACCDB), r-q75 1ca78a405e.a1 call 49 (Jet 4 MDB):
+            // CancelUpdate without a pending Edit on a SELECT dynaset fails 3020 from DAO.Recordset without IErrorInfo.
+            return Fail(MutationError.NoEdit, "Update or CancelUpdate without AddNew or Edit.");
         }
         CallResult result = EditPublication.Of(frame.CancelUpdate());
         if (result.Failure is null)
@@ -6550,6 +6590,7 @@ internal sealed unsafe class SelectFieldObject : DaoObject
             int openToken = recordset.ChildRowToken;
             return ComplexChildRecordsetObject.Open(
                 recordset.Database,
+                recordset.SessionOfSource(complexSc.SourceIndex, out _),
                 (int)complexSc.Table.FirstPage,
                 complexSc.Column,
                 fkId,

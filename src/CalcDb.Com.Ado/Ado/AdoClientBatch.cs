@@ -78,6 +78,9 @@ internal sealed class ClientRow : IDisposable
     /// <summary>True while this row is a member of <c>Filter = adFilterConflictingRecords (5)</c>.</summary>
     public bool InConflictingGroup { get; set; }
 
+    /// <summary>True while this row is a member of <c>Filter = adFilterAffectedRecords (2)</c>.</summary>
+    public bool InAffectedGroup { get; set; }
+
     /// <summary>True between a local <c>Field.Value</c> put and local <c>Update()</c> / implicit move commit.</summary>
     public bool HasUnpostedPut { get; set; }
 
@@ -137,6 +140,7 @@ internal sealed class ClientRow : IDisposable
         State = ClientRowState.Clean;
         ConcurrencyConflict = false;
         InConflictingGroup = false;
+        InAffectedGroup = false;
         HasUnpostedPut = false;
         ImmediateOk = false;
         StagingOrder = 0;
@@ -153,6 +157,7 @@ internal sealed class ClientRow : IDisposable
         State = ClientRowState.Clean;
         ConcurrencyConflict = false;
         InConflictingGroup = false;
+        InAffectedGroup = false;
         HasUnpostedPut = false;
         ImmediateOk = immediateOk;
         StagingOrder = 0;
@@ -820,6 +825,7 @@ internal sealed unsafe class ClientRowBuffer
         {
             row.ConcurrencyConflict = false;
             row.InConflictingGroup = false;
+            row.InAffectedGroup = false;
             row.HasUnpostedPut = false;
         }
     }
@@ -829,6 +835,18 @@ internal sealed unsafe class ClientRowBuffer
         foreach (ClientRow row in _rows)
         {
             row.InConflictingGroup = false;
+        }
+    }
+
+    public void ClearAffectedGroup()
+    {
+        foreach (ClientRow row in _rows)
+        {
+            row.InAffectedGroup = false;
+        }
+        foreach (ClientRow row in _purgedRows)
+        {
+            row.InAffectedGroup = false;
         }
     }
 
@@ -889,6 +907,7 @@ internal sealed unsafe class ClientRowBuffer
         // Reset conflicting-group membership for the rows being attempted in this batch, and post any unposted
         // Field.Value puts (r-q2-ado-misc/ado-events-recordset-batch #43/#53/#60/#67: a row whose UpdateBatch
         // fails with 0x80040E38 is subsequently refreshed by Resync(3, 1) rather than skipped as an unposted put).
+        ClearAffectedGroup();
         foreach (ClientRow row in pending)
         {
             row.InConflictingGroup = false;
@@ -908,12 +927,16 @@ internal sealed unsafe class ClientRowBuffer
         foreach (ClientRow row in pending)
         {
             BatchRowOutcome outcome = ApplySingleRow(row, updateCriteria, updateResync, isImmediate: false);
-            if (outcome.Succeeded && row.State == ClientRowState.Purged)
+            if (outcome.Succeeded)
             {
-                _rows.Remove(row);
-                if (!_purgedRows.Contains(row))
+                row.InAffectedGroup = true;
+                if (row.State == ClientRowState.Purged)
                 {
-                    _purgedRows.Add(row);
+                    _rows.Remove(row);
+                    if (!_purgedRows.Contains(row))
+                    {
+                        _purgedRows.Add(row);
+                    }
                 }
             }
             outcomes.Add(outcome);
@@ -1951,6 +1974,7 @@ internal sealed class ClientBatchRowSource : IAdoRowSource
     private int _lastFilterGroup;
     private AdoFilterExpression? _lastFilterExpr;
     private AdoSortSpec? _lastSortSpec;
+    private ClientRow[]? _lastFetchedRows;
     private ClientRow? _currentRow;
     private ClientRow? _deletedCurrentRow;
     private int _deletedSlotIndex = -1;
@@ -2199,7 +2223,7 @@ internal sealed class ClientBatchRowSource : IAdoRowSource
         int filterGroup,
         AdoFilterExpression? filterExpr,
         AdoSortSpec? sortSpec,
-        ClientRow? fetchedRow,
+        ClientRow[]? fetchedRows,
         out Failure? failure)
     {
         failure = null;
@@ -2213,28 +2237,38 @@ internal sealed class ClientBatchRowSource : IAdoRowSource
         _lastFilterGroup = filterGroup;
         _lastFilterExpr = filterExpr;
         _lastSortSpec = sortSpec;
+        if (filterGroup != 3)
+        {
+            _lastFetchedRows = null;
+        }
+        else if (fetchedRows is not null)
+        {
+            _lastFetchedRows = fetchedRows;
+        }
         _view.Clear();
 
-        if (filterGroup == 2) // adFilterAffectedRecords
-        {
-            _syncedVersion = _buffer.Version;
-            return true;
-        }
         if (filterGroup == 3) // adFilterFetchedRecords
         {
-            if (fetchedRow is not null && fetchedRow.State is ClientRowState.Clean or ClientRowState.New or ClientRowState.Modified)
+            ClientRow[]? activeFetched = fetchedRows ?? _lastFetchedRows;
+            if (activeFetched is { Length: > 0 })
             {
-                if (filterExpr is null || filterExpr.MatchesClientRow(fetchedRow, out failure))
+                foreach (ClientRow fetchedRow in activeFetched)
                 {
-                    if (failure is not null)
+                    if (fetchedRow.State is ClientRowState.Clean or ClientRowState.New or ClientRowState.Modified)
                     {
-                        return false;
+                        if (filterExpr is null || filterExpr.MatchesClientRow(fetchedRow, out failure))
+                        {
+                            if (failure is not null)
+                            {
+                                return false;
+                            }
+                            _view.Add(fetchedRow);
+                        }
+                        else if (failure is not null)
+                        {
+                            return false;
+                        }
                     }
-                    _view.Add(fetchedRow);
-                }
-                else if (failure is not null)
-                {
-                    return false;
                 }
             }
             _syncedVersion = _buffer.Version;
@@ -2247,6 +2281,7 @@ internal sealed class ClientBatchRowSource : IAdoRowSource
             {
                 0 => row.State is ClientRowState.Clean or ClientRowState.New or ClientRowState.Modified,
                 1 => row.IsPending,
+                2 => row.InAffectedGroup && row.State != ClientRowState.Purged,
                 5 => row.InConflictingGroup && row.State != ClientRowState.Purged,
                 _ => false,
             };
@@ -2287,15 +2322,9 @@ internal sealed class ClientBatchRowSource : IAdoRowSource
         {
             return;
         }
-        // Keep Filter=2 and Filter=3 stable until explicitly re-applied.
-        if (_lastFilterGroup is 2 or 3)
-        {
-            _syncedVersion = _buffer.Version;
-            return;
-        }
-        // r-fix-wire-ado/batch-scope-group-unposted-edit #48-#63: after UpdateBatch(2) under Filter=1,
-        // existing rows remain in the Filter=1 view until Filter is re-applied; only Purged rows drop out.
-        if (_lastFilterGroup is 1 or 5)
+        // r-fix-wire-ado/batch-scope-group-unposted-edit #48-#63 & r-q75 f3a72f48de.a1: after UpdateBatch(2)
+        // under group filters (1, 2, 3, 5), existing rows stay in the view until Filter is re-applied; Purged rows drop out.
+        if (_lastFilterGroup is 1 or 2 or 3 or 5)
         {
             _view.RemoveAll(static r => r.State == ClientRowState.Purged);
             _syncedVersion = _buffer.Version;

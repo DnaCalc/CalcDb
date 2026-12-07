@@ -359,14 +359,17 @@ public sealed unsafe class DaoTableDefOpenAndReadOnlyActionTests : IDisposable
 
         Assert.Equal(beforeHash, SHA256.HashData(File.ReadAllBytes(path)));
 
-        // Jet 4 MDB read-only Execute (other than missing DROP TABLE 3376) has no retained record and stays NotModelled.ReadOnlyAction.
+        // Jet 4 MDB read-only Execute (evidence/r-q75-lab-ready-gate/mdb-readonly-rollback-large-dynaset-and-lval-accdb,
+        // 1ca78a405e.a1 calls 41-43): INSERT (options 128) -> 3073, UPDATE -> 3073, DELETE -> 3086; unrecorded DDL stays NotModelled.ReadOnlyAction.
         string mdbPath = Path.Combine(_dir, "ro-alone.mdb");
         DatabaseObject mdbSetup = CreateDb(eng, "ro-alone.mdb", versionOption: 64);
         Ok(Method(mdbSetup, "Execute", "CREATE TABLE T (ID LONG CONSTRAINT PK PRIMARY KEY, V LONG)", 128));
         Ok(Method(mdbSetup, "Close"));
         DatabaseObject mdbRo = OpenDb(eng, mdbPath, exclusive: false, readOnly: true);
         FailsNotModelled(Method(mdbRo, "Execute", "DROP TABLE T"), "NotModelled.ReadOnlyAction");
-        FailsNotModelled(Method(mdbRo, "Execute", "UPDATE T SET V = 20"), "NotModelled.ReadOnlyAction");
+        FailsDao(Method(mdbRo, "Execute", "INSERT INTO T VALUES (9, 90)", 128), 3073, "DAO.Database", SqlMessages.NotUpdateable);
+        FailsDao(Method(mdbRo, "Execute", "UPDATE T SET V = 20"), 3073, "DAO.Database", SqlMessages.NotUpdateable);
+        FailsDao(Method(mdbRo, "Execute", "DELETE FROM T WHERE ID = 1"), 3086, "DAO.Database", "Could not delete from specified tables.");
         Ok(Method(mdbRo, "Close"));
     }
 

@@ -308,6 +308,10 @@ internal sealed unsafe class NewFieldObject : DaoObject
         .Get("Type", (self, args) =>
         {
             var f = (NewFieldObject)self;
+            if (f.Invalid)
+            {
+                return f.Fail(3420, DaoErrors.ObjectInvalid);
+            }
             if (f._attachedField is not null && !f._refreshed && f.Type is DbComplexText or DbComplexLong or DbAttachment)
             {
                 // r-q63-ready-gate/complex-fields-and-column-history-accdb calls 53[2..3].1:
@@ -396,7 +400,15 @@ internal sealed unsafe class NewFieldObject : DaoObject
     /// <summary>Other property puts kept for Append (DefaultValue, ValidationRule, ValidationText), by name.</summary>
     public Dictionary<string, string> PropertiesPut { get; } = [];
 
-    public override bool Invalid => _attachedOwner is { } owner && owner.Invalid;
+    private bool _deleted;
+
+    internal void InvalidateDeleted()
+    {
+        _deleted = true;
+        _attachedField?.InvalidateDeleted();
+    }
+
+    public override bool Invalid => _deleted || (_attachedOwner is { } owner && owner.Invalid) || (_attachedField is { } af && af.Invalid);
 
     private static CallResult ForwardOrDraft(ComObject self, string memberName, InvokeKind kind, ReadOnlySpan<nint> args, Func<NewFieldObject, CallResult> draftOp)
     {

@@ -304,7 +304,9 @@ internal sealed class AdoOpenSession : ISqlSessionHost
     private string? _queriesFailure;
     private CatalogSnapshot? _overlayCatalog;
     private IReadOnlyList<Relationship>? _overlayRelationships;
+    private IReadOnlyList<CheckConstraintCatalogEntry>? _overlayCheckConstraints;
     private Dictionary<int, TableEditContext>? _overlayEditContexts;
+    private List<MutationSemantics>? _retiredOverlaySemantics;
     private CatalogRelationshipContext? _overlayRelationshipContext;
     private ExpressionRuleBinder? _overlayRuleBinder;
     private bool _released;
@@ -400,6 +402,8 @@ internal sealed class AdoOpenSession : ISqlSessionHost
         {
             if (_queries is null && _queriesFailure is null)
             {
+                // Track 1 owns CalcDb.Catalog.QueryCatalog.Read (no PrivateOverlay overload in unowned Catalog yet);
+                // PageCount already incorporates OverlayExtentPages when HasActiveOverlaySchema holds.
                 _queries = QueryCatalog.Read(Cache, Format, Catalog, PageCount, out _queriesFailure);
             }
             return _queries;
@@ -420,7 +424,15 @@ internal sealed class AdoOpenSession : ISqlSessionHost
             ? ComDatabaseSession.DecodeTableDefinition(new PageSource(Cache, Transactions.OverlayOf(Cache)), Format, entry, () => Blob(entry, out _), out failure)
             : _shared.Core.Definition(entry, out failure);
 
-    public PropertyBlob? Blob(CatalogEntry entry, out string? failure) => _shared.Core.Blob(entry, out failure);
+    public PropertyBlob? Blob(CatalogEntry entry, out string? failure)
+    {
+        if (!HasActiveOverlaySchema)
+        {
+            return _shared.Core.Blob(entry, out failure);
+        }
+        failure = null;
+        return entry.Properties is { Length: > 0 } raw ? PropertyBlob.Read(raw, out failure) : null;
+    }
 
     public IReadOnlyList<Relationship>? Relationships(out string? failure)
     {
@@ -440,8 +452,175 @@ internal sealed class AdoOpenSession : ISqlSessionHost
         return _overlayRelationships;
     }
 
-    public IReadOnlyList<CheckConstraintCatalogEntry>? CheckConstraints(out string? failure) =>
-        _shared.Core.CheckConstraints(out failure);
+    public IReadOnlyList<CheckConstraintCatalogEntry>? CheckConstraints(out string? failure)
+    {
+        if (!HasActiveOverlaySchema)
+        {
+            return _shared.Core.CheckConstraints(out failure);
+        }
+        failure = null;
+        if (_overlayCheckConstraints is null)
+        {
+            _overlayCheckConstraints = ReadOverlayCheckConstraints(out failure);
+            if (_overlayCheckConstraints is null)
+            {
+                failure = "MSysObjects CHECK constraints cannot be read: " + failure;
+            }
+        }
+        return _overlayCheckConstraints;
+    }
+
+    private IReadOnlyList<CheckConstraintCatalogEntry>? ReadOverlayCheckConstraints(out string? failure)
+    {
+        TableDefinition objectTable = Catalog.ObjectTable;
+        ColumnDescriptor? FindCol(string name, byte expectedType, out string? err)
+        {
+            ColumnDescriptor? col = objectTable.Columns.FirstOrDefault(c => string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase));
+            if (col is null)
+            {
+                err = $"MSysObjects lacks column '{name}'.";
+                return null;
+            }
+            if (col.TypeCode != expectedType)
+            {
+                err = $"MSysObjects.{col.Name} has native type {col.TypeCode}, expected {expectedType}.";
+                return null;
+            }
+            err = null;
+            return col;
+        }
+        if (FindCol("Id", NativeTypes.Long, out failure) is not { } idCol
+            || FindCol("ParentId", NativeTypes.Long, out failure) is not { } parentCol
+            || FindCol("Name", NativeTypes.Text, out failure) is not { } nameCol
+            || FindCol("Type", NativeTypes.Integer, out failure) is not { } typeCol
+            || FindCol("Flags", NativeTypes.Long, out failure) is not { } flagsCol
+            || FindCol("Connect", NativeTypes.Memo, out failure) is not { } connectCol
+            || FindCol("ForeignName", NativeTypes.Text, out failure) is not { } foreignNameCol)
+        {
+            return null;
+        }
+
+        var source = new PageSource(Cache, Transactions.OverlayOf(Cache));
+        using TableCursor? scan = TableCursor.Open(source, Format, objectTable, OverlayExtentPages, 0, out TraversalFailure? openFailure);
+        if (scan is null)
+        {
+            failure = $"object table open: {openFailure}";
+            return null;
+        }
+
+        static string? ReadMemoOrText(TableCursor cursor, ColumnDescriptor col, out CursorFailure? readFail)
+        {
+            if (col.TypeCode == NativeTypes.Memo)
+            {
+                TextFieldRead memo = cursor.ReadText(col);
+                if (memo.HasText)
+                {
+                    readFail = null;
+                    return string.Create(memo.Shape.Units, memo, static (dest, t) => t.DecodeInto(dest));
+                }
+                FieldResult r = memo.Result;
+                readFail = r.Succeeded ? null : r.Failure;
+                return r.Succeeded && r.Value.Kind == NativeKind.Text ? r.Value.Text : null;
+            }
+            FieldResult scalar = cursor.Read(col);
+            readFail = scalar.Succeeded ? null : scalar.Failure;
+            return scalar.Succeeded && scalar.Value.Kind == NativeKind.Text ? scalar.Value.Text : null;
+        }
+
+        var constraints = new List<CheckConstraintCatalogEntry>();
+        if (!scan.Eof)
+        {
+            do
+            {
+                FieldResult typeRes = scan.Read(typeCol);
+                if (!typeRes.Succeeded)
+                {
+                    failure = $"object table row {scan.CurrentRow} Type: {typeRes.Failure}";
+                    return null;
+                }
+                if (typeRes.Value.Kind != NativeKind.Integer || (short)typeRes.Value.Integer != CheckConstraintCatalog.ObjectType)
+                {
+                    continue;
+                }
+                if (scan.CurrentRow is not { } rowId)
+                {
+                    continue;
+                }
+                FieldResult idRes = scan.Read(idCol);
+                FieldResult parentRes = scan.Read(parentCol);
+                FieldResult nameRes = scan.Read(nameCol);
+                FieldResult flagsRes = scan.Read(flagsCol);
+                string? connectText = ReadMemoOrText(scan, connectCol, out CursorFailure? connectFail);
+                FieldResult foreignRes = scan.Read(foreignNameCol);
+                if (!idRes.Succeeded || !parentRes.Succeeded || !nameRes.Succeeded || !flagsRes.Succeeded || connectFail is not null || !foreignRes.Succeeded)
+                {
+                    failure = $"check constraint row {rowId} read failed";
+                    return null;
+                }
+
+                List<string>? reasons = null;
+                int idVal = idRes.Value.Kind == NativeKind.Long ? (int)idRes.Value.Integer : 0;
+                if (idRes.Value.Kind != NativeKind.Long)
+                {
+                    (reasons ??= []).Add($"Id has kind {idRes.Value.Kind}, expected Long");
+                }
+                int parentVal = 0;
+                if (parentRes.Value.Kind != NativeKind.Long)
+                {
+                    (reasons ??= []).Add($"ParentId has kind {parentRes.Value.Kind}, expected Long");
+                }
+                else
+                {
+                    parentVal = (int)parentRes.Value.Integer;
+                    if (parentVal != CheckConstraintCatalog.RecordedParentId)
+                    {
+                        (reasons ??= []).Add($"ParentId 0x{unchecked((uint)parentVal):X8} is not recorded (expected 0x{CheckConstraintCatalog.RecordedParentId:X8})");
+                    }
+                }
+                int flagsVal = 0;
+                if (flagsRes.Value.Kind != NativeKind.Long)
+                {
+                    (reasons ??= []).Add($"Flags has kind {flagsRes.Value.Kind}, expected Long");
+                }
+                else
+                {
+                    flagsVal = (int)flagsRes.Value.Integer;
+                    if (flagsVal != CheckConstraintCatalog.RecordedFlags)
+                    {
+                        (reasons ??= []).Add($"Flags 0x{unchecked((uint)flagsVal):X8} is not recorded (expected 0x{CheckConstraintCatalog.RecordedFlags:X8})");
+                    }
+                }
+                string nameVal = nameRes.Value.Kind == NativeKind.Text && !string.IsNullOrEmpty(nameRes.Value.Text) ? nameRes.Value.Text : "";
+                if (nameVal.Length == 0)
+                {
+                    (reasons ??= []).Add("Name is Null or empty");
+                }
+                string tableVal = foreignRes.Value.Kind == NativeKind.Text ? (foreignRes.Value.Text?.TrimEnd('\0') ?? "") : "";
+                if (tableVal.Length == 0)
+                {
+                    (reasons ??= []).Add("ForeignName is Null or empty");
+                }
+                string exprVal = connectText?.TrimEnd('\0') ?? "";
+                if (exprVal.Length == 0)
+                {
+                    (reasons ??= []).Add("Connect is Null or empty");
+                }
+                string? notAdmitted = reasons is null
+                    ? null
+                    : $"MSysObjects Type 9 row {rowId}{(nameVal.Length == 0 ? "" : $" '{nameVal}'")}{(tableVal.Length == 0 ? "" : $" on '{tableVal}'")}: {string.Join("; ", reasons)}";
+                constraints.Add(new CheckConstraintCatalogEntry(
+                    Id: idVal,
+                    ParentId: parentVal,
+                    Name: nameVal,
+                    TableName: tableVal,
+                    Expression: exprVal,
+                    Flags: flagsVal,
+                    Root: rowId,
+                    NotAdmitted: notAdmitted));
+            } while (scan.MoveNext() == MoveOutcome.Moved);
+        }
+        return constraints;
+    }
 
     public TableEditContext? EditContext(CatalogEntry entry, out string? failure)
     {
@@ -525,19 +704,47 @@ internal sealed class AdoOpenSession : ISqlSessionHost
         return _shared.Core.OpenSchemaWriter(out failure);
     }
 
-    public void ClearOverlaySchemaCache()
+    private bool IsTableHeldByOpenRecordset(string tableName)
+    {
+        foreach (RecordsetObject rs in _openRecordsets)
+        {
+            if (rs.HoldsSemanticsForTable(tableName))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public void ClearOverlaySchemaCache(bool forceDisposeAll = false)
     {
         _overlayCatalog = null;
         _overlayRelationships = null;
+        _overlayCheckConstraints = null;
         _queries = null;
         _queriesFailure = null;
         if (_overlayEditContexts is not null)
         {
             foreach (TableEditContext ctx in _overlayEditContexts.Values)
             {
-                ctx.Semantics.Dispose();
+                if (!forceDisposeAll && IsTableHeldByOpenRecordset(ctx.Semantics.TableName))
+                {
+                    (_retiredOverlaySemantics ??= []).Add(ctx.Semantics);
+                }
+                else
+                {
+                    ctx.Semantics.Dispose();
+                }
             }
             _overlayEditContexts = null;
+        }
+        if (forceDisposeAll && _retiredOverlaySemantics is not null)
+        {
+            foreach (MutationSemantics semantics in _retiredOverlaySemantics)
+            {
+                semantics.Dispose();
+            }
+            _retiredOverlaySemantics = null;
         }
         _overlayRelationshipContext = null;
         _overlayRuleBinder = null;
@@ -679,7 +886,7 @@ internal sealed class AdoOpenSession : ISqlSessionHost
         }
         _boundCommands.Clear();
         _shared.Core.FileCoordinator?.UnregisterLocker(Transactions.Locker);
-        ClearOverlaySchemaCache();
+        ClearOverlaySchemaCache(forceDisposeAll: true);
         Transactions.Dispose();
         AdoFilePool.Release(_shared, this);
         foreach (OwnedVariant value in OpenInitValues.Values)
@@ -2706,7 +2913,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
         }
         if (tx.Depth == 0)
         {
-            _session.Core.NotifyTransactionSettled();
+            _session.Core.NotifyTransactionSettled(tx.Locker);
         }
         _session.NotifyTransactionCommitted(tx.Depth);
         if (_attributes == (131072 | 262144) && tx.BeginTrans() is { } retainErr)
@@ -2787,7 +2994,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
         }
         if (tx.Depth == 0)
         {
-            _session.Core.NotifyTransactionSettled();
+            _session.Core.NotifyTransactionSettled(tx.Locker);
         }
         _session.NotifyTransactionRolledBack(tx.Depth);
         if (_attributes == (131072 | 262144) && tx.BeginTrans() is { } retainErr)
@@ -2873,6 +3080,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
             return Fail(AdoErrors.OperationNotSupported);
         }
 
+        _session.Core.RefreshConflictInvalidatedPages();
         MemoryRowSource? rows = AdoSchema.TryBuild(_session, schemaId.Value, out Failure? refusal);
         if (rows is null)
         {
@@ -3024,6 +3232,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
             cmdType = defaultCommandType;
         }
         explicitCommand?.OnCommandExecuted();
+        session.Core.RefreshConflictInvalidatedPages();
 
         void EmitWillExec() => AdoEvents.WillExecute(_events, commandText, -1, -1, options, explicitCommand, null, this);
 

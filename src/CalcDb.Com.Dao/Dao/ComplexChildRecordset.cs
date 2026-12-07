@@ -47,6 +47,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         .Method("Close", (self, args) => ((ComplexChildRecordsetObject)self).Close());
 
     private readonly DatabaseObject _database;
+    private readonly ComDatabaseSession _targetSession;
     private readonly CatalogEntry _flatEntry;
     private readonly TableDefinition _flatTable;
     private readonly ComplexColumnInfo _info;
@@ -67,6 +68,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
 
     private ComplexChildRecordsetObject(
         DatabaseObject database,
+        ComDatabaseSession targetSession,
         CatalogEntry flatEntry,
         TableDefinition flatTable,
         ComplexColumnInfo info,
@@ -80,6 +82,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         : base(Decl, Vtable, database.Engine, "DAO.Recordset")
     {
         _database = database;
+        _targetSession = targetSession;
         _flatEntry = flatEntry;
         _flatTable = flatTable;
         _info = info;
@@ -97,6 +100,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
 
     public static CallResult Open(
         DatabaseObject database,
+        ComDatabaseSession targetSession,
         int parentTableId,
         ColumnDescriptor parentComplexCol,
         int? parentFkId,
@@ -107,7 +111,15 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         out Failure? failure)
     {
         failure = null;
-        IReadOnlyList<ComplexColumnInfo>? infos = database.ResolveComplexColumns(parentTableId, out string? readFail);
+        PrivateOverlay? overlay = database.Workspace.Transactions.OverlayOf(targetSession.Cache);
+        IReadOnlyList<ComplexColumnInfo>? infos = ComplexColumnsCatalog.ReadForTable(
+            targetSession.Cache,
+            targetSession.Format,
+            targetSession.Catalog,
+            targetSession.PageCount,
+            parentTableId,
+            out string? readFail,
+            overlay);
         if (infos is null)
         {
             failure = Failure.NotImplemented($"Complex field '{parentComplexCol.Name}' catalog read failed: {readFail}");
@@ -121,18 +133,18 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
                 $"Complex field '{parentComplexCol.Name}' (type {info?.DaoComplexType}) is not recorded");
             return CallResult.Fail(failure);
         }
-        CatalogEntry? flatEntry = database.Catalog.Entries.FirstOrDefault(e => e.Id == info.FlatTableId);
+        CatalogEntry? flatEntry = targetSession.Catalog.Entries.FirstOrDefault(e => e.Id == info.FlatTableId);
         if (flatEntry is null)
         {
             failure = Failure.NotImplemented($"Flat table {info.FlatTableName} ({info.FlatTableId}) not found in catalog");
             return CallResult.Fail(failure);
         }
         TableDefinition? flatTable = ComplexColumnsCatalog.OpenFlatTable(
-            database.Cache,
-            database.Format,
+            targetSession.Cache,
+            targetSession.Format,
             info.FlatTableId,
             out string? flatFail,
-            database.Workspace.Transactions.OverlayOf(database.Cache));
+            overlay);
         if (flatTable is null)
         {
             failure = Failure.NotImplemented($"Flat table '{info.FlatTableName}' open failed: {flatFail}");
@@ -147,6 +159,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         ColumnDescriptor[] visible = [.. flatTable.Columns.Where(ComplexColumnsCatalog.IsValueColumn)];
         var rs = new ComplexChildRecordsetObject(
             database,
+            targetSession,
             flatEntry,
             flatTable,
             info,
@@ -184,10 +197,10 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
     }
 
     private PageSource LiveSource() =>
-        new(_database.Cache, _database.Workspace.Transactions.OverlayOf(_database.Cache));
+        new(_targetSession.Cache, _database.Workspace.Transactions.OverlayOf(_targetSession.Cache));
 
     private ulong LiveExtent() =>
-        PageAllocator.ExtentOf(_database.Cache, _database.PageCount, _database.Workspace.Transactions.OverlayOf(_database.Cache));
+        PageAllocator.ExtentOf(_targetSession.Cache, _targetSession.PageCount, _database.Workspace.Transactions.OverlayOf(_targetSession.Cache));
 
     private void RefreshRows(RowId? preserveRow)
     {
@@ -197,7 +210,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         {
             return;
         }
-        using TableCursor? scan = TableCursor.Open(LiveSource(), _database.Format, _flatTable, LiveExtent(), 0, out _);
+        using TableCursor? scan = TableCursor.Open(LiveSource(), _targetSession.Format, _flatTable, LiveExtent(), 0, out _);
         if (scan is null)
         {
             return;
@@ -242,13 +255,15 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         {
             return true;
         }
-        TableEditContext? ctx = _database.EditContext(_flatEntry, out string? ctxFail);
+        TableEditContext? ctx = ReferenceEquals(_targetSession, _database.Session)
+            ? _database.EditContext(_flatEntry, out string? ctxFail)
+            : _targetSession.EditContext(_flatEntry, out ctxFail);
         if (ctx is null)
         {
             failure = CallResult.Fail(Failure.NotImplemented($"Complex child edit context failed: {ctxFail}"));
             return false;
         }
-        TableCursor? cursor = TableCursor.Open(LiveSource(), _database.Format, _flatTable, LiveExtent(), 0, out TraversalFailure? curFail);
+        TableCursor? cursor = TableCursor.Open(LiveSource(), _targetSession.Format, _flatTable, LiveExtent(), 0, out TraversalFailure? curFail);
         if (cursor is null)
         {
             failure = CallResult.Fail(Failure.NotImplemented($"Complex child cursor open failed: {curFail?.Predicate}"));
@@ -341,7 +356,8 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
 
     private CallResult SetBookmark(nint value)
     {
-        NativeVariant* v = Args.Cell(value);
+        NativeVariant deref = ByRefValues.Dereference(Args.Cell(value));
+        NativeVariant* v = &deref;
         if (v->Vt != (ushort)(VarType.Array | VarType.UI1) || v->Pointer == 0 || SafeArrays.ElementType(v->Pointer) != VarType.UI1)
         {
             return CallResult.Fail(Failure.NotImplemented("Complex child Bookmark put of a value that is not a Byte array"));

@@ -193,6 +193,7 @@ internal static class AdoSqlErrors
                 -533791822,
                 AdoObject.IidRowsetUpdate);
         }
+        session?.RecordCrossEngineLockConflict();
         return Make(
             AdoObject.HResultErrorsOccurred,
             "Could not update; currently locked.",
@@ -215,6 +216,7 @@ internal static class AdoSqlErrors
                 -533791822,
                 AdoObject.IidCommand);
         }
+        session?.RecordCrossEngineLockConflict();
         return Make(
             AdoObject.HResultFail,
             "Could not update; currently locked.",
@@ -231,6 +233,7 @@ internal static class AdoSqlErrors
             && coord.TryGetLockerOwner(id, out LockerOwner owner)
             && owner.Kind == EngineKind.Dao)
         {
+            session.RecordCrossEngineLockConflict();
             userName = owner.UserName;
             return true;
         }

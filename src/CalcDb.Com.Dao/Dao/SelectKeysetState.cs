@@ -4,7 +4,7 @@ using CalcDb.Storage;
 
 namespace CalcDb.Com.Dao;
 
-internal readonly record struct AppendedKeysetRow(RowId Primary, RowId? Secondary = null);
+internal readonly record struct AppendedKeysetRow(RowId? Primary, RowId? Secondary = null);
 
 internal readonly record struct UpdatableJoinMetadata(
     ColumnDescriptor ParentKey,
@@ -32,7 +32,7 @@ internal sealed class SelectKeysetState
 
     public (ulong PublishedSerial, PrivateOverlay? Overlay, int Count)? CachedUnmovedJoinCount { get; set; }
 
-    public int AppendInserted(RowId primary, RowId? secondary = null)
+    public int AppendInserted(RowId? primary, RowId? secondary = null)
     {
         _slots ??= [];
         _slots.Add(new AppendedKeysetRow(primary, secondary));

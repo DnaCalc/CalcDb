@@ -375,7 +375,11 @@ public sealed class ComDatabaseSession : IPublicationTarget
         }
     }
 
-    /// <summary>Notify the process-local coordinator that this session's outermost transaction settled (<c>CommitTrans</c>/<c>RollbackTrans</c>).</summary>
+    /// <summary>Notify the process-local coordinator that <paramref name="writerLocker"/> settled its outermost transaction (<c>CommitTrans</c>/<c>RollbackTrans</c>).</summary>
+    public void NotifyTransactionSettled(LockerId writerLocker) =>
+        _fileCoordinator?.ClearLockConflictWatchersForWriter(writerLocker);
+
+    /// <summary>Notify the process-local coordinator that any transaction owned by this session settled (<c>CommitTrans</c>/<c>RollbackTrans</c>).</summary>
     public void NotifyTransactionSettled() =>
         _fileCoordinator?.ClearLockConflictWatchersForWriter(this);
 

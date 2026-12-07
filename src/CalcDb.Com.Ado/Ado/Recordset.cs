@@ -2499,6 +2499,27 @@ internal sealed unsafe class RecordsetObject : AdoObject
         return rs;
     }
 
+    /// <summary>Whether this open Recordset (server or client batch) holds <see cref="MutationSemantics"/> for local table <paramref name="tableName"/>.</summary>
+    public bool HoldsSemanticsForTable(string tableName)
+    {
+        if (!IsOpen || _rows is null)
+        {
+            return false;
+        }
+        if (_rows is ClientBatchRowSource cb)
+        {
+            return string.Equals(cb.Buffer.TableName, tableName, StringComparison.OrdinalIgnoreCase);
+        }
+        foreach (string held in _rows.HeldTables)
+        {
+            if (string.Equals(held, tableName, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /// <summary>Whether this open server-side Recordset holds local table <paramref name="tableName"/> against DDL.</summary>
     public bool HoldsTable(string tableName)
     {
@@ -3623,7 +3644,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         }
         else if (affect == 2) // adAffectGroup
         {
-            if (_filterGroup is not (1 or 5) || cb.View.Count == 0)
+            if (_filterGroup is not (1 or 3 or 5) || cb.View.Count == 0)
             {
                 return FailAdo(AdoErrors.NotAllowedInContext);
             }
@@ -4392,8 +4413,9 @@ internal sealed unsafe class RecordsetObject : AdoObject
                         return flushErr;
                     }
                     // r-q48-ado-batch-edits/batch-filter-groups-lifecycle-accdb #275-#304 vs txn-updatebatch-partial-rollback-accdb #71-#74:
-                    // resetting Filter = 0 clears Filter=5 conflicting group membership.
+                    // resetting Filter = 0 clears Filter=5 conflicting group and Filter=2 affected group membership.
                     cbReset.Buffer.ClearConflictingGroup();
+                    cbReset.Buffer.ClearAffectedGroup();
                     cbReset.ClearTransientRowState();
                 }
                 _filterGroup = 0;
@@ -4419,7 +4441,13 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 {
                     return flushErr;
                 }
-                ClientRow? fetched = code == 3 && !_bof && !_eof && !cbGroup.IsDeletedCurrent ? cbGroup.CurrentRow : null;
+                ClientRow[]? fetched = null;
+                if (code == 3)
+                {
+                    fetched = (_filterGroup != 0 || _filterExpr is not null)
+                        ? [.. cbGroup.View]
+                        : (!_bof && !_eof && !cbGroup.IsDeletedCurrent && cbGroup.CurrentRow is { } cur ? [cur] : []);
+                }
                 cbGroup.ClearTransientRowState();
                 int prevGroup = _filterGroup;
                 _filterGroup = code;
@@ -4450,6 +4478,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
                     return flushErr;
                 }
                 cbClear.Buffer.ClearConflictingGroup();
+                cbClear.Buffer.ClearAffectedGroup();
                 cbClear.ClearTransientRowState();
             }
             _filterGroup = 0;
@@ -6899,6 +6928,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         refusal = null;
         recordPrepareErrorOnFields = false;
         failedOpenColumns = null;
+        session.Core.RefreshConflictInvalidatedPages();
 
         if (cmdType == AdoSqlText.AdCmdTableDirect)
         {

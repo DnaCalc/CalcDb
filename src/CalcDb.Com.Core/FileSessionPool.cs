@@ -34,7 +34,7 @@ public sealed class InProcessFileCoordinator
     private readonly Dictionary<ComDatabaseSession, SessionRegistration> _sessions = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<ComDatabaseSession, long> _sessionVersions = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<ComDatabaseSession, HashSet<ulong>> _sessionPendingPages = new(ReferenceEqualityComparer.Instance);
-    private readonly Dictionary<ComDatabaseSession, HashSet<ComDatabaseSession>> _conflictWatchersByHolder = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<LockerId, HashSet<ComDatabaseSession>> _conflictWatchersByHolder = [];
     private readonly Dictionary<ComDatabaseSession, (HashSet<ulong> Pages, ulong ExtentPages)> _conflictPendingPages = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<LockerId, LockerOwner> _lockers = [];
     private readonly Dictionary<LockerId, ComDatabaseSession> _lockerSessions = [];
@@ -154,7 +154,6 @@ public sealed class InProcessFileCoordinator
             _sessionPendingPages.Remove(session);
             _sessionExternallyDroppedTables.Remove(session);
             _conflictPendingPages.Remove(session);
-            _conflictWatchersByHolder.Remove(session);
             foreach (HashSet<ComDatabaseSession> watchers in _conflictWatchersByHolder.Values)
             {
                 watchers.Remove(session);
@@ -172,6 +171,7 @@ public sealed class InProcessFileCoordinator
                 foreach (LockerId dead in deadLockers)
                 {
                     _lockerSessions.Remove(dead);
+                    _conflictWatchersByHolder.Remove(dead);
                 }
             }
             return _sessions.Count == 0;
@@ -196,6 +196,7 @@ public sealed class InProcessFileCoordinator
         {
             _lockers.Remove(locker);
             _lockerSessions.Remove(locker);
+            _conflictWatchersByHolder.Remove(locker);
         }
     }
 
@@ -232,26 +233,38 @@ public sealed class InProcessFileCoordinator
                     }
                 }
             }
-            if (_conflictWatchersByHolder.TryGetValue(writer, out HashSet<ComDatabaseSession>? conflictPeers))
+            HashSet<ComDatabaseSession>? peersToNotify = null;
+            foreach ((LockerId locker, ComDatabaseSession owner) in _lockerSessions)
             {
-                foreach (ComDatabaseSession peer in conflictPeers)
+                if (ReferenceEquals(owner, writer)
+                    && _conflictWatchersByHolder.TryGetValue(locker, out HashSet<ComDatabaseSession>? conflictPeers))
                 {
-                    if (!ReferenceEquals(peer, writer))
+                    foreach (ComDatabaseSession peer in conflictPeers)
                     {
-                        if (!_conflictPendingPages.TryGetValue(peer, out (HashSet<ulong> Pages, ulong ExtentPages) entry))
+                        if (!ReferenceEquals(peer, writer))
                         {
-                            entry = ([], extentPages);
+                            (peersToNotify ??= new HashSet<ComDatabaseSession>(ReferenceEqualityComparer.Instance)).Add(peer);
                         }
-                        else if (extentPages > entry.ExtentPages)
-                        {
-                            entry = (entry.Pages, extentPages);
-                        }
-                        foreach (ulong page in pages)
-                        {
-                            entry.Pages.Add(page);
-                        }
-                        _conflictPendingPages[peer] = entry;
                     }
+                }
+            }
+            if (peersToNotify is not null)
+            {
+                foreach (ComDatabaseSession peer in peersToNotify)
+                {
+                    if (!_conflictPendingPages.TryGetValue(peer, out (HashSet<ulong> Pages, ulong ExtentPages) entry))
+                    {
+                        entry = ([], extentPages);
+                    }
+                    else if (extentPages > entry.ExtentPages)
+                    {
+                        entry = (entry.Pages, extentPages);
+                    }
+                    foreach (ulong page in pages)
+                    {
+                        entry.Pages.Add(page);
+                    }
+                    _conflictPendingPages[peer] = entry;
                 }
             }
         }
@@ -271,21 +284,36 @@ public sealed class InProcessFileCoordinator
             {
                 return;
             }
-            if (!_conflictWatchersByHolder.TryGetValue(holder, out HashSet<ComDatabaseSession>? watchers))
+            if (!_conflictWatchersByHolder.TryGetValue(holderLocker, out HashSet<ComDatabaseSession>? watchers))
             {
                 watchers = new HashSet<ComDatabaseSession>(ReferenceEqualityComparer.Instance);
-                _conflictWatchersByHolder[holder] = watchers;
+                _conflictWatchersByHolder[holderLocker] = watchers;
             }
             watchers.Add(reader);
         }
     }
 
-    /// <summary>Clear lock-conflict page watchers for <paramref name="writer"/> once its outermost transaction settles.</summary>
+    /// <summary>Clear lock-conflict page watchers registered against <paramref name="writerLocker"/> once its outermost transaction settles.</summary>
+    public void ClearLockConflictWatchersForWriter(LockerId writerLocker)
+    {
+        lock (_gate)
+        {
+            _conflictWatchersByHolder.Remove(writerLocker);
+        }
+    }
+
+    /// <summary>Clear lock-conflict page watchers for all lockers owned by <paramref name="writer"/> once its outermost transaction settles.</summary>
     public void ClearLockConflictWatchersForWriter(ComDatabaseSession writer)
     {
         lock (_gate)
         {
-            _conflictWatchersByHolder.Remove(writer);
+            foreach ((LockerId locker, ComDatabaseSession owner) in _lockerSessions)
+            {
+                if (ReferenceEquals(owner, writer))
+                {
+                    _conflictWatchersByHolder.Remove(locker);
+                }
+            }
         }
     }
 

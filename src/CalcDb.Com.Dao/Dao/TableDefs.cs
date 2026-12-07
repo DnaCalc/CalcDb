@@ -320,7 +320,9 @@ internal sealed unsafe class DefinitionCollection : DaoObject, IDaoEnumerableCol
         IReadOnlyList<(string Name, DaoObject Wrapper)> held = Refreshed is null ? [] : SnapshotHeld();
         if (Relist(appendNew: AppendNewOnRelist && _activeEnumerators > 0) is { } fail)
         {
-            return CallResult.Fail(Failure.NotImplemented(fail));
+            return fail.StartsWith("NotModelled.SortOrder:", StringComparison.Ordinal)
+                ? CallResult.Fail(Failure.NotModelled("NotModelled.SortOrder", fail["NotModelled.SortOrder:".Length..].TrimStart()))
+                : CallResult.Fail(Failure.NotImplemented(fail));
         }
         Refreshed?.Invoke(this, held);
         return CallResult.Nothing;
@@ -947,6 +949,14 @@ internal sealed unsafe class TableDefObject : DaoObject
                 {
                     field.UpdateColumn(match);
                 }
+                else
+                {
+                    field.InvalidateDeleted();
+                    if (wrapper is NewFieldObject deletedNew)
+                    {
+                        deletedNew.InvalidateDeleted();
+                    }
+                }
             }
         }
     }
@@ -1426,12 +1436,12 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
     private static readonly OperationTable Operations = new OperationTable(Decl)
         .Get("Name", (self, args) => Live(self, f => Text(f._column.Name)))
         .Put("Name", (self, args) => { nint value = args[^1]; return Live(self, f => f.PutName(value)); })
-        .Get("Type", (self, args) => Live(self, f => f.OfTable(t => ColumnFacts.DaoType(f._column, f._owner.Database, t.Definition is { } d ? (int)d.FirstPage : t.Entry.Id, t) is int type ? Int16(type) : CallResult.Fail(Failure.NotImplemented($"Field.Type of native type {f._column.TypeCode}")))))
+        .Get("Type", (self, args) => Live(self, f => f.OfColumnOrTable(t => ColumnFacts.DaoType(f._column, f._owner.Database, t?.Definition is { } d ? (int)d.FirstPage : t?.Entry.Id ?? 0, t) is int type ? Int16(type) : CallResult.Fail(Failure.NotImplemented($"Field.Type of native type {f._column.TypeCode}")))))
         .Put("Type", (self, args) => Live(self, f => f.Fail(3219, DaoErrors.InvalidOperation)))
-        .Get("Size", (self, args) => Live(self, f => f.OfTable(t => ColumnFacts.Size(f._column) is int s ? Int32(s) : CallResult.Fail(Failure.NotImplemented($"Field.Size of native type {f._column.TypeCode}")))))
+        .Get("Size", (self, args) => Live(self, f => f.OfColumnOrTable(_ => ColumnFacts.Size(f._column) is int s ? Int32(s) : CallResult.Fail(Failure.NotImplemented($"Field.Size of native type {f._column.TypeCode}")))))
         // r-q-cursor-dao/draft-setters-after-attach-txn calls 19-23: Field.Size put on an appended TableDef field fails 3219 ("Invalid operation.", DAO.Field).
         .Put("Size", (self, args) => Live(self, f => f.Fail(3219, DaoErrors.InvalidOperation)))
-        .Get("OrdinalPosition", (self, args) => Live(self, f => f.OfTable(t => Int16(f._column.ColumnId))))
+        .Get("OrdinalPosition", (self, args) => Live(self, f => f.OfColumnOrTable(_ => Int16(f._column.ColumnId))))
         .Put("OrdinalPosition", (self, args) => { nint value = args[^1]; return Live(self, f => f.PutOrdinalPosition(value)); })
         // CollectionIndex of a definition field is 0 at every ordinal, unlike a recordset field's (r-dao-1b/field-members-
         // typed-each: 14 TableDef fields; indexfield-members-each: the second field of a two-field index).
@@ -1494,12 +1504,14 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
 
     private readonly DefinitionCollection _owner;
     private readonly TableDefObject? _table;
+    private readonly bool _isComplexSubField;
     private ColumnDescriptor _column;
     private readonly IndexColumn? _indexColumn;
     private readonly int _ordinal;
     private PropertiesObject? _properties;
     private bool _validationRuleRead;
     private string? _validationRuleOverride;
+    private bool _deleted;
 
     internal int Ordinal => _ordinal;
 
@@ -1507,17 +1519,24 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
 
     internal void UpdateColumn(ColumnDescriptor column) => _column = column;
 
+    internal void InvalidateDeleted()
+    {
+        _deleted = true;
+        InvalidateProperties();
+    }
+
     /// <summary>
     /// Held <c>Field3</c> reads <c>ValidationRule</c> as empty after <c>Field.Name</c> put until reopen
     /// (<c>r-cat-1b/rename-field-in-validation-expr</c> #17, <c>r-q55-cat-pct/rename-col-val-bytes</c> #14 vs #45).
     /// </summary>
     internal void ClearRenamedValidationRule() => _validationRuleOverride = "";
 
-    /// <param name="table">The TableDef of a TableDef field; null for an index field, whose further members are not yet built.</param>
-    public DefinitionFieldObject(DefinitionCollection owner, TableDefObject? table, ColumnDescriptor column, IndexColumn? indexColumn, int ordinal) : base(Decl, Vtable, owner.Engine, "DAO.Field")
+    /// <param name="table">The TableDef of a TableDef field; null for an index field or a ComplexType sub-field, whose further members are not yet built.</param>
+    public DefinitionFieldObject(DefinitionCollection owner, TableDefObject? table, ColumnDescriptor column, IndexColumn? indexColumn, int ordinal, bool isComplexSubField = false) : base(Decl, Vtable, owner.Engine, "DAO.Field")
     {
         _owner = owner;
         _table = table;
+        _isComplexSubField = isComplexSubField;
         _column = column;
         _indexColumn = indexColumn;
         _ordinal = ordinal;
@@ -1525,8 +1544,8 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
         table?.AddRef();
     }
 
-    /// <summary>Invalid once its Database closed, or once its TableDef was invalidated after another binding dropped the table (its Fields collection is then invalid).</summary>
-    public override bool Invalid => _owner.Invalid;
+    /// <summary>Invalid once its Database closed, its field was deleted, or its TableDef was invalidated.</summary>
+    public override bool Invalid => _deleted || _owner.Invalid;
 
     protected override OperationTable Table => Operations;
 
@@ -1605,9 +1624,12 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
         return f.Invalid ? f.Fail(3420, DaoErrors.ObjectInvalid) : op(f);
     }
 
-    /// <summary>A member of a TableDef field; an index field answers it 3219 without an IErrorInfo (r-dao-1b/indexfield-members-each).</summary>
+    /// <summary>A member of a TableDef field; an index field or read-only ComplexType sub-field answers 3219 without an IErrorInfo (r-dao-1b/indexfield-members-each).</summary>
     private CallResult OfTable(Func<TableDefObject, CallResult> op) =>
         _table is { } t ? op(t) : Fail(3219, DaoErrors.InvalidOperation);
+
+    private CallResult OfColumnOrTable(Func<TableDefObject?, CallResult> op) =>
+        _table is { } t ? op(t) : _isComplexSubField ? op(null) : Fail(3219, DaoErrors.InvalidOperation);
 
     /// <summary>The column's stored map in the table's blob (CAT-P), by the column's exact name.</summary>
     private PropertyMap? ColumnMap(TableDefObject t) => t.Blob?.Map(PropertySectionKind.ColumnValues, _column.Name);
@@ -1705,7 +1727,7 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
 
     private CallResult CreateComplexTypeObject(TableDefObject t)
     {
-        var ct = new ComplexTypeObject(Engine, _owner.Database, t, _column);
+        var ct = new ComplexTypeObject(Engine, _owner.Database, t, _column, () => _deleted);
         CallResult res = Object(ct);
         ct.Release();
         return res;
@@ -1949,19 +1971,21 @@ internal sealed unsafe class ComplexTypeObject : DaoObject
     private readonly DatabaseObject _database;
     private readonly TableDefObject _table;
     private readonly ColumnDescriptor _column;
+    private readonly Func<bool>? _isHostFieldDeleted;
     private DefinitionCollection? _fields;
 
-    public ComplexTypeObject(EngineState engine, DatabaseObject database, TableDefObject table, ColumnDescriptor column)
+    public ComplexTypeObject(EngineState engine, DatabaseObject database, TableDefObject table, ColumnDescriptor column, Func<bool>? isHostFieldDeleted = null)
         : base(Decl, Vtable, engine, "DAO.ComplexType")
     {
         _database = database;
         _table = table;
         _column = column;
+        _isHostFieldDeleted = isHostFieldDeleted;
         database.AddRef();
         table.AddRef();
     }
 
-    public override bool Invalid => _database.Closed || _table.Invalid;
+    public override bool Invalid => _database.Closed || _table.Invalid || (_isHostFieldDeleted?.Invoke() ?? false);
 
     protected override OperationTable Table => Operations;
 
@@ -1974,19 +1998,24 @@ internal sealed unsafe class ComplexTypeObject : DaoObject
             {
                 return CallResult.Fail(Failure.NotImplemented(fail));
             }
-            _fields = new DefinitionCollection(DaoTypes.Fields, "DAO.Fields", _database, names, make);
+            _fields = new DefinitionCollection(DaoTypes.Fields, "DAO.Fields", _database, names, make)
+            {
+                IsOwnerInvalid = () => _table.Invalid || (_isHostFieldDeleted?.Invoke() ?? false),
+                OwnerInvalidSource = "DAO.TableDef",
+            };
         }
         return Object(_fields);
     }
 
     private (IReadOnlyList<string> Names, Func<DefinitionCollection, int, DaoObject> Make, string? Failure) ResolveFields()
     {
-        ColumnDescriptor[]? cols = _database.ResolveComplexValueColumns(_table.Entry.Id, _column.Name, out string? fail);
+        int tableId = _table.Definition is { } def ? (int)def.FirstPage : _table.Entry.Id;
+        ColumnDescriptor[]? cols = _database.ResolveComplexValueColumns(_table, tableId, _column.Name, out string? fail);
         if (cols is null)
         {
             return ([], static (_, _) => throw new InvalidOperationException(), fail);
         }
-        return ([.. cols.Select(c => c.Name)], (c, i) => new DefinitionFieldObject(c, _table, cols[i], null, i), null);
+        return ([.. cols.Select(c => c.Name)], (c, i) => new DefinitionFieldObject(c, null, cols[i], null, i, isComplexSubField: true), null);
     }
 
     protected override void OnFinalRelease()

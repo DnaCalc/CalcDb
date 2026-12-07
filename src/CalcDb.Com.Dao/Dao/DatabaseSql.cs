@@ -169,6 +169,7 @@ internal static unsafe class SelectRoute
         }
         bool hasOrderBy = syntax.OrderBy.Count > 0;
         bool hasGroupBy = syntax.GroupBy.Count > 0;
+        database.RefreshAllConflictInvalidatedPages();
         database.Sql.ClearLastLinkedError();
         BoundSelect? plan = BoundSelect.Bind(syntax, database.Sql, out failure, hostContext: database.EffectiveHostContext);
         if (plan is null)
@@ -348,6 +349,7 @@ internal static unsafe class SelectRoute
         }
         bool hasOrderBy = syntax.OrderBy.Count > 0;
         bool hasGroupBy = syntax.GroupBy.Count > 0;
+        database.RefreshAllConflictInvalidatedPages();
         database.Sql.ClearLastLinkedError();
         BoundSelect? plan = BoundSelect.Bind(syntax, database.Sql, out failure, hostContext: database.EffectiveHostContext);
         if (plan is null)
@@ -1211,7 +1213,9 @@ internal static class ActionRoute
                 && database.ReadOnly
                 && (ReadWriteBeside(database)
                     ? isInsertValues && options == 128
-                    : !database.EverHadWriterPeer && database.Profile.IsAce && IsRecordedReadOnlyAloneMode(database.Exclusive, options, isInsertValues)))
+                    : !database.EverHadWriterPeer
+                        && (database.Profile.IsAce || readOnlyInfo.Number is 3073 or 3086)
+                        && IsRecordedReadOnlyAloneMode(database.Exclusive, options, isInsertValues)))
             {
                 recordsAffected.Fail();
                 return caller.Fail(readOnlyInfo.Number, readOnlyInfo.Message);

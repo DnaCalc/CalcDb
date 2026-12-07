@@ -21,28 +21,49 @@ public static unsafe class ByRefValues
         {
             return *(NativeVariant*)v->Pointer;
         }
+        if ((target & VarType.Array) != 0)
+        {
+            NativeVariant arrayValue = default;
+            arrayValue.Vt = (ushort)target;
+            arrayValue.Pointer = *(nint*)v->Pointer;
+            return arrayValue;
+        }
         NativeVariant value = default;
-        value.Vt = (ushort)target;
         switch (target)
         {
+            case VarType.Decimal:
+                // Copy only the 16-byte DECIMAL layout; an out-of-line DECIMAL referent is 16 bytes, not 24.
+                Buffer.MemoryCopy((void*)v->Pointer, &value, 16, 16);
+                value.Vt = (ushort)VarType.Decimal;
+                return value;
+            case VarType.I1:
+                value.Int64 = *(sbyte*)v->Pointer;
+                break;
             case VarType.UI1:
                 value.Int64 = *(byte*)v->Pointer;
                 break;
             case VarType.I2 or VarType.Bool:
+                value.Int64 = *(short*)v->Pointer;
+                break;
+            case VarType.UI2:
                 value.Int64 = *(ushort*)v->Pointer;
                 break;
-            case VarType.I4 or VarType.R4:
+            case VarType.I4 or VarType.Error or VarType.Int:
+                value.Int64 = *(int*)v->Pointer;
+                break;
+            case VarType.R4 or VarType.UI4 or VarType.UInt:
                 value.Int64 = *(uint*)v->Pointer;
                 break;
-            case VarType.R8 or VarType.Currency or VarType.Date:
+            case VarType.R8 or VarType.Currency or VarType.Date or VarType.I8 or VarType.UI8:
                 value.Int64 = *(long*)v->Pointer;
                 break;
-            case VarType.Bstr:
+            case VarType.Bstr or VarType.Dispatch or VarType.Unknown:
                 value.Pointer = *(nint*)v->Pointer;
                 break;
             default:
                 return *v; // the conversion names the rest
         }
+        value.Vt = (ushort)target;
         return value;
     }
 }

@@ -238,6 +238,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     private PageCache StorageCache => _linkedTargetSession?.Cache ?? Database.Cache;
     private FormatDescriptor StorageFormat => _linkedTargetSession?.Format ?? Database.Format;
     private ulong StoragePageCount => _linkedTargetSession?.PageCount ?? Database.PageCount;
+    internal ComDatabaseSession? LinkedTargetSession => _linkedTargetSession;
     private string StorageDatabasePath => _linkedTargetPath ?? Database.Name;
 
     /// <param name="options">The admitted OpenRecordset Options bits (<see cref="RecordsetOptions"/>).</param>
@@ -1322,8 +1323,9 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.CacheStartPutType", "CacheStart put on a table-type recordset (not recorded)"));
         }
-        VarType vt = Args.TypeOf(value);
-        NativeVariant* v = Args.Cell(value);
+        NativeVariant deref = ByRefValues.Dereference(Args.Cell(value));
+        VarType vt = (VarType)deref.Vt;
+        NativeVariant* v = &deref;
         if (vt == (VarType.Array | VarType.UI1) && v->Pointer != 0 && SafeArrays.Shape(v->Pointer) is [(int lower, int count)])
         {
             _cacheStart = count <= 0 ? null : new Span<byte>(SafeArrays.ElementPointer(v->Pointer, lower), count).ToArray();
@@ -1351,15 +1353,24 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         {
             return Fail(3219, DaoErrors.InvalidOperation);
         }
-        if (rows != 0 && !OwnedVariant.TryChangeScalar(Args.Cell(rows), VarType.I4, SessionLocale.Lcid, out _, out _))
+        if (rows != 0)
         {
-            return Fail(3421, DaoErrors.ConversionError);
+            NativeVariant rowsDeref = ByRefValues.Dereference(Args.Cell(rows));
+            if (!TypedCall.IsMissing(&rowsDeref) && !OwnedVariant.TryChangeScalar(&rowsDeref, VarType.I4, SessionLocale.Lcid, out _, out _))
+            {
+                return Fail(3421, DaoErrors.ConversionError);
+            }
         }
         if (start == 0)
         {
             return CallResult.Nothing;
         }
-        VarType vt = Args.TypeOf(start);
+        NativeVariant startDeref = ByRefValues.Dereference(Args.Cell(start));
+        if (TypedCall.IsMissing(&startDeref))
+        {
+            return CallResult.Nothing;
+        }
+        VarType vt = (VarType)startDeref.Vt;
         return vt is (VarType.Array | VarType.UI1) or VarType.Bstr ? CallResult.Nothing
             : vt == VarType.Null ? Fail(3421, DaoErrors.ConversionError)
             : CallResult.Fail(Failure.NotModelled("NotModelled.FillCacheStart", $"FillCache with a StartBookmark of type {vt} (not recorded)"));
@@ -1380,14 +1391,18 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         int count = 1;
         if (countArg != 0)
         {
-            if (!OwnedVariant.TryChangeScalar(Args.Cell(countArg), VarType.I4, SessionLocale.Lcid, out NativeVariant converted, out _))
+            NativeVariant countDeref = ByRefValues.Dereference(Args.Cell(countArg));
+            if (!TypedCall.IsMissing(&countDeref))
             {
-                return Fail(3421, DaoErrors.ConversionError);
-            }
-            count = (int)converted.Int64;
-            if (count <= 0)
-            {
-                return Fail(3001, DaoErrors.InvalidArgument);
+                if (!OwnedVariant.TryChangeScalar(&countDeref, VarType.I4, SessionLocale.Lcid, out NativeVariant converted, out _))
+                {
+                    return Fail(3421, DaoErrors.ConversionError);
+                }
+                count = (int)converted.Int64;
+                if (count <= 0)
+                {
+                    return Fail(3001, DaoErrors.InvalidArgument);
+                }
             }
         }
         if (UnpublishedRead("GetRows") is { } unpublished)
@@ -2522,7 +2537,8 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         bool hasStartBookmark = false;
         if (startBookmark != 0)
         {
-            NativeVariant* sb = Args.Cell(startBookmark);
+            NativeVariant sbDeref = ByRefValues.Dereference(Args.Cell(startBookmark));
+            NativeVariant* sb = &sbDeref;
             VarType sbVt = (VarType)sb->Vt;
             if (TypedCall.IsMissing(sb) || sbVt is VarType.Empty or VarType.Null)
             {
@@ -2655,7 +2671,8 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         {
             return CallResult.Fail(Failure.NotImplemented("Bookmark put of a recordset opened with dbForwardOnly (its cursor is not modelled)"));
         }
-        NativeVariant* v = Args.Cell(value);
+        NativeVariant deref = ByRefValues.Dereference(Args.Cell(value));
+        NativeVariant* v = &deref;
         VarType vt = (VarType)v->Vt;
         if (vt == VarType.Bstr)
         {
@@ -3297,6 +3314,7 @@ internal sealed unsafe class FieldObject : DaoObject
             int openToken = recordset.ChildRowToken;
             return ComplexChildRecordsetObject.Open(
                 recordset.Database,
+                recordset.LinkedTargetSession ?? recordset.Database.Session,
                 (int)recordset.Cursor.Table.FirstPage,
                 column,
                 fkId,
@@ -3466,7 +3484,7 @@ internal sealed unsafe class FieldObject : DaoObject
             }
             finally
             {
-                System.Runtime.InteropServices.Marshal.FreeBSTR(bstr);
+                Bstrs.Free(bstr);
             }
         }
         FieldResult read = text.Result;
