@@ -219,6 +219,19 @@ public static class LocaleTextKeys
             return true;
         }
 
+        if (id == PolishId)
+        {
+            // evidence/r-q73-lab-ready-gate/textkeys-general-modifier-prolonged-and-polish-accdb-mdb (r-q73-q2.a1 after-polish-close p45/p46):
+            // 0x0415 (1045/0) admits the recorded Polish letters and leaves unrecorded diacritics (e.g. 'ę', 'ń') refused.
+            foreach (char c in units)
+            {
+                if (c >= 0x80 && c is not ('ą' or 'ć' or 'ł' or 'Ł' or 'ó' or 'ś' or 'ź' or 'ż' or 'Ż'))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
         // r-q60 / r-q62 single-token and ASCII-only locales keep strict refusal guards for unrecorded sequences.
         bool refuseIj = id == DutchId;
         for (int i = 0; i < units.Length; i++)
@@ -271,6 +284,21 @@ public static class LocaleTextKeys
             return true;
         }
         modifier = 0;
+        return false;
+    }
+
+    /// <summary>
+    /// If <paramref name="order"/> overrides the character or digraph at <paramref name="index"/>, returns the
+    /// number of UTF-16 code units consumed by that override (always producing 1 positional offset).
+    /// </summary>
+    public static bool TryGetOverrideAdvance(TextSortOrder order, ReadOnlySpan<char> units, int index, out int advanceChars)
+    {
+        if (TryGetOverride(order, units, index, out OverrideWeight weight))
+        {
+            advanceChars = weight.AdvanceChars;
+            return true;
+        }
+        advanceChars = 0;
         return false;
     }
 
@@ -408,6 +436,21 @@ public static class LocaleTextKeys
             {
                 case 'y' or 'Y': weight = new OverrideWeight(0x5A, 0x02, 2, 0x02, 1); return true;
                 case 'ą': weight = new OverrideWeight(0x4A, 0x00, 1, 0x0F, 1); return true;
+            }
+        }
+        else if (id == PolishId)
+        {
+            // r-q73-lab-ready-gate/textkeys-general-modifier-prolonged-and-polish-accdb-mdb (r-q73-q2.a1 after-polish-close p45/p46):
+            // ą -> 4B 03, ć -> 4E 02, ł/Ł -> 5F 05, ó -> 65 02, ś -> 6C 07, ź -> 79 03, ż/Ż -> 79 04 (all sec 0x02; ch/cz stay two Latin letters).
+            switch (c)
+            {
+                case 'ą': weight = new OverrideWeight(0x4B, 0x03, 2, 0x02, 1); return true;
+                case 'ć': weight = new OverrideWeight(0x4E, 0x02, 2, 0x02, 1); return true;
+                case 'ł' or 'Ł': weight = new OverrideWeight(0x5F, 0x05, 2, 0x02, 1); return true;
+                case 'ó': weight = new OverrideWeight(0x65, 0x02, 2, 0x02, 1); return true;
+                case 'ś': weight = new OverrideWeight(0x6C, 0x07, 2, 0x02, 1); return true;
+                case 'ź': weight = new OverrideWeight(0x79, 0x03, 2, 0x02, 1); return true;
+                case 'ż' or 'Ż': weight = new OverrideWeight(0x79, 0x04, 2, 0x02, 1); return true;
             }
         }
         else if (id == HungarianId)

@@ -236,4 +236,27 @@ public sealed class TextKeyTests
         Assert.EndsWith("9058", Finished(long1));
         Assert.EndsWith("9358", Finished(long2));
     }
+
+    [Fact]
+    public void Leading_unprintable_modifiers_and_general_prolonged_marks_match_r_q73_q2_ACE_bytes()
+    {
+        // evidence/r-q73-lab-ready-gate/textkeys-general-modifier-prolonged-and-polish-accdb-mdb (r-q73-q2.a1):
+        // BUG-HRV-034: leading UnprintableModifier starts secondary without advancing positional offset on 1033/1 and 1033/0.
+        Assert.Equal("7F010101018007068200", Key(G, "\u3099-"));
+        Assert.Equal("7F010101018007068200", Key(G, "\u309A-"));
+        Assert.Equal("7F010C0101018007068200", Key(G, "\u0301-"));
+        Assert.Equal("7F0E2101010E00", Key(G, "\u3099é"));
+
+        Assert.Equal("7F010101018007068200", Key(L, "\u3099-"));
+        Assert.Equal("7F010C0101018007068200", Key(L, "\u0301-"));
+        Assert.Equal("7F5101010E00", Key(L, "\u3099é"));
+
+        // BUG-HRV-035: General (1033/1) derives prolonged mark (U+30FC / U+FF70) identically to GeneralLegacy using General's primaries.
+        Assert.Equal("7FFFFF0100", Key(G, "\u30FC"));
+        Assert.Equal("7FFFFF01010101800B068200", Key(G, "\u30FC-"));
+        Assert.Equal("7F7F0A7F02010101FF9C0280FF8000", Key(G, "カー"));
+        Assert.Equal("7F7F0B7F03010101FF9C0280FF8000", Key(G, "キー"));
+        Assert.Equal("7F7F027F02010101FF9C0280FF8000", Key(G, "ア\uFF70"));
+        Assert.Equal("7F0E020E020100", Key(G, "Aー"));
+    }
 }

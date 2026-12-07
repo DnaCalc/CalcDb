@@ -679,11 +679,16 @@ public sealed class DdlTests
             Assert.Equal(0x409u, c.TypeInfo);
         });
 
-        // r-q34-ddl-sweep/nn-*, r-q58-ready-gate/ddl-create-table-multi-notnull-lvprop-accdb:
-        // NOT NULL is admitted on LONG, TEXT, MEMO including multi-slot SingleRow LvProp compaction
-        // (not on PK/UNIQUE, unrecorded types, or an index + spilling LvProp in one commit).
+        // r-q34-ddl-sweep/nn-*, r-q58-ready-gate/ddl-create-table-multi-notnull-lvprop-accdb,
+        // r-q73-lab-ready-gate/create-table-notnull-pk-lvprop-spill-accdb-mdb:
+        // NOT NULL is admitted on LONG (including SQL single-column LONG PK), TEXT, MEMO, DATETIME, and YESNO/BIT,
+        // including multi-slot SingleRow LvProp compaction, PK+LvProp spill, and shared-LVAL reuse.
         AssertNotModelled(db, "CREATE TABLE NnDbl (a DOUBLE NOT NULL)", "NotModelled.DdlColumnNotNull");
-        AssertNotModelled(db, "CREATE TABLE NnPk (a LONG NOT NULL CONSTRAINT PK_NnPk PRIMARY KEY)", "NotModelled.DdlColumnNotNull");
+        using (var dbNnPk = new WritableSqlFixture(EmptyAccdbSha))
+        {
+            ActionOutcome nnPk = ActionExecutor.Execute("CREATE TABLE NnPk (a LONG NOT NULL CONSTRAINT PK_NnPk PRIMARY KEY)", dbNnPk);
+            Assert.True(nnPk.Succeeded, nnPk.Failure?.ToString());
+        }
         using (var dbNnSpill = new WritableSqlFixture(EmptyAccdbSha))
         {
             ActionOutcome nnSpill2 = ActionExecutor.Execute("CREATE TABLE NnSpill2 (aaaaaaaa LONG NOT NULL, b LONG NOT NULL)", dbNnSpill);
@@ -694,7 +699,11 @@ public sealed class DdlTests
             ActionOutcome nnThree = ActionExecutor.Execute("CREATE TABLE NnThree (a LONG NOT NULL, b LONG NOT NULL, c LONG NOT NULL)", dbNnThree);
             Assert.True(nnThree.Succeeded, nnThree.Failure?.ToString());
         }
-        AssertNotModelled(db, "CREATE TABLE NnPkSpill (ID LONG CONSTRAINT PK_NnS PRIMARY KEY, SSSSSSSS TEXT(50) NOT NULL)", "NotModelled.SchemaWriter");
+        using (var dbNnPkSpill = new WritableSqlFixture(EmptyAccdbSha))
+        {
+            ActionOutcome nnPkSpill = ActionExecutor.Execute("CREATE TABLE NnPkSpill (ID LONG CONSTRAINT PK_NnS PRIMARY KEY, SSSSSSSS TEXT(50) NOT NULL)", dbNnPkSpill);
+            Assert.True(nnPkSpill.Succeeded, nnPkSpill.Failure?.ToString());
+        }
 
         // r-q28-schema-write-open/pair-sql-fe-FE, pair-sql-nfc-nfd: non-ASCII case and NFC/NFD collide under General (3380).
         AssertAceError(db, "CREATE TABLE Fe1 ([Fé] LONG, [FÉ] LONG)", 3380);
@@ -726,7 +735,11 @@ public sealed class DdlTests
         AssertNotModelled(db, "CREATE TABLE LvalTblPk (id LONG, m MEMO, CONSTRAINT PK_Ltp PRIMARY KEY (id))", "NotModelled.DdlLvalWithInlineConstraint");
         AssertNotModelled(db, "CREATE TABLE LvalBeforePk (m MEMO, id LONG CONSTRAINT PK_Lbp PRIMARY KEY)", "NotModelled.DdlLvalWithInlineConstraint");
         AssertNotModelled(db, "CREATE TABLE LvalBetween (id LONG CONSTRAINT PK_Lb PRIMARY KEY, m MEMO, s TEXT(10) CONSTRAINT UX_Lb UNIQUE)", "NotModelled.DdlLvalWithInlineConstraint");
-        AssertNotModelled(db, "CREATE TABLE PkText (s TEXT(10) CONSTRAINT PK_Txt PRIMARY KEY)", "NotModelled.DdlPrimaryKeyShape");
+        using (var dbPkText = new WritableSqlFixture(EmptyAccdbSha))
+        {
+            ActionOutcome pkText = ActionExecutor.Execute("CREATE TABLE PkText (s TEXT(10) CONSTRAINT PK_Txt PRIMARY KEY)", dbPkText);
+            Assert.True(pkText.Succeeded, pkText.Failure?.ToString());
+        }
         AssertNotModelled(db, "CREATE TABLE PkMulti (a LONG, b LONG, c LONG, CONSTRAINT PK_M PRIMARY KEY (a, b, c))", "NotModelled.DdlPrimaryKeyShape");
         Assert.True(ActionExecutor.Execute("CREATE TABLE Pk2 (a LONG, b LONG, CONSTRAINT PK_2 PRIMARY KEY (a, b))", db).Succeeded);
         // evidence/r-q55-cat-pct/ddl-unnamed-pk-accdb: column-level, table-level composite, and ALTER TABLE unnamed PK.

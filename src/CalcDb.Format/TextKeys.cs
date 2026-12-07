@@ -378,7 +378,7 @@ internal static class TextKeys
                 idx += ov.AdvanceChars - 1;
                 continue;
             }
-            if (sort.Family == TextSortFamily.GeneralLegacy && c is ProlongedMark or HalfwidthProlongedMark)
+            if (sort.Family is TextSortFamily.GeneralLegacy or TextSortFamily.General && c is ProlongedMark or HalfwidthProlongedMark)
             {
                 // R-SORT-3 SORT-DERIVE (b999; qualified.md "SORT-CHECK key bytes (b999)"; r-sort-3c, r-sort-3d): the mark
                 // has no weight of its own. At the start it is FF FF; after a kana it takes the primary of that kana's
@@ -421,19 +421,13 @@ internal static class TextKeys
             switch (r.Class)
             {
                 case TextRecordClass.Simple:
-                    ReadOnlySpan<byte> inline = sort.Payload(r.InlineStart, r.InlineLength);
-                    inline.CopyTo(dest[p..]);
+                    sort.Payload(r.InlineStart, r.InlineLength).CopyTo(dest[p..]);
                     p += r.InlineLength;
                     // General – Legacy writes one placeholder per primary letter in an expansion (Æé, æé, Œé, ße, ĳé keep two
                     // before é's 0E, r-sort-3c/create-accdb), whereas 2-byte single punctuation/symbol weights such as '_' (2B 03,
                     // first byte < 0x4A) write one placeholder (r-q63-ready-gate 0185fad55b.a1 TBig P53/P54).
                     // General (1033/1) always writes one (r-sort-3/create-version-256).
-                    int placeholders = sort.Family == TextSortFamily.GeneralLegacy
-                        && inline.Length >= 2
-                        && inline[0] is >= 0x4A and <= 0x78
-                        && inline[1] is >= 0x4A and <= 0x78
-                        ? r.InlineLength
-                        : 1;
+                    int placeholders = sort.SimplePlaceholderCount(in r);
                     secondary.Slice(s, placeholders).Fill(Placeholder);
                     s += placeholders;
                     offset += placeholders;
@@ -471,7 +465,6 @@ internal static class TextKeys
                     else
                     {
                         secondary[s++] = modifier;
-                        offset++;
                     }
                     break;
                 case TextRecordClass.Unprintable:

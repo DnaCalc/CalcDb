@@ -524,10 +524,10 @@ public sealed class RelationshipTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public void Multiple_cascading_relationships_to_same_child_table_refuse_cleanly()
+    public void Multiple_cascading_relationships_on_same_foreign_column_refuse_cleanly()
     {
-        // BUG-REV-020: RelationshipProbe.CheckUpdate / CheckDelete must count cascading relationships rather than
-        // deduplicating child table names, so two cascading FKs targeting the same child table refuse cleanly.
+        // BUG-REV-020: Multiple cascading FKs targeting the same foreign-key column (PID) of a child table
+        // refuse cleanly (distinct-column dual cascade R_U1/R_U2, R_D1/R_D2 is admitted per r-q73-q4.a1 Part C).
         using var fixture = new ReplayFixture(RelAccdb);
         using var ws = NewWorkspace(fixture);
 

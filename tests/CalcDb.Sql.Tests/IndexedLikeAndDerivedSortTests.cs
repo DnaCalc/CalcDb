@@ -282,6 +282,17 @@ public sealed class IndexedLikeAndDerivedSortTests(ITestOutputHelper output)
         // Positional unprintable character ('-') in prefix refuses at bind time with NotModelled.IndexedLike.
         AssertBindNotModelled(db, "SELECT ID FROM A WHERE K LIKE 'a-b*'", "NotModelled.IndexedLike");
 
+        // BUG-HRV-034: 2-byte non-Latin Simple weight ('_') emits 1 placeholder (not 2), and leading
+        // UnprintableModifier ('\u0301', '\u3099') does not increment positional offset, so '_*', '\u0301a*', and '\u3099\u00E9*'
+        // admit '_-x', '\u0301a-x', and '\u3099\u00E9-x'; a trailing 0x01 modifier with no >0x02 weight ('\u3099a*') stays refused.
+        Assert.True(ActionExecutor.Execute("INSERT INTO A (ID, K, P) VALUES (3, '_-x', 'x')", db).Succeeded);
+        Assert.True(ActionExecutor.Execute("INSERT INTO A (ID, K, P) VALUES (4, '\u0301a-x', 'x')", db).Succeeded);
+        Assert.True(ActionExecutor.Execute("INSERT INTO A (ID, K, P) VALUES (5, '\u3099\u00E9-x', 'x')", db).Succeeded);
+        Assert.Equal([3], ReadIds(db, "SELECT ID FROM A WHERE K LIKE '_*' ORDER BY ID", ResultKind.Snapshot));
+        Assert.Equal([4], ReadIds(db, "SELECT ID FROM A WHERE K LIKE '\u0301a*' ORDER BY ID", ResultKind.Snapshot));
+        Assert.Equal([5], ReadIds(db, "SELECT ID FROM A WHERE K LIKE '\u3099\u00E9*' ORDER BY ID", ResultKind.Snapshot));
+        AssertBindNotModelled(db, "SELECT ID FROM A WHERE K LIKE '\u3099a*'", "NotModelled.IndexedLike");
+
         // BUG-HRV-009 (Northwind.MDB 790[43] / lab-hrv-b2.northwind-mdb-eszett-seek.750a001efd.a1):
         // 'æ' emits 2 placeholders and advances positional offset by 2, so '-' in "æ-b" is at offset 2 (after 'ae'),
         // matching 'ae*'; whereas "a-b" has '-' at offset 1 (< 2) inside multi-char prefix 'ab*' and refuses (F2).
