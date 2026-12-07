@@ -210,7 +210,9 @@ public sealed partial class SchemaWriterTests
             Assert.True(put.Succeeded, put.Accepted.Detail ?? put.Refused?.NotWritten);
             ResolutionOutcome commitOut = sCommit.Workspace.CommitTrans();
             Assert.Equal(MutationOpen.Publication, commitOut.Open);
+            Assert.Equal(1, sCommit.Workspace.Depth);
             Assert.Equal(MutationOpen.None, sCommit.Workspace.Rollback().Open);
+            Assert.Equal(0, sCommit.Workspace.Depth);
         }
 
         // Fresh exclusive ACCDB PMemo3 (8600-char Memo) allocates a 5-page LvProp chain (42..46, 47p, 0:3584=0x03, 1:4037..4040=80FFFFFF).

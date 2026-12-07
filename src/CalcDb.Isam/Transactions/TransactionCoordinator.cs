@@ -234,6 +234,13 @@ public enum DeferredCatalogCommitKind
     /// <c>TableDefs.Append</c> when sooner (&lt; 0.50 s), or flushes it first at <c>Database.Close</c> (+1).
     /// </summary>
     TableDefAppend,
+
+    /// <summary>
+    /// Deferred TableDef / MSysObjects rewrite queued by DAO <c>TableDefs(t).Fields.Delete</c>
+    /// (<c>evidence/r-q57-ready-gate/dao-fields-delete-unindexed-accdb</c>). Must flush before any subsequent
+    /// TableDef-modifying DDL or property update so the dropped column is never resurrected (BUG-REV-024).
+    /// </summary>
+    DaoDropColumn,
 }
 
 /// <summary>
@@ -1508,9 +1515,12 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     }
 
     private static string PendingDeferredCommitDetail(DeferredCatalogCommit pending, string operation) =>
-        pending.Kind == DeferredCatalogCommitKind.TableDefAppend
-            ? $"{operation} while a DAO TableDefs.Append deferred TableDef write (page {pending.PendingTableDefPage}) is pending is not recorded (qualified.md R-FMT-2, R-CRASH-1 r-q41)"
-            : $"{operation} while a QueryDef deferred catalog commit is pending is not recorded (qualified.md R-CAT-1 CAT-Q r-q39)";
+        pending.Kind switch
+        {
+            DeferredCatalogCommitKind.TableDefAppend => $"{operation} while a DAO TableDefs.Append deferred TableDef write (page {pending.PendingTableDefPage}) is pending is not recorded (qualified.md R-FMT-2, R-CRASH-1 r-q41)",
+            DeferredCatalogCommitKind.DaoDropColumn => $"{operation} while a DAO TableDef.Fields.Delete deferred write is pending is not recorded (BUG-REV-024)",
+            _ => $"{operation} while a QueryDef deferred catalog commit is pending is not recorded (qualified.md R-CAT-1 CAT-Q r-q39)",
+        };
 
     /// <summary>
     /// Unused pages of this session's active 32-page page-1 reservation on <paramref name="cache"/> available for
@@ -2118,11 +2128,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             _sideEffectRoles.Clear();
             _pendingCloseCommit.Clear();
         }
-        foreach (PopulationFamily pop in _populations)
-        {
-            pop.OnTransactionRollback(top);
-        }
-        NotifyTableCursorsRollback(_frames.Count);
+        NotifyRollbackObservers(top, _frames.Count);
         return new ResolutionOutcome(null, open, detail);
     }
 
@@ -2182,6 +2188,60 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                         }
                         return new ResolutionOutcome(new MutationError(MutationError.LockedBySession, MutationErrorSource.Workspace));
                     }
+                }
+            }
+        }
+        if (_frames.Count == 1 && top.PropertyTxnRollbacks is { Count: > 0 })
+        {
+            return new ResolutionOutcome(null, MutationOpen.Publication, "committing user-property mutations inside BeginTrans is not recorded (r-q72-q2)", top.Changes.Count);
+        }
+        // Pre-flight depth-1 CommitTrans staging & planning (extent reservations and freeing pending rolled-back pages)
+        // BEFORE popping _frames, committing baseline scopes, or queuing _pending changes (BUG-REV-017).
+        List<(PageCache Cache, List<PageEdit> ReserveEdits, List<uint> UnusedPages)>? plannedCommitExtentReservations = null;
+        List<(PageCache Cache, FileParticipant Participant, List<PageEdit> FreeEdits)>? plannedCommitFreeEdits = null;
+        if (_frames.Count == 1 && (top.Changes.Count > 0 || _participants.Values.Any(p => p.Overlay.ChangedPages.Count > 0)))
+        {
+            if (top.HasAnySchemaChanges && Publisher is not null)
+            {
+                FormatDescriptor dRes = FormatDescriptor.Jet4Family;
+                foreach (FileParticipant p in _participants.Values)
+                {
+                    if (!top.HasSchemaPageAllocationFor(p.Cache) || IsExclusive(p.Cache) || _allocatedGlobalMap.Contains(p.Cache) || HasActiveExtentReservation(p.Cache) || !HasCommitCounterHeader(p.Cache))
+                    {
+                        continue;
+                    }
+                    ulong baseExtent = p.Cache.KnownExtentPages;
+                    if (top.SchemaBaseExtent is not null && top.SchemaBaseExtent.TryGetValue(p.Cache, out ulong recordedBase) && recordedBase > baseExtent)
+                    {
+                        baseExtent = recordedBase;
+                    }
+                    var allocator = new PageAllocator(p.Cache, dRes, baseExtent);
+                    if (allocator.TryPlanOverlayExtentReservation(p.Overlay, out List<PageEdit> reserveEdits, out List<uint> unusedPages, out _))
+                    {
+                        (plannedCommitExtentReservations ??= []).Add((p.Cache, reserveEdits, unusedPages));
+                    }
+                }
+            }
+            if (_pendingRolledBackPages.Count > 0 && top.HasAnySchemaChanges && Publisher is not null)
+            {
+                FormatDescriptor dRbFree = FormatDescriptor.Jet4Family;
+                foreach ((PageCache rbCache, List<uint> rbPages) in _pendingRolledBackPages)
+                {
+                    if (rbPages.Count == 0 || !_participants.TryGetValue(rbCache, out FileParticipant? p))
+                    {
+                        continue;
+                    }
+                    var freeAllocator = new PageAllocator(rbCache, dRbFree, rbCache.KnownExtentPages);
+                    List<PageEdit> freeEdits = new(rbPages.Count);
+                    foreach (uint rbPg in rbPages)
+                    {
+                        if (freeAllocator.Free(p.Overlay, rbPg, out string? freeFail) is not { } freeEdit)
+                        {
+                            return new ResolutionOutcome(null, MutationOpen.Publication, $"CommitTrans could not free pending rolled-back page {rbPg}: {freeFail}", top.Changes.Count);
+                        }
+                        freeEdits.Add(freeEdit);
+                    }
+                    (plannedCommitFreeEdits ??= []).Add((rbCache, p, freeEdits));
                 }
             }
         }
@@ -2299,65 +2359,36 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         {
             return ResolveEmptyCommit(top, options == 1);
         }
-        if (top.PropertyTxnRollbacks is { Count: > 0 })
-        {
-            return new ResolutionOutcome(null, MutationOpen.Publication, "committing user-property mutations inside BeginTrans is not recorded (r-q72-q2)", resolved);
-        }
-        // 4nfc (evidence/r-q28-schema-write-open/txn-*-commit, evidence/r-q53-conv-abspos-subq-loc/txnddl-commit-rollback-*,
-        // dao-ddl-begintrans-*): committing a depth-1 transactional DDL level that allocated pages on a shared file with
-        // no prior global-map activity reserves the remaining unused bits of the 32-page block on page 1 in the CommitTrans
-        // commit and queues them for release at Database.Close.
         List<(PageCache Cache, List<uint> UnusedPages)>? commitExtentReservations = null;
-        if (top.HasAnySchemaChanges && Publisher is not null)
+        if (plannedCommitExtentReservations is not null)
         {
-            FormatDescriptor dRes = FormatDescriptor.Jet4Family;
-            foreach (FileParticipant p in _participants.Values)
+            foreach ((PageCache resCache, List<PageEdit> reserveEdits, List<uint> unusedPages) in plannedCommitExtentReservations)
             {
-                if (!top.HasSchemaPageAllocationFor(p.Cache) || IsExclusive(p.Cache) || _allocatedGlobalMap.Contains(p.Cache) || HasActiveExtentReservation(p.Cache) || !HasCommitCounterHeader(p.Cache))
+                if (!_participants.TryGetValue(resCache, out FileParticipant? p))
                 {
                     continue;
                 }
-                ulong baseExtent = p.Cache.KnownExtentPages;
-                if (top.SchemaBaseExtent is not null && top.SchemaBaseExtent.TryGetValue(p.Cache, out ulong recordedBase) && recordedBase > baseExtent)
+                foreach (PageEdit re in reserveEdits)
                 {
-                    baseExtent = recordedBase;
+                    EditResult resEdited = p.Edit(re.Page, re.Delta);
+                    if (!resEdited.Succeeded)
+                    {
+                        return new ResolutionOutcome(null, MutationOpen.Publication, $"page {re.Page} could not take the CommitTrans extent reservation: {resEdited.Failure} {resEdited.Detail}", resolved);
+                    }
+                    _sideEffectRoles[(p.Cache, re.Page)] = PageRole.Map;
                 }
-                var allocator = new PageAllocator(p.Cache, dRes, baseExtent);
-                if (allocator.TryPlanOverlayExtentReservation(p.Overlay, out List<PageEdit> reserveEdits, out List<uint> unusedPages, out _))
+                if (unusedPages.Count > 0)
                 {
-                    foreach (PageEdit re in reserveEdits)
-                    {
-                        EditResult resEdited = p.Edit(re.Page, re.Delta);
-                        if (!resEdited.Succeeded)
-                        {
-                            return new ResolutionOutcome(null, MutationOpen.Publication, $"page {re.Page} could not take the CommitTrans extent reservation: {resEdited.Failure} {resEdited.Detail}", resolved);
-                        }
-                        _sideEffectRoles[(p.Cache, re.Page)] = PageRole.Map;
-                    }
-                    if (unusedPages.Count > 0)
-                    {
-                        (commitExtentReservations ??= []).Add((p.Cache, unusedPages));
-                    }
+                    (commitExtentReservations ??= []).Add((p.Cache, unusedPages));
                 }
             }
         }
-        if (_pendingRolledBackPages.Count > 0 && top.HasAnySchemaChanges && Publisher is not null)
+        if (plannedCommitFreeEdits is not null)
         {
-            FormatDescriptor dRbFree = FormatDescriptor.Jet4Family;
-            foreach ((PageCache rbCache, List<uint> rbPages) in _pendingRolledBackPages.ToArray())
+            foreach ((PageCache rbCache, FileParticipant p, List<PageEdit> freeEdits) in plannedCommitFreeEdits)
             {
-                if (rbPages.Count == 0 || !_participants.TryGetValue(rbCache, out FileParticipant? p))
+                foreach (PageEdit freeEdit in freeEdits)
                 {
-                    continue;
-                }
-                var freeAllocator = new PageAllocator(rbCache, dRbFree, rbCache.KnownExtentPages);
-                bool allFreed = true;
-                foreach (uint rbPg in rbPages)
-                {
-                    if (freeAllocator.Free(p.Overlay, rbPg, out string? freeFail) is not { } freeEdit)
-                    {
-                        return new ResolutionOutcome(null, MutationOpen.Publication, $"CommitTrans could not free pending rolled-back page {rbPg}: {freeFail}", resolved);
-                    }
                     EditResult freeRes = p.Edit(freeEdit.Page, freeEdit.Delta);
                     if (!freeRes.Succeeded)
                     {
@@ -2365,10 +2396,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                     }
                     _sideEffectRoles[(rbCache, freeEdit.Page)] = PageRole.Map;
                 }
-                if (allFreed)
-                {
-                    _pendingRolledBackPages.Remove(rbCache);
-                }
+                _pendingRolledBackPages.Remove(rbCache);
             }
         }
         if (_pendingDdlRollbackRowCountDeltas.Count > 0 || _pendingDdlRollbackUniqueEntryCounts.Count > 0)
@@ -4658,24 +4686,45 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         {
             _frames.RemoveAt(_frames.Count - 1);
             ResolutionOutcome stmtOutcome = RollbackStatementFrame(top);
-            foreach (PopulationFamily pop in _populations)
-            {
-                pop.OnTransactionRollback(top);
-            }
-            NotifyTableCursorsRollback(_frames.Count);
+            NotifyRollbackObservers(top, _frames.Count);
             return stmtOutcome;
         }
-        // Every refusal is decided before the level is touched: a refused Rollback changes nothing.
+        // Every refusal and read-only plan is decided before the level is touched: a refused Rollback changes nothing (BUG-REV-017).
         if (PlanRolledBackAutoNumbers(top, out RolledBackAutoNumbers? write) is { } refused)
         {
             return refused;
         }
         StatementCounters? nestedCounters = _frames.Count == 2 ? PlanNestedRollbackCounters(top) : null;
-        _frames.RemoveAt(_frames.Count - 1);
-        Consume(top.Changes);
-        UnindexChanges(top.Changes);
-        if (_frames.Count > 0)
+        if (_frames.Count > 1 && nestedCounters is not null)
         {
+            // Verify parent pages exist in base cache or parent participant before rolling back overlay scopes or popping _frames.
+            FormatDescriptor dPre = FormatDescriptor.Jet4Family;
+            if (!_participants.TryGetValue(nestedCounters.File, out FileParticipant? preParent))
+            {
+                return new ResolutionOutcome(null, MutationOpen.Publication, "inner Rollback target file participant is missing", top.Changes.Count);
+            }
+            foreach ((uint tdefPage, _) in nestedCounters.Snapshots)
+            {
+                using PagePin? tpin = preParent.Cache.Pin(tdefPage).Pin;
+                if (tpin is null && !preParent.Overlay.ChangedPages.Contains(tdefPage))
+                {
+                    return new ResolutionOutcome(null, MutationOpen.Publication, $"TableDef page {tdefPage} has no readable image for inner Rollback", top.Changes.Count);
+                }
+            }
+            if (nestedCounters.TookPage && AccdbHeader(nestedCounters.File) is true)
+            {
+                using PagePin? gpin = preParent.Cache.Pin(dPre.Map.GlobalMapPage).Pin;
+                if (gpin is null && !preParent.Overlay.ChangedPages.Contains(dPre.Map.GlobalMapPage))
+                {
+                    return new ResolutionOutcome(null, MutationOpen.Publication, $"page {dPre.Map.GlobalMapPage} has no readable image for inner Rollback", top.Changes.Count);
+                }
+            }
+        }
+        if (_frames.Count > 1)
+        {
+            _frames.RemoveAt(_frames.Count - 1);
+            Consume(top.Changes);
+            UnindexChanges(top.Changes);
             if (nestedCounters is not null)
             {
                 // R-TXN-1 TXN-STMT, R-CRASH-1 CRASH-ORDER (evidence/r-q27-autonumber-txn/ins-nested-inner-rb-outer-commit,
@@ -4694,6 +4743,11 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                     EditResult edited = parent.Edit(tdefPage, snap);
                     if (!edited.Succeeded)
                     {
+                        foreach (EditFrame e in _edits.ToArray())
+                        {
+                            e.DropForRollback();
+                        }
+                        NotifyRollbackObservers(top, _frames.Count);
                         return new ResolutionOutcome(null, MutationOpen.Publication, $"TableDef page {tdefPage} could not take the counters the inner level reached: {edited.Failure} {edited.Detail}", top.Changes.Count);
                     }
                     _sideEffectRoles[(nestedCounters.File, tdefPage)] = PageRole.Catalog;
@@ -4706,6 +4760,11 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                         EditResult mapEdit = parent.Edit(globalMapPage, NoOpPageDelta.Instance);
                         if (!mapEdit.Succeeded)
                         {
+                            foreach (EditFrame e in _edits.ToArray())
+                            {
+                                e.DropForRollback();
+                            }
+                            NotifyRollbackObservers(top, _frames.Count);
                             return new ResolutionOutcome(null, MutationOpen.Publication, $"page {globalMapPage} could not join the inner Rollback's counters: {mapEdit.Failure} {mapEdit.Detail}", top.Changes.Count);
                         }
                         _sideEffectRoles[(nestedCounters.File, globalMapPage)] = PageRole.Map;
@@ -4741,19 +4800,11 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             {
                 e.DropForRollback();
             }
-            foreach (PopulationFamily pop in _populations)
-            {
-                pop.OnTransactionRollback(top);
-            }
-            NotifyTableCursorsRollback(_frames.Count);
+            NotifyRollbackObservers(top, _frames.Count);
             return new ResolutionOutcome(ResolvedChanges: top.Changes.Count);
         }
-        // 4nfc (evidence/r-q28-schema-write-open/txn-*-rollback, evidence/r-q53-conv-abspos-subq-loc/txnddl-commit-rollback-*,
-        // dao-ddl-begintrans-*): rolling back a depth-1 transactional DDL level that allocated pages publishes one live
-        // page-1 32-page extent reservation commit (+1 on 0xE02, file length unchanged) and defers the reached MSysObjects
-        // (page 2) & MSysACEs (page 3) TableDef counts plus page-1 restoration to Close (+1 for 1 catalog-allocating DDL
-        // op per r-q28, +2 for 2+ catalog-allocating DDL ops per r-q53). A DDL rollback with 0 page allocations (such as
-        // Relations.Delete in dao-ddl-begintrans Phase 3) writes 0 bytes.
+        // Depth-1 pre-flight: plan ALL DDL/property rollback work and check all 5 depth-1 refusals BEFORE popping _frames,
+        // consuming changes, or mutating _pendingDdlRollback* / _pendingRolledBackPages (BUG-REV-017).
         if (top.HasAnySchemaChanges && write is not null)
         {
             return new ResolutionOutcome(null, MutationOpen.Publication, "rolling back a transactional DDL level that also consumed AutoNumbers is not recorded (4nfc)", top.Changes.Count);
@@ -4761,6 +4812,8 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         List<(PageCache Cache, List<PageEdit> ReserveEdits, List<uint> ReservedPages, List<PageEdit> CatalogCountEdits, bool SplitClose)>? ddlRollbackPlans = null;
         List<(PageCache Cache, ExplicitFrame.PropertyTxnRollbackPlan Plan)>? propertyTxnRollbackPlans = null;
         List<PageCache>? daoReservedRollbackCounterCaches = null;
+        List<((PageCache Cache, uint Page) Key, int Delta)>? plannedDdlRowCountDeltas = null;
+        List<(PageCache Cache, List<uint> ConsumedReserved, List<(uint Page, int[] PhysicalIndexes)> UniqueCarry)>? plannedReservedPageRollbacks = null;
         (PageCache File, uint TableDefPage, TableDefCounterSnapshotDelta Snapshot)? depth1NonAutoCloseEdit = null;
         List<(PageCache File, List<PageEdit> Edits)>? outerNonAutoCloseEdits = null;
         if (top.HasAnySchemaChanges && Publisher is not null && write is null)
@@ -4824,11 +4877,6 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 }
                 else
                 {
-                    // 4nfc (evidence/r-q53-conv-abspos-subq-loc/dao-ddl-begintrans-accdb, dao-ddl-begintrans-mdb Phase 3)
-                    // and r-q58-ready-gate/ddl-create-table-in-txn-after-globalmap-accdb:
-                    // rolling back a 0-allocation depth-1 DDL level writes 0 bytes live, frees any consumed session-reserved
-                    // pages into PendingRolledBackPages, and retains in-memory RowCount and UniqueEntryCount deltas on
-                    // MSysObjects (page 2) and MSysACEs (page 3) for the next depth-0/CommitTrans write editing those pages.
                     List<uint> txnConsumedReserved = [];
                     for (int ci = 0; ci < top.Changes.Count; ci++)
                     {
@@ -4856,8 +4904,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                             int delta = (int)ovSnap.RowCount - (int)baseSnap.RowCount;
                             if (delta < 0 || (txnConsumedReserved.Count > 0 && delta > 0))
                             {
-                                (PageCache, uint) key = (p.Cache, catPage);
-                                _pendingDdlRollbackRowCountDeltas[key] = _pendingDdlRollbackRowCountDeltas.GetValueOrDefault(key) + delta;
+                                (plannedDdlRowCountDeltas ??= []).Add(((p.Cache, catPage), delta));
                             }
                             if (txnConsumedReserved.Count > 0)
                             {
@@ -4880,7 +4927,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                     }
                     if (txnConsumedReserved.Count > 0 || uniqueCarry.Count > 0)
                     {
-                        RecordReservedPageRollback(p.Cache, txnConsumedReserved, uniqueCarry);
+                        (plannedReservedPageRollbacks ??= []).Add((p.Cache, txnConsumedReserved, uniqueCarry));
                         if (txnConsumedReserved.Count > 0 && !IsExclusive(p.Cache) && top.HasDaoCreatedTableFor(p.Cache) && HasCommitCounterHeader(p.Cache))
                         {
                             (daoReservedRollbackCounterCaches ??= []).Add(p.Cache);
@@ -4893,9 +4940,6 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         {
             if (top.RolledBackNonAutoCloseCommits is { Count: > 0 } outerNonAutoClose)
             {
-                // evidence/r-q65-ready-gate/percent-position-small-and-outer-rollback-accdb (6f38ad30ea.a1 calls 248-304):
-                // outer Rollback after an inner Rollback on a non-AutoNumber table defers level 1's reached TableDef
-                // counters and requires the extra Close commit (+2 total on 0xE02 at Close).
                 FormatDescriptor dOuterNonAuto = FormatDescriptor.Jet4Family;
                 foreach (PageCache nonAutoCache in outerNonAutoClose)
                 {
@@ -4923,16 +4967,29 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             }
             else if (top.Changes.Count > 0)
             {
-                // Only defer reached TableDef counts on depth-1 non-AutoNumber rollback when the session already holds
-                // pending close-commit state (e.g. a created table / 32-page extent reservation in
-                // evidence/r-q63-ready-gate/edit-publication-remaining-accdb-mdb); an opened existing DB with no
-                // close-commit must not flush reached counts or bump 0xE02 at Close
-                // (evidence/r-q-cursor-dao/index-distinctcount-dml, evidence/r-def-cursor-dao/addnew-landing-by-index-and-type).
                 if (TryPlanNonAutoInsertCounters(top, out PageCache? nonAutoFile, out uint nonAutoTdefPage, out TableDefCounterSnapshotDelta? nonAutoSnap)
                     && NeedsCloseCommit(nonAutoFile!))
                 {
                     depth1NonAutoCloseEdit = (nonAutoFile!, nonAutoTdefPage, nonAutoSnap!);
                 }
+            }
+        }
+        // All pre-flight checks passed: commit the depth-1 rollback cleanly.
+        _frames.RemoveAt(_frames.Count - 1);
+        Consume(top.Changes);
+        UnindexChanges(top.Changes);
+        if (plannedDdlRowCountDeltas is not null)
+        {
+            foreach (((PageCache Cache, uint Page) key, int delta) in plannedDdlRowCountDeltas)
+            {
+                _pendingDdlRollbackRowCountDeltas[key] = _pendingDdlRollbackRowCountDeltas.GetValueOrDefault(key) + delta;
+            }
+        }
+        if (plannedReservedPageRollbacks is not null)
+        {
+            foreach ((PageCache rbCache, List<uint> consumedReserved, List<(uint Page, int[] PhysicalIndexes)> uniqueCarry) in plannedReservedPageRollbacks)
+            {
+                RecordReservedPageRollback(rbCache, consumedReserved, uniqueCarry);
             }
         }
         foreach (EditFrame e in _edits.ToArray())
@@ -4942,11 +4999,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         // Purely private changes: no native restore, only this locker's grants end (II-09 §25, T-TXN-31).
         ReleaseLocks(LockLifetime.Transaction);
         RestoreOrReleaseParticipants(top, _statementScopedParticipants);
-        foreach (PopulationFamily pop in _populations)
-        {
-            pop.OnTransactionRollback(top);
-        }
-        NotifyTableCursorsRollback(_frames.Count);
+        NotifyRollbackObservers(top, _frames.Count);
         _sideEffectRoles.Clear();
         _pendingCloseCommit.Clear();
         _lazyBursts.Clear();
@@ -6094,6 +6147,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                     pop.OnTransactionRollback(frame);
                 }
             }
+            NotifyTableCursorsRollback(0);
         }
     }
 
@@ -6298,11 +6352,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                     }
                 }
             }
-            foreach (PopulationFamily pop in _populations)
-            {
-                pop.OnTransactionRollback(own);
-            }
-            NotifyTableCursorsRollback(_frames.Count);
+            NotifyRollbackObservers(own, _frames.Count);
         }
 
         HashSet<FileParticipant>? scopedSet = scopedParticipants is { Count: > 0 }
@@ -6546,7 +6596,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 }
                 if (_deferredCatalogCommit.TryGetValue(physical.File, out DeferredCatalogCommit? pendingDeferred))
                 {
-                    if (pendingDeferred.Kind == DeferredCatalogCommitKind.TableDefAppend
+                    if (pendingDeferred.Kind is DeferredCatalogCommitKind.TableDefAppend or DeferredCatalogCommitKind.DaoDropColumn
                         && _frames.Count == 0
                         && !_participants.ContainsKey(physical.File))
                     {
@@ -6727,6 +6777,31 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     /// the statement publishes at its end as an immediate commit (+1 on the Jet 4 MDB or ACCDB page-0 counter per DDL
     /// statement: evidence/r-q11-ddl-closure, evidence/r-q34-ddl-sweep/*-mdb-*, evidence/r-q40-mdb-counter).
     /// </summary>
+    public string? PreFlightNonDeferredSchemaChange(PageCache file)
+    {
+        if (IsOrdinaryAdmissionClosed)
+        {
+            return "ordinary admission is closed";
+        }
+        if (_unresolved.Contains(file))
+        {
+            return "the file's last publication of this Workspace needs resolution (W-05/resolution-live-rollback)";
+        }
+        if (_jet4MdbRollbackPending.Contains(file))
+        {
+            return PendingJet4MdbRollbackWriteDetail;
+        }
+        if (_deferredCatalogCommit.TryGetValue(file, out DeferredCatalogCommit? pendingDeferred))
+        {
+            return PendingDeferredCommitDetail(pendingDeferred, "a catalog write");
+        }
+        if (file.HasPendingRollbackExtent)
+        {
+            return file.HasOtherRollbackExtentOwner(Locker) ? OtherWorkspaceRollbackExtentDetail : PendingRollbackExtentWriteDetail;
+        }
+        return null;
+    }
+
     public AcceptOutcome AcceptSchemaChange(
         PageCache file,
         MutationSemantics catalogTable,
@@ -7307,6 +7382,15 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         {
             _tableCursors[i].OnTransactionCommit(newDepth);
         }
+    }
+
+    private void NotifyRollbackObservers(ExplicitFrame frame, int newDepth)
+    {
+        foreach (PopulationFamily pop in _populations)
+        {
+            pop.OnTransactionRollback(frame);
+        }
+        NotifyTableCursorsRollback(newDepth);
     }
 
     private void NotifyTableCursorsRollback(int newDepth)

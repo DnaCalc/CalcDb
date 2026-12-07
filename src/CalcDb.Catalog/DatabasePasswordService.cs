@@ -1,4 +1,6 @@
+using System.Buffers;
 using System.Buffers.Binary;
+using System.Collections;
 using CalcDb.Format;
 using CalcDb.Isam;
 using CalcDb.Isam.Edit;
@@ -295,26 +297,20 @@ public static class DatabasePasswordService
                 "ACCDB NewPassword requires an EncryptedDatabaseFile backing so pages 1..N are re-encrypted/decrypted on disk");
         }
 
+        if (workspace.PreFlightNonDeferredSchemaChange(cache) is { } preFail)
+        {
+            return new NewPasswordOutcome(null, null, Accepted: new AcceptOutcome(false, null, MutationOpen.Publication, preFail));
+        }
+
         if (ensureWritable is not null)
         {
-            var allPages = new ulong[pageCount];
-            for (ulong pg = 0; pg < pageCount; pg++)
+            if (ensureWritable(new PageRangeCollection(pageCount)) is { } writeFail)
             {
-                allPages[pg] = pg;
-            }
-            if (ensureWritable(allPages) is { } writeFail)
-            {
-                return new NewPasswordOutcome(null, null, "NotModelled.NewPasswordIo", writeFail);
+                return new NewPasswordOutcome(3043, $"Disk or network error. ({writeFail})");
             }
         }
 
-        byte[] newPage0 = currentPage0.ToArray();
-        IFormatPageCipher newCipher = DatabaseProtection.ApplyAccdbAgileHeaderProtection(newPage0, newPassword, d, accdbMaterial);
-
-        // Pin and snapshot plaintext pages 1..pageCount-1 before swapping the disk cipher.
-        // Because PageCache holds plaintext frames while EncryptedDatabaseFile transforms disk I/O,
-        // held Dynaset cursors remain valid across NewPassword (R-ENC-1 ENC-LIFE, a68320f3ea.a1 calls 66..78).
-        var plainPages = new byte[(int)(pageCount - 1)][];
+        // Verify all pages 0..pageCount-1 are readable via the active cipher before modifying any disk page.
         for (ulong pg = 1; pg < pageCount; pg++)
         {
             using PagePin? pin = cache.Pin(pg).Pin;
@@ -322,57 +318,196 @@ public static class DatabasePasswordService
             {
                 return new NewPasswordOutcome(null, null, "NotModelled.NewPassword", $"could not read page {pg} during ACCDB NewPassword");
             }
-            plainPages[pg - 1] = pin.Bytes.ToArray();
         }
 
-        // Write pages 1..pageCount-1 under the new cipher to the underlying file, swap active cipher,
-        // then publish page 0 through TransactionCoordinator so PageCache frame 0 + disk page 0 + 0xE00 update together.
-        byte[] scratch = new byte[d.PageSize];
-        for (ulong pg = 1; pg < pageCount; pg++)
+        byte[] newPage0 = currentPage0.ToArray();
+        IFormatPageCipher oldCipher = encryptedFile.ActiveCipher;
+        IFormatPageCipher newCipher = DatabaseProtection.ApplyAccdbAgileHeaderProtection(newPage0, newPassword, d, accdbMaterial);
+
+        int pageSize = d.PageSize;
+        byte[] plainBuf = ArrayPool<byte>.Shared.Rent(pageSize);
+        byte[] encodedBuf = ArrayPool<byte>.Shared.Rent(pageSize);
+        ulong lastWrittenPage = 0;
+        try
         {
-            byte[] plain = plainPages[pg - 1];
-            if (newCipher.Transforms(pg))
+            // Stream-write pages 1..pageCount-1 under newCipher with explicit rollback to oldCipher on any I/O failure.
+            // PageCache frames stay plaintext under EncryptedDatabaseFile, keeping held Dynasets valid (R-ENC-1 ENC-LIFE).
+            for (ulong pg = 1; pg < pageCount; pg++)
             {
-                newCipher.Encode(pg, plain, scratch);
+                using (PagePin? pin = cache.Pin(pg).Pin)
+                {
+                    if (pin is null)
+                    {
+                        RestoreDiskPages(encryptedFile.InnerFile, pageSize, lastWrittenPage, newCipher, oldCipher);
+                        return new NewPasswordOutcome(3043, $"Disk or network error. (could not read page {pg} during ACCDB NewPassword)");
+                    }
+                    pin.Bytes[..pageSize].CopyTo(plainBuf);
+                }
+
+                if (newCipher.Transforms(pg))
+                {
+                    newCipher.Encode(pg, plainBuf.AsSpan(0, pageSize), encodedBuf.AsSpan(0, pageSize));
+                }
+                else
+                {
+                    plainBuf.AsSpan(0, pageSize).CopyTo(encodedBuf);
+                }
+
+                TransferReceipt receipt = encryptedFile.InnerFile.WriteAt(pg * (ulong)pageSize, encodedBuf.AsMemory(0, pageSize));
+                if (receipt.Status != TransferStatus.Complete)
+                {
+                    if (receipt.ProvenPrefixBytes > 0 || receipt.PossibleEffect is not null)
+                    {
+                        RestoreSinglePlainPage(encryptedFile.InnerFile, pg, pageSize, plainBuf.AsSpan(0, pageSize), oldCipher);
+                    }
+                    RestoreDiskPages(encryptedFile.InnerFile, pageSize, lastWrittenPage, newCipher, oldCipher);
+                    return new NewPasswordOutcome(3043, $"Disk or network error. (writing re-keyed page {pg} failed: {receipt.Status})");
+                }
+                lastWrittenPage = pg;
+            }
+
+            FileOperationResult flushPages = encryptedFile.InnerFile.Flush();
+            if (!flushPages.Succeeded)
+            {
+                RestoreDiskPages(encryptedFile.InnerFile, pageSize, lastWrittenPage, newCipher, oldCipher);
+                return new NewPasswordOutcome(3043, $"Disk or network error. (flushing re-keyed pages failed: {flushPages.Operation} err={flushPages.NativeError})");
+            }
+
+            encryptedFile.SwapCipher(newCipher);
+
+            const int HeaderUpdateStart = 0x0014;
+            var headerEdit = new PageEdit(0, new BytePatch(HeaderUpdateStart, newPage0[HeaderUpdateStart..DatabaseHeaderEncoder.TrailingTableOffset]), PageRole.NativeState);
+            using MutationSemantics objectSemantics = MutationSemantics.Compile(
+                "MSysObjects",
+                catalog.ObjectTable,
+                null,
+                NoPasswordMutationRules.Instance,
+                d.IndexDescriptor);
+            AcceptOutcome accepted = workspace.AcceptSchemaChange(
+                cache,
+                objectSemantics,
+                p =>
+                {
+                    EditResult edited = p.Edit(headerEdit.Page, headerEdit.Delta);
+                    if (!edited.Succeeded)
+                    {
+                        return new CompiledChange(null, $"Database.NewPassword (ACCDB Agile) failed on page 0: {edited.Failure} {edited.Detail}");
+                    }
+                    return new CompiledChange(
+                        new PhysicalChange(
+                            cache,
+                            [headerEdit],
+                            [new LockResource(0, LockPurpose.TableDef)]),
+                        NotWritten: null);
+                });
+            if (!accepted.Accepted || accepted.Error is not null || accepted.Open != MutationOpen.None)
+            {
+                encryptedFile.SwapCipher(oldCipher);
+                RestoreDiskPages(encryptedFile.InnerFile, pageSize, lastWrittenPage, newCipher, oldCipher);
+                return new NewPasswordOutcome(null, null, Accepted: accepted);
+            }
+            return new NewPasswordOutcome(null, null, Accepted: accepted);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(plainBuf, clearArray: true);
+            ArrayPool<byte>.Shared.Return(encodedBuf, clearArray: true);
+        }
+    }
+
+    private static void RestoreSinglePlainPage(
+        IPositionedFile innerFile,
+        ulong pageNumber,
+        int pageSize,
+        ReadOnlySpan<byte> plain,
+        IFormatPageCipher oldCipher)
+    {
+        byte[] buf = ArrayPool<byte>.Shared.Rent(pageSize);
+        try
+        {
+            Span<byte> dst = buf.AsSpan(0, pageSize);
+            if (oldCipher.Transforms(pageNumber))
+            {
+                oldCipher.Encode(pageNumber, plain, dst);
             }
             else
             {
-                plain.CopyTo(scratch);
+                plain.CopyTo(dst);
             }
-            TransferReceipt receipt = encryptedFile.InnerFile.WriteAt(pg * (ulong)d.PageSize, scratch);
-            if (receipt.Status != TransferStatus.Complete)
+            _ = innerFile.WriteAt(pageNumber * (ulong)pageSize, buf.AsMemory(0, pageSize));
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buf, clearArray: true);
+        }
+    }
+
+    private static void RestoreDiskPages(
+        IPositionedFile innerFile,
+        int pageSize,
+        ulong lastWrittenPage,
+        IFormatPageCipher writtenCipher,
+        IFormatPageCipher restoreCipher)
+    {
+        if (lastWrittenPage == 0)
+        {
+            return;
+        }
+        byte[] diskBuf = ArrayPool<byte>.Shared.Rent(pageSize);
+        byte[] plainBuf = ArrayPool<byte>.Shared.Rent(pageSize);
+        try
+        {
+            for (ulong rp = 1; rp <= lastWrittenPage; rp++)
             {
-                return new NewPasswordOutcome(null, null, "NotModelled.NewPasswordIo", $"writing re-keyed page {pg} failed: {receipt.Status}");
+                ulong offset = rp * (ulong)pageSize;
+                TransferReceipt read = innerFile.ReadAt(offset, diskBuf.AsMemory(0, pageSize));
+                if (read.Status != TransferStatus.Complete)
+                {
+                    continue;
+                }
+                ReadOnlySpan<byte> plain;
+                if (writtenCipher.Transforms(rp))
+                {
+                    writtenCipher.Decode(rp, diskBuf.AsSpan(0, pageSize), plainBuf.AsSpan(0, pageSize));
+                    plain = plainBuf.AsSpan(0, pageSize);
+                }
+                else
+                {
+                    plain = diskBuf.AsSpan(0, pageSize);
+                }
+
+                if (restoreCipher.Transforms(rp))
+                {
+                    restoreCipher.Encode(rp, plain, diskBuf.AsSpan(0, pageSize));
+                }
+                else if (writtenCipher.Transforms(rp))
+                {
+                    plain.CopyTo(diskBuf.AsSpan(0, pageSize));
+                }
+                _ = innerFile.WriteAt(offset, diskBuf.AsMemory(0, pageSize));
+            }
+            _ = innerFile.Flush();
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(diskBuf, clearArray: true);
+            ArrayPool<byte>.Shared.Return(plainBuf, clearArray: true);
+        }
+    }
+
+    private sealed class PageRangeCollection(ulong count) : IReadOnlyCollection<ulong>
+    {
+        public int Count => count > int.MaxValue ? int.MaxValue : (int)count;
+
+        public IEnumerator<ulong> GetEnumerator()
+        {
+            for (ulong i = 0; i < count; i++)
+            {
+                yield return i;
             }
         }
-        encryptedFile.SwapCipher(newCipher);
 
-        const int HeaderUpdateStart = 0x0014;
-        var headerEdit = new PageEdit(0, new BytePatch(HeaderUpdateStart, newPage0[HeaderUpdateStart..DatabaseHeaderEncoder.TrailingTableOffset]), PageRole.NativeState);
-        using MutationSemantics objectSemantics = MutationSemantics.Compile(
-            "MSysObjects",
-            catalog.ObjectTable,
-            null,
-            NoPasswordMutationRules.Instance,
-            d.IndexDescriptor);
-        AcceptOutcome accepted = workspace.AcceptSchemaChange(
-            cache,
-            objectSemantics,
-            p =>
-            {
-                EditResult edited = p.Edit(headerEdit.Page, headerEdit.Delta);
-                if (!edited.Succeeded)
-                {
-                    return new CompiledChange(null, $"Database.NewPassword (ACCDB Agile) failed on page 0: {edited.Failure} {edited.Detail}");
-                }
-                return new CompiledChange(
-                    new PhysicalChange(
-                        cache,
-                        [headerEdit],
-                        [new LockResource(0, LockPurpose.TableDef)]),
-                    NotWritten: null);
-            });
-        return new NewPasswordOutcome(null, null, Accepted: accepted);
+        IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
     }
 
     private sealed class NoPasswordMutationRules : IMutationRuleBinder

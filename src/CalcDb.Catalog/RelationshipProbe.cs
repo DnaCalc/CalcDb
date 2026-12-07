@@ -393,7 +393,9 @@ internal sealed class CatalogRelationshipProbe(
                 }
                 else
                 {
-                    AddDistinct(cascadingTables, r.ForeignTable);
+                    // BUG-REV-020: count cascading relationships (not deduplicated child table names) so two
+                    // cascading FKs into the same child table are refused cleanly rather than misapplying cascades.
+                    cascadingTables.Add(r.ForeignTable);
                 }
             }
         }
@@ -511,7 +513,7 @@ internal sealed class CatalogRelationshipProbe(
             }
             else
             {
-                AddDistinct(cascadingTables, r.ForeignTable);
+                cascadingTables.Add(r.ForeignTable);
             }
         }
 
@@ -936,7 +938,7 @@ internal sealed class CatalogRelationshipProbe(
         }
         if (cascadingTables.Count > 1)
         {
-            return RelationshipOutcome.NotModelled($"a single parent mutation cascading into multiple child tables ({string.Join(", ", cascadingTables)}) is not recorded");
+            return RelationshipOutcome.NotModelled($"a single parent mutation cascading across multiple relationships ({string.Join(", ", cascadingTables)}) is not recorded");
         }
         if (openDetail is not null)
         {

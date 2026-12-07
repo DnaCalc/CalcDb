@@ -415,4 +415,102 @@ public sealed partial class SchemaWriterTests
         Assert.Equal(MoveOutcome.Moved, postCur.MoveNext());
         Assert.Equal("new", postCur.Read(vCol).Value.Text);
     }
+
+    [Fact]
+    public void BugFixes_Rev024_and_Crb061_drop_rename_truncation_and_complex_guards()
+    {
+        byte[] empty = NewDatabaseSynthesizer.SynthesizeImage(NewDatabaseRequest.AccdbGeneral(new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc)), D);
+
+        // 1. BUG-REV-024: DAO Fields.Delete followed by RenameColumn flushes DaoDropColumn first so RenameColumn
+        // never resurrects the dropped column and Close never clobbers the rename.
+        using (var s = new Session([.. empty], exclusive: false))
+        {
+            SchemaOutcome ct = s.Writer().CreateTable(s.Workspace, new CreateTableRequest("DR1", [Long("ID"), Long("OldDrop"), Long("KeepCol")], SchemaRoute.Dao), 0x40E6A2B93C4A6224UL, 0x40E6A2B93C4A6224UL);
+            Assert.True(ct.Succeeded, ct.Refused?.NotWritten ?? ct.Accepted.Detail);
+            s.SyncExtent();
+            SchemaOutcome daoDrop = s.Writer().AlterDropColumn(s.Workspace, new AlterDropColumnRequest("DR1", "OldDrop", SchemaRoute.Dao), 0x40E6A2B93C4A6224UL);
+            Assert.True(daoDrop.Succeeded, daoDrop.Refused?.NotWritten ?? daoDrop.Accepted.Detail);
+            s.SyncExtent();
+            SchemaOutcome rename = s.Writer().RenameColumn(s.Workspace, new RenameColumnRequest("DR1", "KeepCol", "RenamedCol", SchemaRoute.Dao), 0x40E6A2B93C4A6224UL);
+            Assert.True(rename.Succeeded, rename.Refused?.NotWritten ?? rename.Accepted.Detail);
+            s.SyncExtent();
+            s.Close();
+
+            byte[] closed = s.File.Snapshot();
+            using var reopen = new Session(closed);
+            TableDefinition td = OpenTableDef(reopen, "DR1");
+            Assert.DoesNotContain(td.Columns, c => c.Name == "OldDrop");
+            Assert.DoesNotContain(td.Columns, c => c.Name == "KeepCol");
+            Assert.Contains(td.Columns, c => c.Name == "RenamedCol");
+        }
+
+        // 2. BUG-CRB-061: TableDefEncoder rejects >128-byte identifiers; >=13-char host table VersionHistory truncates
+        // flat column names cleanly; DropTable/DropIndex/AlterDropColumn refuse complex tables, hidden backing tables,
+        // and internal 0x12 indexes cleanly.
+        byte[] pageBuf = new byte[D.PageSize];
+        var badSpec = new TableDefSpec(
+            TableType: 0x4E,
+            RowCount: 0,
+            AutoNumber: 0,
+            MaxColumns: 1,
+            VariableColumns: 0,
+            OwnedMap: new RowLocator(10, 0),
+            FreeMap: new RowLocator(10, 1),
+            Columns: [new ColumnSpec(new string('A', 65), NativeTypes.Long, 0, 0, 0, 0, 0x01, 0x00, 0, 4)],
+            PhysicalIndexes: [],
+            LogicalIndexes: [],
+            LvalColumnMaps: []);
+        Assert.Throws<ArgumentOutOfRangeException>(() => TableDefEncoder.Encode(pageBuf, badSpec, D));
+
+        using (var s = new Session([.. empty], exclusive: false))
+        {
+            const string longHost = "CustomerNotes"; // 13 chars -> old VersionHistory fkColName was 65 chars (130 bytes)
+            SchemaOutcome ct2 = s.Writer().CreateTable(s.Workspace, new CreateTableRequest(longHost, [new NewField("ID", NewFieldType.Long), new NewField("Notes", NewFieldType.Memo)], SchemaRoute.Dao), 0x40E6A2B93C4A6224UL, 0x40E6A2B93C4A6224UL);
+            Assert.True(ct2.Succeeded, ct2.Refused?.NotWritten ?? ct2.Accepted.Detail);
+            s.SyncExtent();
+            SchemaOutcome aoTrue = s.Writer().SetFieldAppendOnly(s.Workspace, longHost, "Notes", appendOnly: true, 0x40E6A2B93C4A6224UL);
+            Assert.True(aoTrue.Succeeded, aoTrue.Refused?.NotWritten ?? aoTrue.Accepted.Detail);
+            s.SyncExtent();
+
+            // Verify VersionHistory flat table TableDef decodes cleanly and its FK column name fits <= 64 chars.
+            CatalogSnapshot cat = CatalogBootstrap.Open(s.Cache, D, s.Pages, out _)!;
+            CatalogEntry vhFlat = cat.Entries.Single(e => CatalogObjectClassifier.IsComplexBackingTableName(e.Name) && e.Name.StartsWith("f_", StringComparison.OrdinalIgnoreCase));
+            TableDefinition vhFlatDef = OpenTableDef(s, vhFlat.Name);
+            Assert.All(vhFlatDef.Columns, c => Assert.True(c.Name.Length <= 64));
+
+            // Guard hidden complex backing tables, host tables with 0x12 columns, and internal 0x12 indexes.
+            SchemaOutcome dropHidden = s.Writer().DropTable(s.Workspace, new DropTableRequest(vhFlat.Name, SchemaRoute.Sql));
+            Assert.False(dropHidden.Succeeded);
+            SchemaOutcome dropHost = s.Writer().DropTable(s.Workspace, new DropTableRequest(longHost, SchemaRoute.Sql));
+            Assert.False(dropHost.Succeeded);
+
+            TableDefinition hostDef = OpenTableDef(s, longHost);
+            string vhIdxName = hostDef.LogicalIndexes.Single(li => hostDef.PhysicalIndexes[(int)li.PhysicalNumber].ExtendedFlags == 0x02).Name;
+            SchemaOutcome dropCxIdx = s.Writer().DropIndex(s.Workspace, new DropIndexRequest(longHost, vhIdxName, SchemaRoute.Sql), 0x40E6A2B93C4A6224UL);
+            Assert.False(dropCxIdx.Succeeded);
+
+            string vhColName = hostDef.Columns.Single(c => c.TypeCode == NativeTypes.Complex).Name;
+            SchemaOutcome dropCxCol = s.Writer().AlterDropColumn(s.Workspace, new AlterDropColumnRequest(longHost, vhColName, SchemaRoute.Sql), 0x40E6A2B93C4A6224UL);
+            Assert.False(dropCxCol.Succeeded);
+
+            // Case-insensitive AppendOnly re-set does not duplicate ColumnValues sections in LvProp.
+            Assert.True(s.Writer().SetFieldAppendOnly(s.Workspace, longHost, "notes", appendOnly: true, 0x40E6A2B93C4A6224UL).Succeeded);
+            s.SyncExtent();
+            CatalogSnapshot catAfter = CatalogBootstrap.Open(s.Cache, D, s.Pages, out _, readProperties: true)!;
+            PropertyBlob blob = PropertyBlob.Read(catAfter.LocalTables(D).Single(e => e.Name == longHost).Properties!, out _)!;
+            Assert.Single(blob.Maps, m => m.Kind == PropertySectionKind.ColumnValues && string.Equals(m.MapName, "Notes", StringComparison.OrdinalIgnoreCase));
+        }
+
+        // Ordinary column CreateIndex on a table that also carries a 0x12 complex column still succeeds.
+        using (var s = new Session([.. empty], exclusive: false))
+        {
+            Assert.True(s.Writer().CreateTable(s.Workspace, new CreateTableRequest("CxHost", [Long("ID")], SchemaRoute.Dao), 0x40E6A2B93C4A6224UL, 0x40E6A2B93C4A6224UL).Succeeded);
+            s.SyncExtent();
+            Assert.True(s.Writer().AddField(s.Workspace, new AddFieldRequest("CxHost", new NewField("Tags", NewFieldType.ComplexText), SchemaRoute.Dao), 0x40E6A2B93C4A6224UL).Succeeded);
+            s.Close();
+            s.SyncExtent();
+            SchemaOutcome addOrdIdx = s.Writer().CreateIndex(s.Workspace, new CreateIndexRequest("CxHost", new NewIndex("IX_CxHost_ID", ["ID"], PrimaryKey: false, Unique: false), SchemaRoute.Sql), 0x40E6A2B93C4A6224UL);
+            Assert.True(addOrdIdx.Succeeded, addOrdIdx.Refused?.NotWritten ?? addOrdIdx.Accepted.Detail);
+        }
+    }
 }

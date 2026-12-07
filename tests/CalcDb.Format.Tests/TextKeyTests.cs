@@ -129,10 +129,31 @@ public sealed class TextKeyTests
     [Fact]
     public void Unprintable_positions_count_units_with_inline_bytes()
     {
-        // II-05 §5.2: the pinned code gives Æ\u0001 position 800B and AE\u0001 800F although their primary output is
-        // equal; four 01 bytes separate primary output from the positional section.
-        Assert.Equal("7F4A510101010180" + "0B0603" + "00", Key(L, "Æ\u0001"));
+        // BUG-HRV-009: Northwind.MDB leaf 790[43] + lab-hrv-b2.northwind-mdb-eszett-seek.750a001efd.a1 prove ACE 16
+        // GeneralLegacy advances the positional offset by all placeholders emitted for multi-letter Latin expansions
+        // (Æ -> 4A 51, 2 placeholders -> next offset 0x0F, matching AE\u0001).
+        Assert.Equal("7F4A510101010180" + "0F0603" + "00", Key(L, "Æ\u0001"));
         Assert.Equal("7F4A510101010180" + "0F0603" + "00", Key(L, "AE\u0001"));
+    }
+
+    [Fact]
+    public void GeneralLegacy_eszett_and_non_latin_two_byte_weights_emit_expected_placeholders_and_offsets()
+    {
+        // BUG-HRV-009: Northwind.MDB leaf 790[43] / lab-hrv-b2.northwind-mdb-eszett-seek.750a001efd.a1 ("NuNuCa Nuß-Nougat-Creme")
+        // 'ß' (6B6B) emits 2 placeholders and advances positional offset by 2 so '-' and '-' get 8033 and 804B.
+        string eszettKey = Key(L, "NuNuCa Nuß-Nougat-Creme");
+        Assert.Contains("8033", eszettKey);
+        Assert.Contains("804B", eszettKey);
+        Assert.DoesNotContain("802F", eszettKey);
+        Assert.DoesNotContain("8047", eszettKey);
+
+        // BUG-HRV-019: Greek Alpha (U+0391 -> 79 0C) and accented Greek words ("Πλήθος" in ucanaccess-badDb.accdb
+        // MSysObjects leaf 7 slot 55 / lab-hrv-b17.ucanaccess-badDb-greek-seek) + Japanese/CJK ("漢字仮名交じり文" in
+        // jackcess-testUnicodeCompV2003.mdb leaf 57 slot 7 / lab-hrv-b4) emit 1 placeholder per 2-byte non-Latin character
+        // and advance positional offset by 1 (offset=1 -> 0x0B for "\u0391\u0001").
+        Assert.Equal("7F790C01010101800B060300", Key(L, "\u0391\u0001"));
+        Assert.EndsWith("0102020500", Key(L, "Πλήθος"));
+        Assert.Equal("7FC0B6ACACA00DA5479FBE7F137F43B6F6010202020202030101FF0280FF8000", Key(L, "漢字仮名交じり文"));
     }
 
     [Fact]

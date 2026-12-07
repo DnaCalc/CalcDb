@@ -333,6 +333,24 @@ internal sealed class WritableSqlFixture : ISqlSchemaDatabase, IPublicationTarge
         return cursor;
     }
 
+    public IReadOnlyList<ComplexColumnInfo>? ComplexColumns(string tableName, TableDefinition table, out string? failure) =>
+        ComplexColumnsCatalog.ReadForTable(
+            _cache,
+            D,
+            _catalog,
+            PageCount,
+            (int)table.FirstPage,
+            out failure,
+            Workspace.OverlayOf(_cache));
+
+    public TableDefinition? OpenComplexFlatTable(int flatTableId, out string? failure) =>
+        ComplexColumnsCatalog.OpenFlatTable(
+            _cache,
+            D,
+            flatTableId,
+            out failure,
+            Workspace.OverlayOf(_cache));
+
     /// <summary>Execute a saved query by name (mirroring <c>Database.Execute(queryName, options)</c> / <c>QueryDef.Execute(options)</c>).</summary>
     public ActionOutcome ExecuteSaved(string queryName, int options = 0, IReadOnlyList<NativeVariant?>? parameters = null)
     {

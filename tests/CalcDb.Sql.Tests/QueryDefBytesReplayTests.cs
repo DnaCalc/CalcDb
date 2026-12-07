@@ -407,6 +407,25 @@ public sealed class QueryDefBytesReplayTests
             AssertImageEqual("txn-refusals-no-bytes", afterQ1, db.Image.Snapshot());
         }
 
+        // BUG-CRB-062: DeleteQueryDef inside BeginTrans (Depth == 1) must not clear an outer depth-0 QueryDef deferred commit.
+        byte[] twoQueriesOpenSource = ReadSnapshots("two-queries-accdb")["pg0"];
+        using (var dbQd = new WritableSqlFixture(twoQueriesOpenSource))
+        {
+            QueryDefinitionCompilation q1 = QueryDefinitionCompiler.Compile("SELECT * FROM T");
+            Assert.True(q1.Succeeded);
+            SchemaOutcome createQ1 = dbQd.OpenSchemaWriter(out _)!.CreateQueryDef(dbQd.Workspace, new CreateQueryDefRequest("Q1", q1.Family, q1.Rows!), 0x40E6A2B93C4A6224UL, 0x40E6A2B93C4A6224UL, out _);
+            Assert.True(createQ1.Succeeded);
+            dbQd.OnSchemaPublished(createQ1.ExtentPages);
+            Assert.True(dbQd.Workspace.TryPeekDeferredCatalogCommit(dbQd.Cache, out _));
+
+            Assert.Null(dbQd.Workspace.BeginTrans());
+            SchemaOutcome innerDel = dbQd.OpenSchemaWriter(out _)!.DeleteQueryDef(dbQd.Workspace, "Q1", out _);
+            Assert.False(innerDel.Succeeded);
+            Assert.True(dbQd.Workspace.TryPeekDeferredCatalogCommit(dbQd.Cache, out _));
+            Assert.Equal(MutationOpen.None, dbQd.Workspace.Rollback().Open);
+            Assert.True(dbQd.Workspace.TryPeekDeferredCatalogCommit(dbQd.Cache, out _));
+        }
+
         // 2. Delete of a query sharing its LvProp LVAL page succeeds (r-q60-ready-gate/querydef-delete-shared-lvprop-accdb).
         byte[] twoQueriesClosed = ReadSnapshots("two-queries-accdb")["pg3"];
         using (var db = new WritableSqlFixture(twoQueriesClosed))

@@ -3139,6 +3139,10 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"CREATE INDEX on {request.Table}, which the catalog does not list (ACE's refusal is not recorded)"), default, _pageCount);
         }
+        if (CatalogObjectClassifier.IsHiddenComplexTableEntry(entry))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"CREATE INDEX on hidden complex backing table '{entry.Name}' is not recorded (BUG-CRB-061)"), default, _pageCount);
+        }
         if (Table(entry, out string? failure) is not { } table)
         {
             return new SchemaOutcome(new SchemaRefusal(null, failure), default, _pageCount);
@@ -3522,6 +3526,10 @@ public sealed partial class SchemaWriter
         if (FindTable(request.Table) is not { } entry)
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ADD CONSTRAINT CHECK on {request.Table}, which the catalog does not list"), default, _pageCount);
+        }
+        if (CatalogObjectClassifier.IsHiddenComplexTableEntry(entry))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ADD CONSTRAINT CHECK on hidden complex backing table '{entry.Name}' is not recorded (BUG-CRB-061)"), default, _pageCount);
         }
         if (Table(entry, out string? tableFailure) is not { } table)
         {
@@ -4172,9 +4180,30 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"AlterAddColumn on {request.Route} route is not recorded"), default, _pageCount);
         }
-        if (FindTable(request.Table) is not { } entry)
+        if (FlushPendingDaoDropColumn(workspace, out bool flushedAddDaoDrop, out CatalogSnapshot activeAddCatalog) is { } addFlushFail)
+        {
+            return addFlushFail;
+        }
+        return WithFlushedDaoDrop(
+            AlterAddColumnCore(workspace, request, dateUpdateBits, acceptsError, isJet4Mdb, activeAddCatalog),
+            flushedAddDaoDrop);
+    }
+
+    private SchemaOutcome AlterAddColumnCore(
+        TransactionCoordinator workspace,
+        AlterAddColumnRequest request,
+        ulong dateUpdateBits,
+        Func<int, bool>? acceptsError,
+        bool isJet4Mdb,
+        CatalogSnapshot activeAddCatalog)
+    {
+        if (FindTableIn(activeAddCatalog, request.Table) is not { } entry)
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN on '{request.Table}', which the catalog does not list"), default, _pageCount);
+        }
+        if (CatalogObjectClassifier.IsHiddenComplexTableEntry(entry))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN on hidden complex backing table '{entry.Name}' is not recorded (BUG-CRB-061)"), default, _pageCount);
         }
         if (Table(entry, out string? tableFail) is not { } table)
         {
@@ -4709,21 +4738,7 @@ public sealed partial class SchemaWriter
                 return work.NotWritten();
             }
         }
-        if (allocator.NewlyReservedExtentPages.Count > 0)
-        {
-            reservedExtentPages.AddRange(allocator.NewlyReservedExtentPages);
-            releasedAtClose.AddRange(allocator.NewlyReservedExtentPages);
-        }
-        extent = PageAllocator.ExtentOf(_cache, Math.Max(_pageCount, allocator.ExtentPages), p.Overlay);
-        bool unreservedAlloc = allocator.AllocatedCount > allocator.ConsumedReservedPages.Count;
-        return work.Change(
-            _cache,
-            releasedAtClose,
-            hasReservedExtent: reservedExtentPages.Count > 0,
-            reservedExtentPages: reservedExtentPages,
-            consumedReservedPages: allocator.ConsumedReservedPages,
-            allocatedGlobalMapPages: unreservedAlloc ? [.. allocator.AllocatedPages] : null,
-            baseExtentPages: unreservedAlloc ? Math.Max(_pageCount, allocator.ExtentPages) : 0);
+        return BuildCompiledChange(work, p, allocator, releasedAtClose, reservedExtentPages, out extent);
     }
 
     /// <summary>
@@ -4762,6 +4777,10 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN on '{request.Table}', which the catalog does not list"), default, _pageCount);
         }
+        if (CatalogObjectClassifier.IsHiddenComplexTableEntry(entry))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN on hidden complex backing table '{entry.Name}' is not recorded (BUG-CRB-061)"), default, _pageCount);
+        }
         if (Table(entry, out string? tableFail) is not { } table)
         {
             return new SchemaOutcome(new SchemaRefusal(null, tableFail), default, _pageCount);
@@ -4776,6 +4795,10 @@ public sealed partial class SchemaWriter
             return new SchemaOutcome(new SchemaRefusal(3381, null), default, _pageCount);
         }
         ColumnDescriptor col = table.Columns[colIdx];
+        if (col.TypeCode == NativeTypes.Complex)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN on Complex (0x12) column '{col.Name}' is not recorded (BUG-CRB-061)"), default, _pageCount);
+        }
         if (request.Kind == AlterColumnKind.ReseedCounter)
         {
             if (!col.IsAutoNumber)
@@ -5363,7 +5386,7 @@ public sealed partial class SchemaWriter
         }
         bool flushedPriorDeferred = false;
         if (workspace.TryPeekDeferredCatalogCommit(_cache, out DeferredCatalogCommit? pendingDeferred)
-            && (isDao || pendingDeferred!.Kind == DeferredCatalogCommitKind.QueryDef))
+            && (isDao || pendingDeferred!.Kind == DeferredCatalogCommitKind.QueryDef || IsPendingDaoDropColumnCommit(pendingDeferred)))
         {
             // r-q57-ready-gate/dao-fields-delete-unindexed-accdb: a queued DAO Fields.Delete flushes (+1 on 0xE02)
             // at the start of the next Fields.Delete (even before a failing 3280 lookup on an indexed column).
@@ -5395,6 +5418,10 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE DROP COLUMN on '{request.Table}', which the catalog does not list"), default, _pageCount, PublishedAny: flushedPriorDeferred);
         }
+        if (CatalogObjectClassifier.IsHiddenComplexTableEntry(entry))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE DROP COLUMN on hidden complex backing table '{entry.Name}' is not recorded (BUG-CRB-061)"), default, _pageCount, PublishedAny: flushedPriorDeferred);
+        }
         if (Table(entry, out string? tableFail) is not { } table)
         {
             return new SchemaOutcome(new SchemaRefusal(null, tableFail), default, _pageCount, PublishedAny: flushedPriorDeferred);
@@ -5414,6 +5441,10 @@ public sealed partial class SchemaWriter
             // evidence/r-q44-ddl-alter-types/dropcol-indexed-err-accdb-dao, r-q57-ready-gate/dao-fields-delete-unindexed-accdb:
             // ACE 3280, 0 extra bytes written after any prior deferred delete flush.
             return new SchemaOutcome(new SchemaRefusal(3280, null), default, _pageCount, PublishedAny: flushedPriorDeferred);
+        }
+        if (col.TypeCode == NativeTypes.Complex)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE DROP COLUMN on Complex (0x12) column '{col.Name}' is not recorded (BUG-CRB-061)"), default, _pageCount, PublishedAny: flushedPriorDeferred);
         }
         if (col.IsAutoNumber)
         {
@@ -5703,6 +5734,21 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"RenameColumn on {request.Route} route is not recorded (only DAO Field.Name put is recorded)"), default, _pageCount);
         }
+        if (FlushPendingDaoDropColumn(workspace, out bool flushedDaoDrop, out CatalogSnapshot activeRenameCatalog) is { } renameFlushFail)
+        {
+            return renameFlushFail;
+        }
+        return WithFlushedDaoDrop(
+            RenameColumnCore(workspace, request, dateUpdateBits, activeRenameCatalog),
+            flushedDaoDrop);
+    }
+
+    private SchemaOutcome RenameColumnCore(
+        TransactionCoordinator workspace,
+        RenameColumnRequest request,
+        ulong dateUpdateBits,
+        CatalogSnapshot activeRenameCatalog)
+    {
         DeferredCatalogCommit? priorDeferred = null;
         if (workspace.HasDeferredDeleteCounts(_cache)
             || (workspace.TryPeekDeferredCatalogCommit(_cache, out priorDeferred) && priorDeferred!.Kind != DeferredCatalogCommitKind.TableDefAppend)
@@ -5710,7 +5756,7 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, "RenameColumn while deferred catalog/delete counts are pending is not recorded"), _pageCount);
         }
-        if (FindTable(request.Table) is not { } entry || entry.Type != TableObjectType || (entry.Flags & unchecked((int)0x80000002)) != 0)
+        if (FindTableIn(activeRenameCatalog, request.Table) is not { } entry || entry.Type != TableObjectType || (entry.Flags & unchecked((int)0x80000002)) != 0)
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"RenameColumn on '{request.Table}' (missing, system, or linked table) is not recorded"), default, _pageCount);
         }
@@ -6755,6 +6801,10 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"DROP INDEX on '{request.Table}', which the catalog does not list"), default, _pageCount);
         }
+        if (CatalogObjectClassifier.IsHiddenComplexTableEntry(entry))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"DROP INDEX on hidden complex backing table '{entry.Name}' is not recorded (BUG-CRB-061)"), default, _pageCount);
+        }
         if (Table(entry, out string? tableFail) is not { } table)
         {
             return new SchemaOutcome(new SchemaRefusal(null, tableFail), default, _pageCount);
@@ -6798,6 +6848,11 @@ public sealed partial class SchemaWriter
         }
         LogicalIndexSpec targetLogical = spec.LogicalIndexes[logicalIdx];
         uint removedPhysNum = targetLogical.PhysicalNumber;
+        if (removedPhysNum < spec.PhysicalIndexes.Count
+            && CatalogObjectClassifier.IsInternalComplexIndex(table, spec.PhysicalIndexes[(int)removedPhysNum]))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"DROP INDEX on internal complex (0x12) index '{targetLogical.Name}' is not recorded (BUG-CRB-061)"), default, _pageCount);
+        }
         List<LogicalIndexSpec> remainingLogicals = [.. spec.LogicalIndexes];
         remainingLogicals.RemoveAt(logicalIdx);
         if (request.Route == SchemaRoute.Dao
@@ -7781,6 +7836,10 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"DROP TABLE of {request.Table}, which the catalog does not list (ACE's refusal is not recorded)"), default, _pageCount);
         }
+        if (CatalogObjectClassifier.IsHiddenComplexTableEntry(entry))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"DROP TABLE on hidden complex backing table '{entry.Name}' is not recorded (BUG-CRB-061)"), default, _pageCount);
+        }
         if (entry.Type == AttachedTableObjectType)
         {
             return DropLinkedTable(workspace, entry, request, isJet4Mdb);
@@ -7801,6 +7860,25 @@ public sealed partial class SchemaWriter
         if (Table(entry, out string? failure) is not { } table)
         {
             return new SchemaOutcome(new SchemaRefusal(null, failure), default, _pageCount);
+        }
+        if (table.Columns.Any(c => c.TypeCode == NativeTypes.Complex))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"DROP TABLE of '{entry.Name}' with Complex (0x12) columns is not recorded (BUG-CRB-061)"), default, _pageCount);
+        }
+        if (SystemTables.Read(_cache, _d, _catalog, _pageCount, "MSysComplexColumns", [("ConceptualTableID", NativeTypes.Long), ("FlatTableID", NativeTypes.Long)], out string? ccDropFail, _overlay) is { } ccDropRows)
+        {
+            foreach (SystemRow ccRow in ccDropRows)
+            {
+                if ((ccRow[0].Kind == NativeKind.Long && ccRow[0].Integer == entry.Id)
+                    || (ccRow[1].Kind == NativeKind.Long && ccRow[1].Integer == entry.Id))
+                {
+                    return new SchemaOutcome(new SchemaRefusal(null, $"DROP TABLE of '{entry.Name}', which is referenced by MSysComplexColumns, is not recorded (BUG-CRB-061)"), default, _pageCount);
+                }
+            }
+        }
+        else if (ccDropFail is not null)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"DROP TABLE of '{entry.Name}': MSysComplexColumns could not be read: {ccDropFail}"), default, _pageCount);
         }
         if (workspace.Depth == 1 && (table.LongValueMaps.Count > 0 || (!isSameTxnCreated && (table.RowCount > 0 || table.Columns.Any(c => c.IsAutoNumber)))))
         {
@@ -7903,9 +7981,28 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"attached DAO TableDef.Fields.Append of {request.Field.Type} (Required={request.Field.Required}, AllowZeroLength={request.Field.AllowZeroLength}) inside BeginTrans is not recorded (evidence/r-q53-conv-abspos-subq-loc/dao-ddl-begintrans-* records non-required Long only)"), default, _pageCount);
         }
-        if (FindTable(request.Table) is not { } entry)
+        if (FlushPendingDaoDropColumn(workspace, out bool flushedDaoDropInAdd, out CatalogSnapshot activeAddFieldCatalog) is { } addFieldFlushFail)
+        {
+            return addFieldFlushFail;
+        }
+        return WithFlushedDaoDrop(
+            AddFieldCore(workspace, request, dateUpdateBits, activeAddFieldCatalog),
+            flushedDaoDropInAdd);
+    }
+
+    private SchemaOutcome AddFieldCore(
+        TransactionCoordinator workspace,
+        AddFieldRequest request,
+        ulong dateUpdateBits,
+        CatalogSnapshot activeAddFieldCatalog)
+    {
+        if (FindTableIn(activeAddFieldCatalog, request.Table) is not { } entry)
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"attached TableDef.Fields.Append on '{request.Table}', which the catalog does not list"), default, _pageCount);
+        }
+        if (CatalogObjectClassifier.IsHiddenComplexTableEntry(entry))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"attached TableDef.Fields.Append on hidden complex backing table '{entry.Name}' is not recorded (BUG-CRB-061)"), default, _pageCount);
         }
         if (Table(entry, out string? tableFailure) is not { } table)
         {
@@ -8936,6 +9033,14 @@ public sealed partial class SchemaWriter
         uint? longValueTicks,
         bool allowExclusiveExtentReservation = false)
     {
+        if (FlushPendingDaoDropColumn(workspace, out bool flushedDaoDrop, out CatalogSnapshot activeLvCatalog) is { } lvFlushFail)
+        {
+            return lvFlushFail;
+        }
+        if (flushedDaoDrop)
+        {
+            entry = activeLvCatalog.Entries.FirstOrDefault(e => e.Id == entry.Id) ?? entry;
+        }
         IReadOnlyList<uint> sessionReserved = workspace.SessionReservedPages(_cache);
         bool useSessionExtentReservation = (!workspace.IsExclusiveSession(_cache) || allowExclusiveExtentReservation)
             && !workspace.HasGlobalMapActivity(_cache);
@@ -9050,6 +9155,31 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"mutating user property '{propertyName}' on {objectLabel} inside BeginTrans is not recorded (evidence/r-q51-codecs-props-compact/prop-db-lifecycle-accdb, r-q72-q2)"), default, _pageCount);
         }
+        bool flushedDaoDrop = false;
+        if (workspace.Depth == 0)
+        {
+            if (FlushPendingDaoDropColumn(workspace, out flushedDaoDrop, out _) is { } propFlushFail)
+            {
+                return propFlushFail;
+            }
+        }
+        return WithFlushedDaoDrop(
+            MutateUserPropertyCore(workspace, objectRow, objectLabel, sectionKind, mapName, propertyName, propertyValue, isAppend, longValueTicks, isJet4Mdb),
+            flushedDaoDrop);
+    }
+
+    private SchemaOutcome MutateUserPropertyCore(
+        TransactionCoordinator workspace,
+        RowId objectRow,
+        string objectLabel,
+        PropertySectionKind sectionKind,
+        string mapName,
+        string propertyName,
+        StoredProperty? propertyValue,
+        bool isAppend,
+        uint? longValueTicks,
+        bool isJet4Mdb)
+    {
 
         TableDefinition objects = _catalog.ObjectTable;
         ColumnDescriptor idCol = objects.Columns[Ordinal(objects, "Id")];
@@ -9204,7 +9334,7 @@ public sealed partial class SchemaWriter
         DeferredCatalogCommit? absorbedQueryDeferred = null;
         DeferredCatalogCommitKind? allowedPendingKind = null;
         bool flushedPriorDeferred = false;
-        if (workspace.TryPeekDeferredCatalogCommit(_cache, out DeferredCatalogCommit? priorDeferred))
+        if (workspace.Depth == 0 && workspace.TryPeekDeferredCatalogCommit(_cache, out DeferredCatalogCommit? priorDeferred))
         {
             bool preserveDeferredTableDef = priorDeferred!.Kind == DeferredCatalogCommitKind.TableDefAppend
                 && !workspace.IsExclusiveSession(_cache)
@@ -9293,7 +9423,7 @@ public sealed partial class SchemaWriter
             allowPendingDeferredKind: allowedPendingKind,
             allowDepth1ExtentInRollback: inTxn);
         bool published = Published(accepted);
-        if (published && absorbedQueryDeferred is not null)
+        if (published && !inTxn && absorbedQueryDeferred is not null)
         {
             workspace.ClearDeferredCatalogCommit(_cache);
         }
@@ -9823,13 +9953,13 @@ public sealed partial class SchemaWriter
         }
 
         workspace.TryPeekDeferredCatalogCommit(_cache, out DeferredCatalogCommit? priorDeferred);
-        DeferredCatalogCommit? priorQueryDeferred = priorDeferred is { Kind: DeferredCatalogCommitKind.QueryDef } ? priorDeferred : null;
+        DeferredCatalogCommit? priorQueryDeferred = workspace.Depth == 0 && priorDeferred is { Kind: DeferredCatalogCommitKind.QueryDef } ? priorDeferred : null;
         bool freedChainExpression = false;
         AcceptOutcome accepted = workspace.AcceptSchemaChange(
             _cache,
             ObjectSemantics,
             p => CompileDeleteQueryDef(p, entry, aces, queries, priorQueryDeferred, out freedChainExpression, isAdoDdl),
-            allowPendingDeferredKind: DeferredCatalogCommitKind.QueryDef);
+            allowPendingDeferredKind: workspace.Depth == 0 ? DeferredCatalogCommitKind.QueryDef : null);
         if (!accepted.Accepted)
         {
             return new SchemaOutcome(null, accepted, _pageCount);
@@ -9839,7 +9969,7 @@ public sealed partial class SchemaWriter
         {
             deletedObjectId = entry.Id;
         }
-        if (published)
+        if (published && workspace.Depth == 0)
         {
             if (priorQueryDeferred is not null)
             {
@@ -10357,21 +10487,65 @@ public sealed partial class SchemaWriter
             releasedAtClose.AddRange(reserved);
         }
 
+        return BuildCompiledChange(work, p, allocator, releasedAtClose, reservedExtentPages, out extent);
+    }
+
+    private static SchemaOutcome WithFlushedDaoDrop(SchemaOutcome outcome, bool flushed) =>
+        flushed && !outcome.PublishedAny ? outcome with { PublishedAny = true } : outcome;
+
+    private static bool IsPendingDaoDropColumnCommit(DeferredCatalogCommit? pending) =>
+        pending is { Kind: DeferredCatalogCommitKind.DaoDropColumn }
+        || pending is { Kind: DeferredCatalogCommitKind.TableDefAppend, PendingTableDefPage: null };
+
+    private SchemaOutcome? FlushPendingDaoDropColumn(
+        TransactionCoordinator workspace,
+        out bool flushed,
+        out CatalogSnapshot activeCatalog)
+    {
+        flushed = false;
+        activeCatalog = _catalog;
+        if (workspace.Depth == 0
+            && workspace.TryPeekDeferredCatalogCommit(_cache, out DeferredCatalogCommit? pending)
+            && IsPendingDaoDropColumnCommit(pending))
+        {
+            (MutationOpen flushOpen, string? flushDetail) = workspace.FlushDeferredCatalogCommit(_cache);
+            if (flushOpen != MutationOpen.None)
+            {
+                return new SchemaOutcome(null, new AcceptOutcome(false, null, flushOpen, flushDetail), _pageCount);
+            }
+            flushed = true;
+            activeCatalog = CatalogBootstrap.Open(_cache, _d, Math.Max(_pageCount, _cache.KnownExtentPages), out _, readProperties: false) ?? _catalog;
+        }
+        return null;
+    }
+
+    private CompiledChange BuildCompiledChange(
+        Work work,
+        FileParticipant p,
+        PageAllocator allocator,
+        List<uint>? releasedAtClose,
+        List<uint>? reservedExtentPages,
+        out ulong extent,
+        bool usePageCountFloorForBaseExtent = true)
+    {
         if (allocator.NewlyReservedExtentPages.Count > 0)
         {
+            reservedExtentPages ??= [];
+            releasedAtClose ??= [];
             reservedExtentPages.AddRange(allocator.NewlyReservedExtentPages);
             releasedAtClose.AddRange(allocator.NewlyReservedExtentPages);
         }
-        extent = PageAllocator.ExtentOf(_cache, Math.Max(_pageCount, allocator.ExtentPages), p.Overlay);
+        ulong maxExtent = Math.Max(_pageCount, allocator.ExtentPages);
+        extent = PageAllocator.ExtentOf(_cache, maxExtent, p.Overlay);
         bool unreservedAlloc = allocator.AllocatedCount > allocator.ConsumedReservedPages.Count;
         return work.Change(
             _cache,
             releasedAtClose,
-            hasReservedExtent: reservedExtentPages.Count > 0,
+            hasReservedExtent: reservedExtentPages is { Count: > 0 },
             reservedExtentPages: reservedExtentPages,
             consumedReservedPages: allocator.ConsumedReservedPages,
             allocatedGlobalMapPages: unreservedAlloc ? [.. allocator.AllocatedPages] : null,
-            baseExtentPages: unreservedAlloc ? Math.Max(_pageCount, allocator.ExtentPages) : 0);
+            baseExtentPages: unreservedAlloc ? (usePageCountFloorForBaseExtent ? maxExtent : extent) : 0);
     }
 
     /// <summary>MSysObjects as the change set names the table a catalog change writes (no rules: it has no property blob).</summary>
@@ -15445,10 +15619,12 @@ public sealed partial class SchemaWriter
         && profile!.Format == FileFormat.Jet4;
 
     /// <summary>The user table of this name (composed, without case: R-CAT-1 CAT-B), or null.</summary>
-    private CatalogEntry? FindTable(string name)
+    private CatalogEntry? FindTable(string name) => FindTableIn(_catalog, name);
+
+    private static CatalogEntry? FindTableIn(CatalogSnapshot catalog, string name)
     {
         string composed = name.Normalize(System.Text.NormalizationForm.FormC);
-        return _catalog.Entries.FirstOrDefault(e => e.ParentId == _catalog.TablesContainer
+        return catalog.Entries.FirstOrDefault(e => e.ParentId == catalog.TablesContainer
             && string.Equals(e.Name.Normalize(System.Text.NormalizationForm.FormC), composed, StringComparison.OrdinalIgnoreCase));
     }
 

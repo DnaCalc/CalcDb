@@ -238,13 +238,7 @@ public sealed partial class SchemaWriter
         {
             return work.NotWritten();
         }
-        extent = PageAllocator.ExtentOf(_cache, Math.Max(_pageCount, allocator.ExtentPages), p.Overlay);
-        bool unreservedAlloc = allocator.AllocatedCount > allocator.ConsumedReservedPages.Count;
-        return work.Change(
-            _cache,
-            consumedReservedPages: allocator.ConsumedReservedPages,
-            allocatedGlobalMapPages: unreservedAlloc ? [.. allocator.AllocatedPages] : null,
-            baseExtentPages: unreservedAlloc ? extent : 0);
+        return BuildCompiledChange(work, p, allocator, releasedAtClose: null, reservedExtentPages: null, out extent, usePageCountFloorForBaseExtent: false);
     }
 
     private CompiledChange CompileRefreshLinkedTable(
@@ -275,14 +269,7 @@ public sealed partial class SchemaWriter
         {
             return work.NotWritten();
         }
-        extent = PageAllocator.ExtentOf(_cache, Math.Max(_pageCount, allocator.ExtentPages), p.Overlay);
-        bool unreservedAlloc = allocator.AllocatedCount > allocator.ConsumedReservedPages.Count;
-        return work.Change(
-            _cache,
-            releasedAtClose,
-            consumedReservedPages: allocator.ConsumedReservedPages,
-            allocatedGlobalMapPages: unreservedAlloc ? [.. allocator.AllocatedPages] : null,
-            baseExtentPages: unreservedAlloc ? extent : 0);
+        return BuildCompiledChange(work, p, allocator, releasedAtClose, reservedExtentPages: null, out extent, usePageCountFloorForBaseExtent: false);
     }
 
     private CompiledChange CompileDropLinkedTable(FileParticipant p, CatalogEntry entry, TableDefinition aces)
@@ -492,18 +479,22 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, "setting Field.AppendOnly inside BeginTrans is not recorded"), default, _pageCount);
         }
+        if (FlushPendingDaoDropColumn(workspace, out bool flushedAoDaoDrop, out CatalogSnapshot activeAoCatalog) is { } aoFlushFail)
+        {
+            return aoFlushFail;
+        }
         if (workspace.HasDeferredDeleteCounts(_cache))
         {
-            return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, "setting Field.AppendOnly while deferred delete commits are pending is not recorded"), _pageCount);
+            return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, "setting Field.AppendOnly while deferred delete commits are pending is not recorded"), _pageCount, PublishedAny: flushedAoDaoDrop);
         }
         if (workspace.TryPeekDeferredCatalogCommit(_cache, out DeferredCatalogCommit? priorAoDeferred)
             && priorAoDeferred!.Kind != DeferredCatalogCommitKind.TableDefAppend)
         {
-            return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, $"setting Field.AppendOnly while deferred catalog commit ({priorAoDeferred.Kind}) is pending is not recorded"), _pageCount);
+            return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, $"setting Field.AppendOnly while deferred catalog commit ({priorAoDeferred.Kind}) is pending is not recorded"), _pageCount, PublishedAny: flushedAoDaoDrop);
         }
-        if (FindTable(tableName) is not { } entry)
+        if (FindTableIn(activeAoCatalog, tableName) is not { } entry)
         {
-            return new SchemaOutcome(new SchemaRefusal(null, $"setting Field.AppendOnly on missing table '{tableName}'"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, $"setting Field.AppendOnly on missing table '{tableName}'"), default, _pageCount, PublishedAny: flushedAoDaoDrop);
         }
         if (Table(entry, out string? tableFailure) is not { } table)
         {
@@ -544,9 +535,8 @@ public sealed partial class SchemaWriter
             return new SchemaOutcome(new SchemaRefusal(null, "MSysComplexColumns: " + ccReadFail), default, _pageCount);
         }
 
-        if (!appendOnly)
-        {
-            return ClearMemoAppendOnly(
+        SchemaOutcome aoOutcome = !appendOnly
+            ? ClearMemoAppendOnly(
                 workspace,
                 entry,
                 table,
@@ -554,24 +544,23 @@ public sealed partial class SchemaWriter
                 col.Name,
                 complexColsTable,
                 existingComplexRows,
-                dateUpdateBits);
-        }
-
-        return SetOrAppendMemoAppendOnly(
-            workspace,
-            entry,
-            table,
-            baseSpec,
-            col.Name,
-            isNewMemoColumn: false,
-            complexColsTable,
-            acesTable,
-            existingComplexRows,
-            dateUpdateBits,
-            vhGuidOverride,
-            vhTypeGuidOverride,
-            vhModifiedGuidOverride,
-            flatGuidOverride);
+                dateUpdateBits)
+            : SetOrAppendMemoAppendOnly(
+                workspace,
+                entry,
+                table,
+                baseSpec,
+                col.Name,
+                isNewMemoColumn: false,
+                complexColsTable,
+                acesTable,
+                existingComplexRows,
+                dateUpdateBits,
+                vhGuidOverride,
+                vhTypeGuidOverride,
+                vhModifiedGuidOverride,
+                flatGuidOverride);
+        return aoOutcome with { PublishedAny = aoOutcome.PublishedAny || flushedAoDaoDrop };
     }
 
     private bool TryValidateAppendSchemaState(CatalogEntry entry, TableDefinition table, out TableDefSpec? spec)
@@ -1120,14 +1109,7 @@ public sealed partial class SchemaWriter
         {
             return work.NotWritten();
         }
-        extent = PageAllocator.ExtentOf(_cache, Math.Max(_pageCount, allocator.ExtentPages), p.Overlay);
-        bool unreservedAlloc = allocator.AllocatedCount > allocator.ConsumedReservedPages.Count;
-        return work.Change(
-            _cache,
-            releasedAtClose,
-            consumedReservedPages: allocator.ConsumedReservedPages,
-            allocatedGlobalMapPages: unreservedAlloc ? [.. allocator.AllocatedPages] : null,
-            baseExtentPages: unreservedAlloc ? extent : 0);
+        return BuildCompiledChange(work, p, allocator, releasedAtClose, reservedExtentPages: null, out extent, usePageCountFloorForBaseExtent: false);
     }
 
     private bool DropVersionHistoryBackingTable(
@@ -1266,13 +1248,7 @@ public sealed partial class SchemaWriter
         {
             return work.NotWritten();
         }
-        extent = PageAllocator.ExtentOf(_cache, Math.Max(_pageCount, allocator.ExtentPages), p.Overlay);
-        bool unreservedAlloc = allocator.AllocatedCount > allocator.ConsumedReservedPages.Count;
-        return work.Change(
-            _cache,
-            consumedReservedPages: allocator.ConsumedReservedPages,
-            allocatedGlobalMapPages: unreservedAlloc ? [.. allocator.AllocatedPages] : null,
-            baseExtentPages: unreservedAlloc ? extent : 0);
+        return BuildCompiledChange(work, p, allocator, releasedAtClose: null, reservedExtentPages: null, out extent, usePageCountFloorForBaseExtent: false);
     }
 
     private CompiledChange CompileMemoAppendOnly(
@@ -1536,14 +1512,7 @@ public sealed partial class SchemaWriter
         {
             return work.NotWritten();
         }
-        extent = PageAllocator.ExtentOf(_cache, Math.Max(_pageCount, allocator.ExtentPages), p.Overlay);
-        bool unreservedAlloc = allocator.AllocatedCount > allocator.ConsumedReservedPages.Count;
-        return work.Change(
-            _cache,
-            releasedAtClose,
-            consumedReservedPages: allocator.ConsumedReservedPages,
-            allocatedGlobalMapPages: unreservedAlloc ? [.. allocator.AllocatedPages] : null,
-            baseExtentPages: unreservedAlloc ? extent : 0);
+        return BuildCompiledChange(work, p, allocator, releasedAtClose, reservedExtentPages: null, out extent, usePageCountFloorForBaseExtent: false);
     }
 
     private bool TryBuildComplexFlatTable(
@@ -1571,8 +1540,8 @@ public sealed partial class SchemaWriter
         }
         flatTdefPage = tdefPage;
 
-        string idColName = $"_{columnName}";
-        string fkColName = $"{hostTableName}_{columnName}";
+        string idColName = Truncate64($"_{columnName}");
+        string fkColName = Truncate64($"{hostTableName}_{columnName}");
         TableDefSpec flatSpec;
         uint[][] mapRows;
         string lvPropColName;
@@ -1789,8 +1758,8 @@ public sealed partial class SchemaWriter
         }
         vhFlatPage = tdefPage;
 
-        string idColName = $"h_{vhColBase}";
-        string fkColName = $"{hostTableName}_{vhColBase}";
+        string idColName = Truncate64($"h_{vhColBase}");
+        string fkColName = Truncate64($"{hostTableName}_{vhColBase}");
         TableDefSpec spec = new(
             TableType: UserTableType,
             RowCount: 0,
@@ -1986,7 +1955,7 @@ public sealed partial class SchemaWriter
                 names.Add(n);
             }
         }
-        int colIdx = maps.FindIndex(m => m.Kind == PropertySectionKind.ColumnValues && string.Equals(m.MapName, memoName, StringComparison.Ordinal));
+        int colIdx = maps.FindIndex(m => m.Kind == PropertySectionKind.ColumnValues && string.Equals(m.MapName, memoName, StringComparison.OrdinalIgnoreCase));
         List<StoredProperty> colProps = colIdx >= 0 ? [.. maps[colIdx].Properties] : [];
         if (appendOnlyFirst)
         {
@@ -2002,7 +1971,7 @@ public sealed partial class SchemaWriter
         }
         if (colIdx >= 0)
         {
-            maps[colIdx] = new PropertyMap(PropertySectionKind.ColumnValues, memoName, colProps);
+            maps[colIdx] = new PropertyMap(PropertySectionKind.ColumnValues, maps[colIdx].MapName, colProps);
         }
         else
         {

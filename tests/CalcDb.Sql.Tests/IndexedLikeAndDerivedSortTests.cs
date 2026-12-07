@@ -282,15 +282,28 @@ public sealed class IndexedLikeAndDerivedSortTests(ITestOutputHelper output)
         // Positional unprintable character ('-') in prefix refuses at bind time with NotModelled.IndexedLike.
         AssertBindNotModelled(db, "SELECT ID FROM A WHERE K LIKE 'a-b*'", "NotModelled.IndexedLike");
 
-        // Interior positional character inside a multi-char or expansion prefix boundary refuses at evaluation time (F2).
+        // BUG-HRV-009 (Northwind.MDB 790[43] / lab-hrv-b2.northwind-mdb-eszett-seek.750a001efd.a1):
+        // 'æ' emits 2 placeholders and advances positional offset by 2, so '-' in "æ-b" is at offset 2 (after 'ae'),
+        // matching 'ae*'; whereas "a-b" has '-' at offset 1 (< 2) inside multi-char prefix 'ab*' and refuses (F2).
         Assert.True(ActionExecutor.Execute("INSERT INTO A (ID, K, P) VALUES (2, '\u00E6-b', 'x')", db).Succeeded);
         using (BoundSelect? aePlan = BoundSelect.Prepare("SELECT ID FROM A WHERE K LIKE 'ae*'", db, out SqlFailure? aeBindFail))
         {
             Assert.Null(aeBindFail);
             using SelectCursor? aeCur = SelectCursor.Open(aePlan!, db, ResultKind.Snapshot, null, out SqlFailure? aeOpenFail);
-            Assert.Null(aeCur);
-            Assert.NotNull(aeOpenFail);
-            Assert.True(aeOpenFail!.IsNotModelled, aeOpenFail.ToString());
+            Assert.Null(aeOpenFail);
+            Assert.NotNull(aeCur);
+            Assert.False(aeCur!.Eof);
+            Assert.True(aeCur.Read(0, out NativeVariant idVal, out _));
+            Assert.Equal(2, (int)idVal.Int64);
+            Assert.NotEqual(CalcDb.Isam.MoveOutcome.Moved, aeCur.MoveNext());
+        }
+        using (BoundSelect? abPlan = BoundSelect.Prepare("SELECT ID FROM A WHERE K LIKE 'ab*'", db, out SqlFailure? abBindFail))
+        {
+            Assert.Null(abBindFail);
+            using SelectCursor? abCur = SelectCursor.Open(abPlan!, db, ResultKind.Snapshot, null, out SqlFailure? abOpenFail);
+            Assert.Null(abCur);
+            Assert.NotNull(abOpenFail);
+            Assert.True(abOpenFail!.IsNotModelled, abOpenFail.ToString());
         }
 
         // TextSortFamily.General (1033/1) is unrecorded and refuses at bind time with NotModelled.IndexedLike (F1).
