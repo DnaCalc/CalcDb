@@ -2733,7 +2733,7 @@ public sealed class KeptPageReplayTests
         }
 
         // 4. Deleting a non-top single LVAL row (ID=2 holds slot 1 on page 45, end 3,996 != 4,096):
-        // ACCDB succeeds (returns page to LV free map if >= 264B free, evidence/r-q75-lab-ready-gate/1ca78a405e.a1 pa2/pa3);
+        // ACCDB succeeds (returns page to LV free map if >= 264B free, evidence/r-q75-lab-ready-gate/mdb-readonly-rollback-large-dynaset-and-lval-accdb 1ca78a405e.a1 pa2/pa3);
         // Jet 4 MDB remains refused by name.
         byte[] mdbHdr = ArtifactStore.ForRepository(ReplayFixture.Root()).ReadAll(Jet4MdbFixture).AsSpan(0, D.PageSize).ToArray();
         using (var s = new Session(SeedGrowthOpen("lv-op-single-larger")))
