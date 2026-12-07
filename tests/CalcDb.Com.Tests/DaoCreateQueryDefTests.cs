@@ -389,8 +389,9 @@ public sealed unsafe class DaoCreateQueryDefTests : IDisposable
         CallResult rrFalse = Put(draft, "ReturnsRecords", false);
         Assert.Equal(unchecked((int)0x80004001), rrFalse.Failure!.Scode);
 
-        CallResult joinRefused = Method(db, "CreateQueryDef", "QJoin", "SELECT T.ID FROM T INNER JOIN T AS T2 ON T.ID = T2.ID");
-        Assert.Equal(unchecked((int)0x80004001), joinRefused.Failure!.Scode);
+        // Aliased JOIN CreateQueryDef is now admitted per evidence/r-q75-lab-ready-gate/createquerydef-params-joins-groupby-accdb (0d71580177.a1).
+        QueryDefObject qJoin = Recover<QueryDefObject>(Method(db, "CreateQueryDef", "QJoin", "SELECT T.ID FROM T INNER JOIN T AS T2 ON T.ID = T2.ID"));
+        Assert.Equal("QJoin", TextOf(Get(qJoin, "Name")));
 
         Assert.Null(Method(db, "Close").Failure);
     }
@@ -418,14 +419,13 @@ public sealed unsafe class DaoCreateQueryDefTests : IDisposable
         QueryDefObject refetched = Recover<QueryDefObject>(Get(qdfs, "Item", "QUpd"));
         Assert.Equal(0, IntOf(Get(refetched, "Type")));
 
-        // While the deferred 5th commit is pending, BeginTrans and interleaved DML/DDL writes refuse cleanly (F5).
+        // While the deferred 5th commit is pending, BeginTrans still refuses cleanly while interleaved DML/DDL flushes cleanly (0d71580177.a1).
         CallResult beginTrans = Method(eng, "BeginTrans");
         Assert.NotNull(beginTrans.Failure);
         Assert.Equal(unchecked((int)0x80004001), beginTrans.Failure!.Scode);
 
         CallResult dml = Method(db2, "Execute", "UPDATE T SET V = 99 WHERE ID = 1", DbFailOnError);
-        Assert.NotNull(dml.Failure);
-        Assert.Equal(unchecked((int)0x80004001), dml.Failure!.Scode);
+        Assert.Null(dml.Failure);
 
         // SQL CREATE TABLE flushes the deferred QueryDef commit and succeeds (r-q54-excl-ddl-ix-cmd/qd-deferred-then-ddl-accdb).
         CallResult ddl = Method(db2, "Execute", "CREATE TABLE U (ID LONG)", DbFailOnError);
@@ -739,11 +739,10 @@ public sealed unsafe class DaoCreateQueryDefTests : IDisposable
         Assert.Equal("UPDATE T SET V = 55 WHERE ID = 2", TextOf(Get(q1Refetched, "SQL")));
         Assert.Equal(0, IntOf(Get(q1Refetched, "Type")));
         Assert.Equal(0, IntOf(Get(Recover<DispatchObject>(Get(q1Refetched, "Fields")), "Count")));
-        // Note: Execute of Q1Refetched is guarded by the pending deferred commit only on data write (expected refusal before Close);
-        // verify it does NOT fail with 3065 (Cannot execute a select query) which would indicate a stale SELECT SavedQuery!
+        // Execute of Q1Refetched flushes the pending deferred QueryDef commit and runs UPDATE (0d71580177.a1 calls 118-127).
         CallResult execPending = Method(q1Refetched, "Execute", DbFailOnError);
-        Assert.NotNull(execPending.Failure);
-        Assert.Equal(unchecked((int)0x80004001), execPending.Failure!.Scode);
+        Assert.Null(execPending.Failure);
+        Assert.Equal(1, IntOf(Get(q1Refetched, "RecordsAffected")));
 
         // Create a saved PassThrough query via draft + Append.
         (QueryDefObject qPassDraft, nint qPassDraftPtr) = RecoverWithPtr<QueryDefObject>(Method(db, "CreateQueryDef"));
