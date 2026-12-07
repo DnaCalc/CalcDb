@@ -484,13 +484,14 @@ public sealed unsafe class DaoSelectMetadataTests : IDisposable
         AssertNotModelled(Get(Object<PropertyObject>(mmProps, "Item", "AppendOnly"), "Value"), "NotModelled.FieldProperties.AppendOnly");
         Ok(Method(typesRs, "Close"));
 
-        // AutoNumber base column on a writable open: DataUpdatable and Attributes refused by name
-        // (NotModelled.FieldDataUpdatable.AutoNumber), while a read-only open reports False and 17.
+        // AutoNumber base column on a writable open: DataUpdatable returns True (matching ACE 16), while
+        // writable AutoNumber Attributes stay refused by name (NotModelled.FieldDataUpdatable.AutoNumber);
+        // a read-only open reports False and 17.
         DatabaseObject richRw = Open(Dao1bRich, readOnly: false);
         SelectRecordsetObject autoRw = Recover<SelectRecordsetObject>(Ok(Method(richRw, "OpenRecordset", "SELECT K, TLong FROM Typed", 2)));
         SelectFieldsObject autoRwFields = Object<SelectFieldsObject>(autoRw, "Fields");
         SelectFieldObject autoK = Object<SelectFieldObject>(autoRwFields, "Item", 0);
-        AssertNotModelled(Get(autoK, "DataUpdatable"), "NotModelled.FieldDataUpdatable.AutoNumber");
+        Assert.True(BoolValue(Ok(Get(autoK, "DataUpdatable"))));
         AssertNotModelled(Get(autoK, "Attributes"), "NotModelled.FieldDataUpdatable.AutoNumber");
         Assert.True(BoolValue(Ok(Get(Object<SelectFieldObject>(autoRwFields, "Item", 1), "DataUpdatable"))));
         Assert.Equal(33, Int32Value(Ok(Get(Object<SelectFieldObject>(autoRwFields, "Item", 1), "Attributes"))));

@@ -445,6 +445,14 @@ internal sealed unsafe class AdoFilterExpression
             var branches = new List<List<AdoFilterPredicate>>();
             while (true)
             {
+                SkipWhitespace();
+                bool grouped = false;
+                if (!_singleClauseOnly && _pos < _src.Length && _src[_pos] == '(')
+                {
+                    grouped = true;
+                    _pos++;
+                }
+
                 var andBranch = new List<AdoFilterPredicate>();
                 while (true)
                 {
@@ -462,6 +470,16 @@ internal sealed unsafe class AdoFilterExpression
                     {
                         break;
                     }
+                }
+                if (grouped)
+                {
+                    SkipWhitespace();
+                    if (_pos >= _src.Length || _src[_pos] != ')')
+                    {
+                        adoError = AdoErrors.ArgumentsWrongType;
+                        return null;
+                    }
+                    _pos++;
                 }
                 branches.Add(andBranch);
                 SkipWhitespace();

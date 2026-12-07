@@ -519,10 +519,8 @@ public sealed unsafe class AdoEventsAndExtTests
                 Assert.Contains("NotModelled.AdoDateTime2Commit", commitDt2.Failure!.Value.Description);
                 Assert.Null(Call(rsEdit, "CancelUpdate").Failure);
 
-                // Field.ActualSize on DATETIME2 (135) has no retained ACE record -> refused by name.
-                Outcome actSize = TryGet(fD, "ActualSize");
-                Assert.NotNull(actSize.Failure);
-                Assert.Contains("NotModelled.AdoFieldActualSizeExtendedType", actSize.Failure!.Value.Description);
+                // Field.ActualSize on non-Null Server Keyset DATETIME2 (135) returns 42 (while Field.Value still fails 0x80040E21).
+                Assert.Equal(42, Get(fD, "ActualSize"));
 
                 Release(fD);
                 Release(flds);

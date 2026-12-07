@@ -152,7 +152,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             ComplexColumnInfo? info = c.TypeCode == NativeTypes.Complex
                 ? complexInfos?.FirstOrDefault(i => string.Equals(i.ColumnName, c.Name, StringComparison.OrdinalIgnoreCase))
                 : null;
-            return AdoFieldDescriptor.FromTableColumn(c, complexInfo: info);
+            return AdoFieldDescriptor.FromTableColumn(c, complexInfo: info).WithServerKeysetUpdatable(updatable);
         })];
         ColumnDescriptor[] columnMap = [.. table.Columns];
         return new KeysetRowSource(session, tableName, table, columns, columnMap, rowIds, reader, overlay, editContext, lockPessimistic, fromTable: true, fromSavedQuery: false);
@@ -235,7 +235,8 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             for (int i = 0; i < colCount; i++)
             {
                 int? daoType = select.FieldType(i, out string? typeOpen);
-                columns[i] = AdoFieldDescriptor.FromSelectColumn(select.Columns[i], daoType, typeOpen, null, plan.Sources, ResolveComplex);
+                columns[i] = AdoFieldDescriptor.FromSelectColumn(select.Columns[i], daoType, typeOpen, null, plan.Sources, ResolveComplex)
+                    .WithServerKeysetUpdatable(updatable);
                 columnMap[i] = select.Columns[i].SourceColumn!.Column;
             }
 

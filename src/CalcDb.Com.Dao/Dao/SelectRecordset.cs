@@ -209,6 +209,9 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     private bool _appendOnlyBof = true;
     private bool _appendOnlyEof = true;
     private RowReader? _appendOnlyReader;
+    private RowReader?[]? _joinAddReaders;
+    private readonly SelectKeysetState _keyset = new();
+    private readonly UpdatableJoinMetadata? _joinMetadata;
     private bool _movedSinceOpen;
     private RowReader? _editReader;
     private RowReader? _seeChangesReader;
@@ -227,11 +230,11 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     private string _sort = "";
     private bool _noMatch;
     private int _selectOrdinal;
-    private List<RowId>? _addedRows;
     private int _addedRowIndex = -1;
     private bool _addedRowEof;
     private HashSet<RowId>? _deletedRows;
     private HashSet<int>? _deletedOrdinals;
+    private int _deletedBaseCount;
     private bool _deletedCurrent;
     private int _deletedCursorOrdinal = -1;
     private int _deletedAddedRowIndex = -1;
@@ -353,7 +356,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             TableDefinition t1 = plan.Sources[1].Table!;
             ColumnDescriptor? c0 = t0.Columns.FirstOrDefault(c => string.Equals(c.Name, jk.LeftColumn, StringComparison.OrdinalIgnoreCase));
             ColumnDescriptor? c1 = t1.Columns.FirstOrDefault(c => string.Equals(c.Name, jk.RightColumn, StringComparison.OrdinalIgnoreCase));
-            bool leftUnique = c0 is not null && HasSingleColumnUniqueIndex(t0, c0);
+            string? parentUniqueIndexName = c0 is null ? null : FindSingleColumnUniqueIndexName(t0, c0);
+            bool leftUnique = parentUniqueIndexName is not null;
             bool rightUnique = c1 is not null && HasSingleColumnUniqueIndex(t1, c1);
             // evidence/r-q54-excl-ddl-ix-cmd/join-dynaset-edit-accdb, -mdb: only 1-to-many
             // (left unique parent -> right non-unique child) is recorded; 1-to-1 and many-to-1 stay refused by name.
@@ -361,6 +365,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             {
                 _isUpdatableJoin = true;
                 _joinChildSource = 1;
+                _joinMetadata = new UpdatableJoinMetadata(c0!, c1!, parentUniqueIndexName!);
             }
         }
         _dynamicOverlay = recordsetType == 2 && singleTableRowSelect;
@@ -384,15 +389,59 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
 
     internal bool IsAppendOnly => _appendOnly;
 
-    internal bool IsOnAddedRow => _addedRows is not null && _addedRowIndex >= 0 && _addedRowIndex < _addedRows.Count;
+    internal bool IsOnAddedRow => _addedRowIndex >= 0 && _keyset.IsLiveSlot(_addedRowIndex);
 
     internal bool IsOnDeletedRow => _deletedCurrent;
 
     internal CallResult ReadAppendOnlyField(int ordinal, bool fromCollect) =>
         ReadRowIdField(_appendOnlyRows is not null && _appendOnlyIndex >= 0 && _appendOnlyIndex < _appendOnlyRows.Count ? _appendOnlyRows[_appendOnlyIndex] : null, ordinal, fromCollect);
 
-    internal CallResult ReadAddedRowField(int ordinal, bool fromCollect) =>
-        ReadRowIdField(IsOnAddedRow ? _addedRows![_addedRowIndex] : null, ordinal, fromCollect);
+    internal CallResult ReadAddedRowField(int ordinal, bool fromCollect)
+    {
+        if (_isUpdatableJoin)
+        {
+            return ReadAddedJoinField(ordinal, fromCollect);
+        }
+        return ReadRowIdField(_keyset.SlotAt(_addedRowIndex)?.Primary, ordinal, fromCollect);
+    }
+
+    private CallResult ReadAddedJoinField(int ordinal, bool fromCollect)
+    {
+        if (fromCollect)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.QueryRecordsetAppendOnlyCollect", "Recordset.Collect on an appended SELECT recordset row (not recorded)"));
+        }
+        if (Cursor.Columns[ordinal] is not { Origin: ColumnOrigin.BaseColumn, SourceColumn: { SourceIndex: 0 or 1 } sc }
+            || Plan.Sources[sc.SourceIndex].Table is not { } table
+            || _keyset.SlotAt(_addedRowIndex) is not { } slot)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.QueryRecordsetAppendOnlyRead", $"Field.Value of column {Cursor.Columns[ordinal].Name} on an appended joined SELECT recordset row (not recorded)"));
+        }
+        RowId? rowId = sc.SourceIndex == 0 ? slot.Primary : slot.Secondary;
+        if (rowId is not { } row)
+        {
+            return CallResult.Of(OwnedVariant.Null());
+        }
+        ComDatabaseSession srcSession = SessionOfSource(sc.SourceIndex, out _);
+        ulong extent = PageAllocator.ExtentOf(srcSession.Cache, srcSession.PageCount, Database.Workspace.Transactions.OverlayOf(srcSession.Cache));
+        _joinAddReaders ??= new RowReader?[2];
+        _joinAddReaders[sc.SourceIndex] ??= RowReader.Open(new PageSource(srcSession.Cache, Database.Workspace.Transactions), srcSession.Format, table, extent, out _);
+        if (_joinAddReaders[sc.SourceIndex] is not { } reader)
+        {
+            return CallResult.Fail(Failure.NotImplemented("Field.Value on an appended joined SELECT recordset row when the table reader could not be opened"));
+        }
+        reader.Position(row);
+        if (sc.Column.TypeCode is NativeTypes.Text or NativeTypes.Memo)
+        {
+            TextFieldRead text = reader.ReadText(sc.Column);
+            if (text.HasText)
+            {
+                return CallResult.OfOwnedBstr(Bstrs.FromUnits(text.Shape.Units, text, static (dest, t) => t.DecodeInto(dest)));
+            }
+            return FieldObject.Published(text.Result, sc.Column);
+        }
+        return FieldObject.Published(reader.Read(sc.Column), sc.Column);
+    }
 
     private CallResult ReadRowIdField(RowId? rowId, int ordinal, bool fromCollect)
     {
@@ -451,14 +500,14 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     internal bool IsAtEof => _appendOnly ? _appendOnlyEof
         : _deletedCurrent ? false
         : _emptyAllDeleted || _selectBeforeAndAfter ? true
-        : _addedRows is { Count: > 0 } ? (_addedRowIndex >= 0 ? false : (_addedRowEof || (Cursor.Eof && _addedRowIndex < 0)))
-        : Cursor.Eof;
+        : _keyset.HasLiveAddedRows ? (IsOnAddedRow ? false : (_addedRowEof || (Cursor.Eof && _addedRowIndex < 0)))
+        : (_addedRowEof || Cursor.Eof);
 
     internal bool IsAtBof => _appendOnly ? _appendOnlyBof
         : _deletedCurrent ? false
         : _emptyAllDeleted || _selectBeforeAndAfter ? true
-        : _addedRowIndex >= 0 ? false
-        : Cursor.Bof;
+        : IsOnAddedRow ? false
+        : (_addedRowEof ? false : Cursor.Bof);
 
     internal bool AllowsOtherWorkspaceRollback(ulong frameBeginSeq) =>
         !Closed
@@ -815,8 +864,16 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 ? CallResult.Fail(Failure.NotModelled("NotModelled.QueryRecordCount.AppendOnlyMoved", "RecordCount after moving a dbAppendOnly SELECT dynaset (not recorded)"))
                 : Int32(_appendOnlyRows!.Count);
         }
-        if (_isUpdatableJoin && _hasOrderBy && (_options & 256) == 0 && !_movedSinceOpen && Plan.Parameters.Count == 0)
+        if (_isUpdatableJoin && _hasOrderBy && (_options & 256) == 0 && !_movedSinceOpen && !_keyset.HasAnyAddedSlots && Plan.Parameters.Count == 0)
         {
+            ulong serial = PrimarySession.Cache.PublishedSerial;
+            PrivateOverlay? currentOverlay = Database.Workspace.Transactions.OverlayOf(PrimarySession.Cache);
+            if (_keyset.CachedUnmovedJoinCount is { } cached
+                && cached.PublishedSerial == serial
+                && ReferenceEquals(cached.Overlay, currentOverlay))
+            {
+                return Int32(cached.Count);
+            }
             SelectCursor? tmp = SelectRoute.OpenCursor(
                 Database, Plan, RecordsetType, _isSingleTableRowSelect, _hasOrderBy,
                 values: null,
@@ -845,7 +902,9 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                         "NotModelled.QueryRecordCount",
                         $"RecordCount on join cursor MoveLast returned {lastOutcome}"));
                 }
-                return Int32((int)tmp.RecordCount);
+                int joinCount = (int)tmp.RecordCount;
+                _keyset.CachedUnmovedJoinCount = (serial, currentOverlay, joinCount);
+                return Int32(joinCount);
             }
             finally
             {
@@ -881,7 +940,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             // evidence/r-def-cursor-dao/addnew-landing-by-index-and-type call 121):
             // RecordCount is the full populated count.
             if ((_isDerived && _isSingleTableRowSelect && RecordsetType is 2 or 4 && Cursor.Eof)
-                || (_familyPopulatedHere && string.Equals(openName, "NotModelled.QueryRecordCount.UnorderedDynasetMove", StringComparison.Ordinal)))
+                || (_familyPopulatedHere && string.Equals(openName, "NotModelled.QueryRecordCount.UnorderedDynasetMove", StringComparison.Ordinal))
+                || (_familyPopulatedHere && _isUpdatableJoin && string.Equals(openName, "NotModelled.QueryRecordCount.JoinKind", StringComparison.Ordinal)))
             {
                 count = Cursor.RecordCount;
             }
@@ -890,7 +950,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 return CallResult.Fail(Failure.NotModelled(openName!, "RecordCount: " + openDetail));
             }
         }
-        long adjusted = count + (_addedRows?.Count ?? 0) - (_deletedRows?.Count ?? 0);
+        long adjusted = count + _keyset.LiveAddedCount - _deletedBaseCount;
         return Int32((int)Math.Max(0, adjusted));
     }
 
@@ -1012,7 +1072,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             return Fail(3219, DaoErrors.InvalidOperation);
         }
         if (_appendOnly || RecordsetType is not (2 or 4)
-            || _deletedRows is { Count: > 0 } || _addedRows is { Count: > 0 })
+            || _deletedRows is { Count: > 0 } || _keyset.HasAnyAddedSlots)
         {
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.QueryRecordsetPercentPosition",
@@ -1049,7 +1109,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     private CallResult SetPercentPosition(nint value)
     {
         if (!_isSingleTableRowSelect || _appendOnly || RecordsetType is not (2 or 4) || (_options & 256) != 0
-            || _deletedRows is { Count: > 0 } || _addedRows is { Count: > 0 })
+            || _deletedRows is { Count: > 0 } || _keyset.HasAnyAddedSlots)
         {
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.QueryRecordsetPercentPosition",
@@ -1105,7 +1165,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         EnsureFamilyPopulation();
         if (!_isSingleTableRowSelect)
         {
-            if (_deletedRows is { Count: > 0 } || _addedRows is { Count: > 0 })
+            if (_deletedRows is { Count: > 0 } || _keyset.HasAnyAddedSlots)
             {
                 return CallResult.Fail(Failure.NotModelled(
                     "NotModelled.QueryRecordsetAbsolutePosition",
@@ -1120,11 +1180,11 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return Int32(-1);
         }
-        if (_isSingleTableRowSelect && _deletedOrdinals is { Count: > 0 })
+        if (_isSingleTableRowSelect && (_deletedOrdinals is { Count: > 0 } || _keyset.HasAnyAddedSlots))
         {
             if (IsOnAddedRow)
             {
-                return Int32(Math.Max(0, (int)Cursor.RecordCount - _deletedOrdinals.Count) + _addedRowIndex);
+                return Int32(Math.Max(0, (int)Cursor.RecordCount - (_deletedOrdinals?.Count ?? 0)) + _keyset.VisibleIndexBefore(_addedRowIndex));
             }
             return Int32(VisibleCursorOrdinal(_selectOrdinal));
         }
@@ -1158,7 +1218,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return CallResult.Fail(Failure.NotModelled(openName!, "AbsolutePosition put: " + openDetail));
         }
-        long totalCount = Math.Max(0, cursorCount + (_addedRows?.Count ?? 0));
+        long totalCount = Math.Max(0, cursorCount + _keyset.LiveAddedCount);
         if (totalCount == 0)
         {
             return target == 0 ? Fail(3021, DaoErrors.NoCurrentRecord) : Fail(3001, DaoErrors.InvalidArgument);
@@ -1204,8 +1264,9 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         }
         else
         {
-            _addedRowIndex = (int)(clamped - cursorCount);
-            _selectOrdinal = clamped;
+            int addedSlot = _keyset.ResolveNthLiveSlot((int)(clamped - cursorCount)) ?? -1;
+            _addedRowIndex = addedSlot;
+            _selectOrdinal = addedSlot >= 0 ? (int)cursorCount + addedSlot : -1;
         }
         _movedSinceOpen = true;
         CaptureNewlyPopulatedSnapshotRows(_selectOrdinal);
@@ -1267,7 +1328,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.BeforeAndAfterMove", "Move from BeforeAndAfter (BOF and EOF both true after negative Move from EOF) state (not recorded)"));
         }
-        if (_emptyAllDeleted && (_addedRows is null || _addedRows.Count == 0))
+        if (_emptyAllDeleted && !_keyset.HasLiveAddedRows)
         {
             return Fail(3021, DaoErrors.NoCurrentRecord);
         }
@@ -1278,7 +1339,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     {
         if (!_deletedCurrent
             && _isSingleTableRowSelect
-            && (_addedRows is null || _addedRows.Count == 0)
+            && !_keyset.HasLiveAddedRows
             && _deletedOrdinals is { Count: > 0 }
             && Cursor.RecordCount > 0
             && _deletedOrdinals.Count >= Cursor.RecordCount
@@ -1307,21 +1368,21 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             return guard;
         }
         MoveOutcome outcome = StepCursorFirstNonDeleted(out int rawOrd);
-        if ((outcome == MoveOutcome.NoCurrentRecord || Cursor.Eof) && Cursor.FetchFailure is null && _addedRows is { Count: > 0 })
+        if ((outcome == MoveOutcome.NoCurrentRecord || Cursor.Eof) && Cursor.FetchFailure is null && _keyset.FirstLiveIndex() is int firstAdded)
         {
             _emptyAllDeleted = false;
             _deletedCurrent = false;
             _deletedCursorOrdinal = -1;
             _deletedAddedRowIndex = -1;
-            _addedRowIndex = 0;
+            _addedRowIndex = firstAdded;
             _addedRowEof = false;
             _noMatch = false;
-            _selectOrdinal = (int)Math.Max(0, Cursor.RecordCount);
+            _selectOrdinal = (int)Math.Max(0, Cursor.RecordCount) + firstAdded;
             _movedSinceOpen = true;
             CaptureSeeChangesRow();
             return CallResult.Nothing;
         }
-        if (Cursor.Eof && Cursor.FetchFailure is null && (_addedRows is null || _addedRows.Count == 0) && _deletedRows is { Count: > 0 })
+        if (Cursor.Eof && Cursor.FetchFailure is null && !_keyset.HasLiveAddedRows && (_deletedRows is { Count: > 0 } || _keyset.HasAnyAddedSlots))
         {
             _emptyAllDeleted = true;
             _deletedCurrent = false;
@@ -1366,7 +1427,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return guard;
         }
-        if (_addedRows is { Count: > 0 })
+        if (_keyset.LastLiveIndex() is int lastAdded)
         {
             MoveOutcome lastCursor = Cursor.MoveLast();
             if (Cursor.FetchFailure is { } fetch)
@@ -1387,15 +1448,15 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             _deletedCursorOrdinal = -1;
             _deletedAddedRowIndex = -1;
             _noMatch = false;
-            _addedRowIndex = _addedRows.Count - 1;
+            _addedRowIndex = lastAdded;
             _addedRowEof = false;
-            _selectOrdinal = (int)Math.Max(0, Cursor.RecordCount) + _addedRowIndex;
+            _selectOrdinal = (int)Math.Max(0, Cursor.RecordCount) + lastAdded;
             _movedSinceOpen = true;
             CaptureSeeChangesRow();
             return CallResult.Nothing;
         }
         MoveOutcome lastOutcome = StepCursorLastNonDeleted(out int rawOrd);
-        if (Cursor.Bof && Cursor.FetchFailure is null && _deletedRows is { Count: > 0 })
+        if (Cursor.Bof && Cursor.FetchFailure is null && (_deletedRows is { Count: > 0 } || _keyset.HasAnyAddedSlots))
         {
             _emptyAllDeleted = true;
             _deletedCurrent = false;
@@ -1443,12 +1504,12 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         }
         if (_deletedCurrent && _deletedAddedRowIndex >= 0)
         {
-            int nextIdx = _deletedAddedRowIndex;
+            int deletedSlot = _deletedAddedRowIndex;
             _deletedCurrent = false;
             _deletedCursorOrdinal = -1;
             _deletedAddedRowIndex = -1;
             _noMatch = false;
-            if (_addedRows is { Count: > 0 } && nextIdx < _addedRows.Count)
+            if (_keyset.NextLiveIndex(deletedSlot) is int nextIdx)
             {
                 _addedRowIndex = nextIdx;
                 _addedRowEof = false;
@@ -1465,7 +1526,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             CaptureSeeChangesRow();
             return CallResult.Nothing;
         }
-        if (_addedRows is { Count: > 0 } && (_addedRowEof || _addedRowIndex >= 0))
+        if (_keyset.HasLiveAddedRows && (_addedRowEof || _addedRowIndex >= 0))
         {
             if (_addedRowEof)
             {
@@ -1474,10 +1535,10 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             if (_addedRowIndex >= 0)
             {
                 _noMatch = false;
-                if (_addedRowIndex + 1 < _addedRows.Count)
+                if (_keyset.NextLiveIndex(_addedRowIndex) is int nextIdx)
                 {
-                    _addedRowIndex++;
-                    _selectOrdinal++;
+                    _addedRowIndex = nextIdx;
+                    _selectOrdinal = (int)Math.Max(0, Cursor.RecordCount) + nextIdx;
                 }
                 else
                 {
@@ -1494,15 +1555,15 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         bool wasBof = Cursor.Bof;
         int nextOrdinal = wasBof ? 0 : prevOrdinal + 1;
         MoveOutcome outcome = StepCursorNextNonDeleted(ref nextOrdinal);
-        if (outcome == MoveOutcome.ReachedBoundary && Cursor.Eof && _addedRows is { Count: > 0 })
+        if (outcome == MoveOutcome.ReachedBoundary && Cursor.Eof && _keyset.FirstLiveIndex() is int firstIdx)
         {
             _deletedCurrent = false;
             _deletedCursorOrdinal = -1;
             _deletedAddedRowIndex = -1;
             _noMatch = false;
-            _addedRowIndex = 0;
+            _addedRowIndex = firstIdx;
             _addedRowEof = false;
-            _selectOrdinal = (int)Math.Max(0, Cursor.RecordCount);
+            _selectOrdinal = (int)Math.Max(0, Cursor.RecordCount) + firstIdx;
             _movedSinceOpen = true;
             CaptureSeeChangesRow();
             return CallResult.Nothing;
@@ -1549,12 +1610,12 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         }
         if (_deletedCurrent && _deletedAddedRowIndex >= 0)
         {
-            int prevIdx = _deletedAddedRowIndex - 1;
+            int deletedSlot = _deletedAddedRowIndex;
             _deletedCurrent = false;
             _deletedCursorOrdinal = -1;
             _deletedAddedRowIndex = -1;
             _noMatch = false;
-            if (_addedRows is { Count: > 0 } && prevIdx >= 0 && prevIdx < _addedRows.Count)
+            if (_keyset.PrevLiveIndex(deletedSlot) is int prevIdx)
             {
                 _addedRowIndex = prevIdx;
                 _addedRowEof = false;
@@ -1573,27 +1634,27 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             }
             return toCursorLast;
         }
-        if (_addedRows is { Count: > 0 } && (_addedRowIndex >= 0 || _addedRowEof))
+        if (_keyset.HasLiveAddedRows && (_addedRowIndex >= 0 || _addedRowEof))
         {
             if (RecordsetType == 8)
             {
                 return Fail(3219, DaoErrors.InvalidOperation);
             }
-            if (_addedRowEof)
+            if (_addedRowEof && _keyset.LastLiveIndex() is int lastIdx)
             {
                 _noMatch = false;
                 _addedRowEof = false;
-                _addedRowIndex = _addedRows.Count - 1;
-                _selectOrdinal = (int)Math.Max(0, Cursor.RecordCount) + _addedRowIndex;
+                _addedRowIndex = lastIdx;
+                _selectOrdinal = (int)Math.Max(0, Cursor.RecordCount) + lastIdx;
                 _movedSinceOpen = true;
                 CaptureSeeChangesRow();
                 return CallResult.Nothing;
             }
-            if (_addedRowIndex > 0)
+            if (_addedRowIndex >= 0 && _keyset.PrevLiveIndex(_addedRowIndex) is int prevIdx)
             {
                 _noMatch = false;
-                _addedRowIndex--;
-                _selectOrdinal--;
+                _addedRowIndex = prevIdx;
+                _selectOrdinal = (int)Math.Max(0, Cursor.RecordCount) + prevIdx;
                 _movedSinceOpen = true;
                 CaptureSeeChangesRow();
                 return CallResult.Nothing;
@@ -1604,6 +1665,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             {
                 _noMatch = false;
                 _addedRowIndex = -1;
+                _addedRowEof = false;
                 _selectOrdinal = Cursor.Bof || Cursor.Eof ? -1 : rawLast;
                 SyncEmptyAllDeleted();
             }
@@ -1816,8 +1878,15 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             return CallResult.Nothing;
         }
         int addedIdx = (int)(target - cursorCount);
-        if (_addedRows is not null && addedIdx >= 0 && addedIdx < _addedRows.Count)
+        if (addedIdx >= 0 && addedIdx < _keyset.SlotCount)
         {
+            if (_keyset.SlotAt(addedIdx) is null)
+            {
+                _deletedCurrent = true;
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.QueryRecordsetBookmarkDeleted",
+                    "Recordset.Bookmark put targeting a deleted row on a SELECT dynaset (not recorded)"));
+            }
             _frame?.Discard();
             _deletedCurrent = false;
             _addedRowIndex = addedIdx;
@@ -1979,7 +2048,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         if (direction == FindDirection.Next && _deletedCurrent && _deletedAddedRowIndex >= 0)
         {
             savedAtAddedRow = true;
-            savedAddedIndex = _deletedAddedRowIndex - 1;
+            savedAddedIndex = _deletedAddedRowIndex;
         }
         int curOrdForNext = _deletedCurrent ? _deletedCursorOrdinal : _selectOrdinal;
         int startOrd = direction == FindDirection.Next
@@ -2072,7 +2141,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 ord++;
             }
         }
-        if (_isSingleTableRowSelect && _addedRows is { Count: > 0 } && Plan.Sources[0].Table is { } table)
+        if (_isSingleTableRowSelect && _keyset.HasLiveAddedRows && Plan.Sources[0].Table is { } table)
         {
             ComDatabaseSession primarySession = PrimarySession;
             ulong extent = PageAllocator.ExtentOf(primarySession.Cache, primarySession.PageCount, Database.Workspace.Transactions.OverlayOf(primarySession.Cache));
@@ -2083,9 +2152,13 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             try
             {
                 int addedStart = direction == FindDirection.Next && savedAtAddedRow ? savedAddedIndex + 1 : 0;
-                for (int i = addedStart; i < _addedRows.Count; i++)
+                for (int i = addedStart; i < _keyset.SlotCount; i++)
                 {
-                    reader.Position(_addedRows[i]);
+                    if (_keyset.SlotAt(i) is not { } slot)
+                    {
+                        continue;
+                    }
+                    reader.Position(slot.Primary);
                     RowTest tested = criteria.Test(reader);
                     if (tested == RowTest.Match)
                     {
@@ -2111,7 +2184,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 reader.Dispose();
             }
         }
-        if (Cursor.Eof && (_addedRows is null || _addedRows.Count == 0) && startOutcome == MoveOutcome.NoCurrentRecord && direction == FindDirection.First)
+        if (Cursor.Eof && !_keyset.HasLiveAddedRows && startOutcome == MoveOutcome.NoCurrentRecord && direction == FindDirection.First)
         {
             _noMatch = true;
             return CallResult.Nothing;
@@ -2288,7 +2361,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     {
         if (IsOnAddedRow)
         {
-            return _addedRows![_addedRowIndex];
+            return _keyset.SlotAt(_addedRowIndex)?.Primary;
         }
         if (_appendOnly)
         {
@@ -2489,7 +2562,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return moveGuard;
         }
-        if (_deletedRows is { Count: > 0 } || _deletedCurrent)
+        if (_deletedRows is { Count: > 0 } || _deletedCurrent || _keyset.HasAnyAddedSlots)
         {
             if (rows.Value == 0)
             {
@@ -2711,7 +2784,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         try
         {
             int rows = 0;
-            while (rows < count && !Cursor.Eof)
+            while (rows < count && !IsAtEof)
             {
                 int rowStart = cells.Count;
                 bool rowFailed = false;
@@ -2799,14 +2872,11 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 {
                     rows++;
                 }
-                MoveOutcome move = Cursor.MoveNext();
-                if (Cursor.FetchFailure is not null)
+                if (!AdvanceOneRowForGetRows(out bool reachedEnd, out Failure? advanceFailure))
                 {
-                    return CallResult.Fail(Failure.NotModelled("NotModelled.GetRowsFetchFailure", "GetRows met a WHERE fetch failure while advancing (not recorded)"));
+                    return CallResult.Fail(advanceFailure!);
                 }
-                _selectOrdinal = Cursor.Bof || Cursor.Eof ? -1 : (_selectOrdinal < 0 ? 0 : _selectOrdinal + 1);
-                CaptureNewlyPopulatedSnapshotRows(_selectOrdinal);
-                if (move is not (MoveOutcome.Moved or MoveOutcome.ReachedBoundary))
+                if (reachedEnd)
                 {
                     break;
                 }
@@ -2852,6 +2922,59 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         }
     }
 
+    private bool AdvanceOneRowForGetRows(out bool reachedEnd, out Failure? failure)
+    {
+        failure = null;
+        if (IsOnAddedRow)
+        {
+            if (_keyset.NextLiveIndex(_addedRowIndex) is int nextAdded)
+            {
+                _addedRowIndex = nextAdded;
+                _addedRowEof = false;
+                _selectOrdinal = (int)Math.Max(0, Cursor.RecordCount) + nextAdded;
+                _movedSinceOpen = true;
+                CaptureSeeChangesRow();
+                reachedEnd = false;
+                return true;
+            }
+            _addedRowIndex = -1;
+            _addedRowEof = true;
+            _selectOrdinal = -1;
+            _movedSinceOpen = true;
+            SyncEmptyAllDeleted();
+            reachedEnd = true;
+            return true;
+        }
+        int nextOrdinal = _selectOrdinal < 0 ? 0 : _selectOrdinal + 1;
+        MoveOutcome move = _deletedOrdinals is { Count: > 0 }
+            ? StepCursorNextNonDeleted(ref nextOrdinal)
+            : Cursor.MoveNext();
+        if (Cursor.FetchFailure is not null)
+        {
+            failure = Failure.NotModelled("NotModelled.GetRowsFetchFailure", "GetRows met a WHERE fetch failure while advancing (not recorded)");
+            reachedEnd = true;
+            return false;
+        }
+        if (move == MoveOutcome.ReachedBoundary && Cursor.Eof && _keyset.FirstLiveIndex() is int firstAdded)
+        {
+            _deletedCurrent = false;
+            _deletedCursorOrdinal = -1;
+            _deletedAddedRowIndex = -1;
+            _noMatch = false;
+            _addedRowIndex = firstAdded;
+            _addedRowEof = false;
+            _selectOrdinal = (int)Math.Max(0, Cursor.RecordCount) + firstAdded;
+            _movedSinceOpen = true;
+            CaptureSeeChangesRow();
+            reachedEnd = false;
+            return true;
+        }
+        _selectOrdinal = Cursor.Bof || Cursor.Eof ? -1 : nextOrdinal;
+        CaptureNewlyPopulatedSnapshotRows(_selectOrdinal);
+        reachedEnd = move is not (MoveOutcome.Moved or MoveOutcome.ReachedBoundary);
+        return true;
+    }
+
     private CallResult Clone()
     {
         if (_isDerived
@@ -2880,7 +3003,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             && Database.Workspace.Transactions.Depth == _openLevels.Length
             && _openLevels.Length <= 1
             && _deletedRows is not { Count: > 0 }
-            && _addedRows is not { Count: > 0 }
+            && !_keyset.HasAnyAddedSlots
             && PrimarySession.Cache.PublishedSerial == _openPublishedSerial)
         {
             // r-dao-1-err-1/life-recordset-querydef-release call 6; r-q-cursor-dao/life-clone-population-order calls 11, 19, 30;
@@ -2948,7 +3071,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             || _deletedCurrent
             || IsOnAddedRow
             || _deletedRows is { Count: > 0 }
-            || _addedRows is { Count: > 0 })
+            || _keyset.HasAnyAddedSlots)
         {
             return;
         }
@@ -3093,9 +3216,10 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         _selectBeforeAndAfter = false;
         _deletedRows = null;
         _deletedOrdinals = null;
+        _deletedBaseCount = 0;
         _deletedJoinChildRows = null;
         _lastModifiedRow = null;
-        _addedRows = null;
+        _keyset.Reset();
         _addedRowIndex = -1;
         _addedRowEof = false;
         _noMatch = false;
@@ -3202,12 +3326,17 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
 
     private void DiscardJoinReaders()
     {
-        if (_joinReaders is null)
+        if (_joinReaders is not null)
         {
-            return;
+            _joinReaders[0]?.Position(null);
+            _joinReaders[1]?.Position(null);
         }
-        _joinReaders[0]?.Position(null);
-        _joinReaders[1]?.Position(null);
+        if (_joinAddReaders is not null)
+        {
+            _joinAddReaders[0]?.Dispose();
+            _joinAddReaders[1]?.Dispose();
+            _joinAddReaders = null;
+        }
     }
 
     private void DisposeJoinFrames()
@@ -3230,9 +3359,18 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             _joinReaders[1]?.Dispose();
             _joinReaders = null;
         }
+        if (_joinAddReaders is not null)
+        {
+            _joinAddReaders[0]?.Dispose();
+            _joinAddReaders[1]?.Dispose();
+            _joinAddReaders = null;
+        }
     }
 
-    private static bool HasSingleColumnUniqueIndex(TableDefinition table, ColumnDescriptor column)
+    private static bool HasSingleColumnUniqueIndex(TableDefinition table, ColumnDescriptor column) =>
+        FindSingleColumnUniqueIndexName(table, column) is not null;
+
+    private static string? FindSingleColumnUniqueIndexName(TableDefinition table, ColumnDescriptor column)
     {
         const byte UniqueFlag = 0x01;
         const byte IgnoreNullsFlag = 0x02;
@@ -3243,10 +3381,16 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 && (pi.Flags & UniqueFlag) != 0
                 && (pi.Flags & IgnoreNullsFlag) == 0)
             {
-                return true;
+                foreach (LogicalIndex ix in table.LogicalIndexes)
+                {
+                    if (ix.PhysicalNumber == pi.Number)
+                    {
+                        return ix.Name;
+                    }
+                }
             }
         }
-        return false;
+        return null;
     }
 
     internal bool IsConsistentBlockedJoinKey(ColumnSource sc)
@@ -3350,6 +3494,10 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         if (_appendOnly)
         {
             rowId = _appendOnlyIndex >= 0 && _appendOnlyIndex < _appendOnlyRows!.Count ? _appendOnlyRows[_appendOnlyIndex] : null;
+        }
+        else if (IsOnAddedRow)
+        {
+            rowId = CurrentSingleTableRowId();
         }
         else
         {
@@ -3731,17 +3879,15 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             {
                 return Fail(3021, DaoErrors.NoCurrentRecord);
             }
-            if (HasSeeChangesConflict(Plan.Sources[0].Table!))
-            {
-                return Fail(MutationError.WriteConflict, "The Microsoft Access database engine stopped the process because you and another user are attempting to change the same data at the same time.");
-            }
-            _editReader!.Position(_appendOnlyRows[_appendOnlyIndex]);
-            return EditPublication.Of(frame.Edit());
+            return BeginSingleTableEdit(frame, _appendOnlyRows[_appendOnlyIndex]);
         }
         if (_isSingleTableRowSelect && IsOnAddedRow)
         {
-            _editReader!.Position(_addedRows![_addedRowIndex]);
-            return EditPublication.Of(frame.Edit());
+            if (CurrentSingleTableRowId() is not { } addedRow)
+            {
+                return Fail(3021, DaoErrors.NoCurrentRecord);
+            }
+            return BeginSingleTableEdit(frame, addedRow);
         }
         if (_isSingleTableRowSelect)
         {
@@ -3770,27 +3916,27 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                     "NotModelled.QueryRecordsetEditReadFailure",
                     $"Edit on a SELECT dynaset when reading current row failed with ACE {readFailure.Number} ({readFailure.Message}; not recorded)"));
             }
-            if (HasSeeChangesConflict(Plan.Sources[0].Table!))
-            {
-                return Fail(MutationError.WriteConflict, "The Microsoft Access database engine stopped the process because you and another user are attempting to change the same data at the same time.");
-            }
             if (((IExpressionRow)Cursor).Source(0) is not RowReader sourceReader || sourceReader.Current is not { } currentRow)
             {
                 return CallResult.Fail(Failure.NotModelled(
                     "NotModelled.QueryRecordsetEditPosition",
                     "Edit on a SELECT dynaset whose source cursor has no current row (not recorded)"));
             }
-            _editReader!.Position(currentRow);
-            CallResult editRes = EditPublication.Of(frame.Edit(), Database);
-            if (editRes.Failure is null)
-            {
-                ClearChunkAppends();
-            }
-            return editRes;
+            return BeginSingleTableEdit(frame, currentRow);
         }
-        PositionJoinCursorSources();
-        RowId? row0 = (((IExpressionRow)Cursor).Source(0) as RowReader)?.Current;
-        RowId? row1 = (((IExpressionRow)Cursor).Source(1) as RowReader)?.Current;
+        RowId? row0;
+        RowId? row1;
+        if (IsOnAddedRow && _keyset.SlotAt(_addedRowIndex) is { } addedJoinSlot)
+        {
+            row0 = addedJoinSlot.Primary;
+            row1 = addedJoinSlot.Secondary;
+        }
+        else
+        {
+            PositionJoinCursorSources();
+            row0 = (((IExpressionRow)Cursor).Source(0) as RowReader)?.Current;
+            row1 = (((IExpressionRow)Cursor).Source(1) as RowReader)?.Current;
+        }
         if (row0 is not { } r0)
         {
             return CallResult.Fail(Failure.NotModelled(
@@ -3868,6 +4014,21 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         return CallResult.Fail(Failure.NotModelled(
             "NotModelled.QueryRecordsetEditPosition",
             "Edit on a joined SELECT dynaset whose right source cursor has no current row (not recorded)"));
+    }
+
+    private CallResult BeginSingleTableEdit(EditFrame frame, RowId targetRow)
+    {
+        if (HasSeeChangesConflict(Plan.Sources[0].Table!))
+        {
+            return Fail(MutationError.WriteConflict, "The Microsoft Access database engine stopped the process because you and another user are attempting to change the same data at the same time.");
+        }
+        _editReader!.Position(targetRow);
+        CallResult editRes = EditPublication.Of(frame.Edit(), Database);
+        if (editRes.Failure is null)
+        {
+            ClearChunkAppends();
+        }
+        return editRes;
     }
 
     private CallResult AddNew()
@@ -3986,9 +4147,20 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             {
                 return Fail(3021, DaoErrors.NoCurrentRecord);
             }
-            PositionJoinCursorSources();
-            RowId? parentRow = (((IExpressionRow)Cursor).Source(0) as RowReader)?.Current;
-            RowId? childRow = (((IExpressionRow)Cursor).Source(_joinChildSource) as RowReader)?.Current;
+            RowId? parentRow;
+            RowId? childRow;
+            bool deletingAddedJoin = IsOnAddedRow;
+            if (deletingAddedJoin && _keyset.SlotAt(_addedRowIndex) is { } addedJoinEntry)
+            {
+                parentRow = addedJoinEntry.Primary;
+                childRow = addedJoinEntry.Secondary;
+            }
+            else
+            {
+                PositionJoinCursorSources();
+                parentRow = (((IExpressionRow)Cursor).Source(0) as RowReader)?.Current;
+                childRow = (((IExpressionRow)Cursor).Source(_joinChildSource) as RowReader)?.Current;
+            }
             if (childRow is not { } childRid)
             {
                 // evidence/r-q54-excl-ddl-ix-cmd/join-dynaset-edit-accdb, -mdb (call 224):
@@ -4047,10 +4219,20 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             }
             if (joinDelRes.Failure is null)
             {
-                _deletedJoinChildRows ??= [];
-                _deletedJoinChildRows.Add(childRid);
+                if (deletingAddedJoin)
+                {
+                    _deletedAddedRowIndex = _addedRowIndex;
+                    _keyset.MarkDeletedSlot(_addedRowIndex, out _);
+                    _addedRowIndex = -1;
+                }
+                else
+                {
+                    _deletedAddedRowIndex = -1;
+                    _deletedJoinChildRows ??= [];
+                    _deletedJoinChildRows.Add(childRid);
+                }
                 _deletedCurrent = true;
-                _deletedCursorOrdinal = _selectOrdinal;
+                _deletedCursorOrdinal = deletingAddedJoin ? -1 : _selectOrdinal;
                 _selectOrdinal = -1;
                 DiscardJoinReaders();
                 for (int s = 0; s < 2; s++)
@@ -4089,7 +4271,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             {
                 _deletedAddedRowIndex = _addedRowIndex;
                 _deletedCursorOrdinal = -1;
-                _addedRows!.RemoveAt(_addedRowIndex);
+                _keyset.MarkDeletedSlot(_addedRowIndex, out _);
                 _addedRowIndex = -1;
             }
             else
@@ -4097,7 +4279,10 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 _deletedAddedRowIndex = -1;
                 _deletedCursorOrdinal = _selectOrdinal;
                 _deletedRows ??= [];
-                _deletedRows.Add(rowId);
+                if (_deletedRows.Add(rowId))
+                {
+                    _deletedBaseCount++;
+                }
                 if (_deletedCursorOrdinal >= 0)
                 {
                     _deletedOrdinals ??= [];
@@ -4113,7 +4298,10 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                         if (!ReferenceEquals(sibling, this) && !sibling.Closed)
                         {
                             sibling._deletedRows ??= [];
-                            sibling._deletedRows.Add(rowId);
+                            if (sibling._deletedRows.Add(rowId))
+                            {
+                                sibling._deletedBaseCount++;
+                            }
                             if (_deletedCursorOrdinal >= 0)
                             {
                                 sibling._deletedOrdinals ??= [];
@@ -4153,32 +4341,11 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
 
     private bool HasMatchingJoinParentRow(EditFrame childFrame)
     {
-        if (_joinKeys is not { } jk
-            || Plan.Sources.Count < 2
-            || Plan.Sources[0].Table is not { } parentTable
-            || Plan.Sources[_joinChildSource].Table is not { } childTable)
+        if (_joinMetadata is not { } meta || Plan.Sources.Count < 2 || Plan.Sources[0].Table is not { } parentTable)
         {
             return true;
         }
-        ColumnDescriptor? parentKeyCol = parentTable.Columns
-            .FirstOrDefault(c => string.Equals(c.Name, jk.LeftColumn, StringComparison.OrdinalIgnoreCase));
-        ColumnDescriptor? childKeyCol = childTable.Columns
-            .FirstOrDefault(c => string.Equals(c.Name, jk.RightColumn, StringComparison.OrdinalIgnoreCase));
-        PhysicalIndex? parentPhys = parentKeyCol is null
-            ? null
-            : parentTable.PhysicalIndexes.FirstOrDefault(pi =>
-                pi.Columns.Count == 1
-                && pi.Columns[0].PhysicalNumber == parentKeyCol.PhysicalNumber
-                && (pi.Flags & 0x01) != 0
-                && (pi.Flags & 0x02) == 0);
-        LogicalIndex? parentIdx = parentPhys is null
-            ? null
-            : parentTable.LogicalIndexes.FirstOrDefault(ix => ix.PhysicalNumber == parentPhys.Number);
-        if (parentKeyCol is null || childKeyCol is null || parentIdx is null)
-        {
-            return true;
-        }
-        FieldResult keyRead = childFrame.Read(childKeyCol);
+        FieldResult keyRead = childFrame.Read(meta.ChildKey);
         if (!keyRead.Succeeded || keyRead.Value.Kind == NativeKind.Null)
         {
             return false;
@@ -4192,11 +4359,47 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         var source = new PageSource(parentSession.Cache, overlay);
         ulong extent = PageAllocator.ExtentOf(parentSession.Cache, parentSession.PageCount, overlay);
         using TableCursor? cursor = TableCursor.Open(source, parentSession.Format, parentTable, extent, 0, out TraversalFailure? _);
-        if (cursor is null || cursor.SetIndex(parentIdx.Name) != IndexRefusal.None)
+        if (cursor is null || cursor.SetIndex(meta.ParentIndexName) != IndexRefusal.None)
         {
             return true;
         }
         return cursor.Seek(SeekOperator.Equal, [new SeekKey(keyVal)], out bool found) != IndexRefusal.None || found;
+    }
+
+    private RowId? FindMatchingJoinParentRowId(RowId childRow)
+    {
+        if (_joinMetadata is not { } meta
+            || Plan.Sources.Count < 2
+            || Plan.Sources[0].Table is not { } parentTable
+            || Plan.Sources[_joinChildSource].Table is not { } childTable)
+        {
+            return null;
+        }
+        ComDatabaseSession childSession = SessionOfSource(_joinChildSource, out _);
+        PrivateOverlay? childOverlay = Database.Workspace.Transactions.OverlayOf(childSession.Cache);
+        ulong childExtent = PageAllocator.ExtentOf(childSession.Cache, childSession.PageCount, childOverlay);
+        using RowReader? childReader = RowReader.Open(new PageSource(childSession.Cache, childOverlay), childSession.Format, childTable, childExtent, out _);
+        if (childReader is null)
+        {
+            return null;
+        }
+        childReader.Position(childRow);
+        FieldResult keyRead = childReader.Read(meta.ChildKey);
+        if (!keyRead.Succeeded || keyRead.Value.Kind == NativeKind.Null || EntryKeys.ValueOf(keyRead.Value) is not { } keyVal)
+        {
+            return null;
+        }
+        ComDatabaseSession parentSession = SessionOfSource(0, out _);
+        PrivateOverlay? parentOverlay = Database.Workspace.Transactions.OverlayOf(parentSession.Cache);
+        ulong parentExtent = PageAllocator.ExtentOf(parentSession.Cache, parentSession.PageCount, parentOverlay);
+        using TableCursor? cursor = TableCursor.Open(new PageSource(parentSession.Cache, parentOverlay), parentSession.Format, parentTable, parentExtent, 0, out _);
+        if (cursor is null || cursor.SetIndex(meta.ParentIndexName) != IndexRefusal.None)
+        {
+            return null;
+        }
+        return cursor.Seek(SeekOperator.Equal, [new SeekKey(keyVal)], out bool found) == IndexRefusal.None && found
+            ? cursor.Current?.Root
+            : null;
     }
 
     private CallResult Update(nint typeArg, nint forceArg)
@@ -4235,6 +4438,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             {
                 EditFrame jf1 = _joinFrames?[_joinChildSource] ?? jf0;
                 CallResult addUpdateRes;
+                RowId? insertedJoinParent = null;
+                RowId? insertedJoinChild = null;
                 if (!_joinAddParentDirty && !_joinAddChildDirty)
                 {
                     jf0.Discard();
@@ -4284,6 +4489,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                     }
                     if (addUpdateRes.Failure is null)
                     {
+                        insertedJoinParent = parentOutcome.Change?.Inserted;
+                        insertedJoinChild = childOutcome.Change?.Inserted;
                         Database.RecordInsertedIdentity(jf0, parentOutcome, _explicitAutoNumberInAddNew);
                         Database.RecordInsertedIdentity(jf1, childOutcome, _explicitAutoNumberInAddNew);
                     }
@@ -4305,6 +4512,15 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                             idleAdd.Discard();
                         }
                         Database.RecordInsertedIdentity(activeAdd, singleOutcome, _explicitAutoNumberInAddNew);
+                        if (_joinAddParentDirty)
+                        {
+                            insertedJoinParent = singleOutcome.Change?.Inserted;
+                        }
+                        else if (singleOutcome.Change?.Inserted is { } childRow)
+                        {
+                            insertedJoinChild = childRow;
+                            insertedJoinParent = FindMatchingJoinParentRowId(childRow);
+                        }
                     }
                     else
                     {
@@ -4319,6 +4535,30 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 }
                 if (addUpdateRes.Failure is null)
                 {
+                    if ((insertedJoinParent is not null || insertedJoinChild is not null)
+                        && (insertedJoinParent ?? insertedJoinChild) is { } primaryJoinRow)
+                    {
+                        int savedOrdinal = _selectOrdinal;
+                        bool hadCursorPos = !IsOnAddedRow && !Cursor.Bof && !Cursor.Eof && savedOrdinal >= 0;
+                        if (!Cursor.Eof)
+                        {
+                            Cursor.MoveLast();
+                            _familyPopulatedHere = true;
+                            if (_selectFamily is not null)
+                            {
+                                _selectFamily.FullyPopulated = true;
+                            }
+                            if (hadCursorPos)
+                            {
+                                MoveCursorToOrdinal(savedOrdinal);
+                            }
+                        }
+                        int slotIndex = _keyset.AppendInserted(primaryJoinRow, insertedJoinParent is not null ? insertedJoinChild : null);
+                        _emptyAllDeleted = false;
+                        _selectBeforeAndAfter = false;
+                        int appendedOrdinal = (int)Cursor.RecordCount + slotIndex;
+                        _lastModifiedRow = KeysetBookmark.Encode(KeysetBookmark.FirstBase, appendedOrdinal);
+                    }
                     _dirtyJoinSource = -1;
                     _joinAddNew = false;
                     _joinAddParentDirty = false;
@@ -4416,11 +4656,10 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                         MoveCursorToOrdinal(savedOrdinal);
                     }
                 }
-                _addedRows ??= [];
-                _addedRows.Add(addedRow);
+                int slotIndex = _keyset.AppendInserted(addedRow);
                 _emptyAllDeleted = false;
                 _selectBeforeAndAfter = false;
-                int appendedOrdinal = (int)Cursor.RecordCount + _addedRows.Count - 1;
+                int appendedOrdinal = (int)Cursor.RecordCount + slotIndex;
                 _lastModifiedRow = KeysetBookmark.Encode(KeysetBookmark.FirstBase, appendedOrdinal);
             }
             else if (mode == EditMode.Edit && _isSingleTableRowSelect && _selectOrdinal >= 0)
@@ -4684,6 +4923,12 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             _editReader = null;
             _appendOnlyReader?.Dispose();
             _appendOnlyReader = null;
+            if (_joinAddReaders is not null)
+            {
+                _joinAddReaders[0]?.Dispose();
+                _joinAddReaders[1]?.Dispose();
+                _joinAddReaders = null;
+            }
             _seeChangesReader?.Dispose();
             _seeChangesReader = null;
             DisposeJoinFrames();
@@ -5370,7 +5615,7 @@ internal sealed unsafe class SelectFieldObject : DaoObject
     /// so dbUpdatableField cannot drift from DataUpdatable). Returns null on success with <paramref name="updatable"/>
     /// set, or the named refusal when no retained record decides it.
     /// </summary>
-    private CallResult? TryDataUpdatable(out bool updatable)
+    private CallResult? TryDataUpdatable(out bool updatable, bool allowAutoNumber = false)
     {
         updatable = false;
         if (Column.SourceColumn?.Column is { CalculatedResultType: not null })
@@ -5397,7 +5642,7 @@ internal sealed unsafe class SelectFieldObject : DaoObject
         {
             return CallResult.Fail(Failure.NotModelled(open ?? "NotModelled.FieldDataUpdatable", $"Field.DataUpdatable of the column {Column.Name}"));
         }
-        if (result && Column.SourceColumn?.Column is { IsAutoNumber: true })
+        if (!allowAutoNumber && result && Column.SourceColumn?.Column is { IsAutoNumber: true })
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.FieldDataUpdatable.AutoNumber", $"Field.DataUpdatable of the AutoNumber column {Column.Name} on a writable open (not recorded)"));
         }
@@ -5409,9 +5654,9 @@ internal sealed unsafe class SelectFieldObject : DaoObject
     /// DataUpdatable (R-CURSOR-1 CUR-PROV): False on a read-only database (r-def-cursor-dao/prov-alias-fields-metadata,
     /// query-field-metadata-aggregates, query-field-metadata-expressions); on a writable open, the SQL cursor's
     /// <see cref="SelectCursor.FieldDataUpdatable"/>, or named when no retained record decides it. Calculated columns
-    /// and AutoNumber base columns on a writable open are not recorded and are refused by name.
+    /// on a writable open are not recorded and are refused by name.
     /// </summary>
-    private CallResult DataUpdatable() => TryDataUpdatable(out bool updatable) ?? Bool(updatable);
+    private CallResult DataUpdatable() => TryDataUpdatable(out bool updatable, allowAutoNumber: true) ?? Bool(updatable);
 
     /// <summary>
     /// Attributes (FieldAttributeEnum; R-CURSOR-1 CUR-PROV):
