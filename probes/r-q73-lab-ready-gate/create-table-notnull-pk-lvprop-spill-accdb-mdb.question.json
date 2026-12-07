@@ -1,0 +1,96 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q73-lab-ready-gate/create-table-notnull-pk-lvprop-spill-accdb-mdb",
+  "bookRefs": ["R-FMT-1", "R-FMT-2", "R-CAT-1", "R-DAO-1", "II-04", "II-05", "II-06"],
+  "description": "Keep-pages probe for NOT NULL + PK DDL creating MSysObjects.LvProp LVAL spill in fresh ACCDB (dbVersion120) and fresh Jet 4 MDB (dbVersion40): (a) CREATE TABLE Customers (CustomerID COUNTER PK, CustName TEXT(50) NOT NULL, City TEXT(30), Notes MEMO, Credit CURRENCY, Active YESNO, Joined DATETIME, RowGuid GUID); (b) second NOT NULL table Orders2 (OID LONG NOT NULL PK, D DATETIME NOT NULL, [Note] TEXT(20) NOT NULL); (c) TTextPk (Code TEXT(20) PK, Flag BIT NOT NULL) + TComp (A LONG, B LONG, PK (A, B)). Closes after CreateDatabase and reopens shared so full pages are kept after CreateDatabase, after each DDL, and after Close.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q73-notnull-accdb.accdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "da0"},
+    {"op": "invoke", "target": "da0", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "da0"},
+    {"op": "observeFiles", "label": "after-accdb-create", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pa0", "file": "work:q73-notnull-accdb.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pa0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pa0"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q73-notnull-accdb.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "da"},
+    {"op": "invoke", "target": "da", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Customers (CustomerID COUNTER CONSTRAINT PK_Customers PRIMARY KEY, CustName TEXT(50) NOT NULL, City TEXT(30), Notes MEMO, Credit CURRENCY, Active YESNO, Joined DATETIME, RowGuid GUID)"}, {"type": "i4", "value": 128}]},
+    {"op": "observeFiles", "label": "after-accdb-customers", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pa1", "file": "work:q73-notnull-accdb.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pa1", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pa1"},
+
+    {"op": "invoke", "target": "da", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Orders2 (OID LONG NOT NULL CONSTRAINT PK_O PRIMARY KEY, D DATETIME NOT NULL, [Note] TEXT(20) NOT NULL)"}, {"type": "i4", "value": 128}]},
+    {"op": "observeFiles", "label": "after-accdb-orders2", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pa2", "file": "work:q73-notnull-accdb.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pa2", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pa2"},
+
+    {"op": "invoke", "target": "da", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TTextPk (Code TEXT(20) CONSTRAINT PK_T PRIMARY KEY, Flag BIT NOT NULL)"}, {"type": "i4", "value": 128}]},
+    {"op": "observeFiles", "label": "after-accdb-ttextpk", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pa3", "file": "work:q73-notnull-accdb.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pa3", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pa3"},
+
+    {"op": "invoke", "target": "da", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TComp (A LONG, B LONG, CONSTRAINT PK_C PRIMARY KEY (A, B))"}, {"type": "i4", "value": 128}]},
+    {"op": "observeFiles", "label": "after-accdb-tcomp", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pa4", "file": "work:q73-notnull-accdb.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pa4", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pa4"},
+
+    {"op": "invoke", "target": "da", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "da"},
+    {"op": "observeFiles", "label": "after-accdb-close", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pa5", "file": "work:q73-notnull-accdb.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pa5", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pa5"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q73-notnull-mdb.mdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 64}], "bind": "dm0"},
+    {"op": "invoke", "target": "dm0", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "dm0"},
+    {"op": "observeFiles", "label": "after-mdb-create", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pm0", "file": "work:q73-notnull-mdb.mdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pm0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pm0"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q73-notnull-mdb.mdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "dm"},
+    {"op": "invoke", "target": "dm", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Customers (CustomerID COUNTER CONSTRAINT PK_Customers PRIMARY KEY, CustName TEXT(50) NOT NULL, City TEXT(30), Notes MEMO, Credit CURRENCY, Active YESNO, Joined DATETIME, RowGuid GUID)"}, {"type": "i4", "value": 128}]},
+    {"op": "observeFiles", "label": "after-mdb-customers", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pm1", "file": "work:q73-notnull-mdb.mdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pm1", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pm1"},
+
+    {"op": "invoke", "target": "dm", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Orders2 (OID LONG NOT NULL CONSTRAINT PK_O PRIMARY KEY, D DATETIME NOT NULL, [Note] TEXT(20) NOT NULL)"}, {"type": "i4", "value": 128}]},
+    {"op": "observeFiles", "label": "after-mdb-orders2", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pm2", "file": "work:q73-notnull-mdb.mdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pm2", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pm2"},
+
+    {"op": "invoke", "target": "dm", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TTextPk (Code TEXT(20) CONSTRAINT PK_T PRIMARY KEY, Flag BIT NOT NULL)"}, {"type": "i4", "value": 128}]},
+    {"op": "observeFiles", "label": "after-mdb-ttextpk", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pm3", "file": "work:q73-notnull-mdb.mdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pm3", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pm3"},
+
+    {"op": "invoke", "target": "dm", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TComp (A LONG, B LONG, CONSTRAINT PK_C PRIMARY KEY (A, B))"}, {"type": "i4", "value": 128}]},
+    {"op": "observeFiles", "label": "after-mdb-tcomp", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pm4", "file": "work:q73-notnull-mdb.mdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pm4", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pm4"},
+
+    {"op": "invoke", "target": "dm", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "dm"},
+    {"op": "observeFiles", "label": "after-mdb-close", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pm5", "file": "work:q73-notnull-mdb.mdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pm5", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pm5"},
+
+    {"op": "release", "target": "eng"}
+  ]
+}
