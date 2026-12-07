@@ -217,8 +217,10 @@ public sealed class AutonumberTxnReplayTests
             Assert.True(db.Workspace.Rollback().Succeeded);
         }
 
-        // 5. Jet 4 MDB existing-page Rollback (no new page taken) and Jet 4 MDB INSERT VALUES new-page Rollback:
+        // 5. Jet 4 MDB existing-page non-3022 Rollback (no new page taken):
         // unrecorded; Rollback refuses by name (MutationOpen.CounterWrite) before acting and leaves disk untouched.
+        // Single-row SQL INSERT VALUES taking a new page inside depth-1 BeginTrans IS recorded by
+        // evidence/r-q75-lab-ready-gate/mdb-readonly-rollback-large-dynaset-and-lval-accdb (1ca78a405e.a1 calls 80-83).
         RecordPlan mdbPlan = LoadPlan("ins-txn-rb-mdb", FirstA1("ins-txn-rb-mdb"));
         using (var db = new KeptSetupDatabase(mdbPlan.SetupImage, mdbPlan.Question))
         {
@@ -242,16 +244,12 @@ public sealed class AutonumberTxnReplayTests
         }
         using (var db = new KeptSetupDatabase(mdbPlan.SetupImage, mdbPlan.Question))
         {
-            byte[] beforeTxn = db.Image.Snapshot();
             Assert.Null(db.Workspace.BeginTrans());
             ActionOutcome singleVal = ActionExecutor.Execute("INSERT INTO An (K, S) VALUES (1, 'one-val')", db, options: 128);
             Assert.True(singleVal.Succeeded, singleVal.Failure?.ToString());
             ResolutionOutcome rb = db.Workspace.Rollback();
-            Assert.False(rb.Succeeded);
-            Assert.Equal(MutationOpen.CounterWrite, rb.Open);
-            Assert.Equal(1, db.Workspace.Depth);
-            Assert.Equal(beforeTxn, db.Image.Snapshot());
-            Assert.True(db.Workspace.CommitTrans().Succeeded);
+            Assert.True(rb.Succeeded, rb.Detail ?? rb.Open.ToString());
+            Assert.Equal(0, db.Workspace.Depth);
         }
 
         // 6. Jet 4 MDB 3022 statement rollback inside BeginTrans and on an existing page: refused (CounterWrite),

@@ -474,14 +474,13 @@ public sealed class QueryDefBytesReplayTests
         }
     }
 
+    // Multi-col GROUP BY, RIGHT JOIN, Currency/Double/Bit/DateTime/Value PARAMETERS, and unaliased TRANSFORM
+    // are now admitted per evidence/r-q75-lab-ready-gate/createquerydef-params-joins-groupby-accdb (0d71580177.a1).
     [Theory]
     [InlineData("SELECT ID FROM T HAVING Count(ID) > 1", "NotModelled.QueryDefHaving")]
-    [InlineData("SELECT ID FROM T GROUP BY ID, V", "NotModelled.QueryDefGroupBy")]
-    [InlineData("SELECT T.ID FROM T RIGHT JOIN U ON T.ID = U.ID", "NotModelled.QueryDefJoin")]
     [InlineData("SELECT ID FROM T, U", "NotModelled.QueryDefMultipleSources")]
     [InlineData("SELECT ID FROM (SELECT ID FROM T)", "NotModelled.QueryDefSubquery")]
     [InlineData("SELECT ID FROM T WITH OWNERACCESS OPTION", "NotModelled.QueryDefOwnerAccess")]
-    [InlineData("PARAMETERS pD DateTime; SELECT ID FROM T WHERE D = pD", "NotModelled.QueryDefParameterType")]
     [InlineData("PARAMETERS pV Long; DELETE FROM T WHERE ID = pV", "NotModelled.QueryDefActionParameters")]
     [InlineData("TRANSFORM Count(ID) SELECT V FROM T GROUP BY V PIVOT W IN ('a','b')", "NotModelled.QueryDefPivotIn")]
     [InlineData("SELECT ID FROM T UNION SELECT ID FROM T UNION SELECT ID FROM T UNION SELECT ID FROM T", "NotModelled.QueryDefMultiUnion")]
@@ -489,7 +488,6 @@ public sealed class QueryDefBytesReplayTests
     [InlineData("SELECT [A] AS [My Col] FROM T", "NotModelled.QueryDefDelimitedIdentifier")]
     [InlineData("SELECT ID FROM [My Table]", "NotModelled.QueryDefDelimitedIdentifier")]
     [InlineData("SELECT * FROM T WHERE ID > 1 ORDER BY ID", "NotModelled.QueryDefStarWithClauses")]
-    [InlineData("TRANSFORM Count(ID) SELECT V FROM T GROUP BY V PIVOT W", "NotModelled.QueryDefCrosstabUnaliasedTransform")]
     [InlineData("TRANSFORM Count(ID) AS C SELECT V FROM T GROUP BY V, W PIVOT W", "NotModelled.QueryDefCrosstabClause")]
     public void Undecided_shapes_refuse_by_name(string sql, string expectedNotModelled)
     {

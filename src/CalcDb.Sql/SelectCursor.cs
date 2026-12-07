@@ -123,6 +123,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     private readonly int _slotWidth;
     private readonly List<NativeVariant> _derivedSlots;
     private readonly int _derivedWidth;
+    private readonly List<NativeVariant[]>?[]? _joinedDerived;
+    private readonly int[]? _joinedDerivedRow;
     private readonly List<NativeVariant> _complexSlots;
     private readonly int _complexWidth;
     private readonly Ambiguity? _ambiguity;
@@ -161,6 +163,12 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         _slotWidth = prepared.SlotWidth;
         _derivedSlots = prepared.DerivedSlots;
         _derivedWidth = prepared.DerivedWidth;
+        _joinedDerived = prepared.JoinedDerived;
+        _joinedDerivedRow = prepared.JoinedDerived is null ? null : new int[readers.Length];
+        if (_joinedDerivedRow is not null)
+        {
+            Array.Fill(_joinedDerivedRow, -1);
+        }
         _complexSlots = prepared.ComplexSlots;
         _complexWidth = prepared.ComplexWidth;
         _ambiguity = prepared.Ambiguity;
@@ -842,10 +850,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         return true;
     }
 
-    private void Stand(ResultRow row) => Stand(row, _readers, _tuples, _nullExtended, ref _group, ref _derivedRow);
+    private void Stand(ResultRow row) => Stand(row, _readers, _tuples, _nullExtended, ref _group, ref _derivedRow, _joinedDerivedRow);
 
     /// <summary>Place the readers on a result row: its group or union row, derived-table row, joined tuple, or one source row.</summary>
-    private static void Stand(ResultRow row, RowReader?[] readers, List<RowId?> tuples, bool[] nullExtended, ref int group, ref int derivedRow)
+    private static void Stand(ResultRow row, RowReader?[] readers, List<RowId?> tuples, bool[] nullExtended, ref int group, ref int derivedRow, int[]? joinedDerivedRow = null)
     {
         if (row.Group >= 0)
         {
@@ -877,9 +885,16 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         {
             RowId? id = tuples[(row.Tuple * width) + s];
             nullExtended[s] = id is null;
-            if (id is { } r)
+            if (readers[s] is { } rdr)
             {
-                readers[s]!.Position(r);
+                if (id is { } r)
+                {
+                    rdr.Position(r);
+                }
+            }
+            else if (joinedDerivedRow is not null)
+            {
+                joinedDerivedRow[s] = id is { } dr ? (int)((dr.Page << 8) | dr.Row) : -1;
             }
         }
     }
@@ -919,12 +934,28 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         parentReader.Position(previousParent);
     }
 
-    NativeVariant IExpressionRow.Slot(int slot) =>
-        slot >= BoundSelect.ParameterSlot0 ? _parameters[slot - BoundSelect.ParameterSlot0]
-        : slot >= BoundSelect.ComplexSlot0 ? _complexSlots[(_derivedRow * _complexWidth) + (slot - BoundSelect.ComplexSlot0)]
-        : slot >= BoundSelect.DerivedSlot0 ? _derivedSlots[(_derivedRow * _derivedWidth) + (slot - BoundSelect.DerivedSlot0)]
-        : slot >= BoundSelect.OuterSlot0 ? _outerValues[slot - BoundSelect.OuterSlot0]
-        : _slots[(_group * _slotWidth) + slot];
+    NativeVariant IExpressionRow.Slot(int slot)
+    {
+        if (slot >= BoundSelect.ParameterSlot0)
+        {
+            return _parameters[slot - BoundSelect.ParameterSlot0];
+        }
+        if (slot >= BoundSelect.ComplexSlot0)
+        {
+            return _complexSlots[(_derivedRow * _complexWidth) + (slot - BoundSelect.ComplexSlot0)];
+        }
+        if (slot >= BoundSelect.DerivedSlot0)
+        {
+            if (_joinedDerived is not null)
+            {
+                (int srcIdx, int colIdx) = BoundSelect.DecodeDerivedSlot(slot);
+                int rowIdx = _joinedDerivedRow![srcIdx];
+                return rowIdx < 0 ? ScalarLiterals.Null : _joinedDerived[srcIdx]![rowIdx][colIdx];
+            }
+            return _derivedSlots[(_derivedRow * _derivedWidth) + (slot - BoundSelect.DerivedSlot0)];
+        }
+        return slot >= BoundSelect.OuterSlot0 ? _outerValues[slot - BoundSelect.OuterSlot0] : _slots[(_group * _slotWidth) + slot];
+    }
 
     bool IExpressionRow.EvaluateSubquery(int subqueryId, in NativeVariant leftOperand, out NativeVariant result, out ExpressionFailure? failure) =>
         EvaluateSubquery(_plan.Subqueries[subqueryId], this, _parameters, _database, leftOperand, out result, out failure);
@@ -1242,8 +1273,33 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         }
         ClearSlots(_slots);
         ClearSlots(_derivedSlots);
+        ClearJoinedDerived(_joinedDerived);
         ClearSlots(_complexSlots);
         Close(_readers, _parameters, _outerValues);
+    }
+
+    private static void ClearJoinedDerived(List<NativeVariant[]>?[]? joined)
+    {
+        if (joined is null)
+        {
+            return;
+        }
+        for (int s = 0; s < joined.Length; s++)
+        {
+            if (joined[s] is not { } rows)
+            {
+                continue;
+            }
+            foreach (NativeVariant[] row in rows)
+            {
+                for (int c = 0; c < row.Length; c++)
+                {
+                    SelectValues.Clear(ref row[c]);
+                }
+            }
+            rows.Clear();
+            joined[s] = null;
+        }
     }
 
     private static void ClearSlots(List<NativeVariant> slots)
@@ -1366,6 +1422,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         public required List<NativeVariant> DerivedSlots { get; init; }
 
         public int DerivedWidth { get; init; }
+
+        public List<NativeVariant[]>?[]? JoinedDerived { get; init; }
 
         public required List<NativeVariant> ComplexSlots { get; init; }
 
@@ -1647,6 +1705,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         private bool _spilledAllOrderKeysEqual;
         private readonly List<NativeVariant> _slots = [];
         private readonly List<NativeVariant> _derivedSlots = [];
+        private readonly List<NativeVariant[]>?[]? _joinedDerived = plan.Sources.Count > 1 && plan.Sources.Any(static s => s.Subquery is not null) ? new List<NativeVariant[]>[plan.Sources.Count] : null;
+        private readonly int[]? _joinedDerivedRow = plan.Sources.Count > 1 && plan.Sources.Any(static s => s.Subquery is not null) ? CreateNegOneArray(plan.Sources.Count) : null;
         private readonly List<NativeVariant> _complexSlots = [];
         private readonly List<NativeVariant> _keys = [];
         private readonly List<RowId?> _tuples = [];
@@ -1672,12 +1732,35 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
 
         IRecordCursor? IExpressionRow.Source(int source) => _nullExtended[source] ? null : readers[source];
 
-        NativeVariant IExpressionRow.Slot(int slot) =>
-            slot >= BoundSelect.ParameterSlot0 ? parameters[slot - BoundSelect.ParameterSlot0]
-            : slot >= BoundSelect.ComplexSlot0 ? _complexSlots[(_derivedRow * _complexWidth) + (slot - BoundSelect.ComplexSlot0)]
-            : slot >= BoundSelect.DerivedSlot0 ? _derivedSlots[(_derivedRow * _derivedWidth) + (slot - BoundSelect.DerivedSlot0)]
-            : slot >= BoundSelect.OuterSlot0 ? outerValues[slot - BoundSelect.OuterSlot0]
-            : _slots[(_group * _slotWidth) + slot];
+        private static int[] CreateNegOneArray(int length)
+        {
+            int[] arr = new int[length];
+            Array.Fill(arr, -1);
+            return arr;
+        }
+
+        NativeVariant IExpressionRow.Slot(int slot)
+        {
+            if (slot >= BoundSelect.ParameterSlot0)
+            {
+                return parameters[slot - BoundSelect.ParameterSlot0];
+            }
+            if (slot >= BoundSelect.ComplexSlot0)
+            {
+                return _complexSlots[(_derivedRow * _complexWidth) + (slot - BoundSelect.ComplexSlot0)];
+            }
+            if (slot >= BoundSelect.DerivedSlot0)
+            {
+                if (_joinedDerived is not null)
+                {
+                    (int srcIdx, int colIdx) = BoundSelect.DecodeDerivedSlot(slot);
+                    int rowIdx = _joinedDerivedRow![srcIdx];
+                    return rowIdx < 0 ? ScalarLiterals.Null : _joinedDerived[srcIdx]![rowIdx][colIdx];
+                }
+                return _derivedSlots[(_derivedRow * _derivedWidth) + (slot - BoundSelect.DerivedSlot0)];
+            }
+            return slot >= BoundSelect.OuterSlot0 ? outerValues[slot - BoundSelect.OuterSlot0] : _slots[(_group * _slotWidth) + slot];
+        }
 
         bool IExpressionRow.EvaluateSubquery(int subqueryId, in NativeVariant leftOperand, out NativeVariant result, out ExpressionFailure? failure) =>
             SelectCursor.EvaluateSubquery(plan.Subqueries[subqueryId], this, parameters, database, leftOperand, out result, out failure);
@@ -1689,6 +1772,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         {
             ClearSlots(_slots);
             ClearSlots(_derivedSlots);
+            ClearJoinedDerived(_joinedDerived);
             ClearSlots(_complexSlots);
             ClearSlots(_keys);
             for (int i = 0; i < _constants.Length; i++)
@@ -1962,7 +2046,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 Database = database,
                 Columns = _columns, PivotCells = _pivotCells, RowHeadingCount = _rowHeadingCount, PivotWidth = _pivotWidth,
                 Constants = _constants, Types = _types, TypeOpen = _open, ReadFailures = _reads, Rows = rows, Slots = _slots, SlotWidth = _slotWidth,
-                DerivedSlots = _derivedSlots, DerivedWidth = _derivedWidth, ComplexSlots = _complexSlots, ComplexWidth = _complexWidth, Tuples = _tuples, Parameters = parameters, OuterValues = outerValues,
+                DerivedSlots = _derivedSlots, DerivedWidth = _derivedWidth, JoinedDerived = _joinedDerived, ComplexSlots = _complexSlots, ComplexWidth = _complexWidth, Tuples = _tuples, Parameters = parameters, OuterValues = outerValues,
                 SubqueryCells = _subqueryCells, IsSubquery = isSubquery, Ambiguity = ambiguity,
                 PopulationMode = popMode, PopulationOpenName = popOpenName, PopulationOpenDetail = popOpenDetail,
                 StreamIndex = streamIndex, StreamCandidates = streamCandidates,
@@ -2766,6 +2850,14 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             if (TryFloatIndexRangeRows(out List<ResultRow>? floatIndexRows, out failure))
             {
+                if (floatIndexRows is not null)
+                {
+                    floatIndexRows.Sort(static (a, b) => a.Root.Page != b.Root.Page ? a.Root.Page.CompareTo(b.Root.Page) : a.Root.Row.CompareTo(b.Root.Row));
+                    for (int i = 0; i < floatIndexRows.Count; i++)
+                    {
+                        floatIndexRows[i] = floatIndexRows[i] with { Index = i };
+                    }
+                }
                 return floatIndexRows;
             }
             if (failure is not null)
@@ -3120,9 +3212,22 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             {
                 litVal = 0.0;
             }
-            KeyValue kv = col.TypeCode == NativeTypes.Single
-                ? new KeyValue(KeyValueKind.FloatBits, Bits: unchecked((uint)BitConverter.SingleToInt32Bits((float)litVal)))
-                : new KeyValue(KeyValueKind.FloatBits, Bits: unchecked((ulong)BitConverter.DoubleToInt64Bits(litVal)));
+            KeyValue kv;
+            if (col.TypeCode == NativeTypes.Single)
+            {
+                // BUG-CRB-101 / BUG-REV-043: Access compares Single columns against Double literals by widening
+                // Single -> Double. Narrowing litVal to float is only exact when finite and lossless ((double)f == litVal).
+                float f = (float)litVal;
+                if (!float.IsFinite(f) || (double)f != litVal)
+                {
+                    return false;
+                }
+                kv = new KeyValue(KeyValueKind.FloatBits, Bits: unchecked((uint)BitConverter.SingleToInt32Bits(f)));
+            }
+            else
+            {
+                kv = new KeyValue(KeyValueKind.FloatBits, Bits: unchecked((ulong)BitConverter.DoubleToInt64Bits(litVal)));
+            }
             byte[] buf = new byte[codec.MaxFieldBytes];
             if (!IndexKeys.TryWriteField(buf, codec, ascending: true, kv, out int written, TextKeyExtent.WholeSeekArgument))
             {
@@ -3979,6 +4084,22 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 case TableNode table:
                 {
                     int s = table.Slots[0];
+                    if (plan.Sources[s].Subquery is { } sub)
+                    {
+                        List<NativeVariant[]>? subRows = MaterializeJoinedDerived(s, sub, out failure);
+                        if (subRows is null)
+                        {
+                            return null;
+                        }
+                        var derivedList = new List<RowId?[]>(subRows.Count);
+                        for (int rIdx = 0; rIdx < subRows.Count; rIdx++)
+                        {
+                            var t = new RowId?[width];
+                            t[s] = new RowId((uint)(rIdx >> 8), (byte)(rIdx & 0xFF));
+                            derivedList.Add(t);
+                        }
+                        return derivedList;
+                    }
                     RowReader reader = readers[s]!;
                     var list = new List<RowId?[]>();
                     for (RowId? root = reader.Scan.Next(null); root is { } r; root = reader.Scan.Next(r))
@@ -4079,14 +4200,91 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         }
 
         /// <summary>Place the readers on a tuple under construction: its rows, and Null for the slots it does not have yet.</summary>
+        private List<NativeVariant[]>? MaterializeJoinedDerived(int sourceIndex, BoundSelect sub, out SqlFailure? failure)
+        {
+            if (_joinedDerived![sourceIndex] is { } cached)
+            {
+                failure = null;
+                return cached;
+            }
+            bool[] referenced = plan.Sources[sourceIndex].ReferencedColumns!;
+            SelectCursor? child = OpenCore(sub, database, ResultKind.Snapshot, null, referenced, out failure, executionOptions: executionOptions, cancellationToken: cancellationToken);
+            if (child is null)
+            {
+                return null;
+            }
+            var subRows = new List<NativeVariant[]>();
+            try
+            {
+                child.MoveFirst();
+                while (!child.Eof)
+                {
+                    if (child.FetchFailure is { } fetch)
+                    {
+                        failure = fetch;
+                        return null;
+                    }
+                    var row = new NativeVariant[referenced.Length];
+                    for (int c = 0; c < referenced.Length; c++)
+                    {
+                        if (!referenced[c])
+                        {
+                            continue;
+                        }
+                        if (!child.Read(c, out NativeVariant v, out SqlFailure? read, anyOrder: true, out _))
+                        {
+                            for (int clean = 0; clean < c; clean++)
+                            {
+                                SelectValues.Clear(ref row[clean]);
+                            }
+                            failure = read! with { Phase = SqlPhase.Open };
+                            return null;
+                        }
+                        row[c] = Copy(v);
+                    }
+                    subRows.Add(row);
+                    child.MoveNext();
+                }
+                if (child.FetchFailure is { } last)
+                {
+                    failure = last;
+                    return null;
+                }
+                _joinedDerived[sourceIndex] = subRows;
+                subRows = null!;
+                return _joinedDerived[sourceIndex];
+            }
+            finally
+            {
+                child.Dispose();
+                if (subRows is not null)
+                {
+                    foreach (NativeVariant[] row in subRows)
+                    {
+                        for (int c = 0; c < row.Length; c++)
+                        {
+                            SelectValues.Clear(ref row[c]);
+                        }
+                    }
+                }
+            }
+        }
+
         private void StandOn(RowId?[] tuple)
         {
             for (int s = 0; s < tuple.Length; s++)
             {
                 _nullExtended[s] = tuple[s] is null;
-                if (tuple[s] is { } r)
+                if (readers[s] is { } rdr)
                 {
-                    readers[s]!.Position(r);
+                    if (tuple[s] is { } r)
+                    {
+                        rdr.Position(r);
+                    }
+                }
+                else if (_joinedDerivedRow is not null)
+                {
+                    _joinedDerivedRow[s] = tuple[s] is { } dr ? (int)((dr.Page << 8) | dr.Row) : -1;
                 }
             }
         }
@@ -4140,7 +4338,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             return rows;
         }
 
-        private void Stand(ResultRow row) => SelectCursor.Stand(row, readers, _tuples, _nullExtended, ref _group, ref _derivedRow);
+        private void Stand(ResultRow row) => SelectCursor.Stand(row, readers, _tuples, _nullExtended, ref _group, ref _derivedRow, _joinedDerivedRow);
 
         /// <summary>
         /// A union (II-11 §15; qualified.md SQL-UNION-01..04, PAR-ORDER, SQL-EQ representative): each arm is opened as a
@@ -5847,7 +6045,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             bool derived = plan.Sources.Count == 1 && plan.Sources[0].Subquery is not null;
             bool checkIndexedGroupSize = keys > 0 && plan.Tree is null && !derived && roots.Count > 0 && HasOrderSensitiveAggregate() && HasIndexedGroupKey();
-            if ((keys > 0 || plan.Tree is not null || derived) && roots.Count > 0 && FeedOrderOpen(checkIndexedKeys: false) is { } feedOpen)
+            if ((keys > 0 || plan.Tree is not null || derived) && roots.Count > 0 && FeedOrderOpen(checkIndexedKeys: false, rowCount: roots.Count) is { } feedOpen)
             {
                 failure = feedOpen;
                 return null;
@@ -6433,7 +6631,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             _slotWidth = keys + aggregates.Count;
 
             bool derived = plan.Sources.Count == 1 && plan.Sources[0].Subquery is not null;
-            if ((keys > 0 || plan.Tree is not null || derived) && roots.Count > 0 && aggregates.Count > 0 && FeedOrderOpen() is { } feedOpen)
+            if ((keys > 0 || plan.Tree is not null || derived) && roots.Count > 0 && aggregates.Count > 0 && FeedOrderOpen(rowCount: roots.Count) is { } feedOpen)
             {
                 failure = feedOpen;
                 return null;
@@ -7073,6 +7271,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             plan.Aggregates.Any(a => a.Kind is AggregateKind.First or AggregateKind.Last
                 || (a.Kind is AggregateKind.Sum or AggregateKind.Avg or AggregateKind.Var or AggregateKind.VarP or AggregateKind.StDev or AggregateKind.StDevP && a.FloatingInput));
 
+        private static bool ContainsRightJoin(SourceNode node) =>
+            node is JoinNode j
+            && (j.Kind == JoinKind.Right || ContainsRightJoin(j.Left) || ContainsRightJoin(j.Right));
+
         private bool HasIndexedGroupKey()
         {
             SourceSlot s = plan.Sources[0];
@@ -7090,7 +7292,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         /// PAR-FOLD: with an index on a GROUP BY key maintained during insert, ACE feeds a large equal-key run (4098 rows/group on FLI)
         /// in a rotated order, whereas 4096-group FGI/FGP (3 rows/group, 2beab66e9a.a1) keep scan/id order.
         /// </summary>
-        private SqlFailure? FeedOrderOpen(bool checkIndexedKeys = true)
+        private SqlFailure? FeedOrderOpen(bool checkIndexedKeys = true, int? rowCount = null)
         {
             if (!HasOrderSensitiveAggregate())
             {
@@ -7098,6 +7300,17 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             if (plan.Tree is not null)
             {
+                // evidence/r-q75-lab-ready-gate/createquerydef-params-joins-groupby-accdb (0d71580177.a1 QGroupMulti) and
+                // evidence/r-q75-lab-ready-gate/maketable-computed-join-aggs-and-derived-join-accdb (f3a72f48de.a1):
+                // floating Sum/Avg over small (<= 16 joined rows) INNER/LEFT joins match left-major scan order;
+                // First/Last/Var/StDev, RIGHT JOINs, and larger join feeds keep PAR-ORDER refusal.
+                bool hasStrictOrderAgg = plan.Aggregates.Any(static a => a.Kind is AggregateKind.First or AggregateKind.Last
+                    || (a.Kind is AggregateKind.Var or AggregateKind.VarP or AggregateKind.StDev or AggregateKind.StDevP && a.FloatingInput));
+                const int MaxRecordedJoinSumAvgRows = 16;
+                if (!hasStrictOrderAgg && !ContainsRightJoin(plan.Tree) && rowCount is <= MaxRecordedJoinSumAvgRows)
+                {
+                    return null;
+                }
                 // PAR-ORDER: a join's row order is not identified, so neither is the order its rows reach an aggregate.
                 return SqlFailure.Open(SqlPhase.Open, "NotModelled.FeedOrderJoin", "an order-sensitive aggregate (First, Last, or a floating Sum, Avg, Var, VarP, StDev, StDevP) over a join");
             }
@@ -7254,6 +7467,12 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                                 return false;
                             }
                             d = converted.Double;
+                        }
+                        else if (v.Vt == (ushort)VarType.Decimal && a.FloatingInput)
+                        {
+                            // evidence/r-q75-lab-ready-gate/maketable-computed-join-aggs-and-derived-join-accdb (f3a72f48de.a1 call 53):
+                            // SUM(C.Val * 1.5) yields VT_DECIMAL per row and accumulates into Double.
+                            d = (double)OwnedVariant.ReadDecimal(v).ToDecimal();
                         }
                         else if (!RelationalOrder.Number(v, out d))
                         {

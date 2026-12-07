@@ -885,4 +885,95 @@ public sealed class LinkedSourcePushdownTests
         Assert.True(lvOp.IsDrained);
         Assert.True(grant!.Settled);
     }
+
+    [Fact]
+    public void BUG_CRB_101_order_by_pushdown_checks_and_source_batch_bounds_guards()
+    {
+        ExpressionContext ctx = QueryContext();
+        using SourceBinding nativeBinding = CreateNativeBinding(capGen: 7, schemaGen: 3, defGen: 5);
+        using SourceBinding odbcBinding = CreateConservativeOdbcBinding(capGen: 7, schemaGen: 3);
+
+        // 1. OrderBy with domain function, conversion (CStr), scalar subquery, or unsupported native type refuses pushdown.
+        using ExpressionSyntax domOrder = ExpressionSyntax.Parse("DCount('*', 'SRC')");
+        CandidateProof domOrderProof = PushdownEquivalenceChecker.Evaluate(
+            new DemandDescriptor(
+                "OrderDomain",
+                ctx,
+                OrderBy: [new OrderKeyDemand(domOrder.Root, null, Descending: false, "DCount('*', 'SRC')")]),
+            nativeBinding);
+        Assert.False(domOrderProof.IsDelegated);
+        Assert.Contains(PushdownDiscriminator.HostFunctionNonDelegable, domOrderProof.RejectedDiscriminators);
+
+        using ExpressionSyntax cstrOrder = ExpressionSyntax.Parse("CStr(ID)");
+        CandidateProof cstrOrderProof = PushdownEquivalenceChecker.Evaluate(
+            new DemandDescriptor(
+                "OrderConv",
+                ctx,
+                OrderBy: [new OrderKeyDemand(cstrOrder.Root, null, Descending: false, "CStr(ID)")]),
+            odbcBinding);
+        Assert.False(cstrOrderProof.IsDelegated);
+        Assert.Contains(PushdownDiscriminator.TextConversionLocaleOrPrecision, cstrOrderProof.RejectedDiscriminators);
+
+        var subqOrderNode = new SyntaxNode { Kind = SyntaxKind.Subquery };
+        CandidateProof subqOrderProof = PushdownEquivalenceChecker.Evaluate(
+            new DemandDescriptor(
+                "OrderSubq",
+                ctx,
+                OrderBy: [new OrderKeyDemand(subqOrderNode, null, Descending: false, "(SELECT COUNT(*) FROM SRC)")]),
+            nativeBinding);
+        Assert.False(subqOrderProof.IsDelegated);
+        Assert.Contains(PushdownDiscriminator.UnsupportedSourceCapability, subqOrderProof.RejectedDiscriminators);
+
+        SourceCapabilities baseCaps = SourceCapabilities.NativeAccess(7, "1033/1", ansi92Like: false, conversionLcid: 1033);
+        var restrictedCaps = baseCaps with
+        {
+            Filter = baseCaps.Filter with { SupportedNativeTypes = new HashSet<byte> { NativeTypes.Long } },
+        };
+        const string rEncLinkLinkedSha = "71871f1208eafe91bc87a34e249585fe670567ff3718d44f829471df00e2e70e";
+        var sqlDb = new SqlFixture(rEncLinkLinkedSha);
+        using var noDoubleBinding = new SourceBinding(
+            bindingGeneration: 1,
+            SourceAdapterFamily.NativeAccess,
+            "native-access-adapter",
+            "src.accdb#SRC",
+            sourceIncarnation: 10,
+            sessionIncarnation: 20,
+            definitionGeneration: 5,
+            restrictedCaps with
+            {
+                Scan = restrictedCaps.Scan with
+                {
+                    SupportedSortCollations = [sqlDb.Context.SortOrderIdentity ?? "1033/1"],
+                },
+                Filter = restrictedCaps.Filter with
+                {
+                    ComparisonCollationIdentity = sqlDb.Context.SortOrderIdentity ?? "1033/1",
+                },
+            },
+            SchemaWithGen(3));
+        using (BoundSelect? orderTextSelect = BoundSelect.Prepare("SELECT ID FROM L ORDER BY V", sqlDb, out SqlFailure? selFail))
+        {
+            Assert.Null(selFail);
+            CandidateProof typedTextOrderProof = PushdownEquivalenceChecker.EvaluateSelect(orderTextSelect!, noDoubleBinding);
+            Assert.False(typedTextOrderProof.IsDelegated);
+            Assert.Contains(PushdownDiscriminator.UnsupportedSourceCapability, typedTextOrderProof.RejectedDiscriminators);
+        }
+
+        // 2. SourceBatchOwner / SourceBatchLease bounds & disposed/generation-0 guards.
+        var counters = new SourceCostCounters();
+        using var batchOwner = new SourceBatchOwner(maxBatchRows: 2, maxBatchBytes: 512, budget: new SqlExecutionBudget(1024));
+        var row = new SourceBatchRow(
+            SourceRowToken.FromStableKey(1, 1, BitConverter.GetBytes(1)),
+            [new SourceEncodedCell(0, VarType.I4, false, 1, 0, null, 4)]);
+        Assert.True(batchOwner.TryLoadNextBatch([row], 16, counters, out SourceBatchLease? lease, out _));
+        Assert.Throws<ObjectDisposedException>(() => lease!.DemandField(-1, 0, counters));
+        Assert.Throws<ObjectDisposedException>(() => lease!.DemandField(1, 0, counters));
+        Assert.Throws<ObjectDisposedException>(() => lease!.DemandField(0, -1, counters));
+        Assert.Throws<ObjectDisposedException>(() => lease!.DemandField(0, 1, counters));
+        Assert.Throws<ObjectDisposedException>(() => lease!.ReadRowToken(1));
+
+        batchOwner.Dispose();
+        Assert.False(lease!.IsLive);
+        Assert.Throws<ObjectDisposedException>(() => lease.DemandField(0, 0, counters));
+    }
 }

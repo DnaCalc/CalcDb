@@ -1006,12 +1006,19 @@ public sealed class EditFrame : IDisposable
                         // (ins-dup-fail-mdb), and for a single-row autocommit dbFailOnError statement whose generated
                         // unit-increment AutoNumber consumes its ticket on an existing page (r-q65-ready-gate/
                         // edit-publication-counter-and-rules-accdb-mdb q65-counter-idx.mdb calls 105-138).
-                        bool allowJet4MdbSideEffect = _workspace.InAutocommitFailOnErrorStatementLevel
-                            && (s.AutoNumber is null
-                                || (reseedRefuseAuto && _table.Counter is { Increment: 1 })
-                                || (_table.Counter is { Increment: 1 }
-                                    && (_workspace.HasStatementGlobalMapAllocation(refuseWriter.File)
-                                        || (!_workspace.HasStatementAcceptedChanges && !_workspace.HasStatementConsumedAutoNumbers))));
+                        // evidence/r-q75-lab-ready-gate/mdb-readonly-rollback-large-dynaset-and-lval-accdb (1ca78a405e.a1 calls 52-64):
+                        // inside a depth-1 BeginTrans in a Jet 4 MDB, a single-row VALUES insert hitting 3022 after earlier
+                        // accepted work on existing pages stages TableDef counter updates into the transaction overlay (0 bytes on disk before Rollback).
+                        bool allowJet4MdbSideEffect = (_workspace.InAutocommitFailOnErrorStatementLevel
+                                && (s.AutoNumber is null
+                                    || (reseedRefuseAuto && _table.Counter is { Increment: 1 })
+                                    || (_table.Counter is { Increment: 1 }
+                                        && (_workspace.HasStatementGlobalMapAllocation(refuseWriter.File)
+                                            || (!_workspace.HasStatementAcceptedChanges && !_workspace.HasStatementConsumedAutoNumbers)))))
+                            || (_workspace.InExplicitTxnPlainStatement
+                                && !reseedRefuseAuto
+                                && _table.Counter is { Increment: 1 }
+                                && !_workspace.HasStatementGlobalMapAllocation(refuseWriter.File));
                         (open, detail) = _workspace.RecordStatementSideEffect(
                             refuseWriter.File,
                             sideCompiled.Edits,
@@ -1075,14 +1082,28 @@ public sealed class EditFrame : IDisposable
                             && refuseCounter.Increment == 1
                             && refuseWriter.IsAccdb(_workspace.OverlayOf(refuseWriter.File))
                             && !_workspace.HasStatementGlobalMapAllocation(refuseWriter.File);
+                        bool recordedMdbPlainTxnRefusal = !reseedRefuseAuto
+                            && _workspace.InExplicitTxnPlainStatement
+                            && refuseCounter.Increment == 1
+                            && refuseWriter.IsJet4Mdb(_workspace.OverlayOf(refuseWriter.File))
+                            && !_workspace.HasStatementGlobalMapAllocation(refuseWriter.File);
                         string? unrecorded = ((!reseedRefuseAuto
                                 && _workspace.InStatement
                                 && refuseCounter.Increment == 1
                                 && refuseWriter.IsAccdb(_workspace.OverlayOf(refuseWriter.File)))
-                            || recordedExplicitTxnRefusal)
+                            || recordedExplicitTxnRefusal
+                            || recordedMdbPlainTxnRefusal)
                             ? null
                             : "a refused row";
-                        _workspace.RecordConsumedAutoNumber(refuseWriter.File, s.Table.FirstPage, floorVal, refuseCounter.Increment, reseedRefuseAuto, unrecorded, isExplicit: reseedRefuseAuto);
+                        _workspace.RecordConsumedAutoNumber(
+                            refuseWriter.File,
+                            s.Table.FirstPage,
+                            floorVal,
+                            refuseCounter.Increment,
+                            reseedRefuseAuto,
+                            unrecorded,
+                            isExplicit: reseedRefuseAuto,
+                            isPlainInsertDuplicateRefusal: recordedMdbPlainTxnRefusal);
                     }
                 }
             }

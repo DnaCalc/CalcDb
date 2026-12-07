@@ -579,6 +579,22 @@ public static class PushdownEquivalenceChecker
                 }
             }
         }
+        if (demand.OrderBy is not null)
+        {
+            foreach (OrderKeyDemand key in demand.OrderBy)
+            {
+                if (key.Bound is { } kb && (kb.Portability.IsNonPortable || kb.BoundHostFunctions.Count > 0 || kb.UsesDomainFunctions))
+                {
+                    reason = $"ORDER BY key '{key.Label}' invokes a host or domain function and must stay on the local admitted caller (F-170(e)).";
+                    return true;
+                }
+                if (key.Syntax is not null && ContainsHostOrUnknownCall(key.Syntax, out string orderCall))
+                {
+                    reason = $"ORDER BY key '{key.Label}' calls '{orderCall}', which requires local host/domain admission (F-170(e)).";
+                    return true;
+                }
+            }
+        }
         reason = string.Empty;
         return false;
     }
@@ -881,6 +897,36 @@ public static class PushdownEquivalenceChecker
         {
             foreach (OrderKeyDemand key in demand.OrderBy)
             {
+                if (key.Bound is { } kb)
+                {
+                    if (kb.Portability.IsNonPortable || kb.BoundHostFunctions.Count > 0 || kb.UsesDomainFunctions)
+                    {
+                        AddUnique(discriminators, PushdownDiscriminator.HostFunctionNonDelegable);
+                        reasons.Add($"ORDER BY key '{key.Label}' invokes a host or domain function and must stay local (F-170(e)).");
+                        localResiduals.Add($"LocalSortHost:{key.Label}");
+                    }
+                    foreach (ColumnBinding cb in kb.Fields)
+                    {
+                        if (!binding.Capabilities.Filter.SupportedNativeTypes.Contains(cb.Column.TypeCode))
+                        {
+                            AddUnique(discriminators, PushdownDiscriminator.UnsupportedSourceCapability);
+                            reasons.Add($"ORDER BY field '{cb.Column.Name}' (native type {cb.Column.TypeCode}) is outside source supported types.");
+                            localResiduals.Add($"LocalSortField:{cb.Column.Name}");
+                        }
+                    }
+                }
+                if (key.Syntax is not null)
+                {
+                    if (ContainsTextOrTypeConversion(key.Syntax, out string convName)
+                        && (!binding.Capabilities.Projection.PreservesConversionPrecision
+                            || !binding.Capabilities.Projection.QualifiedConversionLcids.Contains(demand.SqlContext.Lcid)))
+                    {
+                        AddUnique(discriminators, PushdownDiscriminator.TextConversionLocaleOrPrecision);
+                        reasons.Add($"ORDER BY conversion '{convName}' cannot be delegated: source locale/precision for LCID {demand.SqlContext.Lcid} is not qualified (F-170(d)).");
+                        localResiduals.Add($"LocalSortConversion:{convName}");
+                    }
+                    InspectExpressionSyntaxForEquivalence(key.Syntax, demand.SqlContext, binding, discriminators, reasons, localResiduals);
+                }
                 bool needsCollationCheck = key.Syntax is null || InvolvesTextOperand(key.Syntax, binding.Schema);
                 if (needsCollationCheck)
                 {
@@ -1535,6 +1581,8 @@ public sealed class SourceBatchOwner : IDisposable
         return true;
     }
 
+    internal bool IsDisposed => _disposed;
+
     internal bool TryDemandField(
         long expectedGeneration,
         int rowIndex,
@@ -1549,7 +1597,19 @@ public sealed class SourceBatchOwner : IDisposable
             staleReason = "Borrowed source batch was invalidated by a subsequent destructive fetch or Dispose.";
             return false;
         }
+        if ((uint)rowIndex >= (uint)_rows.Length)
+        {
+            cell = default;
+            staleReason = $"Row index {rowIndex} is out of range for batch of {_rows.Length} row(s).";
+            return false;
+        }
         SourceBatchRow row = _rows[rowIndex];
+        if ((uint)fieldIndex >= (uint)row.FieldCount)
+        {
+            cell = default;
+            staleReason = $"Field index {fieldIndex} is out of range for row with {row.FieldCount} field(s).";
+            return false;
+        }
         bool firstDecode = !row.IsFieldDecoded(fieldIndex);
         cell = row.DecodeCell(fieldIndex);
         if (firstDecode)
@@ -1562,7 +1622,7 @@ public sealed class SourceBatchOwner : IDisposable
 
     internal SourceRowToken? TryGetRowToken(long expectedGeneration, int rowIndex)
     {
-        if (_disposed || expectedGeneration != _batchGeneration)
+        if (_disposed || expectedGeneration != _batchGeneration || (uint)rowIndex >= (uint)_rows.Length)
         {
             return null;
         }
@@ -1599,7 +1659,7 @@ public sealed class SourceBatchLease
 
     public long BatchGeneration => _generation;
 
-    public bool IsLive => _owner.BatchGeneration == _generation;
+    public bool IsLive => !_owner.IsDisposed && _generation > 0 && _owner.BatchGeneration == _generation;
 
     public int RowCount => IsLive ? _owner.CurrentRowCount : 0;
 

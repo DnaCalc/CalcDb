@@ -2732,9 +2732,20 @@ public sealed class KeptPageReplayTests
             }
         }
 
-        // 4. Deleting/replacing a non-top single LVAL row (ID=2 holds slot 1 on page 45, end 3,996 != 4,096).
+        // 4. Deleting a non-top single LVAL row (ID=2 holds slot 1 on page 45, end 3,996 != 4,096):
+        // ACCDB succeeds (returns page to LV free map if >= 264B free, evidence/r-q75-lab-ready-gate/1ca78a405e.a1 pa2/pa3);
+        // Jet 4 MDB remains refused by name.
+        byte[] mdbHdr = ArtifactStore.ForRepository(ReplayFixture.Root()).ReadAll(Jet4MdbFixture).AsSpan(0, D.PageSize).ToArray();
         using (var s = new Session(SeedGrowthOpen("lv-op-single-larger")))
         {
+            UpdateOutcome r = TryDeleteById(s, 2);
+            Assert.True(r.Succeeded, r.Detail);
+            Assert.Empty(Inspector.Inspect(s.File.Snapshot(), D).Problems);
+        }
+        {
+            byte[] mdbSingle = SeedGrowthOpen("lv-op-single-larger");
+            mdbHdr.CopyTo(mdbSingle, 0);
+            using var s = new Session(mdbSingle);
             UpdateOutcome r = TryDeleteById(s, 2);
             Assert.False(r.Succeeded);
             Assert.Equal(MutationOpen.Publication, r.Open);
@@ -2759,7 +2770,8 @@ public sealed class KeptPageReplayTests
             Assert.Contains("empties LVAL page", r.Detail);
         }
 
-        // 6. Removing a single LVAL row from a page not in the LV free map (after lv-fill-2000-1976 fills page 45 to 0).
+        // 6. Removing a single LVAL row from a page not in the LV free map (after lv-fill-2000-1976 fills page 45 to 0):
+        // ACCDB deletion leaving <= 178B free stays out of FreeMap; Jet 4 MDB stays refused by name.
         {
             byte[] img = SeedGrowthOpen("lv-fill-2000-1976");
             int[] setup = [100, 2000, 1976];
@@ -2772,8 +2784,16 @@ public sealed class KeptPageReplayTests
                 CloseLvSession(s, p1);
                 img = s.File.Snapshot();
             }
-            using var s4 = new Session(img);
-            UpdateOutcome r = TryDeleteById(s4, 1);
+            using (var s4 = new Session(img.ToArray()))
+            {
+                UpdateOutcome okAccdb = TryDeleteById(s4, 1);
+                Assert.True(okAccdb.Succeeded, okAccdb.Detail);
+                Assert.Empty(Inspector.Inspect(s4.File.Snapshot(), D).Problems);
+            }
+            byte[] mdbFull = img.ToArray();
+            mdbHdr.CopyTo(mdbFull, 0);
+            using var sMdb = new Session(mdbFull);
+            UpdateOutcome r = TryDeleteById(sMdb, 1);
             Assert.False(r.Succeeded);
             Assert.Equal(MutationOpen.Publication, r.Open);
             Assert.Contains("not in the long-value free map", r.Detail);

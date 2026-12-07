@@ -1385,11 +1385,13 @@ public static class DdlBinder
                 continue;
             }
             if (col.TypeCode is NativeTypes.Double or NativeTypes.DateTime or NativeTypes.Guid or NativeTypes.Memo
-                or NativeTypes.Numeric or NativeTypes.Binary or NativeTypes.BigInt or NativeTypes.ExtendedDateTime)
+                or NativeTypes.Numeric or NativeTypes.Binary or NativeTypes.BigInt or NativeTypes.ExtendedDateTime
+                or NativeTypes.Currency)
             {
                 bool allowedDoubleIgnoreNull = col.TypeCode == NativeTypes.Double && ignoreNull && !primary && !stmt.Unique && !disallowNull && stmt.Columns.Count == 1;
                 bool allowedMixedDouble = col.TypeCode == NativeTypes.Double && (hasExtendedTwoColMix || allowedThreeColMixedFr);
-                if (route != SchemaRoute.Sql || (!allowedMixedDouble && (stmt.Columns.Count != 1 || primary || disallowNull || (ignoreNull && !allowedDoubleIgnoreNull))))
+                bool allowedCurrency = col.TypeCode == NativeTypes.Currency && !primary && !stmt.Unique && !disallowNull && !ignoreNull && stmt.Columns.Count == 1;
+                if (route != SchemaRoute.Sql || (!allowedMixedDouble && !allowedCurrency && (stmt.Columns.Count != 1 || primary || disallowNull || (ignoreNull && !allowedDoubleIgnoreNull))))
                 {
                     return Fail(BindOpen("NotModelled.DdlIndexKeyType", $"CREATE INDEX on native type 0x{col.TypeCode:X2} via {route} with {stmt.Columns.Count} column(s) or PRIMARY/DISALLOW NULL/IGNORE NULL options is not recorded (r-q44/r-q47/r-q49/r-q51/r-q59 record supported options only)"), out failure);
                 }
@@ -1747,6 +1749,11 @@ public static class DdlBinder
                 {
                     case DdlTypeKind.Long:
                         addField = new NewField(addCol.Name, NewFieldType.Long, Required: addRequired, DefaultValue: addCol.DefaultExpression);
+                        break;
+                    case DdlTypeKind.Short when route == SchemaRoute.Sql && !addRequired && addCol.DefaultExpression is null:
+                        // evidence/r-q75-lab-ready-gate/excl-ddl-alter-column-and-drop-counter-accdb (3b32fa1655.a1 calls 64, 118):
+                        // ALTER TABLE ADD COLUMN SHORT (nullable, SQL).
+                        addField = new NewField(addCol.Name, NewFieldType.Short);
                         break;
                     case DdlTypeKind.Double when route == SchemaRoute.Sql && !addRequired && addCol.DefaultExpression is null:
                         // evidence/r-q64-ready-gate/ddl-fieldnamepair-and-indexshape-remaining-accdb-mdb (7569501987.a1 call 120):

@@ -436,22 +436,6 @@ public static unsafe class ActionExecutor
                 }
             }
 
-            if (sourceRows.Count > 0)
-            {
-                foreach (NewField f in plan.MakeTableFields)
-                {
-                    if (f.VariableLayout)
-                    {
-                        // CalcDb.Isam.FieldEncoder.EncodeVariable currently encodes only Text, Binary, Guid, and BigInt;
-                        // refuse before creating the target table so no empty table is left behind.
-                        return ActionOutcome.Fail(SqlFailure.Open(
-                            SqlPhase.Execute,
-                            "NotModelled.MakeTableVariableScalarRowWrite",
-                            $"SELECT ... INTO populated table '{plan.TargetName}' with variable-layout computed column '{f.Name}' ({f.Type}) requires variable-scalar encoding in CalcDb.Isam.FieldEncoder"));
-                    }
-                }
-            }
-
             Func<int, bool>? acceptsSchemaError = acceptsFailure is null
                 ? null
                 : errNum => acceptsFailure(SqlFailure.Ace(SqlPhase.Execute, errNum, FormatMakeTableSchemaError(errNum, plan.TargetName)));

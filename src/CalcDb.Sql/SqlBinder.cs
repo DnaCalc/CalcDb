@@ -747,6 +747,19 @@ public sealed class BoundSelect : IDisposable
     /// <summary>The first slot number of a derived table's columns (above outer slots, below complex/parameter slots).</summary>
     internal const int DerivedSlot0 = 1 << 19;
 
+    /// <summary>Stride between per-source blocks inside the derived-slot range.</summary>
+    internal const int DerivedSlotStride = 512;
+
+    /// <summary>Decode a derived slot index into its source index in <see cref="Sources"/> and column index in the subquery.</summary>
+    internal static (int SourceIndex, int ColumnIndex) DecodeDerivedSlot(int slot)
+    {
+        int rel = slot - DerivedSlot0;
+        return (rel / DerivedSlotStride, rel % DerivedSlotStride);
+    }
+
+    /// <summary>Encode a derived column slot for source <paramref name="sourceIndex"/> and column <paramref name="columnIndex"/>.</summary>
+    internal static int EncodeDerivedSlot(int sourceIndex, int columnIndex) => DerivedSlot0 + (sourceIndex * DerivedSlotStride) + columnIndex;
+
     /// <summary>The first slot number of a multi-valued complex property expansion (<c>Tags.Value</c>).</summary>
     internal const int ComplexSlot0 = DerivedSlot0 + (1 << 18);
 
@@ -1917,16 +1930,18 @@ public sealed class BoundSelect : IDisposable
 
         internal bool CanResolve(string name) =>
             Column(name, out _) is not null
-            || TryDerivedColumn(name, out _, out _)
+            || TryDerivedColumn(name, out _, out _, out _, out _)
             || (outerChain is not null && outerChain.CanResolve(name));
 
         internal bool IsAmbiguous(string name)
         {
-            if (Column(name, out bool localAmbiguous) is not null)
+            ColumnBinding? col = Column(name, out bool localAmbiguous);
+            bool hasDerived = TryDerivedColumn(name, out _, out _, out _, out bool derivedAmbiguous);
+            if (localAmbiguous || derivedAmbiguous || (col is not null && hasDerived))
             {
-                return localAmbiguous;
+                return true;
             }
-            if (TryDerivedColumn(name, out _, out _))
+            if (col is not null || hasDerived)
             {
                 return false;
             }
@@ -1942,7 +1957,8 @@ public sealed class BoundSelect : IDisposable
             }
             if (slot >= DerivedSlot0 && slot < ComplexSlot0)
             {
-                ResultColumn col = sources[0].Subquery!.Columns[slot - DerivedSlot0];
+                (int srcIdx, int colIdx) = DecodeDerivedSlot(slot);
+                ResultColumn col = sources[srcIdx].Subquery!.Columns[colIdx];
                 bool isBool = col.FieldType == 1 || col.Program.Type == StaticType.Boolean;
                 return (isBool ? VarType.Bool : DeclaredVarTypeOfFieldType(col.FieldType), col.FieldType == 26);
             }
@@ -1987,11 +2003,15 @@ public sealed class BoundSelect : IDisposable
             {
                 return null;
             }
-            if (TryDerivedColumn(name, out int colIndex, out ResultColumn? col))
+            if (TryDerivedColumn(name, out int sourceIndex, out int colIndex, out ResultColumn? col, out bool derivedAmbiguous))
             {
-                sources[0].ReferencedColumns![colIndex] = true;
+                if (derivedAmbiguous)
+                {
+                    return null;
+                }
+                sources[sourceIndex].ReferencedColumns![colIndex] = true;
                 bool isBool = col!.FieldType == 1 || col.Program.Type == StaticType.Boolean;
-                return new SlotBinding(DerivedSlot0 + colIndex, isBool ? VarType.Bool : DeclaredVarTypeOfFieldType(col.FieldType), isBool ? StaticType.Boolean : StaticType.Value, OperandOrigin.Derived, col.FieldType == 26, IsGuid: col.FieldType == 15);
+                return new SlotBinding(EncodeDerivedSlot(sourceIndex, colIndex), isBool ? VarType.Bool : DeclaredVarTypeOfFieldType(col.FieldType), isBool ? StaticType.Boolean : StaticType.Value, OperandOrigin.Derived, col.FieldType == 26, IsGuid: col.FieldType == 15);
             }
             if (bindComplexProperty?.Invoke(node) is { } complexSlot)
             {
@@ -2023,7 +2043,8 @@ public sealed class BoundSelect : IDisposable
         public int? Slot(string name)
         {
             ColumnBinding? c = Column(name, out bool ambiguous);
-            if (ambiguous)
+            bool hasDerived = TryDerivedColumn(name, out int derivedSource, out _, out _, out bool derivedAmbiguous);
+            if (ambiguous || derivedAmbiguous || (c is not null && hasDerived))
             {
                 return -1;
             }
@@ -2031,37 +2052,58 @@ public sealed class BoundSelect : IDisposable
             {
                 return c.Value.Source;
             }
-            return TryDerivedColumn(name, out _, out _) ? 0 : null;
+            return hasDerived ? derivedSource : null;
         }
 
-        internal bool TryDerivedColumn(string name, out int colIndex, out ResultColumn? col)
+        internal bool TryDerivedColumn(string name, out int sourceIndex, out int colIndex, out ResultColumn? col, out bool ambiguous)
         {
+            sourceIndex = -1;
             colIndex = -1;
             col = null;
-            if (sources.Count != 1 || sources[0].Subquery is not { } sub)
-            {
-                return false;
-            }
-            SourceSlot s = sources[0];
-            string field = name;
+            ambiguous = false;
             int dot = name.LastIndexOf('.');
             if (dot > 0)
             {
-                string qualifier = name[..dot];
-                if (s.ScopeName.Length == 0 || !string.Equals(s.ScopeName, qualifier, StringComparison.OrdinalIgnoreCase))
+                string qualifier = name[..dot], field = name[(dot + 1)..];
+                foreach (SourceSlot s in sources)
                 {
-                    return false;
+                    if (s.Subquery is not { } sub || s.ScopeName.Length == 0 || !string.Equals(s.ScopeName, qualifier, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                    int idx = s.SubqueryColumn(field);
+                    if (idx >= 0)
+                    {
+                        sourceIndex = s.Index;
+                        colIndex = idx;
+                        col = sub.Columns[idx];
+                        return true;
+                    }
                 }
-                field = name[(dot + 1)..];
-            }
-            int idx = s.SubqueryColumn(field);
-            if (idx < 0)
-            {
                 return false;
             }
-            colIndex = idx;
-            col = sub.Columns[idx];
-            return true;
+            bool found = false;
+            foreach (SourceSlot s in sources)
+            {
+                if (s.Subquery is not { } sub)
+                {
+                    continue;
+                }
+                int idx = s.SubqueryColumn(name);
+                if (idx >= 0)
+                {
+                    if (found)
+                    {
+                        ambiguous = true;
+                        continue;
+                    }
+                    found = true;
+                    sourceIndex = s.Index;
+                    colIndex = idx;
+                    col = sub.Columns[idx];
+                }
+            }
+            return found;
         }
 
         private ColumnBinding? Column(string name, out bool ambiguous)
@@ -2280,7 +2322,7 @@ public sealed class BoundSelect : IDisposable
                     return new SlotBinding(keys.Count + i, aggregates[i].Result, StaticType.Value, OperandOrigin.Field, aggregates[i].FieldType == 26);
                 }
             }
-            if (node is { Kind: SyntaxKind.Name, Text: { } name } && input.TryDerivedColumn(name, out _, out _))
+            if (node is { Kind: SyntaxKind.Name, Text: { } name } && input.TryDerivedColumn(name, out _, out _, out _, out _))
             {
                 return null;
             }
@@ -2307,7 +2349,7 @@ public sealed class BoundSelect : IDisposable
         {
             if (_complexNames?.Contains(name) != true
                 && input.Resolve(name, out failure) is null
-                && !input.TryDerivedColumn(name, out _, out _))
+                && !input.TryDerivedColumn(name, out _, out _, out _, out _))
             {
                 return null;
             }
@@ -2725,7 +2767,9 @@ public sealed class BoundSelect : IDisposable
                 }
                 items.Add(node!);
             }
-            if (bound.SourceList.Count > 1 && bound.SourceList.Any(s => s.Subquery is not null))
+            // evidence/r-q75-lab-ready-gate/maketable-computed-join-aggs-and-derived-join-accdb (f3a72f48de.a1 calls 61-66):
+            // admit explicit JOIN trees containing derived subqueries or expanded saved aggregate queries; comma lists stay refused.
+            if (bound.SourceList.Count > 1 && bound.SourceList.Any(s => s.Subquery is not null) && (syntax.From.Count > 1 || items is not [JoinNode]))
             {
                 return Open("NotModelled.Subquery", "a derived table combined with another FROM source");
             }
@@ -3563,7 +3607,8 @@ public sealed class BoundSelect : IDisposable
                 }
                 else if (program.BareSlot is int derivedSlot && derivedSlot >= DerivedSlot0 && derivedSlot < ComplexSlot0)
                 {
-                    ResultColumn innerCol = bound.SourceList[0].Subquery!.Columns[derivedSlot - DerivedSlot0];
+                    (int dSrc, int dCol) = DecodeDerivedSlot(derivedSlot);
+                    ResultColumn innerCol = bound.SourceList[dSrc].Subquery!.Columns[dCol];
                     column.Origin = ColumnOrigin.DerivedColumn;
                     column.TypeRule = innerCol.TypeRule;
                     column.FieldType = innerCol.FieldType;
@@ -3648,9 +3693,10 @@ public sealed class BoundSelect : IDisposable
                 int? derivedFieldType = key!.BareSlot is int ds
                     && ds >= DerivedSlot0
                     && ds < ComplexSlot0
-                    && bound.SourceList.Count > 0
-                    && bound.SourceList[0].Subquery is { } sub
-                    ? sub.Columns[ds - DerivedSlot0].FieldType
+                    && DecodeDerivedSlot(ds) is (int ordSrc, int ordCol)
+                    && ordSrc < bound.SourceList.Count
+                    && bound.SourceList[ordSrc].Subquery is { } sub
+                    ? sub.Columns[ordCol].FieldType
                     : null;
                 bool memoPrefix = derivedFieldType == 12;
                 if (key!.Fields.Any(b => b.Column.TypeCode is NativeTypes.Memo or NativeTypes.Ole or NativeTypes.Binary))
@@ -3822,7 +3868,8 @@ public sealed class BoundSelect : IDisposable
             }
             if (target.Program.BareSlot is int derivedSlot && derivedSlot >= DerivedSlot0 && derivedSlot < ComplexSlot0)
             {
-                ResultColumn innerCol = bound.SourceList[0].Subquery!.Columns[derivedSlot - DerivedSlot0];
+                (int posSrc, int posCol) = DecodeDerivedSlot(derivedSlot);
+                ResultColumn innerCol = bound.SourceList[posSrc].Subquery!.Columns[posCol];
                 keyRoot = new SyntaxNode { Kind = SyntaxKind.Name, Text = target.Name };
                 bool isBool = innerCol.FieldType == 1;
                 var schema = new FixedDerivedSlot(new SlotBinding(derivedSlot, isBool ? VarType.Bool : DeclaredVarTypeOfFieldType(innerCol.FieldType), isBool ? StaticType.Boolean : StaticType.Value, OperandOrigin.Derived, innerCol.FieldType == 26, IsGuid: innerCol.FieldType == 15));
@@ -3900,7 +3947,8 @@ public sealed class BoundSelect : IDisposable
             }
             else if (program.BareSlot is int derivedSlot && derivedSlot >= DerivedSlot0 && derivedSlot < ComplexSlot0)
             {
-                name = bound.SourceList[0].Subquery!.Columns[derivedSlot - DerivedSlot0].Name;
+                (int colSrc, int colIdx) = DecodeDerivedSlot(derivedSlot);
+                name = bound.SourceList[colSrc].Subquery!.Columns[colIdx].Name;
             }
             else if (program.BareSlot is int complexSlot && complexSlot >= ComplexSlot0 && complexSlot < ParameterSlot0)
             {
@@ -5308,10 +5356,11 @@ public sealed class BoundSelect : IDisposable
                         && key.BareSlot is int derivedSlot
                         && derivedSlot >= DerivedSlot0
                         && derivedSlot < ComplexSlot0
-                        && bound.SourceList.Count == 1
-                        && bound.SourceList[0].Subquery is { } derivedSubq)
+                        && DecodeDerivedSlot(derivedSlot) is (int kSrc, int kCol)
+                        && kSrc < bound.SourceList.Count
+                        && bound.SourceList[kSrc].Subquery is { } derivedSubq)
                     {
-                        ResultColumn inner = derivedSubq.Columns[derivedSlot - DerivedSlot0];
+                        ResultColumn inner = derivedSubq.Columns[kCol];
                         // r-q2-expr-sql/fold-many-FG calls 19, 23[0].1[0]: grouping by and projecting a Double aggregate from a derived subquery (Type 7, Size 8).
                         if (inner.TypeRule == ColumnTypeRule.Bound && inner.FieldType == 7 && inner.Origin == ColumnOrigin.Aggregate)
                         {
@@ -5395,14 +5444,15 @@ public sealed class BoundSelect : IDisposable
                         if (bound.Keys[slot].BareSlot is int keyDerivedSlot
                             && keyDerivedSlot >= DerivedSlot0
                             && keyDerivedSlot < ComplexSlot0
-                            && bound.SourceList.Count == 1
-                            && bound.SourceList[0].Subquery is { } keySubq)
+                            && DecodeDerivedSlot(keyDerivedSlot) is (int mSrc, int mCol)
+                            && mSrc < bound.SourceList.Count
+                            && bound.SourceList[mSrc].Subquery is { } keySubq)
                         {
                             column.Origin = ColumnOrigin.GroupKey;
                             column.IsGroupExpressionKey = false;
                             if (explicitAlias is null)
                             {
-                                column = Renamed(column, keySubq.Columns[keyDerivedSlot - DerivedSlot0].Name);
+                                column = Renamed(column, keySubq.Columns[mCol].Name);
                             }
                         }
                     }
@@ -6089,7 +6139,8 @@ public sealed class BoundSelect : IDisposable
         {
             if (argument.BareSlot is int slot && slot >= DerivedSlot0 && slot < ComplexSlot0)
             {
-                ResultColumn inner = bound.SourceList[0].Subquery!.Columns[slot - DerivedSlot0];
+                (int aggSrc, int aggCol) = DecodeDerivedSlot(slot);
+                ResultColumn inner = bound.SourceList[aggSrc].Subquery!.Columns[aggCol];
                 if (inner.TypeRule != ColumnTypeRule.Bound)
                 {
                     return null;
@@ -6135,6 +6186,9 @@ public sealed class BoundSelect : IDisposable
                 (AggregateKind.Sum, 20) when s.InnerMatchesDao && s.Kind == OperandKind.DecimalLiteral => (VarType.Decimal, 20, false),
                 (AggregateKind.Sum, 10) when root is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text } => (VarType.R8, 7, false),
                 (AggregateKind.Sum or AggregateKind.Avg, 4) when s.InnerMatchesDao => (VarType.R8, 7, false),
+                // evidence/r-q75-lab-ready-gate/maketable-computed-join-aggs-and-derived-join-accdb (f3a72f48de.a1 call 53):
+                // SUM(C.Val * 1.5) over a join (Double * DecimalLiteral, InnerMatchesDao == false) binds as Double (7) with Floating = true.
+                (AggregateKind.Sum, 7) when s.InnerMatchesDao || (s.Kind == OperandKind.Double && root is { Kind: SyntaxKind.Binary, Operation: ScalarOperation.Multiply } && argument.Fields.Count > 0) => (VarType.R8, 7, true),
                 (AggregateKind.Sum or AggregateKind.Avg, 7) when s.InnerMatchesDao => (VarType.R8, 7, true),
                 (AggregateKind.Sum, 5) when s.InnerMatchesDao => (VarType.Currency, 5, false),
                 (AggregateKind.Min or AggregateKind.Max, 4) when s.InnerMatchesDao => (VarType.I4, 4, false),

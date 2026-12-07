@@ -272,6 +272,17 @@ public static class FieldEncoder
                 BinaryPrimitives.WriteInt64LittleEndian(bytes, value.Integer);
                 return true;
             default:
+                if (column.TypeCode is NativeTypes.Currency or NativeTypes.Single or NativeTypes.Double or NativeTypes.Numeric or NativeTypes.Byte or NativeTypes.Integer
+                    && NativeTypes.FixedWidth(column.TypeCode) is int varScalarWidth)
+                {
+                    byte[] scalarBuf = new byte[varScalarWidth];
+                    if (TryEncodeFixed(in value, column, d, scalarBuf, out failure))
+                    {
+                        bytes = scalarBuf;
+                        return true;
+                    }
+                    return false;
+                }
                 failure = $"a {value.Kind} value for variable native type {column.TypeCode}";
                 return false;
         }

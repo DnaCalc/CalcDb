@@ -449,4 +449,28 @@ public sealed class IndexedLikeAndDerivedSortTests(ITestOutputHelper output)
         Assert.Equal([8, 7, 6, 4, 5, 3, 2, 1], ReadIds(defDb, "SELECT ID, N FROM T ORDER BY N DESC", ResultKind.Dynaset));
         Assert.Equal([1, 2, 3, 5, 4, 6, 7, 8], ReadIds(defDb, "SELECT ID, N FROM T ORDER BY N", ResultKind.Dynaset));
     }
+
+    [Fact]
+    public void Float_single_index_range_and_first_storage_order_respect_precision_and_physical_order()
+    {
+        // BUG-CRB-101: Indexed Single column must not narrow non-exactly-representable Double literals (e.g. 0.1d or >Single.MaxValue)
+        // or return index order for First(...) / un-ordered Qualifying when using a float index scan.
+        using var db = new WritableSqlFixture(EmptyAccdbSha);
+        Assert.True(ActionExecutor.Execute("CREATE TABLE FS (ID LONG CONSTRAINT PK_FS PRIMARY KEY, S SINGLE, D DOUBLE)", db).Succeeded);
+        Assert.True(ActionExecutor.Execute("CREATE INDEX IX_D ON FS (D)", db).Succeeded);
+        Assert.True(ActionExecutor.Execute("INSERT INTO FS (ID, S, D) VALUES (1, 0.1, 30.0)", db).Succeeded);
+        Assert.True(ActionExecutor.Execute("INSERT INTO FS (ID, S, D) VALUES (2, 0.2, 10.0)", db).Succeeded);
+        Assert.True(ActionExecutor.Execute("INSERT INTO FS (ID, S, D) VALUES (3, 1.5, 20.0)", db).Succeeded);
+
+        // Windows OLE Automation VarCmp narrows Double -> Single when finite in Single range (0.1f == 0.1d),
+        // while out-of-Single-range Double literals (1E40) must not overflow/saturate to +Inf.
+        Assert.Equal(["1"], db.ReadSelect("SELECT ID FROM FS WHERE S = 0.1").Select(r => r[0].Integer!));
+        Assert.Equal(["2", "3"], db.ReadSelect("SELECT ID FROM FS WHERE S > 0.1 ORDER BY ID").Select(r => r[0].Integer!));
+        Assert.Equal(["1", "2", "3"], db.ReadSelect("SELECT ID FROM FS WHERE S < 1E40 ORDER BY ID").Select(r => r[0].Integer!));
+        Assert.Equal(["1"], db.ReadSelect("SELECT ID FROM FS WHERE S > 0.0 AND S < 0.15 ORDER BY ID").Select(r => r[0].Integer!));
+
+        // First(ID) over an indexed Double range 0 < D must inspect rows in physical (Page, Row) storage order
+        // (ID=1 was inserted first with D=30.0, even though D=10.0 ID=2 comes first in IX_D).
+        Assert.Equal("1", db.ReadSelect("SELECT First(ID) FROM FS WHERE D > 0.0").Single()[0].Integer);
+    }
 }

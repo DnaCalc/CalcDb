@@ -188,7 +188,7 @@ public static class LocaleTextKeys
         {
             foreach (char c in units)
             {
-                if (c >= 0x80 && !IsRecordedExtendedRepertoire(c))
+                if (c >= 0x80 && !(IsRecordedExtendedRepertoire(c) || c is 'á' or 'Á' or 'ô' or 'Ô' or 'ë' or 'Ë'))
                 {
                     return false;
                 }
@@ -199,7 +199,7 @@ public static class LocaleTextKeys
         {
             foreach (char c in units)
             {
-                if (c >= 0x80 && c is not ('ä' or 'Ä' or 'å' or 'Å' or 'ø' or 'Ø' or 'ö' or 'Ö' or 'ü' or 'Ü' or 'ß'
+                if (c >= 0x80 && c is not ('æ' or 'Æ' or 'ä' or 'Ä' or 'å' or 'Å' or 'ø' or 'Ø' or 'ö' or 'Ö' or 'ü' or 'Ü' or 'ß'
                     or 'α' or 'ά' or 'β' or 'ς' or 'σ' or 'а' or 'б' or 'в' or 'е' or 'ё' or 'я' or 'Я'))
                 {
                     return false;
@@ -232,8 +232,7 @@ public static class LocaleTextKeys
             }
             return true;
         }
-        // r-q60 / r-q62 single-token and ASCII-only locales keep strict refusal guards for unrecorded sequences.
-        bool refuseIj = id == DutchId;
+        // r-q60 / r-q62 / r-q75 recorded single-token and ASCII locales keep strict refusal guards for unrecorded sequences.
         for (int i = 0; i < units.Length; i++)
         {
             char c = units[i];
@@ -241,6 +240,11 @@ public static class LocaleTextKeys
             {
                 // r-q66-ready-gate/schema-accept-fr-and-lu-unique-accdb (216d483f43.a1 calls 80-81): 'æ' expands to 'ae' (4A 51).
                 if (id == LithuanianId && c is 'ą' or 'č' or 'š' or 'æ')
+                {
+                    continue;
+                }
+                // r-q75-lab-ready-gate/non-english-collations-keys-accdb (7c93677578.a1 after-tr-close page 45).
+                if (id == TurkishId && c is 'ç' or 'ğ' or 'ı' or 'İ' or 'ö' or 'ş' or 'ü')
                 {
                     continue;
                 }
@@ -266,10 +270,6 @@ public static class LocaleTextKeys
                 {
                     return false;
                 }
-            }
-            if (refuseIj && i + 1 < units.Length && (c is 'i' or 'I') && (units[i + 1] is 'j' or 'J'))
-            {
-                return false;
             }
         }
         return true;
@@ -334,9 +334,10 @@ public static class LocaleTextKeys
             switch (c)
             {
                 case 'ü' or 'Ü': weight = new OverrideWeight(0x76, 0x00, 1, 0x7B, 1); return true;
-                case 'ä' or 'Ä': weight = new OverrideWeight(0x79, 0x05, 2, 0x02, 1); return true;
+                case 'æ' or 'Æ': weight = new OverrideWeight(0x79, 0x04, 2, 0x02, 1); return true;
+                case 'ä' or 'Ä': weight = new OverrideWeight(0x79, 0x04, 2, 0x13, 1); return true;
                 case 'ø' or 'Ø': weight = new OverrideWeight(0x79, 0x06, 2, 0x02, 1); return true;
-                case 'ö' or 'Ö': weight = new OverrideWeight(0x79, 0x07, 2, 0x02, 1); return true;
+                case 'ö' or 'Ö': weight = new OverrideWeight(0x79, 0x06, 2, 0x13, 1); return true;
                 case 'å' or 'Å': weight = new OverrideWeight(0x79, 0x09, 2, 0x02, 1); return true;
             }
         }
@@ -420,11 +421,17 @@ public static class LocaleTextKeys
         }
         else if (id == TurkishId)
         {
-            // r-q60-ready-gate: 'I' -> 58 06 ('i' stays 59).
-            if (c == 'I')
+            // r-q60-ready-gate, r-q75-lab-ready-gate (7c93677578.a1 after-tr-close page 45):
+            // ç -> 4E 03, ğ -> 56 02, I/ı -> 58 06, İ -> 59, ö -> 65 02, ş -> 6C 07, ü -> 70 03 (sec 0x02).
+            switch (c)
             {
-                weight = new OverrideWeight(0x58, 0x06, 2, 0x02, 1);
-                return true;
+                case 'ç': weight = new OverrideWeight(0x4E, 0x03, 2, 0x02, 1); return true;
+                case 'ğ': weight = new OverrideWeight(0x56, 0x02, 2, 0x02, 1); return true;
+                case 'I' or 'ı': weight = new OverrideWeight(0x58, 0x06, 2, 0x02, 1); return true;
+                case 'İ': weight = new OverrideWeight(0x59, 0x00, 1, 0x02, 1); return true;
+                case 'ö': weight = new OverrideWeight(0x65, 0x02, 2, 0x02, 1); return true;
+                case 'ş': weight = new OverrideWeight(0x6C, 0x07, 2, 0x02, 1); return true;
+                case 'ü': weight = new OverrideWeight(0x70, 0x03, 2, 0x02, 1); return true;
             }
         }
         else if (id == LithuanianId)

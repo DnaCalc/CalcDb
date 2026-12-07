@@ -1,5 +1,9 @@
+using CalcDb.Expressions;
+using CalcDb.Format;
 using CalcDb.Foundation;
+using CalcDb.Isam;
 using CalcDb.Values;
+using CalcDb.Values.Scalar;
 
 namespace CalcDb.Sql.Tests;
 
@@ -207,6 +211,41 @@ public sealed class DomainFunctionTests
         Assert.Null(ins2.Failure);
         Assert.Null(db.Workspace.CommitTrans().Error);
         Assert.Equal(1, ReadSingleInt(db, "SELECT DCount('*', 'Dtx') AS c FROM One"));
+    }
+
+    [Theory]
+    [InlineData(RQ52AccdbSha)]
+    [InlineData(RQ52MdbSha)]
+    public void Domain_aggregate_propagates_ansi92_like(string sha)
+    {
+        // BUG-CRB-101: DomainEvaluator.EvaluateAggregateExpr must pass database.Context.Ansi92Like (not hardcoded false).
+        ISqlDatabase inner = new SqlFixture(sha);
+        ISqlDatabase ansiDb = new Ansi92Database(inner);
+
+        // With Ansi92Like=false, 'A*' matches Alpha and 'A%' matches 0 rows.
+        Assert.Equal(1, ReadSingleInt(inner, "SELECT DCount('*', 'Items', 'Name LIKE ''A*''') FROM Groups WHERE Gid = 1"));
+        Assert.Equal(0, ReadSingleInt(inner, "SELECT DCount('*', 'Items', 'Name LIKE ''A%''') FROM Groups WHERE Gid = 1"));
+
+        // With Ansi92Like=true on Context, 'A%' matches Alpha and 'A*' matches 0 rows.
+        Assert.Equal(1, ReadSingleInt(ansiDb, "SELECT DCount('*', 'Items', 'Name LIKE ''A%''') FROM Groups WHERE Gid = 1"));
+        Assert.Equal(0, ReadSingleInt(ansiDb, "SELECT DCount('*', 'Items', 'Name LIKE ''A*''') FROM Groups WHERE Gid = 1"));
+    }
+
+    private sealed class Ansi92Database(ISqlDatabase inner) : ISqlDatabase
+    {
+        public ExpressionContext Context { get; } = new(
+            inner.Context.Lcid,
+            inner.Context.Compare,
+            inner.Context.DatabaseOrder,
+            inner.Context.Use,
+            inner.Context.TextOrder,
+            ansi92Like: true);
+
+        public TableDefinition? Table(string name) => inner.Table(name);
+        public bool IsQuery(string name) => inner.IsQuery(name);
+        public string? SavedSelectSql(string name) => inner.SavedSelectSql(name);
+        public RowReader? OpenRows(TableDefinition table, out string? failure) => inner.OpenRows(table, out failure);
+        public IndexNavigator? OpenIndex(TableDefinition table, PhysicalIndex index, out string? failure) => inner.OpenIndex(table, index, out failure);
     }
 
     private static BoundSelect Prepare(ISqlDatabase db, string sql)

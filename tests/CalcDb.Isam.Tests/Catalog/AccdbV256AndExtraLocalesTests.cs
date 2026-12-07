@@ -139,7 +139,10 @@ public sealed class AccdbV256AndExtraLocalesTests
         // other unrecorded Czech characters such as "ž" remain refused.
         Span<byte> buf = stackalloc byte[256];
         Assert.False(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.CzechSort, "ž", true, buf, out _));
-        Assert.False(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.TurkishSort, "İ", true, buf, out _));
+        // evidence/r-q75-lab-ready-gate/non-english-collations-keys-accdb (7c93677578.a1 after-tr-close p45): Turkish 'İ' encodes as 7F 59 01 00; unrecorded 'ž' stays refused.
+        Assert.True(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.TurkishSort, "İ", true, buf, out int trDotI));
+        Assert.Equal([0x7F, 0x59, 0x01, 0x00], buf[..trDotI].ToArray());
+        Assert.False(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.TurkishSort, "ž", true, buf, out _));
         // r-q66-ready-gate/schema-accept-fr-and-lu-unique-accdb (216d483f43.a1 calls 76-77, q66-lt-0427-uq p46):
         // Lithuanian 'Y' sorts with 'y' (5A 02) and collides 3022; unrecorded 'ž' stays refused.
         Assert.True(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.LithuanianSort, "Y", true, buf, out int ltUpperY));

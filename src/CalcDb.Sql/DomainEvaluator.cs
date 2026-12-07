@@ -423,7 +423,7 @@ internal static unsafe class DomainEvaluator
             sql,
             database,
             out SqlFailure? prepFail,
-            ansi92Like: false,
+            ansi92Like: database.Context.Ansi92Like,
             hostContext: hostContext,
             bindContext: new BoundSelect.SqlBindContext(recursionDepth: t_domainDepth));
         if (plan is null)

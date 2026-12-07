@@ -49,8 +49,10 @@ public static class CheckConstraintCatalog
         FormatDescriptor d,
         CatalogSnapshot catalog,
         ulong pageCount,
-        out string? failure)
+        out string? failure,
+        PrivateOverlay? overlay = null)
     {
+        var source = new PageSource(cache, overlay);
         failure = null;
         TableDefinition objectTable = catalog.ObjectTable;
         ColumnDescriptor? idCol = Find(objectTable, "Id", NativeTypes.Long, out failure);
@@ -91,11 +93,11 @@ public static class CheckConstraintCatalog
 
         var constraints = new List<CheckConstraintCatalogEntry>();
         var scanFailures = new List<TraversalFailure>();
-        foreach (RowView row in RowResolver.Scan(cache, d, objectTable, pageCount, scanFailures))
+        foreach (RowView row in RowResolver.Scan(source, d, objectTable, pageCount, scanFailures))
         {
             using (row)
             {
-                NativeValue type = FieldDecoder.Read(row, objectTable, typeCol, cache, d);
+                NativeValue type = FieldDecoder.Read(row, objectTable, typeCol, source, d);
                 if (type.Kind == NativeKind.Failed)
                 {
                     failure = $"object table row {row.Root} Type: {type.Failure}";
@@ -105,12 +107,12 @@ public static class CheckConstraintCatalog
                 {
                     continue;
                 }
-                NativeValue id = FieldDecoder.Read(row, objectTable, idCol, cache, d);
-                NativeValue parent = FieldDecoder.Read(row, objectTable, parentCol, cache, d);
-                NativeValue name = FieldDecoder.Read(row, objectTable, nameCol, cache, d);
-                NativeValue flags = FieldDecoder.Read(row, objectTable, flagsCol, cache, d);
-                NativeValue connect = FieldDecoder.Read(row, objectTable, connectCol, cache, d);
-                NativeValue foreignName = FieldDecoder.Read(row, objectTable, foreignNameCol, cache, d);
+                NativeValue id = FieldDecoder.Read(row, objectTable, idCol, source, d);
+                NativeValue parent = FieldDecoder.Read(row, objectTable, parentCol, source, d);
+                NativeValue name = FieldDecoder.Read(row, objectTable, nameCol, source, d);
+                NativeValue flags = FieldDecoder.Read(row, objectTable, flagsCol, source, d);
+                NativeValue connect = FieldDecoder.Read(row, objectTable, connectCol, source, d);
+                NativeValue foreignName = FieldDecoder.Read(row, objectTable, foreignNameCol, source, d);
                 NativeValue[] fields = [id, parent, name, flags, connect, foreignName];
                 int bad = Array.FindIndex(fields, v => v.Kind == NativeKind.Failed);
                 if (bad >= 0)
