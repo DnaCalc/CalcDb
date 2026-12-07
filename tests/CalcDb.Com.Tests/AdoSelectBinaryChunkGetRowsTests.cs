@@ -433,8 +433,9 @@ public sealed unsafe class AdoSelectBinaryChunkGetRowsTests
                 {
                     Assert.Equal(1, Get(fid, "Value"));
                     Assert.Equal(205, Get(fb, "Type"));
-                    AssertNotModelled(TryGet(fb, "Value"), "NotModelled.AdoSqlBinaryCursor");
-                    AssertNotModelled(TryGet(fb, "ActualSize"), "NotModelled.AdoActualSizeBinaryCursor");
+                    // Live (3, 3, 4) SQL Field.Value & ActualSize return byte[] / byte count on OLE (205); Filter/Find stay refused.
+                    Assert.Equal(new byte[] { 0x00, 0x01, 0x02, 0xFF, 0x00 }, Assert.IsType<byte[]>(Get(fb, "Value")));
+                    Assert.Equal(5, Get(fb, "ActualSize"));
                     AssertNotModelled(Put(batchRs, "Filter", "B = NULL"), "NotModelled.AdoSqlBinaryCursor");
                     AssertNotModelled(Call(batchRs, "Find", "B = NULL"), "NotModelled.AdoSqlBinaryCursor");
                 }
@@ -685,8 +686,10 @@ public sealed unsafe class AdoSelectBinaryChunkGetRowsTests
                 {
                     Assert.Equal(1, Get(fid, "Value"));
                     Assert.Equal(204, Get(fbin, "Type"));
-                    AssertNotModelled(TryGet(fbin, "Value"), "NotModelled.AdoSqlBinaryCursor");
-                    AssertNotModelled(TryGet(fbin, "ActualSize"), "NotModelled.AdoActualSizeBinaryCursor");
+                    // Live (3, 3, 4) SQL Field.Value & ActualSize return byte[] / byte count on Binary (204); GetString/GetRows stay refused.
+                    byte[] binVal = Assert.IsType<byte[]>(Get(fbin, "Value"));
+                    Assert.Equal(16, binVal.Length);
+                    Assert.Equal(16, Get(fbin, "ActualSize"));
                     AssertNotModelled(Call(rsBatchBin, "GetString"), "NotModelled.AdoSqlBinaryCursor");
                     AssertNotModelled(Call(rsBatchBin, "GetRows", -1), "NotModelled.AdoGetRowsBinaryCursor");
                 }

@@ -1631,8 +1631,8 @@ internal static class AdoSchema
             if (cmp != 0) return cmp;
             cmp = StringComparer.OrdinalIgnoreCase.Compare(a.TableName, b.TableName);
             if (cmp != 0) return cmp;
-            cmp = StringComparer.OrdinalIgnoreCase.Compare(a.ColumnName, b.ColumnName);
-            return cmp != 0 ? cmp : a.Ordinal.CompareTo(b.Ordinal);
+            cmp = a.Ordinal.CompareTo(b.Ordinal);
+            return cmp != 0 ? cmp : StringComparer.OrdinalIgnoreCase.Compare(a.ColumnName, b.ColumnName);
         });
 
         var rows = new List<MemoryCell[]>(items.Count);

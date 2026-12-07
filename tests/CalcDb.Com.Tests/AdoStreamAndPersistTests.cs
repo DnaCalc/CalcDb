@@ -553,8 +553,8 @@ public sealed unsafe class AdoStreamAndPersistTests
                 nint fbLive = (nint)Get(flds, "Item", "B")!;
                 try
                 {
-                    // F6: live (3,3,4) SELECT guards OLE Value/OriginalValue/UnderlyingValue with NotModelled.AdoSqlBinaryCursor.
-                    AssertNotModelled(Invoke(fbLive, "Value", 2), "NotModelled.AdoSqlBinaryCursor");
+                    // Live (3, 3, 4) SELECT returns Value bytes for OLE (205); OriginalValue/UnderlyingValue stay refused.
+                    Assert.Equal(new byte[] { 0x00, 0x01, 0x02, 0xFF, 0x00 }, Assert.IsType<byte[]>(Get(fbLive, "Value")));
                     AssertNotModelled(Invoke(fbLive, "OriginalValue", 2), "NotModelled.AdoSqlBinaryCursor");
                     AssertNotModelled(Invoke(fbLive, "UnderlyingValue", 2), "NotModelled.AdoSqlBinaryCursor");
 

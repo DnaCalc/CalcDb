@@ -1253,7 +1253,7 @@ internal sealed class MemoryRowSource : IAdoRowSource
         }
     }
 
-    public PersistedRecordsetData? SnapshotForPersist(bool isUpdatable, out Failure? refusal)
+    public PersistedRecordsetData? SnapshotForPersist(bool isUpdatable, int[]? viewMap, out Failure? refusal)
     {
         EnsureFetchComplete();
         refusal = null;
@@ -1265,10 +1265,12 @@ internal sealed class MemoryRowSource : IAdoRowSource
 
         lock (_fetchGate)
         {
-            var rows = new List<PersistedRow>(_rows.Count);
-            int rowIndex = 0;
-            foreach (MemoryCell[] row in _rows)
+            int targetCount = viewMap?.Length ?? _rows.Count;
+            var rows = new List<PersistedRow>(targetCount);
+            for (int pos = 0; pos < targetCount; pos++)
             {
+                int rowIndex = viewMap is not null ? viewMap[pos] : pos;
+                MemoryCell[] row = _rows[rowIndex];
                 if (row.Length < colCount)
                 {
                     foreach (PersistedRow pr in rows)
@@ -1282,7 +1284,6 @@ internal sealed class MemoryRowSource : IAdoRowSource
                             "Persisting a Recordset with a deferred row-evaluation error has no retained ACE record");
                     return null;
                 }
-                rowIndex++;
                 var cur = new OwnedVariant[colCount];
                 var orig = new OwnedVariant[colCount];
                 for (int c = 0; c < colCount; c++)
@@ -6310,10 +6311,15 @@ internal sealed unsafe class RecordsetObject : AdoObject
             }
         }
 
-        // Persisted file source via adCmdFile (256) or an open MSPersist Connection
+        // Persisted file source via adCmdFile (256), an open MSPersist Connection, or connectionless
+        // Recordset.Open(filePath) with omitted/default adCmdUnspecified
         // (r-str-ado-act/ado-persist, r-ado-1b/persist-roundtrip-typed, persist-reconnect-adtg/xml,
         // persist-malformed-files, persist-overwrite-flags, r-fix-wire-ado/persist-save-two-parameter).
-        if (cmdType == AdoSqlText.AdCmdFile || _activeConnection is { IsPersistenceOpen: true })
+        bool connectionlessPersistedFile = _activeConnection is null
+            && cmdType == AdoSqlText.AdCmdUnspecified
+            && !string.IsNullOrEmpty(_source)
+            && File.Exists(_source);
+        if (cmdType == AdoSqlText.AdCmdFile || _activeConnection is { IsPersistenceOpen: true } || connectionlessPersistedFile)
         {
             if (_activeConnection is { IsOpen: true, IsPersistenceOpen: false })
             {
@@ -6644,7 +6650,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         }
         else if (_rows is MemoryRowSource mem && IsClientCursor)
         {
-            snapshot = mem.SnapshotForPersist(isUpdatable: false, out Failure? snapRefusal);
+            snapshot = mem.SnapshotForPersist(isUpdatable: false, _viewMap, out Failure? snapRefusal);
             if (snapshot is null)
             {
                 return CallResult.Fail(snapRefusal!);
@@ -8439,6 +8445,8 @@ internal sealed unsafe class RecordsetObject : AdoObject
         return CallResult.Nothing;
     }
 
+    internal bool HasLiveBinaryGuard => _rows is ClientBatchRowSource { Buffer.IsLiveBinaryGuard: true };
+
     public CallResult ReadFieldActualSize(int ordinal, AdoFieldObject field)
     {
         if (!IsOpen)
@@ -8472,14 +8480,14 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 "NotModelled.AdoActualSizeBinaryCursor",
                 $"Field.ActualSize of field type {desc.AdoType} on SQL SELECT ({ctx.Route}, mdb={ctx.IsMdb}, loc={ctx.CursorLocation}, type={ctx.CursorType}, lock={ctx.LockType}) is not recorded"));
         }
-        if (_rows is ClientBatchRowSource { Buffer.IsLiveBinaryGuard: true }
+        if (_rows is ClientBatchRowSource { Buffer.IsLiveBinaryGuard: true, IsBatchOptimistic: false }
             && desc.AdoType is 204 or 205)
         {
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.AdoActualSizeBinaryCursor",
                 $"Field.ActualSize of field type {desc.AdoType} on live client batch SELECT is not recorded"));
         }
-        if (desc.AdoType is 18 or 19 or 20 or 21 or 135 or 200)
+        if (desc.AdoType is 18 or 19 or 21 or 200)
         {
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.AdoFieldActualSizeExtendedType",
@@ -8492,6 +8500,13 @@ internal sealed unsafe class RecordsetObject : AdoObject
         OwnedVariant? val = _rows.ReadValue(ordinal, IsClientCursor, out Failure? readFail);
         if (val is null)
         {
+            if (!IsClientCursor
+                && desc.AdoType == 135
+                && readFail is { Kind: FailureKind.Ado, Scode: unchecked((int)0x80040E21) })
+            {
+                // ACE returns ActualSize = 42 on non-Null server-cursor DATETIME2 even though Field.Value fails 0x80040E21.
+                return Int32(42);
+            }
             if (readFail is { Scode: HResultDeletedRecord })
             {
                 ReportProviderError(DeletedRowError());
@@ -8517,6 +8532,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             // evidence/r-oledb-odbc/buffer-typed-client, r-oledb-odbc/stream-getchunk, r-str-ado-act/ado-rs-read-close:
             (AdoSelectRoute.RecordsetOpenSql, 3, 3, 1, 204 or 205) => true,
+            (AdoSelectRoute.RecordsetOpenSql, 3, 3, 4, 204 or 205) => true,
             // evidence/r-oledb-odbc/stream-getchunk (sf):
             (AdoSelectRoute.RecordsetOpenSql, 2, 0, 1, 205) => true,
             // evidence/r-oledb-odbc/buffer-typed-server:

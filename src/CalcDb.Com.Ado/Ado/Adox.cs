@@ -15,6 +15,16 @@ internal static class AdoxRegistration
         DeclarationIndex.RegisterCompanion(AdoxTypes.Library);
         return declaration;
     }
+
+    internal static unsafe bool IsIntegerVariant(nint arg)
+    {
+        if (arg == 0)
+        {
+            return false;
+        }
+        NativeVariant raw = ByRefValues.Dereference(Args.Cell(arg));
+        return raw.Type is VarType.I2 or VarType.I4 or VarType.I1 or VarType.UI1 or VarType.UI2 or VarType.UI4 or VarType.I8 or VarType.UI8;
+    }
 }
 
 /// <summary>
@@ -157,13 +167,16 @@ internal sealed unsafe class AdoxTablesObject : AdoObject
         }
         List<CatalogEntry> tables = UserTables(session);
         CatalogEntry? target = null;
-        if (Args.Text(arg) is { } name)
+        if (AdoxRegistration.IsIntegerVariant(arg))
+        {
+            if (AdoArgs.Int32(arg) is int index && index >= 0 && index < tables.Count)
+            {
+                target = tables[index];
+            }
+        }
+        else if (Args.Text(arg) is { } name)
         {
             target = tables.FirstOrDefault(t => string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase));
-        }
-        else if (AdoArgs.Int32(arg) is int index && index >= 0 && index < tables.Count)
-        {
-            target = tables[index];
         }
         if (target is null)
         {
@@ -392,13 +405,16 @@ internal sealed unsafe class AdoxColumnsObject : AdoObject
     private CallResult Item(nint arg)
     {
         AdoxColumnObject? match = null;
-        if (Args.Text(arg) is { } name)
+        if (AdoxRegistration.IsIntegerVariant(arg))
+        {
+            if (AdoArgs.Int32(arg) is int index && index >= 0 && index < _items.Count)
+            {
+                match = _items[index];
+            }
+        }
+        else if (Args.Text(arg) is { } name)
         {
             match = _items.FirstOrDefault(c => string.Equals(c.ColumnName, name, StringComparison.OrdinalIgnoreCase));
-        }
-        else if (AdoArgs.Int32(arg) is int index && index >= 0 && index < _items.Count)
-        {
-            match = _items[index];
         }
         if (match is null)
         {

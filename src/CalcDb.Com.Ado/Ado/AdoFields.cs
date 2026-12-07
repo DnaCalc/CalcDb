@@ -43,6 +43,20 @@ internal sealed record AdoFieldDescriptor(
     private const int AttrExprVar = 98;            // 2 | 32 | 64 (Null literal / binary expr)
     private const int AttrExprLong = 226;          // 2 | 32 | 64 | 128 (string / long expr)
 
+    public AdoFieldDescriptor WithServerKeysetUpdatable(bool updatable)
+    {
+        if (!updatable
+            || !IsBaseTableColumn
+            || (Attributes & 8) == 0
+            || BaseColumn is not { CalculatedResultType: null, IsAutoNumber: false }
+            || AdoType == 11)
+        {
+            return this;
+        }
+        // Server Keyset writable nullable columns report adFldUpdatable (4) rather than adFldUnknownUpdatable (8).
+        return this with { Attributes = (Attributes & ~8) | 4 };
+    }
+
     /// <summary>Build ADO metadata for a base table column (direct table open or base-column SELECT projection).</summary>
     public static AdoFieldDescriptor FromTableColumn(
         ColumnDescriptor col,
@@ -436,8 +450,16 @@ internal static unsafe class AdoFieldValues
                 // ACE OLE DB surfaces adBigInt (20) Field.Value as scale-0 VT_DECIMAL.
                 return FromInt64AsDecimal(v.Integer);
             case NativeKind.ExtendedDateTime:
+                if (isClientCursor
+                    && v.Bytes is { Length: ExtendedDateTimeCodec.PayloadBytes } dt2Bytes
+                    && ExtendedDateTimeCodec.TryDecode(dt2Bytes, out ExtendedDateTimeValue dt2)
+                    && dt2.TryToOleDate(out double oaDate))
+                {
+                    return OwnedVariant.FromDate(oaDate);
+                }
                 // r-q49-dt2-draftprops/dt2-ado-addnew-edit-accdb #210[0].1[1].1, dt2-params-ado-cmd-accdb, dt2-select-aggregates-dao-ado-accdb:
-                // ACE OLE DB fails 0x80040E21 on IID_IRowset when reading any non-Null DATETIME2 value through ADO Field.Value.
+                // ACE OLE DB fails 0x80040E21 on IID_IRowset when reading any non-Null DATETIME2 value through ADO Field.Value
+                // on server cursors (or when outside OLE Automation DATE range on client cursors).
                 refusal = AdoSqlErrors.DateTime2ReadFailure().ComFailure;
                 return null;
             default:
@@ -674,8 +696,10 @@ internal static unsafe class AdoFieldValues
             5 => 8,   // adDouble
             6 => 8,   // adCurrency
             7 => 8,   // adDate
+            20 => 8,  // adBigInt
             72 => 16, // adGUID
             131 => (isClientCursor || desc.DecimalActualSize19OnServer) ? 19 : 16, // adNumeric (fields-meta-expressions, fields-meta-decimal-expressions)
+            135 => isClientCursor ? 16 : 42, // adDBTimeStamp
             202 or 203 => vt == VarType.Bstr && value.Pointer->Pointer != 0 ? checked((int)OleAut.SysStringByteLen(value.Pointer->Pointer)) : 0,
             204 or 205 => vt == (VarType.Array | VarType.UI1) && value.Pointer->Pointer != 0 ? SafeArrays.Shape(value.Pointer->Pointer)[0].Count : 0,
             _ => 0,

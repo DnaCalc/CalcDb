@@ -414,24 +414,17 @@ internal sealed unsafe class ClientRowBuffer
             int colCount = select.Columns.Count;
             var columns = new AdoFieldDescriptor[colCount];
             var columnMap = new ColumnDescriptor[colCount];
-            bool hasOleColumn = false;
+            bool hasBinaryOrOleColumn = false;
             for (int i = 0; i < colCount; i++)
             {
                 int? daoType = select.FieldType(i, out string? typeOpen);
                 columns[i] = AdoFieldDescriptor.FromSelectColumn(select.Columns[i], daoType, typeOpen, null, plan.Sources);
-                if (columns[i].AdoType == 204)
-                {
-                    // Client batch SELECT over fixed/var Binary (204) columns has no recorded read/edit rule;
-                    // fall back to SelectRowSource so Binary cell/ActualSize/GetString/Filter/Find refusals stay intact.
-                    ineligible = true;
-                    return null;
-                }
-                if (columns[i].AdoType == 205)
+                if (columns[i].AdoType is 204 or 205)
                 {
                     // r-str-ado-act/ado-persist opens (3,3,4) on SELECT * FROM K ORDER BY ID (which includes OLE B),
-                    // edits T, and calls Save(); direct reads/Filter/Find/GetString/ActualSize of B on the live ACE
-                    // (3,3,4) cursor remain guarded by liveBinaryGuard so unrecorded live OLE reads stay refused by name.
-                    hasOleColumn = true;
+                    // edits T, and calls Save(); live (3,3,4) Field.Value/ActualSize are supported while unrecorded
+                    // OriginalValue/UnderlyingValue/Put/Filter/Find/GetString stay guarded via liveBinaryGuard.
+                    hasBinaryOrOleColumn = true;
                 }
                 columnMap[i] = select.Columns[i].SourceColumn!.Column;
             }
@@ -489,7 +482,7 @@ internal sealed unsafe class ClientRowBuffer
                 rows.Add(buffered);
             }
 
-            return new ClientRowBuffer(session, tableName, table, editContext, columns, columnMap, pkOrdinals, rows, liveBinaryGuard: hasOleColumn);
+            return new ClientRowBuffer(session, tableName, table, editContext, columns, columnMap, pkOrdinals, rows, liveBinaryGuard: hasBinaryOrOleColumn);
         }
         finally
         {
@@ -2057,6 +2050,7 @@ internal sealed class ClientBatchRowSource : IAdoRowSource
     /// <summary>Snapshot schema and rows (including pending Modified/New/Deleted states) for <c>Recordset.Save</c>.</summary>
     public PersistedRecordsetData SnapshotForPersist(bool isUpdatable)
     {
+        EnsureViewSynced();
         AdoFieldDescriptor[] cols = _buffer.Columns;
         int colCount = cols.Length;
         var persistedCols = new PersistedColumn[colCount];
@@ -2076,8 +2070,24 @@ internal sealed class ClientBatchRowSource : IAdoRowSource
                 IsKeyColumn: _buffer.PkSelectedOrdinals.Contains(i));
         }
 
-        var rows = new List<PersistedRow>(_buffer.Rows.Count);
-        foreach (ClientRow r in _buffer.Rows)
+        bool hasFilter = _lastFilterGroup != 0 || _lastFilterExpr is not null;
+        bool hasSort = _lastSortSpec is { Keys.Length: > 0 };
+        IEnumerable<ClientRow> sourceRows;
+        if (hasFilter)
+        {
+            sourceRows = _view;
+        }
+        else if (hasSort)
+        {
+            sourceRows = _view.Concat(_buffer.Rows.Where(static r => r.State == ClientRowState.Deleted));
+        }
+        else
+        {
+            sourceRows = _buffer.Rows;
+        }
+
+        var rows = new List<PersistedRow>(_view.Count);
+        foreach (ClientRow r in sourceRows)
         {
             if (r.State == ClientRowState.Purged)
             {
@@ -2127,7 +2137,7 @@ internal sealed class ClientBatchRowSource : IAdoRowSource
             failure = AdoSqlErrors.ClientDeletedRowHandle().ComFailure;
             return null;
         }
-        if (_buffer.IsLiveBinaryGuard && _buffer.Columns[ordinal].AdoType is 204 or 205)
+        if (_buffer.IsLiveBinaryGuard && !_isBatchOptimistic && _buffer.Columns[ordinal].AdoType is 204 or 205)
         {
             failure = Failure.NotModelled(
                 "NotModelled.AdoSqlBinaryCursor",
