@@ -181,6 +181,8 @@ public sealed unsafe class Wave67ParityItem4Tests
         Assert.True(ins5.Succeeded, ins5.Failure?.ToString());
         ActionOutcome upd1 = ActionExecutor.Execute("UPDATE G SET R = 'bad' WHERE ID = 1", cleanDb, options: 128);
         Assert.True(upd1.Succeeded, upd1.Failure?.ToString());
+        ActionOutcome insSel = ActionExecutor.Execute("INSERT INTO G (ID, R) SELECT 7, {guid {77777777-7777-7777-7777-777777777777}} FROM G WHERE ID = 1", cleanDb, options: 128);
+        Assert.True(insSel.Succeeded, insSel.Failure?.ToString());
 
         // Non-text expression into GUID remains refused by name.
         ActionOutcome badType = ActionExecutor.Execute("INSERT INTO G (ID, R) VALUES (6, 12345)", cleanDb, options: 128);
@@ -192,6 +194,7 @@ public sealed unsafe class Wave67ParityItem4Tests
         Assert.Equal("{guid {00000000-0000-0000-0000-000000000000}}", rows.Single(static r => r[0].Integer == "3")[1].Text);
         Assert.Equal("{guid {44444444-5555-6666-7777-888888888888}}", rows.Single(static r => r[0].Integer == "4")[1].Text);
         Assert.Equal("{guid {00000000-0000-0000-0000-000000000000}}", rows.Single(static r => r[0].Integer == "5")[1].Text);
+        Assert.Equal("{guid {77777777-7777-7777-7777-777777777777}}", rows.Single(static r => r[0].Integer == "7")[1].Text);
 
         // Calls 34 & 46: WHERE equality admits unquoted {guid {...}}, returns EOF for quoted '{guid {...}}' and 'not-a-guid'.
         Assert.Equal([4], ReadIds(cleanDb, "SELECT ID FROM G WHERE R = {guid {44444444-5555-6666-7777-888888888888}}"));

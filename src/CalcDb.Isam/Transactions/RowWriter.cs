@@ -1014,28 +1014,25 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         {
             ColumnDescriptor c = columns[i];
             NativeValue v = values[i];
-            if (ScalarCodecs.IsCalculated(c, _d.Payload))
+            if (IsCalculatedMemo(c))
+            {
+                // Calculated Memo long values share LVAL / inline placement with wrapped payload
+                // (including 23B zero wrapper for ""/Null per evidence/r-q74-lab-ready-gate/calc-memo-decimal-empty-accdb 60435d744e.a1).
+            }
+            else if (ScalarCodecs.IsCalculated(c, _d.Payload))
             {
                 if (c.IsFixed)
                 {
                     return NotWritten($"calculated column {c.Name}: fixed calculated-column insert is not written");
                 }
-                if (c.TypeCode is NativeTypes.Memo or NativeTypes.Text && c.CalculatedResultType == NativeTypes.Memo)
+                if (!FieldEncoder.TryEncodeCalculated(v, c, _d, out encoded[i], out string? calcFailure))
                 {
-                    // Calculated Memo long values share LVAL / inline placement with wrapped payload
-                    // (including 23B zero wrapper for ""/Null per evidence/r-q74-lab-ready-gate/calc-memo-decimal-empty-accdb 60435d744e.a1).
+                    return NotWritten($"field {c.Name}: {calcFailure}");
                 }
-                else
-                {
-                    if (!FieldEncoder.TryEncodeCalculated(v, c, _d, out encoded[i], out string? calcFailure))
-                    {
-                        return NotWritten($"field {c.Name}: {calcFailure}");
-                    }
-                    continue;
-                }
+                continue;
             }
             if ((c.TypeCode is NativeTypes.Memo or NativeTypes.Ole && v.Kind != NativeKind.Null)
-                || (ScalarCodecs.IsCalculated(c, _d.Payload) && c.TypeCode is NativeTypes.Memo or NativeTypes.Text && c.CalculatedResultType == NativeTypes.Memo))
+                || IsCalculatedMemo(c))
             {
                 if (PrepareLongValuePayload(c, v, seen, out string? lvFailure) is not { } prepared)
                 {
@@ -2322,7 +2319,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                 }
                 if (oldPlan.Form == LongValueForm.Chain)
                 {
-                    if (c.TypeCode != NativeTypes.Memo)
+                    if (c.TypeCode != NativeTypes.Memo && !IsCalculatedMemo(c))
                     {
                         failure = $"field {c.Name} of row {row.Root}: freeing a chained Long Binary (OLE) long value is not recorded (R-FMT-2 LV form selection and Overflow / deletion Open; all lv-op-* and lv-free-timing-* records use Memo)";
                         return null;
@@ -2347,8 +2344,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                 }
                 oldLongValues.Add((c, oldBytes));
             }
-            if (ScalarCodecs.IsCalculated(c, _d.Payload)
-                && !(c.TypeCode is NativeTypes.Memo or NativeTypes.Text && c.CalculatedResultType == NativeTypes.Memo))
+            if (ScalarCodecs.IsCalculated(c, _d.Payload) && !IsCalculatedMemo(c))
             {
                 if (c.IsFixed)
                 {
@@ -2365,7 +2361,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             {
                 fields[i] = EncodedField.OfBoolean(v.Boolean);
             }
-            else if (v.Kind == NativeKind.Null)
+            else if (v.Kind == NativeKind.Null && !IsCalculatedMemo(c))
             {
                 if (c.IsFixed)
                 {
@@ -2896,6 +2892,11 @@ public sealed class SameWidthWriter(TableFootprints footprints)
     /// and OLE (<c>r-fmt-2b-w-mdb</c>, <c>r-fmt-2-pres-1-world-mdb</c>); compressed single-page MDB Memo stays refused.</item>
     /// </list>
     /// </summary>
+    private bool IsCalculatedMemo(ColumnDescriptor column) =>
+        ScalarCodecs.IsCalculated(column, _d.Payload)
+        && column.TypeCode is NativeTypes.Memo or NativeTypes.Text
+        && column.CalculatedResultType == NativeTypes.Memo;
+
     private bool UsesLongValueStorage(ColumnDescriptor c) =>
         c.TypeCode is NativeTypes.Memo or NativeTypes.Ole
         || (ScalarCodecs.IsCalculated(c, _d.Payload) && c.CalculatedResultType == NativeTypes.Memo);

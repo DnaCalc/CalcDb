@@ -771,17 +771,72 @@ public sealed class CalculatedColumnMutationTests
                 }
             }
 
-            using var verifyCursor = TableCursor.Open(tcWriteSession.Cache, D, table, tcWriteSession.Pages, 1, out _)!;
-            var written = new Dictionary<int, (FieldResult CtDirect, FieldResult CmDirect)>();
-            for (MoveOutcome m = verifyCursor.MoveFirst(); m == MoveOutcome.Moved; m = verifyCursor.MoveNext())
+            using (var verifyCursor = TableCursor.Open(tcWriteSession.Cache, D, table, tcWriteSession.Pages, 1, out _)!)
             {
-                int id = (int)verifyCursor.Read(idCol).Value.Integer;
-                written[id] = (verifyCursor.Read(ctDirect), verifyCursor.Read(cmDirect));
+                var written = new Dictionary<int, (FieldResult CtDirect, FieldResult CmDirect)>();
+                for (MoveOutcome m = verifyCursor.MoveFirst(); m == MoveOutcome.Moved; m = verifyCursor.MoveNext())
+                {
+                    int id = (int)verifyCursor.Read(idCol).Value.Integer;
+                    written[id] = (verifyCursor.Read(ctDirect), verifyCursor.Read(cmDirect));
+                }
+                Assert.Equal(NativeKind.Null, written[10].CtDirect.Value.Kind);
+                Assert.Equal("", written[10].CmDirect.Value.Text);
+                Assert.Equal("ok", written[11].CtDirect.Value.Text);
+                Assert.Equal(311, written[11].CmDirect.Value.Text?.Length);
             }
-            Assert.Equal(NativeKind.Null, written[10].CtDirect.Value.Kind);
-            Assert.Equal("", written[10].CmDirect.Value.Text);
-            Assert.Equal("ok", written[11].CtDirect.Value.Text);
-            Assert.Equal(311, written[11].CmDirect.Value.Text?.Length);
+
+            // Rewriting a non-empty inline calculated Memo to Null writes the 23B zero wrapper so CMDirect reads "".
+            using (var add12 = TableCursor.Open(tcWriteSession.Cache, D, table, tcWriteSession.Pages, 1, out _)!)
+            {
+                var f12 = new EditFrame(ctx, add12, tcWriteSession.Workspace);
+                var c12 = new List<OwnedVariant>();
+                try
+                {
+                    Assert.True(f12.AddNew().Succeeded);
+                    Assert.True(f12.Assign(idCol, I4(12)).Succeeded);
+                    Assert.True(f12.Assign(aCol, I4(2)).Succeeded);
+                    Assert.True(f12.Assign(sCol, Bstr("keep", c12)).Succeeded);
+                    Assert.True(f12.Assign(mCol, Bstr("hi", c12)).Succeeded);
+                    UpdateOutcome u12 = f12.Update();
+                    Assert.True(u12.Succeeded, $"{u12.Error} {u12.Open} {u12.Detail}");
+                    tcWriteSession.Close();
+                }
+                finally
+                {
+                    foreach (OwnedVariant o in c12)
+                    {
+                        o.Dispose();
+                    }
+                }
+            }
+
+            using (var editCursor = TableCursor.Open(tcWriteSession.Cache, D, table, tcWriteSession.Pages, 1, out _)!)
+            {
+                var editFrame = new EditFrame(ctx, editCursor, tcWriteSession.Workspace);
+                for (MoveOutcome m = editCursor.MoveFirst(); m == MoveOutcome.Moved; m = editCursor.MoveNext())
+                {
+                    if ((int)editCursor.Read(idCol).Value.Integer == 12)
+                    {
+                        Assert.True(editFrame.Edit().Succeeded);
+                        Assert.True(editFrame.Assign(mCol, new NativeVariant { Vt = (ushort)VarType.Null }).Succeeded);
+                        UpdateOutcome u12Null = editFrame.Update();
+                        Assert.True(u12Null.Succeeded, $"{u12Null.Error} {u12Null.Open} {u12Null.Detail}");
+                        break;
+                    }
+                }
+                tcWriteSession.Close();
+            }
+
+            using var afterUpdCursor = TableCursor.Open(tcWriteSession.Cache, D, table, tcWriteSession.Pages, 1, out _)!;
+            for (MoveOutcome m = afterUpdCursor.MoveFirst(); m == MoveOutcome.Moved; m = afterUpdCursor.MoveNext())
+            {
+                if ((int)afterUpdCursor.Read(idCol).Value.Integer == 12)
+                {
+                    FieldResult cmAfter = afterUpdCursor.Read(cmDirect);
+                    Assert.Equal(NativeKind.Text, cmAfter.Value.Kind);
+                    Assert.Equal("", cmAfter.Value.Text);
+                }
+            }
         }
     }
 

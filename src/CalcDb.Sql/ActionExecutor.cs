@@ -515,7 +515,7 @@ public static unsafe class ActionExecutor
                         NativeVariant[] rawRow = sourceRows[r];
                         for (int c = 0; c < rawRow.Length; c++)
                         {
-                            if (!ConvertForColumn(rawRow[c], createdTable.Columns[c], plan.Context, errorSource, out converted[c], out SqlFailure? convFail, allowExtendedDateTimeBytes: true, allowGuidLiteralText: plan.SourceSelect?.Columns[c].FieldType == 15))
+                            if (!ConvertForColumn(rawRow[c], createdTable.Columns[c], plan.Context, errorSource, out converted[c], out SqlFailure? convFail, allowExtendedDateTimeBytes: true, allowGuidLiteralText: plan.SourceSelect is { } srcSel && AllowsGuidLiteralText(srcSel.Columns[c])))
                             {
                                 ClearAll(converted);
                                 statement.Abort();
@@ -894,8 +894,9 @@ public static unsafe class ActionExecutor
                         NativeVariant[] rawRow = sourceRows[r];
                         for (int c = 0; c < rawRow.Length; c++)
                         {
-                            bool allowGuidSrc = plan.SourceSelect?.Columns[c].FieldType == 15
-                                || (c < plan.InsertValues.Count
+                            bool allowGuidSrc = plan.SourceSelect is { } srcSel
+                                ? AllowsGuidLiteralText(srcSel.Columns[c])
+                                : (c < plan.InsertValues.Count
                                     && (plan.InsertValueFragments[c].Syntax.Root is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Guid }
                                         || plan.InsertValues[c].Fields.Any(f => f.Column.TypeCode == NativeTypes.Guid)));
                             if (!ConvertForColumn(rawRow[c], plan.InsertColumns[c], plan.Context, errorSource, out converted[c], out SqlFailure? convFail, allowGuidLiteralText: allowGuidSrc))
@@ -1823,6 +1824,11 @@ public static unsafe class ActionExecutor
     /// </list>
     /// The returned <paramref name="converted"/> owns any allocated BSTR and must be cleared with <see cref="SelectValues.Clear"/>.
     /// </summary>
+    private static bool AllowsGuidLiteralText(ResultColumn column) =>
+        column.FieldType == 15
+        || column.Root is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Guid }
+        || column.Program.Fields.Any(static f => f.Column.TypeCode == NativeTypes.Guid);
+
     private static bool ConvertForColumn(
         in NativeVariant incoming,
         ColumnDescriptor column,

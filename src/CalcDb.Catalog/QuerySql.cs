@@ -17,7 +17,9 @@ public readonly record struct RenderedSql(string? Text, string? NotModelled)
 /// reopened text of r-cat-1/querydefs and the CAT-Q matrix:
 /// <list type="bullet">
 /// <item>clauses on lines of their own, CR LF between them, and a closing <c>;</c> plus CR LF;</item>
-/// <item>stored expressions, aliases and names verbatim (no quoting added: an alias stored as <c>Bä€</c> stays bare);</item>
+/// <item>stored expressions verbatim; identifiers, aliases, parameters, <c>INSERT INTO</c> targets and
+/// <c>UPDATE SET</c> targets bracket-quoted when containing spaces, punctuation, or reserved SQL keywords (e.g.
+/// <c>[User Name]</c>, <c>[Ex Tax]</c>, while non-ASCII letter aliases such as <c>Bä€</c> stay bare);</item>
 /// <item><c>PARAMETERS a Long, b Text ( 20 );</c> on the first line; projections joined by <c>", "</c>, an alias as
 /// <c>expr AS alias</c>; <c>DISTINCT</c>, <c>DISTINCTROW</c>, <c>TOP n</c> and <c>TOP n PERCENT</c> from the option bits;</item>
 /// <item>a descending sort term as <c>expr DESC</c> followed by <c>" , "</c> before the next term (CAT-Q's
