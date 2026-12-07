@@ -4150,6 +4150,54 @@ public sealed partial class SchemaWriterTests
             Assert.Equal(pg7, s5.File.Snapshot());
         }
     }
+
+    [Fact]
+    public void DropTable_participating_in_relationship_refuses_with_3281_on_dao_and_sql_routes()
+    {
+        // evidence/r-q74-lab-ready-gate/com-stream-dao-readonly-find-olechunk-accdb (09ce34c140.a1 calls 206, 212[0]).
+        string dir = Path.Combine(
+            ReplayFixture.Root(),
+            "evidence",
+            "r-q74-lab-ready-gate",
+            "com-stream-dao-readonly-find-olechunk-accdb");
+        string recordPath = Directory.EnumerateFiles(dir, "*.a1.json").Single();
+        byte[]? snap = null;
+        using (JsonDocument doc = JsonDocument.Parse(File.ReadAllText(recordPath)))
+        {
+            string? label = null;
+            foreach (JsonElement ev in doc.RootElement.GetProperty("capture").GetProperty("events").EnumerateArray())
+            {
+                string kind = ev.GetProperty("event").GetString()!;
+                if (kind == "files")
+                {
+                    label = ev.GetProperty("label").GetString();
+                }
+                else if (kind == "handle"
+                    && label == "after-dao-seed-close"
+                    && ev.TryGetProperty("op", out JsonElement op) && op.GetString() == "read"
+                    && ev.TryGetProperty("bytes", out JsonElement bytesEl))
+                {
+                    snap = Convert.FromHexString(bytesEl.GetString()!);
+                    break;
+                }
+            }
+        }
+        Assert.NotNull(snap);
+
+        using var session = new Session(snap!);
+        byte[] before = session.File.Snapshot();
+        foreach (string table in new[] { "P1", "C1" })
+        {
+            foreach (SchemaRoute route in new[] { SchemaRoute.Dao, SchemaRoute.Sql })
+            {
+                SchemaOutcome outcome = session.Writer().DropTable(session.Workspace, new DropTableRequest(table, route));
+                Assert.False(outcome.Succeeded);
+                Assert.Equal(3281, outcome.Refused?.Error);
+                Assert.False(outcome.PublishedAny);
+                Assert.Equal(before, session.File.Snapshot());
+            }
+        }
+    }
 }
 
 

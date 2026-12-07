@@ -134,10 +134,12 @@ public sealed unsafe class Wave29ParityTests
         Assert.Equal(["4", "1", "4"], [groups[0][0].Integer!, groups[0][1].Integer!, groups[0][2].Integer!]);
         Assert.Equal(["1", "3", "3"], [groups[1][0].Integer!, groups[1][1].Integer!, groups[1][2].Integer!]);
 
-        using BoundSelect ascOrderPlan = Prepare(db, "SELECT COUNT(*) FROM T GROUP BY K ORDER BY AscW(K)");
-        using SelectCursor? ascCur = SelectCursor.Open(ascOrderPlan, db, ResultKind.Snapshot, out SqlFailure? ascFail);
-        Assert.Null(ascCur);
-        Assert.Equal("NotModelled.RepresentativeSpelling", ascFail?.NotModelled);
+        // Trailing spaces ('a' vs 'a ') and ASCII casing ('a' vs 'A') are now both admitted by r-q73-q6.a1 + r-q55-cat-pct,
+        // keeping first-inserted 'a' so ORDER BY AscW(K) observes a settled representative spelling; non-ASCII casing ('ä'/'Ä')
+        // stays unrecorded and raises NotModelled.RepresentativeSpelling when observed via ORDER BY AscW(K).
+        var ascGroups = db.ReadSelect("SELECT COUNT(*) FROM T WHERE K IS NOT NULL GROUP BY K ORDER BY AscW(K)");
+        Assert.Single(ascGroups);
+        Assert.Equal("3", ascGroups[0][0].Integer!);
     }
 
     [Fact]
@@ -160,6 +162,11 @@ public sealed unsafe class Wave29ParityTests
         using SelectCursor? uCur = SelectCursor.Open(uPlan, umlautDb, ResultKind.Snapshot, out SqlFailure? uFail);
         Assert.Null(uCur);
         Assert.Equal("NotModelled.RepresentativeSpelling", uFail?.NotModelled);
+
+        using BoundSelect uAscPlan = Prepare(umlautDb, "SELECT COUNT(*) FROM U GROUP BY K ORDER BY AscW(K)");
+        using SelectCursor? uAscCur = SelectCursor.Open(uAscPlan, umlautDb, ResultKind.Snapshot, out SqlFailure? uAscFail);
+        Assert.Null(uAscCur);
+        Assert.Equal("NotModelled.RepresentativeSpelling", uAscFail?.NotModelled);
     }
 
     private static BoundSelect Prepare(ISqlDatabase db, string sql)

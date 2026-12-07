@@ -355,8 +355,10 @@ public static class FieldEncoder
                 string text = value.Text ?? "";
                 if (text.Length == 0)
                 {
-                    failure = "NotModelled.CalculatedEmptyText: encoding non-null empty string in a calculated Text column is not recorded (0-byte calculated wrapper decodes as Null per lab-hrv-b15)";
-                    return false;
+                    // evidence/r-q74-lab-ready-gate/calc-memo-decimal-empty-accdb (60435d744e.a1, pg47):
+                    // empty calculated Text stores the 23-byte zero wrapper and reads back VT_NULL.
+                    encoded = EncodedField.OfBytes(ScalarCodecs.WrapCalculated([], d.Payload));
+                    return true;
                 }
                 if (text.Length > 243)
                 {
@@ -562,7 +564,7 @@ public static class FieldDecoder
             return NativeValue.Fail("NotModelled.CalculatedResultType: the column's ResultType property is not bound");
         }
         byte[]? content = null;
-        if (column.TypeCode is NativeTypes.Memo or NativeTypes.Ole)
+        if (column.TypeCode is NativeTypes.Memo or NativeTypes.Ole || type is NativeTypes.Memo or NativeTypes.Ole)
         {
             content = LongValue(bytes, cache, view, d, longValueBudget, out _, out string? lvFailure);
             if (content is null)
@@ -572,6 +574,7 @@ public static class FieldDecoder
             bytes = content;
         }
         if (column.TypeCode is not (NativeTypes.Memo or NativeTypes.Ole)
+            && type is not (NativeTypes.Memo or NativeTypes.Ole)
             && ScalarCodecs.TryDecodeCalculatedError(bytes, d.Payload, out int calcError))
         {
             return NativeValue.OfCalculatedError(calcError);
@@ -583,7 +586,11 @@ public static class FieldDecoder
         ReadOnlySpan<byte> payload = bytes[at];
         if (payload.IsEmpty)
         {
-            return NativeValue.Null;
+            // evidence/r-q74-lab-ready-gate/calc-memo-decimal-empty-accdb (60435d744e.a1):
+            // empty calculated Text returns VT_NULL, while empty calculated Memo (23B zero wrapper inside LVAL) returns VT_BSTR "".
+            return type == NativeTypes.Memo
+                ? new NativeValue(NativeKind.Text) { Text = "" }
+                : NativeValue.Null;
         }
         return type switch
         {

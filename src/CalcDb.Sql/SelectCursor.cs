@@ -207,6 +207,26 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     /// <summary>Current position tag for DAO-level named refusals.</summary>
     public PositionTag PositionTag => _position.Tag;
 
+    internal bool PrepareCurrentTupleRow(int sourceIndex, out RowId? rowId)
+    {
+        if (_position.Current is not int ordinal)
+        {
+            rowId = null;
+            return false;
+        }
+        ResultRow row = _store[ordinal];
+        Stand(row);
+        if (row.Tuple >= 0 && _readers.Length > 1)
+        {
+            rowId = _tuples[(row.Tuple * _readers.Length) + sourceIndex];
+        }
+        else
+        {
+            rowId = sourceIndex == 0 ? row.Root : null;
+        }
+        return true;
+    }
+
     /// <summary>The occurrences populated so far (CUR-POP).</summary>
     public long RecordCount => _store.ObservedCount;
 
@@ -4791,7 +4811,9 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             return;
                         }
                         (int Lower, int Count)[] shape = SafeArrays.Shape(kv.Pointer);
-                        if (shape.Length != 1 || (bareType == NativeTypes.ExtendedDateTime && shape[0].Count != 42))
+                        if (shape.Length != 1
+                            || (bareType == NativeTypes.Binary && shape[0].Count == 0)
+                            || (bareType == NativeTypes.ExtendedDateTime && shape[0].Count != 42))
                         {
                             return;
                         }
@@ -5695,11 +5717,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         }
 
         /// <summary>
-        /// qualified.md SQL-EQ / r-q55-cat-pct: <c>SELECT DISTINCT</c> and <c>GROUP BY</c> keep the first row's spelling
-        /// in scan order for non-Memo <c>Text</c> values differing only in ASCII casing
-        /// (<c>evidence/r-q55-cat-pct/distinct-groupby-casing-rep-spelling</c>); other differing spellings (such as
-        /// <c>"æ"</c> vs <c>"ae"</c> in <c>r-sql-1/eq-distinct-text</c>, or Memo in <c>r-sort-3b/memo-equality-sql</c>)
-        /// stay named.
+        /// qualified.md SQL-EQ / r-q55-cat-pct / r-q73-lab-ready-gate (r-q73-q6.a1): <c>SELECT DISTINCT</c> and
+        /// <c>GROUP BY</c> keep the first row's spelling in scan order for non-Memo <c>Text</c> values differing only
+        /// in ASCII casing, trailing spaces (<c>'Norway'</c> vs <c>'Norway  '</c>), or German sharp-s expansion
+        /// (<c>'Strasse'</c> vs <c>'Straße'</c>); other differing spellings (such as <c>"æ"</c> vs <c>"ae"</c> in
+        /// <c>r-sql-1/eq-distinct-text</c>, or Memo in <c>r-sort-3b/memo-equality-sql</c>) stay named.
         /// </summary>
         private static SqlFailure Spelling() => SqlFailure.Open(SqlPhase.Open, "NotModelled.RepresentativeSpelling", "equal values spelled differently in one group or DISTINCT row");
 
@@ -5708,23 +5730,50 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             || (!isMemo
                 && a.Vt == (ushort)VarType.Bstr
                 && b.Vt == (ushort)VarType.Bstr
-                && EqualsAsciiIgnoreCase(Bstrs.Chars(a.Pointer), Bstrs.Chars(b.Pointer)));
+                && EqualsAdmittedTextSpelling(Bstrs.Chars(a.Pointer), Bstrs.Chars(b.Pointer)));
 
-        private static bool EqualsAsciiIgnoreCase(ReadOnlySpan<char> a, ReadOnlySpan<char> b)
+        private static bool EqualsAdmittedTextSpelling(ReadOnlySpan<char> a, ReadOnlySpan<char> b)
         {
-            if (a.Length != b.Length)
+            a = a.TrimEnd(' ');
+            b = b.TrimEnd(' ');
+            int ia = 0, ib = 0;
+            while (ia < a.Length && ib < b.Length)
             {
-                return false;
-            }
-            for (int i = 0; i < a.Length; i++)
-            {
-                char ca = a[i], cb = b[i];
+                char ca = a[ia], cb = b[ib];
+                if (ca is '\u00DF' or '\u1E9E')
+                {
+                    if (cb is '\u00DF' or '\u1E9E')
+                    {
+                        ia++;
+                        ib++;
+                        continue;
+                    }
+                    if (ib + 1 < b.Length && ToAsciiLower(cb) == 's' && ToAsciiLower(b[ib + 1]) == 's')
+                    {
+                        ia++;
+                        ib += 2;
+                        continue;
+                    }
+                    return false;
+                }
+                if (cb is '\u00DF' or '\u1E9E')
+                {
+                    if (ia + 1 < a.Length && ToAsciiLower(ca) == 's' && ToAsciiLower(a[ia + 1]) == 's')
+                    {
+                        ia += 2;
+                        ib++;
+                        continue;
+                    }
+                    return false;
+                }
                 if (ca != cb && ToAsciiLower(ca) != ToAsciiLower(cb))
                 {
                     return false;
                 }
+                ia++;
+                ib++;
             }
-            return true;
+            return ia == a.Length && ib == b.Length;
         }
 
         private static char ToAsciiLower(char c) => (uint)(c - 'A') <= ('Z' - 'A') ? (char)(c | 0x20) : c;

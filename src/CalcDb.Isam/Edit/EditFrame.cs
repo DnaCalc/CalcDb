@@ -2520,7 +2520,9 @@ public sealed class EditFrame : IDisposable
         for (int i = 0; i < _cells.Length; i++)
         {
             ColumnSemantics c = s.Columns[i];
-            if (c.AllowZeroLength == false
+            if (c.CalculatedExpressionText is null
+                && c.Column.CalculatedResultType is null
+                && c.AllowZeroLength == false
                 && c.Column.TypeCode is NativeTypes.Text or NativeTypes.Memo
                 && CandidateValue(i) is { Kind: NativeKind.Text, Text.Length: 0 })
             {

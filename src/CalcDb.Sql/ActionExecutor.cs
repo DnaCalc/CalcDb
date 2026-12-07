@@ -515,7 +515,7 @@ public static unsafe class ActionExecutor
                         NativeVariant[] rawRow = sourceRows[r];
                         for (int c = 0; c < rawRow.Length; c++)
                         {
-                            if (!ConvertForColumn(rawRow[c], createdTable.Columns[c], plan.Context, errorSource, out converted[c], out SqlFailure? convFail, allowExtendedDateTimeBytes: true))
+                            if (!ConvertForColumn(rawRow[c], createdTable.Columns[c], plan.Context, errorSource, out converted[c], out SqlFailure? convFail, allowExtendedDateTimeBytes: true, allowGuidLiteralText: plan.SourceSelect?.Columns[c].FieldType == 15))
                             {
                                 ClearAll(converted);
                                 statement.Abort();
@@ -653,7 +653,9 @@ public static unsafe class ActionExecutor
                             ? ActionOutcome.Fail(ef)
                             : ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.InsertExpressionErrorWithoutFailOnError", $"INSERT expression error without dbFailOnError: {ef}"));
                     }
-                    if (!ConvertForColumn(expr.Value, plan.InsertColumns[i], plan.Context, errorSource, out converted[i], out SqlFailure? convFail))
+                    bool allowGuidLit = plan.InsertValueFragments[i].Syntax.Root is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Guid }
+                        || plan.InsertValues[i].Fields.Any(f => f.Column.TypeCode == NativeTypes.Guid);
+                    if (!ConvertForColumn(expr.Value, plan.InsertColumns[i], plan.Context, errorSource, out converted[i], out SqlFailure? convFail, allowGuidLiteralText: allowGuidLit))
                     {
                         if (convFail!.IsNotModelled)
                         {
@@ -892,7 +894,11 @@ public static unsafe class ActionExecutor
                         NativeVariant[] rawRow = sourceRows[r];
                         for (int c = 0; c < rawRow.Length; c++)
                         {
-                            if (!ConvertForColumn(rawRow[c], plan.InsertColumns[c], plan.Context, errorSource, out converted[c], out SqlFailure? convFail))
+                            bool allowGuidSrc = plan.SourceSelect?.Columns[c].FieldType == 15
+                                || (c < plan.InsertValues.Count
+                                    && (plan.InsertValueFragments[c].Syntax.Root is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Guid }
+                                        || plan.InsertValues[c].Fields.Any(f => f.Column.TypeCode == NativeTypes.Guid)));
+                            if (!ConvertForColumn(rawRow[c], plan.InsertColumns[c], plan.Context, errorSource, out converted[c], out SqlFailure? convFail, allowGuidLiteralText: allowGuidSrc))
                             {
                                 ClearAll(converted);
                                 if (!convFail!.IsNotModelled
@@ -1073,6 +1079,11 @@ public static unsafe class ActionExecutor
         NativeVariant[] paramValues,
         ActionErrorSource errorSource)
     {
+        if (plan.UpdateSelect is not null)
+        {
+            return ExecuteJoinedUpdate(plan, database, failOnError, paramValues, errorSource);
+        }
+
         // Collect qualifying RowIds in storage scan order before mutating any row so key-moving updates
         // (R-SQL-2 ACT-SEL-01/02: r-q-expr-sql/act-sel-repeated-keys, r-sql-2-3/act-sel-range) visit each
         // qualifying row exactly once and never revisit or skip moved rows.
@@ -1090,26 +1101,10 @@ public static unsafe class ActionExecutor
         {
             return ActionOutcome.Fail(openFailure!);
         }
-
-        if (candidates.Count > 1 && editContext!.Semantics.HasCheckConstraints)
+        if (CheckMultiRowCheckUpdate(editContext!, candidates.Count, database, errorSource, out SqlFailure? checkFail))
         {
-            // r-q31-sql-check-2/multi-upd-*, multi-upd-3row-*: multi-row UPDATE on a CHECK table is recorded on ACCDB
-            // outside BeginTrans without an AutoNumber column (DAO with/without dbFailOnError and ADO Execute).
-            // Open: multi-row UPDATE inside BeginTrans, Jet 4 MDB multi-row statements, AutoNumber + CHECK.
-            bool allowedMultiUpd = errorSource is ActionErrorSource.Database or ActionErrorSource.Ado
-                && database.Workspace.Depth == 0
-                && editContext.Semantics.AutoNumber is null
-                && editContext.Writer is { } updWriter
-                && updWriter.IsVerifiedAccdb(database.Workspace.OverlayOf(updWriter.File));
-            if (!allowedMultiUpd)
-            {
-                cursor!.Dispose();
-                string names = FormatCheckConstraintNames(editContext.Semantics);
-                return ActionOutcome.Fail(SqlFailure.Open(
-                    SqlPhase.Execute,
-                    "NotModelled.Edit.Rule",
-                    $"CHECK constraint {names} on {editContext.Semantics.TableName}: multi-row UPDATE on a CHECK table is recorded only on ACCDB outside BeginTrans without an AutoNumber column (r-q31-sql-check-2/multi-upd-*)"));
-            }
+            cursor!.Dispose();
+            return ActionOutcome.Fail(checkFail!);
         }
 
         // R-SQL-2 SQL-ACT-FAIL / R-TXN-1 TXN-STMT:
@@ -1131,7 +1126,7 @@ public static unsafe class ActionExecutor
                 && editContext!.Semantics.HasCheckConstraints,
         })
         {
-            var evalRow = new ActionRowContext(cursor, paramValues);
+            var evalRow = new ActionRowContext(cursor, paramValues, plan.Subqueries, database);
             var evaluated = new NativeVariant[plan.Assignments.Count];
             int affected = 0;
 
@@ -1156,96 +1151,15 @@ public static unsafe class ActionExecutor
 
                     // R-SQL-2 ACT-UPD-01 (r-sql-2-3/act-upd-assign): evaluate EVERY SET RHS against the original stored
                     // row before calling Edit/Assign so `SET V = W, W = V` swaps cleanly in either textual order.
-                    bool rowConvertedToNull = false;
-                    bool stopRow = false;
-                    for (int i = 0; i < plan.Assignments.Count; i++)
-                    {
-                        BoundAssignment assign = plan.Assignments[i];
-                        if (!assign.Value.Evaluate(evalRow))
-                        {
-                            SqlFailure ef = MapExpressionFailure(assign.Value.LastFailure!, plan.Source, assign.Syntax);
-                            if (ef.IsNotModelled || failOnError)
-                            {
-                                ClearAll(evaluated);
-                                return ActionOutcome.Fail(ef);
-                            }
-                            if (plan.Assignments.Count > 1)
-                            {
-                                ClearAll(evaluated);
-                                return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.MultiAssignmentErrorWithoutFailOnError", $"UPDATE with multiple SET assignments hit expression error without dbFailOnError: {ef}"));
-                            }
-                            // r-txn-1b/implicit-expression-nofail: division by zero without dbFailOnError stores Null and is not counted.
-                            evaluated[i] = new NativeVariant { Vt = (ushort)VarType.Null };
-                            rowConvertedToNull = true;
-                            continue;
-                        }
-
-                        bool bigintExpr = assign.Value.Fields.Any(f => f.Column.TypeCode == NativeTypes.BigInt);
-                        if (!ConvertForColumn(assign.Value.Value, assign.Column, plan.Context, errorSource, out evaluated[i], out SqlFailure? convFail, r8OverflowAs6: bigintExpr))
-                        {
-                            if (convFail!.IsNotModelled || failOnError)
-                            {
-                                ClearAll(evaluated);
-                                return ActionOutcome.Fail(convFail);
-                            }
-                            if (plan.Assignments.Count > 1)
-                            {
-                                ClearAll(evaluated);
-                                return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.MultiAssignmentErrorWithoutFailOnError", $"UPDATE with multiple SET assignments hit conversion error without dbFailOnError: {convFail}"));
-                            }
-                            // r-sql-2-3/act-fail-conversion: conversion error without dbFailOnError stores Null and is not counted.
-                            evaluated[i] = new NativeVariant { Vt = (ushort)VarType.Null };
-                            rowConvertedToNull = true;
-                        }
-                    }
-
-                    EditOutcome edit = frame.Edit();
-                    if (!edit.Succeeded)
+                    if (!EvaluateUpdateRow(plan, evalRow, errorSource, failOnError, evaluated, out bool rowConvertedToNull, out SqlFailure? evalFail))
                     {
                         ClearAll(evaluated);
-                        if (HandleEditOutcome(edit, failOnError, out SqlFailure? editFail))
-                        {
-                            return ActionOutcome.Fail(editFail!);
-                        }
-                        continue;
+                        return ActionOutcome.Fail(evalFail!);
                     }
 
-                    for (int i = 0; i < plan.Assignments.Count; i++)
+                    if (!ApplyEvaluatedUpdateRow(plan, frame, failOnError, evaluated, rowConvertedToNull, ref affected, out SqlFailure? writeFail))
                     {
-                        EditOutcome assignOutcome = frame.Assign(plan.Assignments[i].Column, evaluated[i], ExtendedDateTimeWriteMode.SqlUpdateOrDynaset);
-                        if (!assignOutcome.Succeeded)
-                        {
-                            frame.Discard();
-                            ClearAll(evaluated);
-                            if (HandleEditOutcome(assignOutcome, failOnError, out SqlFailure? assignFail))
-                            {
-                                return ActionOutcome.Fail(assignFail!);
-                            }
-                            stopRow = true;
-                            break;
-                        }
-                    }
-
-                    ClearAll(evaluated);
-                    if (stopRow)
-                    {
-                        continue;
-                    }
-
-                    if (CommitRowChange(frame, () => frame.Update(), failOnError, out bool applied) is { } updFail)
-                    {
-                        return ActionOutcome.Fail(updFail);
-                    }
-                    if (!applied)
-                    {
-                        continue;
-                    }
-
-                    // R-SQL-2 ACT-UPD-04: no-op assignments (`SET V = V`) ARE counted; conversion/expression
-                    // fallbacks to Null without dbFailOnError are NOT counted (act-fail-conversion, implicit-expression-nofail).
-                    if (!rowConvertedToNull)
-                    {
-                        affected++;
+                        return ActionOutcome.Fail(writeFail!);
                     }
                 }
 
@@ -1257,6 +1171,290 @@ public static unsafe class ActionExecutor
                 frame.Discard();
             }
         }
+    }
+
+    private static ActionOutcome ExecuteJoinedUpdate(
+        BoundAction plan,
+        ISqlActionDatabase database,
+        bool failOnError,
+        NativeVariant[] paramValues,
+        ActionErrorSource errorSource)
+    {
+        var boxedParams = new NativeVariant?[paramValues.Length];
+        for (int i = 0; i < paramValues.Length; i++)
+        {
+            boxedParams[i] = paramValues[i];
+        }
+
+        using SelectCursor? joinCursor = SelectCursor.OpenCore(
+            plan.UpdateSelect!,
+            database,
+            ResultKind.Snapshot,
+            boxedParams,
+            observableColumns: null,
+            out SqlFailure? joinFail,
+            derived: true,
+            queryTextRoundTrip: false);
+        if (joinCursor is null)
+        {
+            return ActionOutcome.Fail(joinFail!);
+        }
+
+        var rows = new List<(RowId RowId, NativeVariant[] Values, bool RowConvertedToNull)>();
+        var seenRowIds = new HashSet<RowId>();
+        var joinedRow = new JoinedActionRowContext(joinCursor, plan.Subqueries, database, paramValues);
+        bool keepRows = false;
+        try
+        {
+            for (; !joinCursor.Eof; joinCursor.MoveNext())
+            {
+                if (!joinCursor.PrepareCurrentTupleRow(plan.UpdateTargetSlot, out RowId? maybeRowId))
+                {
+                    break;
+                }
+                if (maybeRowId is not { } rowId)
+                {
+                    return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.NullExtendedUpdateTarget", "joined UPDATE matched a NULL-extended target row"));
+                }
+                if (plan.Where is { } where)
+                {
+                    RowTest test = where.Test(joinedRow);
+                    if (test == RowTest.NoMatch)
+                    {
+                        continue;
+                    }
+                    if (test == RowTest.Failed)
+                    {
+                        return ActionOutcome.Fail(MapWhereFailure(plan, where.LastFailure!));
+                    }
+                }
+                if (!seenRowIds.Add(rowId))
+                {
+                    return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.DuplicateJoinedUpdateTarget", "joined UPDATE matched the same target row more than once"));
+                }
+                var evaluated = new NativeVariant[plan.Assignments.Count];
+                if (!EvaluateUpdateRow(plan, joinedRow, errorSource, failOnError, evaluated, out bool rowConvertedToNull, out SqlFailure? evalFail))
+                {
+                    ClearAll(evaluated);
+                    return ActionOutcome.Fail(evalFail!);
+                }
+                rows.Add((rowId, evaluated, rowConvertedToNull));
+            }
+            if (joinCursor.FetchFailure is { } fetchFail)
+            {
+                return ActionOutcome.Fail(fetchFail);
+            }
+            if (rows.Count == 0)
+            {
+                return ActionOutcome.Ok(0);
+            }
+
+            if (!OpenTarget(plan, database, out TableEditContext? editContext, out TableCursor? cursor, out SqlFailure? openFailure))
+            {
+                return ActionOutcome.Fail(openFailure!);
+            }
+            if (CheckMultiRowCheckUpdate(editContext!, rows.Count, database, errorSource, out SqlFailure? checkFail))
+            {
+                cursor!.Dispose();
+                return ActionOutcome.Fail(checkFail!);
+            }
+
+            using (cursor!)
+            using (var frame = new EditFrame(editContext!, cursor!, database.Workspace)
+            {
+                ConflictSource = MutationErrorSource.Database,
+                AllowExplicitTxnReedit = (!editContext!.HasRelationships || editContext.Relationships is not null) && !editContext.Semantics.HasCheckConstraints,
+                AllowInStatementExplicitTxnReedit = (!editContext.HasRelationships || editContext.Relationships is not null) && !editContext.Semantics.HasCheckConstraints,
+                AllowAdoCheckNullUpdate = errorSource == ActionErrorSource.Ado
+                    && rows.Count == 1
+                    && database.Workspace.Depth == 0
+                    && editContext!.Semantics.HasCheckConstraints,
+            })
+            {
+                try
+                {
+                    int affected = 0;
+                    for (int i = 0; i < rows.Count; i++)
+                    {
+                        (RowId rowId, NativeVariant[] values, bool rowConvertedToNull) = rows[i];
+                        if (cursor.SetBookmark(TableBookmark.Encode(rowId)) is { } bmFail)
+                        {
+                            if (bmFail == CursorFailure.InvalidBookmark)
+                            {
+                                if (failOnError)
+                                {
+                                    return ActionOutcome.Fail(SqlFailure.Ace(SqlPhase.Execute, MutationError.WriteConflict, new MutationError(MutationError.WriteConflict, MutationErrorSource.Database).Describe()));
+                                }
+                                continue;
+                            }
+                            return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.Storage", $"UPDATE bookmark failed on {rowId}: {bmFail}"));
+                        }
+                        if (!ApplyEvaluatedUpdateRow(plan, frame, failOnError, values, rowConvertedToNull, ref affected, out SqlFailure? writeFail))
+                        {
+                            return ActionOutcome.Fail(writeFail!);
+                        }
+                    }
+                    keepRows = true;
+                    return ActionOutcome.Ok(affected);
+                }
+                finally
+                {
+                    frame.Discard();
+                }
+            }
+        }
+        finally
+        {
+            if (!keepRows)
+            {
+                foreach ((_, NativeVariant[] values, _) in rows)
+                {
+                    ClearAll(values);
+                }
+            }
+        }
+    }
+
+    private static bool CheckMultiRowCheckUpdate(
+        TableEditContext editContext,
+        int candidateCount,
+        ISqlActionDatabase database,
+        ActionErrorSource errorSource,
+        out SqlFailure? failure)
+    {
+        if (candidateCount > 1 && editContext.Semantics.HasCheckConstraints)
+        {
+            bool allowedMultiUpd = errorSource is ActionErrorSource.Database or ActionErrorSource.Ado
+                && database.Workspace.Depth == 0
+                && editContext.Semantics.AutoNumber is null
+                && editContext.Writer is { } updWriter
+                && updWriter.IsVerifiedAccdb(database.Workspace.OverlayOf(updWriter.File));
+            if (!allowedMultiUpd)
+            {
+                string names = FormatCheckConstraintNames(editContext.Semantics);
+                failure = SqlFailure.Open(
+                    SqlPhase.Execute,
+                    "NotModelled.Edit.Rule",
+                    $"CHECK constraint {names} on {editContext.Semantics.TableName}: multi-row UPDATE on a CHECK table is recorded only on ACCDB outside BeginTrans without an AutoNumber column (r-q31-sql-check-2/multi-upd-*)");
+                return true;
+            }
+        }
+        failure = null;
+        return false;
+    }
+
+    private static bool EvaluateUpdateRow(
+        BoundAction plan,
+        IExpressionRow evalRow,
+        ActionErrorSource errorSource,
+        bool failOnError,
+        NativeVariant[] evaluated,
+        out bool rowConvertedToNull,
+        out SqlFailure? failure)
+    {
+        rowConvertedToNull = false;
+        for (int i = 0; i < plan.Assignments.Count; i++)
+        {
+            BoundAssignment assign = plan.Assignments[i];
+            if (!assign.Value.Evaluate(evalRow))
+            {
+                SqlFailure ef = MapExpressionFailure(assign.Value.LastFailure!, plan.Source, assign.Syntax);
+                if (ef.IsNotModelled || failOnError)
+                {
+                    failure = ef;
+                    return false;
+                }
+                if (plan.Assignments.Count > 1)
+                {
+                    failure = SqlFailure.Open(SqlPhase.Execute, "NotModelled.MultiAssignmentErrorWithoutFailOnError", $"UPDATE with multiple SET assignments hit expression error without dbFailOnError: {ef}");
+                    return false;
+                }
+                evaluated[i] = new NativeVariant { Vt = (ushort)VarType.Null };
+                rowConvertedToNull = true;
+                continue;
+            }
+
+            bool bigintExpr = assign.Value.Fields.Any(f => f.Column.TypeCode == NativeTypes.BigInt);
+            bool allowGuidLit = assign.Syntax.Syntax.Root is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Guid }
+                || assign.Value.Fields.Any(f => f.Column.TypeCode == NativeTypes.Guid);
+            if (!ConvertForColumn(assign.Value.Value, assign.Column, plan.Context, errorSource, out evaluated[i], out SqlFailure? convFail, r8OverflowAs6: bigintExpr, allowGuidLiteralText: allowGuidLit))
+            {
+                if (convFail!.IsNotModelled || failOnError)
+                {
+                    failure = convFail;
+                    return false;
+                }
+                if (plan.Assignments.Count > 1)
+                {
+                    failure = SqlFailure.Open(SqlPhase.Execute, "NotModelled.MultiAssignmentErrorWithoutFailOnError", $"UPDATE with multiple SET assignments hit conversion error without dbFailOnError: {convFail}");
+                    return false;
+                }
+                evaluated[i] = new NativeVariant { Vt = (ushort)VarType.Null };
+                rowConvertedToNull = true;
+            }
+        }
+        failure = null;
+        return true;
+    }
+
+    private static bool ApplyEvaluatedUpdateRow(
+        BoundAction plan,
+        EditFrame frame,
+        bool failOnError,
+        NativeVariant[] evaluated,
+        bool rowConvertedToNull,
+        ref int affected,
+        out SqlFailure? failure)
+    {
+        EditOutcome edit = frame.Edit();
+        if (!edit.Succeeded)
+        {
+            ClearAll(evaluated);
+            if (HandleEditOutcome(edit, failOnError, out SqlFailure? editFail))
+            {
+                failure = editFail;
+                return false;
+            }
+            failure = null;
+            return true;
+        }
+
+        bool stopRow = false;
+        for (int i = 0; i < plan.Assignments.Count; i++)
+        {
+            EditOutcome assignOutcome = frame.Assign(plan.Assignments[i].Column, evaluated[i], ExtendedDateTimeWriteMode.SqlUpdateOrDynaset);
+            if (!assignOutcome.Succeeded)
+            {
+                frame.Discard();
+                ClearAll(evaluated);
+                if (HandleEditOutcome(assignOutcome, failOnError, out SqlFailure? assignFail))
+                {
+                    failure = assignFail;
+                    return false;
+                }
+                stopRow = true;
+                break;
+            }
+        }
+
+        ClearAll(evaluated);
+        if (stopRow)
+        {
+            failure = null;
+            return true;
+        }
+
+        if (CommitRowChange(frame, () => frame.Update(), failOnError, out bool applied) is { } updFail)
+        {
+            failure = updFail;
+            return false;
+        }
+        if (applied && !rowConvertedToNull)
+        {
+            affected++;
+        }
+        failure = null;
+        return true;
     }
 
     // ---- DELETE [...] FROM ... [WHERE ...] -----------------------------------------------------------------------------
@@ -1520,7 +1718,7 @@ public static unsafe class ActionExecutor
         }
         using (reader)
         {
-            var evalRow = new ActionRowContext(reader, paramValues);
+            var evalRow = new ActionRowContext(reader, paramValues, plan.Subqueries, database);
             var ids = new List<RowId>();
             for (RowId? root = reader.Scan.Next(null); root is { } id; root = reader.Scan.Next(id))
             {
@@ -1538,12 +1736,7 @@ public static unsafe class ActionExecutor
                     case RowTest.NoMatch:
                         break;
                     case RowTest.Failed:
-                        ExpressionFailure wf = plan.Where.LastFailure!;
-                        failure = wf.IsNotModelled
-                            ? SqlFailure.Open(SqlPhase.Execute, wf.NotModelled!, wf.Message)
-                            : wf.Number == 3167
-                                ? SqlFailure.Open(SqlPhase.Execute, "NotModelled.ActionDeletedRecord", "deleted row encountered while evaluating action WHERE (not recorded)")
-                                : SqlFailure.Open(SqlPhase.Execute, "NotModelled.ActionWhereError", $"WHERE expression failed during {plan.Kind}: {wf}");
+                        failure = MapWhereFailure(plan, plan.Where.LastFailure!);
                         return null;
                 }
             }
@@ -1551,6 +1744,13 @@ public static unsafe class ActionExecutor
             return ids;
         }
     }
+
+    private static SqlFailure MapWhereFailure(BoundAction plan, ExpressionFailure wf) =>
+        wf.IsNotModelled
+            ? SqlFailure.Open(SqlPhase.Execute, wf.NotModelled!, wf.Message)
+            : wf.Number == 3167
+                ? SqlFailure.Open(SqlPhase.Execute, "NotModelled.ActionDeletedRecord", "deleted row encountered while evaluating action WHERE (not recorded)")
+                : SqlFailure.Open(SqlPhase.Execute, "NotModelled.ActionWhereError", $"WHERE expression failed during {plan.Kind}: {wf}");
 
     private static bool OpenTarget(
         BoundAction plan,
@@ -1631,7 +1831,8 @@ public static unsafe class ActionExecutor
         out NativeVariant converted,
         out SqlFailure? failure,
         bool r8OverflowAs6 = false,
-        bool allowExtendedDateTimeBytes = false)
+        bool allowExtendedDateTimeBytes = false,
+        bool allowGuidLiteralText = false)
     {
         converted = default;
         failure = null;
@@ -1904,7 +2105,39 @@ public static unsafe class ActionExecutor
             {
                 if (vt == VarType.Bstr)
                 {
-                    converted = SelectValues.Copy(incoming);
+                    ReadOnlySpan<char> chars = Bstrs.Chars(incoming.Pointer);
+                    if (allowGuidLiteralText
+                        && chars.Length >= 8
+                        && chars.StartsWith("{guid ", StringComparison.OrdinalIgnoreCase)
+                        && chars[^1] == '}'
+                        && Guid.TryParseExact(chars[6..^1].Trim(), "B", out Guid literalGuid))
+                    {
+                        string canonical = "{guid " + literalGuid.ToString("B").ToUpperInvariant() + "}";
+                        converted = new NativeVariant
+                        {
+                            Vt = (ushort)VarType.Bstr,
+                            Pointer = Bstrs.FromUnits(canonical.Length, canonical, static (dest, src) => src.AsSpan().CopyTo(dest)),
+                        };
+                        return true;
+                    }
+                    if (chars.Length == 38 && chars[0] == '{' && chars[^1] == '}' && Guid.TryParseExact(chars, "B", out Guid directGuid))
+                    {
+                        string canonical = "{guid " + directGuid.ToString("B").ToUpperInvariant() + "}";
+                        converted = new NativeVariant
+                        {
+                            Vt = (ushort)VarType.Bstr,
+                            Pointer = Bstrs.FromUnits(canonical.Length, canonical, static (dest, src) => src.AsSpan().CopyTo(dest)),
+                        };
+                        return true;
+                    }
+                    // evidence/r-q73-lab-ready-gate/guid-literal-coercion-and-dt2-put-accdb (r-q73-q5b.a1 calls 30, 32, 33):
+                    // SQL INSERT/UPDATE of invalid or string-quoted GUID text ('not-a-guid', 'bad', '{guid {...}}') coerces to Guid.Empty.
+                    const string emptyGuid = "{guid {00000000-0000-0000-0000-000000000000}}";
+                    converted = new NativeVariant
+                    {
+                        Vt = (ushort)VarType.Bstr,
+                        Pointer = Bstrs.FromUnits(emptyGuid.Length, emptyGuid, static (dest, src) => src.AsSpan().CopyTo(dest)),
+                    };
                     return true;
                 }
                 failure = SqlFailure.Open(SqlPhase.Execute, "NotModelled.ActionConversion", $"non-text {vt} into GUID column '{column.Name}'");
@@ -2172,10 +2405,44 @@ public static unsafe class ActionExecutor
         }
     }
 
-    private sealed class ActionRowContext(IRecordCursor? cursor, NativeVariant[] parameters) : IExpressionRow
+    private sealed class ActionRowContext(
+        IRecordCursor? cursor,
+        NativeVariant[] parameters,
+        IReadOnlyList<BoundSubquery>? subqueries = null,
+        ISqlActionDatabase? database = null) : IExpressionRow
     {
         public IRecordCursor? Source(int source) => source == 0 ? cursor : null;
 
         public NativeVariant Slot(int slot) => parameters[slot - BoundSelect.ParameterSlot0];
+
+        public bool EvaluateSubquery(int subqueryId, in NativeVariant leftOperand, out NativeVariant result, out ExpressionFailure? failure)
+        {
+            if (subqueries is null || database is null)
+            {
+                result = default;
+                failure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.Subquery", "subquery in this action context");
+                return false;
+            }
+            return SelectCursor.EvaluateSubquery(subqueries[subqueryId], this, parameters, database, leftOperand, out result, out failure);
+        }
+    }
+
+    private sealed class JoinedActionRowContext(
+        SelectCursor cursor,
+        IReadOnlyList<BoundSubquery> subqueries,
+        ISqlActionDatabase database,
+        NativeVariant[] paramValues) : IExpressionRow
+    {
+        private readonly IExpressionRow _inner = cursor;
+
+        public IRecordCursor? Source(int source) => _inner.Source(source);
+
+        public NativeVariant Slot(int slot) => _inner.Slot(slot);
+
+        public bool EvaluateSubquery(int subqueryId, in NativeVariant leftOperand, out NativeVariant result, out ExpressionFailure? failure) =>
+            SelectCursor.EvaluateSubquery(subqueries[subqueryId], this, paramValues, database, leftOperand, out result, out failure);
+
+        public bool EvaluateDomain(DomainFunction function, ReadOnlySpan<NativeVariant> args, int site, out NativeVariant result, out ExpressionFailure? failure) =>
+            _inner.EvaluateDomain(function, args, site, out result, out failure);
     }
 }

@@ -2533,6 +2533,7 @@ public static class DdlExecutor
         3125 => SqlMessages.InvalidObjectName(plan.CreateTable?.Name ?? plan.CreateIndex?.Index.Name ?? plan.AddCheckConstraint?.ConstraintName ?? plan.AddForeignKey?.ForeignKey.Name ?? ""),
         3259 => SqlMessages.InvalidFieldDataType,
         3280 => SqlMessages.CannotDeleteIndexedField,
+        3281 => "Cannot delete this index or table. It is either the current index or is used in a relationship.",
         3355 => FormatUnrecognizedDefaultMessage(plan),
         3372 => SqlMessages.NoSuchIndex(plan.DropIndex?.IndexName ?? "", plan.DropIndex?.Table ?? ""),
         3755 => SqlMessages.CheckConstraintDoesNotExist(plan.DropCheckConstraint?.ConstraintName ?? ""),

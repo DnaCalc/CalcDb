@@ -1199,6 +1199,25 @@ public sealed class BoundSelect : IDisposable
         SqlBindContext? bindContext = null) =>
         Bind(syntax, database, ownsSyntax: false, parameters, out failure, allowRepeatedSingleSourceColumn: false, outerChain: outerChain, ansi92Like: ansi92Like, hostContext: hostContext, bindContext: bindContext);
 
+    internal static BoundSelect? BindUpdateSources(
+        SelectSyntax syntax,
+        ISqlDatabase database,
+        List<QueryParameter> parameters,
+        out SqlFailure? failure,
+        ExpressionHostContext? hostContext = null)
+    {
+        ExpressionHostContext? effectiveHostContext = hostContext ?? database.HostContext;
+        var bound = new BoundSelect(syntax, database.Context, parameters, ownsSyntax: false, effectiveHostContext);
+        failure = new Binder(bound, syntax, database, allowRepeatedSingleSourceColumn: false).RunFromOnly();
+        if (failure is not null)
+        {
+            bound.Dispose();
+            return null;
+        }
+        bound.Portability = bound.ComputePortability();
+        return bound;
+    }
+
     private static BoundSelect? Bind(
         SelectSyntax syntax,
         ISqlDatabase database,
@@ -1890,6 +1909,8 @@ public sealed class BoundSelect : IDisposable
         /// </summary>
         public bool InWhere { get; set; }
 
+        public override bool IsWhereContext => InWhere;
+
         public bool TreatAliasesAsParameters { get; set; }
 
         internal OuterScopeChain? OuterChain => outerChain;
@@ -2435,6 +2456,24 @@ public sealed class BoundSelect : IDisposable
             if (syntax.Predicate == SelectPredicate.Distinct && Distinct() is { } distinctFailure)
             {
                 return distinctFailure;
+            }
+            return null;
+        }
+
+        public SqlFailure? RunFromOnly()
+        {
+            if (Sources() is { } sourceFailure)
+            {
+                return sourceFailure;
+            }
+            _scope = new SourceScope(bound.SourceList, [], bound.ParameterList, syntax.Source, outerChain, BindEmbeddedSubquery, TryBindComplexProperty, bound.ComplexExpansionList);
+            if (bound.Tree is { } tree && JoinChecks(tree) is { } joinFailure)
+            {
+                return joinFailure;
+            }
+            if (_deferredSystemTableFailure is not null)
+            {
+                return _deferredSystemTableFailure;
             }
             return null;
         }
@@ -5009,7 +5048,10 @@ public sealed class BoundSelect : IDisposable
                 // r-expr-1/b-fixed-point-fidelity, r-fix-expr-sql/dec-fixed-point-fidelity, r-expr-1b/arith-overflow-promotion:
                 // Currency * Currency/LongLiteral is 5 (Currency).
                 (OperandKind.Currency, OperandKind.Currency)
-                    or (OperandKind.Currency, OperandKind.LongLiteral) => new(OperandKind.Currency, 5, bothInner),
+                    or (OperandKind.Currency, OperandKind.LongLiteral)
+                    or (OperandKind.LongLiteral, OperandKind.Currency)
+                    or (OperandKind.Currency, OperandKind.Long)
+                    or (OperandKind.Long, OperandKind.Currency) => new(OperandKind.Currency, 5, bothInner),
                 // r-expr-1/b-mixed-precedence, r-fix-expr-sql/dec-mixed-precedence: Currency * Double is 7 (Double).
                 (OperandKind.Currency, OperandKind.Double)
                     or (OperandKind.Double, OperandKind.Currency) => new(OperandKind.Double, 7, bothInner),
@@ -5024,8 +5066,11 @@ public sealed class BoundSelect : IDisposable
                     or (OperandKind.Long, OperandKind.Single)
                     or (OperandKind.Single, OperandKind.LongLiteral)
                     or (OperandKind.LongLiteral, OperandKind.Single)
+                    or (OperandKind.Double, OperandKind.Double)
                     or (OperandKind.Double, OperandKind.LongLiteral)
-                    or (OperandKind.LongLiteral, OperandKind.Double) => new(OperandKind.Double, 7, bothInner),
+                    or (OperandKind.LongLiteral, OperandKind.Double)
+                    or (OperandKind.Double, OperandKind.Long)
+                    or (OperandKind.Long, OperandKind.Double) => new(OperandKind.Double, 7, bothInner),
                 // r-sql-13b/agg-expression-composition: Sum(v) * 1.5 is 7 (Double); oleaut32 VarMul(VT_R8, VT_DECIMAL) returns VT_DECIMAL.
                 (OperandKind.Double, OperandKind.DecimalLiteral) => new(OperandKind.Double, 7, false),
                 // r-expr-1b/arith-overflow-promotion (0.1 * 3), r-ado-1b/fields-meta-expressions (e2: L * 1.5): 20 (Decimal).

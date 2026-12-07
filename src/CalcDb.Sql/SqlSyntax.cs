@@ -439,6 +439,28 @@ public static class SqlParser
         return statement;
     }
 
+    internal static bool ParseEmbeddedSubquery(string source, int start, out object? subquery, out int end, out ExpressionFailure? failure) =>
+        Parser.ParseNestedSelect(source, start, armDepth: 1, out subquery, out end, out failure);
+
+    internal static SelectSyntax? ParseUpdateFrom(string source, ref int position, IReadOnlyList<ParameterDeclaration> parameters, out SqlFailure? failure)
+    {
+        var p = new Parser(source, position) { StopAtSet = true };
+        var statement = new SelectSyntax(source);
+        statement.Parameters.AddRange(parameters);
+        failure = p.UpdateFrom(statement);
+        if (failure is null && p.BadName)
+        {
+            failure = SqlFailure.Ace(SqlPhase.Parse, 3144, "Syntax error in UPDATE statement.");
+        }
+        if (failure is not null)
+        {
+            statement.Dispose();
+            return null;
+        }
+        position = p.Position;
+        return statement;
+    }
+
     /// <summary>
     /// Parse a SELECT, SELECT INTO or UNION statement for saved-query definition compilation (<see cref="QueryDefinitionCompiler"/>):
     /// reuses the one SELECT grammar while also accepting <c>SELECT ... INTO target FROM ...</c> and recognizing trailing
@@ -507,6 +529,22 @@ public static class SqlParser
 
         /// <summary>The depth of parenthesized arms the position is inside: there a ')' ends a clause.</summary>
         private int _armDepth;
+
+        public bool StopAtSet { get; init; }
+
+        public SqlFailure? UpdateFrom(SelectSyntax statement)
+        {
+            do
+            {
+                if (Source(statement, out SourceSyntax? src) is { } sf)
+                {
+                    return sf;
+                }
+                statement.From.Add(src!);
+            }
+            while (TakeSymbol(','));
+            return null;
+        }
 
         internal static bool ParseNestedSelect(string source, int start, int armDepth, out object? subquery, out int end, out ExpressionFailure? failure)
         {
@@ -2110,7 +2148,7 @@ public static class SqlParser
                     return SqlFailure.Ace(SqlPhase.Parse, 3131, FromSyntaxError);
                 }
             }
-            else if (Name() is { } bare)
+            else if (!(StopAtSet && IsWord("SET")) && Name() is { } bare)
             {
                 alias = bare;
             }

@@ -206,6 +206,9 @@ public class ExpressionSchema
     /// <summary>A node the row supplies as a slot value; consulted before the node is bound (none in the table scope).</summary>
     public virtual SlotBinding? Substitute(SyntaxNode node) => null;
 
+    /// <summary>Whether this schema is binding a SQL WHERE clause (allows GUID text equality forms).</summary>
+    public virtual bool IsWhereContext => false;
+
     /// <summary>Whether an index of the field's table has this column first.</summary>
     public virtual bool LeadsIndex(ColumnBinding field) => _indexedFirst.Contains(field.Column.PhysicalNumber);
 
@@ -1686,10 +1689,14 @@ public sealed unsafe partial class BoundExpression : IDisposable
         NativeValue v = read.Value;
         if (v.Kind is NativeKind.Binary or NativeKind.LongBinary or NativeKind.ExtendedDateTime)
         {
-            if (v.Bytes is { Length: > 0 } bytes)
+            if (v.Bytes is { Length: > 0 } || (v.Kind == NativeKind.Binary && v.Bytes is not null))
             {
+                byte[] bytes = v.Bytes!;
                 nint array = SafeArrays.Create(VarType.UI1, (0, bytes.Length));
-                bytes.CopyTo(new Span<byte>(SafeArrays.ElementPointer(array, 0), bytes.Length));
+                if (bytes.Length > 0)
+                {
+                    bytes.CopyTo(new Span<byte>(SafeArrays.ElementPointer(array, 0), bytes.Length));
+                }
                 slot.Value = new NativeVariant { Vt = (ushort)(VarType.Array | VarType.UI1), Pointer = array };
                 slot.Owned = true;
             }
@@ -2015,12 +2022,9 @@ public sealed unsafe partial class BoundExpression : IDisposable
                 return new Bound(StaticType.Unknown, OperandContract.Parameter(VarType.Empty), 1);
             }
             ColumnDescriptor column = binding.Column;
-            // A calculated column declares its result type (II-04 §5.6, CAT-P ResultType), not its own type code.
+            // A calculated column declares its result type (II-04 §5.6, CAT-P ResultType), not its own type code
+            // (evidence/r-q74-lab-ready-gate/calc-memo-decimal-empty-accdb 60435d744e.a1: CM stores TypeCode=10 Text, ResultType=12 Memo).
             byte type = column.CalculatedResultType ?? column.TypeCode;
-            if (column.CalculatedResultType is { } result && result is not NativeTypes.Numeric && result != column.TypeCode)
-            {
-                throw Open("NotModelled.CalculatedField", $"calculated field {column.Name} of result type {result} in an expression");
-            }
             VarType declared = type switch
             {
                 NativeTypes.Boolean => VarType.Bool,
@@ -2115,6 +2119,35 @@ public sealed unsafe partial class BoundExpression : IDisposable
                 }
                 CheckIndexedText(node.Left!, node.Right!, like: false);
             }
+            if (node.Operation is ScalarOperation.Equal or ScalarOperation.NotEqual)
+            {
+                bool leftGuid = IsGuidFieldNode(node.Left!);
+                bool rightGuid = IsGuidFieldNode(node.Right!);
+                if (leftGuid != rightGuid)
+                {
+                    SyntaxNode guidNode = leftGuid ? node.Left! : node.Right!;
+                    SyntaxNode other = leftGuid ? node.Right! : node.Left!;
+                    if (other is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Guid })
+                    {
+                        Bound leftG = Bind(node.Left!, at, allowGuid: true);
+                        Bound rightG = Bind(node.Right!, at + 1, allowGuid: true);
+                        Program.Add(new Instruction(Op.Binary, 0, Descriptor(node.Operation, node.Offset, 2, leftG.Contract, rightG.Contract)));
+                        return new Bound(StaticType.Boolean, BooleanExpression, Math.Max(leftG.Depth, rightG.Depth + 1));
+                    }
+                    if (schema.IsWhereContext
+                        && other is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text, Text: { } guidText }
+                        && !Guid.TryParseExact(guidText, "B", out _))
+                    {
+                        // evidence/r-q73-lab-ready-gate/guid-literal-coercion-and-dt2-put-accdb (r-q73-q5b.a1 call 46):
+                        // WHERE R = '{guid {...}}' returns EOF (Null stays Null, any non-null GUID is False for =, True for <>).
+                        Bound first = Bind(guidNode, at, allowGuid: true);
+                        Bound second = Bind(guidNode, at + 1, allowGuid: true);
+                        ScalarOperation cmpOp = node.Operation == ScalarOperation.Equal ? ScalarOperation.NotEqual : ScalarOperation.Equal;
+                        Program.Add(new Instruction(Op.Binary, 0, Descriptor(cmpOp, node.Offset, 2, first.Contract, second.Contract)));
+                        return new Bound(StaticType.Boolean, BooleanExpression, Math.Max(first.Depth, second.Depth + 1));
+                    }
+                }
+            }
             Bound left = Bind(node.Left!, at);
             Bound right = Bind(node.Right!, at + 1);
             Program.Add(new Instruction(Op.Binary, 0, Descriptor(node.Operation, node.Offset, 2, left.Contract, right.Contract)));
@@ -2123,6 +2156,10 @@ public sealed unsafe partial class BoundExpression : IDisposable
             OperandContract contract = comparison || logical ? BooleanExpression : OperandContract.Expression;
             return new Bound(comparison || logical ? StaticType.Boolean : StaticType.Value, contract, Math.Max(left.Depth, right.Depth + 1));
         }
+
+        private bool IsGuidFieldNode(SyntaxNode node) =>
+            node is { Kind: SyntaxKind.Name, Text: { } name }
+            && schema.Resolve(name, out _)?.Column.TypeCode == NativeTypes.Guid;
 
         private Bound IsNull(SyntaxNode operand, bool negated, int site, int at)
         {

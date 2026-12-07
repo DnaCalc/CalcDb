@@ -7932,7 +7932,7 @@ public sealed partial class SchemaWriter
         }
         if (table.LogicalIndexes.Any(li => li.IndexType == _d.IndexDescriptor.ForeignKeyType || li.RelatedTable != 0))
         {
-            return new SchemaOutcome(new SchemaRefusal(null, $"DROP TABLE of '{entry.Name}', which participates in a relationship, is not recorded"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(3281, null, $"DROP TABLE of '{entry.Name}', which participates in a relationship"), default, _pageCount);
         }
         if (RelationshipCatalog.Read(_cache, _d, _catalog, _pageCount, out string? relReadFailure, _overlay) is { } existingRels)
         {
@@ -7941,7 +7941,7 @@ public sealed partial class SchemaWriter
                 if (CatalogRelationshipContext.NamesEqual(rel.Table, entry.Name)
                     || CatalogRelationshipContext.NamesEqual(rel.ForeignTable, entry.Name))
                 {
-                    return new SchemaOutcome(new SchemaRefusal(null, $"DROP TABLE of '{entry.Name}', which participates in relationship '{rel.Name}' in MSysRelationships, is not recorded"), default, _pageCount);
+                    return new SchemaOutcome(new SchemaRefusal(3281, null, $"DROP TABLE of '{entry.Name}', which participates in relationship '{rel.Name}' in MSysRelationships"), default, _pageCount);
                 }
             }
         }
