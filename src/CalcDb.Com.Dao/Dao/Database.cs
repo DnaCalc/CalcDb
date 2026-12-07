@@ -280,7 +280,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         if (coordinator is not null)
         {
             _session.AttachFileCoordinator(coordinator, EngineKind.Dao);
-            coordinator.RegisterLocker(workspace.Transactions.Locker, EngineKind.Dao, workspace.UserName);
+            coordinator.RegisterLocker(workspace.Transactions.Locker, EngineKind.Dao, workspace.UserName, _session);
         }
         _pooled = FileSessionPool.Register(name, workspace.Engine.Binding.Identity, _session, new FileBinding(exclusive, readOnly, workspace.UserName));
         _pooled.AttachCoordinator(workspace.Transactions);
@@ -304,7 +304,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         _pooled = pooled;
         _pooled.AttachCoordinator(workspace.Transactions);
         _session = pooled.Session;
-        _session.FileCoordinator?.RegisterLocker(workspace.Transactions.Locker, EngineKind.Dao, workspace.UserName);
+        _session.FileCoordinator?.RegisterLocker(workspace.Transactions.Locker, EngineKind.Dao, workspace.UserName, _session);
         (_openOnThread ??= []).Add(this);
         workspace.Engine.Sessions.Add(this);
     }
@@ -1162,6 +1162,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
             && coord.TryGetLockerOwner(id, out LockerOwner owner)
             && owner.Kind == EngineKind.Ado)
         {
+            _session.RecordCrossEngineLockConflict();
             holderUserName = owner.UserName;
             return true;
         }
@@ -1367,6 +1368,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
     /// </summary>
     internal CallResult OpenLocalTableRecordset(CatalogEntry entry, int? type, int options, int? lockEdit, bool fromTableDef)
     {
+        _session.RefreshConflictInvalidatedPages();
         if (PendingDeferredTableDefRefusal("NotModelled.OpenRecordsetWithPendingDeferredTableDef", "OpenRecordset") is { } deferredRefusal)
         {
             return deferredRefusal;
@@ -1837,18 +1839,8 @@ internal sealed unsafe class DatabaseObject : DaoObject
             : _session.Definition(entry, out failure);
     }
 
-    private TableDefinition? DefinitionFromSource(CatalogEntry entry, PageSource source, out string? failure)
-    {
-        TableDefSegmentView? view = TableDefSegmentView.Open((uint)entry.Id, p =>
-        {
-            using PagePin? pin = source.Pin(p).Pin;
-            return pin is null ? null : pin.Bytes.ToArray();
-        }, Format, 64, out failure);
-        TableDefinition? table = view is null ? null : TableDefDecoder.Decode(view, (uint)entry.Id, Format, out failure);
-        return table is null || !table.Columns.Any(c => ScalarCodecs.IsCalculated(c, Format.Payload))
-            ? table
-            : ScalarCodecs.BindCalculatedResults(table, Blob(entry, out _), Format.Payload);
-    }
+    private TableDefinition? DefinitionFromSource(CatalogEntry entry, PageSource source, out string? failure) =>
+        ComDatabaseSession.DecodeTableDefinition(source, Format, entry, () => Blob(entry, out _), out failure);
 
     /// <summary>
     /// TableDefs: the local tables of the catalog, system tables included, in name order as ACE lists them
@@ -1989,12 +1981,15 @@ internal sealed unsafe class DatabaseObject : DaoObject
     /// The TableDefs members of the current catalog. ACE does not list the tables whose catalog flags carry 0x00030000
     /// (the MSysComplexType_* tables, flags 0x80030000 in r-cat-1b/tabledef-members-ddl; observed in that file only).
     /// </summary>
+    private IComparer<string> NameOrderComparer =>
+        Collation is { } order
+            ? Comparer<string>.Create((a, b) => order.Compare(a, b))
+            : StringComparer.OrdinalIgnoreCase;
+
     private (IReadOnlyList<string> Names, Func<DefinitionCollection, int, DaoObject> Make, string? Failure) TableDefsMembership()
     {
         // r-cat-1/names 143[6..8]: TableDefs enumerates in the database sort order ("Tä" < "Tbl" < "Té"), falling back to OrdinalIgnoreCase when Collation is absent.
-        IComparer<string> orderComparer = Collation is { } order
-            ? Comparer<string>.Create((a, b) => order.Compare(a, b))
-            : StringComparer.OrdinalIgnoreCase;
+        IComparer<string> orderComparer = NameOrderComparer;
         IEnumerable<CatalogEntry> raw = Catalog.TablesContainer is int container
             ? Catalog.Entries.Where(e => e.ParentId == container && (e.Type == Format.Catalog.LocalTableType || e.Type is 4 or 6))
             : Catalog.LocalTables(Format);
@@ -2119,7 +2114,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
             bool isOwnWriter = !ReadOnly;
             FileSessionPool.AddHolder(existingPooled, isOwnWriter);
             existingPooled.AttachCoordinator(_workspace.Transactions);
-            joinedSession.FileCoordinator?.RegisterLocker(_workspace.Transactions.Locker, EngineKind.Dao, _workspace.UserName);
+            joinedSession.FileCoordinator?.RegisterLocker(_workspace.Transactions.Locker, EngineKind.Dao, _workspace.UserName, joinedSession);
             _linkedSessions[fullPath] = (existingPooled, isOwnWriter);
             error = LinkedTargetError.None;
             return joinedSession;
@@ -2207,7 +2202,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
             exclusive: false,
             encryptedFile: encryptedFile);
         createdSession.AttachFileCoordinator(coordinator, EngineKind.Dao);
-        coordinator.RegisterLocker(_workspace.Transactions.Locker, EngineKind.Dao, _workspace.UserName);
+        coordinator.RegisterLocker(_workspace.Transactions.Locker, EngineKind.Dao, _workspace.UserName, createdSession);
         PooledFileSession pooled = FileSessionPool.Register(fullPath, Engine.Binding.Identity, createdSession, new FileBinding(false, ReadOnly, _workspace.UserName));
         pooled.AttachCoordinator(_workspace.Transactions);
         _linkedSessions[fullPath] = (pooled, ownWriter);
@@ -2259,6 +2254,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 _ => CallResult.Fail(Failure.NotImplemented("OpenRecordset of linked table: " + openFail)),
             };
         }
+        targetSession.RefreshConflictInvalidatedPages();
         CatalogEntry? targetEntry = targetSession.Catalog.LocalTables(targetSession.Format)
             .FirstOrDefault(e => string.Equals(e.Name, linkedEntry.ForeignName, StringComparison.OrdinalIgnoreCase));
         if (targetEntry is null)
@@ -4046,6 +4042,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             return ([], static (_, _) => throw new InvalidOperationException(), "QueryDefs when MSysQueries cannot be read: " + _queriesFailure);
         }
+        IComparer<string> orderComparer = NameOrderComparer;
         SavedQuery[] ordered;
         if (_queryOrder is { } existingOrder)
         {
@@ -4063,7 +4060,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
                     list.Add(q);
                 }
             }
-            foreach (SavedQuery q in catalog.Queries.OrderBy(q => q.Name, StringComparer.OrdinalIgnoreCase))
+            foreach (SavedQuery q in catalog.Queries.OrderBy(q => q.Name, orderComparer))
             {
                 if (seen.Add(q.Name))
                 {
@@ -4075,7 +4072,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         }
         else
         {
-            ordered = [.. catalog.Queries.OrderBy(q => q.Name, StringComparer.OrdinalIgnoreCase)];
+            ordered = [.. catalog.Queries.OrderBy(q => q.Name, orderComparer)];
         }
         return ([.. ordered.Select(q => q.Name)], (c, i) =>
         {
@@ -5014,6 +5011,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         if (outermost)
         {
             _pendingTxnDeletedQueries?.Clear();
+            _session.NotifyTransactionSettled();
         }
         ClearOverlaySchemaCache();
         foreach (IDatabaseRecordset r in _recordsets.ToArray())
@@ -5025,10 +5023,14 @@ internal sealed unsafe class DatabaseObject : DaoObject
     /// <summary>A CommitTrans of <paramref name="level"/> of this Database's Workspace reaches each of its recordsets.</summary>
     public void Committed(Isam.Transactions.ExplicitFrame level, bool outermost, bool hadOverlay, bool hadSchemaChanges = false)
     {
-        if (outermost && _pendingTxnDeletedQueries is { Count: > 0 } deletedQueries)
+        if (outermost)
         {
-            _queryOrder?.RemoveAll(n => deletedQueries.Contains(n));
-            deletedQueries.Clear();
+            if (_pendingTxnDeletedQueries is { Count: > 0 } deletedQueries)
+            {
+                _queryOrder?.RemoveAll(n => deletedQueries.Contains(n));
+                deletedQueries.Clear();
+            }
+            _session.NotifyTransactionSettled();
         }
         ClearOverlaySchemaCache();
         if (outermost && hadSchemaChanges)
@@ -5207,6 +5209,54 @@ internal sealed unsafe class DatabaseObject : DaoObject
             tableId,
             out failure,
             _workspace.Transactions.OverlayOf(Cache));
+
+    /// <summary>
+    /// Resolve the DAO <c>DataTypeEnum</c> (<c>101</c> <c>dbAttachment</c> or <c>102..109</c> <c>dbComplex*</c>) for a
+    /// <see cref="NativeTypes.Complex"/> column on <paramref name="tableId"/> via <c>MSysComplexColumns</c> and
+    /// <c>MSysComplexType_*</c> (BUG-HRV-005), returning null when catalog metadata is absent or unmapped.
+    /// </summary>
+    internal int? ResolveComplexColumnDaoType(int tableId, string columnName) =>
+        _session.ResolveComplexColumnDaoType(tableId, columnName, _workspace.Transactions.OverlayOf(Cache));
+
+    internal int? ResolveTableComplexColumnDaoType(TableDefObject table, int tableId, string columnName)
+    {
+        if (!table.IsLinked)
+        {
+            return ResolveComplexColumnDaoType(tableId, columnName);
+        }
+        string? databasePath = table.Entry.Database;
+        if (string.IsNullOrWhiteSpace(databasePath))
+        {
+            return null;
+        }
+        string fullPath;
+        try
+        {
+            fullPath = Path.GetFullPath(databasePath);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return null;
+        }
+        if (string.Equals(fullPath, Name, StringComparison.OrdinalIgnoreCase))
+        {
+            return ResolveComplexColumnDaoType(tableId, columnName);
+        }
+        if (FileSessionPool.Find(fullPath, Engine.Binding.Identity) is { } pooled && !pooled.Session.Closed)
+        {
+            return pooled.Session.ResolveComplexColumnDaoType(tableId, columnName);
+        }
+        using LinkedTargetSession? target = LinkedTargetSession.Open(fullPath, out _, out _);
+        return target is null
+            ? null
+            : ComDatabaseSession.ResolveComplexColumnDaoType(
+                target.Cache,
+                target.Format,
+                target.Catalog,
+                target.PageCount,
+                tableId,
+                columnName);
+    }
 
     internal ColumnDescriptor[]? ResolveComplexValueColumns(int tableId, string columnName, out string? failure)
     {

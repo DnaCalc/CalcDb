@@ -34,7 +34,10 @@ public sealed class InProcessFileCoordinator
     private readonly Dictionary<ComDatabaseSession, SessionRegistration> _sessions = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<ComDatabaseSession, long> _sessionVersions = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<ComDatabaseSession, HashSet<ulong>> _sessionPendingPages = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<ComDatabaseSession, HashSet<ComDatabaseSession>> _conflictWatchersByHolder = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<ComDatabaseSession, (HashSet<ulong> Pages, ulong ExtentPages)> _conflictPendingPages = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<LockerId, LockerOwner> _lockers = [];
+    private readonly Dictionary<LockerId, ComDatabaseSession> _lockerSessions = [];
     private long _diskVersion;
     private ulong _diskExtentPages;
     private FileFormat? _format;
@@ -150,15 +153,40 @@ public sealed class InProcessFileCoordinator
             _sessionVersions.Remove(session);
             _sessionPendingPages.Remove(session);
             _sessionExternallyDroppedTables.Remove(session);
+            _conflictPendingPages.Remove(session);
+            _conflictWatchersByHolder.Remove(session);
+            foreach (HashSet<ComDatabaseSession> watchers in _conflictWatchersByHolder.Values)
+            {
+                watchers.Remove(session);
+            }
+            List<LockerId>? deadLockers = null;
+            foreach ((LockerId lockerId, ComDatabaseSession ownerSession) in _lockerSessions)
+            {
+                if (ReferenceEquals(ownerSession, session))
+                {
+                    (deadLockers ??= []).Add(lockerId);
+                }
+            }
+            if (deadLockers is not null)
+            {
+                foreach (LockerId dead in deadLockers)
+                {
+                    _lockerSessions.Remove(dead);
+                }
+            }
             return _sessions.Count == 0;
         }
     }
 
-    public void RegisterLocker(LockerId locker, EngineKind kind, string userName)
+    public void RegisterLocker(LockerId locker, EngineKind kind, string userName, ComDatabaseSession? session = null)
     {
         lock (_gate)
         {
             _lockers[locker] = new LockerOwner(kind, userName);
+            if (session is not null)
+            {
+                _lockerSessions[locker] = session;
+            }
         }
     }
 
@@ -167,6 +195,7 @@ public sealed class InProcessFileCoordinator
         lock (_gate)
         {
             _lockers.Remove(locker);
+            _lockerSessions.Remove(locker);
         }
     }
 
@@ -203,6 +232,86 @@ public sealed class InProcessFileCoordinator
                     }
                 }
             }
+            if (_conflictWatchersByHolder.TryGetValue(writer, out HashSet<ComDatabaseSession>? conflictPeers))
+            {
+                foreach (ComDatabaseSession peer in conflictPeers)
+                {
+                    if (!ReferenceEquals(peer, writer))
+                    {
+                        if (!_conflictPendingPages.TryGetValue(peer, out (HashSet<ulong> Pages, ulong ExtentPages) entry))
+                        {
+                            entry = ([], extentPages);
+                        }
+                        else if (extentPages > entry.ExtentPages)
+                        {
+                            entry = (entry.Pages, extentPages);
+                        }
+                        foreach (ulong page in pages)
+                        {
+                            entry.Pages.Add(page);
+                        }
+                        _conflictPendingPages[peer] = entry;
+                    }
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Record that <paramref name="reader"/> collided with <paramref name="holderLocker"/> in a cross-engine lock conflict
+    /// (<c>3260</c>/<c>3218</c>) so pages subsequently flushed to disk by the holder's committing transaction invalidate
+    /// <paramref name="reader"/>'s clean cached pages (BUG-SMP-026, <c>lab-smp-b6/multi-workspace-and-dao-ado-visibility</c>).
+    /// </summary>
+    public void RecordCrossEngineLockConflict(ComDatabaseSession reader, LockerId holderLocker)
+    {
+        lock (_gate)
+        {
+            if (!_lockerSessions.TryGetValue(holderLocker, out ComDatabaseSession? holder)
+                || ReferenceEquals(holder, reader))
+            {
+                return;
+            }
+            if (!_conflictWatchersByHolder.TryGetValue(holder, out HashSet<ComDatabaseSession>? watchers))
+            {
+                watchers = new HashSet<ComDatabaseSession>(ReferenceEqualityComparer.Instance);
+                _conflictWatchersByHolder[holder] = watchers;
+            }
+            watchers.Add(reader);
+        }
+    }
+
+    /// <summary>Clear lock-conflict page watchers for <paramref name="writer"/> once its outermost transaction settles.</summary>
+    public void ClearLockConflictWatchersForWriter(ComDatabaseSession writer)
+    {
+        lock (_gate)
+        {
+            _conflictWatchersByHolder.Remove(writer);
+        }
+    }
+
+    /// <summary>
+    /// Take any pages committed to disk by a conflicting lock holder that <paramref name="reader"/> must evict before
+    /// its next read (BUG-SMP-026), leaving unrelated peer writes stale until <c>DBEngine.Idle(dbRefreshCache)</c>.
+    /// </summary>
+    public ulong[] TakeConflictInvalidatedPages(ComDatabaseSession reader, out ulong diskExtentPages)
+    {
+        lock (_gate)
+        {
+            if (!_conflictPendingPages.Remove(reader, out (HashSet<ulong> Pages, ulong ExtentPages) entry)
+                || entry.Pages.Count == 0)
+            {
+                diskExtentPages = 0;
+                return [];
+            }
+            diskExtentPages = Math.Max(entry.ExtentPages, _diskExtentPages);
+            if (_sessionPendingPages.TryGetValue(reader, out HashSet<ulong>? pending))
+            {
+                foreach (ulong p in entry.Pages)
+                {
+                    pending.Remove(p);
+                }
+            }
+            return [.. entry.Pages];
         }
     }
 
@@ -224,6 +333,7 @@ public sealed class InProcessFileCoordinator
             {
                 ulong[] all = [.. pending];
                 pending.Clear();
+                _conflictPendingPages.Remove(reader);
                 _sessionVersions[reader] = _diskVersion;
                 return all;
             }

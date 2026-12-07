@@ -426,6 +426,7 @@ internal sealed unsafe class TableDefObject : DaoObject
 {
     internal const int SystemObjectFlag = unchecked((int)0x80000000);
     internal const int AttachedTableFlag = 0x40000000;
+    private const int InternalTableFlagsMask = 0x00040000 | 0x00000008;
 
     private static readonly InterfaceDecl Decl = DaoTypes.TableDef;
     private static readonly nint Vtable = DualEntries.Build(Decl);
@@ -434,7 +435,7 @@ internal sealed unsafe class TableDefObject : DaoObject
         .Put("Name", (self, args) => { nint value = args[^1]; return Live(self, t => t.PutName(value)); })
         .Get("Attributes", (self, args) => Live(self, t => t.IsLinked
             ? t._entry.Type == 6 ? Int32(AttachedTableFlag) : t.LinkedNotModelled("TableDef.Attributes")
-            : Int32(t._sessionAttributesOverride ?? t._entry.Flags)))
+            : Int32((t._sessionAttributesOverride ?? t._entry.Flags) & ~InternalTableFlagsMask)))
         .Put("Attributes", (self, args) => { nint value = args[^1]; return Live(self, t => t.IsLinked ? t.LinkedNotModelled("TableDef.Attributes put") : t.PutAttributes(value)); })
         .Get("Connect", (self, args) => Live(self, t => t.IsLinked
             ? t._entry.Type == 6 ? Text(t.EffectiveConnect) : t.LinkedNotModelled("TableDef.Connect")
@@ -929,6 +930,10 @@ internal sealed unsafe class TableDefObject : DaoObject
         }
         foreach ((string _, DaoObject wrapper) in _fields.SnapshotHeld())
         {
+            if (wrapper is NewFieldObject nf)
+            {
+                nf.MarkRefreshed();
+            }
             DefinitionFieldObject? field = wrapper switch
             {
                 DefinitionFieldObject defField => defField,
@@ -1065,8 +1070,8 @@ internal sealed unsafe class TableDefObject : DaoObject
         if (!IsSystem)
         {
             LogicalIndex[]? sorted = _owner.Database.Collation is { Sort: not null } order
-                ? ListedIndexes.Of(d.LogicalIndexes, _owner.Database.Format.IndexDescriptor, order)
-                : ListedIndexes.OfPlainNames(d.LogicalIndexes, _owner.Database.Format.IndexDescriptor);
+                ? ListedIndexes.Of(d, _owner.Database.Format.IndexDescriptor, order)
+                : ListedIndexes.OfPlainNames(d, _owner.Database.Format.IndexDescriptor);
             if (sorted is null)
             {
                 return ([], static (_, _) => throw new InvalidOperationException(), $"the Indexes of '{_entry.Name}' in a sort order outside the General family, with names whose order depends on it (FMT1-INDEX-ENUM was asked under General)");
@@ -1171,8 +1176,11 @@ internal static class ListedIndexes
     public static LogicalIndex[] Of(IReadOnlyList<LogicalIndex> stored, IndexDescriptorRules rules, CalcDb.Values.Scalar.TextCollation order)
     {
         // A stable sort: two names equal in the text order keep their stored order (not recorded).
-        return [.. Visible(stored, rules).OrderBy(i => i.Name, Comparer<string>.Create((a, b) => order.Compare(a, b)))];
+        return [.. Visible(stored, rules, definition: null).OrderBy(i => i.Name, Comparer<string>.Create((a, b) => order.Compare(a, b)))];
     }
+
+    public static LogicalIndex[] Of(TableDefinition definition, IndexDescriptorRules rules, CalcDb.Values.Scalar.TextCollation order) =>
+        [.. Visible(definition.LogicalIndexes, rules, definition).OrderBy(i => i.Name, Comparer<string>.Create((a, b) => order.Compare(a, b)))];
 
     /// <summary>
     /// The listed indexes in a sort order CalcDb has no collation for (outside the General family): in name order when no
@@ -1180,9 +1188,15 @@ internal static class ListedIndexes
     /// or digits, compared case-insensitively (r-sort-3b/lu-unique-survivors, CollatingOrder 2057: IX_K, IX_KD, PK_T and
     /// PK_UQ, UX_K in name order). Null when a pair first differs elsewhere (an underscore, punctuation, a non-ASCII unit).
     /// </summary>
-    public static LogicalIndex[]? OfPlainNames(IReadOnlyList<LogicalIndex> stored, IndexDescriptorRules rules)
+    public static LogicalIndex[]? OfPlainNames(IReadOnlyList<LogicalIndex> stored, IndexDescriptorRules rules) =>
+        OfPlainNamesCore(Visible(stored, rules, definition: null));
+
+    public static LogicalIndex[]? OfPlainNames(TableDefinition definition, IndexDescriptorRules rules) =>
+        OfPlainNamesCore(Visible(definition.LogicalIndexes, rules, definition));
+
+    private static LogicalIndex[]? OfPlainNamesCore(IEnumerable<LogicalIndex> visible)
     {
-        LogicalIndex[] listed = [.. Visible(stored, rules).OrderBy(i => i.Name, StringComparer.OrdinalIgnoreCase)];
+        LogicalIndex[] listed = [.. visible.OrderBy(i => i.Name, StringComparer.OrdinalIgnoreCase)];
         for (int k = 1; k < listed.Length; k++)
         {
             string a = listed[k - 1].Name, b = listed[k].Name;
@@ -1200,8 +1214,45 @@ internal static class ListedIndexes
         return listed;
     }
 
-    private static IEnumerable<LogicalIndex> Visible(IReadOnlyList<LogicalIndex> stored, IndexDescriptorRules rules) =>
-        stored.Where(i => !(i.IndexType == rules.ForeignKeyType && i.RelatedTableType == PrimarySide));
+    private static IEnumerable<LogicalIndex> Visible(IReadOnlyList<LogicalIndex> stored, IndexDescriptorRules rules, TableDefinition? definition)
+    {
+        if (definition is null)
+        {
+            return stored.Where(i => !(i.IndexType == rules.ForeignKeyType && i.RelatedTableType == PrimarySide));
+        }
+        var physByNum = new Dictionary<int, PhysicalIndex>(definition.PhysicalIndexes.Count);
+        foreach (PhysicalIndex p in definition.PhysicalIndexes)
+        {
+            physByNum[p.Number] = p;
+        }
+        HashSet<int>? complexColNums = null;
+        foreach (ColumnDescriptor col in definition.Columns)
+        {
+            if (col.TypeCode == NativeTypes.Complex)
+            {
+                (complexColNums ??= []).Add(col.PhysicalNumber);
+            }
+        }
+        return stored.Where(i =>
+        {
+            if (i.IndexType == rules.ForeignKeyType && i.RelatedTableType == PrimarySide)
+            {
+                return false;
+            }
+            if (physByNum.TryGetValue(i.PhysicalNumber, out PhysicalIndex? phys))
+            {
+                if ((phys.ExtendedFlags & 0x02) != 0)
+                {
+                    return false;
+                }
+                if (complexColNums is not null && phys.Columns.Any(ic => complexColNums.Contains(ic.PhysicalNumber)))
+                {
+                    return false;
+                }
+            }
+            return true;
+        });
+    }
 }
 
 /// <summary>
@@ -1375,7 +1426,7 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
     private static readonly OperationTable Operations = new OperationTable(Decl)
         .Get("Name", (self, args) => Live(self, f => Text(f._column.Name)))
         .Put("Name", (self, args) => { nint value = args[^1]; return Live(self, f => f.PutName(value)); })
-        .Get("Type", (self, args) => Live(self, f => f.OfTable(t => ColumnFacts.DaoType(f._column) is int type ? Int16(type) : CallResult.Fail(Failure.NotImplemented($"Field.Type of native type {f._column.TypeCode}")))))
+        .Get("Type", (self, args) => Live(self, f => f.OfTable(t => ColumnFacts.DaoType(f._column, f._owner.Database, t.Definition is { } d ? (int)d.FirstPage : t.Entry.Id, t) is int type ? Int16(type) : CallResult.Fail(Failure.NotImplemented($"Field.Type of native type {f._column.TypeCode}")))))
         .Put("Type", (self, args) => Live(self, f => f.Fail(3219, DaoErrors.InvalidOperation)))
         .Get("Size", (self, args) => Live(self, f => f.OfTable(t => ColumnFacts.Size(f._column) is int s ? Int32(s) : CallResult.Fail(Failure.NotImplemented($"Field.Size of native type {f._column.TypeCode}")))))
         // r-q-cursor-dao/draft-setters-after-attach-txn calls 19-23: Field.Size put on an appended TableDef field fails 3219 ("Invalid operation.", DAO.Field).
@@ -1718,7 +1769,7 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
             _properties ??= new PropertiesObject(this, 24, "the Properties entries of an index field (indexfield-members-each records only Count 24)");
             return Object(_properties);
         }
-        if (ColumnFacts.DaoType(_column) is not int type)
+        if (ColumnFacts.DaoType(_column, _owner.Database, t.Definition is { } d ? (int)d.FirstPage : t.Entry.Id, t) is not int type)
         {
             return CallResult.Fail(Failure.NotImplemented($"Field.Properties of native type {_column.TypeCode}"));
         }
@@ -1751,6 +1802,21 @@ internal static class ColumnFacts
     /// DataTypeEnum: native 1-12 and 15 are DAO's own numbers, NUMERIC is dbDecimal 20 (FMT1-DECIMAL); a calculated
     /// column reports its result type, not its stored code (r-cplx-rebuild/calc-schema-change: C_bool 1, C_dec 20).
     /// </summary>
+    public static int? DaoType(ColumnDescriptor column, DatabaseObject? database, int tableId, TableDefObject? table = null)
+    {
+        if ((column.CalculatedResultType ?? column.TypeCode) == NativeTypes.Complex && database is not null)
+        {
+            int? resolved = table is not null
+                ? database.ResolveTableComplexColumnDaoType(table, tableId, column.Name)
+                : database.ResolveComplexColumnDaoType(tableId, column.Name);
+            if (resolved is int type)
+            {
+                return type;
+            }
+        }
+        return DaoType(column);
+    }
+
     public static int? DaoType(ColumnDescriptor column) => (column.CalculatedResultType ?? column.TypeCode) switch
     {
         NativeTypes.Numeric => 20,
@@ -1774,7 +1840,8 @@ internal static class ColumnFacts
     /// typed-each: AutoNumber 17, Text and Memo 2, the numeric, Date, Yes/No and Decimal families 1, OLE and GUID 2;
     /// r-cat-1b/field-members-builtin). A recordset field adds dbUpdatableField 32 when its data is updatable
     /// (r-cursor-1b/option-readonly-write: 33 on a writable dynaset, 1 with dbReadOnly). A calculated column and the
-    /// replication, auto-GUID and hyperlink column flags are not recorded: null.
+    /// replication and auto-GUID (on updatable/non-GUID) flags are not recorded: null. Hyperlink Memo (<see cref="HyperlinkFlag"/>)
+    /// returns <c>dbHyperlinkField | dbVariableField</c> (<c>32770</c>) on non-updatable <c>TableDef</c> fields and null on updatable recordset fields.
     /// </summary>
     public static int? Attributes(ColumnDescriptor column, bool updatable)
     {
@@ -1786,7 +1853,9 @@ internal static class ColumnFacts
         }
         if ((column.Flags & HyperlinkFlag) != 0)
         {
-            return null;
+            // BUG-HRV-007 (lab-hrv-b1 Northwind.accdb): TableDef Hyperlink Memo reports dbHyperlinkField | dbVariableField (32770 = 0x8002);
+            // updatable Recordset Hyperlink attributes remain unrecorded/refused.
+            return updatable ? null : (HyperlinkFieldAttribute | (column.IsFixed ? 1 : 2));
         }
         // evidence/r-q68-ready-gate/adox-autogenerate-and-ado-ddl-guid-accdb (4081d67d77.a1 call 86[1].2):
         // TableDef AutoGenerate GUID column (Flags=0x43) reports dbFixedField (1).
@@ -1812,9 +1881,10 @@ internal static class ColumnFacts
         ? column.NumericPrecision
         : (ushort)column.TypeInfo is 0 ? 1024 : (ushort)column.TypeInfo;
 
-    /// <summary>Auto-GUID flag 0x40 (recorded on TableDef GUID columns) and hyperlink flag 0x80 (unrecorded).</summary>
+    /// <summary>Auto-GUID flag 0x40 (recorded on TableDef GUID columns) and hyperlink flag 0x80 (32770 on non-updatable TableDef fields).</summary>
     private const byte AutoGuidFlag = 0x40;
     private const byte HyperlinkFlag = 0x80;
+    private const int HyperlinkFieldAttribute = 0x8000;
 
     /// <summary>A stored column property of <paramref name="name"/> in the table's blob (CAT-P), or <paramref name="unset"/> when none is stored.</summary>
     public static CallResult Stored(PropertyBlob? blob, ColumnDescriptor column, string name, CallResult unset)

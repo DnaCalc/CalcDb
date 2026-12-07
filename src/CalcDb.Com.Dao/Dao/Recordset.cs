@@ -423,7 +423,9 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     {
         if (!_blobRead)
         {
-            _blob = Database.Blob(_entry, out _blobFailure);
+            _blob = _linkedTargetSession is not null
+                ? _linkedTargetSession.Blob(_entry, out _blobFailure)
+                : Database.Blob(_entry, out _blobFailure);
             _blobRead = true;
         }
         failure = _blobFailure;
@@ -438,10 +440,20 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
 
     public override bool Invalid => Closed;
 
+    private PropertyMap? ReadStoredProperties(out string? failure) =>
+        _linkedTargetSession is not null
+            ? _linkedTargetSession.Blob(_entry, out failure)?.ObjectMap
+            : Database.StoredProperties(_entry, out failure);
+
+    internal int? StorageSessionResolveComplexType(string columnName) =>
+        _linkedTargetSession is not null
+            ? _linkedTargetSession.ResolveComplexColumnDaoType((int)Cursor.Table.FirstPage, columnName, Database.Workspace.Transactions.OverlayOf(_linkedTargetSession.Cache))
+            : Database.ResolveComplexColumnDaoType((int)Cursor.Table.FirstPage, columnName);
+
     /// <summary>ValidationRule and ValidationText: the table's stored value (CAT-P), "" when none is stored (r-dao-1b/recordset-properties-*).</summary>
     private CallResult TableStored(string name)
     {
-        PropertyMap? stored = Database.StoredProperties(_entry, out string? failure);
+        PropertyMap? stored = ReadStoredProperties(out string? failure);
         if (failure is not null)
         {
             return CallResult.Fail(Failure.NotImplemented("Recordset member when the table's property blob cannot be read: " + failure));
@@ -453,7 +465,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     /// <summary>The 32 built-ins, then the table's own stored properties (r-dao-1b/recordset-properties-table and -dynaset: Description).</summary>
     private CallResult PropertiesCollection()
     {
-        PropertyMap? stored = Database.StoredProperties(_entry, out string? failure);
+        PropertyMap? stored = ReadStoredProperties(out string? failure);
         if (failure is not null)
         {
             return CallResult.Fail(Failure.NotImplemented("Recordset.Properties when the table's property blob cannot be read: " + failure));
@@ -3054,16 +3066,10 @@ internal sealed unsafe class FieldObject : DaoObject
         return f.Recordset.Closed ? f.Fail(3420, DaoErrors.ObjectInvalid) : f.Recordset.AfterRollback != RecordsetAfterRollback.Valid ? FieldsObject.AfterRollbackNamed("Field") : op(f);
     }
 
-    /// <summary>DataTypeEnum: the native codes 1-12 and 15 are DAO's own numbers (dbBoolean … dbMemo, dbGUID); Complex resolves 109/101 via MSysComplexColumns.</summary>
-    private int? DaoType()
-    {
-        if (Column.TypeCode == NativeTypes.Complex)
-        {
-            IReadOnlyList<ComplexColumnInfo>? infos = Recordset.Database.ResolveComplexColumns((int)Recordset.Cursor.Table.FirstPage, out _);
-            return infos?.FirstOrDefault(i => string.Equals(i.ColumnName, Column.Name, StringComparison.OrdinalIgnoreCase))?.DaoComplexType;
-        }
-        return ColumnFacts.DaoType(Column);
-    }
+    /// <summary>DataTypeEnum: the native codes 1-12 and 15 are DAO's own numbers (dbBoolean … dbMemo, dbGUID); Complex resolves 101..109 via MSysComplexColumns.</summary>
+    private int? DaoType() => Column.TypeCode == NativeTypes.Complex
+        ? Recordset.StorageSessionResolveComplexType(Column.Name)
+        : ColumnFacts.DaoType(Column);
 
     /// <summary>
     /// DataUpdatable: the recordset's Updatable, for the column kinds the records show. On a read-only open every stored
