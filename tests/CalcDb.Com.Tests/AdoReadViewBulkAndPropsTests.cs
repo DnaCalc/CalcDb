@@ -350,12 +350,20 @@ public sealed unsafe class AdoReadViewBulkAndPropsTests
             Assert.Equal(unchecked((int)0x800A0BB9), Put(rs, "Filter", DBNull.Value).Failure!.Value.Scode);
             Assert.Equal(HResults.E_NOTIMPL, Put(rs, "Filter", 1).Failure!.Value.Scode);
 
-            // Combining Filter + Sort is unrecorded -> refused by name (both orders).
+            // BUG-HRV-021 (evidence/r-q74-lab-ready-gate/com-stream-dao-readonly-find-olechunk-accdb, 09ce34c140.a1 calls 140-145):
+            // Combining client Filter + Sort succeeds in both orders and preserves active Filter/Sort/RecordCount.
             Assert.Null(Put(rs, "Filter", "L = 20").Failure);
-            Assert.Equal(HResults.E_NOTIMPL, Put(rs, "Sort", "ID DESC").Failure!.Value.Scode);
+            Assert.Null(Put(rs, "Sort", "ID DESC").Failure);
+            Assert.Equal("L = 20", Get(rs, "Filter"));
+            Assert.Equal("ID DESC", Get(rs, "Sort"));
+            Assert.Equal(2, Get(rs, "RecordCount"));
+            Assert.Null(Call(rs, "MoveFirst").Failure);
+            Assert.Equal(4, ReadIntField(rs, "ID"));
             Assert.Null(Put(rs, "Filter", 0).Failure);
             Assert.Null(Put(rs, "Sort", "ID DESC").Failure);
-            Assert.Equal(HResults.E_NOTIMPL, Put(rs, "Filter", "L = 20").Failure!.Value.Scode);
+            Assert.Null(Put(rs, "Filter", "L = 20").Failure);
+            Assert.Equal(2, Get(rs, "RecordCount"));
+            Assert.Null(Put(rs, "Filter", 0).Failure);
             Assert.Null(Put(rs, "Sort", "").Failure);
 
             // After Close(), Filter/Sort get and put are unrecorded -> refused by name.
@@ -598,12 +606,18 @@ public sealed unsafe class AdoReadViewBulkAndPropsTests
             Assert.Equal(HResults.E_NOTIMPL, Call(rs, "Find", "L = 20", "not-a-number").Failure!.Value.Scode);
             Assert.Equal(HResults.E_NOTIMPL, Call(rs, "Find", new Dispatch(0)).Failure!.Value.Scode);
 
-            // Find on a filtered or sorted client view is unrecorded -> refused by name.
+            // BUG-HRV-021 (09ce34c140.a1 calls 140-157): client Find succeeds on filtered or sorted non-batch view.
             Assert.Null(Put(rs, "Filter", "L = 20").Failure);
-            Assert.Equal(HResults.E_NOTIMPL, Call(rs, "Find", "ID = 2").Failure!.Value.Scode);
+            Assert.Null(Call(rs, "MoveFirst").Failure);
+            Assert.Null(Call(rs, "Find", "ID = 2").Failure);
+            Assert.Equal(false, Get(rs, "EOF"));
+            Assert.Equal(2, ReadIntField(rs, "ID"));
             Assert.Null(Put(rs, "Filter", 0).Failure);
             Assert.Null(Put(rs, "Sort", "ID DESC").Failure);
-            Assert.Equal(HResults.E_NOTIMPL, Call(rs, "Find", "ID = 2").Failure!.Value.Scode);
+            Assert.Null(Call(rs, "MoveFirst").Failure);
+            Assert.Null(Call(rs, "Find", "ID = 2").Failure);
+            Assert.Equal(false, Get(rs, "EOF"));
+            Assert.Equal(2, ReadIntField(rs, "ID"));
             Assert.Null(Put(rs, "Sort", "").Failure);
 
             Assert.Null(Call(rs, "Close").Failure);
