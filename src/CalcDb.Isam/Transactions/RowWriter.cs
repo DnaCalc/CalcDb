@@ -2905,6 +2905,11 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             if (c.TypeCode == NativeTypes.Memo && c.CalculatedResultType == NativeTypes.Memo && value.Kind == NativeKind.Text)
             {
                 textSource = value.Text ?? "";
+                if (textSource.Length == 0)
+                {
+                    failure = "NotModelled.CalculatedEmptyText: encoding non-null empty string in a calculated Memo column is not recorded (0-byte calculated wrapper decodes as Null per lab-hrv-b15)";
+                    return null;
+                }
                 rawLength = textSource.Length * 2;
                 if (!TextCodec.TryEncode(textSource, TextCompressionPolicy.CompressIfNotLonger, out byte[]? inner, out failure))
                 {

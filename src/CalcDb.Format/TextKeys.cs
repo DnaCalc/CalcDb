@@ -428,12 +428,15 @@ internal static class TextKeys
                     // before é's 0E, r-sort-3c/create-accdb), whereas 2-byte single punctuation/symbol weights such as '_' (2B 03,
                     // first byte < 0x4A) write one placeholder (r-q63-ready-gate 0185fad55b.a1 TBig P53/P54).
                     // General (1033/1) always writes one (r-sort-3/create-version-256).
-                    int placeholders = sort.Family == TextSortFamily.GeneralLegacy && inline.Length >= 2 && inline[0] >= 0x4A
+                    int placeholders = sort.Family == TextSortFamily.GeneralLegacy
+                        && inline.Length >= 2
+                        && inline[0] is >= 0x4A and <= 0x78
+                        && inline[1] is >= 0x4A and <= 0x78
                         ? r.InlineLength
                         : 1;
                     secondary.Slice(s, placeholders).Fill(Placeholder);
                     s += placeholders;
-                    offset++;
+                    offset += placeholders;
                     break;
                 case TextRecordClass.International:
                 case TextRecordClass.InternationalFlagged:

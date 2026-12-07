@@ -11,6 +11,64 @@ using CalcDb.Storage;
 namespace CalcDb.Catalog;
 
 /// <summary>
+/// Shared catalog/schema object classifiers for complex backing tables (<c>f_&lt;guid&gt;_*</c>,
+/// <c>MSysComplexType*</c>, flags <c>0x8000000A</c>/<c>0x80000003</c>) and internal complex (<c>0x12</c>) indexes (BUG-CRB-061).
+/// </summary>
+public static class CatalogObjectClassifier
+{
+    public const int HiddenComplexTableFlags = unchecked((int)0x8000000A);
+    public const int VersionHistoryComplexTypeFlags = unchecked((int)0x80000003);
+
+    public static bool IsComplexBackingTableName(string name)
+    {
+        if (string.IsNullOrEmpty(name))
+        {
+            return false;
+        }
+        if (name.StartsWith("MSysComplexType", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        // Complex / VersionHistory flat backing tables: f_<32-hex-chars>_<col>
+        if (name.Length > 35 && (name[0] == 'f' || name[0] == 'F') && name[1] == '_' && name[34] == '_')
+        {
+            for (int i = 2; i < 34; i++)
+            {
+                if (!Uri.IsHexDigit(name[i]))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    public static bool IsHiddenComplexTableEntry(CatalogEntry entry) =>
+        entry.Flags is HiddenComplexTableFlags or VersionHistoryComplexTypeFlags
+        || IsComplexBackingTableName(entry.Name);
+
+    public static bool IsInternalComplexIndex(TableDefinition table, PhysicalIndexSpec phys)
+    {
+        if (phys.ExtendedFlags == 0x02)
+        {
+            return true;
+        }
+        foreach (IndexColumn ic in phys.Columns)
+        {
+            foreach (ColumnDescriptor col in table.Columns)
+            {
+                if (col.PhysicalNumber == ic.PhysicalNumber && col.TypeCode == NativeTypes.Complex)
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+}
+
+/// <summary>
 /// One row of a system table, projected onto the fields the profile binds by name and native type (II-06 §1.1): the
 /// values in projection order, with the row root kept for preservation.
 /// </summary>

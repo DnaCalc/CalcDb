@@ -1,3 +1,4 @@
+using CalcDb.Catalog;
 using CalcDb.Foundation;
 using CalcDb.Values;
 
@@ -258,5 +259,76 @@ public sealed class SubqueryAndGroupByExprTests
         Assert.Null(cur);
         Assert.NotNull(failure);
         Assert.Equal(number, failure!.Number);
+    }
+
+    [Fact]
+    public void GroupBy_complex_property_refuses_3122_and_saved_view_cycles_never_overflow()
+    {
+        using var db = new WritableSqlFixture("ea467b4c6d6472bc6819b0ddbe535612db76cc9d6bf2bf581d08f149c3765df8");
+        Assert.True(ActionExecutor.Execute("CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY, A LONG, B LONG)", db).Succeeded);
+        Assert.True(ActionExecutor.Execute("CREATE INDEX IX_T_B ON T (B)", db).Succeeded);
+
+        // Append a complex text column via SchemaWriter so T has a 0x12 column.
+        SchemaOutcome cxAdd = db.OpenSchemaWriter(out _)!.AddField(
+            db.Workspace,
+            new AddFieldRequest("T", new NewField("Tags", NewFieldType.ComplexText), SchemaRoute.Dao),
+            dateUpdateBits: 0x40E6A2B93C4A6224UL);
+        Assert.True(cxAdd.Succeeded, cxAdd.Refused?.NotWritten ?? cxAdd.Accepted.Detail);
+        db.OnSchemaPublished(cxAdd.ExtentPages);
+        Assert.True(ActionExecutor.Execute("INSERT INTO T (ID, A, B) VALUES (1, 10, 5)", db).Succeeded);
+
+        // BUG-REV-039: unaggregated complex property expression in GROUP BY query fails ACE 3122 (no ArgumentOutOfRangeException).
+        using (BoundSelect? grpPlan = BoundSelect.Prepare("SELECT ID, Tags.Value FROM T GROUP BY ID", db, out SqlFailure? grpFail))
+        {
+            Assert.Null(grpPlan);
+            Assert.NotNull(grpFail);
+            Assert.Equal(3122, grpFail!.Number);
+        }
+
+        // BUG-REV-041: EXISTS + complex expansion uses full evaluation instead of ExistsRow shortcut without failing.
+        using (BoundSelect? exPlan = BoundSelect.Prepare("SELECT ID FROM T WHERE EXISTS (SELECT ID FROM T WHERE Tags.Value = 'none')", db, out SqlFailure? exFail))
+        {
+            Assert.Null(exFail);
+            using SelectCursor? exCur = SelectCursor.Open(exPlan!, db, ResultKind.Snapshot, out SqlFailure? openExFail);
+            Assert.Null(openExFail);
+            Assert.True(exCur!.Eof);
+        }
+
+        // BUG-REV-042: drop first column A so remaining column B has PhysicalNumber != table.Columns index, then query AND range.
+        Assert.True(ActionExecutor.Execute("ALTER TABLE T DROP COLUMN A", db).Succeeded);
+        using (BoundSelect? rngPlan = BoundSelect.Prepare("SELECT ID FROM T WHERE B >= 1 AND B <= 10", db, out SqlFailure? rngFail))
+        {
+            Assert.Null(rngFail);
+            using SelectCursor? rngCur = SelectCursor.Open(rngPlan!, db, ResultKind.Snapshot, out SqlFailure? openRngFail);
+            Assert.Null(openRngFail);
+            Assert.False(rngCur!.Eof);
+            Assert.Equal(1, (int)ReadVariant(rngCur, 0).Int64);
+            Assert.NotEqual(CalcDb.Isam.MoveOutcome.Moved, rngCur.MoveNext());
+        }
+
+        // BUG-CRB-041: saved-view cycles through UNION, derived subquery, and EXISTS fail cleanly without StackOverflowException.
+        QueryDefinitionCompilation unionCompiled = QueryDefinitionCompiler.Compile("SELECT ID FROM T UNION ALL SELECT ID FROM VCycUnion", isAdoDdl: false, allowOwnerAccess: true);
+        Assert.True(unionCompiled.Succeeded);
+        SchemaOutcome unionAdd = db.OpenSchemaWriter(out _)!.CreateQueryDef(
+            db.Workspace,
+            new CreateQueryDefRequest("VCycUnion", unionCompiled.Family, unionCompiled.Rows!),
+            0x40E6A2B93C4A6224UL,
+            0x40E6A2B93C4A6224UL,
+            out _);
+        Assert.True(unionAdd.Succeeded);
+        db.OnSchemaPublished(unionAdd.ExtentPages);
+        Assert.Null(BoundSelect.Prepare("SELECT ID FROM VCycUnion", db, out SqlFailure? fUnion));
+        Assert.NotNull(fUnion);
+        Assert.True(fUnion!.IsNotModelled || fUnion.Number == 3360);
+
+        Assert.True(ActionExecutor.Execute("CREATE VIEW VCycBase AS SELECT ID FROM VCycBase", db, source: ActionErrorSource.Ado).Succeeded);
+        Assert.Null(BoundSelect.Prepare("SELECT ID FROM (SELECT ID FROM VCycBase) AS S", db, out SqlFailure? fSub));
+        Assert.NotNull(fSub);
+        Assert.True(fSub!.IsNotModelled || fSub.Number == 3360);
+
+        Assert.True(ActionExecutor.Execute("CREATE VIEW VCycExists AS SELECT ID FROM T WHERE EXISTS (SELECT ID FROM VCycExists)", db, source: ActionErrorSource.Ado).Succeeded);
+        Assert.Null(BoundSelect.Prepare("SELECT ID FROM VCycExists", db, out SqlFailure? fExists));
+        Assert.NotNull(fExists);
+        Assert.True(fExists!.IsNotModelled || fExists.Number == 3360);
     }
 }

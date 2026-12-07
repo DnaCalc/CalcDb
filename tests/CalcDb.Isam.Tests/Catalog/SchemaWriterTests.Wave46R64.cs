@@ -420,6 +420,78 @@ public sealed partial class SchemaWriterTests
         Assert.Equal(CompactFailureKind.NotPlaintext, wrongSrcPwd.FailureKind);
     }
 
+    [Fact]
+    public void Wave46R64_accdb_new_password_io_failure_restores_old_cipher_and_surfaces_3043()
+    {
+        byte[] pga2 = ReadR64Handle("database-newpassword-and-encryption-accdb-mdb", "pga2");
+        Assert.True(DatabaseProtection.TryAuthenticate(pga2.AsSpan(0, D.PageSize), "pwl", out _, out IFormatPageCipher oldCipher, out _, D));
+
+        // Fail writing page 2 (after page 1 has already been overwritten with newCipher).
+        using var inner = new MemoryDatabaseFile([.. pga2], D.PageSize);
+        var failingFile = new FailOnPageWriteFile(inner, failPage: 2, D.PageSize);
+        using var enc = new EncryptedDatabaseFile(failingFile, failingFile, D.PageSize, oldCipher);
+        using var ws = new TransactionCoordinator(new LockerId(1)) { Publisher = new FileTarget(enc) };
+        var cache = new PageCache(enc, enc.Incarnation, D.PageSize, 128);
+        CatalogSnapshot cat = CatalogBootstrap.Open(cache, D, inner.PageCount, out _)!;
+
+        NewPasswordOutcome failed = DatabasePasswordService.ChangePassword(
+            cache, ws, cat, inner.PageCount, D, readOnly: false, exclusiveSession: true, "pwl", "pw2", enc);
+        Assert.False(failed.Succeeded);
+        Assert.Null(failed.NotModelledTag);
+        Assert.Equal(3043, failed.ErrorNumber);
+
+        // Old password still authenticates and every disk page decodes cleanly under oldCipher.
+        byte[] afterFail = inner.Snapshot();
+        Assert.True(DatabaseProtection.TryAuthenticate(afterFail.AsSpan(0, D.PageSize), "pwl", out _, out IFormatPageCipher reopenedCipher, out _, D));
+        using var inner2 = new MemoryDatabaseFile(afterFail, D.PageSize);
+        using var enc2 = new EncryptedDatabaseFile(inner2, inner2, D.PageSize, reopenedCipher);
+        var cache2 = new PageCache(enc2, enc2.Incarnation, D.PageSize, 128);
+        CatalogSnapshot? reopenedCat = CatalogBootstrap.Open(cache2, D, inner2.PageCount, out CatalogFailure? openFail);
+        Assert.NotNull(reopenedCat);
+        Assert.Null(openFail);
+        TableDefinition tDef2 = OpenTableFromCache(cache2, reopenedCat!, "T");
+        using var c2 = TableCursor.Open(cache2, D, tDef2, inner2.PageCount, 1, out _)!;
+        Assert.Equal(MoveOutcome.Moved, c2.MoveFirst());
+    }
+
+    private sealed class FailOnPageWriteFile(IPositionedFile inner, ulong failPage, int pageSize) : IPositionedFile, IPageSource
+    {
+        public ulong Incarnation => inner.Incarnation;
+
+        public FileIdentity Identity => inner.Identity;
+
+        public PageLoad Load(ImageId image, Memory<byte> frame, CancellationToken unwanted) =>
+            ((IPageSource)inner).Load(image, frame, unwanted);
+
+        public TransferReceipt ReadAt(ulong offset, Memory<byte> buffer, CancellationToken cancellation = default) =>
+            inner.ReadAt(offset, buffer, cancellation);
+
+        public TransferReceipt WriteAt(ulong offset, ReadOnlyMemory<byte> buffer, CancellationToken cancellation = default)
+        {
+            if (offset == failPage * (ulong)pageSize)
+            {
+                return new TransferReceipt
+                {
+                    FileIncarnation = Incarnation,
+                    RequestId = 1,
+                    RequestGeneration = 1,
+                    Attempted = new ByteRange(offset, (ulong)buffer.Length),
+                    Status = TransferStatus.Failed,
+                    ProvenPrefixBytes = 0,
+                };
+            }
+            return inner.WriteAt(offset, buffer, cancellation);
+        }
+
+        public FileOperationResult Flush() => inner.Flush();
+
+        public ulong GetExtent() => inner.GetExtent();
+
+        public FileOperationResult SetExtent(ulong extent) => inner.SetExtent(extent);
+
+        public void Dispose() { }
+    }
+
     private sealed class FileTarget(IPositionedFile file) : IPublicationTarget
     {
         public IPositionedFile? Writable(PageCache cache, IReadOnlyCollection<ulong> pages, out string? failure)

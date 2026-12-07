@@ -981,7 +981,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         // r-sql-1/sub-exists-demand, r-q-expr-sql/sub-corr-shapes: plain single-table EXISTS never evaluates SELECT
         // projections (e.g. SELECT CLng(t), SELECT 1 / x.Denominator) and stops at the first matching row.
         if (!plan.IsUnion && !plan.Grouped && plan.Predicate == SelectPredicate.All && plan.Top is null
-            && plan.Tree is null && plan.Sources.Count == 1 && plan.Sources[0].Subquery is null)
+            && plan.Tree is null && plan.Sources.Count == 1 && plan.Sources[0].Subquery is null
+            && plan.ComplexExpansionList.Count == 0)
         {
             RowReader? reader = database.OpenRows(plan.Sources[0].Table, out string? storage);
             if (reader is null)
@@ -3033,7 +3034,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         {
             rows = null;
             failure = null;
-            if (plan.Where is null || plan.Sources.Count != 1 || plan.Sources[0].Subquery is not null)
+            if (plan.Where is null || plan.Sources.Count != 1 || plan.Sources[0].Subquery is not null || plan.ComplexExpansionList.Count > 0)
             {
                 return false;
             }
@@ -3162,7 +3163,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         {
             candidates = null;
             failure = null;
-            if (plan.Where is null || plan.Sources.Count != 1 || plan.Sources[0].Subquery is not null)
+            if (plan.Where is null || plan.Sources.Count != 1 || plan.Sources[0].Subquery is not null || plan.ComplexExpansionList.Count > 0)
             {
                 return false;
             }
@@ -3185,8 +3186,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 {
                     continue;
                 }
-                ColumnDescriptor col = table.Columns[pi.Columns[0].PhysicalNumber];
-                if (col.TypeCode is not (NativeTypes.Byte or NativeTypes.Integer or NativeTypes.Long))
+                ColumnDescriptor? col = table.Columns.FirstOrDefault(c => c.PhysicalNumber == pi.Columns[0].PhysicalNumber);
+                if (col is null || col.TypeCode is not (NativeTypes.Byte or NativeTypes.Integer or NativeTypes.Long))
                 {
                     continue;
                 }
@@ -5788,6 +5789,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             List<AggregateSpec> aggregates = plan.Aggregates;
             _slotWidth = keys + aggregates.Count;
             var states = new List<AggregateState>();
+            using var statesScope = new AggregateListScope(states);
             var sorted = new List<int>(); // group indexes ascending by key
             if (keys == 0)
             {
@@ -5954,11 +5956,6 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     {
                         // r-par-1/fold-double-large-var FLI (4098 rows/group): rotated multi-leaf indexed feed order;
                         // r-q67-ready-gate/fgi-fgp-fold-and-locale-extra-accdb (2beab66e9a.a1): 4096 groups x 3 rows keep id order.
-                        for (int i = 0; i < states.Count; i++)
-                        {
-                            AggregateState st = states[i];
-                            SelectValues.Clear(ref st.Value);
-                        }
                         failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.FeedOrderIndex", "an order-sensitive aggregate grouped by an indexed key: the feed order through the index is not identified (PAR-FOLD)");
                         return null;
                     }
@@ -7077,6 +7074,18 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             for (int k = 0; k < count; k++)
             {
                 SelectValues.Clear(ref probe[k]);
+            }
+        }
+
+        private readonly ref struct AggregateListScope(List<AggregateState> states)
+        {
+            public void Dispose()
+            {
+                Span<AggregateState> span = CollectionsMarshal.AsSpan(states);
+                for (int i = 0; i < span.Length; i++)
+                {
+                    SelectValues.Clear(ref span[i].Value);
+                }
             }
         }
 

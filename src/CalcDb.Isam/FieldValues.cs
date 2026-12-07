@@ -353,6 +353,11 @@ public static class FieldEncoder
                 break;
             case (NativeTypes.Text, NativeKind.Text):
                 string text = value.Text ?? "";
+                if (text.Length == 0)
+                {
+                    failure = "NotModelled.CalculatedEmptyText: encoding non-null empty string in a calculated Text column is not recorded (0-byte calculated wrapper decodes as Null per lab-hrv-b15)";
+                    return false;
+                }
                 if (text.Length > 243)
                 {
                     failure = $"NotModelled.CalculatedTextLength: {text.Length}-char value exceeds 243-char calculated Text ceiling";
@@ -576,7 +581,7 @@ public static class FieldDecoder
             return NativeValue.Fail(failure!);
         }
         ReadOnlySpan<byte> payload = bytes[at];
-        if (payload.IsEmpty && type is not (NativeTypes.Text or NativeTypes.Memo))
+        if (payload.IsEmpty)
         {
             return NativeValue.Null;
         }

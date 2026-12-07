@@ -369,6 +369,13 @@ public static class TableDefEncoder
     private static int WriteName(Span<byte> page, int pos, string name, int lengthBytes)
     {
         int byteCount = Encoding.Unicode.GetByteCount(name);
+        if (byteCount > TableDefDecoder.MaxNameBytes)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(name),
+                byteCount,
+                $"TableDef identifier '{name}' exceeds {TableDefDecoder.MaxNameBytes} UTF-16 bytes ({byteCount} bytes).");
+        }
         BinaryPrimitives.WriteUInt16LittleEndian(page[pos..], (ushort)byteCount);
         Encoding.Unicode.GetBytes(name, page.Slice(pos + lengthBytes, byteCount));
         return pos + lengthBytes + byteCount;

@@ -16,7 +16,37 @@ namespace CalcDb.Sql;
 /// </summary>
 internal static unsafe class DomainEvaluator
 {
+    [ThreadStatic]
+    private static int t_domainDepth;
+
     public static bool Evaluate(
+        ISqlDatabase database,
+        DomainFunction function,
+        ReadOnlySpan<NativeVariant> args,
+        int site,
+        out NativeVariant result,
+        out ExpressionFailure? failure,
+        ExpressionHostContext? hostContext = null)
+    {
+        result = default;
+        failure = null;
+        if (t_domainDepth >= BoundSelect.SqlBindContext.MaxRecursionDepth)
+        {
+            failure = Ace(3360, "Query is too complex.", site);
+            return false;
+        }
+        t_domainDepth++;
+        try
+        {
+            return EvaluateCore(database, function, args, site, out result, out failure, hostContext);
+        }
+        finally
+        {
+            t_domainDepth--;
+        }
+    }
+
+    private static bool EvaluateCore(
         ISqlDatabase database,
         DomainFunction function,
         ReadOnlySpan<NativeVariant> args,
@@ -150,7 +180,8 @@ internal static unsafe class DomainEvaluator
                 database,
                 out BoundSelect.DomainPlan? plan,
                 out SqlFailure? bindFail,
-                effectiveHostContext))
+                effectiveHostContext,
+                new BoundSelect.SqlBindContext(recursionDepth: t_domainDepth)))
             {
                 failure = FromSqlFailure(bindFail!, site);
                 return false;
@@ -388,7 +419,13 @@ internal static unsafe class DomainEvaluator
         string sql = criteriaText.Length > 0
             ? $"SELECT {exprText} FROM [{domainName}] WHERE {criteriaText}"
             : $"SELECT {exprText} FROM [{domainName}]";
-        using BoundSelect? plan = BoundSelect.Prepare(sql, database, out SqlFailure? prepFail, hostContext: hostContext);
+        using BoundSelect? plan = BoundSelect.Prepare(
+            sql,
+            database,
+            out SqlFailure? prepFail,
+            ansi92Like: false,
+            hostContext: hostContext,
+            bindContext: new BoundSelect.SqlBindContext(recursionDepth: t_domainDepth));
         if (plan is null)
         {
             failure = FromSqlFailure(prepFail!, site);

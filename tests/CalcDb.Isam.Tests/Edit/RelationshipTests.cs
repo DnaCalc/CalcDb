@@ -523,6 +523,76 @@ public sealed class RelationshipTests(ITestOutputHelper output)
         }
     }
 
+    [Fact]
+    public void Multiple_cascading_relationships_to_same_child_table_refuse_cleanly()
+    {
+        // BUG-REV-020: RelationshipProbe.CheckUpdate / CheckDelete must count cascading relationships rather than
+        // deduplicating child table names, so two cascading FKs targeting the same child table refuse cleanly.
+        using var fixture = new ReplayFixture(RelAccdb);
+        using var ws = NewWorkspace(fixture);
+
+        var r1 = new Relationship(
+            "R_Casc1",
+            "Parent",
+            "Child1",
+            Attributes: 0x100 | 0x1000,
+            [new RelationshipColumn("ID", "PID", 0)]);
+        var r2 = new Relationship(
+            "R_Casc2",
+            "Parent",
+            "Child1",
+            Attributes: 0x100 | 0x1000,
+            [new RelationshipColumn("ID", "PID", 0)]);
+        var relCtx = new CatalogRelationshipContext(fixture.Cache, D, [r1, r2], fixture.Image.PageCount, name => fixture.Table(name)?.Context);
+
+        (TableDefinition parentTable, TableEditContext existingParentCtx) = fixture.Table("Parent")!.Value;
+        (TableDefinition childTable, TableEditContext existingChildCtx) = fixture.Table("Child1")!.Value;
+        IRelationshipProbe? parentProbe = relCtx.ForTable("Parent", parentTable);
+        IRelationshipProbe? childProbe = relCtx.ForTable("Child1", childTable);
+        Assert.NotNull(parentProbe);
+
+        var parentCtx = new TableEditContext(
+            existingParentCtx.Semantics,
+            new StoredUniqueProbe(fixture.Cache, D, parentTable, fixture.Image.PageCount),
+            7177,
+            hasRelationships: true,
+            new TableFootprints(fixture.Cache, D, parentTable, fixture.Image.PageCount),
+            parentProbe);
+        var childCtx = new TableEditContext(
+            existingChildCtx.Semantics,
+            new StoredUniqueProbe(fixture.Cache, D, childTable, fixture.Image.PageCount),
+            7177,
+            hasRelationships: true,
+            new TableFootprints(fixture.Cache, D, childTable, fixture.Image.PageCount),
+            childProbe);
+
+        // Seed Parent (1) and Child1 (1, PID=1) under a non-cascading setup first.
+        Assert.True(InsertRow(fixture, ws, "Parent", ("ID", I4(1))).Succeeded);
+        using (IRecordCursor cCursor = fixture.Open(childTable, 1)!)
+        using (var cFrame = new EditFrame(childCtx, cCursor, ws))
+        {
+            Assert.True(cFrame.AddNew().Succeeded);
+            Assert.True(cFrame.Assign(Col(childTable, "ID"), I4(10)).Succeeded);
+            Assert.True(cFrame.Assign(Col(childTable, "PID"), I4(1)).Succeeded);
+            Assert.True(cFrame.Update().Succeeded);
+        }
+
+        // Updating or deleting Parent row 1 hits both R_Casc1 and R_Casc2 targeting Child1 and refuses cleanly.
+        using IRecordCursor pCursor = fixture.Open(parentTable, 1)!;
+        Assert.Equal(MoveOutcome.Moved, pCursor.MoveFirst());
+        using var pFrame = new EditFrame(parentCtx, pCursor, ws);
+        Assert.True(pFrame.Edit().Succeeded);
+        Assert.True(pFrame.Assign(Col(parentTable, "ID"), I4(2)).Succeeded);
+        UpdateOutcome updRefused = pFrame.Update();
+        Assert.False(updRefused.Succeeded);
+        Assert.Equal(MutationOpen.Relationship, updRefused.Open);
+        pFrame.CancelUpdate();
+
+        UpdateOutcome delRefused = pFrame.Delete();
+        Assert.False(delRefused.Succeeded);
+        Assert.Equal(MutationOpen.Relationship, delRefused.Open);
+    }
+
     private static TransactionCoordinator NewWorkspace(ReplayFixture fixture) =>
         new(new LockerId(1)) { Publisher = fixture, Clock = static () => TimeSpan.Zero };
 

@@ -473,6 +473,106 @@ public sealed class CalculatedColumnMutationTests
         }
     }
 
+    [Fact]
+    public void Empty_calculated_text_and_memo_payload_decodes_as_null()
+    {
+        // BUG-HRV-052: 0-byte inner payload inside a 23-byte calculated Text/Memo blob represents Null (VT_NULL)
+        // per evidence/r-fmt-1/read-accdb-calculated and lab-hrv-b15 (ucanaccess-alterTable.accdb eee), while
+        // encoding non-null "" into calculated Text/Memo stays refused (NotModelled.CalculatedEmptyText).
+        byte[] empty = ArtifactStore.ForRepository(ReplayFixture.Root()).ReadAll(EmptyAccdb);
+        using var session = new MemorySession(empty);
+        ExpressionRuleBinder binder = MakeBinder();
+
+        SchemaOutcome created = session.Writer().CreateTable(
+            session.Workspace,
+            new CreateTableRequest(
+                "CTNull",
+                [
+                    new NewField("ID", NewFieldType.Long),
+                    new NewField("T", NewFieldType.Text, Size: 20, AllowZeroLength: true),
+                    new NewField("CT", NewFieldType.Text, Size: 40, Expression: "[T]"),
+                    new NewField("CM", NewFieldType.Memo, Expression: "[T]"),
+                ],
+                SchemaRoute.Dao,
+                RuleBinder: binder),
+            dateCreateBits: 0x40E6A2B93C4A6224UL,
+            dateUpdateBits: 0x40E6A2B93C4A6224UL);
+        Assert.True(created.Succeeded, $"{created.Refused} {created.Accepted}");
+        session.Close();
+
+        (TableDefinition table, _, TableEditContext ctx, MutationSemantics sem) = session.OpenTable("CTNull", binder);
+        byte[] emptyCalcText = ScalarCodecs.WrapCalculated([], D.Payload);
+        byte[] emptyCalcMemo = LongValuePlan.EncodeInline(emptyCalcText);
+        RowId rowId;
+        using (sem)
+        using (var cursor = TableCursor.Open(session.Cache, D, table, session.Pages, 1, out _))
+        {
+            var frame = new EditFrame(ctx, cursor!, session.Workspace);
+            var cleanup = new List<OwnedVariant>();
+            try
+            {
+                // Encoding "" into calculated Text is refused cleanly (NotModelled.CalculatedEmptyText) instead of
+                // emitting a 23-byte N=0 wrapper that ReadCalculated decodes as Null.
+                Assert.False(FieldEncoder.TryEncodeCalculated(new NativeValue(NativeKind.Text) { Text = "" }, table.Columns[2], D, out _, out string? calcEmptyFail));
+                Assert.StartsWith("NotModelled.CalculatedEmptyText", calcEmptyFail, StringComparison.Ordinal);
+
+                // Write a real row with T="x", then replace CT and CM on the data page with 23-byte N=0 payloads.
+                Assert.True(frame.AddNew().Succeeded);
+                Assert.True(frame.Assign(table.Columns[0], I4(1)).Succeeded);
+                Assert.True(frame.Assign(table.Columns[1], Bstr("x", cleanup)).Succeeded);
+                UpdateOutcome inserted = frame.Update();
+                Assert.True(inserted.Succeeded, $"{inserted.Error} {inserted.Open} {inserted.Detail}");
+                session.Close();
+            }
+            finally
+            {
+                foreach (OwnedVariant o in cleanup)
+                {
+                    o.Dispose();
+                }
+            }
+
+            using var locate = TableCursor.Open(session.Cache, D, table, session.Pages, 1, out _)!;
+            Assert.Equal(MoveOutcome.Moved, locate.MoveFirst());
+            rowId = locate.CurrentRow!.Value;
+        }
+
+        byte[] idBytes = [1, 0, 0, 0];
+        Assert.True(TextCodec.TryEncode("x", TextCompressionPolicy.CompressIfNotLonger, out byte[]? xBytes, out string? xFail), xFail);
+        Assert.True(
+            RowEncoder.TryEncode(
+                table,
+                [
+                    EncodedField.OfBytes(idBytes),
+                    EncodedField.OfBytes(xBytes!),
+                    EncodedField.OfBytes(emptyCalcText),
+                    EncodedField.OfBytes(emptyCalcMemo),
+                ],
+                D,
+                out byte[]? patchedRow,
+                out string? rowFail),
+            rowFail);
+
+        byte[] image = session.File.Snapshot();
+        Span<byte> dataPage = image.AsSpan(checked((int)rowId.Page * D.PageSize), D.PageSize);
+        Assert.True(DataPages.TryReplaceRow(dataPage, rowId.Row, patchedRow!, D, out string? repFail), repFail);
+
+        using var patched = new MemorySession(image);
+        (TableDefinition patchedTable, _, _, MutationSemantics patchedSem) = patched.OpenTable("CTNull", binder);
+        using (patchedSem)
+        using (var read = TableCursor.Open(patched.Cache, D, patchedTable, patched.Pages, 1, out _))
+        {
+            Assert.NotNull(read);
+            Assert.Equal(MoveOutcome.Moved, read!.MoveFirst());
+            FieldResult calcText = read.Read(patchedTable.Columns[2]);
+            Assert.True(calcText.Succeeded, calcText.Failure?.ToString());
+            Assert.Equal(NativeKind.Null, calcText.Value.Kind);
+            FieldResult calcMemo = read.Read(patchedTable.Columns[3]);
+            Assert.True(calcMemo.Succeeded, calcMemo.Failure?.ToString());
+            Assert.Equal(NativeKind.Null, calcMemo.Value.Kind);
+        }
+    }
+
     private static bool ContainsSequence(byte[] haystack, byte[] needle)
     {
         for (int i = 0; i <= haystack.Length - needle.Length; i++)
