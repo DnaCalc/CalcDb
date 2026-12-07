@@ -1014,26 +1014,25 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         {
             ColumnDescriptor c = columns[i];
             NativeValue v = values[i];
-            if (ScalarCodecs.IsCalculated(c, _d.Payload))
+            if (IsCalculatedMemo(c))
+            {
+                // Calculated Memo long values share LVAL / inline placement with wrapped payload
+                // (including 23B zero wrapper for ""/Null per evidence/r-q74-lab-ready-gate/calc-memo-decimal-empty-accdb 60435d744e.a1).
+            }
+            else if (ScalarCodecs.IsCalculated(c, _d.Payload))
             {
                 if (c.IsFixed)
                 {
                     return NotWritten($"calculated column {c.Name}: fixed calculated-column insert is not written");
                 }
-                if (c.TypeCode == NativeTypes.Memo && c.CalculatedResultType == NativeTypes.Memo && v.Kind != NativeKind.Null)
+                if (!FieldEncoder.TryEncodeCalculated(v, c, _d, out encoded[i], out string? calcFailure))
                 {
-                    // Calculated Memo long values share LVAL / inline placement with wrapped payload.
+                    return NotWritten($"field {c.Name}: {calcFailure}");
                 }
-                else
-                {
-                    if (!FieldEncoder.TryEncodeCalculated(v, c, _d, out encoded[i], out string? calcFailure))
-                    {
-                        return NotWritten($"field {c.Name}: {calcFailure}");
-                    }
-                    continue;
-                }
+                continue;
             }
-            if (c.TypeCode is NativeTypes.Memo or NativeTypes.Ole && v.Kind != NativeKind.Null)
+            if ((c.TypeCode is NativeTypes.Memo or NativeTypes.Ole && v.Kind != NativeKind.Null)
+                || IsCalculatedMemo(c))
             {
                 if (PrepareLongValuePayload(c, v, seen, out string? lvFailure) is not { } prepared)
                 {
@@ -2297,14 +2296,14 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                 {
                     fields[i] = EncodedField.OfBytes(body[read.Start..read.End].ToArray());
                 }
-                if (c.TypeCode is NativeTypes.Memo or NativeTypes.Ole && read.Outcome == FieldOutcome.Bytes
+                if (UsesLongValueStorage(c) && read.Outcome == FieldOutcome.Bytes
                     && LongValuePlan.Inspect(body[read.Start..read.End], out _) is { Form: LongValueForm.Inline })
                 {
                     hasUnchangedInlineLongValue = true;
                 }
                 continue;
             }
-            if (c.TypeCode is NativeTypes.Memo or NativeTypes.Ole && stored[i].Kind != NativeKind.Null)
+            if (UsesLongValueStorage(c) && stored[i].Kind != NativeKind.Null)
             {
                 FieldRead oldRead = envelope.ReadField(c, knownFixedEnd);
                 if (oldRead.Outcome != FieldOutcome.Bytes)
@@ -2320,7 +2319,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                 }
                 if (oldPlan.Form == LongValueForm.Chain)
                 {
-                    if (c.TypeCode != NativeTypes.Memo)
+                    if (c.TypeCode != NativeTypes.Memo && !IsCalculatedMemo(c))
                     {
                         failure = $"field {c.Name} of row {row.Root}: freeing a chained Long Binary (OLE) long value is not recorded (R-FMT-2 LV form selection and Overflow / deletion Open; all lv-op-* and lv-free-timing-* records use Memo)";
                         return null;
@@ -2345,8 +2344,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                 }
                 oldLongValues.Add((c, oldBytes));
             }
-            if (ScalarCodecs.IsCalculated(c, _d.Payload)
-                && !(c.TypeCode == NativeTypes.Memo && c.CalculatedResultType == NativeTypes.Memo && v.Kind != NativeKind.Null))
+            if (ScalarCodecs.IsCalculated(c, _d.Payload) && !IsCalculatedMemo(c))
             {
                 if (c.IsFixed)
                 {
@@ -2363,7 +2361,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             {
                 fields[i] = EncodedField.OfBoolean(v.Boolean);
             }
-            else if (v.Kind == NativeKind.Null)
+            else if (v.Kind == NativeKind.Null && !IsCalculatedMemo(c))
             {
                 if (c.IsFixed)
                 {
@@ -2391,7 +2389,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                 }
                 fields[i] = EncodedField.OfBytes(bytes);
             }
-            else if (c.TypeCode is NativeTypes.Memo or NativeTypes.Ole)
+            else if (UsesLongValueStorage(c))
             {
                 if (PrepareLongValuePayload(c, v, seen, out failure) is not { } prepared)
                 {
@@ -2894,6 +2892,15 @@ public sealed class SameWidthWriter(TableFootprints footprints)
     /// and OLE (<c>r-fmt-2b-w-mdb</c>, <c>r-fmt-2-pres-1-world-mdb</c>); compressed single-page MDB Memo stays refused.</item>
     /// </list>
     /// </summary>
+    private bool IsCalculatedMemo(ColumnDescriptor column) =>
+        ScalarCodecs.IsCalculated(column, _d.Payload)
+        && column.TypeCode is NativeTypes.Memo or NativeTypes.Text
+        && column.CalculatedResultType == NativeTypes.Memo;
+
+    private bool UsesLongValueStorage(ColumnDescriptor c) =>
+        c.TypeCode is NativeTypes.Memo or NativeTypes.Ole
+        || (ScalarCodecs.IsCalculated(c, _d.Payload) && c.CalculatedResultType == NativeTypes.Memo);
+
     private PreparedLongValue? PrepareLongValuePayload(ColumnDescriptor c, in NativeValue value, PrivateOverlay? seen, out string? failure)
     {
         byte[]? payload;
@@ -2902,31 +2909,26 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         string? textSource = null;
         if (ScalarCodecs.IsCalculated(c, _d.Payload))
         {
-            if (c.TypeCode == NativeTypes.Memo && c.CalculatedResultType == NativeTypes.Memo && value.Kind == NativeKind.Text)
+            if (c.TypeCode is NativeTypes.Memo or NativeTypes.Text && c.CalculatedResultType == NativeTypes.Memo && value.Kind is NativeKind.Text or NativeKind.Null)
             {
-                textSource = value.Text ?? "";
-                if (textSource.Length == 0)
-                {
-                    failure = "NotModelled.CalculatedEmptyText: encoding non-null empty string in a calculated Memo column is not recorded (0-byte calculated wrapper decodes as Null per lab-hrv-b15)";
-                    return null;
-                }
+                textSource = value.Kind == NativeKind.Null ? "" : (value.Text ?? "");
                 rawLength = textSource.Length * 2;
-                if (!TextCodec.TryEncode(textSource, TextCompressionPolicy.CompressIfNotLonger, out byte[]? inner, out failure))
+                byte[]? inner = [];
+                if (textSource.Length > 0 && !TextCodec.TryEncode(textSource, TextCompressionPolicy.CompressIfNotLonger, out inner, out failure))
                 {
                     return null;
                 }
                 byte[] wrapped = ScalarCodecs.WrapCalculated(inner!, _d.Payload);
-                bool rawInline = rawLength <= LongValuePlan.InlinePayloadMax;
                 bool wrappedInline = wrapped.Length <= LongValuePlan.InlinePayloadMax;
-                if (rawInline != wrappedInline || wrapped.Length > LongValuePlan.SingleRowPayloadMax)
+                if (wrapped.Length > LongValuePlan.SingleRowPayloadMax)
                 {
-                    failure = $"calculated Memo payload ({rawLength} raw / {wrapped.Length} wrapped bytes) is in an unrecorded inline-vs-LVAL or chained range";
+                    failure = $"calculated Memo payload ({rawLength} raw / {wrapped.Length} wrapped bytes) exceeds single-row LVAL range";
                     return null;
                 }
                 failure = null;
                 return new PreparedLongValue(wrapped, wrapped.Length, wrappedInline, textSource);
             }
-            failure = $"calculated column {c.Name} long-value encoding is recorded only for Text-valued Memo";
+            failure = $"calculated column {c.Name} long-value encoding is recorded only for Text/Null-valued Memo";
             return null;
         }
         if (c.TypeCode == NativeTypes.Memo && value.Kind == NativeKind.Text)

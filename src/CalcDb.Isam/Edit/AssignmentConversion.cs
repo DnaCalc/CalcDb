@@ -183,7 +183,9 @@ public static unsafe class AssignmentConversion
                 }
                 if (resultType == NativeTypes.Text && text.Length > 243)
                 {
-                    return Open(MutationOpen.ColumnType);
+                    // evidence/r-q74-lab-ready-gate/calc-memo-decimal-empty-accdb (60435d744e.a1, CTFromM):
+                    // calculated dbText truncates values longer than 243 chars at 243.
+                    text = text[..243];
                 }
                 return new ConversionResult(new NativeValue(NativeKind.Text) { Text = text });
             }
@@ -516,6 +518,10 @@ public static unsafe class AssignmentConversion
             return Open(MutationOpen.ConversionNotRecorded);
         }
         ReadOnlySpan<char> text = Bstrs.Chars(incoming.Pointer);
+        if (text.Length >= 8 && text.StartsWith("{guid ", StringComparison.OrdinalIgnoreCase) && text[^1] == '}')
+        {
+            text = text[6..^1].Trim();
+        }
         if (text.Length != 38 || text[0] != '{' || text[^1] != '}' || !System.Guid.TryParseExact(text, "B", out Guid parsed))
         {
             return new ConversionResult(default, new MutationError(MutationError.Conversion, MutationErrorSource.Field));

@@ -17,7 +17,9 @@ public readonly record struct RenderedSql(string? Text, string? NotModelled)
 /// reopened text of r-cat-1/querydefs and the CAT-Q matrix:
 /// <list type="bullet">
 /// <item>clauses on lines of their own, CR LF between them, and a closing <c>;</c> plus CR LF;</item>
-/// <item>stored expressions, aliases and names verbatim (no quoting added: an alias stored as <c>Bä€</c> stays bare);</item>
+/// <item>stored expressions verbatim; identifiers, aliases, parameters, <c>INSERT INTO</c> targets and
+/// <c>UPDATE SET</c> targets bracket-quoted when containing spaces, punctuation, or reserved SQL keywords (e.g.
+/// <c>[User Name]</c>, <c>[Ex Tax]</c>, while non-ASCII letter aliases such as <c>Bä€</c> stay bare);</item>
 /// <item><c>PARAMETERS a Long, b Text ( 20 );</c> on the first line; projections joined by <c>", "</c>, an alias as
 /// <c>expr AS alias</c>; <c>DISTINCT</c>, <c>DISTINCTROW</c>, <c>TOP n</c> and <c>TOP n PERCENT</c> from the option bits;</item>
 /// <item>a descending sort term as <c>expr DESC</c> followed by <c>" , "</c> before the next term (CAT-Q's
@@ -52,14 +54,16 @@ public static class QuerySql
         {
             return RenderedSql.Refuse($"query flag class 0x{q.FlagClass:X2}");
         }
-        if (q.Rows.Any(r => r.Attribute is QueryAttributes.ExternalDatabase))
+        if (family != QueryFamily.PassThrough
+            && q.Rows.Any(r => r.Attribute is QueryAttributes.ExternalDatabase
+                && (!string.IsNullOrEmpty(r.Expression) || !string.IsNullOrEmpty(r.Name1) || !string.IsNullOrEmpty(r.Name2))))
         {
             return RenderedSql.Refuse("an external-database row (attribute 4)");
         }
         return family switch
         {
             QueryFamily.DataDefinition or QueryFamily.PassThrough => q.TypeRow?.Expression is { } verbatim
-                ? RenderedSql.Of(verbatim)
+                ? RenderedSql.Of(verbatim.TrimEnd('\0'))
                 : RenderedSql.Refuse($"a {family} query without type-row text"),
             QueryFamily.Union => Union(q),
             _ => Statement(q, family),
@@ -80,10 +84,15 @@ public static class QuerySql
             return RenderedSql.Refuse(optionFailure ?? $"UNION option bits 0x{options:X4}");
         }
         bool hasOrderBy = q.Role(QueryAttributes.OrderBy).Any();
+        string firstTrimmed = first.TrimEnd(' ');
+        string joiner = (options & Distinct) != 0 ? "UNION " : "UNION ALL ";
         var sql = new StringBuilder();
-        sql.Append(first.TrimEnd(' '))
-            .Append((options & Distinct) != 0 ? " UNION " : " UNION ALL ")
-            .Append(hasOrderBy ? second.TrimEnd(' ') : second);
+        sql.Append(firstTrimmed);
+        if (!firstTrimmed.EndsWith('\n') && !firstTrimmed.EndsWith('\r'))
+        {
+            sql.Append(' ');
+        }
+        sql.Append(joiner).Append(hasOrderBy ? second.TrimEnd(' ') : second);
         if (OrderBy(q, sql) is { } orderFailure)
         {
             return RenderedSql.Refuse(orderFailure);
@@ -154,7 +163,7 @@ public static class QuerySql
                     {
                         return RenderedSql.Refuse("a make-table query without a target");
                     }
-                    sql.Append(" INTO ").Append(target);
+                    sql.Append(" INTO ").Append(QuoteIdentifier(target));
                 }
                 break;
             }
@@ -164,7 +173,8 @@ public static class QuerySql
                 {
                     return RenderedSql.Refuse("an append query without a target or outputs");
                 }
-                if (outputs.All(o => o.Name2 is not null && o.Expression is not null && o.Name1 is null && o.Flag == unchecked((short)0x8000)))
+                string quotedTarget = QuoteIdentifier(target);
+                if (outputs.All(o => o.Expression is not null && o.Name1 is null && o.Flag == unchecked((short)0x8000)))
                 {
                     if (options != 0 || q.Role(QueryAttributes.Source).Any() || q.Role(QueryAttributes.Join).Any()
                         || q.Role(QueryAttributes.Where).Any() || q.Role(QueryAttributes.GroupBy).Any()
@@ -172,8 +182,19 @@ public static class QuerySql
                     {
                         return RenderedSql.Refuse("an INSERT VALUES query with options or table clauses (not observed)");
                     }
+                    bool allNamed = outputs.All(o => o.Name2 is not null);
+                    bool allPositional = outputs.All(o => o.Name2 is null);
+                    if (!allNamed && !allPositional)
+                    {
+                        return RenderedSql.Refuse("an INSERT VALUES query mixing named and positional outputs");
+                    }
                     // r-q39-querydef-bytes/action-insert-values-accdb: INSERT INTO T ( ID, V, W )\r\nVALUES (1, 10, 'a');\r\n
-                    sql.Append("INSERT INTO ").Append(target).Append(" ( ").AppendJoin(", ", outputs.Select(o => o.Name2)).Append(" )").Append(Line)
+                    sql.Append("INSERT INTO ").Append(quotedTarget);
+                    if (allNamed)
+                    {
+                        sql.Append(" ( ").AppendJoin(", ", outputs.Select(o => QuoteIdentifier(o.Name2!))).Append(" )");
+                    }
+                    sql.Append(Line)
                        .Append("VALUES (").AppendJoin(", ", outputs.Select(o => o.Expression)).Append(");").Append(Line);
                     return RenderedSql.Of(sql.ToString());
                 }
@@ -181,7 +202,7 @@ public static class QuerySql
                 {
                     return RenderedSql.Refuse("an append query whose outputs are not all mapped to target columns");
                 }
-                sql.Append("INSERT INTO ").Append(target).Append(" ( ").AppendJoin(", ", outputs.Select(o => o.Name2)).Append(" )").Append(Line);
+                sql.Append("INSERT INTO ").Append(quotedTarget).Append(" ( ").AppendJoin(", ", outputs.Select(o => QuoteIdentifier(o.Name2!))).Append(" )").Append(Line);
                 if (Select(sql, options, TopCount(q), outputs) is { } selectFailure)
                 {
                     return RenderedSql.Refuse(selectFailure);
@@ -198,17 +219,28 @@ public static class QuerySql
                     return RenderedSql.Refuse("an UPDATE other than assignments to one table");
                 }
                 // r-q39-querydef-bytes/action-update-accdb and action-update-mdb: UPDATE T SET V = 1, W = 'x'\r\nWHERE ID = 1;\r\n
-                sql.Append("UPDATE ").Append(table).Append(" SET ")
-                   .AppendJoin(", ", outputs.Select(o => $"{o.Name2} = {o.Expression}"));
+                sql.Append("UPDATE ").Append(QuoteIdentifier(table)).Append(" SET ")
+                   .AppendJoin(", ", outputs.Select(o => $"{QuoteColumnTarget(o.Name2!)} = {o.Expression}"));
                 return Tail(q, sql, from: false, family);
             }
             case QueryFamily.Delete:
             {
-                if (outputs.Length != 0 || options != 0)
+                if (options != 0)
                 {
-                    return RenderedSql.Refuse("a DELETE with output rows or options");
+                    return RenderedSql.Refuse("a DELETE with options");
                 }
-                sql.Append("DELETE *");
+                if (outputs.Length == 0)
+                {
+                    sql.Append("DELETE *");
+                    break;
+                }
+                if (outputs.Any(o => o.Expression is null || o.Name1 is not null || o.Name2 is not null || (o.Flag ?? 0) != 0))
+                {
+                    return RenderedSql.Refuse("a DELETE with unexpected output rows");
+                }
+                // evidence/r-q73-lab-ready-gate/querysql-attr4-aliases-multijoin-groupby-params-accdb (r-q73-q3.a1 QDelCol, QDelStar):
+                // DELETE D.X / DELETE D.* stores the target expression(s) in Output rows.
+                sql.Append("DELETE ").AppendJoin(", ", outputs.Select(o => o.Expression));
                 break;
             }
             default:
@@ -233,9 +265,10 @@ public static class QuerySql
             {
                 return $"PARAMETERS type {p.NativeType} (its spelling is not observed)";
             }
-            sql.Append(i == 0 ? "" : ", ").Append(p.Name).Append(' ').Append(typeName);
-            if (p.NativeType == CalcDb.Format.NativeTypes.Text && p.TextSize is > 0 and int size)
+            sql.Append(i == 0 ? "" : ", ").Append(QuoteIdentifier(p.Name)).Append(' ').Append(typeName);
+            if (p.NativeType == CalcDb.Format.NativeTypes.Text)
             {
+                int size = p.TextSize is > 0 and int s ? s : 255;
                 sql.Append(" ( ").Append(size).Append(" )");
             }
         }
@@ -243,11 +276,16 @@ public static class QuerySql
         return null;
     }
 
-    /// <summary>The declaration type spellings the reopened SQL shows (r-cat-1/querydefs: Short, Long, Text).</summary>
+    /// <summary>The declaration type spellings the reopened SQL shows (r-cat-1/querydefs, r-q73-q3.a1, 0d71580177.a1).</summary>
     private static string? ParameterTypeName(short nativeType) => nativeType switch
     {
+        0 => "Value",
+        CalcDb.Format.NativeTypes.Boolean => "Bit",
         CalcDb.Format.NativeTypes.Integer => "Short",
         CalcDb.Format.NativeTypes.Long => "Long",
+        CalcDb.Format.NativeTypes.Currency => "Currency",
+        CalcDb.Format.NativeTypes.Double => "IEEEDouble",
+        CalcDb.Format.NativeTypes.DateTime => "DateTime",
         CalcDb.Format.NativeTypes.Text => "Text",
         _ => null,
     };
@@ -270,7 +308,7 @@ public static class QuerySql
     private static string? Select(StringBuilder sql, short options, string? topCount, QueryRow[] outputs)
     {
         if ((options & ~(Star | Distinct | DistinctRow | Top | Percent)) != 0 || ((options & Percent) != 0 && (options & Top) == 0)
-            || ((options & Distinct) != 0 && (options & (DistinctRow | Top)) != 0) || ((options & DistinctRow) != 0 && (options & Top) != 0))
+            || ((options & Distinct) != 0 && (options & (DistinctRow | Top)) != 0))
         {
             return $"SELECT option bits 0x{options:X4} (a combination not observed)";
         }
@@ -315,7 +353,7 @@ public static class QuerySql
         return null;
     }
 
-    private static string Projection(QueryRow output) => output.Name1 is { } alias ? $"{output.Expression} AS {alias}" : output.Expression!;
+    private static string Projection(QueryRow output) => output.Name1 is { } alias ? $"{output.Expression} AS {QuoteIdentifier(alias)}" : output.Expression!;
 
     /// <summary>FROM, WHERE, GROUP BY, HAVING, PIVOT, ORDER BY, and optional WITH OWNERACCESS OPTION, then the closing semicolon.</summary>
     private static RenderedSql Tail(SavedQuery q, StringBuilder sql, bool from, QueryFamily family, bool ownerAccess = false)
@@ -357,13 +395,9 @@ public static class QuerySql
             {
                 return RenderedSql.Refuse("a GROUP BY row with flags");
             }
-            if (groups.Length > 1)
+            if (groups.Length > 0)
             {
-                return RenderedSql.Refuse("GROUP BY over several terms (its separator is not observed)");
-            }
-            if (groups.Length == 1)
-            {
-                sql.Append(Line).Append("GROUP BY ").Append(groups[0].Expression);
+                sql.Append(Line).Append("GROUP BY ").AppendJoin(", ", groups.Select(g => g.Expression));
             }
             if (Single(q, QueryAttributes.Having, out string? having) is { } havingFailure)
             {
@@ -391,9 +425,9 @@ public static class QuerySql
     {
         QueryRow[] sources = [.. q.Role(QueryAttributes.Source)];
         QueryRow[] joins = [.. q.Role(QueryAttributes.Join)];
-        if (sources.Length == 0 || sources.Any(s => s.Name1 is null || s.Name2 is not null || s.Expression is not null))
+        if (sources.Length == 0 || sources.Any(s => s.Name1 is null || s.Expression is not null))
         {
-            return "a source with an alias, a qualifier or no name (not observed)";
+            return "a source with an expression or no name (not observed)";
         }
         sql.Append(Line).Append("FROM ");
         if (joins.Length == 0)
@@ -402,17 +436,119 @@ public static class QuerySql
             {
                 return "several sources without a join (not observed)";
             }
-            sql.Append(sources[0].Name1);
+            sql.Append(FormatSourceLeaf(sources[0]));
             return null;
         }
-        if (joins is not [{ Name1: { } left, Name2: { } right, Expression: { } on, Flag: >= 1 and <= 3 and var kind }] || sources.Length != 2
-            || sources[0].Name1 != left || sources[1].Name1 != right)
+        var nodes = new List<FromNode>(sources.Length);
+        foreach (QueryRow s in sources)
         {
-            return "a join other than one join of the two sources in source order (not observed)";
+            string key = s.Name2 ?? s.Name1!;
+            var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { key };
+            nodes.Add(new FromNode(FormatSourceLeaf(s), keys, IsJoin: false));
         }
-        sql.Append(left).Append(kind switch { 1 => " INNER JOIN ", 2 => " LEFT JOIN ", _ => " RIGHT JOIN " }).Append(right).Append(" ON ").Append(on);
+        foreach (QueryRow j in joins)
+        {
+            if (j.Name1 is not { } leftKey || j.Name2 is not { } rightKey || j.Expression is not { } on || j.Flag is not (>= 1 and <= 3))
+            {
+                return "a join row with unsupported join kind or missing endpoints (not observed)";
+            }
+            int leftIdx = nodes.FindIndex(n => n.Keys.Contains(leftKey));
+            int rightIdx = nodes.FindIndex(n => n.Keys.Contains(rightKey));
+            if (leftIdx < 0 || rightIdx < 0 || leftIdx == rightIdx)
+            {
+                return "a join whose endpoints do not link distinct source subtrees (not observed)";
+            }
+            FromNode leftNode = nodes[leftIdx];
+            FromNode rightNode = nodes[rightIdx];
+            string op = j.Flag switch { 1 => " INNER JOIN ", 2 => " LEFT JOIN ", _ => " RIGHT JOIN " };
+            string leftSql = leftNode.IsJoin ? $"({leftNode.Sql})" : leftNode.Sql;
+            string rightSql = rightNode.IsJoin ? $"({rightNode.Sql})" : rightNode.Sql;
+            var mergedKeys = new HashSet<string>(leftNode.Keys, StringComparer.OrdinalIgnoreCase);
+            mergedKeys.UnionWith(rightNode.Keys);
+            int keepIdx = Math.Min(leftIdx, rightIdx);
+            int dropIdx = Math.Max(leftIdx, rightIdx);
+            nodes[keepIdx] = new FromNode($"{leftSql}{op}{rightSql} ON {on}", mergedKeys, IsJoin: true);
+            nodes.RemoveAt(dropIdx);
+        }
+        if (nodes.Count != 1)
+        {
+            return "a join graph that does not reduce to a single FROM tree (not observed)";
+        }
+        sql.Append(nodes[0].Sql);
         return null;
     }
+
+    private sealed record FromNode(string Sql, HashSet<string> Keys, bool IsJoin);
+
+    private static string FormatSourceLeaf(QueryRow s) =>
+        s.Name2 is { } alias ? $"{QuoteIdentifier(s.Name1!)} AS {QuoteIdentifier(alias)}" : QuoteIdentifier(s.Name1!);
+
+    private static string QuoteColumnTarget(string name)
+    {
+        if (name.Length >= 2 && name[0] == '[' && name[^1] == ']' && !name.AsSpan(1, name.Length - 2).Contains(']'))
+        {
+            return name;
+        }
+        int dot = FindDotOutsideBrackets(name);
+        if (dot > 0 && dot < name.Length - 1)
+        {
+            return $"{QuoteIdentifier(name[..dot])}.{QuoteIdentifier(name[(dot + 1)..])}";
+        }
+        return QuoteIdentifier(name);
+    }
+
+    private static int FindDotOutsideBrackets(string name)
+    {
+        bool inBracket = false;
+        for (int i = 0; i < name.Length; i++)
+        {
+            char c = name[i];
+            if (c == '[' && !inBracket)
+            {
+                inBracket = true;
+            }
+            else if (c == ']' && inBracket)
+            {
+                inBracket = false;
+            }
+            else if (c == '.' && !inBracket)
+            {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static string QuoteIdentifier(string name)
+    {
+        if (name.Length == 0 || (name.Length >= 2 && name[0] == '[' && name[^1] == ']'))
+        {
+            return name;
+        }
+        if (!(char.IsLetter(name[0]) || name[0] == '_') || ReservedSqlKeywords.Contains(name))
+        {
+            return $"[{name}]";
+        }
+        foreach (char c in name)
+        {
+            bool valid = char.IsLetterOrDigit(c)
+                || c == '_'
+                || (c > 0x7F && !char.IsWhiteSpace(c) && !char.IsControl(c));
+            if (!valid)
+            {
+                return $"[{name}]";
+            }
+        }
+        return name;
+    }
+
+    private static readonly HashSet<string> ReservedSqlKeywords = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "SELECT", "FROM", "WHERE", "ORDER", "GROUP", "BY", "HAVING", "AS", "INTO", "SET", "VALUES",
+        "UNION", "ALL", "DISTINCT", "DISTINCTROW", "TOP", "PARAMETERS", "TRANSFORM", "PIVOT", "IN",
+        "ON", "JOIN", "INNER", "LEFT", "RIGHT", "UPDATE", "DELETE", "INSERT", "CREATE", "ALTER",
+        "DROP", "TABLE", "WITH", "AND", "OR", "NOT", "IS", "NULL", "LIKE", "BETWEEN", "TRUE", "FALSE",
+    };
 
     private static string? OrderBy(SavedQuery q, StringBuilder sql)
     {

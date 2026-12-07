@@ -422,4 +422,45 @@ public sealed unsafe class DaoCreateIndexTests : IDisposable
         Assert.Null(Method(rs, "Close").Failure);
         Assert.Null(Method(db, "Close").Failure);
     }
+
+    [Theory]
+    [InlineData("del-table-fk-3281.accdb", DbVersion120)]
+    [InlineData("del-table-fk-3281.mdb", DbVersion40)]
+    public void TableDefs_delete_table_in_relationship_fails_3281_matching_r_q74_09ce34c140(string fileName, int version)
+    {
+        // evidence/r-q74-lab-ready-gate/com-stream-dao-readonly-find-olechunk-accdb (09ce34c140.a1 calls 206, 212[0]):
+        // TableDefs.Delete on a table participating in a relationship refuses 3281 ("DAO.TableDefs", jeterr40.chm, 5003281).
+        string path = CreateEmptyDb(fileName, version);
+        DBEngineObject eng = CreateEngine();
+        DatabaseObject db = Recover<DatabaseObject>(Method(eng, "OpenDatabase", path, false, false));
+
+        Assert.Null(Method(db, "Execute", "CREATE TABLE P1 (ID LONG CONSTRAINT PK_P1 PRIMARY KEY)", DbFailOnError).Failure);
+        Assert.Null(Method(db, "Execute", "CREATE TABLE C1 (ID LONG CONSTRAINT PK_C1 PRIMARY KEY, PID LONG, CONSTRAINT FK_C1 FOREIGN KEY (PID) REFERENCES P1 (ID))", DbFailOnError).Failure);
+
+        DispatchObject tds = Recover<DispatchObject>(Get(db, "TableDefs"));
+        CallResult delP1 = Method(tds, "Delete", "P1");
+        Assert.NotNull(delP1.Failure);
+        Failure failP1 = delP1.Failure!;
+        Assert.Equal(3281, failP1.Number);
+        Assert.Equal(unchecked((int)0x800A0CD1), failP1.Scode);
+        Assert.Equal("DAO.TableDefs", failP1.Source);
+        Assert.Equal("Cannot delete this index or table. It is either the current index or is used in a relationship.", failP1.Description);
+        Assert.Equal("jeterr40.chm", failP1.HelpFile);
+        Assert.Equal(5003281, failP1.HelpContext);
+
+        DispatchObject errs = Recover<DispatchObject>(Get(eng, "Errors"));
+        Assert.Equal(1, IntOf(Get(errs, "Count")));
+        DispatchObject err0 = Recover<DispatchObject>(Get(errs, "Item", 0));
+        Assert.Equal(3281, IntOf(Get(err0, "Number")));
+        Assert.Equal("Cannot delete this index or table. It is either the current index or is used in a relationship.", TextOf(Get(err0, "Description")));
+
+        Assert.Equal(3281, Method(tds, "Delete", "C1").Failure?.Number);
+
+        // Removing the relation unblocks TableDefs.Delete on both P1 and C1.
+        DispatchObject rels = Recover<DispatchObject>(Get(db, "Relations"));
+        Assert.Null(Method(rels, "Delete", "FK_C1").Failure);
+        Assert.Null(Method(tds, "Delete", "C1").Failure);
+        Assert.Null(Method(tds, "Delete", "P1").Failure);
+        Assert.Null(Method(db, "Close").Failure);
+    }
 }

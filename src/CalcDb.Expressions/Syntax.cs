@@ -67,6 +67,7 @@ public enum LiteralKind : byte
     Boolean,
     Null,
     Bytes,
+    Guid,
 }
 
 /// <summary>
@@ -351,6 +352,7 @@ public sealed unsafe class ExpressionSyntax : IDisposable
         Bytes,
         Text,
         Date,
+        Guid,
         Name,
         Symbol,
         Keyword,
@@ -1019,14 +1021,19 @@ public sealed unsafe class ExpressionSyntax : IDisposable
                 case TokenKind.Bytes:
                     return new SyntaxNode { Kind = SyntaxKind.Literal, Literal = LiteralKind.Bytes, Bytes = t.Bytes, Text = t.Text, Offset = t.Start };
                 case TokenKind.Text:
+                case TokenKind.Guid:
                     {
                         string text = t.Text;
                         nint bstr = Bstrs.FromUnits(text.Length, text, static (span, s) => s.AsSpan().CopyTo(span));
                         Texts.Add(bstr);
                         return new SyntaxNode
                         {
-                            Kind = SyntaxKind.Literal, Literal = LiteralKind.Text, Value = new NativeVariant { Vt = (ushort)CalcDb.Foundation.VarType.Bstr, Pointer = bstr },
-                            Text = text, DoubledDelimiter = t.Doubled, Offset = t.Start,
+                            Kind = SyntaxKind.Literal,
+                            Literal = t.Kind == TokenKind.Guid ? LiteralKind.Guid : LiteralKind.Text,
+                            Value = new NativeVariant { Vt = (ushort)CalcDb.Foundation.VarType.Bstr, Pointer = bstr },
+                            Text = text,
+                            DoubledDelimiter = t.Doubled,
+                            Offset = t.Start,
                         };
                     }
                 case TokenKind.Date:
@@ -1158,6 +1165,10 @@ public sealed unsafe class ExpressionSyntax : IDisposable
             {
                 throw new NotModelledSyntax("NotModelled.ParameterMarker", $"'{c}' in an expression (r-def-expr-sql/sql-foreign-identifier-quoting)");
             }
+            if (c == '{' && TryLexGuid(start, out Token guidToken))
+            {
+                return guidToken;
+            }
             if (c is '<' or '>')
             {
                 _position++;
@@ -1169,6 +1180,58 @@ public sealed unsafe class ExpressionSyntax : IDisposable
             }
             _position++;
             return new Token(TokenKind.Symbol, start, 1, c.ToString());
+        }
+
+        private bool TryLexGuid(int start, out Token token)
+        {
+            int p = start + 1;
+            while (p < source.Length && char.IsWhiteSpace(source[p]))
+            {
+                p++;
+            }
+            if (p + 4 > source.Length || !source.AsSpan(p, 4).Equals("guid", StringComparison.OrdinalIgnoreCase))
+            {
+                token = default;
+                return false;
+            }
+            p += 4;
+            if (p < source.Length && (IsNameStart(source[p]) || char.IsAsciiDigit(source[p])))
+            {
+                token = default;
+                return false;
+            }
+            while (p < source.Length && char.IsWhiteSpace(source[p]))
+            {
+                p++;
+            }
+            if (p >= source.Length || source[p] != '{')
+            {
+                throw new SyntaxError(ExpressionMessages.SyntaxError);
+            }
+            int closeInner = source.IndexOf('}', p + 1);
+            if (closeInner < 0)
+            {
+                throw new SyntaxError(ExpressionMessages.SyntaxError);
+            }
+            ReadOnlySpan<char> inner = source.AsSpan(p, closeInner - p + 1);
+            p = closeInner + 1;
+            while (p < source.Length && char.IsWhiteSpace(source[p]))
+            {
+                p++;
+            }
+            if (p >= source.Length || source[p] != '}')
+            {
+                throw new SyntaxError(ExpressionMessages.SyntaxError);
+            }
+            p++;
+            if (!Guid.TryParseExact(inner, "B", out Guid parsed))
+            {
+                throw new SyntaxError(ExpressionMessages.SyntaxError);
+            }
+            _position = p;
+            string canonical = "{guid " + parsed.ToString("B").ToUpperInvariant() + "}";
+            token = new Token(TokenKind.Guid, start, p - start, canonical);
+            return true;
         }
 
         private Token LexNumber(int start)

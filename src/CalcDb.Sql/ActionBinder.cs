@@ -18,6 +18,7 @@ public sealed class BoundAction : IDisposable
 {
     private readonly ActionSyntax _syntax;
     private readonly List<BoundExpression> _ownedExpressions = [];
+    private readonly List<BoundSubquery> _subqueries = [];
 
     private BoundAction(
         ActionSyntax syntax,
@@ -28,6 +29,7 @@ public sealed class BoundAction : IDisposable
         ExpressionHostContext? hostContext = null)
     {
         _syntax = syntax;
+        TargetName = syntax.TargetName;
         TargetTable = targetTable;
         Context = context;
         ParameterList = parameters;
@@ -39,9 +41,15 @@ public sealed class BoundAction : IDisposable
 
     public string Source => _syntax.Source;
 
-    public string TargetName => _syntax.TargetName;
+    public string TargetName { get; private set; }
 
-    public TableDefinition TargetTable { get; }
+    public TableDefinition TargetTable { get; private set; }
+
+    public BoundSelect? UpdateSelect { get; private set; }
+
+    internal int UpdateTargetSlot { get; private set; }
+
+    internal IReadOnlyList<BoundSubquery> Subqueries => _subqueries;
 
     public ExpressionContext Context { get; }
 
@@ -106,25 +114,30 @@ public sealed class BoundAction : IDisposable
         {
             return BindMakeTable(syntax, database, out failure, hostContext);
         }
-        if (database.IsQuery(syntax.TargetName))
+        bool isJoinedUpdate = syntax.Kind == ActionKind.Update && syntax.UpdateFrom is not null;
+        TableDefinition? targetTable = null;
+        if (!isJoinedUpdate)
         {
-            // Updatable saved-query targets (e.g., INSERT INTO QT15, act-ins-mapping) are outside single-table stretch 1.
-            syntax.Dispose();
-            failure = SqlFailure.Open(SqlPhase.Bind, "NotModelled.QueryTargetAction", $"action target '{syntax.TargetName}' is a saved query (single-table base targets only in stretch 1)");
-            return null;
-        }
-        TableDefinition? targetTable = database.Table(syntax.TargetName);
-        if (targetTable is null)
-        {
-            string name = syntax.TargetName;
-            ActionKind kind = syntax.Kind;
-            syntax.Dispose();
-            // r-def-expr-sql/sql-insert-values-forms: missing INSERT target -> 3192.
-            // r-sql-2-3/act-records-affected, r-def-expr-sql/sql-delete-forms: missing UPDATE/DELETE target -> 3078.
-            failure = kind is ActionKind.InsertValues or ActionKind.InsertSelect
-                ? SqlFailure.Ace(SqlPhase.Bind, 3192, SqlMessages.NoOutputTable(name))
-                : SqlFailure.Ace(SqlPhase.Bind, 3078, SqlMessages.NoInputTable(name));
-            return null;
+            if (database.IsQuery(syntax.TargetName))
+            {
+                // Updatable saved-query targets (e.g., INSERT INTO QT15, act-ins-mapping) are outside single-table stretch 1.
+                syntax.Dispose();
+                failure = SqlFailure.Open(SqlPhase.Bind, "NotModelled.QueryTargetAction", $"action target '{syntax.TargetName}' is a saved query (single-table base targets only in stretch 1)");
+                return null;
+            }
+            targetTable = database.Table(syntax.TargetName);
+            if (targetTable is null)
+            {
+                string name = syntax.TargetName;
+                ActionKind kind = syntax.Kind;
+                syntax.Dispose();
+                // r-def-expr-sql/sql-insert-values-forms: missing INSERT target -> 3192.
+                // r-sql-2-3/act-records-affected, r-def-expr-sql/sql-delete-forms: missing UPDATE/DELETE target -> 3078.
+                failure = kind is ActionKind.InsertValues or ActionKind.InsertSelect
+                    ? SqlFailure.Ace(SqlPhase.Bind, 3192, SqlMessages.NoOutputTable(name))
+                    : SqlFailure.Ace(SqlPhase.Bind, 3078, SqlMessages.NoInputTable(name));
+                return null;
+            }
         }
 
         var parameters = new List<QueryParameter>();
@@ -132,13 +145,13 @@ public sealed class BoundAction : IDisposable
         BoundSelect.DeclareParameters(syntax.Parameters, parameters, ref parametersFailure);
 
         ExpressionHostContext? effectiveHostContext = hostContext ?? database.HostContext;
-        var bound = new BoundAction(syntax, targetTable, database.Context, parameters, parametersFailure, effectiveHostContext);
+        var bound = new BoundAction(syntax, targetTable!, database.Context, parameters, parametersFailure, effectiveHostContext);
         failure = syntax.Kind switch
         {
             ActionKind.InsertValues => bound.BindInsertValues(),
             ActionKind.InsertSelect => bound.BindInsertSelect(database),
-            ActionKind.Update => bound.BindUpdate(),
-            ActionKind.Delete => bound.BindDelete(),
+            ActionKind.Update => bound.BindUpdate(database),
+            ActionKind.Delete => bound.BindDelete(database),
             _ => SqlFailure.Open(SqlPhase.Bind, "NotModelled.ActionKind", syntax.Kind.ToString()),
         };
         if (failure is not null)
@@ -456,11 +469,27 @@ public sealed class BoundAction : IDisposable
         return null;
     }
 
-    private SqlFailure? BindUpdate()
+    private (SubqueryBinding? Binding, ExpressionFailure? Failure) BindActionSubquery(
+        ISqlDatabase database,
+        SyntaxNode node,
+        ExpressionSchema enclosingScope,
+        OperandContract leftContract) =>
+        BoundSelect.BindEmbeddedSubqueryCore(node, enclosingScope, leftContract, ParameterList, _subqueries, database, Context.Ansi92Like, HostContext, bindContext: null);
+
+    private SqlFailure? BindUpdate(ISqlDatabase database)
     {
+        if (_syntax.UpdateFrom is { } updateFrom)
+        {
+            return BindJoinedUpdate(database, updateFrom);
+        }
         string scopeName = _syntax.TargetAlias ?? _syntax.TargetName;
         var slot = new SourceSlot(0, scopeName, _syntax.TargetName, TargetTable);
-        var scope = new BoundSelect.SourceScope([slot], [], ParameterList, Source);
+        var scope = new BoundSelect.SourceScope(
+            [slot],
+            [],
+            ParameterList,
+            Source,
+            bindSubquery: (node, enclosing, leftContract) => BindActionSubquery(database, node, enclosing, leftContract));
         var seen = new HashSet<int>();
         string? unknownUnqualifiedColumn = null;
 
@@ -526,13 +555,155 @@ public sealed class BoundAction : IDisposable
         return null;
     }
 
-    private SqlFailure? BindDelete()
+    private SqlFailure? BindJoinedUpdate(ISqlDatabase database, SelectSyntax updateFrom)
+    {
+        BoundSelect? boundFrom = BoundSelect.BindUpdateSources(updateFrom, database, ParameterList, out SqlFailure? uf, HostContext);
+        if (boundFrom is null)
+        {
+            return uf;
+        }
+        UpdateSelect = boundFrom;
+        if (boundFrom.ParametersFailure is { } pf)
+        {
+            ParametersFailure ??= pf;
+        }
+
+        var scope = new BoundSelect.SourceScope(
+            boundFrom.SourceList,
+            [],
+            ParameterList,
+            Source,
+            bindSubquery: (node, enclosing, leftContract) => BindActionSubquery(database, node, enclosing, leftContract));
+
+        int? targetSlotIndex = null;
+        var seen = new HashSet<int>();
+        string? unknownUnqualifiedColumn = null;
+
+        foreach (SetAssignment a in _syntax.Assignments)
+        {
+            SourceSlot? matchedSlot = null;
+            ColumnDescriptor? col = null;
+            if (a.Qualifier is { } qual)
+            {
+                int qualMatches = 0;
+                foreach (SourceSlot s in boundFrom.SourceList)
+                {
+                    if (string.Equals(s.ScopeName, qual, StringComparison.OrdinalIgnoreCase))
+                    {
+                        matchedSlot = s;
+                        qualMatches++;
+                    }
+                }
+                if (qualMatches == 0)
+                {
+                    return SqlFailure.Open(SqlPhase.Bind, "NotModelled.QualifiedSetTarget", $"SET target qualifier '{qual}' does not match any UPDATE source");
+                }
+                if (qualMatches > 1)
+                {
+                    return SqlFailure.Ace(SqlPhase.Bind, 3079, $"The specified field '{a.Column}' could refer to more than one table listed in the FROM clause of your SQL statement.");
+                }
+                col = matchedSlot!.Column(a.Column);
+                if (col is null)
+                {
+                    return SqlFailure.Open(SqlPhase.Bind, "NotModelled.UnknownUpdateColumn", $"UPDATE SET target column '{qual}.{a.Column}' is not a column of '{matchedSlot.TableName}'");
+                }
+            }
+            else
+            {
+                int colMatches = 0;
+                foreach (SourceSlot s in boundFrom.SourceList)
+                {
+                    if (s.Column(a.Column) is { } candidate)
+                    {
+                        matchedSlot = s;
+                        col = candidate;
+                        colMatches++;
+                    }
+                }
+                if (colMatches > 1)
+                {
+                    return SqlFailure.Ace(SqlPhase.Bind, 3079, $"The specified field '{a.Column}' could refer to more than one table listed in the FROM clause of your SQL statement.");
+                }
+                if (colMatches == 0)
+                {
+                    if (_syntax.Assignments.Count == 1)
+                    {
+                        unknownUnqualifiedColumn = a.Column;
+                        if (BindExpression(a.Value, scope, out _) is { } unkRhsFailure)
+                        {
+                            return unkRhsFailure;
+                        }
+                        continue;
+                    }
+                    return SqlFailure.Open(SqlPhase.Bind, "NotModelled.UnknownUpdateColumn", $"UPDATE SET target column '{a.Column}' is not a column of any source table");
+                }
+            }
+
+            if (matchedSlot!.Subquery is not null)
+            {
+                return SqlFailure.Open(SqlPhase.Bind, "NotModelled.JoinedAction", "UPDATE targeting a derived subquery source is not recorded");
+            }
+            if (targetSlotIndex is { } prevSlot && prevSlot != matchedSlot.Index)
+            {
+                return SqlFailure.Open(SqlPhase.Bind, "NotModelled.MultiTableSetUpdate", "UPDATE SET assigning columns across multiple source tables in one statement is not recorded");
+            }
+            targetSlotIndex = matchedSlot.Index;
+
+            if (col!.CalculatedResultType is not null || (col.ExtendedFlags & 0xC0) != 0)
+            {
+                return SqlFailure.Ace(SqlPhase.Bind, 3113, $"Cannot update '{col.Name}'; field not updateable.");
+            }
+            if (!seen.Add(col.Ordinal))
+            {
+                return SqlFailure.Ace(SqlPhase.Bind, 3063, SqlMessages.DuplicateDestination(a.Column));
+            }
+            if (BindExpression(a.Value, scope, out BoundExpression? rhs) is { } rf)
+            {
+                return rf;
+            }
+            _assignments.Add(new BoundAssignment(col, rhs!, a.Value));
+        }
+
+        if (_syntax.Where is { } where)
+        {
+            scope.InWhere = true;
+            if (BindExpression(where, scope, out BoundExpression? boundWhere) is { } wf)
+            {
+                return wf;
+            }
+            Where = boundWhere;
+        }
+        if (unknownUnqualifiedColumn is not null)
+        {
+            if (ParameterList.Count == 0)
+            {
+                return SqlFailure.Ace(SqlPhase.Bind, 3061, SqlMessages.TooFewParameters(1));
+            }
+            return SqlFailure.Open(SqlPhase.Bind, "NotModelled.UnknownUpdateColumn", $"UPDATE SET target column '{unknownUnqualifiedColumn}' is not a column of any source table");
+        }
+
+        SourceSlot targetSlot = boundFrom.SourceList[targetSlotIndex!.Value];
+        UpdateTargetSlot = targetSlot.Index;
+        TargetTable = targetSlot.Table;
+        TargetName = targetSlot.TableName;
+        return null;
+    }
+
+    private SqlFailure? BindDelete(ISqlDatabase database)
     {
         if (_syntax.Where is { } where)
         {
             string scopeName = _syntax.TargetAlias ?? _syntax.TargetName;
             var slot = new SourceSlot(0, scopeName, _syntax.TargetName, TargetTable);
-            var scope = new BoundSelect.SourceScope([slot], [], ParameterList, Source) { InWhere = true };
+            var scope = new BoundSelect.SourceScope(
+                [slot],
+                [],
+                ParameterList,
+                Source,
+                bindSubquery: (node, enclosing, leftContract) => BindActionSubquery(database, node, enclosing, leftContract))
+            {
+                InWhere = true,
+            };
             if (BindExpression(where, scope, out BoundExpression? boundWhere) is { } wf)
             {
                 return wf;
@@ -590,10 +761,14 @@ public sealed class BoundAction : IDisposable
 
     private PortabilityRequirements ComputePortability()
     {
-        PortabilityRequirements acc = SourceSelect?.Portability ?? PortabilityRequirements.Portable;
+        PortabilityRequirements acc = SourceSelect?.Portability ?? UpdateSelect?.Portability ?? PortabilityRequirements.Portable;
         foreach (BoundExpression e in _ownedExpressions)
         {
             acc = acc.Union(e.Portability);
+        }
+        foreach (BoundSubquery sub in _subqueries)
+        {
+            acc = acc.Union(sub.Plan.Portability);
         }
         return acc;
     }
@@ -605,8 +780,15 @@ public sealed class BoundAction : IDisposable
             e.Dispose();
         }
         _ownedExpressions.Clear();
+        foreach (BoundSubquery sub in _subqueries)
+        {
+            sub.Dispose();
+        }
+        _subqueries.Clear();
         SourceSelect?.Dispose();
         SourceSelect = null;
+        UpdateSelect?.Dispose();
+        UpdateSelect = null;
         _syntax.Dispose();
     }
 }

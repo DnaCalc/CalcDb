@@ -474,11 +474,11 @@ public sealed class CalculatedColumnMutationTests
     }
 
     [Fact]
-    public void Empty_calculated_text_and_memo_payload_decodes_as_null()
+    public void Empty_calculated_text_returns_null_and_empty_calculated_memo_returns_empty_string()
     {
-        // BUG-HRV-052: 0-byte inner payload inside a 23-byte calculated Text/Memo blob represents Null (VT_NULL)
-        // per evidence/r-fmt-1/read-accdb-calculated and lab-hrv-b15 (ucanaccess-alterTable.accdb eee), while
-        // encoding non-null "" into calculated Text/Memo stays refused (NotModelled.CalculatedEmptyText).
+        // evidence/r-q74-lab-ready-gate/calc-memo-decimal-empty-accdb (60435d744e.a1):
+        // - Empty/"" calculated Text encodes a 23-byte zero wrapper and reads back VT_NULL (NativeKind.Null).
+        // - Empty/"" calculated Memo encodes an inline LVAL wrapping a 23-byte zero wrapper and reads back VT_BSTR "".
         byte[] empty = ArtifactStore.ForRepository(ReplayFixture.Root()).ReadAll(EmptyAccdb);
         using var session = new MemorySession(empty);
         ExpressionRuleBinder binder = MakeBinder();
@@ -511,10 +511,8 @@ public sealed class CalculatedColumnMutationTests
             var cleanup = new List<OwnedVariant>();
             try
             {
-                // Encoding "" into calculated Text is refused cleanly (NotModelled.CalculatedEmptyText) instead of
-                // emitting a 23-byte N=0 wrapper that ReadCalculated decodes as Null.
-                Assert.False(FieldEncoder.TryEncodeCalculated(new NativeValue(NativeKind.Text) { Text = "" }, table.Columns[2], D, out _, out string? calcEmptyFail));
-                Assert.StartsWith("NotModelled.CalculatedEmptyText", calcEmptyFail, StringComparison.Ordinal);
+                Assert.True(FieldEncoder.TryEncodeCalculated(new NativeValue(NativeKind.Text) { Text = "" }, table.Columns[2], D, out EncodedField encodedEmptyText, out string? calcEmptyFail), calcEmptyFail);
+                Assert.Equal(emptyCalcText, encodedEmptyText.Bytes);
 
                 // Write a real row with T="x", then replace CT and CM on the data page with 23-byte N=0 payloads.
                 Assert.True(frame.AddNew().Succeeded);
@@ -569,7 +567,276 @@ public sealed class CalculatedColumnMutationTests
             Assert.Equal(NativeKind.Null, calcText.Value.Kind);
             FieldResult calcMemo = read.Read(patchedTable.Columns[3]);
             Assert.True(calcMemo.Succeeded, calcMemo.Failure?.ToString());
-            Assert.Equal(NativeKind.Null, calcMemo.Value.Kind);
+            Assert.Equal(NativeKind.Text, calcMemo.Value.Kind);
+            Assert.Equal("", calcMemo.Value.Text);
+        }
+    }
+
+    [Fact]
+    public void R_q74_calculated_memo_decimal_243_cap_and_column_facts_match_oracle()
+    {
+        // evidence/r-q74-lab-ready-gate/calc-memo-decimal-empty-accdb (60435d744e.a1):
+        const string q = "calc-memo-decimal-empty-accdb";
+        const string card = "r-q74-lab-ready-gate";
+        ExpressionRuleBinder binder = MakeBinder();
+
+        static byte[] ReadKeptHandle(string cardName, string questionName, string handle)
+        {
+            string folder = Path.Combine(ReplayFixture.Root(), "evidence", cardName, questionName);
+            string record = Directory.GetFiles(folder, "*.a1.json").Single();
+            using System.Text.Json.JsonDocument doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(record));
+            foreach (System.Text.Json.JsonElement ev in doc.RootElement.GetProperty("capture").GetProperty("events").EnumerateArray())
+            {
+                if (ev.TryGetProperty("op", out System.Text.Json.JsonElement op) && op.ValueKind == System.Text.Json.JsonValueKind.String && op.GetString() == "read"
+                    && ev.TryGetProperty("handle", out System.Text.Json.JsonElement h) && h.ValueKind == System.Text.Json.JsonValueKind.String && h.GetString() == handle
+                    && ev.TryGetProperty("bytes", out System.Text.Json.JsonElement bytes))
+                {
+                    return Convert.FromHexString(bytes.GetString()!);
+                }
+            }
+            throw new InvalidOperationException($"{cardName}/{questionName}: no {handle} read in record");
+        }
+
+        byte[] dmlImage = ReadKeptHandle(card, q, "pc3");
+        using (var session = new MemorySession(dmlImage))
+        {
+            (TableDefinition table, _, _, MutationSemantics sem) = session.OpenTable("TC", binder);
+            using (sem)
+            using (var cursor = TableCursor.Open(session.Cache, D, table, session.Pages, 1, out _))
+            {
+                Assert.NotNull(cursor);
+                ColumnDescriptor cCur = table.Columns.Single(c => c.Name == "CCur");
+                ColumnDescriptor cSng = table.Columns.Single(c => c.Name == "CSng");
+                ColumnDescriptor cDbl = table.Columns.Single(c => c.Name == "CDbl");
+                ColumnDescriptor ct = table.Columns.Single(c => c.Name == "CT");
+                ColumnDescriptor ctDirect = table.Columns.Single(c => c.Name == "CTDirect");
+                ColumnDescriptor cm = table.Columns.Single(c => c.Name == "CM");
+                ColumnDescriptor cmDirect = table.Columns.Single(c => c.Name == "CMDirect");
+                ColumnDescriptor cDec = table.Columns.Single(c => c.Name == "CDec");
+                ColumnDescriptor idCol = table.Columns.Single(c => c.Name == "ID");
+
+                Assert.Equal(5, ColumnFacts.DaoType(cCur));
+                Assert.Equal(8, ColumnFacts.Size(cCur));
+                Assert.Equal(6, ColumnFacts.DaoType(cSng));
+                Assert.Equal(4, ColumnFacts.Size(cSng));
+                Assert.Equal(7, ColumnFacts.DaoType(cDbl));
+                Assert.Equal(8, ColumnFacts.Size(cDbl));
+                Assert.Equal(10, ColumnFacts.DaoType(ct));
+                Assert.Equal(243, ColumnFacts.Size(ct));
+                Assert.Equal(243, ColumnFacts.Size(ctDirect));
+                Assert.Equal(12, ColumnFacts.DaoType(cm));
+                Assert.Equal(0, ColumnFacts.Size(cm));
+                Assert.Equal(12, ColumnFacts.DaoType(cmDirect));
+                Assert.Equal(0, ColumnFacts.Size(cmDirect));
+                Assert.Equal(20, ColumnFacts.DaoType(cDec));
+                Assert.Equal(16, ColumnFacts.Size(cDec));
+
+                var byId = new Dictionary<int, (FieldResult Ct, FieldResult CtDirect, FieldResult Cm, FieldResult CmDirect, FieldResult CDec)>();
+                for (MoveOutcome m = cursor!.MoveFirst(); m == MoveOutcome.Moved; m = cursor.MoveNext())
+                {
+                    int id = (int)cursor.Read(idCol).Value.Integer;
+                    byId[id] = (cursor.Read(ct), cursor.Read(ctDirect), cursor.Read(cm), cursor.Read(cmDirect), cursor.Read(cDec));
+                }
+
+                // Rows 1, 2, 3: empty/Null S & M => CT/CTDirect are Null, CM/CMDirect are ""
+                Assert.Equal(NativeKind.Null, byId[1].Ct.Value.Kind);
+                Assert.Equal(NativeKind.Null, byId[1].CtDirect.Value.Kind);
+                Assert.Equal(NativeKind.Text, byId[1].Cm.Value.Kind);
+                Assert.Equal("", byId[1].Cm.Value.Text);
+                Assert.Equal("", byId[1].CmDirect.Value.Text);
+                Assert.Equal(NativeKind.Null, byId[2].CtDirect.Value.Kind);
+                Assert.Equal("", byId[2].Cm.Value.Text);
+                Assert.Equal("", byId[2].CmDirect.Value.Text);
+                Assert.Equal(NativeKind.Null, byId[3].CtDirect.Value.Kind);
+                Assert.Equal("", byId[3].CmDirect.Value.Text);
+
+                // Row 4: CT is "short" ([S] & ""), CM and CMDirect are "Wayne, Bruce=Wayne"
+                Assert.Equal("short", byId[4].Ct.Value.Text);
+                Assert.Equal("Wayne, Bruce=Wayne", byId[4].Cm.Value.Text);
+                Assert.Equal("Wayne, Bruce=Wayne", byId[4].CmDirect.Value.Text);
+
+                // Row 5: 311-char M preserves full length in CM/CMDirect, CDec is 16B Decimal
+                Assert.Equal("longrow", byId[5].CtDirect.Value.Text);
+                Assert.Equal(311, byId[5].Cm.Value.Text?.Length);
+                Assert.Equal(311, byId[5].CmDirect.Value.Text?.Length);
+                Assert.Equal(NativeKind.Decimal, byId[5].CDec.Value.Kind);
+            }
+
+            (TableDefinition longTbl, _, _, MutationSemantics longSem) = session.OpenTable("TCLongTxt", binder);
+            using (longSem)
+            using (var longCursor = TableCursor.Open(session.Cache, D, longTbl, session.Pages, 1, out _))
+            {
+                Assert.NotNull(longCursor);
+                ColumnDescriptor ctFromM = longTbl.Columns.Single(c => c.Name == "CTFromM");
+                ColumnDescriptor mCol = longTbl.Columns.Single(c => c.Name == "M");
+                Assert.Equal(243, ColumnFacts.Size(ctFromM));
+                Assert.Equal(MoveOutcome.Moved, longCursor!.MoveFirst());
+                Assert.Equal(311, longCursor.Read(mCol).Value.Text?.Length);
+                Assert.Equal(243, longCursor.Read(ctFromM).Value.Text?.Length);
+            }
+        }
+
+        // Write path from after-calc-ddl-close (pc1): empty "", Null, inline, and >243 chars recompute and read back cleanly.
+        byte[] ddlImage = ReadKeptHandle(card, q, "pc1");
+        using (var writeSession = new MemorySession(ddlImage))
+        {
+            (TableDefinition table, _, TableEditContext ctx, MutationSemantics sem) = writeSession.OpenTable("TCLongTxt", binder);
+            ColumnDescriptor idCol = table.Columns.Single(c => c.Name == "ID");
+            ColumnDescriptor mCol = table.Columns.Single(c => c.Name == "M");
+            ColumnDescriptor ctFromM = table.Columns.Single(c => c.Name == "CTFromM");
+
+            using (sem)
+            using (var cursor = TableCursor.Open(writeSession.Cache, D, table, writeSession.Pages, 1, out _))
+            {
+                var frame = new EditFrame(ctx, cursor!, writeSession.Workspace);
+                var cleanup = new List<OwnedVariant>();
+                try
+                {
+                    Assert.True(frame.AddNew().Succeeded);
+                    Assert.True(frame.Assign(idCol, I4(10)).Succeeded);
+                    Assert.True(frame.Assign(mCol, Bstr("", cleanup)).Succeeded);
+                    UpdateOutcome u10 = frame.Update();
+                    Assert.True(u10.Succeeded, $"{u10.Error} {u10.Open} {u10.Detail}");
+
+                    string longM = new('b', 311);
+                    Assert.True(frame.AddNew().Succeeded);
+                    Assert.True(frame.Assign(idCol, I4(11)).Succeeded);
+                    Assert.True(frame.Assign(mCol, Bstr(longM, cleanup)).Succeeded);
+                    UpdateOutcome u11 = frame.Update();
+                    Assert.True(u11.Succeeded, $"{u11.Error} {u11.Open} {u11.Detail}");
+                    writeSession.Close();
+                }
+                finally
+                {
+                    foreach (OwnedVariant o in cleanup)
+                    {
+                        o.Dispose();
+                    }
+                }
+            }
+
+            using var verifyCursor = TableCursor.Open(writeSession.Cache, D, table, writeSession.Pages, 1, out _)!;
+            var written = new Dictionary<int, FieldResult>();
+            for (MoveOutcome m = verifyCursor.MoveFirst(); m == MoveOutcome.Moved; m = verifyCursor.MoveNext())
+            {
+                int id = (int)verifyCursor.Read(idCol).Value.Integer;
+                written[id] = verifyCursor.Read(ctFromM);
+            }
+            Assert.Equal(NativeKind.Null, written[10].Value.Kind);
+            Assert.Equal(243, written[11].Value.Text?.Length);
+        }
+
+        // Write path for TC (empty/Null/311-char M -> CM & CMDirect):
+        using (var tcWriteSession = new MemorySession(ddlImage))
+        {
+            (TableDefinition table, _, TableEditContext ctx, MutationSemantics sem) = tcWriteSession.OpenTable("TC", binder);
+            ColumnDescriptor idCol = table.Columns.Single(c => c.Name == "ID");
+            ColumnDescriptor aCol = table.Columns.Single(c => c.Name == "A");
+            ColumnDescriptor sCol = table.Columns.Single(c => c.Name == "S");
+            ColumnDescriptor mCol = table.Columns.Single(c => c.Name == "M");
+            ColumnDescriptor ctDirect = table.Columns.Single(c => c.Name == "CTDirect");
+            ColumnDescriptor cmDirect = table.Columns.Single(c => c.Name == "CMDirect");
+
+            using (sem)
+            using (var cursor = TableCursor.Open(tcWriteSession.Cache, D, table, tcWriteSession.Pages, 1, out _))
+            {
+                var frame = new EditFrame(ctx, cursor!, tcWriteSession.Workspace);
+                var cleanup = new List<OwnedVariant>();
+                try
+                {
+                    Assert.True(frame.AddNew().Succeeded);
+                    Assert.True(frame.Assign(idCol, I4(10)).Succeeded);
+                    Assert.True(frame.Assign(aCol, I4(1)).Succeeded);
+                    Assert.True(frame.Assign(sCol, Bstr("", cleanup)).Succeeded);
+                    Assert.True(frame.Assign(mCol, Bstr("", cleanup)).Succeeded);
+                    UpdateOutcome u10 = frame.Update();
+                    Assert.True(u10.Succeeded, $"{u10.Error} {u10.Open} {u10.Detail}");
+
+                    string longM = new('b', 311);
+                    Assert.True(frame.AddNew().Succeeded);
+                    Assert.True(frame.Assign(idCol, I4(11)).Succeeded);
+                    Assert.True(frame.Assign(aCol, I4(-3)).Succeeded);
+                    Assert.True(frame.Assign(sCol, Bstr("ok", cleanup)).Succeeded);
+                    Assert.True(frame.Assign(mCol, Bstr(longM, cleanup)).Succeeded);
+                    UpdateOutcome u11 = frame.Update();
+                    Assert.True(u11.Succeeded, $"{u11.Error} {u11.Open} {u11.Detail}");
+                    tcWriteSession.Close();
+                }
+                finally
+                {
+                    foreach (OwnedVariant o in cleanup)
+                    {
+                        o.Dispose();
+                    }
+                }
+            }
+
+            using (var verifyCursor = TableCursor.Open(tcWriteSession.Cache, D, table, tcWriteSession.Pages, 1, out _)!)
+            {
+                var written = new Dictionary<int, (FieldResult CtDirect, FieldResult CmDirect)>();
+                for (MoveOutcome m = verifyCursor.MoveFirst(); m == MoveOutcome.Moved; m = verifyCursor.MoveNext())
+                {
+                    int id = (int)verifyCursor.Read(idCol).Value.Integer;
+                    written[id] = (verifyCursor.Read(ctDirect), verifyCursor.Read(cmDirect));
+                }
+                Assert.Equal(NativeKind.Null, written[10].CtDirect.Value.Kind);
+                Assert.Equal("", written[10].CmDirect.Value.Text);
+                Assert.Equal("ok", written[11].CtDirect.Value.Text);
+                Assert.Equal(311, written[11].CmDirect.Value.Text?.Length);
+            }
+
+            // Rewriting a non-empty inline calculated Memo to Null writes the 23B zero wrapper so CMDirect reads "".
+            using (var add12 = TableCursor.Open(tcWriteSession.Cache, D, table, tcWriteSession.Pages, 1, out _)!)
+            {
+                var f12 = new EditFrame(ctx, add12, tcWriteSession.Workspace);
+                var c12 = new List<OwnedVariant>();
+                try
+                {
+                    Assert.True(f12.AddNew().Succeeded);
+                    Assert.True(f12.Assign(idCol, I4(12)).Succeeded);
+                    Assert.True(f12.Assign(aCol, I4(2)).Succeeded);
+                    Assert.True(f12.Assign(sCol, Bstr("keep", c12)).Succeeded);
+                    Assert.True(f12.Assign(mCol, Bstr("hi", c12)).Succeeded);
+                    UpdateOutcome u12 = f12.Update();
+                    Assert.True(u12.Succeeded, $"{u12.Error} {u12.Open} {u12.Detail}");
+                    tcWriteSession.Close();
+                }
+                finally
+                {
+                    foreach (OwnedVariant o in c12)
+                    {
+                        o.Dispose();
+                    }
+                }
+            }
+
+            using (var editCursor = TableCursor.Open(tcWriteSession.Cache, D, table, tcWriteSession.Pages, 1, out _)!)
+            {
+                var editFrame = new EditFrame(ctx, editCursor, tcWriteSession.Workspace);
+                for (MoveOutcome m = editCursor.MoveFirst(); m == MoveOutcome.Moved; m = editCursor.MoveNext())
+                {
+                    if ((int)editCursor.Read(idCol).Value.Integer == 12)
+                    {
+                        Assert.True(editFrame.Edit().Succeeded);
+                        Assert.True(editFrame.Assign(mCol, new NativeVariant { Vt = (ushort)VarType.Null }).Succeeded);
+                        UpdateOutcome u12Null = editFrame.Update();
+                        Assert.True(u12Null.Succeeded, $"{u12Null.Error} {u12Null.Open} {u12Null.Detail}");
+                        break;
+                    }
+                }
+                tcWriteSession.Close();
+            }
+
+            using var afterUpdCursor = TableCursor.Open(tcWriteSession.Cache, D, table, tcWriteSession.Pages, 1, out _)!;
+            for (MoveOutcome m = afterUpdCursor.MoveFirst(); m == MoveOutcome.Moved; m = afterUpdCursor.MoveNext())
+            {
+                if ((int)afterUpdCursor.Read(idCol).Value.Integer == 12)
+                {
+                    FieldResult cmAfter = afterUpdCursor.Read(cmDirect);
+                    Assert.Equal(NativeKind.Text, cmAfter.Value.Kind);
+                    Assert.Equal("", cmAfter.Value.Text);
+                }
+            }
         }
     }
 

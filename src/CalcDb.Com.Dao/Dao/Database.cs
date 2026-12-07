@@ -1941,7 +1941,11 @@ internal sealed unsafe class DatabaseObject : DaoObject
             {
                 return CallResult.Fail(Failure.NotImplemented(staleRefused));
             }
-            return CallResult.Fail(Failure.NotImplemented("TableDefs.Delete: " + refused.NotWritten));
+            return refused.Error switch
+            {
+                3281 => tableDefs.Fail(3281, DaoErrors.CannotDeleteIndexInUse),
+                _ => CallResult.Fail(Failure.NotImplemented("TableDefs.Delete: " + refused.NotWritten)),
+            };
         }
         AcceptOutcome accepted = outcome.Accepted;
         if (workspace.Depth == 0 && outcome.PublishedAny)

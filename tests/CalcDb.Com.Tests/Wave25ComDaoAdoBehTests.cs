@@ -442,9 +442,31 @@ public sealed unsafe class Wave25ComDaoAdoBehTests : IDisposable
         Assert.Contains(rows, r => r.Name == "QParam" && r.ProcType == 3 && r.Def.Contains("PARAMETERS pCode", StringComparison.Ordinal));
         Assert.DoesNotContain(rows, r => r.Name == "QEmpty");
 
-        // Unowned CalcDb.Catalog/QuerySql.Render boundary: r-oledb-odbc/schema-procedures-views QMulti (PARAMETERS type 5) keeps NotModelled.
+        // Replays r-oledb-odbc/schema-procedures-views (3eeb823b4a.a1, adSchemaProcedures = 16): QAction (2), QMulti (3, PARAMETERS type 5), QParam (3).
         AdoConnectionObject cnMulti = OpenAdo(OledbOdbcAccdb);
-        AssertNotModelled(Method(cnMulti, "OpenSchema", 16), "NotModelled.AdoOpenSchemaProcedureSql");
+        AdoRecordsetObject s4Multi = Recover<AdoRecordsetObject>(Ok(Method(cnMulti, "OpenSchema", 16)));
+        List<(string Name, short ProcType, string Def)> multiRows = [];
+        while (!BoolValue(Ok(Get(s4Multi, "EOF"))))
+        {
+            Assert.Equal(VarType.Null, ResultVarType(Ok(FieldValue(s4Multi, "PROCEDURE_CATALOG"))));
+            Assert.Equal(VarType.Null, ResultVarType(Ok(FieldValue(s4Multi, "PROCEDURE_SCHEMA"))));
+            multiRows.Add((
+                TextValue(Ok(FieldValue(s4Multi, "PROCEDURE_NAME"))),
+                Int16Value(Ok(FieldValue(s4Multi, "PROCEDURE_TYPE"))),
+                TextValue(Ok(FieldValue(s4Multi, "PROCEDURE_DEFINITION")))));
+            Ok(Method(s4Multi, "MoveNext"));
+        }
+        Ok(Method(s4Multi, "Close"));
+        Assert.Equal(3, multiRows.Count);
+        Assert.Equal(
+            ("QAction", (short)2, "PARAMETERS pT Text ( 50 ), pId Long;\r\nUPDATE Items SET Txt = pT\r\nWHERE ID = pId;\r\n"),
+            multiRows[0]);
+        Assert.Equal(
+            ("QMulti", (short)3, "PARAMETERS pB Text ( 10 ), pA Long, pC Currency, pD DateTime, pY Bit;\r\nSELECT ID, Code, L, C, Dt, Y\r\nFROM Items\r\nWHERE L = pA OR Code = pB OR C = pC OR Dt = pD OR Y = pY;\r\n"),
+            multiRows[1]);
+        Assert.Equal(
+            ("QParam", (short)3, "PARAMETERS pCode Text ( 10 );\r\nSELECT ID, Code, Txt\r\nFROM Items\r\nWHERE Code = pCode;\r\n"),
+            multiRows[2]);
 
         // 2. Replays r-dao-1-err-1/ado-recordset-warning-runtime (#10..#29): read-only Connection Mode=1 coerces (2, 3) -> (0, 1).
         AdoConnectionObject cnRo = OpenAdo(Dao1Err1BaseAccdb, mode: 1);

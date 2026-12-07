@@ -116,12 +116,15 @@ public static unsafe class RelationalOrder
             {
                 return false;
             }
-            ReadOnlySpan<byte> spanA = shapeA[0].Count == 0
-                ? default
-                : new ReadOnlySpan<byte>(SafeArrays.ElementPointer(a.Pointer, shapeA[0].Lower), shapeA[0].Count);
-            ReadOnlySpan<byte> spanB = shapeB[0].Count == 0
-                ? default
-                : new ReadOnlySpan<byte>(SafeArrays.ElementPointer(b.Pointer, shapeB[0].Lower), shapeB[0].Count);
+            if (shapeA[0].Count == 0 || shapeB[0].Count == 0)
+            {
+                // evidence/r-q74-lab-ready-gate/empty-binary-ado-write-and-orderby-accdb (39636e482a.a1 calls 95, 135, 139):
+                // SQL ORDER BY sorts a non-null 0-byte Binary/VARBINARY value LAST in ASC (after non-empty bytes) and FIRST in DESC.
+                order = shapeA[0].Count == shapeB[0].Count ? 0 : shapeA[0].Count == 0 ? 1 : -1;
+                return true;
+            }
+            ReadOnlySpan<byte> spanA = new ReadOnlySpan<byte>(SafeArrays.ElementPointer(a.Pointer, shapeA[0].Lower), shapeA[0].Count);
+            ReadOnlySpan<byte> spanB = new ReadOnlySpan<byte>(SafeArrays.ElementPointer(b.Pointer, shapeB[0].Lower), shapeB[0].Count);
             order = Math.Sign(spanA.SequenceCompareTo(spanB));
             return true;
         }

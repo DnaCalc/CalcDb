@@ -59,6 +59,9 @@ public sealed class ActionSyntax : IDisposable
     /// <summary>Whether <see cref="SourceSelect"/> has a FROM clause (false for <c>INSERT INTO U (ID, K) SELECT 602, 'y'</c>).</summary>
     public bool SourceSelectHasFrom { get; internal set; }
 
+    /// <summary>The joined/multi-table target FROM tree of a joined <c>UPDATE</c>, or null for single-table <c>UPDATE</c>.</summary>
+    public SelectSyntax? UpdateFrom { get; internal set; }
+
     /// <summary>The SET assignments of <c>UPDATE</c>, in textual order.</summary>
     public List<SetAssignment> Assignments { get; } = [];
 
@@ -76,6 +79,8 @@ public sealed class ActionSyntax : IDisposable
         Fragments.Clear();
         SourceSelect?.Dispose();
         SourceSelect = null;
+        UpdateFrom?.Dispose();
+        UpdateFrom = null;
     }
 }
 
@@ -357,11 +362,13 @@ public static class ActionParser
             return word;
         }
 
-        private SqlFailure? Expression(ActionSyntax action, out Fragment? fragment)
+        private SqlFailure? Expression(ActionSyntax action, out Fragment? fragment, bool allowSubqueries = false)
         {
             Skip();
             int exprStart = _p;
-            ExpressionSyntax syntax = ExpressionSyntax.ParseFragment(s, exprStart, out int end);
+            ExpressionSyntax syntax = allowSubqueries
+                ? ExpressionSyntax.ParseFragment(s, exprStart, SqlParser.ParseEmbeddedSubquery, out int end)
+                : ExpressionSyntax.ParseFragment(s, exprStart, out end);
             if (syntax.Failure is { } f)
             {
                 fragment = null;
@@ -614,47 +621,68 @@ public static class ActionParser
         /// </summary>
         private ActionSyntax? Update(out SqlFailure? failure)
         {
+            Skip();
+            int targetStart = _p;
+            SelectSyntax? updateFrom = null;
+            string? target = null;
+            string? alias = null;
+
             if (IsSymbol('('))
             {
-                failure = Open("NotModelled.JoinedAction", "parenthesized joined UPDATE target (single-table actions only in stretch 1)");
-                return null;
+                updateFrom = SqlParser.ParseUpdateFrom(s, ref _p, parameters, out failure);
+                if (updateFrom is null)
+                {
+                    return null;
+                }
             }
-            string? target = Name();
-            if (target is null)
+            else
             {
-                failure = SqlFailure.Ace(SqlPhase.Parse, 3144, SqlMessages.UpdateSyntaxError);
-                return null;
-            }
-            if (IsWord("IN"))
-            {
-                failure = Open("NotModelled.ExternalDatabaseAction", "UPDATE … IN 'file' (external database action)");
-                return null;
-            }
-            string? alias = null;
-            if (TakeWord("AS"))
-            {
-                alias = Name(allowStopWord: true);
-                if (alias is null)
+                target = Name();
+                if (target is null)
                 {
                     failure = SqlFailure.Ace(SqlPhase.Parse, 3144, SqlMessages.UpdateSyntaxError);
                     return null;
                 }
+                if (IsWord("IN"))
+                {
+                    failure = Open("NotModelled.ExternalDatabaseAction", "UPDATE … IN 'file' (external database action)");
+                    return null;
+                }
+                if (TakeWord("AS"))
+                {
+                    alias = Name(allowStopWord: true);
+                    if (alias is null)
+                    {
+                        failure = SqlFailure.Ace(SqlPhase.Parse, 3144, SqlMessages.UpdateSyntaxError);
+                        return null;
+                    }
+                }
+                else if (!IsWord("SET") && !IsSymbol(',') && !IsJoinStart())
+                {
+                    alias = Name();
+                }
+                if (IsSymbol(',') || IsJoinStart())
+                {
+                    _p = targetStart;
+                    updateFrom = SqlParser.ParseUpdateFrom(s, ref _p, parameters, out failure);
+                    if (updateFrom is null)
+                    {
+                        return null;
+                    }
+                    alias = null;
+                }
             }
-            else if (!IsWord("SET") && !IsSymbol(',') && !IsJoinStart())
-            {
-                alias = Name();
-            }
-            if (IsSymbol(',') || IsJoinStart())
-            {
-                failure = Open("NotModelled.JoinedAction", "multi-table or joined UPDATE (single-table actions only in stretch 1)");
-                return null;
-            }
+
             if (!TakeWord("SET"))
             {
+                updateFrom?.Dispose();
                 failure = SqlFailure.Ace(SqlPhase.Parse, 3144, SqlMessages.UpdateSyntaxError);
                 return null;
             }
-            var action = new ActionSyntax(s, ActionKind.Update, target, alias);
+            string effectiveTarget = updateFrom is not null
+                ? FirstLeafTableName(updateFrom.From[0]) ?? target ?? ""
+                : target!;
+            var action = new ActionSyntax(s, ActionKind.Update, effectiveTarget, alias) { UpdateFrom = updateFrom };
             action.Parameters.AddRange(parameters);
             do
             {
@@ -857,15 +885,18 @@ public static class ActionParser
             return action;
         }
 
+        private static string? FirstLeafTableName(SourceSyntax src) => src switch
+        {
+            NamedSource n => n.Name,
+            JoinSource j => FirstLeafTableName(j.Left),
+            _ => null,
+        };
+
         private SqlFailure? ParseWhere(ActionSyntax action)
         {
             Skip();
             int whereStart = _p;
-            if (ContainsSubqueryKeyword(whereStart))
-            {
-                return Open("NotModelled.Subquery", "subquery in action WHERE clause (outside W-07/actions stretch 1)");
-            }
-            if (Expression(action, out Fragment? where) is { } wf)
+            if (Expression(action, out Fragment? where, allowSubqueries: true) is { } wf)
             {
                 return wf;
             }
@@ -875,54 +906,6 @@ public static class ActionParser
             }
             action.Where = where;
             return null;
-        }
-
-        private bool ContainsSubqueryKeyword(int start)
-        {
-            char quote = '\0';
-            int i = start;
-            while (i < s.Length)
-            {
-                char c = s[i];
-                if (quote != '\0')
-                {
-                    if (c == quote)
-                    {
-                        quote = '\0';
-                    }
-                    i++;
-                    continue;
-                }
-                if (c is '\'' or '"')
-                {
-                    quote = c;
-                    i++;
-                    continue;
-                }
-                if (c == '[')
-                {
-                    int close = s.IndexOf(']', i + 1);
-                    i = close < 0 ? s.Length : close + 1;
-                    continue;
-                }
-                if (IsWordStart(c))
-                {
-                    int q = i;
-                    while (q < s.Length && IsWordPart(s[q]))
-                    {
-                        q++;
-                    }
-                    ReadOnlySpan<char> w = s.AsSpan(i, q - i);
-                    if (w.Equals("SELECT", StringComparison.OrdinalIgnoreCase) || w.Equals("EXISTS", StringComparison.OrdinalIgnoreCase))
-                    {
-                        return true;
-                    }
-                    i = q;
-                    continue;
-                }
-                i++;
-            }
-            return false;
         }
 
         private bool IsJoinStart() => IsWord("INNER") || IsWord("LEFT") || IsWord("RIGHT") || IsWord("JOIN");
