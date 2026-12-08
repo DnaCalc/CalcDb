@@ -205,6 +205,18 @@ internal sealed class SharedComSession
         return false;
     }
 
+    public bool IsTableHeldByAnyOpenRecordset(string tableName)
+    {
+        foreach (AdoOpenSession session in _attached)
+        {
+            if (session.IsTableHeldByOpenRecordset(tableName))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public void InvalidateAllSql()
     {
         foreach (AdoOpenSession session in _attached)
@@ -704,7 +716,7 @@ internal sealed class AdoOpenSession : ISqlSessionHost
         return _shared.Core.OpenSchemaWriter(out failure);
     }
 
-    private bool IsTableHeldByOpenRecordset(string tableName)
+    internal bool IsTableHeldByOpenRecordset(string tableName)
     {
         foreach (RecordsetObject rs in _openRecordsets)
         {
@@ -766,7 +778,7 @@ internal sealed class AdoOpenSession : ISqlSessionHost
             _shared.InvalidateAllSql();
             return;
         }
-        _shared.Core.SqlSchemaPublished(extentPages, _shared.IsTableHeldByAnyServerCursor, onCatalogReloaded: _shared.InvalidateAllSql);
+        _shared.Core.SqlSchemaPublished(extentPages, _shared.IsTableHeldByAnyOpenRecordset, onCatalogReloaded: _shared.InvalidateAllSql);
     }
 
     /// <summary>
@@ -775,7 +787,7 @@ internal sealed class AdoOpenSession : ISqlSessionHost
     /// </summary>
     public string? RefreshFromDisk() =>
         _shared.Core.RefreshExternallyModifiedPages(filterPages: null)
-            ? _shared.Core.ReloadCatalogFromCache(_shared.IsTableHeldByAnyServerCursor, onCatalogReloaded: _shared.InvalidateAllSql)
+            ? _shared.Core.ReloadCatalogFromCache(_shared.IsTableHeldByAnyOpenRecordset, onCatalogReloaded: _shared.InvalidateAllSql)
             : null;
 
     public void RegisterRecordset(RecordsetObject recordset)
@@ -1171,6 +1183,8 @@ internal sealed unsafe class ConnectionObject : AdoObject
 
     internal int DdlGeneration => _ddlGeneration;
 
+    internal void IncrementDdlGeneration() => _ddlGeneration++;
+
     public int CursorLocationValue => _cursorLocation;
 
     internal AdoErrorObject? FirstErrorObject => _errors?.FirstErrorObject;
@@ -1322,7 +1336,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
         return false;
     }
 
-    private bool CheckNotConnectingOrExecuting(out CallResult? result, bool propagateFailure = true) =>
+    internal bool CheckNotConnectingOrExecuting(out CallResult? result, bool propagateFailure = true) =>
         CheckNotConnecting(out result) || CheckNotExecuting(out result, propagateFailure);
 
     private bool CheckNotConnecting(out CallResult? result)
@@ -3215,10 +3229,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
             using (data!)
             {
                 ClearErrors();
-                RecordsetObject rs = RecordsetObject.CreateOpenFromPersisted(data!, activeConnection: null, requestedLockType: 4);
-                CallResult res = Object(rs);
-                rs.Release();
-                return res;
+                return RecordsetObject.CreateOpenFromPersisted(data!, activeConnection: null, requestedLockType: 4);
             }
         }
         return ExecuteCommandText(commandText, AdoSqlText.AdCmdUnspecified, args[1], args[2], "Connection.Execute");

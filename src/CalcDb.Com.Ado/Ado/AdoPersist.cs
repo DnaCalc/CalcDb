@@ -408,7 +408,7 @@ internal static unsafe class AdoAdtgCodec
                 byte token = bytes[pos++];
                 if (token == TokenDone)
                 {
-                    if (!sawResultDescriptor)
+                    if (!sawResultDescriptor || columns.Count == 0)
                     {
                         DisposeRows(rows);
                         error = AdoObject.PersistenceFailure(AdoObject.HResultFail, AdoPersistence.InvalidSourceFormatMessage);
@@ -440,7 +440,7 @@ internal static unsafe class AdoAdtgCodec
 
                 if (token == TokenColumnDescriptor)
                 {
-                    if (pos + 2 > bytes.Length)
+                    if (rows.Count > 0 || pos + 2 > bytes.Length)
                     {
                         goto Invalid;
                     }
@@ -466,6 +466,10 @@ internal static unsafe class AdoAdtgCodec
 
                 if (token is TokenUnchangedRow or TokenInsertRow or TokenDeleteRow)
                 {
+                    if (!sawResultDescriptor || columns.Count == 0)
+                    {
+                        goto Invalid;
+                    }
                     if (!TryReadRowValues(bytes, ref pos, columns, out OwnedVariant[]? vals))
                     {
                         goto Invalid;
@@ -494,6 +498,10 @@ internal static unsafe class AdoAdtgCodec
 
                 if (token == TokenChangeRow)
                 {
+                    if (!sawResultDescriptor || columns.Count == 0)
+                    {
+                        goto Invalid;
+                    }
                     if (!TryReadRowValues(bytes, ref pos, columns, out OwnedVariant[]? orig))
                     {
                         goto Invalid;
@@ -756,6 +764,13 @@ internal static unsafe class AdoAdtgCodec
                 byte[] utf16 = Encoding.Unicode.GetBytes(s);
                 if (col.AdoType == 202 && col.DefinedSize <= 127)
                 {
+                    if (utf16.Length > byte.MaxValue)
+                    {
+                        refusal = Failure.NotModelled(
+                            "NotModelled.AdoPersistAdtgVarWCharLength",
+                            $"ADTG persistence for adVarWChar column '{col.Name}' with DefinedSize={col.DefinedSize} and UTF-16 byte length {utf16.Length} > 255 is not recorded");
+                        return false;
+                    }
                     w.Write((byte)utf16.Length);
                 }
                 else
@@ -769,9 +784,30 @@ internal static unsafe class AdoAdtgCodec
             case 205: // adLongVarBinary
             {
                 nint psa = val.Pointer->Pointer;
-                int len = psa != 0 ? SafeArrays.Shape(psa)[0].Count : 0;
+                int len = 0;
+                int lower = 0;
+                if (psa != 0)
+                {
+                    (int Lower, int Count)[] shape = SafeArrays.Shape(psa);
+                    if (shape.Length != 1)
+                    {
+                        refusal = Failure.NotModelled(
+                            "NotModelled.AdoPersistAdtgBinaryRank",
+                            $"ADTG persistence for multi-dimensional binary array on column '{col.Name}' is not recorded");
+                        return false;
+                    }
+                    lower = shape[0].Lower;
+                    len = shape[0].Count;
+                }
                 if (col.AdoType == 204 && col.DefinedSize <= 255)
                 {
+                    if (len > byte.MaxValue)
+                    {
+                        refusal = Failure.NotModelled(
+                            "NotModelled.AdoPersistAdtgVarBinaryLength",
+                            $"ADTG persistence for adVarBinary column '{col.Name}' with DefinedSize={col.DefinedSize} and length {len} > 255 is not recorded");
+                        return false;
+                    }
                     w.Write((byte)len);
                 }
                 else
@@ -781,7 +817,7 @@ internal static unsafe class AdoAdtgCodec
                 if (len > 0)
                 {
                     byte[] raw = new byte[len];
-                    new ReadOnlySpan<byte>(SafeArrays.ElementPointer(psa, 0), len).CopyTo(raw);
+                    new ReadOnlySpan<byte>(SafeArrays.ElementPointer(psa, lower), len).CopyTo(raw);
                     w.Write(raw);
                 }
                 return true;
@@ -904,6 +940,7 @@ internal static unsafe class AdoAdtgCodec
             case 131:
                 if (pos + 14 > bytes.Length) return false;
                 byte scale = bytes[pos++];
+                if (scale > 28) return false;
                 bool neg = bytes[pos++] != 0;
                 uint hi = BinaryPrimitives.ReadUInt32LittleEndian(bytes.Slice(pos, 4));
                 pos += 4;
@@ -1100,11 +1137,12 @@ internal static unsafe class AdoAdtgCodec
         if (v.Type == (VarType.Array | VarType.UI1) && v.Pointer->Pointer != 0)
         {
             nint psa = v.Pointer->Pointer;
-            int len = SafeArrays.Shape(psa)[0].Count;
+            (int Lower, int Count)[] shape = SafeArrays.Shape(psa);
+            int len = shape[0].Count;
             nint copy = SafeArrays.Create(VarType.UI1, (0, len));
             if (len > 0)
             {
-                new ReadOnlySpan<byte>(SafeArrays.ElementPointer(psa, 0), len)
+                new ReadOnlySpan<byte>(SafeArrays.ElementPointer(psa, shape[0].Lower), len)
                     .CopyTo(new Span<byte>(SafeArrays.ElementPointer(copy, 0), len));
             }
             return OwnedVariant.TakeArray(copy, VarType.UI1);
@@ -1540,13 +1578,14 @@ internal static unsafe class AdoXmlPersistCodec
             case 205:
             {
                 nint psa = val.Pointer->Pointer;
-                int len = psa != 0 ? SafeArrays.Shape(psa)[0].Count : 0;
+                (int Lower, int Count)[] shape = psa != 0 ? SafeArrays.Shape(psa) : [];
+                int len = shape.Length == 1 ? shape[0].Count : 0;
                 if (len == 0)
                 {
                     formatted = "";
                     return true;
                 }
-                ReadOnlySpan<byte> raw = new(SafeArrays.ElementPointer(psa, 0), len);
+                ReadOnlySpan<byte> raw = new(SafeArrays.ElementPointer(psa, shape[0].Lower), len);
                 formatted = Convert.ToHexString(raw).ToLowerInvariant();
                 return true;
             }

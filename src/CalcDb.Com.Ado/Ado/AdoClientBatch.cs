@@ -318,7 +318,14 @@ internal sealed unsafe class ClientRowBuffer
             return null;
         }
 
-        AdoFieldDescriptor[] columns = [.. table.Columns.Select(c => AdoFieldDescriptor.FromTableColumn(c))];
+        IReadOnlyList<ComplexColumnInfo>? complexInfos = session.Sql.ComplexColumns(tableName, table, out _);
+        AdoFieldDescriptor[] columns = [.. table.Columns.Select(c =>
+        {
+            ComplexColumnInfo? info = c.TypeCode == NativeTypes.Complex
+                ? complexInfos?.FirstOrDefault(i => string.Equals(i.ColumnName, c.Name, StringComparison.OrdinalIgnoreCase))
+                : null;
+            return AdoFieldDescriptor.FromTableColumn(c, complexInfo: info);
+        })];
         if (columns.Any(static c => c.AdoType is 204 or 205))
         {
             // Keep Binary (204) / OLE (205) guard symmetric with TryOpenSelect.
@@ -336,7 +343,7 @@ internal sealed unsafe class ClientRowBuffer
         while (reader.Scan.Next(prev) is { } next)
         {
             reader.Position(next);
-            ClientRow? buffered = MaterializeRow(++bookmarkId, next, reader, columns, columnMap, out refusal);
+            ClientRow? buffered = MaterializeRow(session, ++bookmarkId, next, reader, columns, columnMap, out refusal);
             if (buffered is null)
             {
                 DisposeList(rows);
@@ -367,7 +374,7 @@ internal sealed unsafe class ClientRowBuffer
         refusal = null;
         ineligible = false;
 
-        BoundSelect? plan = BoundSelect.Prepare(sql, session.Sql, out SqlFailure? failure, ansi92Like: true);
+        BoundSelect? plan = BoundSelect.Prepare(sql, session.SqlWithViews, out SqlFailure? failure, ansi92Like: true);
         if (plan is null)
         {
             providerError = AdoSqlErrors.TryMap(failure!, isSavedQuery, out refusal, isSelect: !isSavedQuery);
@@ -409,12 +416,18 @@ internal sealed unsafe class ClientRowBuffer
                 return null;
             }
 
-            using SelectCursor? select = SelectCursor.Open(plan, session.Sql, ResultKind.Snapshot, null, out failure);
+            using SelectCursor? select = SelectCursor.Open(plan, session.SqlWithViews, ResultKind.Snapshot, null, out failure);
             if (select is null)
             {
                 providerError = AdoSqlErrors.TryMap(failure!, isSavedQuery, out refusal, isSelect: !isSavedQuery);
                 return null;
             }
+
+            IReadOnlyList<ComplexColumnInfo>? complexInfos = session.Sql.ComplexColumns(tableName, table, out _);
+            ComplexColumnInfo? ResolveComplex(string tblName, string colName) =>
+                string.Equals(tblName, tableName, StringComparison.OrdinalIgnoreCase)
+                    ? complexInfos?.FirstOrDefault(ci => string.Equals(ci.ColumnName, colName, StringComparison.OrdinalIgnoreCase))
+                    : null;
 
             int colCount = select.Columns.Count;
             var columns = new AdoFieldDescriptor[colCount];
@@ -423,7 +436,7 @@ internal sealed unsafe class ClientRowBuffer
             for (int i = 0; i < colCount; i++)
             {
                 int? daoType = select.FieldType(i, out string? typeOpen);
-                columns[i] = AdoFieldDescriptor.FromSelectColumn(select.Columns[i], daoType, typeOpen, null, plan.Sources);
+                columns[i] = AdoFieldDescriptor.FromSelectColumn(select.Columns[i], daoType, typeOpen, null, plan.Sources, ResolveComplex);
                 if (columns[i].AdoType is 204 or 205)
                 {
                     // r-str-ado-act/ado-persist opens (3,3,4) on SELECT * FROM K ORDER BY ID (which includes OLE B),
@@ -478,7 +491,7 @@ internal sealed unsafe class ClientRowBuffer
             foreach (RowId rid in rowIds)
             {
                 reader.Position(rid);
-                ClientRow? buffered = MaterializeRow(++bookmarkId, rid, reader, columns, columnMap, out refusal);
+                ClientRow? buffered = MaterializeRow(session, ++bookmarkId, rid, reader, columns, columnMap, out refusal);
                 if (buffered is null)
                 {
                     DisposeList(rows);
@@ -1449,7 +1462,10 @@ internal sealed unsafe class ClientRowBuffer
             reader.Position(hint);
             if (TryReadAllColumns(reader, out OwnedVariant[]? candidate, out _, out Failure? hintRefusal, treatCursorFailureAsDeleted: true))
             {
-                if (_pkSelectedOrdinals.Length == 0 || MatchesPrimaryKey(candidate!, row.Underlying))
+                bool matched = _pkSelectedOrdinals.Length > 0
+                    ? MatchesPrimaryKey(candidate!, row.Underlying)
+                    : MatchesAllColumns(candidate!, row.Underlying);
+                if (matched)
                 {
                     foundId = hint;
                     liveValues = candidate;
@@ -1490,6 +1506,11 @@ internal sealed unsafe class ClientRowBuffer
             }
             prev = next;
         }
+        if (reader.Scan.LastFailure is { } scanFail)
+        {
+            refusal = Failure.NotImplemented($"Client batch table scan failure for '{_tableName}': {scanFail.Predicate}");
+            return false;
+        }
         return false;
     }
 
@@ -1498,6 +1519,18 @@ internal sealed unsafe class ClientRowBuffer
         foreach (int pkOrd in _pkSelectedOrdinals)
         {
             if (!VariantEquals(liveValues[pkOrd], expectedKeySource[pkOrd]))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private bool MatchesAllColumns(OwnedVariant[] liveValues, OwnedVariant[] expectedUnderlying)
+    {
+        for (int i = 0; i < _columns.Length; i++)
+        {
+            if (!VariantEquals(liveValues[i], expectedUnderlying[i]))
             {
                 return false;
             }
@@ -1533,7 +1566,9 @@ internal sealed unsafe class ClientRowBuffer
                     refusal = Failure.NotImplemented($"Client batch row read failed: {raw.Failure} {raw.Detail}");
                     return false;
                 }
-                OwnedVariant? v = AdoFieldValues.FromNative(raw.Value, _columns[i], isClientCursor: true, out refusal);
+                OwnedVariant? v = columnMap[i].TypeCode == NativeTypes.Complex && _session is not null
+                    ? SelectRowSource.ReadComplexFieldValue(_session, _columns[i], raw.Value, out refusal)
+                    : AdoFieldValues.FromNative(raw.Value, _columns[i], isClientCursor: true, out refusal);
                 if (v is null)
                 {
                     DisposeVariants(arr, i);
@@ -1552,6 +1587,7 @@ internal sealed unsafe class ClientRowBuffer
     }
 
     private static ClientRow? MaterializeRow(
+        AdoOpenSession session,
         long bookmarkId,
         RowId rowId,
         RowReader reader,
@@ -1576,7 +1612,9 @@ internal sealed unsafe class ClientRowBuffer
                     DisposePartial(current, original, underlying, filled);
                     return null;
                 }
-                OwnedVariant? v = AdoFieldValues.FromNative(raw.Value, columns[i], isClientCursor: true, out refusal);
+                OwnedVariant? v = columnMap[i].TypeCode == NativeTypes.Complex
+                    ? SelectRowSource.ReadComplexFieldValue(session, columns[i], raw.Value, out refusal)
+                    : AdoFieldValues.FromNative(raw.Value, columns[i], isClientCursor: true, out refusal);
                 if (v is null)
                 {
                     DisposePartial(current, original, underlying, filled);
@@ -1667,11 +1705,22 @@ internal sealed unsafe class ClientRowBuffer
                     {
                         return OwnedVariant.Null();
                     }
-                    int len = SafeArrays.Shape(psa)[0].Count;
+                    (int Lower, int Count)[] shape = SafeArrays.Shape(psa);
+                    if (shape.Length != 1)
+                    {
+                        providerError = AdoSqlErrors.MultipleStepOn(errorIid);
+                        return null;
+                    }
+                    int len = shape[0].Count;
+                    if (desc.AdoType == 204 && desc.DefinedSize > 0 && len > desc.DefinedSize)
+                    {
+                        providerError = AdoSqlErrors.MultipleStepOn(errorIid);
+                        return null;
+                    }
                     nint copy = SafeArrays.Create(VarType.UI1, (0, len));
                     if (len > 0)
                     {
-                        new ReadOnlySpan<byte>(SafeArrays.ElementPointer(psa, 0), len)
+                        new ReadOnlySpan<byte>(SafeArrays.ElementPointer(psa, shape[0].Lower), len)
                             .CopyTo(new Span<byte>(SafeArrays.ElementPointer(copy, 0), len));
                     }
                     return OwnedVariant.TakeArray(copy, VarType.UI1);
@@ -1828,11 +1877,17 @@ internal sealed unsafe class ClientRowBuffer
                     {
                         return OwnedVariant.Null();
                     }
-                    int len = SafeArrays.Shape(psa)[0].Count;
+                    (int Lower, int Count)[] shape = SafeArrays.Shape(psa);
+                    if (shape.Length != 1)
+                    {
+                        providerError = AdoSqlErrors.MultipleStepOn(errorIid);
+                        return null;
+                    }
+                    int len = shape[0].Count;
                     nint copy = SafeArrays.Create(VarType.UI1, (0, len));
                     if (len > 0)
                     {
-                        new ReadOnlySpan<byte>(SafeArrays.ElementPointer(psa, 0), len)
+                        new ReadOnlySpan<byte>(SafeArrays.ElementPointer(psa, shape[0].Lower), len)
                             .CopyTo(new Span<byte>(SafeArrays.ElementPointer(copy, 0), len));
                     }
                     return OwnedVariant.TakeArray(copy, VarType.UI1);
@@ -1852,6 +1907,11 @@ internal sealed unsafe class ClientRowBuffer
                 return null;
             case NativeTypes.Numeric:
                 return CoerceScalar(in incoming, VarType.Decimal, col, errorIid, out providerError, out refusal);
+            case NativeTypes.Complex:
+                refusal = Failure.NotModelled(
+                    "NotModelled.AdoComplexWrite",
+                    $"Writing to complex column '{col.Name}' through ADO client cursor is not recorded");
+                return null;
             default:
                 refusal = Failure.NotModelled(
                     "NotModelled.AdoAssignConversion",
@@ -1919,18 +1979,19 @@ internal sealed unsafe class ClientRowBuffer
             {
                 return pa == pb;
             }
-            int la = SafeArrays.Shape(pa)[0].Count;
-            int lb = SafeArrays.Shape(pb)[0].Count;
-            if (la != lb)
+            (int Lower, int Count)[] shapeA = SafeArrays.Shape(pa);
+            (int Lower, int Count)[] shapeB = SafeArrays.Shape(pb);
+            if (shapeA.Length != 1 || shapeB.Length != 1 || shapeA[0].Count != shapeB[0].Count)
             {
                 return false;
             }
-            if (la == 0)
+            int len = shapeA[0].Count;
+            if (len == 0)
             {
                 return true;
             }
-            return new ReadOnlySpan<byte>(SafeArrays.ElementPointer(pa, 0), la)
-                .SequenceEqual(new ReadOnlySpan<byte>(SafeArrays.ElementPointer(pb, 0), lb));
+            return new ReadOnlySpan<byte>(SafeArrays.ElementPointer(pa, shapeA[0].Lower), len)
+                .SequenceEqual(new ReadOnlySpan<byte>(SafeArrays.ElementPointer(pb, shapeB[0].Lower), len));
         }
         if (ta == tb)
         {
@@ -2377,25 +2438,14 @@ internal sealed class ClientBatchRowSource : IAdoRowSource
                 $"Filtering on Binary/OLE field '{binCol}' on live client batch SELECT is not recorded");
             return false;
         }
-        _lastFilterGroup = filterGroup;
-        _lastFilterExpr = filterExpr;
-        _lastSortSpec = sortSpec;
-        if (filterGroup != 3)
-        {
-            _lastFetchedRows = null;
-        }
-        else if (fetchedRows is not null)
-        {
-            _lastFetchedRows = fetchedRows;
-        }
-        _view.Clear();
+        ClientRow[]? nextFetched = filterGroup != 3 ? null : (fetchedRows ?? _lastFetchedRows);
+        var nextView = new List<ClientRow>();
 
         if (filterGroup == 3) // adFilterFetchedRecords
         {
-            ClientRow[]? activeFetched = fetchedRows ?? _lastFetchedRows;
-            if (activeFetched is { Length: > 0 })
+            if (nextFetched is { Length: > 0 })
             {
-                foreach (ClientRow fetchedRow in activeFetched)
+                foreach (ClientRow fetchedRow in nextFetched)
                 {
                     if (fetchedRow.State is ClientRowState.Clean or ClientRowState.New or ClientRowState.Modified)
                     {
@@ -2405,7 +2455,7 @@ internal sealed class ClientBatchRowSource : IAdoRowSource
                             {
                                 return false;
                             }
-                            _view.Add(fetchedRow);
+                            nextView.Add(fetchedRow);
                         }
                         else if (failure is not null)
                         {
@@ -2414,47 +2464,53 @@ internal sealed class ClientBatchRowSource : IAdoRowSource
                     }
                 }
             }
-            _syncedVersion = _buffer.Version;
-            return true;
         }
-
-        foreach (ClientRow row in _buffer.Rows)
+        else
         {
-            bool groupMatch = filterGroup switch
+            foreach (ClientRow row in _buffer.Rows)
             {
-                0 => row.State is ClientRowState.Clean or ClientRowState.New or ClientRowState.Modified,
-                1 => row.IsPending,
-                2 => row.InAffectedGroup && row.State != ClientRowState.Purged,
-                5 => row.InConflictingGroup && row.State != ClientRowState.Purged,
-                _ => false,
-            };
-            if (!groupMatch)
-            {
-                continue;
-            }
-            if (filterExpr is not null)
-            {
-                bool matched = filterExpr.MatchesClientRow(row, out failure);
-                if (failure is not null)
+                bool groupMatch = filterGroup switch
                 {
-                    return false;
-                }
-                if (!matched)
+                    0 => row.State is ClientRowState.Clean or ClientRowState.New or ClientRowState.Modified,
+                    1 => row.IsPending,
+                    2 => row.InAffectedGroup && row.State != ClientRowState.Purged,
+                    5 => row.InConflictingGroup && row.State != ClientRowState.Purged,
+                    _ => false,
+                };
+                if (!groupMatch)
                 {
                     continue;
                 }
+                if (filterExpr is not null)
+                {
+                    bool matched = filterExpr.MatchesClientRow(row, out failure);
+                    if (failure is not null)
+                    {
+                        return false;
+                    }
+                    if (!matched)
+                    {
+                        continue;
+                    }
+                }
+                nextView.Add(row);
             }
-            _view.Add(row);
         }
 
         if (sortSpec is not null && sortSpec.Keys.Length > 0)
         {
-            if (!sortSpec.SortClientRows(_view, out failure))
+            if (!sortSpec.SortClientRows(nextView, out failure))
             {
                 return false;
             }
         }
 
+        _lastFilterGroup = filterGroup;
+        _lastFilterExpr = filterExpr;
+        _lastSortSpec = sortSpec;
+        _lastFetchedRows = nextFetched;
+        _view.Clear();
+        _view.AddRange(nextView);
         _syncedVersion = _buffer.Version;
         return true;
     }

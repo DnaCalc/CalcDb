@@ -733,7 +733,7 @@ internal sealed unsafe class AdoFieldsObject : AdoObject
         .Method("Refresh", (self, args) => CallResult.Nothing)
         .Method("_NewEnum", (self, args) => ((AdoFieldsObject)self).NewEnum());
 
-    private readonly RecordsetObject _recordset;
+    private RecordsetObject? _recordset;
     private readonly List<AdoFieldDescriptor> _fabricatedColumns = [];
     private AdoFieldDescriptor[] _columns = [];
     private AdoFieldObject?[] _wrappers = [];
@@ -747,7 +747,7 @@ internal sealed unsafe class AdoFieldsObject : AdoObject
 
     protected override OperationTable Table => Operations;
 
-    public RecordsetObject Recordset => _recordset;
+    public RecordsetObject? Recordset => _recordset;
 
     public bool HasFabricatedColumns => _fabricatedColumns.Count > 0;
 
@@ -767,9 +767,11 @@ internal sealed unsafe class AdoFieldsObject : AdoObject
 
     public AdoFieldDescriptor Descriptor(int ordinal) => _columns[ordinal];
 
+    public void ClearRecordsetConnectionErrors() => _recordset?.ClearConnectionErrors();
+
     private void DetachIfConnectionClosed()
     {
-        if (!_recordset.IsOpen && !_recordset.IsActiveConnectionOpen && _columns.Length > 0)
+        if (_recordset is { IsOpen: false, IsActiveConnectionOpen: false } && _columns.Length > 0)
         {
             Detach();
         }
@@ -777,7 +779,7 @@ internal sealed unsafe class AdoFieldsObject : AdoObject
 
     private void RefreshClosedFieldsIfNeeded()
     {
-        if (!_recordset.IsOpen && _recordset.TryRefreshClosedFieldsOnDdl(out AdoFieldDescriptor[] refreshed))
+        if (_recordset is { IsOpen: false } rs && rs.TryRefreshClosedFieldsOnDdl(out AdoFieldDescriptor[] refreshed))
         {
             Bind(refreshed);
         }
@@ -838,6 +840,17 @@ internal sealed unsafe class AdoFieldsObject : AdoObject
         _wrappers = [];
     }
 
+    /// <summary>
+    /// Called from <see cref="RecordsetObject.OnFinalRelease"/> to break the <c>AdoFieldsObject &lt;-&gt; AdoFieldObject</c>
+    /// COM refcount cycle and detach the released owner so held <c>Fields</c>/<c>Field</c>/<c>IEnumVARIANT</c>
+    /// references cannot touch a final-released <see cref="RecordsetObject"/> (BUG-REV-073).
+    /// </summary>
+    public void OnOwnerFinalRelease()
+    {
+        Detach();
+        _recordset = null;
+    }
+
     private void InvalidateWrappers()
     {
         _fieldGeneration++;
@@ -853,15 +866,19 @@ internal sealed unsafe class AdoFieldsObject : AdoObject
 
     private CallResult Count()
     {
+        if (_recordset is not { } rs)
+        {
+            return Int32(0);
+        }
         DetachIfConnectionClosed();
         RefreshClosedFieldsIfNeeded();
-        if (!_recordset.IsOpen && _fabricatedColumns.Count > 0)
+        if (!rs.IsOpen && _fabricatedColumns.Count > 0)
         {
             return NotImplemented("Fields.Count on a closed Recordset with appended fabricated fields before Open (not recorded)");
         }
         if (_pendingPrepareError is { } err)
         {
-            _recordset.ReportProviderError(err);
+            rs.ReportProviderError(err);
             return CallResult.Fail(err.ComFailure);
         }
         return Int32(_columns.Length);
@@ -869,15 +886,19 @@ internal sealed unsafe class AdoFieldsObject : AdoObject
 
     private CallResult Item(nint index)
     {
+        if (_recordset is not { } rs)
+        {
+            return Fail(AdoErrors.ItemNotFound);
+        }
         DetachIfConnectionClosed();
         RefreshClosedFieldsIfNeeded();
-        if (!_recordset.IsOpen && _fabricatedColumns.Count > 0)
+        if (!rs.IsOpen && _fabricatedColumns.Count > 0)
         {
             return NotImplemented("Fields.Item on a closed Recordset with appended fabricated fields before Open (not recorded)");
         }
         if (_pendingPrepareError is { } err)
         {
-            _recordset.ReportProviderError(err);
+            rs.ReportProviderError(err);
             return CallResult.Fail(err.ComFailure);
         }
         if (index == 0)
@@ -920,7 +941,7 @@ internal sealed unsafe class AdoFieldsObject : AdoObject
         }
         if (ordinal < 0)
         {
-            _recordset.ClearConnectionErrors();
+            rs.ClearConnectionErrors();
             return Fail(AdoErrors.ItemNotFound);
         }
         return Object(GetOrCreateField(ordinal));
@@ -928,7 +949,7 @@ internal sealed unsafe class AdoFieldsObject : AdoObject
 
     private CallResult Append(ReadOnlySpan<nint> args)
     {
-        if (_recordset.IsOpen || _recordset.HasActiveConnection || _recordset.ClosedAfterOpen)
+        if (_recordset is not { } rs || rs.IsOpen || rs.HasActiveConnection || rs.ClosedAfterOpen)
         {
             return NotImplemented("Fields.Append on an open, connected, or previously opened Recordset (not recorded)");
         }
@@ -1003,13 +1024,13 @@ internal sealed unsafe class AdoFieldsObject : AdoObject
     {
         DetachIfConnectionClosed();
         RefreshClosedFieldsIfNeeded();
-        if (!_recordset.IsOpen && _fabricatedColumns.Count > 0)
+        if (_recordset is { IsOpen: false } && _fabricatedColumns.Count > 0)
         {
             return NotImplemented("Fields._NewEnum on a closed Recordset with appended fabricated fields before Open (not recorded)");
         }
-        if (_pendingPrepareError is { } err)
+        if (_pendingPrepareError is { } err && _recordset is { } rs)
         {
-            _recordset.ReportProviderError(err);
+            rs.ReportProviderError(err);
             return CallResult.Fail(err.ComFailure);
         }
         var enumerator = new AdoEnumVariant(this);
@@ -1117,7 +1138,7 @@ internal sealed unsafe class AdoFieldObject : AdoObject
     /// refused by name (here for MDB, and in ReadFieldGetChunk for unrecorded cursors/states).
     /// </summary>
     protected override bool AdmitsByRefScalarArgument(MemberDecl member, int parameter, ReadOnlySpan<nint> args) =>
-        member.Name == "GetChunk" && parameter == 0 && !_fields.Recordset.IsMdb;
+        member.Name == "GetChunk" && parameter == 0 && _fields.Recordset is { IsMdb: false };
 
     protected override Failure? ScalarArgumentRefusal(MemberDecl member, int parameter, VarType sourceType) =>
         member.Name == "GetChunk" && sourceType != VarType.I4
@@ -1138,7 +1159,7 @@ internal sealed unsafe class AdoFieldObject : AdoObject
         var f = (AdoFieldObject)self;
         if (!f.IsValid)
         {
-            f._fields.Recordset.ClearConnectionErrors();
+            f._fields.ClearRecordsetConnectionErrors();
             return f.Fail(AdoErrors.ObjectNoLongerValid);
         }
         return op(f);
@@ -1153,7 +1174,7 @@ internal sealed unsafe class AdoFieldObject : AdoObject
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.AdoGetChunkArg", "Field.GetChunk requires 1 positional I4 argument (named arguments are not recorded)"));
         }
-        if (!IsValid || !_fields.Recordset.IsOpen)
+        if (!IsValid || _fields.Recordset is not { IsOpen: true } rs)
         {
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.AdoGetChunkClosed",
@@ -1166,65 +1187,65 @@ internal sealed unsafe class AdoFieldObject : AdoObject
                 "Field.GetChunk requires a single by-value VT_I4 Length argument (not recorded)"));
         }
         int length = (int)Args.Cell(lengthArg)->Int64;
-        return _fields.Recordset.ReadFieldGetChunk(_ordinal, length, this);
+        return rs.ReadFieldGetChunk(_ordinal, length, this);
     }
 
     private CallResult GetValue()
     {
-        if (!_fields.Recordset.IsOpen)
+        if (_fields.Recordset is not { IsOpen: true } rs)
         {
-            _fields.Recordset.ClearConnectionErrors();
+            _fields.ClearRecordsetConnectionErrors();
             return Fail(AdoErrors.NoCurrentRecord);
         }
-        return _fields.Recordset.ReadFieldValue(_ordinal, this);
+        return rs.ReadFieldValue(_ordinal, this);
     }
 
     private CallResult GetOriginalValue()
     {
-        if (!_fields.Recordset.IsOpen)
+        if (_fields.Recordset is not { IsOpen: true } rs)
         {
             return NotImplemented("Field.OriginalValue on a closed Recordset (not recorded)");
         }
-        return _fields.Recordset.ReadFieldOriginalValue(_ordinal, this);
+        return rs.ReadFieldOriginalValue(_ordinal, this);
     }
 
     private CallResult GetUnderlyingValue()
     {
-        if (!_fields.Recordset.IsOpen)
+        if (_fields.Recordset is not { IsOpen: true } rs)
         {
             return NotImplemented("Field.UnderlyingValue on a closed Recordset (not recorded)");
         }
-        return _fields.Recordset.ReadFieldUnderlyingValue(_ordinal, this);
+        return rs.ReadFieldUnderlyingValue(_ordinal, this);
     }
 
     private CallResult GetStatus()
     {
-        if (!_fields.Recordset.IsOpen)
+        if (_fields.Recordset is not { IsOpen: true } rs)
         {
             return NotImplemented("Field.Status on a closed Recordset (not recorded)");
         }
-        return _fields.Recordset.ReadFieldStatus(_ordinal, this);
+        return rs.ReadFieldStatus(_ordinal, this);
     }
 
     private CallResult PutValue(nint arg)
     {
-        if (!_fields.Recordset.IsOpen)
+        if (_fields.Recordset is not { IsOpen: true } rs)
         {
             // evidence/r-str-ado-act/ado-rs-read-close #284-285: closed Recordset operations fail 0x800A0E78.
-            _fields.Recordset.ClearConnectionErrors();
+            _fields.ClearRecordsetConnectionErrors();
             return Fail(AdoErrors.ObjectClosed);
         }
-        return _fields.Recordset.WriteFieldValue(_ordinal, arg, this);
+        return rs.WriteFieldValue(_ordinal, arg, this);
     }
 
     private CallResult ActualSize()
     {
-        if (!_fields.Recordset.IsOpen)
+        if (_fields.Recordset is not { IsOpen: true } rs)
         {
-            _fields.Recordset.ClearConnectionErrors();
+            _fields.ClearRecordsetConnectionErrors();
             return Fail(AdoErrors.NoCurrentRecord);
         }
-        return _fields.Recordset.ReadFieldActualSize(_ordinal, this);
+        return rs.ReadFieldActualSize(_ordinal, this);
     }
 
     protected override void OnFinalRelease() => _fields.Release();

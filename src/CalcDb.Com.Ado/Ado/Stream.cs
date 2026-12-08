@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Text;
 using CalcDb.Com.Com;
 using CalcDb.Com.Declarations;
@@ -628,43 +629,89 @@ internal sealed unsafe class StreamObject : AdoObject
         {
             return NotModelled("NotModelled.AdoStreamReadTextUtf8Count", $"Stream.ReadText({numChars}) under Charset='utf-8' is not recorded");
         }
-        if (_position == 0 && _bytes.Count >= 3 && _bytes[0] == 0xEF && _bytes[1] == 0xBB && _bytes[2] == 0xBF)
+        int start = _position;
+        if (start == 0 && _bytes.Count >= 3 && _bytes[0] == 0xEF && _bytes[1] == 0xBB && _bytes[2] == 0xBF)
         {
-            _position = 3;
+            start = 3;
         }
-        if (_position >= _bytes.Count)
+        if (start >= _bytes.Count)
         {
+            _position = start;
             return Text("");
         }
-        byte[] slice = new byte[_bytes.Count - _position];
-        _bytes.CopyTo(_position, slice, 0, slice.Length);
+        ReadOnlySpan<byte> allBytes = CollectionsMarshal.AsSpan(_bytes);
+        if (numChars == AdReadLine)
+        {
+            // r-q76-lab-ready-gate/ado-param-reuse-and-stream-lineseparator c6bc00e0c6.a1 call 246: ReadText(adReadLine) under utf-8.
+            ScanUtf8Line(allBytes, start, out int lineEnd, out int nextPosition);
+            string line;
+            try
+            {
+                line = StrictUtf8.GetString(allBytes[start..lineEnd]);
+            }
+            catch (DecoderFallbackException)
+            {
+                // r-str-ado-act/ado-stream #24, r-q-ado-misc/stream-text-ops #32: Provider 0x80070057 "The parameter is incorrect."
+                return CallResult.Fail(ProviderFailure(HResultInvalidArg, "The parameter is incorrect.", Decl.Iid));
+            }
+            _position = nextPosition;
+            return Text(line);
+        }
         string decoded;
         try
         {
-            decoded = StrictUtf8.GetString(slice);
+            decoded = StrictUtf8.GetString(allBytes[start..]);
         }
         catch (DecoderFallbackException)
         {
             // r-str-ado-act/ado-stream #24, r-q-ado-misc/stream-text-ops #32: Provider 0x80070057 "The parameter is incorrect."
             return CallResult.Fail(ProviderFailure(HResultInvalidArg, "The parameter is incorrect.", Decl.Iid));
         }
-        if (numChars == AdReadLine)
-        {
-            // r-q76-lab-ready-gate/ado-param-reuse-and-stream-lineseparator c6bc00e0c6.a1 call 246: ReadText(adReadLine) under utf-8.
-            int nulIdx = decoded.IndexOf('\0');
-            ReadOnlySpan<char> scanPrefix = nulIdx >= 0 ? decoded.AsSpan(0, nulIdx) : decoded.AsSpan();
-            string sep = LineSeparatorString;
-            int sepIdx = scanPrefix.IndexOf(sep.AsSpan(), StringComparison.Ordinal);
-            if (sepIdx >= 0)
-            {
-                string line = decoded[..sepIdx];
-                _position += Encoding.UTF8.GetByteCount(decoded.AsSpan(0, sepIdx + sep.Length));
-                return Text(line);
-            }
-        }
         // r-q74-lab-ready-gate/com-stream-dao-readonly-find-olechunk-accdb 09ce34c140.a1 calls 19, 45, 55.
         _position = _bytes.Count;
         return Text(decoded);
+    }
+
+    private void ScanUtf8Line(ReadOnlySpan<byte> bytes, int start, out int lineEnd, out int nextPosition)
+    {
+        int len = bytes.Length;
+        for (int i = start; i < len; i++)
+        {
+            byte b = bytes[i];
+            if (b == 0)
+            {
+                break;
+            }
+            if (_lineSeparator == AdCrLf)
+            {
+                if (b == (byte)'\r' && i + 1 < len && bytes[i + 1] == (byte)'\n')
+                {
+                    lineEnd = i;
+                    nextPosition = i + 2;
+                    return;
+                }
+            }
+            else if (_lineSeparator == AdLf)
+            {
+                if (b == (byte)'\n')
+                {
+                    lineEnd = i;
+                    nextPosition = i + 1;
+                    return;
+                }
+            }
+            else if (_lineSeparator == AdCr)
+            {
+                if (b == (byte)'\r')
+                {
+                    lineEnd = i;
+                    nextPosition = i + 1;
+                    return;
+                }
+            }
+        }
+        lineEnd = len;
+        nextPosition = len;
     }
 
     private CallResult ReadAsciiText(int numChars)
@@ -726,37 +773,27 @@ internal sealed unsafe class StreamObject : AdoObject
         }
         if (IsUtf8Charset(_charset))
         {
-            if (_position == 0 && _bytes.Count >= 3 && _bytes[0] == 0xEF && _bytes[1] == 0xBB && _bytes[2] == 0xBF)
+            int start = _position;
+            if (start == 0 && _bytes.Count >= 3 && _bytes[0] == 0xEF && _bytes[1] == 0xBB && _bytes[2] == 0xBF)
             {
-                _position = 3;
+                start = 3;
             }
-            if (_position >= _bytes.Count)
+            if (start >= _bytes.Count)
             {
+                _position = start;
                 return CallResult.Nothing;
             }
-            byte[] slice = new byte[_bytes.Count - _position];
-            _bytes.CopyTo(_position, slice, 0, slice.Length);
-            string decoded;
+            ReadOnlySpan<byte> allBytes = CollectionsMarshal.AsSpan(_bytes);
+            ScanUtf8Line(allBytes, start, out int lineEnd, out int nextPosition);
             try
             {
-                decoded = StrictUtf8.GetString(slice);
+                _ = StrictUtf8.GetCharCount(allBytes[start..lineEnd]);
             }
             catch (DecoderFallbackException)
             {
                 return CallResult.Fail(ProviderFailure(HResultInvalidArg, "The parameter is incorrect.", Decl.Iid));
             }
-            int nulIdx = decoded.IndexOf('\0');
-            ReadOnlySpan<char> scanPrefix = nulIdx >= 0 ? decoded.AsSpan(0, nulIdx) : decoded.AsSpan();
-            string sep = LineSeparatorString;
-            int sepIdx = scanPrefix.IndexOf(sep.AsSpan(), StringComparison.Ordinal);
-            if (sepIdx >= 0)
-            {
-                _position += Encoding.UTF8.GetByteCount(decoded.AsSpan(0, sepIdx + sep.Length));
-            }
-            else
-            {
-                _position = _bytes.Count;
-            }
+            _position = nextPosition;
             return CallResult.Nothing;
         }
         return NotModelled("NotModelled.AdoStreamSkipLineBeforeEos", $"Stream.SkipLine before EOS under Charset='{_charset}' is not recorded");
@@ -843,15 +880,16 @@ internal sealed unsafe class StreamObject : AdoObject
         if (IsUtf8Charset(_charset) && IsUtf8Charset(dest._charset))
         {
             // r-q74-lab-ready-gate/com-stream-dao-readonly-find-olechunk-accdb 09ce34c140.a1 calls 14-19.
-            if (_position == 0 && _bytes.Count >= 3 && _bytes[0] == 0xEF && _bytes[1] == 0xBB && _bytes[2] == 0xBF)
+            int start = _position;
+            if (start == 0 && _bytes.Count >= 3 && _bytes[0] == 0xEF && _bytes[1] == 0xBB && _bytes[2] == 0xBF)
             {
-                _position = 3;
+                start = 3;
             }
-            int remaining = Math.Max(0, _bytes.Count - _position);
+            int remaining = Math.Max(0, _bytes.Count - start);
             byte[] slice = new byte[remaining];
             if (remaining > 0)
             {
-                _bytes.CopyTo(_position, slice, 0, remaining);
+                _bytes.CopyTo(start, slice, 0, remaining);
             }
             string decoded;
             try
@@ -880,7 +918,7 @@ internal sealed unsafe class StreamObject : AdoObject
                 if (take > 0)
                 {
                     string chunk = decoded[..take];
-                    _position += Encoding.UTF8.GetByteCount(chunk);
+                    _position = start + Encoding.UTF8.GetByteCount(chunk);
                     dest.WriteUtf8TextCore(chunk);
                 }
             }

@@ -107,6 +107,9 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
     private readonly AdoSelectContext _context;
     private readonly AdoSelectShape _shape;
     private readonly bool _isSavedQuery;
+    private readonly bool _stickyAtOpen;
+    private SqlFailure? _lastFetchFailure;
+    private long _lastFetchRecordCount = -1;
     private int _cursorIndex;
     private int _knownCount;
 
@@ -129,6 +132,7 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
         _context = context;
         _shape = shape;
         _isSavedQuery = isSavedQuery;
+        _stickyAtOpen = cursor.FetchFailure is not null;
         _knownCount = knownCount;
         _cursorIndex = cursor.Eof ? -1 : 0;
     }
@@ -503,9 +507,12 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
 
     public MappedProviderError? LastSeekProviderError { get; private set; }
 
+    public bool IsLastSeekSticky { get; private set; }
+
     public bool TrySeek(int index, out Failure? failure)
     {
         LastSeekProviderError = null;
+        IsLastSeekSticky = false;
         failure = null;
         if (index < 0 || (_knownCount >= 0 && index >= _knownCount))
         {
@@ -553,10 +560,17 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
             {
                 mapped = AdoSqlErrors.TryMap(fetch, _isSavedQuery, out unmodelled, isSelect: true);
             }
+            IsLastSeekSticky = _stickyAtOpen
+                || fetch.IsNotModelled
+                || (ReferenceEquals(_lastFetchFailure, fetch) && _lastFetchRecordCount == _cursor.RecordCount);
+            _lastFetchFailure = fetch;
+            _lastFetchRecordCount = _cursor.RecordCount;
             LastSeekProviderError = mapped;
             failure = mapped?.ComFailure ?? unmodelled;
             return false;
         }
+        _lastFetchFailure = null;
+        _lastFetchRecordCount = -1;
         if (outcome != MoveOutcome.Moved || _cursor.Eof || _cursor.Bof)
         {
             if (_knownCount < 0)
@@ -809,6 +823,11 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
                 }
                 values.Add(valRead.Value.Text ?? "");
             }
+            if (flatReader.Scan.LastFailure is { } scanFail)
+            {
+                failure = Failure.NotImplemented($"ADO complex flat table '{cxInfo.FlatTableName}' scan failed: {scanFail.Predicate}");
+                return null;
+            }
         }
         // evidence/r-cplx-rebuild/read-cx-ado a1/a2/a5 (f6ba571307.a1):
         // Through ADO, bare complex columns surface semicolon-joined text in storage scan order, or VT_NULL when empty.
@@ -877,7 +896,7 @@ internal sealed class TableRowSource : IAdoRowSource
     private readonly AdoFieldDescriptor[] _columns;
     private readonly string[] _heldTables;
     private readonly List<RowId> _rowIds = [];
-    private readonly bool _fullyScanned;
+    private bool _fullyScanned;
     private int _currentIndex = -1;
 
     private TableRowSource(AdoOpenSession session, TableDefinition table, TableCursor cursor, AdoFieldDescriptor[] columns, string tableName, List<RowId> rowIds, bool fullyScanned)
@@ -969,6 +988,7 @@ internal sealed class TableRowSource : IAdoRowSource
             {
                 if (_cursor.MoveNext() != MoveOutcome.Moved)
                 {
+                    _currentIndex = -1;
                     return false;
                 }
                 _currentIndex++;
@@ -981,6 +1001,8 @@ internal sealed class TableRowSource : IAdoRowSource
         {
             if (_cursor.MoveFirst() != MoveOutcome.Moved)
             {
+                _currentIndex = -1;
+                _fullyScanned = true;
                 return false;
             }
             _currentIndex = 0;
@@ -989,6 +1011,8 @@ internal sealed class TableRowSource : IAdoRowSource
         {
             if (_cursor.MoveNext() != MoveOutcome.Moved)
             {
+                _currentIndex = -1;
+                _fullyScanned = true;
                 return false;
             }
             _currentIndex++;
@@ -1197,10 +1221,19 @@ internal sealed class MemoryRowSource : IAdoRowSource
                             // r-q68-ready-gate/ado-events-async-and-persist-accdb (6b6ddc9645.a1 ar2):
                             // Retain post-row-0 WHERE provider failures per slot so server static cursors
                             // open cleanly and surface each failure when MoveNext crosses that slot.
-                            deferredSeekErrors ??= [];
-                            deferredSeekErrors[rows.Count] = provErr;
-                            rows.Add([]);
+                            // Terminate immediately if SelectCursor is in a sticky-failure state (e.g. CompleteAtOpen ORDER BY).
+                            bool sticky = srs.IsLastSeekSticky;
+                            if (!sticky || deferredSeekErrors is null || !deferredSeekErrors.ContainsKey(rows.Count - 1))
+                            {
+                                deferredSeekErrors ??= [];
+                                deferredSeekErrors[rows.Count] = provErr;
+                                rows.Add([]);
+                            }
                             failure = null;
+                            if (sticky)
+                            {
+                                break;
+                            }
                             continue;
                         }
                         DisposeRows(rows);
@@ -1875,14 +1908,21 @@ internal sealed unsafe class RecordsetObject : AdoObject
     private string CurrentUniqueTable => _properties?.ReadClientText("Unique Table", "") ?? "";
 
     /// <summary>Create an already-open client Recordset loaded from a persisted ADTG/XML snapshot (e.g. MSPersist Connection.Execute).</summary>
-    internal static RecordsetObject CreateOpenFromPersisted(
+    internal static CallResult CreateOpenFromPersisted(
         PersistedRecordsetData data,
         ConnectionObject? activeConnection,
         int requestedLockType)
     {
         var rs = new RecordsetObject();
-        rs.OpenFromPersisted(data, activeConnection, requestedLockType);
-        return rs;
+        CallResult openRes = rs.OpenFromPersisted(data, activeConnection, requestedLockType);
+        if (openRes.Failure is not null)
+        {
+            rs.Release();
+            return openRes;
+        }
+        CallResult res = Object(rs);
+        rs.Release();
+        return res;
     }
 
     private CallResult OpenFromPersisted(
@@ -2177,6 +2217,16 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             outcome = op.Task.GetAwaiter().GetResult();
         }
+        catch (OperationCanceledException) when (op.IsCanceled)
+        {
+            outcome = new AsyncExecuteOutcome(null, null, null, Canceled: true);
+        }
+        catch (Exception ex)
+        {
+            failure = Failure.NotImplemented($"Async execute task failed: {ex.Message}");
+            _pendingAsyncFailure = failure;
+            return false;
+        }
         finally
         {
             op.Resolved = true;
@@ -2209,6 +2259,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 else
                 {
                     op.Connection.SetProviderError(err.ErrorEntry);
+                    op.Connection.EmitExecuteComplete(0, op.Connection.FirstErrorObject, AdoEventStatus.ErrorsOccurred, op.SourceCommand, this);
                 }
                 failure = err.ComFailure;
             }
@@ -2363,7 +2414,14 @@ internal sealed unsafe class RecordsetObject : AdoObject
             // Connection.Execute(..., adAsyncExecute) completes and keeps the query's result rows (EOF = 0).
             op.CompletionRequested = true;
         }
-        op.Task.GetAwaiter().GetResult();
+        try
+        {
+            op.Task.GetAwaiter().GetResult();
+        }
+        catch
+        {
+            // Let TryPollAsyncExecute observe completion and clean up connection/Cts state in its finally block.
+        }
         TryPollAsyncExecute(out _, out failure);
         _pendingAsyncFailure = null;
     }
@@ -3322,7 +3380,9 @@ internal sealed unsafe class RecordsetObject : AdoObject
         if (!cb.Buffer.TryStageFieldPut(newRow, targetOrdinal, valueArg, Decl.Iid, out MappedProviderError? putErr, out Failure? putRefusal))
         {
             cb.Buffer.CancelRow(newRow);
-            cb.SetNoCurrentAfterCancelAdd();
+            cb.ClearTransientRowState();
+            cb.EnsureViewSynced();
+            RestorePreAddNewPosition();
             if (putErr is { } pe)
             {
                 ReportProviderError(pe);
@@ -3330,7 +3390,15 @@ internal sealed unsafe class RecordsetObject : AdoObject
             }
             return CallResult.Fail(putRefusal!);
         }
-        return ClientUpdate(cb, ReadOnlySpan<nint>.Empty);
+        CallResult updRes = ClientUpdate(cb, ReadOnlySpan<nint>.Empty);
+        if (updRes.Failure is not null && !cb.IsBatchOptimistic)
+        {
+            cb.Buffer.CancelRow(newRow);
+            cb.ClearTransientRowState();
+            cb.EnsureViewSynced();
+            RestorePreAddNewPosition();
+        }
+        return updRes;
     }
 
     private CallResult ClientUpdate(ClientBatchRowSource cb, ReadOnlySpan<nint> args)
@@ -3829,7 +3897,25 @@ internal sealed unsafe class RecordsetObject : AdoObject
             {
                 cb.Buffer.CancelRow(row);
             }
+            cb.ClearTransientRowState();
             cb.EnsureViewSynced();
+            if (cb.View.Count == 0)
+            {
+                _bof = true;
+                _eof = true;
+                _position = 0;
+            }
+            else if (_position >= cb.View.Count || _bof || _eof)
+            {
+                _bof = false;
+                _eof = false;
+                _position = 0;
+                cb.TrySeek(0, out _);
+            }
+            else
+            {
+                cb.TrySeek(_position, out _);
+            }
             ClearConnectionErrors();
             return CallResult.Nothing;
         }
@@ -4725,21 +4811,16 @@ internal sealed unsafe class RecordsetObject : AdoObject
             }
         }
 
-        if (!IsClientCursor && _viewMap is null && (_eof || (startArg != 0 && Args.TypeOf(startArg) is VarType.I2 or VarType.I4 && AdoArgs.Int32(startArg) == 2)))
+        if (!IsClientCursor && _viewMap is null && _rows!.KnownCount < 0 && (_eof || (startArg != 0 && Args.TypeOf(startArg) is VarType.I2 or VarType.I4 && AdoArgs.Int32(startArg) == 2)))
         {
-            MappedProviderError? countProvErr = null;
-            Failure? countFail = null;
-            while (TrySeekView(_rows!.KnownCount, out countProvErr, out countFail))
+            if (ScanToLast(out Failure? countFail) < 0 && countFail is not null)
             {
-            }
-            if (countFail is not null)
-            {
+                if (_rows is SelectRowSource { LastSeekProviderError: { } err })
+                {
+                    _activeConnection?.SetProviderError(err.ErrorEntry);
+                    return CallResult.Fail(err.ComFailure);
+                }
                 return CallResult.Fail(countFail);
-            }
-            if (countProvErr is { } err)
-            {
-                _activeConnection?.SetProviderError(err.ErrorEntry);
-                return CallResult.Fail(err.ComFailure);
             }
         }
 
@@ -4872,24 +4953,19 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 }
                 idx += dir;
             }
-            if (_viewMap is null)
+            if (_viewMap is null && _rows!.KnownCount < 0)
             {
-                MappedProviderError? tailProvErr = null;
-                Failure? tailFail = null;
-                while (TrySeekView(_rows!.KnownCount, out tailProvErr, out tailFail))
+                if (ScanToLast(out Failure? tailFail) < 0 && tailFail is not null)
                 {
-                }
-                if (tailFail is not null)
-                {
+                    if (_rows is SelectRowSource { LastSeekProviderError: { } err })
+                    {
+                        _activeConnection?.SetProviderError(err.ErrorEntry);
+                        return CallResult.Fail(err.ComFailure);
+                    }
                     return CallResult.Fail(tailFail);
                 }
-                if (tailProvErr is { } err)
-                {
-                    _activeConnection?.SetProviderError(err.ErrorEntry);
-                    return CallResult.Fail(err.ComFailure);
-                }
             }
-            count = ViewKnownCount;
+            count = Math.Max(0, ViewKnownCount);
         }
 
         // No match: forward lands at EOF, backward lands at BOF (evidence/r-ado-1b/view-find-client).
@@ -5113,7 +5189,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             return Int32(-1);
         }
-        return Int32(count == 0 ? 0 : (count + _pageSize - 1) / _pageSize);
+        return Int32(count == 0 ? 0 : ((count - 1) / _pageSize) + 1);
     }
 
     private CallResult GetAbsolutePage()
@@ -5134,7 +5210,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             return Int32(-1);
         }
-        if (_bof && _eof)
+        if (_suspendedAfterForwardMoveLast || _bothBofEofAfterForwardMove || (_bof && _eof))
         {
             return Int32(-1);
         }
@@ -5145,6 +5221,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
         if (_eof)
         {
             return Int32(-3);
+        }
+        if (_position < 0)
+        {
+            return Int32(-1);
         }
         return Int32((_position / _pageSize) + 1);
     }
@@ -5163,7 +5243,6 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             return NotImplemented("Recordset.AbsolutePage put while editing (implicit Update on AbsolutePage is not recorded)");
         }
-        ConsumeDeletedCurrent();
         if (!_hasBookmarks)
         {
             return FailAdo(AdoErrors.BookmarksNotSupported);
@@ -5180,7 +5259,8 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             return FailAdo(AdoErrors.ArgumentsWrongType);
         }
-        int pageCount = count == 0 ? 0 : (count + _pageSize - 1) / _pageSize;
+        ConsumeDeletedCurrent();
+        int pageCount = count == 0 ? 0 : ((count - 1) / _pageSize) + 1;
         if (page > pageCount)
         {
             ResetServerValueReadState();
@@ -5189,7 +5269,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             _position = count;
             return CallResult.Nothing;
         }
-        int target = (page - 1) * _pageSize;
+        int target = (int)((long)(page - 1) * _pageSize);
         if (!TrySeekView(target, out Failure? fail))
         {
             return fail is not null ? CallResult.Fail(fail) : CallResult.Nothing;
@@ -5773,7 +5853,6 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             return NotImplemented("Recordset.AbsolutePosition put while editing (implicit Update on AbsolutePosition is not recorded)");
         }
-        ConsumeDeletedCurrent();
         if (!_hasBookmarks)
         {
             return FailAdo(AdoErrors.BookmarksNotSupported);
@@ -5790,6 +5869,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             return FailAdo(AdoErrors.ArgumentsWrongType);
         }
+        ConsumeDeletedCurrent();
         if (!TrySeekView(pos - 1, out Failure? fail))
         {
             return fail is not null ? CallResult.Fail(fail) : CallResult.Nothing;
@@ -8267,7 +8347,8 @@ internal sealed unsafe class RecordsetObject : AdoObject
                         $"Field.GetChunk on OLE field '{desc.Name}' encountered unexpected variant type {val.Type}"));
                 }
                 nint psa = val.Pointer->Pointer;
-                int total = SafeArrays.Shape(psa)[0].Count;
+                (int Lower, int Count)[] shape = SafeArrays.Shape(psa);
+                int total = shape.Length == 1 ? shape[0].Count : 0;
                 if (total <= 0)
                 {
                     return CallResult.Of(OwnedVariant.Null());
@@ -8286,7 +8367,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 }
                 int take = Math.Min(length, total - _chunkOffset);
                 nint chunk = SafeArrays.Create(VarType.UI1, (0, take));
-                new ReadOnlySpan<byte>(SafeArrays.ElementPointer(psa, 0), total)
+                new ReadOnlySpan<byte>(SafeArrays.ElementPointer(psa, shape[0].Lower), total)
                     .Slice(_chunkOffset, take)
                     .CopyTo(new Span<byte>(SafeArrays.ElementPointer(chunk, 0), take));
                 _chunkOffset += take;
@@ -8564,7 +8645,15 @@ internal sealed unsafe class RecordsetObject : AdoObject
             return field.Fail(AdoErrors.NoCurrentRecord);
         }
         EnsureInitialPositionRealized();
-        if (!IsEditingNew && (_bof || _eof || _suspendedAfterForwardMoveLast))
+        if (_rows is ClientBatchRowSource cb)
+        {
+            if (cb.NoCurrentAfterCancelAdd || (!cb.IsDeletedCurrent && (_bof || _eof || cb.ActiveRow is null)))
+            {
+                ClearConnectionErrors();
+                return field.Fail(AdoErrors.NoCurrentRecord);
+            }
+        }
+        else if (!IsEditingNew && (_bof || _eof || _suspendedAfterForwardMoveLast))
         {
             ClearConnectionErrors();
             return field.Fail(AdoErrors.NoCurrentRecord);
@@ -8602,25 +8691,42 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 "NotModelled.AdoFieldActualSizeExtendedType",
                 $"Field.ActualSize for ADO type {desc.AdoType} has no retained ACE record"));
         }
-        if (!IsEditingNew && !TrySeekView(_position, out Failure? seekFail))
+        OwnedVariant? val;
+        Failure? readFail;
+        if (_rows is ClientBatchRowSource cbRead)
         {
-            return seekFail is not null ? CallResult.Fail(seekFail) : field.Fail(AdoErrors.NoCurrentRecord);
+            val = cbRead.ReadValue(ordinal, IsClientCursor, out readFail);
+            if (val is null)
+            {
+                if (readFail is { Scode: HResultDeletedRecord })
+                {
+                    ReportProviderError(AdoSqlErrors.ClientDeletedRowHandle());
+                }
+                return CallResult.Fail(readFail!);
+            }
         }
-        OwnedVariant? val = _rows.ReadValue(ordinal, IsClientCursor, out Failure? readFail);
-        if (val is null)
+        else
         {
-            if (!IsClientCursor
-                && desc.AdoType == 135
-                && readFail is { Kind: FailureKind.Ado, Scode: unchecked((int)0x80040E21) })
+            if (!IsEditingNew && !TrySeekView(_position, out Failure? seekFail))
             {
-                // ACE returns ActualSize = 42 on non-Null server-cursor DATETIME2 even though Field.Value fails 0x80040E21.
-                return Int32(42);
+                return seekFail is not null ? CallResult.Fail(seekFail) : field.Fail(AdoErrors.NoCurrentRecord);
             }
-            if (readFail is { Scode: HResultDeletedRecord })
+            val = _rows.ReadValue(ordinal, IsClientCursor, out readFail);
+            if (val is null)
             {
-                ReportProviderError(DeletedRowError());
+                if (!IsClientCursor
+                    && desc.AdoType == 135
+                    && readFail is { Kind: FailureKind.Ado, Scode: unchecked((int)0x80040E21) })
+                {
+                    // ACE returns ActualSize = 42 on non-Null server-cursor DATETIME2 even though Field.Value fails 0x80040E21.
+                    return Int32(42);
+                }
+                if (readFail is { Scode: HResultDeletedRecord })
+                {
+                    ReportProviderError(DeletedRowError());
+                }
+                return CallResult.Fail(readFail!);
             }
-            return CallResult.Fail(readFail!);
         }
         using (val)
         {
@@ -8652,11 +8758,19 @@ internal sealed unsafe class RecordsetObject : AdoObject
 
     protected override void OnFinalRelease()
     {
-        CancelAsyncExecute(out _);
+        try
+        {
+            CancelAsyncExecute(out _);
+        }
+        catch
+        {
+            // Never throw across the native COM IUnknown::Release boundary (BUG-REV-086).
+        }
         DisposeOpenRows();
         _properties?.Invalidate();
         _properties?.Release();
         _properties = null;
+        _fields?.OnOwnerFinalRelease();
         _fields?.Release();
         _fields = null;
         SetActiveConnectionInternal(null);

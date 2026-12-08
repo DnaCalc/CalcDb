@@ -95,6 +95,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         _bookmarkBase = KeysetBookmark.SnapshotBaseForSlot(childBookmarkEpoch);
         _parentFkId = parentFkId;
         _database.AddRef();
+        _database.RegisterComplexChild(this);
         RefreshRows(preserveRow: null);
     }
 
@@ -112,11 +113,13 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
     {
         failure = null;
         PrivateOverlay? overlay = database.Workspace.Transactions.OverlayOf(targetSession.Cache);
+        CatalogSnapshot catalog = ReferenceEquals(targetSession, database.Session) ? database.Catalog : targetSession.Catalog;
+        ulong extent = PageAllocator.ExtentOf(targetSession.Cache, targetSession.PageCount, overlay);
         IReadOnlyList<ComplexColumnInfo>? infos = ComplexColumnsCatalog.ReadForTable(
             targetSession.Cache,
             targetSession.Format,
-            targetSession.Catalog,
-            targetSession.PageCount,
+            catalog,
+            extent,
             parentTableId,
             out string? readFail,
             overlay);
@@ -133,7 +136,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
                 $"Complex field '{parentComplexCol.Name}' (type {info?.DaoComplexType}) is not recorded");
             return CallResult.Fail(failure);
         }
-        CatalogEntry? flatEntry = targetSession.Catalog.Entries.FirstOrDefault(e => e.Id == info.FlatTableId);
+        CatalogEntry? flatEntry = catalog.Entries.FirstOrDefault(e => e.Id == info.FlatTableId);
         if (flatEntry is null)
         {
             failure = Failure.NotImplemented($"Flat table {info.FlatTableName} ({info.FlatTableId}) not found in catalog");
@@ -180,6 +183,8 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
     protected override bool IsCollectionPropertyGet(MemberDecl member) => member.Name == "Fields";
 
     public bool Closed => _closed || _isParentClosed();
+    internal string FlatTableName => _flatEntry.Name;
+    internal ComDatabaseSession TargetSession => _targetSession;
     public bool Bof => _rows.Count == 0 || _pos < 0;
     public bool Eof => _rows.Count == 0 || _pos >= _rows.Count;
     public int VisibleCount => _visibleColumns.Length;
@@ -703,11 +708,14 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         return Fail(err.Number, err.Describe());
     }
 
+    internal void CloseFromDatabase() => Close();
+
     private CallResult Close()
     {
         if (!_closed)
         {
             _closed = true;
+            _database.UnregisterComplexChild(this);
             _frame?.Dispose();
             _frame = null;
             _cursor?.Dispose();
@@ -720,6 +728,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
     {
         _fields?.Release();
         _fields = null;
+        _database.UnregisterComplexChild(this);
         if (!_closed)
         {
             _closed = true;

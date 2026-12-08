@@ -1027,7 +1027,7 @@ internal sealed unsafe class ParameterObject : AdoObject
             converted.Dispose();
             converted = OwnedVariant.FromInt16(b);
         }
-        if (target == VarType.Bstr && Size > 0 && System.Runtime.InteropServices.Marshal.PtrToStringBSTR(converted.Pointer->Pointer).Length > Size)
+        if (target == VarType.Bstr && Type != 72 && Size > 0 && System.Runtime.InteropServices.Marshal.PtrToStringBSTR(converted.Pointer->Pointer).Length > Size)
         {
             converted.Dispose();
             return source.Fail(AdoErrors.WrongValueType); // r-q-ado-misc: "abcdef" with Size 2, 60 characters with Size 50

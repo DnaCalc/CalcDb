@@ -177,10 +177,10 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         refusal = null;
         ineligible = false;
 
-        BoundSelect? plan = BoundSelect.Prepare(sql, session.Sql, out SqlFailure? failure, ansi92Like: true);
+        BoundSelect? plan = BoundSelect.Prepare(sql, session.SqlWithViews, out SqlFailure? failure, ansi92Like: true);
         if (plan is null)
         {
-            providerError = AdoSqlErrors.TryMap(failure!, isSavedQuery, out refusal);
+            providerError = AdoSqlErrors.TryMap(failure!, isSavedQuery, out refusal, isSelect: !isSavedQuery);
             return null;
         }
 
@@ -216,10 +216,10 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
                 return null;
             }
 
-            using SelectCursor? select = SelectCursor.Open(plan, session.Sql, ResultKind.Snapshot, null, out failure);
+            using SelectCursor? select = SelectCursor.Open(plan, session.SqlWithViews, ResultKind.Snapshot, null, out failure);
             if (select is null)
             {
-                providerError = AdoSqlErrors.TryMap(failure!, isSavedQuery, out refusal);
+                providerError = AdoSqlErrors.TryMap(failure!, isSavedQuery, out refusal, isSelect: !isSavedQuery);
                 return null;
             }
 
@@ -262,7 +262,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
                     MoveOutcome moved = select.MoveNext();
                     if (select.FetchFailure is { } fetch)
                     {
-                        providerError = AdoSqlErrors.TryMap(fetch, isSavedQuery, out refusal);
+                        providerError = AdoSqlErrors.TryMap(fetch, isSavedQuery, out refusal, isSelect: !isSavedQuery);
                         return null;
                     }
                     if (moved != MoveOutcome.Moved)

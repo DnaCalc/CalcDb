@@ -89,6 +89,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
     private readonly PooledFileSession _pooled;
     private readonly ComDatabaseSession _session;
     private readonly List<IDatabaseRecordset> _recordsets = [];
+    private readonly List<ComplexChildRecordsetObject> _complexChildren = [];
     private bool _closed;
     private ExpressionHostContext? _hostContext;
     private List<ComHostExtensionSession>? _hostExtensionSessions;
@@ -1100,6 +1101,16 @@ internal sealed unsafe class DatabaseObject : DaoObject
         return _overlayRelationships;
     }
 
+    internal void RegisterComplexChild(ComplexChildRecordsetObject child)
+    {
+        if (!_complexChildren.Contains(child))
+        {
+            _complexChildren.Add(child);
+        }
+    }
+
+    internal void UnregisterComplexChild(ComplexChildRecordsetObject child) => _complexChildren.Remove(child);
+
     /// <summary>How the open recordsets of this Database hold <paramref name="table"/>: locked by any one locks it; else the first hold no record decides.</summary>
     public TableHold Hold(string table)
     {
@@ -1114,6 +1125,15 @@ internal sealed unsafe class DatabaseObject : DaoObject
             if (h != TableHold.None && hold == TableHold.None)
             {
                 hold = h;
+            }
+        }
+        foreach (ComplexChildRecordsetObject child in _complexChildren)
+        {
+            if (!child.Closed
+                && ReferenceEquals(child.TargetSession, _session)
+                && string.Equals(child.FlatTableName, table, StringComparison.OrdinalIgnoreCase))
+            {
+                return TableHold.Locked;
             }
         }
         return hold;
@@ -5185,6 +5205,11 @@ internal sealed unsafe class DatabaseObject : DaoObject
     /// <summary>Close: every recordset of this Database closes, the file is released once the last holder closes, the Workspace forgets it.</summary>
     private CallResult Close()
     {
+        foreach (ComplexChildRecordsetObject child in _complexChildren.ToArray())
+        {
+            child.CloseFromDatabase();
+        }
+        _complexChildren.Clear();
         foreach (IDatabaseRecordset r in _recordsets.ToArray())
         {
             r.CloseCursor();
