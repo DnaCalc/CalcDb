@@ -490,6 +490,7 @@ public sealed class EditFrame : IDisposable
                 CompiledChange advance = writer.CompileAutoNumberAdvance(unchecked((uint)(int)newTicket.Value), _workspace.OverlayOf(writer.File));
                 if (advance.Change is not { } compiled)
                 {
+                    counter.Reseed(counterBeforeAddNew!.Value);
                     newTicket.Disposition = TicketDisposition.ConsumedWithoutRow;
                     return EditOutcome.NotModelled(MutationOpen.Publication, advance.NotWritten);
                 }
@@ -502,11 +503,13 @@ public sealed class EditFrame : IDisposable
                     out MutationError? pubError);
                 if (pubError is not null)
                 {
+                    counter.Reseed(counterBeforeAddNew!.Value);
                     newTicket.Disposition = TicketDisposition.ConsumedWithoutRow;
                     return new EditOutcome(pubError);
                 }
                 if (open != MutationOpen.None)
                 {
+                    counter.Reseed(counterBeforeAddNew!.Value);
                     newTicket.Disposition = TicketDisposition.ConsumedWithoutRow;
                     return EditOutcome.NotModelled(open, detail);
                 }
@@ -793,7 +796,7 @@ public sealed class EditFrame : IDisposable
                 calculated = null;
                 return new UpdateOutcome(null, MutationOpen.ColumnType, $"NotModelled.CalculatedResultType: calculated column '{cs.Column.Name}' has no bound ResultType");
             }
-            bool allowsInlineError = cs.Column.TypeCode is not (NativeTypes.Memo or NativeTypes.Ole);
+            bool allowsInlineError = resultType is not (NativeTypes.Memo or NativeTypes.Ole);
             if (!cs.Calculated.TryEvaluate(_candidate, out NativeVariant evalValue, out int? aceError, out string? notModelled))
             {
                 int? inlineError = aceError switch
@@ -2332,30 +2335,45 @@ public sealed class EditFrame : IDisposable
             return ConflictOutcome(conflict);
         }
         fp.File.OnWriteLockAcquired?.Invoke(fp.File, footprint);
-        if (!LockEdits && !_conflictReported && !StoredRowUnchanged(out string? unread))
+        if (!LockEdits && !StoredRowUnchanged(out string? unread, out bool deleted))
         {
-            UnlockFootprint(footprint, lifetime);
-            footprint = [];
-            if (unread is not null)
+            if (deleted)
             {
-                return new UpdateOutcome(null, MutationOpen.ColumnType, unread);
+                UnlockFootprint(footprint, lifetime);
+                footprint = [];
+                return new UpdateOutcome(new MutationError(MutationError.RecordDeleted, MutationErrorSource.Recordset));
             }
-            _conflictReported = true;
-            return new UpdateOutcome(new MutationError(MutationError.WriteConflict, MutationErrorSource.Recordset));
+            if (!_conflictReported)
+            {
+                UnlockFootprint(footprint, lifetime);
+                footprint = [];
+                if (unread is not null)
+                {
+                    return new UpdateOutcome(null, MutationOpen.ColumnType, unread);
+                }
+                _conflictReported = true;
+                return new UpdateOutcome(new MutationError(MutationError.WriteConflict, MutationErrorSource.Recordset));
+            }
         }
         return null;
     }
 
     /// <summary>Whether the stored row still equals the originals Edit read: the row image, not a counter (CUR-EDIT: a restored value is no conflict).</summary>
-    private bool StoredRowUnchanged(out string? unread)
+    private bool StoredRowUnchanged(out string? unread, out bool deleted)
     {
         unread = null;
+        deleted = false;
         IReadOnlyList<ColumnDescriptor> columns = _table.Semantics.Table.Columns;
         for (int i = 0; i < columns.Count; i++)
         {
             FieldResult now = _cursor.Read(columns[i]);
             if (!now.Succeeded)
             {
+                if (now.Failure == CursorFailure.DeletedRecord)
+                {
+                    deleted = true;
+                    return false;
+                }
                 unread = $"field {columns[i].Name} cannot be read again: {now.Detail}";
                 return false;
             }

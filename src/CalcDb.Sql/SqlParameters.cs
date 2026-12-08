@@ -111,7 +111,8 @@ public static unsafe class SqlParameters
             case 8:
                 if (vt == VarType.Bstr)
                 {
-                    return Convert(value, ScalarOperation.CDate, context, out NativeVariant accepted) ? Release(accepted, open) : refused;
+                    NativeVariant src = value;
+                    return OwnedVariant.TryChangeScalar(&src, VarType.Date, context.Lcid, out adapted, out _) ? null : refused;
                 }
                 return number && Convert(value, ScalarOperation.CDate, context, out adapted) ? null : open;
             case 10 or 12:
@@ -126,6 +127,10 @@ public static unsafe class SqlParameters
                     }
                     adapted = SelectValues.Copy(value);
                     return null;
+                }
+                if (parameter.Declared && parameter.DaoType == 10 && vt == VarType.I4)
+                {
+                    return Convert(value, ScalarOperation.CStr, context, out adapted) ? null : refused;
                 }
                 if (vt == VarType.Empty)
                 {

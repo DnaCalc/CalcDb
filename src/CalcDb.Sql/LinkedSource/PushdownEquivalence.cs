@@ -1127,7 +1127,8 @@ public sealed record BoundSourceParameter(
     long Int64Bits,
     double DoubleBits,
     string? TextValue,
-    bool FormattedAsLocaleString = false);
+    bool FormattedAsLocaleString = false,
+    ReadOnlyMemory<byte> BinaryBytes = default);
 
 /// <summary>
 /// Typed parameter binding conversion plan (II-14 §17): keeps source-declared SQL type, local expression type,
@@ -1146,7 +1147,7 @@ public sealed record SourceParameterBinding(
     int? Scale = null,
     int? TimePrecision = null)
 {
-    public bool TryBindValue(
+    public unsafe bool TryBindValue(
         in NativeVariant localValue,
         ExpressionContext context,
         out BoundSourceParameter? bound,
@@ -1163,6 +1164,63 @@ public sealed record SourceParameterBinding(
             return false;
         }
 
+        if ((localValue.Type & VarType.ByRef) != 0)
+        {
+            bound = null;
+            failure = SqlFailure.Open(
+                SqlPhase.Bind,
+                "NotModelled.LinkedSource.ByRefParameter",
+                $"ByRef VARIANT parameter '{Name}' ({localValue.Type}) is not modelled.");
+            return false;
+        }
+
+        if ((localValue.Type & VarType.Array) != 0)
+        {
+            if (localValue.Type != (VarType.Array | VarType.UI1))
+            {
+                bound = null;
+                failure = SqlFailure.Open(
+                    SqlPhase.Bind,
+                    "NotModelled.LinkedSource.ArrayParameter",
+                    $"SafeArray VARIANT parameter '{Name}' ({localValue.Type}) is not modelled.");
+                return false;
+            }
+            if (localValue.Pointer == 0)
+            {
+                bound = null;
+                failure = SqlFailure.Ace(SqlPhase.Execute, 3464, SqlMessages.DataTypeMismatch);
+                return false;
+            }
+            (int Lower, int Count)[] shape = SafeArrays.Shape(localValue.Pointer);
+            if (shape.Length != 1)
+            {
+                bound = null;
+                failure = SqlFailure.Ace(SqlPhase.Execute, 3464, SqlMessages.DataTypeMismatch);
+                return false;
+            }
+            int len = shape[0].Count;
+            if (SourceSqlType.MaxLength is int maxLen && len > maxLen)
+            {
+                bound = null;
+                failure = SqlFailure.Ace(SqlPhase.Execute, 3382, SqlMessages.FieldSizeTooLong(Name));
+                return false;
+            }
+            var bytes = new byte[len];
+            if (len > 0)
+            {
+                new ReadOnlySpan<byte>((byte*)SafeArrays.ElementPointer(localValue.Pointer, shape[0].Lower), len).CopyTo(bytes);
+            }
+            if (TransferVarType == (VarType.Array | VarType.UI1) || VarTypes.Base(TransferVarType) == VarType.Variant)
+            {
+                bound = new BoundSourceParameter(Index, Name, SourceSqlType, VarType.Array | VarType.UI1, false, 0, 0, null, BinaryBytes: bytes);
+                failure = null;
+                return true;
+            }
+            bound = null;
+            failure = SqlFailure.Ace(SqlPhase.Execute, 3464, SqlMessages.DataTypeMismatch);
+            return false;
+        }
+
         VarType baseVt = VarTypes.Base(localValue.Type);
         if (baseVt is VarType.Null or VarType.Empty)
         {
@@ -1175,6 +1233,13 @@ public sealed record SourceParameterBinding(
             bound = new BoundSourceParameter(Index, Name, SourceSqlType, TransferVarType, IsNull: true, 0, 0, null);
             failure = null;
             return true;
+        }
+
+        if ((TransferVarType & (VarType.Array | VarType.ByRef)) != 0)
+        {
+            bound = null;
+            failure = SqlFailure.Ace(SqlPhase.Execute, 3464, SqlMessages.DataTypeMismatch);
+            return false;
         }
 
         VarType targetVt = VarTypes.Base(TransferVarType);

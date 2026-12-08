@@ -358,7 +358,7 @@ public sealed unsafe class ExpressionSyntax : IDisposable
         Keyword,
     }
 
-    private readonly record struct Token(TokenKind Kind, int Start, int Length, string Text, bool Doubled = false, byte[]? Bytes = null);
+    private readonly record struct Token(TokenKind Kind, int Start, int Length, string Text, bool Doubled = false, byte[]? Bytes = null, bool Bracketed = false);
 
     /// <summary>The recursive-descent form of the precedence table; nesting depth is bounded by <see cref="MaxDepth"/>.</summary>
     private sealed class Parser(string source, int start, SubqueryParser? parseSubquery = null)
@@ -691,7 +691,7 @@ public sealed unsafe class ExpressionSyntax : IDisposable
             {
                 return true;
             }
-            if (t.Kind == TokenKind.Name && t.Text.Equals("ALike", StringComparison.OrdinalIgnoreCase))
+            if (t.Kind == TokenKind.Name && !t.Bracketed && t.Text.Equals("ALike", StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }
@@ -750,7 +750,7 @@ public sealed unsafe class ExpressionSyntax : IDisposable
             while (true)
             {
                 Token t = Peek();
-                if (t.Kind == TokenKind.Name && t.Text.Equals("ALike", StringComparison.OrdinalIgnoreCase))
+                if (t.Kind == TokenKind.Name && !t.Bracketed && t.Text.Equals("ALike", StringComparison.OrdinalIgnoreCase))
                 {
                     throw new NotModelledSyntax("NotModelled.Alike", "ALIKE, the ANSI-92 pattern operator (R-EXPR-1 PAT-01)");
                 }
@@ -768,6 +768,7 @@ public sealed unsafe class ExpressionSyntax : IDisposable
                     };
                     Token q = Peek();
                     if (q.Kind == TokenKind.Name
+                        && !q.Bracketed
                         && (q.Text.Equals("ANY", StringComparison.OrdinalIgnoreCase)
                             || q.Text.Equals("SOME", StringComparison.OrdinalIgnoreCase)
                             || q.Text.Equals("ALL", StringComparison.OrdinalIgnoreCase)))
@@ -778,7 +779,7 @@ public sealed unsafe class ExpressionSyntax : IDisposable
                             Next(); // ANY / SOME / ALL
                             Next(); // (
                             Token innerFirst = Peek();
-                            if (innerFirst.Kind == TokenKind.Name && innerFirst.Text.Equals("SELECT", StringComparison.OrdinalIgnoreCase))
+                            if (innerFirst.Kind == TokenKind.Name && !innerFirst.Bracketed && innerFirst.Text.Equals("SELECT", StringComparison.OrdinalIgnoreCase))
                             {
                                 object sub = ParseSubqueryAt(Position, q.Text);
                                 CloseParenthesis(out int closeOffset);
@@ -900,7 +901,7 @@ public sealed unsafe class ExpressionSyntax : IDisposable
                 // r-sql-13b/sub-in-list-null-forms call 35: a IN () fails 3075 "Syntax error (missing operator) in query expression 'a IN ('."
                 throw new SyntaxError(ExpressionMessages.MissingOperator, open.Start + open.Length, exactExcerpt: true);
             }
-            if (first.Kind == TokenKind.Name && first.Text.Equals("SELECT", StringComparison.OrdinalIgnoreCase))
+            if (first.Kind == TokenKind.Name && !first.Bracketed && first.Text.Equals("SELECT", StringComparison.OrdinalIgnoreCase))
             {
                 object sub = ParseSubqueryAt(first.Start, "SELECT");
                 CloseParenthesis(out int closeOffset);
@@ -1047,20 +1048,20 @@ public sealed unsafe class ExpressionSyntax : IDisposable
                 case TokenKind.Keyword when t.Text.Equals("Null", StringComparison.OrdinalIgnoreCase):
                     return new SyntaxNode { Kind = SyntaxKind.Literal, Literal = LiteralKind.Null, Value = ScalarLiterals.Null, Text = t.Text, Offset = t.Start };
                 case TokenKind.Name:
-                    if (t.Text.Equals("EXISTS", StringComparison.OrdinalIgnoreCase) && IsSymbol("(") && parseSubquery is not null)
+                    if (!t.Bracketed && t.Text.Equals("EXISTS", StringComparison.OrdinalIgnoreCase) && IsSymbol("(") && parseSubquery is not null)
                     {
                         Next(); // (
                         object sub = ParseSubqueryAt(Position, t.Text);
                         CloseParenthesis(out int closeOffset);
                         return new SyntaxNode { Kind = SyntaxKind.Exists, Subquery = sub, Offset = t.Start, CloseOffset = closeOffset };
                     }
-                    if (t.Text.Equals("SELECT", StringComparison.OrdinalIgnoreCase)
+                    if (!t.Bracketed && (t.Text.Equals("SELECT", StringComparison.OrdinalIgnoreCase)
                         || (IsSymbol("(") && (t.Text.Equals("EXISTS", StringComparison.OrdinalIgnoreCase) || t.Text.Equals("ANY", StringComparison.OrdinalIgnoreCase)
-                            || t.Text.Equals("ALL", StringComparison.OrdinalIgnoreCase) || t.Text.Equals("SOME", StringComparison.OrdinalIgnoreCase))))
+                            || t.Text.Equals("ALL", StringComparison.OrdinalIgnoreCase) || t.Text.Equals("SOME", StringComparison.OrdinalIgnoreCase)))))
                     {
                         throw new NotModelledSyntax("NotModelled.Subquery", $"a subquery ({t.Text}): R-SQL-1 SQL-SUB, W-06/relational-spill");
                     }
-                    if (t.Text.Equals("EXISTS", StringComparison.OrdinalIgnoreCase))
+                    if (!t.Bracketed && t.Text.Equals("EXISTS", StringComparison.OrdinalIgnoreCase))
                     {
                         throw new NotModelledSyntax("NotModelled.Subquery", "EXISTS: R-SQL-1 SQL-SUB, W-06/relational-spill");
                     }
@@ -1080,7 +1081,7 @@ public sealed unsafe class ExpressionSyntax : IDisposable
                 case TokenKind.Symbol when t.Text == "(":
                     {
                         Token innerFirst = Peek();
-                        if (innerFirst.Kind == TokenKind.Name && innerFirst.Text.Equals("SELECT", StringComparison.OrdinalIgnoreCase))
+                        if (innerFirst.Kind == TokenKind.Name && !innerFirst.Bracketed && innerFirst.Text.Equals("SELECT", StringComparison.OrdinalIgnoreCase))
                         {
                             object sub = ParseSubqueryAt(innerFirst.Start, "SELECT");
                             CloseParenthesis(out int closeOffset);
@@ -1374,7 +1375,7 @@ public sealed unsafe class ExpressionSyntax : IDisposable
             }
             string text = name.ToString();
             TokenKind kind = !bracketed && !text.Contains('.') && Keywords.Contains(text) ? TokenKind.Keyword : TokenKind.Name;
-            return new Token(kind, start, _position - start, text);
+            return new Token(kind, start, _position - start, text, Bracketed: bracketed);
         }
     }
 }

@@ -5028,7 +5028,7 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN on indexed column '{col.Name}' is not recorded"), default, _pageCount);
         }
-        if ((col.Flags & 0x10) != 0)
+        if ((col.ExtendedFlags & 0x01) != 0)
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN on compressed Text column '{col.Name}' is not recorded"), default, _pageCount);
         }
@@ -5143,6 +5143,7 @@ public sealed partial class SchemaWriter
                 VariableIndex = spec.VariableColumns,
                 TypeInfo = sortInfo,
                 Flags = FixedColumnFlags,
+                ExtendedFlags = 0x00,
                 FixedOffset = (ushort)fixedEnd,
                 Length = targetLength,
             };
@@ -5158,6 +5159,7 @@ public sealed partial class SchemaWriter
                 VariableIndex = newVarIdx,
                 TypeInfo = sortInfo,
                 Flags = VariableColumnFlags,
+                ExtendedFlags = 0x00,
                 FixedOffset = 0,
                 Length = (ushort)(request.TargetSize * 2),
             };
@@ -8042,6 +8044,30 @@ public sealed partial class SchemaWriter
         if (externalLvalBlocked || unrecordedLvSection)
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"DROP TABLE of '{entry.Name}' with external MSysObjects.LvProp LVAL pages or non-ColumnValues LvProp sections (e.g. CheckConstraints) is not recorded"), default, _pageCount);
+        }
+        if (CheckConstraintCatalog.Read(_cache, _d, _catalog, _pageCount, out string? checkReadFail, _overlay) is not { } checkEntries)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, checkReadFail ?? "MSysObjects CHECK constraint catalog could not be read"), default, _pageCount);
+        }
+        foreach (CheckConstraintCatalogEntry checkEntry in checkEntries)
+        {
+            if (string.IsNullOrEmpty(checkEntry.TableName))
+            {
+                if (checkEntry.NotAdmitted is not null)
+                {
+                    return new SchemaOutcome(new SchemaRefusal(null, $"DROP TABLE of '{entry.Name}' with unattributed MSysObjects Type = 9 CHECK constraint row '{checkEntry.Name}' is not recorded"), default, _pageCount);
+                }
+                continue;
+            }
+            FieldNameClash checkTableClash = FieldNameLookupClashOf(checkEntry.TableName, entry.Name, _sortOrder, out string? checkUndecided);
+            if (checkTableClash == FieldNameClash.Undecided)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, checkUndecided ?? $"undecided CHECK constraint table comparison for '{checkEntry.TableName}'"), default, _pageCount);
+            }
+            if (checkTableClash == FieldNameClash.Duplicate)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"DROP TABLE of '{entry.Name}' with MSysObjects Type = 9 CHECK constraint '{checkEntry.Name}' is not recorded"), default, _pageCount);
+            }
         }
         if (TryFlushPendingQueryDef(workspace, out bool flushedPriorDeferred, out SchemaOutcome? qdFlushFail))
         {

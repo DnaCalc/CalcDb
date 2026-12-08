@@ -382,7 +382,8 @@ internal sealed class RowBinding : IDisposable
         }
         foreach (ColumnDescriptor column in _table.Columns)
         {
-            if (column.TypeCode is NativeTypes.Memo or NativeTypes.Ole
+            if ((column.TypeCode is NativeTypes.Memo or NativeTypes.Ole
+                    || (ScalarCodecs.IsCalculated(column, _d.Payload) && column.CalculatedResultType == NativeTypes.Memo))
                 && !NativeValue.SameStored(FieldDecoder.Read(a, _table, column, _source, _d), FieldDecoder.Read(b, _table, column, _source, _d)))
             {
                 return false;
@@ -559,7 +560,7 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
     public TableCursor? Clone(out TraversalFailure? failure, PageSource? source = null, ulong? pageCount = null)
     {
         PageSource pages = source ?? _cache;
-        ulong extent = Math.Max(pageCount ?? _pageCount, pages.Cache.KnownExtentPages);
+        ulong extent = PageAllocator.ExtentOf(pages.Cache, pageCount ?? _pageCount, pages.Overlay);
         ScanNavigator? navigator = ScanNavigator.Open(pages, _d, Table, extent, out failure);
         return navigator is null ? null : new TableCursor(pages, _d, Table, extent, new ScanSource(navigator), FileIncarnation, TableIncarnation);
     }
@@ -750,6 +751,7 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
         Span<byte> buffer = _keyScratch;
         int length = 0;
         bool inexact = false;
+        bool inexactAscending = true;
         for (int i = 0; i < keys.Length; i++)
         {
             // CUR-SEEK: a Text argument is encoded whole, not cut to the 255 units an entry keeps (TextKeyExtent).
@@ -778,6 +780,7 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
             if (keys[i].InexactAbove)
             {
                 inexact = true;
+                inexactAscending = index.Index.Columns[i].Ascending;
                 break;
             }
         }
@@ -796,12 +799,12 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
         }
         if (inexact)
         {
-            IndexPosition? after = index.LowerBound(KeyBound.After(q));
+            IndexPosition? boundary = inexactAscending ? index.LowerBound(KeyBound.After(q)) : lowerBound;
             landing = op switch
             {
                 SeekOperator.Equal => null,
-                SeekOperator.GreaterOrEqual or SeekOperator.Greater => after,
-                _ => index.Before(after),
+                SeekOperator.GreaterOrEqual or SeekOperator.Greater => boundary,
+                _ => index.Before(boundary),
             };
         }
         else
@@ -1344,6 +1347,7 @@ internal sealed class PopulationFamily : IDisposable
         public ExplicitFrame Frame { get; } = frame;
         public int ObservedCount { get; } = observedCount;
         public bool HadAddNew { get; set; }
+        public bool HadDelete { get; set; }
         public bool HadNestedCommit { get; set; }
     }
 
@@ -1559,9 +1563,14 @@ internal sealed class PopulationFamily : IDisposable
         int savedCount = sp.ObservedCount;
         int beforeCount = _store.ObservedCount;
         bool populatedInLevel = beforeCount > savedCount;
-        if (!populatedInLevel && !sp.HadAddNew && !sp.HadNestedCommit)
+        if (!populatedInLevel && !sp.HadAddNew && !sp.HadDelete && !sp.HadNestedCommit)
         {
             SetRollback(frame, PopulationRollbackKind.NoChange, null);
+            return;
+        }
+        if (sp.HadDelete)
+        {
+            SetRollback(frame, PopulationRollbackKind.Unrecorded, "keyset rollback after a cursor Delete inside the rolled-back transaction (not recorded; R-CURSOR-1 CUR-POP Open)");
             return;
         }
         if (frame.Level > 1 && !(frame.Level == 2 && sp.HadAddNew && !IsMdbFile() && !_table.Columns.Any(static c => c.IsAutoNumber)))
@@ -1646,6 +1655,10 @@ internal sealed class PopulationFamily : IDisposable
     public void OnRowDeleted(PopulationCursor deleter, int ordinal)
     {
         _bookmarksInvalidatedByDelete = true;
+        foreach (PopulationSavepoint sp in _savepoints)
+        {
+            sp.HadDelete = true;
+        }
         _snapshot?.Remove(ordinal);
         _store.RemoveAt(ordinal);
         foreach (PopulationCursor member in _members)

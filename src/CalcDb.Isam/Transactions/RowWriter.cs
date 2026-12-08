@@ -1334,7 +1334,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         for (int i = 0; i < columns.Count; i++)
         {
             ColumnDescriptor c = columns[i];
-            if (c.TypeCode is NativeTypes.Memo or NativeTypes.Ole && c.PhysicalNumber < envelope.ColumnCount && envelope.MaskBit(c.PhysicalNumber))
+            if (UsesLongValueStorage(c) && c.PhysicalNumber < envelope.ColumnCount && envelope.MaskBit(c.PhysicalNumber))
             {
                 FieldRead lvRead = envelope.ReadField(c, knownFixedEnd);
                 if (lvRead.Outcome != FieldOutcome.Bytes)
@@ -3298,7 +3298,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         }
         if (plan.Form == LongValueForm.Chain)
         {
-            if (c.TypeCode != NativeTypes.Memo)
+            if (c.TypeCode != NativeTypes.Memo && c.CalculatedResultType != NativeTypes.Memo)
             {
                 failure = "freeing a chained Long Binary (OLE) long value is not recorded (R-FMT-2 LV form selection and Overflow / deletion Open; all lv-op-* and lv-free-timing-* records use Memo)";
                 return false;

@@ -931,7 +931,15 @@ public static unsafe partial class ScalarKernel
             return Open(d, NotModelledCase.NullArgument);
         }
         ScalarOutcome n = Convert(d, a, c, VarType.R8);
-        return n.Succeeded ? Integer((short)Math.Sign(n.Value.Double)) : n;
+        if (!n.Succeeded)
+        {
+            return n;
+        }
+        if (double.IsNaN(n.Value.Double))
+        {
+            return Open(d, NotModelledCase.FloatingPointNaN);
+        }
+        return Integer((short)Math.Sign(n.Value.Double));
     }
 
     /// <summary>

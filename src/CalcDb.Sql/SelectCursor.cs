@@ -111,6 +111,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     private readonly OccurrenceStore<ResultRow> _store;
     private readonly PositionState<int> _position;
     private readonly NativeVariant[] _constants;
+    private readonly bool[] _constantIsGuid;
     private readonly NativeVariant[] _projected;
     private readonly IReadOnlyList<ResultColumn> _columns;
     private readonly NativeVariant[]? _pivotCells;
@@ -151,6 +152,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         _subqueryCells = prepared.SubqueryCells;
         _isSubquery = prepared.IsSubquery;
         _constants = prepared.Constants;
+        _constantIsGuid = prepared.ConstantIsGuid;
         _columns = prepared.Columns;
         _pivotCells = prepared.PivotCells;
         _rowHeadingCount = prepared.RowHeadingCount;
@@ -201,6 +203,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     }
 
     public IReadOnlyList<ResultColumn> Columns => _columns;
+
+    internal bool LastReadIsGuid { get; private set; }
 
     /// <summary>The cursor kind this result was opened as.</summary>
     public ResultKind Kind { get; }
@@ -397,6 +401,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             failure = SqlFailure.Open(SqlPhase.Bind, "NotModelled.AggregateArgumentType", $"aggregate over implicit parameter with {plan.Parameters.Count} parameter(s) bound");
             return null;
         }
+        if (plan.UnionTypeFailure is { } unionFail)
+        {
+            failure = unionFail;
+            return null;
+        }
         for (int i = 0; i < plan.Parameters.Count; i++)
         {
             if (plan.Parameters[i].DaoType == 19)
@@ -471,6 +480,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         if (plan.HasImplicitAggregateParameter)
         {
             failure = SqlFailure.Open(SqlPhase.Bind, "NotModelled.AggregateArgumentType", $"aggregate over implicit parameter in subquery with {plan.Parameters.Count} parameter(s) bound");
+            return null;
+        }
+        if (plan.UnionTypeFailure is { } unionFail)
+        {
+            failure = unionFail;
             return null;
         }
         var values = new NativeVariant[plan.Parameters.Count];
@@ -668,6 +682,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         value = default;
         failure = null;
         unordered = false;
+        LastReadIsGuid = false;
         if (_position.Current is not int ordinal)
         {
             failure = SqlFailure.Ace(SqlPhase.Read, 3021, "No current record.");
@@ -681,6 +696,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         if (_constants[column].Vt != (ushort)VarType.Empty)
         {
             value = _constants[column];
+            LastReadIsGuid = _constantIsGuid[column];
             return true;
         }
         ResultRow row = _store[ordinal];
@@ -752,6 +768,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             value = _projected[column];
             return true;
         }
+        LastReadIsGuid = program.ValueIsGuid;
         value = program.Value;
         return true;
     }
@@ -1406,6 +1423,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
 
         public required NativeVariant[] Constants { get; init; }
 
+        public required bool[] ConstantIsGuid { get; init; }
+
         public required int?[] Types { get; init; }
 
         public required string?[] TypeOpen { get; init; }
@@ -1713,6 +1732,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         private readonly bool[] _nullExtended = new bool[readers.Length];
         private readonly List<(int Start, int Count, string Reason)> _runs = [];
         private NativeVariant[] _constants = [];
+        private bool[] _constantIsGuid = [];
         private NativeVariant[]? _subqueryCells;
         private IReadOnlyList<ResultColumn> _columns = plan.ColumnList;
         private NativeVariant[]? _pivotCells;
@@ -1855,6 +1875,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             int n = plan.ColumnList.Count;
             _constants = new NativeVariant[n];
+            _constantIsGuid = new bool[n];
             _types = new int?[n];
             _open = new string?[n];
             _reads = new SqlFailure?[n];
@@ -1917,6 +1938,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     else
                     {
                         _constants[i] = Copy(c.Program.Value);
+                        _constantIsGuid[i] = c.Program.ValueIsGuid;
                     }
                 }
                 else if (c.Origin == ColumnOrigin.Parameter && TryProjectParameterValue(c.Program.Value, _types[i], out NativeVariant paramProjected))
@@ -1926,6 +1948,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 else
                 {
                     _constants[i] = Copy(c.Program.Value);
+                    _constantIsGuid[i] = c.Program.ValueIsGuid;
                 }
                 if (c.TypeRule == ColumnTypeRule.NullAtOpen && (_constants[i].Vt == (ushort)VarType.Null || c.NonNullType is not null))
                 {
@@ -2045,7 +2068,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             {
                 Database = database,
                 Columns = _columns, PivotCells = _pivotCells, RowHeadingCount = _rowHeadingCount, PivotWidth = _pivotWidth,
-                Constants = _constants, Types = _types, TypeOpen = _open, ReadFailures = _reads, Rows = rows, Slots = _slots, SlotWidth = _slotWidth,
+                Constants = _constants, ConstantIsGuid = _constantIsGuid, Types = _types, TypeOpen = _open, ReadFailures = _reads, Rows = rows, Slots = _slots, SlotWidth = _slotWidth,
                 DerivedSlots = _derivedSlots, DerivedWidth = _derivedWidth, JoinedDerived = _joinedDerived, ComplexSlots = _complexSlots, ComplexWidth = _complexWidth, Tuples = _tuples, Parameters = parameters, OuterValues = outerValues,
                 SubqueryCells = _subqueryCells, IsSubquery = isSubquery, Ambiguity = ambiguity,
                 PopulationMode = popMode, PopulationOpenName = popOpenName, PopulationOpenDetail = popOpenDetail,
@@ -6914,14 +6937,17 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 _columns = runtimeCols;
 
                 var oldConstants = _constants;
+                var oldConstantIsGuid = _constantIsGuid;
                 var oldTypes = _types;
                 var oldOpen = _open;
                 var oldReads = _reads;
                 _constants = new NativeVariant[totalCols];
+                _constantIsGuid = new bool[totalCols];
                 _types = new int?[totalCols];
                 _open = new string?[totalCols];
                 _reads = new SqlFailure?[totalCols];
                 Array.Copy(oldConstants, _constants, _rowHeadingCount);
+                Array.Copy(oldConstantIsGuid, _constantIsGuid, _rowHeadingCount);
                 Array.Copy(oldTypes, _types, _rowHeadingCount);
                 Array.Copy(oldOpen, _open, _rowHeadingCount);
                 Array.Copy(oldReads, _reads, _rowHeadingCount);
@@ -7492,7 +7518,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 case AggregateKind.Var or AggregateKind.VarP or AggregateKind.StDev or AggregateKind.StDevP when !isNull:
                     s.Seen = true;
                     s.Count++;
-                    if (a.SourceColumn?.TypeCode == NativeTypes.Currency)
+                    if ((a.SourceColumn?.CalculatedResultType ?? a.SourceColumn?.TypeCode) == NativeTypes.Currency)
                     {
                         if (v.Vt != (ushort)VarType.Currency)
                         {
@@ -7723,7 +7749,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     }
                     bool sample = a.Kind is AggregateKind.Var or AggregateKind.StDev;
                     double variance;
-                    if (a.SourceColumn?.TypeCode == NativeTypes.Currency)
+                    if ((a.SourceColumn?.CalculatedResultType ?? a.SourceColumn?.TypeCode) == NativeTypes.Currency)
                     {
                         // r-par-1/fold-currency-var-stdev, r-fix-expr-sql/agg-stat-argument-types-renamed
                         NativeVariant cySum = new() { Vt = (ushort)VarType.Currency, Int64 = s.Money };
