@@ -172,6 +172,9 @@ public enum NotModelledCase : byte
 
     /// <summary>Text comparison in a non-General database sort order encountered an unrecorded character (<c>r-q63-ready-gate/sort-non-general-collation-keys-accdb</c>).</summary>
     SortOrder,
+
+    /// <summary>An IEEE-754 NaN floating-point operand where the scalar behavior is not recorded (BUG-REV-091).</summary>
+    FloatingPointNaN,
 }
 
 /// <summary>

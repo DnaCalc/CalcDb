@@ -1858,13 +1858,13 @@ public sealed partial class SchemaWriter
             failure = "map page edit failed";
             return false;
         }
-        ushort nextColNum = (ushort)spec.Columns.Count;
+        ushort nextColNum = spec.MaxColumns;
         ushort colId = colIdExplicit ?? nextColId;
         var memoCol = new ColumnSpec(columnName, NativeTypes.Memo, nextColNum, spec.VariableColumns, colId, 0, VariableColumnFlags, 0x00, 0, 0);
         updatedSpec = spec with
         {
-            MaxColumns = (ushort)(spec.Columns.Count + 1),
-            VariableColumns = (ushort)(spec.VariableColumns + 1),
+            MaxColumns = checked((ushort)(spec.MaxColumns + 1)),
+            VariableColumns = checked((ushort)(spec.VariableColumns + 1)),
             Columns = SortColumnsForTableDef([.. spec.Columns, memoCol]),
             LvalColumnMaps = [.. spec.LvalColumnMaps, new LvalColumnMapSpec(nextColNum, new RowLocator(mapPageNumber, ownedSlot), new RowLocator(mapPageNumber, freeSlot))],
         };

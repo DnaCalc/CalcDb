@@ -269,4 +269,25 @@ public sealed class DatabaseProtectionTests
         Assert.Equal(FieldNameClash.None, FieldNameComparison.ConstraintNameLookupClashOf("PK_A", "PK_B", uk, out _));
         Assert.Equal(FieldNameClash.Undecided, FieldNameComparison.ConstraintNameLookupClashOf("ae", "\u00E6", uk, out _));
     }
+
+    [Fact]
+    public void FieldNameComparison_turkish_1055_allows_non_i_case_folds_and_keeps_i_case_folds_undecided()
+    {
+        // BUG-CRB-134 (per-index Turkish 1055/0 'i'/'I' check in FieldNameComparison; extra-locale base rule in r-q60
+        // locale-v256-and-extra-locales-accdb 6466730798.a1 / r-q61 b3dde04c73.a1): ASCII pairs whose differing positions do not involve 'i'/'I'
+        // resolve deterministically as Duplicate instead of failing undecided.
+        var turkish = new TextSortOrder(1055, 0, 0);
+        Assert.Equal(FieldNameClash.Duplicate, FieldNameComparison.FieldNameLookupClashOf("Id", "ID", turkish, out string? u1));
+        Assert.Null(u1);
+        Assert.Equal(FieldNameClash.Duplicate, FieldNameComparison.FieldNameLookupClashOf("Price", "price", turkish, out string? u2));
+        Assert.Null(u2);
+        Assert.Equal(FieldNameClash.Duplicate, FieldNameComparison.ConstraintNameLookupClashOf("PK_Item", "pk_Item", turkish, out string? u3));
+        Assert.Null(u3);
+
+        // Pairs folding 'i' <-> 'I' stay Undecided under Turkish 1055/0.
+        Assert.Equal(FieldNameClash.Undecided, FieldNameComparison.FieldNameLookupClashOf("id", "ID", turkish, out string? u4));
+        Assert.NotNull(u4);
+        Assert.Equal(FieldNameClash.Undecided, FieldNameComparison.FieldNameLookupClashOf("Title", "TITLE", turkish, out string? u5));
+        Assert.NotNull(u5);
+    }
 }

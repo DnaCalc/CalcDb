@@ -885,6 +885,12 @@ public sealed class BoundSelect : IDisposable
     /// </summary>
     internal bool HasImplicitAggregateParameter { get; private set; }
 
+    /// <summary>
+    /// Deferred <c>NotModelled.UnionType</c> when a UNION arm column is an untyped implicit parameter: allows
+    /// <see cref="SelectCursor.Open"/> to report <c>3061</c> when parameters are unbound before refusing execution if bound.
+    /// </summary>
+    internal SqlFailure? UnionTypeFailure { get; private set; }
+
     public SelectPredicate Predicate => _syntax.Predicate;
 
     public TopClause? Top => _syntax.Top;
@@ -1491,20 +1497,46 @@ public sealed class BoundSelect : IDisposable
         }
         var conversions = new UnionConversion[width];
         var sizes = new int?[width];
+        var columnOpen = new string?[width];
         for (int i = 0; i < width; i++)
         {
             if (UnionTypes.Column(Arms, ArmAll, i, out conversions[i], out sizes[i]) is { } typeFailure)
             {
+                if (ParameterList.Count > 0 && Arms.Any(a => a.ColumnList[i].TypeOpen == "NotModelled.ParameterFieldType"))
+                {
+                    UnionTypeFailure ??= typeFailure;
+                    columnOpen[i] = typeFailure.NotModelled;
+                    continue;
+                }
                 return typeFailure;
             }
         }
         var output = new UnionScope(Arms[0].ColumnList, Arms[0].SourceList, conversions);
         for (int i = 0; i < width; i++)
         {
+            if (columnOpen[i] is { } openName)
+            {
+                BoundExpression fallback = BoundExpression.Bind(
+                    new SyntaxNode { Kind = SyntaxKind.Literal, Literal = LiteralKind.Null, Value = ScalarLiterals.Null },
+                    output,
+                    Context,
+                    HostContext,
+                    out _)!;
+                ColumnList.Add(new ResultColumn(Arms[0].ColumnList[i].Name, fallback)
+                {
+                    TypeRule = ColumnTypeRule.NotModelled,
+                    TypeOpen = openName,
+                    Origin = ColumnOrigin.Union,
+                    SourceTable = "",
+                    SourceField = "",
+                });
+                continue;
+            }
             UnionConversion conversion = conversions[i];
             int? size = sizes[i];
-            var slotSchema = new FixedDerivedSlot(new SlotBinding(i, conversion.Target, conversion.DaoType == 1 ? StaticType.Boolean : StaticType.Value, OperandOrigin.Derived));
-            BoundExpression program = BoundExpression.Bind(new SyntaxNode { Kind = SyntaxKind.Name, Text = Arms[0].ColumnList[i].Name }, slotSchema, Context, HostContext, out ExpressionFailure? f)!;
+            bool allowBinarySlot = conversion.Target == (VarType.Array | VarType.UI1);
+            var slotSchema = new FixedDerivedSlot(new SlotBinding(i, conversion.Target, conversion.DaoType == 1 ? StaticType.Boolean : StaticType.Value, OperandOrigin.Derived, AllowBareBinary: allowBinarySlot));
+            BoundExpression program = BoundExpression.Bind(new SyntaxNode { Kind = SyntaxKind.Name, Text = Arms[0].ColumnList[i].Name }, slotSchema, Context, HostContext, out ExpressionFailure? f, allowBareBinary: allowBinarySlot)!;
             if (f is not null)
             {
                 return SqlFailure.Of(f, SqlPhase.Bind, Source, 0, Source.Length);
@@ -1793,7 +1825,7 @@ public sealed class BoundSelect : IDisposable
         public static StaticTypeResult Unknown => default;
     }
 
-    internal static VarType DeclaredVarTypeOfColumn(ColumnDescriptor c) => c.TypeCode switch
+    internal static VarType DeclaredVarTypeOfColumn(ColumnDescriptor c) => (c.CalculatedResultType ?? c.TypeCode) switch
     {
         NativeTypes.Boolean => VarType.Bool,
         NativeTypes.Byte => VarType.UI1,
@@ -3409,36 +3441,133 @@ public sealed class BoundSelect : IDisposable
                 return Open("NotModelled.JoinNesting", "an inner join over an outer join that is not its direct operand");
             }
             SyntaxNode on = join.OnSyntax.Syntax.Root!;
+            bool outerParenthesized = IsOuterParenthesized(join.OnSyntax.Text(syntax.Source).Trim());
             var conjuncts = new List<SyntaxNode>();
             Conjuncts(on, conjuncts);
-            foreach (SyntaxNode c in conjuncts)
+            if (!outerParenthesized)
             {
-                if (Sides(c, join, out bool inLeft, out bool inRight, out int fields, out bool nullSide) is { } sideFailure)
+                foreach (SyntaxNode c in conjuncts)
                 {
-                    return sideFailure;
+                    if (Sides(c, join, out bool inLeft, out bool inRight, out int fields, out bool nullSide) is { } sideFailure)
+                    {
+                        return sideFailure;
+                    }
+                    if (join.Kind == JoinKind.Inner && nullSide)
+                    {
+                        // r-sql-1/b-join-nesting: (L LEFT JOIN R) INNER JOIN RX ON R.lid = RX.lid is 3296; on the preserved
+                        // side it opens (r-def-expr-sql/sql-join-syntax-forms, r-sql-13b/join-nesting-four-tables).
+                        return unsupported;
+                    }
+                    if (!(inLeft && inRight))
+                    {
+                        // r-sql-1/j-on-variants, r-sql-13b/join-on-predicate-forms, r-def-expr-sql/sql-join-syntax-forms: a
+                        // conjunct without a field of each side is 3296 (ON a = 1, ON 1 = 1, ON a In (1, 2), … AND R.qty < 0).
+                        if (fields > 1)
+                        {
+                            return Open("NotModelled.OnOneSide", "an ON conjunct comparing fields of one side only (ACE's answer not recorded)");
+                        }
+                        return unsupported;
+                    }
                 }
-                if (join.Kind == JoinKind.Inner && nullSide)
+                if (conjuncts.Count > 1 && join.Kind != JoinKind.Inner)
                 {
-                    // r-sql-1/b-join-nesting: (L LEFT JOIN R) INNER JOIN RX ON R.lid = RX.lid is 3296; on the preserved
-                    // side it opens (r-def-expr-sql/sql-join-syntax-forms, r-sql-13b/join-nesting-four-tables).
+                    return Open("NotModelled.OnConjuncts", "an unparenthesized outer join ON of several conjuncts, each over both sides (ACE's answer not recorded)");
+                }
+            }
+            else
+            {
+                if (Sides(on, join, out bool wholeLeft, out bool wholeRight, out int wholeFields, out bool wholeNullSide) is { } wholeFailure)
+                {
+                    return wholeFailure;
+                }
+                if (join.Kind == JoinKind.Inner && wholeNullSide)
+                {
                     return unsupported;
                 }
-                if (!(inLeft && inRight))
+                if (!(wholeLeft && wholeRight))
                 {
-                    // r-sql-1/j-on-variants, r-sql-13b/join-on-predicate-forms, r-def-expr-sql/sql-join-syntax-forms: a
-                    // conjunct without a field of each side is 3296 (ON a = 1, ON 1 = 1, ON a In (1, 2), … AND R.qty < 0).
-                    if (fields > 1)
+                    if (wholeFields > 1)
                     {
-                        return Open("NotModelled.OnOneSide", "an ON conjunct comparing fields of one side only (ACE's answer not recorded)");
+                        return Open("NotModelled.OnOneSide", "a parenthesized ON expression comparing fields of one side only (ACE's answer not recorded)");
                     }
                     return unsupported;
                 }
-            }
-            if (conjuncts.Count > 1)
-            {
-                return Open("NotModelled.OnConjuncts", "an ON of several conjuncts, each over both sides (ACE's answer not recorded)");
+                if (join.Kind != JoinKind.Inner)
+                {
+                    foreach (SyntaxNode c in conjuncts)
+                    {
+                        if (Sides(c, join, out bool cLeft, out bool cRight, out _, out _) is { } cFailure)
+                        {
+                            return cFailure;
+                        }
+                        bool preservedOnly = join.Kind == JoinKind.Left ? (cLeft && !cRight) : (cRight && !cLeft);
+                        if (preservedOnly)
+                        {
+                            // evidence/r-q76-lab-ready-gate/having-without-groupby-and-join-on-conjuncts calls 47-48:
+                            // ACE drops Bob (City='Lyon') on LEFT JOIN ... ON (c.CustomerID = o.CustomerID AND c.City = 'Paris'),
+                            // with no unmatched 'Paris' row in the fixture to decide pre-filter vs inner-join demotion.
+                            return Open("NotModelled.OuterJoinPreservedSideOnPredicate", "an outer join ON predicate restricted to the preserved side (pre-filter vs inner-join demotion not recorded)");
+                        }
+                        if (!cLeft && !cRight)
+                        {
+                            return Open("NotModelled.OnConjuncts", "an outer join ON conjunct referencing neither side (ACE's answer not recorded)");
+                        }
+                    }
+                }
             }
             return OnTypes(on);
+        }
+
+        private static bool IsOuterParenthesized(string trimmed)
+        {
+            if (trimmed.Length < 2 || trimmed[0] != '(' || trimmed[^1] != ')')
+            {
+                return false;
+            }
+            int depth = 0;
+            char quote = '\0';
+            for (int i = 0; i < trimmed.Length; i++)
+            {
+                char ch = trimmed[i];
+                if (quote != '\0')
+                {
+                    if (ch == quote)
+                    {
+                        if (quote is '\'' or '"' && i + 1 < trimmed.Length && trimmed[i + 1] == quote)
+                        {
+                            i++;
+                        }
+                        else
+                        {
+                            quote = '\0';
+                        }
+                    }
+                    continue;
+                }
+                if (ch is '\'' or '"' or '#' or '`')
+                {
+                    quote = ch;
+                    continue;
+                }
+                if (ch == '[')
+                {
+                    quote = ']';
+                    continue;
+                }
+                if (ch == '(')
+                {
+                    depth++;
+                }
+                else if (ch == ')')
+                {
+                    depth--;
+                    if (depth == 0)
+                    {
+                        return i == trimmed.Length - 1;
+                    }
+                }
+            }
+            return false;
         }
 
         private static void Conjuncts(SyntaxNode node, List<SyntaxNode> into)
@@ -3555,6 +3684,12 @@ public sealed class BoundSelect : IDisposable
 
         private SqlFailure? BindPlain()
         {
+            if (syntax.Having is { } having)
+            {
+                // evidence/r-q76-lab-ready-gate/having-without-groupby-and-join-on-conjuncts calls 29-37:
+                // HAVING without GROUP BY or aggregates fails 3091 before column/expression validation.
+                return SqlFailure.Ace(SqlPhase.Bind, 3091, $"HAVING clause ({CompactExpressionQuote(having.Text(syntax.Source).Trim())}) without grouping or aggregation.");
+            }
             foreach (SelectItem item in syntax.Items)
             {
                 if (item.Star)
@@ -6031,7 +6166,7 @@ public sealed class BoundSelect : IDisposable
                 bound.Aggregates.Add(new AggregateSpec(kind, node, argument, er.Result, er.Type, floatingInput: er.Floating));
                 return null;
             }
-            byte t = field.Column.TypeCode;
+            byte t = field.Column.CalculatedResultType ?? field.Column.TypeCode;
             if (t is NativeTypes.Memo or NativeTypes.Ole && kind is AggregateKind.Sum or AggregateKind.Avg or AggregateKind.Min or AggregateKind.Max)
             {
                 argument.Dispose();

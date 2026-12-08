@@ -139,10 +139,21 @@ public static class FieldNameComparison
         return true;
     }
 
-    private static bool IsTurkishICaseConflict(string a, string b) =>
-        (a.Contains('i') || a.Contains('I') || b.Contains('i') || b.Contains('I'))
-        && !string.Equals(a, b, StringComparison.Ordinal)
-        && string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+    private static bool IsTurkishICaseConflict(string a, string b)
+    {
+        if (a.Length != b.Length || !string.Equals(a, b, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        for (int i = 0; i < a.Length; i++)
+        {
+            if (a[i] != b[i] && (a[i] is 'i' or 'I' || b[i] is 'i' or 'I'))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
 
     private static bool IsRecordedAsciiPairClash(string existing, string candidate, TextSortOrder sortOrder, out bool undecided)
     {

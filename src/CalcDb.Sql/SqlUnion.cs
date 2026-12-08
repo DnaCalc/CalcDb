@@ -52,7 +52,15 @@ internal static class UnionTypes
         }
         if (types.Count == 0)
         {
-            return Open("every arm's column is the Null literal");
+            if (armAll.Any(all => all) && armAll.Any(all => !all))
+            {
+                return Open("every arm's column is the Null literal under mixed UNION and UNION ALL");
+            }
+            // evidence/r-q76-lab-ready-gate/union-null-param-and-insert-note-coercion calls 31-42:
+            // all-Null UNION ALL has Type 9 (dbBinary), Size 510, and all-Null distinct UNION deduplicates to 1 Null row.
+            conversion = new UnionConversion(VarType.Array | VarType.UI1, 9);
+            size = 510;
+            return null;
         }
         if (Widen(types) is not int type)
         {
@@ -62,9 +70,16 @@ internal static class UnionTypes
         {
             if (armAll.All(all => all))
             {
-                conversion = Of(type);
-                size = 510;
-                return null;
+                // r-q-expr-sql/union-null-first (79a485d401.a1: Yes/No 1, Long 4, Currency 5, Double 7, Date 8 -> 510; Text 10 -> 255)
+                // and r-q76-lab-ready-gate/union-null-param-and-insert-note-coercion (b14a7ad016.a1: Text 10 -> 255):
+                // other types (Byte, Integer, Single, Memo) are not recorded for Null-first UNION ALL Size.
+                if (type is 1 or 4 or 5 or 7 or 8 or 10)
+                {
+                    conversion = Of(type);
+                    size = type == 10 ? 255 : 510;
+                    return null;
+                }
+                return Open($"a Null first arm of UNION ALL over DAO type {type}: Field.Size is not recorded");
             }
             if (armAll.Any(all => all))
             {

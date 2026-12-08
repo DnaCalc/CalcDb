@@ -838,12 +838,15 @@ public sealed record SourceOriginalValue(
         {
             return IsNull && current.IsNull;
         }
-        if (VarTypes.Base(VarType) != VarTypes.Base(current.VarType))
+        VarType shapeType = VarType & (VarType.TypeMask | VarType.Array);
+        VarType currentShapeType = current.VarType & (VarType.TypeMask | VarType.Array);
+        if (shapeType != currentShapeType)
         {
             return false;
         }
-        return VarTypes.Base(VarType) switch
+        return shapeType switch
         {
+            VarType.Array | VarType.UI1 => BinaryBytes.Span.SequenceEqual(current.BinaryBytes.Span),
             VarType.Bstr => string.Equals(
                 TextValue,
                 current.TextValue,

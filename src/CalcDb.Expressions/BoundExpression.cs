@@ -375,6 +375,9 @@ public sealed unsafe partial class BoundExpression : IDisposable
     /// </summary>
     public NativeVariant Value => _stack[0].Value;
 
+    /// <summary>Whether the last successful evaluation produced a GUID value (from a <c>GUID</c> column or <c>{guid {...}}</c> literal).</summary>
+    public bool ValueIsGuid => _stack[0].GuidTag;
+
     /// <summary>The failure of the last evaluation, set only on its failure path.</summary>
     public ExpressionFailure? LastFailure { get; private set; }
 
@@ -462,6 +465,9 @@ public sealed unsafe partial class BoundExpression : IDisposable
         /// </summary>
         public bool ExtendedDateTimeTag;
 
+        /// <summary>True when a slot holds a GUID formatted value from a <c>GUID</c> column or <c>{guid {...}}</c> literal.</summary>
+        public bool GuidTag;
+
         /// <summary>Owned resource returned by a host invocation when it holds a BSTR, array, or object.</summary>
         public OwnedVariant? OwnedResource;
 
@@ -473,6 +479,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
             Value = default;
             BooleanTag = false;
             ExtendedDateTimeTag = false;
+            GuidTag = false;
             return copy;
         }
     }
@@ -731,6 +738,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
             Instruction ins = _program[pc];
             ScalarOutcome r;
             bool booleanTag = false;
+            bool guidTag = false;
             switch (ins.Op)
             {
                 case Op.LoadField:
@@ -746,6 +754,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     stack[sp].Owned = false;
                     stack[sp].BooleanTag = stack[sp].Value.Vt == (ushort)VarType.Bool;
                     stack[sp].ExtendedDateTimeTag = ins.Flag;
+                    stack[sp].GuidTag = false;
                     sp++;
                     continue;
                 case Op.LoadConstant:
@@ -753,6 +762,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     stack[sp].Owned = false;
                     stack[sp].BooleanTag = false;
                     stack[sp].ExtendedDateTimeTag = false;
+                    stack[sp].GuidTag = ins.Flag;
                     sp++;
                     continue;
                 case Op.LoadBytes:
@@ -767,6 +777,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     stack[sp].Owned = true;
                     stack[sp].BooleanTag = false;
                     stack[sp].ExtendedDateTimeTag = false;
+                    stack[sp].GuidTag = false;
                     sp++;
                     continue;
                 }
@@ -774,6 +785,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
                 {
                     bool prevBool = stack[sp - 1].BooleanTag;
                     bool prevExtDt = stack[sp - 1].ExtendedDateTimeTag;
+                    bool prevGuid = stack[sp - 1].GuidTag;
                     ScalarDescriptor desc = _descriptors[ins.Descriptor];
                     NativeVariant input = stack[sp - 1].Value;
                     if (prevExtDt && input.Vt != (ushort)VarType.Null
@@ -810,6 +822,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     Release(ref stack[sp - 1]);
                     sp--;
                     booleanTag = desc.Operation == ScalarOperation.CVar ? prevBool : ins.Flag;
+                    guidTag = desc.Operation == ScalarOperation.CVar && prevGuid;
                     break;
                 }
                 case Op.Binary:
@@ -924,6 +937,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     stack[sp].Owned = subVal.Vt is (ushort)VarType.Bstr or (ushort)(VarType.Array | VarType.UI1);
                     stack[sp].BooleanTag = (ins.Flag && subVal.Vt == (ushort)VarType.I2) || subVal.Vt == (ushort)VarType.Bool;
                     stack[sp].ExtendedDateTimeTag = false;
+                    stack[sp].GuidTag = false;
                     sp++;
                     continue;
                 }
@@ -947,6 +961,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     stack[sp].Owned = subVal.Vt is (ushort)VarType.Bstr or (ushort)(VarType.Array | VarType.UI1);
                     stack[sp].BooleanTag = (ins.Flag && subVal.Vt == (ushort)VarType.I2) || subVal.Vt == (ushort)VarType.Bool;
                     stack[sp].ExtendedDateTimeTag = false;
+                    stack[sp].GuidTag = false;
                     sp++;
                     continue;
                 }
@@ -980,6 +995,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     stack[sp].Owned = domVal.Vt is (ushort)VarType.Bstr or (ushort)(VarType.Array | VarType.UI1);
                     stack[sp].BooleanTag = domVal.Vt == (ushort)VarType.Bool;
                     stack[sp].ExtendedDateTimeTag = false;
+                    stack[sp].GuidTag = false;
                     sp++;
                     continue;
                 }
@@ -1032,6 +1048,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
                         stack[sp].OwnedResource = null;
                         stack[sp].BooleanTag = false;
                         stack[sp].ExtendedDateTimeTag = false;
+                        stack[sp].GuidTag = false;
                     }
                     else
                     {
@@ -1051,6 +1068,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
                         }
                         stack[sp].BooleanTag = nv.Vt == (ushort)VarType.Bool;
                         stack[sp].ExtendedDateTimeTag = false;
+                        stack[sp].GuidTag = false;
                     }
                     hostOutcome.Dispose();
                     sp++;
@@ -1076,6 +1094,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
             stack[sp].Owned = r.Type == VarType.Bstr;
             stack[sp].BooleanTag = booleanTag;
             stack[sp].ExtendedDateTimeTag = false;
+            stack[sp].GuidTag = guidTag;
             sp++;
         }
         return true;
@@ -1656,6 +1675,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
         slot.Owned = false;
         slot.BooleanTag = false;
         slot.ExtendedDateTimeTag = column.TypeCode == NativeTypes.ExtendedDateTime;
+        slot.GuidTag = false;
         if (cursor is null)
         {
             slot.Value = new NativeVariant { Vt = (ushort)VarType.Null };
@@ -1722,6 +1742,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
             nint ptr = Scratch(index, formatted.Length);
             formatted.AsSpan().CopyTo(new Span<char>((void*)ptr, formatted.Length));
             slot.Value = new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = ptr };
+            slot.GuidTag = true;
             return true;
         }
         if (v.Kind == NativeKind.CalculatedError)
@@ -1833,6 +1854,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
         slot.Value = default;
         slot.BooleanTag = false;
         slot.ExtendedDateTimeTag = false;
+        slot.GuidTag = false;
     }
 
     private void Unwind(int sp)
@@ -1975,7 +1997,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
                 ByteConstants.Add(rawBytes);
                 return new Bound(StaticType.Value, OperandContract.Literal, 1);
             }
-            Program.Add(new Instruction(Op.LoadConstant, Constants.Count, 0));
+            Program.Add(new Instruction(Op.LoadConstant, Constants.Count, 0, Flag: node.Literal == LiteralKind.Guid));
             Constants.Add(node.Value);
             return node.Literal switch
             {
@@ -2017,7 +2039,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
                         propLease?.Dispose();
                     }
                 }
-                Program.Add(new Instruction(Op.LoadConstant, Constants.Count, 0));
+                Program.Add(new Instruction(Op.LoadConstant, Constants.Count, 0, Flag: node.Literal == LiteralKind.Guid));
                 Constants.Add(ScalarLiterals.Null);
                 return new Bound(StaticType.Unknown, OperandContract.Parameter(VarType.Empty), 1);
             }
@@ -2086,7 +2108,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
             {
                 // Folded at bind time via ScalarLiterals.TryNegateInt32Min so Syntax keeps Unary(Negate, Literal(2147483648))
                 // and SqlBinder.StaticNegate uses the same rule.
-                Program.Add(new Instruction(Op.LoadConstant, Constants.Count, 0));
+                Program.Add(new Instruction(Op.LoadConstant, Constants.Count, 0, Flag: node.Literal == LiteralKind.Guid));
                 Constants.Add(minInt32);
                 return new Bound(StaticType.Value, OperandContract.Literal, 1);
             }

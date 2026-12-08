@@ -392,6 +392,7 @@ public static unsafe class ActionExecutor
         }
 
         var sourceRows = new List<NativeVariant[]>();
+        var sourceIsGuid = new List<bool[]>();
         try
         {
             using (SelectCursor? source = SelectCursor.OpenCore(plan.SourceSelect!, database, ResultKind.Snapshot, nullableParams, observableColumns: null, out SqlFailure? selectFail, queryTextRoundTrip: false))
@@ -404,6 +405,7 @@ public static unsafe class ActionExecutor
                 for (MoveOutcome move = source.MoveFirst(); move == MoveOutcome.Moved; move = source.MoveNext())
                 {
                     var row = new NativeVariant[width];
+                    var rowIsGuid = new bool[width];
                     for (int c = 0; c < width; c++)
                     {
                         if (!source.Read(c, out NativeVariant v, out SqlFailure? readFail))
@@ -425,8 +427,10 @@ public static unsafe class ActionExecutor
                             return ActionOutcome.Fail(mapped);
                         }
                         row[c] = SelectValues.Copy(v);
+                        rowIsGuid[c] = source.LastReadIsGuid;
                     }
                     sourceRows.Add(row);
+                    sourceIsGuid.Add(rowIsGuid);
                 }
                 if (source.FetchFailure is { } fetchFail)
                 {
@@ -499,7 +503,7 @@ public static unsafe class ActionExecutor
                         NativeVariant[] rawRow = sourceRows[r];
                         for (int c = 0; c < rawRow.Length; c++)
                         {
-                            if (!ConvertForColumn(rawRow[c], createdTable.Columns[c], plan.Context, errorSource, out converted[c], out SqlFailure? convFail, allowExtendedDateTimeBytes: true, allowGuidLiteralText: plan.SourceSelect is { } srcSel && AllowsGuidLiteralText(srcSel.Columns[c])))
+                            if (!ConvertForColumn(rawRow[c], createdTable.Columns[c], plan.Context, errorSource, out converted[c], out SqlFailure? convFail, allowExtendedDateTimeBytes: true, allowGuidLiteralText: sourceIsGuid[r][c]))
                             {
                                 ClearAll(converted);
                                 statement.Abort();
@@ -637,9 +641,7 @@ public static unsafe class ActionExecutor
                             ? ActionOutcome.Fail(ef)
                             : ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.InsertExpressionErrorWithoutFailOnError", $"INSERT expression error without dbFailOnError: {ef}"));
                     }
-                    bool allowGuidLit = plan.InsertValueFragments[i].Syntax.Root is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Guid }
-                        || plan.InsertValues[i].Fields.Any(f => f.Column.TypeCode == NativeTypes.Guid);
-                    if (!ConvertForColumn(expr.Value, plan.InsertColumns[i], plan.Context, errorSource, out converted[i], out SqlFailure? convFail, allowGuidLiteralText: allowGuidLit))
+                    if (!ConvertForColumn(expr.Value, plan.InsertColumns[i], plan.Context, errorSource, out converted[i], out SqlFailure? convFail, allowGuidLiteralText: expr.ValueIsGuid))
                     {
                         if (convFail!.IsNotModelled)
                         {
@@ -722,6 +724,7 @@ public static unsafe class ActionExecutor
         }
 
         var sourceRows = new List<NativeVariant[]>();
+        var sourceIsGuid = new List<bool[]>();
         SqlFailure? lateReadFailure = null;
         try
         {
@@ -741,6 +744,7 @@ public static unsafe class ActionExecutor
                 for (MoveOutcome move = source.MoveFirst(); move == MoveOutcome.Moved; move = source.MoveNext())
                 {
                     var row = new NativeVariant[width];
+                    var rowIsGuid = new bool[width];
                     bool readFailed = false;
                     for (int c = 0; c < width; c++)
                     {
@@ -772,12 +776,14 @@ public static unsafe class ActionExecutor
                             return ActionOutcome.Fail(mapped);
                         }
                         row[c] = SelectValues.Copy(v);
+                        rowIsGuid[c] = source.LastReadIsGuid;
                     }
                     if (readFailed)
                     {
                         break;
                     }
                     sourceRows.Add(row);
+                    sourceIsGuid.Add(rowIsGuid);
                 }
                 if (lateReadFailure is null && source.FetchFailure is { } fetchFail)
                 {
@@ -878,12 +884,7 @@ public static unsafe class ActionExecutor
                         NativeVariant[] rawRow = sourceRows[r];
                         for (int c = 0; c < rawRow.Length; c++)
                         {
-                            bool allowGuidSrc = plan.SourceSelect is { } srcSel
-                                ? AllowsGuidLiteralText(srcSel.Columns[c])
-                                : (c < plan.InsertValues.Count
-                                    && (plan.InsertValueFragments[c].Syntax.Root is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Guid }
-                                        || plan.InsertValues[c].Fields.Any(f => f.Column.TypeCode == NativeTypes.Guid)));
-                            if (!ConvertForColumn(rawRow[c], plan.InsertColumns[c], plan.Context, errorSource, out converted[c], out SqlFailure? convFail, allowGuidLiteralText: allowGuidSrc))
+                            if (!ConvertForColumn(rawRow[c], plan.InsertColumns[c], plan.Context, errorSource, out converted[c], out SqlFailure? convFail, allowGuidLiteralText: sourceIsGuid[r][c]))
                             {
                                 ClearAll(converted);
                                 if (!convFail!.IsNotModelled
@@ -1197,10 +1198,6 @@ public static unsafe class ActionExecutor
                 {
                     break;
                 }
-                if (maybeRowId is not { } rowId)
-                {
-                    return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.NullExtendedUpdateTarget", "joined UPDATE matched a NULL-extended target row"));
-                }
                 if (plan.Where is { } where)
                 {
                     RowTest test = where.Test(joinedRow);
@@ -1212,6 +1209,10 @@ public static unsafe class ActionExecutor
                     {
                         return ActionOutcome.Fail(MapWhereFailure(plan, where.LastFailure!));
                     }
+                }
+                if (maybeRowId is not { } rowId)
+                {
+                    return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.NullExtendedUpdateTarget", "joined UPDATE matched a NULL-extended target row"));
                 }
                 if (!seenRowIds.Add(rowId))
                 {
@@ -1227,7 +1228,9 @@ public static unsafe class ActionExecutor
             }
             if (joinCursor.FetchFailure is { } fetchFail)
             {
-                return ActionOutcome.Fail(fetchFail);
+                return ActionOutcome.Fail(fetchFail.Number == 3167
+                    ? SqlFailure.Open(SqlPhase.Execute, "NotModelled.ActionDeletedRecord", "deleted row encountered while scanning joined UPDATE source (not recorded)")
+                    : fetchFail);
             }
             if (rows.Count == 0)
             {
@@ -1266,6 +1269,7 @@ public static unsafe class ActionExecutor
                         {
                             if (bmFail == CursorFailure.InvalidBookmark)
                             {
+                                ClearAll(values);
                                 if (failOnError)
                                 {
                                     return ActionOutcome.Fail(SqlFailure.Ace(SqlPhase.Execute, MutationError.WriteConflict, new MutationError(MutationError.WriteConflict, MutationErrorSource.Database).Describe()));
@@ -1360,9 +1364,7 @@ public static unsafe class ActionExecutor
             }
 
             bool bigintExpr = assign.Value.Fields.Any(f => f.Column.TypeCode == NativeTypes.BigInt);
-            bool allowGuidLit = assign.Syntax.Syntax.Root is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Guid }
-                || assign.Value.Fields.Any(f => f.Column.TypeCode == NativeTypes.Guid);
-            if (!ConvertForColumn(assign.Value.Value, assign.Column, plan.Context, errorSource, out evaluated[i], out SqlFailure? convFail, r8OverflowAs6: bigintExpr, allowGuidLiteralText: allowGuidLit))
+            if (!ConvertForColumn(assign.Value.Value, assign.Column, plan.Context, errorSource, out evaluated[i], out SqlFailure? convFail, r8OverflowAs6: bigintExpr, allowGuidLiteralText: assign.Value.ValueIsGuid))
             {
                 if (convFail!.IsNotModelled || failOnError)
                 {
@@ -1808,11 +1810,6 @@ public static unsafe class ActionExecutor
     /// </list>
     /// The returned <paramref name="converted"/> owns any allocated BSTR and must be cleared with <see cref="SelectValues.Clear"/>.
     /// </summary>
-    private static bool AllowsGuidLiteralText(ResultColumn column) =>
-        column.FieldType == 15
-        || column.Root is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Guid }
-        || column.Program.Fields.Any(static f => f.Column.TypeCode == NativeTypes.Guid);
-
     private static bool ConvertForColumn(
         in NativeVariant incoming,
         ColumnDescriptor column,

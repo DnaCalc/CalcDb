@@ -59,6 +59,11 @@ public static class LongValueReader
                 failure = new TraversalFailure(slotFailure!, at);
                 return null;
             }
+            if (s.Deleted || s.Overflow)
+            {
+                failure = new TraversalFailure($"LVAL page {at.Page} slot {at.Row} is not a live row", at);
+                return null;
+            }
             ReadOnlySpan<byte> row = page.Slice(s.Start, s.Length);
             RowLocator? next = null;
             ReadOnlySpan<byte> payload = row;
