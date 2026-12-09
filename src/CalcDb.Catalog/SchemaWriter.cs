@@ -1544,6 +1544,10 @@ public sealed partial class SchemaWriter
             {
                 return new SchemaRefusal(3859, null, $"The expression {expr} cannot be used in a calculated column.");
             }
+            if (status == CalculatedBindStatus.SyntaxError)
+            {
+                return new SchemaRefusal(3950, null, detail ?? "Syntax error in expression.");
+            }
             return new SchemaRefusal(null, detail ?? $"calculated column '{cols[i].Name}' expression '{expr}' is not recorded");
         }
         return null;
@@ -2135,9 +2139,9 @@ public sealed partial class SchemaWriter
                 }
                 return CreateTableDaoGuidAutoIncrRollback(workspace, request, dateCreateBits, dateUpdateBits, sessionReserved, refused);
             }
-            if (refused.Error == 3859 && request.Route == SchemaRoute.Dao)
+            if (refused.Error is 3859 or 3950 && request.Route == SchemaRoute.Dao)
             {
-                if (acceptsError is not null && !acceptsError(3859))
+                if (acceptsError is not null && !acceptsError(refused.Error.Value))
                 {
                     return new SchemaOutcome(refused, default, _pageCount, PublishedAny: false);
                 }
@@ -4055,10 +4059,8 @@ public sealed partial class SchemaWriter
                 return new SchemaOutcome(new SchemaRefusal(null, $"DAO Relations.Delete of self-referencing relation '{targetRel.Name}' is not recorded (evidence/r-q47-bigint-expr-edges/reldel-*)"), default, _pageCount);
             }
             // evidence/r-q58-ready-gate/dao-delete-rel-and-tdef-in-txn-accdb records ACCDB DAO Relations.Delete on a populated child table (Child, 4 rows) outside BeginTrans.
-            if (isJet4Mdb && childTable.RowCount > 0 && request.Route != SchemaRoute.Sql && workspace.Depth == 0)
-            {
-                return new SchemaOutcome(new SchemaRefusal(null, $"DAO Relations.Delete of enforced relation '{targetRel.Name}' on populated child table '{childEntry.Name}' ({childTable.RowCount} rows) is not recorded outside BeginTrans (evidence/r-q47-bigint-expr-edges/reldel-*; evidence/r-q53-conv-abspos-subq-loc/dao-ddl-begintrans-* records depth-1 BeginTrans)"), default, _pageCount);
-            }
+            // evidence/r-q53-conv-abspos-subq-loc/dao-ddl-begintrans-mdb records depth-1 BeginTrans Jet 4 MDB DAO Relations.Delete on a populated child table.
+            // evidence/r-q76-lab-ready-gate/jet4-mdb-ddl-fields-delete-rename-relations-and-union (589e0df79e.a1 call 88) records Jet 4 MDB DAO Relations.Delete on a populated child table outside BeginTrans.
 
             if (TableDefEncoder.SpecOf(parentTable, out string? pSpecFail) is not { } parentSpec)
             {
@@ -5452,9 +5454,9 @@ public sealed partial class SchemaWriter
             return new SchemaOutcome(new SchemaRefusal(null, $"AlterDropColumn on {request.Route} route is not recorded"), default, _pageCount);
         }
         bool isDao = request.Route == SchemaRoute.Dao;
-        if (isDao && (isJet4Mdb || workspace.IsExclusiveSession(_cache)))
+        if (isDao && workspace.IsExclusiveSession(_cache))
         {
-            return new SchemaOutcome(new SchemaRefusal(null, "DAO TableDef.Fields.Delete in an exclusive or Jet 4 MDB session is not recorded (evidence/r-q57-ready-gate/dao-fields-delete-unindexed-accdb)"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, "DAO TableDef.Fields.Delete in an exclusive session is not recorded (evidence/r-q57-ready-gate/dao-fields-delete-unindexed-accdb)"), default, _pageCount);
         }
         if (HasPendingCatalogCloseEdits(workspace))
         {
@@ -5567,9 +5569,9 @@ public sealed partial class SchemaWriter
             {
                 return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE DROP COLUMN MEMO '{col.Name}' on {(isJet4Mdb ? "Jet 4 MDB" : "ACCDB")} {request.Route} with {table.RowCount} rows is not recorded (evidence/r-q44-ddl-alter-types/dropcol-memo-empty-accdb-dao records empty ACCDB SQL)"), default, _pageCount, PublishedAny: flushedPriorDeferred);
             }
-            if (col.TypeCode == NativeTypes.Ole && !isDao)
+            if (col.TypeCode == NativeTypes.Ole && (isJet4Mdb || !isDao))
             {
-                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE DROP COLUMN OLE '{col.Name}' on {request.Route} is not recorded (evidence/r-q57-ready-gate/dao-fields-delete-unindexed-accdb records DAO)"), default, _pageCount, PublishedAny: flushedPriorDeferred);
+                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE DROP COLUMN OLE '{col.Name}' on {(isJet4Mdb ? "Jet 4 MDB" : "ACCDB")} {request.Route} is not recorded (evidence/r-q57-ready-gate/dao-fields-delete-unindexed-accdb records ACCDB DAO)"), default, _pageCount, PublishedAny: flushedPriorDeferred);
             }
             int lvIdx = newLvalMaps.FindIndex(m => m.PhysicalNumber == col.PhysicalNumber);
             if (lvIdx < 0)
@@ -6103,13 +6105,17 @@ public sealed partial class SchemaWriter
     /// </summary>
     public SchemaOutcome RenameTable(TransactionCoordinator workspace, RenameTableRequest request, ulong dateUpdateBits)
     {
-        if (FileRefusal(allowJet4Mdb: false) is { } file)
+        if (FileRefusal(allowJet4Mdb: true, out bool isJet4Mdb) is { } file)
         {
             return new SchemaOutcome(file, default, _pageCount);
         }
         if (workspace.Depth > 0)
         {
             return new SchemaOutcome(new SchemaRefusal(null, "RenameTable inside BeginTrans is not recorded"), default, _pageCount);
+        }
+        if (isJet4Mdb && workspace.IsExclusiveSession(_cache))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, "RenameTable in an exclusive Jet 4 MDB session is not recorded (evidence/r-q76-lab-ready-gate/jet4-mdb-ddl-fields-delete-rename-relations-and-union records shared MDB)"), default, _pageCount);
         }
         if (request.Route != SchemaRoute.Dao)
         {
@@ -6127,6 +6133,10 @@ public sealed partial class SchemaWriter
         if (entry is null || (!isLinkedTable && entry.Type != TableObjectType) || (entry.Flags & unchecked((int)0x80000002)) != 0)
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"RenameTable on '{request.Table}' (missing, system, or linked table) is not recorded"), default, _pageCount);
+        }
+        if (isJet4Mdb && isLinkedTable)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"RenameTable on linked table '{entry.Name}' in a Jet 4 MDB file is not recorded"), default, _pageCount);
         }
         if (!IsValidName(request.NewName) || request.NewName.Length > 64)
         {
@@ -6173,6 +6183,10 @@ public sealed partial class SchemaWriter
             {
                 relUpdates.Add((r.Root, renameObj, renameRefObj));
             }
+        }
+        if (isJet4Mdb && relUpdates.Count > 0)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"RenameTable on Jet 4 MDB table '{entry.Name}' with MSysRelationships rows is not recorded"), default, _pageCount);
         }
 
         AcceptOutcome accepted = workspace.AcceptSchemaChange(

@@ -1300,6 +1300,7 @@ public sealed class NativeImageComparisonTests(ITestOutputHelper output)
         NativeImageVerdict schemaMatchesAcrossGuids = NativeImageComparison.Compare(cxOracle, right, d);
         Assert.Equal(ComparisonStatus.Mismatched, schemaMatchesAcrossGuids.Status);
         Assert.DoesNotContain(schemaMatchesAcrossGuids.Findings, f => f.Code is "SchemaMissingTable" or "SchemaExtraTable" or "SchemaMissingIndex" or "SchemaExtraIndex" or "SchemaMissingComplexColumn" or "SchemaExtraComplexColumn" or "SchemaComplexColumnMismatch");
+        Assert.DoesNotContain(schemaMatchesAcrossGuids.Findings, f => f.Code == "SchemaColumnMismatch" && f.Path.StartsWith("table[f_", StringComparison.Ordinal));
         Assert.Contains(schemaMatchesAcrossGuids.Findings, f => f.View == StructuralView.LogicalRows && f.Path.Contains("f_01FC41F822EC46FBB2AA258B0BE6F2F9_Tags", StringComparison.Ordinal));
 
         byte[] wrongFlatRow = (byte[])cxOracle.Clone();

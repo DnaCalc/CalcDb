@@ -5830,15 +5830,16 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         bool isJet4Mdb = file is not null && Jet4MdbHeader(file);
         bool inExplicitTxn = _frames.Count > 0;
         // evidence/r-q68-ready-gate/adox-autogenerate-and-ado-ddl-guid-accdb (4081d67d77.a1 calls 121-127):
-        // A rolled-back INSERT ... SELECT hitting a CHECK constraint on an ACCDB table at external depth 0 after earlier
+        // A rolled-back INSERT ... SELECT hitting a CHECK constraint (or 3201/3314/3316 per r-q76-lab-ready-gate/
+        // calc-decimal00-avg-currency-and-joined-delete calls 180-190) on an ACCDB table at external depth 0 after earlier
         // rows took page(s) from an existing session-reserved extent persists the TableDef counters (+1 commit) and
         // leaves the reserved extent untouched for Close.
         bool admittedCheckReserved = !inExplicitTxn
             && !tookPage
             && !hasAutoNumberTarget
             && isAccdbOrHeaderless
-            && _statementRefusal == MutationError.RuleWithoutText
-            && _statementRefusalIsCheckConstraint
+            && ((_statementRefusal == MutationError.RuleWithoutText && _statementRefusalIsCheckConstraint)
+                || _statementRefusal is MutationError.RelatedRecordRequired or MutationError.Required or MutationError.RuleWithText)
             && top.Changes.Count > 0;
         string? unrecorded = file is null ? $"{files.Count} files" : null;
         unrecorded ??= nonUnitIncrement ? "a non-1 AutoNumber increment" : null;
@@ -5848,22 +5849,26 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
 
         if (unrecorded is null && !isAccdbOrHeaderless)
         {
-            // Jet 4 MDB statement Rollback counters are recorded only at external depth 0 after 3022:
-            // - no AutoNumber column (existing or new page: noan-dup-row2-mdb-existing, noan-dup-row2-mdb-newpage),
-            // - consumed generated unit-increment AutoNumber taking a new page (ins-dup-fail-mdb), or
-            // - all-explicit unit-increment AutoNumbers after earlier accepted row(s) on existing or new page
-            //   (cxb6: rb-exp-an-existing-mdb, rb-exp-an-newpage-mdb).
-            // Open: MDB 3314, 3201 and 3316 without an AutoNumber column; MDB with a generated AutoNumber on an existing
-            // page; explicit values inside BeginTrans on MDB.
+            // Jet 4 MDB statement Rollback counters are recorded only at external depth 0:
+            // - after 3022: no AutoNumber column (existing or new page: noan-dup-row2-mdb-existing, noan-dup-row2-mdb-newpage),
+            //   consumed generated unit-increment AutoNumber taking a new page (ins-dup-fail-mdb), or
+            //   all-explicit unit-increment AutoNumbers after earlier accepted row(s) on existing or new page
+            //   (cxb6: rb-exp-an-existing-mdb, rb-exp-an-newpage-mdb);
+            // - after 3201/3314/3316 without an AutoNumber column after earlier accepted row(s)
+            //   (evidence/r-q76-lab-ready-gate/calc-decimal00-avg-currency-and-joined-delete calls 229-244).
             bool admittedMdbExplicit = hasExplicitAutoNumber
                 && !hasGeneratedAutoNumber
                 && top.Changes.Count > 0;
+            bool admittedMdbNonAutoOther = !hasAutoNumberTarget
+                && _statementRefusal is MutationError.RelatedRecordRequired or MutationError.Required or MutationError.RuleWithText
+                && top.Changes.Count > 0;
             bool admittedMdb = isJet4Mdb
                 && !inExplicitTxn
-                && _statementRefusal == MutationError.Duplicate
-                && (!hasAutoNumberTarget
-                    || (!hasExplicitAutoNumber && hasConsumedAutoNumber && tookPage)
-                    || admittedMdbExplicit);
+                && ((_statementRefusal == MutationError.Duplicate
+                        && (!hasAutoNumberTarget
+                            || (!hasExplicitAutoNumber && hasConsumedAutoNumber && tookPage)
+                            || admittedMdbExplicit))
+                    || admittedMdbNonAutoOther);
             if (!admittedMdb)
             {
                 if (isJet4Mdb && hasExplicitAutoNumber)

@@ -47,4 +47,30 @@ public sealed class IndexKeyTests
         Assert.Equal((0, 0), (a, b));
         Assert.All(key, x => Assert.Equal(0, x));
     }
+
+    [Fact]
+    public void Undersized_destination_span_refuses_cleanly_without_throwing()
+    {
+        Span<byte> empty = [];
+        Assert.False(IndexKeys.TryWriteField(empty, NativeTypes.Long, true, KeyValue.Null, out int wNull));
+        Assert.Equal(0, wNull);
+        Assert.False(IndexKeys.TryWriteField(empty, NativeTypes.Long, true, I(1), out int wEmpty));
+        Assert.Equal(0, wEmpty);
+
+        Span<byte> shortScalar = new byte[3];
+        Assert.False(IndexKeys.TryWriteField(shortScalar, NativeTypes.Long, true, I(1), out int wShort));
+        Assert.Equal(0, wShort);
+
+        Span<byte> shortNumeric = new byte[5];
+        Assert.False(IndexKeys.TryWriteField(shortNumeric, NativeTypes.Numeric, true, KeyValue.OfNumeric(new NativeDecimal(false, 42, 0)), out int wNum));
+        Assert.Equal(0, wNum);
+
+        Span<byte> shortGuid = new byte[10];
+        Assert.False(IndexKeys.TryWriteField(shortGuid, NativeTypes.Guid, true, KeyValue.OfBytes(new byte[16]), out int wGuid));
+        Assert.Equal(0, wGuid);
+
+        Span<byte> shortText = new byte[3];
+        Assert.False(IndexKeys.TryWriteField(shortText, new FieldKeyCodec(NativeTypes.Text, SortDescriptors.General), true, KeyValue.OfText("abc".AsMemory()), out int wTxt));
+        Assert.Equal(0, wTxt);
+    }
 }

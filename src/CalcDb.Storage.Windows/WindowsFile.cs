@@ -206,18 +206,33 @@ public sealed unsafe class WindowsFile : IPositionedFile
                 : Kernel32.ReadFile(_handle, (byte*)pinned.Pointer, (uint)buffer.Length, 0, slot.Overlapped);
             int error = ok ? 0 : Marshal.GetLastPInvokeError();
             uint count = 0;
-            if (ok || error == Kernel32.ErrorIoPending)
+            bool pending = ok || error == Kernel32.ErrorIoPending;
+            bool settled = !pending;
+            if (pending)
             {
-                if (!ok && error == Kernel32.ErrorIoPending)
+                CancellationTokenRegistration reg = default;
+                try
                 {
-                    OnIoPending?.Invoke(requestId);
-                }
-                // Pending or immediate: either way the same request settles through GetOverlappedResult. The
-                // registration is disposed before the slot is reused, so a late cancel cannot hit another request.
-                using (cancellation.Register(() => Kernel32.CancelIoEx(_handle, slot.Overlapped)))
-                {
+                    if (!ok && error == Kernel32.ErrorIoPending)
+                    {
+                        OnIoPending?.Invoke(requestId);
+                    }
+                    // Pending or immediate: either way the same request settles through GetOverlappedResult. The
+                    // registration is disposed before the slot is reused, so a late cancel cannot hit another request.
+                    reg = cancellation.Register(() => Kernel32.CancelIoEx(_handle, slot.Overlapped));
                     ok = Kernel32.GetOverlappedResult(_handle, slot.Overlapped, out count, wait: true);
                     error = ok ? 0 : Marshal.GetLastPInvokeError();
+                    settled = true;
+                }
+                finally
+                {
+                    reg.Dispose();
+                    if (!settled)
+                    {
+                        // Never unpin the buffer or return the Overlapped slot while a kernel IRP may still be in flight.
+                        Kernel32.CancelIoEx(_handle, slot.Overlapped);
+                        Kernel32.GetOverlappedResult(_handle, slot.Overlapped, out _, wait: true);
+                    }
                 }
             }
             return Classify(requestId, generation, attempted, write, ok, error, count);
@@ -318,12 +333,31 @@ public sealed unsafe class WindowsFile : IPositionedFile
             bool ok = Kernel32.LockFileEx(_handle, flags, 0, (uint)length, (uint)(length >> 32), slot.Overlapped);
             int error = ok ? 0 : Marshal.GetLastPInvokeError();
             bool cancelAsked = false;
-            if (ok || error == Kernel32.ErrorIoPending)
+            bool pending = ok || error == Kernel32.ErrorIoPending;
+            bool settled = !pending;
+            if (pending)
             {
-                using (cancellation.Register(() => { cancelAsked = true; Kernel32.CancelIoEx(_handle, slot.Overlapped); }))
+                CancellationTokenRegistration reg = default;
+                try
                 {
+                    reg = cancellation.Register(() => { cancelAsked = true; Kernel32.CancelIoEx(_handle, slot.Overlapped); });
                     ok = Kernel32.GetOverlappedResult(_handle, slot.Overlapped, out _, wait: true);
                     error = ok ? 0 : Marshal.GetLastPInvokeError();
+                    settled = true;
+                }
+                finally
+                {
+                    reg.Dispose();
+                    if (!settled)
+                    {
+                        Kernel32.CancelIoEx(_handle, slot.Overlapped);
+                        if (Kernel32.GetOverlappedResult(_handle, slot.Overlapped, out _, wait: true))
+                        {
+                            // A cancelled lock that still succeeded before CancelIoEx took effect would leak without a receipt.
+                            slot.Begin(offset);
+                            Kernel32.UnlockFileEx(_handle, 0, (uint)length, (uint)(length >> 32), slot.Overlapped);
+                        }
+                    }
                 }
             }
             if (ok)

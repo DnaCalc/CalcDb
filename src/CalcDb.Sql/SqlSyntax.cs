@@ -461,6 +461,25 @@ public static class SqlParser
         return statement;
     }
 
+    internal static SelectSyntax? ParseDeleteFrom(string source, ref int position, IReadOnlyList<ParameterDeclaration> parameters, out SqlFailure? failure)
+    {
+        var p = new Parser(source, position);
+        var statement = new SelectSyntax(source);
+        statement.Parameters.AddRange(parameters);
+        failure = p.UpdateFrom(statement);
+        if (failure is null && p.BadName)
+        {
+            failure = SqlFailure.Ace(SqlPhase.Parse, 3131, "Syntax error in FROM clause.");
+        }
+        if (failure is not null)
+        {
+            statement.Dispose();
+            return null;
+        }
+        position = p.Position;
+        return statement;
+    }
+
     /// <summary>
     /// Parse a SELECT, SELECT INTO or UNION statement for saved-query definition compilation (<see cref="QueryDefinitionCompiler"/>):
     /// reuses the one SELECT grammar while also accepting <c>SELECT ... INTO target FROM ...</c> and recognizing trailing

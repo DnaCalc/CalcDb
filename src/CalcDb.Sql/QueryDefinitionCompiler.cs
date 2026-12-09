@@ -628,9 +628,9 @@ public static class QueryDefinitionCompiler
                     return Open("NotModelled.QueryDefInsertSelectShape", "CreateQueryDef of INSERT INTO ... SELECT without explicit columns and FROM (undecided in r-q39)");
                 }
                 if (sourceSelect.Predicate != SelectPredicate.All || sourceSelect.Top is not null || sourceSelect.GroupBy.Count > 0
-                    || sourceSelect.Having is not null || sourceSelect.OrderBy.Count > 0 || sourceSelect.Items.Any(static i => i.Star))
+                    || sourceSelect.Having is not null || sourceSelect.Items.Any(static i => i.Star))
                 {
-                    return Open("NotModelled.QueryDefInsertSelectClause", "CreateQueryDef of INSERT INTO ... SELECT with DISTINCT/TOP/GROUP BY/HAVING/ORDER BY/* (undecided in r-q39)");
+                    return Open("NotModelled.QueryDefInsertSelectClause", "CreateQueryDef of INSERT INTO ... SELECT with DISTINCT/TOP/GROUP BY/HAVING/* (undecided in r-q39)");
                 }
                 if (sourceSelect.Items.Count != action.TargetColumns.Count)
                 {
@@ -654,6 +654,10 @@ public static class QueryDefinitionCompiler
                 if (sourceSelect.Where is { } insWhere)
                 {
                     b.Add(QueryAttributes.Where, expression: insWhere.Text(src));
+                }
+                foreach (OrderItem order in sourceSelect.OrderBy)
+                {
+                    b.Add(QueryAttributes.OrderBy, name1: order.Descending ? "d" : null, expression: order.Expression.Text(src));
                 }
                 return QueryDefinitionCompilation.Ok(QueryFamily.Append, b.Build());
 

@@ -388,14 +388,16 @@ public sealed partial class StatementRollbackReplayTests
             Assert.Equal(start, session.Image.Snapshot());
         }
 
-        // 2. Jet 4 MDB 3314, 3316, and 3201 without an AutoNumber column (each refuses with CounterWrite, writes nothing).
+        // 2. Jet 4 MDB 3314 and 3316 without an AutoNumber column at external depth 0 are now recorded by
+        //    evidence/r-q76-lab-ready-gate/calc-decimal00-avg-currency-and-joined-delete (6e2891041b.a1 calls 231-234):
+        //    each completes with MutationOpen.None, preserves logical rows, and keeps 3314/3316 on row 2.
+        //    MDB 3201 on a non-FK unique index layout still refuses with CounterWrite (childFks.Count != 1).
         {
             RecordPlan plan = LoadPlan("noan-dup-row2-mdb-existing", FirstRecord("noan-dup-row2-mdb-existing"));
             // 2a. MDB 3314 (Required on S).
             using (var session = new KeptSetupSession(plan.SetupImage, "noan-dup-row2-mdb-existing", extraProperties:
                 PropertyBlob.Read(PropertyBlob.Encode([new PropertyMap(PropertySectionKind.ColumnValues, "S", [new StoredProperty("Required", 0, NativeTypes.Boolean, [1])])]), out _)!))
             {
-                byte[] start = session.Image.Snapshot();
                 (TableDefinition t, TableEditContext ctx) = session.Table("T");
                 using TableCursor cursor = session.OpenCursor(t);
                 using var frame = new EditFrame(ctx, cursor, session.Workspace) { ConflictSource = MutationErrorSource.Database };
@@ -412,14 +414,12 @@ public sealed partial class StatementRollbackReplayTests
                 Assert.True(frame.Assign(Col(t, "ID"), I4(11)).Succeeded);
                 Assert.True(frame.Assign(Col(t, "K"), I4(12)).Succeeded);
                 UpdateOutcome r2 = frame.Update();
-                Assert.Equal(MutationOpen.CounterWrite, r2.Open);
-                Assert.Contains("3314", r2.Detail, StringComparison.Ordinal);
-                Assert.Contains("MDB", r2.Detail, StringComparison.Ordinal);
+                Assert.Equal(MutationOpen.None, r2.Open);
+                Assert.Equal(MutationError.Required, r2.Error?.Number);
                 Assert.True(frame.CancelUpdate().Succeeded);
                 Assert.True(session.Workspace.Rollback().Succeeded);
                 ResolutionOutcome end = stmt.Complete();
-                Assert.Equal(MutationOpen.CounterWrite, end.Open);
-                Assert.Equal(start, session.Image.Snapshot());
+                Assert.Equal(MutationOpen.None, end.Open);
             }
 
             // 2b. MDB 3316 (ValidationRule on K).
@@ -429,7 +429,6 @@ public sealed partial class StatementRollbackReplayTests
                     new StoredProperty("ValidationText", 0, NativeTypes.Text, Encoding.Unicode.GetBytes("K must be under 100")),
                 ])]), out _)!))
             {
-                byte[] start = session.Image.Snapshot();
                 (TableDefinition t, TableEditContext ctx) = session.Table("T");
                 using TableCursor cursor = session.OpenCursor(t);
                 using var frame = new EditFrame(ctx, cursor, session.Workspace) { ConflictSource = MutationErrorSource.Database };
@@ -447,14 +446,12 @@ public sealed partial class StatementRollbackReplayTests
                 Assert.True(frame.Assign(Col(t, "K"), I4(150)).Succeeded);
                 AssignText(frame, Col(t, "S"), "bad");
                 UpdateOutcome r2 = frame.Update();
-                Assert.Equal(MutationOpen.CounterWrite, r2.Open);
-                Assert.Contains("3316", r2.Detail, StringComparison.Ordinal);
-                Assert.Contains("MDB", r2.Detail, StringComparison.Ordinal);
+                Assert.Equal(MutationOpen.None, r2.Open);
+                Assert.Equal(MutationError.RuleWithText, r2.Error?.Number);
                 Assert.True(frame.CancelUpdate().Succeeded);
                 Assert.True(session.Workspace.Rollback().Succeeded);
                 ResolutionOutcome end = stmt.Complete();
-                Assert.Equal(MutationOpen.CounterWrite, end.Open);
-                Assert.Equal(start, session.Image.Snapshot());
+                Assert.Equal(MutationOpen.None, end.Open);
             }
 
             // 2c. MDB 3201 (FK refusal on K without an AutoNumber column).
@@ -481,7 +478,6 @@ public sealed partial class StatementRollbackReplayTests
                 UpdateOutcome r2 = frame.Update();
                 Assert.Equal(MutationOpen.CounterWrite, r2.Open);
                 Assert.Contains("3201", r2.Detail, StringComparison.Ordinal);
-                Assert.Contains("MDB", r2.Detail, StringComparison.Ordinal);
                 Assert.True(frame.CancelUpdate().Succeeded);
                 Assert.True(session.Workspace.Rollback().Succeeded);
                 ResolutionOutcome end = stmt.Complete();

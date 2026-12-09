@@ -61,7 +61,6 @@ public sealed class ActionExecutionTests
     [InlineData("ALTER TABLE T ADD COLUMN Z LONG", "NotModelled.DdlStatement")]
     [InlineData("DROP TABLE T", "NotModelled.DdlStatement")]
     [InlineData("SELECT * INTO TB IN 'other.accdb' FROM T", "NotModelled.ExternalDatabase")]
-    [InlineData("DELETE T.* FROM T INNER JOIN T2 ON T.ID = T2.ID", "NotModelled.JoinedAction")]
     [InlineData("INSERT INTO T IN 'other.accdb' (ID) VALUES (1)", "NotModelled.ExternalDatabaseAction")]
     public void Out_of_scope_actions_return_named_not_modelled(string sql, string expectedName)
     {

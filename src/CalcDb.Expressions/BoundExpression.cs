@@ -1115,6 +1115,19 @@ public sealed unsafe partial class BoundExpression : IDisposable
     {
         int n = ins.Operand, x = sp - n - 1;
         ScalarOutcome result;
+        bool leftExt = _stack[x].ExtendedDateTimeTag;
+        if (leftExt)
+        {
+            for (int i = 0; i < n; i++)
+            {
+                if (_stack[x + 1 + i].ExtendedDateTimeTag)
+                {
+                    LastFailureWasExtendedDateTimeComparison = true;
+                    result = ScalarOutcome.Fail(ScalarFailure.Ace(AceError.TypeMismatch, _descriptors[ins.Descriptor + i].Site, _descriptors[ins.Descriptor + i].Operation));
+                    goto Release;
+                }
+            }
+        }
         if ((VarType)_stack[x].Value.Vt == VarType.Null)
         {
             result = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Null });
@@ -1124,7 +1137,10 @@ public sealed unsafe partial class BoundExpression : IDisposable
             result = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.I2, Int64 = 0 });
             for (int i = 0; i < n; i++)
             {
-                ScalarOutcome eq = ScalarKernel.Apply(_descriptors[ins.Descriptor + i], _stack[x].Value, _stack[x + 1 + i].Value, _active);
+                bool ext = leftExt || _stack[x + 1 + i].ExtendedDateTimeTag;
+                ScalarOutcome eq = ext
+                    ? CompareExtendedDateTime(_descriptors[ins.Descriptor + i], _stack[x], _stack[x + 1 + i])
+                    : ScalarKernel.Apply(_descriptors[ins.Descriptor + i], _stack[x].Value, _stack[x + 1 + i].Value, _active);
                 if (!eq.Succeeded || (eq.Type != VarType.Null && eq.Value.Int64 != 0))
                 {
                     result = eq;
@@ -1132,6 +1148,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
                 }
             }
         }
+    Release:
         for (int i = x; i < sp; i++)
         {
             Release(ref _stack[i]);
@@ -2471,8 +2488,9 @@ public sealed unsafe partial class BoundExpression : IDisposable
             // Non-deterministic / host-state functions refused 3859 (calc-admission: Now(); calc-text-date: Date()).
             "NOW" or "DATE" or "TIME" or "TIMER" or "RND" or "GENGUID" => true,
             // Locale / formatting / string-conversion / calendar-arithmetic functions refused 3859
-            // (r-q59, calc-dependency-accdb, calc-types-accdb, calc-text-date-accdb: CStr, Format, DateAdd).
-            "CSTR" or "FORMAT" or "FORMAT$" or "FORMATNUMBER" or "FORMATCURRENCY" or "FORMATPERCENT"
+            // (r-q59, calc-dependency-accdb, calc-types-accdb, calc-text-date-accdb: CStr, Format, DateAdd;
+            // evidence/r-q76-lab-ready-gate/calc-decimal00-avg-currency-and-joined-delete call 41: CCur).
+            "CCUR" or "CSTR" or "FORMAT" or "FORMAT$" or "FORMATNUMBER" or "FORMATCURRENCY" or "FORMATPERCENT"
                 or "FORMATDATETIME" or "DATEADD" or "DATEDIFF" or "DATEPART" => true,
             _ => false,
         };
@@ -2585,6 +2603,12 @@ public sealed unsafe partial class BoundExpression : IDisposable
                 throw WrongArity(node.Text!, n, node.Offset);
             }
             ScalarOperation op = entry.Operation!.Value;
+            if (calculatedColumn && op == ScalarOperation.CDec)
+            {
+                // evidence/r-q76-lab-ready-gate/calc-decimal00-avg-currency-and-joined-delete (6e2891041b.a1 call 26):
+                // CDec(12) in a calculated column fails TableDefs.Append with 3950 ("Syntax error in expression.").
+                throw Fail(3950, "Syntax error in expression.");
+            }
             int d = Descriptor(op, node.Offset, n, contracts[0], contracts[1]);
             bool booleanTag = n == 1 && op is ScalarOperation.CBool or ScalarOperation.IsNull or ScalarOperation.IsEmpty or ScalarOperation.IsError;
             Program.Add(new Instruction(n switch { 1 => Op.Unary, 2 => Op.Binary, _ => Op.Ternary }, 0, d, booleanTag));

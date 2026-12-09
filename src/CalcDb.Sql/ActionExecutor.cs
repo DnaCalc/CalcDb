@@ -1186,15 +1186,31 @@ public static unsafe class ActionExecutor
             return ActionOutcome.Fail(joinFail!);
         }
 
-        var rows = new List<(RowId RowId, NativeVariant[] Values, bool RowConvertedToNull)>();
-        var seenRowIds = new HashSet<RowId>();
+        var targetSlots = new List<int>();
+        var slotAssignments = new List<List<int>>();
+        var slotToPos = new Dictionary<int, int>();
+        for (int a = 0; a < plan.Assignments.Count; a++)
+        {
+            int srcSlot = plan.Assignments[a].SourceSlot;
+            if (!slotToPos.TryGetValue(srcSlot, out int pos))
+            {
+                pos = targetSlots.Count;
+                slotToPos[srcSlot] = pos;
+                targetSlots.Add(srcSlot);
+                slotAssignments.Add([]);
+            }
+            slotAssignments[pos].Add(a);
+        }
+
+        var rows = new List<(RowId[] RowIds, NativeVariant[] Values, bool RowConvertedToNull)>();
+        var seenRowIds = new HashSet<(int Slot, RowId RowId)>();
         var joinedRow = new JoinedActionRowContext(joinCursor, plan.Subqueries, database, paramValues);
         bool keepRows = false;
         try
         {
             for (; !joinCursor.Eof; joinCursor.MoveNext())
             {
-                if (!joinCursor.PrepareCurrentTupleRow(plan.UpdateTargetSlot, out RowId? maybeRowId))
+                if (!joinCursor.PrepareCurrentTupleRow(targetSlots[0], out RowId? firstRowId))
                 {
                     break;
                 }
@@ -1210,13 +1226,27 @@ public static unsafe class ActionExecutor
                         return ActionOutcome.Fail(MapWhereFailure(plan, where.LastFailure!));
                     }
                 }
-                if (maybeRowId is not { } rowId)
+                var rowIds = new RowId[targetSlots.Count];
+                for (int k = 0; k < targetSlots.Count; k++)
                 {
-                    return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.NullExtendedUpdateTarget", "joined UPDATE matched a NULL-extended target row"));
-                }
-                if (!seenRowIds.Add(rowId))
-                {
-                    return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.DuplicateJoinedUpdateTarget", "joined UPDATE matched the same target row more than once"));
+                    RowId? maybeRowId;
+                    if (k == 0)
+                    {
+                        maybeRowId = firstRowId;
+                    }
+                    else
+                    {
+                        joinCursor.PrepareCurrentTupleRow(targetSlots[k], out maybeRowId);
+                    }
+                    if (maybeRowId is not { } rowId)
+                    {
+                        return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.NullExtendedUpdateTarget", "joined UPDATE matched a NULL-extended target row"));
+                    }
+                    if (!seenRowIds.Add((targetSlots[k], rowId)))
+                    {
+                        return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.DuplicateJoinedUpdateTarget", "joined UPDATE matched the same target row more than once"));
+                    }
+                    rowIds[k] = rowId;
                 }
                 var evaluated = new NativeVariant[plan.Assignments.Count];
                 if (!EvaluateUpdateRow(plan, joinedRow, errorSource, failOnError, evaluated, out bool rowConvertedToNull, out SqlFailure? evalFail))
@@ -1224,7 +1254,7 @@ public static unsafe class ActionExecutor
                     ClearAll(evaluated);
                     return ActionOutcome.Fail(evalFail!);
                 }
-                rows.Add((rowId, evaluated, rowConvertedToNull));
+                rows.Add((rowIds, evaluated, rowConvertedToNull));
             }
             if (joinCursor.FetchFailure is { } fetchFail)
             {
@@ -1237,58 +1267,90 @@ public static unsafe class ActionExecutor
                 return ActionOutcome.Ok(0);
             }
 
-            if (!OpenTarget(plan, database, out TableEditContext? editContext, out TableCursor? cursor, out SqlFailure? openFailure))
+            if (!failOnError && targetSlots.Count > 1)
             {
-                return ActionOutcome.Fail(openFailure!);
-            }
-            if (CheckMultiRowCheckUpdate(editContext!, rows.Count, database, errorSource, out SqlFailure? checkFail))
-            {
-                cursor!.Dispose();
-                return ActionOutcome.Fail(checkFail!);
+                return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.JoinedAction", "multi-table UPDATE without dbFailOnError is not recorded"));
             }
 
-            using (cursor!)
-            using (var frame = new EditFrame(editContext!, cursor!, database.Workspace)
+            IReadOnlyList<SourceSlot> sourceList = plan.UpdateSelect!.SourceList;
+            var cursors = new TableCursor?[targetSlots.Count];
+            var frames = new EditFrame?[targetSlots.Count];
+            try
             {
-                ConflictSource = MutationErrorSource.Database,
-                AllowExplicitTxnReedit = (!editContext!.HasRelationships || editContext.Relationships is not null) && !editContext.Semantics.HasCheckConstraints,
-                AllowInStatementExplicitTxnReedit = (!editContext.HasRelationships || editContext.Relationships is not null) && !editContext.Semantics.HasCheckConstraints,
-                AllowAdoCheckNullUpdate = errorSource == ActionErrorSource.Ado
-                    && rows.Count == 1
-                    && database.Workspace.Depth == 0
-                    && editContext!.Semantics.HasCheckConstraints,
-            })
-            {
-                try
+                for (int k = 0; k < targetSlots.Count; k++)
                 {
-                    int affected = 0;
-                    for (int i = 0; i < rows.Count; i++)
+                    SourceSlot slot = sourceList[targetSlots[k]];
+                    if (!OpenTargetTable(slot.Table, slot.TableName, database, out TableEditContext? editContext, out TableCursor? cursor, out SqlFailure? openFailure))
                     {
-                        (RowId rowId, NativeVariant[] values, bool rowConvertedToNull) = rows[i];
-                        if (cursor.SetBookmark(TableBookmark.Encode(rowId)) is { } bmFail)
+                        return ActionOutcome.Fail(openFailure!);
+                    }
+                    cursors[k] = cursor;
+                    if (CheckMultiRowCheckUpdate(editContext!, rows.Count, database, errorSource, out SqlFailure? checkFail))
+                    {
+                        return ActionOutcome.Fail(checkFail!);
+                    }
+                    frames[k] = new EditFrame(editContext!, cursor!, database.Workspace)
+                    {
+                        ConflictSource = MutationErrorSource.Database,
+                        AllowExplicitTxnReedit = (!editContext!.HasRelationships || editContext.Relationships is not null) && !editContext.Semantics.HasCheckConstraints,
+                        AllowInStatementExplicitTxnReedit = (!editContext.HasRelationships || editContext.Relationships is not null) && !editContext.Semantics.HasCheckConstraints,
+                        AllowAdoCheckNullUpdate = errorSource == ActionErrorSource.Ado
+                            && rows.Count == 1
+                            && database.Workspace.Depth == 0
+                            && editContext!.Semantics.HasCheckConstraints,
+                    };
+                }
+
+                int affected = 0;
+                for (int i = 0; i < rows.Count; i++)
+                {
+                    (RowId[] rowIds, NativeVariant[] values, bool rowConvertedToNull) = rows[i];
+                    try
+                    {
+                        bool anyApplied = false;
+                        for (int k = 0; k < targetSlots.Count; k++)
                         {
-                            if (bmFail == CursorFailure.InvalidBookmark)
+                            TableCursor cursor = cursors[k]!;
+                            EditFrame frame = frames[k]!;
+                            RowId rowId = rowIds[k];
+                            if (cursor.SetBookmark(TableBookmark.Encode(rowId)) is { } bmFail)
                             {
-                                ClearAll(values);
-                                if (failOnError)
+                                if (bmFail == CursorFailure.InvalidBookmark)
                                 {
-                                    return ActionOutcome.Fail(SqlFailure.Ace(SqlPhase.Execute, MutationError.WriteConflict, new MutationError(MutationError.WriteConflict, MutationErrorSource.Database).Describe()));
+                                    if (failOnError)
+                                    {
+                                        return ActionOutcome.Fail(SqlFailure.Ace(SqlPhase.Execute, MutationError.WriteConflict, new MutationError(MutationError.WriteConflict, MutationErrorSource.Database).Describe()));
+                                    }
+                                    continue;
                                 }
-                                continue;
+                                return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.Storage", $"UPDATE bookmark failed on {rowId}: {bmFail}"));
                             }
-                            return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.Storage", $"UPDATE bookmark failed on {rowId}: {bmFail}"));
+                            if (!ApplyEvaluatedSlotUpdateRow(plan, slotAssignments[k], frame, failOnError, values, clearValues: false, out bool applied, out SqlFailure? writeFail))
+                            {
+                                return ActionOutcome.Fail(writeFail!);
+                            }
+                            anyApplied |= applied;
                         }
-                        if (!ApplyEvaluatedUpdateRow(plan, frame, failOnError, values, rowConvertedToNull, ref affected, out SqlFailure? writeFail))
+                        if (anyApplied && !rowConvertedToNull)
                         {
-                            return ActionOutcome.Fail(writeFail!);
+                            affected++;
                         }
                     }
-                    keepRows = true;
-                    return ActionOutcome.Ok(affected);
+                    finally
+                    {
+                        ClearAll(values);
+                    }
                 }
-                finally
+                keepRows = true;
+                return ActionOutcome.Ok(affected);
+            }
+            finally
+            {
+                for (int k = targetSlots.Count - 1; k >= 0; k--)
                 {
-                    frame.Discard();
+                    frames[k]?.Discard();
+                    frames[k]?.Dispose();
+                    cursors[k]?.Dispose();
                 }
             }
         }
@@ -1384,6 +1446,74 @@ public static unsafe class ActionExecutor
         return true;
     }
 
+    private static bool ApplyEvaluatedSlotUpdateRow(
+        BoundAction plan,
+        IReadOnlyList<int> assignmentIndexes,
+        EditFrame frame,
+        bool failOnError,
+        NativeVariant[] evaluated,
+        bool clearValues,
+        out bool applied,
+        out SqlFailure? failure)
+    {
+        applied = false;
+        EditOutcome edit = frame.Edit();
+        if (!edit.Succeeded)
+        {
+            if (clearValues)
+            {
+                ClearAll(evaluated);
+            }
+            if (HandleEditOutcome(edit, failOnError, out SqlFailure? editFail))
+            {
+                failure = editFail;
+                return false;
+            }
+            failure = null;
+            return true;
+        }
+
+        bool stopRow = false;
+        for (int j = 0; j < assignmentIndexes.Count; j++)
+        {
+            int i = assignmentIndexes[j];
+            EditOutcome assignOutcome = frame.Assign(plan.Assignments[i].Column, evaluated[i], ExtendedDateTimeWriteMode.SqlUpdateOrDynaset);
+            if (!assignOutcome.Succeeded)
+            {
+                frame.Discard();
+                if (clearValues)
+                {
+                    ClearAll(evaluated);
+                }
+                if (HandleEditOutcome(assignOutcome, failOnError, out SqlFailure? assignFail))
+                {
+                    failure = assignFail;
+                    return false;
+                }
+                stopRow = true;
+                break;
+            }
+        }
+
+        if (clearValues)
+        {
+            ClearAll(evaluated);
+        }
+        if (stopRow)
+        {
+            failure = null;
+            return true;
+        }
+
+        if (CommitRowChange(frame, () => frame.Update(), failOnError, out applied) is { } updFail)
+        {
+            failure = updFail;
+            return false;
+        }
+        failure = null;
+        return true;
+    }
+
     private static bool ApplyEvaluatedUpdateRow(
         BoundAction plan,
         EditFrame frame,
@@ -1453,12 +1583,15 @@ public static unsafe class ActionExecutor
         NativeVariant[] paramValues,
         Func<SqlFailure, bool>? acceptsFailure)
     {
+        if (plan.UpdateSelect is not null)
+        {
+            return ExecuteJoinedDelete(plan, database, failOnError, paramValues, acceptsFailure);
+        }
         // R-FMT-2 (qualified.md: DELETE without WHERE; evidence/r-q17-growth/retire-delete-au1,
         // evidence/r-q19-growth-open/delete-all-*): a single-table DELETE without WHERE and without a join
-        // (ActionSyntax.Delete already refuses joins and external databases) routes through EditFrame.DeleteEveryRow
-        // so ACE's page-release path runs instead of row-by-row deletion, EXCEPT when the target is a parent table
-        // of an enforced relationship, where ACE deletes row by row so each row is checked/cascaded or skipped
-        // without dbFailOnError and rolled back on failure with dbFailOnError
+        // routes through EditFrame.DeleteEveryRow so ACE's page-release path runs instead of row-by-row deletion,
+        // EXCEPT when the target is a parent table of an enforced relationship, where ACE deletes row by row so each
+        // row is checked/cascaded or skipped without dbFailOnError and rolled back on failure with dbFailOnError
         // (r-sql-2-3/act-cascade call 31, r-q-cursor-dao/errpart-delete-ri-position-plain, -failonerror).
         if (plan.Where is null)
         {
@@ -1482,6 +1615,82 @@ public static unsafe class ActionExecutor
         {
             return ActionOutcome.Fail(scanFailure!);
         }
+        return DeleteCandidateRows(plan, database, failOnError, candidates, acceptsFailure);
+    }
+
+    private static ActionOutcome ExecuteJoinedDelete(
+        BoundAction plan,
+        ISqlActionDatabase database,
+        bool failOnError,
+        NativeVariant[] paramValues,
+        Func<SqlFailure, bool>? acceptsFailure)
+    {
+        var boxedParams = new NativeVariant?[paramValues.Length];
+        for (int i = 0; i < paramValues.Length; i++)
+        {
+            boxedParams[i] = paramValues[i];
+        }
+
+        using SelectCursor? joinCursor = SelectCursor.OpenCore(
+            plan.UpdateSelect!,
+            database,
+            ResultKind.Snapshot,
+            boxedParams,
+            observableColumns: null,
+            out SqlFailure? joinFail,
+            derived: true,
+            queryTextRoundTrip: false);
+        if (joinCursor is null)
+        {
+            return ActionOutcome.Fail(joinFail!);
+        }
+
+        var candidates = new List<RowId>();
+        var seenRowIds = new HashSet<RowId>();
+        var joinedRow = new JoinedActionRowContext(joinCursor, plan.Subqueries, database, paramValues);
+        for (; !joinCursor.Eof; joinCursor.MoveNext())
+        {
+            if (!joinCursor.PrepareCurrentTupleRow(plan.UpdateTargetSlot, out RowId? maybeRowId))
+            {
+                break;
+            }
+            if (plan.Where is { } where)
+            {
+                RowTest test = where.Test(joinedRow);
+                if (test == RowTest.NoMatch)
+                {
+                    continue;
+                }
+                if (test == RowTest.Failed)
+                {
+                    return ActionOutcome.Fail(MapWhereFailure(plan, where.LastFailure!));
+                }
+            }
+            if (maybeRowId is not { } rowId)
+            {
+                return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.NullExtendedDeleteTarget", "joined DELETE matched a NULL-extended target row"));
+            }
+            if (seenRowIds.Add(rowId))
+            {
+                candidates.Add(rowId);
+            }
+        }
+        if (joinCursor.FetchFailure is { } fetchFail)
+        {
+            return ActionOutcome.Fail(fetchFail.Number == 3167
+                ? SqlFailure.Open(SqlPhase.Execute, "NotModelled.ActionDeletedRecord", "deleted row encountered while scanning joined DELETE source (not recorded)")
+                : fetchFail);
+        }
+        return DeleteCandidateRows(plan, database, failOnError, candidates, acceptsFailure);
+    }
+
+    private static ActionOutcome DeleteCandidateRows(
+        BoundAction plan,
+        ISqlActionDatabase database,
+        bool failOnError,
+        List<RowId> candidates,
+        Func<SqlFailure, bool>? acceptsFailure)
+    {
         if (candidates.Count == 0)
         {
             return ActionOutcome.Ok(0);
@@ -1744,19 +1953,28 @@ public static unsafe class ActionExecutor
         ISqlActionDatabase database,
         [NotNullWhen(true)] out TableEditContext? editContext,
         [NotNullWhen(true)] out TableCursor? cursor,
+        [NotNullWhen(false)] out SqlFailure? failure) =>
+        OpenTargetTable(plan.TargetTable, plan.TargetName, database, out editContext, out cursor, out failure);
+
+    private static bool OpenTargetTable(
+        TableDefinition targetTable,
+        string targetName,
+        ISqlActionDatabase database,
+        [NotNullWhen(true)] out TableEditContext? editContext,
+        [NotNullWhen(true)] out TableCursor? cursor,
         [NotNullWhen(false)] out SqlFailure? failure)
     {
-        editContext = database.EditContext(plan.TargetName, out string? ctxFail);
+        editContext = database.EditContext(targetName, out string? ctxFail);
         if (editContext is null)
         {
             cursor = null;
-            failure = SqlFailure.Open(SqlPhase.Execute, "NotModelled.EditContext", ctxFail ?? $"no edit context for '{plan.TargetName}'");
+            failure = SqlFailure.Open(SqlPhase.Execute, "NotModelled.EditContext", ctxFail ?? $"no edit context for '{targetName}'");
             return false;
         }
-        cursor = database.OpenCursor(plan.TargetTable, out string? curFail);
+        cursor = database.OpenCursor(targetTable, out string? curFail);
         if (cursor is null)
         {
-            failure = SqlFailure.Open(SqlPhase.Execute, "NotModelled.Storage", curFail ?? $"cannot open cursor on '{plan.TargetName}'");
+            failure = SqlFailure.Open(SqlPhase.Execute, "NotModelled.Storage", curFail ?? $"cannot open cursor on '{targetName}'");
             return false;
         }
         failure = null;

@@ -2577,7 +2577,7 @@ public static class DamageClassifier
             var colByPhys = table.Columns.ToDictionary(c => c.PhysicalNumber);
             var expectedRows = new HashSet<RowId>();
             var expectedKeysByRow = new Dictionary<RowId, byte[]>();
-            byte[] keyBuf = new byte[8192];
+            byte[] keyBuf = new byte[Math.Max(8192, phys.Columns.Count * 4096)];
             bool allKeysEncoded = true;
 
             foreach ((DatabaseCompactor.SourceRawRow row, RowId rowId) in verifiedRows)
@@ -2604,7 +2604,7 @@ public static class DamageClassifier
                             allKeysEncoded = false;
                             break;
                         }
-                        row.FieldsByPhysicalNumber.TryGetValue(col.PhysicalNumber, out DatabaseCompactor.SourceFieldData f);
+                        DatabaseCompactor.SourceFieldData f = DatabaseCompactor.GetFieldOrNull(row, col.PhysicalNumber);
                         if (!DatabaseCompactor.TryEncodeIndexField(col, f, ic.Ascending, sortOrder, keyBuf.AsSpan(pos), out int w, out _))
                         {
                             allKeysEncoded = false;

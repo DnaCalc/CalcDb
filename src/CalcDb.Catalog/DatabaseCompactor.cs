@@ -403,7 +403,7 @@ public static class DatabaseCompactor
         foreach (SourceUserTable ut in userTables)
         {
             CompactResult? tableFail = BuildUserTable(
-                ut, pages, targetSort, sortTypeInfo, d,
+                ut, pages, targetSort, sortTypeInfo, d, dstIsAccdb,
                 out BuiltUserTable? built);
             if (tableFail is not null)
             {
@@ -878,6 +878,7 @@ public static class DatabaseCompactor
         TextSortOrder targetSort,
         uint sortTypeInfo,
         FormatDescriptor d,
+        bool dstIsAccdb,
         out BuiltUserTable? built)
     {
         built = null;
@@ -968,7 +969,8 @@ public static class DatabaseCompactor
             RootPage: 0,
             p.Flags,
             EntryCount: 0,
-            UniqueEntryCount: 0)).ToArray();
+            UniqueEntryCount: 0,
+            ExtendedFlags: dstIsAccdb ? p.ExtendedFlags : (byte)0)).ToArray();
 
         bool hasFkToRemap = false;
         var logicalOldToNew = new Dictionary<uint, uint>(orderedLogical.Length);
@@ -1299,7 +1301,7 @@ public static class DatabaseCompactor
         var colByPhys = table.Columns.ToDictionary(c => c.PhysicalNumber);
 
         var rawEntries = new List<(byte[] Key, byte[] FullEntry)>(placedRows.Count);
-        byte[] keyBuf = new byte[4096];
+        byte[] keyBuf = new byte[Math.Max(4096, phys.Columns.Count * 4096)];
 
         foreach ((SourceRawRow row, RowId rowId) in placedRows)
         {
@@ -1312,7 +1314,7 @@ public static class DatabaseCompactor
             {
                 ColumnDescriptor col = colByPhys[ixCol.PhysicalNumber];
                 bool ascending = ixCol.Ascending;
-                row.FieldsByPhysicalNumber.TryGetValue(col.PhysicalNumber, out SourceFieldData f);
+                SourceFieldData f = GetFieldOrNull(row, col.PhysicalNumber);
                 if (!TryEncodeIndexField(col, f, ascending, targetSort, keyBuf.AsSpan(keyPos), out int written, out CompactResult? encFail))
                 {
                     return encFail;
@@ -1365,6 +1367,11 @@ public static class DatabaseCompactor
         }
         return true;
     }
+
+    internal static SourceFieldData GetFieldOrNull(SourceRawRow row, int physicalNumber) =>
+        row.FieldsByPhysicalNumber.TryGetValue(physicalNumber, out SourceFieldData f)
+            ? f
+            : new SourceFieldData(IsNull: true, false, null, false);
 
     internal static bool TryEncodeIndexField(
         ColumnDescriptor col,
@@ -1441,12 +1448,13 @@ public static class DatabaseCompactor
         return col.TypeCode switch
         {
             NativeTypes.Boolean => new KeyValue(KeyValueKind.Boolean, Boolean: b.Length > 0 && b[0] != 0),
-            NativeTypes.Byte => new KeyValue(KeyValueKind.Integer, Integer: b[0]),
-            NativeTypes.Integer => new KeyValue(KeyValueKind.Integer, Integer: BinaryPrimitives.ReadInt16LittleEndian(b)),
-            NativeTypes.Long => new KeyValue(KeyValueKind.Integer, Integer: BinaryPrimitives.ReadInt32LittleEndian(b)),
-            NativeTypes.Currency => new KeyValue(KeyValueKind.ScaledCurrency, Integer: BinaryPrimitives.ReadInt64LittleEndian(b)),
-            NativeTypes.Single => new KeyValue(KeyValueKind.FloatBits, Bits: BinaryPrimitives.ReadUInt32LittleEndian(b)),
-            NativeTypes.Double or NativeTypes.DateTime => new KeyValue(KeyValueKind.FloatBits, Bits: BinaryPrimitives.ReadUInt64LittleEndian(b)),
+            NativeTypes.Byte when b.Length >= 1 => new KeyValue(KeyValueKind.Integer, Integer: b[0]),
+            NativeTypes.Integer when b.Length >= 2 => new KeyValue(KeyValueKind.Integer, Integer: BinaryPrimitives.ReadInt16LittleEndian(b)),
+            NativeTypes.Long or NativeTypes.Complex when b.Length >= 4 => new KeyValue(KeyValueKind.Integer, Integer: BinaryPrimitives.ReadInt32LittleEndian(b)),
+            NativeTypes.BigInt when b.Length >= 8 => new KeyValue(KeyValueKind.Integer, Integer: BinaryPrimitives.ReadInt64LittleEndian(b)),
+            NativeTypes.Currency when b.Length >= 8 => new KeyValue(KeyValueKind.ScaledCurrency, Integer: BinaryPrimitives.ReadInt64LittleEndian(b)),
+            NativeTypes.Single when b.Length >= 4 => new KeyValue(KeyValueKind.FloatBits, Bits: BinaryPrimitives.ReadUInt32LittleEndian(b)),
+            NativeTypes.Double or NativeTypes.DateTime when b.Length >= 8 => new KeyValue(KeyValueKind.FloatBits, Bits: BinaryPrimitives.ReadUInt64LittleEndian(b)),
             NativeTypes.Numeric => KeyValue.OfNumeric(DecodeStoredNumeric(b, col.NumericScale)),
             NativeTypes.Binary or NativeTypes.Guid or NativeTypes.ExtendedDateTime => KeyValue.OfBytes(b),
             _ => KeyValue.OfBytes(b),
@@ -1761,14 +1769,14 @@ public static class DatabaseCompactor
         // Rebuild index 0 (ObjectIdAttribute) rooted at page 12.
         PhysicalIndex phys0 = dstDef.PhysicalIndexes[0];
         var entries = new List<(byte[] Key, byte[] Full)>(placed.Count);
-        byte[] keyBuf = new byte[1024];
+        byte[] keyBuf = new byte[Math.Max(4096, phys0.Columns.Count * 4096)];
         foreach ((SourceRawRow r, RowId rid) in placed)
         {
             int pos = 0;
             foreach (IndexColumn ic in phys0.Columns)
             {
                 ColumnDescriptor col = dstDef.Columns.Single(c => c.PhysicalNumber == ic.PhysicalNumber);
-                r.FieldsByPhysicalNumber.TryGetValue(col.PhysicalNumber, out SourceFieldData f);
+                SourceFieldData f = GetFieldOrNull(r, col.PhysicalNumber);
                 if (!TryEncodeIndexField(col, f, ic.Ascending, targetSort, keyBuf.AsSpan(pos), out int w, out CompactResult? fail))
                 {
                     return fail;
@@ -1860,14 +1868,14 @@ public static class DatabaseCompactor
         {
             PhysicalIndex phys = dstDef.PhysicalIndexes[ixIdx];
             var entries = new List<(byte[] Key, byte[] Full)>(placed.Count);
-            byte[] keyBuf = new byte[1024];
+            byte[] keyBuf = new byte[Math.Max(4096, phys.Columns.Count * 4096)];
             foreach ((SourceRawRow r, RowId rid) in placed)
             {
                 int pos = 0;
                 foreach (IndexColumn ic in phys.Columns)
                 {
                     ColumnDescriptor col = dstDef.Columns.Single(c => c.PhysicalNumber == ic.PhysicalNumber);
-                    r.FieldsByPhysicalNumber.TryGetValue(col.PhysicalNumber, out SourceFieldData f);
+                    SourceFieldData f = GetFieldOrNull(r, col.PhysicalNumber);
                     if (!TryEncodeIndexField(col, f, ic.Ascending, targetSort, keyBuf.AsSpan(pos), out int w, out CompactResult? fail))
                     {
                         return fail;
@@ -1963,14 +1971,14 @@ public static class DatabaseCompactor
         {
             PhysicalIndex phys = dstDef.PhysicalIndexes[ixIdx];
             var entries = new List<(byte[] Key, byte[] Full)>(placed.Count);
-            byte[] keyBuf = new byte[64];
+            byte[] keyBuf = new byte[Math.Max(1024, phys.Columns.Count * 4096)];
             foreach ((SourceRawRow r, RowId rid) in placed)
             {
                 int pos = 0;
                 foreach (IndexColumn ic in phys.Columns)
                 {
                     ColumnDescriptor col = dstDef.Columns.Single(c => c.PhysicalNumber == ic.PhysicalNumber);
-                    r.FieldsByPhysicalNumber.TryGetValue(col.PhysicalNumber, out SourceFieldData f);
+                    SourceFieldData f = GetFieldOrNull(r, col.PhysicalNumber);
                     if (!TryEncodeIndexField(col, f, ic.Ascending, targetSort, keyBuf.AsSpan(pos), out int w, out CompactResult? fail))
                     {
                         return fail;
@@ -2539,7 +2547,7 @@ public static class DatabaseCompactor
 
         // Index 0 (ParentIdName) rooted at page 7.
         var parentNameEntries = new List<byte[]>(placed.Count);
-        byte[] keyBuf = new byte[1024];
+        byte[] keyBuf = new byte[4096];
         foreach ((TargetObjectRow obj, RowId rid) in placed)
         {
             if (!IndexKeys.TryWriteField(keyBuf, NativeTypes.Long, ascending: true, new KeyValue(KeyValueKind.Integer, Integer: obj.ParentId), out int pLen))

@@ -1,4 +1,7 @@
+using System.Text.Json;
 using CalcDb.Catalog;
+using CalcDb.Evidence;
+using CalcDb.Expressions;
 using CalcDb.Format;
 using CalcDb.Foundation;
 using CalcDb.Isam.Edit;
@@ -6,6 +9,7 @@ using CalcDb.Isam.Tests.Edit;
 using CalcDb.Isam.Transactions;
 using CalcDb.Storage;
 using CalcDb.Values;
+using CalcDb.Values.Scalar;
 
 namespace CalcDb.Isam.Tests;
 
@@ -241,5 +245,206 @@ public sealed unsafe class Wave69IsamTests
         Assert.True(ws.Rollback().Succeeded);
         Assert.Equal(PopulationRollbackKind.Unrecorded, rs.RollbackKind(f1));
         Assert.NotNull(rs.UnrecordedRollback);
+    }
+
+    [Fact]
+    public void R_q76_jet4_mdb_dao_fields_delete_rename_table_and_relations_delete_match_oracle()
+    {
+        // BUG-SMP-086: evidence/r-q76-lab-ready-gate/jet4-mdb-ddl-fields-delete-rename-relations-and-union (589e0df79e.a1 calls 30, 47, 88).
+        static byte[] ReadKept(string targetLabel)
+        {
+            string dir = Path.Combine(ReplayFixture.Root(), "evidence", "r-q76-lab-ready-gate", "jet4-mdb-ddl-fields-delete-rename-relations-and-union");
+            string rec = Directory.EnumerateFiles(dir, "*.a1.json").Single();
+            using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(rec));
+            string? label = null;
+            foreach (JsonElement ev in doc.RootElement.GetProperty("capture").GetProperty("events").EnumerateArray())
+            {
+                string kind = ev.GetProperty("event").GetString()!;
+                if (kind == "files")
+                {
+                    label = ev.GetProperty("label").GetString();
+                }
+                else if (kind == "handle"
+                    && label == targetLabel
+                    && ev.TryGetProperty("op", out JsonElement op) && op.GetString() == "read"
+                    && ev.TryGetProperty("bytes", out JsonElement bytesEl))
+                {
+                    return Convert.FromHexString(bytesEl.GetString()!);
+                }
+            }
+            throw new InvalidOperationException($"Missing {targetLabel} snapshot");
+        }
+
+        // Call 30 & 47: DAO Fields.Delete("Tag") and TableDef.Name = "MdbScratchRenamed" on Jet 4 .mdb.
+        using (var mdb = new ReplayFixture(ReadKept("after-mdb-setup-close")))
+        {
+            var ws = new TransactionCoordinator(new LockerId(1)) { Publisher = mdb, Scheduler = new CountingScheduler(), Clock = static () => TimeSpan.Zero };
+            CatalogSnapshot cat = CatalogBootstrap.Open(mdb.Cache, D, mdb.Image.PageCount, out _)!;
+            using PagePin p0 = mdb.Cache.Pin(0).Pin!;
+            var writer = new SchemaWriter(mdb.Cache, D, cat, mdb.Image.PageCount, DatabaseHeader.Decode(p0.Bytes, D).SortOrder);
+
+            SchemaOutcome dropCol = writer.AlterDropColumn(ws, new AlterDropColumnRequest("MdbScratch", "Tag", SchemaRoute.Dao), 1);
+            Assert.True(dropCol.Succeeded, $"{dropCol.Refused} {dropCol.Accepted}");
+            if (ws.NeedsCloseCommit(mdb.Cache))
+            {
+                Assert.Equal(MutationOpen.None, ws.PublishCloseCommit(mdb.Cache).Open);
+            }
+
+            CatalogSnapshot cat2 = CatalogBootstrap.Open(mdb.Cache, D, mdb.Image.PageCount, out _)!;
+            var writer2 = new SchemaWriter(mdb.Cache, D, cat2, mdb.Image.PageCount, DatabaseHeader.Decode(p0.Bytes, D).SortOrder);
+            SchemaOutcome rename = writer2.RenameTable(ws, new RenameTableRequest("MdbScratch", "MdbScratchRenamed", SchemaRoute.Dao), 2);
+            Assert.True(rename.Succeeded, $"{rename.Refused} {rename.Accepted}");
+            if (ws.NeedsCloseCommit(mdb.Cache))
+            {
+                Assert.Equal(MutationOpen.None, ws.PublishCloseCommit(mdb.Cache).Open);
+            }
+
+            InspectionReport report = Inspector.Inspect(mdb.Image.Snapshot(), D);
+            Assert.Empty(report.Problems);
+            using var mdbAfter = new ReplayFixture(mdb.Image.Snapshot());
+            (TableDefinition renamedTbl, _) = mdbAfter.Table("MdbScratchRenamed")!.Value;
+            Assert.DoesNotContain(renamedTbl.Columns, c => c.Name == "Tag");
+        }
+
+        // Call 88: DAO Relations.Delete("FK_MC_MP") on a populated Jet 4 .mdb child table outside BeginTrans.
+        using (var relMdb = new ReplayFixture(ReadKept("after-mdb-rel-create-close")))
+        {
+            var ws = new TransactionCoordinator(new LockerId(2)) { Publisher = relMdb, Scheduler = new CountingScheduler(), Clock = static () => TimeSpan.Zero };
+            CatalogSnapshot cat = CatalogBootstrap.Open(relMdb.Cache, D, relMdb.Image.PageCount, out _)!;
+            using PagePin p0 = relMdb.Cache.Pin(0).Pin!;
+            var writer = new SchemaWriter(relMdb.Cache, D, cat, relMdb.Image.PageCount, DatabaseHeader.Decode(p0.Bytes, D).SortOrder);
+
+            SchemaOutcome delRel = writer.DeleteRelation(ws, new DeleteRelationRequest("FK_MC_MP", SchemaRoute.Dao), 3);
+            Assert.True(delRel.Succeeded, $"{delRel.Refused} {delRel.Accepted}");
+            if (ws.NeedsCloseCommit(relMdb.Cache))
+            {
+                Assert.Equal(MutationOpen.None, ws.PublishCloseCommit(relMdb.Cache).Open);
+            }
+
+            InspectionReport report = Inspector.Inspect(relMdb.Image.Snapshot(), D);
+            Assert.Empty(report.Problems);
+        }
+    }
+
+    [Fact]
+    public void R_q76_calculated_decimal_scale0_and_cdec_3950_ccur_3859_match_oracle()
+    {
+        // evidence/r-q76-lab-ready-gate/calc-decimal00-avg-currency-and-joined-delete (6e2891041b.a1 calls 12, 26, 41, 54).
+        using var file = new ReplayFixture(EmptyAccdbSha);
+        var ws = new TransactionCoordinator(new LockerId(1)) { Publisher = file, Scheduler = new CountingScheduler(), Clock = static () => TimeSpan.Zero };
+        CatalogSnapshot cat = CatalogBootstrap.Open(file.Cache, D, file.Image.PageCount, out _)!;
+        using PagePin page0 = file.Cache.Pin(0).Pin!;
+        TextSortOrder sort = DatabaseHeader.Decode(page0.Bytes, D).SortOrder;
+        var binder = new ExpressionRuleBinder(new ExpressionContext(7177, TextCompareMode.Database, DatabaseCollation.For(sort), ExpressionUse.Query));
+        var writer = new SchemaWriter(file.Cache, D, cat, file.Image.PageCount, sort);
+
+        // Call 12: CDec(12) fails 3950 with DAO TableDefs.Append prefix rollback.
+        SchemaOutcome cdecFail = writer.CreateTable(
+            ws,
+            new CreateTableRequest(
+                "TCalcCDecFail",
+                [new NewField("ID", NewFieldType.Long), new NewField("CDec12", NewFieldType.Decimal, Expression: "CDec(12)")],
+                SchemaRoute.Dao,
+                RuleBinder: binder),
+            1, 1);
+        Assert.False(cdecFail.Succeeded);
+        Assert.Equal(3950, cdecFail.Refused?.Error);
+
+        // Call 41: CCur([A]) fails 3859 with DAO TableDefs.Append prefix rollback.
+        CatalogSnapshot cat2 = CatalogBootstrap.Open(file.Cache, D, file.Image.PageCount, out _)!;
+        var writer2 = new SchemaWriter(file.Cache, D, cat2, file.Image.PageCount, sort);
+        SchemaOutcome ccurFail = writer2.CreateTable(
+            ws,
+            new CreateTableRequest(
+                "TDCur",
+                [new NewField("ID", NewFieldType.Long), new NewField("A", NewFieldType.Long), new NewField("CDecCur", NewFieldType.Decimal, Expression: "CCur([A])")],
+                SchemaRoute.Dao,
+                RuleBinder: binder),
+            2, 2);
+        Assert.False(ccurFail.Succeeded);
+        Assert.Equal(3859, ccurFail.Refused?.Error);
+
+        // Call 26: TDMul ([A] * 2) succeeds and computes scale-0 Decimal values.
+        CatalogSnapshot cat3 = CatalogBootstrap.Open(file.Cache, D, file.Image.PageCount, out _)!;
+        var writer3 = new SchemaWriter(file.Cache, D, cat3, file.Image.PageCount, sort);
+        SchemaOutcome tdmOk = writer3.CreateTable(
+            ws,
+            new CreateTableRequest(
+                "TDMul",
+                [new NewField("ID", NewFieldType.Long), new NewField("A", NewFieldType.Long), new NewField("CDecMul", NewFieldType.Decimal, Expression: "[A] * 2")],
+                SchemaRoute.Dao,
+                RuleBinder: binder),
+            3, 3);
+        Assert.True(tdmOk.Succeeded, $"{tdmOk.Refused} {tdmOk.Accepted}");
+        if (ws.NeedsCloseCommit(file.Cache))
+        {
+            Assert.Equal(MutationOpen.None, ws.PublishCloseCommit(file.Cache).Open);
+        }
+
+        // Call 54: TDLit (12) succeeds and computes scale-0 Decimal literal.
+        using var fileLit = new ReplayFixture(EmptyAccdbSha);
+        var wsLit = new TransactionCoordinator(new LockerId(3)) { Publisher = fileLit, Scheduler = new CountingScheduler(), Clock = static () => TimeSpan.Zero };
+        CatalogSnapshot cat4 = CatalogBootstrap.Open(fileLit.Cache, D, fileLit.Image.PageCount, out _)!;
+        var writer4 = new SchemaWriter(fileLit.Cache, D, cat4, fileLit.Image.PageCount, sort);
+        SchemaOutcome tdlOk = writer4.CreateTable(
+            wsLit,
+            new CreateTableRequest(
+                "TDLit",
+                [new NewField("ID", NewFieldType.Long), new NewField("CDec12", NewFieldType.Decimal, Expression: "12")],
+                SchemaRoute.Dao,
+                RuleBinder: binder),
+            4, 4);
+        Assert.True(tdlOk.Succeeded, $"{tdlOk.Refused} {tdlOk.Accepted}");
+        if (wsLit.NeedsCloseCommit(fileLit.Cache))
+        {
+            Assert.Equal(MutationOpen.None, wsLit.PublishCloseCommit(fileLit.Cache).Open);
+        }
+
+        // Insert rows into TDMul & TDLit and read back scale-0 decimals.
+        using var file2 = new ReplayFixture(file.Image.Snapshot());
+        var ws2 = new TransactionCoordinator(new LockerId(2)) { Publisher = file2, Scheduler = new CountingScheduler(), Clock = static () => TimeSpan.Zero };
+        (TableDefinition tdmDef, TableEditContext tdmCtx) = file2.Table("TDMul")!.Value;
+        using (var cur = TableCursor.Open(new PageSource(file2.Cache), D, tdmDef, file2.Image.PageCount, 1, out _)! )
+        using (var frame = new EditFrame(tdmCtx, cur, ws2))
+        {
+            foreach ((int id, int? a) in new (int, int?)[] { (1, 10), (2, -5), (3, 0), (4, null) })
+            {
+                Assert.True(frame.AddNew().Succeeded);
+                Assert.True(frame.Assign(tdmDef.Columns[0], I4(id)).Succeeded);
+                if (a.HasValue)
+                {
+                    Assert.True(frame.Assign(tdmDef.Columns[1], I4(a.Value)).Succeeded);
+                }
+                UpdateOutcome u = frame.Update();
+                Assert.True(u.Succeeded, $"{u.Error} {u.Open} {u.Detail}");
+            }
+        }
+        using (var read = TableCursor.Open(new PageSource(file2.Cache), D, tdmDef, file2.Image.PageCount, 1, out _)! )
+        {
+            Assert.Equal(MoveOutcome.Moved, read.MoveFirst());
+            Assert.Equal(new NativeDecimal(false, 20, 0), read.Read(tdmDef.Columns[2]).Value.Decimal);
+            Assert.Equal(MoveOutcome.Moved, read.MoveNext());
+            Assert.Equal(new NativeDecimal(true, 10, 0), read.Read(tdmDef.Columns[2]).Value.Decimal);
+            Assert.Equal(MoveOutcome.Moved, read.MoveNext());
+            Assert.Equal(new NativeDecimal(false, 0, 0), read.Read(tdmDef.Columns[2]).Value.Decimal);
+            Assert.Equal(MoveOutcome.Moved, read.MoveNext());
+            Assert.Equal(NativeKind.Null, read.Read(tdmDef.Columns[2]).Value.Kind);
+        }
+
+        using var fileLit2 = new ReplayFixture(fileLit.Image.Snapshot());
+        var wsLit2 = new TransactionCoordinator(new LockerId(4)) { Publisher = fileLit2, Scheduler = new CountingScheduler(), Clock = static () => TimeSpan.Zero };
+        (TableDefinition tdlDef, TableEditContext tdlCtx) = fileLit2.Table("TDLit")!.Value;
+        using (var curL = TableCursor.Open(new PageSource(fileLit2.Cache), D, tdlDef, fileLit2.Image.PageCount, 1, out _)! )
+        using (var frameL = new EditFrame(tdlCtx, curL, wsLit2))
+        {
+            Assert.True(frameL.AddNew().Succeeded);
+            Assert.True(frameL.Assign(tdlDef.Columns[0], I4(1)).Succeeded);
+            Assert.True(frameL.Update().Succeeded);
+        }
+        using (var readL = TableCursor.Open(new PageSource(fileLit2.Cache), D, tdlDef, fileLit2.Image.PageCount, 1, out _)! )
+        {
+            Assert.Equal(MoveOutcome.Moved, readL.MoveFirst());
+            Assert.Equal(new NativeDecimal(false, 12, 0), readL.Read(tdlDef.Columns[1]).Value.Decimal);
+        }
     }
 }

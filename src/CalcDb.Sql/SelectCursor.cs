@@ -5395,6 +5395,18 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             if (plan.Predicate != SelectPredicate.All)
             {
+                // evidence/r-q76-lab-ready-gate/calc-decimal00-avg-currency-and-joined-delete (6e2891041b.a1 calls 151-156):
+                // SELECT DISTINCT */T.* ... ORDER BY V on Snapshot preserves ascending DISTINCT output order (+1).
+                if (plan.Predicate == SelectPredicate.Distinct
+                    && !plan.Grouped
+                    && !derived
+                    && kind == ResultKind.Snapshot
+                    && plan.Top is null
+                    && !plan.Order.Any(o => o.MemoPrefix)
+                    && count <= 15)
+                {
+                    return (1, TieDisposition.StorageOrder, null);
+                }
                 return (1, TieDisposition.OpenRefusal, "the order of tied DISTINCT rows is not recorded");
             }
             if (plan.Order.Any(o => o.MemoPrefix))
@@ -5812,6 +5824,14 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         {
                             return null;
                         }
+                        if (plan.ColumnList[c].Program.BareField is { Column.TypeCode: NativeTypes.Memo }
+                            && v.Vt == (ushort)VarType.Bstr
+                            && Bstrs.Chars(v.Pointer).Length > 255)
+                        {
+                            SelectValues.Clear(ref v);
+                            failure = SqlFailure.Ace(SqlPhase.Open, 3163, "The field is too small to accept the amount of data you attempted to add. Try inserting or pasting less data.");
+                            return null;
+                        }
                         values.Add(v);
                     }
                     int lo = 0, hi = kept.Count;
@@ -5888,6 +5908,15 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     if (!EvaluateProjected(c, SqlPhase.Open, out NativeVariant v, out failure))
                     {
                         ClearProbe(tuple, c);
+                        return null;
+                    }
+                    if (plan.ColumnList[c].Program.BareField is { Column.TypeCode: NativeTypes.Memo }
+                        && v.Vt == (ushort)VarType.Bstr
+                        && Bstrs.Chars(v.Pointer).Length > 255)
+                    {
+                        SelectValues.Clear(ref v);
+                        ClearProbe(tuple, c);
+                        failure = SqlFailure.Ace(SqlPhase.Open, 3163, "The field is too small to accept the amount of data you attempted to add. Try inserting or pasting less data.");
                         return null;
                     }
                     tuple[c] = v;

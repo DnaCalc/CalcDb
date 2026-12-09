@@ -418,7 +418,7 @@ public sealed unsafe class Wave69EngineTests
         Assert.Equal(expectedAceError, f!.Number);
     }
 
-    private static byte[] ReadSetupSnapshot(string evidenceRelDir)
+    private static byte[] ReadSetupSnapshot(string evidenceRelDir, string targetLabel = "after-setup-close")
     {
         string dir = Path.Combine(SqlFixture.Root(), "evidence", evidenceRelDir);
         string recordPath = Directory.EnumerateFiles(dir, "*.a1.json").Single();
@@ -432,13 +432,203 @@ public sealed unsafe class Wave69EngineTests
                 label = ev.GetProperty("label").GetString();
             }
             else if (kind == "handle"
-                && label == "after-setup-close"
+                && label == targetLabel
                 && ev.TryGetProperty("op", out JsonElement op) && op.GetString() == "read"
                 && ev.TryGetProperty("bytes", out JsonElement bytesEl))
             {
                 return Convert.FromHexString(bytesEl.GetString()!);
             }
         }
-        throw new InvalidOperationException($"Missing after-setup-close snapshot in {recordPath}");
+        throw new InvalidOperationException($"Missing {targetLabel} snapshot in {recordPath}");
+    }
+
+    [Fact]
+    public void Joined_derived_scope_resolve_and_joined_update_refusal_handle_ambiguity_and_nonupdatable_sources()
+    {
+        using var db = new WritableSqlFixture(EmptyAccdbSha);
+        Assert.True(ActionExecutor.Execute("CREATE TABLE T (ID LONG PRIMARY KEY, V LONG)", db, options: 128).Succeeded);
+        Assert.True(ActionExecutor.Execute("CREATE TABLE U (ID LONG PRIMARY KEY, W LONG)", db, options: 128).Succeeded);
+        Assert.True(ActionExecutor.Execute("INSERT INTO T VALUES (1, 10)", db, options: 128).Succeeded);
+        Assert.True(ActionExecutor.Execute("INSERT INTO U VALUES (1, 20)", db, options: 128).Succeeded);
+
+        // 1. Ambiguous column across base and joined derived subquery -> 3079 (not hidden by base column).
+        AssertBindAce(db, "SELECT V FROM T INNER JOIN (SELECT ID, W AS V FROM U) AS S ON T.ID = S.ID", 3079);
+
+        // 2. Ambiguous column across two derived subqueries -> 3079.
+        AssertBindAce(
+            db,
+            "SELECT X FROM (SELECT ID, V AS X FROM T) AS A INNER JOIN (SELECT ID, W AS X FROM U) AS B ON A.ID = B.ID",
+            3079);
+
+        // 3. Joined UPDATE involving a derived subquery source -> NotModelled.JoinedAction (qualified or unqualified SET).
+        ActionOutcome updDerivedQual = ActionExecutor.Execute(
+            "UPDATE T INNER JOIN (SELECT ID, W FROM U) AS S ON T.ID = S.ID SET S.W = 99",
+            db, options: 128);
+        Assert.False(updDerivedQual.Succeeded);
+        Assert.Equal("NotModelled.JoinedAction", updDerivedQual.Failure?.NotModelled);
+
+        ActionOutcome updDerivedTargetUnknown = ActionExecutor.Execute(
+            "UPDATE T INNER JOIN (SELECT ID, W FROM U) AS S ON T.ID = S.ID SET S.NoCol = 99",
+            db, options: 128);
+        Assert.False(updDerivedTargetUnknown.Succeeded);
+        Assert.Equal("NotModelled.JoinedAction", updDerivedTargetUnknown.Failure?.NotModelled);
+
+        ActionOutcome updJoinedAgg = ActionExecutor.Execute(
+            "UPDATE T INNER JOIN (SELECT ID, SUM(W) AS SW FROM U GROUP BY ID) AS S ON T.ID = S.ID SET T.V = S.SW",
+            db, options: 128);
+        Assert.False(updJoinedAgg.Succeeded);
+        Assert.Equal("NotModelled.JoinedAction", updJoinedAgg.Failure?.NotModelled);
+
+        // 4. Unqualified SET target matching both base table and derived subquery -> 3079.
+        ActionOutcome updUnqualAmb = ActionExecutor.Execute(
+            "UPDATE T INNER JOIN (SELECT ID, W AS V FROM U) AS S ON T.ID = S.ID SET V = 99",
+            db, options: 128);
+        Assert.False(updUnqualAmb.Succeeded);
+        Assert.Equal(3079, updUnqualAmb.Failure?.Number);
+    }
+
+    [Fact]
+    public void R_q76_calc_decimal00_avg_currency_joined_dml_distinct_and_smp88_match_oracle()
+    {
+        // evidence/r-q76-lab-ready-gate/calc-decimal00-avg-currency-and-joined-delete (6e2891041b.a1).
+        byte[] accdbSetup = ReadSetupSnapshot(
+            Path.Combine("r-q76-lab-ready-gate", "calc-decimal00-avg-currency-and-joined-delete"),
+            "after-accdb-setup-close");
+
+        using (var db = new WritableSqlFixture(accdbSetup))
+        {
+            // Calls 116-120: calculated Decimal scale 0 in SELECT.
+            var dmRows = db.ReadSelect("SELECT ID, CDecMul FROM TDMul ORDER BY ID");
+            Assert.Equal(4, dmRows.Count);
+            Assert.Equal("1", dmRows[0][0].Integer);
+            Assert.Equal(new DecimalParts(0, 0, 0, 20), dmRows[0][1].Decimal);
+            Assert.Equal("2", dmRows[1][0].Integer);
+            Assert.Equal(new DecimalParts(0, 0x80, 0, 10), dmRows[1][1].Decimal);
+            Assert.Equal("3", dmRows[2][0].Integer);
+            Assert.Equal(new DecimalParts(0, 0, 0, 0), dmRows[2][1].Decimal);
+            Assert.Null(dmRows[3][1].Decimal);
+            Assert.Equal(new DecimalParts(0, 0, 0, 12), db.ReadSelect("SELECT CDec12 FROM TDLit")[0][0].Decimal);
+
+            // Calls 124-127: Avg/Min/Max/Sum(UnitPrice * Qty) bind FieldType=5 Size=8 and evaluate VT_CY.
+            using (BoundSelect aggPlan = BoundSelect.Prepare(
+                "SELECT Grp, Avg(UnitPrice * Qty) AS AvgExt, Min(UnitPrice * Qty) AS MinExt, Max(UnitPrice * Qty) AS MaxExt, Sum(UnitPrice * Qty) AS SumExt FROM Sales GROUP BY Grp ORDER BY Grp",
+                db,
+                out SqlFailure? aggFail)!)
+            {
+                Assert.Null(aggFail);
+                Assert.Equal([(10, 10), (5, 8), (5, 8), (5, 8), (5, 8)], aggPlan.Columns.Select(c => (c.FieldType!.Value, c.Size!.Value)).ToArray());
+                using SelectCursor cur = SelectCursor.Open(aggPlan, db, ResultKind.Snapshot, out SqlFailure? curFail)!;
+                Assert.Null(curFail);
+                Assert.False(cur.Eof);
+                Assert.True(cur.Read(1, out NativeVariant vAvg, out _));
+                Assert.Equal((ushort)VarType.Currency, vAvg.Vt);
+                Assert.Equal(210_000L, vAvg.Int64);
+            }
+
+            // Call 130 & 136 & 137: Joined DELETE T.*, DELETE without target -> 3128, multi-table UPDATE T.X / P.Y.
+            ActionOutcome badDel = ActionExecutor.Execute("DELETE FROM T INNER JOIN P ON T.PId = P.Id WHERE P.Flag = 1", db, options: 128);
+            Assert.False(badDel.Succeeded);
+            Assert.Equal(3128, badDel.Failure?.Number);
+
+            ActionOutcome joinDel = ActionExecutor.Execute("DELETE T.* FROM T INNER JOIN P ON T.PId = P.Id WHERE P.Flag = 1", db, options: 128);
+            Assert.True(joinDel.Succeeded, joinDel.Failure?.ToString());
+            Assert.Equal(2, joinDel.RecordsAffected);
+
+            ActionOutcome multiUpd = ActionExecutor.Execute(
+                "UPDATE T INNER JOIN P ON T.PId = P.Id SET T.X = T.X + 1, P.Y = P.Y + 10 WHERE P.Flag = 10",
+                db, options: 128);
+            Assert.True(multiUpd.Succeeded, multiUpd.Failure?.ToString());
+            Assert.Equal(1, multiUpd.RecordsAffected);
+            Assert.Equal("8", db.ReadSelect("SELECT X FROM T WHERE Id = 12")[0][0].Integer);
+            Assert.Equal("210", db.ReadSelect("SELECT Y FROM P WHERE Id = 2")[0][0].Integer);
+
+            // Calls 151-177 (BUG-REV-037): DISTINCT */T.*/T.V ... ORDER BY V, DISTINCT M <= 255, derived DISTINCT Memo Open, derived ORDER BY M.
+            Assert.Equal(["2", "1", "3"], db.ReadSelect("SELECT DISTINCT * FROM TDistNoMemo ORDER BY V").Select(r => r[0].Integer!).ToArray());
+            Assert.Equal(["2", "1", "3"], db.ReadSelect("SELECT DISTINCT TDistNoMemo.* FROM TDistNoMemo ORDER BY V").Select(r => r[0].Integer!).ToArray());
+            Assert.Equal(["10", "20"], db.ReadSelect("SELECT DISTINCT TDistNoMemo.V FROM TDistNoMemo ORDER BY V").Select(r => r[0].Integer!).ToArray());
+            Assert.Equal(["10", "20"], db.ReadSelect("SELECT DISTINCT V FROM TDistNoMemo ORDER BY TDistNoMemo.V").Select(r => r[0].Integer!).ToArray());
+            Assert.Equal(["m1", "m2"], db.ReadSelect("SELECT DISTINCT M FROM TDist ORDER BY M").Select(r => r[0].Text!).ToArray());
+            Assert.Equal(["2", "1"], db.ReadSelect("SELECT ID, M FROM (SELECT ID, M FROM TDist) AS sub ORDER BY M").Select(r => r[0].Integer!).ToArray());
+            using (BoundSelect? dMemo = BoundSelect.Prepare("SELECT DISTINCT M FROM (SELECT M FROM TDist) AS sub", db, out SqlFailure? dmFail))
+            {
+                Assert.Null(dMemo);
+                Assert.Equal("NotModelled.DistinctMemo", dmFail?.NotModelled);
+            }
+
+            // BUG-SMP-088 ACCDB: QueryDef INSERT ... SELECT ... ORDER BY and failed INSERT ... SELECT 3201/3314/3316 with RecordsAffected=0.
+            QueryDefinitionCompilation qd = QueryDefinitionCompiler.Compile("INSERT INTO Children (Cid, PId) SELECT Id, PId FROM Src ORDER BY Id");
+            Assert.True(qd.Succeeded, qd.Failure?.ToString());
+            Assert.Contains(qd.Rows!, r => r.Attribute == QueryAttributes.OrderBy && r.Expression == "Id");
+
+            ActionOutcome fkFail = ActionExecutor.Execute("INSERT INTO Children (Cid, PId) SELECT Id, PId FROM Src ORDER BY Id", db, options: 128);
+            Assert.False(fkFail.Succeeded);
+            Assert.Equal(3201, fkFail.Failure?.Number);
+            Assert.Equal(0, fkFail.RecordsAffected);
+
+            ActionOutcome reqFail = ActionExecutor.Execute("INSERT INTO ReqDst (Cid, ReqText) SELECT Id, ReqText FROM Src ORDER BY Id", db, options: 128);
+            Assert.False(reqFail.Succeeded);
+            Assert.True(reqFail.Failure?.Number == 3314, reqFail.Failure?.ToString());
+            Assert.Equal(0, reqFail.RecordsAffected);
+
+            ActionOutcome valFail = ActionExecutor.Execute("INSERT INTO ValDst (Cid, Score) SELECT Id, Score FROM Src ORDER BY Id", db, options: 128);
+            Assert.False(valFail.Succeeded);
+            Assert.True(valFail.Failure?.Number == 3316, valFail.Failure?.ToString());
+            Assert.Equal(0, valFail.RecordsAffected);
+        }
+
+        // BUG-SMP-088 Jet 4 MDB (calls 229-244): 3201/3314/3316 fail with RecordsAffected=0 and persist TableDef counters.
+        // Run each empty-target rollback in its own session because a second write before Close after a Jet 4 MDB
+        // new-page rollback intentionally stays refused by name (PendingJet4MdbRollbackWriteDetail).
+        byte[] mdbSetup = ReadSetupSnapshot(
+            Path.Combine("r-q76-lab-ready-gate", "calc-decimal00-avg-currency-and-joined-delete"),
+            "after-mdb-setup-close");
+        using (var mdb = new WritableSqlFixture(mdbSetup))
+        {
+            ActionOutcome mFk = ActionExecutor.Execute("INSERT INTO Children (Cid, PId) SELECT Id, PId FROM Src ORDER BY Id", mdb, options: 128);
+            Assert.False(mFk.Succeeded);
+            Assert.True(mFk.Failure?.Number == 3201, mFk.Failure?.ToString());
+            Assert.Equal(0, mFk.RecordsAffected);
+        }
+        using (var mdb = new WritableSqlFixture(mdbSetup))
+        {
+            ActionOutcome mReq = ActionExecutor.Execute("INSERT INTO ReqDst (Cid, ReqText) SELECT Id, ReqText FROM Src ORDER BY Id", mdb, options: 128);
+            Assert.False(mReq.Succeeded);
+            Assert.True(mReq.Failure?.Number == 3314, mReq.Failure?.ToString());
+            Assert.Equal(0, mReq.RecordsAffected);
+        }
+        using (var mdb = new WritableSqlFixture(mdbSetup))
+        {
+            ActionOutcome mVal = ActionExecutor.Execute("INSERT INTO ValDst (Cid, Score) SELECT Id, Score FROM Src ORDER BY Id", mdb, options: 128);
+            Assert.False(mVal.Succeeded);
+            Assert.True(mVal.Failure?.Number == 3316, mVal.Failure?.ToString());
+            Assert.Equal(0, mVal.RecordsAffected);
+        }
+    }
+
+    [Fact]
+    public void R_q76_datetime2_in_and_weekday_match_oracle()
+    {
+        // BUG-REV-030: evidence/r-q76-lab-ready-gate/union-null-param-and-insert-note-coercion (b14a7ad016.a1 calls 66-77).
+        byte[] accdbSetup = ReadSetupSnapshot(
+            Path.Combine("r-q76-lab-ready-gate", "union-null-param-and-insert-note-coercion"),
+            "after-setup-close");
+        using var db = new WritableSqlFixture(accdbSetup);
+
+        Assert.Equal(["2"], db.ReadSelect("SELECT ID FROM DtT WHERE D IN (#2024-01-01#, #1899-12-30#) ORDER BY ID").Select(r => r[0].Integer!).ToArray());
+        Assert.Equal(["2", "3"], db.ReadSelect("SELECT ID FROM DtT WHERE D IN ('2026-03-05 13:45:01.1234567', #2024-01-01#) ORDER BY ID").Select(r => r[0].Integer!).ToArray());
+
+        using (BoundSelect p3464 = BoundSelect.Prepare("SELECT ID FROM DtT WHERE D IN (D2) ORDER BY ID", db, out SqlFailure? bindFail)!)
+        {
+            Assert.Null(bindFail);
+            Assert.Null(SelectCursor.Open(p3464, db, ResultKind.Snapshot, out SqlFailure? openFail));
+            Assert.Equal(3464, openFail?.Number);
+        }
+
+        var wd = db.ReadSelect("SELECT ID, Weekday(D) AS WD FROM DtT ORDER BY ID");
+        Assert.Equal(4, wd.Count);
+        Assert.Equal(["1", "2"], [wd[0][0].Integer!, wd[0][1].Integer!]);
+        Assert.Equal(["2", "2"], [wd[1][0].Integer!, wd[1][1].Integer!]);
+        Assert.Equal(["3", "5"], [wd[2][0].Integer!, wd[2][1].Integer!]);
+        Assert.Null(wd[3][1].Integer);
     }
 }

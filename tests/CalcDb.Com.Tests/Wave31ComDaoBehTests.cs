@@ -304,7 +304,10 @@ public sealed unsafe class Wave31ComDaoBehTests : IDisposable
         DispatchObject mT = Item(mTdfs, "M");
         DispatchObject mF = FieldObj(mT, "A");
         Assert.Equal(FailureKind.NotImplemented, Fail(Put(mF, "Name", "A2")).Kind);
-        Assert.Equal(FailureKind.NotImplemented, Fail(Put(mT, "Name", "M2")).Kind);
+        // r-q76-lab-ready-gate/jet4-mdb-ddl-fields-delete-rename-relations-and-union (589e0df79e.a1 call 47):
+        // Standalone shared Jet 4 MDB TableDef.Name put renames cleanly.
+        Ok(Put(mT, "Name", "M2"));
+        Assert.Equal("M2", TextValue(Ok(Get(mT, "Name"))));
         Ok(Method(mdb, "Close"));
 
         // 2. ACCDB shared RW: duplicate/invalid name, non-BSTR, system table, BeginTrans, open recordset, index field

@@ -35,6 +35,7 @@ public sealed unsafe class OwnedVariant : IDisposable
     private OwnedVariant()
     {
         _cell = (NativeVariant*)NativeMemory.AlignedAlloc((nuint)sizeof(NativeVariant), 8);
+        *_cell = default;
         OleAut.VariantInit(_cell);
         State = OwnershipState.Empty;
     }
