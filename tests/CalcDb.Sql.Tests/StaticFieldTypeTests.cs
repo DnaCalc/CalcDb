@@ -468,6 +468,9 @@ public sealed class StaticFieldTypeTests
     [InlineData("SELECT Sum(CDbl(C)) AS v FROM T", 7, 8)]
     [InlineData("SELECT Sum(1 / L) AS v FROM T", 7, 8)]
     [InlineData("SELECT Sum(CCur(C)) AS v FROM T", 5, 8)]
+    [InlineData("SELECT Avg(CCur(C)) AS v FROM T", 5, 8)]
+    [InlineData("SELECT Min(CCur(C)) AS v FROM T", 5, 8)]
+    [InlineData("SELECT Max(CCur(C)) AS v FROM T", 5, 8)]
     [InlineData("SELECT Sum(C * 1) AS v FROM T", 5, 8)]
     [InlineData("SELECT Sum(C + 0) AS v FROM T", 5, 8)]
     [InlineData("SELECT Max(Len(Txt)) AS v FROM T", 4, 4)]
@@ -485,15 +488,13 @@ public sealed class StaticFieldTypeTests
     }
 
     /// <summary>
-    /// W-06 (agg-types): kind and type pairs no record shows stay named: First and Last of an expression, Avg and Min of a
-    /// Currency expression, Sum of a Date expression, an expression with no identified static type, and an expression
-    /// over a parameter.
+    /// W-06 (agg-types): kind and type pairs no record shows stay named: First and Last of an expression,
+    /// Sum of a Date expression, an expression with no identified static type, and an expression
+    /// over a parameter (Avg/Min/Max of Currency expressions bind as Type 5 per r-q76-lab-ready-gate).
     /// </summary>
     [Theory]
     [InlineData("SELECT First(Len(Txt)) AS v FROM T")]
     [InlineData("SELECT Last(CDbl(D)) AS v FROM T")]
-    [InlineData("SELECT Avg(CCur(C)) AS v FROM T")]
-    [InlineData("SELECT Min(CCur(C)) AS v FROM T")]
     [InlineData("SELECT Sum(CDate(Txt)) AS v FROM T")]
     [InlineData("SELECT Sum(Abs(L)) AS v FROM T")]
     [InlineData("SELECT Sum(L * p) AS v FROM T")]

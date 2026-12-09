@@ -142,6 +142,18 @@ public static class ConservativeRepairer
                 at.IsSuppressed = true;
                 suppressedIds.Add(at.ObjectRow.Id);
                 suppressedNames.Add(at.ObjectRow.Name);
+                suppressedCount++;
+                entries.Add(new SalvageEntry(
+                    StartOffset: (long)at.ObjectRow.Id * d.PageSize,
+                    Length: d.PageSize,
+                    PageNumbers: [(uint)at.ObjectRow.Id],
+                    NativeObjectId: at.ObjectRow.Id,
+                    ObjectName: at.ObjectRow.Name,
+                    DamageClass: DamageClass.CorruptHeaderOrPageBounds,
+                    OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
+                    RecoveryAction: "SuppressTableWithNoVerifiedRows",
+                    DestinationAssociation: $"table:{at.ObjectRow.Name}",
+                    DefectEvidence: $"Table '{at.ObjectRow.Name}' reported RowCount={at.Definition.RowCount} with data damage and 0 verified rows; table suppressed."));
             }
         }
 
@@ -189,7 +201,31 @@ public static class ConservativeRepairer
                 finalLog.Add(li);
             }
 
-            TableDefinition finalDef = cleanedDef with { LogicalIndexes = finalLog };
+            List<PhysicalIndex> finalPhys = [.. cleanedDef.PhysicalIndexes];
+            if (finalLog.Count != cleanedDef.LogicalIndexes.Count)
+            {
+                // Prune any physical index left unreferenced after Pass 2 FK suppression, preserving ACCDB hidden-index entries (ExtendedFlags & 0x02).
+                var referencedPhys = new HashSet<int>(finalLog.Select(static li => li.PhysicalNumber));
+                var prunedPhys = new List<PhysicalIndex>(cleanedDef.PhysicalIndexes.Count);
+                var physOldToNew = new Dictionary<int, int>();
+                foreach (PhysicalIndex phys in cleanedDef.PhysicalIndexes)
+                {
+                    if (!referencedPhys.Contains(phys.Number) && (phys.ExtendedFlags & 0x02) == 0)
+                    {
+                        continue;
+                    }
+                    int newNum = prunedPhys.Count;
+                    physOldToNew[phys.Number] = newNum;
+                    prunedPhys.Add(phys with { Number = newNum });
+                }
+                finalPhys = prunedPhys;
+                for (int i = 0; i < finalLog.Count; i++)
+                {
+                    finalLog[i] = finalLog[i] with { PhysicalNumber = physOldToNew[finalLog[i].PhysicalNumber] };
+                }
+            }
+
+            TableDefinition finalDef = cleanedDef with { PhysicalIndexes = finalPhys, LogicalIndexes = finalLog };
             List<DatabaseCompactor.SourceRawRow> rows = [.. at.VerifiedRows.Select(static v => v.Row)];
             retainedTables.Add(new DatabaseCompactor.SourceUserTable(at.ObjectRow, finalDef, rows));
         }
@@ -527,7 +563,7 @@ public static class ConservativeRepairer
         bool ignoreNulls = phys.IgnoreNulls(d.IndexDescriptor);
         var colByPhys = table.Columns.ToDictionary(c => c.PhysicalNumber);
         var seenKeys = isUnique ? new HashSet<string>(StringComparer.Ordinal) : null;
-        byte[] keyBuf = new byte[8192];
+        byte[] keyBuf = new byte[Math.Max(8192, phys.Columns.Count * 4096)];
 
         foreach ((DatabaseCompactor.SourceRawRow row, _) in rows)
         {
@@ -540,7 +576,7 @@ public static class ConservativeRepairer
                 {
                     return false;
                 }
-                row.FieldsByPhysicalNumber.TryGetValue(col.PhysicalNumber, out DatabaseCompactor.SourceFieldData f);
+                DatabaseCompactor.SourceFieldData f = DatabaseCompactor.GetFieldOrNull(row, col.PhysicalNumber);
                 if (f.IsNull)
                 {
                     anyNull = true;

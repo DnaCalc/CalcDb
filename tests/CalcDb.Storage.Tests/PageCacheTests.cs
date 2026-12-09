@@ -328,4 +328,120 @@ public sealed class PageCacheTests
         Assert.False(cache.HasPendingRollbackExtent);
         Assert.False(cache.HasOtherRollbackExtentOwner(locker1));
     }
+
+    private sealed class ThrowingLoadSource(bool throwFirst = true) : IPageSource
+    {
+        private bool _shouldThrow = throwFirst;
+        public int Loads { get; private set; }
+
+        public PageLoad Load(ImageId image, Memory<byte> frame, CancellationToken unwanted)
+        {
+            Loads++;
+            if (_shouldThrow)
+            {
+                _shouldThrow = false;
+                throw new InvalidOperationException("injected source load fault");
+            }
+            frame.Span.Fill(0x42);
+            return PageLoad.Complete;
+        }
+    }
+
+    private sealed class ThrowingSpillStore : ISpillStore
+    {
+        public int PayloadSize => PageSize;
+        public int LiveRecords => 0;
+
+        public SpillWriteResult Write(in SpillRecordIdentity identity, ReadOnlyMemory<byte> payload) =>
+            throw new IOException("injected spill fault");
+
+        public SpillReadResult Read(SpillLocator locator, in SpillRecordIdentity expected, Memory<byte> payload) =>
+            throw new NotSupportedException();
+
+        public void Release(SpillLocator locator)
+        {
+        }
+    }
+
+    [Fact]
+    public async Task Lead_exception_settles_load_and_frees_frame_for_waiters_and_subsequent_pins()
+    {
+        // II-03 §3.2: an unexpected exception in IPageSource.Load must still call CompleteLoad and release waiters.
+        var source = new ThrowingLoadSource();
+        var cache = new PageCache(source, fileIncarnation: 1, pageSize: PageSize, frameCount: 1);
+
+        InvalidOperationException ex = Assert.Throws<InvalidOperationException>(() => cache.Pin(4));
+        Assert.Contains("injected source load fault", ex.Message);
+
+        PinResult retry = cache.Pin(4);
+        Assert.True(retry.Succeeded, $"{retry.Failure} {retry.Detail}");
+        Assert.Equal(0x42, retry.Pin!.Bytes[0]);
+        retry.Pin.Dispose();
+
+        // Concurrent waiter unblocks cleanly rather than deadlocking when Lead throws.
+        var slowSource = new SlowThrowingLoadSource();
+        var cache2 = new PageCache(slowSource, fileIncarnation: 1, pageSize: PageSize, frameCount: 2);
+        Task<PinResult> leader = Task.Run(() =>
+        {
+            try
+            {
+                return cache2.Pin(7);
+            }
+            catch (InvalidOperationException)
+            {
+                return default;
+            }
+        });
+        Assert.True(slowSource.Entered.Wait(TimeSpan.FromSeconds(5)));
+        PinResult waiter = default;
+        Task waiterTask = Task.Run(() => waiter = cache2.Pin(7));
+        await Task.Delay(50);
+        slowSource.Release.Set();
+        await Task.WhenAll(leader, waiterTask).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(PinFailureKind.LoadFailed, waiter.Failure);
+        PinResult next = cache2.Pin(8);
+        Assert.True(next.Succeeded, $"{next.Failure} {next.Detail}");
+        Assert.Equal(0x88, next.Pin!.Bytes[0]);
+        next.Pin.Dispose();
+        Conservation.Settled(cache);
+        Conservation.Settled(cache2);
+    }
+
+    private sealed class SlowThrowingLoadSource : IPageSource
+    {
+        public ManualResetEventSlim Entered { get; } = new();
+        public ManualResetEventSlim Release { get; } = new();
+
+        public PageLoad Load(ImageId image, Memory<byte> frame, CancellationToken unwanted)
+        {
+            if (image.Page.PageNumber == 7)
+            {
+                Entered.Set();
+                Release.Wait(TimeSpan.FromSeconds(5), unwanted);
+                throw new InvalidOperationException("injected concurrent load fault");
+            }
+            frame.Span.Fill(0x88);
+            return PageLoad.Complete;
+        }
+    }
+
+    [Fact]
+    public void SpillCore_exception_restores_frame_state_and_conservation()
+    {
+        // II-03 §5.2: an exception from ISpillStore.Write must still decrement IoReferences, restore FrameState, and count SpillFailures.
+        var cache = new PageCache(new ControlledSource(), fileIncarnation: 1, pageSize: PageSize, frameCount: 2, spill: new ThrowingSpillStore());
+        PrivateOverlay overlay = cache.CreateOverlay(new LockerId(1));
+        ImageId rev = overlay.Edit(1, new BytePatch(0, [0xAA])).Image!.Value;
+
+        Assert.Throws<IOException>(() => cache.Spill(rev));
+        Assert.Equal(1, cache.Counters.SpillFailures);
+        Assert.True(cache.IsResident(rev));
+
+        using (PagePin pin = overlay.Pin(1).Pin!)
+        {
+            Assert.Equal(0xAA, pin.Bytes[0]);
+        }
+        overlay.Dispose();
+        Conservation.Settled(cache);
+    }
 }

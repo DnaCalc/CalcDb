@@ -110,6 +110,7 @@ internal sealed class ReplayFixture : IPublicationTarget, IDisposable
                     return null;
                 }
             }
+            table = ScalarCodecs.BindCalculatedResults(table, blob, D.Payload);
             var semantics = MutationSemantics.Compile(
                 entry.Name,
                 table,

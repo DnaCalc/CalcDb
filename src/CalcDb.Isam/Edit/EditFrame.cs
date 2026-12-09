@@ -1226,9 +1226,9 @@ public sealed class EditFrame : IDisposable
                 && _table.Writer is { } fkWriter
                 && _workspace.Publisher is not null)
             {
-                if (!fkWriter.IsAccdb(_workspace.OverlayOf(fkWriter.File)))
+                if (!fkWriter.IsAccdb(_workspace.OverlayOf(fkWriter.File)) && s.AutoNumber is not null)
                 {
-                    return new UpdateOutcome(null, MutationOpen.CounterWrite, $"a 3201 FK refusal on {s.TableName} in an MDB file is not recorded (qualified.md R-TXN-1 TXN-STMT Open)");
+                    return new UpdateOutcome(null, MutationOpen.CounterWrite, $"a 3201 FK refusal on AutoNumber table {s.TableName} in an MDB file is not recorded (qualified.md R-TXN-1 TXN-STMT Open)");
                 }
                 if (!_workspace.HasStatementAcceptedChanges)
                 {
@@ -1288,6 +1288,7 @@ public sealed class EditFrame : IDisposable
                     fkCompiled.Footprint,
                     ConflictSource,
                     out MutationError? fkPubError,
+                    allowJet4Mdb: !fkWriter.IsAccdb(_workspace.OverlayOf(fkWriter.File)),
                     targetHasAutoNumber: s.AutoNumber is not null);
                 if (fkPubError is not null)
                 {
@@ -1311,13 +1312,14 @@ public sealed class EditFrame : IDisposable
                 // TableDef offset 20 when the table has a generated unit-increment AutoNumber). MDB 3314/3316,
                 // first-row 3314/3316 (whatever the table's row count), explicit AutoNumbers, and non-1 increments
                 // remain Open.
-                if (!reqWriter.IsAccdb(_workspace.OverlayOf(reqWriter.File)))
+                bool isMdbReq = !reqWriter.IsAccdb(_workspace.OverlayOf(reqWriter.File));
+                if (isMdbReq && s.AutoNumber is not null)
                 {
-                    return new UpdateOutcome(null, MutationOpen.CounterWrite, $"refusal {reqErrNum} on {s.TableName} in an MDB file is not recorded (qualified.md R-TXN-1 TXN-STMT Open)");
+                    return new UpdateOutcome(null, MutationOpen.CounterWrite, $"refusal {reqErrNum} on AutoNumber table {s.TableName} in an MDB file is not recorded (qualified.md R-TXN-1 TXN-STMT Open)");
                 }
                 if (!_workspace.HasStatementAcceptedChanges)
                 {
-                    if (s.AutoNumber is null)
+                    if (!isMdbReq && s.AutoNumber is null)
                     {
                         // R-TXN-1 TXN-STMT (cxb6; evidence/r-q45-querydef-stream-rollback/rb-row1-3314-empty-accdb,
                         // rb-row1-3314-existing-accdb, rb-row1-3316-empty-accdb, rb-row1-3316-existing-accdb):
@@ -1623,7 +1625,8 @@ public sealed class EditFrame : IDisposable
                 deferTableDefCountUpdate: deferInsertCounts,
                 sessionReservedPages: _workspace.SessionReservedPages(insertWriter.File, includeSharedRollbackExtent: _workspace.InStatement),
                 reusableExtentSession: _workspace.HasReusableExtentSession(insertWriter.File),
-                allowNonContiguousReserved: _workspace.InStatement && _workspace.AllowNonContiguousReserved(insertWriter.File));
+                allowNonContiguousReserved: _workspace.InStatement && _workspace.AllowNonContiguousReserved(insertWriter.File),
+                allowInteriorReserved: _workspace.InStatement);
         }
         else
         {

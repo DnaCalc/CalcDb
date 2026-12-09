@@ -208,6 +208,11 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
                 status = CalculatedBindStatus.InvalidExpression;
                 detail = failure.Message;
             }
+            else if (failure is { Number: 3950 })
+            {
+                status = CalculatedBindStatus.SyntaxError;
+                detail = failure.Message;
+            }
             else if (failure is { Number: 3859 } || admissionOnly)
             {
                 status = CalculatedBindStatus.Disallowed;

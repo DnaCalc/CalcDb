@@ -2206,6 +2206,12 @@ public sealed class BoundSelect : IDisposable
                         found = new ColumnBinding(s.Index, column);
                     }
                 }
+                bool hasDerived = TryDerivedColumn(name, out _, out _, out _, out bool derivedAmbiguous);
+                if (derivedAmbiguous || (found is not null && hasDerived))
+                {
+                    failure = ExpressionFailure.Ace(ExpressionPhase.Bind, 3079, $"The specified field '{name}' could refer to more than one table listed in the FROM clause of your SQL statement.") with { Subject = name };
+                    return null;
+                }
                 if (found is not null)
                 {
                     return found;
@@ -2388,11 +2394,18 @@ public sealed class BoundSelect : IDisposable
         /// </summary>
         public override ColumnBinding? Resolve(string name, out ExpressionFailure? failure)
         {
-            if (_complexNames?.Contains(name) != true
-                && input.Resolve(name, out failure) is null
-                && !input.TryDerivedColumn(name, out _, out _, out _, out _))
+            failure = null;
+            if (_complexNames?.Contains(name) != true)
             {
-                return null;
+                ColumnBinding? resolved = input.Resolve(name, out failure);
+                if (failure is not null)
+                {
+                    return null;
+                }
+                if (resolved is null && !input.TryDerivedColumn(name, out _, out _, out _, out _))
+                {
+                    return null;
+                }
             }
             string quoted = CompactExpressionQuote(Item ?? name);
             failure = ExpressionFailure.Ace(ExpressionPhase.Bind, 3122, $"Your query does not include the specified expression '{quoted}' as part of an aggregate function.") with { Subject = name };
@@ -2709,10 +2722,6 @@ public sealed class BoundSelect : IDisposable
         {
             foreach (ResultColumn c in bound.ColumnList)
             {
-                if (c.Program.BareField is { } f && f.Column.TypeCode == NativeTypes.Memo)
-                {
-                    return SqlFailure.Ace(SqlPhase.Bind, 3163, "The field is too small to accept the amount of data you attempted to add. Try inserting or pasting less data.");
-                }
                 if (c.Program.BareField is { } g && g.Column.TypeCode is NativeTypes.Ole or NativeTypes.Binary)
                 {
                     return Open("NotModelled.DistinctLongBinary", "DISTINCT over an OLE or Binary field (3114, its text not read)");
@@ -2736,18 +2745,54 @@ public sealed class BoundSelect : IDisposable
                         return Open("NotModelled.DistinctGuid", "DISTINCT over a grouped GUID column");
                     }
                 }
+                else if (c.Program.BareSlot is int ds && ds >= DerivedSlot0 && ds < ComplexSlot0)
+                {
+                    if (c.FieldType == 12)
+                    {
+                        return Open("NotModelled.DistinctMemo", "SELECT DISTINCT over a Memo column in a derived table");
+                    }
+                    if (c.FieldType is 9 or 11)
+                    {
+                        return Open("NotModelled.DistinctLongBinary", "DISTINCT over an OLE or Binary field in a derived table");
+                    }
+                    if (c.FieldType == 15)
+                    {
+                        return Open("NotModelled.DistinctGuid", "DISTINCT over a GUID field in a derived table");
+                    }
+                }
             }
-            foreach (OrderItem o in syntax.OrderBy)
+            bool IsUnaliasedColumn(ResultColumn col) =>
+                col.Root is null || !syntax.Items.Any(i => i.Alias is not null && ReferenceEquals(i.Expression?.Syntax.Root, col.Root));
+            for (int orderIndex = 0; orderIndex < syntax.OrderBy.Count; orderIndex++)
             {
+                OrderItem o = syntax.OrderBy[orderIndex];
                 if (TryOrderPosition(o, out int pos, out _) && pos >= 1 && pos <= bound.ColumnList.Count)
                 {
                     // r-sql-13b/order-position-forms #115: SELECT DISTINCT g FROM GA ORDER BY 1 DESC.
                     continue;
                 }
-                if (!syntax.Items.Any(i => i.Expression is { } e && SameExpression(e.Syntax.Root!, o.Expression.Syntax.Root!)))
+                if (syntax.Items.Any(i => i.Expression is { } e && SameExpression(e.Syntax.Root!, o.Expression.Syntax.Root!)))
                 {
-                    return SqlFailure.Ace(SqlPhase.Bind, 3093, $"ORDER BY clause ({o.Expression.Text(syntax.Source)}) conflicts with DISTINCT.");
+                    continue;
                 }
+                if (orderIndex < bound.Order.Count)
+                {
+                    BoundExpression ordProg = bound.Order[orderIndex].Program;
+                    bool matchesProjected =
+                        (ordProg.BareField is ColumnBinding ordField
+                            && bound.ColumnList.Any(c => IsUnaliasedColumn(c)
+                                && c.Program.BareField is ColumnBinding colField
+                                && colField.Source == ordField.Source
+                                && colField.Column.Ordinal == ordField.Column.Ordinal))
+                        || (ordProg.BareSlot is int ordSlot
+                            && ordSlot < ParameterSlot0
+                            && bound.ColumnList.Any(c => IsUnaliasedColumn(c) && c.Program.BareSlot == ordSlot));
+                    if (matchesProjected)
+                    {
+                        continue;
+                    }
+                }
+                return SqlFailure.Ace(SqlPhase.Bind, 3093, $"ORDER BY clause ({o.Expression.Text(syntax.Source)}) conflicts with DISTINCT.");
             }
             return null;
         }
@@ -6334,7 +6379,7 @@ public sealed class BoundSelect : IDisposable
                 // SUM(C.Val * 1.5) over a join (Double * DecimalLiteral, InnerMatchesDao == false) binds as Double (7) with Floating = true.
                 (AggregateKind.Sum, 7) when s.InnerMatchesDao || (s.Kind == OperandKind.Double && root is { Kind: SyntaxKind.Binary, Operation: ScalarOperation.Multiply } && argument.Fields.Count > 0) => (VarType.R8, 7, true),
                 (AggregateKind.Sum or AggregateKind.Avg, 7) when s.InnerMatchesDao => (VarType.R8, 7, true),
-                (AggregateKind.Sum, 5) when s.InnerMatchesDao => (VarType.Currency, 5, false),
+                (AggregateKind.Sum or AggregateKind.Avg or AggregateKind.Min or AggregateKind.Max, 5) when s.InnerMatchesDao => (VarType.Currency, 5, false),
                 (AggregateKind.Min or AggregateKind.Max, 4) when s.InnerMatchesDao => (VarType.I4, 4, false),
                 (AggregateKind.Min or AggregateKind.Max, 7) when s.InnerMatchesDao => (VarType.R8, 7, false),
                 (AggregateKind.Min or AggregateKind.Max, 10) when s.InnerMatchesDao => (VarType.Bstr, 10, false),

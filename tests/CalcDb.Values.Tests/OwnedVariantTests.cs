@@ -163,4 +163,32 @@ public sealed unsafe class OwnedVariantTests
             _ = OleAut.SafeArrayDestroy(psa);
         }
     }
+
+    [Fact]
+    public void Fresh_variant_cells_zero_reserved_and_upper_int64_bytes()
+    {
+        // R-VAL / OwnedVariant: zero-initializing *_cell prevents stale heap bytes in wReserved1..3 and upper Int64.
+        for (int i = 0; i < 16; i++)
+        {
+            using OwnedVariant empty = OwnedVariant.Empty();
+            byte* raw = (byte*)empty.Pointer;
+            for (int b = 2; b < 24; b++)
+            {
+                Assert.Equal(0, raw[b]);
+            }
+            Assert.Equal(0L, empty.Pointer->Int64);
+        }
+        using OwnedVariant bVal = OwnedVariant.FromBoolean(true);
+        Assert.Equal(-1, *(short*)&bVal.Pointer->Int64);
+        Assert.Equal(0x0000_0000_0000_FFFFUL, (ulong)bVal.Pointer->Int64);
+        byte* bRaw = (byte*)bVal.Pointer;
+        for (int b = 2; b < 8; b++)
+        {
+            Assert.Equal(0, bRaw[b]);
+        }
+        for (int b = 10; b < 24; b++)
+        {
+            Assert.Equal(0, bRaw[b]);
+        }
+    }
 }

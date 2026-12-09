@@ -3498,10 +3498,10 @@ public sealed partial class SchemaWriterTests
         SchemaOutcome mdbCol = mdbSession.Writer().RenameColumn(mdbSession.Workspace, new("T", "ID", "ID2", SchemaRoute.Dao), 2);
         Assert.False(mdbCol.Succeeded);
         Assert.Null(mdbCol.Refused?.Error);
-        SchemaOutcome mdbTbl = mdbSession.Writer().RenameTable(mdbSession.Workspace, new("T", "T2", SchemaRoute.Dao), 2);
-        Assert.False(mdbTbl.Succeeded);
-        Assert.Null(mdbTbl.Refused?.Error);
         Assert.Equal(mdbBefore, mdbSession.File.Snapshot());
+        // Jet 4 MDB RenameTable on SchemaRoute.Dao is recorded by evidence/r-q76-lab-ready-gate/
+        // jet4-mdb-ddl-fields-delete-rename-relations-and-union (589e0df79e.a1 call 47); RenameTable refusals
+        // for missing/system/same/invalid names and BeginTrans are covered above and in Wave69IsamTests.
     }
 
     private static uint ReadObjectLvPropStamp(byte[] image, string objectName, int parentId)

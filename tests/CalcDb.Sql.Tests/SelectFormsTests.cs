@@ -144,8 +144,11 @@ public sealed class SelectFormsTests
         Assert.Single(distinctCount);
         Assert.True(distinctCount[0] > 0);
 
-        using BoundSelect? memoDistinct = BoundSelect.Prepare("SELECT COUNT(*) FROM (SELECT DISTINCT MK FROM MM)", db, out SqlFailure? f3163);
-        Assert.Null(memoDistinct);
+        using BoundSelect? memoDistinct = BoundSelect.Prepare("SELECT COUNT(*) FROM (SELECT DISTINCT MK FROM MM)", db, out SqlFailure? bindFail);
+        Assert.NotNull(memoDistinct);
+        Assert.Null(bindFail);
+        using SelectCursor? memoCursor = SelectCursor.Open(memoDistinct!, db, ResultKind.Snapshot, out SqlFailure? f3163);
+        Assert.Null(memoCursor);
         Assert.NotNull(f3163);
         Assert.False(f3163!.IsNotModelled);
         Assert.Equal(3163, f3163.Number);

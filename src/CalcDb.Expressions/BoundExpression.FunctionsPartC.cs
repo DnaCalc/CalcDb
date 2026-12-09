@@ -778,13 +778,25 @@ public sealed unsafe partial class BoundExpression
             {
                 return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Null });
             }
-            if (!TryConvertDate(_descriptors[d], dateArg, _active, out double oaDate, out ScalarOutcome dateFail))
+            OleUDate ud;
+            if (_stack[first].ExtendedDateTimeTag)
             {
-                return dateFail;
+                if (!TryReadExtendedDateTimeBytes(dateArg, out ExtendedDateTimeValue dt2))
+                {
+                    return FailAce(_descriptors[d], AceError.TypeMismatch);
+                }
+                ud = ToExtendedUDate(dt2);
             }
-            if (!ScalarFormat.TryDateToUDate(oaDate, out OleUDate ud, out _))
+            else
             {
-                return FailAce(_descriptors[d], AceError.InvalidProcedureCall);
+                if (!TryConvertDate(_descriptors[d], dateArg, _active, out double oaDate, out ScalarOutcome dateFail))
+                {
+                    return dateFail;
+                }
+                if (!ScalarFormat.TryDateToUDate(oaDate, out ud, out _))
+                {
+                    return FailAce(_descriptors[d], AceError.InvalidProcedureCall);
+                }
             }
             int effFdow = fdow == 0 ? ScalarFormat.GetSystemFirstDayOfWeek(_active.Lcid) : fdow;
             short wd = (short)((((ud.St.DayOfWeek + 1) - effFdow + 7) % 7) + 1);

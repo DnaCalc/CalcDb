@@ -999,7 +999,8 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         bool deferTableDefCountUpdate = false,
         IReadOnlyList<uint>? sessionReservedPages = null,
         bool reusableExtentSession = false,
-        bool allowNonContiguousReserved = false)
+        bool allowNonContiguousReserved = false,
+        bool allowInteriorReserved = false)
     {
         if (_pageCount == 0)
         {
@@ -1102,7 +1103,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         // one allocator of the insert (or the caller's shared allocator for multi-row catalog writes). When the session
         // holds an active page-1 extent reservation (evidence/r-q42-field-rule-and/rule-*, multirow-*), PlaceRow /
         // NewLvalPage consume contiguous pages from sessionReservedPages without re-editing page 1.
-        PageAllocator allocator = externalAllocator ?? new PageAllocator(_cache, _d, ExtentOf(seen), sessionReservedPages, allowNonContiguousReserved: allowNonContiguousReserved, reusableExtentSession: reusableExtentSession);
+        PageAllocator allocator = externalAllocator ?? new PageAllocator(_cache, _d, ExtentOf(seen), sessionReservedPages, allowNonContiguousReserved: allowNonContiguousReserved, reusableExtentSession: reusableExtentSession, allowInteriorReserved: allowInteriorReserved);
         List<PageEdit> edits = [];
         for (int lvIndex = 0; lvIndex < longValues.Count; lvIndex++)
         {

@@ -1559,7 +1559,8 @@ public sealed partial class SchemaWriter
                 Columns:
                 [
                     new(idColName, NativeTypes.Long, 2, 2, 0, 0, VariableColumnFlags, 0x08, 0, 4),
-                    new(fkColName, NativeTypes.Long, 1, 1, 0, 0, FlatFkScalarColumnFlags, 0x04, 4, 4),
+                    // ACE 16 writes FixedOffset=0 on the variable-slot-only complex FK scalar column (evidence/r-q2-ado-misc/create-cx 7391ca9d page 45).
+                    new(fkColName, NativeTypes.Long, 1, 1, 0, 0, FlatFkScalarColumnFlags, 0x04, 0, 4),
                     new("Value", NativeTypes.Text, 0, 0, 0, sortInfo, VariableColumnFlags, 0x00, 0, 510),
                 ],
                 PhysicalIndexes:

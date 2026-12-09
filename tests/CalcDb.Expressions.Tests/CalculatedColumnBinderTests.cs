@@ -82,6 +82,7 @@ public sealed class CalculatedColumnBinderTests
     [InlineData("Rnd()")]
     [InlineData("GenGUID()")]
     [InlineData("CStr([A])")]
+    [InlineData("CCur([A])")]
     [InlineData("Format([A], '000')")]
     [InlineData("DateAdd('d', [A], #1/1/2000#)")]
     [InlineData("DateDiff('d', [Dt], #1/1/2000#)")]
@@ -132,6 +133,12 @@ public sealed class CalculatedColumnBinderTests
         using ICalculatedExpression? broken = binder.BindCalculated(table, calcC, "[DroppedCol] & '-x'", admissionOnly: false, out CalculatedBindStatus sBroken, out _);
         Assert.Null(broken);
         Assert.Equal(CalculatedBindStatus.InvalidExpression, sBroken);
+
+        // evidence/r-q76-lab-ready-gate/calc-decimal00-avg-currency-and-joined-delete (6e2891041b.a1 call 26):
+        // CDec(12) in a calculated column returns SyntaxError (3950).
+        using ICalculatedExpression? cdec = binder.BindCalculated(table, calcC, "CDec(12)", admissionOnly: true, out CalculatedBindStatus sCDec, out _);
+        Assert.Null(cdec);
+        Assert.Equal(CalculatedBindStatus.SyntaxError, sCDec);
     }
 
     [Fact]

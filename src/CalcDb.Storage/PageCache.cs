@@ -594,26 +594,48 @@ public sealed partial class PageCache
     private PinResult Lead(LoadToken token, CancellationToken cancellation)
     {
         FrameSlot frame = _slots[token.Frame.Slot];
-        PageLoad load;
-        if (token.Kind == LoadKind.Spill)
+        PageLoad load = new PageLoad(false, "The page load failed unexpectedly.");
+        Exception? unhandled = null;
+        PagePin? pin = null;
+        try
         {
-            // A spill-source permit: the record stays live while it is read, because its image record is loading.
-            load = LoadFromSpill(token.Image, token.SpillOwner, token.Spill!.Value, frame.Backing);
-        }
-        else
-        {
-            using (cancellation.Register(() => Unwant(token, leader: true)))
+            if (token.Kind == LoadKind.Spill)
             {
-                // The read runs on the leading caller's thread, outside the latch; its waiters retain the token.
-                load = _source.Load(token.Image, frame.Backing, token.Unwanted.Token);
+                // A spill-source permit: the record stays live while it is read, because its image record is loading.
+                load = LoadFromSpill(token.Image, token.SpillOwner, token.Spill!.Value, frame.Backing);
+            }
+            else
+            {
+                using (cancellation.Register(() => Unwant(token, leader: true)))
+                {
+                    // The read runs on the leading caller's thread, outside the latch; its waiters retain the token.
+                    load = _source.Load(token.Image, frame.Backing, token.Unwanted.Token);
+                }
             }
         }
-        PagePin? pin;
-        lock (_latch)
+        catch (Exception ex)
         {
-            pin = CompleteLoad(token, load, retainedOnly: false);
+            unhandled = ex;
+            load = new PageLoad(false, ex.Message);
         }
-        token.Done.Set();
+        finally
+        {
+            try
+            {
+                lock (_latch)
+                {
+                    pin = CompleteLoad(token, load, retainedOnly: false);
+                }
+            }
+            finally
+            {
+                token.Done.Set();
+            }
+        }
+        if (unhandled is not null)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(unhandled).Throw();
+        }
         if (pin is not null)
         {
             return new PinResult(pin, null);
@@ -836,25 +858,35 @@ public sealed partial class PageCache
             ImageRecord r = frame.Record!;
             identity = new SpillRecordIdentity(r.Locker, r.Id, SpillRecordIdentity.StoredPage);
         }
-        SpillWriteResult written = _spill!.Write(identity, frame.Backing);
-        lock (_latch)
+        SpillWriteResult written = default;
+        bool wrote = false;
+        try
         {
-            SetFrameState(frame, FrameState.Immutable); // spilled bytes are sealed: a later edit makes a new revision
-            frame.IoReferences--;
-            ImageRecord r = frame.Record!;
-            if (written.Locator is { } locator)
+            written = _spill!.Write(identity, frame.Backing);
+            wrote = true;
+            return written;
+        }
+        finally
+        {
+            lock (_latch)
             {
-                _spillWrites++;
-                r.Source = ImageSource.Spill;
-                r.Spill = locator;
-                DropIfUnreferenced(r); // the last owner may have left while the record was written
-            }
-            else
-            {
-                _spillFailures++; // the resident image stays authoritative (T-PAGER-11)
+                SetFrameState(frame, FrameState.Immutable); // spilled bytes are sealed: a later edit makes a new revision
+                frame.IoReferences--;
+                ImageRecord r = frame.Record!;
+                if (wrote && written.Locator is { } locator)
+                {
+                    _spillWrites++;
+                    r.Source = ImageSource.Spill;
+                    r.Spill = locator;
+                    DropIfUnreferenced(r); // the last owner may have left while the record was written
+                }
+                else
+                {
+                    _spillFailures++; // the resident image stays authoritative (T-PAGER-11)
+                    DropIfUnreferenced(r);
+                }
             }
         }
-        return written;
     }
 
     /// <summary>

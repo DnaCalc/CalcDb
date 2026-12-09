@@ -62,6 +62,12 @@ public sealed class ActionSyntax : IDisposable
     /// <summary>The joined/multi-table target FROM tree of a joined <c>UPDATE</c>, or null for single-table <c>UPDATE</c>.</summary>
     public SelectSyntax? UpdateFrom { get; internal set; }
 
+    /// <summary>The joined/multi-table target FROM tree of a joined <c>DELETE</c>, or null for single-table <c>DELETE</c>.</summary>
+    public SelectSyntax? DeleteFrom { get; internal set; }
+
+    /// <summary>The target qualifier before <c>.*</c> of a joined <c>DELETE T.*</c>, or null.</summary>
+    public string? DeleteQualifier { get; internal set; }
+
     /// <summary>The SET assignments of <c>UPDATE</c>, in textual order.</summary>
     public List<SetAssignment> Assignments { get; } = [];
 
@@ -81,6 +87,8 @@ public sealed class ActionSyntax : IDisposable
         SourceSelect = null;
         UpdateFrom?.Dispose();
         UpdateFrom = null;
+        DeleteFrom?.Dispose();
+        DeleteFrom = null;
     }
 }
 
@@ -780,10 +788,14 @@ public static class ActionParser
             }
             TakeWord("DISTINCTROW");
             bool hasTargetSpec = false;
+            string? deleteQualifier = null;
+            bool isQualifiedStar = false;
             if (!IsWord("FROM"))
             {
                 // Accept '*', 'target.*', or a single column name before FROM (r-def-expr-sql/sql-delete-forms:
-                // DELETE *, DELETE Dm.*, DELETE d.*, DELETE ID FROM Dm all succeed on a single table).
+                // DELETE *, DELETE Dm.*, DELETE d.*, DELETE ID FROM Dm all succeed on a single table;
+                // evidence/r-q76-lab-ready-gate/calc-decimal00-avg-currency-and-joined-delete call 130:
+                // DELETE T.* FROM T INNER JOIN P ... succeeds).
                 hasTargetSpec = true;
                 if (TakeSymbol('*'))
                 {
@@ -799,7 +811,12 @@ public static class ActionParser
                     }
                     if (TakeSymbol('.'))
                     {
-                        if (!TakeSymbol('*') && Name(allowStopWord: true) is null)
+                        if (TakeSymbol('*'))
+                        {
+                            deleteQualifier = spec;
+                            isQualifiedStar = true;
+                        }
+                        else if (Name(allowStopWord: true) is null)
                         {
                             failure = SqlFailure.Ace(SqlPhase.Parse, 3130, SqlMessages.DeleteSyntaxError);
                             return null;
@@ -812,59 +829,94 @@ public static class ActionParser
                 failure = SqlFailure.Ace(SqlPhase.Parse, 3130, SqlMessages.DeleteSyntaxError);
                 return null;
             }
+            Skip();
+            int fromStart = _p;
+            SelectSyntax? deleteFrom = null;
+            string? target = null;
+            string? alias = null;
             if (IsSymbol('('))
             {
-                failure = Open("NotModelled.JoinedAction", "parenthesized joined DELETE source (single-table actions only in stretch 1)");
-                return null;
+                if (!hasTargetSpec)
+                {
+                    // evidence/r-q76-lab-ready-gate/calc-decimal00-avg-currency-and-joined-delete call 136:
+                    // joined DELETE without target table specifier -> 3128.
+                    failure = SqlFailure.Ace(SqlPhase.Parse, 3128, SqlMessages.SpecifyDeleteTable);
+                    return null;
+                }
+                if (!isQualifiedStar)
+                {
+                    failure = Open("NotModelled.JoinedAction", "joined DELETE without target.* (single-table actions only except DELETE target.*)");
+                    return null;
+                }
+                deleteFrom = SqlParser.ParseDeleteFrom(s, ref _p, parameters, out failure);
+                if (deleteFrom is null)
+                {
+                    return null;
+                }
             }
-            string? target = Name();
-            if (target is null)
+            else
             {
-                failure = SqlFailure.Ace(SqlPhase.Parse, 3131, "Syntax error in FROM clause.");
-                return null;
-            }
-            if (IsWord("IN"))
-            {
-                failure = Open("NotModelled.ExternalDatabaseAction", "DELETE FROM … IN 'file' (external database action)");
-                return null;
-            }
-            string? alias = null;
-            if (TakeWord("AS"))
-            {
-                alias = Name(allowStopWord: true);
-                if (alias is null)
+                target = Name();
+                if (target is null)
                 {
                     failure = SqlFailure.Ace(SqlPhase.Parse, 3131, "Syntax error in FROM clause.");
                     return null;
                 }
-            }
-            else if (!IsWord("WHERE") && !IsWord("WITH") && !IsWord("ORDER") && !IsWord("LIMIT") && !IsSymbol(',') && !IsSymbol(';') && !IsJoinStart() && !AtEnd())
-            {
-                alias = Name();
-            }
-            if (IsWord("LIMIT"))
-            {
-                // r-def-expr-sql/sql-delete-forms: DELETE FROM Dm LIMIT 1 -> 3131.
-                failure = SqlFailure.Ace(SqlPhase.Parse, 3131, "Syntax error in FROM clause.");
-                return null;
-            }
-            if (IsSymbol(','))
-            {
-                if (!hasTargetSpec)
+                if (IsWord("IN"))
                 {
-                    // r-def-expr-sql/sql-delete-forms: DELETE FROM Dm, One -> 3128.
-                    failure = SqlFailure.Ace(SqlPhase.Parse, 3128, SqlMessages.SpecifyDeleteTable);
+                    failure = Open("NotModelled.ExternalDatabaseAction", "DELETE FROM … IN 'file' (external database action)");
                     return null;
                 }
-                failure = Open("NotModelled.JoinedAction", "multi-table DELETE (single-table actions only in stretch 1)");
-                return null;
+                if (TakeWord("AS"))
+                {
+                    alias = Name(allowStopWord: true);
+                    if (alias is null)
+                    {
+                        failure = SqlFailure.Ace(SqlPhase.Parse, 3131, "Syntax error in FROM clause.");
+                        return null;
+                    }
+                }
+                else if (!IsWord("WHERE") && !IsWord("WITH") && !IsWord("ORDER") && !IsWord("LIMIT") && !IsSymbol(',') && !IsSymbol(';') && !IsJoinStart() && !AtEnd())
+                {
+                    alias = Name();
+                }
+                if (IsWord("LIMIT"))
+                {
+                    // r-def-expr-sql/sql-delete-forms: DELETE FROM Dm LIMIT 1 -> 3131.
+                    failure = SqlFailure.Ace(SqlPhase.Parse, 3131, "Syntax error in FROM clause.");
+                    return null;
+                }
+                if (IsSymbol(',') || IsJoinStart())
+                {
+                    if (!hasTargetSpec)
+                    {
+                        // r-def-expr-sql/sql-delete-forms: DELETE FROM Dm, One -> 3128;
+                        // evidence/r-q76-lab-ready-gate/calc-decimal00-avg-currency-and-joined-delete call 136: DELETE FROM T INNER JOIN P ... -> 3128.
+                        failure = SqlFailure.Ace(SqlPhase.Parse, 3128, SqlMessages.SpecifyDeleteTable);
+                        return null;
+                    }
+                    if (!isQualifiedStar || IsSymbol(','))
+                    {
+                        failure = Open("NotModelled.JoinedAction", "joined/multi-table DELETE (only DELETE target.* FROM ... JOIN ... is recorded)");
+                        return null;
+                    }
+                    _p = fromStart;
+                    deleteFrom = SqlParser.ParseDeleteFrom(s, ref _p, parameters, out failure);
+                    if (deleteFrom is null)
+                    {
+                        return null;
+                    }
+                    alias = null;
+                }
             }
-            if (IsJoinStart())
+            string effectiveTarget = deleteFrom is not null
+                ? FirstLeafTableName(deleteFrom.From[0]) ?? target ?? ""
+                : target!;
+            var action = new ActionSyntax(s, ActionKind.Delete, effectiveTarget, alias)
             {
-                failure = Open("NotModelled.JoinedAction", "joined DELETE (single-table actions only in stretch 1)");
-                return null;
-            }
-            var action = new ActionSyntax(s, ActionKind.Delete, target, alias);
+                DeleteFrom = deleteFrom,
+                DeleteQualifier = deleteQualifier,
+            };
             action.Parameters.AddRange(parameters);
             if (TakeWord("WHERE"))
             {

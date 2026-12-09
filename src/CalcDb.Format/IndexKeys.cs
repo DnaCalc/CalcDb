@@ -194,6 +194,10 @@ public static class IndexKeys
         written = 0;
         if (value.Kind == KeyValueKind.Null)
         {
+            if (key.Length < 1)
+            {
+                return false;
+            }
             key[0] = ascending ? (byte)0x00 : (byte)0xFF;
             written = 1;
             return true;
@@ -202,9 +206,35 @@ public static class IndexKeys
         {
             return false;
         }
-        key[0] = ascending ? (byte)0x7F : (byte)0x80;
-        written = 1 + TextKeys.Encode(sort, value.Text.Span, ascending, key[1..], extent);
-        return true;
+        ReadOnlySpan<char> units = TextKeys.KeyUnits(value.Text.Span, extent);
+        int needed = 1 + TextKeys.MaxPayloadBytes(sort, units.Length);
+        if (key.Length >= needed)
+        {
+            key[0] = ascending ? (byte)0x7F : (byte)0x80;
+            written = 1 + TextKeys.Encode(sort, value.Text.Span, ascending, key[1..], extent);
+            return true;
+        }
+        byte[]? rented = needed > 8192 ? System.Buffers.ArrayPool<byte>.Shared.Rent(needed) : null;
+        Span<byte> scratch = rented is null ? stackalloc byte[needed] : rented.AsSpan(0, needed);
+        try
+        {
+            scratch[0] = ascending ? (byte)0x7F : (byte)0x80;
+            int actualLen = 1 + TextKeys.Encode(sort, value.Text.Span, ascending, scratch[1..], extent);
+            if (actualLen > key.Length)
+            {
+                return false;
+            }
+            scratch[..actualLen].CopyTo(key);
+            written = actualLen;
+            return true;
+        }
+        finally
+        {
+            if (rented is not null)
+            {
+                System.Buffers.ArrayPool<byte>.Shared.Return(rented);
+            }
+        }
     }
 
     /// <summary>
@@ -220,6 +250,10 @@ public static class IndexKeys
         }
         if (value.Kind == KeyValueKind.Null)
         {
+            if (key.Length < 1)
+            {
+                return false;
+            }
             key[0] = ascending ? (byte)0x00 : (byte)0xFF;
             written = 1;
             return true;
@@ -270,6 +304,10 @@ public static class IndexKeys
             default:
                 return false;
         }
+        if (key.Length < 1 + width)
+        {
+            return false;
+        }
         key[0] = ascending ? (byte)0x7F : (byte)0x80;
         for (int i = 0; i < width; i++)
         {
@@ -291,6 +329,10 @@ public static class IndexKeys
         written = 0;
         if (value.Kind == KeyValueKind.Null)
         {
+            if (key.Length < 1)
+            {
+                return false;
+            }
             key[0] = ascending ? (byte)0x00 : (byte)0xFF;
             written = 1;
             return true;
@@ -323,6 +365,10 @@ public static class IndexKeys
         written = 0;
         if (value.Kind == KeyValueKind.Null)
         {
+            if (key.Length < 1)
+            {
+                return false;
+            }
             key[0] = ascending ? (byte)0x00 : (byte)0xFF;
             written = 1;
             return true;

@@ -164,4 +164,82 @@ public sealed unsafe class Wave69SyntaxAndGuidTests
         Assert.True(quoted.Ok);
         Assert.False(quoted.IsGuid);
     }
+
+    private sealed class Dt2Schema(TableDefinition table) : ExpressionSchema(table)
+    {
+        public override SlotBinding? Substitute(SyntaxNode node)
+        {
+            if (node.Kind == SyntaxKind.Name && node.Text is { } name)
+            {
+                if (name.Equals("D", StringComparison.OrdinalIgnoreCase))
+                {
+                    return new SlotBinding(0, VarType.Array | VarType.UI1, StaticType.Value, OperandOrigin.Field, IsExtendedDateTime: true);
+                }
+                if (name.Equals("D2", StringComparison.OrdinalIgnoreCase))
+                {
+                    return new SlotBinding(1, VarType.Array | VarType.UI1, StaticType.Value, OperandOrigin.Field, IsExtendedDateTime: true);
+                }
+            }
+            return null;
+        }
+    }
+
+    [Fact]
+    public void ExtendedDateTime_supports_In_and_Weekday_and_fails_3464_on_D_IN_D2()
+    {
+        // evidence/r-q76-lab-ready-gate/union-null-param-and-insert-note-coercion (b14a7ad016.a1 calls 66-77):
+        // Weekday(D) and D IN (literal_dt2, #date#) evaluate chronologically; D IN (D2) fails 3464 TypeMismatch.
+        var schema = new Dt2Schema(TableWithBracketedKeywordColumns());
+        static NativeVariant Dt2Array(int year, int month, int day, int hour, int minute, int second, int frac7)
+        {
+            long ticks = new DateTime(year, month, day).Ticks;
+            long days = ticks / ExtendedDateTimeValue.TicksPerDay;
+            long timeTicks = ((hour * 3600L + minute * 60L + second) * ExtendedDateTimeValue.TicksPerSecond) + frac7;
+            var val = new ExtendedDateTimeValue(days, timeTicks);
+            nint psa = SafeArrays.Create(VarType.UI1, (0, ExtendedDateTimeCodec.PayloadBytes));
+            byte* dst = (byte*)SafeArrays.ElementPointer(psa, 0);
+            var span = new Span<byte>(dst, ExtendedDateTimeCodec.PayloadBytes);
+            ExtendedDateTimeCodec.Encode(val, ExtendedDateTimeWriteMode.DaoTable, span);
+            return new NativeVariant { Vt = (ushort)(VarType.Array | VarType.UI1), Pointer = psa };
+        }
+
+        NativeVariant dArr = Dt2Array(2026, 3, 5, 13, 45, 1, 1_234_567); // 2026-03-05 is Thursday (Weekday=5)
+        NativeVariant d2Arr = Dt2Array(2026, 3, 5, 13, 45, 1, 1_234_567);
+        using var ownedD = OwnedVariant.TakeArray(dArr.Pointer, VarType.UI1);
+        using var ownedD2 = OwnedVariant.TakeArray(d2Arr.Pointer, VarType.UI1);
+        var row = new ArrayRow(*ownedD.Pointer, *ownedD2.Pointer);
+
+        using (ExpressionSyntax synWd = ExpressionSyntax.Parse("Weekday(D)"))
+        using (BoundExpression? bWd = BoundExpression.Bind(synWd.Root!, schema, Ctx, out ExpressionFailure? fWd))
+        {
+            Assert.Null(fWd);
+            Assert.True(bWd!.Evaluate(row), bWd.LastFailure?.ToString());
+            Assert.Equal((ushort)VarType.I2, bWd.Value.Vt);
+            Assert.Equal(5, (short)bWd.Value.Int64);
+        }
+
+        using (ExpressionSyntax synInHit = ExpressionSyntax.Parse("D IN ('2026-03-05 13:45:01.1234567', #2024-01-01#)"))
+        using (BoundExpression? bInHit = BoundExpression.Bind(synInHit.Root!, schema, Ctx, out ExpressionFailure? fInHit))
+        {
+            Assert.Null(fInHit);
+            Assert.True(bInHit!.Evaluate(row), bInHit.LastFailure?.ToString());
+            Assert.Equal(-1, (short)bInHit.Value.Int64);
+        }
+
+        using (ExpressionSyntax synInMiss = ExpressionSyntax.Parse("D IN (#2024-01-01#, #1899-12-30#)"))
+        using (BoundExpression? bInMiss = BoundExpression.Bind(synInMiss.Root!, schema, Ctx, out ExpressionFailure? fInMiss))
+        {
+            Assert.Null(fInMiss);
+            Assert.True(bInMiss!.Evaluate(row), bInMiss.LastFailure?.ToString());
+            Assert.Equal(0, (short)bInMiss.Value.Int64);
+        }
+
+        using (ExpressionSyntax synInTwo = ExpressionSyntax.Parse("D IN (D2)"))
+        using (BoundExpression? bInTwo = BoundExpression.Bind(synInTwo.Root!, schema, Ctx, out ExpressionFailure? fInTwo))
+        {
+            Assert.Null(fInTwo);
+            Assert.False(bInTwo!.Evaluate(row));
+            Assert.Equal(3464, bInTwo.LastFailure?.Number);
+        }
+    }
 }

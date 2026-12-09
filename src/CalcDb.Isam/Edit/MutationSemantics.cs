@@ -48,6 +48,8 @@ public enum CalculatedBindStatus : byte
     Admitted,
     /// <summary>Disallowed at DDL admission time (ACE 3859).</summary>
     Disallowed,
+    /// <summary>Syntax error at calculated-column DDL admission time (ACE 3950, e.g. CDec in calculated column).</summary>
+    SyntaxError,
     /// <summary>Stored expression is invalid/dangling against the current table columns (ACE 3883 on open/update).</summary>
     InvalidExpression,
     /// <summary>Expression shape or function CalcDb does not model yet.</summary>

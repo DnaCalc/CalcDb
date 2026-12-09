@@ -7,7 +7,7 @@ using CalcDb.Values.Scalar;
 namespace CalcDb.Sql;
 
 /// <summary>One bound <c>SET column = expression</c> assignment of an <c>UPDATE</c> action (II-11 §24).</summary>
-public sealed record BoundAssignment(ColumnDescriptor Column, BoundExpression Value, Fragment Syntax);
+public sealed record BoundAssignment(ColumnDescriptor Column, BoundExpression Value, Fragment Syntax, int SourceSlot = 0);
 
 /// <summary>
 /// A bound single-table action plan (W-07/actions; II-11 §§22–28): target table, destination columns, bound RHS/VALUES/WHERE
@@ -114,9 +114,10 @@ public sealed class BoundAction : IDisposable
         {
             return BindMakeTable(syntax, database, out failure, hostContext);
         }
-        bool isJoinedUpdate = syntax.Kind == ActionKind.Update && syntax.UpdateFrom is not null;
+        bool isJoinedAction = (syntax.Kind == ActionKind.Update && syntax.UpdateFrom is not null)
+            || (syntax.Kind == ActionKind.Delete && syntax.DeleteFrom is not null);
         TableDefinition? targetTable = null;
-        if (!isJoinedUpdate)
+        if (!isJoinedAction)
         {
             if (database.IsQuery(syntax.TargetName))
             {
@@ -575,8 +576,7 @@ public sealed class BoundAction : IDisposable
             Source,
             bindSubquery: (node, enclosing, leftContract) => BindActionSubquery(database, node, enclosing, leftContract));
 
-        int? targetSlotIndex = null;
-        var seen = new HashSet<int>();
+        var seen = new HashSet<(int Slot, int Ordinal)>();
         string? unknownUnqualifiedColumn = null;
 
         foreach (SetAssignment a in _syntax.Assignments)
@@ -602,7 +602,11 @@ public sealed class BoundAction : IDisposable
                 {
                     return SqlFailure.Ace(SqlPhase.Bind, 3079, $"The specified field '{a.Column}' could refer to more than one table listed in the FROM clause of your SQL statement.");
                 }
-                col = matchedSlot!.Column(a.Column);
+                if (matchedSlot!.Subquery is not null)
+                {
+                    return SqlFailure.Open(SqlPhase.Bind, "NotModelled.JoinedAction", "UPDATE targeting a derived subquery source is not recorded");
+                }
+                col = matchedSlot.Column(a.Column);
                 if (col is null)
                 {
                     return SqlFailure.Open(SqlPhase.Bind, "NotModelled.UnknownUpdateColumn", $"UPDATE SET target column '{qual}.{a.Column}' is not a column of '{matchedSlot.TableName}'");
@@ -613,7 +617,15 @@ public sealed class BoundAction : IDisposable
                 int colMatches = 0;
                 foreach (SourceSlot s in boundFrom.SourceList)
                 {
-                    if (s.Column(a.Column) is { } candidate)
+                    if (s.Subquery is not null)
+                    {
+                        if (s.SubqueryColumn(a.Column) >= 0)
+                        {
+                            matchedSlot = s;
+                            colMatches++;
+                        }
+                    }
+                    else if (s.Column(a.Column) is { } candidate)
                     {
                         matchedSlot = s;
                         col = candidate;
@@ -637,23 +649,17 @@ public sealed class BoundAction : IDisposable
                     }
                     return SqlFailure.Open(SqlPhase.Bind, "NotModelled.UnknownUpdateColumn", $"UPDATE SET target column '{a.Column}' is not a column of any source table");
                 }
+                if (matchedSlot!.Subquery is not null)
+                {
+                    return SqlFailure.Open(SqlPhase.Bind, "NotModelled.JoinedAction", "UPDATE targeting a derived subquery source is not recorded");
+                }
             }
-
-            if (matchedSlot!.Subquery is not null)
-            {
-                return SqlFailure.Open(SqlPhase.Bind, "NotModelled.JoinedAction", "UPDATE targeting a derived subquery source is not recorded");
-            }
-            if (targetSlotIndex is { } prevSlot && prevSlot != matchedSlot.Index)
-            {
-                return SqlFailure.Open(SqlPhase.Bind, "NotModelled.MultiTableSetUpdate", "UPDATE SET assigning columns across multiple source tables in one statement is not recorded");
-            }
-            targetSlotIndex = matchedSlot.Index;
 
             if (col!.CalculatedResultType is not null || (col.ExtendedFlags & 0xC0) != 0)
             {
                 return SqlFailure.Ace(SqlPhase.Bind, 3113, $"Cannot update '{col.Name}'; field not updateable.");
             }
-            if (!seen.Add(col.Ordinal))
+            if (!seen.Add((matchedSlot!.Index, col.Ordinal)))
             {
                 return SqlFailure.Ace(SqlPhase.Bind, 3063, SqlMessages.DuplicateDestination(a.Column));
             }
@@ -661,7 +667,7 @@ public sealed class BoundAction : IDisposable
             {
                 return rf;
             }
-            _assignments.Add(new BoundAssignment(col, rhs!, a.Value));
+            _assignments.Add(new BoundAssignment(col, rhs!, a.Value, matchedSlot.Index));
         }
 
         if (_syntax.Where is { } where)
@@ -681,8 +687,12 @@ public sealed class BoundAction : IDisposable
             }
             return SqlFailure.Open(SqlPhase.Bind, "NotModelled.UnknownUpdateColumn", $"UPDATE SET target column '{unknownUnqualifiedColumn}' is not a column of any source table");
         }
+        if (boundFrom.SourceList.Any(static s => s.Subquery is not null))
+        {
+            return SqlFailure.Open(SqlPhase.Bind, "NotModelled.JoinedAction", "joined UPDATE involving a derived subquery source is not recorded");
+        }
 
-        SourceSlot targetSlot = boundFrom.SourceList[targetSlotIndex!.Value];
+        SourceSlot targetSlot = boundFrom.SourceList[_assignments[0].SourceSlot];
         UpdateTargetSlot = targetSlot.Index;
         TargetTable = targetSlot.Table;
         TargetName = targetSlot.TableName;
@@ -691,6 +701,63 @@ public sealed class BoundAction : IDisposable
 
     private SqlFailure? BindDelete(ISqlDatabase database)
     {
+        if (_syntax.DeleteFrom is { } deleteFrom)
+        {
+            BoundSelect? boundFrom = BoundSelect.BindUpdateSources(deleteFrom, database, ParameterList, out SqlFailure? df, HostContext);
+            if (boundFrom is null)
+            {
+                return df;
+            }
+            UpdateSelect = boundFrom;
+            if (boundFrom.ParametersFailure is { } pf)
+            {
+                ParametersFailure ??= pf;
+            }
+            if (boundFrom.SourceList.Any(static s => s.Subquery is not null))
+            {
+                return SqlFailure.Open(SqlPhase.Bind, "NotModelled.JoinedAction", "joined DELETE involving a derived subquery source is not recorded");
+            }
+            string qual = _syntax.DeleteQualifier!;
+            SourceSlot? matchedSlot = null;
+            int qualMatches = 0;
+            foreach (SourceSlot s in boundFrom.SourceList)
+            {
+                if (string.Equals(s.ScopeName, qual, StringComparison.OrdinalIgnoreCase))
+                {
+                    matchedSlot = s;
+                    qualMatches++;
+                }
+            }
+            if (qualMatches == 0)
+            {
+                return SqlFailure.Open(SqlPhase.Bind, "NotModelled.JoinedAction", $"DELETE target qualifier '{qual}' does not match any FROM source");
+            }
+            if (qualMatches > 1)
+            {
+                return SqlFailure.Ace(SqlPhase.Bind, 3079, $"The specified field '{qual}.*' could refer to more than one table listed in the FROM clause of your SQL statement.");
+            }
+            UpdateTargetSlot = matchedSlot!.Index;
+            TargetTable = matchedSlot.Table;
+            TargetName = matchedSlot.TableName;
+            if (_syntax.Where is { } joinedWhere)
+            {
+                var scope = new BoundSelect.SourceScope(
+                    boundFrom.SourceList,
+                    [],
+                    ParameterList,
+                    Source,
+                    bindSubquery: (node, enclosing, leftContract) => BindActionSubquery(database, node, enclosing, leftContract))
+                {
+                    InWhere = true,
+                };
+                if (BindExpression(joinedWhere, scope, out BoundExpression? boundWhere) is { } wf)
+                {
+                    return wf;
+                }
+                Where = boundWhere;
+            }
+            return null;
+        }
         if (_syntax.Where is { } where)
         {
             string scopeName = _syntax.TargetAlias ?? _syntax.TargetName;

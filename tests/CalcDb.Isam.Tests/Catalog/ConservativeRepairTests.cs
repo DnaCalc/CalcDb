@@ -1218,4 +1218,97 @@ public sealed class ConservativeRepairTests
         Assert.Equal(2, salvagedDef.PhysicalIndexes.Count);
         Assert.Contains(salvagedDef.LogicalIndexes, l => l.Name == "UQ_T_NullUq_Code");
     }
+
+    [Fact]
+    public void Salvage_zero_verified_row_table_suppression_emits_entry_and_prunes_broken_fk_physical_index()
+    {
+        // II-14 §25 / ConservativeRepairer:
+        // 1) A table whose rows are unreadable/unverified increments SuppressedTableCount and records SuppressTableWithNoVerifiedRows.
+        // 2) Pass 2 broken FK suppression prunes unreferenced PhysicalIndexes and remaps LogicalIndex.PhysicalNumber.
+        byte[] empty = NewDatabaseSynthesizer.SynthesizeImage(
+            new NewDatabaseRequest(FileFormat.Ace2007, NewDatabaseRequest.GeneralLegacySort, NewDatabaseRequest.WesternCodePage,
+                BitConverter.DoubleToUInt64Bits(FixedTimestamp.ToOADate()), IncrementComplexTypeUpdateUlp: false),
+            D);
+        using var session = new MemorySession(empty);
+        ulong dateBits = 0x40E6A2B93C4A6224UL;
+
+        Assert.True(session.Writer().CreateTable(
+            session.Workspace,
+            new CreateTableRequest(
+                "Parents",
+                [new NewField("ID", NewFieldType.Long)],
+                SchemaRoute.Sql,
+                Indexes: [new NewIndex("PK_Parents", ["ID"], PrimaryKey: true)]),
+            dateBits,
+            dateBits).Succeeded);
+        session.Close();
+
+        Assert.True(session.Writer().CreateTable(
+            session.Workspace,
+            new CreateTableRequest(
+                "Children",
+                [new NewField("Cid", NewFieldType.Long), new NewField("PId", NewFieldType.Long)],
+                SchemaRoute.Sql,
+                Indexes: [new NewIndex("PK_Children", ["Cid"], PrimaryKey: true)],
+                ForeignKey: new NewForeignKey("FK_Ch_Pa", ["PId"], "Parents", ["ID"])),
+            dateBits,
+            dateBits).Succeeded);
+        session.Close();
+
+        (TableDefinition pDef, TableEditContext pCtx, _) = session.OpenTable("Parents");
+        using (var pCur = TableCursor.Open(new PageSource(session.Cache), D, pDef, session.Pages, 1, out _)! )
+        using (var pFrame = new EditFrame(pCtx, pCur, session.Workspace))
+        {
+            Assert.True(pFrame.AddNew().Succeeded);
+            Assert.True(pFrame.Assign(pDef.Columns[0], I4(1)).Succeeded);
+            Assert.True(pFrame.Update().Succeeded);
+        }
+        session.Close();
+
+        (TableDefinition cDef, TableEditContext cCtx, _) = session.OpenTable("Children");
+        using (var cCur = TableCursor.Open(new PageSource(session.Cache), D, cDef, session.Pages, 1, out _)! )
+        using (var cFrame = new EditFrame(cCtx, cCur, session.Workspace))
+        {
+            Assert.True(cFrame.AddNew().Succeeded);
+            Assert.True(cFrame.Assign(cDef.Columns[0], I4(10)).Succeeded);
+            Assert.True(cFrame.Assign(cDef.Columns[1], I4(1)).Succeeded);
+            Assert.True(cFrame.Update().Succeeded);
+        }
+        session.Close();
+
+        // Find Parents' data page and corrupt it so zero rows of Parents verify while TDEF stays readable.
+        byte[] damaged = session.Snapshot();
+        var pOwned = MapPages.InlinePages(damaged.AsSpan((int)pDef.OwnedMap.Page * D.PageSize, D.PageSize), pDef.OwnedMap.Row, D, out _)
+            ?? throw new InvalidOperationException("Parents owned map expected inline");
+        Assert.NotEmpty(pOwned);
+        uint pDataPage = pOwned[0];
+        damaged[(int)(pDataPage * D.PageSize)] = 0x99; // invalid page kind on Parents' only data page
+
+        ConservativeRepairResult result = ConservativeRepairer.Salvage(damaged);
+        Assert.NotNull(result.DestinationImage);
+        Assert.True(result.Manifest.SuppressedObjectCount >= 1);
+        Assert.Contains(result.Manifest.Entries, e =>
+            e.ObjectName == "Parents"
+            && e.DamageClass == DamageClass.CorruptHeaderOrPageBounds
+            && e.RecoveryAction == "SuppressTableWithNoVerifiedRows");
+        Assert.Contains(result.Manifest.Entries, e =>
+            e.ObjectName == "Children"
+            && e.DamageClass == DamageClass.BrokenCatalogLink
+            && e.RecoveryAction == "SuppressBrokenForeignKeyConstraint");
+
+        InspectionReport report = Inspector.Inspect(result.DestinationImage!, D);
+        Assert.Empty(report.Problems);
+
+        using var outMem = new MemoryDatabaseFile(result.DestinationImage!, D.PageSize);
+        var outCache = new PageCache(outMem, outMem.Incarnation, D.PageSize, 64);
+        CatalogSnapshot outCat = CatalogBootstrap.Open(outCache, D, outMem.PageCount, out _, readProperties: false)!;
+        CatalogEntry chOut = outCat.LocalTables(D).Single(t => t.Name == "Children");
+        TableDefinition chOutDef = TableDefDecoder.Decode(
+            TableDefSegmentView.Open((uint)chOut.Id, p => result.DestinationImage!.AsMemory((int)(p * D.PageSize), D.PageSize), D, 16, out _)!,
+            (uint)chOut.Id, D, out _)!;
+        Assert.Single(chOutDef.PhysicalIndexes);
+        Assert.Single(chOutDef.LogicalIndexes);
+        Assert.Equal(0, chOutDef.PhysicalIndexes[0].Number);
+        Assert.Equal(0, chOutDef.LogicalIndexes[0].PhysicalNumber);
+    }
 }
