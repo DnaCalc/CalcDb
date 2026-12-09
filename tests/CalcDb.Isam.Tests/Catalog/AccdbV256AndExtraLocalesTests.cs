@@ -135,10 +135,13 @@ public sealed class AccdbV256AndExtraLocalesTests
             new NewDatabaseRequest(FileFormat.Ace2007, NewDatabaseRequest.GeneralSort, 1252, ts), D));
 
         // Unrecorded characters/casings in TryEncodeLocaleTextKey.
-        // Czech "Ch"/"ch" and "ř" were recorded in r-q63-ready-gate/sort-non-general-collation-keys-accdb (0185fad55b.a1);
-        // other unrecorded Czech characters such as "ž" remain refused.
+        // Czech "Ch"/"ch" and "ř" were recorded in r-q63-ready-gate/sort-non-general-collation-keys-accdb (0185fad55b.a1),
+        // and lowercase "ž" in evidence/r-q77-lab-ready-gate/estonian-1061-and-digraph-case-collations/r-q77-lab-ready-gate.estonian-1061-and-digraph-case-collations.ee68f07012.a1.json (q77-cs p45: 7F 79 05 01 00);
+        // other unrecorded Czech characters such as "\u05D0" remain refused.
         Span<byte> buf = stackalloc byte[256];
-        Assert.False(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.CzechSort, "ž", true, buf, out _));
+        Assert.True(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.CzechSort, "ž", true, buf, out int csZCaron));
+        Assert.Equal([0x7F, 0x79, 0x05, 0x01, 0x00], buf[..csZCaron].ToArray());
+        Assert.False(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.CzechSort, "\u05D0", true, buf, out _));
         // evidence/r-q75-lab-ready-gate/non-english-collations-keys-accdb (7c93677578.a1 after-tr-close p45): Turkish 'İ' encodes as 7F 59 01 00; unrecorded 'ž' stays refused.
         Assert.True(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.TurkishSort, "İ", true, buf, out int trDotI));
         Assert.Equal([0x7F, 0x59, 0x01, 0x00], buf[..trDotI].ToArray());

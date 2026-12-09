@@ -383,7 +383,11 @@ public static class ExtendedDateTimeCodec
         1L,
     ];
 
-    /// <summary>Decode any valid 42-byte <c>DATETIME2</c> payload (15- or 19-digit days, scale 0..7).</summary>
+    /// <summary>
+    /// Decode any valid 42-byte <c>DATETIME2</c> payload (15- or 19-digit days, scale 0..7; II-04 §5.5, R-FMT-2,
+    /// <c>evidence/r-q77-lab-ready-gate/sql-replace-default-dt2-forms-and-guid-where</c> <c>c92cc58be8.a1</c> page 66).
+    /// Noncanonical leading signs/spaces and non-NUL trailing slack remain refused until a probe records them.
+    /// </summary>
     public static bool TryDecode(ReadOnlySpan<byte> bytes, out ExtendedDateTimeValue value)
     {
         value = default;
@@ -400,7 +404,7 @@ public static class ExtendedDateTimeCodec
         }
         ReadOnlySpan<byte> rest = text[(colon1 + 1)..];
         int colon2 = rest.IndexOf((byte)':');
-        if (colon2 <= 0 || colon2 + 1 >= rest.Length)
+        if (colon2 <= 0)
         {
             return false;
         }

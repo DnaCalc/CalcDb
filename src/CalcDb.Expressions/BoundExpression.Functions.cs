@@ -1587,7 +1587,9 @@ public sealed unsafe partial class BoundExpression
                     return true;
                 }
             }
-            int start = 1, count = -1, compare = 0;
+            // R-EXPR-1 (evidence/r-q77-lab-ready-gate/sql-replace-default-dt2-forms-and-guid-where c92cc58be8.a1 calls 40..67):
+            // omitted compare defaults to 1 (vbTextCompare); explicit 0 (binary), 1 (text), and 2 (database) are all admitted.
+            int start = 1, count = -1, compare = 1;
             if (n >= 4)
             {
                 NativeVariant stVal = _stack[first + 3].Value;

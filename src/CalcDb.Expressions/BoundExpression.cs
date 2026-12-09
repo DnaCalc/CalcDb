@@ -33,7 +33,7 @@ public readonly record struct ColumnBinding(int Source, ColumnDescriptor Column)
 /// result, W-06/parser-binder-scan): its slot in <see cref="IExpressionRow.Slot"/>, its declared type, its static type,
 /// and its operand origin.
 /// </summary>
-public readonly record struct SlotBinding(int Slot, VarType Declared, StaticType Type, OperandOrigin Origin = OperandOrigin.Field, bool IsExtendedDateTime = false, bool IsGuid = false, bool AllowBareBinary = false);
+public readonly record struct SlotBinding(int Slot, VarType Declared, StaticType Type, OperandOrigin Origin = OperandOrigin.Field, bool IsExtendedDateTime = false, bool IsGuid = false, bool AllowBareBinary = false, bool IsDeclaredParameter = false);
 
 /// <summary>The 8 SQL domain aggregate functions (II-10 §27; qualified.md R-EXPR-1 DomainFunction).</summary>
 public enum DomainFunction : byte
@@ -292,7 +292,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
         _usesSubqueries = b.UsesSubqueries;
         _usesDomainFunctions = b.UsesDomainFunctions;
         _stack = new Slot[Math.Max(1, b.MaxDepth)];
-        _ownedTexts = ownedTexts;
+        _ownedTexts = b.OwnedTexts.Count == 0 ? ownedTexts : [.. ownedTexts, .. b.OwnedTexts];
         _scratch = new nint[_fields.Length];
         _scratchUnits = new int[_fields.Length];
         _hostContext = hostContext;
@@ -403,6 +403,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
         LoadSlot,
         Unary,
         Binary,
+        GuidTextParamEqual,
         Ternary,
 
         /// <summary>Like with a constant compiled pattern; <see cref="Instruction.Flag"/> marks a subject that leads an index.</summary>
@@ -530,7 +531,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
         }
         catch (BindError e)
         {
-            b.DisposeHostFunctions();
+            b.DisposePending();
             failure = e.Failure;
             admissionCause = b.AdmissionCause;
             return null;
@@ -576,7 +577,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
         }
         catch (BindError e)
         {
-            b.DisposeHostFunctions();
+            b.DisposePending();
             failure = e.Failure;
             return null;
         }
@@ -630,6 +631,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
         }
         catch (BindError e)
         {
+            b.DisposePending();
             failure = e.Failure;
             return null;
         }
@@ -1074,6 +1076,30 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     sp++;
                     continue;
                 }
+                case Op.GuidTextParamEqual:
+                {
+                    Slot guidSlot = ins.Flag ? stack[sp - 1] : stack[sp - 2];
+                    Slot paramSlot = ins.Flag ? stack[sp - 2] : stack[sp - 1];
+                    bool guidIsNull = guidSlot.Value.Vt == (ushort)VarType.Null;
+                    bool paramIsBstr = paramSlot.Value.Vt == (ushort)VarType.Bstr;
+                    bool recordedParamText = paramIsBstr && IsRecordedGuidTextParamEqualityInput(Bstrs.Chars(paramSlot.Value.Pointer));
+                    Release(ref stack[sp - 1]);
+                    Release(ref stack[sp - 2]);
+                    sp -= 2;
+                    if (!recordedParamText)
+                    {
+                        LastFailure = ExpressionFailure.Open(
+                            ExpressionPhase.Evaluate,
+                            "NotModelled.FieldType",
+                            "comparing a GUID column against an unrecorded parameter value form in WHERE");
+                        Unwind(sp);
+                        return false;
+                    }
+                    r = guidIsNull
+                        ? ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Null })
+                        : ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.I2, Int64 = 0 });
+                    break;
+                }
                 default:
                     r = Between(ref sp, ins);
                     break;
@@ -1292,6 +1318,28 @@ public sealed unsafe partial class BoundExpression : IDisposable
         fail = ScalarOutcome.Fail(ScalarFailure.Ace(AceError.TypeMismatch, desc.Site, desc.Operation));
         return false;
     }
+
+    private static readonly System.Buffers.SearchValues<char> UnprobedGuidDelimiters =
+        System.Buffers.SearchValues.Create(['{', '}', '(', ')']);
+
+    private static bool IsRecordedNonMatchingGuidWhereText(ReadOnlySpan<char> text)
+    {
+        if (text.Length == 0 || Guid.TryParseExact(text, "D", out _))
+        {
+            return true;
+        }
+        if (text.Length >= 8
+            && text.StartsWith("{guid ", StringComparison.OrdinalIgnoreCase)
+            && text[^1] == '}'
+            && Guid.TryParseExact(text.Slice(6, text.Length - 7).Trim(), "B", out _))
+        {
+            return true;
+        }
+        return !text.ContainsAny(UnprobedGuidDelimiters) && !Guid.TryParse(text, out _);
+    }
+
+    private static bool IsRecordedGuidTextParamEqualityInput(ReadOnlySpan<char> text) =>
+        Guid.TryParseExact(text, "B", out _) || IsRecordedNonMatchingGuidWhereText(text);
 
     private static OleUDate ToExtendedUDate(ExtendedDateTimeValue dt2)
     {
@@ -1944,13 +1992,20 @@ public sealed unsafe partial class BoundExpression : IDisposable
 
         public SandboxAdmissionCause AdmissionCause { get; private set; } = SandboxAdmissionCause.None;
 
-        public void DisposeHostFunctions()
+        public List<nint> OwnedTexts { get; } = [];
+
+        public void DisposePending()
         {
             foreach (BoundFunction bf in HostFunctions)
             {
                 bf.Dispose();
             }
             HostFunctions.Clear();
+            foreach (nint bstr in OwnedTexts)
+            {
+                Bstrs.Free(bstr);
+            }
+            OwnedTexts.Clear();
         }
 
         public bool UsesSlots { get; private set; }
@@ -2173,17 +2228,59 @@ public sealed unsafe partial class BoundExpression : IDisposable
                         Program.Add(new Instruction(Op.Binary, 0, Descriptor(node.Operation, node.Offset, 2, leftG.Contract, rightG.Contract)));
                         return new Bound(StaticType.Boolean, BooleanExpression, Math.Max(leftG.Depth, rightG.Depth + 1));
                     }
-                    if (schema.IsWhereContext
-                        && other is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text, Text: { } guidText }
-                        && !Guid.TryParseExact(guidText, "B", out _))
+                    if (schema.IsWhereContext && other is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text, Text: { } guidText })
                     {
-                        // evidence/r-q73-lab-ready-gate/guid-literal-coercion-and-dt2-put-accdb (r-q73-q5b.a1 call 46):
-                        // WHERE R = '{guid {...}}' returns EOF (Null stays Null, any non-null GUID is False for =, True for <>).
-                        Bound first = Bind(guidNode, at, allowGuid: true);
-                        Bound second = Bind(guidNode, at + 1, allowGuid: true);
-                        ScalarOperation cmpOp = node.Operation == ScalarOperation.Equal ? ScalarOperation.NotEqual : ScalarOperation.Equal;
-                        Program.Add(new Instruction(Op.Binary, 0, Descriptor(cmpOp, node.Offset, 2, first.Contract, second.Contract)));
-                        return new Bound(StaticType.Boolean, BooleanExpression, Math.Max(first.Depth, second.Depth + 1));
+                        if (Guid.TryParseExact(guidText, "B", out Guid bracedGuid))
+                        {
+                            // evidence/r-q77-lab-ready-gate/sql-replace-default-dt2-forms-and-guid-where (c92cc58be8.a1 calls 128, 132):
+                            // WHERE R = '{xxxxxxxx-...}' returns 0 rows (`"{guid {...}}"` != `"{...}"`), whereas
+                            // WHERE R <> '{xxxxxxxx-...}' excludes the matching GUID row (returning all other non-null rows).
+                            if (node.Operation == ScalarOperation.Equal)
+                            {
+                                Bound leftEq = Bind(node.Left!, at, allowGuid: true);
+                                Bound rightEq = Bind(node.Right!, at + 1, allowGuid: true);
+                                Program.Add(new Instruction(Op.Binary, 0, Descriptor(ScalarOperation.Equal, node.Offset, 2, leftEq.Contract, rightEq.Contract)));
+                                return new Bound(StaticType.Boolean, BooleanExpression, Math.Max(leftEq.Depth, rightEq.Depth + 1));
+                            }
+                            string canonical = "{guid " + bracedGuid.ToString("B").ToUpperInvariant() + "}";
+                            nint bstr = Bstrs.FromUnits(canonical.Length, canonical, static (span, s) => s.AsSpan().CopyTo(span));
+                            OwnedTexts.Add(bstr);
+                            var guidLiteral = new SyntaxNode
+                            {
+                                Kind = SyntaxKind.Literal,
+                                Literal = LiteralKind.Guid,
+                                Value = new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = bstr },
+                                Text = canonical,
+                                Offset = other.Offset,
+                            };
+                            Bound leftNe = Bind(leftGuid ? guidNode : guidLiteral, at, allowGuid: true);
+                            Bound rightNe = Bind(leftGuid ? guidLiteral : guidNode, at + 1, allowGuid: true);
+                            Program.Add(new Instruction(Op.Binary, 0, Descriptor(ScalarOperation.NotEqual, node.Offset, 2, leftNe.Contract, rightNe.Contract)));
+                            return new Bound(StaticType.Boolean, BooleanExpression, Math.Max(leftNe.Depth, rightNe.Depth + 1));
+                        }
+                        if (IsRecordedNonMatchingGuidWhereText(guidText))
+                        {
+                            // evidence/r-q73-lab-ready-gate/guid-literal-coercion-and-dt2-put-accdb (r-q73-q5b.a1 call 46) &
+                            // evidence/r-q77-lab-ready-gate/sql-replace-default-dt2-forms-and-guid-where (c92cc58be8.a1 calls 112..127, 136..151):
+                            // WHERE R = '...' / <> '...' with '{guid {...}}', 'hello', '', or unbraced '1111...' returns
+                            // False for = and True for <> on every non-null GUID row (Null stays Null).
+                            Bound first = Bind(guidNode, at, allowGuid: true);
+                            Bound second = Bind(guidNode, at + 1, allowGuid: true);
+                            ScalarOperation cmpOp = node.Operation == ScalarOperation.Equal ? ScalarOperation.NotEqual : ScalarOperation.Equal;
+                            Program.Add(new Instruction(Op.Binary, 0, Descriptor(cmpOp, node.Offset, 2, first.Contract, second.Contract)));
+                            return new Bound(StaticType.Boolean, BooleanExpression, Math.Max(first.Depth, second.Depth + 1));
+                        }
+                    }
+                    if (schema.IsWhereContext
+                        && node.Operation == ScalarOperation.Equal
+                        && schema.Substitute(other) is { Origin: OperandOrigin.Parameter, Declared: VarType.Bstr, IsDeclaredParameter: true })
+                    {
+                        // evidence/r-q77-lab-ready-gate/sql-replace-default-dt2-forms-and-guid-where (c92cc58be8.a1 calls 152..165):
+                        // PARAMETERS R Text(50); WHERE TG.R = R returns 0 rows (without matching formatted "{guid {...}}" strings).
+                        Bound leftParam = Bind(node.Left!, at, allowGuid: true);
+                        Bound rightParam = Bind(node.Right!, at + 1, allowGuid: true);
+                        Program.Add(new Instruction(Op.GuidTextParamEqual, 0, -1, Flag: !leftGuid));
+                        return new Bound(StaticType.Boolean, BooleanExpression, Math.Max(leftParam.Depth, rightParam.Depth + 1));
                     }
                 }
             }
@@ -2197,7 +2294,8 @@ public sealed unsafe partial class BoundExpression : IDisposable
         }
 
         private bool IsGuidFieldNode(SyntaxNode node) =>
-            node is { Kind: SyntaxKind.Name, Text: { } name }
+            schema.Substitute(node) is null
+            && node is { Kind: SyntaxKind.Name, Text: { } name }
             && schema.Resolve(name, out _)?.Column.TypeCode == NativeTypes.Guid;
 
         private Bound IsNull(SyntaxNode operand, bool negated, int site, int at)

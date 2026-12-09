@@ -172,7 +172,20 @@ public static class LocaleTextKeys
         {
             return true;
         }
-        if (id is GermanId or SwedishId or CzechId or JapaneseId)
+        if (id == CzechId)
+        {
+            // evidence/r-q77-lab-ready-gate/estonian-1061-and-digraph-case-collations (ee68f07012.a1 q77-cs.accdb p45):
+            // 0x0405 (1029/0) also admits 'ý' (GeneralLegacy 0x76 sec 0x0E) and 'ž' (0x79 0x05).
+            foreach (char c in units)
+            {
+                if (c >= 0x80 && !(IsRecordedExtendedRepertoire(c) || IsRecordedRSort3CorpusChar(c) || c is 'ý' or 'ž'))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (id is GermanId or SwedishId or JapaneseId)
         {
             foreach (char c in units)
             {
@@ -243,8 +256,16 @@ public static class LocaleTextKeys
                 {
                     continue;
                 }
-                // r-q75-lab-ready-gate/non-english-collations-keys-accdb (7c93677578.a1 after-tr-close page 45).
-                if (id == TurkishId && c is 'ç' or 'ğ' or 'ı' or 'İ' or 'ö' or 'ş' or 'ü')
+                // r-q75-lab-ready-gate/non-english-collations-keys-accdb (7c93677578.a1 after-tr-close page 45) &
+                // r-q77-lab-ready-gate/estonian-1061-and-digraph-case-collations (ee68f07012.a1 q77-tr.accdb page 45):
+                // Turkish 0x041F admits lower and upper diacritics Ç/ç, Ğ/ğ, İ/ı, Ö/ö, Ş/ş, Ü/ü.
+                if (id == TurkishId && c is 'ç' or 'Ç' or 'ğ' or 'Ğ' or 'ı' or 'İ' or 'ö' or 'Ö' or 'ş' or 'Ş' or 'ü' or 'Ü')
+                {
+                    continue;
+                }
+                // r-q77-lab-ready-gate/estonian-1061-and-digraph-case-collations (ee68f07012.a1 q77-et.accdb page 45):
+                // Estonian 0x0425 admits recorded Estonian diacritics; unrecorded non-ASCII remains refused.
+                if (id == EstonianId && c is 'š' or 'Š' or 'ž' or 'Ž' or 'õ' or 'Õ' or 'ä' or 'Ä' or 'ö' or 'Ö' or 'ü' or 'Ü')
                 {
                     continue;
                 }
@@ -302,6 +323,11 @@ public static class LocaleTextKeys
         return false;
     }
 
+    // r-q77-lab-ready-gate/estonian-1061-and-digraph-case-collations (ee68f07012.a1 q77-da/nb/cs/es.accdb page 45):
+    // ASCII digraph contractions apply only to xy, Xy, and XY; lowercase+uppercase (xY) never contracts.
+    private static bool IsDigraphCaseMatch(char first, char second, char lo1, char hi1, char lo2, char hi2) =>
+        (first == lo1 && second == lo2) || (first == hi1 && (second == lo2 || second == hi2));
+
     internal static bool TryGetOverride(TextSortOrder order, ReadOnlySpan<char> units, int index, out OverrideWeight weight)
     {
         char c = units[index];
@@ -324,9 +350,10 @@ public static class LocaleTextKeys
         }
         else if (id == DanishId)
         {
-            // r-q67-ready-gate/fgi-fgp-fold-and-locale-extra-accdb (2beab66e9a.a1.json q67-loc-0406 g06/o06):
-            // u < ue < ü < z < ä < ø < ö < å < aa < Greek < Cyrillic; å (sec 02) != aa (sec 03).
-            if ((c is 'a' or 'A') && index + 1 < units.Length && (units[index + 1] is 'a' or 'A'))
+            // r-q67-ready-gate/fgi-fgp-fold-and-locale-extra-accdb (2beab66e9a.a1.json q67-loc-0406 g06/o06),
+            // r-q77-lab-ready-gate/estonian-1061-and-digraph-case-collations (ee68f07012.a1 q77-da.accdb page 45):
+            // u < ue < ü < z < ä < ø < ö < å < aa < Greek < Cyrillic; å (sec 02) != aa (sec 03); aA does not contract.
+            if (index + 1 < units.Length && IsDigraphCaseMatch(c, units[index + 1], 'a', 'A', 'a', 'A'))
             {
                 weight = new OverrideWeight(0x79, 0x09, 2, 0x03, 2);
                 return true;
@@ -343,9 +370,10 @@ public static class LocaleTextKeys
         }
         else if (id == NorwegianId)
         {
-            // r-q67-ready-gate/sort3-np-and-delete-burst-accdb (ed7353154e.a1.json q67-no-0414 p45):
-            // æ/Æ -> 79 04, ø/Ø -> 79 06, å/Å -> 79 09 (sec 02), aa/Aa/aA/AA -> 79 09 (sec 03).
-            if ((c is 'a' or 'A') && index + 1 < units.Length && (units[index + 1] is 'a' or 'A'))
+            // r-q67-ready-gate/sort3-np-and-delete-burst-accdb (ed7353154e.a1.json q67-no-0414 p45),
+            // r-q77-lab-ready-gate/estonian-1061-and-digraph-case-collations (ee68f07012.a1 q77-nb.accdb page 45):
+            // æ/Æ -> 79 04, ø/Ø -> 79 06, å/Å -> 79 09 (sec 02), aa/Aa/AA -> 79 09 (sec 03); aA does not contract.
+            if (index + 1 < units.Length && IsDigraphCaseMatch(c, units[index + 1], 'a', 'A', 'a', 'A'))
             {
                 weight = new OverrideWeight(0x79, 0x09, 2, 0x03, 2);
                 return true;
@@ -360,10 +388,11 @@ public static class LocaleTextKeys
         else if (id == CzechId)
         {
             // r-q60-ready-gate, r-q61-ready-gate (384812b39c.a1 cz-1250-128), r-q63-ready-gate (0185fad55b.a1 cz-0405),
-            // and r-sort-3/compact-accdb-to-accdb-czech (12e34cd2):
-            // ch/Ch/CH -> 58 03, č/Č -> 4E 03, ř -> 6A 04, š -> 6C 07, ë -> 51 sec 05, İ -> 59 sec 04,
-            // Ǆ/ǅ/ǆ -> 4F 79 05 (2 placeholders), ä/ö/ü -> GeneralLegacy primary with sec 0x05.
-            if ((c is 'c' or 'C') && index + 1 < units.Length && (units[index + 1] is 'h' or 'H'))
+            // r-sort-3/compact-accdb-to-accdb-czech (12e34cd2), and
+            // r-q77-lab-ready-gate/estonian-1061-and-digraph-case-collations (ee68f07012.a1 q77-cs.accdb page 45):
+            // ch/Ch/CH -> 58 03 (cH does not contract), č/Č -> 4E 03, ř -> 6A 04, š -> 6C 07, ž -> 79 05,
+            // ë -> 51 sec 05, İ -> 59 sec 04, Ǆ/ǅ/ǆ -> 4F 79 05 (2 placeholders), ä/ö/ü -> GeneralLegacy primary with sec 0x05.
+            if (index + 1 < units.Length && IsDigraphCaseMatch(c, units[index + 1], 'c', 'C', 'h', 'H'))
             {
                 weight = new OverrideWeight(0x58, 0x03, 2, 0x02, 2);
                 return true;
@@ -373,6 +402,7 @@ public static class LocaleTextKeys
                 case 'č' or 'Č': weight = new OverrideWeight(0x4E, 0x03, 2, 0x02, 1); return true;
                 case 'ř': weight = new OverrideWeight(0x6A, 0x04, 2, 0x02, 1); return true;
                 case 'š': weight = new OverrideWeight(0x6C, 0x07, 2, 0x02, 1); return true;
+                case 'ž': weight = new OverrideWeight(0x79, 0x05, 2, 0x02, 1); return true;
                 case 'ä' or 'Ä': weight = new OverrideWeight(0x4A, 0x00, 1, 0x05, 1); return true;
                 case 'ë': weight = new OverrideWeight(0x51, 0x00, 1, 0x05, 1); return true;
                 case 'İ': weight = new OverrideWeight(0x59, 0x00, 1, 0x04, 1); return true;
@@ -383,14 +413,15 @@ public static class LocaleTextKeys
         }
         else if (id == SpanishId)
         {
-            // r-q51-codecs-props-compact/locale-create-spanish-*, r-q63-ready-gate (0185fad55b.a1 es-040A):
-            // ch/Ch/CH -> 4E 04, ll/Ll -> 5F 04, ñ -> 63 04.
-            if ((c is 'c' or 'C') && index + 1 < units.Length && (units[index + 1] is 'h' or 'H'))
+            // r-q51-codecs-props-compact/locale-create-spanish-*, r-q63-ready-gate (0185fad55b.a1 es-040A),
+            // r-q77-lab-ready-gate/estonian-1061-and-digraph-case-collations (ee68f07012.a1 q77-es.accdb page 45):
+            // ch/Ch/CH -> 4E 04 (cH does not contract), ll/Ll/LL -> 5F 04 (lL does not contract), ñ -> 63 04.
+            if (index + 1 < units.Length && IsDigraphCaseMatch(c, units[index + 1], 'c', 'C', 'h', 'H'))
             {
                 weight = new OverrideWeight(0x4E, 0x04, 2, 0x02, 2);
                 return true;
             }
-            if ((c is 'l' or 'L') && index + 1 < units.Length && (units[index + 1] is 'l' or 'L'))
+            if (index + 1 < units.Length && IsDigraphCaseMatch(c, units[index + 1], 'l', 'L', 'l', 'L'))
             {
                 weight = new OverrideWeight(0x5F, 0x04, 2, 0x02, 2);
                 return true;
@@ -421,17 +452,36 @@ public static class LocaleTextKeys
         }
         else if (id == TurkishId)
         {
-            // r-q60-ready-gate, r-q75-lab-ready-gate (7c93677578.a1 after-tr-close page 45):
-            // ç -> 4E 03, ğ -> 56 02, I/ı -> 58 06, İ -> 59, ö -> 65 02, ş -> 6C 07, ü -> 70 03 (sec 0x02).
+            // r-q60-ready-gate, r-q75-lab-ready-gate (7c93677578.a1 after-tr-close page 45),
+            // r-q77-lab-ready-gate (ee68f07012.a1 q77-tr.accdb after-tr-close page 45):
+            // ç/Ç -> 4E 03, ğ/Ğ -> 56 02, I/ı -> 58 06, İ -> 59, ö/Ö -> 65 02, ş/Ş -> 6C 07, ü/Ü -> 70 03 (sec 0x02).
             switch (c)
             {
-                case 'ç': weight = new OverrideWeight(0x4E, 0x03, 2, 0x02, 1); return true;
-                case 'ğ': weight = new OverrideWeight(0x56, 0x02, 2, 0x02, 1); return true;
+                case 'ç' or 'Ç': weight = new OverrideWeight(0x4E, 0x03, 2, 0x02, 1); return true;
+                case 'ğ' or 'Ğ': weight = new OverrideWeight(0x56, 0x02, 2, 0x02, 1); return true;
                 case 'I' or 'ı': weight = new OverrideWeight(0x58, 0x06, 2, 0x02, 1); return true;
                 case 'İ': weight = new OverrideWeight(0x59, 0x00, 1, 0x02, 1); return true;
-                case 'ö': weight = new OverrideWeight(0x65, 0x02, 2, 0x02, 1); return true;
-                case 'ş': weight = new OverrideWeight(0x6C, 0x07, 2, 0x02, 1); return true;
-                case 'ü': weight = new OverrideWeight(0x70, 0x03, 2, 0x02, 1); return true;
+                case 'ö' or 'Ö': weight = new OverrideWeight(0x65, 0x02, 2, 0x02, 1); return true;
+                case 'ş' or 'Ş': weight = new OverrideWeight(0x6C, 0x07, 2, 0x02, 1); return true;
+                case 'ü' or 'Ü': weight = new OverrideWeight(0x70, 0x03, 2, 0x02, 1); return true;
+            }
+        }
+        else if (id == EstonianId)
+        {
+            // r-q77-lab-ready-gate/estonian-1061-and-digraph-case-collations (ee68f07012.a1 q77-et.accdb after-et-close page 45):
+            // š/Š -> 6C 06, z/Z -> 6C 07, ž/Ž -> 6C 08, v/V -> 70 03 (sec 02), w/W -> 70 03 (sec 03),
+            // õ/Õ -> 71, ä/Ä -> 72 02, ö/Ö -> 73, ü/Ü -> 74 02 (all sec 0x02 except w/W).
+            switch (c)
+            {
+                case 'š' or 'Š': weight = new OverrideWeight(0x6C, 0x06, 2, 0x02, 1); return true;
+                case 'z' or 'Z': weight = new OverrideWeight(0x6C, 0x07, 2, 0x02, 1); return true;
+                case 'ž' or 'Ž': weight = new OverrideWeight(0x6C, 0x08, 2, 0x02, 1); return true;
+                case 'v' or 'V': weight = new OverrideWeight(0x70, 0x03, 2, 0x02, 1); return true;
+                case 'w' or 'W': weight = new OverrideWeight(0x70, 0x03, 2, 0x03, 1); return true;
+                case 'õ' or 'Õ': weight = new OverrideWeight(0x71, 0x00, 1, 0x02, 1); return true;
+                case 'ä' or 'Ä': weight = new OverrideWeight(0x72, 0x02, 2, 0x02, 1); return true;
+                case 'ö' or 'Ö': weight = new OverrideWeight(0x73, 0x00, 1, 0x02, 1); return true;
+                case 'ü' or 'Ü': weight = new OverrideWeight(0x74, 0x02, 2, 0x02, 1); return true;
             }
         }
         else if (id == LithuanianId)

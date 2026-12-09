@@ -64,6 +64,7 @@ public sealed class DatabaseCollation : TextCollation
             LocaleTextKeys.TurkishId or
             LocaleTextKeys.DutchId or
             LocaleTextKeys.PolishId or
+            LocaleTextKeys.EstonianId or
             LocaleTextKeys.LithuanianId)
         {
             return new DatabaseCollation(null, order, order.ToString());

@@ -270,4 +270,140 @@ public sealed class LocaleTextKeysTests
             }
         }
     }
+
+    [Fact]
+    public void Estonian_1061_weights_order_and_refusals_match_r_q77_ee68()
+    {
+        // evidence/r-q77-lab-ready-gate/estonian-1061-and-digraph-case-collations/r-q77-lab-ready-gate.estonian-1061-and-digraph-case-collations.ee68f07012.a1.json
+        // (q77-et.accdb after-et-close page 45, II-04, R-SORT-3).
+        TextSortOrder et = new(LocaleTextKeys.EstonianId, 0, 0);
+
+        Assert.Equal([0x7F, 0x6C, 0x06, 0x01, 0x00], EncodeLocale(et, "š"));
+        Assert.Equal([0x7F, 0x6C, 0x06, 0x01, 0x00], EncodeLocale(et, "Š"));
+        Assert.Equal([0x7F, 0x6C, 0x07, 0x01, 0x00], EncodeLocale(et, "Z"));
+        Assert.Equal([0x7F, 0x6C, 0x07, 0x01, 0x00], EncodeLocale(et, "z"));
+        Assert.Equal([0x7F, 0x6C, 0x08, 0x01, 0x00], EncodeLocale(et, "ž"));
+        Assert.Equal([0x7F, 0x6C, 0x08, 0x01, 0x00], EncodeLocale(et, "Ž"));
+        Assert.Equal([0x7F, 0x70, 0x03, 0x01, 0x00], EncodeLocale(et, "V"));
+        Assert.Equal([0x7F, 0x70, 0x03, 0x01, 0x00], EncodeLocale(et, "v"));
+        Assert.Equal([0x7F, 0x70, 0x03, 0x01, 0x03, 0x00], EncodeLocale(et, "W"));
+        Assert.Equal([0x7F, 0x70, 0x03, 0x01, 0x03, 0x00], EncodeLocale(et, "w"));
+        Assert.Equal([0x7F, 0x70, 0x03, 0x4C, 0x4A, 0x01, 0x00], EncodeLocale(et, "VBA"));
+        Assert.Equal([0x7F, 0x51, 0x6D, 0x70, 0x03, 0x64, 0x69, 0x4F, 0x6B, 0x01, 0x02, 0x02, 0x03, 0x00], EncodeLocale(et, "EtWords"));
+        Assert.Equal([0x7F, 0x71, 0x01, 0x00], EncodeLocale(et, "õ"));
+        Assert.Equal([0x7F, 0x71, 0x01, 0x00], EncodeLocale(et, "Õ"));
+        Assert.Equal([0x7F, 0x72, 0x02, 0x01, 0x00], EncodeLocale(et, "ä"));
+        Assert.Equal([0x7F, 0x72, 0x02, 0x01, 0x00], EncodeLocale(et, "Ä"));
+        Assert.Equal([0x7F, 0x73, 0x01, 0x00], EncodeLocale(et, "ö"));
+        Assert.Equal([0x7F, 0x73, 0x01, 0x00], EncodeLocale(et, "Ö"));
+        Assert.Equal([0x7F, 0x74, 0x02, 0x01, 0x00], EncodeLocale(et, "ü"));
+        Assert.Equal([0x7F, 0x74, 0x02, 0x01, 0x00], EncodeLocale(et, "Ü"));
+        Assert.Equal([0x7F, 0x75, 0x01, 0x00], EncodeLocale(et, "X"));
+        Assert.Equal([0x7F, 0x76, 0x01, 0x00], EncodeLocale(et, "Y"));
+
+        string[] ordered = ["A", "R", "S", "š", "Z", "ž", "T", "U", "V", "W", "VBA", "õ", "ä", "ö", "ü", "X", "Y"];
+        for (int i = 1; i < ordered.Length; i++)
+        {
+            byte[] prev = EncodeLocale(et, ordered[i - 1]);
+            byte[] curr = EncodeLocale(et, ordered[i]);
+            Assert.True(prev.AsSpan().SequenceCompareTo(curr) < 0, $"Estonian: expected '{ordered[i - 1]}' < '{ordered[i]}'");
+        }
+
+        // Unrecorded non-ASCII code units in Estonian stay refused cleanly.
+        byte[] buf = new byte[64];
+        Assert.False(LocaleTextKeys.TryEncode(et, "ę", true, buf, out _));
+        Assert.False(LocaleTextKeys.TryEncode(et, "ą", true, buf, out _));
+        Assert.False(LocaleTextKeys.TryEncode(et, "☺", true, buf, out _));
+    }
+
+    [Fact]
+    public void Digraph_mixed_case_xY_never_contracts_across_Danish_Norwegian_Czech_Spanish_r_q77_ee68()
+    {
+        // evidence/r-q77-lab-ready-gate/estonian-1061-and-digraph-case-collations/r-q77-lab-ready-gate.estonian-1061-and-digraph-case-collations.ee68f07012.a1.json
+        // (q77-da, q77-nb, q77-cs, q77-es after-*-close page 45, II-04, R-SORT-3).
+        TextSortOrder da = new(LocaleTextKeys.DanishId, 0, 0);
+        TextSortOrder nb = new(LocaleTextKeys.NorwegianId, 0, 0);
+        foreach (TextSortOrder nordic in new[] { da, nb })
+        {
+            Assert.Equal([0x7F, 0x4A, 0x4A, 0x01, 0x00], EncodeLocale(nordic, "aA"));
+            Assert.Equal([0x7F, 0x4F, 0x4A, 0x6D, 0x4A, 0x4A, 0x4D, 0x4D, 0x51, 0x6B, 0x6B, 0x66, 0x4A, 0x55, 0x51, 0x6B, 0x01, 0x00], EncodeLocale(nordic, "DataAccessPages"));
+            Assert.Equal([0x7F, 0x79, 0x09, 0x01, 0x03, 0x00], EncodeLocale(nordic, "aa"));
+            Assert.Equal([0x7F, 0x79, 0x09, 0x01, 0x03, 0x00], EncodeLocale(nordic, "Aa"));
+            Assert.Equal([0x7F, 0x79, 0x09, 0x01, 0x03, 0x00], EncodeLocale(nordic, "AA"));
+            string[] nordicOrder = ["aA", "ab", "az", "DataAccessPages", "Datb", "za", "aa"];
+            for (int i = 1; i < nordicOrder.Length; i++)
+            {
+                Assert.True(EncodeLocale(nordic, nordicOrder[i - 1]).AsSpan().SequenceCompareTo(EncodeLocale(nordic, nordicOrder[i])) < 0);
+            }
+        }
+
+        TextSortOrder cs = new(LocaleTextKeys.CzechId, 0, 0);
+        Assert.Equal([0x7F, 0x4D, 0x57, 0x01, 0x00], EncodeLocale(cs, "cH"));
+        Assert.Equal([0x7F, 0x58, 0x03, 0x01, 0x00], EncodeLocale(cs, "ch"));
+        Assert.Equal([0x7F, 0x58, 0x03, 0x01, 0x00], EncodeLocale(cs, "Ch"));
+        Assert.Equal([0x7F, 0x58, 0x03, 0x01, 0x00], EncodeLocale(cs, "CH"));
+        Assert.Equal([0x7F, 0x76, 0x01, 0x0E, 0x00], EncodeLocale(cs, "ý"));
+        Assert.Equal([0x7F, 0x79, 0x05, 0x01, 0x00], EncodeLocale(cs, "ž"));
+        string[] csOrder = ["cH", "ci", "cz", "č", "h", "ch", "i", "ř", "ý", "ž"];
+        for (int i = 1; i < csOrder.Length; i++)
+        {
+            Assert.True(EncodeLocale(cs, csOrder[i - 1]).AsSpan().SequenceCompareTo(EncodeLocale(cs, csOrder[i])) < 0);
+        }
+
+        TextSortOrder es = new(LocaleTextKeys.SpanishId, 0, 0);
+        Assert.Equal([0x7F, 0x4D, 0x57, 0x01, 0x00], EncodeLocale(es, "cH"));
+        Assert.Equal([0x7F, 0x4E, 0x04, 0x01, 0x00], EncodeLocale(es, "ch"));
+        Assert.Equal([0x7F, 0x4E, 0x04, 0x01, 0x00], EncodeLocale(es, "Ch"));
+        Assert.Equal([0x7F, 0x4E, 0x04, 0x01, 0x00], EncodeLocale(es, "CH"));
+        Assert.Equal([0x7F, 0x5E, 0x5E, 0x01, 0x00], EncodeLocale(es, "lL"));
+        Assert.Equal([0x7F, 0x5F, 0x04, 0x01, 0x00], EncodeLocale(es, "ll"));
+        Assert.Equal([0x7F, 0x5F, 0x04, 0x01, 0x00], EncodeLocale(es, "Ll"));
+        Assert.Equal([0x7F, 0x5F, 0x04, 0x01, 0x00], EncodeLocale(es, "LL"));
+        string[] esOrder = ["cH", "ci", "cz", "ch", "d", "lL", "lm", "lz", "ll", "m"];
+        for (int i = 1; i < esOrder.Length; i++)
+        {
+            Assert.True(EncodeLocale(es, esOrder[i - 1]).AsSpan().SequenceCompareTo(EncodeLocale(es, esOrder[i])) < 0);
+        }
+    }
+
+    [Fact]
+    public void Turkish_0x041F_uppercase_diacritics_and_unrecorded_pl_lt_upper_refusals_match_r_q77_ee68()
+    {
+        // evidence/r-q77-lab-ready-gate/estonian-1061-and-digraph-case-collations/r-q77-lab-ready-gate.estonian-1061-and-digraph-case-collations.ee68f07012.a1.json
+        // (q77-tr.accdb after-tr-close page 45, II-04, R-SORT-3).
+        TextSortOrder tr = new(LocaleTextKeys.TurkishId, 0, 0);
+        Assert.Equal([0x7F, 0x4E, 0x03, 0x01, 0x00], EncodeLocale(tr, "Ç"));
+        Assert.Equal(EncodeLocale(tr, "ç"), EncodeLocale(tr, "Ç"));
+        Assert.Equal([0x7F, 0x56, 0x02, 0x01, 0x00], EncodeLocale(tr, "Ğ"));
+        Assert.Equal(EncodeLocale(tr, "ğ"), EncodeLocale(tr, "Ğ"));
+        Assert.Equal([0x7F, 0x58, 0x06, 0x01, 0x00], EncodeLocale(tr, "ı"));
+        Assert.Equal([0x7F, 0x58, 0x06, 0x01, 0x00], EncodeLocale(tr, "I"));
+        Assert.Equal([0x7F, 0x59, 0x01, 0x00], EncodeLocale(tr, "İ"));
+        Assert.Equal([0x7F, 0x59, 0x01, 0x00], EncodeLocale(tr, "i"));
+        Assert.Equal([0x7F, 0x65, 0x02, 0x01, 0x00], EncodeLocale(tr, "Ö"));
+        Assert.Equal(EncodeLocale(tr, "ö"), EncodeLocale(tr, "Ö"));
+        Assert.Equal([0x7F, 0x6C, 0x07, 0x01, 0x00], EncodeLocale(tr, "Ş"));
+        Assert.Equal(EncodeLocale(tr, "ş"), EncodeLocale(tr, "Ş"));
+        Assert.Equal([0x7F, 0x70, 0x03, 0x01, 0x00], EncodeLocale(tr, "Ü"));
+        Assert.Equal(EncodeLocale(tr, "ü"), EncodeLocale(tr, "Ü"));
+
+        string[] trOrder = ["C", "Ç", "G", "Ğ", "ı", "İ", "O", "Ö", "S", "Ş", "U", "Ü"];
+        for (int i = 1; i < trOrder.Length; i++)
+        {
+            Assert.True(EncodeLocale(tr, trOrder[i - 1]).AsSpan().SequenceCompareTo(EncodeLocale(tr, trOrder[i])) < 0);
+        }
+
+        // Polish 0x0415 & Lithuanian 0x0427 uppercase diacritics lack retained byte records and stay refused.
+        byte[] buf = new byte[64];
+        TextSortOrder pl = new(LocaleTextKeys.PolishId, 0, 0);
+        foreach (string ch in new[] { "Ą", "Ć", "Ó", "Ś", "Ź" })
+        {
+            Assert.False(LocaleTextKeys.TryEncode(pl, ch, true, buf, out _));
+        }
+        TextSortOrder lt = new(LocaleTextKeys.LithuanianId, 0, 0);
+        foreach (string ch in new[] { "Ą", "Č", "Š", "Æ" })
+        {
+            Assert.False(LocaleTextKeys.TryEncode(lt, ch, true, buf, out _));
+        }
+    }
 }

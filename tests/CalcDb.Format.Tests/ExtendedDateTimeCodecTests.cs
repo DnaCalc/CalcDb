@@ -87,4 +87,38 @@ public sealed class ExtendedDateTimeCodecTests
         Assert.True(year100.TryToOleDate(out double oa100));
         Assert.Equal(-657_434.0, oa100);
     }
+
+    [Theory]
+    [InlineData("0000000000000739679:0000000495010000000:7\0", "03/05/2026 13:45:01.0000000")]
+    [InlineData("0000000000003652058:0000000863999999999:7\0", "12/31/9999 23:59:59.9999999")]
+    [InlineData("0000000000000739767:0000000000000029350:0\0", "06/01/2026 08:09:10.0000000")]
+    public void Decode_accepts_ace2019_page66_r_q77_c92c_payloads(string ascii42, string expectedDao)
+    {
+        // II-04, R-FMT-2, evidence/r-q77-lab-ready-gate/sql-replace-default-dt2-forms-and-guid-where (c92cc58be8.a1 page 66).
+        byte[] payload = Encoding.ASCII.GetBytes(ascii42);
+        Assert.Equal(ExtendedDateTimeCodec.PayloadBytes, payload.Length);
+        Assert.True(ExtendedDateTimeCodec.TryDecode(payload, out ExtendedDateTimeValue decoded));
+        Assert.Equal(expectedDao, decoded.FormatDao());
+    }
+
+    [Theory]
+    [InlineData(" 000000000000737425:0000000110450000000:7\0")]
+    [InlineData("+000000000000737425:0000000110450000000:7\0")]
+    [InlineData("0000000000000737425:0000000110450000000:7x")]
+    [InlineData("0000000000000737425: 000000110450000000:7\0")]
+    [InlineData("-000000000000737425:0000000110450000000:7\0")]
+    [InlineData("++00000000000737425:0000000110450000000:7\0")]
+    [InlineData("                   :0000000110450000000:7\0")]
+    [InlineData("0000000000000737425:                   :7\0")]
+    [InlineData("0000000000000737425:0000000110450000000:8\0")]
+    [InlineData("0000000000000737425:0000000110450000000:ax")]
+    [InlineData("1:2:7xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")]
+    [InlineData("000000000739679:0000000495011234567:7x\0\0\0\0")]
+    public void Decode_refuses_unprobed_noncanonical_and_invalid_42_byte_payloads(string ascii42)
+    {
+        // II-04 §5.5: noncanonical leading padding/signs, non-NUL trailers, and invalid values remain refused until probed.
+        byte[] payload = Encoding.ASCII.GetBytes(ascii42);
+        Assert.Equal(ExtendedDateTimeCodec.PayloadBytes, payload.Length);
+        Assert.False(ExtendedDateTimeCodec.TryDecode(payload, out _));
+    }
 }

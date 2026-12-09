@@ -2038,7 +2038,7 @@ public sealed class BoundSelect : IDisposable
             if (declaredIdx >= 0)
             {
                 QueryParameter dp = parameters[declaredIdx];
-                return new SlotBinding(ParameterSlot0 + declaredIdx, dp.Declaring, dp.DaoType == 1 ? StaticType.Boolean : StaticType.Value, OperandOrigin.Parameter, dp.DaoType == 20);
+                return new SlotBinding(ParameterSlot0 + declaredIdx, dp.Declaring, dp.DaoType == 1 ? StaticType.Boolean : StaticType.Value, OperandOrigin.Parameter, dp.DaoType == 20, IsDeclaredParameter: true);
             }
             if (Column(name, out _) is not null || (!TreatAliasesAsParameters && aliases.Contains(name)))
             {
@@ -2488,14 +2488,9 @@ public sealed class BoundSelect : IDisposable
                 }
             }
             _scope = new SourceScope(bound.SourceList, aliases, bound.ParameterList, syntax.Source, outerChain, BindEmbeddedSubquery, TryBindComplexProperty, bound.ComplexExpansionList);
-            foreach (QueryParameter p in bound.ParameterList)
-            {
-                if (p.Declared && _scope.Slot(p.Key) is not null)
-                {
-                    // r-sql-13b/params-declaration-syntax declares x beside a column x; which one a use binds to is not recorded.
-                    return Open("NotModelled.ParameterShadowsColumn", $"parameter '{p.Name}' is also a field name of the sources");
-                }
-            }
+            // Unqualified uses bind to a declared parameter before same-named source columns (SourceScope.Substitute),
+            // while qualified names (e.g. TG.R) still bind to the table column (SourceScope.Resolve):
+            // evidence/r-q77-lab-ready-gate/sql-replace-default-dt2-forms-and-guid-where (c92cc58be8.a1 calls 173-180).
             if (bound.Tree is { } tree && JoinChecks(tree) is { } joinFailure)
             {
                 return joinFailure;

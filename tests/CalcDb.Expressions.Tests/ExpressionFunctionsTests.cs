@@ -578,6 +578,12 @@ public sealed class ExpressionFunctionsTests
     [InlineData("Replace('aaa', 'A', 'b', 1, -1, 2)", "bbb")]
     [InlineData("Replace('é', 'e', 'x', 1, -1, 1)", "é")]
     [InlineData("Replace('ABC', 'b', 'x', 1, -1, 1)", "AxC")]
+    [InlineData("Replace('AbCaBc', 'a', 'X')", "XbCXBc")]
+    [InlineData("Replace('AbCaBc', 'a', 'X', 2)", "bCXBc")]
+    [InlineData("Replace('AbCaBc', 'a', 'X', 1, -1)", "XbCXBc")]
+    [InlineData("Replace('AbCaBc', 'a', 'X', 1, 1)", "XbCaBc")]
+    [InlineData("Replace('AbCaBc', 'a', 'X', 1, -1, 1)", "XbCXBc")]
+    [InlineData("Replace('AbCaBc', 'a', 'X', 1, -1, 2)", "XbCXBc")]
     public void Replace_text_compare_matches_records(string text, string expected)
     {
         if (QueryContext.TextOrder is null)
@@ -586,6 +592,33 @@ public sealed class ExpressionFunctionsTests
             return;
         }
         AssertText(text, expected);
+    }
+
+    [Fact]
+    public void Replace_InStr_and_StrComp_default_and_explicit_compare_match_r_q77_c92c()
+    {
+        // evidence/r-q77-lab-ready-gate/sql-replace-default-dt2-forms-and-guid-where/r-q77-lab-ready-gate.sql-replace-default-dt2-forms-and-guid-where.c92cc58be8.a1.json
+        // (R-EXPR-1, calls 40..103): Replace defaults to vbTextCompare (1) and accepts explicit 0/1/2;
+        // InStr and StrComp default to 1 and reject explicit 2 with 5 (0x800A0005).
+        AssertText("Replace('AbCaBc', 'a', 'X', 1, -1, 0)", "AbCXBc");
+        if (QueryContext.TextOrder is not null)
+        {
+            AssertText("Replace('AbCaBc', 'a', 'X')", "XbCXBc");
+            AssertText("Replace('AbCaBc', 'a', 'X', 2)", "bCXBc");
+            AssertText("Replace('AbCaBc', 'a', 'X', 1, -1)", "XbCXBc");
+            AssertText("Replace('AbCaBc', 'a', 'X', 1, 1)", "XbCaBc");
+            AssertText("Replace('AbCaBc', 'a', 'X', 1, -1, 1)", "XbCXBc");
+            AssertText("Replace('AbCaBc', 'a', 'X', 1, -1, 2)", "XbCXBc");
+            AssertInt32("InStr('AbCaBc', 'a')", 1);
+            AssertInt32("InStr(1, 'AbCaBc', 'a')", 1);
+            AssertInt32("InStr(1, 'AbCaBc', 'a', 1)", 1);
+            AssertInt16("StrComp('AbC', 'abc')", 0);
+            AssertInt16("StrComp('AbC', 'abc', 1)", 0);
+        }
+        AssertInt32("InStr(1, 'AbCaBc', 'a', 0)", 4);
+        AssertEvalAce("InStr(1, 'AbCaBc', 'a', 2)", 5);
+        AssertInt16("StrComp('AbC', 'abc', 0)", -1);
+        AssertEvalAce("StrComp('AbC', 'abc', 2)", 5);
     }
 
     [Fact]
