@@ -737,14 +737,15 @@ public sealed unsafe class Wave70ComSeriousBugsTests : ComManagedTestBase
         Ok(PutRef(cat, "ActiveConnection", cn2));
         Assert.Equal(["T2"], ReadIndexedNames(tables).Where(n => !n.StartsWith("MSys", StringComparison.OrdinalIgnoreCase)).ToArray());
 
-        // External column + table added on cn2, then Tables.Refresh preserves Table object identity and populates new columns.
+        // External column + table added on cn2, then Tables.Refresh preserves Table object identity and populates new columns
+        // sorted alphabetically by column name (BUG-HRV-165, r-q77-lab-ready-gate 5b8e327f08.a1 seq 138-156).
         DispatchObject t2Before = Item(tables, "T2");
         Ok(Method(cn2, "Execute", "ALTER TABLE T2 ADD COLUMN Extra LONG", Missing(), 129));
         Ok(Method(cn2, "Execute", "CREATE TABLE T3 (ID LONG CONSTRAINT PK_T3 PRIMARY KEY)", Missing(), 129));
         Ok(Method(tables, "Refresh"));
         Assert.Contains("T3", ReadIndexedNames(tables));
         Assert.Same(t2Before, Item(tables, "T2"));
-        Assert.Equal(["ID", "Extra"], ReadIndexedNames(Recover<DispatchObject>(Ok(Get(t2Before, "Columns")))));
+        Assert.Equal(["Extra", "ID"], ReadIndexedNames(Recover<DispatchObject>(Ok(Get(t2Before, "Columns")))));
 
         // BUG-REV-080: NumericScale > Precision & DefinedSize < 0 rejected cleanly on Columns.Append/Tables.Append.
         DispatchObject badTbl = CreateAdoxTable();

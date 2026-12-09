@@ -4827,9 +4827,18 @@ internal sealed unsafe class RecordsetObject : AdoObject
         int count = ViewKnownCount;
         int baseIdx;
         VarType startVt = startArg == 0 ? VarType.Empty : Args.TypeOf(startArg);
-        if (startVt == VarType.Empty)
+        bool startOmitted = startVt == VarType.Empty
+            || (startVt == VarType.Error && unchecked((int)Args.Cell(startArg)->Int64) == HResults.DISP_E_PARAMNOTFOUND);
+        if (startOmitted)
         {
-            baseIdx = _bof ? -1 : _eof ? count : _position;
+            // BUG-SMP-095 (r-q77-lab-ready-gate 5b8e327f08.a1 seq 169-229, 253-313, 346-367):
+            // With Start omitted: at BOF, forward starts at 0 (before SkipRecords) while backward stays BOF (-1);
+            // at EOF, backward starts at count - 1 (before SkipRecords) while forward stays EOF (count).
+            baseIdx = _bof
+                ? (dir > 0 ? 0 : -1)
+                : _eof
+                    ? (dir < 0 ? count - 1 : count)
+                    : _position;
         }
         else if (startVt == VarType.R8 && _rows is ClientBatchRowSource cbStart)
         {
@@ -4850,11 +4859,17 @@ internal sealed unsafe class RecordsetObject : AdoObject
         }
         else if (startVt is VarType.I2 or VarType.I4 && AdoArgs.Int32(startArg) is int bm && bm is 0 or 1 or 2)
         {
+            // BUG-SMP-095 (r-q77-lab-ready-gate 5b8e327f08.a1 seq 190-208, 232-250, 274-292, 316-334):
+            // Explicit Start = adBookmarkCurrent (0) at BOF or EOF fails 0x800A0BCD across all directions and SkipRecords.
+            if (bm == 0 && (_bof || _eof))
+            {
+                return FailAdo(AdoErrors.NoCurrentRecord);
+            }
             baseIdx = bm switch
             {
                 1 => 0,                  // adBookmarkFirst
                 2 => count - 1,          // adBookmarkLast
-                _ => _bof ? -1 : _eof ? count : _position, // adBookmarkCurrent (0)
+                _ => _position,          // adBookmarkCurrent (0)
             };
         }
         else

@@ -4936,7 +4936,12 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             return ([], static (_, _) => throw new InvalidOperationException(), "Relations when " + failure);
         }
-        Relationship[] relations = [.. read.OrderBy(r => r.Name, StringComparer.OrdinalIgnoreCase)];
+        // BUG-HRV-174 (r-q77-lab-ready-gate 5b8e327f08.a1 seq 68-92): ACE orders Database.Relations using database
+        // text collation ("_Under", "{1111...}", "A_Rel", "M_Rel"), falling back to OrdinalIgnoreCase when Collation is absent.
+        if (!TrySortByNameOrder(read, static r => r.Name, out Relationship[] relations, out string? sortFailure))
+        {
+            return ([], static (_, _) => throw new InvalidOperationException(), sortFailure);
+        }
         return ([.. relations.Select(r => r.Name)], (c, i) => new RelationObject(c, relations[i]), null);
     }
 

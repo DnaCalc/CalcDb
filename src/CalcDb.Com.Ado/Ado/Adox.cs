@@ -443,7 +443,10 @@ internal sealed unsafe class AdoxTablesObject : AdoObject
         }
         if (session.Definition(target.Entry, out _) is { } def)
         {
-            foreach (ColumnDescriptor col in def.Columns)
+            // BUG-HRV-165 (r-q77-lab-ready-gate 5b8e327f08.a1 seq 138-156): ADOX.Table.Columns on a catalog-bound
+            // table enumerates columns sorted alphabetically by column name ("DeptId", "EmpId", "EName"),
+            // matching OLE DB DBSCHEMA_COLUMNS (AdoSchema.cs) while keeping draft Columns.Append order until Refresh.
+            foreach (ColumnDescriptor col in def.Columns.OrderBy(static c => c.Name, StringComparer.OrdinalIgnoreCase))
             {
                 byte effectiveType = col.CalculatedResultType ?? col.TypeCode;
                 int dataType = MapNativeTypeToDataType(effectiveType);
