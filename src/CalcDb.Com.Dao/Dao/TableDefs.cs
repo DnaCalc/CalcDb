@@ -2,6 +2,7 @@ using CalcDb.Catalog;
 using CalcDb.Com.Com;
 using CalcDb.Com.Declarations;
 using CalcDb.Format;
+using CalcDb.Values;
 
 namespace CalcDb.Com.Dao;
 
@@ -1119,35 +1120,49 @@ internal sealed unsafe class TableDefObject : DaoObject
     {
         CatalogEntry? liveEntry = _owner.Database.Catalog.LocalTables(_owner.Database.Format)
             .FirstOrDefault(e => e.Id == _entry.Id && string.Equals(e.Name, _entry.Name, StringComparison.OrdinalIgnoreCase));
+        NativeVariant optionsDeref = optionsArg != 0 ? ByRefValues.Dereference(Args.Cell(optionsArg)) : default;
+        bool optionsMissing = optionsArg == 0 || TypedCall.IsMissing(&optionsDeref);
+        NativeVariant typeDeref = typeArg != 0 ? ByRefValues.Dereference(Args.Cell(typeArg)) : default;
+        bool typeMissing = typeArg == 0 || TypedCall.IsMissing(&typeDeref);
         if (liveEntry is null)
         {
-            // Another binding of the file dropped the table: dbOpenSnapshot (VT_I4 4) with Options omitted fails 3078 from
+            // Another binding of the file dropped the table: dbOpenSnapshot (VT_I2/VT_I4 4) with Options omitted fails 3078 from
             // DAO.Database (r-q47-bigint-expr-edges/mh-held-tdf-after-drop-accdb calls 75, 102, 202).
-            if (DroppedByPeer && optionsArg == 0 && typeArg != 0 && Args.TypeOf(typeArg) == Foundation.VarType.I4 && (int)Args.Cell(typeArg)->Int64 == 4)
+            if (DroppedByPeer && optionsMissing && !typeMissing)
             {
-                return CallResult.Fail(Failure.Dao(3078, "DAO.Database", global::CalcDb.Sql.SqlMessages.NoInputTable(_entry.Name)));
+                Foundation.VarType droppedTypeVt = (Foundation.VarType)typeDeref.Vt;
+                int? droppedRequestedType = droppedTypeVt switch
+                {
+                    Foundation.VarType.I2 => (short)typeDeref.Int64,
+                    Foundation.VarType.I4 => (int)typeDeref.Int64,
+                    _ => null,
+                };
+                if (droppedRequestedType == 4)
+                {
+                    return CallResult.Fail(Failure.Dao(3078, "DAO.Database", global::CalcDb.Sql.SqlMessages.NoInputTable(_entry.Name)));
+                }
             }
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.TableDefOpenRecordsetStale",
                 $"TableDef.OpenRecordset on deleted or stale TableDef '{_entry.Name}' (3265/3420/3011 is not recorded)"));
         }
-        if (optionsArg != 0 && !TypedCall.IsMissing(Args.Cell(optionsArg)))
+        if (!optionsMissing)
         {
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.TableDefOpenRecordsetOptions",
-                $"TableDef.OpenRecordset with explicit Options ({Args.TypeOf(optionsArg)}) is not recorded (only omitted Options is recorded)"));
+                $"TableDef.OpenRecordset with explicit Options ({(Foundation.VarType)optionsDeref.Vt}) is not recorded (only omitted Options is recorded)"));
         }
         int? recordsetType = null;
-        if (typeArg != 0 && !TypedCall.IsMissing(Args.Cell(typeArg)))
+        if (!typeMissing)
         {
-            Foundation.VarType typeVt = Args.TypeOf(typeArg);
-            if (typeVt != Foundation.VarType.I4)
+            Foundation.VarType typeVt = (Foundation.VarType)typeDeref.Vt;
+            if (typeVt is not (Foundation.VarType.I2 or Foundation.VarType.I4))
             {
                 return CallResult.Fail(Failure.NotModelled(
                     "NotModelled.TableDefOpenRecordsetArguments",
-                    $"TableDef.OpenRecordset with Type of variant type {typeVt} is not recorded (only VT_I4 1, 2, or 4 is recorded)"));
+                    $"TableDef.OpenRecordset with Type of variant type {typeVt} is not recorded (only VT_I2/VT_I4 1, 2, or 4 is recorded)"));
             }
-            int requestedType = (int)Args.Cell(typeArg)->Int64;
+            int requestedType = typeVt == Foundation.VarType.I2 ? (short)typeDeref.Int64 : (int)typeDeref.Int64;
             if (requestedType is not (1 or 2 or 4))
             {
                 return CallResult.Fail(Failure.NotModelled(

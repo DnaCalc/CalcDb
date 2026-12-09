@@ -1108,7 +1108,11 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     /// </summary>
     private CallResult SetPercentPosition(nint value)
     {
-        if (!_isSingleTableRowSelect || _appendOnly || RecordsetType is not (2 or 4) || (_options & 256) != 0
+        if (RecordsetType == 8 || (_options & 256) != 0)
+        {
+            return Fail(3219, DaoErrors.InvalidOperation);
+        }
+        if (!_isSingleTableRowSelect || _appendOnly || RecordsetType is not (2 or 4)
             || _deletedRows is { Count: > 0 } || _keyset.HasAnyAddedSlots)
         {
             return CallResult.Fail(Failure.NotModelled(
@@ -1117,7 +1121,9 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         }
         if (!OwnedVariant.TryChangeScalar(Args.Cell(value), VarType.R4, SessionLocale.Lcid, out NativeVariant changed, out _))
         {
-            return Fail(3421, DaoErrors.ConversionError);
+            // r-cursor-1b/percent-assign 42041bcb68.a1 seqs 124, 233:
+            // PercentPosition = Null fails DAO 3421 with IErrorInfo populated.
+            return Fail(3421, DaoErrors.ConversionError, publishesErrorInfo: true);
         }
         if (_deletedCurrent || IsAtBof || IsAtEof || _selectOrdinal < 0)
         {
@@ -1138,15 +1144,19 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return Fail(3001, DaoErrors.InvalidArgument);
         }
-        _frame?.Discard();
         int clamped = (int)Math.Min((long)target, count - 1);
         if (clamped != _selectOrdinal)
         {
-            MoveCursorToOrdinal(clamped);
+            CallResult moveRes = MoveCursorToOrdinal(clamped);
+            if (moveRes.Failure is not null)
+            {
+                return moveRes;
+            }
             _selectOrdinal = clamped;
             _movedSinceOpen = true;
             CaptureSeeChangesRow();
         }
+        _frame?.Discard();
         return CallResult.Nothing;
     }
 
@@ -1209,7 +1219,21 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 "NotModelled.QueryRecordsetMoveAfterDelete",
                 "Recordset.AbsolutePosition put on a SELECT recordset after Delete (not recorded)"));
         }
-        int target = Args.Int32(value, omitted: 0) ?? 0;
+        int target = 0;
+        if (value != 0)
+        {
+            if (!OwnedVariant.TryChangeScalar(Args.Cell(value), VarType.I4, SessionLocale.Lcid, out NativeVariant converted, out int hr))
+            {
+                // r-q53-conv-abspos-subq-loc/abspos-get-put-read-accdb b7b8f5d4fd.a1 calls 278, 297:
+                // DISP_E_TYPEMISMATCH (VT_NULL, "abc") fails DAO 3421 with IErrorInfo; overflow/other HRESULTs stay refused.
+                return hr == HResults.DISP_E_TYPEMISMATCH
+                    ? Fail(3421, DaoErrors.ConversionError, publishesErrorInfo: true)
+                    : CallResult.Fail(Failure.NotModelled(
+                        "NotModelled.AbsolutePositionArgumentConversion",
+                        $"Recordset.AbsolutePosition put failed coercion with 0x{hr:X8} (not recorded)"));
+            }
+            target = (int)converted.Int64;
+        }
         if (target < 0)
         {
             return Fail(3001, DaoErrors.InvalidArgument);
@@ -1228,15 +1252,10 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             return Fail(3001, DaoErrors.InvalidArgument);
         }
         int clamped = (int)Math.Min(target, totalCount - 1);
-        _frame?.Discard();
-        _deletedCurrent = false;
-        _addedRowIndex = -1;
-        _addedRowEof = false;
-        _noMatch = false;
         if (clamped < cursorCount)
         {
             MoveOutcome m;
-            if (Cursor.Bof || Cursor.Eof || _selectOrdinal < 0)
+            if (Cursor.Bof || Cursor.Eof || _selectOrdinal < 0 || _addedRowIndex >= 0 || _deletedCurrent)
             {
                 m = Cursor.MoveFirst();
                 if (m is MoveOutcome.Moved or MoveOutcome.ReachedBoundary && clamped > 0)
@@ -1260,10 +1279,19 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             {
                 return Moved(m);
             }
+            _frame?.Discard();
+            _deletedCurrent = false;
+            _addedRowIndex = -1;
+            _addedRowEof = false;
+            _noMatch = false;
             _selectOrdinal = clamped;
         }
         else
         {
+            _frame?.Discard();
+            _deletedCurrent = false;
+            _addedRowEof = false;
+            _noMatch = false;
             int addedSlot = _keyset.ResolveNthLiveSlot((int)(clamped - cursorCount)) ?? -1;
             _addedRowIndex = addedSlot;
             _selectOrdinal = addedSlot >= 0 ? (int)cursorCount + addedSlot : -1;
@@ -1867,29 +1895,41 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             _noMatch = false;
             return Fail(3167, DaoErrors.RecordDeleted);
         }
-        long cursorCount = Cursor.RecordCount;
-        if (cursorCount == 0 && !_movedSinceOpen && Cursor.MoveFirst() is MoveOutcome.Moved or MoveOutcome.ReachedBoundary)
+        // Populate via family when eligible, and if target is at or beyond the rows materialized locally
+        // on this cursor (such as a partially populated clone with added slots), walk through target or EOF
+        // before deciding whether target is a base row or an added slot (II-32; r-q74-lab-ready-gate).
+        EnsureFamilyPopulation();
+        int prevOrdinal = _selectOrdinal;
+        bool prevMoved = _movedSinceOpen;
+        bool prevOnAddedRow = IsOnAddedRow;
+        bool prevBof = Cursor.Bof;
+        void RestoreCursorPosition()
         {
-            cursorCount = Cursor.RecordCount;
-            _ = Cursor.MovePrevious();
-        }
-        if (target < cursorCount)
-        {
-            int prevOrdinal = _selectOrdinal;
-            bool prevMoved = _movedSinceOpen;
-            CallResult moveRes = MoveCursorToOrdinal(target);
-            if (moveRes.Failure is not null)
+            if (prevOnAddedRow)
             {
-                if (prevMoved && prevOrdinal >= 0 && prevOrdinal < cursorCount)
+                if (Cursor.RecordCount > 0 && Cursor.MoveLast() is MoveOutcome.Moved or MoveOutcome.ReachedBoundary)
                 {
-                    _ = MoveCursorToOrdinal(prevOrdinal);
+                    _ = Cursor.MoveNext();
                 }
-                else if (!prevMoved && Cursor.RecordCount > 0 && Cursor.MoveFirst() == MoveOutcome.Moved)
-                {
-                    _ = Cursor.MovePrevious();
-                }
-                return moveRes;
             }
+            else if (prevMoved && prevOrdinal >= 0 && prevOrdinal < Cursor.RecordCount)
+            {
+                _ = MoveCursorToOrdinal(prevOrdinal);
+            }
+            else if ((prevBof || !prevMoved) && Cursor.RecordCount > 0 && Cursor.MoveFirst() == MoveOutcome.Moved)
+            {
+                _ = Cursor.MovePrevious();
+            }
+        }
+
+        CallResult moveRes = MoveCursorToOrdinal(target);
+        if (moveRes.Failure is not null)
+        {
+            RestoreCursorPosition();
+            return moveRes;
+        }
+        if (!Cursor.Eof)
+        {
             if (_deletedRows is not null && CurrentCursorSingleTableRowId() is RowId targetRowId && _deletedRows.Contains(targetRowId))
             {
                 // r-q74-lab-ready-gate/com-stream-dao-readonly-find-olechunk-accdb 09ce34c140.a1 calls 244-257:
@@ -1913,14 +1953,21 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             CaptureSeeChangesRow();
             return CallResult.Nothing;
         }
+        long cursorCount = Cursor.RecordCount;
         int addedIdx = (int)(target - cursorCount);
         if (addedIdx >= 0 && addedIdx < _keyset.SlotCount)
         {
             if (_keyset.SlotAt(addedIdx) is null)
             {
+                // r-q74-lab-ready-gate/com-stream-dao-readonly-find-olechunk-accdb 09ce34c140.a1 calls 244-257:
+                // Deleted added-row bookmark also leaves no current record (3021) and clears pending edit state.
+                _frame?.Discard();
                 _deletedCurrent = true;
                 _deletedCursorOrdinal = -1;
                 _deletedAddedRowIndex = addedIdx;
+                _addedRowIndex = -1;
+                _addedRowEof = false;
+                _noMatch = false;
                 return Fail(3167, DaoErrors.RecordDeleted);
             }
             _frame?.Discard();
@@ -1933,6 +1980,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             CaptureSeeChangesRow();
             return CallResult.Nothing;
         }
+        RestoreCursorPosition();
         return CallResult.Fail(Failure.NotModelled(
             "NotModelled.QueryRecordsetBookmarkRange",
             "Recordset.Bookmark put with out-of-range bookmark on a SELECT dynaset (not recorded)"));

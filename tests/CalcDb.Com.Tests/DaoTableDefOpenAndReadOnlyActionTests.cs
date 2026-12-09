@@ -286,7 +286,12 @@ public sealed unsafe class DaoTableDefOpenAndReadOnlyActionTests : IDisposable
         FailsNotModelled(Method(t1, "OpenRecordset", 8), "NotModelled.TableDefOpenRecordsetType");
         FailsNotModelled(Method(t1, "OpenRecordset", "4"), "NotModelled.TableDefOpenRecordsetArguments");
         FailsNotModelled(Method(t1, "OpenRecordset", (object?)null), "NotModelled.TableDefOpenRecordsetArguments");
-        FailsNotModelled(Method(t1, "OpenRecordset", (short)4), "NotModelled.TableDefOpenRecordsetArguments");
+        // r-wire/opt-openrecordset call 34 (VT_I2 4) & r-wire/ident-tabledef-vs-recordset call 15 (t1.OpenRecordset(4)):
+        // VT_I2 dbOpenSnapshot (4) opens an un-updatable snapshot Recordset.
+        RecordsetObject tDefI2Snap = Recover<RecordsetObject>(Ok(Method(t1, "OpenRecordset", (short)4)));
+        Assert.Equal(4, (short)Ok(Get(tDefI2Snap, "Type")).Scalar.Int64);
+        Assert.Equal(0, (short)Ok(Get(tDefI2Snap, "Updatable")).Scalar.Int64);
+        Ok(Method(tDefI2Snap, "Close"));
         FailsNotModelled(Method(t1, "OpenRecordset", 4, 0), "NotModelled.TableDefOpenRecordsetOptions");
         FailsNotModelled(Method(t1, "OpenRecordset", 4, "bad"), "NotModelled.TableDefOpenRecordsetOptions");
 

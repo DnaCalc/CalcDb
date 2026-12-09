@@ -760,6 +760,10 @@ internal sealed class ParametersObject : AdoObject
 
     private CallResult Delete(nint index)
     {
+        if (EnsureDerivedIfPending() is { } err)
+        {
+            return err;
+        }
         switch (AdoLookup.Find(index, Names, out int ordinal))
         {
             case AdoLookup.Outcome.Found:

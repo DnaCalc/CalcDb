@@ -1415,7 +1415,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         {
             return cloneRequeried;
         }
-        if (Cursor.Eof)
+        if (Cursor.Eof || _noCurrentAfterDeletedBookmark)
         {
             return Fail(3021, DaoErrors.NoCurrentRecord);
         }
@@ -2237,6 +2237,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     {
         TableCursor => Fail(3251, DaoErrors.NotSupportedForType),
         PopulationCursor { ForwardOnly: true } => Fail(3219, DaoErrors.InvalidOperation),
+        PopulationCursor when _noCurrentAfterDeletedBookmark => Int32(-1),
         PopulationCursor { IsBookmarkInvalidAnchorDeleted: true } =>
             CallResult.Fail(Failure.NotModelled("NotModelled.AbsolutePositionBookmarkInvalidDeletedRow", "AbsolutePosition after a failed Bookmark assignment when a sibling deleted the remembered anchor row (not recorded)")),
         PopulationCursor { Ordinal: int ordinal } => Int32(ordinal),
@@ -2269,13 +2270,28 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.CloneRequeryMove", "AbsolutePosition put on a clone after the clone called Requery (not recorded)"));
         }
-        int target = Args.Int32(value, omitted: 0) ?? 0;
+        int target = 0;
+        if (value != 0)
+        {
+            if (!OwnedVariant.TryChangeScalar(Args.Cell(value), VarType.I4, SessionLocale.Lcid, out NativeVariant converted, out int hr))
+            {
+                // r-q53-conv-abspos-subq-loc/abspos-get-put-read-accdb b7b8f5d4fd.a1 calls 278, 297:
+                // DISP_E_TYPEMISMATCH (VT_NULL, "abc") fails DAO 3421 with IErrorInfo; overflow/other HRESULTs stay refused.
+                return hr == HResults.DISP_E_TYPEMISMATCH
+                    ? Fail(3421, DaoErrors.ConversionError, publishesErrorInfo: true)
+                    : CallResult.Fail(Failure.NotModelled(
+                        "NotModelled.AbsolutePositionArgumentConversion",
+                        $"Recordset.AbsolutePosition put failed coercion with 0x{hr:X8} (not recorded)"));
+            }
+            target = (int)converted.Int64;
+        }
         CursorFailure? failure = pop.SetAbsolutePosition(target);
         if (failure is null)
         {
             _frame?.Discard();
             _readsNullAfterAddNewMoveZero = false;
             _staleEditModeAfterCloneCloseAbort = false;
+            _noCurrentAfterDeletedBookmark = false;
             RecordMoveAfterEdit("AbsolutePosition");
             CaptureSeeChangesRow();
             return CallResult.Nothing;
@@ -2324,6 +2340,10 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         {
             return Fail(3219, DaoErrors.InvalidOperation);
         }
+        if (_noCurrentAfterDeletedBookmark)
+        {
+            return Fail(3021, DaoErrors.NoCurrentRecord);
+        }
         CursorFailure? failure = null;
         float? value = Cursor switch
         {
@@ -2346,7 +2366,9 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         }
         if (!OwnedVariant.TryChangeScalar(Args.Cell(value), VarType.R4, SessionLocale.Lcid, out NativeVariant changed, out _))
         {
-            return Fail(3421, DaoErrors.ConversionError);
+            // r-cursor-1b/percent-assign 42041bcb68.a1 seqs 124, 233:
+            // PercentPosition = Null fails DAO 3421 with IErrorInfo populated.
+            return Fail(3421, DaoErrors.ConversionError, publishesErrorInfo: true);
         }
         float percent = BitConverter.Int32BitsToSingle((int)changed.Int64);
         CursorFailure? failure = Cursor switch
@@ -2357,6 +2379,11 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         };
         if (failure is null)
         {
+            _frame?.Discard();
+            _readsNullAfterAddNewMoveZero = false;
+            _staleEditModeAfterCloneCloseAbort = false;
+            _noCurrentAfterDeletedBookmark = false;
+            RecordMoveAfterEdit("PercentPosition");
             CaptureSeeChangesRow();
             return CallResult.Nothing;
         }

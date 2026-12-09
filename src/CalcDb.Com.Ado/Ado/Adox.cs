@@ -1443,7 +1443,7 @@ internal sealed unsafe class AdoxColumnObject : AdoObject
         {
             if (slot.Modified && string.Equals(slot.Descriptor.Name, name, StringComparison.Ordinal))
             {
-                return slot.Value.Type == VarType.Bool ? slot.Value.Pointer->Int64 != 0 : null;
+                return slot.Value.Type == VarType.Bool ? (short)slot.Value.Pointer->Int64 != 0 : null;
             }
         }
         return null;

@@ -1998,10 +1998,10 @@ internal sealed unsafe class ClientRowBuffer
             return ta switch
             {
                 VarType.Bool => (short)a.Pointer->Int64 == (short)b.Pointer->Int64,
-                VarType.UI1 => (byte)a.Pointer->Int64 == (byte)b.Pointer->Int64,
-                VarType.I2 => (short)a.Pointer->Int64 == (short)b.Pointer->Int64,
-                VarType.I4 => (int)a.Pointer->Int64 == (int)b.Pointer->Int64,
-                VarType.I8 => a.Pointer->Int64 == b.Pointer->Int64,
+                VarType.I1 or VarType.UI1 => (byte)a.Pointer->Int64 == (byte)b.Pointer->Int64,
+                VarType.I2 or VarType.UI2 => (short)a.Pointer->Int64 == (short)b.Pointer->Int64,
+                VarType.I4 or VarType.UI4 or VarType.Error => (int)a.Pointer->Int64 == (int)b.Pointer->Int64,
+                VarType.I8 or VarType.UI8 => a.Pointer->Int64 == b.Pointer->Int64,
                 VarType.R4 => BitConverter.Int32BitsToSingle((int)a.Pointer->Int64) == BitConverter.Int32BitsToSingle((int)b.Pointer->Int64),
                 VarType.R8 or VarType.Date => BitConverter.Int64BitsToDouble(a.Pointer->Int64) == BitConverter.Int64BitsToDouble(b.Pointer->Int64),
                 VarType.Currency => a.Pointer->Int64 == b.Pointer->Int64,

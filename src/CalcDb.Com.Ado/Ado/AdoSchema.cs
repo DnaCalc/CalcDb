@@ -120,7 +120,7 @@ internal static class AdoSchema
     {
         using var tmp = OwnedVariant.Empty();
         tmp.Pointer->Vt = (ushort)VarType.UI4;
-        *(uint*)&tmp.Pointer->Int64 = v;
+        tmp.Pointer->Int64 = v;
         return new(tmp.CopyPreservingReference(), null);
     }
 

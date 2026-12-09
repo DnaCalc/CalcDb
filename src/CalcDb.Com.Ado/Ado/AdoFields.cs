@@ -905,7 +905,8 @@ internal sealed unsafe class AdoFieldsObject : AdoObject
         {
             return NotImplemented("Fields.Item with Missing index");
         }
-        NativeVariant* v = Args.Cell(index);
+        NativeVariant deref = ByRefValues.Dereference(Args.Cell(index));
+        NativeVariant* v = &deref;
         int ordinal = -1;
         switch ((VarType)v->Vt)
         {
@@ -921,11 +922,7 @@ internal sealed unsafe class AdoFieldsObject : AdoObject
             }
             case VarType.Bstr:
             {
-                string? name = Args.Text(index);
-                if (name is null)
-                {
-                    return NotImplemented("Fields.Item with null BSTR index");
-                }
+                string name = v->Pointer != 0 ? Marshal.PtrToStringBSTR(v->Pointer) : "";
                 for (int k = 0; k < _columns.Length; k++)
                 {
                     if (string.Equals(_columns[k].Name, name, StringComparison.OrdinalIgnoreCase))

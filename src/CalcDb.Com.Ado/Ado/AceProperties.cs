@@ -735,7 +735,7 @@ internal sealed class PropertiesObject : AdoObject
         return CallResult.Nothing;
     }
 
-    private CallResult Item(nint index)
+    private unsafe CallResult Item(nint index)
     {
         if (_invalid)
         {
@@ -791,12 +791,19 @@ internal sealed class PropertiesObject : AdoObject
         }
         if (_mode == PropertiesMode.ClientRecordset)
         {
-            if (AdoArgs.Int32(index) is int clientOrd && clientOrd >= 0 && clientOrd < _slots.Length)
+            NativeVariant deref = index != 0 ? ByRefValues.Dereference(Args.Cell(index)) : default;
+            VarType indexVt = index != 0 ? (VarType)deref.Vt : VarType.Empty;
+            if (indexVt is VarType.I2 or VarType.I4)
             {
-                return Object(_wrappers[clientOrd] ??= new PropertyObject(_slots[clientOrd], _onReadOnlyPropertyPut));
+                int clientOrd = indexVt == VarType.I2 ? (short)deref.Int64 : (int)deref.Int64;
+                if (clientOrd >= 0 && clientOrd < _slots.Length)
+                {
+                    return Object(_wrappers[clientOrd] ??= new PropertyObject(_slots[clientOrd], _onReadOnlyPropertyPut));
+                }
             }
-            if (Args.Text(index) is { } clientName)
+            else if (indexVt == VarType.Bstr)
             {
+                string clientName = deref.Pointer != 0 ? System.Runtime.InteropServices.Marshal.PtrToStringBSTR(deref.Pointer) : "";
                 for (int i = 0; i < _names.Length; i++)
                 {
                     if (string.Equals(_names[i], clientName, StringComparison.OrdinalIgnoreCase))
@@ -810,9 +817,15 @@ internal sealed class PropertiesObject : AdoObject
         }
         if (_mode == PropertiesMode.ServerRecordsetOrCommand)
         {
-            if (AdoArgs.Int32(index) is int ord && ord >= 0 && ord < _slots.Length)
+            NativeVariant deref = index != 0 ? ByRefValues.Dereference(Args.Cell(index)) : default;
+            VarType indexVt = index != 0 ? (VarType)deref.Vt : VarType.Empty;
+            if (indexVt is VarType.I2 or VarType.I4)
             {
-                return Object(_wrappers[ord] ??= new PropertyObject(_slots[ord], _onReadOnlyPropertyPut));
+                int ord = indexVt == VarType.I2 ? (short)deref.Int64 : (int)deref.Int64;
+                if (ord >= 0 && ord < _slots.Length)
+                {
+                    return Object(_wrappers[ord] ??= new PropertyObject(_slots[ord], _onReadOnlyPropertyPut));
+                }
             }
             return NotImplemented("Server Recordset/Command.Properties.Item by name or out-of-range ordinal (not recorded)");
         }

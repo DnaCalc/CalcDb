@@ -1750,10 +1750,10 @@ internal static unsafe class AdoXmlPersistCodec
         return a.Type switch
         {
             VarType.Null or VarType.Empty => true,
-            VarType.Bool or VarType.I2 => (short)a.Pointer->Int64 == (short)b.Pointer->Int64,
-            VarType.UI1 => (byte)a.Pointer->Int64 == (byte)b.Pointer->Int64,
-            VarType.I4 or VarType.R4 => (int)a.Pointer->Int64 == (int)b.Pointer->Int64,
-            VarType.I8 or VarType.Currency => a.Pointer->Int64 == b.Pointer->Int64,
+            VarType.Bool or VarType.I2 or VarType.UI2 => (short)a.Pointer->Int64 == (short)b.Pointer->Int64,
+            VarType.I1 or VarType.UI1 => (byte)a.Pointer->Int64 == (byte)b.Pointer->Int64,
+            VarType.I4 or VarType.UI4 or VarType.Error or VarType.R4 => (int)a.Pointer->Int64 == (int)b.Pointer->Int64,
+            VarType.I8 or VarType.UI8 or VarType.Currency => a.Pointer->Int64 == b.Pointer->Int64,
             VarType.Bstr => (a.Pointer->Pointer != 0 ? Bstrs.Chars(a.Pointer->Pointer) : ReadOnlySpan<char>.Empty)
                 .SequenceEqual(b.Pointer->Pointer != 0 ? Bstrs.Chars(b.Pointer->Pointer) : ReadOnlySpan<char>.Empty),
             VarType.Decimal => AdoAdtgCodec.ReadDecimalValue(a) == AdoAdtgCodec.ReadDecimalValue(b),

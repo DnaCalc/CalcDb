@@ -2747,7 +2747,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 }
             }
 
-            var freshCore = new ComDatabaseSession(file, lockFile, cache, profile, decodedHeader, pages, catalog, readOnly: false, "ADO session", exclusive: exclusive, encryptedFile: encryptedFile);
+            var freshCore = new ComDatabaseSession(file, lockFile, cache, profile, decodedHeader, pages, catalog, readOnly: readOnly, "ADO session", exclusive: exclusive, encryptedFile: encryptedFile);
             freshCore.AttachFileCoordinator(coordinator, EngineKind.Ado);
             SharedComSession shared = AdoFilePool.Register(full, freshCore);
 
