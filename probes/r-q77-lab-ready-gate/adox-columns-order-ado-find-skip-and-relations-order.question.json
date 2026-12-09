@@ -1,0 +1,246 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q77-lab-ready-gate/adox-columns-order-ado-find-skip-and-relations-order",
+  "bookRefs": ["R-ADOX-1", "R-ADO-1", "R-CAT-1", "R-DAO-1", "II-06", "II-12"],
+  "description": "Self-contained ACE 16 keep-pages probe for BUG-HRV-165, BUG-SMP-095, and BUG-HRV-174: (1) CREATE TABLE Emp (EmpId LONG PRIMARY KEY, DeptId LONG NOT NULL, EName TEXT(40)) and enumerate ADOX.Catalog.Tables('Emp').Columns(0..2).Name; (2) ADODB.Recordset.Find 24-case matrix from BOF and EOF with SkipRecords = 0, 1, 2 (adSearchForward=1 & adSearchBackward=-1, both adBookmarkCurrent=0 and omitted Start) on Client Static plus Server Keyset BOF/EOF subset; (3) named Relations ('M_Rel', '{BraceRel}', '_Under', 'A_Rel') and QueryDefs ('M_Qry', '{BraceQry}', '_UnderQry', 'A_Qry') enumeration order with nativeRead keep: true.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q77-q3.accdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "db0"},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Emp (EmpId LONG CONSTRAINT PK_Emp PRIMARY KEY, DeptId LONG NOT NULL, EName TEXT(40))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TFind (Id LONG CONSTRAINT PK_TFind PRIMARY KEY, K LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TFind VALUES (1, 10)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TFind VALUES (2, 20)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TFind VALUES (3, 10)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TFind VALUES (4, 10)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TFind VALUES (5, 30)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE RelP (Id LONG CONSTRAINT PK_RelP PRIMARY KEY)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE RelC (Id LONG CONSTRAINT PK_RelC PRIMARY KEY, P1 LONG, P2 LONG, P3 LONG, P4 LONG)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db0", "member": "Relations", "kind": "propertyGet", "args": [], "bind": "rels"},
+    {"op": "invoke", "target": "db0", "member": "CreateRelation", "kind": "method", "args": [{"type": "bstr", "text": "M_Rel"}, {"type": "bstr", "text": "RelP"}, {"type": "bstr", "text": "RelC"}, {"type": "i4", "value": 0}], "bind": "r1"},
+    {"op": "invoke", "target": "r1", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "Id"}], "bind": "r1f"},
+    {"op": "invoke", "target": "r1f", "member": "ForeignName", "kind": "propertyPut", "args": [{"type": "bstr", "text": "P1"}]},
+    {"op": "invoke", "target": "r1", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "r1fs"},
+    {"op": "invoke", "target": "r1fs", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "r1f"}]},
+    {"op": "invoke", "target": "rels", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "r1"}]},
+    {"op": "release", "target": "r1f"}, {"op": "release", "target": "r1fs"}, {"op": "release", "target": "r1"},
+
+    {"op": "invoke", "target": "db0", "member": "CreateRelation", "kind": "method", "args": [{"type": "bstr", "text": "{11111111-1111-1111-1111-111111111111}"}, {"type": "bstr", "text": "RelP"}, {"type": "bstr", "text": "RelC"}, {"type": "i4", "value": 0}], "bind": "r2"},
+    {"op": "invoke", "target": "r2", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "Id"}], "bind": "r2f"},
+    {"op": "invoke", "target": "r2f", "member": "ForeignName", "kind": "propertyPut", "args": [{"type": "bstr", "text": "P2"}]},
+    {"op": "invoke", "target": "r2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "r2fs"},
+    {"op": "invoke", "target": "r2fs", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "r2f"}]},
+    {"op": "invoke", "target": "rels", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "r2"}]},
+    {"op": "release", "target": "r2f"}, {"op": "release", "target": "r2fs"}, {"op": "release", "target": "r2"},
+
+    {"op": "invoke", "target": "db0", "member": "CreateRelation", "kind": "method", "args": [{"type": "bstr", "text": "_Under"}, {"type": "bstr", "text": "RelP"}, {"type": "bstr", "text": "RelC"}, {"type": "i4", "value": 0}], "bind": "r3"},
+    {"op": "invoke", "target": "r3", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "Id"}], "bind": "r3f"},
+    {"op": "invoke", "target": "r3f", "member": "ForeignName", "kind": "propertyPut", "args": [{"type": "bstr", "text": "P3"}]},
+    {"op": "invoke", "target": "r3", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "r3fs"},
+    {"op": "invoke", "target": "r3fs", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "r3f"}]},
+    {"op": "invoke", "target": "rels", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "r3"}]},
+    {"op": "release", "target": "r3f"}, {"op": "release", "target": "r3fs"}, {"op": "release", "target": "r3"},
+
+    {"op": "invoke", "target": "db0", "member": "CreateRelation", "kind": "method", "args": [{"type": "bstr", "text": "A_Rel"}, {"type": "bstr", "text": "RelP"}, {"type": "bstr", "text": "RelC"}, {"type": "i4", "value": 0}], "bind": "r4"},
+    {"op": "invoke", "target": "r4", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "Id"}], "bind": "r4f"},
+    {"op": "invoke", "target": "r4f", "member": "ForeignName", "kind": "propertyPut", "args": [{"type": "bstr", "text": "P4"}]},
+    {"op": "invoke", "target": "r4", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "r4fs"},
+    {"op": "invoke", "target": "r4fs", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "r4f"}]},
+    {"op": "invoke", "target": "rels", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "r4"}]},
+    {"op": "release", "target": "r4f"}, {"op": "release", "target": "r4fs"}, {"op": "release", "target": "r4"},
+    {"op": "release", "target": "rels"},
+
+    {"op": "invoke", "target": "db0", "member": "CreateQueryDef", "kind": "method", "args": [{"type": "bstr", "text": "M_Qry"}, {"type": "bstr", "text": "SELECT EmpId FROM Emp"}], "bind": "q1"}, {"op": "release", "target": "q1"},
+    {"op": "invoke", "target": "db0", "member": "CreateQueryDef", "kind": "method", "args": [{"type": "bstr", "text": "{BraceQry}"}, {"type": "bstr", "text": "SELECT EmpId FROM Emp"}], "bind": "q2"}, {"op": "release", "target": "q2"},
+    {"op": "invoke", "target": "db0", "member": "CreateQueryDef", "kind": "method", "args": [{"type": "bstr", "text": "_UnderQry"}, {"type": "bstr", "text": "SELECT EmpId FROM Emp"}], "bind": "q3"}, {"op": "release", "target": "q3"},
+    {"op": "invoke", "target": "db0", "member": "CreateQueryDef", "kind": "method", "args": [{"type": "bstr", "text": "A_Qry"}, {"type": "bstr", "text": "SELECT EmpId FROM Emp"}], "bind": "q4"}, {"op": "release", "target": "q4"},
+
+    {"op": "invoke", "target": "db0", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db0"},
+    {"op": "observeFiles", "label": "after-setup-close", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p0", "file": "work:q77-q3.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p0"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q77-q3.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "db"},
+    {"op": "invoke", "target": "db", "member": "Relations", "kind": "propertyGet", "args": [], "bind": "rels"},
+    {"op": "invoke", "target": "rels", "member": "Count", "kind": "propertyGet", "args": []},
+    {"op": "forEachItem", "target": "rels", "bind": "ri", "maxItems": 10, "body": [
+      {"op": "invoke", "target": "ri", "member": "Name", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "invoke", "target": "rels", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "ri0"}, {"op": "invoke", "target": "ri0", "member": "Name", "kind": "propertyGet", "args": []}, {"op": "release", "target": "ri0"},
+    {"op": "invoke", "target": "rels", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 1}], "bind": "ri1"}, {"op": "invoke", "target": "ri1", "member": "Name", "kind": "propertyGet", "args": []}, {"op": "release", "target": "ri1"},
+    {"op": "invoke", "target": "rels", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 2}], "bind": "ri2"}, {"op": "invoke", "target": "ri2", "member": "Name", "kind": "propertyGet", "args": []}, {"op": "release", "target": "ri2"},
+    {"op": "invoke", "target": "rels", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 3}], "bind": "ri3"}, {"op": "invoke", "target": "ri3", "member": "Name", "kind": "propertyGet", "args": []}, {"op": "release", "target": "ri3"},
+    {"op": "release", "target": "rels"},
+
+    {"op": "invoke", "target": "db", "member": "QueryDefs", "kind": "propertyGet", "args": [], "bind": "qds"},
+    {"op": "invoke", "target": "qds", "member": "Count", "kind": "propertyGet", "args": []},
+    {"op": "forEachItem", "target": "qds", "bind": "qi", "maxItems": 10, "body": [
+      {"op": "invoke", "target": "qi", "member": "Name", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "invoke", "target": "qds", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "qi0"}, {"op": "invoke", "target": "qi0", "member": "Name", "kind": "propertyGet", "args": []}, {"op": "release", "target": "qi0"},
+    {"op": "invoke", "target": "qds", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 1}], "bind": "qi1"}, {"op": "invoke", "target": "qi1", "member": "Name", "kind": "propertyGet", "args": []}, {"op": "release", "target": "qi1"},
+    {"op": "invoke", "target": "qds", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 2}], "bind": "qi2"}, {"op": "invoke", "target": "qi2", "member": "Name", "kind": "propertyGet", "args": []}, {"op": "release", "target": "qi2"},
+    {"op": "invoke", "target": "qds", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 3}], "bind": "qi3"}, {"op": "invoke", "target": "qi3", "member": "Name", "kind": "propertyGet", "args": []}, {"op": "release", "target": "qi3"},
+    {"op": "release", "target": "qds"},
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db"},
+
+    {"op": "create", "progId": "ADODB.Connection", "bind": "cn"},
+    {"op": "invoke", "target": "cn", "member": "Provider", "kind": "propertyPut", "args": [{"type": "bstr", "text": "Microsoft.ACE.OLEDB.16.0"}]},
+    {"op": "invoke", "target": "cn", "member": "Properties", "kind": "propertyGet", "args": [], "bind": "cnp"},
+    {"op": "invoke", "target": "cnp", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Data Source"}], "bind": "cnds"},
+    {"op": "invoke", "target": "cnds", "member": "Value", "kind": "propertyPut", "args": [{"type": "outputPath", "fileName": "q77-q3.accdb"}]},
+    {"op": "release", "target": "cnds"}, {"op": "release", "target": "cnp"},
+    {"op": "invoke", "target": "cn", "member": "Open", "kind": "method", "args": []},
+
+    {"op": "create", "progId": "ADOX.Catalog", "bind": "cat"},
+    {"op": "invoke", "target": "cat", "member": "ActiveConnection", "kind": "propertyPutRef", "args": [{"type": "object", "name": "cn"}]},
+    {"op": "invoke", "target": "cat", "member": "Tables", "kind": "propertyGet", "args": [], "bind": "tbs"},
+    {"op": "invoke", "target": "tbs", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Emp"}], "bind": "temp"},
+    {"op": "invoke", "target": "temp", "member": "Columns", "kind": "propertyGet", "args": [], "bind": "cols"},
+    {"op": "invoke", "target": "cols", "member": "Count", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "cols", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "c0"}, {"op": "invoke", "target": "c0", "member": "Name", "kind": "propertyGet", "args": []}, {"op": "release", "target": "c0"},
+    {"op": "invoke", "target": "cols", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 1}], "bind": "c1"}, {"op": "invoke", "target": "c1", "member": "Name", "kind": "propertyGet", "args": []}, {"op": "release", "target": "c1"},
+    {"op": "invoke", "target": "cols", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 2}], "bind": "c2"}, {"op": "invoke", "target": "c2", "member": "Name", "kind": "propertyGet", "args": []}, {"op": "release", "target": "c2"},
+    {"op": "forEachItem", "target": "cols", "bind": "ci", "maxItems": 6, "body": [
+      {"op": "invoke", "target": "ci", "member": "Name", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "cols"}, {"op": "release", "target": "temp"}, {"op": "release", "target": "tbs"}, {"op": "release", "target": "cat"},
+
+    {"op": "create", "progId": "ADODB.Recordset", "bind": "rs"},
+    {"op": "invoke", "target": "rs", "member": "CursorLocation", "kind": "propertyPut", "args": [{"type": "i4", "value": 3}]},
+    {"op": "invoke", "target": "rs", "member": "Open", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Id, K FROM TFind ORDER BY Id"}, {"type": "object", "name": "cn"}, {"type": "i4", "value": 3}, {"type": "i4", "value": 1}, {"type": "i4", "value": 1}]},
+    {"op": "invoke", "target": "rs", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "rsf"},
+    {"op": "invoke", "target": "rsf", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Id"}], "bind": "rsid"},
+
+    {"op": "invoke", "target": "rs", "member": "MoveFirst", "kind": "method", "args": []}, {"op": "invoke", "target": "rs", "member": "MovePrevious", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rs", "member": "Find", "kind": "method", "args": [{"type": "bstr", "text": "K = 10"}, {"type": "i4", "value": 0}, {"type": "i4", "value": 1}]},
+    {"op": "invoke", "target": "rs", "member": "BOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "EOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "AbsolutePosition", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rsid", "member": "Value", "kind": "propertyGet", "args": []},
+
+    {"op": "invoke", "target": "rs", "member": "MoveFirst", "kind": "method", "args": []}, {"op": "invoke", "target": "rs", "member": "MovePrevious", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rs", "member": "Find", "kind": "method", "args": [{"type": "bstr", "text": "K = 10"}, {"type": "i4", "value": 1}, {"type": "i4", "value": 1}]},
+    {"op": "invoke", "target": "rs", "member": "BOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "EOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "AbsolutePosition", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rsid", "member": "Value", "kind": "propertyGet", "args": []},
+
+    {"op": "invoke", "target": "rs", "member": "MoveFirst", "kind": "method", "args": []}, {"op": "invoke", "target": "rs", "member": "MovePrevious", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rs", "member": "Find", "kind": "method", "args": [{"type": "bstr", "text": "K = 10"}, {"type": "i4", "value": 2}, {"type": "i4", "value": 1}]},
+    {"op": "invoke", "target": "rs", "member": "BOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "EOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "AbsolutePosition", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rsid", "member": "Value", "kind": "propertyGet", "args": []},
+
+    {"op": "invoke", "target": "rs", "member": "MoveFirst", "kind": "method", "args": []}, {"op": "invoke", "target": "rs", "member": "MovePrevious", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rs", "member": "Find", "kind": "method", "args": [{"type": "bstr", "text": "K = 10"}, {"type": "i4", "value": 0}, {"type": "i4", "value": 1}, {"type": "i4", "value": 0}]},
+    {"op": "invoke", "target": "rs", "member": "BOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "EOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "AbsolutePosition", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rsid", "member": "Value", "kind": "propertyGet", "args": []},
+
+    {"op": "invoke", "target": "rs", "member": "MoveFirst", "kind": "method", "args": []}, {"op": "invoke", "target": "rs", "member": "MovePrevious", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rs", "member": "Find", "kind": "method", "args": [{"type": "bstr", "text": "K = 10"}, {"type": "i4", "value": 1}, {"type": "i4", "value": 1}, {"type": "i4", "value": 0}]},
+    {"op": "invoke", "target": "rs", "member": "BOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "EOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "AbsolutePosition", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rsid", "member": "Value", "kind": "propertyGet", "args": []},
+
+    {"op": "invoke", "target": "rs", "member": "MoveFirst", "kind": "method", "args": []}, {"op": "invoke", "target": "rs", "member": "MovePrevious", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rs", "member": "Find", "kind": "method", "args": [{"type": "bstr", "text": "K = 10"}, {"type": "i4", "value": 2}, {"type": "i4", "value": 1}, {"type": "i4", "value": 0}]},
+    {"op": "invoke", "target": "rs", "member": "BOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "EOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "AbsolutePosition", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rsid", "member": "Value", "kind": "propertyGet", "args": []},
+
+    {"op": "invoke", "target": "rs", "member": "MoveFirst", "kind": "method", "args": []}, {"op": "invoke", "target": "rs", "member": "MovePrevious", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rs", "member": "Find", "kind": "method", "args": [{"type": "bstr", "text": "K = 10"}, {"type": "i4", "value": 0}, {"type": "i4", "value": -1}]},
+    {"op": "invoke", "target": "rs", "member": "BOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "EOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "AbsolutePosition", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rsid", "member": "Value", "kind": "propertyGet", "args": []},
+
+    {"op": "invoke", "target": "rs", "member": "MoveFirst", "kind": "method", "args": []}, {"op": "invoke", "target": "rs", "member": "MovePrevious", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rs", "member": "Find", "kind": "method", "args": [{"type": "bstr", "text": "K = 10"}, {"type": "i4", "value": 1}, {"type": "i4", "value": -1}]},
+    {"op": "invoke", "target": "rs", "member": "BOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "EOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "AbsolutePosition", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rsid", "member": "Value", "kind": "propertyGet", "args": []},
+
+    {"op": "invoke", "target": "rs", "member": "MoveFirst", "kind": "method", "args": []}, {"op": "invoke", "target": "rs", "member": "MovePrevious", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rs", "member": "Find", "kind": "method", "args": [{"type": "bstr", "text": "K = 10"}, {"type": "i4", "value": 2}, {"type": "i4", "value": -1}]},
+    {"op": "invoke", "target": "rs", "member": "BOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "EOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "AbsolutePosition", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rsid", "member": "Value", "kind": "propertyGet", "args": []},
+
+    {"op": "invoke", "target": "rs", "member": "MoveFirst", "kind": "method", "args": []}, {"op": "invoke", "target": "rs", "member": "MovePrevious", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rs", "member": "Find", "kind": "method", "args": [{"type": "bstr", "text": "K = 10"}, {"type": "i4", "value": 0}, {"type": "i4", "value": -1}, {"type": "i4", "value": 0}]},
+    {"op": "invoke", "target": "rs", "member": "BOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "EOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "AbsolutePosition", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rsid", "member": "Value", "kind": "propertyGet", "args": []},
+
+    {"op": "invoke", "target": "rs", "member": "MoveFirst", "kind": "method", "args": []}, {"op": "invoke", "target": "rs", "member": "MovePrevious", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rs", "member": "Find", "kind": "method", "args": [{"type": "bstr", "text": "K = 10"}, {"type": "i4", "value": 1}, {"type": "i4", "value": -1}, {"type": "i4", "value": 0}]},
+    {"op": "invoke", "target": "rs", "member": "BOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "EOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "AbsolutePosition", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rsid", "member": "Value", "kind": "propertyGet", "args": []},
+
+    {"op": "invoke", "target": "rs", "member": "MoveFirst", "kind": "method", "args": []}, {"op": "invoke", "target": "rs", "member": "MovePrevious", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rs", "member": "Find", "kind": "method", "args": [{"type": "bstr", "text": "K = 10"}, {"type": "i4", "value": 2}, {"type": "i4", "value": -1}, {"type": "i4", "value": 0}]},
+    {"op": "invoke", "target": "rs", "member": "BOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "EOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "AbsolutePosition", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rsid", "member": "Value", "kind": "propertyGet", "args": []},
+
+    {"op": "invoke", "target": "rs", "member": "MoveLast", "kind": "method", "args": []}, {"op": "invoke", "target": "rs", "member": "MoveNext", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rs", "member": "Find", "kind": "method", "args": [{"type": "bstr", "text": "K = 10"}, {"type": "i4", "value": 0}, {"type": "i4", "value": -1}]},
+    {"op": "invoke", "target": "rs", "member": "BOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "EOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "AbsolutePosition", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rsid", "member": "Value", "kind": "propertyGet", "args": []},
+
+    {"op": "invoke", "target": "rs", "member": "MoveLast", "kind": "method", "args": []}, {"op": "invoke", "target": "rs", "member": "MoveNext", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rs", "member": "Find", "kind": "method", "args": [{"type": "bstr", "text": "K = 10"}, {"type": "i4", "value": 1}, {"type": "i4", "value": -1}]},
+    {"op": "invoke", "target": "rs", "member": "BOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "EOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "AbsolutePosition", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rsid", "member": "Value", "kind": "propertyGet", "args": []},
+
+    {"op": "invoke", "target": "rs", "member": "MoveLast", "kind": "method", "args": []}, {"op": "invoke", "target": "rs", "member": "MoveNext", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rs", "member": "Find", "kind": "method", "args": [{"type": "bstr", "text": "K = 10"}, {"type": "i4", "value": 2}, {"type": "i4", "value": -1}]},
+    {"op": "invoke", "target": "rs", "member": "BOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "EOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "AbsolutePosition", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rsid", "member": "Value", "kind": "propertyGet", "args": []},
+
+    {"op": "invoke", "target": "rs", "member": "MoveLast", "kind": "method", "args": []}, {"op": "invoke", "target": "rs", "member": "MoveNext", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rs", "member": "Find", "kind": "method", "args": [{"type": "bstr", "text": "K = 10"}, {"type": "i4", "value": 0}, {"type": "i4", "value": -1}, {"type": "i4", "value": 0}]},
+    {"op": "invoke", "target": "rs", "member": "BOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "EOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "AbsolutePosition", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rsid", "member": "Value", "kind": "propertyGet", "args": []},
+
+    {"op": "invoke", "target": "rs", "member": "MoveLast", "kind": "method", "args": []}, {"op": "invoke", "target": "rs", "member": "MoveNext", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rs", "member": "Find", "kind": "method", "args": [{"type": "bstr", "text": "K = 10"}, {"type": "i4", "value": 1}, {"type": "i4", "value": -1}, {"type": "i4", "value": 0}]},
+    {"op": "invoke", "target": "rs", "member": "BOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "EOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "AbsolutePosition", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rsid", "member": "Value", "kind": "propertyGet", "args": []},
+
+    {"op": "invoke", "target": "rs", "member": "MoveLast", "kind": "method", "args": []}, {"op": "invoke", "target": "rs", "member": "MoveNext", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rs", "member": "Find", "kind": "method", "args": [{"type": "bstr", "text": "K = 10"}, {"type": "i4", "value": 2}, {"type": "i4", "value": -1}, {"type": "i4", "value": 0}]},
+    {"op": "invoke", "target": "rs", "member": "BOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "EOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "AbsolutePosition", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rsid", "member": "Value", "kind": "propertyGet", "args": []},
+
+    {"op": "invoke", "target": "rs", "member": "MoveLast", "kind": "method", "args": []}, {"op": "invoke", "target": "rs", "member": "MoveNext", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rs", "member": "Find", "kind": "method", "args": [{"type": "bstr", "text": "K = 10"}, {"type": "i4", "value": 0}, {"type": "i4", "value": 1}]},
+    {"op": "invoke", "target": "rs", "member": "BOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "EOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "AbsolutePosition", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rsid", "member": "Value", "kind": "propertyGet", "args": []},
+
+    {"op": "invoke", "target": "rs", "member": "MoveLast", "kind": "method", "args": []}, {"op": "invoke", "target": "rs", "member": "MoveNext", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rs", "member": "Find", "kind": "method", "args": [{"type": "bstr", "text": "K = 10"}, {"type": "i4", "value": 1}, {"type": "i4", "value": 1}]},
+    {"op": "invoke", "target": "rs", "member": "BOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "EOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "AbsolutePosition", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rsid", "member": "Value", "kind": "propertyGet", "args": []},
+
+    {"op": "invoke", "target": "rs", "member": "MoveLast", "kind": "method", "args": []}, {"op": "invoke", "target": "rs", "member": "MoveNext", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rs", "member": "Find", "kind": "method", "args": [{"type": "bstr", "text": "K = 10"}, {"type": "i4", "value": 2}, {"type": "i4", "value": 1}]},
+    {"op": "invoke", "target": "rs", "member": "BOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "EOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "AbsolutePosition", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rsid", "member": "Value", "kind": "propertyGet", "args": []},
+
+    {"op": "invoke", "target": "rs", "member": "MoveLast", "kind": "method", "args": []}, {"op": "invoke", "target": "rs", "member": "MoveNext", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rs", "member": "Find", "kind": "method", "args": [{"type": "bstr", "text": "K = 10"}, {"type": "i4", "value": 0}, {"type": "i4", "value": 1}, {"type": "i4", "value": 0}]},
+    {"op": "invoke", "target": "rs", "member": "BOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "EOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "AbsolutePosition", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rsid", "member": "Value", "kind": "propertyGet", "args": []},
+
+    {"op": "invoke", "target": "rs", "member": "MoveLast", "kind": "method", "args": []}, {"op": "invoke", "target": "rs", "member": "MoveNext", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rs", "member": "Find", "kind": "method", "args": [{"type": "bstr", "text": "K = 10"}, {"type": "i4", "value": 1}, {"type": "i4", "value": 1}, {"type": "i4", "value": 0}]},
+    {"op": "invoke", "target": "rs", "member": "BOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "EOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "AbsolutePosition", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rsid", "member": "Value", "kind": "propertyGet", "args": []},
+
+    {"op": "invoke", "target": "rs", "member": "MoveLast", "kind": "method", "args": []}, {"op": "invoke", "target": "rs", "member": "MoveNext", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rs", "member": "Find", "kind": "method", "args": [{"type": "bstr", "text": "K = 10"}, {"type": "i4", "value": 2}, {"type": "i4", "value": 1}, {"type": "i4", "value": 0}]},
+    {"op": "invoke", "target": "rs", "member": "BOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "EOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rs", "member": "AbsolutePosition", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rsid", "member": "Value", "kind": "propertyGet", "args": []},
+
+    {"op": "release", "target": "rsid"}, {"op": "release", "target": "rsf"},
+    {"op": "invoke", "target": "rs", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs"},
+
+    {"op": "create", "progId": "ADODB.Recordset", "bind": "rss"},
+    {"op": "invoke", "target": "rss", "member": "CursorLocation", "kind": "propertyPut", "args": [{"type": "i4", "value": 2}]},
+    {"op": "invoke", "target": "rss", "member": "Open", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Id, K FROM TFind ORDER BY Id"}, {"type": "object", "name": "cn"}, {"type": "i4", "value": 1}, {"type": "i4", "value": 1}, {"type": "i4", "value": 1}]},
+    {"op": "invoke", "target": "rss", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "rssf"},
+    {"op": "invoke", "target": "rssf", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Id"}], "bind": "rssid"},
+    {"op": "invoke", "target": "rss", "member": "MoveFirst", "kind": "method", "args": []}, {"op": "invoke", "target": "rss", "member": "MovePrevious", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rss", "member": "Find", "kind": "method", "args": [{"type": "bstr", "text": "K = 10"}, {"type": "i4", "value": 0}, {"type": "i4", "value": 1}]},
+    {"op": "invoke", "target": "rss", "member": "BOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rss", "member": "EOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rssid", "member": "Value", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rss", "member": "MoveFirst", "kind": "method", "args": []}, {"op": "invoke", "target": "rss", "member": "MovePrevious", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rss", "member": "Find", "kind": "method", "args": [{"type": "bstr", "text": "K = 10"}, {"type": "i4", "value": 1}, {"type": "i4", "value": 1}]},
+    {"op": "invoke", "target": "rss", "member": "BOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rss", "member": "EOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rssid", "member": "Value", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rss", "member": "MoveLast", "kind": "method", "args": []}, {"op": "invoke", "target": "rss", "member": "MoveNext", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rss", "member": "Find", "kind": "method", "args": [{"type": "bstr", "text": "K = 10"}, {"type": "i4", "value": 0}, {"type": "i4", "value": -1}]},
+    {"op": "invoke", "target": "rss", "member": "BOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rss", "member": "EOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rssid", "member": "Value", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rss", "member": "MoveLast", "kind": "method", "args": []}, {"op": "invoke", "target": "rss", "member": "MoveNext", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rss", "member": "Find", "kind": "method", "args": [{"type": "bstr", "text": "K = 10"}, {"type": "i4", "value": 1}, {"type": "i4", "value": -1}]},
+    {"op": "invoke", "target": "rss", "member": "BOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rss", "member": "EOF", "kind": "propertyGet", "args": []}, {"op": "invoke", "target": "rssid", "member": "Value", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "rssid"}, {"op": "release", "target": "rssf"},
+    {"op": "invoke", "target": "rss", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rss"},
+
+    {"op": "invoke", "target": "cn", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "cn"},
+    {"op": "release", "target": "eng"}
+  ]
+}
