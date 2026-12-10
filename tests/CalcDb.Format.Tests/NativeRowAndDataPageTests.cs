@@ -584,6 +584,22 @@ public sealed class NativeRowAndDataPageTests
         Assert.Equal(0, empty.Count);
         Assert.Equal(0, empty.PrefixLength);
         Assert.Equal(D.IndexPage.EntryAreaBytes, empty.FreeCount);
+
+        // Guards (BUG-REV-093): short page, negative prefixLength, and empty entry bytes return false without corrupting page.
+        byte[] snapshot = leaf.ToArray();
+        Assert.False(IndexPages.TryWriteEntries(new byte[D.PageSize - 1], [], 0, D, out string? shortErr));
+        Assert.False(string.IsNullOrEmpty(shortErr));
+        Assert.False(IndexPages.TryWriteEntries(leaf, [e1], prefixLength: -1, D, out string? negPrefixErr));
+        Assert.False(string.IsNullOrEmpty(negPrefixErr));
+        Assert.Equal(snapshot, leaf);
+        Assert.False(IndexPages.TryWriteEntries(leaf, [Array.Empty<byte>()], prefixLength: 0, D, out string? emptyEntryErr));
+        Assert.False(string.IsNullOrEmpty(emptyEntryErr));
+        Assert.Equal(snapshot, leaf);
+
+        byte[] dataPage = EmptyDataPage(owner: 50);
+        Assert.True(DataPages.TryAppendRow(dataPage, [0x01, 0x02, 0x03], D, out byte slot, out string? appendErr), appendErr);
+        Assert.False(DataPages.TryReplaceRow(dataPage, slot, ReadOnlySpan<byte>.Empty, D, out string? replaceErr));
+        Assert.Contains("empty row body", replaceErr, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]

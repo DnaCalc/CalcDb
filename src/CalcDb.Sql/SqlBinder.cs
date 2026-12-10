@@ -1825,7 +1825,9 @@ public sealed class BoundSelect : IDisposable
         public static StaticTypeResult Unknown => default;
     }
 
-    internal static VarType DeclaredVarTypeOfColumn(ColumnDescriptor c) => (c.CalculatedResultType ?? c.TypeCode) switch
+    internal static byte EffectiveType(ColumnDescriptor c) => c.CalculatedResultType ?? c.TypeCode;
+
+    internal static VarType DeclaredVarTypeOfColumn(ColumnDescriptor c) => EffectiveType(c) switch
     {
         NativeTypes.Boolean => VarType.Bool,
         NativeTypes.Byte => VarType.UI1,
@@ -3144,7 +3146,7 @@ public sealed class BoundSelect : IDisposable
                 && Field(root.Left!) is { } likeCol
                 && ContainsNoColumn(root.Right!, out bool lp))
             {
-                if (likeCol.TypeCode != NativeTypes.Text)
+                if (EffectiveType(likeCol) != NativeTypes.Text)
                 {
                     bound.SetSingleWhereOrder(new SingleTableWhereOrder(SingleTableWhereKind.NonTextLike, likeCol));
                     return;
@@ -3686,11 +3688,11 @@ public sealed class BoundSelect : IDisposable
                     continue;
                 }
                 ColumnDescriptor? a = Field(n.Left!), b = Field(n.Right!);
-                bool longA = a is { TypeCode: NativeTypes.Memo or NativeTypes.Ole or NativeTypes.Binary };
-                bool longB = b is { TypeCode: NativeTypes.Memo or NativeTypes.Ole or NativeTypes.Binary };
+                bool longA = a is not null && EffectiveType(a) is NativeTypes.Memo or NativeTypes.Ole or NativeTypes.Binary;
+                bool longB = b is not null && EffectiveType(b) is NativeTypes.Memo or NativeTypes.Ole or NativeTypes.Binary;
                 if (longA || longB)
                 {
-                    if (n.Operation == ScalarOperation.Equal && a is { TypeCode: NativeTypes.Memo } && b is { TypeCode: NativeTypes.Memo })
+                    if (n.Operation == ScalarOperation.Equal && a is not null && EffectiveType(a) == NativeTypes.Memo && b is not null && EffectiveType(b) == NativeTypes.Memo)
                     {
                         string quote = $"{n.Left!.Text}={n.Right!.Text}";
                         return new SqlFailure(SqlPhase.Bind, 3118, $"Cannot join on Memo, OLE, or Hyperlink Object ({quote}).") { ExcerptExact = false, Quote = "Hyperlink Object (" };
@@ -3705,7 +3707,7 @@ public sealed class BoundSelect : IDisposable
                 {
                     return SqlFailure.Ace(SqlPhase.Bind, 3615, "Type mismatch in expression.");
                 }
-                return Open("NotModelled.JoinTypes", $"an ON comparison of a native type {a.TypeCode} and a type {b.TypeCode} field (ACE's answer not recorded)");
+                return Open("NotModelled.JoinTypes", $"an ON comparison of a native type {EffectiveType(a)} and a type {EffectiveType(b)} field (ACE's answer not recorded)");
             }
             return null;
         }
@@ -3715,11 +3717,11 @@ public sealed class BoundSelect : IDisposable
                 ? bound.SourceList[slot].Column(name[(name.LastIndexOf('.') + 1)..]) : null;
 
         /// <summary>0 numeric, 1 text, other families by type code.</summary>
-        private static int Family(ColumnDescriptor c) => c.TypeCode switch
+        private static int Family(ColumnDescriptor c) => EffectiveType(c) switch
         {
             NativeTypes.Byte or NativeTypes.Integer or NativeTypes.Long or NativeTypes.Currency or NativeTypes.Single or NativeTypes.Double => 0,
             NativeTypes.Text => 1,
-            _ => 100 + c.TypeCode,
+            var t => 100 + t,
         };
 
         private SqlFailure? Program(Fragment fragment, ExpressionSchema scope, out BoundExpression? program, bool allowBareBinary = false, bool allowBareGuid = false, bool allowBareComplex = false) =>
@@ -3961,18 +3963,18 @@ public sealed class BoundSelect : IDisposable
                     ? sub.Columns[ordCol].FieldType
                     : null;
                 bool memoPrefix = derivedFieldType == 12;
-                if (key!.Fields.Any(b => b.Column.TypeCode is NativeTypes.Memo or NativeTypes.Ole or NativeTypes.Binary))
+                if (key!.Fields.Any(b => EffectiveType(b.Column) is NativeTypes.Memo or NativeTypes.Ole or NativeTypes.Binary))
                 {
-                    if (key.BareField is { Column.TypeCode: NativeTypes.Memo })
+                    if (key.BareField is { Column: { } bfMemo } && EffectiveType(bfMemo) == NativeTypes.Memo)
                     {
                         // qualified.md R-SORT-3 Length510, r-sql-13b/memo-order-scope: ORDER BY Memo compares the first 255 UTF-16 units.
                         memoPrefix = true;
                     }
-                    else if (key.BareField is { Column.TypeCode: NativeTypes.Binary })
+                    else if (key.BareField is { Column: { } bfBin } && EffectiveType(bfBin) == NativeTypes.Binary)
                     {
                         // evidence/r-q51-codecs-props-compact/bin-desc-keys-accdb, bin-desc-keys-mdb: ORDER BY BINARY/VARBINARY compares stored bytes.
                     }
-                    else if (!key.Fields.Any(b => b.Column.TypeCode is NativeTypes.Ole or NativeTypes.Binary)
+                    else if (!key.Fields.Any(b => EffectiveType(b.Column) is NativeTypes.Ole or NativeTypes.Binary)
                         && IsNonMemoOrderExpression(keyRoot))
                     {
                         // r-sql-13b/memo-order-scope #25 (Left(m, 255)), r-sql-13b/memo-distinct-scope #35 (Len(m)):
@@ -5457,7 +5459,7 @@ public sealed class BoundSelect : IDisposable
             _ => StaticTypeResult.Unknown,
         };
 
-        private static StaticTypeResult StoredOperand(ColumnDescriptor column) => column.TypeCode switch
+        private static StaticTypeResult StoredOperand(ColumnDescriptor column) => EffectiveType(column) switch
         {
             NativeTypes.Boolean => new(OperandKind.YesNo, null, true),
             NativeTypes.Byte => new(OperandKind.Byte, null, true),
@@ -5592,16 +5594,16 @@ public sealed class BoundSelect : IDisposable
                 }
                 if (key!.BareField is { } field)
                 {
-                    if (field.Column.TypeCode is NativeTypes.Ole or NativeTypes.Binary)
+                    if (EffectiveType(field.Column) is NativeTypes.Ole or NativeTypes.Binary)
                     {
                         key.Dispose();
                         return Open("NotModelled.GroupByLongValue", "GROUP BY an OLE or Binary field");
                     }
                     bound.Keys.Add(key);
-                    bound.KeyMemoPrefix.Add(field.Column.TypeCode == NativeTypes.Memo);
+                    bound.KeyMemoPrefix.Add(EffectiveType(field.Column) == NativeTypes.Memo);
                     bound.KeyReferenced.Add(false);
                     keys.Add(k.Syntax.Root!);
-                    keyTypes.Add((Declared(field.Column), field.Column.TypeCode == NativeTypes.Boolean ? StaticType.Boolean : StaticType.Value));
+                    keyTypes.Add((Declared(field.Column), EffectiveType(field.Column) == NativeTypes.Boolean ? StaticType.Boolean : StaticType.Value));
                     keyFieldTypes.Add(field);
                     keyStaticTypes.Add(default);
                 }
@@ -5853,7 +5855,7 @@ public sealed class BoundSelect : IDisposable
                 }
                 bool memoPrefix = bareGroupKey && bound.KeyMemoPrefix[key!.BareSlot!.Value];
                 SyntaxNode orderRoot = orderExpr.Syntax.Root!;
-                if (!memoPrefix && Walk(orderRoot).Any(n => output.KeyColumn(n)?.TypeCode == NativeTypes.Memo || output.Aggregate(n)?.FieldType == 12))
+                if (!memoPrefix && Walk(orderRoot).Any(n => (output.KeyColumn(n) is { } kc && EffectiveType(kc) == NativeTypes.Memo) || output.Aggregate(n)?.FieldType == 12))
                 {
                     key.Dispose();
                     return Open("NotModelled.LongValueOrder", "ORDER BY over a Memo expression or aggregate in a grouped SELECT");
@@ -6586,7 +6588,7 @@ public sealed class BoundSelect : IDisposable
         }
         if (kind != SubqueryKind.Exists
             && (subPlan.Columns[0].FieldType is 11 or 12
-                || subPlan.Columns[0].SourceColumn?.Column.TypeCode is NativeTypes.Memo or NativeTypes.Ole))
+                || (subPlan.Columns[0].SourceColumn?.Column is { } subCol && EffectiveType(subCol) is NativeTypes.Memo or NativeTypes.Ole)))
         {
             string colName = subPlan.Columns[0].Name;
             subPlan.Dispose();

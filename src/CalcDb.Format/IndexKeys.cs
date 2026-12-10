@@ -392,6 +392,13 @@ public static class IndexKeys
         {
             return false;
         }
+        if (data.Length == 0 && !ascending)
+        {
+            // evidence/r-q74-lab-ready-gate/empty-binary-ado-write-and-orderby-accdb (39636e482a.a1, after-emptybin-dml-close,
+            // page 45 IX_B) records [0x7F] for ascending single-column 0-byte VARBINARY; no retained record decides descending
+            // 0-byte Binary keys (bin-desc-keys-* wrote Null via DAO).
+            return false;
+        }
         if (key.Length < ChunkedFieldBytes(data.Length))
         {
             return false;

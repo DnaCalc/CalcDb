@@ -153,4 +153,69 @@ public sealed class SpillTests
         Conservation.Settled(cache, temp);
         Assert.True(File.Exists(temp.Path));
     }
+
+    [Fact]
+    public void PositionedSpillStore_Read_validates_payload_length_and_Write_restores_slot_on_throw()
+    {
+        var file = new ThrowOnFirstWriteFile(PageSize);
+        var store = new PositionedSpillStore(file, PageSize);
+        var id1 = new SpillRecordIdentity(1, new ImageId(new PageObject(1, 7, 1), 1), SpillRecordIdentity.StoredPage);
+        byte[] payload = new byte[PageSize];
+        payload.AsSpan().Fill(0x5A);
+
+        SpillWriteResult first = store.Write(id1, payload);
+        Assert.True(first.Succeeded, first.Failure);
+        SpillLocator loc1 = first.Locator!.Value;
+        Assert.Equal(0L, loc1.Slot);
+
+        // Wrong payload buffer length throws ArgumentException instead of silently reading a truncated slice.
+        Assert.Throws<ArgumentException>(() => store.Read(loc1, id1, new byte[PageSize - 1]));
+
+        // Release slot 0 into _freeSlots, then fail the next WriteAt by throwing: slot 0 must be returned to _freeSlots.
+        store.Release(loc1);
+        file.ThrowNextWrite = true;
+        var id2 = new SpillRecordIdentity(1, new ImageId(new PageObject(1, 8, 1), 1), SpillRecordIdentity.StoredPage);
+        Assert.Throws<IOException>(() => store.Write(id2, payload));
+
+        // Subsequent write must reuse freed slot 0 rather than leaking it; third write then takes slot 1 (not 2).
+        SpillWriteResult second = store.Write(id2, payload);
+        Assert.True(second.Succeeded, second.Failure);
+        Assert.Equal(0L, second.Locator!.Value.Slot);
+        var id3 = new SpillRecordIdentity(1, new ImageId(new PageObject(1, 9, 1), 1), SpillRecordIdentity.StoredPage);
+        SpillWriteResult third = store.Write(id3, payload);
+        Assert.True(third.Succeeded, third.Failure);
+        Assert.Equal(1L, third.Locator!.Value.Slot);
+    }
+
+    private sealed class ThrowOnFirstWriteFile(int pageSize) : IPositionedFile
+    {
+        private readonly ControlledFile _inner = new(pageSize);
+
+        public bool ThrowNextWrite { get; set; }
+
+        public ulong Incarnation => _inner.Incarnation;
+
+        public FileIdentity Identity => _inner.Identity;
+
+        public TransferReceipt ReadAt(ulong offset, Memory<byte> buffer, CancellationToken cancellation = default) =>
+            _inner.ReadAt(offset, buffer, cancellation);
+
+        public TransferReceipt WriteAt(ulong offset, ReadOnlyMemory<byte> buffer, CancellationToken cancellation = default)
+        {
+            if (ThrowNextWrite)
+            {
+                ThrowNextWrite = false;
+                throw new IOException("injected spill write exception");
+            }
+            return _inner.WriteAt(offset, buffer, cancellation);
+        }
+
+        public FileOperationResult Flush() => _inner.Flush();
+
+        public ulong GetExtent() => _inner.GetExtent();
+
+        public FileOperationResult SetExtent(ulong extent) => _inner.SetExtent(extent);
+
+        public void Dispose() { }
+    }
 }

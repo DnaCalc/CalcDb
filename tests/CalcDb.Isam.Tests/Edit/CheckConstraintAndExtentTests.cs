@@ -348,6 +348,81 @@ public sealed unsafe class CheckConstraintAndExtentTests
         Assert.Equal((UInt128)123456789012345678UL, rMax.Value.Decimal.Magnitude);
         var ui1Var = new NativeVariant { Vt = (ushort)VarType.UI1, Int64 = 7 };
         Assert.Equal(MutationOpen.ConversionNotRecorded, AssignmentConversion.Convert(ui1Var, colText, 7177, allowDaoConversions: true).Open);
+
+        // BUG-REV-098: exact zero with excess trailing fractional zeros ("0.000", 0.000m, "-0.000") normalizes to column.NumericScale
+        // instead of failing DecimalScaleTruncation (3759) or hitting ConversionNotRecorded.
+        var colDec2 = Col(NativeTypes.Numeric, 17, prec: 18, scale: 2);
+        var colDec0 = Col(NativeTypes.Numeric, 17, prec: 38, scale: 0);
+        foreach (string zeroText in new[] { "0.000", "-0.000", "0.0" })
+        {
+            using OwnedVariant vZero = OwnedVariant.FromText(zeroText);
+            ConversionResult r2 = AssignmentConversion.Convert(*vZero.Pointer, colDec2, 7177, allowDaoConversions: true);
+            Assert.True(r2.Succeeded, $"{zeroText} -> DECIMAL(18,2): {r2.Error?.Number} / {r2.Open}");
+            Assert.Equal((byte)2, r2.Value.Decimal.Scale);
+            Assert.False(r2.Value.Decimal.Negative);
+            Assert.Equal(UInt128.Zero, r2.Value.Decimal.Magnitude);
+
+            ConversionResult r0 = AssignmentConversion.Convert(*vZero.Pointer, colDec0, 7177, allowDaoConversions: true);
+            Assert.True(r0.Succeeded, $"{zeroText} -> DECIMAL(38,0): {r0.Error?.Number} / {r0.Open}");
+            Assert.Equal((byte)0, r0.Value.Decimal.Scale);
+            Assert.False(r0.Value.Decimal.Negative);
+            Assert.Equal(UInt128.Zero, r0.Value.Decimal.Magnitude);
+        }
+
+        NativeVariant decVariantZeroScale4 = OwnedVariant.DecimalCell(new DecimalValue(4, Negative: true, 0, 0));
+        ConversionResult rCyZero = AssignmentConversion.Convert(decVariantZeroScale4, colDec2, 7177);
+        Assert.True(rCyZero.Succeeded);
+        Assert.Equal((byte)2, rCyZero.Value.Decimal.Scale);
+        Assert.False(rCyZero.Value.Decimal.Negative);
+        Assert.Equal(UInt128.Zero, rCyZero.Value.Decimal.Magnitude);
+
+        ConversionResult rSqlZero0 = AssignmentConversion.Convert(decVariantZeroScale4, colDec0, 7177, allowDaoConversions: true);
+        Assert.True(rSqlZero0.Succeeded);
+        Assert.Equal((byte)0, rSqlZero0.Value.Decimal.Scale);
+        Assert.False(rSqlZero0.Value.Decimal.Negative);
+        Assert.Equal(UInt128.Zero, rSqlZero0.Value.Decimal.Magnitude);
+    }
+
+    [Fact]
+    public void MutationSemantics_Compile_trims_trailing_nul_on_DefaultValue()
+    {
+        ColumnDescriptor cEmpty = new()
+        {
+            Name = "A", TypeCode = NativeTypes.Text, PhysicalNumber = 1, VariableIndex = 0, ColumnId = 1,
+            TypeInfo = 0, Flags = 0x00, ExtendedFlags = 0, FixedOffset = 0, Length = 40, IsFixed = false,
+        };
+        ColumnDescriptor cTrimmed = cEmpty with { Name = "B", PhysicalNumber = 2, VariableIndex = 1, ColumnId = 2 };
+        var td = new TableDefinition
+        {
+            FirstPage = 10,
+            Segments = [],
+            RowCount = 0,
+            TableType = 0x4E,
+            VariableColumns = 2,
+            MaxColumns = 2,
+            ColumnCount = 2,
+            LogicalIndexCount = 0,
+            RealIndexCount = 0,
+            OwnedMap = default,
+            FreeMap = default,
+            Columns = [cEmpty, cTrimmed],
+        };
+
+        byte[] blobBytes = PropertyBlob.Encode([
+            new PropertyMap(PropertySectionKind.ColumnValues, "A", [
+                new StoredProperty("DefaultValue", 0x01, NativeTypes.Memo, System.Text.Encoding.Unicode.GetBytes("\0\0")),
+            ]),
+            new PropertyMap(PropertySectionKind.ColumnValues, "B", [
+                new StoredProperty("DefaultValue", 0x01, NativeTypes.Memo, System.Text.Encoding.Unicode.GetBytes("\"ok\"\0")),
+            ]),
+        ]);
+        PropertyBlob? blob = PropertyBlob.Read(blobBytes, out string? readErr);
+        Assert.Null(readErr);
+
+        using MutationSemantics sem = MutationSemantics.Compile("T", td, blob, EmptyRuleBinder.Instance, D.IndexDescriptor);
+        Assert.Null(sem.Columns[0].DefaultText);
+        Assert.Null(sem.Columns[0].DefaultNotAdmitted);
+        Assert.Equal("\"ok\"", sem.Columns[1].DefaultText);
     }
 
     private static MutationSemantics DummySemantics(PageCache cache, ulong pageCount)

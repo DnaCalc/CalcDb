@@ -223,6 +223,10 @@ public static unsafe class ScalarFormat
         {
             uint rawLen = OleAut.SysStringByteLen(bstrInput);
             nint copy = OleAut.SysAllocStringByteLen((byte*)bstrInput, rawLen);
+            if (copy == 0)
+            {
+                return MapHResult(d, OleAut.E_OUTOFMEMORY);
+            }
             return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = copy });
         }
 
@@ -233,22 +237,40 @@ public static unsafe class ScalarFormat
             uint byteLen = OleAut.SysStringByteLen(bstrInput);
             if (byteLen == 0)
             {
-                return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = OleAut.SysAllocStringByteLen(null, 0) });
+                nint empty = OleAut.SysAllocStringByteLen(null, 0);
+                if (empty == 0)
+                {
+                    return MapHResult(d, OleAut.E_OUTOFMEMORY);
+                }
+                return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = empty });
             }
             int wideLen = OleAut.MultiByteToWideChar(cp, 0, (byte*)bstrInput, (int)byteLen, null, 0);
             if (wideLen <= 0)
             {
                 return Fail(d, AceError.InvalidProcedureCall);
             }
-            nint result = OleAut.SysAllocStringByteLen(null, (uint)(wideLen * 2));
-            _ = OleAut.MultiByteToWideChar(cp, 0, (byte*)bstrInput, (int)byteLen, (char*)result, wideLen);
+            nint result = OleAut.SysAllocStringByteLen(null, checked((uint)wideLen * 2));
+            if (result == 0)
+            {
+                return MapHResult(d, OleAut.E_OUTOFMEMORY);
+            }
+            if (OleAut.MultiByteToWideChar(cp, 0, (byte*)bstrInput, (int)byteLen, (char*)result, wideLen) <= 0)
+            {
+                OleAut.SysFreeString(result);
+                return Fail(d, AceError.InvalidProcedureCall);
+            }
             return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = result });
         }
 
         ReadOnlySpan<char> chars = Bstrs.Chars(bstrInput);
         if (chars.Length == 0)
         {
-            return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = OleAut.SysAllocStringByteLen(null, 0) });
+            nint empty = OleAut.SysAllocStringByteLen(null, 0);
+            if (empty == 0)
+            {
+                return MapHResult(d, OleAut.E_OUTOFMEMORY);
+            }
+            return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = empty });
         }
 
         if (conversion == 128) // vbFromUnicode: UTF-16 -> ANSI bytes stored directly in BSTR (preserving odd byte length)
@@ -261,7 +283,15 @@ public static unsafe class ScalarFormat
                     return Fail(d, AceError.InvalidProcedureCall);
                 }
                 nint result = OleAut.SysAllocStringByteLen(null, (uint)byteLen);
-                _ = OleAut.WideCharToMultiByte(cp, 0, widePtr, chars.Length, (byte*)result, byteLen);
+                if (result == 0)
+                {
+                    return MapHResult(d, OleAut.E_OUTOFMEMORY);
+                }
+                if (OleAut.WideCharToMultiByte(cp, 0, widePtr, chars.Length, (byte*)result, byteLen) <= 0)
+                {
+                    OleAut.SysFreeString(result);
+                    return Fail(d, AceError.InvalidProcedureCall);
+                }
                 return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = result });
             }
         }
@@ -278,7 +308,10 @@ public static unsafe class ScalarFormat
             byte[] ansi = new byte[byteLen];
             fixed (byte* ansiPtr = ansi)
             {
-                _ = OleAut.WideCharToMultiByte(cp, 0, widePtr, chars.Length, ansiPtr, byteLen);
+                if (OleAut.WideCharToMultiByte(cp, 0, widePtr, chars.Length, ansiPtr, byteLen) <= 0)
+                {
+                    return Fail(d, AceError.InvalidProcedureCall);
+                }
                 byte[] mapped;
                 if (conversion is 1 or 2)
                 {
@@ -291,7 +324,10 @@ public static unsafe class ScalarFormat
                     mapped = new byte[mappedLen];
                     fixed (byte* outPtr = mapped)
                     {
-                        _ = OleAut.LCMapStringA(lcid, mapFlags, ansiPtr, byteLen, outPtr, mappedLen);
+                        if (OleAut.LCMapStringA(lcid, mapFlags, ansiPtr, byteLen, outPtr, mappedLen) <= 0)
+                        {
+                            return Fail(d, AceError.InvalidProcedureCall);
+                        }
                     }
                 }
                 else
@@ -305,7 +341,10 @@ public static unsafe class ScalarFormat
                     mapped = new byte[lowerLen];
                     fixed (byte* outPtr = mapped)
                     {
-                        _ = OleAut.LCMapStringA(lcid, LcMapLowercase, ansiPtr, byteLen, outPtr, lowerLen);
+                        if (OleAut.LCMapStringA(lcid, LcMapLowercase, ansiPtr, byteLen, outPtr, lowerLen) <= 0)
+                        {
+                            return Fail(d, AceError.InvalidProcedureCall);
+                        }
                         bool atWordStart = true;
                         for (int i = 0; i < lowerLen; i++)
                         {
@@ -317,7 +356,10 @@ public static unsafe class ScalarFormat
                             else if (atWordStart)
                             {
                                 byte upper = b;
-                                _ = OleAut.LCMapStringA(lcid, LcMapUppercase, &b, 1, &upper, 1);
+                                if (OleAut.LCMapStringA(lcid, LcMapUppercase, &b, 1, &upper, 1) <= 0)
+                                {
+                                    return Fail(d, AceError.InvalidProcedureCall);
+                                }
                                 outPtr[i] = upper;
                                 atWordStart = false;
                             }
@@ -332,8 +374,16 @@ public static unsafe class ScalarFormat
                     {
                         return Fail(d, AceError.InvalidProcedureCall);
                     }
-                    nint result = OleAut.SysAllocStringByteLen(null, (uint)(wideOutLen * 2));
-                    _ = OleAut.MultiByteToWideChar(cp, 0, mappedPtr, mapped.Length, (char*)result, wideOutLen);
+                    nint result = OleAut.SysAllocStringByteLen(null, checked((uint)wideOutLen * 2));
+                    if (result == 0)
+                    {
+                        return MapHResult(d, OleAut.E_OUTOFMEMORY);
+                    }
+                    if (OleAut.MultiByteToWideChar(cp, 0, mappedPtr, mapped.Length, (char*)result, wideOutLen) <= 0)
+                    {
+                        OleAut.SysFreeString(result);
+                        return Fail(d, AceError.InvalidProcedureCall);
+                    }
                     return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = result });
                 }
             }
@@ -365,7 +415,12 @@ public static unsafe class ScalarFormat
         }
         if (units.IsEmpty)
         {
-            bstr = OleAut.SysAllocStringByteLen(null, 0);
+            nint empty = OleAut.SysAllocStringByteLen(null, 0);
+            if (empty == 0)
+            {
+                return false;
+            }
+            bstr = empty;
             return true;
         }
         uint flags = upper ? LcMapUppercase : LcMapLowercase;
@@ -376,7 +431,11 @@ public static unsafe class ScalarFormat
             {
                 return false;
             }
-            nint result = OleAut.SysAllocStringByteLen(null, (uint)(outLen * 2));
+            nint result = OleAut.SysAllocStringByteLen(null, checked((uint)outLen * 2));
+            if (result == 0)
+            {
+                return false;
+            }
             int written = OleAut.LCMapStringW(lcid, flags, src, units.Length, (char*)result, outLen);
             if (written <= 0)
             {

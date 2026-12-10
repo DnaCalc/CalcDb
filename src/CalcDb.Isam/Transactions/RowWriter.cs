@@ -355,7 +355,9 @@ public sealed class IndexEntryInsert(byte[] newEntry, FormatDescriptor d) : IPag
             int written;
             if (codecs[i] is { } codec)
             {
-                if (EntryKeys.ValueOf(v) is not { } value || !IndexKeys.TryWriteField(key.AsSpan(length), codec, keyColumns[i].Ascending, value, out written))
+                if (EntryKeys.ValueOf(v) is not { } value
+                    || (keyColumns.Count > 1 && value.Kind == KeyValueKind.Bytes && value.Bytes.Length == 0)
+                    || !IndexKeys.TryWriteField(key.AsSpan(length), codec, keyColumns[i].Ascending, value, out written))
                 {
                     failure = $"a {v.Kind} key value for column {columns[i].Name}";
                     return null;

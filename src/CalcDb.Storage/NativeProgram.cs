@@ -436,6 +436,10 @@ internal static class ProgramCompiler
             }
             if (r.Spans is { } spans)
             {
+                if (spans.Count == 0)
+                {
+                    return Fail($"Revision {r.Id} declares an empty span list.");
+                }
                 int last = 0;
                 foreach (PageSpan s in spans)
                 {

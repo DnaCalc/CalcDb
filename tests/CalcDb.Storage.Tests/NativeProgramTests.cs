@@ -617,6 +617,62 @@ public sealed class NativeProgramTests
         }
     }
 
+    [Fact]
+    public void Run_records_Failed_not_Uncertain_when_Flush_throws()
+    {
+        var file = new ThrowingFlushFile(PageSize);
+        ProgramCompilation compiled = NativeProgram.Compile(
+            Unit((5, Filled(0x05))),
+            ProgramPolicy.CrashOrderData with { FinalFlush = true },
+            file.Incarnation,
+            file.GetExtent());
+        Assert.True(compiled.Succeeded, compiled.Failure);
+        NativeProgram program = compiled.Program!;
+
+        Assert.Throws<IOException>(() => NativeProgramExecutor.Run(program, file));
+        ProgramConservation.Settled(program);
+        Assert.Equal(ProgramState.NeedsResolution, program.Progress.State);
+        Assert.Equal(EffectKind.Flush, program.Effects[1].Kind);
+        Assert.Equal(EffectState.Failed, program.Progress[1].State);
+        Assert.Null(program.Progress[1].PossibleEffect);
+    }
+
+    [Fact]
+    public void ProgramCompiler_Compile_rejects_empty_non_null_revision_spans()
+    {
+        var unit = new PreparedUnit(
+            PageSize,
+            [new PreparedRevision(0, 5, Filled(0x05)) { Spans = [] }]);
+        ProgramCompilation compiled = NativeProgram.Compile(unit, ProgramPolicy.CrashOrderData, 1, 10UL * PageSize);
+
+        Assert.False(compiled.Succeeded);
+        Assert.Null(compiled.Program);
+        Assert.False(string.IsNullOrEmpty(compiled.Failure));
+    }
+
+    private sealed class ThrowingFlushFile(int pageSize) : IPositionedFile
+    {
+        private readonly ControlledFile _inner = new(pageSize);
+
+        public ulong Incarnation => _inner.Incarnation;
+
+        public FileIdentity Identity => _inner.Identity;
+
+        public TransferReceipt ReadAt(ulong offset, Memory<byte> buffer, CancellationToken cancellation = default) =>
+            _inner.ReadAt(offset, buffer, cancellation);
+
+        public TransferReceipt WriteAt(ulong offset, ReadOnlyMemory<byte> buffer, CancellationToken cancellation = default) =>
+            _inner.WriteAt(offset, buffer, cancellation);
+
+        public FileOperationResult Flush() => throw new IOException("injected flush exception");
+
+        public ulong GetExtent() => _inner.GetExtent();
+
+        public FileOperationResult SetExtent(ulong extent) => _inner.SetExtent(extent);
+
+        public void Dispose() { }
+    }
+
     // ---- helpers ----
 
     /// <summary>Run, then check the program's conservation: no receipt is left Started and every request is captured.</summary>

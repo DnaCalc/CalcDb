@@ -220,6 +220,104 @@ public sealed unsafe class Wave67ParityItem4Tests
         Assert.Equal(before, db.Image.Snapshot());
     }
 
+    [Fact]
+    public void Calculated_memo_column_uses_effective_memo_type_for_sql_grouping_join_order_subquery_and_into()
+    {
+        // BUG-REV-090 (evidence/r-q74-lab-ready-gate/calc-memo-decimal-empty-accdb, 60435d744e.a1 handle pc3):
+        // Calculated Memo has TypeCode == Text and CalculatedResultType == Memo.
+        byte[] image = ReadHandleSnapshot(
+            Path.Combine("r-q74-lab-ready-gate", "calc-memo-decimal-empty-accdb"),
+            "pc3");
+        using var db = new WritableSqlFixture(image);
+
+        // 1. Bare ORDER BY CM treats Calculated Memo as a Memo prefix sort key (MemoPrefix == true),
+        //    whereas an expression over CM (ORDER BY CM & '') refuses as NotModelled.LongValueOrder.
+        using BoundSelect? bareOrderPlan = BoundSelect.Prepare("SELECT CM FROM TC ORDER BY CM", db, out SqlFailure? bareOrderFail);
+        Assert.Null(bareOrderFail);
+        Assert.NotNull(bareOrderPlan);
+        Assert.True(Assert.Single(bareOrderPlan.Order).MemoPrefix);
+
+        using BoundSelect? exprOrderPlan = BoundSelect.Prepare("SELECT CM FROM TC ORDER BY CM & ''", db, out SqlFailure? orderFail);
+        Assert.Null(exprOrderPlan);
+        Assert.NotNull(orderFail);
+        Assert.Equal("NotModelled.LongValueOrder", orderFail.NotModelled);
+
+        // 2. JOIN ON CM = CM refuses with 3118 (Cannot join on Memo, OLE, or Hyperlink Object).
+        using BoundSelect? joinPlan = BoundSelect.Prepare("SELECT a.ID FROM TC AS a INNER JOIN TC AS b ON a.CM = b.CM", db, out SqlFailure? joinFail);
+        Assert.Null(joinPlan);
+        Assert.NotNull(joinFail);
+        Assert.Equal(3118, joinFail.Number);
+
+        // 3. Non-EXISTS scalar subquery returning CM refuses with 3342.
+        using BoundSelect? subPlan = BoundSelect.Prepare("SELECT (SELECT TOP 1 CM FROM TC) AS X FROM TC", db, out SqlFailure? subFail);
+        Assert.Null(subPlan);
+        Assert.NotNull(subFail);
+        Assert.Equal(3342, subFail.Number);
+
+        // 4. SELECT ... INTO over calculated column refuses cleanly as NotModelled.MakeTableColumnType.
+        ActionOutcome intoOutcome = ActionExecutor.Execute("SELECT CM INTO MT FROM TC", db);
+        Assert.False(intoOutcome.Succeeded);
+        Assert.Equal("NotModelled.MakeTableColumnType", intoOutcome.Failure!.NotModelled);
+
+        // 5. GROUP BY CM uses effective Memo prefix semantics in SelectCursor (rows <= 255 chars group cleanly; > 255 chars
+        //    in pc3 refuse with NotModelled.GroupByLongValue instead of silently treating Calculated Memo as short Text).
+        using BoundSelect? shortGroupPlan = BoundSelect.Prepare("SELECT CM, COUNT(*) AS C FROM TC WHERE ID <= 4 GROUP BY CM", db, out SqlFailure? shortGroupFail);
+        Assert.Null(shortGroupFail);
+        Assert.NotNull(shortGroupPlan);
+        using SelectCursor? shortGroupCursor = SelectCursor.Open(shortGroupPlan, db, ResultKind.Snapshot, out SqlFailure? openShortFail);
+        Assert.Null(openShortFail);
+        Assert.NotNull(shortGroupCursor);
+        int groupCount = 0;
+        if (shortGroupCursor.MoveFirst() == MoveOutcome.Moved)
+        {
+            do
+            {
+                groupCount++;
+                _ = ReadVal(shortGroupCursor, 0);
+            }
+            while (shortGroupCursor.MoveNext() == MoveOutcome.Moved);
+        }
+        Assert.True(groupCount > 0);
+
+        using BoundSelect? longGroupPlan = BoundSelect.Prepare("SELECT CM, COUNT(*) AS C FROM TC GROUP BY CM", db, out SqlFailure? longGroupFail);
+        Assert.Null(longGroupFail);
+        Assert.NotNull(longGroupPlan);
+        using SelectCursor? longGroupCursor = SelectCursor.Open(longGroupPlan, db, ResultKind.Snapshot, out SqlFailure? openLongFail);
+        Assert.Null(longGroupCursor);
+        Assert.NotNull(openLongFail);
+        Assert.Equal("NotModelled.GroupByLongValue", openLongFail.NotModelled);
+
+        // 6. JOIN ON CDec (TypeCode=Double, CalculatedResultType=Numeric) = CT classifies by effective types (16 vs 10),
+        //    not physical Double vs Text (3615), and WHERE CM LIKE 'W*' treats Calculated Memo as NonTextLike.
+        using BoundSelect? decJoinPlan = BoundSelect.Prepare("SELECT a.ID FROM TC AS a INNER JOIN TC AS b ON a.CDec = b.CT", db, out SqlFailure? decJoinFail);
+        Assert.Null(decJoinPlan);
+        Assert.NotNull(decJoinFail);
+        Assert.Equal("NotModelled.JoinTypes", decJoinFail.NotModelled);
+        Assert.Contains("type 16", decJoinFail.Message, StringComparison.Ordinal);
+
+        using BoundSelect? likePlan = BoundSelect.Prepare("SELECT ID FROM TC WHERE CM LIKE 'W*'", db, out SqlFailure? likeFail);
+        Assert.Null(likeFail);
+        Assert.NotNull(likePlan);
+        Assert.Equal(SingleTableWhereKind.NonTextLike, likePlan.SingleWhereOrder?.Kind);
+    }
+
+    private static byte[] ReadHandleSnapshot(string evidenceRelativeDir, string handle)
+    {
+        string dir = Path.Combine(SqlFixture.Root(), "evidence", evidenceRelativeDir);
+        string recordPath = Directory.EnumerateFiles(dir, "*.a1.json").Single();
+        using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(recordPath));
+        foreach (JsonElement ev in doc.RootElement.GetProperty("capture").GetProperty("events").EnumerateArray())
+        {
+            if (ev.TryGetProperty("op", out JsonElement op) && op.ValueKind == JsonValueKind.String && op.GetString() == "read"
+                && ev.TryGetProperty("handle", out JsonElement h) && h.ValueKind == JsonValueKind.String && h.GetString() == handle
+                && ev.TryGetProperty("bytes", out JsonElement bytes))
+            {
+                return Convert.FromHexString(bytes.GetString()!);
+            }
+        }
+        throw new InvalidOperationException($"{evidenceRelativeDir}: no {handle} read in record");
+    }
+
     private static List<int> ReadIds(WritableSqlFixture db, string sql)
     {
         using BoundSelect? plan = BoundSelect.Prepare(sql, db, out SqlFailure? sf);

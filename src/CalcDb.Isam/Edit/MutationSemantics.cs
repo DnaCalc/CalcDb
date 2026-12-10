@@ -264,10 +264,10 @@ public sealed class MutationSemantics : IDisposable
         {
             ColumnDescriptor column = table.Columns[i];
             PropertyMap? map = properties?.Map(PropertySectionKind.ColumnValues, column.Name);
-            string? defaultText = Text(map, "DefaultValue");
+            string? defaultText = NonEmpty(Text(map, "DefaultValue")?.TrimEnd('\0'));
             IFieldDefault? @default = null;
             string? defaultNotAdmitted = null;
-            if (!string.IsNullOrEmpty(defaultText))
+            if (defaultText is not null)
             {
                 string defaultExpr = defaultText.TrimStart();
                 if (defaultExpr.StartsWith('='))

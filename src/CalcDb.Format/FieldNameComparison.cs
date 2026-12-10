@@ -184,6 +184,18 @@ public static class FieldNameComparison
         return count;
     }
 
+    private static bool HasSurrogate(string value)
+    {
+        foreach (char ch in value)
+        {
+            if (char.IsSurrogate(ch))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static bool HasEmptyGeneralKeyChar(SortDescriptor sort, string value)
     {
         foreach (char ch in value)
@@ -381,15 +393,25 @@ public static class FieldNameComparison
         {
             string? possible = null;
             string? possibleReason = null;
-            string nameFormC = name.Normalize(NormalizationForm.FormC);
-            bool nameHasEmptyKey = HasEmptyGeneralKeyChar(sort, nameFormC);
-            bool nameIsAscii = IsAsciiOnly(name);
-            bool nameHasNonLatin1 = HasNonLatin1(nameFormC);
+            bool nameHasSurrogate = HasSurrogate(name);
+            string? nameFormC = nameHasSurrogate ? null : name.Normalize(NormalizationForm.FormC);
+            bool nameHasEmptyKey = nameHasSurrogate || HasEmptyGeneralKeyChar(sort, nameFormC!);
+            bool nameIsAscii = !nameHasSurrogate && IsAsciiOnly(name);
+            bool nameHasNonLatin1 = !nameHasSurrogate && HasNonLatin1(nameFormC!);
             foreach (string e in earlier)
             {
                 if (string.Equals(e, name, StringComparison.Ordinal))
                 {
                     return FieldNameClash.Duplicate;
+                }
+                if (nameHasSurrogate || HasSurrogate(e))
+                {
+                    if (possible is null)
+                    {
+                        possible = e;
+                        possibleReason = "code point with empty General sort key or surrogate: whether ACE ignores or distinguishes it in field names is not recorded";
+                    }
+                    continue;
                 }
                 string eFormC = e.Normalize(NormalizationForm.FormC);
                 if (nameHasEmptyKey || HasEmptyGeneralKeyChar(sort, eFormC))
@@ -425,11 +447,11 @@ public static class FieldNameComparison
                     }
                     return FieldNameClash.Duplicate;
                 }
-                bool ordinalCiEqual = string.Equals(eFormC, nameFormC, StringComparison.OrdinalIgnoreCase);
+                bool ordinalCiEqual = string.Equals(eFormC, nameFormC!, StringComparison.OrdinalIgnoreCase);
                 if (ordinalCiEqual)
                 {
                     // b3dde04c73.a1 #17, #137: ƒ / Ƒ admitted under General (1033/1) and Jet 4 MDB (1033/0).
-                    if (IsUnorderedPair(eFormC, nameFormC, "\u0192", "\u0191"))
+                    if (IsUnorderedPair(eFormC, nameFormC!, "\u0192", "\u0191"))
                     {
                         continue;
                     }
@@ -444,7 +466,7 @@ public static class FieldNameComparison
                     && string.Equals(StripNonSpacingMarks(e), StripNonSpacingMarks(name), StringComparison.OrdinalIgnoreCase))
                 {
                     // b3dde04c73.a1 #16: ä / á admitted under General (1033/1).
-                    if (so.Version == 1 && IsUnorderedPair(eFormC, nameFormC, "\u00e4", "\u00e1"))
+                    if (so.Version == 1 && IsUnorderedPair(eFormC, nameFormC!, "\u00e4", "\u00e1"))
                     {
                         continue;
                     }
@@ -456,10 +478,10 @@ public static class FieldNameComparison
                     continue;
                 }
                 if ((nameHasNonLatin1 || HasNonLatin1(eFormC))
-                    && SameLengthMatchingAsciiPositions(eFormC, nameFormC))
+                    && SameLengthMatchingAsciiPositions(eFormC, nameFormC!))
                 {
                     // b3dde04c73.a1 #18: d / đ admitted under General (1033/1).
-                    if (so.Version == 1 && IsUnorderedPair(eFormC, nameFormC, "d", "\u0111"))
+                    if (so.Version == 1 && IsUnorderedPair(eFormC, nameFormC!, "d", "\u0111"))
                     {
                         continue;
                     }
@@ -480,8 +502,9 @@ public static class FieldNameComparison
         }
         if (so is { Identifier: 1031, Version: 0 })
         {
-            string nameFormC = name.Normalize(NormalizationForm.FormC);
-            bool nameAscii = IsAsciiOnly(name);
+            bool nameHasSurrogate = HasSurrogate(name);
+            string? nameFormC = nameHasSurrogate ? null : name.Normalize(NormalizationForm.FormC);
+            bool nameAscii = !nameHasSurrogate && IsAsciiOnly(name);
             string? possible = null;
             string? possibleReason = null;
             foreach (string e in earlier)
@@ -503,23 +526,32 @@ public static class FieldNameComparison
                     }
                     continue;
                 }
+                if (nameHasSurrogate || HasSurrogate(e))
+                {
+                    if (possible is null)
+                    {
+                        possible = e;
+                        possibleReason = $"German sort order (0x0407) non-ASCII field-name pair '{e}' vs '{name}' is not recorded";
+                    }
+                    continue;
+                }
                 string eFormC = e.Normalize(NormalizationForm.FormC);
                 // b3dde04c73.a1 #30-32 and 7569501987.a1 #69-77: German (0x0407) admits a/ä, ae/ä, o/ö, oe/ö, u/ü, ue/ü; refuses ss/ß and ae/Æ (3380).
-                if (IsUnorderedPair(eFormC, nameFormC, "ss", "\u00df")
-                    || IsUnorderedPair(eFormC, nameFormC, "ae", "\u00e6"))
+                if (IsUnorderedPair(eFormC, nameFormC!, "ss", "\u00df")
+                    || IsUnorderedPair(eFormC, nameFormC!, "ae", "\u00e6"))
                 {
                     return FieldNameClash.Duplicate;
                 }
-                if (IsUnorderedPair(eFormC, nameFormC, "a", "\u00e4")
-                    || IsUnorderedPair(eFormC, nameFormC, "ae", "\u00e4")
-                    || IsUnorderedPair(eFormC, nameFormC, "o", "\u00f6")
-                    || IsUnorderedPair(eFormC, nameFormC, "oe", "\u00f6")
-                    || IsUnorderedPair(eFormC, nameFormC, "u", "\u00fc")
-                    || IsUnorderedPair(eFormC, nameFormC, "ue", "\u00fc"))
+                if (IsUnorderedPair(eFormC, nameFormC!, "a", "\u00e4")
+                    || IsUnorderedPair(eFormC, nameFormC!, "ae", "\u00e4")
+                    || IsUnorderedPair(eFormC, nameFormC!, "o", "\u00f6")
+                    || IsUnorderedPair(eFormC, nameFormC!, "oe", "\u00f6")
+                    || IsUnorderedPair(eFormC, nameFormC!, "u", "\u00fc")
+                    || IsUnorderedPair(eFormC, nameFormC!, "ue", "\u00fc"))
                 {
                     continue;
                 }
-                if (HasRecordedLocaleSkeletonMismatch(eFormC, nameFormC, so))
+                if (HasRecordedLocaleSkeletonMismatch(eFormC, nameFormC!, so))
                 {
                     continue;
                 }
@@ -538,7 +570,9 @@ public static class FieldNameComparison
         }
         if (IsRecordedExtraLocale(so))
         {
-            bool nameAscii = IsAsciiOnly(name);
+            bool nameHasSurrogate = HasSurrogate(name);
+            string? nameFormC = nameHasSurrogate ? null : name.Normalize(NormalizationForm.FormC);
+            bool nameAscii = !nameHasSurrogate && IsAsciiOnly(name);
             string? possible = null;
             string? possibleReason = null;
             foreach (string e in earlier)
@@ -560,6 +594,15 @@ public static class FieldNameComparison
                     }
                     continue;
                 }
+                if (nameHasSurrogate || HasSurrogate(e))
+                {
+                    if (possible is null)
+                    {
+                        possible = e;
+                        possibleReason = $"non-ASCII field-name pair under sort order {so} is not recorded";
+                    }
+                    continue;
+                }
                 if (IsRecordedLocaleNonAsciiClash(e, name, so, out bool localeDup))
                 {
                     if (localeDup)
@@ -568,7 +611,7 @@ public static class FieldNameComparison
                     }
                     continue;
                 }
-                if (HasRecordedLocaleSkeletonMismatch(e.Normalize(NormalizationForm.FormC), name.Normalize(NormalizationForm.FormC), so))
+                if (HasRecordedLocaleSkeletonMismatch(e.Normalize(NormalizationForm.FormC), nameFormC!, so))
                 {
                     continue;
                 }
@@ -637,6 +680,11 @@ public static class FieldNameComparison
         FieldNameClash general = FieldNameClashOf([existing], candidate, sortOrder, out undecided);
         if (general == FieldNameClash.Undecided)
         {
+            return FieldNameClash.Undecided;
+        }
+        if (HasSurrogate(existing) || HasSurrogate(candidate))
+        {
+            undecided = $"constraint/index name '{candidate}' against '{existing}': UTF-16 surrogate comparison is not recorded";
             return FieldNameClash.Undecided;
         }
         bool ordinalCi = string.Equals(

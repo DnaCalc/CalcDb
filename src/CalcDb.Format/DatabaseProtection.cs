@@ -794,19 +794,9 @@ public static class DatabaseProtection
         Span<byte> dayMask = stackalloc byte[4];
         GetCreationDayMask(decodedHeader, dayMask);
         Span<byte> raw = stackalloc byte[DatabaseHeaderEncoder.PasswordBytes];
-        hasAnyNonEmptyBytes = false;
         for (int i = 0; i < DatabaseHeaderEncoder.PasswordBytes; i++)
         {
-            byte b = (byte)(decodedHeader[DatabaseHeaderEncoder.PasswordOffset + i] ^ dayMask[i & 3]);
-            raw[i] = b;
-            if (b != 0)
-            {
-                hasAnyNonEmptyBytes = true;
-            }
-        }
-        if (!hasAnyNonEmptyBytes)
-        {
-            return string.Empty;
+            raw[i] = (byte)(decodedHeader[DatabaseHeaderEncoder.PasswordOffset + i] ^ dayMask[i & 3]);
         }
         int endBytes = DatabaseHeaderEncoder.PasswordBytes;
         for (int i = 0; i < DatabaseHeaderEncoder.PasswordBytes; i += 2)
@@ -817,6 +807,7 @@ public static class DatabaseProtection
                 break;
             }
         }
-        return endBytes == 0 ? null : Encoding.Unicode.GetString(raw[..endBytes]);
+        hasAnyNonEmptyBytes = endBytes > 0;
+        return endBytes == 0 ? string.Empty : Encoding.Unicode.GetString(raw[..endBytes]);
     }
 }

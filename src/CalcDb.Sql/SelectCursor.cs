@@ -4985,7 +4985,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 VarType common = VarType.Empty;
                 int maxUnits = 0;
                 bool isGuidCol = plan.Order[j].IsGuid || plan.Order[j].Program.BareField?.Column.TypeCode == NativeTypes.Guid;
-                byte? bareType = plan.Order[j].Program.BareField?.Column.TypeCode;
+                byte? bareType = plan.Order[j].Program.BareField?.Column is { } bc ? BoundSelect.EffectiveType(bc) : null;
                 TextKeyExtent textExtent = (plan.Order[j].MemoPrefix || bareType is NativeTypes.Text or NativeTypes.Memo)
                     ? TextKeyExtent.IndexedPrefix
                     : TextKeyExtent.WholeSeekArgument;
@@ -5824,7 +5824,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         {
                             return null;
                         }
-                        if (plan.ColumnList[c].Program.BareField is { Column.TypeCode: NativeTypes.Memo }
+                        if (plan.ColumnList[c].Program.BareField is { Column: { } distinctCol }
+                            && BoundSelect.EffectiveType(distinctCol) == NativeTypes.Memo
                             && v.Vt == (ushort)VarType.Bstr
                             && Bstrs.Chars(v.Pointer).Length > 255)
                         {
@@ -5910,7 +5911,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         ClearProbe(tuple, c);
                         return null;
                     }
-                    if (plan.ColumnList[c].Program.BareField is { Column.TypeCode: NativeTypes.Memo }
+                    if (plan.ColumnList[c].Program.BareField is { Column: { } spilledDistinctCol }
+                        && BoundSelect.EffectiveType(spilledDistinctCol) == NativeTypes.Memo
                         && v.Vt == (ushort)VarType.Bstr
                         && Bstrs.Chars(v.Pointer).Length > 255)
                     {
@@ -5957,7 +5959,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 {
                     continue;
                 }
-                bool isMemo = columns[j].FieldType == 12 || columns[j].SourceColumn?.Column.TypeCode == NativeTypes.Memo;
+                bool isMemo = columns[j].FieldType == 12
+                    || (columns[j].SourceColumn?.Column is { } sc && BoundSelect.EffectiveType(sc) == NativeTypes.Memo);
                 if (!SameOrAdmittedSpelling(a[j], b[j], isMemo))
                 {
                     return false;
@@ -6048,7 +6051,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 {
                     continue;
                 }
-                bool isMemo = columns[j].FieldType == 12 || columns[j].SourceColumn?.Column.TypeCode == NativeTypes.Memo;
+                bool isMemo = columns[j].FieldType == 12
+                    || (columns[j].SourceColumn?.Column is { } sc && BoundSelect.EffectiveType(sc) == NativeTypes.Memo);
                 if (!SameOrAdmittedSpelling(values[a + j], values[b + j], isMemo))
                 {
                     return false;
@@ -6120,7 +6124,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             var groupExtent = new TextKeyExtent[keys];
             for (int k = 0; k < keys; k++)
             {
-                byte? bareType = plan.Keys[k].BareField?.Column.TypeCode;
+                byte? bareType = plan.Keys[k].BareField?.Column is { } bc ? BoundSelect.EffectiveType(bc) : null;
                 groupGuid[k] = bareType == NativeTypes.Guid;
                 groupBareType[k] = bareType;
                 groupExtent[k] = (plan.KeyMemoPrefix[k] || bareType is NativeTypes.Text or NativeTypes.Memo)
@@ -6201,7 +6205,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             group = sorted[mid];
                             for (int k = 0; k < keys; k++)
                             {
-                                bool isMemo = plan.KeyMemoPrefix[k] || plan.Keys[k].BareField?.Column.TypeCode == NativeTypes.Memo;
+                                bool isMemo = plan.KeyMemoPrefix[k]
+                                    || (plan.Keys[k].BareField?.Column is { } kc && BoundSelect.EffectiveType(kc) == NativeTypes.Memo);
                                 if (plan.KeyReferenced[k] && !SameOrAdmittedSpelling(probe[k], _slots[(group * _slotWidth) + k], isMemo))
                                 {
                                     ClearProbe(probe, keys);
@@ -6325,7 +6330,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             var keySpecs = new SqlKeyColumnSpec[keys];
             for (int k = 0; k < keys; k++)
             {
-                byte? bareType = plan.Keys[k].BareField?.Column.TypeCode;
+                byte? bareType = plan.Keys[k].BareField?.Column is { } bc ? BoundSelect.EffectiveType(bc) : null;
                 bool isGuid = bareType == NativeTypes.Guid;
                 bool memoPrefix = plan.KeyMemoPrefix[k];
                 keySpecs[k] = new SqlKeyColumnSpec(Descending: false, MemoPrefix: memoPrefix, IsGuid: isGuid);
@@ -6376,7 +6381,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
 
                 for (int k = 0; k < keys; k++)
                 {
-                    bool isMemo = plan.KeyMemoPrefix[k] || plan.Keys[k].BareField?.Column.TypeCode == NativeTypes.Memo;
+                    bool isMemo = plan.KeyMemoPrefix[k]
+                        || (plan.Keys[k].BareField?.Column is { } kc && BoundSelect.EffectiveType(kc) == NativeTypes.Memo);
                     if (plan.KeyReferenced[k] && !SameOrAdmittedSpelling(probe[k], group!.Keys[k], isMemo))
                     {
                         ClearProbe(probe, keys);
@@ -6699,7 +6705,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             var groupExtent = new TextKeyExtent[keys];
             for (int k = 0; k < keys; k++)
             {
-                byte? bareType = plan.Keys[k].BareField?.Column.TypeCode;
+                byte? bareType = plan.Keys[k].BareField?.Column is { } bc ? BoundSelect.EffectiveType(bc) : null;
                 groupGuid[k] = bareType == NativeTypes.Guid;
                 groupBareType[k] = bareType;
                 groupExtent[k] = (plan.KeyMemoPrefix[k] || bareType is NativeTypes.Text or NativeTypes.Memo)
@@ -6794,7 +6800,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             group = sortedGroups[mid];
                             for (int k = 0; k < keys; k++)
                             {
-                                bool isMemo = plan.KeyMemoPrefix[k] || plan.Keys[k].BareField?.Column.TypeCode == NativeTypes.Memo;
+                                bool isMemo = plan.KeyMemoPrefix[k]
+                                    || (plan.Keys[k].BareField?.Column is { } kc && BoundSelect.EffectiveType(kc) == NativeTypes.Memo);
                                 if (plan.KeyReferenced[k] && !SameOrAdmittedSpelling(probe[k], _slots[(group * _slotWidth) + k], isMemo))
                                 {
                                     ClearProbe(probe, keys);
@@ -7250,7 +7257,9 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         return false;
                     }
                     (int Lower, int Count)[] shape = SafeArrays.Shape(kv.Pointer);
-                    if (shape.Length != 1 || (bareTypes[k] == NativeTypes.ExtendedDateTime && shape[0].Count != 42))
+                    if (shape.Length != 1
+                        || (bareTypes[k] == NativeTypes.Binary && shape[0].Count == 0)
+                        || (bareTypes[k] == NativeTypes.ExtendedDateTime && shape[0].Count != 42))
                     {
                         return false;
                     }

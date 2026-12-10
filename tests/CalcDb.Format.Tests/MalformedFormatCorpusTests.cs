@@ -330,5 +330,17 @@ public sealed class MalformedFormatCorpusTests
         shortInteriorEntry[D.IndexPage.EntryMaskOffset] = 0x80; // bit 7 => entry length 7 < 8-byte interior trailer
         Assert.Null(IndexPages.Decode(shortInteriorEntry, D, out string? intShortFail));
         Assert.Contains("trailer", intShortFail, StringComparison.Ordinal);
+
+        // BUG-REV-110: cyclic TableDef chains (self-loop and 2-page cycle where every page is in continuations) are still
+        // inspected via unvisited 0x02 tracking and recorded in Problems instead of being skipped silently.
+        byte[] cyclicFile = new byte[3 * D.PageSize];
+        DatabaseHeaderEncoder.EncodeAccdb2007(cyclicFile.AsSpan(0, D.PageSize), new TextSortOrder(1033, 0, 1), 1252, 0UL, D, stackalloc byte[2]);
+        cyclicFile[1 * D.PageSize] = 0x02;
+        D.TableDef.NextPage.Write(cyclicFile.AsSpan(1 * D.PageSize, D.PageSize), 2);
+        cyclicFile[2 * D.PageSize] = 0x02;
+        D.TableDef.NextPage.Write(cyclicFile.AsSpan(2 * D.PageSize, D.PageSize), 1);
+
+        InspectionReport cyclicReport = Inspector.Inspect(cyclicFile, D);
+        Assert.Contains(cyclicReport.Problems, p => p.Contains("cycle", StringComparison.OrdinalIgnoreCase));
     }
 }

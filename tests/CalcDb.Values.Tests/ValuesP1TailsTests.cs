@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 
 using CalcDb.Foundation;
 using CalcDb.Values;
+using CalcDb.Values.Scalar;
 
 namespace CalcDb.Values.Tests;
 
@@ -633,5 +634,81 @@ public sealed unsafe class ValuesP1TailsTests
 
         [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
         private static uint Release(nint self) => (uint)Interlocked.Decrement(ref Live[self]._refCount);
+    }
+
+    [Fact]
+    public void ScalarFormat_StrConv_and_TryMapCase_roundtrip_non_empty_and_empty_inputs()
+    {
+        using OwnedVariant src = OwnedVariant.FromText("Abc Straße");
+        nint bstr = src.Pointer->Pointer;
+
+        foreach (int conv in new[] { 0, 1, 2, 3, 128 })
+        {
+            ScalarOutcome res = ScalarFormat.StrConv(default, bstr, conv, EnUsLcid, EnUsLcid);
+            try
+            {
+                Assert.True(res.Succeeded, $"{conv}: {res.Failure}");
+                Assert.Equal((ushort)VarType.Bstr, res.Value.Vt);
+                Assert.NotEqual((nint)0, res.Value.Pointer);
+
+                if (conv == 128)
+                {
+                    ScalarOutcome back = ScalarFormat.StrConv(default, res.Value.Pointer, 64, EnUsLcid, EnUsLcid);
+                    try
+                    {
+                        Assert.True(back.Succeeded, back.Failure.ToString());
+                        Assert.Equal("Abc Straße", new string(Bstrs.Chars(back.Value.Pointer)));
+                    }
+                    finally
+                    {
+                        if (back.Value.Pointer != 0) Bstrs.Free(back.Value.Pointer);
+                    }
+                }
+            }
+            finally
+            {
+                if (res.Value.Pointer != 0) Bstrs.Free(res.Value.Pointer);
+            }
+        }
+
+        // Empty BSTR paths (all allocate 0-byte non-null BSTR and check for null allocation / non-negative length).
+        using OwnedVariant empty = OwnedVariant.FromText("");
+        foreach (int conv in new[] { 0, 1, 2, 3, 64, 128 })
+        {
+            ScalarOutcome res = ScalarFormat.StrConv(default, empty.Pointer->Pointer, conv, EnUsLcid, EnUsLcid);
+            try
+            {
+                Assert.True(res.Succeeded, $"empty {conv}: {res.Failure}");
+                Assert.Equal((ushort)VarType.Bstr, res.Value.Vt);
+                Assert.NotEqual((nint)0, res.Value.Pointer);
+                Assert.Equal(0u, OleAut.SysStringByteLen(res.Value.Pointer));
+            }
+            finally
+            {
+                if (res.Value.Pointer != 0) Bstrs.Free(res.Value.Pointer);
+            }
+        }
+
+        Assert.True(CalcDb.Values.Scalar.ScalarFormat.TryMapCase("", upper: true, EnUsLcid, out nint emptyUpper));
+        try
+        {
+            Assert.NotEqual((nint)0, emptyUpper);
+            Assert.Equal("", new string(Bstrs.Chars(emptyUpper)));
+        }
+        finally
+        {
+            OleAut.SysFreeString(emptyUpper);
+        }
+
+        Assert.True(ScalarFormat.TryMapCase("straße äöü", upper: true, EnUsLcid, out nint mapped));
+        try
+        {
+            Assert.NotEqual((nint)0, mapped);
+            Assert.Equal("STRAßE ÄÖÜ", new string(Bstrs.Chars(mapped)));
+        }
+        finally
+        {
+            OleAut.SysFreeString(mapped);
+        }
     }
 }

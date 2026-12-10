@@ -273,6 +273,10 @@ public sealed class BoundAction : IDisposable
             && !col.IsGroupExpressionKey
             && col.SourceColumn is { Column: { } src })
         {
+            if (src.CalculatedResultType is not null || (src.ExtendedFlags & 0xC0) != 0)
+            {
+                return FailMakeTableField(col, "calculated column", out failure);
+            }
             if (src.IsAutoNumber && src.TypeCode == NativeTypes.Long)
             {
                 return new NewField(col.Name, NewFieldType.Counter);
