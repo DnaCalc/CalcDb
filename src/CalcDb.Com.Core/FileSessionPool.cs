@@ -208,8 +208,15 @@ public sealed class InProcessFileCoordinator
         }
     }
 
-    /// <summary>Record that <paramref name="writer"/> flushed <paramref name="pages"/> to disk, growing extent to <paramref name="extentPages"/>.</summary>
-    public void RecordDiskWrite(ComDatabaseSession writer, IReadOnlyCollection<ulong> pages, ulong extentPages)
+    /// <summary>
+    /// Record that <paramref name="writer"/> (attributed to <paramref name="writerLocker"/> when known) flushed
+    /// <paramref name="pages"/> to disk, growing extent to <paramref name="extentPages"/>.
+    /// </summary>
+    public void RecordDiskWrite(
+        ComDatabaseSession writer,
+        IReadOnlyCollection<ulong> pages,
+        ulong extentPages,
+        LockerId? writerLocker = null)
     {
         lock (_gate)
         {
@@ -234,16 +241,32 @@ public sealed class InProcessFileCoordinator
                 }
             }
             HashSet<ComDatabaseSession>? peersToNotify = null;
-            foreach ((LockerId locker, ComDatabaseSession owner) in _lockerSessions)
+            if (writerLocker is { } specificLocker)
             {
-                if (ReferenceEquals(owner, writer)
-                    && _conflictWatchersByHolder.TryGetValue(locker, out HashSet<ComDatabaseSession>? conflictPeers))
+                if (_conflictWatchersByHolder.TryGetValue(specificLocker, out HashSet<ComDatabaseSession>? conflictPeers))
                 {
                     foreach (ComDatabaseSession peer in conflictPeers)
                     {
                         if (!ReferenceEquals(peer, writer))
                         {
                             (peersToNotify ??= new HashSet<ComDatabaseSession>(ReferenceEqualityComparer.Instance)).Add(peer);
+                        }
+                    }
+                }
+            }
+            else
+            {
+                foreach ((LockerId locker, ComDatabaseSession owner) in _lockerSessions)
+                {
+                    if (ReferenceEquals(owner, writer)
+                        && _conflictWatchersByHolder.TryGetValue(locker, out HashSet<ComDatabaseSession>? conflictPeers))
+                    {
+                        foreach (ComDatabaseSession peer in conflictPeers)
+                        {
+                            if (!ReferenceEquals(peer, writer))
+                            {
+                                (peersToNotify ??= new HashSet<ComDatabaseSession>(ReferenceEqualityComparer.Instance)).Add(peer);
+                            }
                         }
                     }
                 }
@@ -302,9 +325,17 @@ public sealed class InProcessFileCoordinator
         }
     }
 
-    /// <summary>Clear lock-conflict page watchers for all lockers owned by <paramref name="writer"/> once its outermost transaction settles.</summary>
-    public void ClearLockConflictWatchersForWriter(ComDatabaseSession writer)
+    /// <summary>
+    /// Clear lock-conflict page watchers for <paramref name="writerLocker"/> when provided, or for all lockers owned
+    /// by <paramref name="writer"/> when unattributed.
+    /// </summary>
+    public void ClearLockConflictWatchersForWriter(ComDatabaseSession writer, LockerId? writerLocker = null)
     {
+        if (writerLocker is { } specificLocker)
+        {
+            ClearLockConflictWatchersForWriter(specificLocker);
+            return;
+        }
         lock (_gate)
         {
             foreach ((LockerId locker, ComDatabaseSession owner) in _lockerSessions)

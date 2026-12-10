@@ -5453,7 +5453,19 @@ internal sealed unsafe class DatabaseObject : DaoObject
         }
         if (FileSessionPool.Find(fullPath, Engine.Binding.Identity) is { } pooled && !pooled.Session.Closed)
         {
-            return pooled.Session.ResolveComplexColumnDaoType(tableId, columnName);
+            PrivateOverlay? linkedOverlay = _workspace.Transactions.OverlayOf(pooled.Session.Cache);
+            ulong linkedExtent = PageAllocator.ExtentOf(pooled.Session.Cache, pooled.Session.PageCount, linkedOverlay);
+            CatalogSnapshot linkedCatalog = linkedOverlay is not null && _workspace.Transactions.HasSchemaChanges(pooled.Session.Cache)
+                ? CatalogBootstrap.Open(pooled.Session.Cache, pooled.Session.Format, linkedExtent, out _, readProperties: true, overlay: linkedOverlay) ?? pooled.Session.Catalog
+                : pooled.Session.Catalog;
+            return ComDatabaseSession.ResolveComplexColumnDaoType(
+                pooled.Session.Cache,
+                pooled.Session.Format,
+                linkedCatalog,
+                linkedExtent,
+                tableId,
+                columnName,
+                linkedOverlay);
         }
         using LinkedTargetSession? target = LinkedTargetSession.Open(fullPath, out _, out _);
         return target is null
@@ -5495,7 +5507,20 @@ internal sealed unsafe class DatabaseObject : DaoObject
         }
         if (FileSessionPool.Find(fullPath, Engine.Binding.Identity) is { } pooled && !pooled.Session.Closed)
         {
-            return ReadComplexValueColumnsFromSession(pooled.Session.Cache, pooled.Session.Format, pooled.Session.Catalog, pooled.Session.PageCount, tableId, columnName, null, out failure);
+            PrivateOverlay? linkedOverlay = _workspace.Transactions.OverlayOf(pooled.Session.Cache);
+            ulong linkedExtent = PageAllocator.ExtentOf(pooled.Session.Cache, pooled.Session.PageCount, linkedOverlay);
+            CatalogSnapshot linkedCatalog = linkedOverlay is not null && _workspace.Transactions.HasSchemaChanges(pooled.Session.Cache)
+                ? CatalogBootstrap.Open(pooled.Session.Cache, pooled.Session.Format, linkedExtent, out _, readProperties: true, overlay: linkedOverlay) ?? pooled.Session.Catalog
+                : pooled.Session.Catalog;
+            return ReadComplexValueColumnsFromSession(
+                pooled.Session.Cache,
+                pooled.Session.Format,
+                linkedCatalog,
+                linkedExtent,
+                tableId,
+                columnName,
+                linkedOverlay,
+                out failure);
         }
         using LinkedTargetSession? target = LinkedTargetSession.Open(fullPath, out _, out failure);
         if (target is null)

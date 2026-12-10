@@ -341,9 +341,10 @@ internal sealed class AdoOpenSession : ISqlSessionHost
         EngineType = engineType;
         LockingMode = lockingMode;
         OpenInitValues = openInitValues;
-        Transactions = new TransactionCoordinator(ComDatabaseSession.NextLocker())
+        LockerId locker = ComDatabaseSession.NextLocker();
+        Transactions = new TransactionCoordinator(locker)
         {
-            Publisher = readOnly ? null : shared.Core,
+            Publisher = readOnly ? null : new LockerAttributedPublicationTarget(shared.Core, locker),
             WaitPolicy = LockWaitPolicy.Default,
         };
         shared.Core.FileCoordinator?.RegisterLocker(Transactions.Locker, EngineKind.Ado, "Admin", shared.Core);
@@ -980,6 +981,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
         if (hr == HResults.DISP_E_UNKNOWNNAME && count == 1 && names is not null && names[0] is not null && ids is not null)
         {
             ConnectionObject cn = Recover<ConnectionObject>(self);
+            cn.PollAsyncConnect(out _, out _);
             if (cn.IsOpen && !cn.IsPersistenceOpen && cn.OpenSession is { } open && open.Profile.Format != FileFormat.Jet4)
             {
                 string name = System.Runtime.InteropServices.Marshal.PtrToStringUni((nint)names[0]) ?? "";
@@ -1019,6 +1021,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 return unchecked((int)0x80020007); // DISP_E_NONAMEDARGS
             }
             ConnectionObject cn = Recover<ConnectionObject>(self);
+            cn.PollAsyncConnect(out _, out _);
             if (cn.IsOpen && !cn.IsPersistenceOpen && cn.OpenSession is { } open && open.Profile.Format != FileFormat.Jet4
                 && (parameters is null || parameters->ArgCount == 0))
             {
@@ -1057,16 +1060,16 @@ internal sealed unsafe class ConnectionObject : AdoObject
         .Put("Provider", (self, args) => ((ConnectionObject)self).PutProvider(args[0]))
         .Get("ConnectionString", (self, args) => ((ConnectionObject)self).GetConnectionString())
         .Put("ConnectionString", (self, args) => ((ConnectionObject)self).PutConnectionString(args[0]))
-        .Get("Mode", (self, args) => Int32(((ConnectionObject)self)._mode))
+        .Get("Mode", (self, args) => ((ConnectionObject)self).GetMode())
         .Put("Mode", (self, args) => ((ConnectionObject)self).PutMode(args[0]))
-        .Get("CursorLocation", (self, args) => Int32(((ConnectionObject)self)._cursorLocation))
+        .Get("CursorLocation", (self, args) => ((ConnectionObject)self).GetCursorLocation())
         .Put("CursorLocation", (self, args) => ((ConnectionObject)self).PutCursorLocation(args[0]))
-        .Get("CommandTimeout", (self, args) => Int32(((ConnectionObject)self)._commandTimeout))
+        .Get("CommandTimeout", (self, args) => ((ConnectionObject)self).GetCommandTimeout())
         .Put("CommandTimeout", (self, args) => ((ConnectionObject)self).PutCommandTimeout(args[0]))
-        .Get("ConnectionTimeout", (self, args) => Int32(15))
-        .Get("IsolationLevel", (self, args) => Int32(((ConnectionObject)self)._isolationLevel))
+        .Get("ConnectionTimeout", (self, args) => ((ConnectionObject)self).GetConnectionTimeout())
+        .Get("IsolationLevel", (self, args) => ((ConnectionObject)self).GetIsolationLevel())
         .Put("IsolationLevel", (self, args) => ((ConnectionObject)self).PutIsolationLevel(args[0]))
-        .Get("Attributes", (self, args) => Int32(((ConnectionObject)self)._attributes))
+        .Get("Attributes", (self, args) => ((ConnectionObject)self).GetAttributes())
         .Put("Attributes", (self, args) => ((ConnectionObject)self).PutAttributes(args[0]))
         .Get("DefaultDatabase", (self, args) => ((ConnectionObject)self).GetDefaultDatabase())
         .Put("DefaultDatabase", (self, args) => ((ConnectionObject)self).PutDefaultDatabase(args[0]))
@@ -1339,7 +1342,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
     internal bool CheckNotConnectingOrExecuting(out CallResult? result, bool propagateFailure = true) =>
         CheckNotConnecting(out result) || CheckNotExecuting(out result, propagateFailure);
 
-    private bool CheckNotConnecting(out CallResult? result)
+    internal bool CheckNotConnecting(out CallResult? result)
     {
         result = null;
         if (_asyncConnect is null)
@@ -1358,6 +1361,14 @@ internal sealed unsafe class ConnectionObject : AdoObject
         }
         return false;
     }
+
+    /// <summary>
+    /// Ensure any in-flight <c>adAsyncConnect</c> has settled before inspecting <see cref="IsOpen"/>: returns
+    /// <c>true</c> when not connecting (with a completed async connect settled), or <c>false</c> with
+    /// <paramref name="failureResult"/> (<c>0x800A0E81</c> while connecting, or the async open failure).
+    /// </summary>
+    internal bool TryEnsureConnected(out CallResult? failureResult) =>
+        !CheckNotConnecting(out failureResult);
 
     private bool PollAsyncConnect(out bool stillConnecting, out CallResult? failureResult)
     {
@@ -1712,6 +1723,10 @@ internal sealed unsafe class ConnectionObject : AdoObject
     /// </summary>
     private CallResult GetProvider()
     {
+        if (CheckNotConnecting(out CallResult? connRes))
+        {
+            return connRes!.Value;
+        }
         if (_pinned is { } pinned)
         {
             return Text(pinned.Name);
@@ -1814,6 +1829,15 @@ internal sealed unsafe class ConnectionObject : AdoObject
         return CallResult.Nothing;
     }
 
+    private CallResult GetMode()
+    {
+        if (CheckNotConnecting(out CallResult? connRes))
+        {
+            return connRes!.Value;
+        }
+        return Int32(_mode);
+    }
+
     private CallResult PutMode(nint arg)
     {
         if (CheckNotConnecting(out CallResult? connRes))
@@ -1840,8 +1864,21 @@ internal sealed unsafe class ConnectionObject : AdoObject
         return CallResult.Nothing;
     }
 
+    private CallResult GetCursorLocation()
+    {
+        if (CheckNotConnecting(out CallResult? connRes))
+        {
+            return connRes!.Value;
+        }
+        return Int32(_cursorLocation);
+    }
+
     private CallResult PutCursorLocation(nint arg)
     {
+        if (CheckNotConnecting(out CallResult? connRes))
+        {
+            return connRes!.Value;
+        }
         int location = AdoArgs.Int32(arg) ?? -1;
         if (location is not (2 or 3))
         {
@@ -1851,9 +1888,22 @@ internal sealed unsafe class ConnectionObject : AdoObject
         return CallResult.Nothing;
     }
 
+    private CallResult GetCommandTimeout()
+    {
+        if (CheckNotConnecting(out CallResult? connRes))
+        {
+            return connRes!.Value;
+        }
+        return Int32(_commandTimeout);
+    }
+
     /// <summary>CommandTimeout: a negative value is refused 0x800A0BB9 (r-q-ado-misc/results-timeout-values: -1); accepted while open (conn-set-while-open).</summary>
     private CallResult PutCommandTimeout(nint arg)
     {
+        if (CheckNotConnecting(out CallResult? connRes))
+        {
+            return connRes!.Value;
+        }
         if (AdoArgs.Int32(arg) is not int seconds)
         {
             return NotImplemented("Connection.CommandTimeout = a value that is not a number");
@@ -1866,8 +1916,30 @@ internal sealed unsafe class ConnectionObject : AdoObject
         return CallResult.Nothing;
     }
 
+    private CallResult GetConnectionTimeout()
+    {
+        if (CheckNotConnecting(out CallResult? connRes))
+        {
+            return connRes!.Value;
+        }
+        return Int32(15);
+    }
+
+    private CallResult GetIsolationLevel()
+    {
+        if (CheckNotConnecting(out CallResult? connRes))
+        {
+            return connRes!.Value;
+        }
+        return Int32(_isolationLevel);
+    }
+
     private CallResult PutIsolationLevel(nint arg)
     {
+        if (CheckNotConnecting(out CallResult? connRes))
+        {
+            return connRes!.Value;
+        }
         int? level = AdoArgs.Int32(arg);
         if (level is null || !AdoTypes.IsolationLevelEnumDecl.Constants.Any(c => c.Value == level))
         {
@@ -1877,6 +1949,15 @@ internal sealed unsafe class ConnectionObject : AdoObject
         return CallResult.Nothing;
     }
 
+    private CallResult GetAttributes()
+    {
+        if (CheckNotConnecting(out CallResult? connRes))
+        {
+            return connRes!.Value;
+        }
+        return Int32(_attributes);
+    }
+
     /// <summary>
     /// Attributes: 0, 131072 (r-ado-1b/conn-set-while-open), or 393216 (adXactCommitRetaining | adXactAbortRetaining;
     /// r-oledb-odbc/txn-held-rows #146-161). Mid-transaction mutation and other values refuse by name; starting a
@@ -1884,6 +1965,10 @@ internal sealed unsafe class ConnectionObject : AdoObject
     /// </summary>
     private CallResult PutAttributes(nint arg)
     {
+        if (CheckNotConnecting(out CallResult? connRes))
+        {
+            return connRes!.Value;
+        }
         if (AdoArgs.Int32(arg) is not int attrs)
         {
             return NotImplemented("Connection.Attributes = a value that is not a number");
@@ -3305,7 +3390,10 @@ internal sealed unsafe class ConnectionObject : AdoObject
         {
             cmdType = defaultCommandType;
         }
-        explicitCommand?.OnCommandExecuted();
+        if (!isAsyncExecute)
+        {
+            explicitCommand?.OnCommandExecuted();
+        }
         session.Core.RefreshConflictInvalidatedPages();
 
         void EmitWillExec() => AdoEvents.WillExecute(_events, commandText, -1, -1, options, explicitCommand, null, this);

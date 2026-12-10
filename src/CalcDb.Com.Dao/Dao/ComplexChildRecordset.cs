@@ -33,7 +33,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         .Get("EditMode", (self, args) => Live(self, r => Int16(r._frame is { Mode: not EditMode.None } f ? (short)f.Mode : (short)0)))
         .Get("Bookmark", (self, args) => Live(self, r => r.GetBookmark()))
         .Put("Bookmark", (self, args) => { nint valueArg = args.Length > 0 ? args[^1] : 0; return Live(self, r => r.SetBookmark(valueArg)); })
-        .Get("Fields", (self, args) => Object(((ComplexChildRecordsetObject)self).FieldsCollection))
+        .Get("Fields", (self, args) => Live(self, r => Object(r.FieldsCollection)))
         .Method("MoveFirst", (self, args) => Live(self, r => r.MoveFirst()))
         .Method("MoveLast", (self, args) => Live(self, r => r.MoveLast()))
         .Method("MoveNext", (self, args) => Live(self, r => r.MoveNext()))
@@ -113,8 +113,12 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
     {
         failure = null;
         PrivateOverlay? overlay = database.Workspace.Transactions.OverlayOf(targetSession.Cache);
-        CatalogSnapshot catalog = ReferenceEquals(targetSession, database.Session) ? database.Catalog : targetSession.Catalog;
         ulong extent = PageAllocator.ExtentOf(targetSession.Cache, targetSession.PageCount, overlay);
+        CatalogSnapshot catalog = ReferenceEquals(targetSession, database.Session)
+            ? database.Catalog
+            : (overlay is not null && database.Workspace.Transactions.HasSchemaChanges(targetSession.Cache)
+                ? CatalogBootstrap.Open(targetSession.Cache, targetSession.Format, extent, out _, readProperties: true, overlay: overlay) ?? targetSession.Catalog
+                : targetSession.Catalog);
         IReadOnlyList<ComplexColumnInfo>? infos = ComplexColumnsCatalog.ReadForTable(
             targetSession.Cache,
             targetSession.Format,
@@ -321,12 +325,26 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
 
     private CallResult Move(nint rowsArg)
     {
-        DiscardEdit();
-        if (_rows.Count == 0)
+        if (rowsArg == 0)
         {
-            return CallResult.Nothing;
+            return CallResult.Fail(new Failure(FailureKind.Dao, HResults.DISP_E_TYPEMISMATCH, Source, "Type mismatch."));
         }
-        int delta = Args.Int32(rowsArg, omitted: 0) ?? 0;
+        using OwnedVariant? coercedRows = OwnedVariant.ChangeType(Args.Cell(rowsArg), VarType.I4, SessionLocale.Lcid, out int coerceHr);
+        if (coercedRows is null)
+        {
+            return coerceHr == HResults.DISP_E_OVERFLOW
+                ? CallResult.Fail(new Failure(FailureKind.Dao, HResults.DISP_E_OVERFLOW, Source, "Overflow."))
+                : CallResult.Fail(new Failure(FailureKind.Dao, HResults.DISP_E_TYPEMISMATCH, Source, "Type mismatch."));
+        }
+        int delta = (int)coercedRows.Pointer->Int64;
+        DiscardEdit();
+        if (_rows.Count == 0
+            || (delta == 0 && (Bof || Eof))
+            || (delta > 0 && Eof)
+            || (delta < 0 && Bof))
+        {
+            return Fail(3021, DaoErrors.NoCurrentRecord);
+        }
         long next = (long)_pos + delta;
         if (next < 0)
         {

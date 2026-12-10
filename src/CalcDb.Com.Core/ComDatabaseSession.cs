@@ -22,9 +22,20 @@ namespace CalcDb.Com;
 public sealed class ComDatabaseSession : IPublicationTarget
 {
     private static long s_lockers;
+    [ThreadStatic]
+    private static LockerId? t_activeWriteLocker;
 
     /// <summary>A locker identity for a new DAO Workspace or ADO Connection: unique in the process (II-09; D-TXN-1).</summary>
     public static LockerId NextLocker() => new((ulong)Interlocked.Increment(ref s_lockers));
+
+    internal static LockerId? SwapActiveWriteLocker(LockerId? next)
+    {
+        LockerId? previous = t_activeWriteLocker;
+        t_activeWriteLocker = next;
+        return previous;
+    }
+
+    internal static void RestoreActiveWriteLocker(LockerId? previous) => t_activeWriteLocker = previous;
 
     private readonly string _ownerLabel;
     private readonly Action<TableEditContext, CatalogEntry, TableDefinition>? _onEditContextCreated;
@@ -235,7 +246,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
             _fileCoordinator = coordinator;
             if (_file is { } file)
             {
-                file.OnPagesWritten = (pages, extentPages) => coordinator.RecordDiskWrite(this, pages, extentPages);
+                file.OnPagesWritten = (pages, extentPages) => coordinator.RecordDiskWrite(this, pages, extentPages, t_activeWriteLocker);
             }
             Cache.OnWriteLockAcquired = (_, resources) =>
             {
@@ -989,6 +1000,58 @@ public sealed class ComDatabaseSession : IPublicationTarget
         using (pin)
         {
             return pin.Bytes.ToArray();
+        }
+    }
+}
+
+/// <summary>
+/// Wraps an <see cref="IPublicationTarget"/> so every disk write performed through the returned
+/// <see cref="IPositionedFile"/> is attributed to <paramref name="locker"/> in
+/// <see cref="InProcessFileCoordinator.RecordDiskWrite"/>, preventing sibling DAO Workspaces sharing one
+/// <see cref="ComDatabaseSession"/> from conflating or prematurely dropping cross-engine lock-conflict watchers.
+/// </summary>
+public sealed class LockerAttributedPublicationTarget(IPublicationTarget inner, LockerId locker) : IPublicationTarget
+{
+    public IPositionedFile? Writable(PageCache cache, IReadOnlyCollection<ulong> pages, out string? failure) =>
+        inner.Writable(cache, pages, out failure) is { } file
+            ? new LockerAttributedFile(file, locker)
+            : null;
+
+    public bool IsExclusiveSession(PageCache cache) => inner.IsExclusiveSession(cache);
+
+    public bool IsSecondaryCommitSlot(PageCache cache) => inner.IsSecondaryCommitSlot(cache);
+
+    private sealed class LockerAttributedFile(IPositionedFile inner, LockerId locker) : IPositionedFile
+    {
+        public ulong Incarnation => inner.Incarnation;
+
+        public FileIdentity Identity => inner.Identity;
+
+        public TransferReceipt ReadAt(ulong offset, Memory<byte> buffer, CancellationToken cancellation = default) =>
+            inner.ReadAt(offset, buffer, cancellation);
+
+        public TransferReceipt WriteAt(ulong offset, ReadOnlyMemory<byte> buffer, CancellationToken cancellation = default)
+        {
+            LockerId? previous = ComDatabaseSession.SwapActiveWriteLocker(locker);
+            try
+            {
+                return inner.WriteAt(offset, buffer, cancellation);
+            }
+            finally
+            {
+                ComDatabaseSession.RestoreActiveWriteLocker(previous);
+            }
+        }
+
+        public FileOperationResult Flush() => inner.Flush();
+
+        public ulong GetExtent() => inner.GetExtent();
+
+        public FileOperationResult SetExtent(ulong extent) => inner.SetExtent(extent);
+
+        public void Dispose()
+        {
+            // Borrowed handle owned by ComDatabaseSession.
         }
     }
 }

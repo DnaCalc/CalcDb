@@ -1272,9 +1272,10 @@ internal sealed unsafe class WorkspaceObject : DaoObject
         Name = name;
         UserName = userName;
         _isDefault = isDefault;
-        Transactions = new TransactionCoordinator(EngineState.NextLocker())
+        LockerId locker = EngineState.NextLocker();
+        Transactions = new TransactionCoordinator(locker)
         {
-            Publisher = engine,
+            Publisher = new LockerAttributedPublicationTarget(engine, locker),
             WaitPolicy = engine.LockWait,
             ImmediateConflict = true,
             AutoNumberPublished = engine.Changes.MarkAutoNumberPublished,
