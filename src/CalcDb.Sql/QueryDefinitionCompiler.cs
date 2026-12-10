@@ -546,9 +546,9 @@ public static class QueryDefinitionCompiler
         }
         if (action.Parameters.Count > 0)
         {
-            if (action.Kind != ActionKind.Update)
+            if (action.Kind is not (ActionKind.Update or ActionKind.InsertValues or ActionKind.Delete))
             {
-                return Open("NotModelled.QueryDefActionParameters", $"CreateQueryDef of {action.Kind} with PARAMETERS (only UPDATE is recorded in r-cat-1b/create-qd, r-ado-1b/create-main, and r-q50-jk44-ddl-vis/ddl-proc-create-exec-drop-*)");
+                return Open("NotModelled.QueryDefActionParameters", $"CreateQueryDef of {action.Kind} with PARAMETERS (only UPDATE, INSERT VALUES, and DELETE are recorded in r-cat-1b/create-qd, r-ado-1b/create-main, r-q50-jk44-ddl-vis/ddl-proc-create-exec-drop-*, and r-q77-lab-ready-gate/querydef-action-params-tabledefs-append-and-ansi92-ddl)");
             }
             if (ValidateParameters(action.Parameters) is { } actionParamRefusal)
             {
@@ -784,7 +784,7 @@ public static class QueryDefinitionCompiler
             {
                 return nameRefusal;
             }
-            if (p.DaoType is NativeTypes.Boolean or NativeTypes.Integer or NativeTypes.Long or NativeTypes.Currency or NativeTypes.Double or NativeTypes.DateTime
+            if (p.DaoType is NativeTypes.Boolean or NativeTypes.Byte or NativeTypes.Integer or NativeTypes.Long or NativeTypes.Currency or NativeTypes.Double or NativeTypes.DateTime
                 && p.FieldType == p.DaoType
                 && p.TextSize is null)
             {

@@ -379,11 +379,15 @@ public sealed class RelationshipTests(ITestOutputHelper output)
         Assert.Equal([1L], ReadLongColumn(fixture, "Parent", "ID"));
         Assert.Equal(1, CountRows(fixture, "Child3"));
 
-        // Two distinct non-cascading child tables blocking the same parent delete -> MutationOpen.CheckOrder (CAT-D open order).
+        // Two distinct non-cascading child tables blocking the same parent delete -> 3200 reporting the first in
+        // MSysRelationships creation order (evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr 354891b4ce.a1 calls 146-150).
         Assert.True(DeleteById(fixture, ws, "Child3", 1).Succeeded);
         Assert.True(InsertRow(fixture, ws, "Child2", ("ID", I4(1)), ("PID", I4(1))).Succeeded);
         UpdateOutcome multiBlock = DeleteById(fixture, ws, "Parent", 1);
-        Assert.Equal(MutationOpen.CheckOrder, multiBlock.Open);
+        Assert.False(multiBlock.Succeeded);
+        Assert.Equal(MutationOpen.None, multiBlock.Open);
+        Assert.Equal(MutationError.RelatedRecordsExist, multiBlock.Error!.Value.Number);
+        Assert.Equal("Child1", multiBlock.Error.Value.Argument);
 
         // Single parent row cascading DELETE into two distinct child tables (Child3 and Child4) is unrecorded -> MutationOpen.Relationship.
         Assert.True(DeleteById(fixture, ws, "Child1", 1).Succeeded);

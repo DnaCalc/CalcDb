@@ -281,6 +281,7 @@ public static class QuerySql
     {
         0 => "Value",
         CalcDb.Format.NativeTypes.Boolean => "Bit",
+        CalcDb.Format.NativeTypes.Byte => "Byte",
         CalcDb.Format.NativeTypes.Integer => "Short",
         CalcDb.Format.NativeTypes.Long => "Long",
         CalcDb.Format.NativeTypes.Currency => "Currency",
