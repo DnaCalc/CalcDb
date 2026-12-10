@@ -85,14 +85,8 @@ Every brief says "follow the standard brief of docs/work/landing-check.md" and a
   ByRef Move and Seek that r-q2-cursor-dao/byref-dao-move-seek records and qualified.md states; its reviewer and the
   organizer checked only what it admitted).
 - One of everything: extend the writer, reader or helper that exists; never add a second one.
-- You have `roslynskills` MCP (`roslyn_context`, `roslyn_member`, `roslyn_search`, `roslyn_diag_snapshot`, `roslyn_nav_*`,
-  `roslyn_edit_*`, `roslyn_run`) alongside fast NativeAOT `roscli` (auto-falling back to `roscli-slow`) and
-  `rg`/`read_file` — choose whichever fits best. For C# navigation, callers/implementations, overlay code search, or
-  `~110 ms` compile diagnostics, `roslynskills` MCP avoids shell startup, multi-turn `read_file` chains, and
-  comment/string `rg` hits: use the inline MCP parameter shapes in `AGENTS.md` (and server `instructions`) directly via
-  `call_mcp_tool` without reading schema `*.json` files first, and always pass `<worktree>\CalcDb.slnx` as
-  `workspace_path` so your worktree daemon auto-binds cleanly. Stop any bound daemon (`roscli daemon.stop` or
-  `roslyn_run` `daemon.stop`) before you end and verify `roscli daemon.list` shows your worktree stopped.
+- Use `roslynskills` MCP (`AGENTS.md`, C# navigation and edits) with `<worktree>\CalcDb.slnx` as `workspace_path` for C#
+  exploration, semantic refactoring/edits, and fast compile checks; stop any bound daemon (`daemon.stop`) before finishing.
 - Do not touch the bookkeeping files (register.md, qualified.md, book-proposals.md, compare-baseline*.tsv,
   process-log.md): give their lines in the report.
 - Commit on your branch with `git commit -F <unique message file in $TEMP>`, the message starting with the book ID and
