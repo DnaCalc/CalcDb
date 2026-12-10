@@ -595,7 +595,7 @@ internal sealed unsafe class DBEngineObject : DaoObject
         // ACCDB held shared -> 3704 AlreadyOpenedByUser; ACCDB held exclusive or Jet 4 MDB held in any mode -> 3045 FileAlreadyInUse.
         if (FileSessionPool.Find(fullSrc, Engine.Binding.Identity) is { } pooled)
         {
-            if (pooled.Session.Profile.Format == FileFormat.Ace2007 && !pooled.First.Exclusive)
+            if (pooled.Session.Profile.Format is FileFormat.Ace2007 or FileFormat.Ace2010 && !pooled.First.Exclusive)
             {
                 return Fail(3704, DaoErrors.AlreadyOpenedByUser(pooled.First.UserName, Environment.MachineName));
             }
@@ -1241,6 +1241,7 @@ internal sealed unsafe class WorkspaceObject : DaoObject
         .Method("Close", (self, args) => Live(self, w => w.Close()));
 
     private readonly List<DatabaseObject> _databases = [];
+    private readonly List<ComDatabaseSession> _closedTransactionSessions = [];
     private readonly bool _isDefault;
     private bool _closed;
     private DatabasesObject? _databasesCollection;
@@ -1452,6 +1453,13 @@ internal sealed unsafe class WorkspaceObject : DaoObject
                     d.RefreshAllOverlaysBeforeWrite(Transactions);
                 }
             }
+            foreach (ComDatabaseSession closedSession in _closedTransactionSessions)
+            {
+                if (!closedSession.Closed && Transactions.OverlayOf(closedSession.Cache) is not null)
+                {
+                    closedSession.RefreshBeforeWrite(allPages: false);
+                }
+            }
         }
         ResolutionOutcome outcome = Transactions.CommitTrans(Args.Int32(options, omitted: 0) ?? 0);
         if (outcome.Succeeded)
@@ -1473,6 +1481,7 @@ internal sealed unsafe class WorkspaceObject : DaoObject
                     d.Committed(level, outermost: level.Level == 1, hadOverlay, hadSchema);
                 }
             }
+            SettleClosedTransactionSessions();
         }
         return EditPublication.Of(outcome);
     }
@@ -1522,6 +1531,7 @@ internal sealed unsafe class WorkspaceObject : DaoObject
                     rs.MarkReadsNullAfterAddNewRollback();
                 }
             }
+            SettleClosedTransactionSessions();
         }
         return EditPublication.Of(outcome);
     }
@@ -1608,6 +1618,7 @@ internal sealed unsafe class WorkspaceObject : DaoObject
         finally
         {
             _skipRollbackFor = previous;
+            SettleClosedTransactionSessions();
         }
     }
 
@@ -2073,6 +2084,38 @@ internal sealed unsafe class WorkspaceObject : DaoObject
         return result;
     }
 
+    internal void TrackClosedTransactionSession(ComDatabaseSession session)
+    {
+        if (!_closedTransactionSessions.Contains(session))
+        {
+            _closedTransactionSessions.Add(session);
+        }
+    }
+
+    private void SettleClosedTransactionSessions()
+    {
+        for (int i = _closedTransactionSessions.Count - 1; i >= 0; i--)
+        {
+            ComDatabaseSession session = _closedTransactionSessions[i];
+            if (session.Closed)
+            {
+                _closedTransactionSessions.RemoveAt(i);
+                continue;
+            }
+            if (Transactions.HasParticipant(session.Cache) || Transactions.HasPendingRollbackGuard(session.Cache))
+            {
+                continue;
+            }
+            _closedTransactionSessions.RemoveAt(i);
+            bool stillHeld = _databases.Any(d => !d.Closed && d.HoldsSessionCache(session.Cache));
+            if (!stillHeld)
+            {
+                session.NotifyTransactionSettled(Transactions.Locker);
+                session.FileCoordinator?.UnregisterLocker(Transactions.Locker);
+            }
+        }
+    }
+
     public void Forget(DatabaseObject database) => _databases.Remove(database);
 
     /// <summary>Close: its Databases close; an appended Workspace leaves Workspaces and is invalid; the default one stays (DAO-BOOT, CAT-V).</summary>
@@ -2080,6 +2123,7 @@ internal sealed unsafe class WorkspaceObject : DaoObject
     {
         // Close with open levels rolls every level back and returns without error (TXN-CLOSE, workspace-close-depth-1 and -3).
         Transactions.Close();
+        SettleClosedTransactionSessions();
         foreach (DatabaseObject d in _databases.ToArray())
         {
             d.Run(DaoTypes.Database.Member("Close", InvokeKind.Method), []);
@@ -2097,6 +2141,7 @@ internal sealed unsafe class WorkspaceObject : DaoObject
     {
         Engine.Appended.RemoveAll(w => ReferenceEquals(w, this)); // it leaves Workspaces (ENGINE-IDENTITY)
         Transactions.Close();
+        SettleClosedTransactionSessions();
         Engine.Changes.Remove(Transactions);
         _databasesCollection?.Release();
         _users?.Release();

@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
@@ -203,7 +204,8 @@ internal sealed class UnpublishedChanges
     {
         foreach (CounterEntry entry in _counters)
         {
-            if (ReferenceEquals(entry.Cache, cache) && entry.TableDefPage == tableDefPage)
+            if (entry.Cache is { } weak && weak.TryGetTarget(out PageCache? target)
+                && ReferenceEquals(target, cache) && entry.TableDefPage == tableDefPage)
             {
                 MarkAutoNumberPublished(entry.File, entry.Table, floor);
                 return;
@@ -230,13 +232,13 @@ internal sealed class UnpublishedChanges
         }
     }
 
-    private sealed class CounterEntry(string file, string table, AutoNumberCounter counter, uint stored, PageCache? cache, uint tableDefPage)
+    private sealed class CounterEntry(string file, string table, AutoNumberCounter counter, uint stored, WeakReference<PageCache>? cache, uint tableDefPage)
     {
         public string File { get; } = file;
         public string Table { get; } = table;
         public AutoNumberCounter Counter { get; } = counter;
         public uint Stored { get; set; } = stored;
-        public PageCache? Cache { get; } = cache;
+        public WeakReference<PageCache>? Cache { get; } = cache;
         public uint TableDefPage { get; } = tableDefPage;
     }
 
@@ -244,8 +246,106 @@ internal sealed class UnpublishedChanges
     private readonly List<CounterEntry> _counters = [];
 
     /// <summary>Record a table's counter with the stored value it started from.</summary>
-    public void Register(string file, string table, AutoNumberCounter counter, uint stored, PageCache? cache = null, uint tableDefPage = 0) =>
-        _counters.Add(new CounterEntry(file, table, counter, stored, cache, tableDefPage));
+    public void Register(string file, string table, AutoNumberCounter counter, uint stored, PageCache? cache = null, uint tableDefPage = 0)
+    {
+        PruneDeadCounters();
+        _counters.Add(new CounterEntry(
+            file,
+            table,
+            counter,
+            stored,
+            cache is null ? null : new WeakReference<PageCache>(cache),
+            tableDefPage));
+    }
+
+    private void PruneDeadCounters()
+    {
+        int count = _counters.Count;
+        if (count == 0)
+        {
+            return;
+        }
+        bool[]? rented = count > 256 ? ArrayPool<bool>.Shared.Rent(count) : null;
+        Span<bool> dead = rented is not null ? rented.AsSpan(0, count) : stackalloc bool[count];
+        try
+        {
+            Dictionary<(string File, string Table), CounterEntry>? bestDeadAhead = null;
+            bool anyPrunable = false;
+            for (int i = 0; i < count; i++)
+            {
+                CounterEntry entry = _counters[i];
+                bool isDead = entry.Cache is { } weak && !weak.TryGetTarget(out _);
+                dead[i] = isDead;
+                if (!isDead)
+                {
+                    continue;
+                }
+                if (entry.Counter.Last <= entry.Stored)
+                {
+                    anyPrunable = true;
+                    continue;
+                }
+                bestDeadAhead ??= new Dictionary<(string File, string Table), CounterEntry>(DeadCounterKeyComparer.Instance);
+                (string File, string Table) key = (entry.File, entry.Table);
+                if (!bestDeadAhead.TryGetValue(key, out CounterEntry? current))
+                {
+                    bestDeadAhead[key] = entry;
+                }
+                else if (entry.Counter.Last > current.Counter.Last)
+                {
+                    bestDeadAhead[key] = entry;
+                    anyPrunable = true;
+                }
+                else
+                {
+                    anyPrunable = true;
+                }
+            }
+            if (!anyPrunable)
+            {
+                return;
+            }
+            int write = 0;
+            for (int i = 0; i < count; i++)
+            {
+                CounterEntry entry = _counters[i];
+                bool keep = !dead[i]
+                    || (entry.Counter.Last > entry.Stored
+                        && bestDeadAhead is not null
+                        && bestDeadAhead.TryGetValue((entry.File, entry.Table), out CounterEntry? best)
+                        && ReferenceEquals(best, entry));
+                if (keep)
+                {
+                    _counters[write++] = entry;
+                }
+            }
+            if (write < count)
+            {
+                _counters.RemoveRange(write, count - write);
+            }
+        }
+        finally
+        {
+            if (rented is not null)
+            {
+                ArrayPool<bool>.Shared.Return(rented);
+            }
+        }
+    }
+
+    private sealed class DeadCounterKeyComparer : IEqualityComparer<(string File, string Table)>
+    {
+        public static readonly DeadCounterKeyComparer Instance = new();
+
+        public bool Equals((string File, string Table) x, (string File, string Table) y) =>
+            string.Equals(x.File, y.File, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(x.Table, y.Table, StringComparison.OrdinalIgnoreCase);
+
+        public int GetHashCode((string File, string Table) obj) =>
+            HashCode.Combine(
+                StringComparer.OrdinalIgnoreCase.GetHashCode(obj.File),
+                StringComparer.OrdinalIgnoreCase.GetHashCode(obj.Table));
+    }
 }
 
 /// <summary>
@@ -312,16 +412,21 @@ internal static unsafe class DaoLongValueChunks
     {
         value = 0;
         error = default;
-        NativeVariant* cell = Args.Cell(arg);
-        if (TypedCall.IsMissing(cell))
+        if (arg == 0)
         {
             error = field.Fail(3001, DaoErrors.InvalidArgument, publishesErrorInfo: true);
             return false;
         }
-        VarType vt = (VarType)cell->Vt;
+        NativeVariant deref = ByRefValues.Dereference(Args.Cell(arg));
+        if (TypedCall.IsMissing(&deref))
+        {
+            error = field.Fail(3001, DaoErrors.InvalidArgument, publishesErrorInfo: true);
+            return false;
+        }
+        VarType vt = deref.Type;
         if (vt == VarType.I4)
         {
-            value = (int)cell->Int64;
+            value = (int)deref.Int64;
             return true;
         }
         if (vt == VarType.Empty)
@@ -336,7 +441,7 @@ internal static unsafe class DaoLongValueChunks
         }
         if (IsRecordedGetChunkArgType(parameter, vt))
         {
-            if (OwnedVariant.TryChangeScalar(cell, VarType.I4, lcid, out NativeVariant coerced, out int hr))
+            if (OwnedVariant.TryChangeScalar(&deref, VarType.I4, lcid, out NativeVariant coerced, out int hr))
             {
                 value = (int)coerced.Int64;
                 return true;

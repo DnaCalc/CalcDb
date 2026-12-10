@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Runtime.InteropServices;
 using System.Text;
 using CalcDb.Com.Com;
@@ -256,10 +257,12 @@ internal sealed unsafe class StreamObject : AdoObject
         nint userArg = args.Length > 3 ? args[3] : 0;
         nint passArg = args.Length > 4 ? args[4] : 0;
 
-        bool sourcePresent = sourceArg != 0 && !TypedCall.IsMissing(Args.Cell(sourceArg)) && Args.TypeOf(sourceArg) != VarType.Empty;
+        NativeVariant sourceDeref = sourceArg != 0 ? ByRefValues.Dereference(Args.Cell(sourceArg)) : default;
+        bool sourcePresent = sourceArg != 0 && !TypedCall.IsMissing(&sourceDeref) && sourceDeref.Type != VarType.Empty;
         if (sourcePresent)
         {
-            if (AdoArgs.ObjectOf<RecordObject>(sourceArg) is not null)
+            if (AdoArgs.ObjectOf<RecordObject>(sourceArg) is not null
+                || AdoArgs.ObjectOf<RecordObject>((nint)(&sourceDeref)) is not null)
             {
                 // r-oledb-odbc/stream-record-from-row #26: Stream.Open(closedRecord, 1, 4) fails 0x800A0E78.
                 return Fail(AdoErrors.ObjectClosed);
@@ -267,35 +270,45 @@ internal sealed unsafe class StreamObject : AdoObject
             return NotModelled("NotModelled.AdoStreamOpenSource", "Stream.Open with a URL or object Source (other than a closed Record) is not recorded");
         }
 
-        bool userPresent = userArg != 0 && !TypedCall.IsMissing(Args.Cell(userArg)) && Args.TypeOf(userArg) != VarType.Empty;
-        if (userPresent && Args.Text(userArg) is not "")
+        NativeVariant userDeref = userArg != 0 ? ByRefValues.Dereference(Args.Cell(userArg)) : default;
+        bool userPresent = userArg != 0 && !TypedCall.IsMissing(&userDeref) && userDeref.Type != VarType.Empty;
+        if (userPresent && ReadTextOrNullBstr(userArg) is not "")
         {
             return NotModelled("NotModelled.AdoStreamOpenCredentials", "Stream.Open with UserName is not recorded");
         }
-        bool passPresent = passArg != 0 && !TypedCall.IsMissing(Args.Cell(passArg)) && Args.TypeOf(passArg) != VarType.Empty;
-        if (passPresent && Args.Text(passArg) is not "")
+        NativeVariant passDeref = passArg != 0 ? ByRefValues.Dereference(Args.Cell(passArg)) : default;
+        bool passPresent = passArg != 0 && !TypedCall.IsMissing(&passDeref) && passDeref.Type != VarType.Empty;
+        if (passPresent && ReadTextOrNullBstr(passArg) is not "")
         {
             return NotModelled("NotModelled.AdoStreamOpenCredentials", "Stream.Open with Password is not recorded");
         }
 
         int openMode = AdModeUnknown;
-        if (modeArg != 0 && !TypedCall.IsMissing(Args.Cell(modeArg)))
+        if (modeArg != 0)
         {
-            if (AdoArgs.Int32(modeArg) is not int parsedMode)
+            NativeVariant modeDeref = ByRefValues.Dereference(Args.Cell(modeArg));
+            if (!TypedCall.IsMissing(&modeDeref))
             {
-                return Fail(AdoErrors.ArgumentsWrongType);
+                if (AdoArgs.Int32((nint)(&modeDeref)) is not int parsedMode)
+                {
+                    return Fail(AdoErrors.ArgumentsWrongType);
+                }
+                openMode = parsedMode;
             }
-            openMode = parsedMode;
         }
 
         int openOptions = AdOpenStreamUnspecified;
-        if (optionsArg != 0 && !TypedCall.IsMissing(Args.Cell(optionsArg)))
+        if (optionsArg != 0)
         {
-            if (AdoArgs.Int32(optionsArg) is not int parsedOptions)
+            NativeVariant optionsDeref = ByRefValues.Dereference(Args.Cell(optionsArg));
+            if (!TypedCall.IsMissing(&optionsDeref))
             {
-                return Fail(AdoErrors.ArgumentsWrongType);
+                if (AdoArgs.Int32((nint)(&optionsDeref)) is not int parsedOptions)
+                {
+                    return Fail(AdoErrors.ArgumentsWrongType);
+                }
+                openOptions = parsedOptions;
             }
-            openOptions = parsedOptions;
         }
 
         // r-q45-querydef-stream-rollback/stream-open-modes-reopen #25, #33, #44, #85, #91, #97, #103:
@@ -460,20 +473,24 @@ internal sealed unsafe class StreamObject : AdoObject
             return CallResult.Fail(ProviderFailure(HResultAccessDenied, "Access Denied.", Decl.Iid));
         }
 
-        string? text = args.Length > 0 && args[0] != 0 ? Args.Text(args[0]) : null;
+        string? text = args.Length > 0 ? ReadTextOrNullBstr(args[0]) : null;
         if (text is null)
         {
             return NotModelled("NotModelled.AdoStreamWriteTextArg", "Stream.WriteText with a non-BSTR Data argument is not recorded");
         }
 
         int options = AdWriteChar;
-        if (args.Length > 1 && args[1] != 0 && !TypedCall.IsMissing(Args.Cell(args[1])))
+        if (args.Length > 1 && args[1] != 0)
         {
-            if (AdoArgs.Int32(args[1]) is not int parsed)
+            NativeVariant optDeref = ByRefValues.Dereference(Args.Cell(args[1]));
+            if (!TypedCall.IsMissing(&optDeref))
             {
-                return Fail(AdoErrors.ArgumentsWrongType);
+                if (AdoArgs.Int32((nint)(&optDeref)) is not int parsed)
+                {
+                    return Fail(AdoErrors.ArgumentsWrongType);
+                }
+                options = parsed;
             }
-            options = parsed;
         }
         if (options is not (AdWriteChar or AdWriteLine))
         {
@@ -507,7 +524,16 @@ internal sealed unsafe class StreamObject : AdoObject
         }
         else if (IsUtf8Charset(_charset))
         {
-            WriteUtf8TextCore(payload);
+            byte[] encoded;
+            try
+            {
+                encoded = StrictUtf8.GetBytes(payload);
+            }
+            catch (EncoderFallbackException)
+            {
+                return NotModelled("NotModelled.AdoStreamWriteTextLoneSurrogate", "Stream.WriteText with a lone UTF-16 surrogate under Charset='utf-8' is not recorded");
+            }
+            WriteUtf8BytesCore(encoded);
         }
         else
         {
@@ -625,7 +651,7 @@ internal sealed unsafe class StreamObject : AdoObject
 
     private CallResult ReadUtf8Text(int numChars)
     {
-        if (numChars is not (AdReadAll or AdReadLine))
+        if (numChars is not (AdReadAll or AdReadLine or 0))
         {
             return NotModelled("NotModelled.AdoStreamReadTextUtf8Count", $"Stream.ReadText({numChars}) under Charset='utf-8' is not recorded");
         }
@@ -634,7 +660,7 @@ internal sealed unsafe class StreamObject : AdoObject
         {
             start = 3;
         }
-        if (start >= _bytes.Count)
+        if (numChars == 0 || start >= _bytes.Count)
         {
             _position = start;
             return Text("");
@@ -823,13 +849,17 @@ internal sealed unsafe class StreamObject : AdoObject
         }
 
         int charNumber = AdReadAll;
-        if (args.Length > 1 && args[1] != 0 && !TypedCall.IsMissing(Args.Cell(args[1])))
+        if (args.Length > 1 && args[1] != 0)
         {
-            if (AdoArgs.Int32(args[1]) is not int parsed)
+            NativeVariant countDeref = ByRefValues.Dereference(Args.Cell(args[1]));
+            if (!TypedCall.IsMissing(&countDeref))
             {
-                return Fail(AdoErrors.ArgumentsWrongType);
+                if (AdoArgs.Int32((nint)(&countDeref)) is not int parsed)
+                {
+                    return Fail(AdoErrors.ArgumentsWrongType);
+                }
+                charNumber = parsed;
             }
-            charNumber = parsed;
         }
         if (charNumber < AdReadAll)
         {
@@ -880,45 +910,60 @@ internal sealed unsafe class StreamObject : AdoObject
         if (IsUtf8Charset(_charset) && IsUtf8Charset(dest._charset))
         {
             // r-q74-lab-ready-gate/com-stream-dao-readonly-find-olechunk-accdb 09ce34c140.a1 calls 14-19.
-            int start = _position;
-            if (start == 0 && _bytes.Count >= 3 && _bytes[0] == 0xEF && _bytes[1] == 0xBB && _bytes[2] == 0xBF)
+            if (charNumber == 0)
             {
-                start = 3;
+                return CallResult.Nothing;
             }
-            int remaining = Math.Max(0, _bytes.Count - start);
-            byte[] slice = new byte[remaining];
-            if (remaining > 0)
+            int readPos = _position;
+            if (readPos == 0 && _bytes.Count >= 3 && _bytes[0] == 0xEF && _bytes[1] == 0xBB && _bytes[2] == 0xBF)
             {
-                _bytes.CopyTo(start, slice, 0, remaining);
+                readPos = 3;
             }
-            string decoded;
-            try
-            {
-                decoded = StrictUtf8.GetString(slice);
-            }
-            catch (DecoderFallbackException)
-            {
-                return CallResult.Fail(ProviderFailure(HResultInvalidArg, "The parameter is incorrect.", Decl.Iid));
-            }
+            ReadOnlySpan<byte> remaining = CollectionsMarshal.AsSpan(_bytes)[Math.Min(readPos, _bytes.Count)..];
             if (charNumber == AdReadAll)
             {
-                _position = _bytes.Count;
+                string decoded;
+                try
+                {
+                    decoded = StrictUtf8.GetString(remaining);
+                }
+                catch (DecoderFallbackException)
+                {
+                    return CallResult.Fail(ProviderFailure(HResultInvalidArg, "The parameter is incorrect.", Decl.Iid));
+                }
                 if (decoded.Length > 0)
                 {
+                    _position = _bytes.Count;
                     dest.WriteUtf8TextCore(decoded);
+                }
+                else if (_position < _bytes.Count)
+                {
+                    _position = _bytes.Count;
                 }
             }
             else
             {
-                int take = Math.Min(charNumber, decoded.Length);
-                if (take > 0 && take < decoded.Length && char.IsHighSurrogate(decoded[take - 1]) && char.IsLowSurrogate(decoded[take]))
+                int byteOffset = 0;
+                int utf16Count = 0;
+                while (utf16Count < charNumber && byteOffset < remaining.Length)
                 {
-                    return NotModelled("NotModelled.AdoStreamCopyToSplitSurrogate", "Stream.CopyTo splitting a UTF-16 surrogate pair by CharNumber is not recorded");
+                    OperationStatus status = Rune.DecodeFromUtf8(remaining[byteOffset..], out Rune rune, out int consumed);
+                    if (status != OperationStatus.Done)
+                    {
+                        return CallResult.Fail(ProviderFailure(HResultInvalidArg, "The parameter is incorrect.", Decl.Iid));
+                    }
+                    int charLen = rune.Utf16SequenceLength;
+                    if (utf16Count + charLen > charNumber)
+                    {
+                        return NotModelled("NotModelled.AdoStreamCopyToSplitSurrogate", "Stream.CopyTo splitting a UTF-16 surrogate pair by CharNumber is not recorded");
+                    }
+                    byteOffset += consumed;
+                    utf16Count += charLen;
                 }
-                if (take > 0)
+                if (byteOffset > 0)
                 {
-                    string chunk = decoded[..take];
-                    _position = start + Encoding.UTF8.GetByteCount(chunk);
+                    string chunk = StrictUtf8.GetString(remaining[..byteOffset]);
+                    _position = readPos + byteOffset;
                     dest.WriteUtf8TextCore(chunk);
                 }
             }
@@ -1121,6 +1166,12 @@ internal sealed unsafe class StreamObject : AdoObject
 
     private void WriteUtf8TextCore(string text)
     {
+        byte[] encoded = text.Length > 0 ? StrictUtf8.GetBytes(text) : [];
+        WriteUtf8BytesCore(encoded);
+    }
+
+    private void WriteUtf8BytesCore(ReadOnlySpan<byte> encoded)
+    {
         if (_position == 0 && _bytes.Count == 0)
         {
             // r-q74-lab-ready-gate/com-stream-dao-readonly-find-olechunk-accdb 09ce34c140.a1 calls 6-8, 26-27:
@@ -1130,11 +1181,24 @@ internal sealed unsafe class StreamObject : AdoObject
             _bytes.Add(0xBF);
             _position = 3;
         }
-        if (text.Length > 0)
+        if (encoded.Length > 0)
         {
-            byte[] encoded = Encoding.UTF8.GetBytes(text);
             WriteRawBytes(encoded);
         }
+    }
+
+    private static string? ReadTextOrNullBstr(nint arg)
+    {
+        if (arg == 0)
+        {
+            return null;
+        }
+        NativeVariant deref = ByRefValues.Dereference(Args.Cell(arg));
+        if (deref.Type == VarType.Bstr)
+        {
+            return deref.Pointer == 0 ? "" : Marshal.PtrToStringBSTR(deref.Pointer);
+        }
+        return Args.Text((nint)(&deref));
     }
 
     private void WriteRawBytes(ReadOnlySpan<byte> data)

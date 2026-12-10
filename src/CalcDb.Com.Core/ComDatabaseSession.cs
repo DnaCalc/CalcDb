@@ -603,7 +603,14 @@ public sealed class ComDatabaseSession : IPublicationTarget
     /// <c>MSysComplexType_*</c> (BUG-HRV-005), returning null when catalog metadata is absent or unmapped.
     /// </summary>
     public int? ResolveComplexColumnDaoType(int tableId, string columnName, PrivateOverlay? overlay = null) =>
-        ResolveComplexColumnDaoType(Cache, Format, Catalog, PageCount, tableId, columnName, overlay);
+        ResolveComplexColumnDaoType(
+            Cache,
+            Format,
+            Catalog,
+            overlay is null ? PageCount : PageAllocator.ExtentOf(Cache, PageCount, overlay),
+            tableId,
+            columnName,
+            overlay);
 
     public static int? ResolveComplexColumnDaoType(
         PageCache cache,

@@ -743,6 +743,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         CatalogSnapshot? catalog = CatalogBootstrap.Open(cache, format, pages, out CatalogFailure? failure, readProperties: true);
         if (catalog is null)
         {
+            encryptedFile.Dispose();
             file.Dispose();
             FileSessionPool.ReleaseCoordinatorIfEmpty(coordinator);
             return CallResult.Fail(Failure.NotImplemented(failure?.Kind == CatalogFailureKind.NotPlaintext
@@ -755,6 +756,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
             lockFile = LockFile.Join(full, Environment.MachineName, workspace.UserName, out int? lockError);
             if (lockFile is null)
             {
+                encryptedFile.Dispose();
                 file.Dispose();
                 FileSessionPool.ReleaseCoordinatorIfEmpty(coordinator);
                 return CallResult.Fail(Failure.NotImplemented($"OpenDatabase when the lock file cannot be joined (Win32 {lockError}; folder and lock-file permissions are T-LOCK-11)"));
@@ -903,6 +905,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
             CatalogSnapshot? catalog = CatalogBootstrap.Open(cache, format, pageCount, out CatalogFailure? failure, readProperties: true);
             if (catalog is null)
             {
+                encryptedFile.Dispose();
                 return CallResult.Fail(Failure.NotImplemented("CreateDatabase catalog bootstrap failed: " + failure));
             }
 
@@ -2504,7 +2507,15 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.LinkedTableDefConnect", $"TableDef.RefreshLink Connect '{connectText}' without ';DATABASE=' prefix is not recorded"));
         }
-        string fullPath = Path.GetFullPath(rawPath);
+        string fullPath;
+        try
+        {
+            fullPath = Path.GetFullPath(rawPath);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return CallResult.Fail(Failure.Dao(3024, "DAO.TableDef", DaoErrors.FileNotFound(rawPath)));
+        }
         string sourceTable = tableDef.Entry.ForeignName ?? "";
         using LinkedTargetSession? target = LinkedTargetSession.Open(fullPath, out LinkedTargetError err, out string? openFail);
         if (target is null)
@@ -2615,7 +2626,15 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.LinkedTableDefAppendInTxn", "TableDefs.Append of a linked table inside BeginTrans is not recorded"));
         }
-        string fullPath = Path.GetFullPath(rawPath);
+        string fullPath;
+        try
+        {
+            fullPath = Path.GetFullPath(rawPath);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return CallResult.Fail(Failure.Dao(3024, "DAO.TableDef", DaoErrors.FileNotFound(rawPath)));
+        }
         using LinkedTargetSession? target = LinkedTargetSession.Open(fullPath, out LinkedTargetError err, out string? openFail);
         if (target is null)
         {
@@ -5282,15 +5301,29 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 !ReferenceEquals(d, this) && d.HoldsSessionCache(session.Cache, _workspace));
             if (!sameWorkspaceStillOpen)
             {
-                session.FileCoordinator?.UnregisterLocker(_workspace.Transactions.Locker);
                 (MutationOpen defOpen, string? defDetail) = _workspace.Transactions.FlushDeferredCatalogCommitIfAny(session.Cache);
+                bool stillParticipating = _workspace.Transactions.HasParticipant(session.Cache)
+                    || _workspace.Transactions.HasPendingRollbackGuard(session.Cache);
                 if (defOpen != MutationOpen.None)
                 {
                     closing = EditPublication.Open(defOpen, "Database.Close could not write its closing commit: " + defDetail);
+                    if (stillParticipating)
+                    {
+                        _workspace.TrackClosedTransactionSession(session);
+                    }
+                    else
+                    {
+                        session.FileCoordinator?.UnregisterLocker(_workspace.Transactions.Locker);
+                    }
                 }
-                else if (!_workspace.Transactions.HasParticipant(session.Cache) && !_workspace.Transactions.HasPendingRollbackGuard(session.Cache))
+                else if (!stillParticipating)
                 {
                     _workspace.Transactions.TransferCloseObligationsTo(session.Cache, pooled.DeferredObligations);
+                    session.FileCoordinator?.UnregisterLocker(_workspace.Transactions.Locker);
+                }
+                else
+                {
+                    _workspace.TrackClosedTransactionSession(session);
                 }
             }
         }
@@ -5374,7 +5407,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
             Cache,
             Format,
             Catalog,
-            PageCount,
+            OverlayExtentPages,
             tableId,
             out failure,
             _workspace.Transactions.OverlayOf(Cache));
@@ -5385,7 +5418,14 @@ internal sealed unsafe class DatabaseObject : DaoObject
     /// <c>MSysComplexType_*</c> (BUG-HRV-005), returning null when catalog metadata is absent or unmapped.
     /// </summary>
     internal int? ResolveComplexColumnDaoType(int tableId, string columnName) =>
-        _session.ResolveComplexColumnDaoType(tableId, columnName, _workspace.Transactions.OverlayOf(Cache));
+        ComDatabaseSession.ResolveComplexColumnDaoType(
+            Cache,
+            Format,
+            Catalog,
+            OverlayExtentPages,
+            tableId,
+            columnName,
+            _workspace.Transactions.OverlayOf(Cache));
 
     internal int? ResolveTableComplexColumnDaoType(TableDefObject table, int tableId, string columnName)
     {
@@ -5467,7 +5507,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
     }
 
     internal ColumnDescriptor[]? ResolveComplexValueColumns(int tableId, string columnName, out string? failure) =>
-        ReadComplexValueColumnsFromSession(Cache, Format, Catalog, PageCount, tableId, columnName, _workspace.Transactions.OverlayOf(Cache), out failure);
+        ReadComplexValueColumnsFromSession(Cache, Format, Catalog, OverlayExtentPages, tableId, columnName, _workspace.Transactions.OverlayOf(Cache), out failure);
 
     private static ColumnDescriptor[]? ReadComplexValueColumnsFromSession(
         PageCache cache,

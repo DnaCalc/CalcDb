@@ -714,9 +714,13 @@ internal sealed unsafe class QueryDefObject : DaoObject
     /// </summary>
     private CallResult OpenRecordset(nint typeArg, nint optionsArg)
     {
-        int? type = Args.Int32(typeArg, omitted: null);
-        int? options = Args.Int32(optionsArg, omitted: 0);
-        if (options is null || (typeArg != 0 && type is null))
+        NativeVariant typeDeref = typeArg != 0 ? ByRefValues.Dereference(Args.Cell(typeArg)) : default;
+        bool typeMissing = typeArg == 0 || TypedCall.IsMissing(&typeDeref);
+        NativeVariant optionsDeref = optionsArg != 0 ? ByRefValues.Dereference(Args.Cell(optionsArg)) : default;
+        bool optionsMissing = optionsArg == 0 || TypedCall.IsMissing(&optionsDeref);
+        int? type = typeMissing ? null : Args.Int32((nint)(&typeDeref), omitted: null);
+        int? options = optionsMissing ? 0 : Args.Int32((nint)(&optionsDeref), omitted: 0);
+        if (options is null || (!typeMissing && type is null))
         {
             return CallResult.Fail(Failure.NotImplemented("QueryDef.OpenRecordset with a Type or Options argument that is not numeric"));
         }
@@ -1471,12 +1475,16 @@ internal sealed unsafe class QueryFieldsObject : DaoObject
     private IReadOnlyList<ResultColumn>? _namesFor;
     private IReadOnlyList<QueryDefObject.UnresolvedQueryColumn>? _unresolvedNamesFor;
     private CollectionNames? _names;
+    private int _heldGeneration;
+    private int _heldSchemaGeneration;
     private readonly Dictionary<int, QueryFieldObject> _held = [];
 
     /// <summary>A collection per Fields get; holds its QueryDef, whose pre-open snapshot or current plan its columns are.</summary>
     public QueryFieldsObject(QueryDefObject query) : base(Decl, Vtable, query.Engine, "DAO.Fields")
     {
         Query = query;
+        _heldGeneration = query.SqlGeneration;
+        _heldSchemaGeneration = query.Database.SqlSchemaGeneration;
         query.AddRef();
     }
 
@@ -1489,7 +1497,14 @@ internal sealed unsafe class QueryFieldsObject : DaoObject
     public IReadOnlyList<QueryDefObject.UnresolvedQueryColumn> UnresolvedColumns =>
         Query.PreOpenFieldColumns is null && Query.Plan() is null ? Query.UnresolvedColumnsList() ?? [] : [];
 
-    public int ColumnCount => Columns is { Count: > 0 } cols ? cols.Count : UnresolvedColumns.Count;
+    public int ColumnCount
+    {
+        get
+        {
+            SyncSchemaAndRefreshHeld();
+            return Columns is { Count: > 0 } cols ? cols.Count : UnresolvedColumns.Count;
+        }
+    }
 
     public override bool Invalid => Query.Invalid;
 
@@ -1507,13 +1522,31 @@ internal sealed unsafe class QueryFieldsObject : DaoObject
         return Live(f, op, f.Query);
     }
 
+    private void SyncSchemaAndRefreshHeld()
+    {
+        if (_heldGeneration != Query.SqlGeneration || _heldSchemaGeneration != Query.Database.SqlSchemaGeneration)
+        {
+            _heldGeneration = Query.SqlGeneration;
+            _heldSchemaGeneration = Query.Database.SqlSchemaGeneration;
+            _namesFor = null;
+            _unresolvedNamesFor = null;
+            _names = null;
+            _held.Clear();
+        }
+    }
+
     private CallResult Item(nint index)
     {
+        SyncSchemaAndRefreshHeld();
         IReadOnlyList<ResultColumn> cols = Columns;
         if (cols.Count > 0)
         {
             if (!ReferenceEquals(_namesFor, cols))
             {
+                if (_namesFor is not null || _unresolvedNamesFor is not null)
+                {
+                    _held.Clear();
+                }
                 _namesFor = cols;
                 _unresolvedNamesFor = null;
                 _names = new CollectionNames([.. cols.Select(c => c.Name)]);
@@ -1521,9 +1554,13 @@ internal sealed unsafe class QueryFieldsObject : DaoObject
         }
         else
         {
-            IReadOnlyList<QueryDefObject.UnresolvedQueryColumn> unresolved = UnresolvedColumns;
+            IReadOnlyList<QueryDefObject.UnresolvedQueryColumn> unresolved = _unresolvedNamesFor ?? UnresolvedColumns;
             if (!ReferenceEquals(_unresolvedNamesFor, unresolved))
             {
+                if (_namesFor is not null || _unresolvedNamesFor is not null)
+                {
+                    _held.Clear();
+                }
                 _unresolvedNamesFor = unresolved;
                 _namesFor = null;
                 _names = new CollectionNames([.. unresolved.Select(u => u.Name)]);
@@ -1549,7 +1586,13 @@ internal sealed unsafe class QueryFieldsObject : DaoObject
         return result;
     }
 
-    public void Released(int ordinal) => _held.Remove(ordinal);
+    public void Released(int ordinal, QueryFieldObject field)
+    {
+        if (_held.TryGetValue(ordinal, out QueryFieldObject? current) && ReferenceEquals(current, field))
+        {
+            _held.Remove(ordinal);
+        }
+    }
 }
 
 /// <summary>
@@ -1817,7 +1860,7 @@ internal sealed unsafe class QueryFieldObject : DaoObject
     protected override void OnFinalRelease()
     {
         _properties?.Release();
-        _fields.Released(_ordinal);
+        _fields.Released(_ordinal, this);
         _fields.Release();
     }
 }
