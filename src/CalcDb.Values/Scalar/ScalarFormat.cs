@@ -59,12 +59,36 @@ public static unsafe class ScalarFormat
         _ => Open(d, NotModelledCase.UnmappedAutomationFailure),
     };
 
+    private static uint ResolveEffectiveLcid(uint lcid) => lcid != 0 ? lcid : OleAut.GetUserDefaultLCID();
+
+    private static ScalarOutcome? GuardFormatLcid(in ScalarDescriptor d, uint lcid)
+    {
+        if (lcid == 0)
+        {
+            return null;
+        }
+        if (OleAut.Binding != OleAutBinding.Platform)
+        {
+            return Open(d, NotModelledCase.UnmappedAutomationFailure);
+        }
+        uint activeLcid = OleAut.GetUserDefaultLCID();
+        if (lcid != activeLcid)
+        {
+            return Open(d, NotModelledCase.FormatLocale);
+        }
+        return null;
+    }
+
     /// <summary>
     /// <c>Format</c> / <c>Format$</c> via oleaut32 <c>VarFormat</c> (r-expr-1b/fmt-date-arguments, fmt-date-patterns,
     /// fmt-named-and-text-formats, fmt-numeric-patterns; r-expr-locale; r-q47-bigint-expr-edges/locale-*, meta-*).
     /// </summary>
-    public static ScalarOutcome Format(in ScalarDescriptor d, in NativeVariant input, string? format, int firstDay, int firstWeek)
+    public static ScalarOutcome Format(in ScalarDescriptor d, in NativeVariant input, string? format, int firstDay, int firstWeek, uint lcid = 0)
     {
+        if (GuardFormatLcid(d, lcid) is { } refused)
+        {
+            return refused;
+        }
         NativeVariant copy = input;
         if (format is null)
         {
@@ -79,47 +103,71 @@ public static unsafe class ScalarFormat
     }
 
     /// <summary><c>FormatNumber</c> via oleaut32 <c>VarFormatNumber</c> (r-expr-1b/sandbox-vba-library, r-q47-bigint-expr-edges/fmt-formatnumber-tristate-edges-accdb).</summary>
-    public static ScalarOutcome FormatNumber(in ScalarDescriptor d, in NativeVariant input, int numDig, int incLead, int useParens, int group)
+    public static ScalarOutcome FormatNumber(in ScalarDescriptor d, in NativeVariant input, int numDig, int incLead, int useParens, int group, uint lcid = 0)
     {
+        if (GuardFormatLcid(d, lcid) is { } refused)
+        {
+            return refused;
+        }
         NativeVariant copy = input;
         int hr = OleAut.VarFormatNumber(&copy, numDig, incLead, useParens, group, 0, out nint bstr);
         return MapFormatResult(d, hr, bstr);
     }
 
     /// <summary><c>FormatCurrency</c> via oleaut32 <c>VarFormatCurrency</c> (r-expr-1b/sandbox-vba-library, r-q47-bigint-expr-edges/fmt-formatnumber-tristate-edges-accdb).</summary>
-    public static ScalarOutcome FormatCurrency(in ScalarDescriptor d, in NativeVariant input, int numDig, int incLead, int useParens, int group)
+    public static ScalarOutcome FormatCurrency(in ScalarDescriptor d, in NativeVariant input, int numDig, int incLead, int useParens, int group, uint lcid = 0)
     {
+        if (GuardFormatLcid(d, lcid) is { } refused)
+        {
+            return refused;
+        }
         NativeVariant copy = input;
         int hr = OleAut.VarFormatCurrency(&copy, numDig, incLead, useParens, group, 0, out nint bstr);
         return MapFormatResult(d, hr, bstr);
     }
 
     /// <summary><c>FormatPercent</c> via oleaut32 <c>VarFormatPercent</c> (r-expr-1b/sandbox-vba-library, r-q47-bigint-expr-edges/fmt-formatnumber-tristate-edges-accdb).</summary>
-    public static ScalarOutcome FormatPercent(in ScalarDescriptor d, in NativeVariant input, int numDig, int incLead, int useParens, int group)
+    public static ScalarOutcome FormatPercent(in ScalarDescriptor d, in NativeVariant input, int numDig, int incLead, int useParens, int group, uint lcid = 0)
     {
+        if (GuardFormatLcid(d, lcid) is { } refused)
+        {
+            return refused;
+        }
         NativeVariant copy = input;
         int hr = OleAut.VarFormatPercent(&copy, numDig, incLead, useParens, group, 0, out nint bstr);
         return MapFormatResult(d, hr, bstr);
     }
 
     /// <summary><c>FormatDateTime</c> via oleaut32 <c>VarFormatDateTime</c> (r-expr-1b/sandbox-vba-library).</summary>
-    public static ScalarOutcome FormatDateTime(in ScalarDescriptor d, in NativeVariant input, int namedFormat)
+    public static ScalarOutcome FormatDateTime(in ScalarDescriptor d, in NativeVariant input, int namedFormat, uint lcid = 0)
     {
+        if (GuardFormatLcid(d, lcid) is { } refused)
+        {
+            return refused;
+        }
         NativeVariant copy = input;
         int hr = OleAut.VarFormatDateTime(&copy, namedFormat, 0, out nint bstr);
         return MapFormatResult(d, hr, bstr);
     }
 
     /// <summary><c>WeekdayName</c> via oleaut32 <c>VarWeekdayName</c> (r-expr-1b/date-names, r-q47-bigint-expr-edges/meta-*).</summary>
-    public static ScalarOutcome WeekdayName(in ScalarDescriptor d, int weekday, bool abbrev, int firstDay)
+    public static ScalarOutcome WeekdayName(in ScalarDescriptor d, int weekday, bool abbrev, int firstDay, uint lcid = 0)
     {
+        if (GuardFormatLcid(d, lcid) is { } refused)
+        {
+            return refused;
+        }
         int hr = OleAut.VarWeekdayName(weekday, abbrev ? 1 : 0, firstDay, 0, out nint bstr);
         return MapFormatResult(d, hr, bstr);
     }
 
     /// <summary><c>MonthName</c> via oleaut32 <c>VarMonthName</c> (r-expr-1b/date-names).</summary>
-    public static ScalarOutcome MonthName(in ScalarDescriptor d, int month, bool abbrev)
+    public static ScalarOutcome MonthName(in ScalarDescriptor d, int month, bool abbrev, uint lcid = 0)
     {
+        if (GuardFormatLcid(d, lcid) is { } refused)
+        {
+            return refused;
+        }
         int hr = OleAut.VarMonthName(month, abbrev ? 1 : 0, 0, out nint bstr);
         return MapFormatResult(d, hr, bstr);
     }
@@ -154,7 +202,7 @@ public static unsafe class ScalarFormat
     /// </summary>
     public static int GetSystemFirstDayOfWeek(uint lcid)
     {
-        uint effective = lcid != 0 ? lcid : OleAut.GetUserDefaultLCID();
+        uint effective = ResolveEffectiveLcid(lcid);
         char* buf = stackalloc char[16];
         int len = OleAut.GetLocaleInfoW(effective, LocaleIFirstDayOfWeek, buf, 16);
         if (len > 1 && int.TryParse(new ReadOnlySpan<char>(buf, len - 1), NumberStyles.Integer, CultureInfo.InvariantCulture, out int winDay) && winDay is >= 0 and <= 6)
@@ -170,7 +218,7 @@ public static unsafe class ScalarFormat
     /// </summary>
     public static int GetSystemFirstWeekOfYear(uint lcid)
     {
-        uint effective = lcid != 0 ? lcid : OleAut.GetUserDefaultLCID();
+        uint effective = ResolveEffectiveLcid(lcid);
         char* buf = stackalloc char[16];
         int len = OleAut.GetLocaleInfoW(effective, LocaleIFirstWeekOfYear, buf, 16);
         if (len > 1 && int.TryParse(new ReadOnlySpan<char>(buf, len - 1), NumberStyles.Integer, CultureInfo.InvariantCulture, out int winWeek))
@@ -188,8 +236,9 @@ public static unsafe class ScalarFormat
 
     private static uint GetAnsiCodePage(uint lcid)
     {
+        uint effective = ResolveEffectiveLcid(lcid);
         char* buf = stackalloc char[16];
-        int len = OleAut.GetLocaleInfoW(lcid, LocaleIDefaultAnsiCodePage, buf, 16);
+        int len = OleAut.GetLocaleInfoW(effective, LocaleIDefaultAnsiCodePage, buf, 16);
         if (len > 1 && uint.TryParse(new ReadOnlySpan<char>(buf, len - 1), NumberStyles.Integer, CultureInfo.InvariantCulture, out uint cp) && cp != 0)
         {
             return cp;
@@ -210,7 +259,7 @@ public static unsafe class ScalarFormat
         {
             return Open(d, NotModelledCase.UnmappedAutomationFailure);
         }
-        uint lcid = requestedLcid == 0 ? defaultLcid : requestedLcid;
+        uint lcid = ResolveEffectiveLcid(requestedLcid == 0 ? defaultLcid : requestedLcid);
         if (requestedLcid != 0 && !OleAut.IsValidLocale(requestedLcid, LcidInstalled))
         {
             return Fail(d, AceError.InvalidProcedureCall);
@@ -423,10 +472,11 @@ public static unsafe class ScalarFormat
             bstr = empty;
             return true;
         }
+        uint effective = ResolveEffectiveLcid(lcid);
         uint flags = upper ? LcMapUppercase : LcMapLowercase;
         fixed (char* src = units)
         {
-            int outLen = OleAut.LCMapStringW(lcid, flags, src, units.Length, null, 0);
+            int outLen = OleAut.LCMapStringW(effective, flags, src, units.Length, null, 0);
             if (outLen <= 0)
             {
                 return false;
@@ -436,7 +486,7 @@ public static unsafe class ScalarFormat
             {
                 return false;
             }
-            int written = OleAut.LCMapStringW(lcid, flags, src, units.Length, (char*)result, outLen);
+            int written = OleAut.LCMapStringW(effective, flags, src, units.Length, (char*)result, outLen);
             if (written <= 0)
             {
                 OleAut.SysFreeString(result);

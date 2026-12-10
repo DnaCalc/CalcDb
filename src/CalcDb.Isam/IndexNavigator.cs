@@ -520,6 +520,22 @@ public sealed class IndexNavigator
 
     private IndexPage? Page(uint page)
     {
+        if (_source.TryGetWorkingPage(page, out byte[]? workingBytes))
+        {
+            IndexPage? workingDecoded = IndexPages.Decode(workingBytes!, _d, out string? workingFailure);
+            if (workingDecoded is null)
+            {
+                Fail($"index page {page}: {workingFailure}", page);
+                return null;
+            }
+            if (workingDecoded.Owner != _owner)
+            {
+                Fail($"index page {page} is owned by TableDef {workingDecoded.Owner}, not {_owner}", page);
+                return null;
+            }
+            PageDecodes++;
+            return workingDecoded;
+        }
         // A publication or overlay transition may have changed any page this navigator decoded (W-05/same-width-mutation,
         // task hm8k); through an overlay a private revision may too, so a kept page is used only while it is the page's
         // image in the source.

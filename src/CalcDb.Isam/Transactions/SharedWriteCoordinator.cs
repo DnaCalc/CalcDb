@@ -184,6 +184,9 @@ public sealed class SharedWritePreparationRequest
 /// <summary>Sealed participant publication program ready for one-shot execution or crash-cut export (II-09 §24, T-LOCK-48).</summary>
 public sealed class PreparedParticipantProgram : IDisposable
 {
+    private int _disposed;
+    private int _grantsConsumed;
+
     public required PreparedUnit Unit { get; init; }
 
     public required NativeProgram Program { get; init; }
@@ -191,6 +194,10 @@ public sealed class PreparedParticipantProgram : IDisposable
     public required ExternalPublicationGateLease GateLease { get; init; }
 
     public HeldGrantSet? NativeGrants { get; init; }
+
+    public INativeRangeAdapter? NativeAdapter { get; init; }
+
+    public LockerId LockerId { get; init; }
 
     public NativeReadCertificate? BaseCertificate { get; init; }
 
@@ -200,7 +207,23 @@ public sealed class PreparedParticipantProgram : IDisposable
 
     public ulong FileExtent { get; init; }
 
-    public void Dispose() => GateLease.Dispose();
+    public bool GrantsConsumed => Volatile.Read(ref _grantsConsumed) != 0;
+
+    /// <summary>Mark <see cref="NativeGrants"/> as consumed/released by the caller so <see cref="Dispose"/> does not release them again.</summary>
+    public void MarkGrantsConsumed() => Interlocked.Exchange(ref _grantsConsumed, 1);
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+        GateLease.Dispose();
+        if (Interlocked.Exchange(ref _grantsConsumed, 1) == 0 && NativeGrants is { } grants && NativeAdapter is { } adapter)
+        {
+            SharedWriteCoordinator.ReleaseNativeGrantsIfOwned(grants, adapter, LockerId);
+        }
+    }
 }
 
 /// <summary>Outcome of <see cref="SharedWriteCoordinator.PreparePublicationProgram"/>.</summary>
@@ -529,7 +552,8 @@ public static class SharedWriteCoordinator
                     uint resolvedLeafPage = idxDelta.TargetLeafPage;
                     if (idxDelta.TraverseFromRoot || resolvedLeafPage == 0)
                     {
-                        var nav = new IndexNavigator(request.Cache, request.Format, idxDelta.PhysicalIndex, idxDelta.TableDefPage);
+                        var workingSource = new PageSource(request.Cache, workingPages);
+                        var nav = new IndexNavigator(workingSource, request.Format, idxDelta.PhysicalIndex, idxDelta.TableDefPage);
                         IndexPosition? found = nav.LowerBound(KeyBound.Low(idxDelta.NewKeyBytes));
                         if (nav.LastFailure is { } navFail)
                         {
@@ -663,6 +687,8 @@ public static class SharedWriteCoordinator
                 Program = compilation.Program,
                 GateLease = gateLease,
                 NativeGrants = nativeGrants,
+                NativeAdapter = request.NativeAdapter,
+                LockerId = request.LockerId,
                 BaseCertificate = request.ExternalReadCertificate,
                 RebasedPageImages = workingPages,
                 Receipts = request.Receipts,
@@ -992,7 +1018,7 @@ public static class SharedWriteCoordinator
         return highest;
     }
 
-    private static IReadOnlyList<NativeGrant>? ReleaseNativeGrantsIfOwned(HeldGrantSet? grants, INativeRangeAdapter? adapter, LockerId locker)
+    internal static IReadOnlyList<NativeGrant>? ReleaseNativeGrantsIfOwned(HeldGrantSet? grants, INativeRangeAdapter? adapter, LockerId locker)
     {
         if (grants is null || adapter is null)
         {
@@ -1001,6 +1027,11 @@ public static class SharedWriteCoordinator
         for (int i = grants.ExactNativeGrantHandles.Count - 1; i >= 0; i--)
         {
             NativeGrant grant = grants.ExactNativeGrantHandles[i];
+            if (grant.ReleaseState == NativeGrantReleaseState.Released)
+            {
+                grants.RemoveSettledObligation(grant);
+                continue;
+            }
             NativeRangeReleaseResult rel = adapter.Release(grant, locker);
             if (rel.Succeeded)
             {
@@ -1170,6 +1201,17 @@ public sealed class ExternalWriteLifecycle
                 return new ExternalOperationOutcome(false, 0, ExternalCoherentErrors.ObjectInvalidOrNoLongerSet, "Object invalid or no longer set.");
             }
 
+            if (_pendingEdits.TryGetValue(cursor, out PendingEditBuffer? existing))
+            {
+                if (existing.DataPage == dataPage)
+                {
+                    _pendingEdits[cursor] = existing with { ValueOffset = valueOffset, NewValue = newValue };
+                    return new ExternalOperationOutcome(true, 0);
+                }
+                _pendingEdits.Remove(cursor);
+                ReleasePendingBufferLocked(existing);
+            }
+
             if (!TryCreateNativeEditRequest(session, dataPage, out NativeRangeRequest? req, out string? profileRefusal))
             {
                 return new ExternalOperationOutcome(false, 0, null, profileRefusal);
@@ -1214,10 +1256,11 @@ public sealed class ExternalWriteLifecycle
             {
                 return new ExternalOperationOutcome(false, 0, err, msg);
             }
-            if (_pendingEdits.Remove(cursor, out PendingEditBuffer? pending))
+            if (!_pendingEdits.Remove(cursor, out PendingEditBuffer? pending))
             {
-                ReleasePendingBufferLocked(pending);
+                return new ExternalOperationOutcome(false, 0, MutationError.NoEdit, "Update or CancelUpdate without AddNew or Edit.");
             }
+            ReleasePendingBufferLocked(pending);
             return new ExternalOperationOutcome(true, 0);
         }
     }
@@ -1234,6 +1277,23 @@ public sealed class ExternalWriteLifecycle
             if (!_pendingEdits.Remove(cursor, out PendingEditBuffer? pending))
             {
                 return new ExternalOperationOutcome(false, 0, MutationError.NoEdit, "Update or CancelUpdate without AddNew or Edit.");
+            }
+
+            if (pending.Session.InTransaction)
+            {
+                // Stage pending edit privately in memory (0 uncommitted bytes on disk) and transfer lock/grant to
+                // transaction lifetime until CommitTransaction/RollbackTransaction/CloseDatabase/KillHolderProcess.
+                _ = _localLocks.Acquire(
+                    pending.Session.Locker,
+                    [new LockResource(pending.DataPage, LockPurpose.DataPage)],
+                    LockLifetime.Transaction,
+                    LockWaitPolicy.NoWait,
+                    NoWaitScheduler.Instance);
+                pending.Session.TxNativeGrants.Add(pending.NativeGrant);
+                pending.Session.TxPages.Add(pending.DataPage);
+                pending.Session.TxWrites[(pending.DataPage, pending.ValueOffset)] = pending.NewValue;
+                pending.Cursor.ExitPendingEdit();
+                return new ExternalOperationOutcome(true, 1);
             }
 
             // Persist the pending change cleanly to disk and release PendingEdit + native EditOwner immediately.
@@ -1268,12 +1328,10 @@ public sealed class ExternalWriteLifecycle
             {
                 return;
             }
-            foreach (ExternalCursorLifetime cursor in session.Cursors.ToArray())
+            foreach ((ExternalCursorLifetime cursor, PendingEditBuffer pending) in _pendingEdits.Where(kv => ReferenceEquals(kv.Value.Session, session)).ToArray())
             {
-                if (_pendingEdits.Remove(cursor, out PendingEditBuffer? pending))
-                {
-                    ReleasePendingBufferLocked(pending);
-                }
+                _pendingEdits.Remove(cursor);
+                ReleasePendingBufferLocked(pending);
             }
             foreach (NativeGrant grant in session.TxNativeGrants.ToArray())
             {
@@ -1379,6 +1437,28 @@ public sealed class ExternalWriteLifecycle
                 ReleaseNativeGrantLocked(grant, locker);
             }
             session.TxNativeGrants.Clear();
+            _localLocks.ReleaseAll(locker, LockLifetime.Transaction);
+            return new ExternalOperationOutcome(true, 0);
+        }
+    }
+
+    public ExternalOperationOutcome RollbackTransaction(LockerId locker)
+    {
+        lock (_latch)
+        {
+            if (!_sessions.TryGetValue(locker, out ParticipantSession? session) || !session.InTransaction)
+            {
+                return new ExternalOperationOutcome(false, 0, MutationError.NoTransaction, "No active transaction.");
+            }
+            session.TxWrites.Clear();
+            session.TxPages.Clear();
+            session.InTransaction = false;
+            foreach (NativeGrant grant in session.TxNativeGrants.ToArray())
+            {
+                ReleaseNativeGrantLocked(grant, locker);
+            }
+            session.TxNativeGrants.Clear();
+            _localLocks.ReleaseAll(locker, LockLifetime.Transaction);
             return new ExternalOperationOutcome(true, 0);
         }
     }
@@ -1397,12 +1477,13 @@ public sealed class ExternalWriteLifecycle
             {
                 return;
             }
+            foreach ((ExternalCursorLifetime cursor, PendingEditBuffer pending) in _pendingEdits.Where(kv => ReferenceEquals(kv.Value.Session, session)).ToArray())
+            {
+                _pendingEdits.Remove(cursor);
+                ReleaseNativeGrantLocked(pending.NativeGrant, holder);
+            }
             foreach (ExternalCursorLifetime cursor in session.Cursors.ToArray())
             {
-                if (_pendingEdits.Remove(cursor, out PendingEditBuffer? pending))
-                {
-                    ReleaseNativeGrantLocked(pending.NativeGrant, holder);
-                }
                 cursor.Close();
             }
             foreach (NativeGrant grant in session.TxNativeGrants.ToArray())
@@ -1486,7 +1567,14 @@ public sealed class ExternalWriteLifecycle
     private void ReleasePendingBufferLocked(PendingEditBuffer pending)
     {
         ReleaseNativeGrantLocked(pending.NativeGrant, pending.Session.Locker);
-        _localLocks.Release(pending.Session.Locker, [new LockResource(pending.DataPage, LockPurpose.DataPage)], LockLifetime.PendingEdit);
+        pending.Cursor.ExitPendingEdit();
+    }
+
+    private sealed class NoWaitScheduler : ILockScheduler
+    {
+        public static NoWaitScheduler Instance { get; } = new();
+
+        public void Wait(LockerId waiter, LockConflict conflict, TimeSpan delay) { }
     }
 
     private void TrackNativeGrantLocked(NativeGrant grant)

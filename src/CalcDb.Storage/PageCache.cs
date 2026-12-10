@@ -158,7 +158,7 @@ public sealed partial class PageCache
     private readonly ISpillStore? _spill;
     private readonly FrameSlot[] _slots;
     private readonly Stack<int> _free = new();
-    private readonly Queue<int> _scanOrder = new();
+    private readonly Queue<FrameHandle> _scanOrder = new();
     private readonly Dictionary<ImageId, ImageRecord> _directory = [];
     private readonly Dictionary<ulong, PageEntry> _pages = [];
     private readonly HashSet<LockerId> _rollbackExtentOwners = [];
@@ -368,25 +368,25 @@ public sealed partial class PageCache
 
     /// <summary>
     /// A locally understood free/reuse transition of <paramref name="pageNumber"/> has published (T-PAGER-09): later
-    /// lookups resolve to a new page object; existing pins keep the old image.
+    /// lookups resolve to a new page object; existing pins and active registered views keep the old image.
     /// </summary>
-    /// <remarks>
-    /// Reuse is not yet part of a publication attempt: a view registered before it is not given the old page object.
-    /// The allocation service (W-04/W-05) brings reuse into the attempt's binding tuple.
-    /// </remarks>
     public void PublishReuse(ulong pageNumber)
     {
         lock (_latch)
         {
             PageEntry entry = GetOrCreateEntry(pageNumber);
-            if (entry.State != PhysicalState.Readable)
+            if (entry.State != PhysicalState.Readable || entry.ActiveLoads > 0 || entry.Publication is not null)
             {
-                throw new InvalidOperationException($"Page {pageNumber} is in a publication ({entry.State}).");
+                throw new InvalidOperationException($"Page {pageNumber} is busy (state={entry.State}, activeLoads={entry.ActiveLoads}, publication={entry.Publication is not null}).");
             }
-            entry.Allocation++;
-            var image = new ImageId(new PageObject(FileIncarnation, pageNumber, entry.Allocation), 0);
-            entry.Current = image;
-            entry.NativeSource = image;
+            ImageId oldCurrent = entry.Current;
+            _directory.TryGetValue(oldCurrent, out ImageRecord? oldRecord);
+            if (oldRecord?.Loading is not null)
+            {
+                throw new InvalidOperationException($"Page {pageNumber} has an active load in progress.");
+            }
+            ulong serial = _viewCount > 0 ? Interlocked.Increment(ref _published) : _published;
+            RetireNativeSourceUnderLatch(entry, oldCurrent, oldRecord, serial, out _);
         }
     }
 
@@ -692,7 +692,7 @@ public sealed partial class PageCache
             frame.ReferenceBit = frame.Class == AdmissionClass.ReuseCandidate;
             if (frame.Class == AdmissionClass.Scan)
             {
-                _scanOrder.Enqueue(slot);
+                EnqueueScanOrder(token.Frame);
             }
             record.Loading = null;
             record.Ready = token.Frame;
@@ -955,16 +955,17 @@ public sealed partial class PageCache
             // A scan reuses its own cold frames first, so it cannot displace frames with evidence of reuse.
             for (int tries = _scanOrder.Count; tries > 0; tries--)
             {
-                int candidate = _scanOrder.Dequeue();
-                if (Reclaimable(candidate) && _slots[candidate].Class == AdmissionClass.Scan)
+                FrameHandle candidate = _scanOrder.Dequeue();
+                if (!IsLiveScanEntry(candidate))
+                {
+                    continue;
+                }
+                if (Reclaimable(candidate.Slot))
                 {
                     _scanEvictions++;
-                    return Evict(candidate);
+                    return Evict(candidate.Slot);
                 }
-                if (_slots[candidate].State == FrameState.Immutable && _slots[candidate].Class == AdmissionClass.Scan)
-                {
-                    _scanOrder.Enqueue(candidate);
-                }
+                _scanOrder.Enqueue(candidate);
             }
         }
         return TryReclaim();
@@ -1045,6 +1046,47 @@ public sealed partial class PageCache
         frame.Handoff = 0;
         frame.ReferenceBit = false;
         _free.Push(slot);
+    }
+
+    private void EnqueueScanOrder(FrameHandle entry)
+    {
+        while (_scanOrder.TryPeek(out FrameHandle head) && !IsLiveScanEntry(head))
+        {
+            _scanOrder.Dequeue();
+        }
+        if (_scanOrder.Count >= _slots.Length)
+        {
+            int count = _scanOrder.Count;
+            for (int i = 0; i < count; i++)
+            {
+                FrameHandle item = _scanOrder.Dequeue();
+                if (IsLiveScanEntry(item))
+                {
+                    _scanOrder.Enqueue(item);
+                }
+            }
+        }
+        _scanOrder.Enqueue(entry);
+    }
+
+    private bool IsLiveScanEntry(FrameHandle entry)
+    {
+        FrameSlot slot = _slots[entry.Slot];
+        return slot.Generation == entry.Generation
+            && slot.State is FrameState.Immutable or FrameState.SpillInFlight
+            && slot.Class == AdmissionClass.Scan;
+    }
+
+    /// <summary>Number of entries currently queued in the scan FIFO queue (tests).</summary>
+    internal int ScanOrderCountForTest
+    {
+        get
+        {
+            lock (_latch)
+            {
+                return _scanOrder.Count;
+            }
+        }
     }
 
     /// <summary>Transition a frame's state/class under the latch while keeping <see cref="_scanFrames"/> exact.</summary>

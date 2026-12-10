@@ -943,7 +943,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     private readonly Dictionary<PageCache, FileParticipant> _participants = [];
     private readonly List<EditFrame> _edits = [];
     private readonly List<PopulationFamily> _populations = [];
-    private readonly List<TableCursor> _tableCursors = [];
+    private readonly List<WeakReference<TableCursor>> _tableCursors = [];
     private readonly List<AcceptedRowChange> _pending = [];
     private readonly Dictionary<MutationSemantics, TableAcceptedIndex> _acceptedByTable = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<PageCache, int> _unpublishedGlobalMapActivity = [];
@@ -2315,7 +2315,6 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             {
                 pop.OnTransactionCommit(top);
             }
-            NotifyTableCursorsCommit(_frames.Count);
             return new ResolutionOutcome(ResolvedChanges: resolved);
         }
         // CUR-EDIT (evidence/r-q10-commit-counter-edits/addnew-cancel-once,
@@ -2359,7 +2358,6 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             {
                 pop.OnTransactionCommit(top);
             }
-            NotifyTableCursorsCommit(_frames.Count);
             return new ResolutionOutcome(ResolvedChanges: resolved);
         }
         bool pages = _participants.Values.Any(p => p.Overlay.ChangedPages.Count > 0);
@@ -2497,7 +2495,6 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         {
             pop.OnTransactionCommit(top);
         }
-        NotifyTableCursorsCommit(_frames.Count);
         return new ResolutionOutcome(null, open, detail, resolved);
     }
 
@@ -3126,7 +3123,6 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             {
                 pop.OnTransactionCommit(top);
             }
-            NotifyTableCursorsCommit(_frames.Count);
             attempt.CompletedLogicalNodes.Add(ResolutionNodeKind.ResolveFrames);
             framesResolved = true;
 
@@ -6166,7 +6162,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                     pop.OnTransactionRollback(frame);
                 }
             }
-            NotifyTableCursorsRollback(0);
+            NotifyTableCursorsRollback();
         }
     }
 
@@ -7405,32 +7401,54 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
 
     internal void Unregister(PopulationFamily population) => _populations.Remove(population);
 
-    internal void Register(TableCursor cursor) => _tableCursors.Add(cursor);
-
-    internal void Unregister(TableCursor cursor) => _tableCursors.Remove(cursor);
-
-    private void NotifyTableCursorsCommit(int newDepth)
+    internal void Register(TableCursor cursor)
     {
         for (int i = _tableCursors.Count - 1; i >= 0; i--)
         {
-            _tableCursors[i].OnTransactionCommit(newDepth);
+            if (!_tableCursors[i].TryGetTarget(out TableCursor? existing))
+            {
+                _tableCursors.RemoveAt(i);
+            }
+            else if (ReferenceEquals(existing, cursor))
+            {
+                return;
+            }
+        }
+        _tableCursors.Add(new WeakReference<TableCursor>(cursor));
+    }
+
+    internal void Unregister(TableCursor cursor)
+    {
+        for (int i = _tableCursors.Count - 1; i >= 0; i--)
+        {
+            if (!_tableCursors[i].TryGetTarget(out TableCursor? existing) || ReferenceEquals(existing, cursor))
+            {
+                _tableCursors.RemoveAt(i);
+            }
         }
     }
 
-    private void NotifyRollbackObservers(ExplicitFrame frame, int newDepth)
+    private void NotifyRollbackObservers(ExplicitFrame frame, int _)
     {
         foreach (PopulationFamily pop in _populations)
         {
             pop.OnTransactionRollback(frame);
         }
-        NotifyTableCursorsRollback(newDepth);
+        NotifyTableCursorsRollback();
     }
 
-    private void NotifyTableCursorsRollback(int newDepth)
+    private void NotifyTableCursorsRollback()
     {
         for (int i = _tableCursors.Count - 1; i >= 0; i--)
         {
-            _tableCursors[i].OnTransactionRollback(newDepth);
+            if (_tableCursors[i].TryGetTarget(out TableCursor? cursor))
+            {
+                cursor.OnTransactionRollback();
+            }
+            else
+            {
+                _tableCursors.RemoveAt(i);
+            }
         }
     }
 

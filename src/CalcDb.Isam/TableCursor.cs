@@ -424,6 +424,17 @@ internal sealed class RowBinding : IDisposable
         _bitmapHold?.Dispose();
     }
 
+    /// <summary>Whether <paramref name="root"/> currently resolves to a live row owned by this table.</summary>
+    internal bool IsLive(RowId root)
+    {
+        if (!IsPageOwned(root.Page, _source.Cache.PublishedSerial, _source.Overlay, out TraversalFailure? ownerFailure) || ownerFailure is not null)
+        {
+            return false;
+        }
+        using RowView? row = RowResolver.Resolve(_source, _d, root, out TraversalFailure? failure);
+        return row is not null && failure is null;
+    }
+
     /// <summary>The live root of this table a bookmark names (CUR-ID: the root locator), or null.</summary>
     public RowId? Validate(ReadOnlySpan<byte> bookmark)
     {
@@ -517,7 +528,6 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
     private ulong _rowCountSerial;
     private PrivateOverlay? _rowCountOverlay;
     private TransactionCoordinator? _registeredCoordinator;
-    private int _updatedInTxnDepth;
 
     private TableCursor(PageSource cache, FormatDescriptor d, TableDefinition table, ulong pageCount, ScanSource source, ulong fileIncarnation, ulong tableIncarnation)
     {
@@ -534,6 +544,11 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
         _rowCount = table.RowCount;
         _rowCountSerial = cache.Cache.PublishedSerial;
         _rowCountOverlay = cache.Overlay;
+        if (cache.Coordinator is { } coordinator)
+        {
+            coordinator.Register(this);
+            _registeredCoordinator = coordinator;
+        }
     }
 
     public TableDefinition Table { get; }
@@ -1071,39 +1086,38 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
         if (_position.Current is { } at && _index is { } index && _order is IndexOrder && Locate(index, at.Root) is { } relocated)
         {
             _position.Seek(relocated);
-            if (_cache.Coordinator is { Depth: > 0 } coordinator)
+            if (_cache.Coordinator is { Depth: > 0 } coordinator && !ReferenceEquals(_registeredCoordinator, coordinator))
             {
-                if (coordinator.Depth > _updatedInTxnDepth)
-                {
-                    _updatedInTxnDepth = coordinator.Depth;
-                }
-                if (!ReferenceEquals(_registeredCoordinator, coordinator))
-                {
-                    _registeredCoordinator?.Unregister(this);
-                    coordinator.Register(this);
-                    _registeredCoordinator = coordinator;
-                }
+                _registeredCoordinator?.Unregister(this);
+                coordinator.Register(this);
+                _registeredCoordinator = coordinator;
             }
         }
     }
 
-    internal void OnTransactionCommit(int newDepth)
+    internal void OnTransactionRollback()
     {
-        if (_updatedInTxnDepth > newDepth)
+        _row.Unbind();
+        if (_position.Current is not { } at)
         {
-            _updatedInTxnDepth = newDepth;
+            return;
         }
-    }
-
-    internal void OnTransactionRollback(int newDepth)
-    {
-        if (newDepth < _updatedInTxnDepth)
+        if (_index is { } index && _order is IndexOrder indexOrder)
         {
-            _updatedInTxnDepth = newDepth;
-            if (_position.Current is { } at && _index is { } index && _order is IndexOrder && Locate(index, at.Root) is { } reverted)
+            if (Locate(index, at.Root) is { } reverted)
             {
                 _position.Seek(reverted);
             }
+            else
+            {
+                indexOrder.ClearCurrentKey();
+                _position.MarkRolledBackNoCurrent();
+            }
+            return;
+        }
+        if (!_row.IsLive(at.Root))
+        {
+            _position.MarkRolledBackNoCurrent();
         }
     }
 
@@ -1138,6 +1152,12 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
         {
             _hasCurrentKey = index.TryCopyKeyBytes(position, ref _currentKey, out _currentKeyLen);
             return new TableOccurrence(position.Row, position);
+        }
+
+        public void ClearCurrentKey()
+        {
+            _hasCurrentKey = false;
+            _currentKeyLen = 0;
         }
 
         private TableOccurrence? Finish(IndexPosition? position)

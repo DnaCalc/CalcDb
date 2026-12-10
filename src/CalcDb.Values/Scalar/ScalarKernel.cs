@@ -351,8 +351,20 @@ public static unsafe partial class ScalarKernel
         }
         BooleanOrigin originA = ClassifyBoolean(ta, d.First);
         BooleanOrigin originB = ClassifyBoolean(tb, d.Second);
-        if ((originA != BooleanOrigin.None) != (originB != BooleanOrigin.None))
+        if (originA != BooleanOrigin.None || originB != BooleanOrigin.None)
         {
+            if (originA == BooleanOrigin.InvalidRuntimeTag || originB == BooleanOrigin.InvalidRuntimeTag)
+            {
+                return Open(d, NotModelledCase.BooleanComparison);
+            }
+            if (originA != BooleanOrigin.None && originB != BooleanOrigin.None)
+            {
+                if (!IsAdmittedBooleanPair(d.Operation, originA, originB))
+                {
+                    return Open(d, NotModelledCase.BooleanComparison);
+                }
+                return CompareNumeric(d, a, b, c);
+            }
             return CompareMixedBoolean(d, a, b, ta, tb, originA, originB, c);
         }
         int order;
@@ -416,13 +428,34 @@ public static unsafe partial class ScalarKernel
         Computed,
         Parameter,
         Derived,
+        InvalidRuntimeTag,
+    }
+
+    private static bool IsAdmittedBooleanPair(ScalarOperation op, BooleanOrigin a, BooleanOrigin b)
+    {
+        if (a == BooleanOrigin.Derived || b == BooleanOrigin.Derived)
+        {
+            return false;
+        }
+        if (a == BooleanOrigin.Parameter || b == BooleanOrigin.Parameter)
+        {
+            // Recorded in r-oledb-odbc (Y = pY), r-q75 (Active = pFlag), and BooleanComparisonSqlTests (pY = True):
+            // equality/inequality of a Bit parameter against a stored YESNO field or Boolean literal.
+            if (op is not (ScalarOperation.Equal or ScalarOperation.NotEqual))
+            {
+                return false;
+            }
+            BooleanOrigin other = a == BooleanOrigin.Parameter ? b : a;
+            return other is BooleanOrigin.StoredField or BooleanOrigin.Literal;
+        }
+        return true;
     }
 
     private static BooleanOrigin ClassifyBoolean(VarType tag, OperandContract contract)
     {
         if (contract.Origin == OperandOrigin.Literal && contract.Declared == VarType.Bool)
         {
-            return BooleanOrigin.Literal;
+            return tag is VarType.Bool or VarType.I2 ? BooleanOrigin.Literal : BooleanOrigin.InvalidRuntimeTag;
         }
         if (tag != VarType.Bool && contract.Declared != VarType.Bool)
         {
@@ -430,10 +463,12 @@ public static unsafe partial class ScalarKernel
         }
         return contract.Origin switch
         {
-            OperandOrigin.Field => BooleanOrigin.StoredField,
-            OperandOrigin.Parameter => BooleanOrigin.Parameter,
-            OperandOrigin.Derived => BooleanOrigin.Derived,
-            OperandOrigin.Expression or OperandOrigin.FunctionResult => BooleanOrigin.Computed,
+            OperandOrigin.Field => tag == VarType.Bool ? BooleanOrigin.StoredField : BooleanOrigin.InvalidRuntimeTag,
+            OperandOrigin.Parameter => tag is VarType.Bool or VarType.I2 ? BooleanOrigin.Parameter : BooleanOrigin.InvalidRuntimeTag,
+            OperandOrigin.Derived => tag is VarType.Bool or VarType.I2 ? BooleanOrigin.Derived : BooleanOrigin.InvalidRuntimeTag,
+            OperandOrigin.Expression or OperandOrigin.FunctionResult => tag is VarType.Bool or VarType.I2
+                ? BooleanOrigin.Computed
+                : BooleanOrigin.InvalidRuntimeTag,
             _ => BooleanOrigin.None,
         };
     }
@@ -682,7 +717,9 @@ public static unsafe partial class ScalarKernel
         }
         // The two candidate rules the records leave open: widen the floating operand to Decimal, or narrow the Decimal to
         // the floating type (which, for Double, is VarCmp's own rule). For Single the records rule out VarCmp's answer
-        // (0.1 = CSng(0.1) is -1). Where both candidates agree, that is ACE's answer; where they differ, nothing decides it.
+        // (0.1 = CSng(0.1) is -1). Where both candidates agree, that is ACE's answer; where they differ (including
+        // out-of-Decimal-range floats where widening overflows with DISP_E_OVERFLOW while narrowing compares by sign),
+        // nothing in the retained records decides it yet.
         VarType floating = ta == VarType.Decimal ? tb : ta;
         int widened = CompareAs(a, b, VarType.Decimal, c), narrowed = CompareAs(a, b, floating, c);
         if (widened < 0 || narrowed < 0 || widened != narrowed)

@@ -261,55 +261,11 @@ public sealed partial class PageCache
                     continue;
                 }
 
-                bool oldBacked = oldRecord is not null && (oldRecord.Ready is not null || oldRecord.Source == ImageSource.Spill);
-                if (AnyView(entry.CurrentFrom, ulong.MaxValue) && oldBacked)
+                RetireNativeSourceUnderLatch(entry, oldCurrent, oldRecord, serial, out bool retainedForView);
+                if (retainedForView)
                 {
-                    if (entry.Versions is null)
-                    {
-                        entry.Versions = [new PageVersion(entry.CurrentFrom, oldCurrent)];
-                        _historyPages.Add(pageNumber);
-                    }
-                    AddOwner(oldCurrent);
                     retainedSnapshot.Add(pageNumber);
                 }
-                else if (entry.Versions is not null)
-                {
-                    entry.Versions.RemoveAt(entry.Versions.Count - 1);
-                }
-
-                entry.Allocation++;
-                var fresh = new ImageId(new PageObject(FileIncarnation, pageNumber, entry.Allocation), 0);
-                if (entry.Versions is not null)
-                {
-                    entry.Versions.Add(new PageVersion(serial, fresh));
-                    if (entry.Versions.Count == 1)
-                    {
-                        entry.Versions = null;
-                        _historyPages.Remove(pageNumber);
-                    }
-                }
-                if (oldRecord is not null)
-                {
-                    if (oldRecord.Source == ImageSource.Native)
-                    {
-                        oldRecord.Source = ImageSource.ResidentOnly;
-                    }
-                    if (oldRecord.Owners == 0
-                        && oldRecord.Loading is null
-                        && oldRecord.Ready is { } ready
-                        && _slots[ready.Slot].Generation == ready.Generation
-                        && _slots[ready.Slot].Pins == 0
-                        && _slots[ready.Slot].IoReferences == 0
-                        && _slots[ready.Slot].Handoff == 0)
-                    {
-                        oldRecord.Ready = null;
-                        ReleaseFrame(ready.Slot);
-                        DropIfUnreferenced(oldRecord);
-                    }
-                }
-                entry.Current = fresh;
-                entry.CurrentFrom = serial;
-                entry.NativeSource = fresh;
                 invalidated.Add(pageNumber);
             }
 
@@ -321,5 +277,77 @@ public sealed partial class PageCache
                 skippedActiveLoad,
                 SessionClosed: false);
         }
+    }
+
+    /// <summary>
+    /// Retire <paramref name="oldCurrent"/> as the native source of <paramref name="entry"/> and advance to a fresh
+    /// allocation at <paramref name="serial"/>, preserving view history for registered views and keeping resident frames
+    /// reclaimable once unpinned/unowned. Caller holds <see cref="_latch"/> and has verified the page is Readable with
+    /// no active loads or publication.
+    /// </summary>
+    private void RetireNativeSourceUnderLatch(
+        PageEntry entry,
+        ImageId oldCurrent,
+        ImageRecord? oldRecord,
+        ulong serial,
+        out bool retainedForView)
+    {
+        retainedForView = false;
+        bool oldBacked = oldRecord is not null && (oldRecord.Ready is not null || oldRecord.Source == ImageSource.Spill);
+        bool hasViewForCurrent = AnyView(entry.CurrentFrom, ulong.MaxValue);
+        if (hasViewForCurrent && oldBacked)
+        {
+            if (entry.Versions is null)
+            {
+                entry.Versions = [new PageVersion(entry.CurrentFrom, oldCurrent)];
+                _historyPages.Add(entry.PageNumber);
+            }
+            AddOwner(oldCurrent);
+            retainedForView = true;
+        }
+        else if (hasViewForCurrent && entry.Versions is not null)
+        {
+            // Keep an unbacked sentinel version at entry.CurrentFrom so views at [entry.CurrentFrom, serial)
+            // receive NoSource rather than falling back to an even older version in entry.Versions.
+            AddOwner(oldCurrent);
+        }
+        else if (entry.Versions is not null)
+        {
+            entry.Versions.RemoveAt(entry.Versions.Count - 1);
+        }
+
+        entry.Allocation++;
+        var fresh = new ImageId(new PageObject(FileIncarnation, entry.PageNumber, entry.Allocation), 0);
+        if (entry.Versions is not null)
+        {
+            entry.Versions.Add(new PageVersion(serial, fresh));
+            if (entry.Versions.Count == 1)
+            {
+                entry.Versions = null;
+                _historyPages.Remove(entry.PageNumber);
+            }
+        }
+        if (oldRecord is not null)
+        {
+            if (oldRecord.Source == ImageSource.Native)
+            {
+                oldRecord.Source = ImageSource.ResidentOnly;
+            }
+            if (oldRecord.Owners == 0
+                && oldRecord.Loading is null
+                && oldRecord.Ready is { } ready
+                && _slots[ready.Slot].Generation == ready.Generation
+                && _slots[ready.Slot].Pins == 0
+                && _slots[ready.Slot].IoReferences == 0
+                && _slots[ready.Slot].Handoff == 0)
+            {
+                oldRecord.Ready = null;
+                ReleaseFrame(ready.Slot);
+                DropIfUnreferenced(oldRecord);
+            }
+        }
+        entry.Current = fresh;
+        entry.CurrentFrom = serial;
+        entry.NativeSource = fresh;
     }
 }

@@ -1264,7 +1264,7 @@ public static class ExternalInputCapture
                 capturedImageIds,
                 validatedLinks,
                 identityEvidence,
-                request.ReleaseRolesOnSeal ? CertificateValidityBoundary.UntilWindowRelease : CertificateValidityBoundary.UntilRefreshBoundary);
+                request.ReleaseRolesOnSeal ? CertificateValidityBoundary.UntilRefreshBoundary : CertificateValidityBoundary.UntilWindowRelease);
 
             if (!cache.BindExternalCertificate(certificate, out string? bindRefusal))
             {

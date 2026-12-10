@@ -1161,7 +1161,7 @@ public sealed class ExternalCursorLifetime
     private readonly object _latch = new();
     private bool _closed;
     private ulong _requeryGeneration = 1;
-    private bool _hasPendingEdit;
+    private List<LockResource>? _heldPendingEditResources;
 
     internal ExternalCursorLifetime(
         ExternalDatabaseLifetime database,
@@ -1237,11 +1237,12 @@ public sealed class ExternalCursorLifetime
         {
             return false;
         }
+        LockResource[] requested = resources.ToArray();
         if (_database.LockManager is { } manager)
         {
             LockAcquisition result = manager.Acquire(
                 LockerId,
-                resources,
+                requested,
                 LockLifetime.PendingEdit,
                 LockWaitPolicy.NoWait,
                 scheduler ?? ImmediateNoWaitScheduler.Instance);
@@ -1249,14 +1250,23 @@ public sealed class ExternalCursorLifetime
             {
                 return false;
             }
+            bool closedRace = false;
             lock (_latch)
             {
                 if (_closed || !_database.IsOpen)
                 {
-                    manager.ReleaseAll(LockerId, LockLifetime.PendingEdit);
-                    return false;
+                    closedRace = true;
                 }
-                _hasPendingEdit = true;
+                else
+                {
+                    _heldPendingEditResources ??= [];
+                    _heldPendingEditResources.AddRange(requested);
+                }
+            }
+            if (closedRace)
+            {
+                manager.Release(LockerId, requested, LockLifetime.PendingEdit);
+                return false;
             }
             return true;
         }
@@ -1266,9 +1276,29 @@ public sealed class ExternalCursorLifetime
             {
                 return false;
             }
-            _hasPendingEdit = true;
+            _heldPendingEditResources ??= [];
+            _heldPendingEditResources.AddRange(requested);
         }
         return true;
+    }
+
+    /// <summary>Release only this cursor's pending-edit lock resources on Update/CancelUpdate, preserving sibling/clone locks.</summary>
+    public void ExitPendingEdit()
+    {
+        LockResource[]? toRelease;
+        lock (_latch)
+        {
+            if (_heldPendingEditResources is not { Count: > 0 })
+            {
+                return;
+            }
+            toRelease = [.. _heldPendingEditResources];
+            _heldPendingEditResources.Clear();
+        }
+        if (_database.LockManager is { } manager)
+        {
+            manager.Release(LockerId, toRelease, LockLifetime.PendingEdit);
+        }
     }
 
     public void NotifyRequery()
@@ -1285,11 +1315,11 @@ public sealed class ExternalCursorLifetime
 
     /// <summary>
     /// Close ONLY this cursor handle (parent or clone) and immediately release any pending-edit lock owned by it,
-    /// leaving sibling parent/clone handles open (<c>r-q70-rlock3/read-life-close-clone-rollback</c>).
+    /// leaving sibling parent/clone handles and their pending-edit locks intact (<c>r-q70-rlock3/read-life-close-clone-rollback</c>).
     /// </summary>
     public void Close()
     {
-        bool hadPendingEdit;
+        LockResource[]? toRelease;
         lock (_latch)
         {
             if (_closed)
@@ -1297,12 +1327,12 @@ public sealed class ExternalCursorLifetime
                 return;
             }
             _closed = true;
-            hadPendingEdit = _hasPendingEdit;
-            _hasPendingEdit = false;
+            toRelease = _heldPendingEditResources is { Count: > 0 } ? [.. _heldPendingEditResources] : null;
+            _heldPendingEditResources?.Clear();
         }
-        if (hadPendingEdit && _database.LockManager is { } manager)
+        if (toRelease is not null && _database.LockManager is { } manager)
         {
-            manager.ReleaseAll(LockerId, LockLifetime.PendingEdit);
+            manager.Release(LockerId, toRelease, LockLifetime.PendingEdit);
         }
         _database.UnregisterCursor(this);
     }

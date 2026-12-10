@@ -175,6 +175,9 @@ public enum NotModelledCase : byte
 
     /// <summary>An IEEE-754 NaN floating-point operand where the scalar behavior is not recorded (BUG-REV-091).</summary>
     FloatingPointNaN,
+
+    /// <summary>An explicit non-default LCID passed to oleaut32 <c>VarFormat*</c>/<c>VarWeekdayName</c>/<c>VarMonthName</c>, which have no LCID overload.</summary>
+    FormatLocale,
 }
 
 /// <summary>

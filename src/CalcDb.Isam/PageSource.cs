@@ -27,6 +27,12 @@ public readonly struct PageSource
         _overlaySource = coordinator;
     }
 
+    internal PageSource(PageCache cache, IReadOnlyDictionary<ulong, byte[]> workingPages)
+    {
+        Cache = cache;
+        _overlaySource = workingPages;
+    }
+
     public PageCache Cache { get; }
 
     /// <summary>True when the overlay is resolved on each read from a <see cref="TransactionCoordinator"/> rather than fixed at construction.</summary>
@@ -38,7 +44,18 @@ public readonly struct PageSource
     /// <summary>The locker's current overlay whose revisions this source reads, or null for the committed images.</summary>
     public PrivateOverlay? Overlay => _overlaySource is TransactionCoordinator coordinator
         ? coordinator.OverlayOf(Cache)
-        : (PrivateOverlay?)_overlaySource;
+        : _overlaySource as PrivateOverlay;
+
+    /// <summary>Try reading an in-flight rebased working page overlaid above <see cref="Cache"/>.</summary>
+    internal bool TryGetWorkingPage(ulong page, out byte[]? bytes)
+    {
+        if (_overlaySource is IReadOnlyDictionary<ulong, byte[]> working && working.TryGetValue(page, out bytes))
+        {
+            return true;
+        }
+        bytes = null;
+        return false;
+    }
 
     /// <summary>Whether two page sources refer to the same cache and overlay source.</summary>
     public bool SameSource(PageSource other) =>

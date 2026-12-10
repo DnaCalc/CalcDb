@@ -147,6 +147,10 @@ public sealed unsafe class OwnedVariant : IDisposable
     /// <summary>Take ownership of a SAFEARRAY created for this value (its element type gives the tag).</summary>
     public static OwnedVariant TakeArray(nint safeArray, VarType elementType)
     {
+        if ((elementType & ~VarType.TypeMask) != 0 || elementType is VarType.Empty or VarType.Null)
+        {
+            throw new ArgumentException($"Invalid SAFEARRAY element type {elementType}.", nameof(elementType));
+        }
         var result = new OwnedVariant();
         result._cell->Pointer = safeArray;
         result._cell->Vt = (ushort)(VarType.Array | elementType);
@@ -312,6 +316,10 @@ public sealed unsafe class OwnedVariant : IDisposable
     /// <summary>The BSTR of a VT_BSTR value, handed to a caller's <c>BSTR*</c> output; this value becomes moved-from.</summary>
     public nint TransferBstr()
     {
+        if (State == OwnershipState.CleanupPending)
+        {
+            throw new InvalidOperationException("A value whose cleanup failed cannot be transferred; settle it first.");
+        }
         Require(VarType.Bstr);
         nint bstr = _cell->Pointer;
         OleAut.VariantInit(_cell);
@@ -331,6 +339,7 @@ public sealed unsafe class OwnedVariant : IDisposable
         }
         *destination.Pointer = *Pointer;
         destination.State = State == OwnershipState.Owned ? OwnershipState.Owned : OwnershipState.Empty;
+        destination.CleanupFailure = null;
         OleAut.VariantInit(_cell);
         State = OwnershipState.MovedFrom;
     }

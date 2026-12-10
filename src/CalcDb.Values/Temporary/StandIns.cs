@@ -159,10 +159,16 @@ internal static unsafe class StandIns
 
     /// <summary>oleaut32 writes all 24 bytes (StandInComparisonTests), not only the tag.</summary>
     [UnmanagedCallersOnly]
-    private static void VariantInit(NativeVariant* v) => *v = default;
+    private static void VariantInit(NativeVariant* v)
+    {
+        if (v is not null)
+        {
+            *v = default;
+        }
+    }
 
     [UnmanagedCallersOnly]
-    private static int VariantClear(NativeVariant* v) => Clear(v);
+    private static int VariantClear(NativeVariant* v) => v is null ? OleAut.E_INVALIDARG : Clear(v);
 
     private static int Clear(NativeVariant* v)
     {
@@ -210,7 +216,8 @@ internal static unsafe class StandIns
     }
 
     [UnmanagedCallersOnly]
-    private static int VariantCopy(NativeVariant* dest, NativeVariant* src) => Copy(dest, src);
+    private static int VariantCopy(NativeVariant* dest, NativeVariant* src) =>
+        dest is null || src is null ? OleAut.E_INVALIDARG : Copy(dest, src);
 
     private static int Copy(NativeVariant* dest, NativeVariant* src)
     {
@@ -263,6 +270,10 @@ internal static unsafe class StandIns
     [UnmanagedCallersOnly]
     private static int VariantCopyInd(NativeVariant* dest, NativeVariant* src)
     {
+        if (dest is null || src is null)
+        {
+            return OleAut.E_INVALIDARG;
+        }
         var vt = (VarType)src->Vt;
         if ((vt & VarType.ByRef) == 0)
         {
@@ -270,6 +281,10 @@ internal static unsafe class StandIns
         }
         VarType target = vt & ~VarType.ByRef;
         void* reference = (void*)src->Pointer;
+        if (reference is null)
+        {
+            return OleAut.E_INVALIDARG;
+        }
         NativeVariant value = default;
         if (target == VarType.Variant)
         {
@@ -634,6 +649,10 @@ internal static unsafe class StandIns
     [UnmanagedCallersOnly]
     private static int VariantChangeTypeEx(NativeVariant* dest, NativeVariant* src, uint lcid, ushort flags, ushort vt)
     {
+        if (dest is null || src is null)
+        {
+            return OleAut.E_INVALIDARG;
+        }
         var target = (VarType)vt;
         var from = (VarType)src->Vt;
         if (flags != 0 || (from & (VarType.ByRef | VarType.Array)) != 0)
@@ -646,6 +665,11 @@ internal static unsafe class StandIns
         if (from == target && from is not (VarType.Bstr or VarType.Unknown or VarType.Dispatch))
         {
             result = *src;
+            hr = OleAut.S_OK;
+        }
+        else if (from == VarType.Bstr && target == VarType.Bstr)
+        {
+            result.Pointer = CopyBstr(src->Pointer);
             hr = OleAut.S_OK;
         }
         else if (target == VarType.Bstr)
@@ -871,6 +895,10 @@ internal static unsafe class StandIns
     [UnmanagedCallersOnly]
     private static int CreateErrorInfo(nint* createErrorInfo)
     {
+        if (createErrorInfo is null)
+        {
+            return OleAut.E_INVALIDARG;
+        }
         *createErrorInfo = 0;
         return OleAut.NotAvailableOnPlatform;
     }
@@ -881,6 +909,10 @@ internal static unsafe class StandIns
     [UnmanagedCallersOnly]
     private static int CreateTypeLib2(int sysKind, char* file, nint* createTypeLib)
     {
+        if (createTypeLib is null)
+        {
+            return OleAut.E_INVALIDARG;
+        }
         *createTypeLib = 0;
         return OleAut.NotAvailableOnPlatform;
     }
@@ -888,6 +920,10 @@ internal static unsafe class StandIns
     [UnmanagedCallersOnly]
     private static int LoadTypeLibEx(char* file, int regKind, nint* typeLib)
     {
+        if (typeLib is null)
+        {
+            return OleAut.E_INVALIDARG;
+        }
         *typeLib = 0;
         return OleAut.NotAvailableOnPlatform;
     }
@@ -899,6 +935,10 @@ internal static unsafe class StandIns
     [UnmanagedCallersOnly]
     private static int VarFormat(NativeVariant* input, char* format, int firstDay, int firstWeek, uint flags, nint* bstr)
     {
+        if (bstr is null)
+        {
+            return OleAut.E_INVALIDARG;
+        }
         *bstr = 0;
         return OleAut.NotAvailableOnPlatform;
     }
@@ -906,6 +946,10 @@ internal static unsafe class StandIns
     [UnmanagedCallersOnly]
     private static int VarFormatNum(NativeVariant* input, int numDig, int incLead, int useParens, int group, uint flags, nint* bstr)
     {
+        if (bstr is null)
+        {
+            return OleAut.E_INVALIDARG;
+        }
         *bstr = 0;
         return OleAut.NotAvailableOnPlatform;
     }
@@ -913,6 +957,10 @@ internal static unsafe class StandIns
     [UnmanagedCallersOnly]
     private static int VarFormatDateTime(NativeVariant* input, int namedFormat, uint flags, nint* bstr)
     {
+        if (bstr is null)
+        {
+            return OleAut.E_INVALIDARG;
+        }
         *bstr = 0;
         return OleAut.NotAvailableOnPlatform;
     }
@@ -920,6 +968,10 @@ internal static unsafe class StandIns
     [UnmanagedCallersOnly]
     private static int VarWeekdayName(int weekday, int abbrev, int firstDay, uint flags, nint* bstr)
     {
+        if (bstr is null)
+        {
+            return OleAut.E_INVALIDARG;
+        }
         *bstr = 0;
         return OleAut.NotAvailableOnPlatform;
     }
@@ -927,6 +979,10 @@ internal static unsafe class StandIns
     [UnmanagedCallersOnly]
     private static int VarMonthName(int month, int abbrev, uint flags, nint* bstr)
     {
+        if (bstr is null)
+        {
+            return OleAut.E_INVALIDARG;
+        }
         *bstr = 0;
         return OleAut.NotAvailableOnPlatform;
     }
@@ -934,6 +990,10 @@ internal static unsafe class StandIns
     [UnmanagedCallersOnly]
     private static int VarUdateFromDate(double dateIn, uint flags, OleUDate* udateOut)
     {
+        if (udateOut is null)
+        {
+            return OleAut.E_INVALIDARG;
+        }
         *udateOut = default;
         return OleAut.NotAvailableOnPlatform;
     }
@@ -941,6 +1001,10 @@ internal static unsafe class StandIns
     [UnmanagedCallersOnly]
     private static int VarDateFromUdate(OleUDate* udateIn, uint flags, double* dateOut)
     {
+        if (udateIn is null || dateOut is null)
+        {
+            return OleAut.E_INVALIDARG;
+        }
         *dateOut = 0;
         return OleAut.NotAvailableOnPlatform;
     }
@@ -948,6 +1012,10 @@ internal static unsafe class StandIns
     [UnmanagedCallersOnly]
     private static int VarDateFromStr(char* strIn, uint lcid, uint flags, double* dateOut)
     {
+        if (dateOut is null)
+        {
+            return OleAut.E_INVALIDARG;
+        }
         *dateOut = 0;
         return OleAut.NotAvailableOnPlatform;
     }

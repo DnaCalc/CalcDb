@@ -59,7 +59,24 @@ public sealed class ExpressionContext
 {
     private sealed class RndState
     {
-        public uint Value = 0x50000u;
+        private uint _value = 0x50000u;
+
+        public uint Get() => Volatile.Read(ref _value);
+
+        public void Set(uint state) => Volatile.Write(ref _value, state & 0xFFFFFFu);
+
+        public uint Next()
+        {
+            while (true)
+            {
+                uint current = Volatile.Read(ref _value);
+                uint next = (uint)(((ulong)current * 1140671485UL + 12820163UL) & 0xFFFFFFUL);
+                if (Interlocked.CompareExchange(ref _value, next, current) == current)
+                {
+                    return next;
+                }
+            }
+        }
     }
 
     private readonly RndState _rnd;
@@ -95,11 +112,14 @@ public sealed class ExpressionContext
         _rnd = rnd;
     }
 
-    /// <summary>Current 24-bit VB/VBA <c>Rnd</c> LCG state for this context (initial <c>0x50000</c>; shared with <see cref="Folding"/>).</summary>
-    public uint GetRndState() => _rnd.Value;
+    /// <summary>Current 24-bit VB/VBA <c>Rnd</c> LCG state for this context (initial <c>0x50000</c>; isolated from <see cref="Folding"/>).</summary>
+    public uint GetRndState() => _rnd.Get();
 
     /// <summary>Update the 24-bit VB/VBA <c>Rnd</c> LCG state for this context.</summary>
-    public void SetRndState(uint state) => _rnd.Value = state & 0xFFFFFFu;
+    public void SetRndState(uint state) => _rnd.Set(state);
+
+    /// <summary>Atomically advance and return the next 24-bit VB/VBA <c>Rnd</c> LCG state for this context.</summary>
+    public uint NextRndState() => _rnd.Next();
 
     /// <summary>
     /// Whether this context folds a constant at OpenRecordset (qualified.md R-EXPR-1 EXPR-STAGE, r-q3-sql/constant-phase
@@ -115,8 +135,24 @@ public sealed class ExpressionContext
     public ExpressionContext WithAnsi92Like(bool ansi92Like = true) =>
         ansi92Like == Ansi92Like ? this : new ExpressionContext(Lcid, Compare, DatabaseOrder, Use, TextOrder, FoldsAtOpen, ansi92Like, _rnd);
 
-    /// <summary>The same context for the open-time fold of a constant (made once, kept).</summary>
-    public ExpressionContext Folding => FoldsAtOpen ? this : _folding ??= new ExpressionContext(Lcid, Compare, DatabaseOrder, Use, TextOrder, foldsAtOpen: true, Ansi92Like, _rnd);
+    /// <summary>The same context for the open-time fold of a constant (made once, kept, with an isolated <see cref="RndState"/>).</summary>
+    public ExpressionContext Folding
+    {
+        get
+        {
+            if (FoldsAtOpen)
+            {
+                return this;
+            }
+            ExpressionContext? existing = Volatile.Read(ref _folding);
+            if (existing is not null)
+            {
+                return existing;
+            }
+            var created = new ExpressionContext(Lcid, Compare, DatabaseOrder, Use, TextOrder, foldsAtOpen: true, Ansi92Like, new RndState());
+            return Interlocked.CompareExchange(ref _folding, created, null) ?? created;
+        }
+    }
 
     private ExpressionContext? _folding;
 

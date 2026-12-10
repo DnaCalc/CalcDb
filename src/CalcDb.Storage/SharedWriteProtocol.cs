@@ -199,8 +199,15 @@ public sealed record LockRequestResult(
 /// </summary>
 public sealed class SharedLockRequestCoordinator
 {
+    private sealed class ActiveRequestSlot(LockRequest request)
+    {
+        public LockRequest Request { get; } = request;
+
+        public CancellationTokenSource Cancellation { get; } = new();
+    }
+
     private readonly Lock _latch = new();
-    private readonly Dictionary<ulong, LockRequest> _activeRequests = [];
+    private readonly Dictionary<ulong, ActiveRequestSlot> _activeRequests = [];
     private ulong _nextRequestId;
     private ulong _nextSlotGeneration;
 
@@ -210,7 +217,7 @@ public sealed class SharedLockRequestCoordinator
         {
             lock (_latch)
             {
-                return [.. _activeRequests.Values];
+                return [.. _activeRequests.Values.Select(static s => s.Request)];
             }
         }
     }
@@ -253,27 +260,37 @@ public sealed class SharedLockRequestCoordinator
                     9500),
                 State = LockRequestState.Reserved,
             };
-            _activeRequests[requestId] = request;
+            _activeRequests[requestId] = new ActiveRequestSlot(request);
             return request;
         }
     }
 
     public bool RequestCancellation(ulong requestId, ulong expectedSlotGeneration)
     {
+        CancellationTokenSource? toCancel;
         lock (_latch)
         {
-            if (!_activeRequests.TryGetValue(requestId, out LockRequest? request)
-                || request.SlotGeneration != expectedSlotGeneration)
+            if (!_activeRequests.TryGetValue(requestId, out ActiveRequestSlot? slot)
+                || slot.Request.SlotGeneration != expectedSlotGeneration)
             {
                 return false;
             }
-            request.CancellationRequested = true;
-            if (request.State is LockRequestState.Reserved or LockRequestState.LocallyQueued or LockRequestState.Submitting)
+            slot.Request.CancellationRequested = true;
+            if (slot.Request.State is LockRequestState.Reserved or LockRequestState.LocallyQueued or LockRequestState.Submitting)
             {
-                request.State = LockRequestState.CancelledPendingSettlement;
+                slot.Request.State = LockRequestState.CancelledPendingSettlement;
             }
-            return true;
+            toCancel = slot.Cancellation;
         }
+        try
+        {
+            toCancel.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Request already settled and disposed its slot CancellationTokenSource after removal.
+        }
+        return true;
     }
 
     /// <summary>
@@ -297,6 +314,62 @@ public sealed class SharedLockRequestCoordinator
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(localLocks);
         ArgumentNullException.ThrowIfNull(scheduler);
+
+        CancellationTokenSource? slotCts = null;
+        lock (_latch)
+        {
+            if (_activeRequests.TryGetValue(request.RequestId, out ActiveRequestSlot? activeSlot)
+                && ReferenceEquals(activeSlot.Request, request))
+            {
+                slotCts = activeSlot.Cancellation;
+            }
+        }
+
+        try
+        {
+            return AcquireResourcesCore(
+                request,
+                localLocks,
+                localLifetime,
+                scheduler,
+                nativeAdapter,
+                budgetPolicy,
+                existingHeldLocalLocks,
+                currentOwnerIncarnation,
+                beforeNativeStep,
+                slotCts,
+                cancellation);
+        }
+        finally
+        {
+            if (slotCts is not null)
+            {
+                lock (_latch)
+                {
+                    if (_activeRequests.TryGetValue(request.RequestId, out ActiveRequestSlot? current)
+                        && ReferenceEquals(current.Request, request))
+                    {
+                        _activeRequests.Remove(request.RequestId);
+                    }
+                }
+                slotCts.Dispose();
+            }
+        }
+    }
+
+    private LockRequestResult AcquireResourcesCore(
+        LockRequest request,
+        LocalLockManager localLocks,
+        LockLifetime localLifetime,
+        ILockScheduler scheduler,
+        INativeRangeAdapter? nativeAdapter,
+        LockBudgetPolicy? budgetPolicy,
+        IReadOnlyCollection<LockResource>? existingHeldLocalLocks,
+        Func<ulong>? currentOwnerIncarnation,
+        Action<LockRequest, NativeRangeRequest>? beforeNativeStep,
+        CancellationTokenSource? slotCts,
+        CancellationToken cancellation)
+    {
 
         if (budgetPolicy is not null)
         {
@@ -402,6 +475,10 @@ public sealed class SharedLockRequestCoordinator
             request.State = LockRequestState.Submitting;
         }
 
+        using CancellationTokenSource linkedCts = slotCts is not null
+            ? CancellationTokenSource.CreateLinkedTokenSource(cancellation, slotCts.Token)
+            : CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+
         List<(NativeGrant Grant, bool Borrowed)> acquiredNative = [];
         for (int i = 0; i < request.ExpandedNativePlan.Count; i++)
         {
@@ -429,9 +506,9 @@ public sealed class SharedLockRequestCoordinator
                 request.NativeRequestOwners.Add(nativeReq.RequestId);
             }
 
-            // Note: pass CancellationToken.None if the caller wants to exercise a late native grant after
-            // request.CancellationRequested was flipped while the native request was already in flight (F-78).
-            NativeRangeAcquireResult natResult = nativeAdapter.Acquire(nativeReq, canonicalAliasGroup: null, CancellationToken.None);
+            // Pass the linked cancellation token (caller token + per-slot RequestCancellation token) so blocking
+            // native waits cancel promptly, while late grants arriving after a cancel race still settle via F-78.
+            NativeRangeAcquireResult natResult = nativeAdapter.Acquire(nativeReq, canonicalAliasGroup: null, linkedCts.Token);
             if (natResult.Granted && natResult.Grant is { } grant)
             {
                 acquiredNative.Add((grant, natResult.BorrowedExisting));
@@ -460,7 +537,9 @@ public sealed class SharedLockRequestCoordinator
                 continue;
             }
 
-            // Native acquisition i failed (or aborted). Release any earlier native grants 0..i-1 and local claims.
+            // Native acquisition i failed or aborted. Release any earlier native grants 0..i-1 and local claims.
+            bool abortedByCancellation = natResult.Outcome == NativeRangeOutcome.Aborted
+                || IsCancelledOrStale(request, currentOwnerIncarnation, cancellation);
             return SettleCancelledOrFailedWithGrants(
                 request,
                 held,
@@ -468,7 +547,7 @@ public sealed class SharedLockRequestCoordinator
                 localLocks,
                 localLifetime,
                 nativeAdapter,
-                isCancellation: false,
+                isCancellation: abortedByCancellation,
                 lateGrantReceived: false,
                 failureDetail: natResult.FailureDetail ?? $"Native range request {nativeReq.RequestId} failed ({natResult.Outcome}).",
                 nativeError: natResult.NativeError);
