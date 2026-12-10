@@ -1347,7 +1347,8 @@ internal sealed unsafe class ParameterObject : DaoObject
     private static readonly OperationTable Operations = new OperationTable(Decl)
         .Get("Name", (self, args) => Live(self, p => Text(p._parameter.Name)))
         .Get("Type", (self, args) => Live(self, p => Int16(p._parameter.DaoType)))
-        .Get("Direction", (self, args) => Live(self, p => p._parameter.Declared ? Int16(1) : CallResult.Fail(Failure.NotModelled("NotModelled.ParameterDirection", "Direction of an implicit parameter (not recorded)"))))
+        // r-q77-lab-ready-gate/...d131660665.a1 calls 60, 65, 70: implicit bracketed parameters also report Direction = 1 (dbParamInput).
+        .Get("Direction", (self, args) => Live(self, p => Int16(1)))
         .Get("Value", (self, args) => Live(self, p => p._query.ParameterValue(p._boundIndex) is { } value ? SqlResults.Of(value, "Parameter.Value") : CallResult.OfScalar(VarType.Empty, 0)))
         .Put("Value", (self, args) => { nint value = args[^1]; return Live(self, p => p.Assign(value)); })
         .Get("Properties", (self, args) => Live(self, p => Object(p._properties ??= new PropertiesObject(p, BuiltInProperties.Parameter((short)p._parameter.DaoType)))));

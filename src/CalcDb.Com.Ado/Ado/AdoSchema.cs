@@ -73,7 +73,7 @@ internal static class AdoSchema
             AdSchemaTables => BuildTables(session, out refusal),
             AdSchemaProviderTypes => BuildProviderTypes(),
             AdSchemaViews => BuildViews(session, out refusal),
-            AdSchemaPrimaryKeys => BuildPrimaryKeys(session),
+            AdSchemaPrimaryKeys => BuildPrimaryKeys(session, out refusal),
             AdSchemaForeignKeys => BuildForeignKeys(session, out refusal),
             AdSchemaDBInfoKeywords => BuildDbInfoKeywords(),
             AdSchemaDBInfoLiterals => BuildDbInfoLiterals(),
@@ -404,9 +404,12 @@ internal static class AdoSchema
         // Local user tables
         foreach (CatalogEntry entry in GetUserTables(session))
         {
-            if (session.Definition(entry, out _) is not { } def)
+            if (session.Definition(entry, out string? defErr) is not { } def)
             {
-                continue;
+                refusal = Failure.NotModelled(
+                    "NotModelled.AdoOpenSchemaColumns",
+                    defErr ?? $"adSchemaColumns could not read definition for '{entry.Name}'");
+                return null;
             }
             PropertyBlob? blob = session.Blob(entry, out _);
             for (int i = 0; i < def.Columns.Count; i++)
@@ -681,9 +684,12 @@ internal static class AdoSchema
 
         foreach (CatalogEntry entry in GetUserTables(session))
         {
-            if (session.Definition(entry, out _) is not { } def)
+            if (session.Definition(entry, out string? defErr) is not { } def)
             {
-                continue;
+                refusal = Failure.NotModelled(
+                    "NotModelled.AdoOpenSchemaIndexes",
+                    defErr ?? $"adSchemaIndexes could not read definition for '{entry.Name}'");
+                return null;
             }
             var physByNum = def.PhysicalIndexes.ToDictionary(static p => p.Number);
             var colByPhys = def.Columns.ToDictionary(static c => c.PhysicalNumber);
@@ -793,16 +799,21 @@ internal static class AdoSchema
         ColWStr("PK_NAME"),
     ];
 
-    private static MemoryRowSource BuildPrimaryKeys(AdoOpenSession session)
+    private static MemoryRowSource? BuildPrimaryKeys(AdoOpenSession session, out Failure? refusal)
     {
+        refusal = null;
+        using var builder = new SchemaRowsetBuilder();
         var items = new List<(string TableName, string ColumnName, int Ordinal, MemoryCell[] Row)>();
         byte pkType = session.Format.IndexDescriptor.PrimaryKeyType;
 
         foreach (CatalogEntry entry in GetUserTables(session))
         {
-            if (session.Definition(entry, out _) is not { } def)
+            if (session.Definition(entry, out string? defErr) is not { } def)
             {
-                continue;
+                refusal = Failure.NotModelled(
+                    "NotModelled.AdoOpenSchemaPrimaryKeys",
+                    defErr ?? $"adSchemaPrimaryKeys could not read definition for '{entry.Name}'");
+                return null;
             }
             LogicalIndex? pk = def.LogicalIndexes.FirstOrDefault(ix => ix.IndexType == pkType);
             if (pk is null)
@@ -819,7 +830,7 @@ internal static class AdoSchema
             {
                 string colName = colByPhys.TryGetValue(phys.Columns[k].PhysicalNumber, out ColumnDescriptor? cd) ? cd.Name : "";
                 int ord = k + 1;
-                items.Add((entry.Name, colName, ord,
+                items.Add((entry.Name, colName, ord, builder.Track(
                 [
                     CellNull(),
                     CellNull(),
@@ -829,7 +840,7 @@ internal static class AdoSchema
                     CellNull(),
                     CellDouble(ord),
                     CellText(pk.Name),
-                ]));
+                ])));
             }
         }
 
@@ -847,7 +858,7 @@ internal static class AdoSchema
         {
             rows.Add(item.Row);
         }
-        return MemoryRowSource.FromRows(PrimaryKeysColumns, rows);
+        return builder.Commit(PrimaryKeysColumns, rows);
     }
 
     // -------------------------------------------------------------------------
@@ -939,17 +950,27 @@ internal static class AdoSchema
         refusal = null;
         using var builder = new SchemaRowsetBuilder();
         var items = new List<(string FkTable, string FkName, int Ordinal, MemoryCell[] Row)>();
-        IReadOnlyList<Relationship>? rels = session.Relationships(out _);
-        if (rels is not null)
+        if (session.Relationships(out string? relErr) is not { } rels)
+        {
+            refusal = Failure.NotModelled(
+                "NotModelled.AdoOpenSchemaForeignKeys",
+                relErr ?? "adSchemaForeignKeys: MSysRelationships could not be read");
+            return null;
+        }
+        if (rels.Count > 0)
         {
             IndexDescriptorRules ixRules = session.Format.IndexDescriptor;
             var parentDefs = new Dictionary<string, TableDefinition>(StringComparer.OrdinalIgnoreCase);
             foreach (CatalogEntry entry in GetUserTables(session))
             {
-                if (session.Definition(entry, out _) is { } def)
+                if (session.Definition(entry, out string? defErr) is not { } def)
                 {
-                    parentDefs[entry.Name] = def;
+                    refusal = Failure.NotModelled(
+                        "NotModelled.AdoOpenSchemaForeignKeys",
+                        defErr ?? $"adSchemaForeignKeys could not read definition for '{entry.Name}'");
+                    return null;
                 }
+                parentDefs[entry.Name] = def;
             }
 
             foreach (Relationship rel in rels)
@@ -1475,15 +1496,23 @@ internal static class AdoSchema
         string ConstraintName,
         int Ordinal);
 
-    private static IEnumerable<(string TableName, string ConstraintName, string ConstraintType, TableDefinition Def, PhysicalIndex Phys)>
-        EnumerateTableConstraintIndexes(AdoOpenSession session)
+    private static bool TryCollectTableConstraintIndexes(
+        AdoOpenSession session,
+        string schemaName,
+        out List<(string TableName, string ConstraintName, string ConstraintType, TableDefinition Def, PhysicalIndex Phys)> results,
+        out Failure? refusal)
     {
+        refusal = null;
+        results = [];
         IndexDescriptorRules ixRules = session.Format.IndexDescriptor;
         foreach (CatalogEntry entry in GetUserTables(session))
         {
-            if (session.Definition(entry, out _) is not { } def)
+            if (session.Definition(entry, out string? defErr) is not { } def)
             {
-                continue;
+                refusal = Failure.NotModelled(
+                    "NotModelled.AdoOpenSchemaTableConstraints",
+                    defErr ?? $"{schemaName} could not read definition for '{entry.Name}'");
+                return false;
             }
             var physByNum = def.PhysicalIndexes.ToDictionary(static p => p.Number);
             foreach (LogicalIndex logical in def.LogicalIndexes)
@@ -1502,14 +1531,15 @@ internal static class AdoSchema
                 }
                 if (logical.IndexType == ixRules.PrimaryKeyType)
                 {
-                    yield return (entry.Name, logical.Name, "PRIMARY KEY", def, phys);
+                    results.Add((entry.Name, logical.Name, "PRIMARY KEY", def, phys));
                 }
                 else if (logical.IndexType != ixRules.ForeignKeyType && phys.Unique(ixRules))
                 {
-                    yield return (entry.Name, logical.Name, "UNIQUE", def, phys);
+                    results.Add((entry.Name, logical.Name, "UNIQUE", def, phys));
                 }
             }
         }
+        return true;
     }
 
     private static bool TryCollectConstraintColumnUsages(
@@ -1521,7 +1551,11 @@ internal static class AdoSchema
         refusal = null;
         items = [];
 
-        foreach ((string tableName, string constraintName, _, TableDefinition def, PhysicalIndex phys) in EnumerateTableConstraintIndexes(session))
+        if (!TryCollectTableConstraintIndexes(session, schemaName, out var constraintIndexes, out refusal))
+        {
+            return false;
+        }
+        foreach ((string tableName, string constraintName, _, TableDefinition def, PhysicalIndex phys) in constraintIndexes)
         {
             var colByPhys = def.Columns.ToDictionary(static c => c.PhysicalNumber);
             for (int k = 0; k < phys.Columns.Count; k++)
@@ -1531,18 +1565,22 @@ internal static class AdoSchema
             }
         }
 
-        if (session.Relationships(out _) is { } rels)
+        if (session.Relationships(out string? relErr) is not { } rels)
         {
-            foreach (Relationship rel in rels)
+            refusal = Failure.NotModelled(
+                "NotModelled.AdoOpenSchemaRelationships",
+                relErr ?? $"{schemaName}: MSysRelationships could not be read");
+            return false;
+        }
+        foreach (Relationship rel in rels)
+        {
+            if (!IsSupportedSchemaRelationship(rel, schemaName, out refusal))
             {
-                if (!IsSupportedSchemaRelationship(rel, schemaName, out refusal))
-                {
-                    return false;
-                }
-                for (int k = 0; k < rel.Columns.Count; k++)
-                {
-                    items.Add(new ConstraintColumnUsageItem(rel.ForeignTable, rel.Columns[k].Foreign, rel.Name, k + 1));
-                }
+                return false;
+            }
+            for (int k = 0; k < rel.Columns.Count; k++)
+            {
+                items.Add(new ConstraintColumnUsageItem(rel.ForeignTable, rel.Columns[k].Foreign, rel.Name, k + 1));
             }
         }
 
@@ -1678,28 +1716,32 @@ internal static class AdoSchema
         refusal = null;
         using var builder = new SchemaRowsetBuilder();
         var items = new List<(string Name, MemoryCell[] Row)>();
-        if (session.Relationships(out _) is { } rels)
+        if (session.Relationships(out string? relErr) is not { } rels)
         {
-            foreach (Relationship rel in rels)
+            refusal = Failure.NotModelled(
+                "NotModelled.AdoOpenSchemaReferentialConstraints",
+                relErr ?? "adSchemaReferentialConstraints: MSysRelationships could not be read");
+            return null;
+        }
+        foreach (Relationship rel in rels)
+        {
+            if (!IsSupportedSchemaRelationship(rel, "adSchemaReferentialConstraints", out refusal))
             {
-                if (!IsSupportedSchemaRelationship(rel, "adSchemaReferentialConstraints", out refusal))
-                {
-                    return null;
-                }
-                items.Add((rel.Name, builder.Track(
-                [
-                    CellNull(),
-                    CellNull(),
-                    CellText(rel.Name),
-                    CellNull(),
-                    CellNull(),
-                    CellText(rel.Name),
-                    CellText("FULL"),
-                    CellText("NO ACTION"),
-                    CellText("NO ACTION"),
-                    CellNull(),
-                ])));
+                return null;
             }
+            items.Add((rel.Name, builder.Track(
+            [
+                CellNull(),
+                CellNull(),
+                CellText(rel.Name),
+                CellNull(),
+                CellNull(),
+                CellText(rel.Name),
+                CellText("FULL"),
+                CellText("NO ACTION"),
+                CellText("NO ACTION"),
+                CellNull(),
+            ])));
         }
         items.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name));
         var rows = new List<MemoryCell[]>(items.Count);
@@ -1741,19 +1783,27 @@ internal static class AdoSchema
             items.Add((check.Name, check.TableName, "CHECK\0"));
         }
 
-        if (session.Relationships(out _) is { } rels)
+        if (session.Relationships(out string? relErr) is not { } rels)
         {
-            foreach (Relationship rel in rels)
+            refusal = Failure.NotModelled(
+                "NotModelled.AdoOpenSchemaTableConstraints",
+                relErr ?? "adSchemaTableConstraints: MSysRelationships could not be read");
+            return null;
+        }
+        foreach (Relationship rel in rels)
+        {
+            if (!IsSupportedSchemaRelationship(rel, "adSchemaTableConstraints", out refusal))
             {
-                if (!IsSupportedSchemaRelationship(rel, "adSchemaTableConstraints", out refusal))
-                {
-                    return null;
-                }
-                items.Add((rel.Name, rel.ForeignTable, "FOREIGN KEY"));
+                return null;
             }
+            items.Add((rel.Name, rel.ForeignTable, "FOREIGN KEY"));
         }
 
-        foreach ((string tableName, string constraintName, string constraintType, _, _) in EnumerateTableConstraintIndexes(session))
+        if (!TryCollectTableConstraintIndexes(session, "adSchemaTableConstraints", out var constraintIndexes, out refusal))
+        {
+            return null;
+        }
+        foreach ((string tableName, string constraintName, string constraintType, _, _) in constraintIndexes)
         {
             items.Add((constraintName, tableName, constraintType));
         }

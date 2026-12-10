@@ -1647,13 +1647,13 @@ internal sealed unsafe class RecordsetObject : AdoObject
 
     private static bool IsNonBstrDelimiter(NativeVariant* raw)
     {
-        NativeVariant* cell = Args.Cell((nint)raw);
-        VarType vt = (VarType)cell->Vt & ~VarType.ByRef;
+        NativeVariant deref = ByRefValues.Dereference(raw);
+        VarType vt = (VarType)deref.Vt;
         if (vt is VarType.Bstr or VarType.Empty)
         {
             return false;
         }
-        if (vt == VarType.Error && (int)cell->Int64 == HResults.DISP_E_PARAMNOTFOUND)
+        if (TypedCall.IsMissing(&deref))
         {
             return false;
         }
@@ -1864,6 +1864,23 @@ internal sealed unsafe class RecordsetObject : AdoObject
     internal bool HasActiveChunkState =>
         _chunkFieldOrdinal >= 0
         || (_chunkConsumedOrdinals is not null && _chunkConsumedOrdinals.Count > 0);
+
+    internal bool TryGetConsumedChunkColumnName(out string? columnName)
+    {
+        if (!IsClientCursor && _chunkConsumedOrdinals is { Count: > 0 } && _rows is not null)
+        {
+            foreach (int ordinal in _chunkConsumedOrdinals)
+            {
+                if ((uint)ordinal < (uint)_rows.Columns.Length)
+                {
+                    columnName = _rows.Columns[ordinal].Name;
+                    return true;
+                }
+            }
+        }
+        columnName = null;
+        return false;
+    }
 
     internal CallResult FailChunkNavigation(string operation) =>
         CallResult.Fail(Failure.NotModelled(
@@ -2859,7 +2876,26 @@ internal sealed unsafe class RecordsetObject : AdoObject
     // ---- Immediate server-keyset editing (W-09/immediate-edit; R-ADO-1 ADO-EDIT, ADO-VALUES; R-CURSOR-1 CUR-EDIT) ----
 
     private static bool IsArrayArg(nint arg) =>
-        arg != 0 && ((VarType)Args.Cell(arg)->Vt & VarType.Array) != 0;
+        arg != 0 && ((VarType)ByRefValues.Dereference(Args.Cell(arg)).Vt & VarType.Array) != 0;
+
+    private static bool IsMissingArg(nint arg)
+    {
+        if (arg == 0)
+        {
+            return true;
+        }
+        NativeVariant deref = ByRefValues.Dereference(Args.Cell(arg));
+        return TypedCall.IsMissing(&deref);
+    }
+
+    private static string? TryReadBstrOrText(NativeVariant* deref)
+    {
+        if ((VarType)deref->Vt == VarType.Bstr)
+        {
+            return deref->Pointer == 0 ? "" : (Marshal.PtrToStringBSTR(deref->Pointer) ?? "");
+        }
+        return Args.Text((nint)deref);
+    }
 
     private bool TryResolveFieldOrdinal(nint arg, bool allowEmptyAsItemNotFound, out int ordinal, out Failure? refusal)
     {
@@ -2870,13 +2906,13 @@ internal sealed unsafe class RecordsetObject : AdoObject
             refusal = Failure.NotModelled("NotModelled.AdoFieldArgType", "Omitted/null field argument in AddNew/Update is not recorded");
             return false;
         }
-        if (AdoArgs.IsObject(arg))
+        NativeVariant deref = ByRefValues.Dereference(Args.Cell(arg));
+        VarType vt = (VarType)deref.Vt;
+        if (vt is VarType.Dispatch or VarType.Unknown || AdoArgs.IsObject(arg))
         {
             refusal = Failure.NotModelled("NotModelled.AdoFieldArgType", "Object field argument in AddNew/Update is not recorded");
             return false;
         }
-        NativeVariant* cell = Args.Cell(arg);
-        VarType vt = (VarType)cell->Vt & ~VarType.ByRef;
         if (vt == VarType.Empty)
         {
             if (allowEmptyAsItemNotFound)
@@ -2894,7 +2930,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 $"Non-BSTR field argument (vt={(ushort)vt}) in AddNew/Update is not recorded");
             return false;
         }
-        string? name = Args.Text(arg);
+        string? name = deref.Pointer == 0 ? null : Marshal.PtrToStringBSTR(deref.Pointer);
         if (name is null)
         {
             refusal = Failure.NotModelled("NotModelled.AdoFieldArgType", "Null BSTR field argument in AddNew/Update is not recorded");
@@ -3040,8 +3076,8 @@ internal sealed unsafe class RecordsetObject : AdoObject
 
         nint fieldArg = args.Length > 0 ? args[0] : 0;
         nint valueArg = args.Length > 1 ? args[1] : 0;
-        bool fieldMissing = fieldArg == 0 || TypedCall.IsMissing(Args.Cell(fieldArg));
-        bool valueMissing = valueArg == 0 || TypedCall.IsMissing(Args.Cell(valueArg));
+        bool fieldMissing = IsMissingArg(fieldArg);
+        bool valueMissing = IsMissingArg(valueArg);
         if (fieldMissing != valueMissing)
         {
             return NotImplemented("Recordset.AddNew with one missing argument (not recorded)");
@@ -3144,8 +3180,8 @@ internal sealed unsafe class RecordsetObject : AdoObject
 
         nint fieldArg = args.Length > 0 ? args[0] : 0;
         nint valueArg = args.Length > 1 ? args[1] : 0;
-        bool fieldMissing = fieldArg == 0 || TypedCall.IsMissing(Args.Cell(fieldArg));
-        bool valueMissing = valueArg == 0 || TypedCall.IsMissing(Args.Cell(valueArg));
+        bool fieldMissing = IsMissingArg(fieldArg);
+        bool valueMissing = IsMissingArg(valueArg);
         if (fieldMissing != valueMissing)
         {
             // r-ado-1b/edit-update-args #112, #155: one missing argument fails 0x800A0BB9.
@@ -3332,8 +3368,8 @@ internal sealed unsafe class RecordsetObject : AdoObject
     {
         nint fieldArg = args.Length > 0 ? args[0] : 0;
         nint valueArg = args.Length > 1 ? args[1] : 0;
-        bool fieldMissing = fieldArg == 0 || TypedCall.IsMissing(Args.Cell(fieldArg));
-        bool valueMissing = valueArg == 0 || TypedCall.IsMissing(Args.Cell(valueArg));
+        bool fieldMissing = IsMissingArg(fieldArg);
+        bool valueMissing = IsMissingArg(valueArg);
         if (fieldMissing != valueMissing)
         {
             return FailAdo(AdoErrors.ArgumentsWrongType);
@@ -3405,8 +3441,8 @@ internal sealed unsafe class RecordsetObject : AdoObject
     {
         nint fieldArg = args.Length > 0 ? args[0] : 0;
         nint valueArg = args.Length > 1 ? args[1] : 0;
-        bool fieldMissing = fieldArg == 0 || TypedCall.IsMissing(Args.Cell(fieldArg));
-        bool valueMissing = valueArg == 0 || TypedCall.IsMissing(Args.Cell(valueArg));
+        bool fieldMissing = IsMissingArg(fieldArg);
+        bool valueMissing = IsMissingArg(valueArg);
         if (fieldMissing != valueMissing)
         {
             return FailAdo(AdoErrors.ArgumentsWrongType);
@@ -3638,7 +3674,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             return FailAdo(AdoErrors.ObjectClosed);
         }
-        bool affectOmitted = args.Length == 0 || args[0] == 0 || TypedCall.IsMissing(Args.Cell(args[0]));
+        bool affectOmitted = IsMissingArg(args.Length == 0 ? 0 : args[0]);
         int affect = 3; // adAffectAll default (r-q48-ado-batch-edits/batch-update-scopes-args-accdb)
         if (!affectOmitted)
         {
@@ -3672,7 +3708,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         }
         if (_rows is ClientBatchRowSource { Buffer.IsFabricated: true })
         {
-            return NotImplemented("Recordset.CancelBatch on a fabricated connectionless Recordset (not recorded)");
+            return NotImplemented("Recordset.UpdateBatch on a fabricated connectionless Recordset (not recorded)");
         }
         if (_rows is not ClientBatchRowSource cb || !cb.IsBatchOptimistic)
         {
@@ -3819,7 +3855,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             return FailAdo(AdoErrors.ObjectClosed);
         }
-        bool affectOmitted = args.Length == 0 || args[0] == 0 || TypedCall.IsMissing(Args.Cell(args[0]));
+        bool affectOmitted = IsMissingArg(args.Length == 0 ? 0 : args[0]);
         int affect = 3; // adAffectAll default (r-q48-ado-batch-edits/batch-cancel-scopes-accdb)
         if (!affectOmitted)
         {
@@ -3852,7 +3888,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         }
         if (_rows is ClientBatchRowSource { Buffer.IsFabricated: true })
         {
-            return NotImplemented("Recordset.CancelBatch on a fabricated connectionless Recordset (not recorded)");
+            return NotImplemented("Recordset.UpdateBatch on a fabricated connectionless Recordset (not recorded)");
         }
         if (_rows is not ClientBatchRowSource cb || !cb.IsBatchOptimistic)
         {
@@ -4492,10 +4528,11 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             return FailAdo(AdoErrors.ArgumentsWrongType);
         }
-        VarType vt = (VarType)Args.Cell(arg)->Vt & ~VarType.ByRef;
+        NativeVariant deref = ByRefValues.Dereference(Args.Cell(arg));
+        VarType vt = (VarType)deref.Vt;
         if (vt is VarType.I2 or VarType.I4)
         {
-            int code = AdoArgs.Int32(arg) ?? int.MinValue;
+            int code = AdoArgs.Int32((nint)(&deref)) ?? int.MinValue;
             if (code == 0) // adFilterNone
             {
                 if (_rows is ClientBatchRowSource cbReset)
@@ -4559,7 +4596,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             return FailAdo(AdoErrors.ArgumentsWrongType);
         }
 
-        string text = Args.Text(arg) ?? "";
+        string text = deref.Pointer == 0 ? "" : (Marshal.PtrToStringBSTR(deref.Pointer) ?? "");
         if (text.Length == 0)
         {
             // evidence/r-ado-1b/view-filter-constants #103-104: Filter = "" resets Filter to adFilterNone (vt3:0).
@@ -4653,7 +4690,8 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             return FailAdo(AdoErrors.ArgumentsWrongType);
         }
-        VarType vt = (VarType)Args.Cell(arg)->Vt & ~VarType.ByRef;
+        NativeVariant deref = ByRefValues.Dereference(Args.Cell(arg));
+        VarType vt = (VarType)deref.Vt;
         if (vt == VarType.Null)
         {
             if (IsOpen && IsClientCursor)
@@ -4664,7 +4702,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             }
             return NotImplemented($"Recordset.Sort(VT_NULL) on {(IsOpen ? "a server cursor" : "a closed Recordset")} (not recorded)");
         }
-        string? text = AdoArgs.IsObject(arg) ? null : Args.Text(arg);
+        string? text = (vt is VarType.Dispatch or VarType.Unknown || AdoArgs.IsObject(arg)) ? null : TryReadBstrOrText(&deref);
         if (text is null)
         {
             return FailAdo(AdoErrors.ArgumentsWrongType);
@@ -4756,14 +4794,17 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 $"Recordset.Find Start with {(VarType)Args.Cell(startArg)->Vt} argument (ByRef Start is not recorded)"));
         }
 
-        if (criteriaArg != 0 && ((VarType)Args.Cell(criteriaArg)->Vt & ~VarType.ByRef) == VarType.Null)
+        NativeVariant criteriaDeref = criteriaArg != 0 ? ByRefValues.Dereference(Args.Cell(criteriaArg)) : default;
+        if (criteriaArg != 0 && (VarType)criteriaDeref.Vt == VarType.Null)
         {
             _activeConnection?.SetProviderError(new AdoErrorEntry(
                 HResultTypeMismatch, ProviderSource, "Type mismatch.", "", ProviderHelpContext, "", HResultTypeMismatch));
             return CallResult.Fail(ProviderFailure(HResultTypeMismatch, "Type mismatch.", Decl.Iid));
         }
 
-        string? criteria = criteriaArg == 0 || AdoArgs.IsObject(criteriaArg) ? null : Args.Text(criteriaArg);
+        string? criteria = criteriaArg == 0 || (VarType)criteriaDeref.Vt is VarType.Dispatch or VarType.Unknown || AdoArgs.IsObject(criteriaArg)
+            ? null
+            : Args.Text((nint)(&criteriaDeref));
         if (criteria is null)
         {
             return FailAdo(AdoErrors.ArgumentsWrongType);
@@ -4777,9 +4818,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
         }
 
         int skipRecords = 0;
-        if (skipArg != 0 && Args.TypeOf(skipArg) != VarType.Empty)
+        NativeVariant skipDeref = skipArg != 0 ? ByRefValues.Dereference(Args.Cell(skipArg)) : default;
+        if (skipArg != 0 && !TypedCall.IsMissing(&skipDeref) && (VarType)skipDeref.Vt != VarType.Empty)
         {
-            if (AdoArgs.Int32(skipArg) is not int s)
+            if (AdoArgs.Int32((nint)(&skipDeref)) is not int s)
             {
                 return FailAdo(AdoErrors.ArgumentsWrongType);
             }
@@ -4787,9 +4829,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
         }
 
         int dir = 1; // adSearchForward
-        if (dirArg != 0 && Args.TypeOf(dirArg) != VarType.Empty)
+        NativeVariant dirDeref = dirArg != 0 ? ByRefValues.Dereference(Args.Cell(dirArg)) : default;
+        if (dirArg != 0 && !TypedCall.IsMissing(&dirDeref) && (VarType)dirDeref.Vt != VarType.Empty)
         {
-            if (AdoArgs.Int32(dirArg) is not int d || d is not (1 or -1))
+            if (AdoArgs.Int32((nint)(&dirDeref)) is not int d || d is not (1 or -1))
             {
                 return FailAdo(AdoErrors.ArgumentsWrongType);
             }
@@ -5306,7 +5349,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             return FailAdo(AdoErrors.ObjectOpen);
         }
-        string? text = AdoArgs.IsObject(arg) ? null : Args.Text(arg);
+        NativeVariant deref = arg != 0 ? ByRefValues.Dereference(Args.Cell(arg)) : default;
+        string? text = arg == 0 || (VarType)deref.Vt is VarType.Dispatch or VarType.Unknown || AdoArgs.IsObject(arg)
+            ? null
+            : TryReadBstrOrText(&deref);
         if (text is null)
         {
             return NotImplemented("Recordset.Source = a Command or another non-text source (not asked)");
@@ -5328,9 +5374,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
 
     private CallResult PutActiveConnectionRef(nint arg)
     {
+        NativeVariant deref = arg != 0 ? ByRefValues.Dereference(Args.Cell(arg)) : default;
         if (IsOpen)
         {
-            if (IsClientCursor && AdoArgs.ObjectOf<ConnectionObject>(arg) is { } openCn)
+            if (IsClientCursor && AdoArgs.ObjectOf<ConnectionObject>((nint)(&deref)) is { } openCn)
             {
                 if (ReferenceEquals(openCn, _activeConnection))
                 {
@@ -5349,12 +5396,12 @@ internal sealed unsafe class RecordsetObject : AdoObject
             }
             return FailAdo(AdoErrors.ObjectOpen);
         }
-        if (arg == 0 || (AdoArgs.IsObject(arg) && Args.Cell(arg)->Pointer == 0))
+        if (arg == 0 || ((VarType)deref.Vt is VarType.Dispatch or VarType.Unknown && deref.Pointer == 0))
         {
             SetActiveConnectionInternal(null);
             return CallResult.Nothing;
         }
-        if (AdoArgs.ObjectOf<ConnectionObject>(arg) is { } cn)
+        if (AdoArgs.ObjectOf<ConnectionObject>((nint)(&deref)) is { } cn)
         {
             SetActiveConnectionInternal(cn);
             return CallResult.Nothing;
@@ -5364,20 +5411,22 @@ internal sealed unsafe class RecordsetObject : AdoObject
 
     private CallResult PutActiveConnection(nint arg)
     {
+        NativeVariant deref = arg != 0 ? ByRefValues.Dereference(Args.Cell(arg)) : default;
+        bool isObj = (VarType)deref.Vt is VarType.Dispatch or VarType.Unknown || AdoArgs.IsObject(arg);
         if (IsOpen)
         {
-            if (AdoArgs.IsObject(arg))
+            if (isObj)
             {
                 return PutActiveConnectionRef(arg);
             }
             if (IsClientCursor)
             {
-                if (arg == 0 || Args.TypeOf(arg) == VarType.Empty)
+                if (arg == 0 || (VarType)deref.Vt == VarType.Empty)
                 {
                     // r-q48-ado-batch-edits/disconnect-put-empty-reconnect-accdb #30: Put(ActiveConnection, VT_EMPTY) on open client rs fails 0x800A0BB9.
                     return FailAdo(AdoErrors.ArgumentsWrongType);
                 }
-                if (Args.Text(arg) is { } text)
+                if (TryReadBstrOrText(&deref) is { } text)
                 {
                     if (text.Length == 0)
                     {
@@ -5390,11 +5439,11 @@ internal sealed unsafe class RecordsetObject : AdoObject
             }
             return FailAdo(AdoErrors.ObjectOpen);
         }
-        if (AdoArgs.IsObject(arg))
+        if (isObj)
         {
             return PutActiveConnectionRef(arg);
         }
-        if (arg == 0 || Args.TypeOf(arg) == VarType.Empty)
+        if (arg == 0 || (VarType)deref.Vt == VarType.Empty)
         {
             SetActiveConnectionInternal(null);
             return CallResult.Nothing;
@@ -6360,7 +6409,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         nint lockArg = args.Length > 3 ? args[3] : 0;
         nint optionsArg = args.Length > 4 ? args[4] : 0;
 
-        int rawOptions = optionsArg == 0 || TypedCall.IsMissing(Args.Cell(optionsArg))
+        int rawOptions = IsMissingArg(optionsArg)
             ? AdoSqlText.AdCmdUnspecified
             : (AdoArgs.Int32(optionsArg) ?? int.MinValue);
         if (rawOptions == int.MinValue)
@@ -6393,64 +6442,69 @@ internal sealed unsafe class RecordsetObject : AdoObject
         CommandObject? sourceCommand = null;
         string? commandOriginalSource = null;
         StreamObject? sourceStream = null;
-        if (sourceArg != 0 && AdoArgs.IsObject(sourceArg))
+        NativeVariant sourceDeref = sourceArg != 0 ? ByRefValues.Dereference(Args.Cell(sourceArg)) : default;
+        if (sourceArg != 0 && !TypedCall.IsMissing(&sourceDeref) && (VarType)sourceDeref.Vt != VarType.Empty)
         {
-            if (AdoArgs.ObjectOf<StreamObject>(sourceArg) is { } st)
+            if ((VarType)sourceDeref.Vt is VarType.Dispatch or VarType.Unknown || AdoArgs.IsObject(sourceArg))
             {
-                sourceStream = st;
-            }
-            else if (AdoArgs.ObjectOf<CommandObject>(sourceArg) is { } cmd)
-            {
-                if (cmd.HasParametersOrPlaceholders)
+                if (AdoArgs.ObjectOf<StreamObject>((nint)(&sourceDeref)) is { } st)
                 {
-                    return NotImplemented("Recordset.Open with a parameterized Command as Source (parameterized Command execution belongs to a later stretch)");
+                    sourceStream = st;
                 }
-                sourceWasCommand = true;
-                sourceCommand = cmd;
-                commandOriginalSource = cmd.CommandTextValue;
-                if (cmdType == AdoSqlText.AdCmdUnspecified && cmd.CommandTypeValue != AdoSqlText.AdCmdUnspecified)
+                else if (AdoArgs.ObjectOf<CommandObject>((nint)(&sourceDeref)) is { } cmd)
                 {
-                    cmdType = cmd.CommandTypeValue;
+                    if (cmd.HasParametersOrPlaceholders)
+                    {
+                        return NotImplemented("Recordset.Open with a parameterized Command as Source (parameterized Command execution belongs to a later stretch)");
+                    }
+                    sourceWasCommand = true;
+                    sourceCommand = cmd;
+                    commandOriginalSource = cmd.CommandTextValue;
+                    if (cmdType == AdoSqlText.AdCmdUnspecified && cmd.CommandTypeValue != AdoSqlText.AdCmdUnspecified)
+                    {
+                        cmdType = cmd.CommandTypeValue;
+                    }
+                    _source = cmdType switch
+                    {
+                        AdoSqlText.AdCmdTable => "select * from " + commandOriginalSource,
+                        AdoSqlText.AdCmdStoredProc => "exec " + commandOriginalSource,
+                        _ => commandOriginalSource,
+                    };
+                    SetActiveConnectionInternal(cmd.ActiveConnectionObject);
                 }
-                _source = cmdType switch
+                else if (sourceDeref.Pointer != 0)
                 {
-                    AdoSqlText.AdCmdTable => "select * from " + commandOriginalSource,
-                    AdoSqlText.AdCmdStoredProc => "exec " + commandOriginalSource,
-                    _ => commandOriginalSource,
-                };
-                SetActiveConnectionInternal(cmd.ActiveConnectionObject);
+                    return NotImplemented("Recordset.Open with a non-Command, non-Stream object as Source");
+                }
             }
-            else if (Args.Cell(sourceArg)->Pointer != 0)
+            else
             {
-                return NotImplemented("Recordset.Open with a non-Command, non-Stream object as Source");
+                string? srcText = TryReadBstrOrText(&sourceDeref);
+                if (srcText is null)
+                {
+                    return NotImplemented("Recordset.Open with a non-text Source argument");
+                }
+                _source = srcText;
             }
-        }
-        else if (sourceArg != 0 && Args.TypeOf(sourceArg) != VarType.Empty)
-        {
-            string? srcText = Args.Text(sourceArg);
-            if (srcText is null)
-            {
-                return NotImplemented("Recordset.Open with a non-text Source argument");
-            }
-            _source = srcText;
         }
 
         // ActiveConnection argument: bind BEFORE executing so it stays bound even if Open fails (r-str-ado-act/ado-session #13-21);
         // supplying ActiveConnection when Source is a Command fails 0x800A0E7B after setting Source and ActiveConnection from the Command
         // (r-ado-1b/rs-source-kinds #269-272).
-        if (connArg != 0 && !TypedCall.IsMissing(Args.Cell(connArg)) && Args.TypeOf(connArg) != VarType.Empty)
+        NativeVariant connDeref = connArg != 0 ? ByRefValues.Dereference(Args.Cell(connArg)) : default;
+        if (connArg != 0 && !TypedCall.IsMissing(&connDeref) && (VarType)connDeref.Vt != VarType.Empty)
         {
             if (sourceWasCommand)
             {
                 return FailAdo(AdoErrors.BoundToCommand);
             }
-            if (AdoArgs.IsObject(connArg))
+            if ((VarType)connDeref.Vt is VarType.Dispatch or VarType.Unknown || AdoArgs.IsObject(connArg))
             {
-                if (Args.Cell(connArg)->Pointer == 0)
+                if (connDeref.Pointer == 0)
                 {
                     SetActiveConnectionInternal(null);
                 }
-                else if (AdoArgs.ObjectOf<ConnectionObject>(connArg) is { } cn)
+                else if (AdoArgs.ObjectOf<ConnectionObject>((nint)(&connDeref)) is { } cn)
                 {
                     SetActiveConnectionInternal(cn);
                 }
@@ -6466,7 +6520,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         }
 
         // CursorType / LockType arguments: record before executing so failed Open preserves them (r-str-ado-act/ado-rs-cursors #48-49, #78-79, #108-109).
-        if (cursorArg != 0 && !TypedCall.IsMissing(Args.Cell(cursorArg)))
+        if (!IsMissingArg(cursorArg))
         {
             if (AdoArgs.Int32(cursorArg) is not int c || c is < -1 or > 3)
             {
@@ -6477,7 +6531,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 _requestedCursorType = c;
             }
         }
-        if (lockArg != 0 && !TypedCall.IsMissing(Args.Cell(lockArg)))
+        if (!IsMissingArg(lockArg))
         {
             if (AdoArgs.Int32(lockArg) is not int l || (l != -1 && l is < 1 or > 4))
             {

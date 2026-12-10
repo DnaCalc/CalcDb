@@ -1353,7 +1353,7 @@ internal sealed unsafe class AdoEnumVariant : ComObject
 
     [UnmanagedCallersOnly]
     private static int QueryInterfaceEntry(nint self, Guid* iid, nint* result) =>
-        result is null ? HResults.E_POINTER : Recover<AdoEnumVariant>(self).QueryInterface(*iid, result);
+        iid is null || result is null ? HResults.E_POINTER : Recover<AdoEnumVariant>(self).QueryInterface(*iid, result);
 
     [UnmanagedCallersOnly]
     private static uint AddRefEntry(nint self) => Recover<AdoEnumVariant>(self).AddRef();

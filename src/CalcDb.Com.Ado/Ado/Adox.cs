@@ -27,6 +27,36 @@ internal static class AdoxRegistration
         return raw.Type is VarType.I2 or VarType.I4 or VarType.I1 or VarType.UI1 or VarType.UI2 or VarType.UI4 or VarType.I8 or VarType.UI8;
     }
 
+    internal static unsafe bool IsMissingArg(nint arg)
+    {
+        if (arg == 0)
+        {
+            return true;
+        }
+        NativeVariant raw = ByRefValues.Dereference(Args.Cell(arg));
+        return TypedCall.IsMissing(&raw);
+    }
+
+    internal static unsafe bool IsNothingObject(nint arg)
+    {
+        if (arg == 0)
+        {
+            return true;
+        }
+        NativeVariant raw = ByRefValues.Dereference(Args.Cell(arg));
+        return raw.Type is VarType.Dispatch or VarType.Unknown && raw.Pointer == 0;
+    }
+
+    internal static unsafe T? ObjectOf<T>(nint arg) where T : ComObject
+    {
+        if (arg == 0)
+        {
+            return null;
+        }
+        NativeVariant raw = ByRefValues.Dereference(Args.Cell(arg));
+        return Args.ObjectOf<T>((nint)(&raw));
+    }
+
     internal static CallResult ItemNotFound(string source) =>
         CallResult.Fail(new Failure(
             FailureKind.Ado,
@@ -218,14 +248,14 @@ internal sealed unsafe class AdoxCatalogObject : AdoObject
 
     private CallResult PutActiveConnection(nint arg)
     {
-        if (arg == 0 || (AdoArgs.IsObject(arg) && Args.Cell(arg)->Pointer == 0))
+        if (AdoxRegistration.IsNothingObject(arg))
         {
             ClearConnectionCaches();
             _activeConnection?.Release();
             _activeConnection = null;
             return CallResult.Nothing;
         }
-        if (AdoArgs.ObjectOf<ConnectionObject>(arg) is not { } connection)
+        if (AdoxRegistration.ObjectOf<ConnectionObject>(arg) is not { } connection)
         {
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.AdoxCatalogConnectionString",
@@ -441,35 +471,39 @@ internal sealed unsafe class AdoxTablesObject : AdoObject
                 $"ADOX.Table.Columns on LINK table '{target.Entry.Name}' is not recorded"));
             return;
         }
-        if (session.Definition(target.Entry, out _) is { } def)
+        if (session.Definition(target.Entry, out string? defErr) is not { } def)
         {
-            // BUG-HRV-165 (r-q77-lab-ready-gate 5b8e327f08.a1 seq 138-156): ADOX.Table.Columns on a catalog-bound
-            // table enumerates columns sorted alphabetically by column name ("DeptId", "EmpId", "EName"),
-            // matching OLE DB DBSCHEMA_COLUMNS (AdoSchema.cs) while keeping draft Columns.Append order until Refresh.
-            foreach (ColumnDescriptor col in def.Columns.OrderBy(static c => c.Name, StringComparer.OrdinalIgnoreCase))
+            table.SetColumnsRefusal(Failure.NotModelled(
+                "NotModelled.AdoxTableColumns",
+                $"ADOX.Table.Columns failed to read definition for '{target.Entry.Name}': {defErr ?? "missing definition"}"));
+            return;
+        }
+        // BUG-HRV-165 (r-q77-lab-ready-gate 5b8e327f08.a1 seq 138-156): ADOX.Table.Columns on a catalog-bound
+        // table enumerates columns sorted alphabetically by column name ("DeptId", "EmpId", "EName"),
+        // matching OLE DB DBSCHEMA_COLUMNS (AdoSchema.cs) while keeping draft Columns.Append order until Refresh.
+        foreach (ColumnDescriptor col in def.Columns.OrderBy(static c => c.Name, StringComparer.OrdinalIgnoreCase))
+        {
+            byte effectiveType = col.CalculatedResultType ?? col.TypeCode;
+            int dataType = MapNativeTypeToDataType(effectiveType);
+            Failure? typeRefusal = dataType == 0
+                ? Failure.NotModelled(
+                    "NotModelled.AdoxColumnDataType",
+                    $"ADOX.Column DataTypeEnum for native column type code {effectiveType} ('{col.Name}') is not recorded")
+                : null;
+            bool nullable = (col.Flags & 0x02) != 0;
+            int definedSize = effectiveType switch
             {
-                byte effectiveType = col.CalculatedResultType ?? col.TypeCode;
-                int dataType = MapNativeTypeToDataType(effectiveType);
-                Failure? typeRefusal = dataType == 0
-                    ? Failure.NotModelled(
-                        "NotModelled.AdoxColumnDataType",
-                        $"ADOX.Column DataTypeEnum for native column type code {effectiveType} ('{col.Name}') is not recorded")
-                    : null;
-                bool nullable = (col.Flags & 0x02) != 0;
-                int definedSize = effectiveType switch
-                {
-                    NativeTypes.Text => col.Length / 2,
-                    NativeTypes.Binary => col.Length,
-                    _ => 0,
-                };
-                byte precision = effectiveType == NativeTypes.Numeric
-                    ? (col.CalculatedResultType is not null ? (byte)28 : col.NumericPrecision)
-                    : (byte)0;
-                byte scale = effectiveType == NativeTypes.Numeric
-                    ? (col.CalculatedResultType is not null ? (byte)0 : col.NumericScale)
-                    : (byte)0;
-                table.PopulateExistingColumn(col.Name, dataType, definedSize, precision, scale, col.IsAutoNumber, !nullable, typeRefusal);
-            }
+                NativeTypes.Text => col.Length / 2,
+                NativeTypes.Binary => col.Length,
+                _ => 0,
+            };
+            byte precision = effectiveType == NativeTypes.Numeric
+                ? (col.CalculatedResultType is not null ? (byte)28 : col.NumericPrecision)
+                : (byte)0;
+            byte scale = effectiveType == NativeTypes.Numeric
+                ? (col.CalculatedResultType is not null ? (byte)0 : col.NumericScale)
+                : (byte)0;
+            table.PopulateExistingColumn(col.Name, dataType, definedSize, precision, scale, col.IsAutoNumber, !nullable, typeRefusal);
         }
     }
 
@@ -520,7 +554,7 @@ internal sealed unsafe class AdoxTablesObject : AdoObject
         {
             return connRes!.Value;
         }
-        if (Args.ObjectOf<AdoxTableObject>(arg) is not { } draft)
+        if (AdoxRegistration.ObjectOf<AdoxTableObject>(arg) is not { } draft)
         {
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.AdoxTablesAppendArgument",
@@ -593,6 +627,10 @@ internal sealed unsafe class AdoxTablesObject : AdoObject
                 mutErr.Describe()));
         }
         // Preserve draft object identity and "" Type until Tables.Refresh() (8cfe58fbd6.a1 calls 113-117).
+        if (draft.ParentCatalog is null && _catalog is not null)
+        {
+            draft.BindCatalog(_catalog);
+        }
         draft.MarkCatalogBound();
         draft.AddRef();
         if (_tableObjects.Remove(draft.TableName, out AdoxTableObject? oldCached))
@@ -957,9 +995,21 @@ internal sealed unsafe class AdoxTableObject : AdoObject
     private CallResult GetParentCatalog() =>
         ParentCatalog is { } cat ? Object(cat) : CallResult.Of(OwnedVariant.Empty());
 
+    internal void BindCatalog(AdoxCatalogObject catalog)
+    {
+        _parentCatalog = new WeakReference<AdoxCatalogObject>(catalog);
+        foreach (AdoxColumnObject col in _columns.Items)
+        {
+            if (col.ParentCatalog is null)
+            {
+                col.SetParentCatalog(catalog);
+            }
+        }
+    }
+
     private CallResult PutParentCatalog(nint arg)
     {
-        if (arg == 0 || (AdoArgs.IsObject(arg) && Args.Cell(arg)->Pointer == 0))
+        if (AdoxRegistration.IsNothingObject(arg))
         {
             _parentCatalog = null;
             foreach (AdoxColumnObject col in _columns.Items)
@@ -968,7 +1018,7 @@ internal sealed unsafe class AdoxTableObject : AdoObject
             }
             return CallResult.Nothing;
         }
-        if (Args.ObjectOf<AdoxCatalogObject>(arg) is not { } catalog)
+        if (AdoxRegistration.ObjectOf<AdoxCatalogObject>(arg) is not { } catalog)
         {
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.AdoxTableParentCatalog",
@@ -1092,7 +1142,7 @@ internal sealed unsafe class AdoxColumnsObject : AdoObject
                 "NotModelled.AdoxColumnsAppendArgument",
                 "ADOX.Columns.Append requires a column name or Column object"));
         }
-        if (Args.ObjectOf<AdoxColumnObject>(args[0]) is { } columnObj)
+        if (AdoxRegistration.ObjectOf<AdoxColumnObject>(args[0]) is { } columnObj)
         {
             if (_items.Contains(columnObj))
             {
@@ -1108,14 +1158,15 @@ internal sealed unsafe class AdoxColumnsObject : AdoObject
             _items.Add(columnObj);
             return CallResult.Nothing;
         }
-        if (Args.Text(args[0]) is not { } colName)
+        NativeVariant arg0 = ByRefValues.Dereference(Args.Cell(args[0]));
+        if (Args.Text((nint)(&arg0)) is not { } colName)
         {
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.AdoxColumnsAppendArgument",
                 "ADOX.Columns.Append requires a BSTR name or ADOX.Column"));
         }
         int dataType = 202;
-        if (args.Length > 1 && args[1] != 0)
+        if (args.Length > 1 && !AdoxRegistration.IsMissingArg(args[1]))
         {
             if (AdoArgs.Int32(args[1]) is not int dt)
             {
@@ -1126,7 +1177,7 @@ internal sealed unsafe class AdoxColumnsObject : AdoObject
             dataType = dt;
         }
         int definedSize = 0;
-        if (args.Length > 2 && args[2] != 0)
+        if (args.Length > 2 && !AdoxRegistration.IsMissingArg(args[2]))
         {
             if (AdoArgs.Int32(args[2]) is not int sz)
             {
@@ -1171,7 +1222,9 @@ internal sealed unsafe class AdoxColumnObject : AdoObject
         .Get("Type", static (self, _) => ((AdoxColumnObject)self).GetDataType())
         .Put("Type", static (self, args) => ((AdoxColumnObject)self).PutDataType(args[0]))
         .Get("Properties", static (self, _) => ((AdoxColumnObject)self).GetProperties())
-        .Get("ParentCatalog", static (self, _) => ((AdoxColumnObject)self).GetParentCatalog());
+        .Get("ParentCatalog", static (self, _) => ((AdoxColumnObject)self).GetParentCatalog())
+        .Put("ParentCatalog", static (self, args) => ((AdoxColumnObject)self).PutParentCatalog(args[0]))
+        .PutRef("ParentCatalog", static (self, args) => ((AdoxColumnObject)self).PutParentCatalog(args[0]));
 
     private static readonly (string Name, int Type)[] ColumnPropertyDefs =
     [
@@ -1504,6 +1557,23 @@ internal sealed unsafe class AdoxColumnObject : AdoObject
 
     private CallResult GetParentCatalog() =>
         ParentCatalog is { } cat ? Object(cat) : CallResult.Of(OwnedVariant.Empty());
+
+    private CallResult PutParentCatalog(nint arg)
+    {
+        if (AdoxRegistration.IsNothingObject(arg))
+        {
+            _parentCatalog = null;
+            return CallResult.Nothing;
+        }
+        if (AdoxRegistration.ObjectOf<AdoxCatalogObject>(arg) is not { } catalog)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoxColumnParentCatalog",
+                "ADOX.Column.ParentCatalog requires a CalcDb ADOX.Catalog"));
+        }
+        _parentCatalog = new WeakReference<AdoxCatalogObject>(catalog);
+        return CallResult.Nothing;
+    }
 
     protected override void OnFinalRelease()
     {

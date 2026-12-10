@@ -29,9 +29,10 @@ internal static unsafe class AdoBulk
         nint fieldsArg = args.Length > 2 ? args[2] : 0;
 
         int maxRows = -1;
-        if (rowsArg != 0 && Args.TypeOf(rowsArg) != VarType.Empty)
+        NativeVariant rowsDeref = rowsArg != 0 ? ByRefValues.Dereference(Args.Cell(rowsArg)) : default;
+        if (rowsArg != 0 && !TypedCall.IsMissing(&rowsDeref) && (VarType)rowsDeref.Vt != VarType.Empty)
         {
-            if (AdoArgs.Int32(rowsArg) is not int r)
+            if (AdoArgs.Int32((nint)(&rowsDeref)) is not int r)
             {
                 return rs.FailWrongType();
             }
@@ -208,6 +209,16 @@ internal static unsafe class AdoBulk
         {
             return rs.FailClosed();
         }
+        if (rs.HasActiveChunkState)
+        {
+            if (!rs.IsClientCursor && rs.TryGetConsumedChunkColumnName(out string? consumedColName))
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AdoGetStringAfterGetChunk",
+                    $"Reading column '{consumedColName}' after non-null Field.GetChunk on server ForwardOnly is not recorded"));
+            }
+            return rs.FailChunkNavigation("GetString");
+        }
 
         nint formatArg = args.Length > 0 ? args[0] : 0;
         nint numRowsArg = args.Length > 1 ? args[1] : 0;
@@ -215,18 +226,20 @@ internal static unsafe class AdoBulk
         nint rowDelimArg = args.Length > 3 ? args[3] : 0;
         nint nullExprArg = args.Length > 4 ? args[4] : 0;
 
-        if (formatArg != 0 && Args.TypeOf(formatArg) != VarType.Empty)
+        NativeVariant formatDeref = formatArg != 0 ? ByRefValues.Dereference(Args.Cell(formatArg)) : default;
+        if (formatArg != 0 && !TypedCall.IsMissing(&formatDeref) && (VarType)formatDeref.Vt != VarType.Empty)
         {
-            if (AdoArgs.Int32(formatArg) is not int fmt || fmt != 2)
+            if (AdoArgs.Int32((nint)(&formatDeref)) is not int fmt || fmt != 2)
             {
                 return CallResult.Fail(Failure.NotImplemented("Recordset.GetString with StringFormat other than adClipString (2) (not recorded)"));
             }
         }
 
         int numRows = -1;
-        if (numRowsArg != 0 && Args.TypeOf(numRowsArg) != VarType.Empty)
+        NativeVariant numRowsDeref = numRowsArg != 0 ? ByRefValues.Dereference(Args.Cell(numRowsArg)) : default;
+        if (numRowsArg != 0 && !TypedCall.IsMissing(&numRowsDeref) && (VarType)numRowsDeref.Vt != VarType.Empty)
         {
-            if (AdoArgs.Int32(numRowsArg) is not int nr)
+            if (AdoArgs.Int32((nint)(&numRowsDeref)) is not int nr)
             {
                 return rs.FailWrongType();
             }
@@ -252,10 +265,6 @@ internal static unsafe class AdoBulk
         if (rs.IsAtBofOrEof)
         {
             return CallResult.Fail(Failure.NotImplemented("Recordset.GetString at BOF/EOF (not recorded)"));
-        }
-        if (rs.IsClientCursor && rs.HasActiveChunkState)
-        {
-            return rs.FailChunkNavigation("GetString");
         }
 
         int startIndex = rs.CurrentViewPosition;
@@ -306,10 +315,6 @@ internal static unsafe class AdoBulk
             count++;
         }
 
-        if (rs.HasActiveChunkState)
-        {
-            return rs.FailChunkNavigation("GetString");
-        }
         rs.AdvancePositionAfterBulk(current);
         rs.ClearConnectionErrors();
 
@@ -368,15 +373,15 @@ internal static unsafe class AdoBulk
         {
             return true;
         }
-        NativeVariant* cell = Args.Cell(arg);
-        VarType vt = (VarType)cell->Vt;
-        if (vt == VarType.Empty)
+        NativeVariant deref = ByRefValues.Dereference(Args.Cell(arg));
+        VarType vt = (VarType)deref.Vt;
+        if (vt == VarType.Empty || TypedCall.IsMissing(&deref))
         {
             return true;
         }
         if (vt == VarType.Bstr)
         {
-            value = cell->Pointer == 0 ? "" : Bstrs.Chars(cell->Pointer).ToString();
+            value = deref.Pointer == 0 ? "" : Bstrs.Chars(deref.Pointer).ToString();
             return true;
         }
         refusal = Failure.NotImplemented($"Recordset.GetString({paramName} of VarType {vt}) (only omitted or BSTR is recorded)");
@@ -387,7 +392,8 @@ internal static unsafe class AdoBulk
     {
         startIndex = 0;
         failure = null;
-        if (startArg == 0 || Args.TypeOf(startArg) == VarType.Empty)
+        NativeVariant startDeref = startArg != 0 ? ByRefValues.Dereference(Args.Cell(startArg)) : default;
+        if (startArg == 0 || TypedCall.IsMissing(&startDeref) || (VarType)startDeref.Vt == VarType.Empty)
         {
             if (rs.IsAtBofOrEof)
             {
@@ -406,7 +412,7 @@ internal static unsafe class AdoBulk
         }
 
         // evidence/r-fix-wire-ado/ado-bulk-elements (#27) and evidence/r-str-ado-act/ado-bulk (#17): only omitted or adBookmarkFirst (1) is recorded.
-        if (AdoArgs.Int32(startArg) is int bmEnum && bmEnum == 1)
+        if (AdoArgs.Int32((nint)(&startDeref)) is int bmEnum && bmEnum == 1)
         {
             startIndex = 0;
             return true;
@@ -422,7 +428,8 @@ internal static unsafe class AdoBulk
         failure = null;
         AdoFieldDescriptor[] cols = rs.ColumnDescriptors;
 
-        if (fieldsArg == 0 || Args.TypeOf(fieldsArg) == VarType.Empty)
+        NativeVariant fieldsDeref = fieldsArg != 0 ? ByRefValues.Dereference(Args.Cell(fieldsArg)) : default;
+        if (fieldsArg == 0 || TypedCall.IsMissing(&fieldsDeref) || (VarType)fieldsDeref.Vt == VarType.Empty)
         {
             ordinals = new int[cols.Length];
             for (int i = 0; i < cols.Length; i++)
@@ -433,15 +440,14 @@ internal static unsafe class AdoBulk
         }
 
         // evidence/r-fix-wire-ado/ado-bulk-elements and evidence/r-str-ado-act/ado-bulk: only omitted or a single BSTR column name is recorded.
-        NativeVariant* cell = Args.Cell(fieldsArg);
-        VarType vt = (VarType)cell->Vt;
+        VarType vt = (VarType)fieldsDeref.Vt;
         if (vt != VarType.Bstr)
         {
             failure = CallResult.Fail(Failure.NotImplemented($"Recordset.GetRows with Fields of VarType {vt} (only omitted or a single BSTR column name is recorded)"));
             return false;
         }
 
-        string name = cell->Pointer == 0 ? "" : Bstrs.Chars(cell->Pointer).ToString();
+        string name = fieldsDeref.Pointer == 0 ? "" : Bstrs.Chars(fieldsDeref.Pointer).ToString();
         int ordinal = AdoFilterExpression.FindColumnOrdinal(cols, name);
         if (ordinal < 0)
         {
