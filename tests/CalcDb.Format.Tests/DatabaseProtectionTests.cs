@@ -290,4 +290,57 @@ public sealed class DatabaseProtectionTests
         Assert.Equal(FieldNameClash.Undecided, FieldNameComparison.FieldNameLookupClashOf("Title", "TITLE", turkish, out string? u5));
         Assert.NotNull(u5);
     }
+
+    [Fact]
+    public void FieldNameComparison_returns_Undecided_for_surrogates_without_throwing()
+    {
+        var general = new TextSortOrder(1033, 0, 1);
+        var generalLegacy = new TextSortOrder(1033, 0, 0);
+        var german = new TextSortOrder(1031, 0, 0);
+        var uk = new TextSortOrder(2057, 0, 0);
+
+        string loneSurrogate = "a\uD800";
+        string differentLone = "b\uD800";
+        string validPair = "a\uD83D\uDE00";
+        string differentPair = "a\uD83D\uDE01";
+
+        foreach (TextSortOrder order in new[] { general, generalLegacy, german, uk })
+        {
+            Assert.Equal(FieldNameClash.Undecided, FieldNameComparison.FieldNameClashOf([loneSurrogate], differentLone, order, out string? uLone));
+            Assert.NotNull(uLone);
+            Assert.Equal(FieldNameClash.Undecided, FieldNameComparison.FieldNameClashOf([validPair], differentPair, order, out string? uPair));
+            Assert.NotNull(uPair);
+            Assert.Equal(FieldNameClash.Undecided, FieldNameComparison.ConstraintNameLookupClashOf(loneSurrogate, differentLone, order, out string? uConLone));
+            Assert.NotNull(uConLone);
+            Assert.Equal(FieldNameClash.Undecided, FieldNameComparison.ConstraintNameLookupClashOf(validPair, differentPair, order, out string? uConPair));
+            Assert.NotNull(uConPair);
+        }
+
+        // Exact UTF-16 match still resolves to Duplicate before normalization.
+        Assert.Equal(FieldNameClash.Duplicate, FieldNameComparison.FieldNameClashOf([loneSurrogate], loneSurrogate, general, out _));
+        Assert.Equal(FieldNameClash.Duplicate, FieldNameComparison.ConstraintNameLookupClashOf(validPair, validPair, uk, out _));
+    }
+
+    [Fact]
+    public void ReadJet4Password_treats_leading_nul_with_trailing_slack_as_unprotected()
+    {
+        byte[] mdb = ArtifactStore.ForRepository(Path.GetDirectoryName(NativeFixtureTests.Evidence())!)
+            .ReadAll("99da59149c57559b5658a9a08625236a936808d2be0ead100da977bd3716bdb4");
+        Span<byte> sid = stackalloc byte[2];
+        DatabaseProtection.ApplyJet4HeaderProtection(mdb.AsSpan(0, D.PageSize), "", ReadOnlySpan<byte>.Empty, D, sid);
+
+        // Write non-zero slack bytes past a leading UTF-16LE NUL in the Jet 4 masked header password slot.
+        byte[] decoded = HeaderMask.Decode(mdb.AsSpan(0, D.PageSize), D);
+        decoded[DatabaseHeaderEncoder.PasswordOffset + 2] ^= 0x41;
+        decoded[DatabaseHeaderEncoder.PasswordOffset + 4] ^= 0x42;
+        byte[] reencoded = HeaderMask.Encode(decoded, D);
+        reencoded.CopyTo(mdb, 0);
+
+        DatabaseProtectionInfo? info = DatabaseProtection.Inspect(mdb, D);
+        Assert.NotNull(info);
+        Assert.Equal(DatabaseProtectionKind.None, info.Kind);
+        Assert.False(info.RequiresPassword);
+        Assert.True(DatabaseProtection.TryAuthenticate(mdb, null, out _, out IFormatPageCipher cipher, out string? fail, D), fail);
+        Assert.IsType<IdentityFormatPageCipher>(cipher);
+    }
 }

@@ -361,10 +361,17 @@ public static unsafe class AssignmentConversion
         }
         else
         {
-            while (scale > column.NumericScale && magnitude != 0 && magnitude % 10 == 0)
+            if (magnitude == 0)
             {
-                magnitude /= 10;
-                scale--;
+                scale = column.NumericScale;
+            }
+            else
+            {
+                while (scale > column.NumericScale && magnitude % 10 == 0)
+                {
+                    magnitude /= 10;
+                    scale--;
+                }
             }
         }
         if (scale > column.NumericScale)

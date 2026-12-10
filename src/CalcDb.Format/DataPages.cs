@@ -310,6 +310,11 @@ public static class DataPages
             failure = "page is not an ordinary data page";
             return false;
         }
+        if (body.IsEmpty)
+        {
+            failure = "empty row body";
+            return false;
+        }
         if (CheckedSlot(page, slot, d, out failure) is not { } target)
         {
             return false;

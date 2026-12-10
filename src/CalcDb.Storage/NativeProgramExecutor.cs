@@ -436,9 +436,18 @@ public static class NativeProgramExecutor
             if (step < program.Effects.Count && progress[step].State == EffectState.Started)
             {
                 ref EffectReceipt receipt = ref progress.Receipt(step);
-                receipt.State = EffectState.Uncertain;
-                receipt.PossibleEffect = Remaining(program.Effects[step], receipt.ProvenBytes);
-                receipt.Cause = "The adapter threw: " + exception.Message;
+                if (program.Effects[step].Kind == EffectKind.Flush)
+                {
+                    receipt.State = EffectState.Failed;
+                    receipt.PossibleEffect = null;
+                    receipt.Cause = "The adapter threw: " + exception.Message;
+                }
+                else
+                {
+                    receipt.State = EffectState.Uncertain;
+                    receipt.PossibleEffect = Remaining(program.Effects[step], receipt.ProvenBytes);
+                    receipt.Cause = "The adapter threw: " + exception.Message;
+                }
             }
             Stop(progress, step, "The executor stopped on an exception: " + exception.Message);
             throw;

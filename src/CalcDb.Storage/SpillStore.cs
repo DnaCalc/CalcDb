@@ -178,7 +178,17 @@ public sealed class PositionedSpillStore : ISpillStore, IDisposable
         {
             long slot = _freeSlots.Count > 0 ? _freeSlots.Pop() : _nextSlot++;
             ulong offset = (ulong)(slot * RecordSize);
-            string? failure = Check(_file.WriteAt(offset, header), header.Length) ?? Check(_file.WriteAt(offset + SpillRecordFormat.HeaderSize, payload), payload.Length);
+            string? failure;
+            try
+            {
+                failure = Check(_file.WriteAt(offset, header), header.Length)
+                    ?? Check(_file.WriteAt(offset + SpillRecordFormat.HeaderSize, payload), payload.Length);
+            }
+            catch
+            {
+                _freeSlots.Push(slot);
+                throw;
+            }
             if (failure is not null)
             {
                 // The failed extent is settled by returning the slot: nothing names it, and a later record overwrites it whole.
@@ -193,6 +203,10 @@ public sealed class PositionedSpillStore : ISpillStore, IDisposable
 
     public SpillReadResult Read(SpillLocator locator, in SpillRecordIdentity expected, Memory<byte> payload)
     {
+        if (payload.Length != PayloadSize)
+        {
+            throw new ArgumentException($"A spill payload is exactly {PayloadSize} bytes.", nameof(payload));
+        }
         byte[] header = new byte[SpillRecordFormat.HeaderSize];
         lock (_lock)
         {

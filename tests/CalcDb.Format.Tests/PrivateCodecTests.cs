@@ -141,6 +141,13 @@ public sealed class PrivateCodecTests
         ColumnDescriptor col = Column(NativeTypes.Binary, 16, 0x02);
         Assert.Equal(expected, Key(col, KeyValue.OfBytes(Convert.FromHexString(bytes)), ascending: false));
         Assert.Equal("FF", Key(col, KeyValue.Null, ascending: false));
+        Assert.False(IndexKeys.TryWriteField(
+            new byte[32],
+            new FieldKeyCodec(NativeTypes.Binary, null, 1),
+            ascending: false,
+            KeyValue.OfBytes(Array.Empty<byte>()),
+            out int zeroLen));
+        Assert.Equal(0, zeroLen);
     }
 
     [Fact]

@@ -80,22 +80,16 @@ public static class Inspector
             }
         }
         var tables = new List<TableDefinition>();
+        var visitedTableDefPages = new HashSet<uint>();
         foreach (uint first in tableDefPages.Where(p => !continuations.Contains(p)))
         {
-            TableDefSegmentView? stream = TableDefSegmentView.Open(first, PageAt, d, maxTableDefPages, out string? streamFailure);
-            if (stream is null)
+            InspectTableDefHead(first, PageAt, d, maxTableDefPages, tables, problems, visitedTableDefPages);
+        }
+        foreach (uint unvisited in tableDefPages)
+        {
+            if (!visitedTableDefPages.Contains(unvisited))
             {
-                problems.Add($"TableDef {first}: {streamFailure}");
-                continue;
-            }
-            TableDefinition? table = TableDefDecoder.Decode(stream, first, d, out string? decodeFailure);
-            if (table is null)
-            {
-                problems.Add($"TableDef {first}: {decodeFailure}");
-            }
-            else
-            {
-                tables.Add(table);
+                InspectTableDefHead(unvisited, PageAt, d, maxTableDefPages, tables, problems, visitedTableDefPages);
             }
         }
         if (bytes.Length % d.PageSize != 0)
@@ -116,6 +110,65 @@ public static class Inspector
             IndexPages = indexPages,
             Problems = problems,
         };
+    }
+
+    private static void InspectTableDefHead(
+        uint first,
+        Func<uint, ReadOnlyMemory<byte>?> pageAt,
+        FormatDescriptor d,
+        int maxTableDefPages,
+        List<TableDefinition> tables,
+        List<string> problems,
+        HashSet<uint> visitedTableDefPages)
+    {
+        TableDefSegmentView? stream = TableDefSegmentView.Open(first, pageAt, d, maxTableDefPages, out string? streamFailure);
+        if (stream is null)
+        {
+            MarkChainVisited(first, pageAt, d, maxTableDefPages, visitedTableDefPages);
+            problems.Add($"TableDef {first}: {streamFailure}");
+            return;
+        }
+        foreach (StreamSegment seg in stream.Segments)
+        {
+            visitedTableDefPages.Add(seg.Page);
+        }
+        TableDefinition? table = TableDefDecoder.Decode(stream, first, d, out string? decodeFailure);
+        if (table is null)
+        {
+            problems.Add($"TableDef {first}: {decodeFailure}");
+        }
+        else
+        {
+            tables.Add(table);
+        }
+    }
+
+    private static void MarkChainVisited(
+        uint start,
+        Func<uint, ReadOnlyMemory<byte>?> pageAt,
+        FormatDescriptor d,
+        int maxTableDefPages,
+        HashSet<uint> visited)
+    {
+        uint current = start;
+        for (int i = 0; i < maxTableDefPages && visited.Add(current); i++)
+        {
+            if (pageAt(current) is not { } mem || mem.Length != d.PageSize)
+            {
+                break;
+            }
+            ReadOnlySpan<byte> span = mem.Span;
+            if (span[d.DataPage.Kind.Offset] != 0x02)
+            {
+                break;
+            }
+            uint next = (uint)d.TableDef.NextPage.Read(span);
+            if (next == 0)
+            {
+                break;
+            }
+            current = next;
+        }
     }
 
     private static DataPageSummary Summarize(uint n, ReadOnlySpan<byte> page, FormatDescriptor d, List<string> problems)

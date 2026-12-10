@@ -237,10 +237,25 @@ public static class IndexPages
     {
         IndexPageRules r = d.IndexPage;
         failure = null;
+        if (page.Length != d.PageSize)
+        {
+            failure = "not a full page";
+            return false;
+        }
+        if (prefixLength < 0)
+        {
+            failure = $"negative prefix length {prefixLength}";
+            return false;
+        }
         int used = 0;
         for (int i = 0; i < entries.Count; i++)
         {
             byte[] e = entries[i];
+            if (e.Length == 0)
+            {
+                failure = $"entry {i} is empty";
+                return false;
+            }
             if (i > 0 && IndexKeys.Compare(entries[i - 1], e) >= 0)
             {
                 failure = $"entry {i} does not follow entry {i - 1}";
