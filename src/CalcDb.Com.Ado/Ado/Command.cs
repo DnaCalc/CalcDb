@@ -158,6 +158,10 @@ internal sealed unsafe class CommandObject : AdoObject
         }
         if (AdoArgs.ObjectOf<ConnectionObject>(arg) is { } connection)
         {
+            if (!connection.TryEnsureConnected(out CallResult? connRes))
+            {
+                return connRes!.Value;
+            }
             if (connection.IsPersistenceOpen)
             {
                 return CallResult.Fail(Failure.NotModelled(
@@ -190,6 +194,7 @@ internal sealed unsafe class CommandObject : AdoObject
         _activeConnection?.Release();
         _activeConnection = cn;
         _activeConnection?.OpenSession?.RegisterCommand(this);
+        _parameters?.ResetBoolExecutionState();
     }
 
     /// <summary>
@@ -218,6 +223,10 @@ internal sealed unsafe class CommandObject : AdoObject
     /// </summary>
     private CallResult GetProperties()
     {
+        if (_activeConnection is { } activeConn && !activeConn.TryEnsureConnected(out CallResult? connRes))
+        {
+            return connRes!.Value;
+        }
         if (_activeConnection is not { IsOpen: true } cn)
         {
             return NotImplemented("Command.Properties without an open ACE ActiveConnection (not recorded)");
@@ -298,6 +307,10 @@ internal sealed unsafe class CommandObject : AdoObject
             }
             return Fail(AdoErrors.ConnectionCannotBeUsed);
         }
+        if (!_activeConnection.TryEnsureConnected(out CallResult? connRes))
+        {
+            return connRes!.Value;
+        }
         if (!_activeConnection.IsOpen)
         {
             return Fail(AdoErrors.ConnectionCannotBeUsed);
@@ -330,6 +343,7 @@ internal sealed unsafe class CommandObject : AdoObject
         {
             optionsArg = 0;
         }
+        bool isAsyncExecute = false;
         if (optionsArg != 0)
         {
             if (AdoArgs.Int32(optionsArg) is not int parsedOpt)
@@ -341,7 +355,7 @@ internal sealed unsafe class CommandObject : AdoObject
                 // r-ado-1b/cmd-execute-args #96: invalid Options=12345 on Command.Execute fails 0x800A0BB9 (ADODB.Command).
                 return Fail(AdoErrors.ArgumentsWrongType);
             }
-            if (!AdoSqlText.TryDecodeOptions(parsedOpt, "Command.Execute", allowNoRecords: true, out _, out _, out Failure? optRefusal))
+            if (!AdoSqlText.TryDecodeOptions(parsedOpt, "Command.Execute", allowNoRecords: true, out _, out _, out isAsyncExecute, out _, out Failure? optRefusal))
             {
                 return CallResult.Fail(optRefusal!);
             }
@@ -367,7 +381,10 @@ internal sealed unsafe class CommandObject : AdoObject
                 AdoSqlText.RewriteQuestionMarkParameters(text, out int qCount);
                 if (qCount > 0)
                 {
-                    _parameters?.OnCommandExecuted();
+                    if (!isAsyncExecute)
+                    {
+                        _parameters?.OnCommandExecuted();
+                    }
                     // r-q54-excl-ddl-ix-cmd/ado-cmd-exec-params-accdb #152, r-q54-excl-ddl-ix-cmd/ado-cmd-exec-params-mdb #152: VT_EMPTY for ? -> 0x80040E10 "Parameter ?_1 has no default value." (3748).
                     MappedProviderError noDef = AdoSqlErrors.ParameterNoDefaultValue(1);
                     _activeConnection.SetProviderError(noDef.ErrorEntry);
@@ -394,7 +411,10 @@ internal sealed unsafe class CommandObject : AdoObject
             }
         }
 
-        _parameters?.OnCommandExecuted();
+        if (!isAsyncExecute)
+        {
+            _parameters?.OnCommandExecuted();
+        }
 
         if (boundParams is null)
         {
@@ -425,11 +445,11 @@ internal sealed unsafe class CommandObject : AdoObject
                         }
                         return NotImplemented("Command.Execute with an unset (VT_EMPTY) appended Parameter on a non-? command (not recorded)");
                     }
-                    if (p.Type == 11 && p.ValueVariant.Type == VarType.Bool && p.HasMutatedBoolAfterExecute)
+                    if (!isAsyncExecute && p.Type == 11 && p.ValueVariant.Type == VarType.Bool && p.CheckAndMarkBoolReuseMismatch())
                     {
                         // r-q76-lab-ready-gate/ado-param-reuse-and-stream-lineseparator c6bc00e0c6.a1 calls 46..59 (cmdL), 149..155 (cBl), 168..171 (cBl2);
-                        // r-q54-excl-ddl-ix-cmd/ado-cmd-exec-params-accdb #78-#81, #96: mutating an executed explicit adBoolean (11) parameter
-                        // to a non-null VT_BOOL fails 0x80040E07 (3464) on re-execute, while VT_NULL succeeds.
+                        // r-q54-excl-ddl-ix-cmd/ado-cmd-exec-params-accdb #78-#81, #96: executing an explicit adBoolean (11) parameter
+                        // with the opposite non-null VT_BOOL fails 0x80040E07 (3464) and poisons subsequent non-null executes (cmdL #55-#59), while VT_NULL succeeds (cBl #155).
                         MappedProviderError boolReuseErr = AdoSqlErrors.DataTypeMismatchOnCommand();
                         _activeConnection.SetProviderError(boolReuseErr.ErrorEntry);
                         return CallResult.Fail(boolReuseErr.ComFailure);
@@ -451,7 +471,7 @@ internal sealed unsafe class CommandObject : AdoObject
             "Command.Execute",
             explicitCommand: this,
             commandParameters: boundParams ?? (IReadOnlyList<AdoCommandParam>)Array.Empty<AdoCommandParam>());
-        if (execResult.Failure is null && parametersOmitted && _parameters is { Count: > 0 })
+        if (execResult.Failure is null && !isAsyncExecute && parametersOmitted && _parameters is { Count: > 0 })
         {
             foreach (ParameterObject p in _parameters.Items)
             {
@@ -518,6 +538,7 @@ internal sealed class ParametersObject : AdoObject
     {
         foreach (ParameterObject p in _items)
         {
+            p.ResetBoolExecutionState();
             p.Appended = false;
             p.Release();
         }
@@ -543,6 +564,11 @@ internal sealed class ParametersObject : AdoObject
             _state = DerivationState.Pending;
             _executedSinceDerive = false;
         }
+        ResetBoolExecutionState();
+    }
+
+    internal void ResetBoolExecutionState()
+    {
         foreach (ParameterObject p in _items)
         {
             p.ResetBoolExecutionState();
@@ -558,6 +584,10 @@ internal sealed class ParametersObject : AdoObject
         if (_state != DerivationState.Pending)
         {
             return null;
+        }
+        if (_owner.ActiveConnectionObject is { } activeConn && !activeConn.TryEnsureConnected(out CallResult? connRes))
+        {
+            return connRes;
         }
         if (_owner.ActiveConnectionObject is not { IsOpen: true, IsPersistenceOpen: false, OpenSession: { } session })
         {
@@ -659,6 +689,10 @@ internal sealed class ParametersObject : AdoObject
 
     private CallResult Refresh()
     {
+        if (_owner.ActiveConnectionObject is { } activeConn && !activeConn.TryEnsureConnected(out CallResult? connRes))
+        {
+            return connRes!.Value;
+        }
         if (_owner.ActiveConnectionObject is not { IsOpen: true } cn)
         {
             // r-ado-1b/cmd-before-connection #13, #19: Refresh without an open connection succeeds and leaves Parameters unchanged.
@@ -821,8 +855,8 @@ internal sealed unsafe class ParameterObject : AdoObject
     private byte _numericScale;
     private int _attributes;
     private OwnedVariant _value = OwnedVariant.Empty();
-    private bool _boolExecuted;
-    private bool _boolMutatedAfterExecute;
+    private short? _executedBoolValue;
+    private bool _boolPoisoned;
 
     public ParameterObject(string name, int type, int direction, int size, byte precision = 0, byte numericScale = 0, int attributes = 0)
         : base(Decl, Vtable, "ADODB.Parameter")
@@ -848,14 +882,36 @@ internal sealed unsafe class ParameterObject : AdoObject
 
     internal OwnedVariant ValueVariant => _value;
 
-    internal bool HasMutatedBoolAfterExecute => _boolMutatedAfterExecute;
+    internal bool CheckAndMarkBoolReuseMismatch()
+    {
+        if (Type != 11 || _value.Type != VarType.Bool)
+        {
+            return false;
+        }
+        if (_boolPoisoned)
+        {
+            return true;
+        }
+        if (_executedBoolValue is short initial && (short)_value.Pointer->Int64 != initial)
+        {
+            _boolPoisoned = true;
+            return true;
+        }
+        return false;
+    }
 
-    internal void MarkBoolExecuted() => _boolExecuted = true;
+    internal void MarkBoolExecuted()
+    {
+        if (Type == 11 && _value.Type == VarType.Bool)
+        {
+            _executedBoolValue ??= (short)_value.Pointer->Int64;
+        }
+    }
 
     internal void ResetBoolExecutionState()
     {
-        _boolExecuted = false;
-        _boolMutatedAfterExecute = false;
+        _executedBoolValue = null;
+        _boolPoisoned = false;
     }
 
     protected override OperationTable Table => Operations;
@@ -1042,13 +1098,6 @@ internal sealed unsafe class ParameterObject : AdoObject
 
     private void Replace(OwnedVariant value)
     {
-        if (Type == 11
-            && _boolExecuted
-            && value.Type == VarType.Bool
-            && (_value.Type != VarType.Bool || (short)_value.Pointer->Int64 != (short)value.Pointer->Int64))
-        {
-            _boolMutatedAfterExecute = true;
-        }
         _value.Dispose();
         _value = value;
     }

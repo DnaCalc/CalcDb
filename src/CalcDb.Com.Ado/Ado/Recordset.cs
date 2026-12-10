@@ -3719,6 +3719,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
             // r-q48-ado-batch-edits/batch-update-scopes-args-accdb #33, #39: UpdateBatch(0|99) on (3,3,4) fails 0x800A0BB9.
             return FailAdo(AdoErrors.ArgumentsWrongType);
         }
+        if (_activeConnection is not null && !_activeConnection.TryEnsureConnected(out CallResult? batchConnRes))
+        {
+            return batchConnRes!.Value;
+        }
         if (_activeConnection is null || !_activeConnection.IsOpen)
         {
             return FailAdo(AdoErrors.ConnectionCannotBeUsed);
@@ -3888,7 +3892,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         }
         if (_rows is ClientBatchRowSource { Buffer.IsFabricated: true })
         {
-            return NotImplemented("Recordset.UpdateBatch on a fabricated connectionless Recordset (not recorded)");
+            return NotImplemented("Recordset.CancelBatch on a fabricated connectionless Recordset (not recorded)");
         }
         if (_rows is not ClientBatchRowSource cb || !cb.IsBatchOptimistic)
         {
@@ -4029,6 +4033,14 @@ internal sealed unsafe class RecordsetObject : AdoObject
             {
                 return FailAdo(AdoErrors.ArgumentsWrongType);
             }
+            if (cb.Buffer.IsFabricated)
+            {
+                return NotImplemented("Recordset.Resync on a fabricated connectionless Recordset (not recorded)");
+            }
+            if (_activeConnection is not null && !_activeConnection.TryEnsureConnected(out CallResult? resyncConnRes))
+            {
+                return resyncConnRes!.Value;
+            }
             if (_activeConnection is null || !_activeConnection.IsOpen)
             {
                 return FailAdo(AdoErrors.ConnectionCannotBeUsed);
@@ -4064,7 +4076,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             }
             else
             {
-                targets = [.. cb.View];
+                targets = [.. cb.Buffer.Rows.Where(static r => r.State != ClientRowState.Purged)];
             }
 
             // r-q2-ado-misc/ado-events-recordset-batch #60: Resync fires all WillChangeRecord(8, 1) first, then all RecordChangeComplete(8, 1).
@@ -4076,8 +4088,45 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 }
             }
 
+            ClientRow? activeBeforeResync = cb.ActiveRow;
             bool ok = cb.Buffer.TryResync(targets, clientAffect, clientResync, out List<MappedProviderError> errors, out Failure? resyncRefusal);
             cb.EnsureViewSynced();
+            if (cb.View.Count == 0)
+            {
+                if (!cb.IsDeletedCurrent)
+                {
+                    _bof = true;
+                    _eof = true;
+                    _position = 0;
+                }
+            }
+            else if (activeBeforeResync is not null && !cb.IsDeletedCurrent && !_bof && !_eof)
+            {
+                int newIdx = -1;
+                for (int vi = 0; vi < cb.View.Count; vi++)
+                {
+                    if (ReferenceEquals(cb.View[vi], activeBeforeResync))
+                    {
+                        newIdx = vi;
+                        break;
+                    }
+                }
+                if (newIdx >= 0)
+                {
+                    _position = newIdx;
+                    cb.TrySeek(newIdx, out _);
+                }
+                else
+                {
+                    _position = Math.Min(_position, cb.View.Count - 1);
+                    cb.TrySeek(_position, out _);
+                }
+            }
+            else if (!_bof && !_eof && _position >= cb.View.Count)
+            {
+                _position = cb.View.Count - 1;
+                cb.TrySeek(_position, out _);
+            }
             if (resyncRefusal is not null)
             {
                 return CallResult.Fail(resyncRefusal);
@@ -4131,6 +4180,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
             if (clientAff is not (1 or 2 or 3) || clientRes is not (1 or 2))
             {
                 return FailAdo(AdoErrors.ArgumentsWrongType);
+            }
+            if (_activeConnection is not null && !_activeConnection.TryEnsureConnected(out CallResult? staticConnRes))
+            {
+                return staticConnRes!.Value;
             }
             if (_activeConnection is null || !_activeConnection.IsOpen)
             {
@@ -4324,6 +4377,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             // r-ado-1b/edit-pending-ops #160: Requery on client (3,3,3) while an unposted edit is active fails 0x800A0C93.
             return FailAdo(AdoErrors.NotAllowedInContext);
+        }
+        if (_activeConnection is not null && !_activeConnection.TryEnsureConnected(out CallResult? reqConnRes))
+        {
+            return reqConnRes!.Value;
         }
         if (_activeConnection is null || !_activeConnection.IsOpen)
         {
@@ -5384,14 +5441,21 @@ internal sealed unsafe class RecordsetObject : AdoObject
                     // r-q2-ado-misc/disconnect-null-binding #57: re-binding an open client Recordset to its active Connection succeeds.
                     return CallResult.Nothing;
                 }
-                if (_rows is ClientBatchRowSource { IsPersisted: true } && openCn.IsOpen && openCn.OpenSession is not null)
+                if (_rows is ClientBatchRowSource { IsPersisted: true })
                 {
-                    // r-ado-1b/persist-reconnect-adtg #41, r-ado-1b/persist-reconnect-xml #41:
-                    // reconnecting an open persisted client Recordset to an open ACE Connection succeeds.
-                    _activeConnection?.OpenSession?.UnregisterRecordset(this);
-                    SetActiveConnectionInternal(openCn);
-                    openCn.OpenSession.RegisterRecordset(this);
-                    return CallResult.Nothing;
+                    if (!openCn.TryEnsureConnected(out CallResult? connRes))
+                    {
+                        return connRes!.Value;
+                    }
+                    if (openCn.IsOpen && openCn.OpenSession is not null)
+                    {
+                        // r-ado-1b/persist-reconnect-adtg #41, r-ado-1b/persist-reconnect-xml #41:
+                        // reconnecting an open persisted client Recordset to an open ACE Connection succeeds.
+                        _activeConnection?.OpenSession?.UnregisterRecordset(this);
+                        SetActiveConnectionInternal(openCn);
+                        openCn.OpenSession.RegisterRecordset(this);
+                        return CallResult.Nothing;
+                    }
                 }
             }
             return FailAdo(AdoErrors.ObjectOpen);
@@ -6568,6 +6632,11 @@ internal sealed unsafe class RecordsetObject : AdoObject
             }
         }
 
+        if (_activeConnection is not null && !_activeConnection.TryEnsureConnected(out CallResult? openConnRes))
+        {
+            return openConnRes!.Value;
+        }
+
         // Persisted file source via adCmdFile (256), an open MSPersist Connection, or connectionless
         // Recordset.Open(filePath) with omitted/default adCmdUnspecified
         // (r-str-ado-act/ado-persist, r-ado-1b/persist-roundtrip-typed, persist-reconnect-adtg/xml,
@@ -6625,9 +6694,9 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             if (string.IsNullOrEmpty(_source)
                 && cmdType == AdoSqlText.AdCmdUnspecified
-                && cursorArg == 0
-                && lockArg == 0
-                && optionsArg == 0
+                && IsMissingArg(cursorArg)
+                && IsMissingArg(lockArg)
+                && IsMissingArg(optionsArg)
                 && !_cursorLocationExplicit
                 && _requestedCursorType == 0
                 && _requestedLockType == 1

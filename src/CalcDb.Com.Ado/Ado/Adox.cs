@@ -261,6 +261,10 @@ internal sealed unsafe class AdoxCatalogObject : AdoObject
                 "NotModelled.AdoxCatalogConnectionString",
                 "ADOX.Catalog.ActiveConnection with a connection string or foreign connection is not recorded"));
         }
+        if (!connection.TryEnsureConnected(out CallResult? connRes))
+        {
+            return connRes!.Value;
+        }
         if (!connection.IsOpen || connection.IsPersistenceOpen || connection.OpenSession is null)
         {
             return CallResult.Fail(Failure.NotModelled(
@@ -332,16 +336,21 @@ internal sealed unsafe class AdoxTablesObject : AdoObject
         base.OnFinalRelease();
     }
 
-    private AdoOpenSession? ActiveSession(out Failure? refusal)
+    private AdoOpenSession? ActiveSession(out CallResult? errorResult)
     {
-        if (_catalog is null || _catalog.ActiveConnection is not { IsOpen: true, OpenSession: { } session })
+        if (_catalog?.ActiveConnection is { } activeConn && !activeConn.TryEnsureConnected(out CallResult? connRes))
         {
-            refusal = Failure.NotModelled(
-                "NotModelled.AdoxNoActiveConnection",
-                "ADOX.Tables requires an open CalcDb ADODB.Connection assigned to Catalog.ActiveConnection");
+            errorResult = connRes;
             return null;
         }
-        refusal = null;
+        if (_catalog is null || _catalog.ActiveConnection is not { IsOpen: true, OpenSession: { } session })
+        {
+            errorResult = CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoxNoActiveConnection",
+                "ADOX.Tables requires an open CalcDb ADODB.Connection assigned to Catalog.ActiveConnection"));
+            return null;
+        }
+        errorResult = null;
         return session;
     }
 
@@ -392,11 +401,11 @@ internal sealed unsafe class AdoxTablesObject : AdoObject
 
     private CallResult GetCount()
     {
-        if (ActiveSession(out Failure? refusal) is not { } session)
+        if (ActiveSession(out CallResult? sessionErr) is not { } session)
         {
-            return CallResult.Fail(refusal!);
+            return sessionErr!.Value;
         }
-        if (CatalogTables(session, out refusal) is not { } tables)
+        if (CatalogTables(session, out Failure? refusal) is not { } tables)
         {
             return CallResult.Fail(refusal!);
         }
@@ -405,11 +414,11 @@ internal sealed unsafe class AdoxTablesObject : AdoObject
 
     private CallResult Refresh()
     {
-        if (ActiveSession(out Failure? refusal) is not { } session)
+        if (ActiveSession(out CallResult? sessionErr) is not { } session)
         {
-            return CallResult.Fail(refusal!);
+            return sessionErr!.Value;
         }
-        if (CatalogTables(session, out refusal) is not { } current)
+        if (CatalogTables(session, out Failure? refusal) is not { } current)
         {
             return CallResult.Fail(refusal!);
         }
@@ -435,7 +444,7 @@ internal sealed unsafe class AdoxTablesObject : AdoObject
         return CallResult.Nothing;
     }
 
-    private static int MapNativeTypeToDataType(byte typeCode) => typeCode switch
+    private static int? MapNativeTypeToDataType(byte typeCode) => typeCode switch
     {
         NativeTypes.Boolean => 11,
         NativeTypes.Byte => 17,
@@ -451,8 +460,12 @@ internal sealed unsafe class AdoxTablesObject : AdoObject
         NativeTypes.Memo => 203,
         NativeTypes.Guid => 72,
         NativeTypes.Numeric => 131,
-        _ => 0,
+        _ => null,
     };
+
+    /// <summary>Matches <c>TableDefObject.IsVisibleTableDefColumn</c> (omitting hidden complex version-history backing columns).</summary>
+    private static bool IsVisibleTableColumn(ColumnDescriptor column) =>
+        !(column.TypeCode == NativeTypes.Complex && (column.ExtendedFlags & 0x20) != 0);
 
     private static void PopulateTableColumns(AdoOpenSession session, AdoxTableObject table, ListedTableEntry target)
     {
@@ -479,18 +492,29 @@ internal sealed unsafe class AdoxTablesObject : AdoObject
             return;
         }
         // BUG-HRV-165 (r-q77-lab-ready-gate 5b8e327f08.a1 seq 138-156): ADOX.Table.Columns on a catalog-bound
-        // table enumerates columns sorted alphabetically by column name ("DeptId", "EmpId", "EName"),
+        // table enumerates visible columns sorted alphabetically by column name ("DeptId", "EmpId", "EName"),
         // matching OLE DB DBSCHEMA_COLUMNS (AdoSchema.cs) while keeping draft Columns.Append order until Refresh.
-        foreach (ColumnDescriptor col in def.Columns.OrderBy(static c => c.Name, StringComparer.OrdinalIgnoreCase))
+        foreach (ColumnDescriptor col in def.Columns
+            .Where(IsVisibleTableColumn)
+            .OrderBy(static c => c.Name, StringComparer.OrdinalIgnoreCase))
         {
             byte effectiveType = col.CalculatedResultType ?? col.TypeCode;
-            int dataType = MapNativeTypeToDataType(effectiveType);
-            Failure? typeRefusal = dataType == 0
-                ? Failure.NotModelled(
-                    "NotModelled.AdoxColumnDataType",
-                    $"ADOX.Column DataTypeEnum for native column type code {effectiveType} ('{col.Name}') is not recorded")
-                : null;
             bool nullable = (col.Flags & 0x02) != 0;
+            if (MapNativeTypeToDataType(effectiveType) is not int dataType)
+            {
+                table.PopulateExistingColumn(
+                    col.Name,
+                    dataType: -1,
+                    definedSize: 0,
+                    precision: 0,
+                    numericScale: 0,
+                    autoIncrement: col.IsAutoNumber,
+                    required: !nullable,
+                    typeRefusal: Failure.NotModelled(
+                        "NotModelled.AdoxColumnNativeType",
+                        $"ADOX.Column DataTypeEnum for native column type code {effectiveType} ('{col.Name}') is not recorded"));
+                continue;
+            }
             int definedSize = effectiveType switch
             {
                 NativeTypes.Text => col.Length / 2,
@@ -503,17 +527,17 @@ internal sealed unsafe class AdoxTablesObject : AdoObject
             byte scale = effectiveType == NativeTypes.Numeric
                 ? (col.CalculatedResultType is not null ? (byte)0 : col.NumericScale)
                 : (byte)0;
-            table.PopulateExistingColumn(col.Name, dataType, definedSize, precision, scale, col.IsAutoNumber, !nullable, typeRefusal);
+            table.PopulateExistingColumn(col.Name, dataType, definedSize, precision, scale, col.IsAutoNumber, !nullable, typeRefusal: null);
         }
     }
 
     private CallResult Item(nint arg)
     {
-        if (ActiveSession(out Failure? refusal) is not { } session)
+        if (ActiveSession(out CallResult? sessionErr) is not { } session)
         {
-            return CallResult.Fail(refusal!);
+            return sessionErr!.Value;
         }
-        if (CatalogTables(session, out refusal) is not { } tables)
+        if (CatalogTables(session, out Failure? refusal) is not { } tables)
         {
             return CallResult.Fail(refusal!);
         }
@@ -546,9 +570,9 @@ internal sealed unsafe class AdoxTablesObject : AdoObject
 
     private CallResult Append(nint arg)
     {
-        if (ActiveSession(out Failure? refusal) is not { } session)
+        if (ActiveSession(out CallResult? sessionErr) is not { } session)
         {
-            return CallResult.Fail(refusal!);
+            return sessionErr!.Value;
         }
         if (_catalog!.ActiveConnection!.CheckNotConnectingOrExecuting(out CallResult? connRes))
         {
@@ -643,15 +667,15 @@ internal sealed unsafe class AdoxTablesObject : AdoObject
 
     private CallResult Delete(nint arg)
     {
-        if (ActiveSession(out Failure? refusal) is not { } session)
+        if (ActiveSession(out CallResult? sessionErr) is not { } session)
         {
-            return CallResult.Fail(refusal!);
+            return sessionErr!.Value;
         }
         if (_catalog!.ActiveConnection!.CheckNotConnectingOrExecuting(out CallResult? connRes))
         {
             return connRes!.Value;
         }
-        if (CatalogTables(session, out refusal) is not { } tables)
+        if (CatalogTables(session, out Failure? refusal) is not { } tables)
         {
             return CallResult.Fail(refusal!);
         }
@@ -795,16 +819,21 @@ internal sealed unsafe class AdoxViewsObject : AdoObject
         base.OnFinalRelease();
     }
 
-    private AdoOpenSession? ActiveSession(out Failure? refusal)
+    private AdoOpenSession? ActiveSession(out CallResult? errorResult)
     {
-        if (_catalog is null || _catalog.ActiveConnection is not { IsOpen: true, OpenSession: { } session })
+        if (_catalog?.ActiveConnection is { } activeConn && !activeConn.TryEnsureConnected(out CallResult? connRes))
         {
-            refusal = Failure.NotModelled(
-                "NotModelled.AdoxNoActiveConnection",
-                "ADOX.Views requires an open CalcDb ADODB.Connection assigned to Catalog.ActiveConnection");
+            errorResult = connRes;
             return null;
         }
-        refusal = null;
+        if (_catalog is null || _catalog.ActiveConnection is not { IsOpen: true, OpenSession: { } session })
+        {
+            errorResult = CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoxNoActiveConnection",
+                "ADOX.Views requires an open CalcDb ADODB.Connection assigned to Catalog.ActiveConnection"));
+            return null;
+        }
+        errorResult = null;
         return session;
     }
 
@@ -830,18 +859,18 @@ internal sealed unsafe class AdoxViewsObject : AdoObject
 
     private CallResult GetCount()
     {
-        if (ActiveSession(out Failure? refusal) is not { } session)
+        if (ActiveSession(out CallResult? sessionErr) is not { } session)
         {
-            return CallResult.Fail(refusal!);
+            return sessionErr!.Value;
         }
         return Int32(CatalogViews(session).Count);
     }
 
     private CallResult Refresh()
     {
-        if (ActiveSession(out Failure? refusal) is not { } session)
+        if (ActiveSession(out CallResult? sessionErr) is not { } session)
         {
-            return CallResult.Fail(refusal!);
+            return sessionErr!.Value;
         }
         var currentNames = new HashSet<string>(CatalogViews(session).Select(static e => e.Name), StringComparer.OrdinalIgnoreCase);
         foreach (KeyValuePair<string, AdoxViewObject> pair in _viewObjects.ToArray())
@@ -857,9 +886,9 @@ internal sealed unsafe class AdoxViewsObject : AdoObject
 
     private CallResult Item(nint arg)
     {
-        if (ActiveSession(out Failure? refusal) is not { } session)
+        if (ActiveSession(out CallResult? sessionErr) is not { } session)
         {
-            return CallResult.Fail(refusal!);
+            return sessionErr!.Value;
         }
         List<CatalogEntry> views = CatalogViews(session);
         CatalogEntry? target = null;
@@ -1325,6 +1354,10 @@ internal sealed unsafe class AdoxColumnObject : AdoObject
 
     private CallResult GetProperties()
     {
+        if (_typeRefusal is { } refusal)
+        {
+            return CallResult.Fail(refusal);
+        }
         if (_properties is null)
         {
             if (ParentCatalog is null)

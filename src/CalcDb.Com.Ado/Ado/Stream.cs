@@ -621,22 +621,14 @@ internal sealed unsafe class StreamObject : AdoObject
         }
         if (numChars == AdReadLine)
         {
-            string all = DecodeUtf16Le(_position, availChars);
             // r-q-ado-misc/stream-text-ops #21, r-q45-querydef-stream-rollback/stream-read-bounds #66,
             // r-q76-lab-ready-gate/ado-param-reuse-and-stream-lineseparator c6bc00e0c6.a1 calls 207..235:
-            // scan for LineSeparator up to the first embedded NUL; if found, return prefix and advance past separator, else consume to EOS.
-            int nulIdx = all.IndexOf('\0');
-            ReadOnlySpan<char> scanPrefix = nulIdx >= 0 ? all.AsSpan(0, nulIdx) : all.AsSpan();
-            string sep = LineSeparatorString;
-            int sepIdx = scanPrefix.IndexOf(sep.AsSpan(), StringComparison.Ordinal);
-            if (sepIdx >= 0)
-            {
-                string line = all[..sepIdx];
-                _position += (sepIdx + sep.Length) * 2;
-                return Text(line);
-            }
-            _position = _bytes.Count;
-            return Text(all);
+            // scan only the current line prefix up to LineSeparator or first embedded NUL in O(L) without decoding the tail.
+            ReadOnlySpan<byte> allBytes = CollectionsMarshal.AsSpan(_bytes);
+            ScanUnicodeLine(allBytes, _position, out int lineCharCount, out int nextPosition);
+            string line = DecodeUtf16Le(_position, lineCharCount);
+            _position = nextPosition;
+            return Text(line);
         }
 
         int takeChars = Math.Min(numChars, availChars);
@@ -696,6 +688,54 @@ internal sealed unsafe class StreamObject : AdoObject
         // r-q74-lab-ready-gate/com-stream-dao-readonly-find-olechunk-accdb 09ce34c140.a1 calls 19, 45, 55.
         _position = _bytes.Count;
         return Text(decoded);
+    }
+
+    private void ScanUnicodeLine(ReadOnlySpan<byte> bytes, int start, out int lineCharCount, out int nextPosition)
+    {
+        int availChars = (bytes.Length - start) / 2;
+        for (int c = 0; c < availChars; c++)
+        {
+            int idx = start + (c * 2);
+            char ch = (char)(bytes[idx] | (bytes[idx + 1] << 8));
+            if (ch == '\0')
+            {
+                break;
+            }
+            if (_lineSeparator == AdCrLf)
+            {
+                if (ch == '\r' && c + 1 < availChars)
+                {
+                    int nextIdx = idx + 2;
+                    char nextCh = (char)(bytes[nextIdx] | (bytes[nextIdx + 1] << 8));
+                    if (nextCh == '\n')
+                    {
+                        lineCharCount = c;
+                        nextPosition = nextIdx + 2;
+                        return;
+                    }
+                }
+            }
+            else if (_lineSeparator == AdLf)
+            {
+                if (ch == '\n')
+                {
+                    lineCharCount = c;
+                    nextPosition = idx + 2;
+                    return;
+                }
+            }
+            else if (_lineSeparator == AdCr)
+            {
+                if (ch == '\r')
+                {
+                    lineCharCount = c;
+                    nextPosition = idx + 2;
+                    return;
+                }
+            }
+        }
+        lineCharCount = availChars;
+        nextPosition = bytes.Length;
     }
 
     private void ScanUtf8Line(ReadOnlySpan<byte> bytes, int start, out int lineEnd, out int nextPosition)
@@ -781,20 +821,9 @@ internal sealed unsafe class StreamObject : AdoObject
             {
                 return CallResult.Nothing;
             }
-            int availChars = (_bytes.Count - _position) / 2;
-            string all = DecodeUtf16Le(_position, availChars);
-            int nulIdx = all.IndexOf('\0');
-            ReadOnlySpan<char> scanPrefix = nulIdx >= 0 ? all.AsSpan(0, nulIdx) : all.AsSpan();
-            string sep = LineSeparatorString;
-            int sepIdx = scanPrefix.IndexOf(sep.AsSpan(), StringComparison.Ordinal);
-            if (sepIdx >= 0)
-            {
-                _position += (sepIdx + sep.Length) * 2;
-            }
-            else
-            {
-                _position = _bytes.Count;
-            }
+            ReadOnlySpan<byte> allBytes = CollectionsMarshal.AsSpan(_bytes);
+            ScanUnicodeLine(allBytes, _position, out _, out int nextPosition);
+            _position = nextPosition;
             return CallResult.Nothing;
         }
         if (IsUtf8Charset(_charset))

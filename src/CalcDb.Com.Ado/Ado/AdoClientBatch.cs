@@ -1054,6 +1054,13 @@ internal sealed unsafe class ClientRowBuffer
             }
 
             // resyncValues == 2 (adResyncAllValues)
+            if (row.State == ClientRowState.Deleted)
+            {
+                refusal = Failure.NotModelled(
+                    "NotModelled.AdoResyncPendingDeletedRow",
+                    "Client Recordset.Resync on a row with a pending batch Delete is not recorded");
+                return false;
+            }
             if (row.State == ClientRowState.New)
             {
                 // Pending AddNew not in DB: removing it fails 0x80040E23.
@@ -1078,6 +1085,7 @@ internal sealed unsafe class ClientRowBuffer
                 row.HasUnpostedPut = false;
                 row.ImmediateOk = false;
                 row.StagingOrder = 0;
+                _version++;
             }
             else if (refusal is not null)
             {
@@ -1675,7 +1683,12 @@ internal sealed unsafe class ClientRowBuffer
             case 7:
                 return CoerceScalarForAdoType(in incoming, VarType.Date, isByte: false, errorIid, out providerError);
             case 131:
-                return CoerceScalarForAdoType(in incoming, VarType.Decimal, isByte: false, errorIid, out providerError);
+            {
+                OwnedVariant? coercedDec = CoerceScalarForAdoType(in incoming, VarType.Decimal, isByte: false, errorIid, out providerError);
+                return coercedDec is null
+                    ? null
+                    : RescaleNumericForClient(coercedDec, desc.Precision, desc.NumericScale, errorIid, out providerError, out refusal);
+            }
             case 202 or 203:
             {
                 OwnedVariant? coercedText = incoming.Type == VarType.Bstr
@@ -1884,6 +1897,11 @@ internal sealed unsafe class ClientRowBuffer
                         return null;
                     }
                     int len = shape[0].Count;
+                    if (col.TypeCode == NativeTypes.Binary && col.Length > 0 && len > col.Length)
+                    {
+                        providerError = AdoSqlErrors.MultipleStepOn(errorIid);
+                        return null;
+                    }
                     nint copy = SafeArrays.Create(VarType.UI1, (0, len));
                     if (len > 0)
                     {
@@ -1906,7 +1924,12 @@ internal sealed unsafe class ClientRowBuffer
                 providerError = AdoSqlErrors.MultipleStepOn(errorIid);
                 return null;
             case NativeTypes.Numeric:
-                return CoerceScalar(in incoming, VarType.Decimal, col, errorIid, out providerError, out refusal);
+            {
+                OwnedVariant? coercedDec = CoerceScalar(in incoming, VarType.Decimal, col, errorIid, out providerError, out refusal);
+                return coercedDec is null
+                    ? null
+                    : RescaleNumericForClient(coercedDec, col.NumericPrecision, col.NumericScale, errorIid, out providerError, out refusal);
+            }
             case NativeTypes.Complex:
                 refusal = Failure.NotModelled(
                     "NotModelled.AdoComplexWrite",
@@ -1918,6 +1941,81 @@ internal sealed unsafe class ClientRowBuffer
                     $"Client Field.Value assignment of {incoming.Type} into column '{col.Name}' (type {col.TypeCode}) is not recorded");
                 return null;
         }
+    }
+
+    private static OwnedVariant? RescaleNumericForClient(
+        OwnedVariant converted,
+        byte precision,
+        byte numericScale,
+        in Guid errorIid,
+        out MappedProviderError? providerError,
+        out Failure? refusal)
+    {
+        providerError = null;
+        refusal = null;
+        bool isDraftDecimal38 = precision == 38 && numericScale == 0;
+        if (!isDraftDecimal38 && (precision is 0 or > 28 || numericScale > precision))
+        {
+            return converted;
+        }
+        DecimalValue dv = converted.AsDecimal();
+        UInt128 magnitude = ((UInt128)dv.High32 << 64) | dv.Low64;
+        byte scale = dv.Scale;
+        if (magnitude == 0)
+        {
+            scale = numericScale;
+        }
+        else
+        {
+            while (scale > numericScale && magnitude % 10 == 0)
+            {
+                magnitude /= 10;
+                scale--;
+            }
+        }
+        if (scale > numericScale)
+        {
+            converted.Dispose();
+            refusal = Failure.NotModelled(
+                "NotModelled.AdoClientNumericScale",
+                $"Client cursor adNumeric(131) assignment with fractional scale {scale} exceeding column NumericScale {numericScale} (Precision {precision}) is not recorded");
+            return null;
+        }
+        if (!isDraftDecimal38)
+        {
+            UInt128 limit = UInt128.One;
+            for (int i = 0; i < precision; i++)
+            {
+                limit *= 10;
+            }
+            UInt128 maxBeforeScale = (limit - UInt128.One) / 10;
+            while (scale < numericScale)
+            {
+                if (magnitude > maxBeforeScale)
+                {
+                    converted.Dispose();
+                    providerError = AdoSqlErrors.MultipleStepOn(errorIid);
+                    return null;
+                }
+                magnitude *= 10;
+                scale++;
+            }
+            if (magnitude >= limit)
+            {
+                converted.Dispose();
+                providerError = AdoSqlErrors.MultipleStepOn(errorIid);
+                return null;
+            }
+        }
+        bool negative = magnitude != 0 && dv.Negative;
+        if (negative == dv.Negative
+            && scale == dv.Scale
+            && magnitude == (((UInt128)dv.High32 << 64) | dv.Low64))
+        {
+            return converted;
+        }
+        converted.Dispose();
+        return OwnedVariant.FromDecimal(new DecimalValue(scale, negative, (uint)(magnitude >> 64), (ulong)magnitude));
     }
 
     private static OwnedVariant? CoerceScalar(
