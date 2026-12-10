@@ -179,6 +179,9 @@ public static class SqlMessages
     /// <summary>3127 for an unknown destination column in INSERT INTO (r-def-expr-sql/sql-insert-values-forms).</summary>
     public static string UnknownInsertField(string name) => $"The INSERT INTO statement contains the following unknown field name: '{name}'. Make sure you have typed the name correctly, and try the operation again.";
 
+    /// <summary>3352 for an unaliased expression in INSERT INTO SELECT without a destination column list (evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr 354891b4ce.a1 call 156).</summary>
+    public static string NoDestinationFieldName(string expr) => $"No destination field name in INSERT INTO statement ({expr}).";
+
     /// <summary>3346 when INSERT value/SELECT column count differs from destination count (r-err-1b/sql-insert-count-mismatch, r-sql-2-3/act-ins-mapping).</summary>
     public const string ValueFieldCountMismatch = "Number of query values and destination fields are not the same.";
 

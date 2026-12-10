@@ -517,7 +517,7 @@ internal sealed class CatalogRelationshipProbe(
             }
         }
 
-        return CombineOutcome([], parentFailures, cascadingTables, openDetail, cascades);
+        return CombineOutcome([], parentFailures, cascadingTables, openDetail, cascades, isDelete: true);
     }
 
     private bool TryPlanUpdateCascades(
@@ -939,7 +939,8 @@ internal sealed class CatalogRelationshipProbe(
         List<string> parentFailures,
         List<string> cascadingTables,
         string? openDetail,
-        List<CascadeStep>? cascades)
+        List<CascadeStep>? cascades,
+        bool isDelete = false)
     {
         if (childFailures.Count > 0 && parentFailures.Count > 0)
         {
@@ -949,7 +950,7 @@ internal sealed class CatalogRelationshipProbe(
         {
             return RelationshipOutcome.AmbiguousOrder($"multiple enforced relationships failed 3201 ({string.Join(", ", childFailures)}): reporting order is open (qualified.md CAT-D Open)");
         }
-        if (parentFailures.Count > 1)
+        if (!isDelete && parentFailures.Count > 1)
         {
             return RelationshipOutcome.AmbiguousOrder($"multiple enforced relationships failed 3200 ({string.Join(", ", parentFailures)}): reporting order is open");
         }
@@ -969,8 +970,10 @@ internal sealed class CatalogRelationshipProbe(
         {
             return RelationshipOutcome.MissingParent(childFailures[0]);
         }
-        if (parentFailures.Count == 1)
+        if (parentFailures.Count >= 1)
         {
+            // evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr (354891b4ce.a1 calls 146-150):
+            // parent DELETE failing 2+ enforced FKs reports the first failing FK (3200) in MSysRelationships creation order.
             return RelationshipOutcome.HasChildren(parentFailures[0]);
         }
         return RelationshipOutcome.Admit(cascades is { Count: > 0 } ? cascades : null);

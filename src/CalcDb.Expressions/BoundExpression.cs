@@ -404,6 +404,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
         Unary,
         Binary,
         GuidTextParamEqual,
+        LongUndeclaredParamEqual,
         Ternary,
 
         /// <summary>Like with a constant compiled pattern; <see cref="Instruction.Flag"/> marks a subject that leads an index.</summary>
@@ -1100,6 +1101,42 @@ public sealed unsafe partial class BoundExpression : IDisposable
                         : ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.I2, Int64 = 0 });
                     break;
                 }
+                case Op.LongUndeclaredParamEqual:
+                {
+                    Slot fieldSlot = ins.Flag ? stack[sp - 1] : stack[sp - 2];
+                    Slot paramSlot = ins.Flag ? stack[sp - 2] : stack[sp - 1];
+                    bool fieldNull = fieldSlot.Value.Vt == (ushort)VarType.Null;
+                    bool paramNull = paramSlot.Value.Vt == (ushort)VarType.Null;
+                    bool fieldI4 = fieldSlot.Value.Vt == (ushort)VarType.I4;
+                    int fieldVal = fieldI4 ? (int)fieldSlot.Value.Int64 : 0;
+                    int paramVal = 0;
+                    bool paramOk = paramSlot.Value.Vt == (ushort)VarType.I4
+                        ? (paramVal = (int)paramSlot.Value.Int64) == paramVal
+                        : paramSlot.Value.Vt == (ushort)VarType.Bstr
+                            && TryParseStrictSignedInt(Bstrs.Chars(paramSlot.Value.Pointer), out paramVal);
+                    Release(ref stack[sp - 1]);
+                    Release(ref stack[sp - 2]);
+                    sp -= 2;
+                    if (!fieldNull && !paramNull && (!fieldI4 || !paramOk))
+                    {
+                        LastFailure = ExpressionFailure.Open(
+                            ExpressionPhase.Evaluate,
+                            "NotModelled.ParameterComparison",
+                            "comparing a Long column against an unrecorded undeclared parameter value form in WHERE");
+                        Unwind(sp);
+                        return false;
+                    }
+                    if (fieldNull || paramNull)
+                    {
+                        r = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Null });
+                    }
+                    else
+                    {
+                        r = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.I2, Int64 = fieldVal == paramVal ? -1 : 0 });
+                        booleanTag = true;
+                    }
+                    break;
+                }
                 default:
                     r = Between(ref sp, ins);
                     break;
@@ -1317,6 +1354,28 @@ public sealed unsafe partial class BoundExpression : IDisposable
         dt2 = default;
         fail = ScalarOutcome.Fail(ScalarFailure.Ace(AceError.TypeMismatch, desc.Site, desc.Operation));
         return false;
+    }
+
+    private static bool TryParseStrictSignedInt(ReadOnlySpan<char> text, out int value)
+    {
+        value = 0;
+        if (text.IsEmpty)
+        {
+            return false;
+        }
+        int start = text[0] == '-' ? 1 : 0;
+        if (start >= text.Length)
+        {
+            return false;
+        }
+        for (int i = start; i < text.Length; i++)
+        {
+            if (!char.IsAsciiDigit(text[i]))
+            {
+                return false;
+            }
+        }
+        return int.TryParse(text, System.Globalization.NumberStyles.AllowLeadingSign, System.Globalization.CultureInfo.InvariantCulture, out value);
     }
 
     private static readonly System.Buffers.SearchValues<char> UnprobedGuidDelimiters =
@@ -2284,6 +2343,24 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     }
                 }
             }
+            if (schema.IsWhereContext && node.Operation == ScalarOperation.Equal)
+            {
+                bool leftLongField = HasFieldTypeCode(node.Left!, NativeTypes.Long);
+                bool rightLongField = !leftLongField && HasFieldTypeCode(node.Right!, NativeTypes.Long);
+                if (leftLongField || rightLongField)
+                {
+                    SyntaxNode other = leftLongField ? node.Right! : node.Left!;
+                    if (schema.Substitute(other) is { Origin: OperandOrigin.Parameter, IsDeclaredParameter: false })
+                    {
+                        // evidence/r-sql-1/b-parameters (f46d9b1572.a1 calls 44, 47): WHERE ... OR id = pC with undeclared
+                        // parameter pC assigned VT_I4 3 (adapted via CStr to VT_BSTR "3") matches id = 3 cleanly.
+                        Bound leftParam = Bind(node.Left!, at);
+                        Bound rightParam = Bind(node.Right!, at + 1);
+                        Program.Add(new Instruction(Op.LongUndeclaredParamEqual, 0, -1, Flag: !leftLongField));
+                        return new Bound(StaticType.Boolean, BooleanExpression, Math.Max(leftParam.Depth, rightParam.Depth + 1));
+                    }
+                }
+            }
             Bound left = Bind(node.Left!, at);
             Bound right = Bind(node.Right!, at + 1);
             Program.Add(new Instruction(Op.Binary, 0, Descriptor(node.Operation, node.Offset, 2, left.Contract, right.Contract)));
@@ -2293,10 +2370,12 @@ public sealed unsafe partial class BoundExpression : IDisposable
             return new Bound(comparison || logical ? StaticType.Boolean : StaticType.Value, contract, Math.Max(left.Depth, right.Depth + 1));
         }
 
-        private bool IsGuidFieldNode(SyntaxNode node) =>
+        private bool IsGuidFieldNode(SyntaxNode node) => HasFieldTypeCode(node, NativeTypes.Guid);
+
+        private bool HasFieldTypeCode(SyntaxNode node, byte typeCode) =>
             schema.Substitute(node) is null
             && node is { Kind: SyntaxKind.Name, Text: { } name }
-            && schema.Resolve(name, out _)?.Column.TypeCode == NativeTypes.Guid;
+            && schema.Resolve(name, out _)?.Column.TypeCode == typeCode;
 
         private Bound IsNull(SyntaxNode operand, bool negated, int site, int at)
         {

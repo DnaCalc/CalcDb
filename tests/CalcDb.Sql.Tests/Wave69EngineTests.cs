@@ -396,9 +396,19 @@ public sealed unsafe class Wave69EngineTests
         using OwnedVariant numStrDate = OwnedVariant.FromText("5");
         Assert.Equal(3421, SqlParameters.Adapt(pPlan.Parameters[2], *numStrDate.Pointer, db.Context, out _)?.Number);
 
-        // Undeclared implicit parameter keeps NotModelled.ParameterValue for I4->Text (r-sql-1/b-parameters).
+        // Undeclared implicit parameter converts VT_I4 via CStr to VT_BSTR (evidence/r-expr-1/b-numeric-text-compare #234,
+        // r-expr-1/pat-06-null-and-operand-order #280, d131660665.a1 calls 75-78).
         var undeclaredTextParam = new QueryParameter("pC", 10, Declared: false, FieldType: null);
-        Assert.Equal("NotModelled.ParameterValue", SqlParameters.Adapt(undeclaredTextParam, pI4, db.Context, out _)?.NotModelled);
+        Assert.Null(SqlParameters.Adapt(undeclaredTextParam, pI4, db.Context, out NativeVariant undeclaredTxt));
+        try
+        {
+            Assert.Equal((ushort)VarType.Bstr, undeclaredTxt.Vt);
+            Assert.Equal("123", Bstrs.Chars(undeclaredTxt.Pointer).ToString());
+        }
+        finally
+        {
+            SqlParameters.Release(ref undeclaredTxt);
+        }
     }
 
     private static void AssertBindAce3091(WritableSqlFixture db, string sql, string expectedMessage)

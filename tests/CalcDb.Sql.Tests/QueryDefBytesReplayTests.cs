@@ -481,7 +481,6 @@ public sealed class QueryDefBytesReplayTests
     [InlineData("SELECT ID FROM T, U", "NotModelled.QueryDefMultipleSources")]
     [InlineData("SELECT ID FROM (SELECT ID FROM T)", "NotModelled.QueryDefSubquery")]
     [InlineData("SELECT ID FROM T WITH OWNERACCESS OPTION", "NotModelled.QueryDefOwnerAccess")]
-    [InlineData("PARAMETERS pV Long; DELETE FROM T WHERE ID = pV", "NotModelled.QueryDefActionParameters")]
     [InlineData("TRANSFORM Count(ID) SELECT V FROM T GROUP BY V PIVOT W IN ('a','b')", "NotModelled.QueryDefPivotIn")]
     [InlineData("SELECT ID FROM T UNION SELECT ID FROM T UNION SELECT ID FROM T UNION SELECT ID FROM T", "NotModelled.QueryDefMultiUnion")]
     [InlineData("DROP TABLE T", "NotModelled.QueryDefDdlStatement")]

@@ -2263,19 +2263,13 @@ public sealed partial class SchemaWriterTests
             Assert.False(alterCascade.PublishedAny);
             Assert.NotNull(alterCascade.Refused?.NotWritten);
 
-            // Self-reference refused on both CREATE TABLE and ALTER TABLE.
-            SchemaOutcome selfCreate = session.Writer().CreateTable(
+            // Self-reference on ADO CREATE TABLE remains unrecorded (SQL CREATE TABLE and ALTER TABLE self-ref are recorded in 354891b4ce.a1).
+            SchemaOutcome selfCreateAdo = session.Writer().CreateTable(
                 session.Workspace,
-                new("S1", [Long("ID"), Long("K")], SchemaRoute.Sql, [new("PK_S1", ["ID"], PrimaryKey: true)], new NewForeignKey("FK_S1", ["K"], "S1", ["ID"])),
+                new("S1", [Long("ID"), Long("K")], SchemaRoute.Ado, [new("PK_S1", ["ID"], PrimaryKey: true)], new NewForeignKey("FK_S1", ["K"], "S1", ["ID"])),
                 2, 2);
-            Assert.False(selfCreate.Succeeded);
-            Assert.False(selfCreate.PublishedAny);
-            SchemaOutcome selfAlter = session.Writer().AddForeignKey(
-                session.Workspace,
-                new("T", new NewForeignKey("FK_TS", ["K"], "T", ["ID"]), SchemaRoute.Sql),
-                2, 2);
-            Assert.False(selfAlter.Succeeded);
-            Assert.False(selfAlter.PublishedAny);
+            Assert.False(selfCreateAdo.Succeeded);
+            Assert.False(selfCreateAdo.PublishedAny);
 
             // Non-Long FK column, non-PK UNIQUE parent target, 0-PK child CREATE TABLE, and duplicate name on child refuse without writing.
             SchemaOutcome textFk = session.Writer().AddForeignKey(
@@ -2299,20 +2293,20 @@ public sealed partial class SchemaWriterTests
                 2, 2);
             Assert.False(dupChildIdx.Succeeded);
 
-            // Gate 4 Findings #1, #3, #4: 1-to-1 PK/UNIQUE-overlapping FK, Counter child FK on ALTER, ADO ALTER FK,
-            // 0-PK child on ALTER, and 2-col ALTER FK all refuse without writing.
+            // Gate 4 Findings #1, #3, #4: 1-to-1 CREATE TABLE FK, ADO ALTER FK refuse without writing.
+            // (ALTER TABLE PK-overlapping 1-to-1 FK is recorded in evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr 354891b4ce.a1.)
             SchemaOutcome oneToOneCreate = session.Writer().CreateTable(
                 session.Workspace,
                 new("OneToOne", [Long("ID")], SchemaRoute.Sql, [new("PK_O", ["ID"], PrimaryKey: true)], new NewForeignKey("FK_O", ["ID"], "P", ["ID"])),
                 2, 2);
             Assert.False(oneToOneCreate.Succeeded);
             Assert.Contains("1-to-1", oneToOneCreate.Refused?.NotWritten);
-            SchemaOutcome oneToOneAlter = session.Writer().AddForeignKey(
+            SchemaOutcome selfOneToOneCreate = session.Writer().CreateTable(
                 session.Workspace,
-                new("T", new NewForeignKey("FK_T_PK", ["ID"], "P", ["ID"]), SchemaRoute.Sql),
+                new("SelfOneToOne", [Long("ID")], SchemaRoute.Sql, [new("PK_SO", ["ID"], PrimaryKey: true)], new NewForeignKey("FK_SO", ["ID"], "SelfOneToOne", ["ID"])),
                 2, 2);
-            Assert.False(oneToOneAlter.Succeeded);
-            Assert.Contains("1-to-1", oneToOneAlter.Refused?.NotWritten);
+            Assert.False(selfOneToOneCreate.Succeeded);
+            Assert.Contains("1-to-1", selfOneToOneCreate.Refused?.NotWritten);
             SchemaOutcome adoAlterFk = session.Writer().AddForeignKey(
                 session.Workspace,
                 new("T", new NewForeignKey("FK_ADO", ["K"], "P", ["ID"]), SchemaRoute.Ado),
@@ -2364,9 +2358,24 @@ public sealed partial class SchemaWriterTests
                 new("T_Uq", new NewForeignKey("FK_UQ_CHILD", ["U"], "P", ["ID"]), SchemaRoute.Sql),
                 2, 2);
             Assert.False(uqAlter.Succeeded);
-            Assert.Contains("1-to-1", uqAlter.Refused?.NotWritten);
+            Assert.Contains("secondary index", uqAlter.Refused?.NotWritten);
 
             Assert.Equal(beforeExtraAlter, session.File.Snapshot());
+
+            // evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr (354891b4ce.a1 calls 113-137):
+            // SQL CREATE TABLE / ALTER TABLE self-referencing FK and ALTER TABLE 1-to-1 FK overlapping PK succeed.
+            Assert.True(session.Writer().CreateTable(
+                session.Workspace,
+                new("S1", [Long("ID"), Long("K")], SchemaRoute.Sql, [new("PK_S1", ["ID"], PrimaryKey: true)], new NewForeignKey("FK_S1", ["K"], "S1", ["ID"])),
+                2, 2).Succeeded);
+            Assert.True(session.Writer().AddForeignKey(
+                session.Workspace,
+                new("T", new NewForeignKey("FK_TS", ["K"], "T", ["ID"]), SchemaRoute.Sql),
+                2, 2).Succeeded);
+            Assert.True(session.Writer().AddForeignKey(
+                session.Workspace,
+                new("T", new NewForeignKey("FK_T_PK", ["ID"], "P", ["ID"]), SchemaRoute.Sql),
+                2, 2).Succeeded);
 
             // Multi-FK referencing the same parent or distinct parents (ascending negative MSysObjects.Id) is now recorded in
             // evidence/r-q54-excl-ddl-ix-cmd/second-fk-negid-and-lvalchild-accdb and second-fk-negid-and-lvalchild-mdb.

@@ -492,6 +492,7 @@ public static class DdlBinder
                     break;
                 }
                 case DdlTypeKind.Text:
+                case DdlTypeKind.FixedText:
                 {
                     int size = col.DataType.Size ?? 255;
                     if (size == 0)
@@ -499,7 +500,12 @@ public static class DdlBinder
                         // r-def-expr-sql/ddl-type-names-accdb accepts TEXT(0); SchemaWriter requires 1..255.
                         return Fail(BindOpen("NotModelled.DdlTextZeroSize", $"TEXT(0) on column '{col.Name}' is not modelled in SchemaWriter"), out failure);
                     }
-                    boundField = new NewField(col.Name, NewFieldType.Text, size, Required: required, UnicodeCompression: col.WithCompression);
+                    bool fixedLayout = col.DataType.Kind == DdlTypeKind.FixedText;
+                    if (fixedLayout && (col.WithCompression || route != SchemaRoute.Ado))
+                    {
+                        return Fail(BindOpen("NotModelled.DdlFieldType", $"CREATE TABLE column '{col.Name}' fixed NCHAR({size}) with compression or non-ADO route is not recorded"), out failure);
+                    }
+                    boundField = new NewField(col.Name, NewFieldType.Text, size, Required: required, UnicodeCompression: col.WithCompression, FixedLayout: fixedLayout);
                     break;
                 }
                 case DdlTypeKind.Memo:
@@ -739,9 +745,10 @@ public static class DdlBinder
             {
                 return Fail(BindOpen("NotModelled.DdlForeignKeyAction", "ON DELETE/UPDATE CASCADE is recorded only on the ADO route (evidence/r-q34-ddl-sweep/fk-cascade-*-ado, r-q50-jk44-ddl-vis/ddl-multi-constraint-table-*)"), out failure);
             }
-            if (NamesEqual(stmt.TableName, refTableName))
+            bool isSelfRef = NamesEqual(stmt.TableName, refTableName);
+            if (isSelfRef && route != SchemaRoute.Sql)
             {
-                return Fail(BindOpen("NotModelled.DdlForeignKey", "self-referencing FOREIGN KEY is not modelled in SchemaWriter"), out failure);
+                return Fail(BindOpen("NotModelled.DdlForeignKey", $"self-referencing FOREIGN KEY '{fkName}' on {route} route is not recorded"), out failure);
             }
             if (fkCols.Count is < 1 or > 2)
             {
@@ -759,16 +766,6 @@ public static class DdlBinder
                 {
                     return Fail(BindOpen("NotModelled.DdlForeignKey", $"FOREIGN KEY on {fkCol.DataType.Kind} column '{fkCol.Name}' is not recorded (evidence/r-q34-ddl-sweep/fk-* records Long columns only)"), out failure);
                 }
-                foreach (string pkColName in indexes[0].Fields)
-                {
-                    switch (FieldNameComparison.FieldNameLookupClashOf(pkColName, fkCol.Name, sortOrder, out string? pkFkUndecided))
-                    {
-                        case FieldNameClash.Duplicate:
-                            return Fail(BindOpen("NotModelled.DdlForeignKey", $"CREATE TABLE FOREIGN KEY '{fkName}' overlaps child PRIMARY KEY column '{pkColName}' (1-to-1 / PK-overlapping FOREIGN KEY is not recorded in evidence/r-q34-ddl-sweep/fk-*)"), out failure);
-                        case FieldNameClash.Undecided:
-                            return Fail(BindOpen("NotModelled.DdlFieldNamePair", pkFkUndecided!), out failure);
-                    }
-                }
                 fkBoundCols.Add(fkCol.Name);
             }
             switch (FieldNameComparison.ConstraintNameLookupClashOf(indexes[0].Name, fkName, sortOrder, out string? fkClashUndecided))
@@ -778,13 +775,36 @@ public static class DdlBinder
                 case FieldNameClash.Undecided:
                     return Fail(BindOpen("NotModelled.DdlFieldNamePair", fkClashUndecided!), out failure);
             }
-            if (!TryResolveReferencedColumns(database, sortOrder, refTableName, refCols, out List<string>? refBoundCols, out SqlFailure? refFailure))
+            List<string>? refBoundCols;
+            if (isSelfRef)
             {
-                return Fail(refFailure!, out failure);
+                if (refCols is null)
+                {
+                    refBoundCols = [.. indexes[0].Fields];
+                }
+                else
+                {
+                    refBoundCols = new List<string>(refCols.Count);
+                    foreach (string rc in refCols)
+                    {
+                        if (!TryResolveFieldName(rc, colNames, sortOrder, out int rcIdx, out SqlFailure? rcUndecided) || rcIdx < 0)
+                        {
+                            return Fail(rcUndecided ?? BindAce(3409, SqlMessages.InvalidIndexOrRelationField(rc)), out failure);
+                        }
+                        refBoundCols.Add(columns[rcIdx].Name);
+                    }
+                }
             }
-            if (database is ISqlSchemaDatabase sdParentUse && sdParentUse.IsTableInUse(refTableName))
+            else
             {
-                return Fail(BindOpen("NotModelled.DdlTableInUsePrecedence", $"held referenced parent table '{refTableName}' in CREATE TABLE FOREIGN KEY"), out failure);
+                if (!TryResolveReferencedColumns(database, sortOrder, refTableName, refCols, out refBoundCols, out SqlFailure? refFailure))
+                {
+                    return Fail(refFailure!, out failure);
+                }
+                if (database is ISqlSchemaDatabase sdParentUse && sdParentUse.IsTableInUse(refTableName))
+                {
+                    return Fail(BindOpen("NotModelled.DdlTableInUsePrecedence", $"held referenced parent table '{refTableName}' in CREATE TABLE FOREIGN KEY"), out failure);
+                }
             }
             foreignKey = new NewForeignKey(fkName, fkBoundCols, refTableName, refBoundCols!, onDeleteCascade, onUpdateCascade);
         }
@@ -1038,7 +1058,7 @@ public static class DdlBinder
                 return BindAce(3090, SqlMessages.MultipleAutoNumber);
             }
         }
-        if (dataType.Kind == DdlTypeKind.Text && dataType.Size > 255)
+        if (dataType.Kind is DdlTypeKind.Text or DdlTypeKind.FixedText && dataType.Size > 255)
         {
             // r-def-expr-sql/ddl-type-names-accdb: TEXT(256) / VARCHAR(256) -> 3382.
             return BindAce(3382, SqlMessages.FieldSizeTooLong(colName));
@@ -1287,7 +1307,7 @@ public static class DdlBinder
         DdlTypeKind.Double => NativeTypes.Double,
         DdlTypeKind.DateTime => NativeTypes.DateTime,
         DdlTypeKind.Binary or DdlTypeKind.VarBinary => NativeTypes.Binary,
-        DdlTypeKind.Text => NativeTypes.Text,
+        DdlTypeKind.Text or DdlTypeKind.FixedText => NativeTypes.Text,
         DdlTypeKind.LongBinary => NativeTypes.Ole,
         DdlTypeKind.Memo => NativeTypes.Memo,
         DdlTypeKind.Guid => NativeTypes.Guid,
@@ -1915,10 +1935,6 @@ public static class DdlBinder
                     {
                         return BindOpen("NotModelled.DdlUnnamedConstraint", "unnamed FOREIGN KEY constraint in ALTER TABLE is not modelled in SchemaWriter");
                     }
-                    if (NamesEqual(stmt.TableName, tc.RefTable!))
-                    {
-                        return BindOpen("NotModelled.DdlForeignKey", "self-referencing FOREIGN KEY in ALTER TABLE is not modelled in SchemaWriter");
-                    }
                     foreach (LogicalIndex existingIdx in table.LogicalIndexes)
                     {
                         switch (FieldNameComparison.ConstraintNameLookupClashOf(existingIdx.Name, tc.Name, sortOrder, out string? clashUndecided))
@@ -1942,19 +1958,6 @@ public static class DdlBinder
                         if (col.TypeCode != NativeTypes.Long || col.IsAutoNumber)
                         {
                             return BindOpen("NotModelled.DdlForeignKey", $"ALTER TABLE ADD CONSTRAINT FOREIGN KEY on {(col.IsAutoNumber ? "Counter" : $"native type 0x{col.TypeCode:X2}")} column '{col.Name}' is not modelled in SchemaWriter (evidence/r-q34-ddl-sweep/alt-fk-* records Long columns only)");
-                        }
-                        foreach (LogicalIndex li in table.LogicalIndexes)
-                        {
-                            if (table.PhysicalOf(li) is not { } pi)
-                            {
-                                continue;
-                            }
-                            bool isPkOrUnique = li.IndexType == D.IndexDescriptor.PrimaryKeyType
-                                || (pi.Flags & D.IndexDescriptor.UniqueFlag) != 0;
-                            if (isPkOrUnique && pi.Columns.Any(ic => ic.PhysicalNumber == col.PhysicalNumber))
-                            {
-                                return BindOpen("NotModelled.DdlForeignKey", $"ALTER TABLE ADD CONSTRAINT FOREIGN KEY overlapping existing PRIMARY KEY or UNIQUE index '{li.Name}' column '{col.Name}' is not recorded (1-to-1 FK grbit/index sharing is not recorded in evidence/r-q34-ddl-sweep/alt-fk-*)");
-                            }
                         }
                     }
                     if (!TryResolveReferencedColumns(database, sortOrder, tc.RefTable!, tc.RefColumns, out List<string>? refBoundCols, out SqlFailure? refFailure))

@@ -39,6 +39,7 @@ public enum DdlTypeKind : byte
     Decimal,
     BigInt,
     DateTime2,
+    FixedText,
 }
 
 /// <summary>A parsed column data type with optional Text/Binary length, Counter (seed, increment), or ADO Decimal (precision, scale).</summary>
@@ -688,7 +689,7 @@ public static class DdlParser
                             failure = pNameFail ?? Open("NotModelled.DdlCreateProcedureSyntax", "missing or malformed parameter name in CREATE PROCEDURE");
                             return null;
                         }
-                        DdlDataType? pType = ParseDataType(isAlter: true, out failure);
+                        DdlDataType? pType = ParseDataType(isAlter: true, allowAnsi92: false, out failure);
                         if (pType is null)
                         {
                             return null;
@@ -767,7 +768,7 @@ public static class DdlParser
                     }
                     else
                     {
-                        DdlColumnDef? col = ParseColumnDef(isAlter: false, out failure);
+                        DdlColumnDef? col = ParseColumnDef(isAlter: false, allowAnsi92: allowAdoCheck, out failure);
                         if (col is null)
                         {
                             return null;
@@ -833,7 +834,7 @@ public static class DdlParser
             return false;
         }
 
-        private DdlColumnDef? ParseColumnDef(bool isAlter, out SqlFailure? failure)
+        private DdlColumnDef? ParseColumnDef(bool isAlter, bool allowAnsi92, out SqlFailure? failure)
         {
             string? colName = ReadIdentifier(isAlter ? IdentifierMode.OtherDdlName : IdentifierMode.CreateTableColumnName, out SqlFailure? reservedFail);
             if (colName is null)
@@ -842,7 +843,7 @@ public static class DdlParser
                 return null;
             }
 
-            DdlDataType? dataType = ParseDataType(isAlter, out failure);
+            DdlDataType? dataType = ParseDataType(isAlter, allowAnsi92, out failure);
             if (dataType is null)
             {
                 return null;
@@ -1131,7 +1132,7 @@ public static class DdlParser
             return false;
         }
 
-        private DdlDataType? ParseDataType(bool isAlter, out SqlFailure? failure)
+        private DdlDataType? ParseDataType(bool isAlter, bool allowAnsi92, out SqlFailure? failure)
         {
             SqlFailure InvalidType() => isAlter
                 ? Open("NotModelled.DdlAlterTypeSyntax", "invalid type or type parameter in ALTER TABLE")
@@ -1142,7 +1143,8 @@ public static class DdlParser
                 : Syntax(3290, SqlMessages.CreateTableSyntaxError);
 
             string? word = PeekWord();
-            if (word is not null && string.Equals(word, "DECIMAL", StringComparison.OrdinalIgnoreCase))
+            bool isAdoNumeric = allowAnsi92 && word is not null && string.Equals(word, "NUMERIC", StringComparison.OrdinalIgnoreCase);
+            if (word is not null && (string.Equals(word, "DECIMAL", StringComparison.OrdinalIgnoreCase) || isAdoNumeric))
             {
                 if (!allowAdoCheck)
                 {
@@ -1152,9 +1154,10 @@ public static class DdlParser
                     return null;
                 }
                 // evidence/r-q21-ddl-types/col-decimal-ado*, evidence/r-q36-publication-bytes/create-nullfix-*,
-                // evidence/r-q51-codecs-props-compact/dec-desc-keys-accdb, seek-args-decimal-accdb:
-                // ADO CREATE TABLE accepts DECIMAL and DECIMAL(precision, scale), and ADO ALTER TABLE ADD COLUMN
-                // accepts DECIMAL(precision, scale); DAO ANSI-89 keeps failing 3292.
+                // evidence/r-q51-codecs-props-compact/dec-desc-keys-accdb, seek-args-decimal-accdb,
+                // evidence/r-q77-lab-ready-gate/querydef-action-params-tabledefs-append-and-ansi92-ddl (d131660665.a1 calls 305-346):
+                // ADO CREATE TABLE accepts DECIMAL / NUMERIC and (precision, scale), and ADO ALTER TABLE ADD COLUMN
+                // accepts DECIMAL(precision, scale); DAO ANSI-89 keeps failing 3292 for DECIMAL and NotModelled/3290 for NUMERIC.
                 _p += word.Length;
                 if (TakeSymbol('('))
                 {
@@ -1194,14 +1197,24 @@ public static class DdlParser
                     : Syntax(3292, SqlMessages.FieldDefinitionSyntaxError);
                 return null;
             }
-            if (word is null || !TypeKeywords.TryGetValue(word, out DdlTypeKind kind))
+            if (word is null)
+            {
+                failure = InvalidType();
+                return null;
+            }
+            DdlTypeKind kind;
+            if (allowAnsi92 && TryGetAdoAnsi92Type(word, out DdlTypeKind adoKind))
+            {
+                kind = adoKind;
+            }
+            else if (!TypeKeywords.TryGetValue(word, out kind))
             {
                 failure = InvalidType();
                 return null;
             }
             _p += word.Length;
 
-            if (kind is DdlTypeKind.Text or DdlTypeKind.Binary or DdlTypeKind.VarBinary)
+            if (kind is DdlTypeKind.Text or DdlTypeKind.FixedText or DdlTypeKind.Binary or DdlTypeKind.VarBinary)
             {
                 if (TakeSymbol('('))
                 {
@@ -1258,6 +1271,39 @@ public static class DdlParser
 
             failure = null;
             return new DdlDataType(kind);
+        }
+
+        private static bool TryGetAdoAnsi92Type(string word, out DdlTypeKind kind)
+        {
+            // evidence/r-q77-lab-ready-gate/querydef-action-params-tabledefs-append-and-ansi92-ddl (d131660665.a1 calls 305-346):
+            // ANSI-92 DDL types admitted on ADO CREATE TABLE.
+            if (word.Equals("TINYINT", StringComparison.OrdinalIgnoreCase))
+            {
+                kind = DdlTypeKind.Byte;
+                return true;
+            }
+            if (word.Equals("SMALLDATETIME", StringComparison.OrdinalIgnoreCase))
+            {
+                kind = DdlTypeKind.DateTime;
+                return true;
+            }
+            if (word.Equals("NCHAR", StringComparison.OrdinalIgnoreCase))
+            {
+                kind = DdlTypeKind.FixedText;
+                return true;
+            }
+            if (word.Equals("NVARCHAR", StringComparison.OrdinalIgnoreCase))
+            {
+                kind = DdlTypeKind.Text;
+                return true;
+            }
+            if (word.Equals("NTEXT", StringComparison.OrdinalIgnoreCase))
+            {
+                kind = DdlTypeKind.Memo;
+                return true;
+            }
+            kind = default;
+            return false;
         }
 
         private DdlColumnConstraint? ParseColumnConstraintBody(string? name, bool isAlter, out SqlFailure? failure)
@@ -1831,7 +1877,7 @@ public static class DdlParser
                             failure = Syntax(3292, SqlMessages.FieldDefinitionSyntaxError);
                             return null;
                         }
-                        DdlColumnDef? col = ParseColumnDef(isAlter: true, out failure);
+                        DdlColumnDef? col = ParseColumnDef(isAlter: true, allowAnsi92: false, out failure);
                         if (col is null)
                         {
                             return null;
@@ -1892,7 +1938,7 @@ public static class DdlParser
                         failure = Syntax(3293, SqlMessages.AlterTableSyntaxError);
                         return null;
                     }
-                    DdlDataType? dataType = ParseDataType(isAlter: true, out failure);
+                    DdlDataType? dataType = ParseDataType(isAlter: true, allowAnsi92: false, out failure);
                     if (dataType is null)
                     {
                         return null;

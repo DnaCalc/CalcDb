@@ -1,4 +1,6 @@
 using System.Buffers.Binary;
+using System.Runtime.InteropServices;
+using System.Text;
 using CalcDb.Format;
 using CalcDb.Foundation.Diagnostics;
 using CalcDb.Storage;
@@ -118,6 +120,7 @@ public static class FieldEncoder
         }
         int? expectedWidth = column.TypeCode switch
         {
+            NativeTypes.Text => column.IsFixed && column.Length > 0 && (column.Length & 1) == 0 ? column.Length : null,
             NativeTypes.Binary => column.IsFixed && column.Length > 0 ? column.Length : null,
             NativeTypes.Complex => column.IsFixed ? 4 : null,
             NativeTypes.BigInt => column.IsFixed ? 8 : null,
@@ -150,6 +153,21 @@ public static class FieldEncoder
             case (NativeTypes.Double, NativeKind.Double) or (NativeTypes.DateTime, NativeKind.DateTime):
                 BinaryPrimitives.WriteUInt64LittleEndian(bytes, value.Bits);
                 return true;
+            case (NativeTypes.Text, NativeKind.Text):
+            {
+                // evidence/r-q77-lab-ready-gate/querydef-action-params-tabledefs-append-and-ansi92-ddl (d131660665.a1 pan1 AnsiT1.C_NChar):
+                // Fixed-width Text NCHAR(n) writes uncompressed UTF-16LE right-padded with spaces (U+0020) to column.Length bytes.
+                string text = value.Text ?? "";
+                int maxChars = bytes.Length / 2;
+                if (text.Length > maxChars)
+                {
+                    failure = $"a {text.Length}-char text value exceeds fixed Text({maxChars})";
+                    return false;
+                }
+                int written = Encoding.Unicode.GetBytes(text, bytes);
+                MemoryMarshal.Cast<byte, char>(bytes[written..]).Fill(' ');
+                return true;
+            }
             case (NativeTypes.Binary, NativeKind.Binary) when value.Bytes is { Length: > 0 } raw && raw.Length <= bytes.Length:
                 // Fixed-width BINARY(n) (evidence/r-oledb-odbc r-oledb-odbc-v2-accdb.accdb Items.Bin): right-zero-padded to column.Length.
                 bytes.Clear();

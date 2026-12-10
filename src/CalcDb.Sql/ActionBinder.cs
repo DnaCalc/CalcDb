@@ -412,9 +412,17 @@ public sealed class BoundAction : IDisposable
             }
             else
             {
-                // R-SQL-2 ACT-INS-03 (r-sql-2-3/act-ins-mapping, r-def-expr-sql/sql-insert-values-forms):
-                // INSERT INTO T SELECT ... without a target column list maps each source output column by name;
-                // an unknown name fails 3127.
+                // evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr (354891b4ce.a1 calls 156-157):
+                // INSERT INTO T SELECT ... without a target column list fails 3352 on any unaliased non-field expression;
+                // aliased or bare-column items map by name and fail 3127 if unknown (R-SQL-2 ACT-INS-03).
+                foreach (SelectItem item in select.Items)
+                {
+                    if (!item.Star && item.Alias is null && item.Expression is { } expr
+                        && expr.Syntax.Root is not { Kind: SyntaxKind.Name })
+                    {
+                        return SqlFailure.Ace(SqlPhase.Bind, 3352, SqlMessages.NoDestinationFieldName(expr.Text(select.Source).Trim()));
+                    }
+                }
                 var names = new List<string>(boundSelect.Columns.Count);
                 foreach (ResultColumn col in boundSelect.Columns)
                 {

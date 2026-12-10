@@ -2028,6 +2028,8 @@ public sealed class BoundSelect : IDisposable
             return binding;
         }
 
+        public bool IsDeclaredParameter(string name) => parameters.Any(p => p.Declared && p.Is(name));
+
         public override SlotBinding? Substitute(SyntaxNode node)
         {
             if (node.Kind != SyntaxKind.Name || node.Text is not { } name)
@@ -2504,15 +2506,29 @@ public sealed class BoundSelect : IDisposable
                     return SqlFailure.Ace(SqlPhase.Bind, 3096, $"Cannot have aggregate function in WHERE clause ({CompactExpressionQuote(where.Text(syntax.Source).Trim())}).");
                 }
                 _scope.InWhere = true;
-                SqlFailure? wf = Program(where, _scope, out BoundExpression? w);
-                _scope.InWhere = false;
+                // evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr (354891b4ce.a1 call 216):
+                // WHERE cannot reference a SELECT-list alias; ACE treats it as an unbound parameter (3061).
+                _scope.TreatAliasesAsParameters = true;
+                SqlFailure? wf;
+                try
+                {
+                    wf = Program(where, _scope, out BoundExpression? w);
+                    if (wf is null)
+                    {
+                        bound.SetWhere(w!);
+                    }
+                }
+                finally
+                {
+                    _scope.TreatAliasesAsParameters = false;
+                    _scope.InWhere = false;
+                }
                 if (wf is not null)
                 {
                     return _deferredSystemTableFailure is not null && wf.Number != 3112
                         ? _deferredSystemTableFailure
                         : wf;
                 }
-                bound.SetWhere(w!);
             }
             if (_deferredSystemTableFailure is not null)
             {
@@ -3722,6 +3738,58 @@ public sealed class BoundSelect : IDisposable
             return f.Number == 3122 ? f with { ExcerptExact = true, Quote = SqlFailure.AggregateExpression } : f;
         }
 
+        private SyntaxNode ExpandPriorAliases(SyntaxNode node, Dictionary<string, SyntaxNode> priorAliases)
+        {
+            if (node.Kind == SyntaxKind.Name && node.Text is { } name
+                && priorAliases.TryGetValue(name, out SyntaxNode? target)
+                && _scope.Slot(name) is null
+                && !_scope.IsDeclaredParameter(name))
+            {
+                return target;
+            }
+            SyntaxNode? newLeft = node.Left is { } left ? ExpandPriorAliases(left, priorAliases) : null;
+            SyntaxNode? newRight = node.Right is { } right ? ExpandPriorAliases(right, priorAliases) : null;
+            SyntaxNode[]? newItems = null;
+            if (node.Items.Count > 0)
+            {
+                for (int i = 0; i < node.Items.Count; i++)
+                {
+                    SyntaxNode child = node.Items[i];
+                    SyntaxNode expanded = ExpandPriorAliases(child, priorAliases);
+                    if (newItems is null && !ReferenceEquals(expanded, child))
+                    {
+                        newItems = [.. node.Items];
+                    }
+                    if (newItems is not null)
+                    {
+                        newItems[i] = expanded;
+                    }
+                }
+            }
+            if (ReferenceEquals(newLeft, node.Left) && ReferenceEquals(newRight, node.Right) && newItems is null)
+            {
+                return node;
+            }
+            return new SyntaxNode
+            {
+                Kind = node.Kind,
+                Operation = node.Operation,
+                Literal = node.Literal,
+                Value = node.Value,
+                Text = node.Text,
+                Bytes = node.Bytes,
+                Negated = node.Negated,
+                DoubledDelimiter = node.DoubledDelimiter,
+                Left = newLeft,
+                Right = newRight,
+                Items = newItems ?? node.Items,
+                Subquery = node.Subquery,
+                QuantifierAll = node.QuantifierAll,
+                Offset = node.Offset,
+                CloseOffset = node.CloseOffset,
+            };
+        }
+
         private SqlFailure? BindPlain()
         {
             if (syntax.Having is { } having)
@@ -3730,6 +3798,9 @@ public sealed class BoundSelect : IDisposable
                 // HAVING without GROUP BY or aggregates fails 3091 before column/expression validation.
                 return SqlFailure.Ace(SqlPhase.Bind, 3091, $"HAVING clause ({CompactExpressionQuote(having.Text(syntax.Source).Trim())}) without grouping or aggregation.");
             }
+            // evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr (354891b4ce.a1 calls 208-215):
+            // a SELECT expression may reference an earlier sibling SELECT alias when unshadowed by source columns.
+            var priorAliases = new Dictionary<string, SyntaxNode>(StringComparer.OrdinalIgnoreCase);
             foreach (SelectItem item in syntax.Items)
             {
                 if (item.Star)
@@ -3740,11 +3811,14 @@ public sealed class BoundSelect : IDisposable
                     }
                     continue;
                 }
-                if (Program(item.Expression!, _scope, out BoundExpression? program, allowBareBinary: true, allowBareGuid: true, allowBareComplex: true) is { } f)
+                SyntaxNode effectiveRoot = priorAliases.Count > 0
+                    ? ExpandPriorAliases(item.Expression!.Syntax.Root!, priorAliases)
+                    : item.Expression!.Syntax.Root!;
+                if (Program(effectiveRoot, item.Expression!, _scope, out BoundExpression? program, allowBareBinary: true, allowBareGuid: true, allowBareComplex: true) is { } f)
                 {
                     return f;
                 }
-                ResultColumn column = Column(item, program!);
+                ResultColumn column = Column(item, program!, effectiveRoot);
                 if (program!.BareField is { } field)
                 {
                     Stored(column, field);
@@ -3827,9 +3901,13 @@ public sealed class BoundSelect : IDisposable
                 }
                 else
                 {
-                    Computed(column, item.Expression!.Syntax.Root!);
+                    Computed(column, effectiveRoot);
                 }
                 bound.ColumnList.Add(column);
+                if (item.Alias is { } itemAlias)
+                {
+                    priorAliases[itemAlias] = effectiveRoot;
+                }
             }
             foreach (OrderItem o in syntax.OrderBy)
             {
@@ -4035,13 +4113,11 @@ public sealed class BoundSelect : IDisposable
             if (target.Root is not null)
             {
                 SelectItem? item = syntax.Items.FirstOrDefault(i => i.Expression is not null && ReferenceEquals(i.Expression.Syntax.Root, target.Root));
-                if (item?.Expression is { } expr)
-                {
-                    keyRoot = expr.Syntax.Root!;
-                    bool allowBareBinary = Field(keyRoot) is { TypeCode: NativeTypes.Binary };
-                    bool allowBareGuid = Field(keyRoot) is { TypeCode: NativeTypes.Guid };
-                    return Program(expr, _scope, out key, allowBareBinary, allowBareGuid);
-                }
+                Fragment fragment = item?.Expression ?? o.Expression;
+                keyRoot = target.Root;
+                bool allowBareBinary = Field(keyRoot) is { TypeCode: NativeTypes.Binary };
+                bool allowBareGuid = Field(keyRoot) is { TypeCode: NativeTypes.Guid };
+                return Program(keyRoot, fragment, _scope, out key, allowBareBinary, allowBareGuid);
             }
             if (target.Program.BareField is { } bf)
             {
@@ -4118,7 +4194,7 @@ public sealed class BoundSelect : IDisposable
             return (aText && bNum) || (bText && aNum);
         }
 
-        private ResultColumn Column(SelectItem item, BoundExpression program)
+        private ResultColumn Column(SelectItem item, BoundExpression program, SyntaxNode? rootOverride = null)
         {
             string name;
             if (item.Alias is { } alias)
@@ -4151,7 +4227,7 @@ public sealed class BoundSelect : IDisposable
                 // an unnamed expression is Expr1000 + 0-based output column index (SELECT id, v + 1 -> Expr1001).
                 name = "Expr" + (1000 + bound.ColumnList.Count).ToString(System.Globalization.CultureInfo.InvariantCulture);
             }
-            return new ResultColumn(name, program, item.Expression!.Syntax.Root);
+            return new ResultColumn(name, program, rootOverride ?? item.Expression!.Syntax.Root);
         }
 
         private void Stored(ResultColumn column, ColumnBinding field)
@@ -5535,7 +5611,12 @@ public sealed class BoundSelect : IDisposable
                     // r-sql-13b/group-expression-forms (v Mod 2, UCase(h), g & '', IIf(...), v > 5, 'k', 1 + 1, Null, r, 1, g + 0):
                     // admit non-subquery GROUP BY expressions; projected static-type check runs only if the key is projected in SELECT.
                     StaticTypeResult st = StaticTypeOf(k.Syntax.Root!, null);
-                    bool knownProjected = st.FieldType is int ft and (3 or 4 or 10) && st.InnerMatchesDao && !key.UsesSlots;
+                    // evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr (354891b4ce.a1 calls 199-205):
+                    // admit projected GROUP BY DatePart(...) (DAO Field.Type = 4 Long; SelectCursor projects VT_I2 -> VT_I4).
+                    bool isDatePart = k.Syntax.Root is { Kind: SyntaxKind.Call, Text: { } fn }
+                        && fn.Equals("DatePart", StringComparison.OrdinalIgnoreCase)
+                        && st.FieldType == 4;
+                    bool knownProjected = st.FieldType is int ft and (3 or 4 or 10) && (st.InnerMatchesDao || isDatePart) && !key.UsesSlots;
                     if (!knownProjected
                         && key.BareSlot is int derivedSlot
                         && derivedSlot >= DerivedSlot0
@@ -6358,7 +6439,15 @@ public sealed class BoundSelect : IDisposable
                     _ => null,
                 };
             }
-            if (argument.UsesSlots || argument.UsesSubqueries)
+            if (argument.UsesSubqueries)
+            {
+                return null;
+            }
+            if (kind == AggregateKind.Sum && TryConditionalNumericFieldSum(root, out (VarType Result, int Type, bool Floating) condSum))
+            {
+                return condSum;
+            }
+            if (argument.UsesSlots)
             {
                 return null;
             }
@@ -6380,6 +6469,54 @@ public sealed class BoundSelect : IDisposable
                 (AggregateKind.Min or AggregateKind.Max, 10) when s.InnerMatchesDao => (VarType.Bstr, 10, false),
                 _ => null,
             };
+        }
+        private bool TryConditionalNumericFieldSum(SyntaxNode root, out (VarType Result, int Type, bool Floating) rule)
+        {
+            rule = default;
+            if (root is not { Kind: SyntaxKind.Call, Text: { } fn, Items.Count: 3 }
+                || !fn.Equals("IIf", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+            static bool IsZeroOrNull(SyntaxNode node) =>
+                IsNullLiteral(node)
+                || (node is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Number }
+                    && node.Value.Vt is (ushort)VarType.I4 or (ushort)VarType.I2
+                    && node.Value.Int64 == 0);
+
+            SyntaxNode? colNode = null;
+            if (IsZeroOrNull(root.Items[2]))
+            {
+                colNode = root.Items[1];
+            }
+            else if (IsZeroOrNull(root.Items[1]))
+            {
+                colNode = root.Items[2];
+            }
+            if (colNode is null || Field(colNode) is not { } col)
+            {
+                return false;
+            }
+            // evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr (354891b4ce.a1 calls 180-193):
+            // Sum(IIf(cond, col, 0|Null)) returns Currency (Field.Type 5) for Currency, and Double (Field.Type 7) across
+            // YesNo, Byte, Short, Long/Counter, Single, Double, and Decimal (p <= 28); BigInt stays unrecorded.
+            byte t = col.CalculatedResultType ?? col.TypeCode;
+            if (t == NativeTypes.Currency)
+            {
+                rule = (VarType.Currency, 5, false);
+                return true;
+            }
+            if (t is NativeTypes.Boolean or NativeTypes.Byte or NativeTypes.Integer or NativeTypes.Long or NativeTypes.Single or NativeTypes.Double)
+            {
+                rule = (VarType.R8, 7, t is NativeTypes.Single or NativeTypes.Double);
+                return true;
+            }
+            if (t == NativeTypes.Numeric && col.CalculatedResultType is null && col.NumericPrecision <= 28)
+            {
+                rule = (VarType.R8, 7, true);
+                return true;
+            }
+            return false;
         }
     }
 

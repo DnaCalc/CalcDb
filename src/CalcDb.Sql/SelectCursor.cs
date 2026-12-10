@@ -7468,7 +7468,20 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     s.Count++;
                     if (a.Result == VarType.Currency)
                     {
-                        if (v.Vt != (ushort)VarType.Currency)
+                        long moneyValue;
+                        if (v.Vt == (ushort)VarType.Currency)
+                        {
+                            moneyValue = v.Int64;
+                        }
+                        else if (v.Vt is (ushort)VarType.I4 or (ushort)VarType.I2 or (ushort)VarType.UI1 or (ushort)VarType.Bool
+                            && SqlParameters.Convert(v, ScalarOperation.CCur, plan.Context, out NativeVariant converted)
+                            && converted.Vt == (ushort)VarType.Currency)
+                        {
+                            // evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr (354891b4ce.a1 calls 182, 189):
+                            // Sum(IIf(Flag = 1, C_Cur, 0)) evaluates false rows as VT_I4 0 and coerces to Currency.
+                            moneyValue = converted.Int64;
+                        }
+                        else
                         {
                             failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.AggregateArgumentType", "a Currency Sum or Avg over a value that is not VT_CY");
                             return false;
@@ -7476,7 +7489,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         long next;
                         try
                         {
-                            next = checked(s.Money + v.Int64);
+                            next = checked(s.Money + moneyValue);
                         }
                         catch (OverflowException)
                         {

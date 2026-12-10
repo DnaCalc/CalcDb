@@ -1300,7 +1300,8 @@ public sealed class DdlTests
         // out-of-scope DDL forms stay refused by name (or ACE 3289 for DAO CHECK) without writing.
         // ADO DROP CONSTRAINT on PK is unrecorded (DAO PK drop is recorded in r-q44/dropcon-pk-empty-accdb-dao).
         AssertNotModelled(db, "ALTER TABLE T DROP CONSTRAINT PK_T", "NotModelled.DdlAlterTable", ActionErrorSource.Ado);
-        AssertNotModelled(db, "ALTER TABLE T ADD CONSTRAINT FK_T FOREIGN KEY (id) REFERENCES T (id)", "NotModelled.DdlForeignKey");
+        // Populated self-referencing ALTER TABLE FK reaches SchemaWriter and refuses by name (only empty SelfB is recorded in 354891b4ce.a1).
+        AssertNotModelled(db, "ALTER TABLE T ADD CONSTRAINT FK_T FOREIGN KEY (id) REFERENCES T (id)", "NotModelled.SchemaWriter");
         AssertAceError(db, "CREATE TABLE Ck (n LONG, CONSTRAINT CK_N CHECK (n > 0))", 3289);
         AssertAceError(db, "ALTER TABLE T ADD CONSTRAINT CK_N CHECK (id > 0)", 3289);
         AssertAceError(db, "CREATE TABLE Ck (n LONG CHECK (n > 0))", 3292, ActionErrorSource.Ado);
@@ -1533,15 +1534,15 @@ public sealed class DdlTests
 
         AssertNotModelled(db, "ALTER TABLE T2 ADD CONSTRAINT FK_T2_C FOREIGN KEY (K) REFERENCES P2(ID) ON DELETE CASCADE", "NotModelled.DdlForeignKeyAction", ActionErrorSource.Ado);
         AssertNotModelled(db, "ALTER TABLE T2 ADD CONSTRAINT FK_T2_ADO FOREIGN KEY (K) REFERENCES P2(ID)", "NotModelled.DdlForeignKey", ActionErrorSource.Ado);
-        AssertNotModelled(db, "CREATE TABLE OneToOne (ID LONG CONSTRAINT PK_O PRIMARY KEY, CONSTRAINT FK_O FOREIGN KEY (ID) REFERENCES P2(ID))", "NotModelled.DdlForeignKey");
-        AssertNotModelled(db, "ALTER TABLE T2 ADD CONSTRAINT FK_T2_PK FOREIGN KEY (ID) REFERENCES P2(ID)", "NotModelled.DdlForeignKey");
-        AssertNotModelled(db, "ALTER TABLE TUq ADD CONSTRAINT FK_TU_U FOREIGN KEY (U) REFERENCES P2(ID)", "NotModelled.DdlForeignKey");
+        // T2 already contains orphan row (1, 999) while P2 is empty -> SchemaWriter refuses orphan FK creation by name.
+        AssertNotModelled(db, "ALTER TABLE T2 ADD CONSTRAINT FK_T2_PK FOREIGN KEY (ID) REFERENCES P2(ID)", "NotModelled.SchemaWriter");
         AssertNotModelled(db, "ALTER TABLE TAuto ADD CONSTRAINT FK_TA_ID FOREIGN KEY (ID) REFERENCES P2(ID)", "NotModelled.DdlForeignKey");
         var lockedParent = new LockedTableDatabase(db, "P2");
         AssertNotModelled(lockedParent, "CREATE TABLE CHeld (ID LONG CONSTRAINT PKCH PRIMARY KEY, K LONG CONSTRAINT FK_CH REFERENCES P2(ID))", "NotModelled.DdlTableInUsePrecedence");
         AssertNotModelled(lockedParent, "ALTER TABLE T2 ADD CONSTRAINT FK_T2_HELD FOREIGN KEY (K) REFERENCES P2(ID)", "NotModelled.DdlTableInUsePrecedence");
+        AssertNotModelled(db, "CREATE TABLE OneToOne (ID LONG CONSTRAINT PK_O PRIMARY KEY, CONSTRAINT FK_O FOREIGN KEY (ID) REFERENCES P2(ID))", "NotModelled.SchemaWriter");
+        AssertNotModelled(db, "ALTER TABLE TUq ADD CONSTRAINT FK_TU_U FOREIGN KEY (U) REFERENCES P2(ID)", "NotModelled.SchemaWriter");
         // Second FK referencing the same parent P is now recorded in evidence/r-q54-excl-ddl-ix-cmd/second-fk-negid-and-lvalchild-accdb and second-fk-negid-and-lvalchild-mdb.
-        AssertNotModelled(db, "CREATE TABLE SelfT (ID LONG CONSTRAINT PKS PRIMARY KEY, K LONG CONSTRAINT FK_SELF REFERENCES SelfT(ID))", "NotModelled.DdlForeignKey");
         AssertNotModelled(db, "ALTER TABLE T2 ADD CONSTRAINT FK_T2_P2 FOREIGN KEY (K) REFERENCES P2(ID)", "NotModelled.SchemaWriter");
         // ADO DROP CONSTRAINT on FK is unrecorded (DAO FK drop is recorded in r-q44/dropcon-fk-accdb-dao & mdb-dao),
         // and held parent table refuses DROP CONSTRAINT FK by name before rewriting the parent TableDef.
@@ -1549,6 +1550,12 @@ public sealed class DdlTests
         var lockedFkParent = new LockedTableDatabase(db, "P");
         AssertNotModelled(lockedFkParent, "ALTER TABLE C DROP CONSTRAINT FK_C_P", "NotModelled.DdlTableInUsePrecedence");
         Assert.Equal(beforeRefusals, db.Image.Snapshot());
+
+        // evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr (354891b4ce.a1 calls 113-137):
+        // SQL DDL CREATE TABLE / ALTER TABLE self-referencing FK and ALTER TABLE 1-to-1 FK overlapping PK now succeed.
+        Assert.True(ActionExecutor.Execute("CREATE TABLE OneC (ID LONG CONSTRAINT PK_OC PRIMARY KEY)", db).Succeeded);
+        Assert.True(ActionExecutor.Execute("ALTER TABLE OneC ADD CONSTRAINT FK_OC FOREIGN KEY (ID) REFERENCES P2(ID)", db).Succeeded);
+        Assert.True(ActionExecutor.Execute("CREATE TABLE SelfT (ID LONG CONSTRAINT PKS PRIMARY KEY, K LONG CONSTRAINT FK_SELF REFERENCES SelfT(ID))", db).Succeeded);
 
         // DAO DROP CONSTRAINT on FK succeeds and removes the relationship (r-q44/dropcon-fk-accdb-dao).
         ActionOutcome dropFk = ActionExecutor.Execute("ALTER TABLE C DROP CONSTRAINT FK_C_P", db);

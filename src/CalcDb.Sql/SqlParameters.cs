@@ -128,8 +128,11 @@ public static unsafe class SqlParameters
                     adapted = SelectValues.Copy(value);
                     return null;
                 }
-                if (parameter.Declared && parameter.DaoType == 10 && vt == VarType.I4)
+                if (parameter.DaoType == 10 && vt == VarType.I4)
                 {
+                    // evidence/r-expr-1/b-numeric-text-compare (#234, #261, #315), r-expr-1/pat-06-null-and-operand-order (#280),
+                    // and evidence/r-q77-lab-ready-gate/querydef-action-params-tabledefs-append-and-ansi92-ddl (d131660665.a1 calls 75-78:
+                    // QInsImp undeclared [pId]/[pB] <- VT_I4 3, 77): both declared and undeclared Text (DaoType 10) parameters convert VT_I4 via CStr.
                     return Convert(value, ScalarOperation.CStr, context, out adapted) ? null : refused;
                 }
                 if (vt == VarType.Empty)

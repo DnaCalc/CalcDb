@@ -76,7 +76,8 @@ public sealed record NewField(
     bool AutoIncr = false,
     string? Expression = null,
     bool AppendOnly = false,
-    bool AutoGenerateGuid = false);
+    bool AutoGenerateGuid = false,
+    bool FixedLayout = false);
 
 /// <summary>
 /// An index of a table (II-11 §28 constraint or CREATE INDEX): its name, its fields in key order, its option flags
@@ -892,6 +893,14 @@ public sealed partial class SchemaWriter
                     {
                         return new SchemaRefusal(null, $"Text field {f.Name} of size {f.Size}");
                     }
+                    if (f.FixedLayout)
+                    {
+                        if (request.Route != SchemaRoute.Ado || f.Required || f.UnicodeCompression || f.Expression is not null)
+                        {
+                            return new SchemaRefusal(null, $"fixed-layout Text field {f.Name} requires nullable uncompressed non-calculated ADO column (d131660665.a1 AnsiT1)");
+                        }
+                        fixedBytes += f.Size * 2;
+                    }
                     break;
                 case NewFieldType.Binary:
                 case NewFieldType.VarBinary:
@@ -1101,7 +1110,7 @@ public sealed partial class SchemaWriter
         {
             return new SchemaRefusal(null, $"{totalMapRows} usage-map rows ({request.AllIndexes.Count + (request.ForeignKey is not null ? 1 : 0)} index(es) and {lvalCount} LVAL column(s)) exceed single-page map capacity ({MaxSinglePageMaps})");
         }
-        (string Name, byte TypeCode, bool IsCalculated)[] fieldTypes = [.. request.Fields.Select(f => (f.Name, NativeTypeOf(f.Type), f.Expression is not null))];
+        (string Name, byte TypeCode, bool IsCalculated, bool IsFixedText)[] fieldTypes = [.. request.Fields.Select(f => (f.Name, NativeTypeOf(f.Type), f.Expression is not null, f.FixedLayout))];
         string[] fieldNames = [.. request.Fields.Select(f => f.Name)];
         if (request.AllIndexes.Count > 0)
         {
@@ -1292,24 +1301,27 @@ public sealed partial class SchemaWriter
                     {
                         return new SchemaRefusal(null, $"CREATE TABLE index '{existingIdx.Name}': logical index name sort order is recorded only for ASCII [A-Za-z0-9_] names under supported sort orders (FMT1-INDEX-ENUM Open)");
                     }
-                }
-                foreach (string fkField in fk.Fields)
-                {
-                    foreach (string pkField in request.AllIndexes[0].Fields)
+                    if (request.Route != SchemaRoute.Dao)
                     {
-                        switch (FieldNameLookupClashOf(pkField, fkField, _sortOrder, out string? pkFkUndecided))
+                        foreach (string fkField in fk.Fields)
                         {
-                            case FieldNameClash.Duplicate:
-                                return new SchemaRefusal(null, $"CREATE TABLE FOREIGN KEY '{fk.Name}' overlaps child PRIMARY KEY column '{pkField}' (1-to-1 / PK-overlapping FOREIGN KEY is not recorded in evidence/r-q34-ddl-sweep/fk-*)");
-                            case FieldNameClash.Undecided:
-                                return new SchemaRefusal(null, pkFkUndecided);
+                            foreach (string idxField in existingIdx.Fields)
+                            {
+                                switch (FieldNameLookupClashOf(fkField, idxField, _sortOrder, out string? overlapUndecided))
+                                {
+                                    case FieldNameClash.Duplicate:
+                                        return new SchemaRefusal(null, $"CREATE TABLE 1-to-1 FOREIGN KEY '{fk.Name}' overlapping constraint '{existingIdx.Name}' on '{fkField}' is not recorded (evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr 354891b4ce.a1 records ALTER TABLE PK-overlapping 1-to-1 FK only)");
+                                    case FieldNameClash.Undecided:
+                                        return new SchemaRefusal(null, overlapUndecided);
+                                }
+                            }
                         }
                     }
                 }
             }
             (string Name, byte TypeCode, bool IsAutoNumber)[] fkFieldInfos =
                 [.. request.Fields.Select(f => (f.Name, NativeTypeOf(f.Type), f.Type == NewFieldType.Counter))];
-            if (PrepareForeignKeyState(request.Name, childTable: null, fkFieldInfos, fk, isAlterTable: false, request.Route, out preparedFk) is { } fkRefusal)
+            if (PrepareForeignKeyState(request.Name, childTable: null, fkFieldInfos, fk, isAlterTable: false, request.Route, out preparedFk, request.AllIndexes) is { } fkRefusal)
             {
                 return fkRefusal;
             }
@@ -3204,7 +3216,7 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(existingRefusal, default, _pageCount);
         }
-        if (IndexRefusal(index, [.. table.Columns.Select(c => (c.Name, c.TypeCode, c.CalculatedResultType is not null || ScalarCodecs.IsCalculated(c, _d.Payload)))], allowText: true, allowExtendedCreateIndexTypes: true, route: request.Route) is { } invalid)
+        if (IndexRefusal(index, [.. table.Columns.Select(c => (c.Name, c.TypeCode, c.CalculatedResultType is not null || ScalarCodecs.IsCalculated(c, _d.Payload), c.TypeCode == NativeTypes.Text && c.IsFixed))], allowText: true, allowExtendedCreateIndexTypes: true, route: request.Route) is { } invalid)
         {
             return new SchemaOutcome(invalid, default, _pageCount);
         }
@@ -12744,8 +12756,8 @@ public sealed partial class SchemaWriter
     }
 
     private sealed record PreparedForeignKey(
-        CatalogEntry ParentEntry,
-        TableDefinition ParentTable,
+        CatalogEntry? ParentEntry,
+        TableDefinition? ParentTable,
         TableDefSpec? ParentSpec,
         LogicalIndex? ParentTargetLogical,
         IReadOnlyList<string> ChildFieldNames,
@@ -12825,7 +12837,8 @@ public sealed partial class SchemaWriter
         NewForeignKey fk,
         bool isAlterTable,
         SchemaRoute route,
-        out PreparedForeignKey? prepared)
+        out PreparedForeignKey? prepared,
+        IReadOnlyList<NewIndex>? createTableIndexes = null)
     {
         prepared = null;
         bool isDao = route == SchemaRoute.Dao;
@@ -12877,9 +12890,9 @@ public sealed partial class SchemaWriter
             return new SchemaRefusal(null, $"FOREIGN KEY '{fk.Name}' column count ({fk.Fields.Count}) does not match referenced column count ({fk.ReferencedFields.Count})");
         }
         bool isSelfRef = CatalogRelationshipContext.NamesEqual(childTableName, fk.ReferencedTable);
-        if (isSelfRef && !isDao)
+        if (isSelfRef && !isDao && route != SchemaRoute.Sql)
         {
-            return new SchemaRefusal(null, $"self-referencing FOREIGN KEY '{fk.Name}' on table '{childTableName}' is not recorded on {route} route (evidence/r-q47-bigint-expr-edges/rel-selfref-unique-* records DAO route only)");
+            return new SchemaRefusal(null, $"self-referencing FOREIGN KEY '{fk.Name}' on table '{childTableName}' is not recorded on {route} route (evidence/r-q47-bigint-expr-edges/rel-selfref-unique-* records DAO route; evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr 354891b4ce.a1 records SQL route)");
         }
 
         string[] childColNames = [.. childColumns.Select(c => c.Name)];
@@ -12911,13 +12924,20 @@ public sealed partial class SchemaWriter
             matchedChildCols.Add(childColumns[matchedIdx]);
         }
 
-        if (FindTable(fk.ReferencedTable) is not { } parentEntry)
+        CatalogEntry? parentEntry = null;
+        TableDefinition? parentTable = null;
+        if (!(isSelfRef && childTable is null))
         {
-            return new SchemaRefusal(null, $"FOREIGN KEY '{fk.Name}' references table '{fk.ReferencedTable}', which the catalog does not list");
-        }
-        if (Table(parentEntry, out string? parentFailure) is not { } parentTable)
-        {
-            return new SchemaRefusal(null, parentFailure);
+            if (FindTable(fk.ReferencedTable) is not { } foundParentEntry)
+            {
+                return new SchemaRefusal(null, $"FOREIGN KEY '{fk.Name}' references table '{fk.ReferencedTable}', which the catalog does not list");
+            }
+            if (Table(foundParentEntry, out string? parentFailure) is not { } foundParentTable)
+            {
+                return new SchemaRefusal(null, parentFailure);
+            }
+            parentEntry = foundParentEntry;
+            parentTable = foundParentTable;
         }
 
         if (SystemTable("MSysRelationships", out string? relTableFailure) is not { } relationshipsTable)
@@ -13031,6 +13051,76 @@ public sealed partial class SchemaWriter
         }
         int nextId = maxNegativeId is int maxNeg ? maxNeg + 1 : int.MinValue;
 
+        if (isSelfRef && childTable is null)
+        {
+            NewIndex? createPk = createTableIndexes?.FirstOrDefault(static ix => ix.PrimaryKey);
+            if (createPk is null || createPk.Fields.Count != fk.ReferencedFields.Count)
+            {
+                return new SchemaRefusal(null, $"self-referencing CREATE TABLE FOREIGN KEY '{fk.Name}' on '{childTableName}' requires a matching PRIMARY KEY");
+            }
+            int initialIndexCount = createTableIndexes!.Count;
+            if (initialIndexCount + 2 > 32)
+            {
+                return new SchemaRefusal(null, $"table '{childTableName}' logical index count exceeds ACE limit 32");
+            }
+            List<string> selfParentCols = new(createPk.Fields.Count);
+            for (int i = 0; i < fk.ReferencedFields.Count; i++)
+            {
+                FieldNameClash clash = FieldNameLookupClashOf(createPk.Fields[i], fk.ReferencedFields[i], _sortOrder, out string? refUndecided);
+                if (clash == FieldNameClash.Undecided)
+                {
+                    return new SchemaRefusal(null, refUndecided);
+                }
+                if (clash != FieldNameClash.Duplicate)
+                {
+                    return new SchemaRefusal(null, $"self-referencing FOREIGN KEY '{fk.Name}' references ({string.Join(", ", fk.ReferencedFields)}), which does not match PRIMARY KEY '{createPk.Name}'");
+                }
+                if (!TryMatchFieldName(createPk.Fields[i], childColNames, out int pColIdx, out string? pLookupUndecided) || pColIdx < 0)
+                {
+                    return new SchemaRefusal(null, pLookupUndecided ?? $"PRIMARY KEY column '{createPk.Fields[i]}' not found on '{childTableName}'");
+                }
+                if (childColumns[pColIdx].TypeCode != NativeTypes.Long)
+                {
+                    return new SchemaRefusal(null, $"self-referencing FOREIGN KEY '{fk.Name}' on column '{childColumns[pColIdx].Name}' of native type 0x{childColumns[pColIdx].TypeCode:X2} is not recorded");
+                }
+                selfParentCols.Add(childColumns[pColIdx].Name);
+            }
+            foreach (string childCol in canonicalChildCols)
+            {
+                foreach (string pkField in createPk.Fields)
+                {
+                    if (FieldNameLookupClashOf(childCol, pkField, _sortOrder, out string? pkOverlapUndecided) == FieldNameClash.Undecided)
+                    {
+                        return new SchemaRefusal(null, pkOverlapUndecided);
+                    }
+                    if (FieldNameLookupClashOf(childCol, pkField, _sortOrder, out _) == FieldNameClash.Duplicate)
+                    {
+                        return new SchemaRefusal(null, $"self-referencing 1-to-1 FOREIGN KEY '{fk.Name}' overlapping PRIMARY KEY '{createPk.Name}' in CREATE TABLE is not recorded");
+                    }
+                }
+            }
+            prepared = new PreparedForeignKey(
+                ParentEntry: null,
+                ParentTable: null,
+                ParentSpec: null,
+                ParentTargetLogical: null,
+                canonicalChildCols,
+                selfParentCols,
+                nextId,
+                relationshipsTable,
+                ChildSpec: null,
+                ChildMapSlot: 0,
+                PopulatedChildLeafBytes: null,
+                EntryCount: 0,
+                UniqueEntryCount: 0,
+                SharedChildPhysicalNumber: null,
+                IsSelfRef: true);
+            return null;
+        }
+
+        CatalogEntry resolvedParentEntry = parentEntry!;
+        TableDefinition resolvedParentTable = parentTable!;
+
         // dbRelationDontEnforce (2): writes only MSysObjects Type 8 + 2 MSysACEs + MSysRelationships (grbit=2),
         // leaving parent & child TDEFs and DateUpdate 0 bytes changed and bypassing 3368/3201 (rel-noenforce-*, rel-mismatch-3368-*).
         if (fk.DontEnforce)
@@ -13043,19 +13133,19 @@ public sealed partial class SchemaWriter
             {
                 return new SchemaRefusal(null, $"Jet 4 MDB DAO Relation '{fk.Name}' with dbRelationDontEnforce when MSysRelationships is already non-empty is not recorded (evidence/r-q47-bigint-expr-edges/rel-mismatch-3368-mdb records empty MSysRelationships; non-empty ACCDB is recorded in r-cat-1b/create-rel)");
             }
-            string[] parentColNames = [.. parentTable.Columns.Select(c => c.Name)];
+            string[] parentColNames = [.. resolvedParentTable.Columns.Select(c => c.Name)];
             List<string> canonicalDontEnforceParentCols = new(fk.ReferencedFields.Count);
             foreach (string refField in fk.ReferencedFields)
             {
                 if (!TryMatchFieldName(refField, parentColNames, out int pIdx, out string? pUndecided) || pIdx < 0)
                 {
-                    return new SchemaRefusal(null, pUndecided ?? $"DAO Relation '{fk.Name}' names parent column '{refField}', which table '{parentEntry.Name}' does not have");
+                    return new SchemaRefusal(null, pUndecided ?? $"DAO Relation '{fk.Name}' names parent column '{refField}', which table '{resolvedParentEntry.Name}' does not have");
                 }
-                canonicalDontEnforceParentCols.Add(parentTable.Columns[pIdx].Name);
+                canonicalDontEnforceParentCols.Add(resolvedParentTable.Columns[pIdx].Name);
             }
             prepared = new PreparedForeignKey(
-                parentEntry,
-                parentTable,
+                resolvedParentEntry,
+                resolvedParentTable,
                 ParentSpec: null,
                 ParentTargetLogical: null,
                 canonicalChildCols,
@@ -13072,30 +13162,30 @@ public sealed partial class SchemaWriter
             return null;
         }
 
-        if (TableDefEncoder.SpecOf(parentTable, out string? parentSpecFailure) is not { } parentSpec)
+        if (TableDefEncoder.SpecOf(resolvedParentTable, out string? parentSpecFailure) is not { } parentSpec)
         {
-            return new SchemaRefusal(null, $"parent table '{parentEntry.Name}' TableDef: {parentSpecFailure}");
+            return new SchemaRefusal(null, $"parent table '{resolvedParentEntry.Name}' TableDef: {parentSpecFailure}");
         }
-        if (PinCopy(parentTable.FirstPage) is not { } parentStored || !LiveTableDefMatchesStored(parentStored, parentSpec))
+        if (PinCopy(resolvedParentTable.FirstPage) is not { } parentStored || !LiveTableDefMatchesStored(parentStored, parentSpec))
         {
-            return new SchemaRefusal(null, $"parent table '{parentEntry.Name}' TableDef page {parentTable.FirstPage} holds bytes its re-encoding does not reproduce: rewriting it would lose them (R-PRESERVE-1)");
+            return new SchemaRefusal(null, $"parent table '{resolvedParentEntry.Name}' TableDef page {resolvedParentTable.FirstPage} holds bytes its re-encoding does not reproduce: rewriting it would lose them (R-PRESERVE-1)");
         }
         int parentExtraLogicals = isSelfRef ? 2 : 1;
-        if (parentTable.LogicalIndexes.Count + parentExtraLogicals > 32)
+        if (resolvedParentTable.LogicalIndexes.Count + parentExtraLogicals > 32)
         {
-            return new SchemaRefusal(null, $"parent table '{parentEntry.Name}' already has {parentTable.LogicalIndexes.Count} logical indexes (ACE limit 32)");
+            return new SchemaRefusal(null, $"parent table '{resolvedParentEntry.Name}' already has {resolvedParentTable.LogicalIndexes.Count} logical indexes (ACE limit 32)");
         }
-        int parentIdxCount = parentTable.LogicalIndexes.Count;
+        int parentIdxCount = resolvedParentTable.LogicalIndexes.Count;
         for (int i = 0; i < parentIdxCount; i++)
         {
-            LogicalIndex li = parentTable.LogicalIndexes[i];
+            LogicalIndex li = resolvedParentTable.LogicalIndexes[i];
             if (!CanCompareLogicalIndexName(li.Name) && !li.Name.StartsWith(".r", StringComparison.Ordinal))
             {
-                return new SchemaRefusal(null, $"parent table '{parentEntry.Name}' logical index '{li.Name}': logical index name sort order is recorded only for ASCII [A-Za-z0-9_] names under supported sort orders");
+                return new SchemaRefusal(null, $"parent table '{resolvedParentEntry.Name}' logical index '{li.Name}': logical index name sort order is recorded only for ASCII [A-Za-z0-9_] names under supported sort orders");
             }
-            if (i > 0 && CompareLogicalIndexNames(parentTable.LogicalIndexes[i - 1].Name, li.Name) >= 0)
+            if (i > 0 && CompareLogicalIndexNames(resolvedParentTable.LogicalIndexes[i - 1].Name, li.Name) >= 0)
             {
-                return new SchemaRefusal(null, $"parent table '{parentEntry.Name}' logical indexes '{parentTable.LogicalIndexes[i - 1].Name}' and '{li.Name}' are not in expected logical index name order");
+                return new SchemaRefusal(null, $"parent table '{resolvedParentEntry.Name}' logical indexes '{resolvedParentTable.LogicalIndexes[i - 1].Name}' and '{li.Name}' are not in expected logical index name order");
             }
         }
 
@@ -13104,14 +13194,14 @@ public sealed partial class SchemaWriter
         LogicalIndex? parentTargetLogical = null;
         PhysicalIndex? parentTargetPhys = null;
         List<ColumnDescriptor> matchedParentCols = [];
-        foreach (LogicalIndex li in parentTable.LogicalIndexes)
+        foreach (LogicalIndex li in resolvedParentTable.LogicalIndexes)
         {
             bool isPk = li.IndexType == _d.IndexDescriptor.PrimaryKeyType;
             if (!isPk && (!isDao || li.IndexType != 0))
             {
                 continue;
             }
-            if (parentTable.PhysicalOf(li) is not { } phys)
+            if (resolvedParentTable.PhysicalOf(li) is not { } phys)
             {
                 continue;
             }
@@ -13133,7 +13223,7 @@ public sealed partial class SchemaWriter
                     allMatch = false;
                     break;
                 }
-                ColumnDescriptor? pc = parentTable.Columns.FirstOrDefault(c => c.PhysicalNumber == ic.PhysicalNumber);
+                ColumnDescriptor? pc = resolvedParentTable.Columns.FirstOrDefault(c => c.PhysicalNumber == ic.PhysicalNumber);
                 if (pc is null)
                 {
                     allMatch = false;
@@ -13164,7 +13254,7 @@ public sealed partial class SchemaWriter
         }
         if (parentTargetLogical is null || parentTargetPhys is null)
         {
-            return new SchemaRefusal(null, $"FOREIGN KEY '{fk.Name}' references parent table '{parentEntry.Name}' ({string.Join(", ", fk.ReferencedFields)}), which has no matching {(isDao ? "PRIMARY KEY or UNIQUE" : "PRIMARY KEY")} index");
+            return new SchemaRefusal(null, $"FOREIGN KEY '{fk.Name}' references parent table '{resolvedParentEntry.Name}' ({string.Join(", ", fk.ReferencedFields)}), which has no matching {(isDao ? "PRIMARY KEY or UNIQUE" : "PRIMARY KEY")} index");
         }
 
         List<string> canonicalParentCols = new(matchedParentCols.Count);
@@ -13215,7 +13305,7 @@ public sealed partial class SchemaWriter
             uint previewParentLogicalId = LowestUnusedLogicalIndexId(parentSpec.LogicalIndexes);
             if (previewParentLogicalId >= 26)
             {
-                return new SchemaRefusal(null, $"parent table '{parentEntry.Name}' logical index id {previewParentLogicalId} exceeds recorded '.rA'..'.rZ' parent relationship naming (evidence/r-q47-bigint-expr-edges/rel-multi-parent-*)");
+                return new SchemaRefusal(null, $"parent table '{resolvedParentEntry.Name}' logical index id {previewParentLogicalId} exceeds recorded '.rA'..'.rZ' parent relationship naming (evidence/r-q47-bigint-expr-edges/rel-multi-parent-*)");
             }
             TableDefSpec sizedParentSpec = WithParentRelationshipIndex(
                 parentSpec,
@@ -13229,7 +13319,7 @@ public sealed partial class SchemaWriter
             int parentEncodedLen = EncodedTableDefLength(sizedParentSpec);
             if (parentEncodedLen > maxSinglePage)
             {
-                return new SchemaRefusal(null, $"parent table '{parentEntry.Name}' TableDef with '{ParentRelationshipIndexName(previewParentLogicalId)}' needs {parentEncodedLen} bytes, exceeding one single-page TableDef ({maxSinglePage} bytes)");
+                return new SchemaRefusal(null, $"parent table '{resolvedParentEntry.Name}' TableDef with '{ParentRelationshipIndexName(previewParentLogicalId)}' needs {parentEncodedLen} bytes, exceeding one single-page TableDef ({maxSinglePage} bytes)");
             }
         }
 
@@ -13252,40 +13342,11 @@ public sealed partial class SchemaWriter
 
             if (!isDao)
             {
-                foreach (LogicalIndex li in childTable.LogicalIndexes)
-                {
-                    if (childTable.PhysicalOf(li) is not { } pi)
-                    {
-                        continue;
-                    }
-                    bool isPkOrUnique = li.IndexType == _d.IndexDescriptor.PrimaryKeyType
-                        || (pi.Flags & _d.IndexDescriptor.UniqueFlag) != 0;
-                    if (!isPkOrUnique)
-                    {
-                        continue;
-                    }
-                    foreach (IndexColumn ic in pi.Columns)
-                    {
-                        ColumnDescriptor? idxCol = childTable.Columns.FirstOrDefault(c => c.PhysicalNumber == ic.PhysicalNumber);
-                        if (idxCol is null)
-                        {
-                            continue;
-                        }
-                        foreach (string fkCol in canonicalChildCols)
-                        {
-                            switch (FieldNameLookupClashOf(idxCol.Name, fkCol, _sortOrder, out string? overlapUndecided))
-                            {
-                                case FieldNameClash.Duplicate:
-                                    return new SchemaRefusal(null, $"ALTER TABLE ADD CONSTRAINT FOREIGN KEY '{fk.Name}' overlaps existing PRIMARY KEY or UNIQUE index '{li.Name}' column '{idxCol.Name}' on '{childTableName}' (1-to-1 FK grbit/index sharing is not recorded in evidence/r-q34-ddl-sweep/alt-fk-*)");
-                                case FieldNameClash.Undecided:
-                                    return new SchemaRefusal(null, overlapUndecided);
-                            }
-                        }
-                    }
-                }
-                // evidence/r-q54-excl-ddl-ix-cmd/second-fk-negid-and-lvalchild-accdb, r-q54-excl-ddl-ix-cmd/second-fk-negid-and-lvalchild-mdb (after-fk4-alter-lval-dao):
-                // child table must hold exactly one single-column PRIMARY KEY and any additional logical indexes must be FK indexes (C3: PK_C3 + FK_C3_P1 before adding FK_C3_P2).
+                // evidence/r-q54-excl-ddl-ix-cmd/second-fk-negid-and-lvalchild-accdb, r-q54-excl-ddl-ix-cmd/second-fk-negid-and-lvalchild-mdb (after-fk4-alter-lval-dao),
+                // evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr (354891b4ce.a1 calls 121-137):
+                // child table must hold exactly one single-column PRIMARY KEY plus any FK indexes (PK-overlapping 1-to-1 FK creates a separate 0x80 physical FK index).
                 int pkCount = 0;
+                ColumnDescriptor? pkCol = null;
                 foreach (LogicalIndex li in childTable.LogicalIndexes)
                 {
                     if (li.IndexType == _d.IndexDescriptor.PrimaryKeyType
@@ -13293,6 +13354,7 @@ public sealed partial class SchemaWriter
                         && pkPhys.Columns.Count == 1)
                     {
                         pkCount++;
+                        pkCol = childTable.Columns.FirstOrDefault(col => col.PhysicalNumber == pkPhys.Columns[0].PhysicalNumber);
                     }
                     else if (li.IndexType != _d.IndexDescriptor.ForeignKeyType)
                     {
@@ -13302,6 +13364,10 @@ public sealed partial class SchemaWriter
                 if (pkCount != 1)
                 {
                     return new SchemaRefusal(null, $"ALTER TABLE ADD CONSTRAINT FOREIGN KEY '{fk.Name}' on child table '{childTableName}' without a single-column PRIMARY KEY is not recorded");
+                }
+                if (isSelfRef && pkCol is not null && canonicalChildCols.Any(c => FieldNameLookupClashOf(c, pkCol.Name, _sortOrder, out _) == FieldNameClash.Duplicate))
+                {
+                    return new SchemaRefusal(null, $"self-referencing 1-to-1 FOREIGN KEY '{fk.Name}' overlapping PRIMARY KEY on '{childTableName}' is not recorded");
                 }
                 if (childTable.LogicalIndexes.Count + 1 > 32)
                 {
@@ -13434,7 +13500,7 @@ public sealed partial class SchemaWriter
 
                 var fkIndexShape = new NewIndex(fk.Name, canonicalChildCols, PrimaryKey: false, Unique: fk.Unique);
                 if (childTable.RowCount > 0
-                    && VerifyChildRowsExistInParent(childTable, canonicalChildCols, parentEntry.Name, parentTable, parentTargetLogical, fk.Name, route) is { } orphanRefusal)
+                    && VerifyChildRowsExistInParent(childTable, canonicalChildCols, resolvedParentEntry.Name, resolvedParentTable, parentTargetLogical, fk.Name, route) is { } orphanRefusal)
                 {
                     return orphanRefusal;
                 }
@@ -13450,7 +13516,7 @@ public sealed partial class SchemaWriter
                 : LowestUnusedLogicalIndexId(parentSpec.LogicalIndexes);
             if (previewParentLogicalIdForChild >= 26)
             {
-                return new SchemaRefusal(null, $"parent table '{parentEntry.Name}' logical index id {previewParentLogicalIdForChild} exceeds recorded '.rA'..'.rZ' parent relationship naming (evidence/r-q47-bigint-expr-edges/rel-multi-parent-*)");
+                return new SchemaRefusal(null, $"parent table '{resolvedParentEntry.Name}' logical index id {previewParentLogicalIdForChild} exceeds recorded '.rA'..'.rZ' parent relationship naming (evidence/r-q47-bigint-expr-edges/rel-multi-parent-*)");
             }
             TableDefSpec sizedChildSpec = WithForeignKeyIndex(
                 decodedChildSpec,
@@ -13462,7 +13528,7 @@ public sealed partial class SchemaWriter
                 sharedChildPhysicalNumber is null ? new RowLocator(childTable.OwnedMap.Page, childMapSlot) : null,
                 leaf: 0,
                 parentLogicalNumber: previewParentLogicalIdForChild,
-                parentTdefPage: parentTable.FirstPage,
+                parentTdefPage: resolvedParentTable.FirstPage,
                 updateAction,
                 deleteAction,
                 entryCount,
@@ -13488,8 +13554,8 @@ public sealed partial class SchemaWriter
         }
 
         prepared = new PreparedForeignKey(
-            parentEntry,
-            parentTable,
+            resolvedParentEntry,
+            resolvedParentTable,
             parentSpec,
             parentTargetLogical,
             canonicalChildCols,
@@ -13766,7 +13832,7 @@ public sealed partial class SchemaWriter
             Set(relTable, relRow, "szRelationship", new NativeValue(NativeKind.Text) { Text = fk.Name });
             Set(relTable, relRow, "szObject", new NativeValue(NativeKind.Text) { Text = childTableName });
             Set(relTable, relRow, "szColumn", new NativeValue(NativeKind.Text) { Text = prepared.ChildFieldNames[icol] });
-            Set(relTable, relRow, "szReferencedObject", new NativeValue(NativeKind.Text) { Text = prepared.ParentEntry.Name });
+            Set(relTable, relRow, "szReferencedObject", new NativeValue(NativeKind.Text) { Text = prepared.IsSelfRef ? childTableName : prepared.ParentEntry!.Name });
             Set(relTable, relRow, "szReferencedColumn", new NativeValue(NativeKind.Text) { Text = prepared.ParentFieldNames[icol] });
             Set(relTable, relRow, "grbit", Long(grbit));
             Set(relTable, relRow, "icolumn", Long(icol));
@@ -13811,7 +13877,7 @@ public sealed partial class SchemaWriter
             prepared.SharedChildPhysicalNumber is null ? new RowLocator(childMapPage, childMapSlot) : null,
             fkLeaf,
             parentRelLogicalNumber,
-            prepared.ParentTable.FirstPage,
+            prepared.IsSelfRef ? childTdefPage : prepared.ParentTable!.FirstPage,
             updateAction,
             deleteAction,
             prepared.EntryCount,
@@ -13823,7 +13889,7 @@ public sealed partial class SchemaWriter
                 childSpecAfterFk,
                 parentRelIndexName,
                 parentRelLogicalNumber,
-                (uint)prepared.ParentTargetLogical!.PhysicalNumber,
+                prepared.ParentTargetLogical is { } selfParentTarget ? (uint)selfParentTarget.PhysicalNumber : 0u,
                 childFkLogicalNumber,
                 childTdefPage,
                 updateAction,
@@ -13887,7 +13953,7 @@ public sealed partial class SchemaWriter
                 childTdefPage,
                 updateAction,
                 deleteAction);
-            byte[] parentTdefBytes = PinCopy(prepared.ParentTable.FirstPage) is { } priorParentPage
+            byte[] parentTdefBytes = PinCopy(prepared.ParentTable!.FirstPage) is { } priorParentPage
                 ? EncodeTableDefPreservingTail(parentSpecAfterFk, priorParentPage)
                 : EncodeTableDefPreservingTail(parentSpecAfterFk, ReadOnlySpan<byte>.Empty);
             if (!work.Apply(new PageEdit(prepared.ParentTable.FirstPage, new WholePage(parentTdefBytes), PageRole.Catalog)))
@@ -13897,7 +13963,8 @@ public sealed partial class SchemaWriter
         }
 
         ulong currentExtent = PageAllocator.ExtentOf(_cache, allocator.ExtentPages, overlay);
-        if (!work.SetDateUpdate(this, prepared.ParentEntry, dateUpdateBits, currentExtent))
+        if (prepared.ParentEntry is { } parentEntryForDateUpdate
+            && !work.SetDateUpdate(this, parentEntryForDateUpdate, dateUpdateBits, currentExtent))
         {
             return false;
         }
@@ -15247,8 +15314,18 @@ public sealed partial class SchemaWriter
                     variables++;
                     break;
                 case NewFieldType.Text:
-                    columns.Add(new ColumnSpec(f.Name, NativeTypes.Text, (ushort)i, variables, colId, typeInfo, request.IsAdox && f.Required ? (byte)0x00 : VariableColumnFlags, f.UnicodeCompression ? (byte)0x01 : (byte)0x00, 0, (ushort)(f.Size * 2)));
-                    variables++;
+                    if (f.FixedLayout)
+                    {
+                        // evidence/r-q77-lab-ready-gate/querydef-action-params-tabledefs-append-and-ansi92-ddl (d131660665.a1 pan1 AnsiT1.C_NChar):
+                        // NCHAR(n) is fixed-width Text (Flags=0x03, ExtendedFlags=0x00, Length=n*2).
+                        columns.Add(new ColumnSpec(f.Name, NativeTypes.Text, (ushort)i, variables, colId, typeInfo, FixedColumnFlags, 0x00, fixedOffset, (ushort)(f.Size * 2)));
+                        fixedOffset += (ushort)(f.Size * 2);
+                    }
+                    else
+                    {
+                        columns.Add(new ColumnSpec(f.Name, NativeTypes.Text, (ushort)i, variables, colId, typeInfo, request.IsAdox && f.Required ? (byte)0x00 : VariableColumnFlags, f.UnicodeCompression ? (byte)0x01 : (byte)0x00, 0, (ushort)(f.Size * 2)));
+                        variables++;
+                    }
                     break;
                 case NewFieldType.Ole:
                 case NewFieldType.Memo:
@@ -15712,7 +15789,7 @@ public sealed partial class SchemaWriter
     /// <c>CREATE [UNIQUE] INDEX</c> without PRIMARY/DISALLOW NULL/IGNORE NULL), recorded option combinations (no WITH PRIMARY
     /// + DISALLOW/IGNORE NULL, no DISALLOW NULL + IGNORE NULL).
     /// </summary>
-    private SchemaRefusal? IndexRefusal(NewIndex index, IReadOnlyList<(string Name, byte TypeCode, bool IsCalculated)> fields, bool allowText, bool allowExtendedCreateIndexTypes = false, SchemaRoute route = SchemaRoute.Sql)
+    private SchemaRefusal? IndexRefusal(NewIndex index, IReadOnlyList<(string Name, byte TypeCode, bool IsCalculated, bool IsFixedText)> fields, bool allowText, bool allowExtendedCreateIndexTypes = false, SchemaRoute route = SchemaRoute.Sql)
     {
         bool isDao = route == SchemaRoute.Dao;
         if (!IsValidName(index.Name))
@@ -15748,7 +15825,7 @@ public sealed partial class SchemaWriter
         }
         string[] fieldNames = [.. fields.Select(f => f.Name)];
         List<string> seen = [];
-        var matchedFields = new (string Name, byte TypeCode, bool IsCalculated)[index.Fields.Count];
+        var matchedFields = new (string Name, byte TypeCode, bool IsCalculated, bool IsFixedText)[index.Fields.Count];
         for (int i = 0; i < index.Fields.Count; i++)
         {
             string fieldName = index.Fields[i];
@@ -15796,6 +15873,10 @@ public sealed partial class SchemaWriter
             if (matchedFields[i].IsCalculated)
             {
                 return new SchemaRefusal(null, $"index {index.Name} on calculated column '{fieldName}' is not recorded");
+            }
+            if (matchedFields[i].IsFixedText)
+            {
+                return new SchemaRefusal(null, $"index {index.Name} on fixed-layout NCHAR/Text column '{fieldName}' is not recorded (evidence/r-q77-lab-ready-gate/querydef-action-params-tabledefs-append-and-ansi92-ddl d131660665.a1 AnsiT1 records unindexed NCHAR only)");
             }
             byte tc = matchedFields[i].TypeCode;
             if (tc == NativeTypes.Long || (allowText && tc == NativeTypes.Text))
