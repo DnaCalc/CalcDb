@@ -70,6 +70,11 @@ public sealed unsafe class Wave74ComAdoDaoFixesTests : ComManagedTestBase
         Ok(Put(cn, "Provider", AceProvider));
         DispatchObject props = Recover<DispatchObject>(Ok(Get(cn, "Properties")));
         Ok(Put(Item(props, "Data Source"), "Value", path));
+        // Pre-allocate sibling COM objects before starting the 25 ms async-connect window so
+        // object construction / first-run JIT does not eat into the adStateConnecting window.
+        AdoCommandObject cmd = CreateAdoCommand();
+        AdoRecordsetObject rs = CreateAdoRecordset();
+        AdoxCatalogObject cat = CreateAdoxCatalog();
         Ok(Method(cn, "Open", Missing(), Missing(), Missing(), 16));
 
         int connecting = unchecked((int)0x800A0E81);
@@ -85,13 +90,8 @@ public sealed unsafe class Wave74ComAdoDaoFixesTests : ComManagedTestBase
         Assert.Equal(connecting, Fail(Get(cn, "Attributes")).Scode);
         Assert.Equal(connecting, Fail(Put(cn, "Attributes", 0)).Scode);
 
-        AdoCommandObject cmd = CreateAdoCommand();
         Assert.Equal(connecting, Fail(PutRef(cmd, "ActiveConnection", cn)).Scode);
-
-        AdoRecordsetObject rs = CreateAdoRecordset();
         Assert.Equal(connecting, Fail(Method(rs, "Open", "SELECT ID, V FROM T", cn, 3, 1, 1)).Scode);
-
-        AdoxCatalogObject cat = CreateAdoxCatalog();
         Assert.Equal(connecting, Fail(PutRef(cat, "ActiveConnection", cn)).Scode);
 
         // Helper that invokes an operation directly (WITHOUT calling cn.State) until the background async connect settles.
