@@ -517,6 +517,14 @@ public sealed class DomainCallPlan : IDisposable
             if (hostContext?.Registry is { } reg)
             {
                 HostResolutionResult res = reg.Resolve(fnName, use, hostContext.Route, out HostInvokerLease? lease);
+                if (res.Status == HostResolutionStatus.WrongMemberKind
+                    && node.Items.Count > 0
+                    && res.Descriptor is { MemberKind: HostMemberKind.PropertyGet } propDesc
+                    && (propDesc.MaximumArguments > 0 || propDesc.IsVariadic))
+                {
+                    lease?.Dispose();
+                    res = reg.Resolve(fnName, use, hostContext.Route, out lease, HostMemberKind.PropertyGet);
+                }
                 using (lease)
                 {
                     if (res.Status == HostResolutionStatus.Resolved && res.Descriptor is { } desc)

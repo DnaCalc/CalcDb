@@ -280,6 +280,16 @@ public sealed unsafe partial class BoundExpression
     {
         truth = false;
         int slotIndex = sp - 1;
+        if (_stack[slotIndex].ExtendedDateTimeTag)
+        {
+            LastFailure = ExpressionFailure.Open(
+                ExpressionPhase.Evaluate,
+                "NotModelled.ExtendedDateTimeCondition",
+                "DATETIME2 value as IIf condition is not recorded");
+            Release(ref _stack[slotIndex]);
+            sp = slotIndex;
+            return false;
+        }
         NativeVariant v = _stack[slotIndex].Value;
         try
         {
@@ -370,7 +380,17 @@ public sealed unsafe partial class BoundExpression
             int pairs = n / 2;
             for (int i = 0; i < pairs; i++)
             {
-                NativeVariant cond = _stack[first + (i * 2)].Value;
+                int condIndex = first + (i * 2);
+                if (_stack[condIndex].ExtendedDateTimeTag)
+                {
+                    LastFailure = ExpressionFailure.Open(
+                        ExpressionPhase.Evaluate,
+                        "NotModelled.ExtendedDateTimeCondition",
+                        "DATETIME2 value as Switch condition is not recorded");
+                    ReleaseArgs(ref sp, first);
+                    return false;
+                }
+                NativeVariant cond = _stack[condIndex].Value;
                 if (cond.Vt == (ushort)VarType.Null)
                 {
                     continue;
@@ -416,6 +436,15 @@ public sealed unsafe partial class BoundExpression
         int d = ins.Descriptor;
         try
         {
+            if (_stack[first].ExtendedDateTimeTag)
+            {
+                LastFailure = ExpressionFailure.Open(
+                    ExpressionPhase.Evaluate,
+                    "NotModelled.ExtendedDateTimeCondition",
+                    "DATETIME2 value as Choose index is not recorded");
+                ReleaseArgs(ref sp, first);
+                return false;
+            }
             NativeVariant idx = _stack[first].Value;
             if (idx.Vt == (ushort)VarType.Null)
             {

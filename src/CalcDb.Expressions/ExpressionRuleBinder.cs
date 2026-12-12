@@ -97,7 +97,9 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
             using ExpressionSyntax syntax = ExpressionSyntax.Parse(trimmed);
             if (FindHostClockFunction(syntax.Root) is { } hostFn)
             {
-                notAdmitted = $"NotModelled.Function: host-clock function {hostFn}() in DefaultValue on non-DateTime/Text column '{column.Name}'";
+                notAdmitted = column.TypeCode == NativeTypes.ExtendedDateTime
+                    ? $"NotModelled.ExtendedDateTimeClockDefault: host-clock function {hostFn}() in DefaultValue on DATETIME2 column '{column.Name}'"
+                    : $"NotModelled.Function: host-clock function {hostFn}() in DefaultValue on non-DateTime/Text column '{column.Name}'";
                 return null;
             }
         }

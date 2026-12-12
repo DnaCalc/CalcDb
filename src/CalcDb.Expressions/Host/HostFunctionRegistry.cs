@@ -703,6 +703,137 @@ public sealed class HostFunctionRegistry : IDisposable
     }
 
     /// <summary>
+    /// Atomically register a batch of host functions or properties (or replace conflicting existing registrations when
+    /// <paramref name="replaceExisting"/> is true). Validates every entry and intra-batch duplicate keys, retains all
+    /// foreign invoker owners strictly outside <see cref="_sync"/>, and only displaces existing entries once all checks
+    /// pass under <see cref="_sync"/> so a mid-batch failure never destroys displaced registrations.
+    /// </summary>
+    public IReadOnlyList<FunctionDescriptor> RegisterBatch(
+        IReadOnlyList<FunctionRegistration> batch,
+        bool replaceExisting = false)
+    {
+        ArgumentNullException.ThrowIfNull(batch);
+
+        if (batch.Count == 0)
+        {
+            lock (_sync)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+            }
+            return [];
+        }
+
+        // Validate registration metadata and intra-batch key uniqueness before touching foreign Retain().
+        var validated = new List<(FunctionRegistration Reg, List<string> PublicNames, HashSet<string> Keys)>(batch.Count);
+        var batchKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < batch.Count; i++)
+        {
+            FunctionRegistration reg = batch[i];
+            ArgumentNullException.ThrowIfNull(reg);
+            ArgumentException.ThrowIfNullOrWhiteSpace(reg.CanonicalName);
+            ArgumentException.ThrowIfNullOrWhiteSpace(reg.ProviderIdentity);
+            ArgumentException.ThrowIfNullOrWhiteSpace(reg.PolicyCapabilityIdentity);
+            ArgumentNullException.ThrowIfNull(reg.InvokerOwner);
+
+            (List<string> publicNames, HashSet<string> keys) = BuildLookupKeys(reg);
+            foreach (string key in keys)
+            {
+                if (!batchKeys.Add(key))
+                {
+                    throw new InvalidOperationException($"Host function name '{key}' is duplicated within the registration batch.");
+                }
+            }
+            validated.Add((reg, publicNames, keys));
+        }
+
+        // Prepare foreign retention strictly outside _sync (II-10 §22).
+        var prepared = new List<(FunctionRegistration Reg, IHostInvokerOwner Owner, RetainedInvokerHandle Handle, List<string> PublicNames, HashSet<string> Keys)>(validated.Count);
+        List<RetainedInvokerHandle>? displacedHandles = null;
+
+        try
+        {
+            for (int i = 0; i < validated.Count; i++)
+            {
+                (FunctionRegistration reg, List<string> publicNames, HashSet<string> keys) = validated[i];
+                IHostInvokerOwner retainedOwner = reg.InvokerOwner.Retain();
+                prepared.Add((reg, retainedOwner, new RetainedInvokerHandle(retainedOwner), publicNames, keys));
+            }
+
+            var result = new List<FunctionDescriptor>(prepared.Count);
+            lock (_sync)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+
+                if (!replaceExisting)
+                {
+                    foreach (string key in batchKeys)
+                    {
+                        if (_byName.TryGetValue(key, out List<RegistryEntry>? existing) && existing.Count > 0)
+                        {
+                            throw new InvalidOperationException($"Host function name '{key}' is already registered.");
+                        }
+                    }
+                }
+                else
+                {
+                    displacedHandles = [];
+                    foreach (string key in batchKeys)
+                    {
+                        if (_byName.TryGetValue(key, out List<RegistryEntry>? existing))
+                        {
+                            foreach (RegistryEntry oldEntry in existing.ToArray())
+                            {
+                                RemoveEntryLocked(oldEntry);
+                                displacedHandles.Add(oldEntry.Handle);
+                            }
+                        }
+                    }
+                }
+
+                for (int i = 0; i < prepared.Count; i++)
+                {
+                    (FunctionRegistration reg, IHostInvokerOwner retainedOwner, RetainedInvokerHandle handle, List<string> publicNames, HashSet<string> keys) = prepared[i];
+                    if (!_providerIncarnations.TryGetValue(reg.ProviderIdentity, out long providerIncarnation))
+                    {
+                        providerIncarnation = Math.Max(1, reg.InvokerOwner.ProviderIncarnation);
+                        _providerIncarnations[reg.ProviderIdentity] = providerIncarnation;
+                    }
+
+                    long identity = _nextFunctionIdentity++;
+                    FunctionDescriptor descriptor = BuildDescriptor(reg, identity, providerIncarnation, publicNames, retainedOwner);
+                    var entry = new RegistryEntry
+                    {
+                        Descriptor = descriptor,
+                        Handle = handle,
+                        AllLookupKeys = keys,
+                    };
+                    AddEntryLocked(entry);
+                    result.Add(descriptor);
+                }
+
+                _bindingGeneration++;
+                prepared.Clear(); // all handles transferred to registry
+                return result;
+            }
+        }
+        finally
+        {
+            // Release any displaced or uncommitted handles strictly outside _sync.
+            foreach ((_, _, RetainedInvokerHandle uncommitted, _, _) in prepared)
+            {
+                uncommitted.Release();
+            }
+            if (displacedHandles is not null)
+            {
+                foreach (RetainedInvokerHandle displaced in displacedHandles)
+                {
+                    displaced.Release();
+                }
+            }
+        }
+    }
+
+    /// <summary>
     /// Replace an existing registration under its names/aliases with a new <see cref="FunctionDescriptor"/>
     /// (assigns a new non-reused <see cref="FunctionDescriptor.FunctionIdentity"/> and bumps generations).
     /// </summary>

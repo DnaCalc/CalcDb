@@ -210,6 +210,12 @@ internal static class FieldValidationRuleValidator
         if (FindHostClockFunction(syntax.Root) is { } hostClockFn
             && column.TypeCode is not (NativeTypes.DateTime or NativeTypes.Text or NativeTypes.Memo))
         {
+            if (column.TypeCode == NativeTypes.ExtendedDateTime)
+            {
+                return Failure.NotModelled(
+                    "NotModelled.ExtendedDateTimeClockDefault",
+                    $"host-clock function {hostClockFn}() in DefaultValue on DATETIME2 column '{tableName}.{column.Name}'");
+            }
             return Failure.NotModelled(
                 "NotModelled.Function",
                 $"host-clock function {hostClockFn}() in DefaultValue on column '{tableName}.{column.Name}' (native type 0x{column.TypeCode:X2})");

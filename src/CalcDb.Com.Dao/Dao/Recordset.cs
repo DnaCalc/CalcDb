@@ -2218,7 +2218,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
                     => CallResult.Fail(Failure.NotModelled("NotModelled.BeforeAndAfterMove", "Move from BeforeAndAfter (BOF and EOF both true after negative Move from EOF) state (not recorded)")),
                 PopulationCursor { PositionTag: PositionTag.Requeried }
                     => CallResult.Fail(Failure.NotModelled("NotModelled.RequeriedMove", "MovePrevious or negative Move from Requeried state (not recorded)")),
-                PopulationCursor { PositionTag: PositionTag.RolledBackNoCurrent }
+                PopulationCursor { PositionTag: PositionTag.RolledBackNoCurrent } or TableCursor { PositionTag: PositionTag.RolledBackNoCurrent }
                     => CallResult.Fail(Failure.NotModelled("NotModelled.Txn.RecordsetAfterRollback", "relative Move after a Rollback that lost the current record (not recorded)")),
                 _ => CallResult.Fail(Failure.NotModelled("NotModelled.BookmarkInvalidMove", "relative Move after a failed Bookmark assignment (not recorded)")),
             },

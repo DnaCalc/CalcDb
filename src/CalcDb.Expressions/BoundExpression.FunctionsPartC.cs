@@ -149,7 +149,7 @@ public sealed unsafe partial class BoundExpression
                     return FailAce(_descriptors[d + 2], AceError.InvalidProcedureCall);
                 }
             }
-            return ScalarFormat.Format(_descriptors[d], expr, format, firstDay, firstWeek);
+            return ScalarFormat.Format(_descriptors[d], expr, format, firstDay, firstWeek, _active.Lcid);
         }
         finally
         {
@@ -228,9 +228,9 @@ public sealed unsafe partial class BoundExpression
             }
             return ins.Function switch
             {
-                ExprFunction.FormatNumber => ScalarFormat.FormatNumber(_descriptors[d], expr, numDig, incLead, useParens, group),
-                ExprFunction.FormatCurrency => ScalarFormat.FormatCurrency(_descriptors[d], expr, numDig, incLead, useParens, group),
-                _ => ScalarFormat.FormatPercent(_descriptors[d], expr, numDig, incLead, useParens, group),
+                ExprFunction.FormatNumber => ScalarFormat.FormatNumber(_descriptors[d], expr, numDig, incLead, useParens, group, _active.Lcid),
+                ExprFunction.FormatCurrency => ScalarFormat.FormatCurrency(_descriptors[d], expr, numDig, incLead, useParens, group, _active.Lcid),
+                _ => ScalarFormat.FormatPercent(_descriptors[d], expr, numDig, incLead, useParens, group, _active.Lcid),
             };
         }
         finally
@@ -264,7 +264,7 @@ public sealed unsafe partial class BoundExpression
                 // r-expr-1b/sandbox-vba-library (#275-#282): FormatDateTime(Null) -> "".
                 return MakeBstr(ReadOnlySpan<char>.Empty);
             }
-            return ScalarFormat.FormatDateTime(_descriptors[d], expr, namedFormat);
+            return ScalarFormat.FormatDateTime(_descriptors[d], expr, namedFormat, _active.Lcid);
         }
         finally
         {
@@ -850,7 +850,7 @@ public sealed unsafe partial class BoundExpression
             {
                 return FailAce(_descriptors[d], AceError.InvalidProcedureCall);
             }
-            return ScalarFormat.WeekdayName(_descriptors[d], weekday, abbrev, fdow);
+            return ScalarFormat.WeekdayName(_descriptors[d], weekday, abbrev, fdow, _active.Lcid);
         }
         finally
         {
@@ -888,7 +888,7 @@ public sealed unsafe partial class BoundExpression
             {
                 return FailAce(_descriptors[d], AceError.InvalidProcedureCall);
             }
-            return ScalarFormat.MonthName(_descriptors[d], month, abbrev);
+            return ScalarFormat.MonthName(_descriptors[d], month, abbrev, _active.Lcid);
         }
         finally
         {
@@ -1044,11 +1044,10 @@ public sealed unsafe partial class BoundExpression
         int d = ins.Descriptor;
         try
         {
-            uint state = _active.GetRndState();
+            uint state;
             if (n == 0)
             {
-                state = (uint)(((ulong)state * 1140671485UL + 12820163UL) & 0xFFFFFFUL);
-                _active.SetRndState(state);
+                state = _active.NextRndState();
             }
             else
             {
@@ -1072,10 +1071,13 @@ public sealed unsafe partial class BoundExpression
                 }
                 else if (f > 0f)
                 {
-                    state = (uint)(((ulong)state * 1140671485UL + 12820163UL) & 0xFFFFFFUL);
-                    _active.SetRndState(state);
+                    state = _active.NextRndState();
                 }
-                // f == 0f: return last generated value without advancing.
+                else
+                {
+                    // f == 0f: return last generated value without advancing.
+                    state = _active.GetRndState();
+                }
             }
             float result = (float)(state / 16777216.0);
             uint outBits = BitConverter.SingleToUInt32Bits(result);

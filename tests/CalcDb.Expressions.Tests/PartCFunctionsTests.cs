@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using CalcDb.Format;
 using CalcDb.Foundation;
 using CalcDb.Isam;
@@ -19,19 +20,33 @@ public sealed class PartCFunctionsTests
     private static TextCollation? HostTextOrder(uint lcid) =>
         OperatingSystem.IsWindows() ? WindowsTextCollation.For(lcid) : null;
 
-    private static ExpressionContext FreshQueryContext(uint lcid = 1033) => new(
-        lcid,
-        TextCompareMode.Database,
-        DatabaseCollation.For(new TextSortOrder(0x0409, 0, 0)),
-        ExpressionUse.Query,
-        HostTextOrder(lcid));
+    [DllImport("kernel32.dll")]
+    private static extern uint GetUserDefaultLCID();
 
-    private static ExpressionContext FreshFindContext(uint lcid = 1033) => new(
-        lcid,
-        TextCompareMode.Database,
-        DatabaseCollation.For(new TextSortOrder(0x0409, 0, 0)),
-        ExpressionUse.Find,
-        HostTextOrder(lcid));
+    private static uint ActiveUserLcid() =>
+        OperatingSystem.IsWindows() ? GetUserDefaultLCID() : 1033u;
+
+    private static ExpressionContext FreshQueryContext(uint? lcid = null)
+    {
+        uint effective = lcid ?? ActiveUserLcid();
+        return new(
+            effective,
+            TextCompareMode.Database,
+            DatabaseCollation.For(new TextSortOrder(0x0409, 0, 0)),
+            ExpressionUse.Query,
+            HostTextOrder(effective));
+    }
+
+    private static ExpressionContext FreshFindContext(uint? lcid = null)
+    {
+        uint effective = lcid ?? ActiveUserLcid();
+        return new(
+            effective,
+            TextCompareMode.Database,
+            DatabaseCollation.For(new TextSortOrder(0x0409, 0, 0)),
+            ExpressionUse.Find,
+            HostTextOrder(effective));
+    }
 
     private static readonly EmptySchema Schema = new();
 

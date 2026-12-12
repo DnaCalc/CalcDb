@@ -268,6 +268,19 @@ public sealed class SandboxPolicy
         return new(Mode, ProfileId, generation, HostKind, allowed, blocked, AllowDomainFunctions, AllowAccessHostFunctions, AllowOptInDnaHostFunctions);
     }
 
+    public SandboxPolicy WithGrantedCapabilities(IReadOnlyList<string> capabilityIdentities, long generation)
+    {
+        var allowed = new HashSet<string>(_allowedCapabilities, StringComparer.OrdinalIgnoreCase);
+        var blocked = new HashSet<string>(_blockedCapabilities, StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < capabilityIdentities.Count; i++)
+        {
+            string cap = capabilityIdentities[i];
+            allowed.Add(cap);
+            blocked.Remove(cap);
+        }
+        return new(Mode, ProfileId, generation, HostKind, allowed, blocked, AllowDomainFunctions, AllowAccessHostFunctions, AllowOptInDnaHostFunctions);
+    }
+
     public static SandboxPolicy CreateStandaloneDefault(SandboxMode mode = SandboxMode.Mode2, long generation = 1) =>
         new(
             mode,
@@ -412,6 +425,25 @@ public sealed class SandboxPolicyPublisher
         lock (_sync)
         {
             _current = _current.WithGrantedCapability(capabilityIdentity, _current.PolicyGeneration + 1);
+            return _current;
+        }
+    }
+
+    /// <summary>Atomically grant a batch of capabilities in a single policy publication.</summary>
+    public SandboxPolicy GrantCapabilities(IReadOnlyList<string> capabilityIdentities)
+    {
+        ArgumentNullException.ThrowIfNull(capabilityIdentities);
+        if (capabilityIdentities.Count == 0)
+        {
+            return Current;
+        }
+        for (int i = 0; i < capabilityIdentities.Count; i++)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(capabilityIdentities[i]);
+        }
+        lock (_sync)
+        {
+            _current = _current.WithGrantedCapabilities(capabilityIdentities, _current.PolicyGeneration + 1);
             return _current;
         }
     }

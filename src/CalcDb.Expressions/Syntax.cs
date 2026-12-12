@@ -138,6 +138,119 @@ public sealed unsafe class ExpressionSyntax : IDisposable
     /// </summary>
     public static ExpressionSyntax Parse(ReadOnlySpan<char> source) => Parse(source, null);
 
+    private static readonly object s_calculatedSubqueryMarker = new();
+
+    /// <summary>
+    /// Parse <paramref name="source"/> for a calculated-column expression, recognizing parenthesized SQL subquery forms
+    /// (<c>(SELECT …)</c>, <c>EXISTS (SELECT …)</c>, <c>x [NOT] IN (SELECT …)</c>, <c>x &lt;cmp&gt; ANY|SOME|ALL (SELECT …)</c>)
+    /// so <see cref="BoundExpression.CompileCalculated"/> reaches ACE 3859 instead of failing <c>NotModelled.Subquery</c>
+    /// during parsing.
+    /// </summary>
+    internal static ExpressionSyntax ParseCalculated(ReadOnlySpan<char> source) =>
+        Parse(source, TrySkipBalancedSelectSubquery);
+
+    private static bool TrySkipBalancedSelectSubquery(string source, int start, out object? subquery, out int end, out ExpressionFailure? failure)
+    {
+        subquery = null;
+        end = start;
+        failure = null;
+
+        int p = start;
+        while (p < source.Length && char.IsWhiteSpace(source[p]))
+        {
+            p++;
+        }
+
+        if (p + 6 > source.Length
+            || !source.AsSpan(p, 6).Equals("SELECT", StringComparison.OrdinalIgnoreCase)
+            || (p + 6 < source.Length && (char.IsLetterOrDigit(source[p + 6]) || source[p + 6] == '_')))
+        {
+            failure = ExpressionFailure.Open(ExpressionPhase.Parse, "NotModelled.Subquery", "a subquery (EXISTS): R-SQL-1 SQL-SUB, W-06/relational-spill") with { Site = p };
+            return false;
+        }
+
+        int depth = 0;
+        while (p < source.Length)
+        {
+            char ch = source[p];
+            if (ch is '\'' or '"')
+            {
+                char quote = ch;
+                p++;
+                bool closed = false;
+                while (p < source.Length)
+                {
+                    if (source[p] == quote)
+                    {
+                        if (p + 1 < source.Length && source[p + 1] == quote)
+                        {
+                            p += 2;
+                            continue;
+                        }
+                        p++;
+                        closed = true;
+                        break;
+                    }
+                    p++;
+                }
+                if (!closed)
+                {
+                    failure = ExpressionFailure.Ace(ExpressionPhase.Parse, 3077, ExpressionMessages.StringSyntax) with { Site = source.Length };
+                    end = source.Length;
+                    return false;
+                }
+                continue;
+            }
+            if (ch == '#')
+            {
+                int close = source.IndexOf('#', p + 1);
+                if (close < 0)
+                {
+                    failure = ExpressionFailure.Ace(ExpressionPhase.Parse, 3077, ExpressionMessages.DateSyntax) with { Site = source.Length };
+                    end = source.Length;
+                    return false;
+                }
+                p = close + 1;
+                continue;
+            }
+            if (ch is '[' or '`')
+            {
+                int close = source.IndexOf(ch == '[' ? ']' : '`', p + 1);
+                if (close < 0)
+                {
+                    failure = ExpressionFailure.Ace(ExpressionPhase.Parse, 3077, ExpressionMessages.MissingParenthesis) with { Site = source.Length };
+                    end = source.Length;
+                    return false;
+                }
+                p = close + 1;
+                continue;
+            }
+            if (ch == '(')
+            {
+                depth++;
+                p++;
+                continue;
+            }
+            if (ch == ')')
+            {
+                if (depth == 0)
+                {
+                    subquery = s_calculatedSubqueryMarker;
+                    end = p;
+                    return true;
+                }
+                depth--;
+                p++;
+                continue;
+            }
+            p++;
+        }
+
+        failure = ExpressionFailure.Ace(ExpressionPhase.Parse, 3077, ExpressionMessages.MissingParenthesis) with { Site = source.Length };
+        end = source.Length;
+        return false;
+    }
+
     /// <summary>Parse <paramref name="source"/>, optionally parsing embedded SQL subqueries via <paramref name="parseSubquery"/>.</summary>
     public static ExpressionSyntax Parse(ReadOnlySpan<char> source, SubqueryParser? parseSubquery)
     {

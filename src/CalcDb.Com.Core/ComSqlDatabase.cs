@@ -448,6 +448,18 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
 
     public ulong NowDateBits() => SchemaWriter.DateBits(DateTime.Now);
 
+    /// <summary>
+    /// Whether local table <paramref name="name"/> is a system table whose rows SQL <c>SELECT</c> refuses under
+    /// default Admin (ACE 3112; <c>r-cat-1/catalog-accdb</c>, <c>r-cat-1/catalog-mdb</c>,
+    /// <c>r-cat-1b/rel-msys-rows</c>): combines the base <see cref="ISqlSchemaDatabase.IsSystemTable"/> checks with
+    /// <c>MSysObjects.Flags &amp; 0x80000002</c> (<c>dbSystemObject</c> / system-hidden bits; <c>r-q57-ready-gate/rename-index-and-tdef-attrs-accdb</c>).
+    /// </summary>
+    public virtual bool IsSystemTable(string name, TableDefinition table) =>
+        table.TableType == 0x53
+        || string.Equals(name, "MSysComplexColumns", StringComparison.OrdinalIgnoreCase)
+        || name.StartsWith("MSysComplexType_", StringComparison.OrdinalIgnoreCase)
+        || (LocalTable(name) is { } entry && (entry.Flags & unchecked((int)0x80000002)) != 0);
+
     /// <summary>A linked table: an MSysObjects row of type 4 (ODBC) or 6 (Access) under Tables.</summary>
     public bool IsLinkedTable(string name) =>
         host.Catalog.TablesContainer is int container

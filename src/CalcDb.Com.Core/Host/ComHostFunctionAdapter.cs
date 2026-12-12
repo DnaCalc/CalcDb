@@ -965,82 +965,45 @@ public static unsafe class ComDispatchTypeInfoImporter
         return RegisterImportedMembers(registry, dispatch, members, options, replaceExisting);
     }
 
-    private static List<FunctionDescriptor> RegisterImportedMembers(
+    private static IReadOnlyList<FunctionDescriptor> RegisterImportedMembers(
         HostFunctionRegistry registry,
         nint dispatch,
         IReadOnlyList<ImportedComDispatchMember> members,
         ComDispatchImportOptions options,
         bool replaceExisting)
     {
-        if (!replaceExisting && members.Count > 0)
+        if (members.Count == 0)
         {
-            var existingKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (FunctionDescriptor existing in registry.GetRegisteredDescriptors())
-            {
-                foreach (string name in existing.PublicNames)
-                {
-                    if (existing.QualificationPolicy != NameQualificationPolicy.QualifiedOnly)
-                    {
-                        existingKeys.Add(name);
-                    }
-                    if (existing.QualificationPolicy is NameQualificationPolicy.QualifiedOnly or NameQualificationPolicy.UnqualifiedOrModuleQualified
-                        && !string.IsNullOrWhiteSpace(existing.ModuleQualifier))
-                    {
-                        existingKeys.Add($"{existing.ModuleQualifier}.{name}");
-                    }
-                }
-            }
-
-            var batchKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (ImportedComDispatchMember member in members)
-            {
-                var keysToCheck = new List<string>(2);
-                if (member.QualificationPolicy != NameQualificationPolicy.QualifiedOnly)
-                {
-                    keysToCheck.Add(member.CanonicalName);
-                }
-                if (member.QualificationPolicy is NameQualificationPolicy.QualifiedOnly or NameQualificationPolicy.UnqualifiedOrModuleQualified
-                    && !string.IsNullOrWhiteSpace(member.ModuleQualifier))
-                {
-                    keysToCheck.Add($"{member.ModuleQualifier}.{member.CanonicalName}");
-                }
-
-                foreach (string key in keysToCheck)
-                {
-                    if (!batchKeys.Add(key) || existingKeys.Contains(key))
-                    {
-                        throw new InvalidOperationException($"Host function name '{key}' is already registered.");
-                    }
-                }
-            }
+            return registry.RegisterBatch([], replaceExisting);
         }
 
-        var registered = new List<FunctionDescriptor>(members.Count);
         HostApartmentContext apt = options.ApartmentContext ?? CurrentApartmentContext();
+        var tempOwners = new List<ComDispatchInvokerOwner>(members.Count);
+        var registrations = new List<FunctionRegistration>(members.Count);
         try
         {
-            foreach (ImportedComDispatchMember member in members)
+            for (int i = 0; i < members.Count; i++)
             {
-                using var tempOwner = new ComDispatchInvokerOwner(
+                ImportedComDispatchMember member = members[i];
+                var tempOwner = new ComDispatchInvokerOwner(
                     dispatch,
                     member.Metadata,
                     options.ProviderIdentity,
                     options.ProviderIncarnation,
                     apt,
                     addRef: true);
+                tempOwners.Add(tempOwner);
+                registrations.Add(member.CreateRegistration(tempOwner));
+            }
 
-                FunctionRegistration reg = member.CreateRegistration(tempOwner);
-                registered.Add(registry.Register(reg, replaceExisting));
-            }
-            return registered;
+            return registry.RegisterBatch(registrations, replaceExisting);
         }
-        catch
+        finally
         {
-            for (int i = registered.Count - 1; i >= 0; i--)
+            for (int i = tempOwners.Count - 1; i >= 0; i--)
             {
-                _ = registry.UnregisterByIdentity(registered[i].FunctionIdentity);
+                tempOwners[i].Dispose();
             }
-            throw;
         }
     }
 
@@ -1420,35 +1383,33 @@ public sealed class ComHostExtensionSession : IDisposable
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentNullException.ThrowIfNull(options);
 
-        SandboxPolicy priorPolicy = PolicyPublisher.Current;
+        // RegisterBatch validates all PolicyCapabilityIdentity strings and installs descriptors atomically
+        // without displacing prior entries on failure.
         IReadOnlyList<FunctionDescriptor> registered = ComDispatchTypeInfoImporter.ImportAndRegister(
             Registry,
             dispatch,
             options,
             replaceExisting);
 
-        try
+        // If Dispose() raced concurrently, it already owns tearing down Registry; avoid clobbering policy or
+        // destroying displaced registrations.
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+        List<string>? optInCapabilities = null;
+        for (int i = 0; i < registered.Count; i++)
         {
-            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-            for (int i = 0; i < registered.Count; i++)
+            FunctionDescriptor desc = registered[i];
+            if (desc.SemanticFamily == FunctionSemanticFamily.OptInDnaHost)
             {
-                FunctionDescriptor desc = registered[i];
-                if (desc.SemanticFamily == FunctionSemanticFamily.OptInDnaHost)
-                {
-                    _ = PolicyPublisher.GrantCapability(desc.PolicyCapabilityIdentity);
-                }
+                optInCapabilities ??= new List<string>(registered.Count);
+                optInCapabilities.Add(desc.PolicyCapabilityIdentity);
             }
-            return registered;
         }
-        catch
+        if (optInCapabilities is not null)
         {
-            for (int i = registered.Count - 1; i >= 0; i--)
-            {
-                _ = Registry.UnregisterByIdentity(registered[i].FunctionIdentity);
-            }
-            _ = PolicyPublisher.Publish(priorPolicy);
-            throw;
+            _ = PolicyPublisher.GrantCapabilities(optInCapabilities);
         }
+        return registered;
     }
 
     public IReadOnlyList<FunctionDescriptor> RegisterDispatch(

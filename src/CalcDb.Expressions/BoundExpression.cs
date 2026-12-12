@@ -33,7 +33,7 @@ public readonly record struct ColumnBinding(int Source, ColumnDescriptor Column)
 /// result, W-06/parser-binder-scan): its slot in <see cref="IExpressionRow.Slot"/>, its declared type, its static type,
 /// and its operand origin.
 /// </summary>
-public readonly record struct SlotBinding(int Slot, VarType Declared, StaticType Type, OperandOrigin Origin = OperandOrigin.Field, bool IsExtendedDateTime = false, bool IsGuid = false, bool AllowBareBinary = false, bool IsDeclaredParameter = false);
+public readonly record struct SlotBinding(int Slot, VarType Declared, StaticType Type, OperandOrigin Origin = OperandOrigin.Field, bool IsExtendedDateTime = false, bool IsGuid = false, bool AllowBareBinary = false, bool IsDeclaredParameter = false, bool AllowBareGuid = false);
 
 /// <summary>The 8 SQL domain aggregate functions (II-10 §27; qualified.md R-EXPR-1 DomainFunction).</summary>
 public enum DomainFunction : byte
@@ -52,7 +52,7 @@ public enum DomainFunction : byte
 /// A bound embedded SQL subquery in an expression (R-SQL-1 SQL-SUB-03/04): its index in the enclosing plan's
 /// subquery list, its declared VARIANT type, its static type, and whether its runtime value is a Boolean (-1/0/Null).
 /// </summary>
-public readonly record struct SubqueryBinding(int Id, VarType Declared, StaticType Type, bool IsBooleanResult);
+public readonly record struct SubqueryBinding(int Id, VarType Declared, StaticType Type, bool IsBooleanResult, bool IsExtendedDateTime = false);
 
 [System.Runtime.CompilerServices.InlineArray(3)]
 file struct DomainArgsBuffer
@@ -446,7 +446,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
     }
 
     [StructLayout(LayoutKind.Auto)]
-    private readonly record struct Instruction(Op Op, int Operand, int Descriptor, bool Flag = false, ExprFunction Function = ExprFunction.None, DomainFunction Domain = default);
+    private readonly record struct Instruction(Op Op, int Operand, int Descriptor, bool Flag = false, ExprFunction Function = ExprFunction.None, DomainFunction Domain = default, bool ExtendedDateTimeFlag = false, bool GuidFlag = false);
 
     [StructLayout(LayoutKind.Auto)]
     private struct Slot
@@ -618,7 +618,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
     /// <summary>Parse and bind <paramref name="source"/> as a calculated-column expression (r-q59, calc-dependency-accdb).</summary>
     internal static BoundExpression? CompileCalculated(ReadOnlySpan<char> source, ExpressionSchema schema, ExpressionContext context, out ExpressionFailure? failure)
     {
-        using ExpressionSyntax syntax = ExpressionSyntax.Parse(source);
+        using ExpressionSyntax syntax = ExpressionSyntax.ParseCalculated(source);
         failure = syntax.Failure;
         if (syntax.Root is not { } root)
         {
@@ -757,7 +757,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     stack[sp].Owned = false;
                     stack[sp].BooleanTag = stack[sp].Value.Vt == (ushort)VarType.Bool;
                     stack[sp].ExtendedDateTimeTag = ins.Flag;
-                    stack[sp].GuidTag = false;
+                    stack[sp].GuidTag = ins.GuidFlag && stack[sp].Value.Vt is not ((ushort)VarType.Null or (ushort)VarType.Empty);
                     sp++;
                     continue;
                 case Op.LoadConstant:
@@ -865,6 +865,12 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     sp -= 3;
                     break;
                 case Op.LikeConstant:
+                    if (stack[sp - 1].ExtendedDateTimeTag)
+                    {
+                        LastFailure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.ExtendedDateTimeLike", "DATETIME2 value as LIKE operand is not recorded");
+                        Unwind(sp);
+                        return false;
+                    }
                     if (ins.Flag && IndexedSubjectOpen(stack[sp - 1].Value))
                     {
                         Unwind(sp);
@@ -875,6 +881,12 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     sp--;
                     break;
                 case Op.LikeValue:
+                    if (stack[sp - 2].ExtendedDateTimeTag || stack[sp - 1].ExtendedDateTimeTag)
+                    {
+                        LastFailure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.ExtendedDateTimeLike", "DATETIME2 value as LIKE operand is not recorded");
+                        Unwind(sp);
+                        return false;
+                    }
                     // r-expr-1/pat-06-null-and-operand-order call 70 ([ps]=Null LIKE [pp]='*' -> VT_NULL):
                     // runtime LIKE with a non-literal pattern propagates Null whenever either operand is Null.
                     r = (VarType)stack[sp - 2].Value.Vt == VarType.Null || (VarType)stack[sp - 1].Value.Vt == VarType.Null
@@ -885,6 +897,12 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     sp -= 2;
                     break;
                 case Op.LikeCollationPrefix:
+                    if (stack[sp - 1].ExtendedDateTimeTag)
+                    {
+                        LastFailure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.ExtendedDateTimeLike", "DATETIME2 value as LIKE operand is not recorded");
+                        Unwind(sp);
+                        return false;
+                    }
                     if (!EvalLikeCollationPrefix(stack[sp - 1].Value, ins.Operand, out r))
                     {
                         Unwind(sp);
@@ -939,7 +957,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     stack[sp].Value = subVal;
                     stack[sp].Owned = subVal.Vt is (ushort)VarType.Bstr or (ushort)(VarType.Array | VarType.UI1);
                     stack[sp].BooleanTag = (ins.Flag && subVal.Vt == (ushort)VarType.I2) || subVal.Vt == (ushort)VarType.Bool;
-                    stack[sp].ExtendedDateTimeTag = false;
+                    stack[sp].ExtendedDateTimeTag = !ins.Flag && ins.ExtendedDateTimeFlag;
                     stack[sp].GuidTag = false;
                     sp++;
                     continue;
@@ -963,7 +981,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     stack[sp].Value = subVal;
                     stack[sp].Owned = subVal.Vt is (ushort)VarType.Bstr or (ushort)(VarType.Array | VarType.UI1);
                     stack[sp].BooleanTag = (ins.Flag && subVal.Vt == (ushort)VarType.I2) || subVal.Vt == (ushort)VarType.Bool;
-                    stack[sp].ExtendedDateTimeTag = false;
+                    stack[sp].ExtendedDateTimeTag = !ins.Flag && ins.ExtendedDateTimeFlag;
                     stack[sp].GuidTag = false;
                     sp++;
                     continue;
@@ -2088,11 +2106,12 @@ public sealed unsafe partial class BoundExpression : IDisposable
         {
             if (schema.Substitute(node) is { } slot)
             {
-                if (((!allowBinary || !slot.AllowBareBinary) && slot.Declared == (VarType.Array | VarType.UI1) && !slot.IsExtendedDateTime) || slot.IsGuid)
+                if (((!allowBinary || !slot.AllowBareBinary) && slot.Declared == (VarType.Array | VarType.UI1) && !slot.IsExtendedDateTime)
+                    || ((!allowGuid || !slot.AllowBareGuid) && slot.IsGuid))
                 {
                     throw Open("NotModelled.FieldType", $"derived or slot field {node.Text} of {(slot.IsGuid ? "GUID" : "binary")} type in an expression");
                 }
-                Program.Add(new Instruction(Op.LoadSlot, slot.Slot, 0, slot.IsExtendedDateTime));
+                Program.Add(new Instruction(Op.LoadSlot, slot.Slot, 0, Flag: slot.IsExtendedDateTime, GuidFlag: slot.IsGuid));
                 UsesSlots = true;
                 MaxDepth = Math.Max(MaxDepth, at + 1);
                 return new Bound(slot.Type, new OperandContract(slot.Origin, slot.Declared), 1);
@@ -2168,6 +2187,11 @@ public sealed unsafe partial class BoundExpression : IDisposable
                             return AdmitAndBindHostFunction(node, propRes, propLease!, at: 0, isPropertyGet: true);
                         }
                         propLease?.Dispose();
+                        if (propRes.Status == HostResolutionStatus.WrongMemberKind)
+                        {
+                            AdmissionCause = SandboxAdmissionCause.BindingTypeFailure;
+                            throw new BindError(HostInvocation.MapAdmissionDenial(node.Text!, AdmissionCause, hostContext.Route, propRes.Detail, use) with { Site = node.Offset });
+                        }
                     }
                 }
                 Program.Add(new Instruction(Op.LoadConstant, Constants.Count, 0, Flag: node.Literal == LiteralKind.Guid));
@@ -2370,7 +2394,9 @@ public sealed unsafe partial class BoundExpression : IDisposable
             return new Bound(comparison || logical ? StaticType.Boolean : StaticType.Value, contract, Math.Max(left.Depth, right.Depth + 1));
         }
 
-        private bool IsGuidFieldNode(SyntaxNode node) => HasFieldTypeCode(node, NativeTypes.Guid);
+        private bool IsGuidFieldNode(SyntaxNode node) =>
+            HasFieldTypeCode(node, NativeTypes.Guid)
+            || schema.Substitute(node) is { IsGuid: true, AllowBareGuid: true };
 
         private bool HasFieldTypeCode(SyntaxNode node, byte typeCode) =>
             schema.Substitute(node) is null
@@ -2544,7 +2570,12 @@ public sealed unsafe partial class BoundExpression : IDisposable
                 throw new BindError((failure ?? ExpressionFailure.Open(ExpressionPhase.Bind, "NotModelled.Subquery", "subquery binding failed")) with { Site = node.Offset });
             }
             UsesSubqueries = true;
-            Program.Add(new Instruction(hasLeft ? Op.SubqueryWithLeft : Op.Subquery, binding.Id, node.Offset, binding.IsBooleanResult));
+            Program.Add(new Instruction(
+                hasLeft ? Op.SubqueryWithLeft : Op.Subquery,
+                binding.Id,
+                node.Offset,
+                Flag: binding.IsBooleanResult,
+                ExtendedDateTimeFlag: binding.IsExtendedDateTime));
             OperandContract contract = binding.IsBooleanResult
                 ? BooleanExpression
                 : new OperandContract(OperandOrigin.Expression, binding.Declared);
@@ -2808,7 +2839,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     return AdmitAndBindHostFunction(node, propRes, lease!, at: 0, isPropertyGet: true);
                 }
                 lease?.Dispose();
-                if (propRes.Status == HostResolutionStatus.InvalidQualification)
+                if (propRes.Status is HostResolutionStatus.InvalidQualification or HostResolutionStatus.WrongMemberKind)
                 {
                     AdmissionCause = SandboxAdmissionCause.BindingTypeFailure;
                     throw new BindError(HostInvocation.MapAdmissionDenial(name, AdmissionCause, hostContext.Route, propRes.Detail, use) with { Site = node.Offset });
@@ -2849,6 +2880,24 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     return AdmitAndBindHostFunction(node, res, lease!, at, isPropertyGet: false);
                 }
                 lease?.Dispose();
+                if (res.Status == HostResolutionStatus.WrongMemberKind
+                    && node.Items.Count > 0
+                    && res.Descriptor is { MemberKind: HostMemberKind.PropertyGet } propDesc
+                    && (propDesc.MaximumArguments > 0 || propDesc.IsVariadic))
+                {
+                    HostResolutionResult propRes = reg.Resolve(name, use, hostContext.Route, out HostInvokerLease? propLease, HostMemberKind.PropertyGet);
+                    if (propRes.Status == HostResolutionStatus.Resolved)
+                    {
+                        return AdmitAndBindHostFunction(node, propRes, propLease!, at, isPropertyGet: true);
+                    }
+                    propLease?.Dispose();
+                    res = propRes;
+                }
+                if (res.Status == HostResolutionStatus.WrongMemberKind)
+                {
+                    AdmissionCause = SandboxAdmissionCause.BindingTypeFailure;
+                    throw new BindError(HostInvocation.MapAdmissionDenial(name, AdmissionCause, hostContext.Route, res.Detail, use) with { Site = node.Offset });
+                }
                 if (res.Status == HostResolutionStatus.InvalidQualification)
                 {
                     AdmissionCause = SandboxAdmissionCause.BindingTypeFailure;
@@ -2896,70 +2945,80 @@ public sealed unsafe partial class BoundExpression : IDisposable
 
         private Bound AdmitAndBindHostFunction(SyntaxNode node, HostResolutionResult res, HostInvokerLease lease, int at, bool isPropertyGet)
         {
-            FunctionDescriptor desc = res.Descriptor!;
-            string name = node.Text!;
-            int n = isPropertyGet ? 0 : node.Items.Count;
-
-            if (n < desc.MinimumRequiredArguments || (!desc.IsVariadic && n > desc.MaximumArguments))
+            bool transferred = false;
+            try
             {
-                lease.Dispose();
-                AdmissionCause = SandboxAdmissionCause.BindingTypeFailure;
-                if (hostContext!.Route == HostExpressionRoute.AccessApplicationEval)
+                FunctionDescriptor desc = res.Descriptor!;
+                string name = node.Text!;
+                int n = node.Items.Count;
+
+                if (n < desc.MinimumRequiredArguments || (!desc.IsVariadic && n > desc.MaximumArguments))
                 {
-                    throw new BindError(ExpressionFailure.Ace(ExpressionPhase.Bind, 2439, "The expression you entered has a function containing the wrong number of arguments.") with { Site = node.Offset, Subject = name });
+                    AdmissionCause = SandboxAdmissionCause.BindingTypeFailure;
+                    if (hostContext!.Route == HostExpressionRoute.AccessApplicationEval)
+                    {
+                        throw new BindError(ExpressionFailure.Ace(ExpressionPhase.Bind, 2439, "The expression you entered has a function containing the wrong number of arguments.") with { Site = node.Offset, Subject = name });
+                    }
+                    throw WrongArity(name, n, node.Offset);
                 }
-                throw WrongArity(name, n, node.Offset);
-            }
 
-            SandboxAdmissionCause capCause = hostContext!.PolicyPublisher.Current.EvaluateCapability(
-                desc.PolicyCapabilityIdentity,
-                desc.SemanticFamily,
-                hostContext.Route);
-            if (capCause != SandboxAdmissionCause.Allowed)
-            {
-                lease.Dispose();
-                AdmissionCause = capCause;
-                throw new BindError(HostInvocation.MapAdmissionDenial(name, capCause, hostContext.Route, use: use) with { Site = node.Offset });
-            }
-
-            int depth = 1;
-            for (int i = 0; i < n; i++)
-            {
-                Bound arg = Bind(node.Items[i], at + i);
-                depth = Math.Max(depth, arg.Depth + i);
-            }
-
-            int bfIndex = HostFunctions.Count;
-            var bf = new BoundFunction(
-                desc,
-                lease,
-                node.Offset,
-                hostContext.BindingScopeIdentity,
-                hostContext.BindingScopeGeneration,
-                res.RegistryIncarnation,
-                res.BindingGeneration,
-                hostContext.PolicyPublisher.Current.PolicyGeneration);
-            HostFunctions.Add(bf);
-
-            if (desc.PortabilityRequirement.MakesNonPortable)
-            {
-                PortabilityDependencies.Add(desc.PortabilityRequirement with
+                SandboxAdmissionCause capCause = hostContext!.PolicyPublisher.Current.EvaluateCapability(
+                    desc.PolicyCapabilityIdentity,
+                    desc.SemanticFamily,
+                    hostContext.Route);
+                if (capCause != SandboxAdmissionCause.Allowed)
                 {
-                    Origin = PortabilityOrigin.HostCall(name, node.Offset),
-                });
-            }
+                    AdmissionCause = capCause;
+                    throw new BindError(HostInvocation.MapAdmissionDenial(name, capCause, hostContext.Route, use: use) with { Site = node.Offset });
+                }
 
-            if (name.Equals("Eval", StringComparison.OrdinalIgnoreCase)
-                && (n != 1 || node.Items[0] is not { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text }))
+                int depth = 1;
+                for (int i = 0; i < n; i++)
+                {
+                    Bound arg = Bind(node.Items[i], at + i);
+                    depth = Math.Max(depth, arg.Depth + i);
+                }
+
+                int bfIndex = HostFunctions.Count;
+                var bf = new BoundFunction(
+                    desc,
+                    lease,
+                    node.Offset,
+                    hostContext.BindingScopeIdentity,
+                    hostContext.BindingScopeGeneration,
+                    res.RegistryIncarnation,
+                    res.BindingGeneration,
+                    hostContext.PolicyPublisher.Current.PolicyGeneration);
+                HostFunctions.Add(bf);
+                transferred = true;
+
+                if (desc.PortabilityRequirement.MakesNonPortable)
+                {
+                    PortabilityDependencies.Add(desc.PortabilityRequirement with
+                    {
+                        Origin = PortabilityOrigin.HostCall(name, node.Offset),
+                    });
+                }
+
+                if (name.Equals("Eval", StringComparison.OrdinalIgnoreCase)
+                    && (n != 1 || node.Items[0] is not { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text }))
+                {
+                    PortabilityDependencies.Add(PortabilityDependency.UnresolvedDynamic(
+                        PortabilityOrigin.DynamicEval(name, node.Offset),
+                        "Dynamic Eval argument cannot be statically resolved.",
+                        desc.ProviderIdentity));
+                }
+
+                Program.Add(new Instruction(Op.HostCall, n, bfIndex, Flag: isPropertyGet));
+                return new Bound(StaticType.Unknown, OperandContract.FunctionResult, depth);
+            }
+            finally
             {
-                PortabilityDependencies.Add(PortabilityDependency.UnresolvedDynamic(
-                    PortabilityOrigin.DynamicEval(name, node.Offset),
-                    "Dynamic Eval argument cannot be statically resolved.",
-                    desc.ProviderIdentity));
+                if (!transferred)
+                {
+                    lease.Dispose();
+                }
             }
-
-            Program.Add(new Instruction(Op.HostCall, n, bfIndex, Flag: isPropertyGet));
-            return new Bound(StaticType.Unknown, OperandContract.FunctionResult, depth);
         }
 
         private Bound BindIIf(SyntaxNode node, int at)
