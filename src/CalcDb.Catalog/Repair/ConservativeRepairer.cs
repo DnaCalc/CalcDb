@@ -585,7 +585,7 @@ public static class ConservativeRepairer
                 {
                     allNull = false;
                 }
-                if (!DatabaseCompactor.TryEncodeIndexField(col, f, ic.Ascending, sortOrder, keyBuf.AsSpan(pos), out int w, out _))
+                if (!DatabaseCompactor.TryEncodeIndexField(col, f, ic.Ascending, sortOrder, keyBuf.AsSpan(pos), out int w, out _, isCompositeIndex: phys.Columns.Count > 1))
                 {
                     return false;
                 }

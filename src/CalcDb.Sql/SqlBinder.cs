@@ -2584,6 +2584,9 @@ public sealed class BoundSelect : IDisposable
             {
                 return _deferredSystemTableFailure;
             }
+            // Joined UPDATE/DELETE carries its WHERE on ActionSyntax.Where (so syntax.Where is null here) and runs
+            // on ResultKind.Snapshot; ClassifyTwoTable enables ProduceTwoTable order and R-SORT-3 collision checks.
+            ClassifyTwoTable();
             return null;
         }
 

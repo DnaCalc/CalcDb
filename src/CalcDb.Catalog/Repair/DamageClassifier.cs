@@ -2605,7 +2605,7 @@ public static class DamageClassifier
                             break;
                         }
                         DatabaseCompactor.SourceFieldData f = DatabaseCompactor.GetFieldOrNull(row, col.PhysicalNumber);
-                        if (!DatabaseCompactor.TryEncodeIndexField(col, f, ic.Ascending, sortOrder, keyBuf.AsSpan(pos), out int w, out _))
+                        if (!DatabaseCompactor.TryEncodeIndexField(col, f, ic.Ascending, sortOrder, keyBuf.AsSpan(pos), out int w, out _, isCompositeIndex: phys.Columns.Count > 1))
                         {
                             allKeysEncoded = false;
                             break;
