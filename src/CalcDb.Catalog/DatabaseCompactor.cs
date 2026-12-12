@@ -1315,7 +1315,7 @@ public static class DatabaseCompactor
                 ColumnDescriptor col = colByPhys[ixCol.PhysicalNumber];
                 bool ascending = ixCol.Ascending;
                 SourceFieldData f = GetFieldOrNull(row, col.PhysicalNumber);
-                if (!TryEncodeIndexField(col, f, ascending, targetSort, keyBuf.AsSpan(keyPos), out int written, out CompactResult? encFail))
+                if (!TryEncodeIndexField(col, f, ascending, targetSort, keyBuf.AsSpan(keyPos), out int written, out CompactResult? encFail, isCompositeIndex: phys.Columns.Count > 1))
                 {
                     return encFail;
                 }
@@ -1380,7 +1380,8 @@ public static class DatabaseCompactor
         TextSortOrder targetSort,
         Span<byte> dest,
         out int written,
-        out CompactResult? failure)
+        out CompactResult? failure,
+        bool isCompositeIndex = false)
     {
         written = 0;
         failure = null;
@@ -1426,6 +1427,17 @@ public static class DatabaseCompactor
         }
 
         KeyValue kv = MakeKeyValue(col, field);
+        if (col.TypeCode == NativeTypes.Binary && kv.Kind == KeyValueKind.Bytes && kv.Bytes.Length == 0 && (!ascending || isCompositeIndex))
+        {
+            // evidence/r-q74-lab-ready-gate/empty-binary-ado-write-and-orderby-accdb (39636e482a.a1, after-emptybin-dml-close,
+            // page 45 IX_B) records [0x7F] for ascending single-column 0-byte VARBINARY; descending and composite 0-byte
+            // Binary index keys have no retained record and stay refused as NotModelled matching IndexKeys/RowWriter.
+            failure = CompactResult.Fail(
+                CompactFailureKind.NotModelled,
+                $"0-byte Binary index key for column '{col.Name}' ({(ascending ? "ASC" : "DESC")}{(isCompositeIndex ? ", composite" : "")}) is not recorded",
+                "NotModelled.CompactEmptyBinaryIndexKey");
+            return false;
+        }
         if (!IndexKeys.TryWriteField(dest, scalarCodec, ascending, kv, out written))
         {
             failure = CompactResult.Fail(CompactFailureKind.Malformed, $"failed to encode index key for column '{col.Name}'");
@@ -1777,7 +1789,7 @@ public static class DatabaseCompactor
             {
                 ColumnDescriptor col = dstDef.Columns.Single(c => c.PhysicalNumber == ic.PhysicalNumber);
                 SourceFieldData f = GetFieldOrNull(r, col.PhysicalNumber);
-                if (!TryEncodeIndexField(col, f, ic.Ascending, targetSort, keyBuf.AsSpan(pos), out int w, out CompactResult? fail))
+                if (!TryEncodeIndexField(col, f, ic.Ascending, targetSort, keyBuf.AsSpan(pos), out int w, out CompactResult? fail, isCompositeIndex: phys0.Columns.Count > 1))
                 {
                     return fail;
                 }
@@ -1876,7 +1888,7 @@ public static class DatabaseCompactor
                 {
                     ColumnDescriptor col = dstDef.Columns.Single(c => c.PhysicalNumber == ic.PhysicalNumber);
                     SourceFieldData f = GetFieldOrNull(r, col.PhysicalNumber);
-                    if (!TryEncodeIndexField(col, f, ic.Ascending, targetSort, keyBuf.AsSpan(pos), out int w, out CompactResult? fail))
+                    if (!TryEncodeIndexField(col, f, ic.Ascending, targetSort, keyBuf.AsSpan(pos), out int w, out CompactResult? fail, isCompositeIndex: phys.Columns.Count > 1))
                     {
                         return fail;
                     }
@@ -1979,7 +1991,7 @@ public static class DatabaseCompactor
                 {
                     ColumnDescriptor col = dstDef.Columns.Single(c => c.PhysicalNumber == ic.PhysicalNumber);
                     SourceFieldData f = GetFieldOrNull(r, col.PhysicalNumber);
-                    if (!TryEncodeIndexField(col, f, ic.Ascending, targetSort, keyBuf.AsSpan(pos), out int w, out CompactResult? fail))
+                    if (!TryEncodeIndexField(col, f, ic.Ascending, targetSort, keyBuf.AsSpan(pos), out int w, out CompactResult? fail, isCompositeIndex: phys.Columns.Count > 1))
                     {
                         return fail;
                     }

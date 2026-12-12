@@ -2,6 +2,7 @@ using System.Diagnostics.CodeAnalysis;
 
 using CalcDb.Catalog;
 using CalcDb.Expressions;
+using CalcDb.Expressions.Host;
 using CalcDb.Format;
 using CalcDb.Foundation;
 using CalcDb.Isam;
@@ -623,7 +624,7 @@ public static unsafe class ActionExecutor
             AllowDaoExplicitAutoNumberCheckViolation = allowDaoExplicitAutoCheckViol,
         })
         {
-            var evalRow = new ActionRowContext(null, paramValues);
+            var evalRow = new ActionRowContext(null, paramValues, plan.Subqueries, database, plan.HostContext);
             var converted = new NativeVariant[plan.InsertColumns.Count];
             try
             {
@@ -1112,7 +1113,7 @@ public static unsafe class ActionExecutor
                 && editContext!.Semantics.HasCheckConstraints,
         })
         {
-            var evalRow = new ActionRowContext(cursor, paramValues, plan.Subqueries, database);
+            var evalRow = new ActionRowContext(cursor, paramValues, plan.Subqueries, database, plan.HostContext);
             var evaluated = new NativeVariant[plan.Assignments.Count];
             int affected = 0;
 
@@ -1914,7 +1915,7 @@ public static unsafe class ActionExecutor
         }
         using (reader)
         {
-            var evalRow = new ActionRowContext(reader, paramValues, plan.Subqueries, database);
+            var evalRow = new ActionRowContext(reader, paramValues, plan.Subqueries, database, plan.HostContext);
             var ids = new List<RowId>();
             for (RowId? root = reader.Scan.Next(null); root is { } id; root = reader.Scan.Next(id))
             {
@@ -2614,7 +2615,8 @@ public static unsafe class ActionExecutor
         IRecordCursor? cursor,
         NativeVariant[] parameters,
         IReadOnlyList<BoundSubquery>? subqueries = null,
-        ISqlActionDatabase? database = null) : IExpressionRow
+        ISqlActionDatabase? database = null,
+        ExpressionHostContext? hostContext = null) : IExpressionRow
     {
         public IRecordCursor? Source(int source) => source == 0 ? cursor : null;
 
@@ -2629,6 +2631,17 @@ public static unsafe class ActionExecutor
                 return false;
             }
             return SelectCursor.EvaluateSubquery(subqueries[subqueryId], this, parameters, database, leftOperand, out result, out failure);
+        }
+
+        public bool EvaluateDomain(DomainFunction function, ReadOnlySpan<NativeVariant> args, int site, out NativeVariant result, out ExpressionFailure? failure)
+        {
+            if (database is null)
+            {
+                result = default;
+                failure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.DomainFunction", $"domain function {function} requires a database context");
+                return false;
+            }
+            return DomainEvaluator.Evaluate(database, function, args, site, out result, out failure, hostContext);
         }
     }
 

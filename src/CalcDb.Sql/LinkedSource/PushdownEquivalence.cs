@@ -1221,7 +1221,26 @@ public sealed record SourceParameterBinding(
             return false;
         }
 
+        if ((localValue.Type & ~(VarType.TypeMask | VarType.Array | VarType.ByRef)) != 0)
+        {
+            bound = null;
+            failure = SqlFailure.Open(
+                SqlPhase.Bind,
+                "NotModelled.LinkedSource.UnsupportedParameterVarType",
+                $"VARIANT parameter '{Name}' with modifier flags ({localValue.Type}) is not modelled.");
+            return false;
+        }
+
         VarType baseVt = VarTypes.Base(localValue.Type);
+        if (VarTypes.IsObject(baseVt) || baseVt is VarType.Error or VarType.Record)
+        {
+            bound = null;
+            failure = SqlFailure.Open(
+                SqlPhase.Bind,
+                "NotModelled.LinkedSource.UnsupportedParameterVarType",
+                $"VARIANT parameter '{Name}' ({baseVt}) is not modelled.");
+            return false;
+        }
         if (baseVt is VarType.Null or VarType.Empty)
         {
             if (!AllowNull || !SourceSqlType.Nullable)
@@ -1253,16 +1272,24 @@ public sealed record SourceParameterBinding(
             return false;
         }
 
-        if ((baseVt == VarType.Date || LocalNativeType == NativeTypes.ExtendedDateTime)
-            && TimePrecision is int timePrec && timePrec == 0
-            && Math.Abs(localValue.Double - Math.Truncate(localValue.Double)) > 0d)
+        if (baseVt == VarType.Date)
         {
-            bound = null;
-            failure = SqlFailure.Open(
-                SqlPhase.Bind,
-                "NotModelled.LinkedSource.SubDayTimePrecisionTruncation",
-                $"Parameter '{Name}': time precision 0 would truncate fractional Date/Time value.");
-            return false;
+            if (!double.IsFinite(localValue.Double))
+            {
+                bound = null;
+                failure = SqlFailure.Ace(SqlPhase.Execute, 3464, SqlMessages.DataTypeMismatch);
+                return false;
+            }
+            if (TimePrecision is int timePrec && timePrec == 0
+                && Math.Abs(localValue.Double - Math.Truncate(localValue.Double)) > 0d)
+            {
+                bound = null;
+                failure = SqlFailure.Open(
+                    SqlPhase.Bind,
+                    "NotModelled.LinkedSource.SubDayTimePrecisionTruncation",
+                    $"Parameter '{Name}': time precision 0 would truncate fractional Date/Time value.");
+                return false;
+            }
         }
 
         if (baseVt == VarType.Decimal)
@@ -1392,9 +1419,18 @@ public sealed record SourceParameterBinding(
                 failure = null;
                 return true;
             }
-            bound = new BoundSourceParameter(Index, Name, SourceSqlType, baseVt, false, localValue.Int64, localValue.Double, null);
-            failure = null;
-            return true;
+            if (baseVt is VarType.R8 or VarType.Date)
+            {
+                bound = new BoundSourceParameter(Index, Name, SourceSqlType, baseVt, false, localValue.Int64, localValue.Double, null);
+                failure = null;
+                return true;
+            }
+            bound = null;
+            failure = SqlFailure.Open(
+                SqlPhase.Bind,
+                "NotModelled.LinkedSource.UnsupportedParameterVarType",
+                $"VARIANT parameter '{Name}' ({baseVt}) is not modelled.");
+            return false;
         }
 
         bound = null;

@@ -727,23 +727,27 @@ public sealed unsafe class RelationalSpillTests
         }
         Assert.True(hashDistinct.SpilledToContinuation);
 
-        Assert.True(hashDistinct.TryDrainAscending(out List<SortSpillRecord> distinctOut, out SqlFailure? drainFail), drainFail?.ToString());
-        try
+        Assert.True(hashDistinct.TryDrainAscending(out HashDrainCursor? distinctCursor, out SqlFailure? drainFail), drainFail?.ToString());
+        var distinctKeys = new List<int>();
+        long? key7OrderToken = null;
+        using (distinctCursor!)
         {
-            Assert.Equal(30, distinctOut.Count);
-            Assert.Equal(Enumerable.Range(1, 30).ToList(), distinctOut.Select(r => (int)r.KeyCells[0].Int64).ToList());
-            // Key 7 first occurred at ordinal 23 (30 - 23 == 7), NOT at skewed ordinal 35..59.
-            SortSpillRecord rep7 = distinctOut.Single(r => (int)r.KeyCells[0].Int64 == 7);
-            Assert.Equal(23L, rep7.OrderToken);
-        }
-        finally
-        {
-            foreach (SortSpillRecord r in distinctOut)
+            while (distinctCursor.TryNext(out SortSpillRecord rec, out SqlFailure? nextFail))
             {
-                SortSpillRecord copy = r;
-                copy.Dispose();
+                Assert.Null(nextFail);
+                int k = (int)rec.KeyCells[0].Int64;
+                distinctKeys.Add(k);
+                if (k == 7)
+                {
+                    key7OrderToken = rec.OrderToken;
+                }
+                rec.Dispose();
             }
         }
+        Assert.Equal(30, distinctKeys.Count);
+        Assert.Equal(Enumerable.Range(1, 30).ToList(), distinctKeys);
+        // Key 7 first occurred at ordinal 23 (30 - 23 == 7), NOT at skewed ordinal 35..59.
+        Assert.Equal(23L, key7OrderToken);
 
         // 3. Skew / enormous equality class with tiny budget never loops unboundedly.
         var skewBudget = new SqlExecutionBudget(ordinaryLimitBytes: 512, cleanupReserveBytes: 2048);
@@ -754,12 +758,20 @@ public sealed unsafe class RelationalSpillTests
             using OwnedVariant pv = OwnedVariant.FromInt32(i);
             Assert.True(skewTable.TryInsert([*kv.Pointer], [*pv.Pointer], i, (uint)i, out _, out SqlFailure? sf), sf?.ToString());
         }
-        Assert.True(skewTable.TryDrainAscending(out List<SortSpillRecord> skewOut, out SqlFailure? sdf), sdf?.ToString());
-        Assert.Single(skewOut);
-        Assert.Equal(42, (int)skewOut[0].KeyCells[0].Int64);
-        Assert.Equal(0L, skewOut[0].OrderToken);
-        SortSpillRecord s0 = skewOut[0];
-        s0.Dispose();
+        Assert.True(skewTable.TryDrainAscending(out HashDrainCursor? skewCursor, out SqlFailure? sdf), sdf?.ToString());
+        var skewRows = new List<(int Key, long OrderToken)>();
+        using (skewCursor!)
+        {
+            while (skewCursor.TryNext(out SortSpillRecord rec, out SqlFailure? nextFail))
+            {
+                Assert.Null(nextFail);
+                skewRows.Add(((int)rec.KeyCells[0].Int64, rec.OrderToken));
+                rec.Dispose();
+            }
+        }
+        Assert.Single(skewRows);
+        Assert.Equal(42, skewRows[0].Key);
+        Assert.Equal(0L, skewRows[0].OrderToken);
     }
 
     [Fact]

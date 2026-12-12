@@ -4534,18 +4534,24 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 }
             }
 
-            if (!distinct.TryDrainAscending(out List<SortSpillRecord> uniqueRows, out failure))
+            if (!distinct.TryDrainAscending(out HashDrainCursor? cursor, out failure))
             {
                 return rows;
             }
-            var kept = new List<int>(uniqueRows.Count);
-            for (int i = 0; i < uniqueRows.Count; i++)
+            using (cursor!)
             {
-                SortSpillRecord rec = uniqueRows[i];
-                kept.Add((int)rec.PayloadCells[0].Int64);
-                rec.Dispose();
+                var kept = new List<int>();
+                while (cursor.TryNext(out SortSpillRecord rec, out failure))
+                {
+                    kept.Add((int)rec.PayloadCells[0].Int64);
+                    rec.Dispose();
+                }
+                if (failure is not null)
+                {
+                    return rows;
+                }
+                return kept;
             }
-            return kept;
         }
 
         private static bool SameTupleVariants(NativeVariant[] a, NativeVariant[] b, int width)
@@ -5932,18 +5938,25 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 ClearProbe(tuple, n);
             }
 
-            if (!distinct.TryDrainAscending(out List<SortSpillRecord> uniqueRows, out failure))
+            if (!distinct.TryDrainAscending(out HashDrainCursor? cursor, out failure))
             {
                 return null;
             }
-            var result = new List<ResultRow>(uniqueRows.Count);
-            for (int i = 0; i < uniqueRows.Count; i++)
+            using (cursor!)
             {
-                SortSpillRecord rec = uniqueRows[i];
-                result.Add(UnpackResultRow(rec.PayloadCells, i));
-                rec.Dispose();
+                var result = new List<ResultRow>();
+                int i = 0;
+                while (cursor.TryNext(out SortSpillRecord rec, out failure))
+                {
+                    result.Add(UnpackResultRow(rec.PayloadCells, i++));
+                    rec.Dispose();
+                }
+                if (failure is not null)
+                {
+                    return null;
+                }
+                return result;
             }
-            return result;
         }
 
         private static bool SameTupleOrAdmittedSpellingVariants(

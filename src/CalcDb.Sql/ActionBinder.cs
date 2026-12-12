@@ -139,6 +139,16 @@ public sealed class BoundAction : IDisposable
                     : SqlFailure.Ace(SqlPhase.Bind, 3078, SqlMessages.NoInputTable(name));
                 return null;
             }
+            if (database.IsSystemTable(syntax.TargetName, targetTable))
+            {
+                string name = syntax.TargetName;
+                syntax.Dispose();
+                failure = SqlFailure.Open(
+                    SqlPhase.Bind,
+                    "NotModelled.SystemTableAction",
+                    $"action targeting system table '{name}' is not recorded");
+                return null;
+            }
         }
 
         var parameters = new List<QueryParameter>();
@@ -364,6 +374,8 @@ public sealed class BoundAction : IDisposable
             _insertColumns.AddRange(TargetTable.Columns);
         }
 
+        // Top-level subqueries in VALUES (...) fail ACE 3067 at parse time (r-def-expr-sql/sql-insert-values-forms call 143);
+        // nested subqueries in VALUES have no retained ACE record and stay refused as NotModelled.Subquery.
         var scope = new BoundSelect.SourceScope([], [], ParameterList, Source);
         foreach (Fragment value in _syntax.Values)
         {
@@ -441,6 +453,8 @@ public sealed class BoundAction : IDisposable
         }
 
         // FROM-less constant SELECT inside INSERT (r-def-expr-sql/sql-insert-values-forms: INSERT INTO U (ID, K) SELECT 602, 'y').
+        // Embedded subqueries in FROM-less INSERT ... SELECT have no retained ACE record (ACE fails 3067 on VALUES scalar
+        // subqueries) and stay refused as NotModelled.Subquery until probed.
         var scope = new BoundSelect.SourceScope([], [], ParameterList, Source);
         var projectedNames = new List<string>(select.Items.Count);
         foreach (SelectItem item in select.Items)
