@@ -22,6 +22,9 @@ public sealed class WindowsNativeRangeAdapter : INativeRangeAdapter, IDisposable
     private int _inFlightReleases;
     private bool _disposed;
 
+    /// <summary>Test-only hook invoked in <see cref="Release(NativeGrant, LockerId?)"/> immediately after exiting <c>_latch</c> and before <c>UnlockFileEx</c>.</summary>
+    internal Action? BeforeUnlockForTest { get; set; }
+
     public WindowsNativeRangeAdapter()
     {
     }
@@ -156,6 +159,15 @@ public sealed class WindowsNativeRangeAdapter : INativeRangeAdapter, IDisposable
 
         if (disposeIfOwned && removed.DisposeWithAdapter)
         {
+            // Since the handle is already removed from _handles under _latch, no new Release can start on it;
+            // drain any in-flight UnlockFileEx before closing the OS handle (BUG-CRB-120).
+            lock (_inFlightReleaseGate)
+            {
+                while (_inFlightReleases > 0)
+                {
+                    Monitor.Wait(_inFlightReleaseGate);
+                }
+            }
             DisposeRegistration(removed);
         }
         return true;
@@ -394,46 +406,55 @@ public sealed class WindowsNativeRangeAdapter : INativeRangeAdapter, IDisposable
             entry = found;
             entry.InFlightRelease = true;
             grant.MarkReleasing();
+            // Fixed lock order: _latch -> _inFlightReleaseGate. Incrementing inside _latch ensures Dispose() can never
+            // observe InFlightRelease == true with _inFlightReleases == 0 and close handles ahead of UnlockFileEx (BUG-CRB-120).
+            lock (_inFlightReleaseGate)
+            {
+                _inFlightReleases++;
+            }
         }
 
-        lock (_inFlightReleaseGate)
-        {
-            _inFlightReleases++;
-        }
-
-        bool unlocked;
-        int? nativeError;
-        string? failureDetail;
+        bool unlocked = false;
+        int? nativeError = null;
+        string? failureDetail = null;
         try
         {
+            BeforeUnlockForTest?.Invoke();
             unlocked = TryUnlockSafe(entry.File, entry.Receipt, out nativeError, out failureDetail);
         }
         finally
         {
-            lock (_inFlightReleaseGate)
+            lock (_latch)
             {
-                _inFlightReleases--;
-                if (_inFlightReleases == 0)
+                entry.InFlightRelease = false;
+                if (unlocked)
                 {
-                    Monitor.PulseAll(_inFlightReleaseGate);
+                    _active.Remove(entry);
+                    _entriesByGrant.Remove(grant);
+                    grant.MarkReleased();
+                }
+                else
+                {
+                    grant.MarkReleaseFailedRetained(failureDetail ?? "Windows UnlockFileEx did not complete.");
+                }
+
+                lock (_inFlightReleaseGate)
+                {
+                    _inFlightReleases--;
+                    if (_inFlightReleases == 0)
+                    {
+                        Monitor.PulseAll(_inFlightReleaseGate);
+                    }
                 }
             }
         }
 
-        lock (_latch)
+        if (unlocked)
         {
-            entry.InFlightRelease = false;
-            if (unlocked)
-            {
-                _active.Remove(entry);
-                _entriesByGrant.Remove(grant);
-                grant.MarkReleased();
-                return new NativeRangeReleaseResult(true, NativeGrantReleaseState.Released);
-            }
-
-            grant.MarkReleaseFailedRetained(failureDetail);
-            return new NativeRangeReleaseResult(false, NativeGrantReleaseState.ReleaseFailedRetained, failureDetail, nativeError);
+            return new NativeRangeReleaseResult(true, NativeGrantReleaseState.Released);
         }
+
+        return new NativeRangeReleaseResult(false, NativeGrantReleaseState.ReleaseFailedRetained, failureDetail, nativeError);
     }
 
     public void Dispose()
@@ -456,18 +477,29 @@ public sealed class WindowsNativeRangeAdapter : INativeRangeAdapter, IDisposable
             Release(entry.Grant);
         }
 
-        // Wait for any concurrent Release(grant) UnlockFileEx calls to finish before clearing handles or disposing files.
-        lock (_inFlightReleaseGate)
+        // Wait for any concurrent Release(grant) UnlockFileEx calls to finish, then clear handles only when none remain
+        // in flight under _latch so no concurrent Release retry can begin UnlockFileEx after the barrier (BUG-CRB-120).
+        while (true)
         {
-            while (_inFlightReleases > 0)
+            lock (_latch)
             {
-                Monitor.Wait(_inFlightReleaseGate);
+                lock (_inFlightReleaseGate)
+                {
+                    if (_inFlightReleases == 0)
+                    {
+                        _handles.Clear();
+                        break;
+                    }
+                }
             }
-        }
 
-        lock (_latch)
-        {
-            _handles.Clear();
+            lock (_inFlightReleaseGate)
+            {
+                while (_inFlightReleases > 0)
+                {
+                    Monitor.Wait(_inFlightReleaseGate);
+                }
+            }
         }
 
         var disposedObjects = new HashSet<object>(ReferenceEqualityComparer.Instance);

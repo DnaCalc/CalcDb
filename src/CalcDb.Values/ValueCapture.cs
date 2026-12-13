@@ -55,18 +55,34 @@ public static unsafe class ValueCapture
 
         NativeVariant destination;
         OleAut.VariantInit(&destination);
-        CaptureFailure? failure = branch switch
+        bool succeeded = false;
+        try
         {
-            CaptureBranch.NoForeignCode => attempt.CopyNoForeignCode(&view, &destination),
-            CaptureBranch.SingleObjectAddRef => attempt.RetainObject(&view, &destination),
-            _ => attempt.CopyElementwise(&view, &destination, 0),
-        };
-        if (failure is not null)
-        {
-            attempt.ReleaseReservations();
-            return new CaptureResult(branch, null, failure with { CompletedElements = attempt.Completed, ForeignRetains = attempt.Retains });
+            CaptureFailure? failure = branch switch
+            {
+                CaptureBranch.NoForeignCode => attempt.CopyNoForeignCode(&view, &destination),
+                CaptureBranch.SingleObjectAddRef => attempt.RetainObject(&view, &destination),
+                _ => attempt.CopyElementwise(&view, &destination, 0),
+            };
+            if (failure is not null)
+            {
+                return new CaptureResult(branch, null, failure with { CompletedElements = attempt.Completed, ForeignRetains = attempt.Retains });
+            }
+            OwnedVariant owned = OwnedVariant.Adopt(destination);
+            succeeded = true;
+            return new CaptureResult(branch, owned, null);
         }
-        return new CaptureResult(branch, OwnedVariant.Adopt(destination), null);
+        finally
+        {
+            if (!succeeded)
+            {
+                if (destination.Vt != (ushort)VarType.Empty)
+                {
+                    _ = OleAut.VariantClear(&destination);
+                }
+                attempt.ReleaseReservations();
+            }
+        }
     }
 
     private static CaptureResult Refused(CaptureBranch? branch, CaptureFailureKind kind, string detail) => new(branch, null, new CaptureFailure(kind, detail));
@@ -114,7 +130,21 @@ public static unsafe class ValueCapture
             refusal = new CaptureFailure(CaptureFailureKind.UnsupportedCaptureForm, $"Nested arrays deeper than {contract.MaxNesting}.");
             return null;
         }
-        long count = SafeArrays.ElementCount(SafeArrays.Shape(psa));
+        long count;
+        try
+        {
+            count = SafeArrays.ElementCount(SafeArrays.Shape(psa));
+        }
+        catch (OverflowException)
+        {
+            refusal = new CaptureFailure(CaptureFailureKind.InvalidSource, "Array size overflows.");
+            return null;
+        }
+        catch (AutomationServiceException ex)
+        {
+            refusal = new CaptureFailure(CaptureFailureKind.PlatformFailure, "SafeArray metadata query failed during inspection.") { HResult = ex.HResult };
+            return null;
+        }
         if (count > MaxElementsInspected)
         {
             refusal = new CaptureFailure(CaptureFailureKind.UnsupportedCaptureForm, $"{count} elements exceed the inspection bound.");
@@ -199,18 +229,23 @@ public static unsafe class ValueCapture
                 return null;
             }
             VarType element = VarTypes.Base(type);
-            (int Lower, int Count)[] shape = SafeArrays.Shape(psa);
+            (int Lower, int Count)[] shape;
             long count;
             long bytes;
             uint elementSize = OleAut.SafeArrayGetElemsize(psa);
             try
             {
+                shape = SafeArrays.Shape(psa);
                 count = SafeArrays.ElementCount(shape);
                 bytes = checked((count * elementSize) + 24 + (8L * shape.Length));
             }
             catch (OverflowException)
             {
                 return new CaptureFailure(CaptureFailureKind.InvalidSource, "Array size overflows.");
+            }
+            catch (AutomationServiceException ex)
+            {
+                return new CaptureFailure(CaptureFailureKind.PlatformFailure, "SafeArray metadata query failed.") { HResult = ex.HResult };
             }
             if (!Reserve(bytes))
             {
@@ -221,43 +256,75 @@ public static unsafe class ValueCapture
             {
                 copy = SafeArrays.Create(element, shape);
             }
-            catch (AutomationServiceException)
+            catch (AutomationServiceException ex)
             {
-                return new CaptureFailure(CaptureFailureKind.AllocationFailed, "SafeArrayCreate failed.");
+                return new CaptureFailure(CaptureFailureKind.AllocationFailed, "SafeArrayCreate failed.") { HResult = ex.HResult };
             }
-            void* from;
-            void* to;
-            _ = OleAut.SafeArrayAccessData(psa, &from);
-            _ = OleAut.SafeArrayAccessData(copy, &to);
+            void* from = null;
+            void* to = null;
+            bool accessedFrom = false;
+            bool accessedTo = false;
+            bool committed = false;
             CaptureFailure? failure = null;
-            if (VarTypes.IsPlainScalar(element))
+            try
             {
-                Buffer.MemoryCopy(from, to, count * elementSize, count * elementSize);
-            }
-            else if (element == VarType.Bstr)
-            {
-                for (long i = 0; i < count && failure is null; i++)
+                int hrFrom = OleAut.SafeArrayAccessData(psa, &from);
+                if (hrFrom != OleAut.S_OK)
                 {
-                    failure = CopyBstr(((nint*)from)[i], (nint*)to + i);
+                    return new CaptureFailure(CaptureFailureKind.PlatformFailure, "SafeArrayAccessData failed on source array.") { HResult = hrFrom };
+                }
+                accessedFrom = true;
+                int hrTo = OleAut.SafeArrayAccessData(copy, &to);
+                if (hrTo != OleAut.S_OK)
+                {
+                    return new CaptureFailure(CaptureFailureKind.PlatformFailure, "SafeArrayAccessData failed on destination array.") { HResult = hrTo };
+                }
+                accessedTo = true;
+                if (count > 0)
+                {
+                    if (VarTypes.IsPlainScalar(element))
+                    {
+                        Buffer.MemoryCopy(from, to, count * elementSize, count * elementSize);
+                    }
+                    else if (element == VarType.Bstr)
+                    {
+                        for (long i = 0; i < count && failure is null; i++)
+                        {
+                            failure = CopyBstr(((nint*)from)[i], (nint*)to + i);
+                        }
+                    }
+                    else
+                    {
+                        for (long i = 0; i < count && failure is null; i++)
+                        {
+                            failure = CopyNoForeignCode((NativeVariant*)from + i, (NativeVariant*)to + i);
+                        }
+                    }
+                }
+                if (failure is not null)
+                {
+                    return failure;
+                }
+                destination->Pointer = copy;
+                destination->Vt = (ushort)type;
+                committed = true;
+                return null;
+            }
+            finally
+            {
+                if (accessedTo)
+                {
+                    _ = OleAut.SafeArrayUnaccessData(copy);
+                }
+                if (accessedFrom)
+                {
+                    _ = OleAut.SafeArrayUnaccessData(psa);
+                }
+                if (!committed)
+                {
+                    _ = OleAut.SafeArrayDestroy(copy);
                 }
             }
-            else
-            {
-                for (long i = 0; i < count && failure is null; i++)
-                {
-                    failure = CopyNoForeignCode((NativeVariant*)from + i, (NativeVariant*)to + i);
-                }
-            }
-            _ = OleAut.SafeArrayUnaccessData(copy);
-            _ = OleAut.SafeArrayUnaccessData(psa);
-            if (failure is not null)
-            {
-                _ = OleAut.SafeArrayDestroy(copy);
-                return failure;
-            }
-            destination->Pointer = copy;
-            destination->Vt = (ushort)type;
-            return null;
         }
 
         private CaptureFailure? CopyBstr(nint bstr, nint* slot)
@@ -312,18 +379,47 @@ public static unsafe class ValueCapture
             }
             nint copy = 0;
             void* to = null;
+            bool accessedTo = false;
+            bool committed = false;
             CaptureFailure? failure = null;
             try
             {
-                (int Lower, int Count)[] shape = SafeArrays.Shape(psa);
+                (int Lower, int Count)[] shape;
                 uint elementSize = OleAut.SafeArrayGetElemsize(psa);
-                long count = SafeArrays.ElementCount(shape);
-                if (!Reserve(checked((count * elementSize) + 24 + (8L * shape.Length))))
+                long count;
+                long bytes;
+                try
+                {
+                    shape = SafeArrays.Shape(psa);
+                    count = SafeArrays.ElementCount(shape);
+                    bytes = checked((count * elementSize) + 24 + (8L * shape.Length));
+                }
+                catch (OverflowException)
+                {
+                    return failure = new CaptureFailure(CaptureFailureKind.InvalidSource, "Array size overflows.");
+                }
+                catch (AutomationServiceException ex)
+                {
+                    return failure = new CaptureFailure(CaptureFailureKind.PlatformFailure, "SafeArray metadata query failed.") { HResult = ex.HResult };
+                }
+                if (!Reserve(bytes))
                 {
                     return failure = new CaptureFailure(CaptureFailureKind.BudgetExhausted, "Array copy exceeds the budget.");
                 }
-                copy = SafeArrays.Create(element, shape);
-                _ = OleAut.SafeArrayAccessData(copy, &to);
+                try
+                {
+                    copy = SafeArrays.Create(element, shape);
+                }
+                catch (AutomationServiceException ex)
+                {
+                    return failure = new CaptureFailure(CaptureFailureKind.AllocationFailed, "SafeArrayCreate failed.") { HResult = ex.HResult };
+                }
+                int hrTo = OleAut.SafeArrayAccessData(copy, &to);
+                if (hrTo != OleAut.S_OK)
+                {
+                    return failure = new CaptureFailure(CaptureFailureKind.PlatformFailure, "SafeArrayAccessData failed on destination array.") { HResult = hrTo };
+                }
+                accessedTo = true;
                 for (long i = 0; i < count; i++)
                 {
                     if (!SameStructure(psa, shape, elementSize))
@@ -367,14 +463,18 @@ public static unsafe class ValueCapture
                 }
                 destination->Pointer = copy;
                 destination->Vt = (ushort)type;
+                committed = true;
                 return null;
             }
             finally
             {
                 if (copy != 0)
                 {
-                    _ = OleAut.SafeArrayUnaccessData(copy);
-                    if (failure is not null)
+                    if (accessedTo)
+                    {
+                        _ = OleAut.SafeArrayUnaccessData(copy);
+                    }
+                    if (!committed)
                     {
                         // Releases every element already captured: each retain is balanced once, outside any latch.
                         _ = OleAut.SafeArrayDestroy(copy);
@@ -390,8 +490,19 @@ public static unsafe class ValueCapture
             {
                 return false;
             }
-            (int Lower, int Count)[] now = SafeArrays.Shape(psa);
-            return now.AsSpan().SequenceEqual(shape);
+            try
+            {
+                (int Lower, int Count)[] now = SafeArrays.Shape(psa);
+                return now.AsSpan().SequenceEqual(shape);
+            }
+            catch (OverflowException)
+            {
+                return false;
+            }
+            catch (AutomationServiceException)
+            {
+                return false;
+            }
         }
     }
 }

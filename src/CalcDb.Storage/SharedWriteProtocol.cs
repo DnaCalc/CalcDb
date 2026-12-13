@@ -1035,12 +1035,31 @@ public static class SharedAllocatorRebase
         in AllocationReservation reservation)
     {
         ArgumentNullException.ThrowIfNull(overlay);
-        EditResult globalEdit = overlay.Edit(globalMapPage, new BitDelta(reservation.GlobalByteOffset, Set: 0, Clear: reservation.GlobalFreeBitMask));
-        if (!globalEdit.Succeeded)
+        overlay.BeginScope();
+        bool committed = false;
+        try
         {
-            return globalEdit;
+            EditResult globalEdit = overlay.Edit(globalMapPage, new BitDelta(reservation.GlobalByteOffset, Set: 0, Clear: reservation.GlobalFreeBitMask));
+            if (!globalEdit.Succeeded)
+            {
+                return globalEdit;
+            }
+            EditResult ownerEdit = overlay.Edit(ownerMapPage, new BitDelta(reservation.OwnerByteOffset, Set: reservation.OwnerOwnedBitMask, Clear: 0));
+            if (!ownerEdit.Succeeded)
+            {
+                return ownerEdit;
+            }
+            overlay.CommitScope();
+            committed = true;
+            return ownerEdit;
         }
-        return overlay.Edit(ownerMapPage, new BitDelta(reservation.OwnerByteOffset, Set: reservation.OwnerOwnedBitMask, Clear: 0));
+        finally
+        {
+            if (!committed && !overlay.Disposed && !overlay.Cache.IsClosed)
+            {
+                overlay.RollbackScope();
+            }
+        }
     }
 }
 

@@ -749,15 +749,15 @@ public sealed unsafe class Wave54AdoComplexTests : IDisposable
 
     private static byte[]? ReadByteArray(CallResult result)
     {
-        NativeVariant v = Value(Ok(result));
-        if ((VarType)v.Vt == VarType.Null)
-        {
-            return null;
-        }
-        Assert.Equal(VarType.Array | VarType.UI1, (VarType)v.Vt);
-        nint psa = v.Pointer;
         try
         {
+            NativeVariant v = Value(Ok(result));
+            if ((VarType)v.Vt == VarType.Null)
+            {
+                return null;
+            }
+            Assert.Equal(VarType.Array | VarType.UI1, (VarType)v.Vt);
+            nint psa = v.Pointer;
             Assert.Equal(1, SafeArrayGetDim(psa));
             Assert.Equal(0, SafeArrayGetLBound(psa, 1, out int lb));
             Assert.Equal(0, SafeArrayGetUBound(psa, 1, out int ub));
@@ -776,7 +776,7 @@ public sealed unsafe class Wave54AdoComplexTests : IDisposable
         }
         finally
         {
-            _ = SafeArrayDestroy(psa);
+            result.ReleaseUntaken();
         }
     }
 
@@ -794,7 +794,4 @@ public sealed unsafe class Wave54AdoComplexTests : IDisposable
 
     [DllImport("oleaut32.dll")]
     private static extern int SafeArrayUnaccessData(nint psa);
-
-    [DllImport("oleaut32.dll")]
-    private static extern int SafeArrayDestroy(nint psa);
 }

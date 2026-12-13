@@ -238,13 +238,22 @@ public readonly struct ScalarOutcome
     /// <summary>The value in an owner of its own (an allocation; not for the operator path).</summary>
     public OwnedVariant ToOwned() => OwnedVariant.Adopt(Value);
 
-    /// <summary>Release the value's resources (a BSTR); a failure or fixed-width value releases nothing.</summary>
+    /// <summary>Release the value's owned Automation resources (BSTR, SAFEARRAY, COM interface, or record); a failure, ByRef, or fixed-width scalar releases nothing (BUG-CRB-121).</summary>
     public unsafe void Clear()
     {
-        if (Succeeded && _value.Vt == (ushort)VarType.Bstr)
+        if (!Succeeded)
+        {
+            return;
+        }
+        VarType vt = (VarType)_value.Vt;
+        if (vt == VarType.Empty || VarTypes.IsByRef(vt))
+        {
+            return;
+        }
+        if (VarTypes.IsArray(vt) || !VarTypes.IsPlainScalar(vt))
         {
             NativeVariant copy = _value;
-            OleAut.VariantClear(&copy);
+            _ = OleAut.VariantClear(&copy);
         }
     }
 }

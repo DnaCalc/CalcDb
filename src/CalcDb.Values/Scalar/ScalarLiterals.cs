@@ -44,7 +44,7 @@ public static class ScalarLiterals
             if (decimal.Truncate(d) == d && d >= int.MinValue && d <= int.MaxValue)
             {
                 value.Vt = (ushort)VarType.I4;
-                value.Int64 = unchecked((uint)(int)d);
+                value.Int64 = (int)d;
                 return true;
             }
             value = Decimal(d);
@@ -70,7 +70,7 @@ public static class ScalarLiterals
             && decimal.TryParse(spelling, NumberStyles.None, CultureInfo.InvariantCulture, out decimal d)
             && d == 2147483648m)
         {
-            value = new NativeVariant { Vt = (ushort)VarType.I4, Int64 = unchecked((uint)int.MinValue) };
+            value = new NativeVariant { Vt = (ushort)VarType.I4, Int64 = int.MinValue };
             return true;
         }
         value = default;

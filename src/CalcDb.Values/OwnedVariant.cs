@@ -294,7 +294,7 @@ public sealed unsafe class OwnedVariant : IDisposable
             result.Dispose();
             return null;
         }
-        result.State = OwnershipState.Owned;
+        result.State = result._cell->Vt == (ushort)VarType.Empty ? OwnershipState.Empty : OwnershipState.Owned;
         return result;
     }
 
@@ -369,16 +369,30 @@ public sealed unsafe class OwnedVariant : IDisposable
     }
 
     /// <summary>
+    /// Finalizer for leaked instances (BUG-CRB-121): frees the native cell and non-COM payloads (VT_BSTR, non-object
+    /// SAFEARRAY) while skipping <c>IUnknown::Release</c> on STA COM interfaces from the MTA finalizer thread.
+    /// </summary>
+    ~OwnedVariant() => Dispose(disposing: false);
+
+    /// <summary>
     /// Clear and free the cell. A clear that fails hands the cell to <see cref="PendingCleanup"/>, which keeps the
     /// obligation (II-02 §4: failed cleanup remains an owned obligation, never an abandoned resource).
     /// </summary>
     public void Dispose()
     {
+        Dispose(disposing: true);
+        GC.SuppressFinalize(this);
+    }
+
+    private void Dispose(bool disposing)
+    {
         if (_cell is null || Volatile.Read(ref _queuedForCleanup) != 0)
         {
             return;
         }
-        if (Clear() != OleAut.S_OK)
+        bool shouldClear = State is not (OwnershipState.Empty or OwnershipState.MovedFrom)
+            && (disposing || !ContainsComInterface(_cell, depth: 0));
+        if (shouldClear && Clear() != OleAut.S_OK)
         {
             if (Interlocked.CompareExchange(ref _queuedForCleanup, 1, 0) == 0)
             {
@@ -388,7 +402,77 @@ public sealed unsafe class OwnedVariant : IDisposable
         }
         NativeMemory.AlignedFree(_cell);
         _cell = null;
-        GC.SuppressFinalize(this);
+    }
+
+    /// <summary>
+    /// Whether <paramref name="cell"/> holds or may hold a COM interface reference (<c>VT_DISPATCH</c>,
+    /// <c>VT_UNKNOWN</c>, <c>VT_RECORD</c>, or a <c>SAFEARRAY</c> containing them) that must not be released on the
+    /// MTA finalizer thread. Conservative on inspection failure so finalization never throws or touches STA objects.
+    /// </summary>
+    private static bool ContainsComInterface(NativeVariant* cell, int depth)
+    {
+        if (cell is null)
+        {
+            return false;
+        }
+        VarType vt = (VarType)cell->Vt;
+        if (vt == VarType.Empty || VarTypes.IsByRef(vt))
+        {
+            return false;
+        }
+        if (!VarTypes.IsArray(vt))
+        {
+            return !(VarTypes.IsPlainScalar(vt) || vt == VarType.Bstr);
+        }
+        nint psa = cell->Pointer;
+        if (psa == 0)
+        {
+            return false;
+        }
+        VarType element = VarTypes.Base(vt);
+        if (VarTypes.IsPlainScalar(element) || element == VarType.Bstr)
+        {
+            return false;
+        }
+        if (element != VarType.Variant || depth >= 16)
+        {
+            return true;
+        }
+        void* data = null;
+        bool accessed = false;
+        try
+        {
+            (int Lower, int Count)[] shape = SafeArrays.Shape(psa);
+            long count = SafeArrays.ElementCount(shape);
+            if (count == 0)
+            {
+                return false;
+            }
+            if (OleAut.SafeArrayAccessData(psa, &data) != OleAut.S_OK || data is null)
+            {
+                return true;
+            }
+            accessed = true;
+            for (long i = 0; i < count; i++)
+            {
+                if (ContainsComInterface((NativeVariant*)data + i, depth + 1))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+        catch
+        {
+            return true;
+        }
+        finally
+        {
+            if (accessed)
+            {
+                _ = OleAut.SafeArrayUnaccessData(psa);
+            }
+        }
     }
 
     /// <summary>Finally free a cell held by <see cref="PendingCleanup"/> once its clear succeeds.</summary>
