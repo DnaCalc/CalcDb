@@ -334,6 +334,7 @@ public sealed class NativeProgram
             ulong proven = 0;
             int? held = null;
             bool partialAfterHeld = false;
+            bool incompleteAfterCompleted = false;
             foreach (IGrouping<int, NativeEffect> revision in page.GroupBy(e => e.RevisionId!.Value))
             {
                 bool complete = true;
@@ -353,14 +354,22 @@ public sealed class NativeProgram
                 {
                     held = revision.Key;
                     partialAfterHeld = false;
+                    incompleteAfterCompleted = false;
                 }
-                else if (any)
+                else
                 {
-                    partialAfterHeld = true;
+                    if (any)
+                    {
+                        partialAfterHeld = true;
+                    }
+                    if (held is not null)
+                    {
+                        incompleteAfterCompleted = true;
+                    }
                 }
             }
             PageDisposition disposition = possible.Count > 0 ? PageDisposition.Uncertain
-                : partialAfterHeld ? PageDisposition.Mixed
+                : (partialAfterHeld || incompleteAfterCompleted) ? PageDisposition.Mixed
                 : held is not null ? PageDisposition.HoldsRevision
                 : PageDisposition.Unchanged;
             outcomes.Add(new PageEffectOutcome(page.Key, disposition, held, proven, possible));
@@ -388,10 +397,10 @@ public enum PageDisposition
     /// <summary>No byte of the page was requested: the file still holds its old image.</summary>
     Unchanged,
 
-    /// <summary>Every transfer of <see cref="PageEffectOutcome.Revision"/> completed (a transfer, not durability).</summary>
+    /// <summary>Every transfer of every selected revision of the page completed, ending at <see cref="PageEffectOutcome.Revision"/> (a transfer, not durability).</summary>
     HoldsRevision,
 
-    /// <summary>A known mixture: some transfers of a later revision completed and the rest definitely did not start.</summary>
+    /// <summary>A known mixture: some transfers or earlier revisions of the page completed and a later transfer or revision definitely did not start.</summary>
     Mixed,
 
     /// <summary>Some range may have changed: the file can hold a third image (II-03 §6.2).</summary>

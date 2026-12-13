@@ -264,6 +264,15 @@ public sealed partial class PageCache
         }
     }
 
+    /// <summary>Clamp <see cref="KnownExtentPages"/> down to at most <paramref name="pages"/> after a live-rollback truncation (BUG-CRB-120).</summary>
+    internal void ClampExtent(ulong pages)
+    {
+        ulong seen;
+        while ((seen = Volatile.Read(ref _knownExtentPages)) > pages && Interlocked.CompareExchange(ref _knownExtentPages, pages, seen) != seen)
+        {
+        }
+    }
+
     /// <summary>
     /// Whether page 1 of this file currently holds an unreturned ACCDB rolled-back-statement extent reservation from
     /// any live or abandoned locker (qualified.md R-TXN-1 TXN-STMT Open).

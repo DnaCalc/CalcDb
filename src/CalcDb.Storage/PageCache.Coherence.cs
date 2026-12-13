@@ -1195,7 +1195,9 @@ public sealed partial class PageCache
                 PageDisposition disposition = byPage.TryGetValue(page.PageNumber, out PageEffectOutcome? o) ? o.Disposition : PageDisposition.Unchanged;
                 if (disposition != PageDisposition.Unchanged)
                 {
-                    entry.State = disposition == PageDisposition.HoldsRevision ? PhysicalState.Unpublished : PhysicalState.Uncertain;
+                    bool holdsFinalRevision = o is { Disposition: PageDisposition.HoldsRevision }
+                        && (program is null || program.Selected.LastOrDefault(r => r.PageNumber == page.PageNumber)?.Id == o.Revision);
+                    entry.State = holdsFinalRevision ? PhysicalState.Unpublished : PhysicalState.Uncertain;
                     if (!page.OwnsOld)
                     {
                         TryOwnResident(page);
@@ -1610,7 +1612,7 @@ public sealed partial class PageCache
 
             if (rollbackProgram.Effects.Count == 0)
             {
-                CompleteLiveRollback(attempt);
+                CompleteLiveRollback(attempt, extent);
                 return PublicationOutcome.Ok;
             }
 
@@ -1641,7 +1643,7 @@ public sealed partial class PageCache
                 return new PublicationOutcome(false, failMsg);
             }
 
-            CompleteLiveRollback(attempt);
+            CompleteLiveRollback(attempt, rollbackProgram.ExtentAfter);
             return PublicationOutcome.Ok;
         }
         finally
@@ -1653,10 +1655,18 @@ public sealed partial class PageCache
         }
     }
 
-    private void CompleteLiveRollback(PublicationAttempt attempt)
+    private void CompleteLiveRollback(PublicationAttempt attempt, ulong actualRestoredExtent)
     {
         lock (_latch)
         {
+            bool truncated = attempt.RollbackHistory.Any(rb =>
+                    rb.ExtentAfter < rb.ExtentBefore
+                    && rb.Effects.Any(e => e.Kind == EffectKind.ResizeExtent && rb.Progress[e.Step].State == EffectState.Completed))
+                || (attempt.Program is { } original && original.ExtentAfter > original.ExtentBefore && actualRestoredExtent < original.ExtentAfter);
+            if (truncated)
+            {
+                ClampExtent(actualRestoredExtent / (ulong)PageSize);
+            }
             foreach (AttemptPage page in attempt.Pages)
             {
                 PageEntry entry = GetOrCreateEntry(page.PageNumber);

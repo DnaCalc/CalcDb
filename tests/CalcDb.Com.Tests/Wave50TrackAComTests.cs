@@ -643,31 +643,29 @@ public sealed unsafe class Wave50TrackAComTests : IDisposable
 
     private static int[] ReadIntGrid(CallResult result)
     {
-        NativeVariant v = Value(Ok(result));
-        Assert.Equal(VarType.Array | VarType.Variant, (VarType)v.Vt);
-        nint psa = v.Pointer;
         try
         {
-            return SafeArrayValues(psa).Select(Convert.ToInt32).ToArray();
+            NativeVariant v = Value(Ok(result));
+            Assert.Equal(VarType.Array | VarType.Variant, (VarType)v.Vt);
+            return SafeArrayValues(v.Pointer).Select(Convert.ToInt32).ToArray();
         }
         finally
         {
-            _ = SafeArrayDestroy(psa);
+            result.ReleaseUntaken();
         }
     }
 
     private static string[] ReadStringGrid(CallResult result)
     {
-        NativeVariant v = Value(Ok(result));
-        Assert.Equal(VarType.Array | VarType.Variant, (VarType)v.Vt);
-        nint psa = v.Pointer;
         try
         {
-            return SafeArrayValues(psa).Select(x => x?.ToString() ?? "").ToArray();
+            NativeVariant v = Value(Ok(result));
+            Assert.Equal(VarType.Array | VarType.Variant, (VarType)v.Vt);
+            return SafeArrayValues(v.Pointer).Select(x => x?.ToString() ?? "").ToArray();
         }
         finally
         {
-            _ = SafeArrayDestroy(psa);
+            result.ReleaseUntaken();
         }
     }
 
@@ -735,7 +733,4 @@ public sealed unsafe class Wave50TrackAComTests : IDisposable
 
     [DllImport("oleaut32.dll")]
     private static extern int SafeArrayUnaccessData(nint psa);
-
-    [DllImport("oleaut32.dll")]
-    private static extern int SafeArrayDestroy(nint psa);
 }
