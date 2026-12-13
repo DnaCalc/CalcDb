@@ -151,6 +151,17 @@ public sealed record ColumnDescriptor
 
     /// <summary>The ordinary fixed Boolean (type 1, Flags fixed) keeps its value in the row mask (II-04 §2); calculated Boolean is variable.</summary>
     public bool IsMaskBoolean => TypeCode == NativeTypes.Boolean && IsFixed;
+
+    /// <summary>
+    /// Whether this column stores its payload through the long-value (LVAL) descriptor/page machinery (II-04 §§5.6, 9):
+    /// ordinary Memo (<c>0x0C</c>) and OLE (<c>0x0B</c>) columns, plus calculated Memo columns whose ACE-authored
+    /// TableDef stores <see cref="NativeTypes.Text"/> (<c>0x0A</c>) with <see cref="CalculatedResultType"/> ==
+    /// <see cref="NativeTypes.Memo"/> (<c>0x0C</c>) (<c>evidence/r-q74-lab-ready-gate/calc-memo-decimal-empty-accdb</c>
+    /// <c>60435d744e.a1</c>).
+    /// </summary>
+    public bool UsesLongValueStorage =>
+        TypeCode is NativeTypes.Memo or NativeTypes.Ole
+        || CalculatedResultType == NativeTypes.Memo;
 }
 
 /// <summary>The native type codes the description names (II-04 §5.1).</summary>

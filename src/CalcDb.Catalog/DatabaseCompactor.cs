@@ -253,6 +253,12 @@ public static class DatabaseCompactor
                     $"table '{obj.Name}' has a {tdef.Segments.Count}-page TableDef (multi-page TableDef compact is not recorded)",
                     "NotModelled.CompactMultiPageTableDef");
             }
+            if (tdef.Columns.Any(c => ScalarCodecs.IsCalculated(c, d.Payload))
+                && obj.LvPropPayload is { Length: > 0 } lvPropBytes
+                && PropertyBlob.Read(lvPropBytes, out _) is { } propBlob)
+            {
+                tdef = ScalarCodecs.BindCalculatedResults(tdef, propBlob, d.Payload);
+            }
             if (!TryReadRawRows(cache, d, tdef, srcPageCount, out List<SourceRawRow>? rows, out string? rowsFail))
             {
                 return CompactResult.Fail(CompactFailureKind.Malformed, $"table '{obj.Name}' rows: {rowsFail}");
@@ -757,7 +763,7 @@ public static class DatabaseCompactor
                         case FieldOutcome.Bytes:
                         {
                             ReadOnlySpan<byte> slice = rowView.Body.Slice(read.Start, read.End - read.Start);
-                            if (col.TypeCode is NativeTypes.Memo or NativeTypes.Ole)
+                            if (col.UsesLongValueStorage || table.LongValueMaps.Any(m => m.PhysicalNumber == col.PhysicalNumber))
                             {
                                 LongValuePlan? plan = LongValuePlan.Inspect(slice, out string? planFail);
                                 if (plan is null)
@@ -898,6 +904,14 @@ public static class DatabaseCompactor
                 $"table '{source.Object.Name}' has AutoNumberIncrement={srcDef.AutoNumberIncrement} (only increment 1 is recorded for CompactDatabase)",
                 "NotModelled.CompactAutoNumberIncrement");
         }
+        if (srcDef.Columns.Any(c => c.CalculatedResultType == NativeTypes.Memo
+                || (ScalarCodecs.IsCalculated(c, d.Payload) && (c.TypeCode == NativeTypes.Memo || srcDef.LongValueMaps.Any(m => m.PhysicalNumber == c.PhysicalNumber)))))
+        {
+            return CompactResult.Fail(
+                CompactFailureKind.NotModelled,
+                $"table '{source.Object.Name}' has a Calculated Memo column (CompactDatabase of Calculated Memo TableDef/LVAL layout is not recorded)",
+                "NotModelled.CompactCalculatedMemo");
+        }
 
         // Allocate TableDef page and UsageMap page first (exact ACE allocation order).
         uint tdefPage = AllocatePage(pages, d);
@@ -921,10 +935,10 @@ public static class DatabaseCompactor
                 (ushort)c.Length)),
         ];
 
-        // Identify LVAL columns in the same order as source LongValueMaps (or Memo/OLE columns).
+        // Identify LVAL columns in the same order as source LongValueMaps (or LVAL-backed columns).
         ushort[] lvalPhysCols = srcDef.LongValueMaps.Count > 0
             ? [.. srcDef.LongValueMaps.Select(m => m.PhysicalNumber)]
-            : [.. srcDef.Columns.Where(c => c.TypeCode is NativeTypes.Memo or NativeTypes.Ole).Select(c => (ushort)c.PhysicalNumber)];
+            : [.. srcDef.Columns.Where(c => c.UsesLongValueStorage).Select(c => (ushort)c.PhysicalNumber)];
 
         // Reorder logical & physical indexes alphabetically by name (LogicalNumber 0..N-1, PhysicalNumber 0..M-1)
         // matching ACE compact output (r-q51-codecs-props-compact/compact-accdb-to-accdb page 41: IX_K = 0, PK_T = 1).
@@ -1161,7 +1175,7 @@ public static class DatabaseCompactor
             {
                 encoded[i] = EncodedField.OfBoolean(f.Boolean);
             }
-            else if (col.TypeCode is NativeTypes.Memo or NativeTypes.Ole)
+            else if (col.UsesLongValueStorage || f.IsLvalPayload)
             {
                 byte[] payload = f.RawBytes ?? [];
                 encoded[i] = EncodedField.OfBytes(lvalWriters[col.PhysicalNumber].Write(payload, pages, d));

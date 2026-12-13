@@ -65,8 +65,23 @@ public sealed class ActionSyntax : IDisposable
     /// <summary>The joined/multi-table target FROM tree of a joined <c>DELETE</c>, or null for single-table <c>DELETE</c>.</summary>
     public SelectSyntax? DeleteFrom { get; internal set; }
 
-    /// <summary>The target qualifier before <c>.*</c> of a joined <c>DELETE T.*</c>, or null.</summary>
+    /// <summary>The target qualifier before <c>.*</c> or <c>.col</c> of a <c>DELETE</c>, or null.</summary>
     public string? DeleteQualifier { get; internal set; }
+
+    /// <summary>The column part after <c>.</c> of a qualified <c>DELETE T.col</c>, or null for <c>T.*</c> / unqualified forms.</summary>
+    public string? DeleteTargetColumn { get; internal set; }
+
+    /// <summary>Whether <c>DELETE DISTINCTROW</c> was specified.</summary>
+    public bool DeleteDistinctRow { get; internal set; }
+
+    /// <summary>Explicit target expression between <c>DELETE</c> and <c>FROM</c> (e.g. <c>*</c>, <c>D.*</c>, <c>D.X</c>, <c>X</c>), or null when omitted.</summary>
+    public string? DeleteTargetExpression { get; internal set; }
+
+    /// <summary>Whether <see cref="DeleteTargetExpression"/> is a bare <c>*</c>.</summary>
+    public bool DeleteTargetIsBareStar { get; internal set; }
+
+    /// <summary>Whether <see cref="DeleteTargetExpression"/> is a qualified target (<c>T.*</c> or <c>T.Col</c>).</summary>
+    public bool DeleteTargetIsQualified { get; internal set; }
 
     /// <summary>The SET assignments of <c>UPDATE</c>, in textual order.</summary>
     public List<SetAssignment> Assignments { get; } = [];
@@ -786,10 +801,14 @@ public static class ActionParser
                 failure = SqlFailure.Ace(SqlPhase.Parse, 3130, SqlMessages.DeleteSyntaxError);
                 return null;
             }
-            TakeWord("DISTINCTROW");
+            bool hasDistinctRow = TakeWord("DISTINCTROW");
             bool hasTargetSpec = false;
             string? deleteQualifier = null;
+            string? deleteTargetColumn = null;
             bool isQualifiedStar = false;
+            string? deleteTargetExpression = null;
+            bool deleteTargetIsBareStar = false;
+            bool deleteTargetIsQualified = false;
             if (!IsWord("FROM"))
             {
                 // Accept '*', 'target.*', or a single column name before FROM (r-def-expr-sql/sql-delete-forms:
@@ -797,9 +816,12 @@ public static class ActionParser
                 // evidence/r-q76-lab-ready-gate/calc-decimal00-avg-currency-and-joined-delete call 130:
                 // DELETE T.* FROM T INNER JOIN P ... succeeds).
                 hasTargetSpec = true;
+                Skip();
+                int specStart = _p;
                 if (TakeSymbol('*'))
                 {
-                    // ok
+                    deleteTargetExpression = "*";
+                    deleteTargetIsBareStar = true;
                 }
                 else
                 {
@@ -815,12 +837,25 @@ public static class ActionParser
                         {
                             deleteQualifier = spec;
                             isQualifiedStar = true;
+                            deleteTargetIsQualified = true;
+                            deleteTargetExpression = s[specStart.._p].Trim();
                         }
-                        else if (Name(allowStopWord: true) is null)
+                        else if (Name(allowStopWord: true) is { } targetCol)
+                        {
+                            deleteQualifier = spec;
+                            deleteTargetColumn = targetCol;
+                            deleteTargetIsQualified = true;
+                            deleteTargetExpression = s[specStart.._p].Trim();
+                        }
+                        else
                         {
                             failure = SqlFailure.Ace(SqlPhase.Parse, 3130, SqlMessages.DeleteSyntaxError);
                             return null;
                         }
+                    }
+                    else
+                    {
+                        deleteTargetExpression = s[specStart.._p].Trim();
                     }
                 }
             }
@@ -916,6 +951,11 @@ public static class ActionParser
             {
                 DeleteFrom = deleteFrom,
                 DeleteQualifier = deleteQualifier,
+                DeleteTargetColumn = deleteTargetColumn,
+                DeleteDistinctRow = hasDistinctRow,
+                DeleteTargetExpression = deleteTargetExpression,
+                DeleteTargetIsBareStar = deleteTargetIsBareStar,
+                DeleteTargetIsQualified = deleteTargetIsQualified,
             };
             action.Parameters.AddRange(parameters);
             if (TakeWord("WHERE"))

@@ -1034,7 +1034,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                 }
                 continue;
             }
-            if ((c.TypeCode is NativeTypes.Memo or NativeTypes.Ole && v.Kind != NativeKind.Null)
+            if ((c.UsesLongValueStorage && v.Kind != NativeKind.Null)
                 || IsCalculatedMemo(c))
             {
                 if (PrepareLongValuePayload(c, v, seen, out string? lvFailure) is not { } prepared)
@@ -1126,7 +1126,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         {
             // evidence/r-q-fmt-sort/wide-accdb (calls 139, 155, 171): inserting an ordinary row (no AutoNumber, no
             // long-value columns, no calculated columns) exceeding MaxOrdinaryRowBytes (4,060) fails 3047 ("Record is too large.").
-            if (!_table.Columns.Any(c => c.IsAutoNumber || c.TypeCode is NativeTypes.Memo or NativeTypes.Ole || ScalarCodecs.IsCalculated(c, _d.Payload))
+            if (!_table.Columns.Any(c => c.IsAutoNumber || c.UsesLongValueStorage || ScalarCodecs.IsCalculated(c, _d.Payload))
                 && MeasureEncodedRowBytes(encoded) is > RowEncoder.MaxOrdinaryRowBytes)
             {
                 return new CompiledChange(null, $"row encoding: {rowFailure}", new MutationError(MutationError.RecordTooLarge, MutationErrorSource.Database));
@@ -1337,7 +1337,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         for (int i = 0; i < columns.Count; i++)
         {
             ColumnDescriptor c = columns[i];
-            if (UsesLongValueStorage(c) && c.PhysicalNumber < envelope.ColumnCount && envelope.MaskBit(c.PhysicalNumber))
+            if (c.UsesLongValueStorage && c.PhysicalNumber < envelope.ColumnCount && envelope.MaskBit(c.PhysicalNumber))
             {
                 FieldRead lvRead = envelope.ReadField(c, knownFixedEnd);
                 if (lvRead.Outcome != FieldOutcome.Bytes)
@@ -1605,7 +1605,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             return NotWritten($"owned map cannot be read: {ownedFailure?.Predicate}");
         }
         List<IGrouping<int, IndexCheck>> trees = [.. semantics.Indexes.GroupBy(x => x.Physical.Number)];
-        bool hasLongValue = _table.Columns.Any(c => c.TypeCode is NativeTypes.Memo or NativeTypes.Ole);
+        bool hasLongValue = _table.Columns.Any(c => c.UsesLongValueStorage) || _table.LongValueMaps.Count > 0;
 
         // Preserve the exact byte-identical recorded path for 1 data page, 1 leaf-root index, no LVAL, no overflow.
         if (!hasLongValue && owned.Count == 1 && trees.Count == 1)
@@ -2299,14 +2299,14 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                 {
                     fields[i] = EncodedField.OfBytes(body[read.Start..read.End].ToArray());
                 }
-                if (UsesLongValueStorage(c) && read.Outcome == FieldOutcome.Bytes
+                if (c.UsesLongValueStorage && read.Outcome == FieldOutcome.Bytes
                     && LongValuePlan.Inspect(body[read.Start..read.End], out _) is { Form: LongValueForm.Inline })
                 {
                     hasUnchangedInlineLongValue = true;
                 }
                 continue;
             }
-            if (UsesLongValueStorage(c) && stored[i].Kind != NativeKind.Null)
+            if (c.UsesLongValueStorage && stored[i].Kind != NativeKind.Null)
             {
                 FieldRead oldRead = envelope.ReadField(c, knownFixedEnd);
                 if (oldRead.Outcome != FieldOutcome.Bytes)
@@ -2392,7 +2392,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                 }
                 fields[i] = EncodedField.OfBytes(bytes);
             }
-            else if (UsesLongValueStorage(c))
+            else if (c.UsesLongValueStorage)
             {
                 if (PrepareLongValuePayload(c, v, seen, out failure) is not { } prepared)
                 {
@@ -2899,10 +2899,6 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         ScalarCodecs.IsCalculated(column, _d.Payload)
         && column.TypeCode is NativeTypes.Memo or NativeTypes.Text
         && column.CalculatedResultType == NativeTypes.Memo;
-
-    private bool UsesLongValueStorage(ColumnDescriptor c) =>
-        c.TypeCode is NativeTypes.Memo or NativeTypes.Ole
-        || (ScalarCodecs.IsCalculated(c, _d.Payload) && c.CalculatedResultType == NativeTypes.Memo);
 
     private PreparedLongValue? PrepareLongValuePayload(ColumnDescriptor c, in NativeValue value, PrivateOverlay? seen, out string? failure)
     {

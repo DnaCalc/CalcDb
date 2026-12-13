@@ -5575,8 +5575,13 @@ public sealed partial class SchemaWriter
 
         List<LvalColumnMapSpec> newLvalMaps = [.. spec.LvalColumnMaps];
         (uint MapPage, byte OwnedSlot, byte FreeSlot)? lvalMapsToDelete = null;
-        if (col.TypeCode is NativeTypes.Memo or NativeTypes.Ole)
+        bool colHasLvalMap = newLvalMaps.Any(m => m.PhysicalNumber == col.PhysicalNumber);
+        if (col.UsesLongValueStorage || colHasLvalMap)
         {
+            if (ScalarCodecs.IsCalculated(col, _d.Payload) && (col.CalculatedResultType == NativeTypes.Memo || col.TypeCode == NativeTypes.Memo || colHasLvalMap))
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"NotModelled.DropCalculatedMemoColumn: ALTER TABLE DROP COLUMN / Fields.Delete of Calculated Memo column '{col.Name}' on '{entry.Name}' is not recorded"), default, _pageCount, PublishedAny: flushedPriorDeferred);
+            }
             if (col.TypeCode == NativeTypes.Memo && (isJet4Mdb || isDao || table.RowCount > 0))
             {
                 return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE DROP COLUMN MEMO '{col.Name}' on {(isJet4Mdb ? "Jet 4 MDB" : "ACCDB")} {request.Route} with {table.RowCount} rows is not recorded (evidence/r-q44-ddl-alter-types/dropcol-memo-empty-accdb-dao records empty ACCDB SQL)"), default, _pageCount, PublishedAny: flushedPriorDeferred);
@@ -14096,7 +14101,7 @@ public sealed partial class SchemaWriter
         {
             return NotWritten($"{entry.Name}'s maps are not on one readable map page");
         }
-        int lvalColumns = table.Columns.Count(c => c.TypeCode is NativeTypes.Memo or NativeTypes.Ole);
+        int lvalColumns = table.Columns.Count(c => c.UsesLongValueStorage);
         if (lvalColumns != table.LongValueMaps.Count)
         {
             return NotWritten($"{entry.Name} has {lvalColumns} LVAL columns but {table.LongValueMaps.Count} decoded LVAL map entries");
@@ -16033,7 +16038,41 @@ public sealed partial class SchemaWriter
             failure = $"{entry.Name} is not a user table (type {table.TableType:X2})";
             return null;
         }
+        if (table is not null && table.Columns.Any(c => ScalarCodecs.IsCalculated(c, _d.Payload)))
+        {
+            PropertyBlob? propBlob = null;
+            if (entry.Properties is { Length: > 0 } cachedProps)
+            {
+                propBlob = PropertyBlob.Read(cachedProps, out _);
+            }
+            else if (TryReadTableLvPropRaw(entry) is { Length: > 0 } liveProps)
+            {
+                propBlob = PropertyBlob.Read(liveProps, out _);
+            }
+            if (propBlob is not null)
+            {
+                table = ScalarCodecs.BindCalculatedResults(table, propBlob, _d.Payload);
+            }
+        }
         return table;
+    }
+
+    private byte[]? TryReadTableLvPropRaw(CatalogEntry entry)
+    {
+        TableDefinition objects = _catalog.ObjectTable;
+        ColumnDescriptor? lvPropCol = objects.Columns.FirstOrDefault(static c => c.Name == "LvProp");
+        if (lvPropCol is null)
+        {
+            return null;
+        }
+        var source = new PageSource(_cache, _overlay);
+        using RowView? objResolved = RowResolver.Resolve(source, _d, entry.Root, out _);
+        if (objResolved is not { } objRow)
+        {
+            return null;
+        }
+        NativeValue lvVal = FieldDecoder.Read(objRow, objects, lvPropCol, source, _d);
+        return lvVal.Kind == NativeKind.LongBinary && lvVal.Bytes is { } raw ? raw.ToArray() : null;
     }
 
     private TableDefinition? SystemTable(string name, out string? failure)

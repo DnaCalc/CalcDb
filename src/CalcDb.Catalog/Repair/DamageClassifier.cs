@@ -1089,7 +1089,7 @@ public static class DamageClassifier
                         case FieldOutcome.Bytes:
                         {
                             ReadOnlySpan<byte> slice = body.AsSpan(read.Start, read.End - read.Start);
-                            if (col.TypeCode is NativeTypes.Memo or NativeTypes.Ole)
+                            if (col.UsesLongValueStorage)
                             {
                                 if (AuditLongValue(image, pageCount, slice, policy, d, ref totalSalvageBudget,
                                         out byte[]? payload, out byte[]? frag, out List<uint> lvPages, out string? lvFail, out bool isCycle))
@@ -1563,6 +1563,13 @@ public static class DamageClassifier
             return result;
         }
 
+        if (tdef.Columns.Any(c => ScalarCodecs.IsCalculated(c, d.Payload))
+            && obj.LvPropPayload is { Length: > 0 } lvPropBytes
+            && PropertyBlob.Read(lvPropBytes, out _) is { } propBlob)
+        {
+            tdef = ScalarCodecs.BindCalculatedResults(tdef, propBlob, d.Payload);
+        }
+
         result.Definition = tdef;
         RegisterTableDefAndMapOwnership(image, pageCount, tdef, obj.Id, obj.Name, addClaim, entries, d,
             out List<uint> dataOwnedPages, out HashSet<uint> lvalOwnedPages, out bool mapHadMismatch);
@@ -1900,6 +1907,7 @@ public static class DamageClassifier
     {
         anyRowOrPageFailed = false;
         ReadOnlySpan<byte> bytes = image.Span;
+        var lvalPhysCols = new HashSet<int>(table.LongValueMaps.Select(static m => (int)m.PhysicalNumber));
         var indexOwnedGuess = new HashSet<uint>();
         foreach (PhysicalIndex phys in table.PhysicalIndexes)
         {
@@ -2039,7 +2047,7 @@ public static class DamageClassifier
                         case FieldOutcome.Bytes:
                         {
                             ReadOnlySpan<byte> slice = body.AsSpan(read.Start, read.End - read.Start);
-                            if (col.TypeCode is NativeTypes.Memo or NativeTypes.Ole)
+                            if (col.UsesLongValueStorage || lvalPhysCols.Contains(col.PhysicalNumber))
                             {
                                 if (AuditLongValue(image, pageCount, slice, policy, d, ref totalSalvageBudget,
                                         out byte[]? payload, out byte[]? frag, out List<uint> lvPages, out string? lvFail, out bool isCycle))

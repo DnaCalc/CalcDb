@@ -451,6 +451,10 @@ public static class QueryDefinitionCompiler
         {
             return intoRefusal;
         }
+        if (ContainsSubquery(select.Where) || select.Items.Any(static i => ContainsSubquery(i.Expression)))
+        {
+            return Open("NotModelled.QueryDefActionSubquery", "CreateQueryDef of SELECT INTO with a subquery is not recorded");
+        }
 
         // r-q39-querydef-bytes/action-select-into-accdb: [0x00, 0xFF, 0x06*, 0x01(Flag=2, Name1=target), 0x05(Name1=src), 0x08?].
         string src = select.Source;
@@ -568,12 +572,21 @@ public static class QueryDefinitionCompiler
             return targetRefusal;
         }
 
+        if (ContainsSubquery(action.Where))
+        {
+            return Open("NotModelled.QueryDefActionSubquery", $"CreateQueryDef of {action.Kind} with a WHERE subquery is not recorded");
+        }
+
         string src = action.Source;
         var b = new RowBuilder(startFlag);
         EmitParameters(b, action.Parameters);
         switch (action.Kind)
         {
             case ActionKind.Update:
+                if (action.UpdateFrom is not null)
+                {
+                    return Open("NotModelled.QueryDefJoinedUpdate", "CreateQueryDef of joined/multi-table UPDATE is not recorded");
+                }
                 if (action.Assignments.Any(static a => a.Qualifier is not null))
                 {
                     return Open("NotModelled.QueryDefQualifiedSet", "CreateQueryDef of UPDATE with table-qualified SET target (undecided in r-q39)");
@@ -596,8 +609,47 @@ public static class QueryDefinitionCompiler
                 return QueryDefinitionCompilation.Ok(QueryFamily.Update, b.Build());
 
             case ActionKind.Delete:
-                // r-q39-querydef-bytes/action-delete-accdb: [0x00, 0xFF, 0x01(5), 0x05(T), 0x08?].
+                if (action.DeleteFrom is not null)
+                {
+                    return Open("NotModelled.QueryDefJoinedDelete", "CreateQueryDef of joined/multi-table DELETE is not recorded");
+                }
+                if (action.DeleteDistinctRow)
+                {
+                    return Open("NotModelled.QueryDefDeleteDistinctRow", "CreateQueryDef of DELETE DISTINCTROW is not recorded");
+                }
+                if (action.DeleteTargetExpression is not null && !action.DeleteTargetIsBareStar && !action.DeleteTargetIsQualified)
+                {
+                    return Open("NotModelled.QueryDefDeleteTarget", $"CreateQueryDef of DELETE with unqualified target '{action.DeleteTargetExpression}' is not recorded");
+                }
+                // r-q39-querydef-bytes/action-delete-accdb & r-fix-expr-sql/querydef-create-texts-reopen (Rf3):
+                // DELETE [ * ] FROM T [WHERE ...] -> [0x00, 0xFF, 0x01(5), 0x05(T), 0x08?].
+                // r-q73-lab-ready-gate/querysql-attr4-aliases-multijoin-groupby-params-accdb (r-q73-q3.a1 QDelCol, QDelStar):
+                // DELETE D.X / DELETE D.* emits Output(0x06, Flag=0, Expression=target).
                 b.Add(QueryAttributes.Type, flag: TypeDelete);
+                if (action.DeleteTargetIsQualified && action.DeleteTargetExpression is { } delTargetExpr)
+                {
+                    if (action.Parameters.Count > 0)
+                    {
+                        return Open("NotModelled.QueryDefActionParameters", "CreateQueryDef of parameterized DELETE with an explicit qualified target (only bare PARAMETERS ... DELETE FROM is recorded in d131660665.a1)");
+                    }
+                    if (ValidatePlainIdentifier(action.DeleteQualifier, "DELETE target qualifier") is { } delQualRefusal)
+                    {
+                        return delQualRefusal;
+                    }
+                    if (action.DeleteTargetColumn is not null
+                        && ValidatePlainIdentifier(action.DeleteTargetColumn, "DELETE target column") is { } delColRefusal)
+                    {
+                        return delColRefusal;
+                    }
+                    string expectedPlain = action.DeleteTargetColumn is null
+                        ? $"{action.DeleteQualifier}.*"
+                        : $"{action.DeleteQualifier}.{action.DeleteTargetColumn}";
+                    if (!string.Equals(delTargetExpr, expectedPlain, StringComparison.Ordinal))
+                    {
+                        return Open("NotModelled.QueryDefDelimitedIdentifier", $"CreateQueryDef DELETE target '{delTargetExpr}' uses bracketed or spaced formatting not recorded in r-q73-q3");
+                    }
+                    b.Add(QueryAttributes.Output, flag: 0, expression: delTargetExpr);
+                }
                 b.Add(QueryAttributes.Source, name1: action.TargetName);
                 if (action.Where is { } delWhere)
                 {
@@ -639,6 +691,12 @@ public static class QueryDefinitionCompiler
                 if (ValidateSingleSource(sourceSelect, out string? sourceTable) is { } insSourceRefusal)
                 {
                     return insSourceRefusal;
+                }
+                if (ContainsSubquery(sourceSelect.Where)
+                    || sourceSelect.Items.Any(static i => ContainsSubquery(i.Expression))
+                    || sourceSelect.OrderBy.Any(static o => ContainsSubquery(o.Expression)))
+                {
+                    return Open("NotModelled.QueryDefActionSubquery", "CreateQueryDef of INSERT INTO ... SELECT with a subquery is not recorded");
                 }
                 // r-q39-querydef-bytes/action-insert-select-accdb: [0x00, 0xFF, 0x01(3, Name1=target), 0x06(0, Name2=col, Expr=expr)*, 0x05(src), 0x08?].
                 b.Add(QueryAttributes.Type, flag: TypeAppend, name1: action.TargetName);
@@ -894,6 +952,14 @@ public static class QueryDefinitionCompiler
     private static bool StartsWithKeyword(ReadOnlySpan<char> text, string word) =>
         text.StartsWith(word, StringComparison.OrdinalIgnoreCase)
         && (text.Length == word.Length || !(char.IsLetterOrDigit(text[word.Length]) || text[word.Length] == '_'));
+
+    private static bool ContainsSubquery(Fragment? fragment) =>
+        fragment?.Syntax.Root is { } root
+        && BoundSelect.Walk(root).Any(static n =>
+            n.Kind is CalcDb.Expressions.SyntaxKind.Subquery
+                or CalcDb.Expressions.SyntaxKind.Exists
+                or CalcDb.Expressions.SyntaxKind.InSubquery
+                or CalcDb.Expressions.SyntaxKind.QuantifiedComparison);
 
     private static QueryDefinitionCompilation Open(string name, string detail) =>
         QueryDefinitionCompilation.Fail(SqlFailure.Open(SqlPhase.Parse, name, detail));

@@ -522,7 +522,7 @@ public static class QuerySql
 
     private static string QuoteIdentifier(string name)
     {
-        if (name.Length == 0 || (name.Length >= 2 && name[0] == '[' && name[^1] == ']'))
+        if (name.Length == 0 || (name.Length >= 2 && name[0] == '[' && name[^1] == ']' && !name.AsSpan(1, name.Length - 2).Contains(']')))
         {
             return name;
         }

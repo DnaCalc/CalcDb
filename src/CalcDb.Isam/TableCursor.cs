@@ -382,8 +382,7 @@ internal sealed class RowBinding : IDisposable
         }
         foreach (ColumnDescriptor column in _table.Columns)
         {
-            if ((column.TypeCode is NativeTypes.Memo or NativeTypes.Ole
-                    || (ScalarCodecs.IsCalculated(column, _d.Payload) && column.CalculatedResultType == NativeTypes.Memo))
+            if (column.UsesLongValueStorage
                 && !NativeValue.SameStored(FieldDecoder.Read(a, _table, column, _source, _d), FieldDecoder.Read(b, _table, column, _source, _d)))
             {
                 return false;

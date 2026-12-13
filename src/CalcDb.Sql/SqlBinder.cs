@@ -6614,6 +6614,17 @@ public sealed class BoundSelect : IDisposable
             }
             return (null, ExpressionFailure.Open(ExpressionPhase.Bind, "NotModelled.FieldType", $"GUID field '{colName}' in a subquery") with { Site = node.Offset });
         }
+        if (kind is SubqueryKind.In or SubqueryKind.NotIn or SubqueryKind.Any or SubqueryKind.All
+            && subPlan.Columns[0].FieldType == 26)
+        {
+            string colName = subPlan.Columns[0].Name;
+            subPlan.Dispose();
+            foreach (OuterBinding ob in outerBindings)
+            {
+                ob.Expression.Dispose();
+            }
+            return (null, ExpressionFailure.Open(ExpressionPhase.Bind, "NotModelled.FieldType", $"DATETIME2 field '{colName}' in a {kind} subquery") with { Site = node.Offset });
+        }
         if (kind == SubqueryKind.Exists && outerBindings.Count > 0 && subPlan.Top is not null)
         {
             subPlan.Dispose();
@@ -6653,7 +6664,8 @@ public sealed class BoundSelect : IDisposable
         StaticType staticType = kind == SubqueryKind.Scalar
             ? (isScalarBool ? StaticType.Boolean : StaticType.Value)
             : StaticType.Value;
-        return (new SubqueryBinding(id, resultDeclared, staticType, isBooleanResult), null);
+        bool isScalarDt2 = kind == SubqueryKind.Scalar && subPlan.Columns[0].FieldType == 26;
+        return (new SubqueryBinding(id, resultDeclared, staticType, isBooleanResult, IsExtendedDateTime: isScalarDt2), null);
     }
 
     internal sealed class DomainPlan(BoundExpression? exprProgram, BoundExpression? criteriaProgram, List<BoundSubquery> subqueries, PortabilityRequirements portability) : IDisposable
