@@ -1807,6 +1807,7 @@ public sealed class BoundSelect : IDisposable
         Memo,
         DecimalLiteral,
         StoredDecimal,
+        UndeclaredParameter,
     }
 
     /// <summary>
@@ -4644,11 +4645,12 @@ public sealed class BoundSelect : IDisposable
             }
             if (name.Equals("IsNull", StringComparison.OrdinalIgnoreCase)
                 || name.Equals("IsEmpty", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("IsError", StringComparison.OrdinalIgnoreCase)
                 || name.Equals("IsMissing", StringComparison.OrdinalIgnoreCase)
                 || name.Equals("IsObject", StringComparison.OrdinalIgnoreCase))
             {
-                // r-expr-1/a-null-empty-error-literals (IsNull), r-expr-1b/sandbox-vba-library (IsEmpty/IsMissing/IsObject),
-                // r-expr-1/inv-date-and-info (IsObject): 3 (VT_I2 -1/0).
+                // r-expr-1/a-null-empty-error-literals (IsNull; IsError calls 30[0].1[0].1, 34[0].1[0].1),
+                // r-expr-1b/sandbox-vba-library (IsEmpty/IsMissing/IsObject), r-expr-1/inv-date-and-info (IsObject): 3 (VT_I2 -1/0).
                 return new(OperandKind.Integer, 3, true);
             }
             if (name.Equals("CBool", StringComparison.OrdinalIgnoreCase))
@@ -5197,6 +5199,11 @@ public sealed class BoundSelect : IDisposable
                 (OperandKind.BigInt, OperandKind.BigInt)
                     or (OperandKind.BigInt, OperandKind.LongLiteral)
                     or (OperandKind.BigInt, OperandKind.Long) => new(OperandKind.BigInt, 16, bothInner),
+                // r-expr-1/b-integer-widening (calls 106[0].1[1].1, 106[1].1[1].1: LL + 0.5),
+                // r-def-expr-sql/expr-bigint-stored-arith (calls 107[0].1[0].1, 147[0].1[0].1, 227[0].1[0].1: B + 1.5),
+                // r-fix-expr-sql/bigint-stored-arith (calls 177, 287, 397, 507): BigInt + DecimalLiteral is 16 (BigInt);
+                // inner VarType is 14 (VT_DECIMAL), so InnerMatchesDao stays false.
+                (OperandKind.BigInt, OperandKind.DecimalLiteral) => new(OperandKind.BigInt, 16, false),
                 // r-expr-1/b-fixed-point-fidelity, r-expr-1b/meta-conversion-field-types, r-expr-1/b-mixed-precedence,
                 // r-fix-expr-sql/dec-mixed-precedence: Currency + Currency/Long is 5 (Currency).
                 (OperandKind.Currency, OperandKind.Currency)
@@ -5239,12 +5246,21 @@ public sealed class BoundSelect : IDisposable
                     or (OperandKind.StoredDecimal, OperandKind.Long)
                     when left.DecimalScale is 0 or 4 =>
                     new(OperandKind.StoredDecimal, 20, bothInner, DecimalPrecision: left.DecimalPrecision, DecimalScale: left.DecimalScale),
+                // r-fix-expr-sql/dec-mixed-precedence (M Decimal(28,4) + C / C + M -> Type 20, VT_DECIMAL):
                 (OperandKind.StoredDecimal, OperandKind.Currency)
                     when left.DecimalScale == 4 =>
                     new(OperandKind.StoredDecimal, 20, bothInner, DecimalPrecision: left.DecimalPrecision, DecimalScale: left.DecimalScale),
                 (OperandKind.Currency, OperandKind.StoredDecimal)
                     when right.DecimalScale == 4 =>
                     new(OperandKind.StoredDecimal, 20, bothInner, DecimalPrecision: right.DecimalPrecision, DecimalScale: right.DecimalScale),
+                // r-expr-1/b-mixed-precedence (calls 10[0].1[14].1, 10[0].1[15].1: M Decimal(38,0) + C / C + M -> Type 20;
+                // Vals.M is Null in that record, so InnerMatchesDao stays false and static DecimalScale stays unset):
+                (OperandKind.StoredDecimal, OperandKind.Currency)
+                    when left.DecimalScale == 0 =>
+                    new(OperandKind.Unknown, 20, false),
+                (OperandKind.Currency, OperandKind.StoredDecimal)
+                    when right.DecimalScale == 0 =>
+                    new(OperandKind.Unknown, 20, false),
                 (OperandKind.StoredDecimal, OperandKind.StoredDecimal)
                     when (left.DecimalPrecision, left.DecimalScale) is (18, 4) or (28, 28)
                     && left.DecimalPrecision == right.DecimalPrecision
@@ -5275,6 +5291,10 @@ public sealed class BoundSelect : IDisposable
                     or (OperandKind.Long, OperandKind.Text)
                     or (OperandKind.Text, OperandKind.Double)
                     or (OperandKind.BooleanLiteral, OperandKind.Text) => new(OperandKind.Double, 7, bothInner),
+                // r-expr-1/b-plus-versus-concat (calls 102[0].1[0].1, 110[0].1[0].1, 148[0].1[0].1, 156[0].1[0].1):
+                // [pe] + 7 and [pe] + [pe] over undeclared parameter [pe] are 7 (Double).
+                (OperandKind.UndeclaredParameter, OperandKind.LongLiteral)
+                    or (OperandKind.UndeclaredParameter, OperandKind.UndeclaredParameter) => new(OperandKind.Double, 7, false),
                 _ => StaticTypeResult.Unknown,
             };
         }
@@ -5302,8 +5322,10 @@ public sealed class BoundSelect : IDisposable
                     or (OperandKind.Integer, OperandKind.Integer) => new(OperandKind.Long, 4, false),
                 // r-expr-1/b-integer-widening: (B - CByte(255)) - CByte(1) is 4 (Long); propagates left's InnerMatchesDao.
                 (OperandKind.Long, OperandKind.CByte) => new(OperandKind.Long, 4, left.InnerMatchesDao),
-                // r-expr-1b/op-precedence: (10 - 3) - 2 is 4 (Long).
-                (OperandKind.Long, OperandKind.LongLiteral) => new(OperandKind.Long, 4, bothInner),
+                // r-expr-1b/op-precedence: (10 - 3) - 2 is 4 (Long);
+                // r-expr-1b/arith-overflow-promotion (call 32[0].1[0].1: CLng(-2147483648) - CLng(1)): Long - Long is 4 (Long).
+                (OperandKind.Long, OperandKind.LongLiteral)
+                    or (OperandKind.Long, OperandKind.Long) => new(OperandKind.Long, 4, bothInner),
                 // r-q47-bigint-expr-edges/bi-select-arith-dao-ado-accdb, bi-select-arith-overflow-accdb: B - 1 is 16 (BigInt).
                 (OperandKind.BigInt, OperandKind.LongLiteral) => new(OperandKind.BigInt, 16, bothInner),
                 // r-expr-1/b-fixed-point-fidelity: Currency - Currency is 5 (Currency).
@@ -5485,7 +5507,9 @@ public sealed class BoundSelect : IDisposable
             _ => StaticTypeResult.Unknown,
         };
 
-        private static StaticTypeResult ParameterOperand(QueryParameter parameter) => !parameter.Declared ? StaticTypeResult.Unknown : parameter.DaoType switch
+        private static StaticTypeResult ParameterOperand(QueryParameter parameter) => !parameter.Declared
+            ? new(OperandKind.UndeclaredParameter, null, false)
+            : parameter.DaoType switch
         {
             2 => new(OperandKind.Byte, null, true),
             3 => new(OperandKind.Integer, null, true),

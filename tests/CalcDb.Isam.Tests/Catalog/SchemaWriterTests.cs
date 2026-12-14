@@ -4195,17 +4195,27 @@ public sealed partial class SchemaWriterTests
 
         using var session = new Session(snap!);
         byte[] before = session.File.Snapshot();
-        foreach (string table in new[] { "P1", "C1" })
+        // Parent table P1 fails 3281 on both DAO (r-q74-lab-ready-gate call 206) and SQL (r-def-cat-txn/cat-drop-table-in-relation call 13).
+        foreach (SchemaRoute route in new[] { SchemaRoute.Dao, SchemaRoute.Sql })
         {
-            foreach (SchemaRoute route in new[] { SchemaRoute.Dao, SchemaRoute.Sql })
-            {
-                SchemaOutcome outcome = session.Writer().DropTable(session.Workspace, new DropTableRequest(table, route));
-                Assert.False(outcome.Succeeded);
-                Assert.Equal(3281, outcome.Refused?.Error);
-                Assert.False(outcome.PublishedAny);
-                Assert.Equal(before, session.File.Snapshot());
-            }
+            SchemaOutcome outcome = session.Writer().DropTable(session.Workspace, new DropTableRequest("P1", route));
+            Assert.False(outcome.Succeeded);
+            Assert.Equal(3281, outcome.Refused?.Error);
+            Assert.False(outcome.PublishedAny);
+            Assert.Equal(before, session.File.Snapshot());
         }
+        // Foreign/child table C1 on DAO route keeps 3281 with 0 bytes written.
+        SchemaOutcome daoChildOutcome = session.Writer().DropTable(session.Workspace, new DropTableRequest("C1", SchemaRoute.Dao));
+        Assert.False(daoChildOutcome.Succeeded);
+        Assert.Equal(3281, daoChildOutcome.Refused?.Error);
+        Assert.False(daoChildOutcome.PublishedAny);
+        Assert.Equal(before, session.File.Snapshot());
+        // Foreign/child table C1 on SQL route succeeds and removes its relationship, unblocking DROP TABLE P1
+        // (r-fix-cat-txn/cat-drop-table-in-relation call 40, r-def-expr-sql/ddl-drop-and-missing-objects calls 72, 77).
+        SchemaOutcome sqlChildOutcome = session.Writer().DropTable(session.Workspace, new DropTableRequest("C1", SchemaRoute.Sql));
+        Assert.True(sqlChildOutcome.Succeeded, $"{sqlChildOutcome.Refused} {sqlChildOutcome.Accepted}");
+        SchemaOutcome sqlParentAfterChild = session.Writer().DropTable(session.Workspace, new DropTableRequest("P1", SchemaRoute.Sql));
+        Assert.True(sqlParentAfterChild.Succeeded, $"{sqlParentAfterChild.Refused} {sqlParentAfterChild.Accepted}");
     }
 }
 

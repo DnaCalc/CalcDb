@@ -7928,6 +7928,33 @@ public sealed partial class SchemaWriter
     }
 
     /// <summary>
+    /// Whether <paramref name="tableName"/> is the primary/parent table of any relationship in <c>MSysRelationships</c>
+    /// (ACE refuses <c>DROP TABLE</c> with 3281 on the primary side while allowing foreign/child-side <c>DROP TABLE</c>:
+    /// <c>r-def-cat-txn/cat-drop-table-in-relation</c>, <c>r-fix-cat-txn/cat-drop-table-in-relation</c>,
+    /// <c>r-def-expr-sql/ddl-drop-and-missing-objects</c>).
+    /// </summary>
+    public bool IsTablePrimaryInRelationship(string tableName)
+    {
+        if (RelationshipCatalog.Read(_cache, _d, _catalog, _pageCount, out _, _overlay) is not { } existingRels)
+        {
+            return true;
+        }
+        foreach (Relationship rel in existingRels)
+        {
+            if (CatalogRelationshipContext.NamesEqual(rel.Table, tableName))
+            {
+                return true;
+            }
+        }
+        if (FindTable(tableName) is { } entry && Table(entry, out _) is { } table
+            && table.LogicalIndexes.Any(li => li.IndexType == _d.IndexDescriptor.ForeignKeyType && li.RelatedTableType == ParentRelatedTableType))
+        {
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>
     /// DROP TABLE of a table without rows or indexes (evidence/r-q11-ddl-closure/create-then-drop,
     /// evidence/r-q15-ddl-open/counter-drop-pages, drop-then-create): delete its MSysObjects row and its MSysACEs rows,
     /// delete its maps' rows from its map page, mark the TableDef page's first byte <see cref="DroppedTableDefKind"/>,
@@ -8033,24 +8060,72 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"DROP TABLE of table '{entry.Name}' (rows={table.RowCount}, lval={table.LongValueMaps.Count}) inside BeginTrans is not recorded (4nfc / r-q58-ready-gate/dao-delete-rel-and-tdef-in-txn-accdb)"), default, _pageCount);
         }
-        if (table.LogicalIndexes.Any(li => li.IndexType == _d.IndexDescriptor.ForeignKeyType || li.RelatedTable != 0))
-        {
-            return new SchemaOutcome(new SchemaRefusal(3281, null, $"DROP TABLE of '{entry.Name}', which participates in a relationship"), default, _pageCount);
-        }
+        List<Relationship> childRelationships = [];
         if (RelationshipCatalog.Read(_cache, _d, _catalog, _pageCount, out string? relReadFailure, _overlay) is { } existingRels)
         {
             foreach (Relationship rel in existingRels)
             {
-                if (CatalogRelationshipContext.NamesEqual(rel.Table, entry.Name)
-                    || CatalogRelationshipContext.NamesEqual(rel.ForeignTable, entry.Name))
+                if (CatalogRelationshipContext.NamesEqual(rel.Table, entry.Name))
                 {
-                    return new SchemaOutcome(new SchemaRefusal(3281, null, $"DROP TABLE of '{entry.Name}', which participates in relationship '{rel.Name}' in MSysRelationships"), default, _pageCount);
+                    // r-def-cat-txn/cat-drop-table-in-relation (calls 13, 39), r-fix-cat-txn/cat-drop-table-in-relation
+                    // (calls 20, 60), r-def-expr-sql/ddl-drop-and-missing-objects (calls 62, 67),
+                    // r-q74-lab-ready-gate/com-stream-dao-readonly-find-olechunk-accdb (call 206):
+                    // dropping the primary/parent table of a relationship (including self-ref) fails 3281.
+                    return new SchemaOutcome(new SchemaRefusal(3281, null, $"DROP TABLE of '{entry.Name}', which is the primary table in relationship '{rel.Name}' in MSysRelationships"), default, _pageCount);
+                }
+                if (CatalogRelationshipContext.NamesEqual(rel.ForeignTable, entry.Name))
+                {
+                    childRelationships.Add(rel);
                 }
             }
         }
         else
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"DROP TABLE of '{entry.Name}': MSysRelationships could not be read: {relReadFailure}"), default, _pageCount);
+        }
+        ChildRelationDropPlan? childRelPlan = null;
+        if (childRelationships.Count == 0)
+        {
+            if (table.LogicalIndexes.Any(li => li.IndexType == _d.IndexDescriptor.ForeignKeyType || li.RelatedTable != 0))
+            {
+                return new SchemaOutcome(new SchemaRefusal(3281, null, $"DROP TABLE of '{entry.Name}', which participates in a relationship"), default, _pageCount);
+            }
+        }
+        else
+        {
+            if (table.LogicalIndexes.Any(li => li.IndexType == _d.IndexDescriptor.ForeignKeyType && li.RelatedTableType == ParentRelatedTableType))
+            {
+                return new SchemaOutcome(new SchemaRefusal(3281, null, $"DROP TABLE of '{entry.Name}', which has a parent relationship index in its TableDef"), default, _pageCount);
+            }
+            if (request.Route != SchemaRoute.Sql)
+            {
+                return new SchemaOutcome(new SchemaRefusal(3281, null, $"DAO TableDefs.Delete of foreign/child table '{entry.Name}' participating in a relationship refuses 3281 (only SQL DROP TABLE removes child-side relationships: r-fix-cat-txn/cat-drop-table-in-relation)"), default, _pageCount);
+            }
+            if (isJet4Mdb)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"DROP TABLE of foreign/child table '{entry.Name}' participating in a relationship on Jet 4 MDB is not recorded (r-fix-cat-txn/cat-drop-table-in-relation and r-def-expr-sql/ddl-drop-and-missing-objects record ACCDB only)"), default, _pageCount);
+            }
+            if (workspace.IsExclusiveSession(_cache))
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"DROP TABLE of foreign/child table '{entry.Name}' participating in a relationship in an exclusive session is not recorded (r-fix-cat-txn/cat-drop-table-in-relation records shared sessions only)"), default, _pageCount);
+            }
+            if (workspace.Depth > 0)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"DROP TABLE of foreign/child table '{entry.Name}' participating in a relationship inside BeginTrans is not recorded"), default, _pageCount);
+            }
+            if (childRelationships.Count > 1)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"DROP TABLE of foreign/child table '{entry.Name}' participating in {childRelationships.Count} relationships is not recorded (r-fix-cat-txn/cat-drop-table-in-relation records a single child relationship)"), default, _pageCount);
+            }
+            Relationship singleChildRel = childRelationships[0];
+            if ((singleChildRel.Attributes & DontEnforceRelationGrbit) != 0 || singleChildRel.Columns.Count != 1)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"DROP TABLE of foreign/child table '{entry.Name}' in {singleChildRel.Columns.Count}-column{((singleChildRel.Attributes & DontEnforceRelationGrbit) != 0 ? " DontEnforce" : "")} relationship '{singleChildRel.Name}' is not recorded (r-fix-cat-txn/cat-drop-table-in-relation records 1-column enforced relationships)"), default, _pageCount);
+            }
+            if (!TryPrepareChildRelationDropPlan(entry, table, childRelationships, out childRelPlan, out SchemaRefusal? childRelRefusal))
+            {
+                return new SchemaOutcome(childRelRefusal, default, _pageCount);
+            }
         }
         if (!hasComplexColumns && isJet4Mdb && table.RowCount > 0 && table.Columns.Any(c => c.IsAutoNumber))
         {
@@ -8109,7 +8184,7 @@ public sealed partial class SchemaWriter
         AcceptOutcome accepted = workspace.AcceptSchemaChange(
             _cache,
             ObjectSemantics,
-            p => CompileDropTable(p, entry, table, inSameTxn, clearIndexMapBits, complexColsTable, complexRowsToDelete, complexBackingTables));
+            p => CompileDropTable(p, entry, table, inSameTxn, clearIndexMapBits, complexColsTable, complexRowsToDelete, complexBackingTables, childRelPlan));
         if (accepted.Accepted && isSameTxnCreated)
         {
             workspace.RemoveTxnCreatedTable(_cache, entry.Name);
@@ -8965,8 +9040,9 @@ public sealed partial class SchemaWriter
                 FieldValidationProperty.ValidationText => new StoredProperty("ValidationText", 0x01, NativeTypes.Text, System.Text.Encoding.Unicode.GetBytes(value!)),
                 _ => new StoredProperty("AllowZeroLength", 0x01, NativeTypes.Boolean, [allowZeroLength!.Value ? (byte)0xFF : (byte)0x00]),
             };
-        bool allowNonEmpty = property is FieldValidationProperty.ValidationRule or FieldValidationProperty.ValidationText
-            || (property == FieldValidationProperty.AllowZeroLength && allowZeroLength == true);
+        // evidence/r-err-1b/create-accdb-base (f5515d5482.a1 call 34): preq.AllowZeroLength(False) on populated table P
+        // with non-empty values succeeds; existing rows holding "" are checked and refused by name in SetFieldColumnPropertyCore.
+        bool allowNonEmpty = property is FieldValidationProperty.ValidationRule or FieldValidationProperty.ValidationText or FieldValidationProperty.AllowZeroLength;
         return SetFieldColumnPropertyCore(
             workspace,
             tableName,
@@ -8982,7 +9058,8 @@ public sealed partial class SchemaWriter
             dateUpdateBits,
             longValueTicks,
             allowExclusiveExtentReservation: property == FieldValidationProperty.AllowZeroLength,
-            allowDeleteOnNonEmptyTable: property == FieldValidationProperty.ValidationRule);
+            allowDeleteOnNonEmptyTable: property == FieldValidationProperty.ValidationRule,
+            requireNoEmptyStringsWhenPopulated: property == FieldValidationProperty.AllowZeroLength && allowZeroLength == false);
     }
 
     private SchemaOutcome SetFieldColumnPropertyCore(
@@ -9000,7 +9077,8 @@ public sealed partial class SchemaWriter
         ulong dateUpdateBits,
         uint? longValueTicks,
         bool allowExclusiveExtentReservation = false,
-        bool allowDeleteOnNonEmptyTable = false)
+        bool allowDeleteOnNonEmptyTable = false,
+        bool requireNoEmptyStringsWhenPopulated = false)
     {
         if (FileRefusal(allowJet4Mdb, out bool isJet4Mdb) is { } file)
         {
@@ -9040,6 +9118,41 @@ public sealed partial class SchemaWriter
                     new SchemaRefusal(null, $"setting Field.{propertyLabel} on column '{column.Name}' (native type 0x{column.TypeCode:X2}{(column.IsAutoNumber ? ", AutoNumber" : "")}{(column.CalculatedResultType is not null ? ", calculated" : "")}) is not recorded: evidence/r-q42-field-rule-and records non-AutoNumber Text columns"),
                     default,
                     _pageCount);
+            }
+            if (requireNoEmptyStringsWhenPopulated && table.RowCount > 0)
+            {
+                if (isJet4Mdb)
+                {
+                    return new SchemaOutcome(
+                        new SchemaRefusal(null, $"setting Field.AllowZeroLength to False on non-empty Jet 4 MDB table '{entry.Name}' ({table.RowCount} row(s)) is not recorded (r-err-1b/create-accdb-base records ACCDB only)"),
+                        default,
+                        _pageCount);
+                }
+                // evidence/r-err-1b/create-accdb-base (f5515d5482.a1 call 34): P.Req has 3 non-null non-empty rows ('r1', 'r2', 'r3')
+                // when AllowZeroLength = False is set; existing Null or empty-string rows are unrecorded and refused by name.
+                var scanSource = new PageSource(_cache, _overlay);
+                List<TraversalFailure> scanFailures = [];
+                foreach (RowView row in RowResolver.Scan(scanSource, _d, table, _pageCount, scanFailures))
+                {
+                    using (row)
+                    {
+                        NativeValue existingVal = FieldDecoder.Read(row, table, column, scanSource, _d);
+                        if (existingVal.Kind == NativeKind.Null || (existingVal.Kind == NativeKind.Text && existingVal.Text is { Length: 0 }))
+                        {
+                            return new SchemaOutcome(
+                                new SchemaRefusal(null, $"setting Field.AllowZeroLength to False on non-empty table '{entry.Name}' when an existing row holds Null or an empty string in '{column.Name}' is not recorded (r-err-1b/create-accdb-base has non-null non-empty rows only)"),
+                                default,
+                                _pageCount);
+                        }
+                    }
+                }
+                if (scanFailures.Count > 0)
+                {
+                    return new SchemaOutcome(
+                        new SchemaRefusal(null, $"scanning non-empty table '{entry.Name}' for empty strings before AllowZeroLength=False failed: {scanFailures[0].Predicate}"),
+                        default,
+                        _pageCount);
+                }
             }
         }
         else if (column.CalculatedResultType is not null
@@ -14996,6 +15109,191 @@ public sealed partial class SchemaWriter
         return true;
     }
 
+    private sealed record ChildRelationDropPlan(
+        TableDefinition RelationshipsTable,
+        IReadOnlyList<RowId> RelationObjectRows,
+        IReadOnlyList<RowId> RelationAceRows,
+        IReadOnlyList<RowId> RelationCatalogRows,
+        IReadOnlyList<(uint ParentPage, byte[] UpdatedParentTdef)> UpdatedParentTdefs);
+
+    private bool TryPrepareChildRelationDropPlan(
+        CatalogEntry childEntry,
+        TableDefinition childTable,
+        IReadOnlyList<Relationship> childRelationships,
+        out ChildRelationDropPlan? plan,
+        out SchemaRefusal? refusal)
+    {
+        plan = null;
+        refusal = null;
+        if (SystemTable("MSysRelationships", out string? relTableFailure) is not { } relationshipsTable)
+        {
+            refusal = new SchemaRefusal(null, $"DROP TABLE of '{childEntry.Name}': MSysRelationships could not be read: {relTableFailure}");
+            return false;
+        }
+        IReadOnlyList<SystemRow>? objRows = SystemTables.Read(_cache, _d, _catalog, _pageCount, "MSysObjects",
+            [("Id", NativeTypes.Long), ("ParentId", NativeTypes.Long), ("Name", NativeTypes.Text), ("Type", NativeTypes.Integer)], out string? objReadFail, _overlay);
+        if (objRows is null)
+        {
+            refusal = new SchemaRefusal(null, "MSysObjects: " + objReadFail);
+            return false;
+        }
+        IReadOnlyList<SystemRow>? aceRows = SystemTables.Read(_cache, _d, _catalog, _pageCount, "MSysACEs",
+            [("ObjectId", NativeTypes.Long)], out string? aceReadFail, _overlay);
+        if (aceRows is null)
+        {
+            refusal = new SchemaRefusal(null, "MSysACEs: " + aceReadFail);
+            return false;
+        }
+        IReadOnlyList<SystemRow>? relRows = SystemTables.Read(_cache, _d, _catalog, _pageCount, "MSysRelationships",
+            [("szRelationship", NativeTypes.Text)], out string? relRowsFail, _overlay);
+        if (relRows is null)
+        {
+            refusal = new SchemaRefusal(null, "MSysRelationships: " + relRowsFail);
+            return false;
+        }
+
+        List<RowId> relObjRows = [];
+        List<RowId> relAceRows = [];
+        List<RowId> relCatRows = [];
+        Dictionary<uint, (CatalogEntry ParentEntry, TableDefinition ParentTable, HashSet<uint> ChildLogicalNumbers)> parentRemovals = [];
+
+        foreach (Relationship rel in childRelationships)
+        {
+            SystemRow? relObjRow = null;
+            foreach (SystemRow r in objRows)
+            {
+                if (r[1].Kind == NativeKind.Long && (int)r[1].Integer == RelationshipsContainerId
+                    && r[3].Kind == NativeKind.Integer && r[3].Integer == RelationshipObjectType
+                    && r[2].Kind == NativeKind.Text && r[2].Text is { } n)
+                {
+                    FieldNameClash clash = FieldNameLookupClashOf(n, rel.Name, _sortOrder, out string? clashUndecided);
+                    if (clash == FieldNameClash.Undecided)
+                    {
+                        refusal = new SchemaRefusal(null, clashUndecided);
+                        return false;
+                    }
+                    if (clash == FieldNameClash.Duplicate)
+                    {
+                        relObjRow = r;
+                        break;
+                    }
+                }
+            }
+            if (relObjRow is null || relObjRow[0].Kind != NativeKind.Long)
+            {
+                refusal = new SchemaRefusal(null, $"DROP TABLE of '{childEntry.Name}': MSysObjects Type 8 row for relationship '{rel.Name}' was not found");
+                return false;
+            }
+            int relObjId = (int)relObjRow[0].Integer;
+            relObjRows.Add(relObjRow.Root);
+            foreach (SystemRow ace in aceRows)
+            {
+                if (ace[0].Kind == NativeKind.Long && (int)ace[0].Integer == relObjId)
+                {
+                    relAceRows.Add(ace.Root);
+                }
+            }
+            int relRowCountBefore = relCatRows.Count;
+            foreach (SystemRow rr in relRows)
+            {
+                if (rr[0].Kind == NativeKind.Text && rr[0].Text is { } rn)
+                {
+                    FieldNameClash clash = FieldNameLookupClashOf(rn, rel.Name, _sortOrder, out string? clashUndecided);
+                    if (clash == FieldNameClash.Undecided)
+                    {
+                        refusal = new SchemaRefusal(null, clashUndecided);
+                        return false;
+                    }
+                    if (clash == FieldNameClash.Duplicate)
+                    {
+                        relCatRows.Add(rr.Root);
+                    }
+                }
+            }
+            if (relCatRows.Count == relRowCountBefore)
+            {
+                refusal = new SchemaRefusal(null, $"DROP TABLE of '{childEntry.Name}': MSysRelationships rows for '{rel.Name}' were not found");
+                return false;
+            }
+
+            string? parentFail = null;
+            if (FindTable(rel.Table) is not { } parentEntry || Table(parentEntry, out parentFail) is not { } parentTable)
+            {
+                refusal = new SchemaRefusal(null, $"DROP TABLE of '{childEntry.Name}': parent table '{rel.Table}' for relationship '{rel.Name}' could not be read: {parentFail}");
+                return false;
+            }
+            LogicalIndex? childFkLogical = null;
+            foreach (LogicalIndex li in childTable.LogicalIndexes)
+            {
+                if (li.IndexType == _d.IndexDescriptor.ForeignKeyType
+                    && li.RelatedTableType == ChildRelatedTableType)
+                {
+                    FieldNameClash clash = FieldNameComparison.ConstraintNameLookupClashOf(li.Name, rel.Name, _sortOrder, out string? clashUndecided);
+                    if (clash == FieldNameClash.Undecided)
+                    {
+                        refusal = new SchemaRefusal(null, clashUndecided);
+                        return false;
+                    }
+                    if (clash == FieldNameClash.Duplicate)
+                    {
+                        childFkLogical = li;
+                        break;
+                    }
+                }
+            }
+            if (childFkLogical is null)
+            {
+                refusal = new SchemaRefusal(null, $"DROP TABLE of '{childEntry.Name}': child table has no FK logical index matching '{rel.Name}'");
+                return false;
+            }
+            if (!parentRemovals.TryGetValue(parentTable.FirstPage, out var entryBucket))
+            {
+                entryBucket = (parentEntry, parentTable, []);
+                parentRemovals[parentTable.FirstPage] = entryBucket;
+            }
+            entryBucket.ChildLogicalNumbers.Add((uint)childFkLogical.Number);
+        }
+
+        List<(uint ParentPage, byte[] UpdatedParentTdef)> updatedParents = [];
+        foreach ((uint parentPage, (CatalogEntry parentEntry, TableDefinition parentTable, HashSet<uint> childLogicalNums)) in parentRemovals)
+        {
+            if (TableDefEncoder.SpecOf(parentTable, out string? pSpecFail) is not { } parentSpec)
+            {
+                refusal = new SchemaRefusal(null, $"DROP TABLE of '{childEntry.Name}': parent table '{parentEntry.Name}' TableDef: {pSpecFail}");
+                return false;
+            }
+            if (PinCopy(parentPage) is not { } pStored || !LiveTableDefMatchesStored(pStored, parentSpec))
+            {
+                refusal = new SchemaRefusal(null, $"DROP TABLE of '{childEntry.Name}': parent table '{parentEntry.Name}' TableDef page {parentPage} holds bytes its re-encoding does not reproduce (R-PRESERVE-1)");
+                return false;
+            }
+            List<LogicalIndexSpec> remainingParentLogicals = [];
+            int matchedCount = 0;
+            foreach (LogicalIndexSpec li in parentSpec.LogicalIndexes)
+            {
+                if (li.IndexType == _d.IndexDescriptor.ForeignKeyType
+                    && li.RelatedTableType == ParentRelatedTableType
+                    && li.RelatedTable == childTable.FirstPage
+                    && childLogicalNums.Contains(li.RelatedIndex))
+                {
+                    matchedCount++;
+                    continue;
+                }
+                remainingParentLogicals.Add(li);
+            }
+            if (matchedCount != childLogicalNums.Count)
+            {
+                refusal = new SchemaRefusal(null, $"DROP TABLE of '{childEntry.Name}': parent table '{parentEntry.Name}' matched {matchedCount} of {childLogicalNums.Count} hidden relationship logical indexes");
+                return false;
+            }
+            TableDefSpec newParentSpec = parentSpec with { LogicalIndexes = remainingParentLogicals };
+            updatedParents.Add((parentPage, EncodeTableDefPreservingTail(newParentSpec, pStored)));
+        }
+
+        plan = new ChildRelationDropPlan(relationshipsTable, relObjRows, relAceRows, relCatRows, updatedParents);
+        return true;
+    }
+
     private CompiledChange CompileDropTable(
         FileParticipant p,
         CatalogEntry entry,
@@ -15004,7 +15302,8 @@ public sealed partial class SchemaWriter
         bool clearIndexMapBits = false,
         TableDefinition? complexColsTable = null,
         IReadOnlyList<SystemRow>? complexRowsToDelete = null,
-        IReadOnlyList<(CatalogEntry FlatEntry, TableDefinition FlatTable)>? complexBackingTables = null)
+        IReadOnlyList<(CatalogEntry FlatEntry, TableDefinition FlatTable)>? complexBackingTables = null,
+        ChildRelationDropPlan? childRelationPlan = null)
     {
         var work = new Work(p);
         List<DropTableTargetPlan> plans = [];
@@ -15049,6 +15348,56 @@ public sealed partial class SchemaWriter
             foreach (uint pg in plan.OwnedPages)
             {
                 AddReleasedPage(pg);
+            }
+        }
+
+        if (childRelationPlan is not null)
+        {
+            // r-def-cat-txn/cat-drop-table-in-relation (call 26), r-fix-cat-txn/cat-drop-table-in-relation
+            // (calls 40, 44-51, 82-93), r-def-expr-sql/ddl-drop-and-missing-objects (calls 72, 77):
+            // remove foreign/child-side relationship catalog rows and parent hidden .r* logical indexes before dropping the child table.
+            foreach (RowId relObjRow in childRelationPlan.RelationObjectRows)
+            {
+                List<uint> relReleased = [];
+                if (!work.Delete(this, _catalog.ObjectTable, relObjRow, catalogDelete: true, releasedAtClose: relReleased))
+                {
+                    return work.NotWritten();
+                }
+                foreach (uint pg in relReleased)
+                {
+                    AddReleasedPage(pg);
+                }
+            }
+            foreach (RowId relAceRow in childRelationPlan.RelationAceRows)
+            {
+                List<uint> relReleased = [];
+                if (!work.Delete(this, aces, relAceRow, catalogDelete: true, releasedAtClose: relReleased))
+                {
+                    return work.NotWritten();
+                }
+                foreach (uint pg in relReleased)
+                {
+                    AddReleasedPage(pg);
+                }
+            }
+            foreach (RowId relRow in childRelationPlan.RelationCatalogRows)
+            {
+                List<uint> relReleased = [];
+                if (!work.Delete(this, childRelationPlan.RelationshipsTable, relRow, catalogDelete: true, releasedAtClose: relReleased))
+                {
+                    return work.NotWritten();
+                }
+                foreach (uint pg in relReleased)
+                {
+                    AddReleasedPage(pg);
+                }
+            }
+            foreach ((uint parentPage, byte[] updatedParentTdef) in childRelationPlan.UpdatedParentTdefs)
+            {
+                if (!work.Apply(new PageEdit(parentPage, new WholePage(updatedParentTdef), PageRole.Catalog)))
+                {
+                    return work.NotWritten();
+                }
             }
         }
 

@@ -107,6 +107,8 @@ public sealed unsafe partial class BoundExpression
             case ExprFunction.InStrB:
                 result = InStrB(ref sp, ins);
                 return true;
+            case ExprFunction.InStrRev:
+                return InStrRev(ref sp, ins, out result);
             case ExprFunction.Hex:
                 return HexOrOct(ref sp, ins, hex: true, dollar: false, out result);
             case ExprFunction.HexDollar:
@@ -1439,7 +1441,14 @@ public sealed unsafe partial class BoundExpression
                     value = (uint)(int)v.Int64;
                     break;
                 case VarType.I8:
-                    LastFailure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.HexOctRange", "Hex/Oct of BigInt (VT_I8) is not modelled (negative VT_I8 and Oct are unrecorded)");
+                    if (hex && !dollar && v.Int64 >= 0)
+                    {
+                        // evidence/r-def-expr-sql/expr-bigint-stored-compare-convert (call 186[0].1[1].2: Hex(9223372036854775807) -> "7FFFFFFFFFFFFFFF"),
+                        // evidence/r-fix-expr-sql/bigint-stored-compare-convert (calls 320[0].1[1].2, 320[1].1[1].2: Hex(9223372036854775807) -> "7FFFFFFFFFFFFFFF", Hex(5) -> "5"):
+                        value = (ulong)v.Int64;
+                        break;
+                    }
+                    LastFailure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.HexOctRange", "Hex/Oct of BigInt (VT_I8) is not modelled (negative VT_I8, Hex$, and Oct are unrecorded)");
                     return false;
                 default:
                 {
