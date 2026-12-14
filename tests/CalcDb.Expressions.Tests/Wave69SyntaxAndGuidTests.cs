@@ -106,7 +106,8 @@ public sealed unsafe class Wave69SyntaxAndGuidTests
     [InlineData("Select", "NotModelled.Subquery")]
     [InlineData("Exists", "NotModelled.Subquery")]
     [InlineData("Exists (1)", "NotModelled.Subquery")]
-    [InlineData("1 ALike 'a'", "NotModelled.Alike")]
+    // r-expr-1/pat-01-wildcard-modes (#11, #39): ALIKE is now modelled; unrecorded NOT ALIKE stays refused.
+    [InlineData("1 Not ALike 'a'", "NotModelled.NotAlike")]
     public void Unbracketed_subquery_and_alike_keywords_remain_refused(string expr, string expectedNotModelled)
     {
         using ExpressionSyntax syn = ExpressionSyntax.Parse(expr);

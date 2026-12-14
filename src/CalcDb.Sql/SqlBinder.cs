@@ -292,6 +292,7 @@ public sealed record QueryParameter(string Name, int DaoType, bool Declared, int
         6 => VarType.R4,
         7 => VarType.R8,
         8 => VarType.Date,
+        9 or 11 => VarType.Array | VarType.UI1,
         _ => VarType.Bstr,
     };
 }
@@ -2044,7 +2045,7 @@ public sealed class BoundSelect : IDisposable
             if (declaredIdx >= 0)
             {
                 QueryParameter dp = parameters[declaredIdx];
-                return new SlotBinding(ParameterSlot0 + declaredIdx, dp.Declaring, dp.DaoType == 1 ? StaticType.Boolean : StaticType.Value, OperandOrigin.Parameter, dp.DaoType == 20, IsDeclaredParameter: true);
+                return new SlotBinding(ParameterSlot0 + declaredIdx, dp.Declaring, dp.DaoType == 1 ? StaticType.Boolean : StaticType.Value, OperandOrigin.Parameter, dp.DaoType == 20, IsDeclaredParameter: true, AllowBareBinary: dp.DaoType is 9 or 11);
             }
             if (Column(name, out _) is not null || (!TreatAliasesAsParameters && aliases.Contains(name)))
             {
@@ -3159,7 +3160,7 @@ public sealed class BoundSelect : IDisposable
                 if (root.Right is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text, Text: { Length: > 0 } pat })
                 {
                     char c0 = pat[0];
-                    bool leadingWildcard = _context.Ansi92Like
+                    bool leadingWildcard = (_context.Ansi92Like || root.Alike)
                         ? c0 is '%' or '_' or '[' or '!'
                         : c0 is '*' or '?' or '#' or '[' or '!';
                     SingleTableWhereKind kind = !leadingWildcard
@@ -4628,9 +4629,17 @@ public sealed class BoundSelect : IDisposable
                 return new(OperandKind.Text, 10, true);
             }
             if ((arity is >= 4 and <= 6 && (name.Equals("PPmt", StringComparison.OrdinalIgnoreCase) || name.Equals("IPmt", StringComparison.OrdinalIgnoreCase)))
-                || (arity is >= 3 and <= 5 && name.Equals("Pmt", StringComparison.OrdinalIgnoreCase)))
+                || (arity is >= 3 and <= 5 && (name.Equals("Pmt", StringComparison.OrdinalIgnoreCase)
+                    || name.Equals("FV", StringComparison.OrdinalIgnoreCase)
+                    || name.Equals("PV", StringComparison.OrdinalIgnoreCase)
+                    || name.Equals("NPer", StringComparison.OrdinalIgnoreCase)))
+                || (arity is >= 3 and <= 6 && name.Equals("Rate", StringComparison.OrdinalIgnoreCase))
+                || (arity is >= 4 and <= 5 && name.Equals("DDB", StringComparison.OrdinalIgnoreCase))
+                || (arity == 3 && name.Equals("SLN", StringComparison.OrdinalIgnoreCase))
+                || (arity == 4 && name.Equals("SYD", StringComparison.OrdinalIgnoreCase)))
             {
-                // r-def-expr-sql/expr-financial-ppmt-ipmt-pmt: PPmt/IPmt/Pmt are 7 (Double, VT_R8).
+                // r-def-expr-sql/expr-financial-ppmt-ipmt-pmt, r-expr-1/inv-number-conversion-financial:
+                // financial functions return 7 (Double, VT_R8).
                 return new(OperandKind.Double, 7, true);
             }
             if (arity is >= 3 and <= 6 && name.Equals("Replace", StringComparison.OrdinalIgnoreCase))

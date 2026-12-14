@@ -233,8 +233,11 @@ public static unsafe class ActionExecutor
         {
             // evidence/r-q49-dt2-draftprops/dt2-params-dao-querydef-accdb: a DateTime2 parameter (DaoType 20) set via
             // VT_DATE coerces to VT_DECIMAL and still counts as missing (3061) at Execute.
+            // evidence/r-wire/create-param (deb6f0bf2e.a1 #422-#423): a LongBinary parameter (DaoType 11) set via
+            // empty VT_ARRAY|VT_UI1 [0+0] stores a null SAFEARRAY and counts as missing (3061) at Execute.
             bool absent = parameters is null || i >= parameters.Count || parameters[i] is null
-                || (plan.Parameters[i].DaoType == 20 && parameters[i]!.Value.Vt == (ushort)VarType.Decimal);
+                || (plan.Parameters[i].DaoType == 20 && parameters[i]!.Value.Vt == (ushort)VarType.Decimal)
+                || (plan.Parameters[i].DaoType == 11 && parameters[i]!.Value.Vt == (ushort)(VarType.Array | VarType.UI1) && parameters[i]!.Value.Pointer == 0);
             if (absent)
             {
                 missing++;
@@ -2082,7 +2085,10 @@ public static unsafe class ActionExecutor
             return false;
         }
         if (vt is VarType.Empty or VarType.Error
-            || (((ushort)vt & 0xF000) != 0 && !(vt == (VarType.Array | VarType.UI1) && incoming.Pointer != 0 && column.TypeCode is NativeTypes.Binary or NativeTypes.Ole)))
+            || (((ushort)vt & 0xF000) != 0
+                && !(vt == (VarType.Array | VarType.UI1)
+                    && ((incoming.Pointer != 0 && column.TypeCode is NativeTypes.Binary or NativeTypes.Ole)
+                        || (incoming.Pointer == 0 && column.TypeCode == NativeTypes.Binary)))))
         {
             failure = SqlFailure.Open(SqlPhase.Execute, "NotModelled.ActionConversion", $"value of VarType {vt} into column '{column.Name}'");
             return false;
@@ -2093,6 +2099,15 @@ public static unsafe class ActionExecutor
             case NativeTypes.Binary:
             case NativeTypes.Ole:
             {
+                if (vt == (VarType.Array | VarType.UI1) && incoming.Pointer == 0 && column.TypeCode == NativeTypes.Binary && column.IsFixed && column.Length > 0)
+                {
+                    // evidence/r-wire/create-param (deb6f0bf2e.a1 #389-#390) & r-wire/read-param (88facdf1cb.a1 71[0]):
+                    // SQL INSERT of an empty/null-SAFEARRAY Binary parameter into fixed BINARY(N) writes N zero bytes.
+                    nint zeroArr = SafeArrays.Create(VarType.UI1, (0, column.Length));
+                    new Span<byte>((byte*)SafeArrays.ElementPointer(zeroArr, 0), column.Length).Clear();
+                    converted = new NativeVariant { Vt = (ushort)(VarType.Array | VarType.UI1), Pointer = zeroArr };
+                    return true;
+                }
                 if (vt == (VarType.Array | VarType.UI1) && incoming.Pointer != 0)
                 {
                     (int Lower, int Count)[] shape = SafeArrays.Shape(incoming.Pointer);

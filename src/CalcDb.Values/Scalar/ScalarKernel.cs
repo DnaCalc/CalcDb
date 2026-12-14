@@ -960,12 +960,12 @@ public static unsafe partial class ScalarKernel
         return hr < 0 ? Failure(d, hr) : ScalarOutcome.Of(r);
     }
 
-    /// <summary>Sgn (num-abs-sgn-int-fix): an Integer -1, 0 or 1 for any number, numeric text or date; -0 gives 0.</summary>
+    /// <summary>Sgn (num-abs-sgn-int-fix; r-expr-1/inv-number-conversion-financial #21): Null gives Null; an Integer -1, 0 or 1 for any number, numeric text or date; -0 gives 0.</summary>
     private static ScalarOutcome Sign(in ScalarDescriptor d, NativeVariant* a, ExpressionContext c)
     {
         if (Tag(a) == VarType.Null)
         {
-            return Open(d, NotModelledCase.NullArgument);
+            return Null();
         }
         ScalarOutcome n = Convert(d, a, c, VarType.R8);
         if (!n.Succeeded)

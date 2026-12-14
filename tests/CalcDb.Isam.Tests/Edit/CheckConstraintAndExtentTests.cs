@@ -316,7 +316,7 @@ public sealed unsafe class CheckConstraintAndExtentTests
 
         // DECIMAL(18,4): valid BSTR/Currency succeed; over-scale fails 3759; over-precision fails 3761; bad text fails 3421;
         // ADO immediate edit (allowDaoConversions: false) Currency -> DECIMAL stays ColumnType;
-        // unprobed UI1/I2 -> Text stays ConversionNotRecorded.
+        // r-wire/put-tags-text (662c462ba7.a1 #26): DAO VT_UI1 7 -> Text formats "7"; ADO immediate stays ConversionNotRecorded.
         using OwnedVariant decOk = OwnedVariant.FromText("12.3456");
         using OwnedVariant decScale = OwnedVariant.FromText("12.34565");
         using OwnedVariant decPrec = OwnedVariant.FromText("999999999999999.0");
@@ -347,7 +347,10 @@ public sealed unsafe class CheckConstraintAndExtentTests
         Assert.False(rMax.Value.Decimal.Negative);
         Assert.Equal((UInt128)123456789012345678UL, rMax.Value.Decimal.Magnitude);
         var ui1Var = new NativeVariant { Vt = (ushort)VarType.UI1, Int64 = 7 };
-        Assert.Equal(MutationOpen.ConversionNotRecorded, AssignmentConversion.Convert(ui1Var, colText, 7177, allowDaoConversions: true).Open);
+        ConversionResult ui1Dao = AssignmentConversion.Convert(ui1Var, colText, 7177, allowDaoConversions: true);
+        Assert.True(ui1Dao.Succeeded);
+        Assert.Equal("7", ui1Dao.Value.Text);
+        Assert.Equal(MutationOpen.ConversionNotRecorded, AssignmentConversion.Convert(ui1Var, colText, 7177, allowDaoConversions: false).Open);
 
         // BUG-REV-098: exact zero with excess trailing fractional zeros ("0.000", 0.000m, "-0.000") normalizes to column.NumericScale
         // instead of failing DecimalScaleTruncation (3759) or hitting ConversionNotRecorded.

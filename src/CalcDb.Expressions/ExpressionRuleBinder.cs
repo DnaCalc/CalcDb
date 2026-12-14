@@ -154,14 +154,24 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
             notAdmitted = failure?.ToString();
             return null;
         }
-        if (bound.Fields.Count != 1 || bound.Fields[0].Column.Ordinal != column.Ordinal)
+        // r-expr-1/mut-validation-rules (9d6f3c59df.a1 #175/#185/#205): a 0-field constant expression such as "1/0"
+        // binds at field level so evaluation fails 3802; if a 0-field rule succeeds evaluation (e.g. "1 < 2"), Rule.Evaluate
+        // still refuses NotModelled.FieldRuleForm per qualified.md EXPR-MUTATION Open. Multi-field or other-field rules stay
+        // refused at bind time.
+        if (bound.Fields.Count > 1 || (bound.Fields.Count == 1 && bound.Fields[0].Column.Ordinal != column.Ordinal))
         {
             bound.Dispose();
             notAdmitted = "NotModelled.FieldRuleForm: a field rule that does not name its field alone, read as a complete expression";
             return null;
         }
+        bool bareTextLiteral = false;
+        if (form == FieldRuleForm.Literal)
+        {
+            using ExpressionSyntax literalSyntax = ExpressionSyntax.Parse(text.TrimEnd('\0').Trim());
+            bareTextLiteral = literalSyntax.Root is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text };
+        }
         notAdmitted = null;
-        return new Rule(bound);
+        return new Rule(bound, bareTextLiteral: bareTextLiteral, zeroFieldFieldRule: bound.Fields.Count == 0);
     }
 
     public IMutationRule? BindTableRule(TableDefinition table, string text, out string? notAdmitted) =>
@@ -411,7 +421,7 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
         }
     }
 
-    private sealed class Rule(BoundExpression bound) : IMutationRule
+    private sealed class Rule(BoundExpression bound, bool bareTextLiteral = false, bool zeroFieldFieldRule = false) : IMutationRule
     {
         private readonly CandidateSource _row = new();
 
@@ -420,9 +430,23 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
             _row.Cursor = candidate;
             if (!bound.Evaluate(_row))
             {
+                if (bareTextLiteral && bound.LastFailure is { IsNotModelled: false, Number: 3464 })
+                {
+                    // r-expr-1/mut-validation-rules (9d6f3c59df.a1 #85/#105/#125) and r-fix-expr-sql/validation-rule-literals
+                    // (e7c3545cec.a1 #432..#754): bare string literals ("''", "'1'", "'q'") on a LONG column expand to
+                    // [V] = ('...') which raises 3464 (Data type mismatch) for non-Null numeric values; ACE rejects the row
+                    // with 3316/3317 rather than 3802 (while Null evaluates to Null and admits).
+                    return new RuleResult(RuleVerdict.Reject);
+                }
                 return bound.LastFailure is { IsNotModelled: true } open ? new RuleResult(RuleVerdict.NotModelled, open.ToString())
                     : bound.LastFailure is { Number: 3167 } deleted ? new RuleResult(RuleVerdict.NotModelled, $"NotModelled.RuleDeletedRecord: {deleted.Message}")
                     : new RuleResult(RuleVerdict.Failed);
+            }
+            if (zeroFieldFieldRule)
+            {
+                // qualified.md R-EXPR-1 EXPR-MUTATION Open: a complete 0-field field rule that succeeds evaluation ("1 < 2", "Len('a') = 1")
+                // has no deciding record for whether it reads as a predicate or an equality against the field.
+                return new RuleResult(RuleVerdict.NotModelled, "NotModelled.FieldRuleForm: a complete field rule that names no field and succeeds evaluation is not recorded");
             }
             NativeVariant v = bound.Value;
             return (VarType)v.Vt switch

@@ -38,20 +38,51 @@ public static unsafe class SqlParameters
         bool number = vt is VarType.I2 or VarType.I4 or VarType.I8 or VarType.UI1 or VarType.R4 or VarType.R8 or VarType.Currency or VarType.Bool or VarType.Date;
         SqlFailure refused = SqlFailure.Ace(SqlPhase.Bind, 3421, ConversionError);
         SqlFailure open = SqlFailure.Open(SqlPhase.Bind, "NotModelled.ParameterValue", $"a {vt} value for a parameter of DAO type {parameter.DaoType}");
-        if (!number && vt is not (VarType.Bstr or VarType.Empty))
+        if (!number && vt is not (VarType.Bstr or VarType.Empty or (VarType.Array | VarType.UI1)))
         {
             return open;
         }
         switch (parameter.DaoType)
         {
             case 1:
-                if (!number || !Convert(value, ScalarOperation.CDbl, context, out NativeVariant d) || d.Double == 0)
+                // evidence/r-wire/param-select-money-date-bool-decimal (d8946002a3.a1 #159..#210),
+                // evidence/r-wire/create-param (deb6f0bf2e.a1 #448..#474):
+                // Bit (Yes/No) parameter stores VT_I2 -1 (non-zero) or VT_I2 0 (zero) for recorded numeric tags
+                // (VT_BOOL, VT_UI1, VT_I2, VT_I4, finite VT_R8) and non-empty boolean/numeric strings; unrecorded
+                // tags (VT_DATE, VT_CURRENCY, VT_I8, VT_R4, non-finite VT_R8, empty VT_BSTR, VT_EMPTY) stay open.
+                if (vt is VarType.Bool or VarType.UI1 or VarType.I2 or VarType.I4 or VarType.R8)
+                {
+                    if (vt == VarType.R8 && !double.IsFinite(value.Double))
+                    {
+                        return open;
+                    }
+                    if (!Convert(value, ScalarOperation.CDbl, context, out NativeVariant d))
+                    {
+                        return refused;
+                    }
+                    adapted = new NativeVariant { Vt = (ushort)VarType.I2, Int64 = d.Double != 0.0 ? 0xFFFF : 0 };
+                    return null;
+                }
+                if (vt == VarType.Bstr)
+                {
+                    if (value.Pointer == 0 || Bstrs.Bytes(value.Pointer).IsEmpty)
+                    {
+                        return open;
+                    }
+                    NativeVariant src = value;
+                    if (!OwnedVariant.TryChangeScalar(&src, VarType.Bool, context.Lcid, out NativeVariant b, out _))
+                    {
+                        return refused;
+                    }
+                    adapted = new NativeVariant { Vt = (ushort)VarType.I2, Int64 = (short)b.Int64 != 0 ? 0xFFFF : 0 };
+                    return null;
+                }
+                return open;
+            case 2 or 3 or 4 or 5 or 6 or 7:
+                if (vt == (VarType.Array | VarType.UI1))
                 {
                     return open;
                 }
-                adapted = new NativeVariant { Vt = (ushort)VarType.I2, Int64 = 0xFFFF };
-                return null;
-            case 2 or 3 or 4 or 5 or 6 or 7:
                 // Empty is 0 (params-value-readback: Long and Byte read 0 after Value = Empty).
                 NativeVariant input = vt == VarType.Empty ? new NativeVariant { Vt = (ushort)VarType.I4 } : value;
                 if (parameter.DaoType == 2)
@@ -77,7 +108,7 @@ public static unsafe class SqlParameters
             {
                 // evidence/r-q47-bigint-expr-edges/bi-params-dao-querydef-accdb: PARAMETERS p BigInt has Parameter.Type = 19,
                 // accepts integers and 64-bit numeric strings as VT_I8, and refuses out-of-range/non-numeric strings with 3421.
-                if (vt == VarType.Empty)
+                if (vt is VarType.Empty or (VarType.Array | VarType.UI1))
                 {
                     return open;
                 }
@@ -115,6 +146,48 @@ public static unsafe class SqlParameters
                     return OwnedVariant.TryChangeScalar(&src, VarType.Date, context.Lcid, out adapted, out _) ? null : refused;
                 }
                 return number && Convert(value, ScalarOperation.CDate, context, out adapted) ? null : open;
+            case 9 or 11:
+            {
+                // evidence/r-wire/param-select-binary (a1ca51f2e2.a1 #9..#99) & r-wire/create-param (deb6f0bf2e.a1 #389..#438):
+                // Binary (9) and LongBinary (11) parameters accept 1D VT_ARRAY|VT_UI1 (empty [0+0] normalizes to a null SAFEARRAY
+                // VT_ARRAY|VT_UI1 with pointer 0) and VT_BSTR (raw BSTR bytes including odd-byte BSTRs).
+                if (vt == (VarType.Array | VarType.UI1))
+                {
+                    if (value.Pointer == 0)
+                    {
+                        return open;
+                    }
+                    (int Lower, int Count)[] shape = SafeArrays.Shape(value.Pointer);
+                    if (shape.Length != 1)
+                    {
+                        return open;
+                    }
+                    int count = shape[0].Count;
+                    if (count == 0)
+                    {
+                        adapted = new NativeVariant { Vt = (ushort)(VarType.Array | VarType.UI1), Pointer = 0 };
+                        return null;
+                    }
+                    nint copy = SafeArrays.Create(VarType.UI1, (0, count));
+                    new ReadOnlySpan<byte>(SafeArrays.ElementPointer(value.Pointer, shape[0].Lower), count)
+                        .CopyTo(new Span<byte>(SafeArrays.ElementPointer(copy, 0), count));
+                    adapted = new NativeVariant { Vt = (ushort)(VarType.Array | VarType.UI1), Pointer = copy };
+                    return null;
+                }
+                if (vt == VarType.Bstr)
+                {
+                    ReadOnlySpan<byte> raw = value.Pointer == 0 ? default : Bstrs.Bytes(value.Pointer);
+                    if (raw.IsEmpty)
+                    {
+                        return open;
+                    }
+                    nint copy = SafeArrays.Create(VarType.UI1, (0, raw.Length));
+                    raw.CopyTo(new Span<byte>(SafeArrays.ElementPointer(copy, 0), raw.Length));
+                    adapted = new NativeVariant { Vt = (ushort)(VarType.Array | VarType.UI1), Pointer = copy };
+                    return null;
+                }
+                return open;
+            }
             case 10 or 12:
                 if (vt == VarType.Bstr)
                 {

@@ -60,7 +60,7 @@ public static unsafe class AssignmentConversion
             if (column.TypeCode is NativeTypes.Byte or NativeTypes.Integer or NativeTypes.Long
                 or NativeTypes.Single or NativeTypes.Double or NativeTypes.Currency
                 or NativeTypes.DateTime or NativeTypes.Numeric or NativeTypes.Text
-                or NativeTypes.Memo or NativeTypes.Guid)
+                or NativeTypes.Memo or NativeTypes.Guid or NativeTypes.Binary or NativeTypes.Ole)
             {
                 return new ConversionResult(NativeValue.Null);
             }
@@ -72,17 +72,37 @@ public static unsafe class AssignmentConversion
             // DISP_E_PARAMNOTFOUND) fails 0x80020004 without overwriting DBEngine.Errors.
             return new ConversionResult(default, new MutationError(MutationError.MissingArgument, MutationErrorSource.Field));
         }
-        if (column.TypeCode == NativeTypes.Ole && vt == (VarType.Array | VarType.UI1))
+        if (column.TypeCode == NativeTypes.Ole)
         {
-            return ByteArray(incoming);
+            if (vt == (VarType.Array | VarType.UI1))
+            {
+                return ByteArray(incoming);
+            }
+            if (allowEmptyBstrBinaryNull && vt == VarType.Bstr && (incoming.Pointer == 0 || Bstrs.Chars(incoming.Pointer).IsEmpty))
+            {
+                // evidence/r-wire/put-tags-ole (83f150819a.a1 #62 + 78[13]): DAO Field.Value = "" on LongBinary stores Null.
+                return new ConversionResult(NativeValue.Null);
+            }
+            if (allowDaoConversions
+                && vt is VarType.Bool or VarType.UI1 or VarType.I2 or VarType.I4 or VarType.R4 or VarType.R8 or VarType.Currency or VarType.Date)
+            {
+                // evidence/r-wire/put-tags-ole (83f150819a.a1 #22..#50): non-BSTR/non-array scalars fail 3421 from DAO.Field.
+                return new ConversionResult(default, new MutationError(MutationError.Conversion, MutationErrorSource.Field));
+            }
         }
         if (column.TypeCode == NativeTypes.Binary)
         {
-            return Binary(incoming, column, allowEmptyBstrBinaryNull);
+            return Binary(incoming, column, allowEmptyBstrBinaryNull, allowDaoConversions);
         }
-        if (allowDaoConversions && column.TypeCode == NativeTypes.Guid && vt == (VarType.Array | VarType.UI1))
+        if (allowDaoConversions && vt == (VarType.Array | VarType.UI1)
+            && column.TypeCode is NativeTypes.Boolean or NativeTypes.Byte or NativeTypes.Integer or NativeTypes.Long
+                or NativeTypes.Single or NativeTypes.Double or NativeTypes.Currency or NativeTypes.DateTime
+                or NativeTypes.Numeric or NativeTypes.Text or NativeTypes.Memo or NativeTypes.Guid)
         {
-            // evidence/r-q53-conv-abspos-subq-loc/conv-dao-scalars-accdb, conv-dao-scalars-mdb (call 585): 16-byte SAFEARRAY into GUID fails 3421.
+            // evidence/r-wire/put-tags-boolean, put-tags-byte, put-tags-integer, put-tags-long, put-tags-single,
+            // put-tags-double, put-tags-currency, put-tags-date, put-tags-decimal, put-tags-text, put-tags-memo (#66)
+            // and evidence/r-q53-conv-abspos-subq-loc/conv-dao-scalars-accdb, conv-dao-scalars-mdb (#585):
+            // VT_ARRAY|VT_UI1 into non-binary DAO fields fails 3421.
             return new ConversionResult(default, new MutationError(MutationError.Conversion, MutationErrorSource.Field));
         }
         if (vt is VarType.Empty or VarType.Error || ((ushort)vt & 0xF000) != 0)
@@ -259,7 +279,7 @@ public static unsafe class AssignmentConversion
     /// bytes is right-zero-padded to <c>column.Length</c> when fixed (<c>BINARY(n)</c>) and kept at exact length when
     /// variable (<c>VARBINARY(n)</c>). Over-length or unprobed string puts stay refused by name.
     /// </summary>
-    private static ConversionResult Binary(in NativeVariant incoming, ColumnDescriptor column, bool allowEmptyBstrBinaryNull)
+    private static ConversionResult Binary(in NativeVariant incoming, ColumnDescriptor column, bool allowEmptyBstrBinaryNull, bool allowDaoConversions)
     {
         VarType vt = incoming.Type;
         if (vt == VarType.Bstr)
@@ -268,6 +288,11 @@ public static unsafe class AssignmentConversion
             // DAO empty BSTR stores Null (evidence/r-q51-codecs-props-compact/bin-desc-keys-accdb, bin-desc-keys-mdb);
             // ADO immediate edit and non-empty BSTR stay ColumnType so ADO keeps 0x80040E21 (AdoImmediateEditTests).
             return allowEmptyBstrBinaryNull && chars.IsEmpty ? new ConversionResult(NativeValue.Null) : Open(MutationOpen.ColumnType);
+        }
+        if (allowDaoConversions && vt is VarType.Bool or VarType.UI1 or VarType.I2 or VarType.I4 or VarType.R4 or VarType.R8 or VarType.Currency or VarType.Date)
+        {
+            // evidence/r-wire/put-tags-binary (0ab4931df9.a1 #22..#50): non-BSTR/non-array scalars fail 3421 from DAO.Field.
+            return new ConversionResult(default, new MutationError(MutationError.Conversion, MutationErrorSource.Field));
         }
         if (vt != (VarType.Array | VarType.UI1) || incoming.Pointer == 0)
         {
@@ -435,6 +460,13 @@ public static unsafe class AssignmentConversion
 
     private static ConversionResult Scalar(in NativeVariant incoming, VarType target, uint lcid, bool allowDaoConversions, out int hr)
     {
+        if (allowDaoConversions && target == VarType.UI1 && incoming.Type == VarType.Bool && (short)incoming.Int64 != 0)
+        {
+            // evidence/r-wire/put-tags-byte (c693ce478a.a1 #22): oleaut32 VarUI1FromBool(-1) returns 255, but DAO Byte
+            // Field.Value rejects VT_BOOL -1 with 3421 (Data type conversion error.).
+            hr = DispOverflow;
+            return new ConversionResult(default, new MutationError(MutationError.Conversion, MutationErrorSource.Field));
+        }
         NativeVariant source = incoming;
         OwnedVariant.TryChangeScalar(&source, target, lcid, out NativeVariant result, out hr);
         // A text that does not convert is 3421 from DAO.Field for Double, Currency, Bit, Date/Time (r-expr-locale)
@@ -485,11 +517,11 @@ public static unsafe class AssignmentConversion
                 return new ConversionResult(default, new MutationError(MutationError.FieldTooSmall, MutationErrorSource.Field));
             }
         }
-        else if (allowDaoConversions && incoming.Type is VarType.I4 or VarType.R8 or VarType.Currency or VarType.Date)
+        else if (allowDaoConversions && incoming.Type is VarType.UI1 or VarType.I2 or VarType.I4 or VarType.R4 or VarType.R8 or VarType.Currency or VarType.Date)
         {
-            // evidence/r-q53-conv-abspos-subq-loc/conv-dao-scalars-accdb, conv-dao-scalars-mdb (calls 88, 94, 177, 224): numeric,
-            // Currency, and Date values format via VariantChangeTypeEx under the session LCID (Date -> "2026/03/15"
-            // under en-ZA 7177).
+            // evidence/r-q53-conv-abspos-subq-loc/conv-dao-scalars-accdb, conv-dao-scalars-mdb (calls 88, 94, 177, 224),
+            // evidence/r-wire/put-tags-text (662c462ba7.a1 #26/#30/#38), put-tags-memo (dfd771dd2c.a1 #26/#30/#38):
+            // numeric, Currency, and Date values format via VariantChangeTypeEx under the session LCID.
             NativeVariant source = incoming;
             using OwnedVariant? converted = OwnedVariant.ChangeType(&source, VarType.Bstr, lcid, 0, out int hr);
             if (converted is null || hr != 0)
