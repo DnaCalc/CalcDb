@@ -37,6 +37,12 @@ internal static class DaoErrors
     /// <summary>3028 (R-DAO-1 DAO-SEC: r-dao-1-err-1/sec-logon-defaults CreateWorkspace with named user or wrong password).</summary>
     public const string WorkgroupMissingOrExclusive = "Cannot start your application. The workgroup information file is missing or opened exclusively by another user.";
 
+    /// <summary>3029 (r-wire/opt-createworkspace call 43: CreateWorkspace with blank UserName).</summary>
+    public const string InvalidAccountOrPassword = "Not a valid account name or password.";
+
+    /// <summary>3847 (r-wire/opt-createworkspace call 63: CreateWorkspace with UseType = 1 / dbUseODBC; HelpFile absent, HelpContext -1).</summary>
+    public const string OdbcDirectNotSupported = "ODBCDirect is no longer supported. Rewrite the code to use ADO instead of DAO.";
+
     /// <summary>3265 (R-DAO-1 DAO-COLL).</summary>
     public const string ItemNotFound = "Item not found in this collection.";
 

@@ -691,10 +691,57 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         {
             given++;
         }
+        int columns = physical.Columns.Count;
+        if (given == 0)
+        {
+            bool hasLaterKey = false;
+            for (int k = 2; k < args.Length; k++)
+            {
+                if (args[k] != 0)
+                {
+                    hasLaterKey = true;
+                    break;
+                }
+            }
+            if (!hasLaterKey)
+            {
+                // r-wire/opt-seek calls 30-32: Seek("=", DISP_E_PARAMNOTFOUND) with no later key on a 1-column
+                // non-nullable (Required) non-Yes/No index (PK_W) sets NoMatch = True and leaves no current record
+                // (Field.Value -> 3021); whereas a leading Missing followed by a later key
+                // (r-cursor-1/seek-arguments call 89, r-q-cursor-dao/seek-omission-positions) truncates to an empty
+                // prefix and matches the first row. Nullable or Yes/No 1-column indexes (which would discriminate
+                // Null-key lookup vs unconditional NoMatch) and non-"=" operators stay refused by name.
+                ColumnDescriptor? soleColumn = columns == 1 ? table.KeyColumn(0) : null;
+                bool requiredIndex = physical.Required(Database.Format.IndexDescriptor);
+                if (op.Value != SeekOperator.Equal
+                    || columns != 1
+                    || soleColumn is null
+                    || soleColumn.TypeCode == NativeTypes.Boolean
+                    || !requiredIndex)
+                {
+                    return CallResult.Fail(Failure.NotModelled(
+                        "NotModelled.SeekMissingSoleKey",
+                        $"Recordset.Seek('{op.Value}', DISP_E_PARAMNOTFOUND) without a later key on a {columns}-column index (required={requiredIndex}, type={soleColumn?.TypeCode}) is not recorded"));
+                }
+                ReadOnlySpan<SeekKey> missKey = [new SeekKey(KeyValue.Null, InexactAbove: true)];
+                IndexRefusal missRefusal = table.Seek(SeekOperator.Equal, missKey, out _);
+                if (missRefusal == IndexRefusal.None)
+                {
+                    _readsNullAfterAddNewMoveZero = false;
+                    CaptureSeeChangesRow();
+                }
+                return missRefusal switch
+                {
+                    IndexRefusal.None => CallResult.Nothing,
+                    IndexRefusal.KeyNotEncodable => CallResult.Fail(Failure.NotImplemented("Seek on an index whose key this codec cannot encode (GUID, Binary and NUMERIC keys are W-04/private-codecs)")),
+                    IndexRefusal.SortOrderNotModelled => CallResult.Fail(Failure.NotImplemented("NotModelled.SortOrder: an indexed Text seek on a sort order outside General, General - Legacy and General 97 (TextSeek)")),
+                    _ => CallResult.Fail(Failure.NotImplemented("Seek: " + missRefusal + " " + table.LastTraversalFailure?.Predicate)),
+                };
+            }
+        }
         // The keys that have a column convert first, the count is checked after them (yes-no-null-key). At most 10 keys
         // convert (no index has more columns), into arrays this recordset keeps; Text keys borrow its per-key character
         // buffers, so a steady Seek allocates nothing (tasks v4n6, 73vf).
-        int columns = physical.Columns.Count;
         Span<SeekKey> keys = (_seekKeys ??= new SeekKey[MaxSeekKeys]).AsSpan(0, Math.Min(given, columns));
         for (int i = 0; i < keys.Length; i++)
         {

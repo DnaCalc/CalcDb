@@ -65,7 +65,7 @@ internal sealed unsafe class QueryDefObject : DaoObject
             nint ddl = args.Length > 3 ? args[3] : 0;
             return Live(self, q => PropertyObject.CreateDraft(q.Engine, q.Source, name, type, value, ddl));
         })
-        .Method("OpenRecordset", (self, args) => { nint type = args.Length > 0 ? args[0] : 0, options = args.Length > 1 ? args[1] : 0; return Live(self, q => q.OpenRecordset(type, options)); })
+        .Method("OpenRecordset", (self, args) => { nint type = args.Length > 0 ? args[0] : 0, options = args.Length > 1 ? args[1] : 0, lockEdit = args.Length > 2 ? args[2] : 0; return Live(self, q => q.OpenRecordset(type, options, lockEdit)); })
         .Method("Execute", (self, args) => { nint options = args.Length > 0 ? args[0] : 0; return Live(self, q => q.Execute(options)); })
         .Method("Close", (self, args) => Live(self, q => CallResult.Nothing));
 
@@ -82,6 +82,8 @@ internal sealed unsafe class QueryDefObject : DaoObject
     private int? _sessionTypeOverride;
     private string? _savedSqlOverride;
     private DefinitionCollection? _parameters;
+    private QueryFieldsObject? _fields;
+    private DefinitionCollection? _emptyFields;
     private PropertiesObject? _properties;
     private BoundSelect? _plan;
     private BoundAction? _action;
@@ -712,12 +714,28 @@ internal sealed unsafe class QueryDefObject : DaoObject
     /// this QueryDef's parameter values (DAO-QUERY: without values 3061; d1e/query-parameter-values: pId = "2" opens
     /// row 2; r-cat-1/temporary-querydef, r-fix-wire-ado/param-select-text-fresh).
     /// </summary>
-    private CallResult OpenRecordset(nint typeArg, nint optionsArg)
+    private CallResult OpenRecordset(nint typeArg, nint optionsArg, nint lockEditArg = 0)
     {
         NativeVariant typeDeref = typeArg != 0 ? ByRefValues.Dereference(Args.Cell(typeArg)) : default;
         bool typeMissing = typeArg == 0 || TypedCall.IsMissing(&typeDeref);
         NativeVariant optionsDeref = optionsArg != 0 ? ByRefValues.Dereference(Args.Cell(optionsArg)) : default;
         bool optionsMissing = optionsArg == 0 || TypedCall.IsMissing(&optionsDeref);
+        NativeVariant lockEditDeref = lockEditArg != 0 ? ByRefValues.Dereference(Args.Cell(lockEditArg)) : default;
+        bool lockEditMissing = lockEditArg == 0 || TypedCall.IsMissing(&lockEditDeref);
+        if (!typeMissing)
+        {
+            VarType typeVt = (VarType)typeDeref.Vt;
+            if (typeVt == VarType.Empty)
+            {
+                // r-wire/opt-querydef-calls call 30: VT_EMPTY Type fails DAO 3001 ("Invalid argument.") from DAO.QueryDef without IErrorInfo.
+                return Fail(3001, DaoErrors.InvalidArgument);
+            }
+            if (typeVt == VarType.Null)
+            {
+                // r-wire/opt-querydef-calls call 35: VT_NULL Type fails DAO 3421 ("Data type conversion error.") from DAO.QueryDef without IErrorInfo.
+                return Fail(3421, DaoErrors.ConversionError);
+            }
+        }
         int? type = typeMissing ? null : Args.Int32((nint)(&typeDeref), omitted: null);
         int? options = optionsMissing ? 0 : Args.Int32((nint)(&optionsDeref), omitted: 0);
         if (options is null || (!typeMissing && type is null))
@@ -728,6 +746,10 @@ internal sealed unsafe class QueryDefObject : DaoObject
         {
             // r-def-cursor-dao/open-dynamic-and-option-matrix call 123: dbOpenDynamic (16) fails 3001 from DAO.QueryDef.
             return Fail(3001, DaoErrors.InvalidArgument);
+        }
+        if (!lockEditMissing)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.QueryDefOpenRecordsetLockEdit", $"QueryDef.OpenRecordset with non-missing LockEdit ({(VarType)lockEditDeref.Vt}) is not recorded"));
         }
         CallResult result;
         if (_mode != QueryDefMode.Saved)
@@ -1088,13 +1110,11 @@ internal sealed unsafe class QueryDefObject : DaoObject
         if (family is QueryFamily.Update or QueryFamily.Delete or QueryFamily.Append or QueryFamily.MakeTable
             or QueryFamily.DataDefinition or QueryFamily.PassThrough)
         {
-            var empty = new DefinitionCollection(DaoTypes.Fields, "DAO.Fields", Database, [], (c, i) => throw new InvalidOperationException("no fields"))
+            _emptyFields ??= new DefinitionCollection(DaoTypes.Fields, "DAO.Fields", Database, [], (c, i) => throw new InvalidOperationException("no fields"))
             {
                 IsOwnerInvalid = () => Invalid,
             };
-            CallResult emptyResult = Object(empty);
-            empty.Release();
-            return emptyResult;
+            return Object(_emptyFields);
         }
         if (!Opened && _planMade && !ReferenceEquals(_planHostContext, Database.EffectiveHostContext))
         {
@@ -1152,10 +1172,24 @@ internal sealed unsafe class QueryDefObject : DaoObject
                     : $"QueryDef.Fields of a {family?.ToString() ?? "unclassified"} query (the binder reads SELECT; W-06, W-07)"));
             }
         }
+        // r-wire/ident-collections calls 24-25: QueryDef.Fields returns the same COM identity while held.
+        if (_fields is not null)
+        {
+            return Object(_fields);
+        }
         var fields = new QueryFieldsObject(this);
+        _fields = fields;
         CallResult result = Object(fields);
         fields.Release();
         return result;
+    }
+
+    internal void FieldsReleased(QueryFieldsObject fields)
+    {
+        if (ReferenceEquals(_fields, fields))
+        {
+            _fields = null;
+        }
     }
 
     /// <summary>
@@ -1179,7 +1213,11 @@ internal sealed unsafe class QueryDefObject : DaoObject
         }
         if (Args.Int32(optionsArg, omitted: 0) is not { } options)
         {
-            return CallResult.Fail(Failure.NotImplemented("QueryDef.Execute with an Options argument that is not numeric (not recorded)"));
+            // r-wire/opt-querydef-calls calls 11-12: VT_NULL Options fails DAO 3421 from DAO.QueryDef without IErrorInfo
+            // and leaves RecordsAffected unchanged.
+            return Args.TypeOf(optionsArg) == VarType.Null
+                ? Fail(3421, DaoErrors.ConversionError)
+                : CallResult.Fail(Failure.NotImplemented("QueryDef.Execute with an Options argument that is not numeric (not recorded)"));
         }
         Plan();
         if (HasParameterTypeMismatch())
@@ -1319,6 +1357,8 @@ internal sealed unsafe class QueryDefObject : DaoObject
     protected override void OnFinalRelease()
     {
         _released = true;
+        _emptyFields?.Release();
+        _emptyFields = null;
         _properties?.Release();
         ResetPlan();
         if (_owner is not null)
@@ -1597,7 +1637,11 @@ internal sealed unsafe class QueryFieldsObject : DaoObject
         query.AddRef();
     }
 
-    protected override void OnFinalRelease() => Query.Release();
+    protected override void OnFinalRelease()
+    {
+        Query.FieldsReleased(this);
+        Query.Release();
+    }
 
     public QueryDefObject Query { get; }
 

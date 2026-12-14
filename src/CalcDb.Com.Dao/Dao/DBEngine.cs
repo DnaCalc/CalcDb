@@ -340,6 +340,9 @@ internal sealed unsafe class DBEngineObject : DaoObject
         "CreateDatabase" => Failure.NotModelled(
             "NotModelled.CreateDatabaseArgumentConversion",
             $"DBEngine.CreateDatabase parameter {conversion.Parameter} ({conversion.SourceType}) failed coercion with 0x{conversion.HResult:X8} (only Locale Missing/Null is recorded)"),
+        "CreateWorkspace" when conversion is { Parameter: 1 or 2, Reason: ArgumentConversionReason.Missing } => InvalidArgumentCount(),
+        "CreateWorkspace" when conversion is { Parameter: 1 or 2, Reason: ArgumentConversionReason.TypeMismatch } =>
+            Failure.Dao(3421, Source, DaoErrors.ConversionError) with { PublishesErrorInfo = true },
         _ => null,
     };
 
@@ -378,19 +381,47 @@ internal sealed unsafe class DBEngineObject : DaoObject
         string? name = Args.Text(args[0]);
         string? user = Args.Text(args[1]);
         string? password = Args.Text(args[2]);
-        int? type = args.Length > 3 ? Args.Int32(args[3], omitted: 2) : 2;
+        int? type;
+        if (args.Length <= 3 || args[3] == 0)
+        {
+            type = 2;
+        }
+        else
+        {
+            VarType useTypeVt = Args.TypeOf(args[3]);
+            if (useTypeVt == VarType.Empty)
+            {
+                // r-wire/opt-createworkspace call 13: VT_EMPTY UseType fails DAO 3001 ("Invalid argument.") from DAO.DbEngine without IErrorInfo.
+                return Fail(3001, DaoErrors.InvalidArgument);
+            }
+            type = useTypeVt == VarType.Null
+                // r-wire/opt-createworkspace calls 18-21: VT_NULL UseType defaults to dbUseJet (2).
+                ? 2
+                : Args.Int32(args[3], omitted: 2);
+        }
         if (name is null || user is null || password is null || type is null)
         {
             return CallResult.Fail(Failure.NotImplemented("CreateWorkspace with a null or non-text argument"));
+        }
+        if (type == 1)
+        {
+            // r-wire/opt-createworkspace call 63: dbUseODBC (1) fails DAO 3847 (0x800A0F07) from DAO.DbEngine
+            // with HelpFile absent and HelpContext -1 (4294967295), without IErrorInfo.
+            return CallResult.Fail(Failure.Dao(3847, Source, DaoErrors.OdbcDirectNotSupported) with { HelpFile = null, HelpContext = -1 });
+        }
+        if (type != 2)
+        {
+            return CallResult.Fail(Failure.NotImplemented($"CreateWorkspace of type {type}"));
+        }
+        if (user.Length == 0 && password.Length == 0)
+        {
+            // r-wire/opt-createworkspace call 43: blank UserName (VT_EMPTY coerced to "") fails DAO 3029 from DAO.Workspace without IErrorInfo.
+            return CallResult.Fail(Failure.Dao(3029, "DAO.Workspace", DaoErrors.InvalidAccountOrPassword));
         }
         if (!string.Equals(user, "admin", StringComparison.OrdinalIgnoreCase) || password.Length != 0)
         {
             // r-dao-1-err-1/sec-logon-defaults calls 14, 24: without a workgroup file, named user or wrong password fails 3028 from DAO.Workspace.
             return CallResult.Fail(Failure.Dao(3028, "DAO.Workspace", DaoErrors.WorkgroupMissingOrExclusive));
-        }
-        if (type != 2)
-        {
-            return CallResult.Fail(Failure.NotImplemented($"CreateWorkspace of type {type}"));
         }
         var workspace = new WorkspaceObject(Engine, name, user, isDefault: false);
         CallResult result = Object(workspace);
