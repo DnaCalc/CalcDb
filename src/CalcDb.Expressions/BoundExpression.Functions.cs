@@ -79,8 +79,7 @@ public sealed unsafe partial class BoundExpression
             case ExprFunction.Atn:
                 return MathFunction(ref sp, ins, out result);
             case ExprFunction.CVDate:
-                result = CVDate(ref sp, ins);
-                return true;
+                return CVDate(ref sp, ins, out result);
             case ExprFunction.LeftDollar:
             case ExprFunction.RightDollar:
             case ExprFunction.MidDollar:
@@ -653,6 +652,8 @@ public sealed unsafe partial class BoundExpression
             }
             ReadOnlySpan<char> name = (VarType)slot.Value.Vt switch
             {
+                // evidence/r-access-host/generated-module (access-smoke-generated-module.a1.json call 24): TypeName(VT_EMPTY) = "Empty".
+                VarType.Empty => "Empty",
                 VarType.Null => "Null",
                 VarType.Bool => "Boolean",
                 VarType.I2 => slot.BooleanTag ? "Boolean" : "Integer",
@@ -1018,20 +1019,31 @@ public sealed unsafe partial class BoundExpression
     /// <summary>
     /// CVDate(x) (r-expr-1b/sandbox-vba-library #335/#342, r-q3-sql/cdate-bounds, r-expr-1b/info-result-vartype-text-date,
     /// r-expr-1b/meta-conversion-field-types): Null returns VT_NULL (unlike CDate(Null) which fails 3464); non-Null
-    /// converts identically to CDate.
+    /// DATETIME2 has no retained record and refuses explicitly; other non-Null values convert identically to CDate.
     /// </summary>
-    private ScalarOutcome CVDate(ref int sp, Instruction ins)
+    private bool CVDate(ref int sp, Instruction ins, out ScalarOutcome result)
     {
         int first = sp - 1;
         int d = ins.Descriptor;
+        result = default;
         try
         {
             NativeVariant v = _stack[first].Value;
             if (v.Vt == (ushort)VarType.Null)
             {
-                return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Null });
+                result = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Null });
+                return true;
             }
-            return ScalarKernel.Apply(_descriptors[d], v, _active);
+            if (_stack[first].ExtendedDateTimeTag)
+            {
+                LastFailure = ExpressionFailure.Open(
+                    ExpressionPhase.Evaluate,
+                    "NotModelled.ExtendedDateTimeConversion",
+                    "CVDate of non-Null DATETIME2 is not recorded");
+                return false;
+            }
+            result = ScalarKernel.Apply(_descriptors[d], v, _active);
+            return true;
         }
         finally
         {
@@ -1735,12 +1747,31 @@ public sealed unsafe partial class BoundExpression
                 result = ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.TextCompareMode, site, ScalarOperation.Mid));
                 return true;
             }
-            if (!TryCountReplaceMatches(tail, find, count, textOrder, out int matches))
+            TextSearchStatus countStatus = TryCountReplaceMatches(tail, find, count, textOrder, out int matches);
+            if (countStatus == TextSearchStatus.UnrecordedSortOrder)
             {
                 LastFailure = ExpressionFailure.Open(
                     ExpressionPhase.Evaluate,
                     "NotModelled.SortOrder",
                     $"Replace text compare outside recorded non-General repertoire ({textOrder?.Identity})");
+                return false;
+            }
+            if (countStatus == TextSearchStatus.WidthFold)
+            {
+                // r-def-expr-sql/str-stored-case-trim-reverse call 3407: ACE leaves '\uFF21' unchanged in Replace('\uFF21', 'a', 'X'),
+                // whereas ExpressionContext.TextOrder folds width (NORM_IGNOREWIDTH).
+                LastFailure = ExpressionFailure.Open(
+                    ExpressionPhase.Evaluate,
+                    "NotModelled.ReplaceWidthFold",
+                    "Replace text compare with halfwidth/fullwidth form (r-def-expr-sql/str-stored-case-trim-reverse)");
+                return false;
+            }
+            if (countStatus == TextSearchStatus.VariableLengthCollation)
+            {
+                LastFailure = ExpressionFailure.Open(
+                    ExpressionPhase.Evaluate,
+                    "NotModelled.ReplaceVariableLengthCollation",
+                    "Replace text compare with variable-length collation equivalence is not recorded");
                 return false;
             }
             if (matches == 0)
@@ -1771,48 +1802,39 @@ public sealed unsafe partial class BoundExpression
         }
     }
 
-    private static bool TryFindNextMatch(ReadOnlySpan<char> slice, ReadOnlySpan<char> find, TextCollation? textOrder, out int matchIndex)
+    private static TextSearchStatus TryFindNextMatch(ReadOnlySpan<char> slice, ReadOnlySpan<char> find, TextCollation? textOrder, out int matchIndex)
     {
         if (textOrder is null)
         {
             matchIndex = slice.IndexOf(find, StringComparison.Ordinal);
-            return true;
+            return matchIndex >= 0 ? TextSearchStatus.Found : TextSearchStatus.NotFound;
         }
-        for (int i = 0; i + find.Length <= slice.Length; i++)
-        {
-            if (!textOrder.TryCompare(slice.Slice(i, find.Length), find, out int cmp))
-            {
-                matchIndex = -1;
-                return false;
-            }
-            if (cmp == 0)
-            {
-                matchIndex = i;
-                return true;
-            }
-        }
-        matchIndex = -1;
-        return true;
+        return TrySearchText(slice, find, textOrder, isInStr: false, out matchIndex);
     }
 
-    private static bool TryCountReplaceMatches(ReadOnlySpan<char> tail, ReadOnlySpan<char> find, int maxCount, TextCollation? textOrder, out int matches)
+    private static TextSearchStatus TryCountReplaceMatches(ReadOnlySpan<char> tail, ReadOnlySpan<char> find, int maxCount, TextCollation? textOrder, out int matches)
     {
         matches = 0;
         int pos = 0;
-        while ((maxCount < 0 || matches < maxCount) && pos + find.Length <= tail.Length)
+        while ((maxCount < 0 || matches < maxCount) && pos < tail.Length)
         {
-            if (!TryFindNextMatch(tail[pos..], find, textOrder, out int rel))
+            if (textOrder is null && pos + find.Length > tail.Length)
             {
-                return false;
+                break;
             }
-            if (rel < 0)
+            TextSearchStatus status = TryFindNextMatch(tail[pos..], find, textOrder, out int rel);
+            if (status is TextSearchStatus.UnrecordedSortOrder or TextSearchStatus.VariableLengthCollation or TextSearchStatus.WidthFold)
+            {
+                return status;
+            }
+            if (status == TextSearchStatus.NotFound)
             {
                 break;
             }
             matches++;
             pos += rel + find.Length;
         }
-        return true;
+        return TextSearchStatus.Found;
     }
 
     private readonly ref struct ReplaceFillState
@@ -1837,7 +1859,7 @@ public sealed unsafe partial class BoundExpression
             int srcPos = 0, dstPos = 0, replaced = 0;
             while ((_maxCount < 0 || replaced < _maxCount) && srcPos + _find.Length <= _tail.Length)
             {
-                if (!TryFindNextMatch(_tail[srcPos..], _find, _textOrder, out int rel) || rel < 0)
+                if (TryFindNextMatch(_tail[srcPos..], _find, _textOrder, out int rel) != TextSearchStatus.Found)
                 {
                     break;
                 }

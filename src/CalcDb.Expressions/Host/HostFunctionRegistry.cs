@@ -648,13 +648,20 @@ public sealed class HostFunctionRegistry : IDisposable
                 }
 
                 (List<string> publicNames, HashSet<string> keys) = BuildLookupKeys(registration);
+                IReadOnlySet<HostExpressionRoute> candidateRoutes = registration.AdmittedRoutes ?? DefaultRoutes;
                 if (!replaceExisting)
                 {
                     foreach (string key in keys)
                     {
-                        if (_byName.TryGetValue(key, out List<RegistryEntry>? existing) && existing.Count > 0)
+                        if (_byName.TryGetValue(key, out List<RegistryEntry>? existing))
                         {
-                            throw new InvalidOperationException($"Host function name '{key}' is already registered.");
+                            foreach (RegistryEntry oldEntry in existing)
+                            {
+                                if (RegistrationsConflict(oldEntry.Descriptor.MemberKind, oldEntry.Descriptor.AdmittedRoutes, registration.MemberKind, candidateRoutes))
+                                {
+                                    throw new InvalidOperationException($"Host function name '{key}' is already registered.");
+                                }
+                            }
                         }
                     }
                 }
@@ -667,8 +674,11 @@ public sealed class HostFunctionRegistry : IDisposable
                         {
                             foreach (RegistryEntry oldEntry in existing.ToArray())
                             {
-                                RemoveEntryLocked(oldEntry);
-                                displacedHandles.Add(oldEntry.Handle);
+                                if (RegistrationsConflict(oldEntry.Descriptor.MemberKind, oldEntry.Descriptor.AdmittedRoutes, registration.MemberKind, candidateRoutes))
+                                {
+                                    RemoveEntryLocked(oldEntry);
+                                    displacedHandles.Add(oldEntry.Handle);
+                                }
                             }
                         }
                     }
@@ -723,9 +733,9 @@ public sealed class HostFunctionRegistry : IDisposable
             return [];
         }
 
-        // Validate registration metadata and intra-batch key uniqueness before touching foreign Retain().
+        // Validate registration metadata and intra-batch key conflicts before touching foreign Retain().
         var validated = new List<(FunctionRegistration Reg, List<string> PublicNames, HashSet<string> Keys)>(batch.Count);
-        var batchKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var batchEntriesByKey = new Dictionary<string, List<(HostMemberKind Kind, IReadOnlySet<HostExpressionRoute> Routes)>>(StringComparer.OrdinalIgnoreCase);
         for (int i = 0; i < batch.Count; i++)
         {
             FunctionRegistration reg = batch[i];
@@ -736,12 +746,25 @@ public sealed class HostFunctionRegistry : IDisposable
             ArgumentNullException.ThrowIfNull(reg.InvokerOwner);
 
             (List<string> publicNames, HashSet<string> keys) = BuildLookupKeys(reg);
+            IReadOnlySet<HostExpressionRoute> regRoutes = reg.AdmittedRoutes ?? DefaultRoutes;
             foreach (string key in keys)
             {
-                if (!batchKeys.Add(key))
+                if (!batchEntriesByKey.TryGetValue(key, out List<(HostMemberKind Kind, IReadOnlySet<HostExpressionRoute> Routes)>? seen))
                 {
-                    throw new InvalidOperationException($"Host function name '{key}' is duplicated within the registration batch.");
+                    seen = [];
+                    batchEntriesByKey[key] = seen;
                 }
+                else
+                {
+                    foreach ((HostMemberKind seenKind, IReadOnlySet<HostExpressionRoute> seenRoutes) in seen)
+                    {
+                        if (RegistrationsConflict(seenKind, seenRoutes, reg.MemberKind, regRoutes))
+                        {
+                            throw new InvalidOperationException($"Host function name '{key}' is duplicated within the registration batch.");
+                        }
+                    }
+                }
+                seen.Add((reg.MemberKind, regRoutes));
             }
             validated.Add((reg, publicNames, keys));
         }
@@ -766,25 +789,44 @@ public sealed class HostFunctionRegistry : IDisposable
 
                 if (!replaceExisting)
                 {
-                    foreach (string key in batchKeys)
+                    for (int i = 0; i < prepared.Count; i++)
                     {
-                        if (_byName.TryGetValue(key, out List<RegistryEntry>? existing) && existing.Count > 0)
+                        (FunctionRegistration reg, _, _, _, HashSet<string> keys) = prepared[i];
+                        IReadOnlySet<HostExpressionRoute> regRoutes = reg.AdmittedRoutes ?? DefaultRoutes;
+                        foreach (string key in keys)
                         {
-                            throw new InvalidOperationException($"Host function name '{key}' is already registered.");
+                            if (_byName.TryGetValue(key, out List<RegistryEntry>? existing))
+                            {
+                                foreach (RegistryEntry oldEntry in existing)
+                                {
+                                    if (RegistrationsConflict(oldEntry.Descriptor.MemberKind, oldEntry.Descriptor.AdmittedRoutes, reg.MemberKind, regRoutes))
+                                    {
+                                        throw new InvalidOperationException($"Host function name '{key}' is already registered.");
+                                    }
+                                }
+                            }
                         }
                     }
                 }
                 else
                 {
                     displacedHandles = [];
-                    foreach (string key in batchKeys)
+                    for (int i = 0; i < prepared.Count; i++)
                     {
-                        if (_byName.TryGetValue(key, out List<RegistryEntry>? existing))
+                        (FunctionRegistration reg, _, _, _, HashSet<string> keys) = prepared[i];
+                        IReadOnlySet<HostExpressionRoute> regRoutes = reg.AdmittedRoutes ?? DefaultRoutes;
+                        foreach (string key in keys)
                         {
-                            foreach (RegistryEntry oldEntry in existing.ToArray())
+                            if (_byName.TryGetValue(key, out List<RegistryEntry>? existing))
                             {
-                                RemoveEntryLocked(oldEntry);
-                                displacedHandles.Add(oldEntry.Handle);
+                                foreach (RegistryEntry oldEntry in existing.ToArray())
+                                {
+                                    if (RegistrationsConflict(oldEntry.Descriptor.MemberKind, oldEntry.Descriptor.AdmittedRoutes, reg.MemberKind, regRoutes))
+                                    {
+                                        RemoveEntryLocked(oldEntry);
+                                        displacedHandles.Add(oldEntry.Handle);
+                                    }
+                                }
                             }
                         }
                     }
@@ -919,21 +961,36 @@ public sealed class HostFunctionRegistry : IDisposable
 
                 // Validate all replacement lookup keys BEFORE mutating registry state or removing old entries.
                 var preparedKeys = new List<(List<string> PublicNames, HashSet<string> Keys)>(prepared.Count);
-                var batchKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var batchEntriesByKey = new Dictionary<string, List<(HostMemberKind Kind, IReadOnlySet<HostExpressionRoute> Routes)>>(StringComparer.OrdinalIgnoreCase);
                 for (int i = 0; i < prepared.Count; i++)
                 {
-                    (List<string> publicNames, HashSet<string> keys) = BuildLookupKeys(prepared[i].Reg);
+                    FunctionRegistration reg = prepared[i].Reg;
+                    (List<string> publicNames, HashSet<string> keys) = BuildLookupKeys(reg);
+                    IReadOnlySet<HostExpressionRoute> regRoutes = reg.AdmittedRoutes ?? DefaultRoutes;
                     foreach (string key in keys)
                     {
-                        if (!batchKeys.Add(key))
+                        if (!batchEntriesByKey.TryGetValue(key, out List<(HostMemberKind Kind, IReadOnlySet<HostExpressionRoute> Routes)>? seen))
                         {
-                            throw new InvalidOperationException($"ReloadProvider conflict: duplicate name '{key}' within replacement batch for '{providerIdentity}'.");
+                            seen = [];
+                            batchEntriesByKey[key] = seen;
                         }
+                        else
+                        {
+                            foreach ((HostMemberKind seenKind, IReadOnlySet<HostExpressionRoute> seenRoutes) in seen)
+                            {
+                                if (RegistrationsConflict(seenKind, seenRoutes, reg.MemberKind, regRoutes))
+                                {
+                                    throw new InvalidOperationException($"ReloadProvider conflict: duplicate name '{key}' within replacement batch for '{providerIdentity}'.");
+                                }
+                            }
+                        }
+                        seen.Add((reg.MemberKind, regRoutes));
                         if (_byName.TryGetValue(key, out List<RegistryEntry>? conflict))
                         {
                             foreach (RegistryEntry existing in conflict)
                             {
-                                if (!string.Equals(existing.Descriptor.ProviderIdentity, providerIdentity, StringComparison.OrdinalIgnoreCase))
+                                if (!string.Equals(existing.Descriptor.ProviderIdentity, providerIdentity, StringComparison.OrdinalIgnoreCase)
+                                    && RegistrationsConflict(existing.Descriptor.MemberKind, existing.Descriptor.AdmittedRoutes, reg.MemberKind, regRoutes))
                                 {
                                     throw new InvalidOperationException($"ReloadProvider conflict: name '{key}' is already registered by another provider.");
                                 }
@@ -1012,48 +1069,134 @@ public sealed class HostFunctionRegistry : IDisposable
 
             if (!_byName.TryGetValue(name, out List<RegistryEntry>? candidates) || candidates.Count == 0)
             {
-                // Check whether an unqualified entry exists when caller passed Module.Name, to report InvalidQualification
-                // (r-access-host/generated-module call 33: CalcDbGen.CalcDbEcho(5) -> 2517).
-                int sep = name.LastIndexOf('.');
+                // Check whether an unqualified entry exists when caller passed Module.Name or Module!Name,
+                // to report InvalidQualification (r-access-host/generated-module call 33: CalcDbGen.CalcDbEcho(5) -> 2517).
+                int sep = name.LastIndexOfAny(['.', '!']);
                 if (sep > 0 && sep + 1 < name.Length)
                 {
                     string bare = name[(sep + 1)..];
                     if (_byName.TryGetValue(bare, out List<RegistryEntry>? bareEntries) && bareEntries.Count > 0)
                     {
-                        return new HostResolutionResult(
-                            HostResolutionStatus.InvalidQualification,
-                            bareEntries[0].Descriptor,
-                            RegistryIncarnation,
-                            _bindingGeneration,
-                            $"Qualified reference '{name}' is not admitted under '{bareEntries[0].Descriptor.QualificationPolicy}'.");
+                        RegistryEntry? matchedBare = null;
+                        for (int i = 0; i < bareEntries.Count; i++)
+                        {
+                            if (bareEntries[i].Descriptor.MemberKind == expectedKind
+                                && bareEntries[i].Descriptor.AdmittedRoutes.Contains(route))
+                            {
+                                matchedBare = bareEntries[i];
+                                break;
+                            }
+                        }
+                        if (matchedBare is not null)
+                        {
+                            return new HostResolutionResult(
+                                HostResolutionStatus.InvalidQualification,
+                                matchedBare.Descriptor,
+                                RegistryIncarnation,
+                                _bindingGeneration,
+                                $"Qualified reference '{name}' is not admitted under '{matchedBare.Descriptor.QualificationPolicy}'.");
+                        }
                     }
                 }
 
                 return new HostResolutionResult(HostResolutionStatus.NotFound, null, RegistryIncarnation, _bindingGeneration);
             }
 
-            if (candidates.Count > 1)
+            // Filter by MemberKind and AdmittedRoutes BEFORE declaring Ambiguous so distinct Function vs PropertyGet
+            // or route-disjoint registrations sharing a name resolve cleanly.
+            RegistryEntry? chosen = null;
+            int kindMatchCount = 0;
+            RegistryEntry? firstKindMatch = null;
+            int routeMatchCount = 0;
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                RegistryEntry cand = candidates[i];
+                if (cand.Descriptor.MemberKind != expectedKind)
+                {
+                    continue;
+                }
+                kindMatchCount++;
+                firstKindMatch ??= cand;
+                if (cand.Descriptor.AdmittedRoutes.Contains(route))
+                {
+                    routeMatchCount++;
+                    chosen = cand;
+                }
+            }
+
+            if (kindMatchCount == 0)
+            {
+                RegistryEntry? routeAdmittedWrongKind = null;
+                for (int i = 0; i < candidates.Count; i++)
+                {
+                    if (candidates[i].Descriptor.AdmittedRoutes.Contains(route))
+                    {
+                        routeAdmittedWrongKind = candidates[i];
+                        break;
+                    }
+                }
+                if (routeAdmittedWrongKind is null)
+                {
+                    FunctionDescriptor unroutedDesc = candidates[0].Descriptor;
+                    return new HostResolutionResult(
+                        HostResolutionStatus.UnsupportedRoute,
+                        unroutedDesc,
+                        RegistryIncarnation,
+                        _bindingGeneration,
+                        $"Function '{unroutedDesc.CanonicalName}' is not admitted on route '{route}'.");
+                }
+                FunctionDescriptor wrongKindDesc = routeAdmittedWrongKind.Descriptor;
+                return new HostResolutionResult(
+                    HostResolutionStatus.WrongMemberKind,
+                    wrongKindDesc,
+                    RegistryIncarnation,
+                    _bindingGeneration,
+                    $"Member '{name}' is {wrongKindDesc.MemberKind}, expected {expectedKind}.");
+            }
+
+            if (routeMatchCount > 1)
             {
                 return new HostResolutionResult(
                     HostResolutionStatus.Ambiguous,
                     null,
                     RegistryIncarnation,
                     _bindingGeneration,
-                    $"Function name '{name}' matches {candidates.Count} providers.");
+                    $"Function name '{name}' matches {routeMatchCount} providers for {expectedKind} on route '{route}'.");
             }
 
-            RegistryEntry chosen = candidates[0];
-            FunctionDescriptor desc = chosen.Descriptor;
-
-            if (desc.MemberKind != expectedKind)
+            if (routeMatchCount == 0)
             {
+                FunctionDescriptor descOnly = firstKindMatch!.Descriptor;
+                if (kindMatchCount == 1)
+                {
+                    if (!IsQualificationAdmitted(descOnly, name))
+                    {
+                        return new HostResolutionResult(
+                            HostResolutionStatus.InvalidQualification,
+                            descOnly,
+                            RegistryIncarnation,
+                            _bindingGeneration,
+                            $"Qualification form '{name}' is not admitted by '{descOnly.QualificationPolicy}'.");
+                    }
+                    if (!descOnly.AdmittedUses.Contains(use))
+                    {
+                        return new HostResolutionResult(
+                            HostResolutionStatus.UnsupportedUse,
+                            descOnly,
+                            RegistryIncarnation,
+                            _bindingGeneration,
+                            $"Function '{descOnly.CanonicalName}' is not admitted in use '{use}'.");
+                    }
+                }
                 return new HostResolutionResult(
-                    HostResolutionStatus.WrongMemberKind,
-                    desc,
+                    HostResolutionStatus.UnsupportedRoute,
+                    descOnly,
                     RegistryIncarnation,
                     _bindingGeneration,
-                    $"Member '{name}' is {desc.MemberKind}, expected {expectedKind}.");
+                    $"Function '{descOnly.CanonicalName}' is not admitted on route '{route}'.");
             }
+
+            FunctionDescriptor desc = chosen!.Descriptor;
 
             if (!IsQualificationAdmitted(desc, name))
             {
@@ -1073,16 +1216,6 @@ public sealed class HostFunctionRegistry : IDisposable
                     RegistryIncarnation,
                     _bindingGeneration,
                     $"Function '{desc.CanonicalName}' is not admitted in use '{use}'.");
-            }
-
-            if (!desc.AdmittedRoutes.Contains(route))
-            {
-                return new HostResolutionResult(
-                    HostResolutionStatus.UnsupportedRoute,
-                    desc,
-                    RegistryIncarnation,
-                    _bindingGeneration,
-                    $"Function '{desc.CanonicalName}' is not admitted on route '{route}'.");
             }
 
             if (!chosen.Handle.TryAcquire())
@@ -1206,9 +1339,30 @@ public sealed class HostFunctionRegistry : IDisposable
                 && !string.IsNullOrWhiteSpace(reg.ModuleQualifier))
             {
                 keys.Add($"{reg.ModuleQualifier}.{name}");
+                keys.Add($"{reg.ModuleQualifier}!{name}");
             }
         }
         return (names, keys);
+    }
+
+    private static bool RegistrationsConflict(
+        HostMemberKind existingKind,
+        IReadOnlySet<HostExpressionRoute> existingRoutes,
+        HostMemberKind candidateKind,
+        IReadOnlySet<HostExpressionRoute> candidateRoutes)
+    {
+        if (existingKind != candidateKind)
+        {
+            return false;
+        }
+        foreach (HostExpressionRoute r in existingRoutes)
+        {
+            if (candidateRoutes.Contains(r))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static bool IsQualificationAdmitted(FunctionDescriptor desc, string invokedName)

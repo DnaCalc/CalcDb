@@ -218,6 +218,8 @@ public sealed class DispparamsMapper
         ArgumentNullException.ThrowIfNull(entries);
         _byDispparamsIndex = new DispparamsArgumentMapping[entries.Count];
         _byLogicalIndex = new DispparamsArgumentMapping[entries.Count];
+        bool[] seenDispparams = new bool[entries.Count];
+        bool[] seenLogical = new bool[entries.Count];
         foreach (DispparamsArgumentMapping entry in entries)
         {
             if ((uint)entry.DispparamsIndex >= (uint)entries.Count)
@@ -228,6 +230,16 @@ public sealed class DispparamsMapper
             {
                 throw new ArgumentOutOfRangeException(nameof(entries), $"LogicalSourceIndex {entry.LogicalSourceIndex} out of range.");
             }
+            if (seenDispparams[entry.DispparamsIndex])
+            {
+                throw new ArgumentException($"Duplicate DispparamsIndex {entry.DispparamsIndex}.", nameof(entries));
+            }
+            if (seenLogical[entry.LogicalSourceIndex])
+            {
+                throw new ArgumentException($"Duplicate LogicalSourceIndex {entry.LogicalSourceIndex}.", nameof(entries));
+            }
+            seenDispparams[entry.DispparamsIndex] = true;
+            seenLogical[entry.LogicalSourceIndex] = true;
             _byDispparamsIndex[entry.DispparamsIndex] = entry;
             _byLogicalIndex[entry.LogicalSourceIndex] = entry;
         }
@@ -315,6 +327,20 @@ public sealed class DispparamsMapper
             throw new ArgumentOutOfRangeException(nameof(logicalIndex));
         }
         return _byLogicalIndex[logicalIndex];
+    }
+
+    public bool TryFromParameterIndex(int parameterIndex, out DispparamsArgumentMapping mapping)
+    {
+        for (int i = 0; i < _byDispparamsIndex.Length; i++)
+        {
+            if (_byDispparamsIndex[i].ParameterIndex == parameterIndex)
+            {
+                mapping = _byDispparamsIndex[i];
+                return true;
+            }
+        }
+        mapping = default;
+        return false;
     }
 }
 
@@ -1004,9 +1030,10 @@ public static unsafe class HostInvocation
             attempt.SemanticDependencySnapshot = operationScope.CaptureSnapshot(regInc, polGen);
             attempt.ContinuationDependencySnapshot = attempt.SemanticDependencySnapshot;
 
-            // Validate arity before preparing arguments.
+            // Validate arity and bind positional + NamedDispid arguments onto ArgumentContracts (II-10 §24, F-93).
             int providedCount = inputs.Length;
-            if (providedCount < descriptor.MinimumRequiredArguments || (!descriptor.IsVariadic && providedCount > descriptor.MaximumArguments))
+            int contractCount = descriptor.ArgumentContracts.Count;
+            if (!descriptor.IsVariadic && providedCount > descriptor.MaximumArguments)
             {
                 ExpressionFailure arityFail = route == HostExpressionRoute.AccessApplicationEval
                     ? ExpressionFailure.Ace(ExpressionPhase.Bind, 2439, "The expression you entered has a function containing the wrong number of arguments.")
@@ -1014,35 +1041,163 @@ public static unsafe class HostInvocation
                 return CompleteFailure(attempt, arityFail, SandboxAdmissionCause.BindingTypeFailure, ExternalEntryState.NotEntered);
             }
 
-            // Build DispparamsMapper across total argument slots (provided + trailing omitted optionals).
-            int totalSlots = descriptor.IsVariadic ? providedCount : descriptor.ArgumentContracts.Count;
-            var mapInput = new List<(int LogicalSourceIndex, int ParameterIndex, int ExpressionNodeId, bool IsNamed, int? NamedDispid)>(totalSlots);
-            for (int i = 0; i < totalSlots; i++)
+            bool hasNamed = false;
+            int posCount = 0;
+            for (int i = 0; i < providedCount; i++)
             {
-                if (i < providedCount)
+                bool isNamed = inputs[i].IsNamed || inputs[i].NamedDispid.HasValue;
+                if (isNamed)
                 {
-                    mapInput.Add((i, i, inputs[i].ExpressionNodeId, inputs[i].IsNamed, inputs[i].NamedDispid));
+                    hasNamed = true;
                 }
                 else
                 {
-                    mapInput.Add((i, i, expressionNodeId, false, null));
+                    if (hasNamed)
+                    {
+                        return CompleteFailure(
+                            attempt,
+                            ExpressionFailure.Open(
+                                ExpressionPhase.Bind,
+                                "NotModelled.InvalidNamedArgument",
+                                $"Positional argument at index {i} cannot follow a named argument for '{descriptor.CanonicalName}'."),
+                            SandboxAdmissionCause.BindingTypeFailure,
+                            ExternalEntryState.NotEntered);
+                    }
+                    posCount++;
                 }
             }
-            DispparamsMapper mapper = DispparamsMapper.Create(mapInput);
 
-            // Prepare arguments in demand order (F-93, II-10 §25).
-            var budget = AllocationBudget.Unbounded();
-            for (int i = 0; i < totalSlots; i++)
+            if (!hasNamed && providedCount < descriptor.MinimumRequiredArguments)
             {
-                ArgumentContract contract = i < descriptor.ArgumentContracts.Count
-                    ? descriptor.ArgumentContracts[i]
-                    : ArgumentContract.ByValVariant($"arg{i}", i);
-                HostCallInput input = i < providedCount ? inputs[i] : HostCallInput.Omitted(expressionNodeId);
-                DispparamsArgumentMapping mapping = mapper.FromLogicalIndex(i);
+                ExpressionFailure arityFail = route == HostExpressionRoute.AccessApplicationEval
+                    ? ExpressionFailure.Ace(ExpressionPhase.Bind, 2439, "The expression you entered has a function containing the wrong number of arguments.")
+                    : ExpressionFailure.Ace(ExpressionPhase.Bind, AceError.WrongArgumentCount, ExpressionMessages.WrongArgumentCount);
+                return CompleteFailure(attempt, arityFail, SandboxAdmissionCause.BindingTypeFailure, ExternalEntryState.NotEntered);
+            }
+
+            int totalSlots = descriptor.IsVariadic
+                ? (hasNamed ? Math.Max(posCount, contractCount) : providedCount)
+                : contractCount;
+            int[] boundInputByParam = new int[totalSlots];
+            Array.Fill(boundInputByParam, -1);
+
+            for (int i = 0; i < posCount; i++)
+            {
+                boundInputByParam[i] = i;
+            }
+
+            if (hasNamed)
+            {
+                for (int i = posCount; i < providedCount; i++)
+                {
+                    if (inputs[i].NamedDispid is not { } dispid)
+                    {
+                        return CompleteFailure(
+                            attempt,
+                            ExpressionFailure.Open(
+                                ExpressionPhase.Bind,
+                                "NotModelled.InvalidNamedArgument",
+                                $"Named argument at index {i} for '{descriptor.CanonicalName}' is missing NamedDispid."),
+                            SandboxAdmissionCause.BindingTypeFailure,
+                            ExternalEntryState.NotEntered);
+                    }
+
+                    int targetParam = -1;
+                    for (int k = 0; k < contractCount; k++)
+                    {
+                        if (descriptor.ArgumentContracts[k].LogicalIndex == dispid)
+                        {
+                            targetParam = k;
+                            break;
+                        }
+                    }
+
+                    if (targetParam < 0)
+                    {
+                        return CompleteFailure(
+                            attempt,
+                            ExpressionFailure.Open(
+                                ExpressionPhase.Bind,
+                                "NotModelled.InvalidNamedArgument",
+                                $"Named argument DISPID {dispid} does not match any parameter of '{descriptor.CanonicalName}'."),
+                            SandboxAdmissionCause.BindingTypeFailure,
+                            ExternalEntryState.NotEntered);
+                    }
+
+                    if (boundInputByParam[targetParam] >= 0)
+                    {
+                        return CompleteFailure(
+                            attempt,
+                            ExpressionFailure.Open(
+                                ExpressionPhase.Bind,
+                                "NotModelled.InvalidNamedArgument",
+                                $"Parameter '{descriptor.ArgumentContracts[targetParam].Name}' (DISPID {dispid}) of '{descriptor.CanonicalName}' is bound more than once."),
+                            SandboxAdmissionCause.BindingTypeFailure,
+                            ExternalEntryState.NotEntered);
+                    }
+
+                    boundInputByParam[targetParam] = i;
+                }
+
+                for (int p = 0; p < contractCount; p++)
+                {
+                    if (boundInputByParam[p] < 0 && !descriptor.ArgumentContracts[p].IsOptional)
+                    {
+                        ExpressionFailure arityFail = route == HostExpressionRoute.AccessApplicationEval
+                            ? ExpressionFailure.Ace(ExpressionPhase.Bind, 2439, "The expression you entered has a function containing the wrong number of arguments.")
+                            : ExpressionFailure.Ace(ExpressionPhase.Bind, AceError.WrongArgumentCount, ExpressionMessages.WrongArgumentCount);
+                        return CompleteFailure(attempt, arityFail, SandboxAdmissionCause.BindingTypeFailure, ExternalEntryState.NotEntered);
+                    }
+                }
+            }
+
+            // Build DispparamsMapper across total argument slots in parameter order (rgvarg reversed by parameter slot
+            // so positional IDispatch invokers receive each resolved parameter in its declared slot while error indices
+            // map back to the caller's LogicalSourceIndex and ExpressionNodeId).
+            var mappings = new DispparamsArgumentMapping[totalSlots];
+            int nextSyntheticLogical = providedCount;
+            for (int p = 0; p < totalSlots; p++)
+            {
+                int rgvargIdx = totalSlots - 1 - p;
+                int srcIdx = boundInputByParam[p];
+                if (srcIdx >= 0)
+                {
+                    HostCallInput src = inputs[srcIdx];
+                    mappings[p] = new DispparamsArgumentMapping(
+                        rgvargIdx,
+                        srcIdx,
+                        p,
+                        src.ExpressionNodeId,
+                        src.IsNamed || src.NamedDispid.HasValue,
+                        src.NamedDispid);
+                }
+                else
+                {
+                    mappings[p] = new DispparamsArgumentMapping(
+                        rgvargIdx,
+                        nextSyntheticLogical++,
+                        p,
+                        expressionNodeId,
+                        IsNamed: false,
+                        NamedDispid: null);
+                }
+            }
+            var mapper = new DispparamsMapper(mappings);
+
+            // Prepare arguments in parameter order (F-93, II-10 §25).
+            var budget = AllocationBudget.Unbounded();
+            for (int p = 0; p < totalSlots; p++)
+            {
+                ArgumentContract contract = p < contractCount
+                    ? descriptor.ArgumentContracts[p]
+                    : ArgumentContract.ByValVariant($"arg{p}", p);
+                int srcIdx = boundInputByParam[p];
+                HostCallInput input = srcIdx >= 0 ? inputs[srcIdx] : HostCallInput.Omitted(expressionNodeId);
+                DispparamsArgumentMapping mapping = mappings[p];
 
                 if (!TryPrepareArgument(
                     attempt,
-                    i,
+                    p,
                     mapping,
                     contract,
                     input,
@@ -1053,7 +1208,7 @@ public static unsafe class HostInvocation
                     out ExpressionFailure? prepFailure,
                     out SandboxAdmissionCause prepCause))
                 {
-                    return CompleteFailure(attempt, prepFailure!, prepCause, ExternalEntryState.NotEntered, mapper, i);
+                    return CompleteFailure(attempt, prepFailure!, prepCause, ExternalEntryState.NotEntered, mapper, mapping.LogicalSourceIndex);
                 }
 
                 attempt.AddArgumentCell(preparedArg!);
@@ -1127,7 +1282,9 @@ public static unsafe class HostInvocation
                 {
                     errMapping = invokeOutcome.ArgumentIndexIsReversedDispparams
                         ? mapper.FromDispparamsIndex(errIdx)
-                        : mapper.FromLogicalIndex(errIdx);
+                        : (mapper.TryFromParameterIndex(errIdx, out DispparamsArgumentMapping byParam)
+                            ? byParam
+                            : mapper.FromLogicalIndex(errIdx));
                     mappedLogicalIdx = errMapping.Value.LogicalSourceIndex;
                 }
 
@@ -1326,6 +1483,7 @@ public static unsafe class HostInvocation
         }
 
         // Genuine writable ByRef alias group (F-93, T-EXPR-54).
+        OwnedVariant? aliasSnapshot = null;
         if (input.AliasCell is { } aliasCell)
         {
             if (contract.Direction == ArgumentDirection.ByRef && contract.AliasPolicy == ArgumentAliasPolicy.PreserveByRefAlias)
@@ -1335,17 +1493,17 @@ public static unsafe class HostInvocation
                     contract, CallFrameArgumentKind.ByRefAliasGroup, null, aliasCell, CaptureBranch.NoForeignCode, wasCoerced: false);
                 return true;
             }
-            // ByVal parameter fed by a variable gets an independent snapshot so callee mutation cannot mutate caller variable.
-            OwnedVariant snap = aliasCell.ReadSnapshot();
-            prepared = new CallFrameArgument(
-                logicalIndex, mapping.DispparamsIndex, mapping.ExpressionNodeId, contract.Name,
-                contract, CallFrameArgumentKind.Scalar, snap, null, CaptureBranch.NoForeignCode, wasCoerced: false);
-            return true;
+            // Independent snapshot so callee mutation cannot mutate the caller's alias cell; fall through to the
+            // standard Variant / Exact / OleAutomationCoerce pipeline below so typed parameters still enforce
+            // Exact tag checks, Automation coercion, and VT_NULL rejection while ByRef contracts under
+            // TemporaryCellOnly / IndependentSnapshot emit CallFrameArgumentKind.ByRefTemporary (IsByRef == true).
+            aliasSnapshot = aliasCell.ReadSnapshot();
         }
 
-        NativeVariant raw = input.Variant;
+        NativeVariant raw = aliasSnapshot is not null ? *aliasSnapshot.Pointer : input.Variant;
         CaptureResult? byRefUnwrapped = null;
-
+        try
+        {
         // Preserve Empty, Null, Error explicitly when target is Variant (F-93, generated-module).
         if (contract.DeclaredType == VarType.Variant || contract.CoercionRule == ArgumentCoercionRule.Variant)
         {
@@ -1488,6 +1646,11 @@ public static unsafe class HostInvocation
             logicalIndex, mapping.DispparamsIndex, mapping.ExpressionNodeId, contract.Name,
             contract, coercedKind, coerced, null, CaptureBranch.NoForeignCode, wasCoerced: true);
         return true;
+        }
+        finally
+        {
+            aliasSnapshot?.Dispose();
+        }
     }
 
     private static OwnedVariant MaterializeDefault(object? value, VarType declaredType)

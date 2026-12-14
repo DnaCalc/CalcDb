@@ -304,7 +304,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
         Type = type;
     }
 
-    ~BoundExpression() => Release();
+    ~BoundExpression() => Dispose(disposing: false);
 
     public ExpressionContext Context { get; }
 
@@ -741,6 +741,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
             Instruction ins = _program[pc];
             ScalarOutcome r;
             bool booleanTag = false;
+            bool extendedDateTimeTag = false;
             bool guidTag = false;
             switch (ins.Op)
             {
@@ -800,6 +801,15 @@ public sealed unsafe partial class BoundExpression : IDisposable
                         // SQL `D IS NULL` uses ins.Flag == false and continues to work on DATETIME2.
                         r = ScalarOutcome.Fail(ScalarFailure.Ace(AceError.ExpressionTooComplex, desc.Site, desc.Operation));
                     }
+                    else if (prevExtDt && input.Vt != (ushort)VarType.Null && desc.Operation == ScalarOperation.CVar)
+                    {
+                        LastFailure = ExpressionFailure.Open(
+                            ExpressionPhase.Evaluate,
+                            "NotModelled.ExtendedDateTimeConversion",
+                            "CVar of non-Null DATETIME2 is not recorded");
+                        Unwind(sp);
+                        return false;
+                    }
                     else
                     {
                         r = ScalarKernel.Apply(desc, input, _active);
@@ -825,6 +835,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     Release(ref stack[sp - 1]);
                     sp--;
                     booleanTag = desc.Operation == ScalarOperation.CVar ? prevBool : ins.Flag;
+                    extendedDateTimeTag = desc.Operation == ScalarOperation.CVar && prevExtDt;
                     guidTag = desc.Operation == ScalarOperation.CVar && prevGuid;
                     break;
                 }
@@ -1028,6 +1039,15 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     HostCallInput[] callInputs = n == 0 ? [] : new HostCallInput[n];
                     for (int i = 0; i < n; i++)
                     {
+                        if (stack[first + i].ExtendedDateTimeTag)
+                        {
+                            LastFailure = ExpressionFailure.Open(
+                                ExpressionPhase.Evaluate,
+                                "NotModelled.ExtendedDateTimeHostCall",
+                                $"{boundFn.Descriptor.CanonicalName}: passing a DATETIME2 column or value to a host function is not recorded");
+                            Unwind(sp);
+                            return false;
+                        }
                         callInputs[i] = HostCallInput.Value(stack[first + i].Value, boundFn.ExpressionNodeId + 1 + i);
                     }
                     HostOperationScope scope = _hostContext?.OperationScope ?? _defaultOperationScope!;
@@ -1174,7 +1194,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
             stack[sp].Value = r.Value;
             stack[sp].Owned = r.Type == VarType.Bstr;
             stack[sp].BooleanTag = booleanTag;
-            stack[sp].ExtendedDateTimeTag = false;
+            stack[sp].ExtendedDateTimeTag = extendedDateTimeTag;
             stack[sp].GuidTag = guidTag;
             sp++;
         }
@@ -1559,7 +1579,8 @@ public sealed unsafe partial class BoundExpression : IDisposable
                         "InStr text compare with halfwidth/fullwidth form (r-def-expr-sql/str-stored-instr-strcomp)");
                     return false;
                 }
-                if (!TryIndexOfText(s1, s2, start, textOrder, out pos))
+                TextSearchStatus searchStatus = TrySearchText(s1[(start - 1)..], s2, textOrder, isInStr: true, out int relPos);
+                if (searchStatus == TextSearchStatus.UnrecordedSortOrder)
                 {
                     LastFailure = ExpressionFailure.Open(
                         ExpressionPhase.Evaluate,
@@ -1567,6 +1588,15 @@ public sealed unsafe partial class BoundExpression : IDisposable
                         $"InStr text compare outside recorded non-General repertoire ({textOrder.Identity})");
                     return false;
                 }
+                if (searchStatus == TextSearchStatus.VariableLengthCollation)
+                {
+                    LastFailure = ExpressionFailure.Open(
+                        ExpressionPhase.Evaluate,
+                        "NotModelled.InStrVariableLengthCollation",
+                        "InStr text compare with variable-length collation equivalence is not recorded");
+                    return false;
+                }
+                pos = searchStatus == TextSearchStatus.Found ? start + relPos : 0;
             }
             else
             {
@@ -1723,23 +1753,190 @@ public sealed unsafe partial class BoundExpression : IDisposable
         return false;
     }
 
-    private static bool TryIndexOfText(ReadOnlySpan<char> haystack, ReadOnlySpan<char> needle, int start, TextCollation textOrder, out int position)
+    private enum TextSearchStatus : byte
     {
-        for (int i = start - 1; i + needle.Length <= haystack.Length; i++)
+        NotFound = 0,
+        Found = 1,
+        UnrecordedSortOrder = 2,
+        VariableLengthCollation = 3,
+        WidthFold = 4,
+    }
+
+    private static bool IsCombiningMark(char c) =>
+        c >= '\u0300'
+        && System.Globalization.CharUnicodeInfo.GetUnicodeCategory(c) is
+            System.Globalization.UnicodeCategory.NonSpacingMark
+            or System.Globalization.UnicodeCategory.SpacingCombiningMark
+            or System.Globalization.UnicodeCategory.EnclosingMark;
+
+    private static bool IsVariableLengthCollationChar(char c) =>
+        c switch
         {
-            if (!textOrder.TryCompare(haystack.Slice(i, needle.Length), needle, out int cmp))
+            '\u00DF' or '\u1E9E' // ß / ẞ
+                or '\u00E6' or '\u00C6' // æ / Æ
+                or '\u0153' or '\u0152' // œ / Œ
+                or '\u0133' or '\u0132' // ĳ / Ĳ
+                or '\u00FE' or '\u00DE' // þ / Þ
+                or '\u00E5' or '\u00C5' or '\u212B' // å / Å / Å (Danish/Norwegian aa contraction)
+                or (>= '\uFB00' and <= '\uFB06') // Latin ligatures ﬀ..ﬆ
+                or (>= '\u01C4' and <= '\u01CC') // Ǆ..ǌ
+                or (>= '\u01F1' and <= '\u01F3') // Ǳ..ǳ
+                or '\u00AD' // soft hyphen (ignorable)
+                or (>= '\u200B' and <= '\u200F') // zero-width / directional format controls
+                or '\u2060' or '\uFEFF' // word joiner / BOM (ignorable)
+                or '\x7F' => true,
+            > '\0' and < '\x20' when c is not ('\t' or '\n' or '\r') => true,
+            _ => IsCombiningMark(c),
+        };
+
+    private static int CountVariableLengthCollationChars(ReadOnlySpan<char> s)
+    {
+        int count = 0;
+        for (int i = 0; i < s.Length; i++)
+        {
+            if (IsVariableLengthCollationChar(s[i]))
             {
-                position = 0;
-                return false;
+                count++;
             }
-            if (cmp == 0)
+        }
+        return count;
+    }
+
+    private static bool ContainsVariableLengthCollationChar(ReadOnlySpan<char> s)
+    {
+        for (int i = 0; i < s.Length; i++)
+        {
+            if (IsVariableLengthCollationChar(s[i]))
             {
-                position = i + 1;
                 return true;
             }
         }
-        position = 0;
-        return true;
+        return false;
+    }
+
+    private static TextSearchStatus TrySearchText(
+        ReadOnlySpan<char> slice,
+        ReadOnlySpan<char> needle,
+        TextCollation textOrder,
+        bool isInStr,
+        out int matchIndex)
+    {
+        int sliceVarChars = CountVariableLengthCollationChars(slice);
+        bool needleHasVarChars = ContainsVariableLengthCollationChar(needle);
+        bool checkWidthFold = !isInStr && (ContainsHalfwidthOrFullwidth(slice) || ContainsHalfwidthOrFullwidth(needle));
+        if (sliceVarChars == 0 && !needleHasVarChars)
+        {
+            for (int i = 0; i + needle.Length <= slice.Length; i++)
+            {
+                ReadOnlySpan<char> fixedWindow = slice.Slice(i, needle.Length);
+                if (!textOrder.TryCompare(fixedWindow, needle, out int cmp))
+                {
+                    matchIndex = -1;
+                    return TextSearchStatus.UnrecordedSortOrder;
+                }
+                if (cmp == 0)
+                {
+                    if (checkWidthFold
+                        && (ContainsHalfwidthOrFullwidth(fixedWindow) || ContainsHalfwidthOrFullwidth(needle))
+                        && !fixedWindow.Equals(needle, StringComparison.Ordinal))
+                    {
+                        matchIndex = -1;
+                        return TextSearchStatus.WidthFold;
+                    }
+                    matchIndex = i;
+                    return TextSearchStatus.Found;
+                }
+            }
+            matchIndex = -1;
+            return TextSearchStatus.NotFound;
+        }
+
+        int maxWindow = Math.Max(needle.Length * 3, needle.Length + sliceVarChars);
+        for (int i = 0; i < slice.Length; i++)
+        {
+            int limit = Math.Min(slice.Length - i, maxWindow);
+            bool hasFixedWindow = i + needle.Length <= slice.Length;
+            bool exactOrdinalMatch = hasFixedWindow && slice.Slice(i, needle.Length).Equals(needle, StringComparison.Ordinal);
+
+            // Check longer windows first (or all w != needle.Length when not an exact ordinal match at i)
+            // so exact identity matches such as InStr("a\u00AD", "a\u00AD") are not spuriously rejected by a shorter prefix window.
+            int startW = exactOrdinalMatch ? needle.Length + 1 : 1;
+            for (int w = startW; w <= limit; w++)
+            {
+                if (w == needle.Length)
+                {
+                    continue;
+                }
+                ReadOnlySpan<char> window = slice.Slice(i, w);
+                if (!needleHasVarChars && !ContainsVariableLengthCollationChar(window))
+                {
+                    continue;
+                }
+                if (!textOrder.TryCompare(window, needle, out int varCmp))
+                {
+                    matchIndex = -1;
+                    return TextSearchStatus.UnrecordedSortOrder;
+                }
+                if (varCmp == 0)
+                {
+                    // r-expr-1b/str-instr-compare-modes call 248: ACE returns 0 for InStr(1, 'aæb', 'ae', 1).
+                    if (isInStr && w == 1 && (slice[i] is 'æ' or 'Æ') && needle.Equals("ae", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                    matchIndex = -1;
+                    return TextSearchStatus.VariableLengthCollation;
+                }
+            }
+
+            if (hasFixedWindow)
+            {
+                ReadOnlySpan<char> fixedWindow = slice.Slice(i, needle.Length);
+                int cmp;
+                if (exactOrdinalMatch)
+                {
+                    cmp = 0;
+                }
+                else if (!textOrder.TryCompare(fixedWindow, needle, out cmp))
+                {
+                    matchIndex = -1;
+                    return TextSearchStatus.UnrecordedSortOrder;
+                }
+                if (cmp == 0)
+                {
+                    if (checkWidthFold
+                        && (ContainsHalfwidthOrFullwidth(fixedWindow) || ContainsHalfwidthOrFullwidth(needle))
+                        && !exactOrdinalMatch)
+                    {
+                        matchIndex = -1;
+                        return TextSearchStatus.WidthFold;
+                    }
+                    if (i + needle.Length < slice.Length && IsCombiningMark(slice[i + needle.Length]))
+                    {
+                        matchIndex = -1;
+                        return TextSearchStatus.VariableLengthCollation;
+                    }
+                    matchIndex = i;
+                    return TextSearchStatus.Found;
+                }
+            }
+        }
+        if (needleHasVarChars)
+        {
+            if (!textOrder.TryCompare(needle, ReadOnlySpan<char>.Empty, out int emptyCmp))
+            {
+                matchIndex = -1;
+                return TextSearchStatus.UnrecordedSortOrder;
+            }
+            if (emptyCmp == 0)
+            {
+                // Purely ignorable needle (e.g. U+00AD, U+FEFF) has zero collation weight against non-matching haystack.
+                matchIndex = -1;
+                return TextSearchStatus.VariableLengthCollation;
+            }
+        }
+        matchIndex = -1;
+        return TextSearchStatus.NotFound;
     }
 
     /// <summary>CUR-FIND indexed Text: a non-ASCII subject under an indexed Like may take a collation range (R-SORT-3 LIKE-RANGE-01/05).</summary>
@@ -1806,8 +2003,10 @@ public sealed unsafe partial class BoundExpression : IDisposable
     /// <summary>
     /// The current row's value of field <paramref name="index"/>, as the DAO read path projects it (R-ORACLE-1
     /// FMT1-FAMILIES): Null, Yes/No as VT_BOOL, Byte UI1, Integer I2, Long I4, Currency CY, Single R4, Double R8, Date
-    /// DATE, Decimal DECIMAL, Text and Memo as text, and bare-projected Binary and OLE as 0-based VT_ARRAY|VT_UI1 (or
-    /// VT_NULL when empty; evidence/r-wire/read-dao, r-wire/ado-getrows-tags, r-def-cursor-dao/bulk-getrows-memo-binary).
+    /// DATE, Decimal DECIMAL, Text and Memo as text, and bare-projected Binary and OLE as 0-based VT_ARRAY|VT_UI1
+    /// (including 0-element arrays for non-Null 0-byte stored values, distinct from VT_NULL;
+    /// evidence/r-q74-lab-ready-gate/empty-binary-ado-write-and-orderby-accdb calls 125 &amp; 129, r-wire/read-dao,
+    /// r-wire/ado-getrows-tags, r-def-cursor-dao/bulk-getrows-memo-binary).
     /// GUID fields and Binary/OLE inside expressions are refused when bound. A source with no cursor is a Null-extended
     /// row: every field reads Null.
     /// </summary>
@@ -1851,7 +2050,10 @@ public sealed unsafe partial class BoundExpression : IDisposable
         NativeValue v = read.Value;
         if (v.Kind is NativeKind.Binary or NativeKind.LongBinary or NativeKind.ExtendedDateTime)
         {
-            if (v.Bytes is { Length: > 0 } || (v.Kind == NativeKind.Binary && v.Bytes is not null))
+            // evidence/r-q74-lab-ready-gate/empty-binary-ado-write-and-orderby-accdb (39636e482a.a1 calls 125 & 129:
+            // ADO reads 0-element VT_ARRAY|VT_UI1; call 221 DAO reads non-Null null-SAFEARRAY VT_ARRAY|VT_UI1):
+            // Non-Null 0-byte Binary and LongBinary values materialize as 0-element VT_ARRAY|VT_UI1 (distinct from VT_NULL).
+            if (v.Bytes is { Length: > 0 } || (v.Kind is NativeKind.Binary or NativeKind.LongBinary && v.Bytes is not null))
             {
                 byte[] bytes = v.Bytes!;
                 nint array = SafeArrays.Create(VarType.UI1, (0, bytes.Length));
@@ -2009,33 +2211,57 @@ public sealed unsafe partial class BoundExpression : IDisposable
 
     public void Dispose()
     {
-        Release();
+        Dispose(disposing: true);
         GC.SuppressFinalize(this);
     }
 
-    private void Release()
+    private void Dispose(bool disposing)
     {
-        if (_holdsResult)
+        if (disposing)
         {
-            Release(ref _stack[0]);
-            _holdsResult = false;
-        }
-        foreach (nint b in _ownedTexts)
-        {
-            Bstrs.Free(b);
-        }
-        _ownedTexts = [];
-        for (int i = 0; i < _scratch.Length; i++)
-        {
-            if (_scratch[i] != 0)
+            if (_holdsResult)
             {
-                NativeMemory.Free((void*)(_scratch[i] - 4));
-                _scratch[i] = 0;
+                Release(ref _stack[0]);
+                _holdsResult = false;
+            }
+            for (int i = 0; i < _hostFunctions.Length; i++)
+            {
+                _hostFunctions[i].Dispose();
             }
         }
-        for (int i = 0; i < _hostFunctions.Length; i++)
+        else if (_holdsResult)
         {
-            _hostFunctions[i].Dispose();
+            // GC finalizer thread: never touch managed Slot.OwnedResource or _hostFunctions COM/STA leases;
+            // only release directly owned unmanaged BSTR / VT_ARRAY|VT_UI1 payloads held in _stack[0].
+            ref Slot top = ref _stack[0];
+            if (top.OwnedResource is null
+                && top.Owned
+                && top.Value.Vt is (ushort)VarType.Bstr or (ushort)(VarType.Array | VarType.UI1))
+            {
+                ScalarOutcome.Of(top.Value).Clear();
+                top.Owned = false;
+                top.Value = default;
+            }
+            _holdsResult = false;
+        }
+        nint[]? ownedTexts = Interlocked.Exchange(ref _ownedTexts, []);
+        if (ownedTexts is not null)
+        {
+            foreach (nint b in ownedTexts)
+            {
+                Bstrs.Free(b);
+            }
+        }
+        if (_scratch is not null)
+        {
+            for (int i = 0; i < _scratch.Length; i++)
+            {
+                nint ptr = Interlocked.Exchange(ref _scratch[i], 0);
+                if (ptr != 0)
+                {
+                    NativeMemory.Free((void*)(ptr - 4));
+                }
+            }
         }
     }
 
@@ -2880,18 +3106,23 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     return AdmitAndBindHostFunction(node, res, lease!, at, isPropertyGet: false);
                 }
                 lease?.Dispose();
-                if (res.Status == HostResolutionStatus.WrongMemberKind
-                    && node.Items.Count > 0
-                    && res.Descriptor is { MemberKind: HostMemberKind.PropertyGet } propDesc
-                    && (propDesc.MaximumArguments > 0 || propDesc.IsVariadic))
+                if (res.Status is HostResolutionStatus.WrongMemberKind or HostResolutionStatus.UnsupportedRoute
+                    && node.Items.Count > 0)
                 {
                     HostResolutionResult propRes = reg.Resolve(name, use, hostContext.Route, out HostInvokerLease? propLease, HostMemberKind.PropertyGet);
-                    if (propRes.Status == HostResolutionStatus.Resolved)
+                    if (propRes.Status == HostResolutionStatus.Resolved
+                        && propRes.Descriptor is { } propDesc
+                        && (propDesc.MaximumArguments > 0 || propDesc.IsVariadic))
                     {
                         return AdmitAndBindHostFunction(node, propRes, propLease!, at, isPropertyGet: true);
                     }
                     propLease?.Dispose();
-                    res = propRes;
+                    if (res.Status == HostResolutionStatus.WrongMemberKind
+                        && res.Descriptor is { MemberKind: HostMemberKind.PropertyGet } wrongProp
+                        && (wrongProp.MaximumArguments > 0 || wrongProp.IsVariadic))
+                    {
+                        res = propRes;
+                    }
                 }
                 if (res.Status == HostResolutionStatus.WrongMemberKind)
                 {
