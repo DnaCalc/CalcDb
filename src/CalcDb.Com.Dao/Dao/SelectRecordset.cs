@@ -6766,7 +6766,10 @@ internal sealed unsafe class SelectFieldObject : DaoObject
         }
         else
         {
-            outcome = frame.Assign(sc.Column, incoming, ExtendedDateTimeWriteMode.SqlUpdateOrDynaset);
+            // r-err-1b/asg-integer-from-text calls 11, 20: assigning non-numeric VT_BSTR ("abc") to an Integer
+            // field on a SELECT dynaset fails DAO 3421 ("Data type conversion error.") from DAO.Field with IErrorInfo.
+            bool allowDaoIntegerTextConversion = incoming.Type == VarType.Bstr && sc.Column.TypeCode == NativeTypes.Integer;
+            outcome = frame.Assign(sc.Column, incoming, ExtendedDateTimeWriteMode.SqlUpdateOrDynaset, allowDaoConversions: allowDaoIntegerTextConversion);
         }
         if (outcome.Error is { Number: MutationError.ExtendedDateTimeInvalid })
         {

@@ -3616,6 +3616,14 @@ internal sealed unsafe class FieldObject : DaoObject
             return CallResult.Fail(new Failure(FailureKind.Ado, unchecked((int)0x800AFAE0), "", "", null, 0) { NullExcepStrings = true });
         }
         NativeVariant incoming = ByRefValues.Dereference(Args.Cell(value));
+        if (frame.Updatable
+            && frame.Mode != EditMode.None
+            && column.CalculatedResultType is null
+            && (column.ExtendedFlags & 0xC0) == 0
+            && DaoLongValueChunks.CheckOddByteTextBstr(column, incoming) is { } oddByteFailure)
+        {
+            return oddByteFailure;
+        }
         EditOutcome outcome;
         if (DaoLongValueChunks.TryWrapBinaryBstr(column, incoming, out OwnedVariant? binaryWrapped))
         {

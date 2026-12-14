@@ -123,8 +123,11 @@ internal static class DaoErrors
     public static string TableInUse(string name) =>
         $"The database engine could not lock table '{name}' because it is already in use by another person or process.";
 
-    /// <summary>3702 (r-fix-wire-ado/chunk-memo-text-append-fieldsize #25, #32, #47): odd-byte BSTR passed to Memo AppendChunk.</summary>
+    /// <summary>3702 (r-fix-wire-ado/chunk-memo-text-append-fieldsize #25, #32, #47; r-def-expr-sql/create-main, create-mdb #123, #128; r-wire/put-tags-memo #70): odd-byte BSTR passed to Memo Value or AppendChunk.</summary>
     public const string UnicodeWidthEvenBytes = "The width of a Unicode text column must be an even number of bytes.";
+
+    /// <summary>4043 / 0x800A0FCB (r-def-expr-sql/create-main, create-mdb #122, #127; r-wire/put-tags-text #70): odd-byte BSTR assigned to Text Field.Value.</summary>
+    public const string UnicodeStringBytesNotEven = "Number of bytes of a UNICODE string is not even.";
 
     /// <summary>3368 (r-q47-bigint-expr-edges/rel-mismatch-3368-*: enforced Relations.Append with mismatched field types).</summary>
     public const string RelationTypeMismatch = "Relationship must be on the same number of fields with the same data types.";

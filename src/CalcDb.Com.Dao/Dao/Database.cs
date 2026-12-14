@@ -110,6 +110,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
     private readonly Dictionary<int, WeakReference<QueryDefObject>> _pendingCreatedQueryDefs = [];
     private HashSet<int>? _peerDropped;
     private Dictionary<int, int>? _sessionTableDefRowCounts;
+    private Dictionary<int, string>? _linkedSessionConnects;
 
     /// <summary>Monotonically increases whenever tables or saved queries change on this handle so held QueryDefs re-plan against the new schema (r-cat-1/nested-querydef).</summary>
     internal int SqlSchemaGeneration { get; private set; }
@@ -711,6 +712,12 @@ internal sealed unsafe class DatabaseObject : DaoObject
         }
         if (SessionFile.OpenReader(full, out OpenResult opened) is not { } file)
         {
+            if (opened.SharingViolation)
+            {
+                // r-err-1b/lock-native-sharenone-open #7; r-lock-1-2/{accdb,mdb}-native-rw-share0-then-dao-{shared,excl}-{ro,rw} #3:
+                // Win32 ERROR_SHARING_VIOLATION (32) fails DAO 3045 from DAO.Workspace without IErrorInfo.
+                return workspace.Fail(3045, DaoErrors.FileAlreadyInUse(name));
+            }
             return CallResult.Fail(Failure.NotImplemented($"OpenDatabase when the file cannot be opened for reading (Win32 {opened.NativeError}, sharing violation {opened.SharingViolation})"));
         }
         byte[] header = new byte[4096];
@@ -2067,6 +2074,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
             return EditPublication.Open(accepted.Open, accepted.Detail);
         }
         _sessionTableDefRowCounts?.Remove(entry.Id);
+        _linkedSessionConnects?.Remove(entry.Id);
         foreach (TableDefObject held in _heldTableDefs.ToArray())
         {
             if (held.Entry.Id == entry.Id)
@@ -2581,6 +2589,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         if (Catalog.TablesContainer is int container
             && Catalog.Entries.FirstOrDefault(e => e.ParentId == container && e.Type == 6 && NamesEqual(e.Name, tableDef.Name)) is { } refreshedEntry)
         {
+            SetSessionLinkedConnect(refreshedEntry.Id, connectText);
             tableDef.OnLinkedRefreshed(refreshedEntry, connectText, targetDef, targetBlob);
         }
         _sql?.Forget();
@@ -2693,6 +2702,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         if (Catalog.TablesContainer is int container
             && Catalog.Entries.FirstOrDefault(e => e.ParentId == container && e.Type == 6 && NamesEqual(e.Name, draft.Name)) is { } addedEntry)
         {
+            SetSessionLinkedConnect(addedEntry.Id, draft.Connect);
             var attachedTable = new TableDefObject(tableDefs, addedEntry);
             attachedTable.SetSessionConnect(draft.Connect);
             tableDefs.RegisterHeld(addedEntry.Name, attachedTable);
@@ -4033,6 +4043,71 @@ internal sealed unsafe class DatabaseObject : DaoObject
     internal void InvalidateTableDefRowCount(int entryId) =>
         _sessionTableDefRowCounts?.Remove(entryId);
 
+    /// <summary>
+    /// Verbatim <c>TableDef.Connect</c> string remembered for a linked table appended or refreshed on this open
+    /// <see cref="DatabaseObject"/> (<c>r-def-cat-txn/link-accdb-host-mdb-source</c> #15,
+    /// <c>r-def-cat-txn/link-keyless-source-updatable</c> #15/#51, <c>r-def-cat-txn/rb-compact-linked-database</c> #18):
+    /// ACE persists the resolved full path in <c>MSysObjects.Database</c> (observed on reopen after compact in
+    /// <c>rb-compact-linked-database</c> #35) while keeping the session's verbatim Connect string alive across
+    /// <c>TableDef</c> release/re-fetch until <c>Database.Close</c>.
+    /// </summary>
+    internal string? SessionLinkedConnect(int entryId) =>
+        _linkedSessionConnects is not null && _linkedSessionConnects.TryGetValue(entryId, out string? connect) ? connect : null;
+
+    internal void SetSessionLinkedConnect(int entryId, string connect) =>
+        (_linkedSessionConnects ??= [])[entryId] = connect;
+
+    /// <summary>
+    /// Validates the <c>FROM &lt;table&gt;</c> source of <c>SELECT @@IDENTITY AS &lt;alias&gt; FROM &lt;table&gt;</c>
+    /// (<c>r-def-expr-sql/expr-nonjet-function-names</c> #546): admits a local single-row table (honoring
+    /// <c>dbDenyRead</c> 3008) and refuses missing/non-local sources or row counts other than 1 by name.
+    /// </summary>
+    internal CallResult? ValidateIdentityFromTable(string fromTable)
+    {
+        CatalogEntry? entry = Catalog.LocalTables(Format)
+            .FirstOrDefault(e => (e.Flags & HiddenFromTableDefs) == 0 && NamesEqual(e.Name, fromTable));
+        if (entry is null)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.IdentityFromSource",
+                $"SELECT @@IDENTITY ... FROM '{fromTable}' is only recorded for a local table"));
+        }
+        if (DenyReadTable(entry.Name) is { } deniedRead)
+        {
+            return Fail(3008, DaoErrors.TableAlreadyOpenedExclusively(deniedRead));
+        }
+        RefreshAllConflictInvalidatedPages();
+        TableDefinition? table = Definition(entry, out string? defFailure);
+        if (table is null)
+        {
+            return CallResult.Fail(Failure.NotImplemented("SELECT @@IDENTITY FROM table definition: " + defFailure));
+        }
+        PageSource source = new(Cache, _workspace.Transactions);
+        using TableCursor? cursor = TableCursor.Open(source, Format, table, OverlayExtentPages, (ulong)entry.Id, out TraversalFailure? traversal);
+        if (cursor is null)
+        {
+            return MapTraversalFailure(traversal, "OpenRecordset SELECT @@IDENTITY FROM table: ");
+        }
+        int rowCount = 0;
+        if (!cursor.Eof)
+        {
+            rowCount = 1;
+            if (cursor.MoveNext() == MoveOutcome.Moved)
+            {
+                rowCount = 2;
+            }
+        }
+        _workspace.Transactions.EndLazyBurst(Cache);
+        EnsureReadOnlyFirstView();
+        if (rowCount != 1)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.IdentityFromRowCount",
+                $"SELECT @@IDENTITY ... FROM '{fromTable}' with {(rowCount == 0 ? "0 rows" : "more than 1 row")} is not recorded (only single-row tables are recorded)"));
+        }
+        return null;
+    }
+
     private void TableDefsRefreshed(IReadOnlyList<(string Name, DaoObject Wrapper)> held)
     {
         // qualified.md (r-q19-growth-open): TableDefs.Refresh clears cached TableDef.RecordCount so the next read sees live RowCount.
@@ -5265,6 +5340,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         _queryDefs = null;
         _pendingCreatedQueryDefs.Clear();
         _sessionTableDefRowCounts?.Clear();
+        _linkedSessionConnects?.Clear();
         _containers?.Release();
         _containers = null;
         _relations?.Release();

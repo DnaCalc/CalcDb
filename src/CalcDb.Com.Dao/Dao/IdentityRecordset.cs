@@ -5,21 +5,24 @@ using CalcDb.Isam.Transactions;
 namespace CalcDb.Com.Dao;
 
 /// <summary>
-/// Recognizes standalone <c>SELECT @@IDENTITY</c> and bare-identifier <c>SELECT @@IDENTITY AS &lt;alias&gt;</c>
+/// Recognizes standalone <c>SELECT @@IDENTITY</c>, bare-identifier <c>SELECT @@IDENTITY AS &lt;alias&gt;</c>,
+/// and single-table <c>SELECT @@IDENTITY AS &lt;alias&gt; FROM &lt;table&gt;</c>
 /// queries (with optional trailing semicolon) for DAO <c>Database.OpenRecordset(..., dbOpenSnapshot)</c>
 /// (<c>r-fix-fmt-sort/fmt2b-au-explicit-high-ladder</c>, <c>fmt2b-au-reseed-ladder</c>,
 /// <c>r-q-fmt-sort/auto-cancel-fail-accdb</c>, <c>auto-compact-accdb</c>,
 /// <c>r-q31-sql-check-2/autonum-viol-dao-nofail-identity</c>,
 /// <c>r-fix-cat-txn/write-alloc-counter-rollback-readid</c>,
 /// <c>r-q55-cat-pct/ddl-alter-col-counter-accdb</c>,
-/// <c>r-cplx-rebuild/compact-counters</c>).
+/// <c>r-cplx-rebuild/compact-counters</c>,
+/// <c>r-def-expr-sql/expr-nonjet-function-names</c> #546).
 /// </summary>
 internal static class IdentitySqlParser
 {
-    public static bool TryParse(string sql, out string columnName, out bool hasAlias)
+    public static bool TryParse(string sql, out string columnName, out bool hasAlias, out string? fromTable)
     {
         columnName = "";
         hasAlias = false;
+        fromTable = null;
         ReadOnlySpan<char> span = sql.AsSpan().Trim();
         if (span.EndsWith(';'))
         {
@@ -58,21 +61,59 @@ internal static class IdentitySqlParser
             return false;
         }
 
-        ReadOnlySpan<char> alias = rest[2..].Trim();
-        if (alias.IsEmpty || !(char.IsLetter(alias[0]) || alias[0] == '_'))
+        rest = rest[2..].TrimStart();
+        int aliasEnd = 0;
+        while (aliasEnd < rest.Length && !char.IsWhiteSpace(rest[aliasEnd]))
+        {
+            aliasEnd++;
+        }
+        ReadOnlySpan<char> alias = rest[..aliasEnd];
+        if (!IsBareIdentifier(alias) || alias.Equals("FROM", StringComparison.OrdinalIgnoreCase))
         {
             return false;
         }
-        for (int i = 1; i < alias.Length; i++)
+
+        rest = rest[aliasEnd..].TrimStart();
+        if (rest.IsEmpty)
         {
-            char ch = alias[i];
+            columnName = alias.ToString();
+            hasAlias = true;
+            return true;
+        }
+
+        if (!rest.StartsWith("FROM", StringComparison.OrdinalIgnoreCase)
+            || rest.Length <= 4
+            || !char.IsWhiteSpace(rest[4]))
+        {
+            return false;
+        }
+
+        ReadOnlySpan<char> table = rest[4..].Trim();
+        if (!IsBareIdentifier(table))
+        {
+            return false;
+        }
+
+        columnName = alias.ToString();
+        hasAlias = true;
+        fromTable = table.ToString();
+        return true;
+    }
+
+    private static bool IsBareIdentifier(ReadOnlySpan<char> ident)
+    {
+        if (ident.IsEmpty || !(char.IsLetter(ident[0]) || ident[0] == '_'))
+        {
+            return false;
+        }
+        for (int i = 1; i < ident.Length; i++)
+        {
+            char ch = ident[i];
             if (!(char.IsLetterOrDigit(ch) || ch == '_'))
             {
                 return false;
             }
         }
-        columnName = alias.ToString();
-        hasAlias = true;
         return true;
     }
 }

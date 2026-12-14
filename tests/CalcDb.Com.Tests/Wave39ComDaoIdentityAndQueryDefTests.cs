@@ -271,9 +271,9 @@ public sealed unsafe class Wave39ComDaoIdentityAndQueryDefTests : IDisposable
         Assert.Equal(0, ReadDaoIdentity(dbFresh));
         Assert.Null(Method(dbFresh, "Close").Failure);
 
-        // Unowned FROM-clause @@IDENTITY expression keeps NotModelled.ParameterMarker.
+        // Multi-row FROM-clause @@IDENTITY expression refuses by name (r-def-expr-sql/expr-nonjet-function-names #546 records single-row One only).
         DatabaseObject dbRead = As<DatabaseObject>(Method(engine, "OpenDatabase", path, false, true));
-        AssertNotModelled(Method(dbRead, "OpenRecordset", "SELECT @@IDENTITY AS v FROM Au", 4), "NotModelled.ParameterMarker");
+        AssertNotModelled(Method(dbRead, "OpenRecordset", "SELECT @@IDENTITY AS v FROM Au", 4), "NotModelled.IdentityFromRowCount");
         Assert.Null(Method(dbRead, "Close").Failure);
     }
 

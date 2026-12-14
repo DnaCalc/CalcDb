@@ -146,7 +146,7 @@ internal static unsafe class SelectRoute
                     return CallResult.Fail(Failure.NotImplemented($"OpenRecordset of a query type {recordsetType} with Options {options} (RecordsetOptions)"));
             }
         }
-        if (IdentitySqlParser.TryParse(sql, out string identityColumn, out bool hasAlias))
+        if (IdentitySqlParser.TryParse(sql, out string identityColumn, out bool hasAlias, out string? fromTable))
         {
             if (recordsetType != 4)
             {
@@ -159,6 +159,10 @@ internal static unsafe class SelectRoute
                 return CallResult.Fail(Failure.NotModelled(
                     "NotModelled.IdentityAfterExplicitAutoNumberAddNew",
                     "SELECT @@IDENTITY after an explicit AutoNumber assignment via Recordset.AddNew is not recorded"));
+            }
+            if (fromTable is not null && database.ValidateIdentityFromTable(fromTable) is { } fromRefusal)
+            {
+                return fromRefusal;
             }
             return database.Adopt(new IdentityRecordsetObject(database, identityColumn, hasAlias, database.LastIdentity));
         }
@@ -948,6 +952,16 @@ internal static class ActionRoute
             // while a SELECT dynaset on the table is open fails 3211 from DAO.Database without IErrorInfo.
             recordsAffected.Fail();
             return caller.Fail(3211, SqlMessages.TableInUse(alterAdd.TableName));
+        }
+        if (source == ActionErrorSource.Database
+            && outcome.Failure is { IsNotModelled: true, NotModelled: "NotModelled.ExecuteOptions" }
+            && options > 0
+            && (options & ~0x0FFF) != 0)
+        {
+            // r-err-1b/arg-execute-options-99999 calls 7, 15: Database.Execute with Options bits outside
+            // DAO.RecordsetOptionEnum (0x0FFF) fails DAO 3001 ("Invalid argument.") from DAO.Database without IErrorInfo.
+            recordsAffected.Fail();
+            return caller.Fail(3001, DaoErrors.InvalidArgument);
         }
         if (outcome.Failure is { } actionFail && SelectRoute.TryLinkedTargetFailure(database, actionFail, caller) is { } linkedRefusal)
         {

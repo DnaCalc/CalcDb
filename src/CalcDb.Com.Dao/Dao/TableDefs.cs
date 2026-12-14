@@ -522,7 +522,9 @@ internal sealed unsafe class TableDefObject : DaoObject
     }
 
     private string EffectiveConnect =>
-        _sessionConnect ?? (string.IsNullOrEmpty(_entry.Database) ? "" : ";DATABASE=" + _entry.Database);
+        _sessionConnect
+        ?? _owner.Database.SessionLinkedConnect(_entry.Id)
+        ?? (string.IsNullOrEmpty(_entry.Database) ? "" : ";DATABASE=" + _entry.Database);
 
     internal void SetSessionConnect(string connect)
     {

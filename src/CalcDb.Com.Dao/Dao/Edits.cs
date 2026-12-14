@@ -359,6 +359,34 @@ internal static unsafe class DaoLongValueChunks
     public static uint BstrByteLength(nint bstr) => bstr == 0 ? 0u : *(uint*)(bstr - 4);
 
     /// <summary>
+    /// Rejects an odd-byte <c>VT_BSTR</c> assigned to a DAO <c>Text</c> or <c>Memo</c> <c>Field.Value</c>
+    /// (<c>r-def-expr-sql/create-main</c> #122/#123/#127/#128, <c>r-def-expr-sql/create-mdb</c> #122/#123/#127/#128,
+    /// <c>r-wire/put-tags-text</c> #70, <c>r-wire/put-tags-memo</c> #70):
+    /// Text fails <c>0x800A0FCB</c> (4043, no HelpFile, HelpContext -1, IErrorInfo present);
+    /// Memo fails <c>0x800A0E76</c> (3702, <c>jeterr40.chm</c>, HelpContext 5003702, IErrorInfo present).
+    /// </summary>
+    public static CallResult? CheckOddByteTextBstr(ColumnDescriptor column, in NativeVariant incoming)
+    {
+        if (incoming.Type != VarType.Bstr || incoming.Pointer == 0 || (BstrByteLength(incoming.Pointer) & 1) == 0)
+        {
+            return null;
+        }
+        return column.TypeCode switch
+        {
+            NativeTypes.Text => CallResult.Fail(new Failure(
+                FailureKind.Dao,
+                unchecked((int)0x800A0FCB),
+                "DAO.Field",
+                DaoErrors.UnicodeStringBytesNotEven,
+                HelpFile: null,
+                HelpContext: -1)
+            { PublishesErrorInfo = true }),
+            NativeTypes.Memo => CallResult.Fail(Failure.Dao(3702, "DAO.Field", DaoErrors.UnicodeWidthEvenBytes) with { PublishesErrorInfo = true }),
+            _ => null,
+        };
+    }
+
+    /// <summary>
     /// Wrap a non-empty BSTR put on a fixed-width Binary or LONGBINARY (OLE) field into a 0-based byte array
     /// preserving raw BSTR bytes (including odd-byte BSTRs, e.g. 0x41 -> [0x41]) (r-q-wire/str-odd-bstr-into-binary).
     /// </summary>
