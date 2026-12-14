@@ -671,6 +671,24 @@ internal static class AdoSqlErrors
                 "3072",
                 -529730518,
                 AdoObject.IidCommand),
+            // r-expr-1b/route-ado-and-dao-battery (b3e1d58ad7.a1 #177/#189/#193/#197/#205):
+            // undefined function (3085) on ad-hoc SELECT fails 0x80040E14, helpContext 5003085, IID_ICommand; SQLState/NativeError unobserved.
+            3085 when !isSavedQuery && isSelect => Make(
+                AdoObject.HResultErrorsInCommand,
+                failure.Message,
+                5003085,
+                null,
+                null,
+                AdoObject.IidCommand),
+            // r-expr-1b/route-ado-and-dao-battery (b3e1d58ad7.a1 #273):
+            // expression parse syntax error (3075, e.g. Split('a b', ' ')(1)) on ad-hoc SELECT fails 0x80040E14, helpContext 5003950, IID_ICommand; SQLState/NativeError unobserved.
+            3075 when !isSavedQuery && isSelect && failure.Phase == SqlPhase.Parse => Make(
+                AdoObject.HResultErrorsInCommand,
+                failure.Message,
+                5003950,
+                null,
+                null,
+                AdoObject.IidCommand),
             // r-q52-ddl-make-domain/domain-ado-*: runtime syntax error in domain function criteria (3075) on ad-hoc SELECT;
             // r-q67-ready-gate/ado-fields-meta-and-read-frozen-accdb (407ca4cf1d.a1 call 54): wrong arg count e.g. CDec(L) on ad-hoc SELECT.
             3075 when !isSavedQuery && isSelect && (failure.Phase == SqlPhase.Bind || (failure.FromDomainFunction && failure.Phase == SqlPhase.Open)) => Make(

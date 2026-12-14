@@ -3622,6 +3622,24 @@ internal sealed unsafe class FieldObject : DaoObject
             && (column.ExtendedFlags & 0xC0) == 0
             && DaoLongValueChunks.CheckOddByteTextBstr(column, incoming) is { } oddByteFailure)
         {
+            if (column.TypeCode == NativeTypes.Memo)
+            {
+                // r-def-expr-sql/create-main (e7178cf25c.a1 #123/#128 + final Tx rows ID=4,5),
+                // r-def-expr-sql/create-mdb (a43fed511f.a1 #123/#128),
+                // r-def-expr-sql/str-stored-length-and-codes (6517ad2737.a1 ID=4,5: Len(T)=Null, Len(M)=0),
+                // r-wire/put-tags-memo (#70 + ID=16: FMemo=""):
+                // ACE writes "" into the Memo column's edit buffer before failing 3702, so a subsequent Update commits M="" (while Text leaves T=Null).
+                nint emptyBstr = System.Runtime.InteropServices.Marshal.StringToBSTR("");
+                try
+                {
+                    var emptyVar = new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = emptyBstr };
+                    _ = frame.Assign(column, emptyVar, allowEmptyBstrBinaryNull: true, allowDaoConversions: true);
+                }
+                finally
+                {
+                    System.Runtime.InteropServices.Marshal.FreeBSTR(emptyBstr);
+                }
+            }
             return oddByteFailure;
         }
         EditOutcome outcome;

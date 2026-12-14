@@ -612,6 +612,7 @@ internal sealed unsafe class TableDefObject : DaoObject
         if (!Invalid && !DroppedByPeer && CurrentLocalTableEntry() is { } updated && updated.Id != _entry.Id)
         {
             _owner.Database.InvalidateTableDefRowCount(_entry.Id);
+            _owner.Database.InvalidateIndexDistinctCounts(_entry.Id);
             Refresh();
             _fields?.Relist();
             _indexes?.Relist();
@@ -629,6 +630,7 @@ internal sealed unsafe class TableDefObject : DaoObject
             if (updated.Id != _entry.Id)
             {
                 _owner.Database.InvalidateTableDefRowCount(_entry.Id);
+                _owner.Database.InvalidateIndexDistinctCounts(_entry.Id);
                 Refresh();
                 _sessionAttributesOverride = null;
                 _fields?.Relist();
@@ -641,6 +643,21 @@ internal sealed unsafe class TableDefObject : DaoObject
                 if (!IsLinked)
                 {
                     Definition = _owner.Database.Definition(_entry, out _definitionFailure);
+                    if (Definition is { } refreshedDef && _indexes is not null)
+                    {
+                        foreach (LogicalIndex li in refreshedDef.LogicalIndexes)
+                        {
+                            DaoObject? held = _indexes.FindHeld(li.Name);
+                            if (held is IndexObject ix)
+                            {
+                                ix.Rebind(refreshedDef, li);
+                            }
+                            else if (held is NewIndexObject nix)
+                            {
+                                nix.Rebind(refreshedDef, li);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1073,6 +1090,7 @@ internal sealed unsafe class TableDefObject : DaoObject
     {
         if (reload)
         {
+            _owner.Database.InvalidateIndexDistinctCounts(_entry.Id);
             Refresh();
         }
         if (Definition is not { } d)
@@ -1403,10 +1421,33 @@ internal sealed unsafe class IndexObject : DaoObject
     }
 
     /// <summary>
-    /// Cached distinct key count from the TableDef snapshot captured when the collection was opened or last refreshed
-    /// (<c>r-q-cursor-dao/index-distinctcount-dml</c> calls #13-#17: stays stale across DML until <c>Indexes.Refresh()</c>).
+    /// Cached distinct key count from the TableDef snapshot captured when the index was first read or last refreshed
+    /// (<c>r-q-cursor-dao/index-distinctcount-dml</c> calls #13-#17,
+    /// <c>r-def-cat-txn/fmt-index-growth-ladder</c> 67fe73c02a.a1 calls #16/#33/#50/#67/#84:
+    /// stays stale across DML and wrapper release/re-fetch until <c>Indexes.Refresh()</c> or <c>TableDefs.Refresh()</c>).
     /// </summary>
-    private CallResult DistinctCount() => Int32((int)_physical.UniqueEntryCount);
+    private CallResult DistinctCount()
+    {
+        if (_owner.Database.TryGetCachedIndexDistinctCount(_tableDef.Entry.Id, _logical.Name) is int cached)
+        {
+            return Int32(cached);
+        }
+        // On a cache miss (e.g. after TableDefs.Refresh() reloaded _tableDef.Definition), prefer the
+        // live PhysicalIndex from _tableDef.Definition so a held IndexObject never re-caches a stale count.
+        PhysicalIndex currentPhysical = _physical;
+        if (_tableDef.Definition is { } currentDef
+            && currentDef.LogicalIndexes.FirstOrDefault(li => string.Equals(li.Name, _logical.Name, StringComparison.OrdinalIgnoreCase)) is { } currentLogical
+            && currentDef.PhysicalOf(currentLogical) is { } livePhysical)
+        {
+            _table = currentDef;
+            _logical = currentLogical;
+            _physical = livePhysical;
+            currentPhysical = livePhysical;
+        }
+        int count = (int)currentPhysical.UniqueEntryCount;
+        _owner.Database.CacheIndexDistinctCount(_tableDef.Entry.Id, _logical.Name, count);
+        return Int32(count);
+    }
 
     private CallResult FieldsCollection()
     {

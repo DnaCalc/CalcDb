@@ -290,7 +290,7 @@ public sealed unsafe class Wave81ComDaoAceParityTests : IDisposable
             Assert.True(memoFail.PublishesErrorInfo);
             AssertFirstEngineError(engine, 3702, "DAO.Field", "The width of a Unicode text column must be an even number of bytes.", "jeterr40.chm", 5003702);
 
-            // Update still succeeds with T and M left Null (calls 124, 129).
+            // Update still succeeds with T left Null and M set to "" (create-main/create-mdb #124/#129, str-stored-length-and-codes ID=4,5, r-wire/put-tags-memo ID=16).
             Assert.Null(Method(rs, "Update").Failure);
         }
 

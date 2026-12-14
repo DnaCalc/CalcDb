@@ -110,6 +110,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
     private readonly Dictionary<int, WeakReference<QueryDefObject>> _pendingCreatedQueryDefs = [];
     private HashSet<int>? _peerDropped;
     private Dictionary<int, int>? _sessionTableDefRowCounts;
+    private Dictionary<int, Dictionary<string, int>>? _sessionIndexDistinctCounts;
     private Dictionary<int, string>? _linkedSessionConnects;
 
     /// <summary>Monotonically increases whenever tables or saved queries change on this handle so held QueryDefs re-plan against the new schema (r-cat-1/nested-querydef).</summary>
@@ -1830,6 +1831,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
     /// </summary>
     public void SqlSchemaPublished(ulong extentPages)
     {
+        _sessionIndexDistinctCounts?.Clear();
         if (_workspace.Transactions.Depth > 0)
         {
             ClearSameWorkspaceOverlaySchemaCaches();
@@ -2074,6 +2076,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
             return EditPublication.Open(accepted.Open, accepted.Detail);
         }
         _sessionTableDefRowCounts?.Remove(entry.Id);
+        _sessionIndexDistinctCounts?.Remove(entry.Id);
         _linkedSessionConnects?.Remove(entry.Id);
         foreach (TableDefObject held in _heldTableDefs.ToArray())
         {
@@ -2651,6 +2654,30 @@ internal sealed unsafe class DatabaseObject : DaoObject
             return err == LinkedTargetError.FileNotFound
                 ? CallResult.Fail(Failure.Dao(3024, "DAO.TableDef", DaoErrors.FileNotFound(fullPath)))
                 : CallResult.Fail(Failure.NotImplemented("TableDefs.Append linked target: " + openFail));
+        }
+        if (!Profile.IsAce)
+        {
+            PinResult targetPage0 = target.Cache.Pin(0);
+            if (targetPage0.Succeeded && targetPage0.Pin is { } pin)
+            {
+                bool targetIsAce;
+                using (pin)
+                {
+                    targetIsAce = DatabaseHeader.IsAccdb(pin.Bytes, target.Format);
+                }
+                if (targetIsAce)
+                {
+                    // r-def-cat-txn/link-mdb-host-accdb-source (e4fd09bc56.a1 calls 6-8):
+                    // Jet 4 MDB host cannot link an ACCDB source: fails 3845 (0x800A0F05) from DAO.TableDefs, HelpFile=null, HelpContext=-1, no IErrorInfo.
+                    return CallResult.Fail(new Failure(
+                        FailureKind.Dao,
+                        unchecked((int)0x800A0F05),
+                        "DAO.TableDefs",
+                        DaoErrors.LinkLaterVersionNotSupported,
+                        HelpFile: null,
+                        HelpContext: -1));
+                }
+            }
         }
         if (!target.TryResolveTable(draft.SourceTableName, out CatalogEntry? targetEntry, out _, out _, out _) || targetEntry is null)
         {
@@ -4044,6 +4071,33 @@ internal sealed unsafe class DatabaseObject : DaoObject
         _sessionTableDefRowCounts?.Remove(entryId);
 
     /// <summary>
+    /// Cached <c>Index.DistinctCount</c> remembered for this open <see cref="DatabaseObject"/> session until
+    /// <c>Indexes.Refresh()</c>, <c>TableDefs.Refresh()</c>, index DDL, or <c>Database.Close()</c>
+    /// (<c>r-def-cat-txn/fmt-index-growth-ladder</c> 67fe73c02a.a1 #16/#33/#50/#67/#84,
+    /// <c>r-q-cursor-dao/index-distinctcount-dml</c> b37dd13cdc.a1 #13-#17).
+    /// </summary>
+    internal int? TryGetCachedIndexDistinctCount(int entryId, string indexName) =>
+        _sessionIndexDistinctCounts is not null
+        && _sessionIndexDistinctCounts.TryGetValue(entryId, out Dictionary<string, int>? tableCache)
+        && tableCache.TryGetValue(indexName, out int count)
+            ? count
+            : null;
+
+    internal void CacheIndexDistinctCount(int entryId, string indexName, int count)
+    {
+        _sessionIndexDistinctCounts ??= [];
+        if (!_sessionIndexDistinctCounts.TryGetValue(entryId, out Dictionary<string, int>? tableCache))
+        {
+            tableCache = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            _sessionIndexDistinctCounts[entryId] = tableCache;
+        }
+        tableCache[indexName] = count;
+    }
+
+    internal void InvalidateIndexDistinctCounts(int entryId) =>
+        _sessionIndexDistinctCounts?.Remove(entryId);
+
+    /// <summary>
     /// Verbatim <c>TableDef.Connect</c> string remembered for a linked table appended or refreshed on this open
     /// <see cref="DatabaseObject"/> (<c>r-def-cat-txn/link-accdb-host-mdb-source</c> #15,
     /// <c>r-def-cat-txn/link-keyless-source-updatable</c> #15/#51, <c>r-def-cat-txn/rb-compact-linked-database</c> #18):
@@ -4110,8 +4164,10 @@ internal sealed unsafe class DatabaseObject : DaoObject
 
     private void TableDefsRefreshed(IReadOnlyList<(string Name, DaoObject Wrapper)> held)
     {
-        // qualified.md (r-q19-growth-open): TableDefs.Refresh clears cached TableDef.RecordCount so the next read sees live RowCount.
+        // qualified.md (r-q19-growth-open, r-def-cat-txn/fmt-index-growth-ladder):
+        // TableDefs.Refresh clears cached TableDef.RecordCount and Index.DistinctCount so the next read sees live counts.
         _sessionTableDefRowCounts?.Clear();
+        _sessionIndexDistinctCounts?.Clear();
         foreach (TableDefObject t in _heldTableDefs.ToArray())
         {
             if (DroppedByPeer(t.Entry) || t.LocallyDropped)
@@ -5340,6 +5396,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         _queryDefs = null;
         _pendingCreatedQueryDefs.Clear();
         _sessionTableDefRowCounts?.Clear();
+        _sessionIndexDistinctCounts?.Clear();
         _linkedSessionConnects?.Clear();
         _containers?.Release();
         _containers = null;

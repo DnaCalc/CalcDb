@@ -129,6 +129,9 @@ internal static class DaoErrors
     /// <summary>4043 / 0x800A0FCB (r-def-expr-sql/create-main, create-mdb #122, #127; r-wire/put-tags-text #70): odd-byte BSTR assigned to Text Field.Value.</summary>
     public const string UnicodeStringBytesNotEven = "Number of bytes of a UNICODE string is not even.";
 
+    /// <summary>3845 / 0x800A0F05 (r-def-cat-txn/link-mdb-host-accdb-source #6-8): Jet 4 MDB host attempting to link an ACCDB source table.</summary>
+    public const string LinkLaterVersionNotSupported = "Microsoft Access does not support linking to an Access database or Microsoft Office Excel workbook saved in a format that is a later version than the current database format.";
+
     /// <summary>3368 (r-q47-bigint-expr-edges/rel-mismatch-3368-*: enforced Relations.Append with mismatched field types).</summary>
     public const string RelationTypeMismatch = "Relationship must be on the same number of fields with the same data types.";
 

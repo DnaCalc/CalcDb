@@ -1693,9 +1693,22 @@ internal sealed unsafe class WorkspaceObject : DaoObject
                             0),
                     });
                 }
-                if (!TryParseOpenConnectPassword(connect, out password))
+                switch (TryParseOpenConnectPassword(connect, out password))
                 {
-                    return CallResult.Fail(Failure.NotImplemented("OpenDatabase with a Connect string"));
+                    case OpenConnectParseResult.Ok:
+                        break;
+                    case OpenConnectParseResult.InvalidPassword:
+                        // r-def-cat-txn/enc-password-ladder-accdb (189afe2bcf.a1 #149/#161),
+                        // r-def-cat-txn/enc-password-ladder-mdb (604ea7bc93.a1 #149/#161):
+                        // ;pwd= longer than 20 chars fails 3031 ("Not a valid password.", DAO.Workspace, no IErrorInfo) even on an unencrypted file.
+                        return Fail(3031, "Not a valid password.");
+                    case OpenConnectParseResult.InvalidArgument:
+                        // r-def-cat-txn/enc-password-ladder-accdb (189afe2bcf.a1 #329/#341),
+                        // r-def-cat-txn/enc-password-ladder-mdb (604ea7bc93.a1 #329/#341):
+                        // ;pwd=semi;colon (token without '=' after PWD) fails 3001 ("Invalid argument.", DAO.Workspace, no IErrorInfo).
+                        return Fail(3001, DaoErrors.InvalidArgument);
+                    default:
+                        return CallResult.Fail(Failure.NotImplemented("OpenDatabase with a Connect string"));
                 }
             }
         }
@@ -1709,36 +1722,78 @@ internal sealed unsafe class WorkspaceObject : DaoObject
         return result;
     }
 
-    private static bool TryParseOpenConnectPassword(string? connect, out string? password)
+    private enum OpenConnectParseResult : byte
+    {
+        Ok,
+        InvalidPassword,
+        InvalidArgument,
+        NotModelled,
+    }
+
+    private static OpenConnectParseResult TryParseOpenConnectPassword(string? connect, out string? password)
     {
         password = null;
         if (connect is null)
         {
-            return false;
+            return OpenConnectParseResult.NotModelled;
         }
         if (connect.Length == 0)
         {
-            return true;
+            return OpenConnectParseResult.Ok;
         }
         if (connect[0] != ';')
         {
-            return false;
+            return OpenConnectParseResult.NotModelled;
         }
-        foreach (string token in connect.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        bool sawPwd = false;
+        bool overlongPwd = false;
+        bool sawBareAfterPwd = false;
+        foreach (string rawToken in connect.Split(';', StringSplitOptions.RemoveEmptyEntries))
         {
-            int eq = token.IndexOf('=');
+            if (string.IsNullOrWhiteSpace(rawToken))
+            {
+                return OpenConnectParseResult.NotModelled;
+            }
+            int eq = rawToken.IndexOf('=');
             if (eq <= 0)
             {
-                return false;
+                if (!sawPwd)
+                {
+                    return OpenConnectParseResult.NotModelled;
+                }
+                sawBareAfterPwd = true;
+                continue;
             }
-            string key = token[..eq].Trim();
-            if (!key.Equals("PWD", StringComparison.OrdinalIgnoreCase))
+            string key = rawToken[..eq].Trim();
+            if (!key.Equals("PWD", StringComparison.OrdinalIgnoreCase) || sawPwd)
             {
-                return false;
+                return OpenConnectParseResult.NotModelled;
             }
-            password = token[(eq + 1)..];
+            string value = rawToken[(eq + 1)..];
+            sawPwd = true;
+            if (value.Length > DatabaseProtection.MaxPasswordLength)
+            {
+                overlongPwd = true;
+            }
+            else
+            {
+                password = value;
+            }
         }
-        return true;
+        if (overlongPwd && sawBareAfterPwd)
+        {
+            return OpenConnectParseResult.NotModelled;
+        }
+        if (overlongPwd)
+        {
+            return OpenConnectParseResult.InvalidPassword;
+        }
+        if (sawBareAfterPwd)
+        {
+            password = null;
+            return OpenConnectParseResult.InvalidArgument;
+        }
+        return OpenConnectParseResult.Ok;
     }
 
     /// <summary>

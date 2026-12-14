@@ -1385,7 +1385,46 @@ internal sealed unsafe class ParameterObject : DaoObject
 
     private CallResult Assign(nint value)
     {
+        // Dispatch.cs translates VT_ERROR DISP_E_PARAMNOTFOUND (Missing) to 0 for VT_VARIANT parameters;
+        // also check raw/ByRef VT_ERROR DISP_E_PARAMNOTFOUND directly.
+        // r-expr-1/a-parameter-inputs (d375f6c653.a1 calls 30-31 [Long], 109-110 [Text], 172-173 [undeclared Text]):
+        // assigning Missing (VT_ERROR -2147352572) stores VT_NULL.
+        if (value == 0 || TypedCall.IsMissing(Args.Cell(value)))
+        {
+            return AssignMissing();
+        }
         NativeVariant incoming = ByRefValues.Dereference(Args.Cell(value));
+        if (incoming.Type == VarType.Error && *(int*)&incoming.Int64 == HResults.DISP_E_PARAMNOTFOUND)
+        {
+            return AssignMissing();
+        }
+        if (_parameter.DaoType == 10
+            && incoming.Type is VarType.I2 or VarType.UI1 or VarType.R4 or VarType.R8 or VarType.Currency or VarType.Bool or VarType.Date)
+        {
+            // r-expr-1/a-parameter-inputs (d375f6c653.a1 #212-253: R8, Bool -> "-1", Date -> "06:00:00", Currency, UI1, I2),
+            // r-expr-1/b-floating-fidelity (c580cdca94.a1 #100-149: R8/R4 -0 -> "-0", R8 NaN -> "nan", +Inf -> "inf", -Inf -> "-inf", subnormals),
+            // r-expr-1/b-integer-conversion (4a417fa48a.a1 #106-155: R8 15-digit rounding, Currency),
+            // r-expr-1/c-date-payloads (28a1b72090.a1 #160-189: Date -0.25/0.25 -> "06:00:00", R8 -0.25/0.25),
+            // r-sql-13b/params-value-readback (1f3eed4e11.a1 #270/#276) & r-sql-13b/params-values-other (17ff544a8f.a1 #270/#334/#350) for declared Text:
+            // DAO Text parameters coerce these scalars to VT_BSTR under the session LCID (flags=0 so Bool -> "-1"/"0").
+            if (incoming.Type == VarType.R4 && !float.IsFinite(BitConverter.Int32BitsToSingle((int)incoming.Int64)))
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.ParameterValue",
+                    $"a non-finite VT_R4 value for a parameter of DAO type {_parameter.DaoType}"));
+            }
+            if (!TryCoerceTextScalar(incoming, _owner.Database.Sql.Context.Lcid, out NativeVariant textValue))
+            {
+                return Fail(3421, SqlParameters.ConversionError);
+            }
+            if (Bstrs.Chars(textValue.Pointer).Length > 255)
+            {
+                SqlParameters.Release(ref textValue);
+                return Fail(3271, DaoErrors.InvalidPropertyValue);
+            }
+            _query.SetParameterValue(_boundIndex, textValue, unusableTextValue: false);
+            return CallResult.Nothing;
+        }
         bool unusableTextForSelect = false;
         if (_parameter.DaoType is 10 or 12 && incoming.Type == VarType.Bstr)
         {
@@ -1410,6 +1449,76 @@ internal sealed unsafe class ParameterObject : DaoObject
         }
         _query.SetParameterValue(_boundIndex, adapted, unusableTextForSelect);
         return CallResult.Nothing;
+    }
+
+    private CallResult AssignMissing()
+    {
+        if (_parameter.DaoType is 4 or 10)
+        {
+            _query.SetParameterValue(_boundIndex, new NativeVariant { Vt = (ushort)VarType.Null }, unusableTextValue: false);
+            return CallResult.Nothing;
+        }
+        return CallResult.Fail(Failure.NotModelled(
+            "NotModelled.ParameterValue",
+            $"a Missing (VT_ERROR DISP_E_PARAMNOTFOUND) value for a parameter of DAO type {_parameter.DaoType}"));
+    }
+
+    private static bool TryCoerceTextScalar(in NativeVariant incoming, uint lcid, out NativeVariant result)
+    {
+        // r-expr-1/b-floating-fidelity (c580cdca94.a1 #100-133): ACE formats negative zero as "-0",
+        // NaN as "nan", +Infinity as "inf", and -Infinity as "-inf".
+        if (incoming.Type == VarType.R8)
+        {
+            double d = incoming.Double;
+            if (double.IsNaN(d))
+            {
+                result = MakeOwnedBstrVariant("nan");
+                return true;
+            }
+            if (double.IsPositiveInfinity(d))
+            {
+                result = MakeOwnedBstrVariant("inf");
+                return true;
+            }
+            if (double.IsNegativeInfinity(d))
+            {
+                result = MakeOwnedBstrVariant("-inf");
+                return true;
+            }
+            if (BitConverter.DoubleToInt64Bits(d) == unchecked((long)0x8000_0000_0000_0000L))
+            {
+                result = MakeOwnedBstrVariant("-0");
+                return true;
+            }
+        }
+        else if (incoming.Type == VarType.R4)
+        {
+            int bits = (int)incoming.Int64;
+            if (bits == unchecked((int)0x8000_0000))
+            {
+                result = MakeOwnedBstrVariant("-0");
+                return true;
+            }
+        }
+        NativeVariant src = incoming;
+        using OwnedVariant? converted = OwnedVariant.ChangeType(&src, VarType.Bstr, lcid, 0, out int hr);
+        if (converted is null || hr < 0)
+        {
+            result = default;
+            return false;
+        }
+        NativeVariant owned = default;
+        converted.TransferTo(&owned);
+        result = owned;
+        return true;
+    }
+
+    private static NativeVariant MakeOwnedBstrVariant(string text)
+    {
+        using OwnedVariant owned = OwnedVariant.FromText(text);
+        NativeVariant cell = default;
+        owned.TransferTo(&cell);
+        return cell;
     }
 
     private static bool IsUnusableTextBstr(nint bstr, uint byteLen)
