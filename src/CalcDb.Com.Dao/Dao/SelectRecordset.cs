@@ -2074,6 +2074,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         bool savedAtAddedRow = IsOnAddedRow;
         int savedAddedIndex = _addedRowIndex;
         bool savedAddedEof = _addedRowEof;
+        bool savedEmptyAllDeleted = _emptyAllDeleted;
 
         if (direction is FindDirection.First or FindDirection.Next)
         {
@@ -2082,10 +2083,12 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 _noMatch = true;
                 return CallResult.Nothing;
             }
+            bool scanFromAddedRow = savedAtAddedRow;
+            int scanAddedIndex = savedAddedIndex;
             if (direction == FindDirection.Next && savedDeletedCurrent && savedDeletedAddedIdx >= 0)
             {
-                savedAtAddedRow = true;
-                savedAddedIndex = savedDeletedAddedIdx;
+                scanFromAddedRow = true;
+                scanAddedIndex = savedDeletedAddedIdx;
             }
             int curOrdForNext = savedDeletedCurrent ? savedDeletedCursorOrd : savedOrdinal;
             int startOrd = direction == FindDirection.Next
@@ -2093,17 +2096,33 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 : 0;
             MoveOutcome startOutcome;
             int ord;
-            if (startOrd == 0)
+            if (direction == FindDirection.Next && scanFromAddedRow)
+            {
+                startOutcome = MoveOutcome.NoCurrentRecord;
+                ord = startOrd;
+            }
+            else if (startOrd == 0)
             {
                 startOutcome = Cursor.MoveFirst();
                 ord = 0;
             }
-            else if (!savedAtAddedRow)
+            else
             {
                 if (savedDeletedCurrent)
                 {
                     if (!MoveCursorToFindStart(startOrd, out startOutcome, out CallResult? moveFailure))
                     {
+                        RestoreCursorAfterFindFailure(
+                            savedAtBof,
+                            savedAtEof,
+                            savedOrdinal,
+                            savedDeletedCurrent,
+                            savedDeletedCursorOrd,
+                            savedDeletedAddedIdx,
+                            savedAtAddedRow,
+                            savedAddedIndex,
+                            savedAddedEof,
+                            savedEmptyAllDeleted);
                         return moveFailure!.Value;
                     }
                 }
@@ -2111,11 +2130,6 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 {
                     startOutcome = Cursor.MoveNext();
                 }
-                ord = startOrd;
-            }
-            else
-            {
-                startOutcome = MoveOutcome.NoCurrentRecord;
                 ord = startOrd;
             }
             if (Cursor.FetchFailure is { } fetchFirst)
@@ -2130,6 +2144,17 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                     {
                         if (rowFailure is { } failRes)
                         {
+                            RestoreCursorAfterFindFailure(
+                                savedAtBof,
+                                savedAtEof,
+                                savedOrdinal,
+                                savedDeletedCurrent,
+                                savedDeletedCursorOrd,
+                                savedDeletedAddedIdx,
+                                savedAtAddedRow,
+                                savedAddedIndex,
+                                savedAddedEof,
+                                savedEmptyAllDeleted);
                             return failRes;
                         }
                         if (matched)
@@ -2151,10 +2176,25 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             }
             if (_isSingleTableRowSelect && _keyset.HasLiveAddedRows && Plan.Sources[0].Table is { } addTable)
             {
-                int addedStart = direction == FindDirection.Next && savedAtAddedRow ? savedAddedIndex + 1 : 0;
+                int addedStart = direction == FindDirection.Next && scanFromAddedRow ? scanAddedIndex + 1 : 0;
                 if (TryFindInAddedRows(criteria, addTable, addedStart, step: 1, out CallResult? addFailure))
                 {
-                    return addFailure ?? CallResult.Nothing;
+                    if (addFailure is { } failAdd)
+                    {
+                        RestoreCursorAfterFindFailure(
+                            savedAtBof,
+                            savedAtEof,
+                            savedOrdinal,
+                            savedDeletedCurrent,
+                            savedDeletedCursorOrd,
+                            savedDeletedAddedIdx,
+                            savedAtAddedRow,
+                            savedAddedIndex,
+                            savedAddedEof,
+                            savedEmptyAllDeleted);
+                        return failAdd;
+                    }
+                    return CallResult.Nothing;
                 }
             }
         }
@@ -2175,7 +2215,22 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                         : (savedDeletedCurrent && savedDeletedAddedIdx >= 0 ? savedDeletedAddedIdx - 1 : null);
                 if (addedStart is int startAdded && TryFindInAddedRows(criteria, addTable, startAdded, step: -1, out CallResult? addFailure))
                 {
-                    return addFailure ?? CallResult.Nothing;
+                    if (addFailure is { } failAdd)
+                    {
+                        RestoreCursorAfterFindFailure(
+                            savedAtBof,
+                            savedAtEof,
+                            savedOrdinal,
+                            savedDeletedCurrent,
+                            savedDeletedCursorOrd,
+                            savedDeletedAddedIdx,
+                            savedAtAddedRow,
+                            savedAddedIndex,
+                            savedAddedEof,
+                            savedEmptyAllDeleted);
+                        return failAdd;
+                    }
+                    return CallResult.Nothing;
                 }
             }
 
@@ -2199,6 +2254,17 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                     backOrd = curOrdForPrev - 1;
                     if (!MoveCursorToFindStart(backOrd, out backOutcome, out CallResult? moveBackFailure))
                     {
+                        RestoreCursorAfterFindFailure(
+                            savedAtBof,
+                            savedAtEof,
+                            savedOrdinal,
+                            savedDeletedCurrent,
+                            savedDeletedCursorOrd,
+                            savedDeletedAddedIdx,
+                            savedAtAddedRow,
+                            savedAddedIndex,
+                            savedAddedEof,
+                            savedEmptyAllDeleted);
                         return moveBackFailure!.Value;
                     }
                     if (Cursor.Eof && Cursor.RecordCount > 0)
@@ -2225,6 +2291,17 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                     {
                         if (rowFailure is { } failRes)
                         {
+                            RestoreCursorAfterFindFailure(
+                                savedAtBof,
+                                savedAtEof,
+                                savedOrdinal,
+                                savedDeletedCurrent,
+                                savedDeletedCursorOrd,
+                                savedDeletedAddedIdx,
+                                savedAtAddedRow,
+                                savedAddedIndex,
+                                savedAddedEof,
+                                savedEmptyAllDeleted);
                             return failRes;
                         }
                         if (matched)
@@ -2258,7 +2335,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             savedDeletedAddedIdx,
             savedAtAddedRow,
             savedAddedIndex,
-            savedAddedEof);
+            savedAddedEof,
+            savedEmptyAllDeleted);
         return CallResult.Nothing;
     }
 
@@ -2313,6 +2391,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         RowTest tested = criteria.Test((IExpressionRow)Cursor);
         if (tested == RowTest.Match)
         {
+            _emptyAllDeleted = false;
             _deletedCurrent = false;
             _deletedCursorOrdinal = -1;
             _deletedAddedRowIndex = -1;
@@ -2362,6 +2441,12 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 RowTest tested = criteria.Test(reader);
                 if (tested == RowTest.Match)
                 {
+                    if (!Cursor.Eof)
+                    {
+                        _ = Cursor.MoveLast();
+                        _ = Cursor.MoveNext();
+                    }
+                    _emptyAllDeleted = false;
                     _deletedCurrent = false;
                     _deletedCursorOrdinal = -1;
                     _deletedAddedRowIndex = -1;
@@ -2399,13 +2484,15 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         int savedDeletedAddedIdx,
         bool savedAtAddedRow,
         int savedAddedIndex,
-        bool savedAddedEof)
+        bool savedAddedEof,
+        bool savedEmptyAllDeleted)
     {
         if (direction == FindDirection.First)
         {
             MoveOutcome firstOutcome = StepCursorFirstNonDeleted(out int firstOrd);
             if (firstOutcome is MoveOutcome.Moved or MoveOutcome.ReachedBoundary && !Cursor.Bof && !Cursor.Eof)
             {
+                _emptyAllDeleted = false;
                 _deletedCurrent = false;
                 _deletedCursorOrdinal = -1;
                 _deletedAddedRowIndex = -1;
@@ -2418,8 +2505,9 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 CaptureNewlyPopulatedSnapshotRows(firstOrd);
                 return;
             }
-            if (Cursor.Eof && Cursor.FetchFailure is null && _keyset.FirstLiveIndex() is int firstAdded)
+            if ((firstOutcome == MoveOutcome.NoCurrentRecord || Cursor.Eof) && Cursor.FetchFailure is null && _keyset.FirstLiveIndex() is int firstAdded)
             {
+                _emptyAllDeleted = false;
                 _deletedCurrent = false;
                 _deletedCursorOrdinal = -1;
                 _deletedAddedRowIndex = -1;
@@ -2431,6 +2519,16 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 CaptureSeeChangesRow();
                 return;
             }
+            _deletedCurrent = false;
+            _deletedCursorOrdinal = -1;
+            _deletedAddedRowIndex = -1;
+            _addedRowIndex = -1;
+            _addedRowEof = false;
+            _selectOrdinal = -1;
+            if (Cursor.FetchFailure is null && !_keyset.HasLiveAddedRows && (_deletedRows is { Count: > 0 } || _deletedOrdinals is { Count: > 0 } || _keyset.HasAnyAddedSlots))
+            {
+                _emptyAllDeleted = true;
+            }
             _noMatch = true;
             return;
         }
@@ -2440,6 +2538,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             if (_keyset.LastLiveIndex() is int lastAdded)
             {
                 _ = Cursor.MoveLast();
+                _ = Cursor.MoveNext();
+                _emptyAllDeleted = false;
                 _deletedCurrent = false;
                 _deletedCursorOrdinal = -1;
                 _deletedAddedRowIndex = -1;
@@ -2454,6 +2554,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             MoveOutcome lastOutcome = StepCursorLastNonDeleted(out int lastOrd);
             if (lastOutcome is MoveOutcome.Moved or MoveOutcome.ReachedBoundary && !Cursor.Bof && !Cursor.Eof)
             {
+                _emptyAllDeleted = false;
                 _deletedCurrent = false;
                 _deletedCursorOrdinal = -1;
                 _deletedAddedRowIndex = -1;
@@ -2466,13 +2567,80 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 CaptureNewlyPopulatedSnapshotRows(lastOrd);
                 return;
             }
+            _deletedCurrent = false;
+            _deletedCursorOrdinal = -1;
+            _deletedAddedRowIndex = -1;
+            _addedRowIndex = -1;
+            _addedRowEof = false;
+            _selectOrdinal = -1;
+            if (Cursor.FetchFailure is null && !_keyset.HasLiveAddedRows && (_deletedRows is { Count: > 0 } || _deletedOrdinals is { Count: > 0 } || _keyset.HasAnyAddedSlots))
+            {
+                _emptyAllDeleted = true;
+            }
             _noMatch = true;
             return;
         }
 
         _noMatch = true;
+        RestoreSavedPosition(
+            savedAtBof,
+            savedAtEof,
+            savedOrdinal,
+            savedDeletedCurrent,
+            savedDeletedCursorOrd,
+            savedDeletedAddedIdx,
+            savedAtAddedRow,
+            savedAddedIndex,
+            savedAddedEof,
+            savedEmptyAllDeleted);
+    }
+
+    private void RestoreCursorAfterFindFailure(
+        bool savedAtBof,
+        bool savedAtEof,
+        int savedOrdinal,
+        bool savedDeletedCurrent,
+        int savedDeletedCursorOrd,
+        int savedDeletedAddedIdx,
+        bool savedAtAddedRow,
+        int savedAddedIndex,
+        bool savedAddedEof,
+        bool savedEmptyAllDeleted)
+    {
+        if (Cursor.FetchFailure is not null)
+        {
+            return;
+        }
+        RestoreSavedPosition(
+            savedAtBof,
+            savedAtEof,
+            savedOrdinal,
+            savedDeletedCurrent,
+            savedDeletedCursorOrd,
+            savedDeletedAddedIdx,
+            savedAtAddedRow,
+            savedAddedIndex,
+            savedAddedEof,
+            savedEmptyAllDeleted);
+    }
+
+    private void RestoreSavedPosition(
+        bool savedAtBof,
+        bool savedAtEof,
+        int savedOrdinal,
+        bool savedDeletedCurrent,
+        int savedDeletedCursorOrd,
+        int savedDeletedAddedIdx,
+        bool savedAtAddedRow,
+        int savedAddedIndex,
+        bool savedAddedEof,
+        bool savedEmptyAllDeleted)
+    {
         if (savedAtAddedRow && savedAddedIndex >= 0)
         {
+            _ = Cursor.MoveLast();
+            _ = Cursor.MoveNext();
+            _emptyAllDeleted = false;
             _deletedCurrent = false;
             _deletedCursorOrdinal = -1;
             _deletedAddedRowIndex = -1;
@@ -2484,16 +2652,33 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         }
         if (savedDeletedCurrent)
         {
-            if (savedDeletedCursorOrd >= 0)
+            if (savedDeletedAddedIdx >= 0)
+            {
+                _ = Cursor.MoveLast();
+                _ = Cursor.MoveNext();
+            }
+            else if (savedDeletedCursorOrd >= 0)
             {
                 _ = MoveCursorToOrdinal(savedDeletedCursorOrd);
             }
+            _emptyAllDeleted = false;
             _deletedCurrent = true;
             _deletedCursorOrdinal = savedDeletedCursorOrd;
             _deletedAddedRowIndex = savedDeletedAddedIdx;
             _addedRowIndex = -1;
             _addedRowEof = savedAddedEof;
             _selectOrdinal = savedOrdinal;
+            return;
+        }
+        if (savedEmptyAllDeleted)
+        {
+            _emptyAllDeleted = true;
+            _deletedCurrent = false;
+            _deletedCursorOrdinal = -1;
+            _deletedAddedRowIndex = -1;
+            _addedRowIndex = -1;
+            _addedRowEof = false;
+            _selectOrdinal = -1;
             return;
         }
         if (savedAtBof)
@@ -2512,7 +2697,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             _ = Cursor.MoveNext();
             _deletedCurrent = false;
             _addedRowIndex = -1;
-            _addedRowEof = _keyset.HasLiveAddedRows;
+            _addedRowEof = savedAddedEof || _keyset.HasLiveAddedRows;
             _selectOrdinal = savedOrdinal;
             return;
         }

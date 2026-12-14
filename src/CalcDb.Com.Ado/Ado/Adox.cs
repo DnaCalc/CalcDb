@@ -584,6 +584,18 @@ internal sealed unsafe class AdoxTablesObject : AdoObject
                 "NotModelled.AdoxTablesAppendArgument",
                 "ADOX.Tables.Append with a non-Table object is not recorded"));
         }
+        if (draft.IsCatalogBound)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoxAlreadyBoundTableAppend",
+                "ADOX.Tables.Append with an already catalog-bound Table is not recorded"));
+        }
+        if (draft.ParentCatalog is { } existingCat && !ReferenceEquals(existingCat, _catalog))
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoxCrossCatalogAppend",
+                "ADOX.Tables.Append with a Table bound to a different ADOX.Catalog is not recorded"));
+        }
         if (session.ReadOnly)
         {
             return CallResult.Fail(Failure.NotModelled(
@@ -651,7 +663,7 @@ internal sealed unsafe class AdoxTablesObject : AdoObject
                 mutErr.Describe()));
         }
         // Preserve draft object identity and "" Type until Tables.Refresh() (8cfe58fbd6.a1 calls 113-117).
-        if (draft.ParentCatalog is null && _catalog is not null)
+        if (_catalog is not null)
         {
             draft.BindCatalog(_catalog);
         }
@@ -1419,6 +1431,12 @@ internal sealed unsafe class AdoxColumnObject : AdoObject
             return null;
         }
 
+        if (_definedSize < 0)
+        {
+            notModelled = $"ADOX negative DefinedSize {_definedSize} is not modelled";
+            return null;
+        }
+
         switch (_dataType)
         {
             case 2: // adSmallInt
@@ -1490,11 +1508,6 @@ internal sealed unsafe class AdoxColumnObject : AdoObject
                     ImplicitDecimalPrecision: _precision == 0);
             case 202: // adVarWChar
             {
-                if (_definedSize < 0)
-                {
-                    notModelled = $"ADOX negative DefinedSize {_definedSize} is not modelled";
-                    return null;
-                }
                 int size = _definedSize > 0 ? _definedSize : 255;
                 notModelled = null;
                 return new NewField(_name, NewFieldType.Text, Size: size, Required: required, UnicodeCompression: unicodeCompression);
@@ -1504,11 +1517,6 @@ internal sealed unsafe class AdoxColumnObject : AdoObject
                 return new NewField(_name, NewFieldType.Memo, Required: required, UnicodeCompression: unicodeCompression);
             case 204: // adVarBinary
             {
-                if (_definedSize < 0)
-                {
-                    notModelled = $"ADOX negative DefinedSize {_definedSize} is not modelled";
-                    return null;
-                }
                 int binSize = _definedSize > 0 ? _definedSize : 510;
                 notModelled = null;
                 return new NewField(_name, NewFieldType.VarBinary, Size: binSize, Required: requiredOther);
