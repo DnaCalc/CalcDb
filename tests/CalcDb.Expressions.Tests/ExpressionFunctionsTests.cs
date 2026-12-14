@@ -480,10 +480,19 @@ public sealed class ExpressionFunctionsTests
         AssertEvalOpen("Hex('-1')", "NotModelled.HexOctRange");
 
         var bigSchema = new SingleSlotSchema("BG", VarType.I8, StaticType.Value);
+        // evidence/r-def-expr-sql/expr-bigint-stored-compare-convert (call 186[0].1[1].2: Hex(Int64.MaxValue) -> "7FFFFFFFFFFFFFFF"),
+        // evidence/r-fix-expr-sql/bigint-stored-compare-convert (calls 320[0..1]: "7FFFFFFFFFFFFFFF", "5"):
+        // non-negative VT_I8 Hex succeeds, while negative VT_I8, Hex$, and Oct stay refused by name.
         using BoundExpression hexBig = Bind("Hex(BG)", schema: bigSchema);
-        var bigRow = new SingleSlotRow(new NativeVariant { Vt = (ushort)VarType.I8, Int64 = (1L << 53) + 1 });
-        Assert.False(hexBig.Evaluate(bigRow));
+        var posBigRow = new SingleSlotRow(new NativeVariant { Vt = (ushort)VarType.I8, Int64 = (1L << 53) + 1 });
+        Assert.True(hexBig.Evaluate(posBigRow));
+        Assert.Equal("20000000000001", Bstrs.Chars(hexBig.Value.Pointer).ToString());
+        var negBigRow = new SingleSlotRow(new NativeVariant { Vt = (ushort)VarType.I8, Int64 = -1L });
+        Assert.False(hexBig.Evaluate(negBigRow));
         Assert.Equal("NotModelled.HexOctRange", hexBig.LastFailure!.NotModelled);
+        using BoundExpression octBig = Bind("Oct(BG)", schema: bigSchema);
+        Assert.False(octBig.Evaluate(posBigRow));
+        Assert.Equal("NotModelled.HexOctRange", octBig.LastFailure!.NotModelled);
     }
 
     [Theory]

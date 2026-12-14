@@ -1566,7 +1566,17 @@ public static class DdlBinder
             return Fail(BindAce(3376, SqlMessages.TableDoesNotExist(name)), out failure);
         }
         bool inUse = database is ISqlSchemaDatabase sdUse && sdUse.IsTableInUse(name);
-        bool inRel = database is ISqlSchemaDatabase sd && sd.IsTableInRelationship(name);
+        bool inRel = false;
+        if (database is ISqlSchemaDatabase sd && sd.IsTableInRelationship(name))
+        {
+            // r-def-cat-txn/cat-drop-table-in-relation (calls 13, 26, 39), r-fix-cat-txn/cat-drop-table-in-relation
+            // (calls 20, 40, 60, 82-93), r-def-expr-sql/ddl-drop-and-missing-objects (calls 62, 67, 72, 77):
+            // ACE refuses DROP TABLE with 3281 only on the primary/parent side of a relationship; the foreign/child
+            // side succeeds and deletes its relationship(s).
+            inRel = sd.OpenSchemaWriter(out _) is { } writer
+                ? writer.IsTablePrimaryInRelationship(name)
+                : true;
+        }
         if (inUse && inRel)
         {
             return Fail(BindOpen("NotModelled.DdlTableInUsePrecedence", $"held table '{name}' meets relationship error 3281 in DROP TABLE"), out failure);

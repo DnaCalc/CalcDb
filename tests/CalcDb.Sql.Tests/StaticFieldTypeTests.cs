@@ -226,7 +226,7 @@ public sealed class StaticFieldTypeTests
     [InlineData("SELECT MemoCol + MemoCol AS v FROM T")]
     [InlineData("SELECT DT * DT AS v FROM T")]
     [InlineData("SELECT Y + Y AS v FROM T")]
-    [InlineData("SELECT pImplicit + 1 AS v FROM T")]
+    [InlineData("SELECT pImplicit * 1 AS v FROM T")]
     [InlineData("SELECT IIf(True, Null, Null) AS v FROM T")]
     [InlineData("SELECT IIf(True, CInt(1), CInt(2)) AS v FROM T")]
     [InlineData("SELECT IIf(True, CCur(1), 'a') AS v FROM T")]

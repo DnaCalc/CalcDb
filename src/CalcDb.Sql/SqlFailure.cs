@@ -143,12 +143,25 @@ public sealed record SqlFailure(SqlPhase Phase, int Number, string Message, stri
             }
             int stop = failure.Site > start && failure.Site <= source.Length ? failure.Site : end;
             string quote = source[start..Math.Max(start, stop)].TrimEnd();
+            bool exact = failure.ExactExcerpt;
+            if (failure.Message == ExpressionMessages.ExpressionTooComplex
+                && string.Equals(failure.Subject, "Switch", StringComparison.OrdinalIgnoreCase)
+                && failure.Site == start
+                && quote.Length > 1
+                && quote[^1] == ')')
+            {
+                // r-expr-1b/cond-switch-choose-forms (call 127): standalone 20-pair Switch(...) omits its final closing ')' in the
+                // 3075 "Expression too complex in query expression '...'" quote (just like WrongArgumentCount), while
+                // 100-pair Switch(...) (call 131) exceeds 511 code units and is truncated by TruncateAceDescription.
+                quote = quote[..^1];
+                exact = true;
+            }
             string msg = $"{failure.Message[..^InExpression.Length]}{QueryExpression}{quote}'.";
             if (failure.Message == ExpressionMessages.ExpressionTooComplex)
             {
                 msg = TruncateAceDescription(msg);
             }
-            return new SqlFailure(phase, 3075, msg) { ExcerptExact = failure.ExactExcerpt, FromDomainFunction = failure.FromDomainFunction };
+            return new SqlFailure(phase, 3075, msg) { ExcerptExact = exact, FromDomainFunction = failure.FromDomainFunction };
         }
         return Ace(phase, failure.Number, failure.Message) with { FromDomainFunction = failure.FromDomainFunction };
     }

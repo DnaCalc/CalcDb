@@ -1639,6 +1639,179 @@ public sealed unsafe partial class BoundExpression : IDisposable
     }
 
     /// <summary>
+    /// InStrRev(stringcheck, stringmatch[, start[, compare]]) (r-expr-1/inv-string-functions call 65-66,
+    /// r-expr-1b/null-propagation-functions calls 95, 99, r-expr-1b/info-result-vartype-numeric calls 179-180,
+    /// r-expr-1b/str-instr-compare-modes calls 123-171): 2..4 arguments; Null stringcheck, stringmatch, or start
+    /// fails 3464 ("Data type mismatch in criteria expression."); start = 0 or start &lt; -1 fails 5 ("Invalid
+    /// procedure call"); start = -1 (default) searches from the end; start &gt; Len(stringcheck) or empty stringcheck
+    /// returns 0; empty stringmatch returns effective start; compare defaults to 0 (binary), 1 uses host TextOrder,
+    /// other compare values are refused by name. Returns VT_I4 (Long).
+    /// </summary>
+    private bool InStrRev(ref int sp, Instruction ins, out ScalarOutcome result)
+    {
+        int n = ins.Operand, first = sp - n;
+        int d = ins.Descriptor;
+        int site = _descriptors[d].Site;
+        result = default;
+        ScalarOutcome conv1 = default, conv2 = default;
+        try
+        {
+            NativeVariant v1 = _stack[first].Value;
+            NativeVariant v2 = _stack[first + 1].Value;
+            if (v1.Vt == (ushort)VarType.Null || v2.Vt == (ushort)VarType.Null)
+            {
+                result = ScalarOutcome.Fail(ScalarFailure.Ace(AceError.TypeMismatch, site, ScalarOperation.CStr));
+                return true;
+            }
+            if (v1.Vt != (ushort)VarType.Bstr)
+            {
+                conv1 = ScalarKernel.Apply(_descriptors[d], v1, _active);
+                if (!conv1.Succeeded)
+                {
+                    result = conv1;
+                    return true;
+                }
+                v1 = conv1.Value;
+            }
+            if (v2.Vt != (ushort)VarType.Bstr)
+            {
+                conv2 = ScalarKernel.Apply(_descriptors[d + 1], v2, _active);
+                if (!conv2.Succeeded)
+                {
+                    result = conv2;
+                    return true;
+                }
+                v2 = conv2.Value;
+            }
+            int start = -1;
+            if (n >= 3)
+            {
+                NativeVariant vStart = _stack[first + 2].Value;
+                if (vStart.Vt == (ushort)VarType.Null)
+                {
+                    result = ScalarOutcome.Fail(ScalarFailure.Ace(AceError.TypeMismatch, site, ScalarOperation.CLng));
+                    return true;
+                }
+                ScalarOutcome st = ScalarKernel.Apply(_descriptors[d + 2], vStart, _active);
+                if (!st.Succeeded)
+                {
+                    result = st;
+                    return true;
+                }
+                start = (int)st.Value.Int64;
+                if (start == 0 || start < -1)
+                {
+                    result = ScalarOutcome.Fail(ScalarFailure.Ace(AceError.InvalidProcedureCall, site, ScalarOperation.Mid));
+                    return true;
+                }
+                if (start > 1073741824)
+                {
+                    LastFailure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.InStrStartBound", "InStrRev start above 1073741824 is not recorded");
+                    return false;
+                }
+            }
+            int compare = 0;
+            if (n == 4)
+            {
+                NativeVariant vCompare = _stack[first + 3].Value;
+                if (vCompare.Vt == (ushort)VarType.Null)
+                {
+                    result = ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.TextCompareMode, site, ScalarOperation.Mid));
+                    return true;
+                }
+                ScalarOutcome cm = ScalarKernel.Apply(_descriptors[d + 3], vCompare, _active);
+                if (!cm.Succeeded)
+                {
+                    result = cm;
+                    return true;
+                }
+                compare = (int)cm.Value.Int64;
+                if (compare is not (0 or 1))
+                {
+                    result = ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.TextCompareMode, site, ScalarOperation.Mid));
+                    return true;
+                }
+            }
+            ReadOnlySpan<char> s1 = Bstrs.Chars(v1.Pointer);
+            ReadOnlySpan<char> s2 = Bstrs.Chars(v2.Pointer);
+            int pos = 0;
+            if (s1.Length == 0 || start > s1.Length)
+            {
+                pos = 0;
+            }
+            else
+            {
+                int effStart = start == -1 ? s1.Length : start;
+                if (s2.Length == 0)
+                {
+                    pos = effStart;
+                }
+                else if (s2.Length <= effStart)
+                {
+                    ReadOnlySpan<char> slice = s1[..effStart];
+                    if (compare == 0)
+                    {
+                        int idx = slice.LastIndexOf(s2, StringComparison.Ordinal);
+                        pos = idx < 0 ? 0 : idx + 1;
+                    }
+                    else if (_active.TextOrder is { } textOrder)
+                    {
+                        if (ContainsHalfwidthOrFullwidth(s1) || ContainsHalfwidthOrFullwidth(s2))
+                        {
+                            LastFailure = ExpressionFailure.Open(
+                                ExpressionPhase.Evaluate,
+                                "NotModelled.InStrWidthFold",
+                                "InStrRev text compare with halfwidth/fullwidth form is not recorded");
+                            return false;
+                        }
+                        if (CountVariableLengthCollationChars(s1) > 0 || ContainsVariableLengthCollationChar(s2))
+                        {
+                            LastFailure = ExpressionFailure.Open(
+                                ExpressionPhase.Evaluate,
+                                "NotModelled.InStrVariableLengthCollation",
+                                "InStrRev text compare with variable-length collation equivalence is not recorded");
+                            return false;
+                        }
+                        for (int i = effStart - s2.Length; i >= 0; i--)
+                        {
+                            if (!textOrder.TryCompare(slice.Slice(i, s2.Length), s2, out int cmp))
+                            {
+                                LastFailure = ExpressionFailure.Open(
+                                    ExpressionPhase.Evaluate,
+                                    "NotModelled.SortOrder",
+                                    $"InStrRev text compare outside recorded non-General repertoire ({textOrder.Identity})");
+                                return false;
+                            }
+                            if (cmp == 0)
+                            {
+                                pos = i + 1;
+                                break;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        result = ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.TextCompareMode, site, ScalarOperation.Mid));
+                        return true;
+                    }
+                }
+            }
+            result = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.I4, Int64 = (uint)pos });
+            return true;
+        }
+        finally
+        {
+            conv1.Clear();
+            conv2.Clear();
+            for (int i = first; i < sp; i++)
+            {
+                Release(ref _stack[i]);
+            }
+            sp = first;
+        }
+    }
+
+    /// <summary>
     /// StrComp(string1, string2[, compare]) (r-expr-1b/str-strcomp-and-text-operators, r-expr-1b/null-propagation-functions,
     /// r-expr-1/pat-15-strcomp-selector, r-sort-3b/lg-compare-ops, r-sort-3b/memo-compare-ops,
     /// r-def-expr-sql/str-stored-instr-strcomp): compare=0 is UTF-16 code-unit order (VT_I2 -1/0/1); compare=1 (or omitted)
@@ -3461,7 +3634,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
                         throw Open("NotModelled.ChooseArityLimit", $"Choose with {n} arguments (up to 21 succeeds and 101 fails 3075 in r-expr-1b/cond-switch-choose-forms)");
                     }
                     break;
-                case ExprFunction.InStr or ExprFunction.InStrB:
+                case ExprFunction.InStr or ExprFunction.InStrB or ExprFunction.InStrRev:
                     if (n is < 2 or > 4)
                     {
                         throw WrongArity(node.Text!, n, node.Offset);
@@ -3587,6 +3760,12 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     Descriptor(ScalarOperation.CLng, node.Offset, 1, n >= 3 ? contracts[0] : default, default);
                     Descriptor(ScalarOperation.CStr, node.Offset, 1, contracts[n >= 3 ? 1 : 0], default);
                     Descriptor(ScalarOperation.CStr, node.Offset, 1, contracts[n >= 3 ? 2 : 1], default);
+                    Descriptor(ScalarOperation.CLng, node.Offset, 1, n == 4 ? contracts[3] : default, default);
+                    break;
+                case ExprFunction.InStrRev:
+                    Descriptor(ScalarOperation.CStr, node.Offset, 1, contracts[0], default);
+                    Descriptor(ScalarOperation.CStr, node.Offset, 1, contracts[1], default);
+                    Descriptor(ScalarOperation.CLng, node.Offset, 1, n >= 3 ? contracts[2] : default, default);
                     Descriptor(ScalarOperation.CLng, node.Offset, 1, n == 4 ? contracts[3] : default, default);
                     break;
                 case ExprFunction.StrComp:

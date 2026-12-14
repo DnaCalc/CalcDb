@@ -819,6 +819,13 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             {
                 return false;
             }
+            if (source.Vt == (ushort)VarType.Decimal)
+            {
+                // r-def-expr-sql/expr-bigint-stored-arith (2^62 + 1.5 -> 3464) vs r-expr-1/b-integer-widening (-1 + 0.5 -> VT_I8 0):
+                // VT_DECIMAL -> BigInt (16) projection threshold is unrecorded; refuse honestly instead of mapping through VariantChangeTypeEx.
+                failure = SqlFailure.Open(phase, "NotModelled.BigIntProjection.Decimal", "projecting VT_DECIMAL into BigInt (16) is not recorded");
+                return false;
+            }
             // evidence/r-def-expr-sql/expr-bigint-stored-arith, evidence/r-q47-bigint-expr-edges/bi-select-arith-*:
             // Projected dbBigInt (16) converts inner expression values (e.g. VT_R8 from '/', overflowed '+', '-', '*', '-B')
             // to VT_I8 via VariantChangeTypeEx; out-of-range fails 6 (Overflow), mismatch fails 3464.

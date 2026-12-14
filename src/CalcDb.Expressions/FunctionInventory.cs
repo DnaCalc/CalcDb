@@ -61,6 +61,7 @@ internal enum ExprFunction : byte
     RightB,
     MidB,
     InStrB,
+    InStrRev,
     Hex,
     HexDollar,
     Oct,
@@ -237,6 +238,7 @@ public static class FunctionInventory
         Expr("RightB", ExprFunction.RightB);
         Expr("MidB", ExprFunction.MidB);
         Expr("InStrB", ExprFunction.InStrB);
+        Expr("InStrRev", ExprFunction.InStrRev);
         Expr("Hex", ExprFunction.Hex);
         Expr("Hex$", ExprFunction.HexDollar);
         Expr("Oct", ExprFunction.Oct);
@@ -371,6 +373,8 @@ public static class FunctionInventory
         "REPLICATE", "REVERSE", "STUFF", "CHARINDEX", "ASCII", "CHAR", "NCHAR", "UNICODE",
         "SIGN", "LN",
         "USER", "DATABASE", "VERSION", "LAST_INSERT_ID", "DB_NAME", "OBJECT_ID",
+        // r-expr-1/bind-names-and-literals (6d103e5942.a1 call 61: SELECT NoSuchFunc(1) FROM One -> 3085).
+        "NoSuchFunc",
     };
 
     public static bool IsQueryOnlyUnknownFunction(string name) => QueryOnlyUnknownFunctions.Contains(name);
