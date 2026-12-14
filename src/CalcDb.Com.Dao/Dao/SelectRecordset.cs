@@ -249,12 +249,16 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     private SelectCloneFamily? _selectFamily;
     private PlanRef? _planRef;
     private bool _familyPopulatedHere;
+    private bool _rowZeroBookmarked;
+    private bool _visitedIntermediateRow;
+    private bool _lastRowViaDirectMoveLast;
 
     private sealed class SelectCloneFamily
     {
         public readonly SelectRecordsetObject Root;
         public readonly List<SelectRecordsetObject> Live = [];
         public bool FullyPopulated;
+        public bool RowZeroBookmarked;
 
         public SelectCloneFamily(SelectRecordsetObject root)
         {
@@ -827,17 +831,24 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
 
     private CallResult PropertiesCollection()
     {
-        if (!IsUnionSnapshot || _queryEntry is null)
+        if (IsUnionSnapshot && _queryEntry is not null)
         {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.QueryRecordsetProperties", $"Recordset.Properties on type {RecordsetType} SELECT (not recorded)"));
+            PropertyMap? stored = Database.StoredProperties(_queryEntry, out string? failure);
+            if (failure is not null)
+            {
+                return CallResult.Fail(Failure.NotImplemented("Recordset.Properties when the query's property blob cannot be read: " + failure));
+            }
+            _properties ??= new PropertiesObject(this, BuiltInProperties.With(BuiltInProperties.Recordset, stored));
+            return Object(_properties);
         }
-        PropertyMap? stored = Database.StoredProperties(_queryEntry, out string? failure);
-        if (failure is not null)
+        if (!IsMdb && !_isDerived && _queryEntry is null && _isSingleTableRowSelect && RecordsetType == 4 && _options == 0 && Database.ReadOnly)
         {
-            return CallResult.Fail(Failure.NotImplemented("Recordset.Properties when the query's property blob cannot be read: " + failure));
+            // r-wire/ident-properties calls 28-29, r-wire/ident-clone-sharing calls 10-11:
+            // ad-hoc single-table SELECT snapshot (type 4) on read-only ACCDB exposes the 32 built-in Recordset properties.
+            _properties ??= new PropertiesObject(this, BuiltInProperties.Recordset);
+            return Object(_properties);
         }
-        _properties ??= new PropertiesObject(this, BuiltInProperties.With(BuiltInProperties.Recordset, stored));
-        return Object(_properties);
+        return CallResult.Fail(Failure.NotModelled("NotModelled.QueryRecordsetProperties", $"Recordset.Properties on type {RecordsetType} SELECT (not recorded)"));
     }
 
     private CallResult Transactions() => RecordsetType == 2
@@ -1456,6 +1467,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             _addedRowEof = false;
             _noMatch = false;
             _selectOrdinal = Cursor.Bof || Cursor.Eof ? -1 : rawOrd;
+            _lastRowViaDirectMoveLast = false;
             CaptureNewlyPopulatedSnapshotRows(_selectOrdinal);
         }
         return result;
@@ -1507,6 +1519,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             CaptureSeeChangesRow();
             return CallResult.Nothing;
         }
+        int prevOrdinalBeforeLast = _selectOrdinal;
         MoveOutcome lastOutcome = StepCursorLastNonDeleted(out int rawOrd);
         if (Cursor.Bof && Cursor.FetchFailure is null && (_deletedRows is { Count: > 0 } || _keyset.HasAnyAddedSlots))
         {
@@ -1530,6 +1543,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             _addedRowIndex = -1;
             _addedRowEof = false;
             _selectOrdinal = Cursor.Bof || Cursor.Eof ? -1 : rawOrd;
+            _lastRowViaDirectMoveLast = !_visitedIntermediateRow && prevOrdinalBeforeLast == 0 && _selectOrdinal > 0;
             _familyPopulatedHere = true;
             if (_selectFamily is not null)
             {
@@ -1628,6 +1642,11 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             _deletedAddedRowIndex = -1;
             _noMatch = false;
             _selectOrdinal = Cursor.Bof || Cursor.Eof ? -1 : nextOrdinal;
+            _lastRowViaDirectMoveLast = false;
+            if (_selectOrdinal > 0)
+            {
+                _visitedIntermediateRow = true;
+            }
             if (Cursor.Eof)
             {
                 _familyPopulatedHere = true;
@@ -1734,6 +1753,11 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             _deletedAddedRowIndex = -1;
             _noMatch = false;
             _selectOrdinal = Cursor.Bof || Cursor.Eof ? -1 : prevOrd;
+            _lastRowViaDirectMoveLast = false;
+            if (_selectOrdinal > 0)
+            {
+                _visitedIntermediateRow = true;
+            }
             SyncEmptyAllDeleted();
         }
         return result;
@@ -1851,6 +1875,35 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.QueryRecordsetBookmark",
                 "Recordset.Bookmark on a saved UNION snapshot after movement or without a current row (not recorded)"));
+        }
+        if (!IsMdb && !_isDerived && _isSingleTableRowSelect && _hasOrderBy && RecordsetType == 4 && _options == 0 && !_appendOnly && Plan.Parameters.Count == 0)
+        {
+            if (_deletedCurrent || IsAtBof || IsAtEof || _selectOrdinal < 0)
+            {
+                return Fail(3021, DaoErrors.NoCurrentRecord);
+            }
+            if (_selectOrdinal == 0)
+            {
+                // r-q24-bookmarks/q4-dyn-beside-select-snapshot, r2-q1-snap-w-beside-queries,
+                // r-txn-1b/rs-types-after-rollback, r-wire/ident-clone-sharing calls 12, 13, 21:
+                // ordered single-table ACCDB SELECT snapshot Bookmark at row 0 is 01000000.
+                _rowZeroBookmarked = true;
+                if (_selectFamily is not null)
+                {
+                    _selectFamily.RowZeroBookmarked = true;
+                }
+                return Bytes(BitConverter.GetBytes(1));
+            }
+            bool rowZeroSeen = _rowZeroBookmarked || _selectFamily is { RowZeroBookmarked: true };
+            if (rowZeroSeen && _lastRowViaDirectMoveLast && _selectOrdinal > 0 && _selectOrdinal == (int)Cursor.RecordCount - 1)
+            {
+                // r-wire/ident-clone-sharing call 20: after row 0's bookmark (01000000) was read and MoveLast
+                // positioned directly from row 0 onto the last row, Bookmark returns 02000000.
+                return Bytes(BitConverter.GetBytes(2));
+            }
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.QueryRecordsetBookmark",
+                "Recordset.Bookmark on an ordered SELECT snapshot at an intermediate row, after walking intermediate rows, or before row 0 was bookmarked (not recorded)"));
         }
         if (!_isSingleTableRowSelect || _appendOnly || RecordsetType != 2)
         {
@@ -2076,9 +2129,44 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         BoundExpression? criteria = BindSelectCriteria(text, out ExpressionFailure? exprFailure);
         if (criteria is null)
         {
-            return exprFailure!.IsNotModelled
-                ? CallResult.Fail(Failure.NotModelled(exprFailure.NotModelled!, exprFailure.Message))
-                : Fail(exprFailure.Number, exprFailure.Message);
+            if (exprFailure!.IsNotModelled)
+            {
+                return CallResult.Fail(Failure.NotModelled(exprFailure.NotModelled!, exprFailure.Message));
+            }
+            _frame?.Discard();
+            if (_joinFrames is not null)
+            {
+                _joinFrames[0]?.Discard();
+                _joinFrames[1]?.Discard();
+                _dirtyJoinSource = -1;
+                _joinCurrentChildAbsent = false;
+                _joinAddNew = false;
+            }
+            if (direction == FindDirection.First)
+            {
+                if (_emptyAllDeleted || _selectBeforeAndAfter || _deletedRows is { Count: > 0 } || _deletedJoinChildRows is { Count: > 0 } || _keyset.HasAnyAddedSlots)
+                {
+                    return CallResult.Fail(Failure.NotModelled(
+                        "NotModelled.QueryRecordsetFindFailureAfterDelete",
+                        "FindFirst criteria failure on a SELECT recordset with deleted or added rows is not recorded"));
+                }
+                if (Cursor.MoveFirst() is MoveOutcome.Moved or MoveOutcome.ReachedBoundary)
+                {
+                    // r-wire/opt-find-criteria calls 10-12: a FindFirst criteria failure moves a non-empty recordset
+                    // to its first row while leaving NoMatch unchanged (matching PopulationCursor.CriteriaFailed).
+                    _selectOrdinal = 0;
+                    _deletedCurrent = false;
+                    _deletedCursorOrdinal = -1;
+                    _deletedAddedRowIndex = -1;
+                    _emptyAllDeleted = false;
+                    _addedRowIndex = -1;
+                    _addedRowEof = false;
+                    _movedSinceOpen = true;
+                    _lastRowViaDirectMoveLast = false;
+                    CaptureSeeChangesRow();
+                }
+            }
+            return Fail(exprFailure.Number, exprFailure.Message);
         }
         _frame?.Discard();
         if (_joinFrames is not null)
@@ -2168,6 +2256,21 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                     {
                         if (rowFailure is { } failRes)
                         {
+                            if (direction == FindDirection.First && ord == 0)
+                            {
+                                // r-wire/opt-find-criteria calls 25-27: FindFirst failure on row 0 keeps row 0 current and leaves NoMatch unchanged.
+                                _selectOrdinal = 0;
+                                _deletedCurrent = false;
+                                _deletedCursorOrdinal = -1;
+                                _deletedAddedRowIndex = -1;
+                                _emptyAllDeleted = false;
+                                _addedRowIndex = -1;
+                                _addedRowEof = false;
+                                _movedSinceOpen = true;
+                                _lastRowViaDirectMoveLast = false;
+                                CaptureSeeChangesRow();
+                                return failRes;
+                            }
                             RestoreCursorAfterFindFailure(
                                 savedAtBof,
                                 savedAtEof,
@@ -3090,14 +3193,52 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
 
     private CallResult Move(nint rowsArg, nint startBookmark)
     {
-        if (startBookmark != 0)
-        {
-            return CallResult.Fail(Failure.NotImplemented("Move with a StartBookmark"));
-        }
         int? rows = Args.Int32(rowsArg, omitted: null);
         if (rows is null)
         {
             return CallResult.Fail(Failure.NotImplemented("Move with a Rows argument that is not a number"));
+        }
+        if (startBookmark != 0)
+        {
+            NativeVariant sbDeref = ByRefValues.Dereference(Args.Cell(startBookmark));
+            NativeVariant* sb = &sbDeref;
+            VarType sbVt = (VarType)sb->Vt;
+            if (TypedCall.IsMissing(sb))
+            {
+                // DISP_E_PARAMNOTFOUND is omitted on every cursor type (r-wire/opt-move call 14).
+            }
+            else if (RecordsetType != 4 || (_options & 256) != 0)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.QueryRecordsetMoveStartBookmark",
+                    $"Move with {sbVt} StartBookmark on type {RecordsetType} (options 0x{_options:X}) SELECT recordset (only snapshot type 4 without dbForwardOnly is recorded in r-wire/opt-move)"));
+            }
+            else if (sbVt is VarType.Empty or VarType.Null)
+            {
+                // r-wire/opt-move calls 20, 26: Empty and Null StartBookmark are treated as omitted on SELECT snapshot.
+            }
+            else if (sbVt == VarType.I4)
+            {
+                // r-wire/opt-move calls 86-90: VT_I4 StartBookmark fails DAO 3159 ("Not a valid bookmark.") without IErrorInfo and leaves position unchanged.
+                return Fail(3159, "Not a valid bookmark.");
+            }
+            else if (sbVt == (VarType.Array | VarType.UI1) && sb->Pointer != 0 && SafeArrays.ElementType(sb->Pointer) == VarType.UI1)
+            {
+                (int Lower, int Count)[] shape = SafeArrays.Shape(sb->Pointer);
+                if (shape.Length != 1 || shape[0].Count != 0)
+                {
+                    return CallResult.Fail(Failure.NotModelled(
+                        "NotModelled.QueryRecordsetMoveStartBookmark",
+                        "Move with a non-empty or multi-dimensional Byte array StartBookmark on a SELECT recordset (not recorded)"));
+                }
+                // r-wire/opt-move calls 80-84: empty [0+0] Byte array StartBookmark is treated as omitted on SELECT snapshot.
+            }
+            else
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.QueryRecordsetMoveStartBookmark",
+                    $"Move with StartBookmark of type {sbVt} on a SELECT recordset (not recorded)"));
+            }
         }
         if ((_options & 256) != 0 && rows.Value < 0)
         {
@@ -3193,6 +3334,11 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             else
             {
                 _selectOrdinal = Math.Max(0, prevOrdinal + rows.Value);
+            }
+            _lastRowViaDirectMoveLast = false;
+            if (_selectOrdinal > 0)
+            {
+                _visitedIntermediateRow = true;
             }
             if (Cursor.Eof)
             {
@@ -3561,7 +3707,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             // with Filter = "", Sort = "", surviving parent Close().
             return SelectRoute.OpenDerived(Database, this, spec, RecordsetType, filter: "", sort: "", typeArg: 0, optionsArg: 0);
         }
-        if (!_isDerived
+        bool allowWritableDynasetClone = !_isDerived
             && !IsMdb
             && !Database.ReadOnly
             && RecordsetType == 2
@@ -3573,7 +3719,22 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             && _openLevels.Length <= 1
             && _deletedRows is not { Count: > 0 }
             && !_keyset.HasAnyAddedSlots
-            && PrimarySession.Cache.PublishedSerial == _openPublishedSerial)
+            && PrimarySession.Cache.PublishedSerial == _openPublishedSerial;
+        // r-wire/ident-across-movement call 28, r-wire/ident-clone-sharing call 5:
+        // Clone of a non-derived read-only-database ACCDB single-table ORDER BY snapshot (type 4, Options 0)
+        // opens an independent cursor at row 0 sharing Plan lifetime and bookmark state, surviving parent Close().
+        bool allowReadOnlySnapshotClone = !_isDerived
+            && !IsMdb
+            && Database.ReadOnly
+            && RecordsetType == 4
+            && _options == 0
+            && _isSingleTableRowSelect
+            && _hasOrderBy
+            && Plan.Parameters.Count == 0
+            && !_appendOnly
+            && Database.Workspace.Transactions.Depth == 0
+            && _openLevels.Length == 0;
+        if (allowWritableDynasetClone || allowReadOnlySnapshotClone)
         {
             // r-dao-1-err-1/life-recordset-querydef-release call 6; r-q-cursor-dao/life-clone-population-order calls 11, 19, 30;
             // r-def-cursor-dao/delete-by-other-cursor-current-row calls 122-161 (depth 1):
@@ -3595,7 +3756,11 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             }
             if (_selectFamily is null)
             {
-                _selectFamily = new SelectCloneFamily(this);
+                _selectFamily = new SelectCloneFamily(this) { RowZeroBookmarked = _rowZeroBookmarked };
+            }
+            else if (_rowZeroBookmarked)
+            {
+                _selectFamily.RowZeroBookmarked = true;
             }
             _planRef ??= new PlanRef();
             if (_familyPopulatedHere || Cursor.Eof)
@@ -3623,7 +3788,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 _queryEntry,
                 _selectFamily,
                 _planRef);
-            if (_selectFamily.FullyPopulated)
+            if (RecordsetType == 2 && _selectFamily.FullyPopulated)
             {
                 clone.EnsureFamilyPopulation();
             }
@@ -3770,6 +3935,9 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         _openOverlay = Database.Workspace.Transactions.OverlayOf(primarySession.Cache);
         _openOverlaySnapshot = RecordsetType == 4 && _openOverlay is { } overlay ? CaptureOverlayPages(overlay) : null;
         _openPublishedSerial = primarySession.Cache.PublishedSerial;
+        _rowZeroBookmarked = false;
+        _visitedIntermediateRow = false;
+        _lastRowViaDirectMoveLast = false;
         if (_selectFamily is { } fam)
         {
             fam.Live.Remove(this);

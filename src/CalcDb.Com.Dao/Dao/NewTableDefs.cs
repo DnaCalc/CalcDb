@@ -481,13 +481,67 @@ internal sealed unsafe class NewFieldObject : DaoObject
 
     /// <summary>
     /// Shared factory for draft (<c>NewTableDefObject.CreateField</c>) and attached (<c>TableDefObject.CreateField</c>)
-    /// fields (r-dao-1-err-1/draft-tabledef-field, r-q46-dao-ddl-multi/cf-*).
+    /// fields (r-dao-1-err-1/draft-tabledef-field, r-q46-dao-ddl-multi/cf-*, r-wire/opt-createfield).
     /// </summary>
     public static CallResult Create(EngineState engine, bool forAttachedTable, bool isJet4, nint name, nint type, nint size)
     {
-        string fieldName = name == 0 ? "" : Args.Text(name) ?? "";
-        int? fieldType = Args.Int32(type, 0);
-        int? fieldSize = Args.Int32(size, 0);
+        bool nameOmitted = name == 0 || TypedCall.IsMissing(Args.Cell(name));
+        string fieldName;
+        if (nameOmitted)
+        {
+            fieldName = "";
+        }
+        else if (Args.TypeOf(name) is VarType.Empty or VarType.Null)
+        {
+            // r-wire/opt-createfield calls 95, 101: draft CreateField(VT_EMPTY) and CreateField(VT_NULL)
+            // fail DAO 3001 ("Invalid argument.") from DAO.TableDef without IErrorInfo.
+            return forAttachedTable
+                ? CallResult.Fail(Failure.NotModelled("NotModelled.DaoAttachedCreateFieldArgType", $"attached TableDef.CreateField Name with {Args.TypeOf(name)} is not recorded"))
+                : CallResult.Fail(Failure.Dao(3001, "DAO.TableDef", DaoErrors.InvalidArgument));
+        }
+        else
+        {
+            fieldName = Args.Text(name) ?? "";
+        }
+
+        bool typeOmitted = type == 0 || TypedCall.IsMissing(Args.Cell(type));
+        int? fieldType;
+        if (typeOmitted)
+        {
+            fieldType = 0;
+        }
+        else if (Args.TypeOf(type) is VarType.Empty or VarType.Null)
+        {
+            // r-wire/opt-createfield calls 17, 23, 71: draft CreateField with VT_EMPTY or VT_NULL Type
+            // fails DAO 3421 ("Data type conversion error.") from DAO.TableDef without IErrorInfo.
+            return forAttachedTable
+                ? CallResult.Fail(Failure.NotModelled("NotModelled.DaoAttachedCreateFieldArgType", $"attached TableDef.CreateField Type with {Args.TypeOf(type)} is not recorded"))
+                : CallResult.Fail(Failure.Dao(3421, "DAO.TableDef", DaoErrors.ConversionError));
+        }
+        else
+        {
+            fieldType = Args.Int32(type, null);
+        }
+
+        bool sizeOmitted = size == 0 || TypedCall.IsMissing(Args.Cell(size));
+        int? fieldSize;
+        if (sizeOmitted)
+        {
+            fieldSize = 0;
+        }
+        else if (Args.TypeOf(size) is VarType.Empty or VarType.Null)
+        {
+            // r-wire/opt-createfield calls 41, 47: draft CreateField with VT_EMPTY or VT_NULL Size
+            // fails DAO 3421 ("Data type conversion error.") from DAO.TableDef without IErrorInfo.
+            return forAttachedTable
+                ? CallResult.Fail(Failure.NotModelled("NotModelled.DaoAttachedCreateFieldArgType", $"attached TableDef.CreateField Size with {Args.TypeOf(size)} is not recorded"))
+                : CallResult.Fail(Failure.Dao(3421, "DAO.TableDef", DaoErrors.ConversionError));
+        }
+        else
+        {
+            fieldSize = Args.Int32(size, null);
+        }
+
         if (fieldType is not int t || fieldSize is not int s)
         {
             return CallResult.Fail(Failure.NotImplemented("CreateField with a Type or Size that does not convert to a number"));
@@ -555,12 +609,18 @@ internal sealed unsafe class NewFieldObject : DaoObject
             decField.Release();
             return decResult;
         }
-        bool sizeOmitted = size == 0 || TypedCall.IsMissing(Args.Cell(size));
         int resolvedSize;
         switch (t)
         {
             case 0:
-                resolvedSize = s;
+                // r-wire/opt-createfield calls 65-69: omitted Type (0) keeps Size = 0 even when Size = 20 is supplied.
+                if (!typeOmitted && !sizeOmitted && s != 0)
+                {
+                    return CallResult.Fail(Failure.NotModelled(
+                        "NotModelled.DaoCreateFieldExplicitZeroTypeSize",
+                        $"TableDef.CreateField with explicit Type = 0 and non-zero Size = {s} is not recorded"));
+                }
+                resolvedSize = 0;
                 break;
             case DbBoolean:
             case DbByte:

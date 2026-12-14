@@ -627,14 +627,15 @@ internal sealed unsafe class DatabaseObject : DaoObject
         member.Name == "OpenRecordset" ? InvalidArgumentCount() : null;
 
     /// <summary>
-    /// OpenRecordset Name (p0, declared BSTR): Missing fails 3001 with IErrorInfo (r-wire/opt-openrecordset call 124);
-    /// DISP_E_TYPEMISMATCH (Null, object) fails 3421 with IErrorInfo (r-dao-1-err-1/err-bind-types calls 29, 41;
-    /// r-wire/opt-openrecordset call 118).
+    /// OpenRecordset Name and Execute Query (p0, declared BSTR): Missing fails 3001 with IErrorInfo
+    /// (r-wire/opt-openrecordset call 124; r-wire/opt-execute call 28); DISP_E_TYPEMISMATCH (Null, object) fails 3421
+    /// with IErrorInfo (r-dao-1-err-1/err-bind-types calls 29, 41; r-wire/opt-openrecordset call 118;
+    /// r-wire/opt-execute call 26).
     /// </summary>
     protected override Failure? ArgumentConversionFailure(MemberDecl member, ArgumentConversion conversion) => member.Name switch
     {
-        "OpenRecordset" when conversion is { Parameter: 0, Reason: ArgumentConversionReason.Missing } => InvalidArgumentCount(),
-        "OpenRecordset" when conversion is { Parameter: 0, Reason: ArgumentConversionReason.TypeMismatch } =>
+        "OpenRecordset" or "Execute" when conversion is { Parameter: 0, Reason: ArgumentConversionReason.Missing } => InvalidArgumentCount(),
+        "OpenRecordset" or "Execute" when conversion is { Parameter: 0, Reason: ArgumentConversionReason.TypeMismatch } =>
             Failure.Dao(3421, Source, DaoErrors.ConversionError) with { PublishesErrorInfo = true },
         _ => null,
     };
@@ -1775,7 +1776,17 @@ internal sealed unsafe class DatabaseObject : DaoObject
     {
         if (Args.Int32(optionsArg, omitted: 0) is not { } options)
         {
-            return Args.TypeOf(optionsArg) == Foundation.VarType.Bstr ? Fail(3421, DaoErrors.ConversionError) : CallResult.Fail(Failure.NotImplemented("Execute with an Options argument that is not numeric"));
+            // r-dao-1-err-1/err-bind-types; r-wire/opt-execute calls 10-11: non-numeric BSTR or VT_NULL Options
+            // fails DAO 3421 from DAO.Database without IErrorInfo and leaves RecordsAffected unchanged.
+            return Args.TypeOf(optionsArg) is Foundation.VarType.Bstr or Foundation.VarType.Null
+                ? Fail(3421, DaoErrors.ConversionError)
+                : CallResult.Fail(Failure.NotImplemented("Execute with an Options argument that is not numeric"));
+        }
+        if (optionsArg != 0 && Args.TypeOf(optionsArg) == Foundation.VarType.Bool && options == -1)
+        {
+            // r-wire/opt-execute calls 18-19: VT_BOOL -1 Options fails DAO 3001 ("Invalid argument.") from DAO.Database
+            // without IErrorInfo and leaves RecordsAffected unchanged.
+            return Fail(3001, DaoErrors.InvalidArgument);
         }
         string sql = Args.Text(query) ?? "";
         if (SelectRoute.IsSelect(sql))
@@ -2174,6 +2185,12 @@ internal sealed unsafe class DatabaseObject : DaoObject
         int attr = 0;
         if (attributes != 0 && !TypedCall.IsMissing(Args.Cell(attributes)))
         {
+            if (Args.TypeOf(attributes) is CalcDb.Foundation.VarType.Empty or CalcDb.Foundation.VarType.Null)
+            {
+                // r-wire/opt-createtabledef calls 16, 22: VT_EMPTY or VT_NULL Attributes fails DAO 3001 ("Invalid argument.")
+                // from DAO.Database without IErrorInfo.
+                return Fail(3001, DaoErrors.InvalidArgument);
+            }
             if (Args.Int32(attributes, null) is not int parsedAttr)
             {
                 return CallResult.Fail(Failure.NotImplemented("CreateTableDef with non-numeric Attributes"));
