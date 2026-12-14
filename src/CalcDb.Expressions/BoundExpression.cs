@@ -684,24 +684,17 @@ public sealed unsafe partial class BoundExpression : IDisposable
         }
         ref Slot top = ref _stack[0];
         RowTest verdict;
-        switch ((VarType)top.Value.Vt)
+        if (top.ExtendedDateTimeTag)
         {
-            case VarType.Null:
-                verdict = RowTest.NoMatch;
-                break;
-            case VarType.UI1:
-                verdict = (byte)top.Value.Int64 != 0 ? RowTest.Match : RowTest.NoMatch;
-                break;
-            case VarType.I2 or VarType.Bool:
-                // r-cursor-1b/filter-expression-forms #333 (rs.Filter = 1 -> "1"): any non-zero integer/Bool matches, 0 does not match.
-                verdict = (short)top.Value.Int64 != 0 ? RowTest.Match : RowTest.NoMatch;
-                break;
-            case VarType.I4:
-                verdict = (int)top.Value.Int64 != 0 ? RowTest.Match : RowTest.NoMatch;
-                break;
-            default:
-                verdict = NotTruth();
-                break;
+            verdict = NotTruth();
+        }
+        else if (TryEvalTruth(top.Value, ScalarDescriptor.Unary(ScalarOperation.CDbl, 0, OperandContract.Expression), "NotModelled.PredicateValue", "WHERE/predicate", predicateOnly: true, out bool truth))
+        {
+            verdict = truth ? RowTest.Match : RowTest.NoMatch;
+        }
+        else
+        {
+            verdict = RowTest.Failed;
         }
         Release(ref top);
         return verdict;
@@ -940,9 +933,12 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     }
                     // r-expr-1/pat-06-null-and-operand-order call 70 ([ps]=Null LIKE [pp]='*' -> VT_NULL):
                     // runtime LIKE with a non-literal pattern propagates Null whenever either operand is Null.
+                    ExpressionContext likeContext = ins.Operand != 0 && !_active.Ansi92Like
+                        ? _active.WithAnsi92Like(true)
+                        : _active;
                     r = (VarType)stack[sp - 2].Value.Vt == VarType.Null || (VarType)stack[sp - 1].Value.Vt == VarType.Null
                         ? ScalarOutcome.Of(ScalarLiterals.Null)
-                        : ScalarKernel.Match(_descriptors[ins.Descriptor], stack[sp - 2].Value, stack[sp - 1].Value, _active);
+                        : ScalarKernel.Match(_descriptors[ins.Descriptor], stack[sp - 2].Value, stack[sp - 1].Value, likeContext);
                     Release(ref stack[sp - 1]);
                     Release(ref stack[sp - 2]);
                     sp -= 2;
@@ -2900,6 +2896,11 @@ public sealed unsafe partial class BoundExpression : IDisposable
 
         private Bound Like(SyntaxNode node, int at)
         {
+            if ((!Query || calculatedColumn) && node.Alike)
+            {
+                throw Open("NotModelled.Alike", "ALIKE outside a SQL query is not recorded");
+            }
+            bool effectiveAnsi92 = ansi92Like || node.Alike;
             SyntaxNode pattern = node.Right!;
             if (Find)
             {
@@ -2908,7 +2909,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     && pattern is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text, Text: { } likeText } likeLit
                     && Indexed(likeField) is { } likeCol
                     && IsIndexedText(likeCol)
-                    && (likeText == "*" || (likeLit.DoubledDelimiter && System.Text.Ascii.IsValid(likeText) && IsCollationPrefixPattern(likeText, ansi92Like, out _))))
+                    && (likeText == "*" || (likeLit.DoubledDelimiter && System.Text.Ascii.IsValid(likeText) && IsCollationPrefixPattern(likeText, effectiveAnsi92, out _))))
                 {
                     // r-cursor-1b/find-like-patterns calls 276/285/294 (`S Like '*'`) and 411/420 (`S Like 'O''B*'`):
                     // indexed-Text Find LIKE against '*' alone or an ASCII prefix literal with a doubled delimiter returns NoMatch (-1);
@@ -2938,11 +2939,11 @@ public sealed unsafe partial class BoundExpression : IDisposable
                 {
                     throw Open("NotModelled.IndexedLike", "LIKE with a non-literal pattern on a Text field that leads an ascending index, in a query");
                 }
-                if (literalText.Contains(ansi92Like ? "%%" : "**", StringComparison.Ordinal))
+                if (literalText.Contains(effectiveAnsi92 ? "%%" : "**", StringComparison.Ordinal))
                 {
-                    throw Open("NotModelled.IndexedLike", $"LIKE with consecutive '{(ansi92Like ? '%' : '*')}' wildcards on a Text field that leads an ascending index, in a query");
+                    throw Open("NotModelled.IndexedLike", $"LIKE with consecutive '{(effectiveAnsi92 ? '%' : '*')}' wildcards on a Text field that leads an ascending index, in a query");
                 }
-                if (IsCollationPrefixPattern(literalText, ansi92Like, out string prefix))
+                if (IsCollationPrefixPattern(literalText, effectiveAnsi92, out string prefix))
                 {
                     if (databaseOrder is not DatabaseCollation collation || !CollationLikePrefix.IsSupportedPrefix(collation, prefix))
                     {
@@ -2963,12 +2964,12 @@ public sealed unsafe partial class BoundExpression : IDisposable
             if (pattern is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text })
             {
                 Program.Add(new Instruction(Op.LikeConstant, Patterns.Count, Descriptor(ScalarOperation.Like, node.Offset, 2, subject.Contract, OperandContract.Literal), findIndexed));
-                Patterns.Add(LikePattern.Compile(pattern.Text, ansi92Like));
+                Patterns.Add(LikePattern.Compile(pattern.Text, effectiveAnsi92));
             }
             else
             {
                 Bound p = Bind(pattern, at + 1);
-                Program.Add(new Instruction(Op.LikeValue, 0, Descriptor(ScalarOperation.Like, node.Offset, 2, subject.Contract, p.Contract), findIndexed));
+                Program.Add(new Instruction(Op.LikeValue, effectiveAnsi92 ? 1 : 0, Descriptor(ScalarOperation.Like, node.Offset, 2, subject.Contract, p.Contract), findIndexed));
                 depth = Math.Max(depth, p.Depth + 1);
             }
             if (node.Negated)
@@ -3751,15 +3752,27 @@ public sealed unsafe partial class BoundExpression : IDisposable
                         throw WrongArity(node.Text!, n, node.Offset);
                     }
                     break;
-                case ExprFunction.PPmt or ExprFunction.IPmt:
-                    // r-def-expr-sql/expr-financial-ppmt-ipmt-pmt: >6 fails 3075 at bind; <4 fails 101 at evaluate.
+                case ExprFunction.PPmt or ExprFunction.IPmt or ExprFunction.Rate:
+                    // r-def-expr-sql/expr-financial-ppmt-ipmt-pmt, r-expr-1/inv-number-conversion-financial: >6 fails 3075 at bind.
                     if (n > 6)
                     {
                         throw WrongArity(node.Text!, n, node.Offset);
                     }
                     break;
-                case ExprFunction.Pmt:
+                case ExprFunction.Pmt or ExprFunction.FV or ExprFunction.PV or ExprFunction.NPer or ExprFunction.DDB:
                     if (n > 5)
+                    {
+                        throw WrongArity(node.Text!, n, node.Offset);
+                    }
+                    break;
+                case ExprFunction.SLN:
+                    if (n > 3)
+                    {
+                        throw WrongArity(node.Text!, n, node.Offset);
+                    }
+                    break;
+                case ExprFunction.SYD:
+                    if (n > 4)
                     {
                         throw WrongArity(node.Text!, n, node.Offset);
                     }
@@ -3934,7 +3947,9 @@ public sealed unsafe partial class BoundExpression : IDisposable
                 case ExprFunction.Str or ExprFunction.StrDollar:
                     Descriptor(ScalarOperation.CDbl, node.Offset, 1, contracts[0], default);
                     break;
-                case ExprFunction.PPmt or ExprFunction.IPmt or ExprFunction.Pmt:
+                case ExprFunction.PPmt or ExprFunction.IPmt or ExprFunction.Pmt
+                    or ExprFunction.FV or ExprFunction.PV or ExprFunction.NPer or ExprFunction.Rate
+                    or ExprFunction.DDB or ExprFunction.SLN or ExprFunction.SYD:
                     for (int i = 0; i < n; i++)
                     {
                         Descriptor(ScalarOperation.CDbl, node.Offset, 1, contracts[i], default);

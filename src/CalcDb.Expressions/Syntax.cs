@@ -91,6 +91,9 @@ public sealed class SyntaxNode
 
     public bool Negated { get; init; }
 
+    /// <summary>True when <see cref="Kind"/> is <see cref="SyntaxKind.Like"/> parsed from the <c>ALIKE</c> operator (always ANSI-92 wildcards; r-expr-1/pat-01-wildcard-modes).</summary>
+    public bool Alike { get; init; }
+
     public bool DoubledDelimiter { get; init; }
 
     public SyntaxNode? Left { get; init; }
@@ -871,7 +874,12 @@ public sealed unsafe class ExpressionSyntax : IDisposable
                 Token t = Peek();
                 if (t.Kind == TokenKind.Name && !t.Bracketed && t.Text.Equals("ALike", StringComparison.OrdinalIgnoreCase))
                 {
-                    throw new NotModelledSyntax("NotModelled.Alike", "ALIKE, the ANSI-92 pattern operator (R-EXPR-1 PAT-01)");
+                    // r-expr-1/pat-01-wildcard-modes (#11, #39), pat-02-bracket-classes (#49..#85),
+                    // pat-04-05-structural-diagnostics (#25, #29), pat-10-13-character-boundaries (#13, #21):
+                    // ALIKE always evaluates with ANSI-92 wildcards ('%', '_') regardless of DAO/ADO default mode.
+                    Next();
+                    left = new SyntaxNode { Kind = SyntaxKind.Like, Left = left, Right = Concatenation(), Negated = false, Alike = true, Offset = t.Start };
+                    continue;
                 }
                 if (t.Kind == TokenKind.Symbol && t.Text is "=" or "<>" or "<" or ">" or "<=" or ">=")
                 {
@@ -986,6 +994,11 @@ public sealed unsafe class ExpressionSyntax : IDisposable
             {
                 Next();
                 return new SyntaxNode { Kind = SyntaxKind.Like, Left = left, Right = Concatenation(), Negated = true, Offset = offset };
+            }
+            Token afterNot = Peek();
+            if (afterNot.Kind == TokenKind.Name && !afterNot.Bracketed && afterNot.Text.Equals("ALike", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new NotModelledSyntax("NotModelled.NotAlike", "NOT ALIKE is not recorded");
             }
             if (IsKeyword("In"))
             {

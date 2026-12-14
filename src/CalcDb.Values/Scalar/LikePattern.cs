@@ -1,11 +1,12 @@
 namespace CalcDb.Values.Scalar;
 
 /// <summary>
-/// A compiled Like pattern of the DAO (ANSI-89) grammar (II-10 §§16–18; qualified.md R-EXPR-1 PAT-01, PAT-02, PAT-06,
-/// PAT-07, PAT-10/13, PAT-12/14): <c>*</c> any run, <c>?</c> one UTF-16 unit, <c>#</c> one digit, <c>[…]</c> a class with
-/// <c>!</c> negation and ranges, every other unit itself (<c>%</c> and <c>_</c> too). Compilation never fails: a structural
-/// fault (an unclosed <c>[</c>) is kept as an instruction, so the error 93 is raised only when matching reaches it
-/// (PAT-02: <c>q[</c> fails for "qx", not for "x" or "q"), and a reversed range is checked when its class is tried.
+/// A compiled Like pattern of the DAO (ANSI-89) or ANSI-92 (ADO LIKE / ALIKE) grammar (II-10 §§16–18; qualified.md R-EXPR-1
+/// PAT-01, PAT-02, PAT-04/05, PAT-06, PAT-07, PAT-10/13, PAT-12/14): <c>*</c>/<c>%</c> any run, <c>?</c>/<c>_</c> one UTF-16
+/// unit, <c>#</c> one digit (ANSI-89 only), <c>[…]</c> a class with <c>!</c> negation and ranges, every other unit itself.
+/// Compilation never fails: a structural fault (an unclosed <c>[</c>) is kept as an instruction, so error 93 is raised only
+/// when matching reaches it (PAT-04/05: <c>q[</c>, <c>q*[</c>, <c>q*[C-A]</c>, <c>q%[</c>, <c>q%[C-A]</c> fail 93 for "qx" and
+/// "qabc", not for "x" or "q"), and a reversed range is checked when its class is tried.
 /// Immutable: a constant pattern is compiled once per bound expression and matched per row without allocation.
 /// </summary>
 public sealed class LikePattern
@@ -40,7 +41,7 @@ public sealed class LikePattern
         Fault,
     }
 
-    private readonly record struct Instruction(Kind Kind, char Unit = '\0', int First = 0, int Count = 0, bool Negated = false, bool Caret = false, bool CaretRange = false, bool FaultFollows = false);
+    private readonly record struct Instruction(Kind Kind, char Unit = '\0', int First = 0, int Count = 0, bool Negated = false, bool Caret = false, bool CaretRange = false);
 
     private readonly record struct ClassMember(char Low, char High);
 
@@ -106,16 +107,10 @@ public sealed class LikePattern
                 }
             }
         }
-        // A star whose remainder holds a fault is marked: reaching it is the not-recorded case.
-        bool fault = false;
-        for (int k = program.Count - 1; k >= 0; k--)
-        {
-            if (program[k].Kind == Kind.Star && fault)
-            {
-                program[k] = program[k] with { FaultFollows = true };
-            }
-            fault |= program[k].Kind == Kind.Fault;
-        }
+        // r-expr-1/pat-04-05-structural-diagnostics (7cb5b6d540.a1 #17/#21/#25/#29):
+        // 'q*[', 'q*[C-A]', 'q%[', 'q%[C-A]' evaluate lazily: matching returns False when subject mismatches or ends
+        // before the malformed bracket class ("x", "q", "", "yq", "xqx"), and raises 93 (0x800A005D) when matching
+        // reaches the malformed bracket class with subject units remaining ("qx", "qabc").
         bool starOnly = ansi92Like ? pattern is "%" : pattern is "*";
         return new LikePattern([.. program], [.. members], starOnly);
     }
@@ -187,11 +182,6 @@ public sealed class LikePattern
                 switch (instruction.Kind)
                 {
                     case Kind.Star:
-                        if (instruction.FaultFollows)
-                        {
-                            open = NotModelledCase.PatternFaultAfterStar;
-                            return null;
-                        }
                         starP = p++;
                         starS = s;
                         continue;
@@ -223,11 +213,6 @@ public sealed class LikePattern
         }
         while (p < _program.Length && _program[p].Kind is Kind.Star or Kind.Empty)
         {
-            if (_program[p].FaultFollows)
-            {
-                open = NotModelledCase.PatternFaultAfterStar;
-                return null;
-            }
             p++;
         }
         return p == _program.Length;

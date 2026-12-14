@@ -377,9 +377,11 @@ public sealed class BoundAction : IDisposable
         // Top-level subqueries in VALUES (...) fail ACE 3067 at parse time (r-def-expr-sql/sql-insert-values-forms call 143);
         // nested subqueries in VALUES have no retained ACE record and stay refused as NotModelled.Subquery.
         var scope = new BoundSelect.SourceScope([], [], ParameterList, Source);
-        foreach (Fragment value in _syntax.Values)
+        for (int i = 0; i < _syntax.Values.Count; i++)
         {
-            if (BindExpression(value, scope, out BoundExpression? expr) is { } ef)
+            Fragment value = _syntax.Values[i];
+            bool allowBareBinary = _insertColumns[i].TypeCode is NativeTypes.Binary or NativeTypes.Ole;
+            if (BindExpression(value, scope, out BoundExpression? expr, allowBareBinary) is { } ef)
             {
                 return ef;
             }
@@ -839,9 +841,9 @@ public sealed class BoundAction : IDisposable
         return null;
     }
 
-    private SqlFailure? BindExpression(Fragment fragment, BoundSelect.SourceScope scope, out BoundExpression? bound)
+    private SqlFailure? BindExpression(Fragment fragment, BoundSelect.SourceScope scope, out BoundExpression? bound, bool allowBareBinary = false)
     {
-        bound = BoundExpression.Bind(fragment.Syntax.Root!, scope, Context, HostContext, out ExpressionFailure? f);
+        bound = BoundExpression.Bind(fragment.Syntax.Root!, scope, Context, HostContext, out ExpressionFailure? f, allowBareBinary: allowBareBinary);
         if (f is not null)
         {
             bound?.Dispose();

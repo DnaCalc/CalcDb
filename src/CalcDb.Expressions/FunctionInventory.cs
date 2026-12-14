@@ -103,6 +103,13 @@ internal enum ExprFunction : byte
     PPmt,
     IPmt,
     Pmt,
+    FV,
+    PV,
+    NPer,
+    Rate,
+    DDB,
+    SLN,
+    SYD,
     Partition,
     RGB,
     QBColor,
@@ -288,6 +295,14 @@ public static class FunctionInventory
         Expr("PPmt", ExprFunction.PPmt);
         Expr("IPmt", ExprFunction.IPmt);
         Expr("Pmt", ExprFunction.Pmt);
+        // r-expr-1/inv-number-conversion-financial (723a60fdb5.a1 calls #165..#201): financial functions return Double (VT_R8).
+        Expr("FV", ExprFunction.FV);
+        Expr("PV", ExprFunction.PV);
+        Expr("NPer", ExprFunction.NPer);
+        Expr("Rate", ExprFunction.Rate);
+        Expr("DDB", ExprFunction.DDB);
+        Expr("SLN", ExprFunction.SLN);
+        Expr("SYD", ExprFunction.SYD);
         Expr("Partition", ExprFunction.Partition);
         Expr("RGB", ExprFunction.RGB);
         Expr("QBColor", ExprFunction.QBColor);

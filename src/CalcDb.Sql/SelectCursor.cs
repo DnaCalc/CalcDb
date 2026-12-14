@@ -383,8 +383,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         {
             // evidence/r-q49-dt2-draftprops/dt2-params-dao-querydef-accdb: a DateTime2 parameter (DaoType 20) set via
             // VT_DATE coerces to VT_DECIMAL and still counts as missing (3061) at OpenRecordset.
+            // evidence/r-wire/param-select-binary (a1ca51f2e2.a1 #66-#68): a LongBinary parameter (DaoType 11) set via
+            // empty VT_ARRAY|VT_UI1 [0+0] stores a null SAFEARRAY and counts as missing (3061) at OpenRecordset.
             bool absent = parameters is null || i >= parameters.Count || parameters[i] is null
-                || (plan.Parameters[i].DaoType == 20 && parameters[i]!.Value.Vt == (ushort)VarType.Decimal);
+                || (plan.Parameters[i].DaoType == 20 && parameters[i]!.Value.Vt == (ushort)VarType.Decimal)
+                || (plan.Parameters[i].DaoType == 11 && parameters[i]!.Value.Vt == (ushort)(VarType.Array | VarType.UI1) && parameters[i]!.Value.Pointer == 0);
             missing += absent ? 1 : 0;
         }
         if (missing > 0)

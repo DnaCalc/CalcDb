@@ -228,6 +228,13 @@ public sealed unsafe partial class BoundExpression
             case ExprFunction.PPmt:
             case ExprFunction.IPmt:
             case ExprFunction.Pmt:
+            case ExprFunction.FV:
+            case ExprFunction.PV:
+            case ExprFunction.NPer:
+            case ExprFunction.Rate:
+            case ExprFunction.DDB:
+            case ExprFunction.SLN:
+            case ExprFunction.SYD:
                 result = EvalFinancial(ref sp, ins);
                 return true;
             case ExprFunction.Partition:
@@ -275,8 +282,7 @@ public sealed unsafe partial class BoundExpression
 
     /// <summary>
     /// Evaluate IIf's condition (r-expr-1/d-predicate-consumers, r-expr-1/e-conditional-selection, r-expr-1b/cond-iif-forms):
-    /// Null and numeric zero are false; non-zero numbers are true; text converts as Double when possible ('0' false, '1' true),
-    /// while non-numeric text ('', 'q', 'True') is true (unrecorded 'False' is named NotModelled.ConditionValue).
+    /// shares <see cref="TryEvalTruth"/> with WHERE/predicate evaluation.
     /// </summary>
     private bool EvalIIfCondition(ref int sp, int cdblDescriptor, out bool truth)
     {
@@ -295,70 +301,106 @@ public sealed unsafe partial class BoundExpression
         NativeVariant v = _stack[slotIndex].Value;
         try
         {
-            switch ((VarType)v.Vt)
-            {
-                case VarType.Null:
-                    truth = false;
-                    return true;
-                case VarType.UI1:
-                    truth = (byte)v.Int64 != 0;
-                    return true;
-                case VarType.I2 or VarType.Bool:
-                    truth = (short)v.Int64 != 0;
-                    return true;
-                case VarType.I4:
-                    truth = (int)v.Int64 != 0;
-                    return true;
-                case VarType.I8 or VarType.Currency:
-                    truth = v.Int64 != 0;
-                    return true;
-                case VarType.R4:
-                    {
-                        long bits = v.Int64;
-                        truth = *(float*)&bits != 0f;
-                        return true;
-                    }
-                case VarType.R8 or VarType.Date:
-                    truth = v.Double != 0.0;
-                    return true;
-                case VarType.Decimal:
-                    {
-                        DecimalLayout dl = TargetDeclarations.WindowsX64.Decimal;
-                        byte* p = (byte*)&v;
-                        truth = *(uint*)(p + dl.High32Offset) != 0 || *(ulong*)(p + dl.Low64Offset) != 0;
-                        return true;
-                    }
-                case VarType.Bstr:
-                    {
-                        ScalarOutcome num = ScalarKernel.Apply(_descriptors[cdblDescriptor], v, _active);
-                        if (num.Succeeded)
-                        {
-                            truth = num.Value.Double != 0.0;
-                            return true;
-                        }
-                        if (num.Failure.Kind != ScalarFailureKind.NotModelled && num.Failure.Number == AceError.TypeMismatch)
-                        {
-                            ReadOnlySpan<char> s = Bstrs.Chars(v.Pointer);
-                            if (s.Trim().Equals("false", StringComparison.OrdinalIgnoreCase))
-                            {
-                                LastFailure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.ConditionValue", "IIf condition string 'False' is not recorded");
-                                return false;
-                            }
-                            truth = true;
-                            return true;
-                        }
-                        LastFailure = ExpressionFailure.Of(num.Failure);
-                        return false;
-                    }
-                default:
-                    LastFailure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.ConditionValue", $"IIf condition of type {(VarType)v.Vt} is not recorded");
-                    return false;
-            }
+            return TryEvalTruth(v, _descriptors[cdblDescriptor], "NotModelled.ConditionValue", "IIf condition", predicateOnly: false, out truth);
         }
         finally
         {
             Release(ref _stack[slotIndex]);
             sp = slotIndex;
+        }
+    }
+
+    /// <summary>
+    /// Shared truthiness evaluation for WHERE predicates and IIf conditions (r-expr-1/d-predicate-consumers cac6cb9e52.a1
+    /// calls #9..#93, r-expr-1/e-conditional-selection, r-expr-1b/cond-iif-forms): Null and numeric zero are false;
+    /// non-zero numbers (including Decimal 2.5) are true; text converts as Double when possible ('0' false, '1' true),
+    /// while non-numeric text ('', 'q', 'True') is true (unrecorded 'False' stays refused by name).
+    /// </summary>
+    private bool TryEvalTruth(in NativeVariant v, in ScalarDescriptor cdblDescriptor, string openName, string openContext, bool predicateOnly, out bool truth)
+    {
+        truth = false;
+        switch ((VarType)v.Vt)
+        {
+            case VarType.Null:
+                truth = false;
+                return true;
+            case VarType.UI1:
+                truth = (byte)v.Int64 != 0;
+                return true;
+            case VarType.I2 or VarType.Bool:
+                truth = (short)v.Int64 != 0;
+                return true;
+            case VarType.I4:
+                truth = (int)v.Int64 != 0;
+                return true;
+            case VarType.I8 or VarType.Currency:
+                if (predicateOnly)
+                {
+                    LastFailure = ExpressionFailure.Open(ExpressionPhase.Evaluate, openName, $"{openContext} of type {(VarType)v.Vt} is not recorded");
+                    return false;
+                }
+                truth = v.Int64 != 0;
+                return true;
+            case VarType.R4:
+                if (predicateOnly)
+                {
+                    LastFailure = ExpressionFailure.Open(ExpressionPhase.Evaluate, openName, $"{openContext} of type {(VarType)v.Vt} is not recorded");
+                    return false;
+                }
+                {
+                    long bits = v.Int64;
+                    truth = *(float*)&bits != 0f;
+                    return true;
+                }
+            case VarType.R8 or VarType.Date:
+                if (predicateOnly)
+                {
+                    LastFailure = ExpressionFailure.Open(ExpressionPhase.Evaluate, openName, $"{openContext} of type {(VarType)v.Vt} is not recorded");
+                    return false;
+                }
+                truth = v.Double != 0.0;
+                return true;
+            case VarType.Decimal:
+                {
+                    DecimalLayout dl = TargetDeclarations.WindowsX64.Decimal;
+                    fixed (NativeVariant* pv = &v)
+                    {
+                        byte* p = (byte*)pv;
+                        truth = *(uint*)(p + dl.High32Offset) != 0 || *(ulong*)(p + dl.Low64Offset) != 0;
+                    }
+                    return true;
+                }
+            case VarType.Bstr:
+                {
+                    ReadOnlySpan<char> s = Bstrs.Chars(v.Pointer);
+                    ScalarOutcome num = ScalarKernel.Apply(cdblDescriptor, v, _active);
+                    if (num.Succeeded)
+                    {
+                        if (predicateOnly && num.Value.Double == 0.0 && !s.SequenceEqual("0"))
+                        {
+                            // Unrecorded zero-like spellings other than '0' (e.g. '0.0', ' 0 ', '-0'); matches ScalarKernel.PredicateTruth.
+                            LastFailure = ExpressionFailure.Open(ExpressionPhase.Evaluate, openName, $"{openContext} zero-spelling string is not recorded");
+                            return false;
+                        }
+                        truth = num.Value.Double != 0.0;
+                        return true;
+                    }
+                    if (num.Failure.Kind != ScalarFailureKind.NotModelled && num.Failure.Number == AceError.TypeMismatch)
+                    {
+                        if (s.Trim().Equals("false", StringComparison.OrdinalIgnoreCase))
+                        {
+                            LastFailure = ExpressionFailure.Open(ExpressionPhase.Evaluate, openName, $"{openContext} string 'False' is not recorded");
+                            return false;
+                        }
+                        truth = true;
+                        return true;
+                    }
+                    LastFailure = ExpressionFailure.Of(num.Failure);
+                    return false;
+                }
+            default:
+                LastFailure = ExpressionFailure.Open(ExpressionPhase.Evaluate, openName, $"{openContext} of type {(VarType)v.Vt} is not recorded");
+                return false;
         }
     }
 

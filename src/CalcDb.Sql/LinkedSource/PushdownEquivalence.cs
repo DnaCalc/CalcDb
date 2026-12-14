@@ -773,12 +773,13 @@ public static class PushdownEquivalenceChecker
         switch (node.Kind)
         {
             case SyntaxKind.Like:
+                bool ansi92Like = context.Ansi92Like || node.Alike;
                 if (filterCap.LikeDialect == SourceLikeDialect.Unknown
-                    || (context.Ansi92Like && filterCap.LikeDialect != SourceLikeDialect.AccessAnsi92)
-                    || (!context.Ansi92Like && filterCap.LikeDialect != SourceLikeDialect.AccessAnsi89))
+                    || (ansi92Like && filterCap.LikeDialect != SourceLikeDialect.AccessAnsi92)
+                    || (!ansi92Like && filterCap.LikeDialect != SourceLikeDialect.AccessAnsi89))
                 {
                     AddUnique(discriminators, PushdownDiscriminator.NullOrLikeSemanticsUnproven);
-                    reasons.Add($"Source LIKE dialect ({filterCap.LikeDialect}) does not match local ANSI-92={context.Ansi92Like} LIKE semantics.");
+                    reasons.Add($"Source LIKE dialect ({filterCap.LikeDialect}) does not match local ANSI-92={ansi92Like} LIKE semantics.");
                     localResiduals.Add("LocalLikeFilter");
                 }
                 if (!IsTextCollationCompatible(context, binding.Capabilities.Filter))
