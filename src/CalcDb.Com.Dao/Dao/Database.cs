@@ -4872,12 +4872,15 @@ internal sealed unsafe class DatabaseObject : DaoObject
             {
                 return CallResult.Fail(Failure.NotImplemented(stale));
             }
-            relations.Relist();
+            // W-08 / R-DAO-1 (evidence/r-def-cat-txn/create-rel-accdb a26b4fd7f6.a1 calls 25, 36, 47, 55-56):
+            // appending to an existing Relations collection keeps prior members in place and appends the new
+            // relation at the end until Refresh or a fresh Database open reloads in collation order.
+            relations.Relist(appendNew: true);
         }
         else if (workspace.Depth > 0 && accepted.Accepted)
         {
             ClearSameWorkspaceOverlaySchemaCaches();
-            relations.Relist();
+            relations.Relist(appendNew: true);
         }
         return accepted.Error is { } error ? EditPublication.Published(error)
             : accepted.Open != MutationOpen.None ? EditPublication.Open(accepted.Open, accepted.Detail)

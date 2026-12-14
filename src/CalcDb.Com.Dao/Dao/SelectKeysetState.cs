@@ -1,5 +1,6 @@
 using CalcDb.Format;
 using CalcDb.Isam;
+using CalcDb.Isam.Transactions;
 using CalcDb.Storage;
 
 namespace CalcDb.Com.Dao;
@@ -19,7 +20,9 @@ internal readonly record struct UpdatableJoinMetadata(
 /// </summary>
 internal sealed class SelectKeysetState
 {
-    private List<AppendedKeysetRow?>? _slots;
+    private readonly record struct SlotEntry(AppendedKeysetRow? Row, ExplicitFrame? AddedInFrame);
+
+    private List<SlotEntry>? _slots;
     private int _liveCount;
 
     public int SlotCount => _slots?.Count ?? 0;
@@ -32,32 +35,76 @@ internal sealed class SelectKeysetState
 
     public (ulong PublishedSerial, PrivateOverlay? Overlay, int Count)? CachedUnmovedJoinCount { get; set; }
 
-    public int AppendInserted(RowId? primary, RowId? secondary = null)
+    public int AppendInserted(RowId? primary, RowId? secondary = null, ExplicitFrame? addedInFrame = null)
     {
         _slots ??= [];
-        _slots.Add(new AppendedKeysetRow(primary, secondary));
+        _slots.Add(new SlotEntry(new AppendedKeysetRow(primary, secondary), addedInFrame));
         _liveCount++;
         return _slots.Count - 1;
     }
 
     public AppendedKeysetRow? SlotAt(int slotIndex) =>
         _slots is not null && slotIndex >= 0 && slotIndex < _slots.Count
-            ? _slots[slotIndex]
+            ? _slots[slotIndex].Row
             : null;
 
     public bool IsLiveSlot(int slotIndex) => SlotAt(slotIndex) is not null;
 
     public bool MarkDeletedSlot(int slotIndex, out AppendedKeysetRow removed)
     {
-        if (_slots is not null && slotIndex >= 0 && slotIndex < _slots.Count && _slots[slotIndex] is { } existing)
+        if (_slots is not null && slotIndex >= 0 && slotIndex < _slots.Count && _slots[slotIndex].Row is { } existing)
         {
             removed = existing;
-            _slots[slotIndex] = null;
+            _slots[slotIndex] = _slots[slotIndex] with { Row = null };
             _liveCount--;
             return true;
         }
         removed = default;
         return false;
+    }
+
+    /// <summary>
+    /// Promote appended slots created inside <paramref name="committed"/> to its enclosing <paramref name="parent"/>
+    /// frame (or <c>null</c> at outermost commit).
+    /// </summary>
+    public void PromoteFrame(ExplicitFrame committed, ExplicitFrame? parent)
+    {
+        if (_slots is null)
+        {
+            return;
+        }
+        for (int i = 0; i < _slots.Count; i++)
+        {
+            if (ReferenceEquals(_slots[i].AddedInFrame, committed))
+            {
+                _slots[i] = _slots[i] with { AddedInFrame = parent };
+            }
+        }
+    }
+
+    /// <summary>
+    /// Discard trailing appended slots created inside <paramref name="rolledBack"/> when that transaction level rolls
+    /// back (W-08 / R-TXN-1; <c>evidence/r-def-cat-txn/txn-close-original-recordset-while-clone-holds-level</c>
+    /// <c>376ee07e15.a1</c> calls 11-14, 18-19, 31-32).
+    /// </summary>
+    public int RollbackFrame(ExplicitFrame rolledBack)
+    {
+        CachedUnmovedJoinCount = null;
+        if (_slots is null || _slots.Count == 0)
+        {
+            return 0;
+        }
+        int removed = 0;
+        while (_slots.Count > 0 && ReferenceEquals(_slots[^1].AddedInFrame, rolledBack))
+        {
+            if (_slots[^1].Row is not null)
+            {
+                _liveCount--;
+            }
+            _slots.RemoveAt(_slots.Count - 1);
+            removed++;
+        }
+        return removed;
     }
 
     public int? FirstLiveIndex() => NextLiveIndex(-1);
@@ -72,7 +119,7 @@ internal sealed class SelectKeysetState
         }
         for (int i = Math.Max(0, afterExclusive + 1); i < _slots.Count; i++)
         {
-            if (_slots[i] is not null)
+            if (_slots[i].Row is not null)
             {
                 return i;
             }
@@ -88,7 +135,7 @@ internal sealed class SelectKeysetState
         }
         for (int i = Math.Min(_slots.Count - 1, beforeExclusive - 1); i >= 0; i--)
         {
-            if (_slots[i] is not null)
+            if (_slots[i].Row is not null)
             {
                 return i;
             }
@@ -106,7 +153,7 @@ internal sealed class SelectKeysetState
         int limit = Math.Min(slotIndex, _slots.Count);
         for (int i = 0; i < limit; i++)
         {
-            if (_slots[i] is not null)
+            if (_slots[i].Row is not null)
             {
                 visible++;
             }
@@ -123,7 +170,7 @@ internal sealed class SelectKeysetState
         int seen = 0;
         for (int i = 0; i < _slots.Count; i++)
         {
-            if (_slots[i] is not null)
+            if (_slots[i].Row is not null)
             {
                 if (seen == visibleOffset)
                 {

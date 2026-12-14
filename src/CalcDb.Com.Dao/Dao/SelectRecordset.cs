@@ -558,6 +558,26 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         _dirtyJoinSource = -1;
         _editReader?.Position(null);
         DiscardJoinReaders();
+        // W-08 / R-TXN-1 (evidence/r-def-cat-txn/txn-close-original-recordset-while-clone-holds-level 376ee07e15.a1
+        // calls 11-14, 18-19, 31-32): discard appended keyset slots inserted inside the rolled-back level so a
+        // surviving clone/dynaset does not count or point to rows from the discarded transaction overlay.
+        if (_keyset.RollbackFrame(level) > 0)
+        {
+            if (_addedRowIndex >= _keyset.SlotCount)
+            {
+                _addedRowIndex = -1;
+            }
+            if (!_keyset.HasLiveAddedRows)
+            {
+                _addedRowEof = false;
+            }
+            if (_lastModifiedRow is not null
+                && KeysetBookmark.Decode(_lastModifiedRow, KeysetBookmark.FirstBase) is int lmOrdinal
+                && lmOrdinal >= Cursor.RecordCount + _keyset.SlotCount)
+            {
+                _lastModifiedRow = null;
+            }
+        }
         if (Array.IndexOf(_openLevels, level) >= 0)
         {
             NotRecordedAfterRollback ??= $"a query recordset opened inside a level ({level.Level}) that was rolled back, not recorded (TXN-CLOSE)";
@@ -574,6 +594,10 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return;
         }
+        ExplicitFrame? parentFrame = outermost || Database.Workspace.Transactions.Depth == 0
+            ? null
+            : Database.Workspace.Transactions.Frames[^1];
+        _keyset.PromoteFrame(level, parentFrame);
         if (Array.IndexOf(_openLevels, level) >= 0)
         {
             if (_openOverlay is not null || hadOverlay)
@@ -5086,7 +5110,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                         {
                             return popFail;
                         }
-                        int slotIndex = _keyset.AppendInserted(insertedJoinParent, insertedJoinChild);
+                        ExplicitFrame? joinAddedFrame = Database.Workspace.Transactions.Depth > 0 ? Database.Workspace.Transactions.Frames[^1] : null;
+                        int slotIndex = _keyset.AppendInserted(insertedJoinParent, insertedJoinChild, joinAddedFrame);
                         _emptyAllDeleted = false;
                         _selectBeforeAndAfter = false;
                         int appendedOrdinal = (int)Cursor.RecordCount + slotIndex;
@@ -5178,7 +5203,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 {
                     return popFail;
                 }
-                int slotIndex = _keyset.AppendInserted(addedRow);
+                ExplicitFrame? addedFrame = Database.Workspace.Transactions.Depth > 0 ? Database.Workspace.Transactions.Frames[^1] : null;
+                int slotIndex = _keyset.AppendInserted(addedRow, addedInFrame: addedFrame);
                 _emptyAllDeleted = false;
                 _selectBeforeAndAfter = false;
                 int appendedOrdinal = (int)Cursor.RecordCount + slotIndex;

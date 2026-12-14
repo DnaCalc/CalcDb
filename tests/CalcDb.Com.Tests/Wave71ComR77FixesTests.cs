@@ -147,8 +147,12 @@ public sealed unsafe class Wave71ComR77FixesTests : ComManagedTestBase
             Ok(Method(rels0, "Append", rel));
         }
 
+        // Before Close/Refresh, ACE keeps appended relations in append order
+        // (evidence/r-def-cat-txn/create-rel-accdb a26b4fd7f6.a1 calls 25, 36, 47, 55-56);
+        // after Close/Reopen (5b8e327f08.a1 calls 66-80), Database.Relations enumerates in database collation order.
+        string[] expectedAppendOrder = ["M_Rel", "Z_Rel", "_Under", "A_Rel"];
         string[] expectedAscii = ["_Under", "A_Rel", "M_Rel", "Z_Rel"];
-        Assert.Equal(expectedAscii, ReadIndexedNames(rels0, 4));
+        Assert.Equal(expectedAppendOrder, ReadIndexedNames(rels0, 4));
         Ok(Method(db0, "Close"));
 
         DatabaseObject dbReopened = OpenDaoPath(path, readOnly: true);
