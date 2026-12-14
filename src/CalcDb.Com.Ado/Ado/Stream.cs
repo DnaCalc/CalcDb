@@ -929,8 +929,17 @@ internal sealed unsafe class StreamObject : AdoObject
             {
                 return NotModelled("NotModelled.AdoStreamCopyToCount", $"Stream.CopyTo with CharNumber={charNumber} from Charset='{_charset}' to Charset='{dest._charset}' is not recorded");
             }
+            int availBytes = Math.Max(0, _bytes.Count - _position);
+            if (availBytes == 0)
+            {
+                if (dest._bytes.Count == 0)
+                {
+                    return NotModelled("NotModelled.AdoStreamCopyToEmptyText", "Stream.CopyTo of a 0-byte ASCII text stream into an empty Unicode destination is not recorded");
+                }
+                return CallResult.Nothing;
+            }
             // r-q-ado-misc/stream-text-ops #46-47: 3 ascii bytes copied into open Unicode stream -> Size 8 (2B BOM + 6B UTF-16LE).
-            string text = DecodeAscii(_position, _bytes.Count - _position);
+            string text = DecodeAscii(_position, availBytes);
             _position = _bytes.Count;
             dest.WriteUnicodeTextCore(text);
             return CallResult.Nothing;
@@ -944,11 +953,16 @@ internal sealed unsafe class StreamObject : AdoObject
                 return CallResult.Nothing;
             }
             int readPos = _position;
-            if (readPos == 0 && _bytes.Count >= 3 && _bytes[0] == 0xEF && _bytes[1] == 0xBB && _bytes[2] == 0xBF)
+            bool hasBom = readPos == 0 && _bytes.Count >= 3 && _bytes[0] == 0xEF && _bytes[1] == 0xBB && _bytes[2] == 0xBF;
+            if (hasBom)
             {
                 readPos = 3;
             }
             ReadOnlySpan<byte> remaining = CollectionsMarshal.AsSpan(_bytes)[Math.Min(readPos, _bytes.Count)..];
+            if (hasBom && remaining.Length == 0)
+            {
+                return NotModelled("NotModelled.AdoStreamCopyToBomOnly", "Stream.CopyTo of a BOM-only 0-character UTF-8 stream is not recorded");
+            }
             if (charNumber == AdReadAll)
             {
                 string decoded;
@@ -964,10 +978,6 @@ internal sealed unsafe class StreamObject : AdoObject
                 {
                     _position = _bytes.Count;
                     dest.WriteUtf8TextCore(decoded);
-                }
-                else if (_position < _bytes.Count)
-                {
-                    _position = _bytes.Count;
                 }
             }
             else
@@ -1005,13 +1015,19 @@ internal sealed unsafe class StreamObject : AdoObject
             {
                 return NotModelled("NotModelled.AdoStreamCopyToCount", $"Stream.CopyTo with CharNumber={charNumber} under Unicode is not recorded");
             }
-            if (_position == 0 && _bytes.Count >= 2 && _bytes[0] == 0xFF && _bytes[1] == 0xFE)
+            int readPos = _position;
+            bool hasBom = readPos == 0 && _bytes.Count >= 2 && _bytes[0] == 0xFF && _bytes[1] == 0xFE;
+            if (hasBom)
             {
-                _position = 2;
+                readPos = 2;
             }
-            int remainingBytes = Math.Max(0, _bytes.Count - _position);
+            int remainingBytes = Math.Max(0, _bytes.Count - readPos);
             int availChars = remainingBytes / 2;
-            string decoded = DecodeUtf16Le(_position, availChars);
+            if (hasBom && availChars == 0)
+            {
+                return NotModelled("NotModelled.AdoStreamCopyToBomOnly", "Stream.CopyTo of a BOM-only or odd-byte 0-character Unicode stream is not recorded");
+            }
+            string decoded = DecodeUtf16Le(readPos, availChars);
             _position = _bytes.Count;
             if (decoded.Length > 0)
             {

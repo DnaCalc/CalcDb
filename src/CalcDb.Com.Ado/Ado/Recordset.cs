@@ -3005,7 +3005,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         providerFailed = false;
         if (_rows is ClientBatchRowSource cb)
         {
-            if (cb.ActiveRow is not { } row || (!row.HasUnpostedPut && (cb.IsBatchOptimistic || row.State != ClientRowState.New)))
+            if (cb.ActiveRow is not { } row || row.State == ClientRowState.Purged || (!row.HasUnpostedPut && (cb.IsBatchOptimistic || row.State != ClientRowState.New)))
             {
                 return null;
             }
@@ -3474,7 +3474,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             }
         }
 
-        if (cb.ActiveRow is not { } row)
+        if (cb.ActiveRow is not { } row || row.State == ClientRowState.Purged || (!cb.IsDeletedCurrent && (_bof || _eof)))
         {
             return fieldMissing ? CallResult.Nothing : FailAdo(AdoErrors.NoCurrentRecord);
         }
@@ -4495,9 +4495,20 @@ internal sealed unsafe class RecordsetObject : AdoObject
         _position = _posBeforeAddNew;
         _bof = _bofBeforeAddNew;
         _eof = _eofBeforeAddNew;
-        if (!_bof && !_eof)
+        if (!_bof && !_eof && !TrySeekView(_position, out _))
         {
-            TrySeekView(_position, out _);
+            if (ViewIsEmpty)
+            {
+                _bof = true;
+                _eof = true;
+                _position = 0;
+            }
+            else
+            {
+                _bof = false;
+                _eof = true;
+                _position = Math.Max(0, ViewKnownCount);
+            }
         }
     }
 
@@ -4604,6 +4615,12 @@ internal sealed unsafe class RecordsetObject : AdoObject
                     cbReset.Buffer.ClearAffectedGroup();
                     cbReset.ClearTransientRowState();
                 }
+                else if (IsOpen && _rows is KeysetRowSource { EditModeValue: not 0 })
+                {
+                    return CallResult.Fail(Failure.NotModelled(
+                        "NotModelled.AdoServerKeysetFilterWhileEditing",
+                        "Recordset.Filter while a server adOpenKeyset edit is pending (EditMode != 0) is not recorded"));
+                }
                 _filterGroup = 0;
                 _filterText = null;
                 _filterExpr = null;
@@ -4667,6 +4684,12 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 cbClear.Buffer.ClearAffectedGroup();
                 cbClear.ClearTransientRowState();
             }
+            else if (IsOpen && _rows is KeysetRowSource { EditModeValue: not 0 })
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AdoServerKeysetFilterWhileEditing",
+                    "Recordset.Filter while a server adOpenKeyset edit is pending (EditMode != 0) is not recorded"));
+            }
             _filterGroup = 0;
             _filterText = null;
             _filterExpr = null;
@@ -4702,6 +4725,12 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 return flushErr;
             }
             cbStr.ClearTransientRowState();
+        }
+        else if (_rows is KeysetRowSource { EditModeValue: not 0 })
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoServerKeysetFilterWhileEditing",
+                "Recordset.Filter while a server adOpenKeyset edit is pending (EditMode != 0) is not recorded"));
         }
 
         int prevFilterGroup = _filterGroup;
@@ -4832,6 +4861,12 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 return flushErr;
             }
             cbFind.ClearTransientRowState();
+        }
+        else if (_rows is KeysetRowSource { EditModeValue: not 0 })
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoServerKeysetFindWhileEditing",
+                "Recordset.Find while a server adOpenKeyset edit is pending (EditMode != 0) is not recorded"));
         }
         nint criteriaArg = args.Length > 0 ? args[0] : 0;
         nint skipArg = args.Length > 1 ? args[1] : 0;
