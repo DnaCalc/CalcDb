@@ -2,6 +2,7 @@ using System.Text;
 
 using CalcDb.Catalog;
 using CalcDb.Format;
+using CalcDb.Isam;
 using CalcDb.Isam.Edit;
 
 namespace CalcDb.Sql;
@@ -1364,6 +1365,16 @@ public static class DdlBinder
         bool primary = (stmt.Options & DdlIndexOptions.Primary) != 0;
         bool disallowNull = (stmt.Options & DdlIndexOptions.DisallowNull) != 0;
         bool ignoreNull = (stmt.Options & DdlIndexOptions.IgnoreNull) != 0;
+        if (!primary && !stmt.Unique && stmt.Columns.Count == 1 && disallowNull && ignoreNull)
+        {
+            // r-def-expr-sql/ddl-index-forms calls 32, 37: single-column non-unique CREATE INDEX ... WITH IGNORE NULL DISALLOW NULL
+            // (or DISALLOW NULL IGNORE NULL) on a table containing a Null value in the indexed column fails 3058.
+            // When no Null value is present (or for UNIQUE/multi-column shapes), stays NotModelled.DdlIndexOptions.
+            if (TableHasNullInColumns(database, table, boundCols!))
+            {
+                return Fail(BindAce(3058, SqlMessages.NullInIndex), out failure);
+            }
+        }
         if ((primary && (disallowNull || ignoreNull)) || (disallowNull && ignoreNull))
         {
             return Fail(BindOpen("NotModelled.DdlIndexOptions", "combining WITH PRIMARY with DISALLOW/IGNORE NULL, or DISALLOW NULL with IGNORE NULL, is not recorded in r-q21-ddl-types"), out failure);
@@ -1446,6 +1457,31 @@ public static class DdlBinder
             stmt,
             BoundDdlKind.CreateIndex,
             CreateIndex: new CreateIndexRequest(stmt.TableName, newIndex, route));
+    }
+
+    private static bool TableHasNullInColumns(ISqlDatabase database, TableDefinition table, IReadOnlyList<ColumnDescriptor> columns)
+    {
+        RowReader? reader = database.OpenRows(table, out _);
+        if (reader is null)
+        {
+            return false;
+        }
+        using (reader)
+        {
+            for (RowId? rid = reader.Scan.Next(null); rid is { } r; rid = reader.Scan.Next(r))
+            {
+                reader.Position(r);
+                for (int i = 0; i < columns.Count; i++)
+                {
+                    FieldResult read = reader.Read(columns[i]);
+                    if (read.Succeeded && read.Value.Kind == NativeKind.Null)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     private static SqlFailure? ValidateCreateIndexBody(

@@ -578,7 +578,13 @@ public sealed unsafe class ExpressionSyntax : IDisposable
             Token t = Peek();
             if (t.Kind != TokenKind.End)
             {
-                throw new SyntaxError(t.Kind == TokenKind.Symbol && t.Text == ";" ? ExpressionMessages.SyntaxError : ExpressionMessages.MissingOperator);
+                // r-def-expr-sql/expr-domain-criteria-and-failures call 231: DLookup('ID, N', 'Dm') -> 3075 "Syntax error (comma)".
+                string message = t.Kind == TokenKind.Symbol && t.Text == ";"
+                    ? ExpressionMessages.SyntaxError
+                    : t.Kind == TokenKind.Symbol && t.Text == ","
+                        ? ExpressionMessages.CommaSyntax
+                        : ExpressionMessages.MissingOperator;
+                throw new SyntaxError(message);
             }
         }
 
@@ -1005,7 +1011,8 @@ public sealed unsafe class ExpressionSyntax : IDisposable
         {
             if (!IsSymbol("("))
             {
-                throw new SyntaxError(ExpressionMessages.MissingOperator);
+                // r-def-expr-sql/expr-nonjet-function-names call 196: POSITION('b' IN 'abc') -> 3075 "In operator without ()".
+                throw new SyntaxError(ExpressionMessages.InOperatorWithoutParens, fullClauseExcerpt: true);
             }
             Token open = Next();
             Token first = Peek();
@@ -1128,8 +1135,11 @@ public sealed unsafe class ExpressionSyntax : IDisposable
                 case TokenKind.Number:
                     if (!ScalarLiterals.TryNumber(t.Text, out NativeVariant number))
                     {
-                        // r-expr-1b/conv-range-edges: CDbl(1.8E308) is "Syntax error in number".
-                        throw new SyntaxError(ExpressionMessages.NumberSyntax);
+                        // r-expr-1b/conv-range-edges (CDbl(1.8E308) -> 'CDbl(1.8E308'): exponent <= 308 overflows after last digit;
+                        // r-expr-1b/cmp-cross-types calls 143, 147 (1E308 < 1E309 -> '1E308 < 1E30', -1E308 > -1E309 -> '-1E308 > -1E30'):
+                        // exponent exceeding 308 stops at the overflowing exponent digit.
+                        int? overflowSite = FindExponentOverflowSite(t.Text, t.Start);
+                        throw new SyntaxError(ExpressionMessages.NumberSyntax, site: overflowSite, exactExcerpt: overflowSite.HasValue);
                     }
                     return new SyntaxNode { Kind = SyntaxKind.Literal, Literal = LiteralKind.Number, Value = number, Text = t.Text, Offset = t.Start };
                 case TokenKind.Bytes:
@@ -1153,6 +1163,11 @@ public sealed unsafe class ExpressionSyntax : IDisposable
                 case TokenKind.Date:
                     if (!ScalarLiterals.TryDate(t.Text, out NativeVariant date))
                     {
+                        // r-def-expr-sql/expr-domain-per-row call 106[2].1[1].2: empty date 'DT > ##' quotes 'DT > #'.
+                        if (t.Text.Length == 0)
+                        {
+                            throw new SyntaxError(ExpressionMessages.DateSyntax, site: t.Start + 1, exactExcerpt: true);
+                        }
                         throw new SyntaxError(ExpressionMessages.DateSyntax);
                     }
                     return new SyntaxNode { Kind = SyntaxKind.Literal, Literal = LiteralKind.Date, Value = date, Text = t.Text, Offset = t.Start };
@@ -1274,6 +1289,17 @@ public sealed unsafe class ExpressionSyntax : IDisposable
             if (c is '[' or '`' || IsNameStart(c))
             {
                 return LexName(start);
+            }
+            if (c == '|' && _position + 1 < source.Length && source[_position + 1] == '|')
+            {
+                // r-def-expr-sql/expr-nonjet-function-names call 210: 'a' || 'b' -> 3075 "Invalid use of vertical bars".
+                throw new SyntaxError(ExpressionMessages.InvalidVerticalBars, fullClauseExcerpt: true);
+            }
+            if (c == '@' && IsRecordedDoubleAtGlobal(start))
+            {
+                // r-def-expr-sql/expr-nonjet-function-names calls 553, 560, 567, 574:
+                // @@ROWCOUNT / @@VERSION / @@ERROR / @@SPID -> 3075 "Syntax error (missing operator)".
+                throw new SyntaxError(ExpressionMessages.MissingOperator, fullClauseExcerpt: true);
             }
             if (c is '?' or '@' or ':')
             {
@@ -1412,7 +1438,10 @@ public sealed unsafe class ExpressionSyntax : IDisposable
             {
                 if (p >= source.Length)
                 {
-                    throw new SyntaxError(ExpressionMessages.StringSyntax);
+                    // r-expr-1/bind-names-and-literals call 49 ('A\0B' -> ''A') and
+                    // r-err-1b/sql-unterminated-string calls 7, 15 (Code = 'abc -> 'Code = 'abc'):
+                    // ACE quotes through the end of the unterminated string.
+                    throw new SyntaxError(ExpressionMessages.StringSyntax, site: p, exactExcerpt: true);
                 }
                 char ch = source[p];
                 if (ch == quote)
@@ -1430,6 +1459,49 @@ public sealed unsafe class ExpressionSyntax : IDisposable
                 text.Append(ch);
                 p++;
             }
+        }
+
+        private static int? FindExponentOverflowSite(string text, int tokenStart)
+        {
+            int eIdx = text.IndexOfAny(['e', 'E']);
+            if (eIdx < 0)
+            {
+                return null;
+            }
+            int i = eIdx + 1;
+            if (i < text.Length && text[i] is '+' or '-')
+            {
+                i++;
+            }
+            int exp = 0;
+            while (i < text.Length && char.IsAsciiDigit(text[i]))
+            {
+                exp = (exp * 10) + (text[i] - '0');
+                if (exp > 308)
+                {
+                    return tokenStart + i;
+                }
+                i++;
+            }
+            return null;
+        }
+
+        private bool IsRecordedDoubleAtGlobal(int start)
+        {
+            if (start + 2 >= source.Length || source[start] != '@' || source[start + 1] != '@')
+            {
+                return false;
+            }
+            int end = start + 2;
+            while (end < source.Length && IsNamePart(source[end]))
+            {
+                end++;
+            }
+            ReadOnlySpan<char> ident = source.AsSpan(start + 2, end - (start + 2));
+            return ident.Equals("ROWCOUNT", StringComparison.OrdinalIgnoreCase)
+                || ident.Equals("VERSION", StringComparison.OrdinalIgnoreCase)
+                || ident.Equals("ERROR", StringComparison.OrdinalIgnoreCase)
+                || ident.Equals("SPID", StringComparison.OrdinalIgnoreCase);
         }
 
         private static bool IsNameStart(char c) =>

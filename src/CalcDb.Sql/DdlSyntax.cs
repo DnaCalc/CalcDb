@@ -1351,6 +1351,22 @@ public static class DdlParser
             string? name = null;
             if (TakeWord("CONSTRAINT"))
             {
+                if (!inAlter && !IsBracketed() && PeekWord() is { } conWord && ReservedTableNames.Contains(conWord))
+                {
+                    // r-def-expr-sql/ddl-reserved-column-names call 139: CREATE TABLE Rc66 (Constraint LONG) -> 3289.
+                    // Only fires when NOT followed by a constraint kind (PRIMARY/UNIQUE/FOREIGN/CHECK), keeping unprobed
+                    // named constraints like `CONSTRAINT Date PRIMARY KEY (ID)` as NotModelled.DdlReservedWord.
+                    int savedAfterConstraint = _p;
+                    Skip();
+                    _p += conWord.Length;
+                    bool followedByConstraintKind = IsWord("PRIMARY") || IsWord("UNIQUE") || IsWord("FOREIGN") || IsWord("CHECK");
+                    _p = savedAfterConstraint;
+                    if (!followedByConstraintKind)
+                    {
+                        failure = Syntax(3289, SqlMessages.ConstraintSyntaxError);
+                        return null;
+                    }
+                }
                 name = ReadIdentifier(IdentifierMode.OtherDdlName, out SqlFailure? conNameFail);
                 if (name is null)
                 {

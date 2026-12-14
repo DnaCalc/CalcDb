@@ -9,8 +9,8 @@ using CalcDb.Values.Scalar;
 namespace CalcDb.Sql;
 
 /// <summary>
-/// Evaluates the 8 SQL domain aggregate functions (<c>DLookup</c>, <c>DCount</c>, <c>DSum</c>, <c>DMin</c>, <c>DMax</c>,
-/// <c>DAvg</c>, <c>DFirst</c>, <c>DLast</c>) against an <see cref="ISqlDatabase"/> (II-10 §27; qualified.md
+/// Evaluates the 12 SQL domain aggregate functions (<c>DLookup</c>, <c>DCount</c>, <c>DSum</c>, <c>DMin</c>, <c>DMax</c>,
+/// <c>DAvg</c>, <c>DFirst</c>, <c>DLast</c>, <c>DStDev</c>, <c>DStDevP</c>, <c>DVar</c>, <c>DVarP</c>) against an <see cref="ISqlDatabase"/> (II-10 §27; qualified.md
 /// R-EXPR-1 DomainFunction; <c>evidence/r-q52-ddl-make-domain/domain-*</c>, <c>r-q-expr-sql/domain-*</c>,
 /// <c>r-def-expr-sql/expr-domain-*</c>, <c>r-fix-expr-sql/domain-per-row-no-nz</c>, <c>r-q2-expr-sql/domain-*</c>).
 /// </summary>
@@ -159,7 +159,8 @@ internal static unsafe class DomainEvaluator
                     // r-def-expr-sql/expr-domain-aggregate-values #84: DCount('DISTINCT G', 'Dm') quotes 'Count(DISTINCT G)';
                     // r-def-expr-sql/expr-domain-criteria-and-failures #231: DLookup('ID, N', 'Dm') quotes 'ID, N'.
                     string quote = function == DomainFunction.DCount ? $"Count({exprText})" : exprText;
-                    failure = FormatSyntaxError(exprErr, quote, site);
+                    int prefixLen = function == DomainFunction.DCount ? 6 : 0;
+                    failure = FormatSyntaxError(exprErr, quote, site, prefixLen);
                     return false;
                 }
             }
@@ -190,18 +191,32 @@ internal static unsafe class DomainEvaluator
             using (plan)
             {
                 // r-q52-ddl-make-domain/domain-null-empty-errors-dao-*, r-def-expr-sql/expr-domain-aggregate-values:
-                // DSum/DAvg on a Text column fails 3464 regardless of row count.
+                // DSum/DAvg/DStDev/DStDevP/DVar/DVarP on a Text column fails 3464 regardless of row count.
                 if (plan!.ExprProgram?.BareField is { Column: { } bareCol })
                 {
-                    if (function is DomainFunction.DSum or DomainFunction.DAvg && bareCol.TypeCode == NativeTypes.Text)
+                    if (function is DomainFunction.DSum or DomainFunction.DAvg
+                        or DomainFunction.DStDev or DomainFunction.DStDevP or DomainFunction.DVar or DomainFunction.DVarP
+                        && bareCol.TypeCode == NativeTypes.Text)
                     {
                         failure = Ace(AceError.TypeMismatch, SqlMessages.DataTypeMismatch, site);
                         return false;
                     }
-                    if (bareCol.TypeCode is NativeTypes.Memo or NativeTypes.Ole
-                        && function is DomainFunction.DSum or DomainFunction.DAvg or DomainFunction.DMin or DomainFunction.DMax)
+                    if (bareCol.TypeCode is NativeTypes.Currency or NativeTypes.Numeric
+                        && function is DomainFunction.DStDev or DomainFunction.DStDevP or DomainFunction.DVar or DomainFunction.DVarP)
                     {
-                        // No sealed ACE record covers DSum/DAvg/DMin/DMax on Memo or OLE columns; refuse honestly.
+                        // r-def-expr-sql/expr-domain-aggregate-values covers Double/Long/Text; Currency/Decimal domain variance
+                        // precision rules are unprobed and refuse honestly rather than drifting via IEEE Double.
+                        failure = ExpressionFailure.Open(
+                            ExpressionPhase.Evaluate,
+                            "NotModelled.DomainStatCurrencyDecimal",
+                            $"{function} over Currency/Decimal column '{bareCol.Name}' is not recorded");
+                        return false;
+                    }
+                    if (bareCol.TypeCode is NativeTypes.Memo or NativeTypes.Ole
+                        && function is DomainFunction.DSum or DomainFunction.DAvg or DomainFunction.DMin or DomainFunction.DMax
+                            or DomainFunction.DStDev or DomainFunction.DStDevP or DomainFunction.DVar or DomainFunction.DVarP)
+                    {
+                        // No sealed ACE record covers DSum/DAvg/DMin/DMax/DStDev*/DVar* on Memo or OLE columns; refuse honestly.
                         failure = ExpressionFailure.Open(
                             ExpressionPhase.Evaluate,
                             "NotModelled.DomainMemoAggregate",
@@ -246,7 +261,9 @@ internal static unsafe class DomainEvaluator
         var row = new DomainRow(reader, plan.Subqueries, database, hostContext);
         long count = 0;
         double sum = 0;
+        double sumSq = 0;
         bool seen = false;
+        bool seenEmptyText = false;
         NativeVariant best = default;
         TextCollation? collation = database.Context.DatabaseOrder;
 
@@ -310,6 +327,10 @@ internal static unsafe class DomainEvaluator
 
                     case DomainFunction.DSum:
                     case DomainFunction.DAvg:
+                    case DomainFunction.DStDev:
+                    case DomainFunction.DStDevP:
+                    case DomainFunction.DVar:
+                    case DomainFunction.DVarP:
                         if (isNull)
                         {
                             break;
@@ -320,6 +341,23 @@ internal static unsafe class DomainEvaluator
                             return false;
                         }
                         sum += d;
+                        if (function is DomainFunction.DStDev or DomainFunction.DStDevP or DomainFunction.DVar or DomainFunction.DVarP)
+                        {
+                            if (val.Vt is (ushort)VarType.Currency or (ushort)VarType.Decimal)
+                            {
+                                failure = ExpressionFailure.Open(
+                                    ExpressionPhase.Evaluate,
+                                    "NotModelled.DomainStatCurrencyDecimal",
+                                    $"{function} over Currency/Decimal values is not recorded");
+                                return false;
+                            }
+                            sumSq += d * d;
+                            if (double.IsInfinity(sumSq))
+                            {
+                                failure = Ace(AceError.Overflow, SqlMessages.Overflow, site);
+                                return false;
+                            }
+                        }
                         count++;
                         if (double.IsInfinity(sum))
                         {
@@ -332,6 +370,12 @@ internal static unsafe class DomainEvaluator
                     case DomainFunction.DMax:
                         if (isNull)
                         {
+                            break;
+                        }
+                        if (function == DomainFunction.DMin && val.Vt == (ushort)VarType.Bstr && Bstrs.Chars(val.Pointer).IsEmpty)
+                        {
+                            // r-def-expr-sql/expr-domain-aggregate-values call 162: DMin('S', 'Dm') skips empty string "" and returns " pad ".
+                            seenEmptyText = true;
                             break;
                         }
                         if (!seen)
@@ -374,6 +418,43 @@ internal static unsafe class DomainEvaluator
                 case DomainFunction.DAvg:
                     result = count == 0 ? ScalarLiterals.Null : new NativeVariant { Vt = (ushort)VarType.R8, Double = sum / count };
                     return true;
+                case DomainFunction.DStDev:
+                case DomainFunction.DStDevP:
+                case DomainFunction.DVar:
+                case DomainFunction.DVarP:
+                {
+                    // r-def-expr-sql/expr-domain-aggregate-values calls 231..301:
+                    // n == 0 -> Null; n == 1 -> Null for sample (DStDev/DVar), 0.0 for population (DStDevP/DVarP);
+                    // single-pass Double recurrence matching SQL Var/VarP/StDev/StDevP.
+                    if (count == 0)
+                    {
+                        result = ScalarLiterals.Null;
+                        return true;
+                    }
+                    bool sample = function is DomainFunction.DStDev or DomainFunction.DVar;
+                    if (count == 1)
+                    {
+                        result = sample ? ScalarLiterals.Null : new NativeVariant { Vt = (ushort)VarType.R8, Double = 0.0 };
+                        return true;
+                    }
+                    double n = count;
+                    double raw = (n * sumSq) - (sum * sum);
+                    if (double.IsInfinity(raw) || double.IsNaN(raw))
+                    {
+                        failure = Ace(AceError.Overflow, SqlMessages.Overflow, site);
+                        return false;
+                    }
+                    double num = Math.Abs(raw);
+                    double variance = sample ? num / (n * (n - 1.0)) : num / (n * n);
+                    if (double.IsInfinity(variance) || double.IsNaN(variance))
+                    {
+                        failure = Ace(AceError.Overflow, SqlMessages.Overflow, site);
+                        return false;
+                    }
+                    double valOut = function is DomainFunction.DStDev or DomainFunction.DStDevP ? Math.Sqrt(variance) : variance;
+                    result = new NativeVariant { Vt = (ushort)VarType.R8, Double = valOut };
+                    return true;
+                }
                 case DomainFunction.DLookup:
                 case DomainFunction.DFirst:
                     result = ScalarLiterals.Null;
@@ -381,6 +462,14 @@ internal static unsafe class DomainEvaluator
                 case DomainFunction.DLast:
                 case DomainFunction.DMin:
                 case DomainFunction.DMax:
+                    if (function == DomainFunction.DMin && !seen && seenEmptyText)
+                    {
+                        failure = ExpressionFailure.Open(
+                            ExpressionPhase.Evaluate,
+                            "NotModelled.DomainMinAllEmptyString",
+                            "DMin over a Text domain whose only non-Null values are empty strings is not recorded");
+                        return false;
+                    }
                     result = seen ? best : ScalarLiterals.Null;
                     best = default;
                     return true;
@@ -585,7 +674,7 @@ internal static unsafe class DomainEvaluator
         return false;
     }
 
-    private static ExpressionFailure FormatSyntaxError(ExpressionFailure parseError, string quote, int site)
+    private static ExpressionFailure FormatSyntaxError(ExpressionFailure parseError, string quote, int site, int quotePrefixLength = 0)
     {
         if (parseError.IsNotModelled)
         {
@@ -594,7 +683,14 @@ internal static unsafe class DomainEvaluator
         const string InExpression = " in expression.";
         if (parseError.Number is 3077 or 3075 && parseError.Message.EndsWith(InExpression, StringComparison.Ordinal))
         {
-            return Ace(3075, $"{parseError.Message[..^InExpression.Length]}{SqlFailure.QueryExpression}{quote}'.", site);
+            int sliceEnd = quotePrefixLength + parseError.Site;
+            string effectiveQuote = parseError.Message == ExpressionMessages.DateSyntax
+                && parseError.ExactExcerpt
+                && parseError.Site > 0
+                && sliceEnd <= quote.Length
+                ? quote[..sliceEnd]
+                : quote;
+            return Ace(3075, $"{parseError.Message[..^InExpression.Length]}{SqlFailure.QueryExpression}{effectiveQuote}'.", site);
         }
         return Ace(parseError.Number, parseError.Message, site);
     }

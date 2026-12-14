@@ -705,7 +705,7 @@ public static class SqlParser
                 fragment = null;
                 if (!f.IsNotModelled && Depth(start, s.Length) >= 31)
                 {
-                    return new SqlFailure(SqlPhase.Parse, 3075, $"Expression too complex{SqlFailure.QueryExpression}{s[start..].TrimEnd()}'.") { ExcerptExact = false };
+                    return new SqlFailure(SqlPhase.Parse, 3075, SqlFailure.TruncateAceDescription($"Expression too complex{SqlFailure.QueryExpression}{s[start..].TrimEnd()}'.")) { ExcerptExact = false };
                 }
                 if (f.Message == ExpressionMessages.CommaSyntax || f.FullClauseExcerpt)
                 {
@@ -848,7 +848,7 @@ public static class SqlParser
             }
             if (deepest >= 31)
             {
-                return new SqlFailure(SqlPhase.Parse, 3075, $"Expression too complex{SqlFailure.QueryExpression}{fragment.Text(s)}'.") { ExcerptExact = false };
+                return new SqlFailure(SqlPhase.Parse, 3075, SqlFailure.TruncateAceDescription($"Expression too complex{SqlFailure.QueryExpression}{fragment.Text(s)}'.")) { ExcerptExact = true };
             }
             if (deepest > 28)
             {
@@ -1837,6 +1837,11 @@ public static class SqlParser
             }
             if (TakeSymbol('*'))
             {
+                if (IsWord("AS"))
+                {
+                    // r-def-expr-sql/expr-nonjet-function-names call 665: SELECT * AS v FROM One -> 3141.
+                    return SqlFailure.Ace(SqlPhase.Parse, 3141, SelectSyntaxError);
+                }
                 statement.Items.Add(new SelectItem(null, true, null, null, offset));
                 return null;
             }

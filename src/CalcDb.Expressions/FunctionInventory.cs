@@ -340,7 +340,8 @@ public static class FunctionInventory
                 ExprFunction.None,
                 new FunctionMetadata(name, FunctionAvailability.Unknown, FunctionSemanticFamily.Builtin, "builtin.unknown." + name.ToLowerInvariant(), IsSandboxBlockedInExpressionService: false, RequiresHostContext: false)));
         }
-        foreach (string name in new[] { "DLookup", "DSum", "DCount", "DMax", "DMin", "DFirst", "DLast", "DAvg" })
+        // r-def-expr-sql/expr-domain-aggregate-values adds DStDev, DStDevP, DVar, DVarP alongside the 8 core domain functions.
+        foreach (string name in new[] { "DLookup", "DSum", "DCount", "DMax", "DMin", "DFirst", "DLast", "DAvg", "DStDev", "DStDevP", "DVar", "DVarP" })
         {
             names.Add(name, new Record(
                 new Entry(FunctionAvailability.Domain, null, StaticType.Unknown),
@@ -354,4 +355,23 @@ public static class FunctionInventory
             new FunctionMetadata("Input", FunctionAvailability.NotAvailableInQuery, FunctionSemanticFamily.AccessHost, HostCapabilityIds.SandboxSystem("input"), IsSandboxBlockedInExpressionService: true, RequiresHostContext: true)));
         return names;
     }
+
+    /// <summary>
+    /// Non-Jet SQL function names recorded as 3085 ("Undefined function '…' in expression.") in queries by
+    /// <c>evidence/r-def-expr-sql/expr-nonjet-function-names</c> (kept query-only so unprobed Find criteria
+    /// retain <c>NotModelled.Function</c>).
+    /// </summary>
+    private static readonly HashSet<string> QueryOnlyUnknownFunctions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "COALESCE", "NULLIF", "IFNULL", "CONVERT",
+        "UPPER", "LOWER", "LENGTH", "CHAR_LENGTH", "CHARACTER_LENGTH", "SUBSTRING", "SUBSTR", "CONCAT",
+        "GETDATE", "SYSDATE", "TODAY",
+        "CEILING", "CEIL", "FLOOR", "POWER", "SQRT", "TRUNC", "TRUNCATE", "RAND", "RANDOM", "NEWID", "UUID",
+        "STR_TO_DATE", "DATE_ADD",
+        "REPLICATE", "REVERSE", "STUFF", "CHARINDEX", "ASCII", "CHAR", "NCHAR", "UNICODE",
+        "SIGN", "LN",
+        "USER", "DATABASE", "VERSION", "LAST_INSERT_ID", "DB_NAME", "OBJECT_ID",
+    };
+
+    public static bool IsQueryOnlyUnknownFunction(string name) => QueryOnlyUnknownFunctions.Contains(name);
 }

@@ -611,13 +611,14 @@ internal sealed class BoundCrosstab(
 
 internal static class CrosstabHeading
 {
-    public static string Sanitize(string? raw)
+    public static string Sanitize(string? raw, bool trimTrailing = true)
     {
         if (raw is null)
         {
             return "<>";
         }
-        string trimmed = raw.TrimStart(' ');
+        // r-def-expr-sql/crosstab-syntax-errors call 8[0].1[2].0: runtime PIVOT headings trim leading and trailing spaces (" pad " -> "pad").
+        string trimmed = trimTrailing ? raw.Trim(' ') : raw.TrimStart(' ');
         if (trimmed.Length == 0)
         {
             return "<>";
@@ -682,7 +683,7 @@ internal static class CrosstabHeading
         if (item.IsQuoted)
         {
             string inner = raw[1..^1];
-            return new BoundPivotInEntry(Sanitize(inner), PivotInMatchKind.Text, inner, false, 0, 0);
+            return new BoundPivotInEntry(Sanitize(inner, trimTrailing: false), PivotInMatchKind.Text, inner, false, 0, 0);
         }
         if (raw.Equals("Null", StringComparison.OrdinalIgnoreCase))
         {
@@ -4548,10 +4549,15 @@ public sealed class BoundSelect : IDisposable
                     return new(OperandKind.Long, 4, true);
                 }
                 if (name.Equals("DSum", StringComparison.OrdinalIgnoreCase)
-                    || name.Equals("DAvg", StringComparison.OrdinalIgnoreCase))
+                    || name.Equals("DAvg", StringComparison.OrdinalIgnoreCase)
+                    || name.Equals("DStDev", StringComparison.OrdinalIgnoreCase)
+                    || name.Equals("DStDevP", StringComparison.OrdinalIgnoreCase)
+                    || name.Equals("DVar", StringComparison.OrdinalIgnoreCase)
+                    || name.Equals("DVarP", StringComparison.OrdinalIgnoreCase))
                 {
-                    // r-q52-ddl-make-domain/domain-all-scalar-dao-*, domain-criteria-perrow-dao-*, domain-ado-*:
-                    // DSum/DAvg(...) are DAO Field.Type 7 (Double, Size 8, Attr 1, VT_R8) / ADO adDouble (5).
+                    // r-q52-ddl-make-domain/domain-all-scalar-dao-*, domain-criteria-perrow-dao-*, domain-ado-*,
+                    // r-def-expr-sql/expr-domain-aggregate-values calls 231..301:
+                    // DSum/DAvg/DStDev/DStDevP/DVar/DVarP(...) are DAO Field.Type 7 (Double, Size 8, Attr 1, VT_R8) / ADO adDouble (5).
                     return new(OperandKind.Double, 7, true);
                 }
                 if (name.Equals("DLookup", StringComparison.OrdinalIgnoreCase)
@@ -6533,7 +6539,11 @@ public sealed class BoundSelect : IDisposable
         || name.Equals("DMax", StringComparison.OrdinalIgnoreCase)
         || name.Equals("DAvg", StringComparison.OrdinalIgnoreCase)
         || name.Equals("DFirst", StringComparison.OrdinalIgnoreCase)
-        || name.Equals("DLast", StringComparison.OrdinalIgnoreCase);
+        || name.Equals("DLast", StringComparison.OrdinalIgnoreCase)
+        || name.Equals("DStDev", StringComparison.OrdinalIgnoreCase)
+        || name.Equals("DStDevP", StringComparison.OrdinalIgnoreCase)
+        || name.Equals("DVar", StringComparison.OrdinalIgnoreCase)
+        || name.Equals("DVarP", StringComparison.OrdinalIgnoreCase);
 
     internal static (SubqueryBinding? Binding, ExpressionFailure? Failure) BindEmbeddedSubqueryCore(
         SyntaxNode node,

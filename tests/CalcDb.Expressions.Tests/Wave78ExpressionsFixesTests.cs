@@ -266,12 +266,20 @@ public sealed unsafe class Wave78ExpressionsFixesTests
         {
             return;
         }
-        // r-def-expr-sql/str-stored-case-trim-reverse call 3407: Replace('\uFF21', 'a', 'X') -> '\uFF21', not 'X'.
+        // r-def-expr-sql/str-stored-case-trim-reverse call 50[19] (line 3407): Replace('\uFF21', 'a', 'X') -> '\uFF21' (no width fold).
         using (BoundExpression? fw = BoundExpression.Compile("Replace('\uFF21', 'a', 'X')", new EmptySchema(), QueryContext(), out ExpressionFailure? bf))
         {
             Assert.Null(bf);
-            Assert.False(fw!.Evaluate(EmptyRow.Instance));
-            Assert.Equal("NotModelled.ReplaceWidthFold", fw.LastFailure!.NotModelled);
+            Assert.True(fw!.Evaluate(EmptyRow.Instance), fw.LastFailure?.ToString());
+            Assert.Equal("\uFF21", Bstrs.Chars(fw.Value.Pointer).ToString());
+        }
+
+        // Unprobed fullwidth-to-fullwidth case fold still refuses honestly with NotModelled.ReplaceWidthFold.
+        using (BoundExpression? fwSame = BoundExpression.Compile("Replace('\uFF21', '\uFF41', 'X')", new EmptySchema(), QueryContext(), out ExpressionFailure? bf))
+        {
+            Assert.Null(bf);
+            Assert.False(fwSame!.Evaluate(EmptyRow.Instance));
+            Assert.Equal("NotModelled.ReplaceWidthFold", fwSame.LastFailure!.NotModelled);
         }
 
         // Recorded non-matching fullwidth Replace queries still succeed (r-def-expr-sql/str-stored-case-trim-reverse).

@@ -78,6 +78,12 @@ public static class ExpressionMessages
     /// <summary>A call applied again, <c>f(x)(1)</c> (r-expr-1b/route-mdb-battery, a query).</summary>
     public const string InvalidQualifier = "Invalid use of '.', '!', or '()'. in expression.";
 
+    /// <summary>IN operator not followed by '(' (r-def-expr-sql/expr-nonjet-function-names call 196: POSITION('b' IN 'abc')).</summary>
+    public const string InOperatorWithoutParens = "In operator without () in expression.";
+
+    /// <summary>Vertical bar operator '|' / '||' in an expression (r-def-expr-sql/expr-nonjet-function-names call 210: 'a' || 'b').</summary>
+    public const string InvalidVerticalBars = "Invalid use of vertical bars in expression.";
+
     /// <summary>3077 for a date literal that is not a date (find-date-forms "#1/32/2020#").</summary>
     public const string DateSyntax = "Syntax error in date in expression.";
 

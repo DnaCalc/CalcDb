@@ -211,6 +211,10 @@ public static class PushdownEquivalenceChecker
         "DAvg",
         "DFirst",
         "DLast",
+        "DStDev",
+        "DStDevP",
+        "DVar",
+        "DVarP",
         "Eval",
         "Nz",
     };

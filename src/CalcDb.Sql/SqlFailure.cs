@@ -143,10 +143,22 @@ public sealed record SqlFailure(SqlPhase Phase, int Number, string Message, stri
             }
             int stop = failure.Site > start && failure.Site <= source.Length ? failure.Site : end;
             string quote = source[start..Math.Max(start, stop)].TrimEnd();
-            return new SqlFailure(phase, 3075, $"{failure.Message[..^InExpression.Length]}{QueryExpression}{quote}'.") { ExcerptExact = failure.ExactExcerpt, FromDomainFunction = failure.FromDomainFunction };
+            string msg = $"{failure.Message[..^InExpression.Length]}{QueryExpression}{quote}'.";
+            if (failure.Message == ExpressionMessages.ExpressionTooComplex)
+            {
+                msg = TruncateAceDescription(msg);
+            }
+            return new SqlFailure(phase, 3075, msg) { ExcerptExact = failure.ExactExcerpt, FromDomainFunction = failure.FromDomainFunction };
         }
         return Ace(phase, failure.Number, failure.Message) with { FromDomainFunction = failure.FromDomainFunction };
     }
+
+    /// <summary>
+    /// ACE truncates long 3075 "Expression too complex in query expression '…'" descriptions at 511 UTF-16 code units
+    /// (512-WCHAR fixed buffer including NUL; <c>r-expr-1b/cond-iif-forms</c> calls 131, 135).
+    /// </summary>
+    internal static string TruncateAceDescription(string message) =>
+        message.Length > 511 ? message[..511] : message;
 
     public override string ToString() => IsNotModelled
         ? $"{NotModelled}: {Message}"

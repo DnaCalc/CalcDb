@@ -385,7 +385,7 @@ public static class ActionParser
             return word;
         }
 
-        private SqlFailure? Expression(ActionSyntax action, out Fragment? fragment, bool allowSubqueries = false)
+        private SqlFailure? Expression(ActionSyntax action, out Fragment? fragment, bool allowSubqueries = false, bool stopAtOrder = false)
         {
             Skip();
             int exprStart = _p;
@@ -395,6 +395,11 @@ public static class ActionParser
             if (syntax.Failure is { } f)
             {
                 fragment = null;
+                if (f.FullClauseExcerpt || f.Message == ExpressionMessages.CommaSyntax)
+                {
+                    int spanEnd = ScanClauseEnd(exprStart, stopAtOrder);
+                    return SqlFailure.Of(f with { Site = spanEnd, ExactExcerpt = true }, SqlPhase.Parse, s, exprStart, spanEnd);
+                }
                 return SqlFailure.Of(f, SqlPhase.Parse, s, exprStart, end);
             }
             fragment = new Fragment(syntax, exprStart, end);
@@ -403,15 +408,86 @@ public static class ActionParser
             return null;
         }
 
-        private SqlFailure MissingOperator(int exprStart)
+        private int ScanClauseEnd(int scanStart, bool stopAtOrder)
         {
-            Skip();
-            int stop = _p;
-            while (stop < s.Length && !char.IsWhiteSpace(s[stop]) && s[stop] != ';')
+            int stop = scanStart;
+            int depth = 0;
+            char quote = '\0';
+            while (stop < s.Length)
             {
+                char c = s[stop];
+                if (quote != '\0')
+                {
+                    if ((quote == '[' && c == ']') || (quote != '[' && c == quote))
+                    {
+                        quote = '\0';
+                    }
+                    stop++;
+                    continue;
+                }
+                if (c is '\'' or '"' or '[' or '`' or '#')
+                {
+                    quote = c;
+                    stop++;
+                    continue;
+                }
+                if (c == '(')
+                {
+                    depth++;
+                    stop++;
+                    continue;
+                }
+                if (c == ')')
+                {
+                    if (depth == 0)
+                    {
+                        break;
+                    }
+                    depth--;
+                    stop++;
+                    continue;
+                }
+                if (depth == 0)
+                {
+                    if (c is ';' or ',')
+                    {
+                        break;
+                    }
+                    if (char.IsLetter(c) && (stop == scanStart || (!char.IsLetterOrDigit(s[stop - 1]) && s[stop - 1] is not ('_' or '.' or '!'))))
+                    {
+                        int wEnd = stop;
+                        while (wEnd < s.Length && (char.IsLetterOrDigit(s[wEnd]) || s[wEnd] == '_'))
+                        {
+                            wEnd++;
+                        }
+                        ReadOnlySpan<char> word = s.AsSpan(stop, wEnd - stop);
+                        if (stop > scanStart && (word.Equals("WHERE", StringComparison.OrdinalIgnoreCase)
+                            || word.Equals("WITH", StringComparison.OrdinalIgnoreCase)
+                            || (stopAtOrder && word.Equals("ORDER", StringComparison.OrdinalIgnoreCase))))
+                        {
+                            break;
+                        }
+                        stop = wEnd;
+                        continue;
+                    }
+                }
                 stop++;
             }
-            return new SqlFailure(SqlPhase.Parse, 3075, $"Syntax error (missing operator){SqlFailure.QueryExpression}{s[exprStart..stop]}'.") { ExcerptExact = false };
+            return stop;
+        }
+
+        private SqlFailure MissingOperator(int exprStart, bool stopAtOrder = false)
+        {
+            Skip();
+            // r-def-expr-sql/sql-unsupported-statements call 37 (UPDATE U SET K = 'x' RETURNING K -> ''x' RETURNING K')
+            // and r-def-expr-sql/sql-update-assignment-order call 88 (UPDATE Dm SET N = 1 FROM One -> '1 FROM One'):
+            // ACE quotes through the end of the clause (up to ',', ';', WHERE, WITH, or ORDER in WHERE context).
+            int stop = ScanClauseEnd(_p, stopAtOrder);
+            while (stop > exprStart && char.IsWhiteSpace(s[stop - 1]))
+            {
+                stop--;
+            }
+            return new SqlFailure(SqlPhase.Parse, 3075, $"Syntax error (missing operator){SqlFailure.QueryExpression}{s[exprStart..stop]}'.") { ExcerptExact = true };
         }
 
         private bool PeekStartsSubquery()
@@ -988,13 +1064,13 @@ public static class ActionParser
         {
             Skip();
             int whereStart = _p;
-            if (Expression(action, out Fragment? where, allowSubqueries: true) is { } wf)
+            if (Expression(action, out Fragment? where, allowSubqueries: true, stopAtOrder: true) is { } wf)
             {
                 return wf;
             }
             if (!AtEnd() && !IsSymbol(';') && !IsWord("WITH") && !IsWord("ORDER"))
             {
-                return MissingOperator(whereStart);
+                return MissingOperator(whereStart, stopAtOrder: true);
             }
             action.Where = where;
             return null;
