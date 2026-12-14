@@ -626,6 +626,7 @@ public static unsafe class ActionExecutor
         {
             var evalRow = new ActionRowContext(null, paramValues, plan.Subqueries, database, plan.HostContext);
             var converted = new NativeVariant[plan.InsertColumns.Count];
+            bool rowConvertedToNull = false;
             try
             {
                 for (int i = 0; i < plan.InsertValues.Count; i++)
@@ -644,13 +645,19 @@ public static unsafe class ActionExecutor
                     }
                     if (!ConvertForColumn(expr.Value, plan.InsertColumns[i], plan.Context, errorSource, out converted[i], out SqlFailure? convFail, allowGuidLiteralText: expr.ValueIsGuid))
                     {
-                        if (convFail!.IsNotModelled)
+                        if (convFail!.IsNotModelled || failOnError)
                         {
                             return ActionOutcome.Fail(convFail);
                         }
-                        return failOnError
-                            ? ActionOutcome.Fail(convFail)
-                            : ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.InsertConversionWithoutFailOnError", $"INSERT conversion error without dbFailOnError: {convFail}"));
+                        if (!isInsertValues)
+                        {
+                            return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.InsertConversionWithoutFailOnError", $"INSERT SELECT conversion error without dbFailOnError: {convFail}"));
+                        }
+                        // r-err-1b/sql-insert-text-into-number calls 7, 15 + r-sql-2-3/act-fail-conversion +
+                        // r-expr-1b/route-action-query-expressions calls 26..29 (qualified.md R-SQL-2 SQL-CONTINUE):
+                        // without dbFailOnError, a conversion failure in INSERT VALUES stores Null for that column and does not count in RecordsAffected.
+                        converted[i] = new NativeVariant { Vt = (ushort)VarType.Null };
+                        rowConvertedToNull = true;
                     }
                 }
 
@@ -688,7 +695,7 @@ public static unsafe class ActionExecutor
                     && editContext.Semantics.AutoNumber is not null
                     && frame.LastUpdatePersistedCheckAutoNumber;
                 return ActionOutcome.Ok(
-                    inserted ? 1 : 0,
+                    inserted && !rowConvertedToNull ? 1 : 0,
                     (inserted || skippedCheckAutoConsumed) && editContext.Counter is { } c && c.Last != beforeCounter ? c.Last : null);
             }
             finally

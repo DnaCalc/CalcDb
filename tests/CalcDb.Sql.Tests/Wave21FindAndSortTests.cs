@@ -55,13 +55,20 @@ public sealed class Wave21FindAndSortTests(ITestOutputHelper output)
             Assert.Equal("Syntax error (missing operator) in query expression 'ID BADDIR'.", f.Message);
         }
 
-        // Trailing unexpected keyword at start of missing-operator tail (SELECT * AS x FROM F) keeps the token before FROM.
+        // r-def-expr-sql/expr-nonjet-function-names call 665: SELECT * AS v FROM One fails 3141.
         using (BoundSelect? plan = BoundSelect.Prepare("SELECT * AS x FROM F", db, out SqlFailure? f))
         {
             Assert.Null(plan);
             Assert.NotNull(f);
+            Assert.Equal(3141, f!.Number);
+        }
+        // Trailing unexpected tokens after a SELECT expression keep the tail before FROM.
+        using (BoundSelect? plan = BoundSelect.Prepare("SELECT 1 a b FROM F", db, out SqlFailure? f))
+        {
+            Assert.Null(plan);
+            Assert.NotNull(f);
             Assert.Equal(3075, f!.Number);
-            Assert.Equal("Syntax error (missing operator) in query expression '* AS x'.", f.Message);
+            Assert.Equal("Syntax error (missing operator) in query expression '1 a b'.", f.Message);
         }
 
         // Qualified .Keyword and #date# literals do not split ScanClauseExpressionEnd early.

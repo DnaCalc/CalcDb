@@ -3678,11 +3678,15 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     && plan.Sources[0].Subquery is null
                     && !plan.Grouped
                     && ((wf.Number == AceError.TypeMismatch
-                            && (((where.LastFailureWasStoredBooleanComparison || where.LastFailureWasBetweenTypeMismatch) && plan.Order.Count > 0)
+                            && (((where.LastFailureWasStoredBooleanComparison
+                                    || where.LastFailureWasStoredTypedComparison
+                                    || where.LastFailureWasBetweenTypeMismatch) && plan.Order.Count > 0)
                                 || where.LastFailureWasExtendedDateTimeComparison))
                         || (wf.Number is AceError.InvalidPatternString or AceError.InvalidUseOfNull && plan.Order.Count > 0)))
                 {
                     // r-q43-schema-lval-index/bool-cmp-origin-accdb (stored YESNO vs text on ordered SELECT),
+                    // r-expr-1b/cmp-stored-lanes calls 131..143 (stored Text/Long/Double mismatch on ordered SELECT),
+                    // r-def-expr-sql/expr-bigint-stored-compare-convert call 91 (stored BigInt vs text on ordered SELECT),
                     // r-sql-13b/between-null-mixed-types calls 65, 75, 85, 105 (mixed-type BETWEEN on ordered SELECT),
                     // r-q49-dt2-draftprops/dt2-select-compare-accdb, dt2-params-dao-querydef-accdb (DATETIME2 WHERE 3464),
                     // r-sql-13b/like-bracket-classes #75, like-malformed-patterns, like-collation-ranges #165,

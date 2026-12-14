@@ -240,8 +240,10 @@ public sealed class BooleanComparisonSqlTests(ITestOutputHelper output)
             }
         }
 
-        // Ordered single-table WHERE 3464 at Open is scoped to stored YESNO comparisons (bool-cmp-origin-accdb calls 166-182);
-        // non-Boolean WHERE 3464 (Long vs text) stays NotModelled.WhereFailureAtOpen.
+        // Ordered single-table WHERE 3464 at Open admits stored YESNO (bool-cmp-origin-accdb calls 166-182)
+        // and stored typed-column comparisons (r-expr-1b/cmp-stored-lanes calls 131-143,
+        // r-def-expr-sql/expr-bigint-stored-compare-convert call 91); unrecorded non-comparison WHERE errors
+        // (e.g. CInt('x') = 1) stay NotModelled.WhereFailureAtOpen.
         using (BoundSelect? plan = BoundSelect.Prepare("SELECT ID FROM B WHERE Y = 'x' ORDER BY ID", db, out SqlFailure? bindFail))
         {
             Assert.True(plan is not null, bindFail?.ToString());
@@ -251,6 +253,14 @@ public sealed class BooleanComparisonSqlTests(ITestOutputHelper output)
             Assert.Equal(3464, openFail.Number);
         }
         using (BoundSelect? plan = BoundSelect.Prepare("SELECT ID FROM B WHERE ID = 'x' ORDER BY ID", db, out SqlFailure? bindFail))
+        {
+            Assert.True(plan is not null, bindFail?.ToString());
+            using SelectCursor? rs = SelectCursor.Open(plan!, db, ResultKind.Snapshot, null, out SqlFailure? openFail);
+            Assert.Null(rs);
+            Assert.False(openFail!.IsNotModelled);
+            Assert.Equal(3464, openFail.Number);
+        }
+        using (BoundSelect? plan = BoundSelect.Prepare("SELECT ID FROM B WHERE CInt('x') = 1 ORDER BY ID", db, out SqlFailure? bindFail))
         {
             Assert.True(plan is not null, bindFail?.ToString());
             using SelectCursor? rs = SelectCursor.Open(plan!, db, ResultKind.Snapshot, null, out SqlFailure? openFail);

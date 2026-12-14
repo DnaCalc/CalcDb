@@ -35,7 +35,7 @@ public readonly record struct ColumnBinding(int Source, ColumnDescriptor Column)
 /// </summary>
 public readonly record struct SlotBinding(int Slot, VarType Declared, StaticType Type, OperandOrigin Origin = OperandOrigin.Field, bool IsExtendedDateTime = false, bool IsGuid = false, bool AllowBareBinary = false, bool IsDeclaredParameter = false, bool AllowBareGuid = false);
 
-/// <summary>The 8 SQL domain aggregate functions (II-10 §27; qualified.md R-EXPR-1 DomainFunction).</summary>
+/// <summary>The 12 SQL domain aggregate functions (II-10 §27; qualified.md R-EXPR-1 DomainFunction; r-def-expr-sql/expr-domain-aggregate-values).</summary>
 public enum DomainFunction : byte
 {
     DLookup,
@@ -46,6 +46,10 @@ public enum DomainFunction : byte
     DAvg,
     DFirst,
     DLast,
+    DStDev,
+    DStDevP,
+    DVar,
+    DVarP,
 }
 
 /// <summary>
@@ -383,6 +387,12 @@ public sealed unsafe partial class BoundExpression : IDisposable
 
     /// <summary>Whether the last evaluation failure came from a binary comparison involving a stored <c>YESNO</c> field.</summary>
     public bool LastFailureWasStoredBooleanComparison { get; private set; }
+
+    /// <summary>
+    /// Whether the last evaluation failure came from a binary comparison involving a stored typed column failing 3464
+    /// (r-expr-1b/cmp-stored-lanes calls 131..143; r-def-expr-sql/expr-bigint-stored-compare-convert call 91).
+    /// </summary>
+    public bool LastFailureWasStoredTypedComparison { get; private set; }
 
     /// <summary>Whether the last evaluation failure came from a mixed-type <c>BETWEEN</c> comparison failing 3464.</summary>
     public bool LastFailureWasBetweenTypeMismatch { get; private set; }
@@ -722,6 +732,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
     {
         _active = context;
         LastFailureWasStoredBooleanComparison = false;
+        LastFailureWasStoredTypedComparison = false;
         LastFailureWasBetweenTypeMismatch = false;
         LastFailureWasExtendedDateTimeComparison = false;
         LastFailureWasSubqueryOrDomain = false;
@@ -1185,6 +1196,11 @@ public sealed unsafe partial class BoundExpression : IDisposable
                 LastFailureWasStoredBooleanComparison = ins.Op == Op.Binary
                     && r.Failure.Operation is >= ScalarOperation.Equal and <= ScalarOperation.GreaterOrEqual
                     && IsStoredBoolean(_descriptors[ins.Descriptor]);
+                LastFailureWasStoredTypedComparison = ins.Op == Op.Binary
+                    && r.Failure.Kind == ScalarFailureKind.Failed
+                    && r.Failure.Number == AceError.TypeMismatch
+                    && r.Failure.Operation is >= ScalarOperation.Equal and <= ScalarOperation.GreaterOrEqual
+                    && IsStoredTypedComparison(_descriptors[ins.Descriptor]);
                 LastFailureWasBetweenTypeMismatch = ins.Op == Op.Between
                     && r.Failure.Kind == ScalarFailureKind.Failed
                     && r.Failure.Number == AceError.TypeMismatch;
@@ -1204,6 +1220,10 @@ public sealed unsafe partial class BoundExpression : IDisposable
     private static bool IsStoredBoolean(in ScalarDescriptor d) =>
         (d.First.Origin == OperandOrigin.Field && d.First.Declared == VarType.Bool)
         || (d.Second.Origin == OperandOrigin.Field && d.Second.Declared == VarType.Bool);
+
+    private static bool IsStoredTypedComparison(in ScalarDescriptor d) =>
+        (d.First.Origin == OperandOrigin.Field && d.First.Declared is VarType.Bool or VarType.I4 or VarType.R8 or VarType.I8 or VarType.Bstr)
+        || (d.Second.Origin == OperandOrigin.Field && d.Second.Declared is VarType.Bool or VarType.I4 or VarType.R8 or VarType.I8 or VarType.Bstr);
 
     /// <summary>
     /// x In (v1 … vn) (qualified.md "R-EXPR-1 Branch D (In)", r-q3-sql/in-phase): Null when x is Null; otherwise the
@@ -1741,11 +1761,34 @@ public sealed unsafe partial class BoundExpression : IDisposable
         }
     }
 
+    private static bool IsHalfwidthOrFullwidth(char c) => c is >= '\uFF00' and <= '\uFFEF';
+
+    private static bool IsFullwidthAscii(char c) => c is >= '\uFF01' and <= '\uFF5E';
+
+    private static bool IsPrintableAscii(char c) => c is >= '\x21' and <= '\x7E';
+
+    private static bool HasWidthMismatch(ReadOnlySpan<char> a, ReadOnlySpan<char> b)
+    {
+        if (a.Length != b.Length)
+        {
+            return false;
+        }
+        for (int i = 0; i < a.Length; i++)
+        {
+            if ((IsFullwidthAscii(a[i]) && IsPrintableAscii(b[i]))
+                || (IsPrintableAscii(a[i]) && IsFullwidthAscii(b[i])))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static bool ContainsHalfwidthOrFullwidth(ReadOnlySpan<char> s)
     {
         foreach (char c in s)
         {
-            if (c is >= '\uFF00' and <= '\uFFEF')
+            if (IsHalfwidthOrFullwidth(c))
             {
                 return true;
             }
@@ -1840,6 +1883,12 @@ public sealed unsafe partial class BoundExpression : IDisposable
                         && (ContainsHalfwidthOrFullwidth(fixedWindow) || ContainsHalfwidthOrFullwidth(needle))
                         && !fixedWindow.Equals(needle, StringComparison.Ordinal))
                     {
+                        // r-def-expr-sql/str-stored-case-trim-reverse call 50[19] (line 3407):
+                        // Replace('\uFF21', 'a', 'X') leaves '\uFF21' unchanged (width mismatch is not a match).
+                        if (HasWidthMismatch(fixedWindow, needle))
+                        {
+                            continue;
+                        }
                         matchIndex = -1;
                         return TextSearchStatus.WidthFold;
                     }
@@ -1908,6 +1957,10 @@ public sealed unsafe partial class BoundExpression : IDisposable
                         && (ContainsHalfwidthOrFullwidth(fixedWindow) || ContainsHalfwidthOrFullwidth(needle))
                         && !exactOrdinalMatch)
                     {
+                        if (HasWidthMismatch(fixedWindow, needle))
+                        {
+                            continue;
+                        }
                         matchIndex = -1;
                         return TextSearchStatus.WidthFold;
                     }
@@ -2826,6 +2879,10 @@ public sealed unsafe partial class BoundExpression : IDisposable
                 "DAVG" => DomainFunction.DAvg,
                 "DFIRST" => DomainFunction.DFirst,
                 "DLAST" => DomainFunction.DLast,
+                "DSTDEV" => DomainFunction.DStDev,
+                "DSTDEVP" => DomainFunction.DStDevP,
+                "DVAR" => DomainFunction.DVar,
+                "DVARP" => DomainFunction.DVarP,
                 _ => throw Open("NotModelled.DomainFunction", $"{node.Text}: unsupported domain aggregate function"),
             };
             int depth = 1;
@@ -2979,6 +3036,13 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     return BindDomainCall(node, at);
                 }
             }
+            if (maybeEntry is null && Query && FunctionInventory.IsQueryOnlyUnknownFunction(node.Text!))
+            {
+                // evidence/r-def-expr-sql/expr-nonjet-function-names (44 non-Jet SQL functions):
+                // undefined in ACE DAO SQL (3085); non-query contexts without a deciding record stay NotModelled.Function.
+                CheckNestedWrongArityInUnknownCall(node);
+                throw new BindError(ExpressionFailure.Ace(ExpressionPhase.Bind, 3085, ExpressionMessages.UndefinedFunction(node.Text!)) with { Site = node.Offset, Subject = node.Text });
+            }
             FunctionInventory.Entry entry = maybeEntry is { } e ? e : throw Open("NotModelled.Function", $"function {node.Text} is not in CalcDb's inventory yet");
             if (calculatedColumn && entry.Availability != FunctionAvailability.Available)
             {
@@ -2987,6 +3051,9 @@ public sealed unsafe partial class BoundExpression : IDisposable
             switch (entry.Availability)
             {
                 case FunctionAvailability.Unknown when Query:
+                    // r-def-expr-sql/expr-clnglng-clngptr calls 161, 168: CLngLng(CDec(2.5)) reports inner CDec wrong arity (3075)
+                    // before outer undefined function (3085).
+                    CheckNestedWrongArityInUnknownCall(node);
                     // qualified.md "function availability": in a query 3085 "Undefined function 'Nz' in expression."
                     throw new BindError(ExpressionFailure.Ace(ExpressionPhase.Bind, 3085, ExpressionMessages.UndefinedFunction(node.Text!)) with { Site = node.Offset, Subject = node.Text });
                 case FunctionAvailability.Unknown:
@@ -3052,6 +3119,44 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     ? OperandContract.CIntFunctionResult
                     : OperandContract.FunctionResult;
             return new Bound(entry.Type, contract, depth);
+        }
+
+        private void CheckNestedWrongArityInUnknownCall(SyntaxNode callNode)
+        {
+            foreach (SyntaxNode arg in callNode.Items)
+            {
+                CheckNestedWrongArityNode(arg);
+            }
+        }
+
+        private void CheckNestedWrongArityNode(SyntaxNode node)
+        {
+            if (node.Kind == SyntaxKind.Call && node.Text is { } name)
+            {
+                foreach (SyntaxNode arg in node.Items)
+                {
+                    CheckNestedWrongArityNode(arg);
+                }
+                FunctionInventory.Entry? maybe = FunctionInventory.Resolve(name);
+                if (maybe is { Availability: FunctionAvailability.Available, Operation: ScalarOperation.CDec })
+                {
+                    // r-def-expr-sql/expr-clnglng-clngptr calls 161, 168: 1-arg CDec inside an unknown function fails 3075.
+                    throw WrongArity(name, node.Items.Count, node.Offset);
+                }
+                return;
+            }
+            if (node.Left is not null)
+            {
+                CheckNestedWrongArityNode(node.Left);
+            }
+            if (node.Right is not null)
+            {
+                CheckNestedWrongArityNode(node.Right);
+            }
+            foreach (SyntaxNode item in node.Items)
+            {
+                CheckNestedWrongArityNode(item);
+            }
         }
 
         private Bound BindHostNamespaceOrProperty(SyntaxNode node)
