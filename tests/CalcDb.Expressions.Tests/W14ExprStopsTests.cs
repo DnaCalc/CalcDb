@@ -125,8 +125,13 @@ public sealed class W14ExprStopsTests
         AssertEvalAce("Chr(True)", 5);
         AssertEvalAce("Chr(Null)", 3464);
 
-        // Non-CP1252 character in Asc stays refused by name.
-        AssertEvalOpen("Asc('α')", "NotModelled.AscCodePage");
+        // Non-1252 code page in Asc stays refused by name (under ACP=1252, r-def-expr-sql/str-stored-length-and-codes
+        // call 14 records Windows WideCharToMultiByte(1252, 0, ...) best-fit/default mapping).
+        var non1252 = new ExpressionContext(1041, TextCompareMode.Database, use: ExpressionUse.Query);
+        using BoundExpression? non1252Asc = BoundExpression.Compile("Asc('α')", new EmptySchema(), non1252, out ExpressionFailure? bindFail);
+        Assert.Null(bindFail);
+        Assert.False(non1252Asc!.Evaluate(EmptyRow.Instance));
+        Assert.Equal("NotModelled.AscCodePage", non1252Asc.LastFailure!.NotModelled);
     }
 
     [Fact]

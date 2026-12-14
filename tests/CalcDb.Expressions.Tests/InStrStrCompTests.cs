@@ -114,7 +114,7 @@ public sealed class InStrStrCompTests
 
     [Theory]
     [InlineData("InStr(1073741825, 'abc', 'a')", "NotModelled.InStrStartBound")]
-    [InlineData("InStr(1, 'abc', 'a', 3)", "NotModelled.Scalar.TextCompareMode")]
+    [InlineData("InStr(1, 'abc', 'a', 4)", "NotModelled.Scalar.TextCompareMode")]
     public void InStr_names_unmodelled_cases(string text, string expectedOpen)
     {
         using BoundExpression expr = Bind(text);
@@ -308,7 +308,7 @@ public sealed class InStrStrCompTests
     }
 
     [Theory]
-    [InlineData("StrComp('a', 'A', 3)")]
+    [InlineData("StrComp('a', 'A', 4)")]
     public void StrComp_names_lcid_compare_mode(string text)
     {
         using BoundExpression expr = Bind(text);

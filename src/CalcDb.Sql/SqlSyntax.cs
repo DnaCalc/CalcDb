@@ -242,11 +242,38 @@ public static class SqlParser
     /// </summary>
     private static readonly Dictionary<string, int> ParameterTypes = new(StringComparer.OrdinalIgnoreCase)
     {
-        ["Bit"] = 1, ["Byte"] = 2, ["Short"] = 3, ["Long"] = 4, ["Integer"] = 4, ["Int"] = 4, ["Currency"] = 5,
-        ["IEEESingle"] = 6, ["Single"] = 6, ["Real"] = 6, ["IEEEDouble"] = 7, ["Double"] = 7, ["Float"] = 7, ["Numeric"] = 7,
-        ["DateTime"] = 8, ["Binary"] = 9, ["Text"] = 10, ["Char"] = 10, ["VarChar"] = 10, ["Value"] = 10, ["LongBinary"] = 11,
-        ["LongText"] = 12, ["Guid"] = 15, ["BigInt"] = 19, ["DateTime2"] = 20,
-        ["Decimal"] = 0, ["Memo"] = 0, ["Counter"] = 0, ["Boolean"] = 0, ["Variant"] = 0, ["TinyInt"] = 0, ["DateTimeExtended"] = 0,
+        ["Bit"] = 1,
+        ["Byte"] = 2,
+        ["Short"] = 3,
+        ["Long"] = 4,
+        ["Integer"] = 4,
+        ["Int"] = 4,
+        ["Currency"] = 5,
+        ["IEEESingle"] = 6,
+        ["Single"] = 6,
+        ["Real"] = 6,
+        ["IEEEDouble"] = 7,
+        ["Double"] = 7,
+        ["Float"] = 7,
+        ["Numeric"] = 7,
+        ["DateTime"] = 8,
+        ["Binary"] = 9,
+        ["Text"] = 10,
+        ["Char"] = 10,
+        ["VarChar"] = 10,
+        ["Value"] = 10,
+        ["LongBinary"] = 11,
+        ["LongText"] = 12,
+        ["Guid"] = 15,
+        ["BigInt"] = 19,
+        ["DateTime2"] = 20,
+        ["Decimal"] = 0,
+        ["Memo"] = 0,
+        ["Counter"] = 0,
+        ["Boolean"] = 0,
+        ["Variant"] = 0,
+        ["TinyInt"] = 0,
+        ["DateTimeExtended"] = 0,
     };
 
     [Flags]
@@ -1069,7 +1096,9 @@ public static class SqlParser
                 }
                 if (!AtEnd() && !IsSymbol(';') && !(_armDepth > 0 && IsSymbol(')')) && !IsWord("WITH"))
                 {
-                    return MissingOperator(pivotStart);
+                    // r-def-expr-sql/crosstab-syntax-errors calls 49, 154, 175: quote runs to statement end (including commas after UNION).
+                    int tailStop = ScanPivotTailEnd(pivotStart);
+                    return new SqlFailure(SqlPhase.Parse, 3075, $"Syntax error (missing operator){SqlFailure.QueryExpression}{s[pivotStart..tailStop]}'.") { ExcerptExact = false };
                 }
                 return null;
             }
@@ -1686,7 +1715,11 @@ public static class SqlParser
                 {
                     return SqlFailure.Ace(SqlPhase.Parse, 3132, "Syntax error in GROUP BY clause.");
                 }
-                string[] groupFollowers = allowPivot ? ["HAVING", "ORDER", "PIVOT"] : allowWith ? ["HAVING", "ORDER", "WITH"] : ["HAVING", "ORDER"];
+                string[] groupFollowers = allowPivot
+                    ? ["HAVING", "ORDER", "PIVOT"]
+                    : allowWith
+                        ? ["HAVING", "ORDER", "WITH", "PIVOT"]
+                        : ["HAVING", "ORDER", "PIVOT"];
                 do
                 {
                     if (Clause(statement, out Fragment? key, groupFollowers) is { } f)
@@ -1745,6 +1778,11 @@ public static class SqlParser
             }
             if (!AtEnd() && !IsSymbol(';') && !IsWord("UNION") && !(allowWith && IsWord("WITH")) && !(allowPivot && IsWord("PIVOT")) && !(_armDepth > 0 && IsSymbol(')')))
             {
+                if (!allowPivot && IsWord("PIVOT"))
+                {
+                    // r-def-expr-sql/crosstab-syntax-errors call 21: SELECT G FROM Dm GROUP BY G PIVOT S -> 3131.
+                    return SqlFailure.Ace(SqlPhase.Parse, 3131, FromSyntaxError);
+                }
                 return Open("NotModelled.SqlSyntax", $"text after the statement at {_p} (ACE's answer not recorded)");
             }
             return null;
