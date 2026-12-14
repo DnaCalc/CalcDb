@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Runtime.InteropServices;
 
 using CalcDb.Foundation;
@@ -178,37 +179,37 @@ public sealed unsafe partial class BoundExpression
                 result = EvalTimeSerial(ref sp, ins);
                 return true;
             case ExprFunction.Date:
-            {
-                DateTime now = s_localClock.Value?.Invoke() ?? DateTime.Now;
-                result = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Date, Double = now.Date.ToOADate() });
-                return true;
-            }
+                {
+                    DateTime now = s_localClock.Value?.Invoke() ?? DateTime.Now;
+                    result = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Date, Double = now.Date.ToOADate() });
+                    return true;
+                }
             case ExprFunction.Now:
-            {
-                // evidence/r-wire/expr-clock-random calls 5/10: ACE Now() drops sub-second ticks (whole-second VT_DATE).
-                DateTime now = s_localClock.Value?.Invoke() ?? DateTime.Now;
-                var wholeSecond = new DateTime(now.Year, now.Month, now.Day, now.Hour, now.Minute, now.Second);
-                result = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Date, Double = wholeSecond.ToOADate() });
-                return true;
-            }
+                {
+                    // evidence/r-wire/expr-clock-random calls 5/10: ACE Now() drops sub-second ticks (whole-second VT_DATE).
+                    DateTime now = s_localClock.Value?.Invoke() ?? DateTime.Now;
+                    var wholeSecond = new DateTime(now.Year, now.Month, now.Day, now.Hour, now.Minute, now.Second);
+                    result = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Date, Double = wholeSecond.ToOADate() });
+                    return true;
+                }
             case ExprFunction.Time:
-            {
-                // evidence/r-wire/expr-clock-random calls 5/10: ACE Time() drops sub-second ticks (whole-second VT_DATE).
-                DateTime now = s_localClock.Value?.Invoke() ?? DateTime.Now;
-                var wholeTime = new TimeSpan(now.Hour, now.Minute, now.Second);
-                result = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Date, Double = wholeTime.TotalDays });
-                return true;
-            }
+                {
+                    // evidence/r-wire/expr-clock-random calls 5/10: ACE Time() drops sub-second ticks (whole-second VT_DATE).
+                    DateTime now = s_localClock.Value?.Invoke() ?? DateTime.Now;
+                    var wholeTime = new TimeSpan(now.Hour, now.Minute, now.Second);
+                    result = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Date, Double = wholeTime.TotalDays });
+                    return true;
+                }
             case ExprFunction.Timer:
-            {
-                // r-expr-1b/info-result-vartype-text-date #184 (VarType=4, TypeName="Single"), r-wire/expr-clock-random
-                // #5/#10 (Single-quantized VT_R8 in SELECT), r-q72-q4 #87/#92 (VT_R4 DefaultValue on Single):
-                // seconds since local midnight as Single (VT_R4).
-                DateTime now = s_localClock.Value?.Invoke() ?? DateTime.Now;
-                float seconds = (float)now.TimeOfDay.TotalSeconds;
-                result = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R4, Int64 = BitConverter.SingleToUInt32Bits(seconds) });
-                return true;
-            }
+                {
+                    // r-expr-1b/info-result-vartype-text-date #184 (VarType=4, TypeName="Single"), r-wire/expr-clock-random
+                    // #5/#10 (Single-quantized VT_R8 in SELECT), r-q72-q4 #87/#92 (VT_R4 DefaultValue on Single):
+                    // seconds since local midnight as Single (VT_R4).
+                    DateTime now = s_localClock.Value?.Invoke() ?? DateTime.Now;
+                    float seconds = (float)now.TimeOfDay.TotalSeconds;
+                    result = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R4, Int64 = BitConverter.SingleToUInt32Bits(seconds) });
+                    return true;
+                }
             case ExprFunction.Rnd:
                 result = EvalRnd(ref sp, ins);
                 return true;
@@ -312,43 +313,43 @@ public sealed unsafe partial class BoundExpression
                     truth = v.Int64 != 0;
                     return true;
                 case VarType.R4:
-                {
-                    long bits = v.Int64;
-                    truth = *(float*)&bits != 0f;
-                    return true;
-                }
+                    {
+                        long bits = v.Int64;
+                        truth = *(float*)&bits != 0f;
+                        return true;
+                    }
                 case VarType.R8 or VarType.Date:
                     truth = v.Double != 0.0;
                     return true;
                 case VarType.Decimal:
-                {
-                    DecimalLayout dl = TargetDeclarations.WindowsX64.Decimal;
-                    byte* p = (byte*)&v;
-                    truth = *(uint*)(p + dl.High32Offset) != 0 || *(ulong*)(p + dl.Low64Offset) != 0;
-                    return true;
-                }
+                    {
+                        DecimalLayout dl = TargetDeclarations.WindowsX64.Decimal;
+                        byte* p = (byte*)&v;
+                        truth = *(uint*)(p + dl.High32Offset) != 0 || *(ulong*)(p + dl.Low64Offset) != 0;
+                        return true;
+                    }
                 case VarType.Bstr:
-                {
-                    ScalarOutcome num = ScalarKernel.Apply(_descriptors[cdblDescriptor], v, _active);
-                    if (num.Succeeded)
                     {
-                        truth = num.Value.Double != 0.0;
-                        return true;
-                    }
-                    if (num.Failure.Kind != ScalarFailureKind.NotModelled && num.Failure.Number == AceError.TypeMismatch)
-                    {
-                        ReadOnlySpan<char> s = Bstrs.Chars(v.Pointer);
-                        if (s.Trim().Equals("false", StringComparison.OrdinalIgnoreCase))
+                        ScalarOutcome num = ScalarKernel.Apply(_descriptors[cdblDescriptor], v, _active);
+                        if (num.Succeeded)
                         {
-                            LastFailure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.ConditionValue", "IIf condition string 'False' is not recorded");
-                            return false;
+                            truth = num.Value.Double != 0.0;
+                            return true;
                         }
-                        truth = true;
-                        return true;
+                        if (num.Failure.Kind != ScalarFailureKind.NotModelled && num.Failure.Number == AceError.TypeMismatch)
+                        {
+                            ReadOnlySpan<char> s = Bstrs.Chars(v.Pointer);
+                            if (s.Trim().Equals("false", StringComparison.OrdinalIgnoreCase))
+                            {
+                                LastFailure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.ConditionValue", "IIf condition string 'False' is not recorded");
+                                return false;
+                            }
+                            truth = true;
+                            return true;
+                        }
+                        LastFailure = ExpressionFailure.Of(num.Failure);
+                        return false;
                     }
-                    LastFailure = ExpressionFailure.Of(num.Failure);
-                    return false;
-                }
                 default:
                     LastFailure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.ConditionValue", $"IIf condition of type {(VarType)v.Vt} is not recorded");
                     return false;
@@ -564,13 +565,26 @@ public sealed unsafe partial class BoundExpression
                     return false;
                 }
                 int lowByte = code & 0xFF;
-                if (lowByte >= 128)
+                if (lowByte >= 160)
                 {
-                    // Consistent with Chr/Chr$/Asc: codes >= 128 may depend on the host ANSI code page (not carried on ExpressionContext).
-                    LastFailure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.StringCharCode", $"String character code byte {lowByte} >= 128 depends on code page");
+                    // r-expr-1b/str-trim-space-string calls 135, 147 (String(3, -1) = "ÿÿÿ", String(3, True) = "ÿÿÿ"):
+                    // bytes 160..255 match CP-1252 / Latin-1 when the locale's ANSI code page is 1252;
+                    // bytes 128..159 (where CP-1252 diverges from Latin-1) remain unprobed and refused.
+                    if (!ScalarFormat.TryChrCp1252(lowByte, _active.Lcid, out unit))
+                    {
+                        LastFailure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.StringCharCode", $"String character code byte {lowByte} >= 160 depends on code page");
+                        return false;
+                    }
+                }
+                else if (lowByte >= 128)
+                {
+                    LastFailure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.StringCharCode", $"String character code byte {lowByte} in 128..159 is not recorded");
                     return false;
                 }
-                unit = (char)lowByte;
+                else
+                {
+                    unit = (char)lowByte;
+                }
             }
             result = ScalarOutcome.Of(new NativeVariant
             {
@@ -930,6 +944,14 @@ public sealed unsafe partial class BoundExpression
                 if (ScalarFormat.TryAscCp1252(c, _active.Lcid, out byte cpCode))
                 {
                     result = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.I2, Int64 = cpCode });
+                    return true;
+                }
+                // r-def-expr-sql/str-stored-length-and-codes call 14 (15[0..33].1[1].2):
+                // under ACP=1252, non-CP1252 characters map via Windows WideCharToMultiByte(1252, 0, ...) best-fit/default ('?' = 63):
+                // lone surrogates/pairs/U+FFFE/U+200B/Kana -> 63, 'Ａ' -> 65, 'Å' -> 197, 'İ' -> 73, 'ı' -> 105.
+                if (ScalarFormat.TryChrCp1252(128, _active.Lcid, out _) && TryAscCp1252BestFit(_descriptors[d], c, _active.Lcid, out byte bestFitCode))
+                {
+                    result = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.I2, Int64 = bestFitCode });
                     return true;
                 }
                 LastFailure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.AscCodePage", $"Asc of non-ASCII U+{(int)c:X4} depends on code page");
@@ -1451,25 +1473,25 @@ public sealed unsafe partial class BoundExpression
                     LastFailure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.HexOctRange", "Hex/Oct of BigInt (VT_I8) is not modelled (negative VT_I8, Hex$, and Oct are unrecorded)");
                     return false;
                 default:
-                {
-                    ScalarOutcome conv = ScalarKernel.Apply(_descriptors[d], v, _active);
-                    if (!conv.Succeeded)
                     {
-                        result = conv;
-                        return true;
+                        ScalarOutcome conv = ScalarKernel.Apply(_descriptors[d], v, _active);
+                        if (!conv.Succeeded)
+                        {
+                            result = conv;
+                            return true;
+                        }
+                        double rounded = Math.Round(conv.Value.Double, MidpointRounding.ToEven);
+                        if (conv.Value.Double >= 0.0 && rounded < 9007199254740992.0)
+                        {
+                            value = (ulong)rounded;
+                        }
+                        else
+                        {
+                            LastFailure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.HexOctRange", $"Hex/Oct operand {rounded} outside recorded range");
+                            return false;
+                        }
+                        break;
                     }
-                    double rounded = Math.Round(conv.Value.Double, MidpointRounding.ToEven);
-                    if (conv.Value.Double >= 0.0 && rounded < 9007199254740992.0)
-                    {
-                        value = (ulong)rounded;
-                    }
-                    else
-                    {
-                        LastFailure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.HexOctRange", $"Hex/Oct operand {rounded} outside recorded range");
-                        return false;
-                    }
-                    break;
-                }
             }
             Span<char> buffer = stackalloc char[24];
             int pos = buffer.Length;
@@ -1527,16 +1549,16 @@ public sealed unsafe partial class BoundExpression
                     ok = true;
                     break;
                 case VarType.Bstr:
-                {
-                    ScalarOutcome conv = ScalarKernel.Apply(_descriptors[d], v, _active);
-                    if (!conv.Succeeded && conv.Failure.Kind == ScalarFailureKind.NotModelled)
                     {
-                        result = conv;
-                        return true;
+                        ScalarOutcome conv = ScalarKernel.Apply(_descriptors[d], v, _active);
+                        if (!conv.Succeeded && conv.Failure.Kind == ScalarFailureKind.NotModelled)
+                        {
+                            result = conv;
+                            return true;
+                        }
+                        ok = conv.Succeeded;
+                        break;
                     }
-                    ok = conv.Succeeded;
-                    break;
-                }
                 default:
                     LastFailure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.IsNumericType", $"IsNumeric of {(VarType)v.Vt} is not recorded");
                     return false;
@@ -1580,27 +1602,27 @@ public sealed unsafe partial class BoundExpression
                     ok = false;
                     break;
                 case VarType.Bstr:
-                {
-                    ScalarOutcome num = ScalarKernel.Apply(_descriptors[d], v, _active);
-                    if (!num.Succeeded && num.Failure.Kind == ScalarFailureKind.NotModelled)
                     {
-                        result = num;
-                        return true;
-                    }
-                    if (num.Succeeded)
-                    {
-                        ok = false;
+                        ScalarOutcome num = ScalarKernel.Apply(_descriptors[d], v, _active);
+                        if (!num.Succeeded && num.Failure.Kind == ScalarFailureKind.NotModelled)
+                        {
+                            result = num;
+                            return true;
+                        }
+                        if (num.Succeeded)
+                        {
+                            ok = false;
+                            break;
+                        }
+                        ScalarOutcome dt = ScalarKernel.Apply(_descriptors[d + 1], v, _active);
+                        if (!dt.Succeeded && dt.Failure.Kind == ScalarFailureKind.NotModelled)
+                        {
+                            result = dt;
+                            return true;
+                        }
+                        ok = dt.Succeeded;
                         break;
                     }
-                    ScalarOutcome dt = ScalarKernel.Apply(_descriptors[d + 1], v, _active);
-                    if (!dt.Succeeded && dt.Failure.Kind == ScalarFailureKind.NotModelled)
-                    {
-                        result = dt;
-                        return true;
-                    }
-                    ok = dt.Succeeded;
-                    break;
-                }
                 default:
                     LastFailure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.IsDateType", $"IsDate of {(VarType)v.Vt} is not recorded");
                     return false;
@@ -1697,7 +1719,8 @@ public sealed unsafe partial class BoundExpression
                     return true;
                 }
                 compare = (int)cmp.Value.Int64;
-                if (compare is < 0 or > 2)
+                // r-expr-1b/str-replace-args calls 31, 35, 39, 43: compare 0 (binary) and 1, 2, 3 (text) are admitted.
+                if (compare is < 0 or > 3)
                 {
                     result = ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.TextCompareMode, site, ScalarOperation.Mid));
                     return true;
@@ -1926,6 +1949,319 @@ public sealed unsafe partial class BoundExpression
         {
             conv.Clear();
             ReleaseArgs(ref sp, first);
+        }
+    }
+
+    /// <summary>
+    /// Maps a non-ASCII UTF-16 code unit under Windows CP-1252 via <see cref="ScalarFormat.StrConv"/>
+    /// (<c>vbFromUnicode = 128</c> / <c>WideCharToMultiByte(1252, 0, ...)</c>, best-fit and <c>'?'</c> = 63 fallback;
+    /// <c>r-def-expr-sql/str-stored-length-and-codes</c> call 14).
+    /// </summary>
+    private static bool TryAscCp1252BestFit(in ScalarDescriptor desc, char c, uint lcid, out byte code)
+    {
+        code = 0;
+        nint singleChar = Bstrs.FromUnits(1, c, static (dst, ch) => dst[0] = ch);
+        ScalarOutcome ansi = default;
+        try
+        {
+            ansi = ScalarFormat.StrConv(desc, singleChar, conversion: 128, requestedLcid: 0, defaultLcid: lcid);
+            if (!ansi.Succeeded || ansi.Value.Vt != (ushort)VarType.Bstr)
+            {
+                return false;
+            }
+            ReadOnlySpan<byte> bytes = Bstrs.Bytes(ansi.Value.Pointer);
+            if (bytes.Length != 1)
+            {
+                return false;
+            }
+            code = bytes[0];
+            return true;
+        }
+        finally
+        {
+            ansi.Clear();
+            Bstrs.Free(singleChar);
+        }
+    }
+
+    /// <summary>
+    /// Extended <c>Val(x)</c> forms beyond <see cref="ScalarKernel"/>'s base decimal parser
+    /// (<c>r-expr-1b/conv-val-forms</c>): leading <c>'+'</c> (call 31), unsigned <c>&amp;H</c>/<c>&amp;O</c> radix forms
+    /// with 16-bit/32-bit signed narrowing (calls 47..75, 135), non-text numeric and Date arguments (calls 87, 91, 123, 131),
+    /// and Double overflow failing 6 (call 119). Unrecorded shapes (e.g. signed radix, trailing <c>&amp;</c> suffix,
+    /// &gt;32-bit radix, non-H/O <c>&amp;</c>, VT_BOOL/I8/DATETIME2/GUID) stay <see cref="NotModelledCase.ValForm"/>.
+    /// </summary>
+    private ScalarOutcome EvaluateValExtended(in ScalarDescriptor desc, NativeVariant input, bool isExtDt, bool isGuid)
+    {
+        if (isExtDt || isGuid)
+        {
+            return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.ValForm, desc.Site, ScalarOperation.Val));
+        }
+        VarType vt = (VarType)input.Vt;
+        if (vt != VarType.Bstr)
+        {
+            // r-expr-1b/conv-val-forms calls 87 (Val(12) VT_I4), 91 (Val(1.5) VT_DECIMAL under en-ZA lcid 7177 -> 1.5),
+            // 123 (Val(True) VT_I2 -> -1). Unprobed numeric VTs (UI1, R4, R8, Currency) stay NotModelledCase.ValForm.
+            if (vt is VarType.I2 or VarType.I4 or VarType.Decimal)
+            {
+                if (!ScalarDescriptor.TryBind(ScalarOperation.CDbl, desc.Site, 1, OperandContract.Expression, OperandContract.Expression, out ScalarDescriptor cdblDesc, out _))
+                {
+                    return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.ValForm, desc.Site, ScalarOperation.Val));
+                }
+                return ScalarKernel.Apply(cdblDesc, input, _active);
+            }
+            if (vt == VarType.Date)
+            {
+                if (!ScalarDescriptor.TryBind(ScalarOperation.CStr, desc.Site, 1, OperandContract.Expression, OperandContract.Expression, out ScalarDescriptor cstrDesc, out _))
+                {
+                    return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.ValForm, desc.Site, ScalarOperation.Val));
+                }
+                ScalarOutcome asText = ScalarKernel.Apply(cstrDesc, input, _active);
+                if (!asText.Succeeded)
+                {
+                    return asText;
+                }
+                try
+                {
+                    return ParseValExtendedText(desc, Bstrs.Chars(asText.Value.Pointer));
+                }
+                finally
+                {
+                    asText.Clear();
+                }
+            }
+            return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.ValForm, desc.Site, ScalarOperation.Val));
+        }
+        return ParseValExtendedText(desc, Bstrs.Chars(input.Pointer));
+    }
+
+    private static ScalarOutcome ParseValExtendedText(in ScalarDescriptor desc, ReadOnlySpan<char> source)
+    {
+        const int MaxUnits = 256;
+        Span<char> kept = stackalloc char[MaxUnits];
+        int n = 0;
+        foreach (char ch in source)
+        {
+            if (ch is ' ' or '\t' or '\n')
+            {
+                continue;
+            }
+            if (n == 0 && !char.IsAsciiDigit(ch) && ch is not ('-' or '+' or '.' or '&'))
+            {
+                return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = 0.0 });
+            }
+            if (n == MaxUnits)
+            {
+                return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.ValForm, desc.Site, ScalarOperation.Val));
+            }
+            kept[n++] = ch;
+        }
+        ReadOnlySpan<char> s = kept[..n];
+        if (s.IsEmpty)
+        {
+            return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = 0.0 });
+        }
+        if (s[0] == '&')
+        {
+            if (s.Length < 2 || s[1] is not ('H' or 'h' or 'O' or 'o'))
+            {
+                return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.ValForm, desc.Site, ScalarOperation.Val));
+            }
+            bool hex = s[1] is 'H' or 'h';
+            int radix = hex ? 16 : 8;
+            int idx = 2;
+            ulong acc = 0;
+            int digitCount = 0;
+            while (idx < s.Length)
+            {
+                int digit = hex ? HexDigitValue(s[idx]) : OctalDigitValue(s[idx]);
+                if (digit < 0)
+                {
+                    break;
+                }
+                acc = (acc * (ulong)radix) + (ulong)digit;
+                if (acc > 0xFFFFFFFFUL)
+                {
+                    return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.ValForm, desc.Site, ScalarOperation.Val));
+                }
+                digitCount++;
+                idx++;
+            }
+            if (idx < s.Length && s[idx] == '&')
+            {
+                return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.ValForm, desc.Site, ScalarOperation.Val));
+            }
+            if (digitCount == 0)
+            {
+                return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = 0.0 });
+            }
+            if (acc <= 0xFFFFUL)
+            {
+                int maxShortDigits = hex ? 4 : 6;
+                if (digitCount > maxShortDigits)
+                {
+                    return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.ValForm, desc.Site, ScalarOperation.Val));
+                }
+                double signedShort = unchecked((short)(ushort)acc);
+                return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = signedShort });
+            }
+            // r-expr-1b/conv-val-forms probes 32-bit hex (&H10000..&HFFFFFFFF), not 32-bit octal or >8 leading-zero digits.
+            if (!hex || digitCount > 8)
+            {
+                return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.ValForm, desc.Site, ScalarOperation.Val));
+            }
+            double signedInt = unchecked((int)(uint)acc);
+            return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = signedInt });
+        }
+        if (s[0] is '+' or '-' && s.Length >= 2 && s[1] == '&')
+        {
+            return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.ValForm, desc.Site, ScalarOperation.Val));
+        }
+        int i = s[0] is '+' or '-' ? 1 : 0;
+        int digits = 0;
+        while (i < s.Length && char.IsAsciiDigit(s[i]))
+        {
+            i++;
+            digits++;
+        }
+        if (i < s.Length && s[i] == '.')
+        {
+            i++;
+            while (i < s.Length && char.IsAsciiDigit(s[i]))
+            {
+                i++;
+                digits++;
+            }
+        }
+        if (digits == 0)
+        {
+            return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = 0.0 });
+        }
+        int mantissaEnd = i;
+        if (i < s.Length && s[i] is 'e' or 'E' or 'd' or 'D')
+        {
+            int j = i + 1;
+            if (j < s.Length && s[j] is '+' or '-')
+            {
+                j++;
+            }
+            int exponentStart = j;
+            while (j < s.Length && char.IsAsciiDigit(s[j]))
+            {
+                j++;
+            }
+            if (j > exponentStart)
+            {
+                kept[i] = 'E';
+                mantissaEnd = j;
+            }
+        }
+        if (!double.TryParse(kept[..mantissaEnd], NumberStyles.Float, CultureInfo.InvariantCulture, out double value) || double.IsInfinity(value))
+        {
+            // r-expr-1b/conv-val-forms call 119: Val('1E400') fails 6 (Overflow).
+            return ScalarOutcome.Fail(ScalarFailure.Ace(AceError.Overflow, desc.Site, ScalarOperation.Val));
+        }
+        return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = value });
+    }
+
+    private static int HexDigitValue(char c) => c switch
+    {
+        >= '0' and <= '9' => c - '0',
+        >= 'A' and <= 'F' => c - 'A' + 10,
+        >= 'a' and <= 'f' => c - 'a' + 10,
+        _ => -1,
+    };
+
+    private static int OctalDigitValue(char c) => c is >= '0' and <= '7' ? c - '0' : -1;
+
+    /// <summary>
+    /// Extended <c>DateSerial(year, month, day)</c> rules (<c>r-expr-1b/date-serial-edges</c>):
+    /// probed two-digit years 0..30 and 99 resolve through the host Gregorian calendar's
+    /// <see cref="Calendar.ToFourDigitYear"/> (calls 31, 35, 39, 43, 75, 103, 187), <c>year = -1</c> maps to 1999
+    /// (call 87), and dates outside 0100-01-01..9999-12-31 fail 5 (<c>Invalid procedure call</c>; calls 71, 111).
+    /// Unbisected 31..98, non-Gregorian calendars, and years &lt; -1 stay refused.
+    /// </summary>
+    private ScalarOutcome EvaluateDateSerialExtended(in ScalarDescriptor desc, NativeVariant y, NativeVariant m, NativeVariant day)
+    {
+        if (!ScalarDescriptor.TryBind(ScalarOperation.CInt, desc.Site, 1, OperandContract.Expression, OperandContract.Expression, out ScalarDescriptor cintDesc, out _))
+        {
+            return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.DateOutOfRange, desc.Site, ScalarOperation.DateSerial));
+        }
+        ScalarOutcome yConv = ScalarKernel.Apply(cintDesc, y, _active);
+        if (!yConv.Succeeded)
+        {
+            return yConv;
+        }
+        ScalarOutcome mConv = ScalarKernel.Apply(cintDesc, m, _active);
+        if (!mConv.Succeeded)
+        {
+            return mConv;
+        }
+        ScalarOutcome dConv = ScalarKernel.Apply(cintDesc, day, _active);
+        if (!dConv.Succeeded)
+        {
+            return dConv;
+        }
+        int year = unchecked((short)yConv.Value.Int64);
+        int month = unchecked((short)mConv.Value.Int64);
+        int days = unchecked((short)dConv.Value.Int64);
+        if (year is >= 0 and <= 99)
+        {
+            // r-expr-1b/date-serial-edges (calls 31, 35, 39, 43, 75, 103, 187) & r-expr-1/inv-date-and-info:
+            // two-digit years 0..30 and 99 are probed under a Gregorian calendar with TwoDigitYearMax in [2030, 2098];
+            // unbisected 31..98, non-Gregorian calendars, and unrecognized LCIDs stay NotModelledCase.TwoDigitYear.
+            if (year is not ((>= 0 and <= 30) or 99)
+                || TryGetGregorianCalendar(_active.Lcid) is not { TwoDigitYearMax: >= 2030 and < 2099 } gregorian)
+            {
+                return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.TwoDigitYear, desc.Site, ScalarOperation.DateSerial));
+            }
+            year = gregorian.ToFourDigitYear(year);
+        }
+        else if (year == -1)
+        {
+            // r-expr-1b/date-serial-edges call 87: DateSerial(-1, 1, 1) -> VT_DATE 36161 (1999-01-01).
+            year = 1999;
+        }
+        else if (year < -1)
+        {
+            return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.DateOutOfRange, desc.Site, ScalarOperation.DateSerial));
+        }
+        long months = ((long)year * 12L) + (month - 1);
+        long y0 = months >= 0 ? months / 12L : ((months - 11L) / 12L);
+        int m0 = (int)(months - (y0 * 12L)) + 1;
+        // OLE Automation date 0 is 1899-12-30; bounds are 0100-01-01 (-657434) and 9999-12-31 (2958465).
+        const long OaEpochDays = -25569L;
+        const long MinOaDateDays = -657434L;
+        const long MaxOaDateDays = 2958465L;
+        long serialDays = DaysFromCivil(y0, m0, 1) - OaEpochDays + (days - 1);
+        if (serialDays is < MinOaDateDays or > MaxOaDateDays)
+        {
+            // r-expr-1b/date-serial-edges calls 71 (9999,12,32) and 111 (100,1,-1): fail 5 (Invalid procedure call).
+            return ScalarOutcome.Fail(ScalarFailure.Ace(AceError.InvalidProcedureCall, desc.Site, ScalarOperation.DateSerial));
+        }
+        return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Date, Double = serialDays });
+    }
+
+    private static long DaysFromCivil(long y, int m, int d)
+    {
+        y -= m <= 2 ? 1 : 0;
+        long era = (y >= 0 ? y : y - 399) / 400;
+        long yoe = y - (era * 400);
+        long doy = ((153 * (m + (m > 2 ? -3 : 9))) + 2) / 5 + d - 1;
+        long doe = (yoe * 365) + (yoe / 4) - (yoe / 100) + doy;
+        return (era * 146097) + doe - 719468;
+    }
+
+    private static GregorianCalendar? TryGetGregorianCalendar(uint lcid)
+    {
+        int effectiveLcid = lcid == 0 ? 1033 : unchecked((int)lcid);
+        try
+        {
+            return CultureInfo.GetCultureInfo(effectiveLcid).Calendar as GregorianCalendar;
+        }
+        catch (CultureNotFoundException)
+        {
+            return null;
         }
     }
 }

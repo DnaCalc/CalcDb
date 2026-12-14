@@ -119,9 +119,11 @@ public sealed class ExpressionFunctionsTests
         AssertEvalAce("String$(Null, 'a')", 3464);
         AssertEvalOpen("String$(3, Null)", "NotModelled.Scalar.NullArgument");
         AssertEvalOpen("String(65536, 'a')", "NotModelled.StringLengthBound");
+        // r-expr-1b/str-trim-space-string calls 135, 147: low byte 160..255 maps through Windows-1252 when ACP is 1252;
+        // unprobed 128..159 and code < -32768 stay NotModelled.StringCharCode.
         AssertEvalOpen("String(3, 128)", "NotModelled.StringCharCode");
-        AssertEvalOpen("String(3, -1)", "NotModelled.StringCharCode");
-        AssertEvalOpen("String(3, True)", "NotModelled.StringCharCode");
+        AssertText("String(3, -1)", "ÿÿÿ");
+        AssertText("String(3, True)", "ÿÿÿ");
         AssertEvalOpen("String(3, -32769)", "NotModelled.StringCharCode");
     }
 
@@ -636,7 +638,12 @@ public sealed class ExpressionFunctionsTests
         AssertEvalAce("Replace('abc', 'b', Null)", 3464);
         AssertEvalAce("Replace('abc', 'b', 'x', 0)", 5);
         AssertEvalAce("Replace('aaa', 'a', 'b', -1, -1)", 5);
-        AssertEvalOpen("Replace('aaa', 'a', 'b', 1, -1, 3)", "NotModelled.Scalar.TextCompareMode");
+        // r-expr-1b/str-replace-args call 43: compare = 3 uses text compare; compare > 3 stays NotModelled.Scalar.TextCompareMode.
+        if (QueryContext.TextOrder is not null)
+        {
+            AssertText("Replace('aaa', 'a', 'b', 1, -1, 3)", "bbb");
+        }
+        AssertEvalOpen("Replace('aaa', 'a', 'b', 1, -1, 4)", "NotModelled.Scalar.TextCompareMode");
         AssertEvalOpen("Replace(String(65535, 'a'), 'a', String(65535, 'b'))", "NotModelled.StringLengthBound");
         AssertBindAce("Replace('abc', 'b')", 3075);
         AssertEvalAce("StrReverse(Null)", 3464);

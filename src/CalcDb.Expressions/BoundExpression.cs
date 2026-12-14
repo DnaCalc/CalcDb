@@ -781,111 +781,140 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     sp++;
                     continue;
                 case Op.LoadBytes:
-                {
-                    byte[] raw = _byteConstants[ins.Operand];
-                    nint array = SafeArrays.Create(VarType.UI1, (0, raw.Length));
-                    if (raw.Length > 0)
                     {
-                        raw.AsSpan().CopyTo(new Span<byte>((byte*)SafeArrays.ElementPointer(array, 0), raw.Length));
+                        byte[] raw = _byteConstants[ins.Operand];
+                        nint array = SafeArrays.Create(VarType.UI1, (0, raw.Length));
+                        if (raw.Length > 0)
+                        {
+                            raw.AsSpan().CopyTo(new Span<byte>((byte*)SafeArrays.ElementPointer(array, 0), raw.Length));
+                        }
+                        stack[sp].Value = new NativeVariant { Vt = (ushort)(VarType.Array | VarType.UI1), Pointer = array };
+                        stack[sp].Owned = true;
+                        stack[sp].BooleanTag = false;
+                        stack[sp].ExtendedDateTimeTag = false;
+                        stack[sp].GuidTag = false;
+                        sp++;
+                        continue;
                     }
-                    stack[sp].Value = new NativeVariant { Vt = (ushort)(VarType.Array | VarType.UI1), Pointer = array };
-                    stack[sp].Owned = true;
-                    stack[sp].BooleanTag = false;
-                    stack[sp].ExtendedDateTimeTag = false;
-                    stack[sp].GuidTag = false;
-                    sp++;
-                    continue;
-                }
                 case Op.Unary:
-                {
-                    bool prevBool = stack[sp - 1].BooleanTag;
-                    bool prevExtDt = stack[sp - 1].ExtendedDateTimeTag;
-                    bool prevGuid = stack[sp - 1].GuidTag;
-                    ScalarDescriptor desc = _descriptors[ins.Descriptor];
-                    NativeVariant input = stack[sp - 1].Value;
-                    if (prevExtDt && input.Vt != (ushort)VarType.Null
-                        && (desc.Operation is ScalarOperation.CStr or ScalarOperation.CDate
-                            || (desc.Operation == ScalarOperation.IsNull && ins.Flag)))
                     {
-                        // evidence/r-q49-dt2-draftprops/dt2-select-funcs-convert-dao-ado-accdb:
-                        // CStr(D), CDate(D), and IsNull(D) fail 3071 on non-Null DATETIME2; Null keeps standard VBA behavior.
-                        // SQL `D IS NULL` uses ins.Flag == false and continues to work on DATETIME2.
-                        r = ScalarOutcome.Fail(ScalarFailure.Ace(AceError.ExpressionTooComplex, desc.Site, desc.Operation));
-                    }
-                    else if (prevExtDt && input.Vt != (ushort)VarType.Null && desc.Operation == ScalarOperation.CVar)
-                    {
-                        LastFailure = ExpressionFailure.Open(
-                            ExpressionPhase.Evaluate,
-                            "NotModelled.ExtendedDateTimeConversion",
-                            "CVar of non-Null DATETIME2 is not recorded");
-                        Unwind(sp);
-                        return false;
-                    }
-                    else
-                    {
-                        r = ScalarKernel.Apply(desc, input, _active);
-                    }
-                    if (!r.Succeeded
-                        && _active.FoldsAtOpen
-                        && desc.Operation == ScalarOperation.Negate
-                        && r.Failure.Kind == ScalarFailureKind.Failed
-                        && r.Failure.Number == AceError.Overflow)
-                    {
-                        // r-expr-1b/arith-overflow-promotion (#187/#192, #211/#216): during open-time folding,
-                        // VarType(-CInt(-32768)) is 3 ("Long") and VarType(-CLng(-2147483648)) is 5 ("Double");
-                        // oleaut32 VarNeg widens Integer -32768 -> Long 32768 and Long -2147483648 -> Double 2147483648.
-                        if (input.Vt == (ushort)VarType.I2 && unchecked((short)input.Int64) == short.MinValue)
+                        bool prevBool = stack[sp - 1].BooleanTag;
+                        bool prevExtDt = stack[sp - 1].ExtendedDateTimeTag;
+                        bool prevGuid = stack[sp - 1].GuidTag;
+                        ScalarDescriptor desc = _descriptors[ins.Descriptor];
+                        NativeVariant input = stack[sp - 1].Value;
+                        if (prevExtDt && input.Vt != (ushort)VarType.Null
+                            && (desc.Operation is ScalarOperation.CStr or ScalarOperation.CDate
+                                || (desc.Operation == ScalarOperation.IsNull && ins.Flag)))
                         {
-                            r = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.I4, Int64 = 32768 });
+                            // evidence/r-q49-dt2-draftprops/dt2-select-funcs-convert-dao-ado-accdb:
+                            // CStr(D), CDate(D), and IsNull(D) fail 3071 on non-Null DATETIME2; Null keeps standard VBA behavior.
+                            // SQL `D IS NULL` uses ins.Flag == false and continues to work on DATETIME2.
+                            r = ScalarOutcome.Fail(ScalarFailure.Ace(AceError.ExpressionTooComplex, desc.Site, desc.Operation));
                         }
-                        else if (input.Vt == (ushort)VarType.I4 && unchecked((int)input.Int64) == int.MinValue)
+                        else if (prevExtDt && input.Vt != (ushort)VarType.Null && desc.Operation == ScalarOperation.CVar)
                         {
-                            r = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = 2147483648.0 });
+                            LastFailure = ExpressionFailure.Open(
+                                ExpressionPhase.Evaluate,
+                                "NotModelled.ExtendedDateTimeConversion",
+                                "CVar of non-Null DATETIME2 is not recorded");
+                            Unwind(sp);
+                            return false;
                         }
+                        else
+                        {
+                            r = ScalarKernel.Apply(desc, input, _active);
+                        }
+                        if (!r.Succeeded
+                            && desc.Operation == ScalarOperation.Val
+                            && r.Failure.Kind == ScalarFailureKind.NotModelled
+                            && r.Failure.Case == NotModelledCase.ValForm)
+                        {
+                            r = EvaluateValExtended(desc, input, prevExtDt, prevGuid);
+                        }
+                        if (!r.Succeeded
+                            && _active.FoldsAtOpen
+                            && desc.Operation == ScalarOperation.Negate
+                            && r.Failure.Kind == ScalarFailureKind.Failed
+                            && r.Failure.Number == AceError.Overflow)
+                        {
+                            // r-expr-1b/arith-overflow-promotion (#187/#192, #211/#216): during open-time folding,
+                            // VarType(-CInt(-32768)) is 3 ("Long") and VarType(-CLng(-2147483648)) is 5 ("Double");
+                            // oleaut32 VarNeg widens Integer -32768 -> Long 32768 and Long -2147483648 -> Double 2147483648.
+                            if (input.Vt == (ushort)VarType.I2 && unchecked((short)input.Int64) == short.MinValue)
+                            {
+                                r = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.I4, Int64 = 32768 });
+                            }
+                            else if (input.Vt == (ushort)VarType.I4 && unchecked((int)input.Int64) == int.MinValue)
+                            {
+                                r = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = 2147483648.0 });
+                            }
+                        }
+                        Release(ref stack[sp - 1]);
+                        sp--;
+                        booleanTag = desc.Operation == ScalarOperation.CVar ? prevBool : ins.Flag;
+                        extendedDateTimeTag = desc.Operation == ScalarOperation.CVar && prevExtDt;
+                        guidTag = desc.Operation == ScalarOperation.CVar && prevGuid;
+                        break;
                     }
-                    Release(ref stack[sp - 1]);
-                    sp--;
-                    booleanTag = desc.Operation == ScalarOperation.CVar ? prevBool : ins.Flag;
-                    extendedDateTimeTag = desc.Operation == ScalarOperation.CVar && prevExtDt;
-                    guidTag = desc.Operation == ScalarOperation.CVar && prevGuid;
-                    break;
-                }
                 case Op.Binary:
-                {
-                    ScalarDescriptor desc = _descriptors[ins.Descriptor];
-                    NativeVariant left = stack[sp - 2].Value;
-                    NativeVariant right = stack[sp - 1].Value;
-                    if (desc.Operation is >= ScalarOperation.Equal and <= ScalarOperation.GreaterOrEqual
-                        && (stack[sp - 2].ExtendedDateTimeTag || stack[sp - 1].ExtendedDateTimeTag))
                     {
-                        r = CompareExtendedDateTime(desc, stack[sp - 2], stack[sp - 1]);
+                        ScalarDescriptor desc = _descriptors[ins.Descriptor];
+                        NativeVariant left = stack[sp - 2].Value;
+                        NativeVariant right = stack[sp - 1].Value;
+                        if (desc.Operation is >= ScalarOperation.Equal and <= ScalarOperation.GreaterOrEqual
+                            && (stack[sp - 2].ExtendedDateTimeTag || stack[sp - 1].ExtendedDateTimeTag))
+                        {
+                            r = CompareExtendedDateTime(desc, stack[sp - 2], stack[sp - 1]);
+                        }
+                        else if (desc.Operation == ScalarOperation.Mid
+                            && !stack[sp - 2].ExtendedDateTimeTag
+                            && !stack[sp - 2].GuidTag
+                            && left.Vt == (ushort)VarType.Bstr
+                            && right.Vt == (ushort)VarType.Null)
+                        {
+                            // r-expr-1/a-optional-arguments call 45: SELECT Mid('abcd', Null) FROM One -> 3464.
+                            r = ScalarOutcome.Fail(ScalarFailure.Ace(AceError.TypeMismatch, desc.Site, ScalarOperation.Mid));
+                        }
+                        else
+                        {
+                            r = ScalarKernel.Apply(desc, left, right, _active);
+                        }
+                        if (r.Succeeded
+                            && desc.Operation == ScalarOperation.Add
+                            && left.Vt == (ushort)VarType.UI1
+                            && right.Vt == (ushort)VarType.UI1
+                            && r.Value.Vt == (ushort)VarType.I2)
+                        {
+                            // r-expr-1/b-mixed-precedence (#135/#136/#275): stored Byte + Byte overflowing 255 widens
+                            // to VT_I4 (Long), not oleaut32 VarAdd's VT_I2 (CByte returns VT_I2 so it stays Integer).
+                            r = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.I4, Int64 = unchecked((short)r.Value.Int64) });
+                        }
+                        Release(ref stack[sp - 1]);
+                        Release(ref stack[sp - 2]);
+                        sp -= 2;
+                        break;
                     }
-                    else
-                    {
-                        r = ScalarKernel.Apply(desc, left, right, _active);
-                    }
-                    if (r.Succeeded
-                        && desc.Operation == ScalarOperation.Add
-                        && left.Vt == (ushort)VarType.UI1
-                        && right.Vt == (ushort)VarType.UI1
-                        && r.Value.Vt == (ushort)VarType.I2)
-                    {
-                        // r-expr-1/b-mixed-precedence (#135/#136/#275): stored Byte + Byte overflowing 255 widens
-                        // to VT_I4 (Long), not oleaut32 VarAdd's VT_I2 (CByte returns VT_I2 so it stays Integer).
-                        r = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.I4, Int64 = unchecked((short)r.Value.Int64) });
-                    }
-                    Release(ref stack[sp - 1]);
-                    Release(ref stack[sp - 2]);
-                    sp -= 2;
-                    break;
-                }
                 case Op.Ternary:
-                    r = ScalarKernel.Apply(_descriptors[ins.Descriptor], stack[sp - 3].Value, stack[sp - 2].Value, stack[sp - 1].Value, _active);
-                    Release(ref stack[sp - 1]);
-                    Release(ref stack[sp - 2]);
-                    Release(ref stack[sp - 3]);
-                    sp -= 3;
-                    break;
+                    {
+                        ScalarDescriptor desc = _descriptors[ins.Descriptor];
+                        NativeVariant a0 = stack[sp - 3].Value;
+                        NativeVariant a1 = stack[sp - 2].Value;
+                        NativeVariant a2 = stack[sp - 1].Value;
+                        r = ScalarKernel.Apply(desc, a0, a1, a2, _active);
+                        if (!r.Succeeded
+                            && desc.Operation == ScalarOperation.DateSerial
+                            && r.Failure.Kind == ScalarFailureKind.NotModelled
+                            && r.Failure.Case is NotModelledCase.TwoDigitYear or NotModelledCase.DateOutOfRange)
+                        {
+                            r = EvaluateDateSerialExtended(desc, a0, a1, a2);
+                        }
+                        Release(ref stack[sp - 1]);
+                        Release(ref stack[sp - 2]);
+                        Release(ref stack[sp - 3]);
+                        sp -= 3;
+                        break;
+                    }
                 case Op.LikeConstant:
                     if (stack[sp - 1].ExtendedDateTimeTag)
                     {
@@ -966,226 +995,226 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     }
                     break;
                 case Op.Subquery:
-                {
-                    NativeVariant subVal = default;
-                    ExpressionFailure? subFail = null;
-                    if (row is null || !row.EvaluateSubquery(ins.Operand, default, out subVal, out subFail))
                     {
-                        LastFailure = subFail ?? ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.Subquery", "subquery evaluation requires a SQL row");
-                        LastFailureWasSubqueryOrDomain = true;
-                        Unwind(sp);
-                        return false;
-                    }
-                    stack[sp].Value = subVal;
-                    stack[sp].Owned = subVal.Vt is (ushort)VarType.Bstr or (ushort)(VarType.Array | VarType.UI1);
-                    stack[sp].BooleanTag = (ins.Flag && subVal.Vt == (ushort)VarType.I2) || subVal.Vt == (ushort)VarType.Bool;
-                    stack[sp].ExtendedDateTimeTag = !ins.Flag && ins.ExtendedDateTimeFlag;
-                    stack[sp].GuidTag = false;
-                    sp++;
-                    continue;
-                }
-                case Op.SubqueryWithLeft:
-                {
-                    NativeVariant left = stack[sp - 1].Value;
-                    NativeVariant subVal = default;
-                    ExpressionFailure? subFail = null;
-                    bool ok = row is not null && row.EvaluateSubquery(ins.Operand, left, out subVal, out subFail);
-                    subFail ??= ok ? null : ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.Subquery", "subquery evaluation requires a SQL row");
-                    Release(ref stack[sp - 1]);
-                    sp--;
-                    if (!ok)
-                    {
-                        LastFailure = subFail;
-                        LastFailureWasSubqueryOrDomain = true;
-                        Unwind(sp);
-                        return false;
-                    }
-                    stack[sp].Value = subVal;
-                    stack[sp].Owned = subVal.Vt is (ushort)VarType.Bstr or (ushort)(VarType.Array | VarType.UI1);
-                    stack[sp].BooleanTag = (ins.Flag && subVal.Vt == (ushort)VarType.I2) || subVal.Vt == (ushort)VarType.Bool;
-                    stack[sp].ExtendedDateTimeTag = !ins.Flag && ins.ExtendedDateTimeFlag;
-                    stack[sp].GuidTag = false;
-                    sp++;
-                    continue;
-                }
-                case Op.DomainCall:
-                {
-                    int n = ins.Operand;
-                    int first = sp - n;
-                    DomainArgsBuffer argBuf = default;
-                    Span<NativeVariant> args = argBuf[..n];
-                    for (int i = 0; i < n; i++)
-                    {
-                        args[i] = stack[first + i].Value;
-                    }
-                    NativeVariant domVal = default;
-                    ExpressionFailure? domFail = null;
-                    bool ok = row is not null && row.EvaluateDomain(ins.Domain, args, ins.Descriptor, out domVal, out domFail);
-                    domFail ??= ok ? null : ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.DomainFunction", $"{ins.Domain}: domain function evaluation requires a SQL row");
-                    for (int i = first; i < sp; i++)
-                    {
-                        Release(ref stack[i]);
-                    }
-                    sp = first;
-                    if (!ok)
-                    {
-                        LastFailure = domFail;
-                        LastFailureWasSubqueryOrDomain = true;
-                        Unwind(sp);
-                        return false;
-                    }
-                    stack[sp].Value = domVal;
-                    stack[sp].Owned = domVal.Vt is (ushort)VarType.Bstr or (ushort)(VarType.Array | VarType.UI1);
-                    stack[sp].BooleanTag = domVal.Vt == (ushort)VarType.Bool;
-                    stack[sp].ExtendedDateTimeTag = false;
-                    stack[sp].GuidTag = false;
-                    sp++;
-                    continue;
-                }
-                case Op.HostCall:
-                {
-                    int n = ins.Operand;
-                    int first = sp - n;
-                    BoundFunction boundFn = _hostFunctions[ins.Descriptor];
-                    HostCallInput[] callInputs = n == 0 ? [] : new HostCallInput[n];
-                    for (int i = 0; i < n; i++)
-                    {
-                        if (stack[first + i].ExtendedDateTimeTag)
+                        NativeVariant subVal = default;
+                        ExpressionFailure? subFail = null;
+                        if (row is null || !row.EvaluateSubquery(ins.Operand, default, out subVal, out subFail))
                         {
-                            LastFailure = ExpressionFailure.Open(
-                                ExpressionPhase.Evaluate,
-                                "NotModelled.ExtendedDateTimeHostCall",
-                                $"{boundFn.Descriptor.CanonicalName}: passing a DATETIME2 column or value to a host function is not recorded");
+                            LastFailure = subFail ?? ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.Subquery", "subquery evaluation requires a SQL row");
+                            LastFailureWasSubqueryOrDomain = true;
                             Unwind(sp);
                             return false;
                         }
-                        callInputs[i] = HostCallInput.Value(stack[first + i].Value, boundFn.ExpressionNodeId + 1 + i);
+                        stack[sp].Value = subVal;
+                        stack[sp].Owned = subVal.Vt is (ushort)VarType.Bstr or (ushort)(VarType.Array | VarType.UI1);
+                        stack[sp].BooleanTag = (ins.Flag && subVal.Vt == (ushort)VarType.I2) || subVal.Vt == (ushort)VarType.Bool;
+                        stack[sp].ExtendedDateTimeTag = !ins.Flag && ins.ExtendedDateTimeFlag;
+                        stack[sp].GuidTag = false;
+                        sp++;
+                        continue;
                     }
-                    HostOperationScope scope = _hostContext?.OperationScope ?? _defaultOperationScope!;
-                    HostInvocationOutcome hostOutcome = HostInvocation.PrepareAndExecute(
-                        boundFn.Descriptor,
-                        _hostContext?.Registry,
-                        _hostContext!.PolicyPublisher,
-                        scope,
-                        callInputs,
-                        _hostContext.Route,
-                        _active.Lcid,
-                        boundFn.ExpressionNodeId,
-                        inputOccurrence,
-                        nestedHostCallOrdinal++,
-                        use: _active.Use,
-                        enableOccurrenceReplayProtection: true);
-
-                    for (int i = first; i < sp; i++)
+                case Op.SubqueryWithLeft:
                     {
-                        Release(ref stack[i]);
+                        NativeVariant left = stack[sp - 1].Value;
+                        NativeVariant subVal = default;
+                        ExpressionFailure? subFail = null;
+                        bool ok = row is not null && row.EvaluateSubquery(ins.Operand, left, out subVal, out subFail);
+                        subFail ??= ok ? null : ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.Subquery", "subquery evaluation requires a SQL row");
+                        Release(ref stack[sp - 1]);
+                        sp--;
+                        if (!ok)
+                        {
+                            LastFailure = subFail;
+                            LastFailureWasSubqueryOrDomain = true;
+                            Unwind(sp);
+                            return false;
+                        }
+                        stack[sp].Value = subVal;
+                        stack[sp].Owned = subVal.Vt is (ushort)VarType.Bstr or (ushort)(VarType.Array | VarType.UI1);
+                        stack[sp].BooleanTag = (ins.Flag && subVal.Vt == (ushort)VarType.I2) || subVal.Vt == (ushort)VarType.Bool;
+                        stack[sp].ExtendedDateTimeTag = !ins.Flag && ins.ExtendedDateTimeFlag;
+                        stack[sp].GuidTag = false;
+                        sp++;
+                        continue;
                     }
-                    sp = first;
-
-                    LastHostOutcome = hostOutcome;
-                    LastAdmissionCause = hostOutcome.AdmissionCause;
-                    if (!hostOutcome.Succeeded)
+                case Op.DomainCall:
                     {
-                        LastFailure = hostOutcome.Failure ?? ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.HostInvocation", $"{boundFn.Descriptor.CanonicalName}: host invocation failed");
-                        hostOutcome.Dispose();
-                        Unwind(sp);
-                        return false;
-                    }
-
-                    OwnedVariant? val = hostOutcome.TakeValue();
-                    if (val is null)
-                    {
-                        stack[sp].Value = default;
-                        stack[sp].Owned = false;
-                        stack[sp].OwnedResource = null;
-                        stack[sp].BooleanTag = false;
+                        int n = ins.Operand;
+                        int first = sp - n;
+                        DomainArgsBuffer argBuf = default;
+                        Span<NativeVariant> args = argBuf[..n];
+                        for (int i = 0; i < n; i++)
+                        {
+                            args[i] = stack[first + i].Value;
+                        }
+                        NativeVariant domVal = default;
+                        ExpressionFailure? domFail = null;
+                        bool ok = row is not null && row.EvaluateDomain(ins.Domain, args, ins.Descriptor, out domVal, out domFail);
+                        domFail ??= ok ? null : ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.DomainFunction", $"{ins.Domain}: domain function evaluation requires a SQL row");
+                        for (int i = first; i < sp; i++)
+                        {
+                            Release(ref stack[i]);
+                        }
+                        sp = first;
+                        if (!ok)
+                        {
+                            LastFailure = domFail;
+                            LastFailureWasSubqueryOrDomain = true;
+                            Unwind(sp);
+                            return false;
+                        }
+                        stack[sp].Value = domVal;
+                        stack[sp].Owned = domVal.Vt is (ushort)VarType.Bstr or (ushort)(VarType.Array | VarType.UI1);
+                        stack[sp].BooleanTag = domVal.Vt == (ushort)VarType.Bool;
                         stack[sp].ExtendedDateTimeTag = false;
                         stack[sp].GuidTag = false;
+                        sp++;
+                        continue;
                     }
-                    else
+                case Op.HostCall:
                     {
-                        NativeVariant nv = *val.Pointer;
-                        if (nv.Vt == (ushort)VarType.Bstr || VarTypes.IsArray((VarType)nv.Vt) || VarTypes.IsObject((VarType)nv.Vt))
+                        int n = ins.Operand;
+                        int first = sp - n;
+                        BoundFunction boundFn = _hostFunctions[ins.Descriptor];
+                        HostCallInput[] callInputs = n == 0 ? [] : new HostCallInput[n];
+                        for (int i = 0; i < n; i++)
                         {
-                            stack[sp].Value = nv;
-                            stack[sp].Owned = true;
-                            stack[sp].OwnedResource = val;
+                            if (stack[first + i].ExtendedDateTimeTag)
+                            {
+                                LastFailure = ExpressionFailure.Open(
+                                    ExpressionPhase.Evaluate,
+                                    "NotModelled.ExtendedDateTimeHostCall",
+                                    $"{boundFn.Descriptor.CanonicalName}: passing a DATETIME2 column or value to a host function is not recorded");
+                                Unwind(sp);
+                                return false;
+                            }
+                            callInputs[i] = HostCallInput.Value(stack[first + i].Value, boundFn.ExpressionNodeId + 1 + i);
+                        }
+                        HostOperationScope scope = _hostContext?.OperationScope ?? _defaultOperationScope!;
+                        HostInvocationOutcome hostOutcome = HostInvocation.PrepareAndExecute(
+                            boundFn.Descriptor,
+                            _hostContext?.Registry,
+                            _hostContext!.PolicyPublisher,
+                            scope,
+                            callInputs,
+                            _hostContext.Route,
+                            _active.Lcid,
+                            boundFn.ExpressionNodeId,
+                            inputOccurrence,
+                            nestedHostCallOrdinal++,
+                            use: _active.Use,
+                            enableOccurrenceReplayProtection: true);
+
+                        for (int i = first; i < sp; i++)
+                        {
+                            Release(ref stack[i]);
+                        }
+                        sp = first;
+
+                        LastHostOutcome = hostOutcome;
+                        LastAdmissionCause = hostOutcome.AdmissionCause;
+                        if (!hostOutcome.Succeeded)
+                        {
+                            LastFailure = hostOutcome.Failure ?? ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.HostInvocation", $"{boundFn.Descriptor.CanonicalName}: host invocation failed");
+                            hostOutcome.Dispose();
+                            Unwind(sp);
+                            return false;
+                        }
+
+                        OwnedVariant? val = hostOutcome.TakeValue();
+                        if (val is null)
+                        {
+                            stack[sp].Value = default;
+                            stack[sp].Owned = false;
+                            stack[sp].OwnedResource = null;
+                            stack[sp].BooleanTag = false;
+                            stack[sp].ExtendedDateTimeTag = false;
+                            stack[sp].GuidTag = false;
                         }
                         else
                         {
-                            stack[sp].Value = nv;
-                            stack[sp].Owned = false;
-                            stack[sp].OwnedResource = null;
-                            val.Dispose();
+                            NativeVariant nv = *val.Pointer;
+                            if (nv.Vt == (ushort)VarType.Bstr || VarTypes.IsArray((VarType)nv.Vt) || VarTypes.IsObject((VarType)nv.Vt))
+                            {
+                                stack[sp].Value = nv;
+                                stack[sp].Owned = true;
+                                stack[sp].OwnedResource = val;
+                            }
+                            else
+                            {
+                                stack[sp].Value = nv;
+                                stack[sp].Owned = false;
+                                stack[sp].OwnedResource = null;
+                                val.Dispose();
+                            }
+                            stack[sp].BooleanTag = nv.Vt == (ushort)VarType.Bool;
+                            stack[sp].ExtendedDateTimeTag = false;
+                            stack[sp].GuidTag = false;
                         }
-                        stack[sp].BooleanTag = nv.Vt == (ushort)VarType.Bool;
-                        stack[sp].ExtendedDateTimeTag = false;
-                        stack[sp].GuidTag = false;
+                        hostOutcome.Dispose();
+                        sp++;
+                        continue;
                     }
-                    hostOutcome.Dispose();
-                    sp++;
-                    continue;
-                }
                 case Op.GuidTextParamEqual:
-                {
-                    Slot guidSlot = ins.Flag ? stack[sp - 1] : stack[sp - 2];
-                    Slot paramSlot = ins.Flag ? stack[sp - 2] : stack[sp - 1];
-                    bool guidIsNull = guidSlot.Value.Vt == (ushort)VarType.Null;
-                    bool paramIsBstr = paramSlot.Value.Vt == (ushort)VarType.Bstr;
-                    bool recordedParamText = paramIsBstr && IsRecordedGuidTextParamEqualityInput(Bstrs.Chars(paramSlot.Value.Pointer));
-                    Release(ref stack[sp - 1]);
-                    Release(ref stack[sp - 2]);
-                    sp -= 2;
-                    if (!recordedParamText)
                     {
-                        LastFailure = ExpressionFailure.Open(
-                            ExpressionPhase.Evaluate,
-                            "NotModelled.FieldType",
-                            "comparing a GUID column against an unrecorded parameter value form in WHERE");
-                        Unwind(sp);
-                        return false;
+                        Slot guidSlot = ins.Flag ? stack[sp - 1] : stack[sp - 2];
+                        Slot paramSlot = ins.Flag ? stack[sp - 2] : stack[sp - 1];
+                        bool guidIsNull = guidSlot.Value.Vt == (ushort)VarType.Null;
+                        bool paramIsBstr = paramSlot.Value.Vt == (ushort)VarType.Bstr;
+                        bool recordedParamText = paramIsBstr && IsRecordedGuidTextParamEqualityInput(Bstrs.Chars(paramSlot.Value.Pointer));
+                        Release(ref stack[sp - 1]);
+                        Release(ref stack[sp - 2]);
+                        sp -= 2;
+                        if (!recordedParamText)
+                        {
+                            LastFailure = ExpressionFailure.Open(
+                                ExpressionPhase.Evaluate,
+                                "NotModelled.FieldType",
+                                "comparing a GUID column against an unrecorded parameter value form in WHERE");
+                            Unwind(sp);
+                            return false;
+                        }
+                        r = guidIsNull
+                            ? ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Null })
+                            : ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.I2, Int64 = 0 });
+                        break;
                     }
-                    r = guidIsNull
-                        ? ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Null })
-                        : ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.I2, Int64 = 0 });
-                    break;
-                }
                 case Op.LongUndeclaredParamEqual:
-                {
-                    Slot fieldSlot = ins.Flag ? stack[sp - 1] : stack[sp - 2];
-                    Slot paramSlot = ins.Flag ? stack[sp - 2] : stack[sp - 1];
-                    bool fieldNull = fieldSlot.Value.Vt == (ushort)VarType.Null;
-                    bool paramNull = paramSlot.Value.Vt == (ushort)VarType.Null;
-                    bool fieldI4 = fieldSlot.Value.Vt == (ushort)VarType.I4;
-                    int fieldVal = fieldI4 ? (int)fieldSlot.Value.Int64 : 0;
-                    int paramVal = 0;
-                    bool paramOk = paramSlot.Value.Vt == (ushort)VarType.I4
-                        ? (paramVal = (int)paramSlot.Value.Int64) == paramVal
-                        : paramSlot.Value.Vt == (ushort)VarType.Bstr
-                            && TryParseStrictSignedInt(Bstrs.Chars(paramSlot.Value.Pointer), out paramVal);
-                    Release(ref stack[sp - 1]);
-                    Release(ref stack[sp - 2]);
-                    sp -= 2;
-                    if (!fieldNull && !paramNull && (!fieldI4 || !paramOk))
                     {
-                        LastFailure = ExpressionFailure.Open(
-                            ExpressionPhase.Evaluate,
-                            "NotModelled.ParameterComparison",
-                            "comparing a Long column against an unrecorded undeclared parameter value form in WHERE");
-                        Unwind(sp);
-                        return false;
+                        Slot fieldSlot = ins.Flag ? stack[sp - 1] : stack[sp - 2];
+                        Slot paramSlot = ins.Flag ? stack[sp - 2] : stack[sp - 1];
+                        bool fieldNull = fieldSlot.Value.Vt == (ushort)VarType.Null;
+                        bool paramNull = paramSlot.Value.Vt == (ushort)VarType.Null;
+                        bool fieldI4 = fieldSlot.Value.Vt == (ushort)VarType.I4;
+                        int fieldVal = fieldI4 ? (int)fieldSlot.Value.Int64 : 0;
+                        int paramVal = 0;
+                        bool paramOk = paramSlot.Value.Vt == (ushort)VarType.I4
+                            ? (paramVal = (int)paramSlot.Value.Int64) == paramVal
+                            : paramSlot.Value.Vt == (ushort)VarType.Bstr
+                                && TryParseStrictSignedInt(Bstrs.Chars(paramSlot.Value.Pointer), out paramVal);
+                        Release(ref stack[sp - 1]);
+                        Release(ref stack[sp - 2]);
+                        sp -= 2;
+                        if (!fieldNull && !paramNull && (!fieldI4 || !paramOk))
+                        {
+                            LastFailure = ExpressionFailure.Open(
+                                ExpressionPhase.Evaluate,
+                                "NotModelled.ParameterComparison",
+                                "comparing a Long column against an unrecorded undeclared parameter value form in WHERE");
+                            Unwind(sp);
+                            return false;
+                        }
+                        if (fieldNull || paramNull)
+                        {
+                            r = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Null });
+                        }
+                        else
+                        {
+                            r = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.I2, Int64 = fieldVal == paramVal ? -1 : 0 });
+                            booleanTag = true;
+                        }
+                        break;
                     }
-                    if (fieldNull || paramNull)
-                    {
-                        r = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Null });
-                    }
-                    else
-                    {
-                        r = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.I2, Int64 = fieldVal == paramVal ? -1 : 0 });
-                        booleanTag = true;
-                    }
-                    break;
-                }
                 default:
                     r = Between(ref sp, ins);
                     break;
@@ -1534,7 +1563,8 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     result = ScalarOutcome.Fail(ScalarFailure.Ace(AceError.InvalidProcedureCall, site, ScalarOperation.Mid));
                     return true;
                 }
-                if (compare > 2)
+                // r-expr-1b/str-instr-compare-modes call 19: InStr(1, 'ABC', 'b', 3) = 2 (text compare).
+                if (compare > 3)
                 {
                     result = ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.TextCompareMode, site, ScalarOperation.Mid));
                     return true;
@@ -1850,7 +1880,8 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     result = ScalarOutcome.Fail(ScalarFailure.Ace(AceError.InvalidProcedureCall, site, ScalarOperation.Equal));
                     return true;
                 }
-                if (compare > 2)
+                // r-expr-1b/str-strcomp-and-text-operators call 71 & r-expr-1/pat-15-strcomp-selector call 29: compare=3 uses text compare.
+                if (compare > 3)
                 {
                     result = ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.TextCompareMode, site, ScalarOperation.Equal));
                     return true;
@@ -3366,7 +3397,8 @@ public sealed unsafe partial class BoundExpression : IDisposable
                 throw new BindError(ExpressionFailure.Ace(
                     ExpressionPhase.Bind,
                     hostContext.Route == HostExpressionRoute.AccessApplicationEval ? 2425 : 3061,
-                    ExpressionMessages.UnknownName(name)) with { Site = node.Offset, Subject = name });
+                    ExpressionMessages.UnknownName(name)) with
+                { Site = node.Offset, Subject = name });
             }
 
             AdmissionCause = SandboxAdmissionCause.MissingOrAmbiguousIdentity;
