@@ -978,6 +978,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     private bool _statementHasOwnLevel;
     private int? _statementRefusal;
     private bool _statementRefusalIsCheckConstraint;
+    private bool _statementRefusalIsFieldRule;
     private ResolutionOutcome? _statementFailure;
     private int _statementPendingStart;
     private StatementFrameCheckpoint? _statementOuterCheckpoint;
@@ -2896,12 +2897,13 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     /// (<c>ins-dup-fail-mdb</c>); inside an explicit transaction only ACCDB 3022 (<c>ins-dup-fail-txn</c>) and 3201
     /// (<c>evidence/r-txn-1/stmt-fk-counter-fail-d1</c>, answers only) are admitted.
     /// </summary>
-    internal void NoteStatementRefusal(int number, bool isCheckConstraint = false)
+    internal void NoteStatementRefusal(int number, bool isCheckConstraint = false, bool isFieldRule = false)
     {
         if (_statement is not null)
         {
             _statementRefusal = number;
             _statementRefusalIsCheckConstraint = isCheckConstraint;
+            _statementRefusalIsFieldRule = isFieldRule;
         }
     }
 
@@ -5852,12 +5854,18 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             //   all-explicit unit-increment AutoNumbers after earlier accepted row(s) on existing or new page
             //   (cxb6: rb-exp-an-existing-mdb, rb-exp-an-newpage-mdb);
             // - after 3201/3314/3316 without an AutoNumber column after earlier accepted row(s)
-            //   (evidence/r-q76-lab-ready-gate/calc-decimal00-avg-currency-and-joined-delete calls 229-244).
+            //   (evidence/r-q76-lab-ready-gate/calc-decimal00-avg-currency-and-joined-delete calls 229-244);
+            // - after 3317 textless field ValidationRule without an AutoNumber column taking a new page after earlier
+            //   accepted row(s) (evidence/r-q42-field-rule-and/multirow-mdb calls 26, 47: +3 commits, TDEF +1/+1).
             bool admittedMdbExplicit = hasExplicitAutoNumber
                 && !hasGeneratedAutoNumber
                 && top.Changes.Count > 0;
             bool admittedMdbNonAutoOther = !hasAutoNumberTarget
-                && _statementRefusal is MutationError.RelatedRecordRequired or MutationError.Required or MutationError.RuleWithText
+                && (_statementRefusal is MutationError.RelatedRecordRequired or MutationError.Required or MutationError.RuleWithText
+                    || (_statementRefusal == MutationError.RuleWithoutText
+                        && _statementRefusalIsFieldRule
+                        && tookPage
+                        && !consumedReserved))
                 && top.Changes.Count > 0;
             // evidence/r-txn-1/stmt-unique-middle-fail-d1-mdb (3ae613fae3.a1 #12), backed by kept-page counters in
             // r-q29-stmt-rollback-counters/noan-dup-row2-mdb-existing: depth-1 BeginTrans Jet 4 MDB non-AutoNumber
@@ -5943,6 +5951,16 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                         && _statementRefusalIsCheckConstraint
                         && isAccdbOrHeaderless
                         && (tookPage || consumedReserved)
+                        && top.Changes.Count > 0)
+                    // evidence/r-q42-field-rule-and/multirow-accdb, multirow-mdb (calls 26, 47):
+                    // non-AutoNumber depth-0 multi-row INSERT ... SELECT taking a new data page that fails with
+                    // textless field ValidationRule 3317 after earlier row(s) writes +3 commits and TDEF counts (+1/+1).
+                    // Table-level textless ValidationRule 3317 remains refused (MutationOpen.CounterWrite).
+                    || (_statementRefusal == MutationError.RuleWithoutText
+                        && _statementRefusalIsFieldRule
+                        && (isAccdbOrHeaderless || isJet4Mdb)
+                        && tookPage
+                        && !consumedReserved
                         && top.Changes.Count > 0);
         unrecorded ??= !isRecordedRefusal
             ? (_statementRefusal is int number
@@ -6149,6 +6167,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         _statementHasOwnLevel = false;
         _statementRefusal = null;
         _statementRefusalIsCheckConstraint = false;
+        _statementRefusalIsFieldRule = false;
         _statementFailure = null;
         _statementPendingStart = 0;
         _statementOuterCheckpoint = null;
@@ -6223,6 +6242,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         _statementHasOwnLevel = false;
         _statementRefusal = null;
         _statementRefusalIsCheckConstraint = false;
+        _statementRefusalIsFieldRule = false;
         _statementFailure = null;
         _statementPendingStart = _frames.Count == 0 ? _pending.Count : 0;
         _statementOuterCheckpoint = null;
@@ -6266,6 +6286,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         _statementFailure = null;
         _statementRefusal = null;
         _statementRefusalIsCheckConstraint = false;
+        _statementRefusalIsFieldRule = false;
         _statementPendingStart = 0;
         _statementOuterCheckpoint = null;
         List<FileParticipant>? scopedParticipants = _statementScopedParticipants;
@@ -6334,6 +6355,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         _statementFailure = null;
         _statementRefusal = null;
         _statementRefusalIsCheckConstraint = false;
+        _statementRefusalIsFieldRule = false;
         _statementRollbackGroup2File = null;
         _pendingGroup2AllocatedPages.Clear();
         int pendingStart = _statementPendingStart;

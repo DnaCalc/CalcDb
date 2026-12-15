@@ -3968,6 +3968,8 @@ internal sealed unsafe class ConnectionObject : AdoObject
             $"Connection.Execute of saved {family} query '{query.Name}' has no retained ACE record"));
     }
 
+    private readonly record struct ActionShape(ActionKind Kind, bool IsSingleRowPkEqualityWhere, bool IsJoinedUpdate);
+
     private static MappedProviderError? TryMapActionFailure(
         AdoOpenSession session,
         string effectiveSql,
@@ -3975,15 +3977,20 @@ internal sealed unsafe class ConnectionObject : AdoObject
         SqlFailure failure,
         bool allowAdoConnectionExecute,
         out Failure? unmodelled,
-        ActionKind? parsedActionKind = null)
+        ActionShape? parsedShape = null,
+        bool isAsync = false)
     {
-        bool isInsertValues = parsedActionKind is { } kind
-            ? kind == ActionKind.InsertValues
-            : IsInsertValuesSql(effectiveSql);
+        ActionShape? shape = parsedShape ?? ParseActionShape(effectiveSql, editContext);
+        bool isInsertValues = shape is { Kind: ActionKind.InsertValues };
         bool allowAdoCheckViolation = failure.Number == 3317
             && IsRecordedAdoCheckViolation(editContext, failure.Message, allowAdoConnectionExecute);
+        bool allowAdoTextlessFieldValidationRuleViolation = failure.Number == 3317
+            && !allowAdoCheckViolation
+            && !isAsync
+            && IsRecordedAdoTextlessFieldValidationRuleViolation(session, editContext, shape, failure.Message, allowAdoConnectionExecute);
         bool allowAdoFieldValidationRuleViolation = failure.Number == 3316
-            && IsRecordedAdoFieldValidationRuleViolation(editContext, isInsertValues, failure.Message, allowAdoConnectionExecute);
+            && !isAsync
+            && IsRecordedAdoFieldValidationRuleViolation(session, editContext, shape, failure.Message, allowAdoConnectionExecute);
         bool allowAdoZeroLengthViolation = failure.Number == 3315
             && allowAdoConnectionExecute
             && isInsertValues;
@@ -3996,7 +4003,8 @@ internal sealed unsafe class ConnectionObject : AdoObject
             isConnectionExecuteAction: allowAdoConnectionExecute,
             session: session.Core,
             allowAdoFieldValidationRuleViolation: allowAdoFieldValidationRuleViolation,
-            allowAdoZeroLengthViolation: allowAdoZeroLengthViolation);
+            allowAdoZeroLengthViolation: allowAdoZeroLengthViolation,
+            allowAdoTextlessFieldValidationRuleViolation: allowAdoTextlessFieldValidationRuleViolation);
     }
 
     private CallResult ExecuteActionAsync(
@@ -4050,7 +4058,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
                     128,
                     null,
                     ActionErrorSource.Ado,
-                    acceptsFailure: f => TryMapActionFailure(session, effectiveSql, editContext, f, allowAdoConnectionExecute: true, out _) is not null,
+                    acceptsFailure: f => TryMapActionFailure(session, effectiveSql, editContext, f, allowAdoConnectionExecute: true, out _, isAsync: true) is not null,
                     cancellationToken: cts.Token);
                 if (!canRetryLock
                     || outcome.Succeeded
@@ -4086,7 +4094,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 failure = Failure.NotModelled(sqlFailure.NotModelled!, sqlFailure.Message);
                 return false;
             }
-            MappedProviderError? mapped = TryMapActionFailure(session, effectiveSql, editContext, sqlFailure, allowAdoConnectionExecute: true, out Failure? unmodelled);
+            MappedProviderError? mapped = TryMapActionFailure(session, effectiveSql, editContext, sqlFailure, allowAdoConnectionExecute: true, out Failure? unmodelled, isAsync: true);
             if (mapped is { } err)
             {
                 SetProviderError(err.ErrorEntry);
@@ -4179,9 +4187,9 @@ internal sealed unsafe class ConnectionObject : AdoObject
             session.Core.RefreshBeforeWrite(allPages: false);
         }
 
-        ActionKind? parsedActionKind = parsed?.Kind;
+        ActionShape? parsedShape = parsed is null ? null : new ActionShape(parsed.Kind, IsSingleRowPrimaryKeyEqualityWhere(editContext, parsed.Where), parsed.UpdateFrom is not null);
         MappedProviderError? TryMapFailure(SqlFailure failure, out Failure? unmodelled) =>
-            TryMapActionFailure(session, effectiveSql, editContext, failure, allowAdoConnectionExecute, out unmodelled, parsedActionKind);
+            TryMapActionFailure(session, effectiveSql, editContext, failure, allowAdoConnectionExecute, out unmodelled, parsedShape);
         bool canRetryLock = !DdlParser.IsDdlLeadingKeyword(effectiveSql);
         ActionOutcome outcome;
         const double SyncLockWaitMs = 2150.0;
@@ -4336,18 +4344,32 @@ internal sealed unsafe class ConnectionObject : AdoObject
         : kind is ActionKind.InsertValues or ActionKind.InsertSelect or ActionKind.Update;
 
     /// <summary>
-    /// True only when an ACE 3316 failure came from ad-hoc <c>Connection.Execute</c> <c>INSERT ... VALUES</c>
-    /// violating a field-level <c>ValidationRule</c> with <c>ValidationText</c>
-    /// (<c>evidence/r-q42-field-rule-and/azl-false-order-accdb</c>, <c>azl-false-order-mdb</c> call 51;
-    /// <c>rule-and2-ne-accdb</c>, <c>rule-and2-ne-mdb</c> calls 741-744).
+    /// True only when an ACE 3316 failure came from ad-hoc <c>Connection.Execute</c> violating a field-level
+    /// <c>ValidationRule</c> with <c>ValidationText</c>:
+    /// <list type="bullet">
+    /// <item><c>INSERT ... VALUES</c> (<c>evidence/r-q42-field-rule-and/azl-false-order-accdb</c>, <c>azl-false-order-mdb</c> call 51;
+    /// <c>rule-*</c> calls 741–744), or</item>
+    /// <item>depth-0 single-table <c>UPDATE ... WHERE ...</c> on a non-AutoNumber table (<c>evidence/r-q42-field-rule-and/rule-*</c> call 745).</item>
+    /// </list>
     /// </summary>
     private static bool IsRecordedAdoFieldValidationRuleViolation(
+        AdoOpenSession session,
         TableEditContext? editContext,
-        bool isInsertValues,
+        ActionShape? shape,
         string message,
         bool allowAdoConnectionExecute)
     {
-        if (!allowAdoConnectionExecute || editContext is null || !isInsertValues)
+        if (!allowAdoConnectionExecute || editContext is null || shape is not { } s)
+        {
+            return false;
+        }
+        bool allowedAction = s.Kind == ActionKind.InsertValues
+            || (s.Kind == ActionKind.Update
+                && s.IsSingleRowPkEqualityWhere
+                && !s.IsJoinedUpdate
+                && session.Transactions.Depth == 0
+                && editContext.Semantics.AutoNumber is null);
+        if (!allowedAction)
         {
             return false;
         }
@@ -4367,10 +4389,81 @@ internal sealed unsafe class ConnectionObject : AdoObject
         return false;
     }
 
-    private static bool IsInsertValuesSql(string sql)
+    /// <summary>
+    /// True only when an ACE 3317 failure came from ad-hoc <c>Connection.Execute</c> at depth 0 on a non-AutoNumber
+    /// table for single-table <c>INSERT ... VALUES</c>, <c>INSERT ... SELECT</c>, or <c>UPDATE</c> violating a
+    /// textless field-level <c>ValidationRule</c> (<c>evidence/r-q42-field-rule-and/rule-*</c> calls 428–625;
+    /// <c>multirow-accdb</c>, <c>multirow-mdb</c> calls 47, 88).
+    /// </summary>
+    private static bool IsRecordedAdoTextlessFieldValidationRuleViolation(
+        AdoOpenSession session,
+        TableEditContext? editContext,
+        ActionShape? shape,
+        string message,
+        bool allowAdoConnectionExecute)
+    {
+        if (!allowAdoConnectionExecute
+            || editContext is null
+            || shape is not { } s
+            || session.Transactions.Depth != 0
+            || editContext.Semantics.AutoNumber is not null
+            || s.IsJoinedUpdate
+            || s.Kind is not (ActionKind.InsertValues or ActionKind.InsertSelect or ActionKind.Update))
+        {
+            return false;
+        }
+        foreach (ColumnSemantics col in editContext.Semantics.Columns)
+        {
+            if (col.Rule is { ValidationText: null } rule)
+            {
+                string expected = $"One or more values are prohibited by the validation rule '{rule.Quoted}' set for '{col.QualifiedName}'. Enter a value that the expression for this field can accept.";
+                if (string.Equals(message, expected, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static ActionShape? ParseActionShape(string sql, TableEditContext? editContext)
     {
         using ActionSyntax? parsed = ActionParser.Parse(sql, out _);
-        return parsed is { Kind: ActionKind.InsertValues };
+        return parsed is null
+            ? null
+            : new ActionShape(parsed.Kind, IsSingleRowPrimaryKeyEqualityWhere(editContext, parsed.Where), parsed.UpdateFrom is not null);
+    }
+
+    private static bool IsSingleRowPrimaryKeyEqualityWhere(TableEditContext? editContext, Fragment? where)
+    {
+        if (editContext is null || where?.Syntax.Root is not { Kind: SyntaxKind.Binary, Operation: ScalarOperation.Equal, Left: { } left, Right: { } right })
+        {
+            return false;
+        }
+        IndexCheck? pk = null;
+        byte pkType = FormatDescriptor.Jet4Family.IndexDescriptor.PrimaryKeyType;
+        foreach (IndexCheck idx in editContext.Semantics.Indexes)
+        {
+            if (idx.Logical.IndexType == pkType)
+            {
+                if (pk is not null || idx.Columns.Count != 1)
+                {
+                    return false;
+                }
+                pk = idx;
+            }
+        }
+        if (pk is null)
+        {
+            return false;
+        }
+        string pkName = pk.Columns[0].Name;
+        static bool IsNonNullLiteral(SyntaxNode node) =>
+            node.Kind == SyntaxKind.Literal && node.Value.Type != VarType.Null;
+        static bool MatchesPk(SyntaxNode node, string pkCol) =>
+            node.Kind == SyntaxKind.Name && string.Equals(node.Text, pkCol, StringComparison.OrdinalIgnoreCase);
+        return (MatchesPk(left, pkName) && IsNonNullLiteral(right))
+            || (MatchesPk(right, pkName) && IsNonNullLiteral(left));
     }
 
     /// <summary>

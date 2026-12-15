@@ -13885,10 +13885,6 @@ public sealed partial class SchemaWriter
         {
             return new SchemaRefusal(null, $"FOREIGN KEY '{fk.Name}' under sort order {_sortOrder}: logical index name sort order is recorded only for General (1033/0, 1033/1) and supported LocaleTextKeys sort orders (FMT1-INDEX-ENUM)");
         }
-        if (!fk.DontEnforce && !CanCompareLogicalIndexName(fk.Name))
-        {
-            return new SchemaRefusal(null, $"FOREIGN KEY name '{fk.Name}': logical index name sort order is recorded only for ASCII [A-Za-z0-9_] names under supported sort orders (FMT1-INDEX-ENUM Open)");
-        }
         if (isAlterTable && !isDao && (fk.Fields.Count is < 1 or > 2 || (fk.Fields.Count == 2 && route != SchemaRoute.Sql)))
         {
             return new SchemaRefusal(null, $"ALTER TABLE ADD CONSTRAINT FOREIGN KEY '{fk.Name}' with {fk.Fields.Count} column(s) is not recorded on {route} route (r-q34 records 1-col ACCDB/MDB; r-q59/r-q60 record 2-col SQL ACCDB/MDB)");
@@ -13902,6 +13898,12 @@ public sealed partial class SchemaWriter
             return new SchemaRefusal(null, $"FOREIGN KEY '{fk.Name}' column count ({fk.Fields.Count}) does not match referenced column count ({fk.ReferencedFields.Count})");
         }
         bool isSelfRef = CatalogRelationshipContext.NamesEqual(childTableName, fk.ReferencedTable);
+        if (!fk.DontEnforce
+            && !CanCompareLogicalIndexName(fk.Name)
+            && !(isDao && !isSelfRef && CanCompareHyphenatedDaoFkNameAgainstExisting(fk.Name, childTable)))
+        {
+            return new SchemaRefusal(null, $"FOREIGN KEY name '{fk.Name}': logical index name sort order is recorded only for ASCII [A-Za-z0-9_] names under supported sort orders (FMT1-INDEX-ENUM Open)");
+        }
         if (isSelfRef && !isDao && route != SchemaRoute.Sql)
         {
             return new SchemaRefusal(null, $"self-referencing FOREIGN KEY '{fk.Name}' on table '{childTableName}' is not recorded on {route} route (evidence/r-q47-bigint-expr-edges/rel-selfref-unique-* records DAO route; evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr 354891b4ce.a1 records SQL route)");
@@ -16941,7 +16943,9 @@ public sealed partial class SchemaWriter
             {
                 return new SchemaRefusal(null, "CREATE INDEX on a table with non-contiguous logical/physical index numbering (e.g. after DROP INDEX) is not recorded");
             }
-            if (!(isDao && li.IndexType == _d.IndexDescriptor.ForeignKeyType) && !CanCompareLogicalIndexName(li.Name))
+            bool isParentRelIndex = isDao && li.IndexType == _d.IndexDescriptor.ForeignKeyType && li.Name.StartsWith(".r", StringComparison.Ordinal);
+            bool isSeparatedDaoFk = isDao && li.IndexType == _d.IndexDescriptor.ForeignKeyType && IsSeparatedBeforeHyphen(li.Name, newIndex.Name);
+            if (!isParentRelIndex && !isSeparatedDaoFk && !CanCompareLogicalIndexName(li.Name))
             {
                 return new SchemaRefusal(null, $"logical index name '{li.Name}': logical index name sort order is recorded only for ASCII [A-Za-z0-9_] names under supported sort orders (FMT1-INDEX-ENUM Open)");
             }
@@ -17033,12 +17037,79 @@ public sealed partial class SchemaWriter
         }
         foreach (char c in name)
         {
-            if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'))
+            if (!IsAsciiIndexSortChar(c))
             {
                 return false;
             }
         }
         return true;
+    }
+
+    private static bool IsAsciiIndexSortChar(char c) =>
+        (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+
+    /// <summary>
+    /// Admits an ASCII hyphenated DAO Relation name (e.g. <c>R_update-cascade</c>, <c>R_delete-cascade</c> in
+    /// <c>evidence/r-fix-expr-sql/fk-actions-dao-relations</c> calls 64–70, 119–125) under General collation when every
+    /// existing logical index on the child table separates from <paramref name="name"/> strictly before any hyphen,
+    /// using only ASCII <c>[A-Za-z0-9_]</c> characters whose sort order is decided by <c>FMT1-INDEX-ENUM</c>.
+    /// Neighbours whose relative order would depend on where <c>'-'</c> sorts against <c>'_'</c>/<c>'0'</c>/<c>'a'</c>
+    /// remain refused.
+    /// </summary>
+    private bool CanCompareHyphenatedDaoFkNameAgainstExisting(string name, TableDefinition? childTable)
+    {
+        if (childTable is null
+            || GeneralIndexNameSort() is null
+            || name.Length == 0
+            || name[0] == '-'
+            || name[^1] == '-'
+            || name.Contains("--", StringComparison.Ordinal))
+        {
+            return false;
+        }
+        bool hasHyphen = false;
+        foreach (char c in name)
+        {
+            if (c == '-')
+            {
+                hasHyphen = true;
+            }
+            else if (!IsAsciiIndexSortChar(c))
+            {
+                return false;
+            }
+        }
+        if (!hasHyphen)
+        {
+            return false;
+        }
+        foreach (LogicalIndex existing in childTable.LogicalIndexes)
+        {
+            if (!IsSeparatedBeforeHyphen(name, existing.Name))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static bool IsSeparatedBeforeHyphen(string left, string right)
+    {
+        int minLen = Math.Min(left.Length, right.Length);
+        for (int i = 0; i < minLen; i++)
+        {
+            char a = left[i];
+            char b = right[i];
+            if (!IsAsciiIndexSortChar(a) || !IsAsciiIndexSortChar(b))
+            {
+                return false;
+            }
+            if (char.ToUpperInvariant(a) != char.ToUpperInvariant(b))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     private sealed class ByteArrayEqualityComparer : IEqualityComparer<byte[]>

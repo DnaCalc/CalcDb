@@ -1002,7 +1002,8 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         IReadOnlyList<uint>? sessionReservedPages = null,
         bool reusableExtentSession = false,
         bool allowNonContiguousReserved = false,
-        bool allowInteriorReserved = false)
+        bool allowInteriorReserved = false,
+        bool allowPastExtentGap = false)
     {
         if (_pageCount == 0)
         {
@@ -1104,8 +1105,10 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         // data page 46; evidence/r-q22-lv-open/lv-inline-tight-3960: spilled LVAL page 45, then data page 46), from the
         // one allocator of the insert (or the caller's shared allocator for multi-row catalog writes). When the session
         // holds an active page-1 extent reservation (evidence/r-q42-field-rule-and/rule-*, multirow-*), PlaceRow /
-        // NewLvalPage consume contiguous pages from sessionReservedPages without re-editing page 1.
-        PageAllocator allocator = externalAllocator ?? new PageAllocator(_cache, _d, ExtentOf(seen), sessionReservedPages, allowNonContiguousReserved: allowNonContiguousReserved, reusableExtentSession: reusableExtentSession, allowInteriorReserved: allowInteriorReserved);
+        // NewLvalPage consume contiguous pages from sessionReservedPages without re-editing page 1. When another
+        // unclosed shared session holds a page-1 extent reservation (evidence/r-dec-read/{accdb,mdb}-{dao-put,sql-literal},
+        // r-q62-ready-gate/cross-session-refresh-cache-idle8-accdb), allowPastExtentGap permits allocating at candidate > ExtentPages.
+        PageAllocator allocator = externalAllocator ?? new PageAllocator(_cache, _d, ExtentOf(seen), sessionReservedPages, allowNonContiguousReserved: allowNonContiguousReserved, reusableExtentSession: reusableExtentSession, allowInteriorReserved: allowInteriorReserved, allowPastExtentGap: allowPastExtentGap);
         List<PageEdit> edits = [];
         for (int lvIndex = 0; lvIndex < longValues.Count; lvIndex++)
         {

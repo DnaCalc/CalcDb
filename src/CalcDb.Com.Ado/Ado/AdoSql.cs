@@ -529,7 +529,8 @@ internal static class AdoSqlErrors
         bool isSelect = false,
         ComDatabaseSession? session = null,
         bool allowAdoFieldValidationRuleViolation = false,
-        bool allowAdoZeroLengthViolation = false)
+        bool allowAdoZeroLengthViolation = false,
+        bool allowAdoTextlessFieldValidationRuleViolation = false)
     {
         if (failure.IsNotModelled)
         {
@@ -678,10 +679,11 @@ internal static class AdoSqlErrors
                 "ADO OLE DB error detail for ACE error 3315 on this route or statement is not recorded (only ad-hoc Connection.Execute INSERT ... VALUES is recorded in r-q42-field-rule-and/azl-explicit-false-*)",
                 out unmodelled),
             // r-q42-field-rule-and/azl-false-order-accdb, azl-false-order-mdb (call 51),
-            // r-q42-field-rule-and/rule-and2-ne-accdb, rule-and2-ne-mdb (call 741-744):
-            // ad-hoc Connection.Execute INSERT ... VALUES violating a field-level ValidationRule with ValidationText (3316)
-            // fails 0x80004005 (E_FAIL), helpContext 5003000, SQLState "3316", NativeError -541462135, IID_ICommand.
-            // Table-level ValidationRule 3316, Command.Execute, saved queries, and UPDATE remain refused by name.
+            // r-q42-field-rule-and/rule-* (calls 741-745):
+            // ad-hoc Connection.Execute INSERT ... VALUES and depth-0 single-table WHERE UPDATE (non-AutoNumber)
+            // violating a field-level ValidationRule with ValidationText (3316) fail 0x80004005 (E_FAIL),
+            // helpContext 5003000, SQLState "3316", NativeError -541462135, IID_ICommand.
+            // Table-level ValidationRule 3316, Command.Execute, saved queries, BeginTrans, and multi-row/no-WHERE UPDATE remain refused by name.
             3316 when !isSavedQuery && isConnectionExecuteAction && allowAdoFieldValidationRuleViolation => Make(
                 AdoObject.HResultFail,
                 failure.Message,
@@ -690,15 +692,18 @@ internal static class AdoSqlErrors
                 -541462135,
                 AdoObject.IidCommand),
             3316 => FailUnmodelledDetail(
-                "ADO OLE DB error detail for ACE error 3316 on this route, statement, or rule kind is not modelled yet (ad-hoc Connection.Execute INSERT ... VALUES field-level ValidationRule is implemented from r-q42-field-rule-and/azl-false-order-* and rule-*; single-row UPDATE is also recorded in rule-* while table-level ValidationRule and multi-row UPDATE remain unrecorded)",
+                "ADO OLE DB error detail for ACE error 3316 on this route, statement, or rule kind is not recorded (ad-hoc Connection.Execute INSERT ... VALUES and depth-0 non-AutoNumber WHERE UPDATE field-level ValidationRule are recorded in r-q42-field-rule-and/azl-false-order-* and rule-*; table-level ValidationRule, BeginTrans, Command.Execute, and multi-row/no-WHERE UPDATE remain unrecorded)",
                 out unmodelled),
             // r-oledb-odbc/error-record-channels #142-152, r-q-cat-txn-lock/ii11-ado-check-constraint #20/#22,
             // r-q30-sql-check/mdb-viol-ado-exec #28-39, r-q30-sql-check/upd-viol-ado-exec #29-40,
-            // r-q31-sql-check-2/multi-ins-ado-exec #32-43, r-q31-sql-check-2/multi-upd-ado-exec #30-41:
+            // r-q31-sql-check-2/multi-ins-ado-exec #32-43, r-q31-sql-check-2/multi-upd-ado-exec #30-41,
+            // r-q42-field-rule-and/rule-* (calls 428-625; SQLState "3316", NativeError -541462135),
+            // r-q42-field-rule-and/multirow-accdb, multirow-mdb (calls 47, 88):
             // ad-hoc Connection.Execute violating a SQL CHECK constraint (ACCDB INSERT/UPDATE, MDB INSERT ... VALUES)
+            // or a textless field-level ValidationRule at depth 0 on a non-AutoNumber table (ACCDB/MDB single-table INSERT/UPDATE)
             // fails 0x80004005 (E_FAIL), helpContext 5003000, SQLState "3316", NativeError -541462135, IID_ICommand.
-            // Command.Execute, saved action queries, textless field/table ValidationRule, and MDB UPDATE have no ADO record.
-            3317 when !isSavedQuery && allowAdoCheckViolation => Make(
+            // Command.Execute, saved action queries, BeginTrans, AutoNumber-table textless rules, table-level ValidationRule, and MDB CHECK UPDATE remain refused.
+            3317 when !isSavedQuery && (allowAdoCheckViolation || (isConnectionExecuteAction && allowAdoTextlessFieldValidationRuleViolation)) => Make(
                 AdoObject.HResultFail,
                 failure.Message,
                 5003000,
@@ -706,7 +711,7 @@ internal static class AdoSqlErrors
                 -541462135,
                 AdoObject.IidCommand),
             3317 => FailUnmodelledDetail(
-                "ADO OLE DB error detail for ACE error 3317 on this route or rule kind is not recorded (only ad-hoc Connection.Execute SQL CHECK violations are recorded in r-oledb-odbc/error-record-channels, r-q-cat-txn-lock/ii11-ado-check-constraint, r-q30-sql-check/mdb-viol-ado-exec, r-q30-sql-check/upd-viol-ado-exec, r-q31-sql-check-2/multi-ins-ado-exec, and r-q31-sql-check-2/multi-upd-ado-exec)",
+                "ADO OLE DB error detail for ACE error 3317 on this route, transaction depth, table shape, or rule kind is not recorded (ad-hoc Connection.Execute SQL CHECK violations and depth-0 non-AutoNumber single-table textless field ValidationRule violations are recorded in r-oledb-odbc, r-q30-sql-check, r-q31-sql-check-2, and r-q42-field-rule-and)",
                 out unmodelled),
             // r-str-ado-act/ado-execute-results #125-134, r-ado-1b/rs-readonly-mode-edit #117-126
             3073 => Make(AdoObject.HResultFail, failure.Message, 5003073, "3073", -198839259, AdoObject.IidCommand),

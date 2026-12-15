@@ -631,7 +631,7 @@ public sealed class EditFrame : IDisposable
                 MutationOpen.AutoNumberIncrement,
                 $"an explicit AutoNumber value under non-1 increment ({c.Increment}) is not modelled (qualified.md R-CAT-1 CAT-X / R-FMT-2 Open)");
         }
-        ConversionResult converted = AssignmentConversion.Convert(value, column, _table.Lcid, dt2Mode, allowEmptyBstrBinaryNull, allowDaoConversions, allowEmptyLongBinary);
+        ConversionResult converted = AssignmentConversion.Convert(value, column, _table.Lcid, dt2Mode, allowEmptyBstrBinaryNull, allowDaoConversions, allowEmptyLongBinary, allowSqlUpdateDraftDecimal38: _workspace.InStatement);
         if (converted.Error is { } error)
         {
             return new EditOutcome(error);
@@ -1525,7 +1525,7 @@ public sealed class EditFrame : IDisposable
             // (3022 already recorded its AutoNumber mark above).
             if (failure.Error is { } refusal)
             {
-                _workspace.NoteStatementRefusal(refusal.Number, isCheckConstraint: winningStage == CheckStage);
+                _workspace.NoteStatementRefusal(refusal.Number, isCheckConstraint: winningStage == CheckStage, isFieldRule: winningStage == FieldRuleStage);
                 if (refusal.Number != MutationError.Duplicate && _workspace.InStatement && _workspace.Depth > 0 && _ticket is { Value: >= int.MinValue and <= int.MaxValue } refusedTicket && _table.Counter is { } ticketCounter && _table.Writer is { } ticketWriter)
                 {
                     bool explicitRefused = s.AutoNumber is { } refusedAutoCol && _cells[refusedAutoCol.Ordinal].Assigned;
@@ -1642,7 +1642,8 @@ public sealed class EditFrame : IDisposable
                 sessionReservedPages: _workspace.SessionReservedPages(insertWriter.File, includeSharedRollbackExtent: _workspace.InStatement),
                 reusableExtentSession: _workspace.HasReusableExtentSession(insertWriter.File),
                 allowNonContiguousReserved: _workspace.InStatement && _workspace.AllowNonContiguousReserved(insertWriter.File),
-                allowInteriorReserved: _workspace.InStatement);
+                allowInteriorReserved: _workspace.InStatement,
+                allowPastExtentGap: !_workspace.IsExclusiveSession(insertWriter.File));
         }
         else
         {
