@@ -17,8 +17,8 @@ public static partial class CompareSet
     public const string CandidateIncomplete = "CandidateIncomplete";
 
     /// <summary>
-    /// The <see cref="Entry.Stop"/> marker for a <c>calls.structural@1</c> mismatch where every difference was a
-    /// standalone-valid candidate database file whose oracle bytes were not retained.
+    /// The <see cref="Entry.Stop"/> marker for a <c>calls.structural@2</c> mismatch where every difference was a
+    /// standalone-valid candidate database file or read whose oracle bytes were not retained.
     /// </summary>
     public const string ValidStandaloneStop = "(valid-standalone)";
 

@@ -15,7 +15,7 @@ namespace CalcDb.Corpus.Tests;
 
 /// <summary>
 /// II-15 §14 4-view structural verification (<see cref="NativeImageInspector"/>, <see cref="NativeImageComparison"/>)
-/// and <c>calls.structural@1</c> (<see cref="CallTraceComparison.StructuralRule"/>): positive controls over retained
+/// and <c>calls.structural@2</c> (<see cref="CallTraceComparison.StructuralRule"/>): positive controls over retained
 /// native ACE/Jet 4 fixtures and compacted/rebuilt layouts, and negative/damaged synthetic mutators covering all 4 views.
 /// </summary>
 public sealed class NativeImageComparisonTests(ITestOutputHelper output)
@@ -378,7 +378,7 @@ public sealed class NativeImageComparisonTests(ITestOutputHelper output)
     public void Calls_structural_rule_matches_compacted_image_while_calls_trace_mismatches()
     {
         Assert.Equal("calls.trace@14", CallTraceComparison.Rule.Key);
-        Assert.Equal("calls.structural@1", CallTraceComparison.StructuralRule.Key);
+        Assert.Equal("calls.structural@2", CallTraceComparison.StructuralRule.Key);
 
         byte[] oracleDb = Bytes(ChangedA2);
         CompactResult compacted = DatabaseCompactor.Compact(oracleDb, new CompactRequest(FileFormat.Ace2007, CreationDateBits: BitConverter.DoubleToUInt64Bits(new DateTime(2026, 12, 1, 12, 0, 0, DateTimeKind.Utc).ToOADate())));
@@ -454,7 +454,7 @@ public sealed class NativeImageComparisonTests(ITestOutputHelper output)
         Assert.Equal("files", badFile.FirstDifference?.Kind);
         Assert.Contains(badFile.Notes, n => n.Contains(CallTraceComparison.StructuralNormalization, StringComparison.Ordinal));
 
-        // Call-level error mismatch still fails even under calls.structural@1.
+        // Call-level error mismatch still fails even under calls.structural@2.
         ComparisonRecord badCall = CallTraceComparison.Compare(
             "bad-call-case",
             "oracle.a1",
@@ -1447,6 +1447,292 @@ public sealed class NativeImageComparisonTests(ITestOutputHelper output)
             candidateFiles: sha => sha == encSha ? encrypted : null);
         Assert.Contains(cmp.Differences, diff => CallTraceComparison.IsValidStandaloneFileDifference(diff));
         Assert.DoesNotContain(cmp.Differences, diff => diff.Actual.Contains("NotModelled.Encryption", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Calls_structural_v2_compares_midrun_HandleEvent_reads_structurally_and_preserves_logical_faults()
+    {
+        // Rule resolution accepts calls.structural, calls.structural@1, and calls.structural@2.
+        Assert.Equal(CallTraceComparison.StructuralRule, Oracle.Runner.Program.ResolveComparisonRule(Options.Parse(["--rule", "calls.structural"])));
+        Assert.Equal(CallTraceComparison.StructuralRule, Oracle.Runner.Program.ResolveComparisonRule(Options.Parse(["--rule", "calls.structural@1"])));
+        Assert.Equal(CallTraceComparison.StructuralRule, Oracle.Runner.Program.ResolveComparisonRule(Options.Parse(["--rule", "calls.structural@2"])));
+        Assert.Throws<ArgumentException>(() => Oracle.Runner.Program.ResolveComparisonRule(Options.Parse(["--rule", "calls.structural@99"])));
+
+        // Build two structurally equal images with different byte lengths (compacted + 1 trailing free page) and a page-0 0xE02 counter diff.
+        byte[] oracleDb = Bytes(ChangedA2);
+        CompactResult compacted = DatabaseCompactor.Compact(
+            oracleDb,
+            new CompactRequest(FileFormat.Ace2007, CreationDateBits: BitConverter.DoubleToUInt64Bits(new DateTime(2026, 12, 1, 12, 0, 0, DateTimeKind.Utc).ToOADate())));
+        Assert.True(compacted.Succeeded, compacted.Detail);
+        FormatDescriptor d = FormatDescriptor.Jet4Family;
+        byte[] candDb = new byte[compacted.Image!.Length + d.PageSize];
+        compacted.Image.CopyTo(candDb, 0);
+        // Mark the extra trailing page free in page-1 GlobalUsageMap so candDb is a structurally valid larger file.
+        uint extraPage = (uint)(compacted.Image.Length / d.PageSize);
+        SlotView gmapSlot = DataPages.CheckedSlot(candDb.AsSpan(d.PageSize, d.PageSize), 0, d, out _)!.Value;
+        candDb[d.PageSize + gmapSlot.Start + 5 + ((int)extraPage / 8)] |= (byte)(1 << ((int)extraPage % 8));
+        candDb[0xE02] ^= 0x05; // different page-0 header counter (non-clock byte)
+        Assert.NotEqual(oracleDb.Length, candDb.Length);
+
+        string oSha = Convert.ToHexStringLower(SHA256.HashData(oracleDb));
+        string cSha = Convert.ToHexStringLower(SHA256.HashData(candDb));
+
+        static HandleEvent MakeRead(int seq, string path, string relPath, long offset, byte[] slice) => new()
+        {
+            Seq = seq,
+            ProgramPath = path,
+            Handle = "h1",
+            Op = "read",
+            RelativePath = relPath,
+            Offset = offset,
+            BytesRead = slice.Length,
+            Bytes = slice.Length > 0 ? Convert.ToHexStringLower(slice) : null,
+            BytesSha256 = slice.Length > 0 ? Convert.ToHexStringLower(SHA256.HashData(slice)) : null,
+            Success = true,
+            AtUtc = DateTimeOffset.UnixEpoch,
+        };
+
+        var env = (EnvironmentReceipt)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(EnvironmentReceipt));
+        Capture MakeCapture(string id, CaptureEvent[] events) => new()
+        {
+            AttemptId = id,
+            WorkerGeneration = 1,
+            QuestionKey = "qk-structural-v2-handle",
+            Environment = env with { AttemptDirectory = @"C:\runs\" + id },
+            Events = events,
+            Artifacts = [],
+            Execution = "ReturnedSuccess",
+            CaptureErrors = [],
+        };
+
+        // 1. FilesEvent + full-file HandleEvent (different BytesRead) + 8-byte 0xE02 read + 0-byte EOF read:
+        //    also test HandleEvent BEFORE FilesEvent in the same sub-block!
+        Capture oracleWithFiles = MakeCapture("o1",
+        [
+            MakeRead(1, "0", "work/t.accdb", 0xE02, oracleDb[0xE02..(0xE02 + 8)]),
+            new FilesEvent { Seq = 2, ProgramPath = "1", Label = "after-write", Files = [new FileObservation { RelativePath = "work/t.accdb", Length = oracleDb.Length, Sha256 = oSha }] },
+            MakeRead(3, "2", "work/t.accdb", 0, oracleDb),
+            MakeRead(4, "3", "work/t.accdb", oracleDb.Length, []),
+        ]);
+        Capture candWithFiles = MakeCapture("c1",
+        [
+            MakeRead(1, "0", "work/t.accdb", 0xE02, candDb[0xE02..(0xE02 + 8)]),
+            new FilesEvent { Seq = 2, ProgramPath = "1", Label = "after-write", Files = [new FileObservation { RelativePath = "work/t.accdb", Length = candDb.Length, Sha256 = cSha }] },
+            MakeRead(3, "2", "work/t.accdb", 0, candDb),
+            MakeRead(4, "3", "work/t.accdb", oracleDb.Length, candDb.Length > oracleDb.Length ? candDb[oracleDb.Length..Math.Min(candDb.Length, oracleDb.Length + 8)] : []),
+        ]);
+
+        // Under calls.trace@14: MUST still mismatch (unchanged exact-byte behavior).
+        ComparisonRecord strictRes = CallTraceComparison.Compare("h-files", "o1", oracleWithFiles, "c1", candWithFiles, null, CallTraceComparison.Rule,
+            oracleFiles: sha => sha == oSha ? oracleDb : null,
+            candidateFiles: sha => sha == cSha ? candDb : null);
+        Assert.Equal(ComparisonStatus.Mismatched, strictRes.Status);
+
+        // Under calls.structural@2: matches structurally across pre-FilesEvent, FilesEvent, full read, and EOF read!
+        ComparisonRecord structRes = CallTraceComparison.Compare("h-files", "o1", oracleWithFiles, "c1", candWithFiles, null, CallTraceComparison.StructuralRule,
+            oracleFiles: sha => sha == oSha ? oracleDb : null,
+            candidateFiles: sha => sha == cSha ? candDb : null);
+        Assert.Equal(ComparisonStatus.Matched, structRes.Status);
+
+        // 2. Standalone mid-run full-file HandleEvent (NO enclosing FilesEvent): matches structurally when equivalent.
+        Capture oracleStandaloneRead = MakeCapture("o2", [MakeRead(1, "0", "work/t.accdb", 0, oracleDb)]);
+        Capture candStandaloneRead = MakeCapture("c2", [MakeRead(1, "0", "work/t.accdb", 0, candDb)]);
+        ComparisonRecord standaloneMatch = CallTraceComparison.Compare("h-standalone-ok", "o2", oracleStandaloneRead, "c2", candStandaloneRead, null, CallTraceComparison.StructuralRule);
+        Assert.Equal(ComparisonStatus.Matched, standaloneMatch.Status);
+
+        // 3. Standalone mid-run full-file HandleEvent with a REAL logical row diff MUST STILL FAIL with structural-fault!
+        byte[] oracleMdb = Bytes(Ado1bMdb);
+        byte[] mutatedMdb = (byte[])oracleMdb.Clone();
+        NativeImageReport mdbReport = NativeImageInspector.VerifyStandalone(mutatedMdb);
+        InspectedTable tbl = mdbReport.UserTables.First(t => t.Rows.Count > 0 && t.Definition.Columns.Any(c => c.IsFixed && !t.Definition.PhysicalIndexes.Any(ix => ix.Columns.Any(ic => ic.PhysicalNumber == c.PhysicalNumber))));
+        ColumnDescriptor col = tbl.Definition.Columns.First(c => c.IsFixed && !tbl.Definition.PhysicalIndexes.Any(ix => ix.Columns.Any(ic => ic.PhysicalNumber == c.PhysicalNumber)));
+        int pageOff = (int)(tbl.Rows[0].Root.Page * (long)d.PageSize);
+        SlotView sv = DataPages.CheckedSlot(mutatedMdb.AsSpan(pageOff, d.PageSize), tbl.Rows[0].Root.Row, d, out _)!.Value;
+        mutatedMdb[pageOff + sv.Start + d.Row.FixedBase + col.FixedOffset] ^= 0x01;
+
+        Capture oracleRowRead = MakeCapture("o3", [MakeRead(1, "0", "work/t.mdb", 0, oracleMdb)]);
+        Capture candRowRead = MakeCapture("c3", [MakeRead(1, "0", "work/t.mdb", 0, mutatedMdb)]);
+        ComparisonRecord rowFault = CallTraceComparison.Compare("h-standalone-fault", "o3", oracleRowRead, "c3", candRowRead, null, CallTraceComparison.StructuralRule);
+        Assert.Equal(ComparisonStatus.Mismatched, rowFault.Status);
+        Assert.Equal("HandleEvent", rowFault.FirstDifference?.Kind);
+        Assert.Contains("structural-fault: Row", rowFault.FirstDifference?.Actual, StringComparison.Ordinal);
+
+        CompareSet.Entry faultEntry = CompareSet.FromComparison("f-handle", rowFault, oracleRowRead);
+        (string stop, string? detail) = CompareStops.ClassifyFromInvokes(CompareStops.ParseFirstDifference(faultEntry.First), [], faultEntry.First, faultEntry.Stop);
+        Assert.Equal(CompareStops.FileDiffStructuralFaultStop, stop);
+        Assert.Contains("Row", detail, StringComparison.Ordinal);
+
+        // 4. Multi-FilesEvent SHA-256 reuse (r-q61-ready-gate pattern): an unchanged earlier database whose bytes were
+        //    reconstructed from nativeRead at event 1 is reused by SHA-256 at event 3 without repeating nativeRead.
+        Capture oracleMulti = MakeCapture("o4",
+        [
+            new FilesEvent { Seq = 1, ProgramPath = "0", Label = "p1", Files = [new FileObservation { RelativePath = "work/a.accdb", Length = oracleDb.Length, Sha256 = oSha }] },
+            MakeRead(2, "1", "work/a.accdb", 0, oracleDb),
+            new InvokeEvent { Seq = 3, ProgramPath = "2", Target = "db", Member = "Close", Flags = 1, Args = [], InvokeHresult = "0x00000000" },
+            new FilesEvent { Seq = 4, ProgramPath = "3", Label = "p2", Files = [new FileObservation { RelativePath = "work/a.accdb", Length = oracleDb.Length, Sha256 = oSha }] },
+        ]);
+        Capture candMulti = MakeCapture("c4",
+        [
+            new FilesEvent { Seq = 1, ProgramPath = "0", Label = "p1", Files = [new FileObservation { RelativePath = "work/a.accdb", Length = candDb.Length, Sha256 = cSha }] },
+            MakeRead(2, "1", "work/a.accdb", 0, candDb),
+            new InvokeEvent { Seq = 3, ProgramPath = "2", Target = "db", Member = "Close", Flags = 1, Args = [], InvokeHresult = "0x00000000" },
+            new FilesEvent { Seq = 4, ProgramPath = "3", Label = "p2", Files = [new FileObservation { RelativePath = "work/a.accdb", Length = candDb.Length, Sha256 = cSha }] },
+        ]);
+        ComparisonRecord reusedMatch = CallTraceComparison.Compare("multi-sha-reuse", "o4", oracleMulti, "c4", candMulti, null, CallTraceComparison.StructuralRule);
+        Assert.Equal(ComparisonStatus.Matched, reusedMatch.Status);
+
+        // 5. Conflicting overlapping HandleEvent reads in Case B multi-read assembly MUST refuse assembly rather than silently overwriting!
+        byte[] corruptedPage0 = (byte[])candDb[..4096].Clone();
+        corruptedPage0[0xE02] ^= 0xFF;
+        Capture oraOverlap = MakeCapture("o5",
+        [
+            MakeRead(1, "0", "work/t.accdb", 0, oracleDb[..4096]),
+            MakeRead(2, "1", "work/t.accdb", 0, oracleDb[..4096]),
+            MakeRead(3, "2", "work/t.accdb", 4096, oracleDb[4096..]),
+        ]);
+        Capture candOverlap = MakeCapture("c5",
+        [
+            MakeRead(1, "0", "work/t.accdb", 0, corruptedPage0),
+            MakeRead(2, "1", "work/t.accdb", 0, candDb[..4096]),
+            MakeRead(3, "2", "work/t.accdb", 4096, candDb[4096..]),
+        ]);
+        ComparisonRecord overlapConflict = CallTraceComparison.Compare("overlap-conflict", "o5", oraOverlap, "c5", candOverlap, null, CallTraceComparison.StructuralRule);
+        Assert.Equal(ComparisonStatus.Mismatched, overlapConflict.Status);
+    }
+
+    [Theory]
+    [InlineData("r-q37-valrule-put/long-rule-spill-lval-accdb", "after-put2-open", true)]
+    [InlineData("r-q37-valrule-put/long-rule-spill-lval-accdb", "after-close", false)]
+    [InlineData("r-q37-valrule-put/long-rule-spill-lval-mdb", "after-put2-open", true)]
+    [InlineData("r-q37-valrule-put/remove-rule-only-accdb", "after-remove-open", true)]
+    [InlineData("r-q39-querydef-bytes/delete-querydef-accdb", "after-delete-open", true)]
+    [InlineData("r-q39-querydef-bytes/delete-querydef-accdb", "after-s2-close", false)]
+    [InlineData("r-q45-querydef-stream-rollback/qd-del-expr-lval-accdb", "after-del-open", true)]
+    [InlineData("r-q49-dt2-draftprops/draft-props-errors-accdb", "after-all-err-appends-live", true)]
+    [InlineData("r-q49-dt2-draftprops/draft-props-errors-accdb", "after-close", false)]
+    [InlineData("r-q49-dt2-draftprops/draft-props-errors-mdb", "after-all-err-appends-live", true)]
+    [InlineData("r-q49-dt2-draftprops/held-tabledefs-dao-mutations-accdb", "after-delete-t1-live", true)]
+    [InlineData("r-q53-conv-abspos-subq-loc/txnddl-commit-rollback-accdb", "p2-after-commit-live", true)]
+    [InlineData("r-q54-excl-ddl-ix-cmd/drop-populated-indexed-lval-accdb", "after-drop-ts-live", true)]
+    [InlineData("r-q54-excl-ddl-ix-cmd/qd-deferred-then-ddl-accdb", "after-qd3-then-drop", true)]
+    [InlineData("r-q72-polish-ready-gate/interior-free-multi-ddl-and-index-accdb", "after-zdn1", true)]
+    [InlineData("r-q72-polish-ready-gate/lvprop-3page-chain-and-second-extent-accdb", "after-ptext-same", true)]
+    public void Sealed_ACE_oracle_records_with_deferred_global_free_pages_inspect_cleanly_and_stay_strict_when_closed(
+        string probeRelativePath,
+        string filesLabel,
+        bool isOpenSnapshot)
+    {
+        string recordDir = Path.Combine(RepoRoot(), "evidence", probeRelativePath.Replace('/', Path.DirectorySeparatorChar));
+        string recordFile = Directory.EnumerateFiles(recordDir, "*.json").Order(StringComparer.Ordinal).First();
+        EvidenceRecord record = EvidenceJson.Read<EvidenceRecord>(recordFile);
+        Assert.NotNull(record.Capture);
+
+        CaptureEvent[] events = [.. record.Capture!.Events];
+        int feIdx = Array.FindIndex(events, e => e is FilesEvent fe && string.Equals(fe.Label, filesLabel, StringComparison.Ordinal));
+        Assert.True(feIdx >= 0, $"FilesEvent '{filesLabel}' not found in {probeRelativePath}.");
+        FilesEvent filesEvent = (FilesEvent)events[feIdx];
+
+        // Find the full-file kept nativeRead immediately following this FilesEvent.
+        HandleEvent? fullRead = null;
+        for (int k = feIdx + 1; k < events.Length && events[k] is HandleEvent h; k++)
+        {
+            if (h.Op == "read" && h.Success && h.Offset == 0 && h.Bytes is not null && h.BytesRead >= 16 * 4096)
+            {
+                fullRead = h;
+                break;
+            }
+        }
+        Assert.NotNull(fullRead);
+        byte[] image = Convert.FromHexString(fullRead!.Bytes!);
+
+        bool hasLockFile = filesEvent.Files.Any(f =>
+            f.RelativePath.EndsWith(".laccdb", StringComparison.OrdinalIgnoreCase)
+            || f.RelativePath.EndsWith(".ldb", StringComparison.OrdinalIgnoreCase));
+        Assert.Equal(isOpenSnapshot, hasLockFile);
+
+        NativeImageReport report = NativeImageInspector.VerifyStandalone(
+            image,
+            options: new NativeImageInspectionOptions(AllowDeferredGlobalFreeOnOpenDatabase: isOpenSnapshot));
+        Assert.True(report.IsValid, $"{probeRelativePath}@{filesLabel}: " + string.Join("; ", report.Findings.Select(f => $"{f.Code}@{f.Path}: {f.Message}")));
+
+        if (isOpenSnapshot)
+        {
+            // Prove that the exact same deferred-global-free pages remain strictly flagged when closed.
+            Assert.Contains(report.Notes, n => n.Contains("deferred-global-free", StringComparison.Ordinal));
+            NativeImageReport closedReport = NativeImageInspector.VerifyStandalone(
+                image,
+                options: new NativeImageInspectionOptions(AllowDeferredGlobalFreeOnOpenDatabase: false));
+            Assert.Contains(closedReport.Findings, f => f.Code == "AllocationUnreachableAllocatedPage" && f.Severity == StructuralSeverity.Fault);
+        }
+    }
+
+    [Fact]
+    public void NativeImageInspector_keeps_live_page_free_and_unrecorded_leaked_pages_strict_even_when_open()
+    {
+        FormatDescriptor d = FormatDescriptor.Jet4Family;
+        var ts = new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc);
+        byte[] clean = NewDatabaseSynthesizer.SynthesizeImage(NewDatabaseRequest.AccdbGeneral(ts), d);
+        var openOpts = new NativeImageInspectionOptions(AllowDeferredGlobalFreeOnOpenDatabase: true);
+
+        // 1. Live owned page marked free in page-1 GlobalUsageMap MUST STILL FAIL even with AllowDeferredGlobalFreeOnOpenDatabase=true.
+        byte[] liveMarkedFree = (byte[])clean.Clone();
+        // Page 1 slot 0 holds the global usage map bitmap: set bit for page 2 (MSysObjects, live owned!).
+        SlotView mapSlot = DataPages.CheckedSlot(liveMarkedFree.AsSpan(d.PageSize, d.PageSize), 0, d, out _)!.Value;
+        liveMarkedFree[d.PageSize + mapSlot.Start + 5] |= 1 << 2; // page 2 bit
+        NativeImageReport liveFreeReport = NativeImageInspector.VerifyStandalone(liveMarkedFree, d, openOpts);
+        Assert.Contains(liveFreeReport.Findings, f => f.Code == "AllocationLivePageMarkedFree" && f.Path == "page[2]" && f.Severity == StructuralSeverity.Fault);
+
+        // Helper: append one globally-allocated (not marked free in page-1) unowned page at the end of clean.
+        byte[] AppendUnownedAllocatedPage(Action<Span<byte>> fillPage)
+        {
+            byte[] extended = new byte[clean.Length + d.PageSize];
+            clean.CopyTo(extended, 0);
+            uint newPage = (uint)(clean.Length / d.PageSize);
+            // Clear the trailing free bit in page-1 GlobalUsageMap so newPage is globally allocated.
+            SlotView slot = DataPages.CheckedSlot(extended.AsSpan(d.PageSize, d.PageSize), 0, d, out _)!.Value;
+            int bitOffset = (int)newPage;
+            extended[d.PageSize + slot.Start + 5 + (bitOffset / 8)] &= (byte)~(1 << (bitOffset % 8));
+            fillPage(extended.AsSpan((int)(newPage * d.PageSize), d.PageSize));
+            return extended;
+        }
+
+        // 2. Arbitrary unrecognized page kind (0xFF) MUST STILL FAIL even while open.
+        byte[] corruptKind = AppendUnownedAllocatedPage(p => { p[0] = 0xFF; p[1] = 0x01; });
+        NativeImageReport corruptReport = NativeImageInspector.VerifyStandalone(corruptKind, d, openOpts);
+        Assert.Contains(corruptReport.Findings, f => f.Code == "AllocationUnreachableAllocatedPage" && f.Severity == StructuralSeverity.Fault);
+
+        // 3. Unowned live TableDef page (kind=0x02, not in MSysObjects and not a 0x08 continuation) MUST STILL FAIL even while open.
+        byte[] leakedTdef = AppendUnownedAllocatedPage(p => { p[0] = 0x02; p[1] = 0x01; });
+        NativeImageReport tdefReport = NativeImageInspector.VerifyStandalone(leakedTdef, d, openOpts);
+        Assert.Contains(tdefReport.Findings, f => f.Code == "AllocationUnreachableAllocatedPage" && f.Severity == StructuralSeverity.Fault);
+
+        // 4. Data page with unknown non-live, non-released owner (owner=999) MUST STILL FAIL even while open.
+        byte[] unknownOwner = AppendUnownedAllocatedPage(p =>
+        {
+            p[0] = 0x01;
+            p[1] = 0x01;
+            BinaryPrimitives.WriteUInt32LittleEndian(p[4..], 999);
+        });
+        NativeImageReport ownerReport = NativeImageInspector.VerifyStandalone(unknownOwner, d, openOpts);
+        Assert.Contains(ownerReport.Findings, f => f.Code == "AllocationUnreachableAllocatedPage" && f.Severity == StructuralSeverity.Fault);
+
+        // 5. Usage-map page (kind=0x01, owner=0) that still has a LIVE (non-deleted) slot MUST STILL FAIL even while open.
+        byte[] liveMapSlot = AppendUnownedAllocatedPage(p =>
+        {
+            p[0] = 0x01;
+            p[1] = 0x01;
+            BinaryPrimitives.WriteUInt16LittleEndian(p[12..], 1); // rowCount = 1
+            BinaryPrimitives.WriteUInt16LittleEndian(p[14..], 0x0FBB); // live (not 0x8000 deleted)
+        });
+        NativeImageReport liveMapReport = NativeImageInspector.VerifyStandalone(liveMapSlot, d, openOpts);
+        Assert.Contains(liveMapReport.Findings, f => f.Code == "AllocationUnreachableAllocatedPage" && f.Severity == StructuralSeverity.Fault);
+
+        // 6. Zeroed reserved-extent page is informational when open, but MUST FAIL when closed!
+        byte[] zeroPage = AppendUnownedAllocatedPage(_ => { });
+        NativeImageReport zeroOpen = NativeImageInspector.VerifyStandalone(zeroPage, d, openOpts);
+        Assert.True(zeroOpen.IsValid, string.Join("; ", zeroOpen.Findings.Select(f => f.Message)));
+        NativeImageReport zeroClosed = NativeImageInspector.VerifyStandalone(zeroPage, d, new NativeImageInspectionOptions(AllowDeferredGlobalFreeOnOpenDatabase: false));
+        Assert.Contains(zeroClosed.Findings, f => f.Code == "AllocationUnreachableAllocatedPage" && f.Severity == StructuralSeverity.Fault);
     }
 
     private sealed class DirectPublicationTarget(IPositionedFile file) : IPublicationTarget

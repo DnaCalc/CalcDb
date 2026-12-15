@@ -404,7 +404,7 @@ internal static class CompareStops
         {
             return (IsErrorChannelField(parsed.FieldPath) ? AceErrorStop : ValueDiffStop, null);
         }
-        if (parsed.Kind == "files")
+        if (parsed.Kind is "files" or "HandleEvent")
         {
             if (firstDifference is not null)
             {
@@ -431,7 +431,10 @@ internal static class CompareStops
                     return (FileDiffStructuralFaultStop, ExtractStructuralFaultDetail(firstDifference));
                 }
             }
-            return (FileDiffStop, null);
+            if (parsed.Kind == "files")
+            {
+                return (FileDiffStop, null);
+            }
         }
 
         string kindLabel = string.IsNullOrEmpty(parsed.Kind) ? "unknown" : parsed.Kind;

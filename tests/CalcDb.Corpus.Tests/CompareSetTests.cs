@@ -393,8 +393,10 @@ public sealed class CompareSetTests
         var faultDiff = new Difference("5 $.files[0].sha256", "oracle bytes not retained; ccc", "candidate-structural-fault: HeaderBad at page 0: bad; ddd", "files");
 
         Assert.True(CallTraceComparison.IsValidStandaloneFileDifference(validDiff1));
+        Assert.True(CallTraceComparison.IsValidStandaloneFileDifference(validDiff1 with { Kind = "HandleEvent" }));
         Assert.False(CallTraceComparison.IsValidStandaloneFileDifference(callDiff));
         Assert.False(CallTraceComparison.IsValidStandaloneFileDifference(faultDiff));
+        Assert.False(CallTraceComparison.IsValidStandaloneFileDifference(faultDiff with { Kind = "HandleEvent" }));
         Assert.False(CallTraceComparison.IsValidStandaloneFileDifference(validDiff1 with { Kind = "call" }));
 
         var allValidRecord = new ComparisonRecord
@@ -511,6 +513,208 @@ public sealed class CompareSetTests
         Assert.False(entry.IsValidStandalone);
         Assert.NotEqual(CompareSet.ValidStandaloneStop, entry.Stop);
         Assert.Equal("files", entry.Stop);
+    }
+
+    [Fact]
+    public void ValidStandalone_with_paired_HandleEvents_and_more_than_16_FilesEvents_classifies_cleanly_and_never_masks_late_call_diff()
+    {
+        byte[] validDb = ArtifactStore.ForRepository(RepoRoot()).ReadAll("c1e6c777efb0a240a6929e3d9d410e7ef32152e60cd01e620b0b0cfa71d44559");
+        string validSha = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(validDb));
+        var env = (EnvironmentReceipt)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(EnvironmentReceipt));
+
+        // Build 20 observation blocks (> maxDifferences=16), each with a FilesEvent + 8-byte, 4096-byte, and 0-byte HandleEvent reads,
+        // separated by matching InvokeEvents (like r-q18-statements / r-q19-growth-open).
+        Capture BuildTrace(string id, bool isOracle, bool addLateCallMismatch)
+        {
+            var events = new List<CaptureEvent>();
+            int seq = 1;
+            int step = 0;
+            for (int b = 0; b < 20; b++)
+            {
+                string sha = isOracle ? $"{b:x64}" : validSha;
+                long len = isOracle ? validDb.Length + 4096 : validDb.Length;
+                byte[] eight = isOracle ? [1, 2, 3, 4, 5, 6, 7, (byte)b] : validDb[0xE02..(0xE02 + 8)];
+                byte[] page0 = isOracle ? Enumerable.Repeat((byte)(b + 1), 4096).ToArray() : validDb[..4096];
+                events.Add(new FilesEvent
+                {
+                    Seq = seq++,
+                    ProgramPath = (step++).ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    Label = $"pt-{b}",
+                    Files = [new FileObservation { RelativePath = "work/t.accdb", Length = len, Sha256 = sha }],
+                });
+                events.Add(new HandleEvent
+                {
+                    Seq = seq++,
+                    ProgramPath = (step++).ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    Handle = "h",
+                    Op = "read",
+                    RelativePath = "work/t.accdb",
+                    Offset = 0xE02,
+                    BytesRead = 8,
+                    Bytes = Convert.ToHexStringLower(eight),
+                    BytesSha256 = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(eight)),
+                    Success = true,
+                    AtUtc = DateTimeOffset.UnixEpoch,
+                });
+                events.Add(new HandleEvent
+                {
+                    Seq = seq++,
+                    ProgramPath = (step++).ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    Handle = "h",
+                    Op = "read",
+                    RelativePath = "work/t.accdb",
+                    Offset = 0,
+                    BytesRead = 4096,
+                    Bytes = Convert.ToHexStringLower(page0),
+                    BytesSha256 = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(page0)),
+                    Success = true,
+                    AtUtc = DateTimeOffset.UnixEpoch,
+                });
+                events.Add(new HandleEvent
+                {
+                    Seq = seq++,
+                    ProgramPath = (step++).ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    Handle = "h",
+                    Op = "read",
+                    RelativePath = "work/t.accdb",
+                    Offset = validDb.Length,
+                    BytesRead = isOracle ? 28 : 0,
+                    Bytes = isOracle ? Convert.ToHexStringLower(new byte[28]) : null,
+                    BytesSha256 = isOracle ? Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(new byte[28])) : null,
+                    Success = true,
+                    AtUtc = DateTimeOffset.UnixEpoch,
+                });
+                events.Add(new InvokeEvent
+                {
+                    Seq = seq++,
+                    ProgramPath = (step++).ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    Target = "db",
+                    Member = "Execute",
+                    Flags = 1,
+                    Args = [],
+                    InvokeHresult = "0x00000000",
+                });
+            }
+            if (addLateCallMismatch)
+            {
+                events.Add(new InvokeEvent
+                {
+                    Seq = seq++,
+                    ProgramPath = (step++).ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    Target = "db",
+                    Member = "Execute",
+                    Flags = 1,
+                    Args = [],
+                    InvokeHresult = isOracle ? "0x00000000" : "0x80020009",
+                });
+            }
+            return new Capture
+            {
+                AttemptId = id,
+                WorkerGeneration = 1,
+                QuestionKey = "qk-valid-standalone-20",
+                Environment = env with { AttemptDirectory = @"C:\runs\" + id },
+                Events = events,
+                Artifacts = [],
+                Execution = "ReturnedSuccess",
+                CaptureErrors = [],
+            };
+        }
+
+        // Case 1: All 20 FilesEvents + 60 HandleEvents clean standalone, 0 call diffs -> classifies (valid-standalone), never Matched.
+        Capture oraClean = BuildTrace("ora-clean", isOracle: true, addLateCallMismatch: false);
+        Capture candClean = BuildTrace("cand-clean", isOracle: false, addLateCallMismatch: false);
+        ComparisonRecord cleanVerdict = CallTraceComparison.Compare(
+            "f/valid-20",
+            "ora-clean",
+            oraClean,
+            "cand-clean",
+            candClean,
+            candidateModule: null,
+            CallTraceComparison.StructuralRule,
+            oracleFiles: _ => null,
+            candidateFiles: sha => sha == validSha ? validDb : null);
+
+        Assert.Equal(ComparisonStatus.Mismatched, cleanVerdict.Status);
+        Assert.False(cleanVerdict.DifferencesTruncated);
+        Assert.Equal(20, cleanVerdict.Differences.Count);
+        Assert.All(cleanVerdict.Differences, d => Assert.True(CallTraceComparison.IsValidStandaloneFileDifference(d)));
+        CompareSet.Entry cleanEntry = CompareSet.FromComparison("f", cleanVerdict, oraClean);
+        Assert.True(cleanEntry.IsValidStandalone);
+        Assert.Equal(CompareSet.ValidStandaloneStop, cleanEntry.Stop);
+
+        // Case 2: Late call mismatch AFTER 20 valid-standalone FilesEvents (> maxDifferences=16) MUST NOT be masked!
+        Capture oraLate = BuildTrace("ora-late", isOracle: true, addLateCallMismatch: true);
+        Capture candLate = BuildTrace("cand-late", isOracle: false, addLateCallMismatch: true);
+        ComparisonRecord lateVerdict = CallTraceComparison.Compare(
+            "f/late-call-diff",
+            "ora-late",
+            oraLate,
+            "cand-late",
+            candLate,
+            candidateModule: null,
+            CallTraceComparison.StructuralRule,
+            oracleFiles: _ => null,
+            candidateFiles: sha => sha == validSha ? validDb : null);
+
+        Assert.Equal(ComparisonStatus.Mismatched, lateVerdict.Status);
+        Assert.True(lateVerdict.DifferencesTruncated);
+        Assert.Contains(lateVerdict.Differences, d => d.Kind == "call" && d.Actual == "\"0x80020009\"");
+        CompareSet.Entry lateEntry = CompareSet.FromComparison("f", lateVerdict, oraLate);
+        Assert.False(lateEntry.IsValidStandalone);
+        Assert.NotEqual(CompareSet.ValidStandaloneStop, lateEntry.Stop);
+
+        // Case 3: Even with maxDifferences == 1, a real late call diff after a valid-standalone diff is preserved (not dropped).
+        ComparisonRecord lateMax1 = CallTraceComparison.Compare(
+            "f/late-call-max1",
+            "ora-late",
+            oraLate,
+            "cand-late",
+            candLate,
+            candidateModule: null,
+            CallTraceComparison.StructuralRule,
+            maxDifferences: 1,
+            oracleFiles: _ => null,
+            candidateFiles: sha => sha == validSha ? validDb : null);
+        Assert.True(lateMax1.DifferencesTruncated);
+        Assert.Contains(lateMax1.Differences, d => d.Kind == "call" && d.Actual == "\"0x80020009\"");
+        Assert.False(CompareSet.FromComparison("f", lateMax1, oraLate).IsValidStandalone);
+
+        // Case 4: A non-sha256 field difference on the SAME files[0] entry (e.g., attributes) is never hidden behind valid-standalone.
+        Capture oraAttr = new()
+        {
+            AttemptId = "ora-attr",
+            WorkerGeneration = 1,
+            QuestionKey = "qk-attr",
+            Environment = env with { AttemptDirectory = @"C:\runs\ora-attr" },
+            Events = [new FilesEvent { Seq = 1, ProgramPath = "0", Label = "p", Files = [new FileObservation { RelativePath = "work/t.accdb", Length = validDb.Length, Sha256 = new('a', 64), Attributes = "Normal" }] }],
+            Artifacts = [],
+            Execution = "ReturnedSuccess",
+            CaptureErrors = [],
+        };
+        Capture candAttr = new()
+        {
+            AttemptId = "cand-attr",
+            WorkerGeneration = 1,
+            QuestionKey = "qk-attr",
+            Environment = env with { AttemptDirectory = @"C:\runs\cand-attr" },
+            Events = [new FilesEvent { Seq = 1, ProgramPath = "0", Label = "p", Files = [new FileObservation { RelativePath = "work/t.accdb", Length = validDb.Length, Sha256 = validSha, Attributes = "ReadOnly" }] }],
+            Artifacts = [],
+            Execution = "ReturnedSuccess",
+            CaptureErrors = [],
+        };
+        ComparisonRecord attrVerdict = CallTraceComparison.Compare(
+            "f/attr-diff",
+            "ora-attr",
+            oraAttr,
+            "cand-attr",
+            candAttr,
+            candidateModule: null,
+            CallTraceComparison.StructuralRule,
+            oracleFiles: _ => null,
+            candidateFiles: sha => sha == validSha ? validDb : null);
+        Assert.Contains(attrVerdict.Differences, d => d.Path.Contains("attributes", StringComparison.Ordinal));
+        Assert.False(CompareSet.FromComparison("f", attrVerdict, oraAttr).IsValidStandalone);
     }
 
     private static string RepoRoot()

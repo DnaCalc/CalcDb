@@ -395,7 +395,7 @@ public sealed class PageCacheTests
         Assert.True(slowSource.Entered.Wait(TimeSpan.FromSeconds(5)));
         PinResult waiter = default;
         Task waiterTask = Task.Run(() => waiter = cache2.Pin(7));
-        await Task.Delay(50);
+        Assert.True(SpinWait.SpinUntil(() => cache2.Counters.CoalescedWaits == 1, TimeSpan.FromSeconds(5)));
         slowSource.Release.Set();
         await Task.WhenAll(leader, waiterTask).WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(PinFailureKind.LoadFailed, waiter.Failure);

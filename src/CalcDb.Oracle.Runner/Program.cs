@@ -233,7 +233,7 @@ internal static partial class Program
             .LastOrDefault();
     }
 
-    /// <summary>Whether candidate working/output files should be kept after comparison (explicit opt-in or <c>calls.structural@1</c>).</summary>
+    /// <summary>Whether candidate working/output files should be kept after comparison (explicit opt-in or <c>calls.structural@2</c>).</summary>
     internal static bool ShouldKeepCandidateFiles(Options options, Corpus.ComparisonRule rule) =>
         options.Has("keep-candidate-files") || rule == Corpus.CallTraceComparison.StructuralRule;
 
@@ -242,7 +242,7 @@ internal static partial class Program
         options.Get("rule") switch
         {
             null or "calls.trace" or "calls.trace@14" => Corpus.CallTraceComparison.Rule,
-            "calls.structural" or "calls.structural@1" => Corpus.CallTraceComparison.StructuralRule,
+            "calls.structural" or "calls.structural@2" or "calls.structural@1" => Corpus.CallTraceComparison.StructuralRule,
             string other => throw new ArgumentException($"Unknown --rule '{other}'; expected calls.trace or calls.structural."),
         };
 
@@ -263,7 +263,7 @@ internal static partial class Program
             }, null);
         }
         // Files compare by their bytes outside ACE's clock fields where both files' bytes can be found (revision 8),
-        // or structurally across II-15 §14's 4 views under calls.structural@1. ACE's side comes only from retained
+        // or structurally across II-15 §14's 4 views under calls.structural@2. ACE's side comes only from retained
         // artifacts: a verdict rests on retained observations (The Plan §2.4), never on an oracle attempt that happens to
         // remain in a local store.
         var retained = new ArtifactStore(Path.Combine(evidenceDir, "artifacts"), Path.Combine(store.Root, "cas"));
@@ -387,7 +387,7 @@ internal static partial class Program
         // A candidate attempt answers for the module it ran: a different deployed build is a new attempt, and
         // --rerun asks for a new one anyway (after a worker change, which the module hash does not name).
         // If an earlier candidate run already pruned its working files (w-store-prune), or lacks mid-session
-        // observed-db-snapshot artifacts needed by calls.structural@1, re-run so bytes are captured cleanly.
+        // observed-db-snapshot artifacts needed by calls.structural@2, re-run so bytes are captured cleanly.
         if (setup.Implementation is { } implementation && existing is not null)
         {
             if (options.Has("rerun")
@@ -497,7 +497,7 @@ internal static partial class Program
     }
 
     /// <summary>
-    /// Returns true when <paramref name="existing"/> is reused under <c>calls.structural@1</c> and any
+    /// Returns true when <paramref name="existing"/> is reused under <c>calls.structural@2</c> and any
     /// <c>capture*.json</c> contains a <see cref="FilesEvent"/> with an <c>.accdb</c>/<c>.mdb</c> observation whose
     /// <c>Sha256</c> cannot be located via retained artifacts or <paramref name="existing"/>'s on-disk artifacts
     /// (for example, an older attempt sealed before <c>observed-db-snapshot</c> capture).
