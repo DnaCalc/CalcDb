@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using static CalcDb.Com.Odbc.OdbcAbiConstants;
 
@@ -13,86 +14,92 @@ namespace CalcDb.Com.Odbc;
 [StructLayout(LayoutKind.Sequential)]
 internal readonly unsafe struct OdbcFunctionTable
 {
-    public readonly delegate* unmanaged<short, nint, nint*, short> SQLAllocHandle;
-    public readonly delegate* unmanaged<short, nint, short> SQLFreeHandle;
-    public readonly delegate* unmanaged<nint, nint, ushort*, short, ushort*, short, short*, ushort, short> SQLDriverConnectW;
-    public readonly delegate* unmanaged<nint, ushort*, short, ushort*, short, ushort*, short, short> SQLConnectW;
-    public readonly delegate* unmanaged<nint, short> SQLDisconnect;
-    public readonly delegate* unmanaged<nint, ushort, short> SQLFreeStmt;
-    public readonly delegate* unmanaged<nint, short> SQLCloseCursor;
-    public readonly delegate* unmanaged<short, nint, short, ushort*, int*, ushort*, short, short*, short> SQLGetDiagRecW;
-    public readonly delegate* unmanaged<short, nint, short, short, void*, short, short*, short> SQLGetDiagFieldW;
-    public readonly delegate* unmanaged<nint, ushort, void*, short, short*, short> SQLGetInfoW;
-    public readonly delegate* unmanaged<nint, ushort, ushort*, short> SQLGetFunctions;
-    public readonly delegate* unmanaged<nint, int, void*, int, int*, short> SQLGetEnvAttr;
-    public readonly delegate* unmanaged<nint, int, void*, int, short> SQLSetEnvAttr;
-    public readonly delegate* unmanaged<nint, int, void*, int, int*, short> SQLGetConnectAttrW;
-    public readonly delegate* unmanaged<nint, int, void*, int, short> SQLSetConnectAttrW;
-    public readonly delegate* unmanaged<nint, int, void*, int, int*, short> SQLGetStmtAttrW;
-    public readonly delegate* unmanaged<nint, int, void*, int, short> SQLSetStmtAttrW;
-    public readonly delegate* unmanaged<nint, short, short, void*, int, int*, short> SQLGetDescFieldW;
-    public readonly delegate* unmanaged<nint, short, short, void*, int, short> SQLSetDescFieldW;
-    public readonly delegate* unmanaged<nint, short, ushort*, short, short*, short*, short*, nint*, short*, short*, short*, short> SQLGetDescRecW;
-    public readonly delegate* unmanaged<nint, short, short, short, nint, short, short, void*, nint*, nint*, short> SQLSetDescRec;
-    public readonly delegate* unmanaged<nint, nint, short> SQLCopyDesc;
-    public readonly delegate* unmanaged<nint, ushort*, int, short> SQLPrepareW;
-    public readonly delegate* unmanaged<nint, ushort*, int, short> SQLExecDirectW;
-    public readonly delegate* unmanaged<nint, short> SQLExecute;
-    public readonly delegate* unmanaged<nint, ushort, short, void*, nint, nint*, short> SQLBindCol;
-    public readonly delegate* unmanaged<nint, ushort, short, short, short, nuint, short, void*, nint, nint*, short> SQLBindParameter;
-    public readonly delegate* unmanaged<nint, short*, short> SQLNumResultCols;
-    public readonly delegate* unmanaged<nint, ushort, ushort*, short, short*, short*, nuint*, short*, short*, short> SQLDescribeColW;
-    public readonly delegate* unmanaged<nint, ushort, ushort, void*, short, short*, nint*, short> SQLColAttributeW;
-    public readonly delegate* unmanaged<nint, short*, short> SQLNumParams;
-    public readonly delegate* unmanaged<nint, ushort, short*, nuint*, short*, short*, short> SQLDescribeParam;
-    public readonly delegate* unmanaged<nint, nint*, short> SQLRowCount;
-    public readonly delegate* unmanaged<nint, short> SQLFetch;
-    public readonly delegate* unmanaged<nint, short, nint, short> SQLFetchScroll;
-    public readonly delegate* unmanaged<nint, ushort, short, void*, nint, nint*, short> SQLGetData;
-    public readonly delegate* unmanaged<nint, nint*, short> SQLParamData;
-    public readonly delegate* unmanaged<nint, void*, nint, short> SQLPutData;
-    public readonly delegate* unmanaged<nint, short> SQLMoreResults;
+    public readonly delegate* unmanaged[Stdcall]<short, nint, nint*, short> SQLAllocHandle;
+    public readonly delegate* unmanaged[Stdcall]<short, nint, short> SQLFreeHandle;
+    public readonly delegate* unmanaged[Stdcall]<nint, nint, ushort*, short, ushort*, short, short*, ushort, short> SQLDriverConnectW;
+    public readonly delegate* unmanaged[Stdcall]<nint, ushort*, short, ushort*, short, ushort*, short, short> SQLConnectW;
+    public readonly delegate* unmanaged[Stdcall]<nint, short> SQLDisconnect;
+    public readonly delegate* unmanaged[Stdcall]<nint, ushort, short> SQLFreeStmt;
+    public readonly delegate* unmanaged[Stdcall]<nint, short> SQLCloseCursor;
+    public readonly delegate* unmanaged[Stdcall]<short, nint, short, ushort*, int*, ushort*, short, short*, short> SQLGetDiagRecW;
+    public readonly delegate* unmanaged[Stdcall]<short, nint, short, short, void*, short, short*, short> SQLGetDiagFieldW;
+    public readonly delegate* unmanaged[Stdcall]<nint, ushort, void*, short, short*, short> SQLGetInfoW;
+    public readonly delegate* unmanaged[Stdcall]<nint, ushort, ushort*, short> SQLGetFunctions;
+    public readonly delegate* unmanaged[Stdcall]<nint, int, void*, int, int*, short> SQLGetEnvAttr;
+    public readonly delegate* unmanaged[Stdcall]<nint, int, void*, int, short> SQLSetEnvAttr;
+    public readonly delegate* unmanaged[Stdcall]<nint, int, void*, int, int*, short> SQLGetConnectAttrW;
+    public readonly delegate* unmanaged[Stdcall]<nint, int, void*, int, short> SQLSetConnectAttrW;
+    public readonly delegate* unmanaged[Stdcall]<nint, int, void*, int, int*, short> SQLGetStmtAttrW;
+    public readonly delegate* unmanaged[Stdcall]<nint, int, void*, int, short> SQLSetStmtAttrW;
+    public readonly delegate* unmanaged[Stdcall]<nint, short, short, void*, int, int*, short> SQLGetDescFieldW;
+    public readonly delegate* unmanaged[Stdcall]<nint, short, short, void*, int, short> SQLSetDescFieldW;
+    public readonly delegate* unmanaged[Stdcall]<nint, short, ushort*, short, short*, short*, short*, nint*, short*, short*, short*, short> SQLGetDescRecW;
+    public readonly delegate* unmanaged[Stdcall]<nint, short, short, short, nint, short, short, void*, nint*, nint*, short> SQLSetDescRec;
+    public readonly delegate* unmanaged[Stdcall]<nint, nint, short> SQLCopyDesc;
+    public readonly delegate* unmanaged[Stdcall]<nint, ushort*, int, short> SQLPrepareW;
+    public readonly delegate* unmanaged[Stdcall]<nint, ushort*, int, short> SQLExecDirectW;
+    public readonly delegate* unmanaged[Stdcall]<nint, short> SQLExecute;
+    public readonly delegate* unmanaged[Stdcall]<nint, ushort, short, void*, nint, nint*, short> SQLBindCol;
+    public readonly delegate* unmanaged[Stdcall]<nint, ushort, short, short, short, nuint, short, void*, nint, nint*, short> SQLBindParameter;
+    public readonly delegate* unmanaged[Stdcall]<nint, short*, short> SQLNumResultCols;
+    public readonly delegate* unmanaged[Stdcall]<nint, ushort, ushort*, short, short*, short*, nuint*, short*, short*, short> SQLDescribeColW;
+    public readonly delegate* unmanaged[Stdcall]<nint, ushort, ushort, void*, short, short*, nint*, short> SQLColAttributeW;
+    public readonly delegate* unmanaged[Stdcall]<nint, short*, short> SQLNumParams;
+    public readonly delegate* unmanaged[Stdcall]<nint, ushort, short*, nuint*, short*, short*, short> SQLDescribeParam;
+    public readonly delegate* unmanaged[Stdcall]<nint, nint*, short> SQLRowCount;
+    public readonly delegate* unmanaged[Stdcall]<nint, short> SQLFetch;
+    public readonly delegate* unmanaged[Stdcall]<nint, short, nint, short> SQLFetchScroll;
+    public readonly delegate* unmanaged[Stdcall]<nint, ushort, short, void*, nint, nint*, short> SQLGetData;
+    public readonly delegate* unmanaged[Stdcall]<nint, nint*, short> SQLParamData;
+    public readonly delegate* unmanaged[Stdcall]<nint, void*, nint, short> SQLPutData;
+    public readonly delegate* unmanaged[Stdcall]<nint, short> SQLMoreResults;
+    public readonly delegate* unmanaged[Stdcall]<short, nint, short, short> SQLEndTran;
+    public readonly delegate* unmanaged[Stdcall]<nint, short> SQLCancel;
+    public readonly delegate* unmanaged[Stdcall]<short, nint, short> SQLCancelHandle;
 
     public OdbcFunctionTable(
-        delegate* unmanaged<short, nint, nint*, short> allocHandle,
-        delegate* unmanaged<short, nint, short> freeHandle,
-        delegate* unmanaged<nint, nint, ushort*, short, ushort*, short, short*, ushort, short> driverConnectW,
-        delegate* unmanaged<nint, ushort*, short, ushort*, short, ushort*, short, short> connectW,
-        delegate* unmanaged<nint, short> disconnect,
-        delegate* unmanaged<nint, ushort, short> freeStmt,
-        delegate* unmanaged<nint, short> closeCursor,
-        delegate* unmanaged<short, nint, short, ushort*, int*, ushort*, short, short*, short> getDiagRecW,
-        delegate* unmanaged<short, nint, short, short, void*, short, short*, short> getDiagFieldW,
-        delegate* unmanaged<nint, ushort, void*, short, short*, short> getInfoW,
-        delegate* unmanaged<nint, ushort, ushort*, short> getFunctions,
-        delegate* unmanaged<nint, int, void*, int, int*, short> getEnvAttr,
-        delegate* unmanaged<nint, int, void*, int, short> setEnvAttr,
-        delegate* unmanaged<nint, int, void*, int, int*, short> getConnectAttrW,
-        delegate* unmanaged<nint, int, void*, int, short> setConnectAttrW,
-        delegate* unmanaged<nint, int, void*, int, int*, short> getStmtAttrW,
-        delegate* unmanaged<nint, int, void*, int, short> setStmtAttrW,
-        delegate* unmanaged<nint, short, short, void*, int, int*, short> getDescFieldW,
-        delegate* unmanaged<nint, short, short, void*, int, short> setDescFieldW,
-        delegate* unmanaged<nint, short, ushort*, short, short*, short*, short*, nint*, short*, short*, short*, short> getDescRecW,
-        delegate* unmanaged<nint, short, short, short, nint, short, short, void*, nint*, nint*, short> setDescRec,
-        delegate* unmanaged<nint, nint, short> copyDesc,
-        delegate* unmanaged<nint, ushort*, int, short> prepareW,
-        delegate* unmanaged<nint, ushort*, int, short> execDirectW,
-        delegate* unmanaged<nint, short> execute,
-        delegate* unmanaged<nint, ushort, short, void*, nint, nint*, short> bindCol,
-        delegate* unmanaged<nint, ushort, short, short, short, nuint, short, void*, nint, nint*, short> bindParameter,
-        delegate* unmanaged<nint, short*, short> numResultCols,
-        delegate* unmanaged<nint, ushort, ushort*, short, short*, short*, nuint*, short*, short*, short> describeColW,
-        delegate* unmanaged<nint, ushort, ushort, void*, short, short*, nint*, short> colAttributeW,
-        delegate* unmanaged<nint, short*, short> numParams,
-        delegate* unmanaged<nint, ushort, short*, nuint*, short*, short*, short> describeParam,
-        delegate* unmanaged<nint, nint*, short> rowCount,
-        delegate* unmanaged<nint, short> fetch,
-        delegate* unmanaged<nint, short, nint, short> fetchScroll,
-        delegate* unmanaged<nint, ushort, short, void*, nint, nint*, short> getData,
-        delegate* unmanaged<nint, nint*, short> paramData,
-        delegate* unmanaged<nint, void*, nint, short> putData,
-        delegate* unmanaged<nint, short> moreResults)
+        delegate* unmanaged[Stdcall]<short, nint, nint*, short> allocHandle,
+        delegate* unmanaged[Stdcall]<short, nint, short> freeHandle,
+        delegate* unmanaged[Stdcall]<nint, nint, ushort*, short, ushort*, short, short*, ushort, short> driverConnectW,
+        delegate* unmanaged[Stdcall]<nint, ushort*, short, ushort*, short, ushort*, short, short> connectW,
+        delegate* unmanaged[Stdcall]<nint, short> disconnect,
+        delegate* unmanaged[Stdcall]<nint, ushort, short> freeStmt,
+        delegate* unmanaged[Stdcall]<nint, short> closeCursor,
+        delegate* unmanaged[Stdcall]<short, nint, short, ushort*, int*, ushort*, short, short*, short> getDiagRecW,
+        delegate* unmanaged[Stdcall]<short, nint, short, short, void*, short, short*, short> getDiagFieldW,
+        delegate* unmanaged[Stdcall]<nint, ushort, void*, short, short*, short> getInfoW,
+        delegate* unmanaged[Stdcall]<nint, ushort, ushort*, short> getFunctions,
+        delegate* unmanaged[Stdcall]<nint, int, void*, int, int*, short> getEnvAttr,
+        delegate* unmanaged[Stdcall]<nint, int, void*, int, short> setEnvAttr,
+        delegate* unmanaged[Stdcall]<nint, int, void*, int, int*, short> getConnectAttrW,
+        delegate* unmanaged[Stdcall]<nint, int, void*, int, short> setConnectAttrW,
+        delegate* unmanaged[Stdcall]<nint, int, void*, int, int*, short> getStmtAttrW,
+        delegate* unmanaged[Stdcall]<nint, int, void*, int, short> setStmtAttrW,
+        delegate* unmanaged[Stdcall]<nint, short, short, void*, int, int*, short> getDescFieldW,
+        delegate* unmanaged[Stdcall]<nint, short, short, void*, int, short> setDescFieldW,
+        delegate* unmanaged[Stdcall]<nint, short, ushort*, short, short*, short*, short*, nint*, short*, short*, short*, short> getDescRecW,
+        delegate* unmanaged[Stdcall]<nint, short, short, short, nint, short, short, void*, nint*, nint*, short> setDescRec,
+        delegate* unmanaged[Stdcall]<nint, nint, short> copyDesc,
+        delegate* unmanaged[Stdcall]<nint, ushort*, int, short> prepareW,
+        delegate* unmanaged[Stdcall]<nint, ushort*, int, short> execDirectW,
+        delegate* unmanaged[Stdcall]<nint, short> execute,
+        delegate* unmanaged[Stdcall]<nint, ushort, short, void*, nint, nint*, short> bindCol,
+        delegate* unmanaged[Stdcall]<nint, ushort, short, short, short, nuint, short, void*, nint, nint*, short> bindParameter,
+        delegate* unmanaged[Stdcall]<nint, short*, short> numResultCols,
+        delegate* unmanaged[Stdcall]<nint, ushort, ushort*, short, short*, short*, nuint*, short*, short*, short> describeColW,
+        delegate* unmanaged[Stdcall]<nint, ushort, ushort, void*, short, short*, nint*, short> colAttributeW,
+        delegate* unmanaged[Stdcall]<nint, short*, short> numParams,
+        delegate* unmanaged[Stdcall]<nint, ushort, short*, nuint*, short*, short*, short> describeParam,
+        delegate* unmanaged[Stdcall]<nint, nint*, short> rowCount,
+        delegate* unmanaged[Stdcall]<nint, short> fetch,
+        delegate* unmanaged[Stdcall]<nint, short, nint, short> fetchScroll,
+        delegate* unmanaged[Stdcall]<nint, ushort, short, void*, nint, nint*, short> getData,
+        delegate* unmanaged[Stdcall]<nint, nint*, short> paramData,
+        delegate* unmanaged[Stdcall]<nint, void*, nint, short> putData,
+        delegate* unmanaged[Stdcall]<nint, short> moreResults,
+        delegate* unmanaged[Stdcall]<short, nint, short, short> endTran,
+        delegate* unmanaged[Stdcall]<nint, short> cancel,
+        delegate* unmanaged[Stdcall]<short, nint, short> cancelHandle)
     {
         SQLAllocHandle = allocHandle;
         SQLFreeHandle = freeHandle;
@@ -133,6 +140,9 @@ internal readonly unsafe struct OdbcFunctionTable
         SQLParamData = paramData;
         SQLPutData = putData;
         SQLMoreResults = moreResults;
+        SQLEndTran = endTran;
+        SQLCancel = cancel;
+        SQLCancelHandle = cancelHandle;
     }
 }
 
@@ -182,23 +192,26 @@ internal static unsafe class OdbcExports
         &SQLGetData,
         &SQLParamData,
         &SQLPutData,
-        &SQLMoreResults);
+        &SQLMoreResults,
+        &SQLEndTran,
+        &SQLCancel,
+        &SQLCancelHandle);
 
-    [UnmanagedCallersOnly(EntryPoint = "SQLAllocHandle")]
+    [UnmanagedCallersOnly(EntryPoint = "SQLAllocHandle", CallConvs = [typeof(CallConvStdcall)])]
     public static short SQLAllocHandle(short handleType, nint inputHandle, nint* outputHandlePtr)
     {
         try { return OdbcDriver.AllocHandle(handleType, inputHandle, outputHandlePtr); }
         catch (Exception) { return SQL_ERROR; }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "SQLFreeHandle")]
+    [UnmanagedCallersOnly(EntryPoint = "SQLFreeHandle", CallConvs = [typeof(CallConvStdcall)])]
     public static short SQLFreeHandle(short handleType, nint handle)
     {
         try { return OdbcDriver.FreeHandle(handleType, handle); }
         catch (Exception) { return SQL_ERROR; }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "SQLDriverConnectW")]
+    [UnmanagedCallersOnly(EntryPoint = "SQLDriverConnectW", CallConvs = [typeof(CallConvStdcall)])]
     public static short SQLDriverConnectW(
         nint hDbc,
         nint hwnd,
@@ -224,7 +237,7 @@ internal static unsafe class OdbcExports
         catch (Exception) { return SQL_ERROR; }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "SQLConnectW")]
+    [UnmanagedCallersOnly(EntryPoint = "SQLConnectW", CallConvs = [typeof(CallConvStdcall)])]
     public static short SQLConnectW(
         nint hDbc,
         ushort* serverName,
@@ -248,28 +261,28 @@ internal static unsafe class OdbcExports
         catch (Exception) { return SQL_ERROR; }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "SQLDisconnect")]
+    [UnmanagedCallersOnly(EntryPoint = "SQLDisconnect", CallConvs = [typeof(CallConvStdcall)])]
     public static short SQLDisconnect(nint hDbc)
     {
         try { return OdbcDriver.Disconnect(hDbc); }
         catch (Exception) { return SQL_ERROR; }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "SQLFreeStmt")]
+    [UnmanagedCallersOnly(EntryPoint = "SQLFreeStmt", CallConvs = [typeof(CallConvStdcall)])]
     public static short SQLFreeStmt(nint hStmt, ushort option)
     {
         try { return OdbcDriver.FreeStmt(hStmt, option); }
         catch (Exception) { return SQL_ERROR; }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "SQLCloseCursor")]
+    [UnmanagedCallersOnly(EntryPoint = "SQLCloseCursor", CallConvs = [typeof(CallConvStdcall)])]
     public static short SQLCloseCursor(nint hStmt)
     {
         try { return OdbcDriver.CloseCursor(hStmt); }
         catch (Exception) { return SQL_ERROR; }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "SQLGetDiagRecW")]
+    [UnmanagedCallersOnly(EntryPoint = "SQLGetDiagRecW", CallConvs = [typeof(CallConvStdcall)])]
     public static short SQLGetDiagRecW(
         short handleType,
         nint handle,
@@ -295,7 +308,7 @@ internal static unsafe class OdbcExports
         catch (Exception) { return SQL_ERROR; }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "SQLGetDiagFieldW")]
+    [UnmanagedCallersOnly(EntryPoint = "SQLGetDiagFieldW", CallConvs = [typeof(CallConvStdcall)])]
     public static short SQLGetDiagFieldW(
         short handleType,
         nint handle,
@@ -319,7 +332,7 @@ internal static unsafe class OdbcExports
         catch (Exception) { return SQL_ERROR; }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "SQLGetInfoW")]
+    [UnmanagedCallersOnly(EntryPoint = "SQLGetInfoW", CallConvs = [typeof(CallConvStdcall)])]
     public static short SQLGetInfoW(
         nint hDbc,
         ushort infoType,
@@ -339,14 +352,14 @@ internal static unsafe class OdbcExports
         catch (Exception) { return SQL_ERROR; }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "SQLGetFunctions")]
+    [UnmanagedCallersOnly(EntryPoint = "SQLGetFunctions", CallConvs = [typeof(CallConvStdcall)])]
     public static short SQLGetFunctions(nint hDbc, ushort functionId, ushort* supportedPtr)
     {
         try { return OdbcDriver.GetFunctions(hDbc, functionId, supportedPtr); }
         catch (Exception) { return SQL_ERROR; }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "SQLGetEnvAttr")]
+    [UnmanagedCallersOnly(EntryPoint = "SQLGetEnvAttr", CallConvs = [typeof(CallConvStdcall)])]
     public static short SQLGetEnvAttr(
         nint hEnv,
         int attribute,
@@ -358,14 +371,14 @@ internal static unsafe class OdbcExports
         catch (Exception) { return SQL_ERROR; }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "SQLSetEnvAttr")]
+    [UnmanagedCallersOnly(EntryPoint = "SQLSetEnvAttr", CallConvs = [typeof(CallConvStdcall)])]
     public static short SQLSetEnvAttr(nint hEnv, int attribute, void* valuePtr, int stringLength)
     {
         try { return OdbcDriver.SetEnvAttr(hEnv, attribute, valuePtr, stringLength); }
         catch (Exception) { return SQL_ERROR; }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "SQLGetConnectAttrW")]
+    [UnmanagedCallersOnly(EntryPoint = "SQLGetConnectAttrW", CallConvs = [typeof(CallConvStdcall)])]
     public static short SQLGetConnectAttrW(
         nint hDbc,
         int attribute,
@@ -377,14 +390,14 @@ internal static unsafe class OdbcExports
         catch (Exception) { return SQL_ERROR; }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "SQLSetConnectAttrW")]
+    [UnmanagedCallersOnly(EntryPoint = "SQLSetConnectAttrW", CallConvs = [typeof(CallConvStdcall)])]
     public static short SQLSetConnectAttrW(nint hDbc, int attribute, void* valuePtr, int stringLength)
     {
         try { return OdbcDriver.SetConnectAttrW(hDbc, attribute, valuePtr, stringLength); }
         catch (Exception) { return SQL_ERROR; }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "SQLGetStmtAttrW")]
+    [UnmanagedCallersOnly(EntryPoint = "SQLGetStmtAttrW", CallConvs = [typeof(CallConvStdcall)])]
     public static short SQLGetStmtAttrW(
         nint hStmt,
         int attribute,
@@ -396,14 +409,14 @@ internal static unsafe class OdbcExports
         catch (Exception) { return SQL_ERROR; }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "SQLSetStmtAttrW")]
+    [UnmanagedCallersOnly(EntryPoint = "SQLSetStmtAttrW", CallConvs = [typeof(CallConvStdcall)])]
     public static short SQLSetStmtAttrW(nint hStmt, int attribute, void* valuePtr, int stringLength)
     {
         try { return OdbcDriver.SetStmtAttrW(hStmt, attribute, valuePtr, stringLength); }
         catch (Exception) { return SQL_ERROR; }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "SQLGetDescFieldW")]
+    [UnmanagedCallersOnly(EntryPoint = "SQLGetDescFieldW", CallConvs = [typeof(CallConvStdcall)])]
     public static short SQLGetDescFieldW(
         nint hDesc,
         short recNumber,
@@ -425,7 +438,7 @@ internal static unsafe class OdbcExports
         catch (Exception) { return SQL_ERROR; }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "SQLSetDescFieldW")]
+    [UnmanagedCallersOnly(EntryPoint = "SQLSetDescFieldW", CallConvs = [typeof(CallConvStdcall)])]
     public static short SQLSetDescFieldW(
         nint hDesc,
         short recNumber,
@@ -445,7 +458,7 @@ internal static unsafe class OdbcExports
         catch (Exception) { return SQL_ERROR; }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "SQLGetDescRecW")]
+    [UnmanagedCallersOnly(EntryPoint = "SQLGetDescRecW", CallConvs = [typeof(CallConvStdcall)])]
     public static short SQLGetDescRecW(
         nint hDesc,
         short recNumber,
@@ -477,7 +490,7 @@ internal static unsafe class OdbcExports
         catch (Exception) { return SQL_ERROR; }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "SQLSetDescRec")]
+    [UnmanagedCallersOnly(EntryPoint = "SQLSetDescRec", CallConvs = [typeof(CallConvStdcall)])]
     public static short SQLSetDescRec(
         nint hDesc,
         short recNumber,
@@ -507,35 +520,35 @@ internal static unsafe class OdbcExports
         catch (Exception) { return SQL_ERROR; }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "SQLCopyDesc")]
+    [UnmanagedCallersOnly(EntryPoint = "SQLCopyDesc", CallConvs = [typeof(CallConvStdcall)])]
     public static short SQLCopyDesc(nint sourceDescHandle, nint targetDescHandle)
     {
         try { return OdbcDriver.CopyDesc(sourceDescHandle, targetDescHandle); }
         catch (Exception) { return SQL_ERROR; }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "SQLPrepareW")]
+    [UnmanagedCallersOnly(EntryPoint = "SQLPrepareW", CallConvs = [typeof(CallConvStdcall)])]
     public static short SQLPrepareW(nint hStmt, ushort* statementText, int textLength)
     {
         try { return OdbcDriver.PrepareW(hStmt, statementText, textLength); }
         catch (Exception) { return SQL_ERROR; }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "SQLExecDirectW")]
+    [UnmanagedCallersOnly(EntryPoint = "SQLExecDirectW", CallConvs = [typeof(CallConvStdcall)])]
     public static short SQLExecDirectW(nint hStmt, ushort* statementText, int textLength)
     {
         try { return OdbcDriver.ExecDirectW(hStmt, statementText, textLength); }
         catch (Exception) { return SQL_ERROR; }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "SQLExecute")]
+    [UnmanagedCallersOnly(EntryPoint = "SQLExecute", CallConvs = [typeof(CallConvStdcall)])]
     public static short SQLExecute(nint hStmt)
     {
         try { return OdbcDriver.Execute(hStmt); }
         catch (Exception) { return SQL_ERROR; }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "SQLBindCol")]
+    [UnmanagedCallersOnly(EntryPoint = "SQLBindCol", CallConvs = [typeof(CallConvStdcall)])]
     public static short SQLBindCol(
         nint hStmt,
         ushort columnNumber,
@@ -548,7 +561,7 @@ internal static unsafe class OdbcExports
         catch (Exception) { return SQL_ERROR; }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "SQLBindParameter")]
+    [UnmanagedCallersOnly(EntryPoint = "SQLBindParameter", CallConvs = [typeof(CallConvStdcall)])]
     public static short SQLBindParameter(
         nint hStmt,
         ushort parameterNumber,
@@ -578,14 +591,14 @@ internal static unsafe class OdbcExports
         catch (Exception) { return SQL_ERROR; }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "SQLNumResultCols")]
+    [UnmanagedCallersOnly(EntryPoint = "SQLNumResultCols", CallConvs = [typeof(CallConvStdcall)])]
     public static short SQLNumResultCols(nint hStmt, short* columnCountPtr)
     {
         try { return OdbcDriver.NumResultCols(hStmt, columnCountPtr); }
         catch (Exception) { return SQL_ERROR; }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "SQLDescribeColW")]
+    [UnmanagedCallersOnly(EntryPoint = "SQLDescribeColW", CallConvs = [typeof(CallConvStdcall)])]
     public static short SQLDescribeColW(
         nint hStmt,
         ushort columnNumber,
@@ -613,7 +626,7 @@ internal static unsafe class OdbcExports
         catch (Exception) { return SQL_ERROR; }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "SQLColAttributeW")]
+    [UnmanagedCallersOnly(EntryPoint = "SQLColAttributeW", CallConvs = [typeof(CallConvStdcall)])]
     public static short SQLColAttributeW(
         nint hStmt,
         ushort columnNumber,
@@ -637,14 +650,14 @@ internal static unsafe class OdbcExports
         catch (Exception) { return SQL_ERROR; }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "SQLNumParams")]
+    [UnmanagedCallersOnly(EntryPoint = "SQLNumParams", CallConvs = [typeof(CallConvStdcall)])]
     public static short SQLNumParams(nint hStmt, short* parameterCountPtr)
     {
         try { return OdbcDriver.NumParams(hStmt, parameterCountPtr); }
         catch (Exception) { return SQL_ERROR; }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "SQLDescribeParam")]
+    [UnmanagedCallersOnly(EntryPoint = "SQLDescribeParam", CallConvs = [typeof(CallConvStdcall)])]
     public static short SQLDescribeParam(
         nint hStmt,
         ushort parameterNumber,
@@ -666,28 +679,28 @@ internal static unsafe class OdbcExports
         catch (Exception) { return SQL_ERROR; }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "SQLRowCount")]
+    [UnmanagedCallersOnly(EntryPoint = "SQLRowCount", CallConvs = [typeof(CallConvStdcall)])]
     public static short SQLRowCount(nint hStmt, nint* rowCountPtr)
     {
         try { return OdbcDriver.RowCount(hStmt, rowCountPtr); }
         catch (Exception) { return SQL_ERROR; }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "SQLFetch")]
+    [UnmanagedCallersOnly(EntryPoint = "SQLFetch", CallConvs = [typeof(CallConvStdcall)])]
     public static short SQLFetch(nint hStmt)
     {
         try { return OdbcDriver.Fetch(hStmt); }
         catch (Exception) { return SQL_ERROR; }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "SQLFetchScroll")]
+    [UnmanagedCallersOnly(EntryPoint = "SQLFetchScroll", CallConvs = [typeof(CallConvStdcall)])]
     public static short SQLFetchScroll(nint hStmt, short fetchOrientation, nint fetchOffset)
     {
         try { return OdbcDriver.FetchScroll(hStmt, fetchOrientation, fetchOffset); }
         catch (Exception) { return SQL_ERROR; }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "SQLGetData")]
+    [UnmanagedCallersOnly(EntryPoint = "SQLGetData", CallConvs = [typeof(CallConvStdcall)])]
     public static short SQLGetData(
         nint hStmt,
         ushort columnNumber,
@@ -700,24 +713,45 @@ internal static unsafe class OdbcExports
         catch (Exception) { return SQL_ERROR; }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "SQLParamData")]
+    [UnmanagedCallersOnly(EntryPoint = "SQLParamData", CallConvs = [typeof(CallConvStdcall)])]
     public static short SQLParamData(nint hStmt, nint* valuePtrPtr)
     {
         try { return OdbcDriver.ParamData(hStmt, valuePtrPtr); }
         catch (Exception) { return SQL_ERROR; }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "SQLPutData")]
+    [UnmanagedCallersOnly(EntryPoint = "SQLPutData", CallConvs = [typeof(CallConvStdcall)])]
     public static short SQLPutData(nint hStmt, void* dataPtr, nint strLenOrInd)
     {
         try { return OdbcDriver.PutData(hStmt, dataPtr, strLenOrInd); }
         catch (Exception) { return SQL_ERROR; }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "SQLMoreResults")]
+    [UnmanagedCallersOnly(EntryPoint = "SQLMoreResults", CallConvs = [typeof(CallConvStdcall)])]
     public static short SQLMoreResults(nint hStmt)
     {
         try { return OdbcDriver.MoreResults(hStmt); }
+        catch (Exception) { return SQL_ERROR; }
+    }
+
+    [UnmanagedCallersOnly(EntryPoint = "SQLEndTran", CallConvs = [typeof(CallConvStdcall)])]
+    public static short SQLEndTran(short handleType, nint handle, short completionType)
+    {
+        try { return OdbcDriver.EndTran(handleType, handle, completionType); }
+        catch (Exception) { return SQL_ERROR; }
+    }
+
+    [UnmanagedCallersOnly(EntryPoint = "SQLCancel", CallConvs = [typeof(CallConvStdcall)])]
+    public static short SQLCancel(nint statementHandle)
+    {
+        try { return OdbcDriver.Cancel(statementHandle); }
+        catch (Exception) { return SQL_ERROR; }
+    }
+
+    [UnmanagedCallersOnly(EntryPoint = "SQLCancelHandle", CallConvs = [typeof(CallConvStdcall)])]
+    public static short SQLCancelHandle(short handleType, nint inputHandle)
+    {
+        try { return OdbcDriver.CancelHandle(handleType, inputHandle); }
         catch (Exception) { return SQL_ERROR; }
     }
 }

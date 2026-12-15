@@ -151,7 +151,7 @@ public sealed unsafe class OdbcBoundQueryStreamsTests
                     Assert.False(dbcObj.Identity.IsObservedDriverManager);
                     Assert.Equal(OdbcVerificationLane.DirectDriverConstructedModel, dbcObj.Identity.VerificationLane);
 
-                    // Verify SQLGetFunctions advertises all nn75 exports and keeps p2bs functions SQL_FALSE.
+                    // Verify SQLGetFunctions advertises all implemented W-L6 exports and keeps unmodelled ones SQL_FALSE.
                     ushort sup = 0;
                     foreach (ushort fn in new ushort[]
                     {
@@ -161,21 +161,22 @@ public sealed unsafe class OdbcBoundQueryStreamsTests
                         SQL_API_SQLDESCRIBEPARAM, SQL_API_SQLROWCOUNT, SQL_API_SQLFETCH,
                         SQL_API_SQLFETCHSCROLL, SQL_API_SQLGETDATA, SQL_API_SQLPARAMDATA,
                         SQL_API_SQLPUTDATA, SQL_API_SQLMORERESULTS,
+                        SQL_API_SQLENDTRAN, SQL_API_SQLCANCEL, SQL_API_SQLCANCELHANDLE,
                     })
                     {
                         Assert.Equal(SQL_SUCCESS, Api.SQLGetFunctions(hDbc, fn, &sup));
                         Assert.Equal((ushort)SQL_TRUE, sup);
                     }
-                    foreach (ushort p2bsFn in new ushort[]
+                    foreach (ushort unmodelledFn in new ushort[]
                     {
-                        SQL_API_SQLENDTRAN, SQL_API_SQLCANCEL, SQL_API_SQLSETPOS, SQL_API_SQLBULKOPERATIONS,
+                        SQL_API_SQLSETPOS, SQL_API_SQLBULKOPERATIONS,
                     })
                     {
-                        Assert.Equal(SQL_SUCCESS, Api.SQLGetFunctions(hDbc, p2bsFn, &sup));
+                        Assert.Equal(SQL_SUCCESS, Api.SQLGetFunctions(hDbc, unmodelledFn, &sup));
                         Assert.Equal((ushort)SQL_FALSE, sup);
                     }
 
-                    // Honest refusals for DML/DDL belonging to W-L6/mutation-transaction-cancel (p2bs).
+                    // Honest read-only refusals for DML/DDL on a ReadOnly=1 connection (p2bs).
                     Assert.True(OdbcDriver.Handles.TryGet(SQL_HANDLE_STMT, hStmt, out OdbcStatementHandle? stmtObj) && stmtObj is not null);
                     foreach (string dml in new[]
                     {
@@ -188,8 +189,8 @@ public sealed unsafe class OdbcBoundQueryStreamsTests
                     })
                     {
                         Assert.Equal(SQL_ERROR, PrepareSql(hStmt, dml));
-                        Assert.Equal("HYC00", ReadDiagSqlState(SQL_HANDLE_STMT, hStmt));
-                        Assert.Equal("NotModelled.OdbcMutationStatement", stmtObj.LastRefusalReason);
+                        Assert.Equal("42000", ReadDiagSqlState(SQL_HANDLE_STMT, hStmt));
+                        Assert.Equal("NotModelled.OdbcReadOnlyMutation", stmtObj.LastRefusalReason);
                         Assert.Equal(OdbcStatementState.Allocated, stmtObj.State);
                     }
 
@@ -1186,7 +1187,7 @@ public sealed unsafe class OdbcBoundQueryStreamsTests
                 Assert.Equal((nint)2147483646, memoOctetLen);
 
                 // Finding #4: PARAMETERS ...; SELECT * INTO ..., (SELECT * INTO ...), and comment with ';' in PARAMETERS
-                // all classify as MutationOrDdl (HYC00 / NotModelled.OdbcMutationStatement).
+                // all classify as DML actions and refuse cleanly on ReadOnly=1 (42000 / NotModelled.OdbcReadOnlyMutation).
                 foreach (string mutSql in new[]
                 {
                     "PARAMETERS p Long; SELECT * INTO NewTbl FROM Items",
@@ -1195,8 +1196,8 @@ public sealed unsafe class OdbcBoundQueryStreamsTests
                 })
                 {
                     Assert.Equal(SQL_ERROR, PrepareSql(hStmt, mutSql));
-                    Assert.Equal("HYC00", ReadDiagSqlState(SQL_HANDLE_STMT, hStmt));
-                    Assert.Equal("NotModelled.OdbcMutationStatement", stmtObj.LastRefusalReason);
+                    Assert.Equal("42000", ReadDiagSqlState(SQL_HANDLE_STMT, hStmt));
+                    Assert.Equal("NotModelled.OdbcReadOnlyMutation", stmtObj.LastRefusalReason);
                 }
 
                 // Finding #12.1: Mixing named PARAMETERS with positional '?' refuses honestly.

@@ -102,37 +102,65 @@ internal sealed record OdbcDiagnosticRecord(
 /// </summary>
 internal sealed class OdbcDiagnosticArea
 {
+    private readonly Lock _gate = new();
     private readonly List<OdbcDiagnosticRecord> _records = [];
     private long _nextSequence;
     private bool _sorted = true;
+    private short _returnCode = SQL_SUCCESS;
+    private nint _rowCount;
+    private nint _cursorRowCount;
+    private string _dynamicFunction = string.Empty;
+    private int _dynamicFunctionCode = SQL_DIAG_UNKNOWN_STATEMENT;
 
-    public short ReturnCode { get; private set; } = SQL_SUCCESS;
-    public nint RowCount { get; set; }
-    public nint CursorRowCount { get; set; }
-    public string DynamicFunction { get; set; } = string.Empty;
-    public int DynamicFunctionCode { get; set; } = SQL_DIAG_UNKNOWN_STATEMENT;
+    public short ReturnCode { get { lock (_gate) { return _returnCode; } } }
+    public nint RowCount { get { lock (_gate) { return _rowCount; } } set { lock (_gate) { _rowCount = value; } } }
+    public nint CursorRowCount { get { lock (_gate) { return _cursorRowCount; } } set { lock (_gate) { _cursorRowCount = value; } } }
+    public string DynamicFunction { get { lock (_gate) { return _dynamicFunction; } } set { lock (_gate) { _dynamicFunction = value; } } }
+    public int DynamicFunctionCode { get { lock (_gate) { return _dynamicFunctionCode; } } set { lock (_gate) { _dynamicFunctionCode = value; } } }
 
-    public int Count => _records.Count;
+    public int Count { get { lock (_gate) { return _records.Count; } } }
 
     /// <summary>Clears all diagnostic records and resets the header for a new non-diagnostic ODBC call.</summary>
     public void Clear(short returnCode = SQL_SUCCESS)
     {
-        _records.Clear();
-        _sorted = true;
-        ReturnCode = returnCode;
-        RowCount = 0;
-        CursorRowCount = 0;
-        DynamicFunction = string.Empty;
-        DynamicFunctionCode = SQL_DIAG_UNKNOWN_STATEMENT;
+        lock (_gate)
+        {
+            _records.Clear();
+            _sorted = true;
+            _returnCode = returnCode;
+            _rowCount = 0;
+            _cursorRowCount = 0;
+            _dynamicFunction = string.Empty;
+            _dynamicFunctionCode = SQL_DIAG_UNKNOWN_STATEMENT;
+        }
     }
 
-    public void SetReturnCode(short returnCode) => ReturnCode = returnCode;
+    public void SetReturnCode(short returnCode)
+    {
+        lock (_gate)
+        {
+            _returnCode = returnCode;
+        }
+    }
+
+    public void SetExecutionHeader(nint rowCount, string dynamicFunction, int dynamicFunctionCode)
+    {
+        lock (_gate)
+        {
+            _rowCount = rowCount;
+            _dynamicFunction = dynamicFunction;
+            _dynamicFunctionCode = dynamicFunctionCode;
+        }
+    }
 
     public void Post(OdbcDiagnosticRecord record, short returnCode)
     {
-        _records.Add(record);
-        _sorted = false;
-        ReturnCode = returnCode;
+        lock (_gate)
+        {
+            _records.Add(record);
+            _sorted = false;
+            _returnCode = returnCode;
+        }
     }
 
     public short PostError(
@@ -144,9 +172,12 @@ internal sealed class OdbcDiagnosticArea
         string connectionName = "",
         string serverName = "")
     {
-        Post(
-            OdbcDiagnosticRecord.Create(sqlState, nativeError, message, ++_nextSequence, rowNumber, columnNumber, connectionName, serverName),
-            SQL_ERROR);
+        lock (_gate)
+        {
+            _records.Add(OdbcDiagnosticRecord.Create(sqlState, nativeError, message, ++_nextSequence, rowNumber, columnNumber, connectionName, serverName));
+            _sorted = false;
+            _returnCode = SQL_ERROR;
+        }
         return SQL_ERROR;
     }
 
@@ -159,21 +190,27 @@ internal sealed class OdbcDiagnosticArea
         string connectionName = "",
         string serverName = "")
     {
-        short nextReturn = ReturnCode == SQL_ERROR ? SQL_ERROR : SQL_SUCCESS_WITH_INFO;
-        Post(
-            OdbcDiagnosticRecord.Create(sqlState, nativeError, message, ++_nextSequence, rowNumber, columnNumber, connectionName, serverName),
-            nextReturn);
-        return nextReturn;
+        lock (_gate)
+        {
+            short nextReturn = _returnCode == SQL_ERROR ? SQL_ERROR : SQL_SUCCESS_WITH_INFO;
+            _records.Add(OdbcDiagnosticRecord.Create(sqlState, nativeError, message, ++_nextSequence, rowNumber, columnNumber, connectionName, serverName));
+            _sorted = false;
+            _returnCode = nextReturn;
+            return nextReturn;
+        }
     }
 
     public OdbcDiagnosticRecord? GetRankedRecord(int oneBasedRecNumber)
     {
-        if (oneBasedRecNumber <= 0 || oneBasedRecNumber > _records.Count)
+        lock (_gate)
         {
-            return null;
+            if (oneBasedRecNumber <= 0 || oneBasedRecNumber > _records.Count)
+            {
+                return null;
+            }
+            EnsureSortedLocked();
+            return _records[oneBasedRecNumber - 1];
         }
-        EnsureSorted();
-        return _records[oneBasedRecNumber - 1];
     }
 
     /// <summary>
@@ -240,7 +277,7 @@ internal sealed class OdbcDiagnosticArea
             case SQL_DIAG_NUMBER:
                 if (diagInfoPtr is not null)
                 {
-                    *(int*)diagInfoPtr = _records.Count;
+                    *(int*)diagInfoPtr = Count;
                 }
                 if (stringLengthPtr is not null)
                 {
@@ -415,7 +452,7 @@ internal sealed class OdbcDiagnosticArea
         }
     }
 
-    private void EnsureSorted()
+    private void EnsureSortedLocked()
     {
         if (_sorted)
         {

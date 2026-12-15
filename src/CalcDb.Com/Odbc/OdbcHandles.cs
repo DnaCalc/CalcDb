@@ -132,6 +132,7 @@ internal sealed class OdbcEnvironmentHandle : OdbcHandle
 {
     private readonly Lock _childrenGate = new();
     private readonly HashSet<OdbcConnectionHandle> _connections = [];
+    private readonly List<OdbcConnectionHandle> _connectionOrder = [];
 
     public OdbcEnvironmentHandle(nint handleValue)
         : base(handleValue, SQL_HANDLE_ENV)
@@ -144,11 +145,41 @@ internal sealed class OdbcEnvironmentHandle : OdbcHandle
     public uint CpMatch { get; set; } = SQL_CP_STRICT_MATCH;
     public int OutputNts { get; set; } = SQL_TRUE;
 
+    /// <summary>Most recent environment-level <c>SQLEndTran</c> per-connection participant receipt (<c>T-PLAT-64</c>).</summary>
+    public OdbcEnvironmentEndTranReceipt? LastEndTranReceipt { get; internal set; }
+
     public int ConnectionCount { get { lock (_childrenGate) { return _connections.Count; } } }
     public bool HasLiveConnections { get { lock (_childrenGate) { return _connections.Count > 0; } } }
 
-    internal void RegisterConnection(OdbcConnectionHandle dbc) { lock (_childrenGate) { _connections.Add(dbc); } }
-    internal void UnregisterConnection(OdbcConnectionHandle dbc) { lock (_childrenGate) { _connections.Remove(dbc); } }
+    internal void RegisterConnection(OdbcConnectionHandle dbc)
+    {
+        lock (_childrenGate)
+        {
+            if (_connections.Add(dbc))
+            {
+                _connectionOrder.Add(dbc);
+            }
+        }
+    }
+
+    internal void UnregisterConnection(OdbcConnectionHandle dbc)
+    {
+        lock (_childrenGate)
+        {
+            if (_connections.Remove(dbc))
+            {
+                _connectionOrder.Remove(dbc);
+            }
+        }
+    }
+
+    internal OdbcConnectionHandle[] GetConnectionsSnapshot()
+    {
+        lock (_childrenGate)
+        {
+            return _connectionOrder.Count > 0 ? [.. _connectionOrder] : [];
+        }
+    }
 }
 
 /// <summary>ODBC 3.8 connection handle (<c>SQL_HANDLE_DBC</c>).</summary>
@@ -157,6 +188,10 @@ internal sealed class OdbcConnectionHandle : OdbcHandle
     private readonly Lock _childrenGate = new();
     private readonly HashSet<OdbcStatementHandle> _statements = [];
     private readonly HashSet<OdbcDescriptorHandle> _explicitDescriptors = [];
+    private int _state = (int)OdbcConnectionState.Allocated;
+    private OdbcOperationCancellationOwner? _activeConnectionOperation;
+    private OdbcCancelReceipt? _lastCancelReceipt;
+    private long _operationIncarnation;
 
     public OdbcConnectionHandle(nint handleValue, OdbcEnvironmentHandle parentEnvironment)
         : base(handleValue, SQL_HANDLE_DBC)
@@ -167,9 +202,32 @@ internal sealed class OdbcConnectionHandle : OdbcHandle
 
     public OdbcEnvironmentHandle ParentEnvironment { get; }
     public OdbcDriverIdentity Identity { get; }
-    public OdbcConnectionState State { get; internal set; } = OdbcConnectionState.Allocated;
+    public OdbcConnectionState State
+    {
+        get => (OdbcConnectionState)Volatile.Read(ref _state);
+        internal set => Volatile.Write(ref _state, (int)value);
+    }
     public OdbcOpenDatabase? Database { get; internal set; }
     public OdbcConnectionString? ActiveConnectionString { get; internal set; }
+
+    /// <summary>Most recent per-connection <c>SQLEndTran</c> outcome receipt (preserved across <see cref="OdbcConnectionState.Unresolved"/>; <c>T-PLAT-64</c>).</summary>
+    public OdbcTransactionParticipantReceipt? LastTransactionReceipt { get; internal set; }
+
+    /// <summary>Most recent <c>SQLCancelHandle(SQL_HANDLE_DBC, ...)</c> receipt (<c>T-PLAT-63</c>).</summary>
+    public OdbcCancelReceipt? LastCancelReceipt
+    {
+        get => Volatile.Read(ref _lastCancelReceipt);
+        internal set => Volatile.Write(ref _lastCancelReceipt, value);
+    }
+
+    /// <summary>Lock-free active connection-level operation cancellation owner (e.g. during <c>SQLEndTran</c>).</summary>
+    public OdbcOperationCancellationOwner? ActiveConnectionOperation
+    {
+        get => Volatile.Read(ref _activeConnectionOperation);
+        internal set => Volatile.Write(ref _activeConnectionOperation, value);
+    }
+
+    internal long NextOperationIncarnation() => Interlocked.Increment(ref _operationIncarnation);
 
     // Connection attributes (AccessMode keeps the caller's configured pre-connect mode across SQLDisconnect).
     public uint AccessMode { get; set; } = SQL_MODE_READ_WRITE;
@@ -177,7 +235,7 @@ internal sealed class OdbcConnectionHandle : OdbcHandle
     public uint Autocommit { get; set; } = SQL_AUTOCOMMIT_ON;
     public uint LoginTimeout { get; set; } = SQL_LOGIN_TIMEOUT_DEFAULT;
     public uint ConnectionTimeout { get; set; }
-    public uint TxnIsolation { get; set; } // 0 (SQL_TC_NONE until W-L6/mutation-transaction-cancel p2bs).
+    public uint TxnIsolation { get; set; } = SQL_TXN_READ_COMMITTED;
     public uint OdbcCursors { get; set; } = SQL_CUR_USE_DRIVER;
     public uint MetadataId { get; set; } = (uint)SQL_FALSE;
     public uint AutoIpd => (uint)SQL_FALSE;
@@ -198,11 +256,15 @@ internal sealed class OdbcConnectionHandle : OdbcHandle
     {
         get
         {
+            if (ActiveConnectionOperation is not null)
+            {
+                return true;
+            }
             lock (_childrenGate)
             {
                 foreach (OdbcStatementHandle stmt in _statements)
                 {
-                    if (stmt.State == OdbcStatementState.SuspendedUnresolved)
+                    if (stmt.State == OdbcStatementState.SuspendedUnresolved || stmt.HasActiveOperation)
                     {
                         return true;
                     }
@@ -210,6 +272,66 @@ internal sealed class OdbcConnectionHandle : OdbcHandle
                 return false;
             }
         }
+    }
+
+    public bool HasActiveOrUnresolvedOperations
+    {
+        get
+        {
+            if (ActiveConnectionOperation is not null)
+            {
+                return true;
+            }
+            lock (_childrenGate)
+            {
+                foreach (OdbcStatementHandle stmt in _statements)
+                {
+                    if (stmt.State is OdbcStatementState.NeedData or OdbcStatementState.SuspendedUnresolved ||
+                        stmt.HasActiveOperation)
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }
+    }
+
+    internal OdbcStatementHandle[] GetStatementsSnapshot()
+    {
+        lock (_childrenGate)
+        {
+            return _statements.Count > 0 ? [.. _statements] : [];
+        }
+    }
+
+    /// <summary>Closes all open cursors on child statements per advertised <c>SQL_CB_CLOSE</c> while preserving prepared plans.</summary>
+    internal void CloseOpenCursorsForTransactionEnd()
+    {
+        foreach (OdbcStatementHandle stmt in GetStatementsSnapshot())
+        {
+            stmt.CloseCursorForTransactionEnd();
+        }
+    }
+
+    /// <summary>True when any open statement cursor on this connection currently references <paramref name="tableName"/>.</summary>
+    internal bool IsTableInUseByCursor(string tableName)
+    {
+        foreach (OdbcStatementHandle stmt in GetStatementsSnapshot())
+        {
+            if (stmt.State == OdbcStatementState.CursorOpen && stmt.ActiveCursor is not null)
+            {
+                foreach (OdbcColumnMetadata col in stmt.ActiveCursor.Columns)
+                {
+                    if (string.Equals(col.BaseTableName, tableName, StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(col.TableName, tableName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     internal void RegisterStatement(OdbcStatementHandle stmt) { lock (_childrenGate) { _statements.Add(stmt); } }
@@ -243,9 +365,9 @@ internal sealed class OdbcConnectionHandle : OdbcHandle
         }
     }
 
-    internal void CloseDatabase()
+    internal void CloseDatabase(bool skipCloseCommit = false)
     {
-        Database?.Dispose();
+        Database?.Dispose(skipCloseCommit);
         Database = null;
         ActiveConnectionString = null;
         State = OdbcConnectionState.Allocated;
@@ -284,12 +406,19 @@ internal sealed class OdbcStatementHandle : OdbcHandle
     }
 
     public OdbcConnectionHandle ParentConnection { get; }
-    public OdbcStatementState State { get; private set; } = OdbcStatementState.Allocated;
+    private int _state = (int)OdbcStatementState.Allocated;
+    public OdbcStatementState State
+    {
+        get => (OdbcStatementState)Volatile.Read(ref _state);
+        private set => Volatile.Write(ref _state, (int)value);
+    }
     public bool HasPreparedPlan { get; private set; }
     public string? PreparedSql { get; private set; }
     public nuint CurrentRowNumber { get; internal set; }
 
-    // Execution state owned by the statement (W-L6/bound-query-streams nn75; II-14 §§31–34).
+    // Execution state owned by the statement (W-L6/bound-query-streams nn75 & W-L6/mutation-transaction-cancel p2bs; II-14 §§31–35).
+    private OdbcOperationCancellationOwner? _activeOperation;
+    private OdbcCancelReceipt? _lastCancelReceipt;
     public OdbcPreparedStatement? PreparedStatement { get; private set; }
     public OdbcPreparedStatement? TransientPlan { get; private set; }
     public OdbcResultCursor? ActiveCursor { get; internal set; }
@@ -297,6 +426,25 @@ internal sealed class OdbcStatementHandle : OdbcHandle
     public OdbcGetDataCursor? ActiveGetData { get; internal set; }
     public OdbcDataAtExecOperation? ActiveDae { get; internal set; }
     public long ExecutionIncarnation { get; internal set; }
+    public nint LastRowCount { get; internal set; } = -1;
+    public IReadOnlyList<OdbcParameterSetReceipt> LastParameterSetReceipts { get; internal set; } = [];
+    public OdbcCancelReceipt? LastCancelReceipt
+    {
+        get => Volatile.Read(ref _lastCancelReceipt);
+        internal set => Volatile.Write(ref _lastCancelReceipt, value);
+    }
+
+    /// <summary>Lock-free active operation cancellation owner (non-null while execution is in-flight or retiring).</summary>
+    public OdbcOperationCancellationOwner? ActiveOperation
+    {
+        get => Volatile.Read(ref _activeOperation);
+        internal set => Volatile.Write(ref _activeOperation, value);
+    }
+
+    public bool HasActiveOperation => Volatile.Read(ref _activeOperation) is not null;
+
+    /// <summary>Internal deterministic test hook for F-181 cancellation race checkpoints (<see langword="null"/> in production).</summary>
+    internal Action<OdbcExecutionStage, OdbcOperationCancellationOwner>? ExecutionHook { get; set; }
 
     // Four automatic statement-owned descriptors.
     public OdbcDescriptorHandle ImplicitArd { get; }
@@ -494,9 +642,9 @@ internal sealed class OdbcStatementHandle : OdbcHandle
         {
             return Diagnostics.PostError("HY010", 0, "Function sequence error: statement is in SQL_NEED_DATA state.");
         }
-        if (State == OdbcStatementState.SuspendedUnresolved)
+        if (State == OdbcStatementState.SuspendedUnresolved || HasActiveOperation)
         {
-            return Diagnostics.PostError("HY010", 0, "Function sequence error: statement has an unresolved operation.");
+            return Diagnostics.PostError("HY010", 0, "Function sequence error: statement has an active or unresolved operation.");
         }
         if (State != OdbcStatementState.CursorOpen)
         {
@@ -591,6 +739,19 @@ internal sealed class OdbcStatementHandle : OdbcHandle
         HasPreparedPlan = false;
         PreparedSql = null;
         CurrentRowNumber = 0;
+    }
+
+    internal void SetStateSuspendedUnresolved()
+    {
+        State = OdbcStatementState.SuspendedUnresolved;
+    }
+
+    internal void CloseCursorForTransactionEnd()
+    {
+        if (State == OdbcStatementState.CursorOpen)
+        {
+            CloseToPostExecutionState();
+        }
     }
 
     internal void CloseToPostExecutionState()

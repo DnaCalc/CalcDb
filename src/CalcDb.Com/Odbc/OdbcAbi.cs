@@ -375,6 +375,10 @@ internal static class OdbcAbiConstants
     public const short SQL_FETCH_RELATIVE = 6;
     public const short SQL_FETCH_BOOKMARK = 8;
 
+    // SQLEndTran completion types (sql.h lines 296-298)
+    public const short SQL_COMMIT = 0;
+    public const short SQL_ROLLBACK = 1;
+
     // Row status / operation values (sqlext.h lines 1809-1818)
     public const ushort SQL_ROW_SUCCESS = 0;
     public const ushort SQL_ROW_DELETED = 1;
@@ -708,6 +712,19 @@ internal static class OdbcAbiConstants
     public const int SQL_COLUMN_NUMBER_UNKNOWN = -2;
     public const int SQL_DIAG_UNKNOWN_STATEMENT = 0;
 
+    // SQL_DIAG_DYNAMIC_FUNCTION_CODE values (sql.h lines 155-184)
+    public const int SQL_DIAG_ALTER_TABLE = 4;
+    public const int SQL_DIAG_CREATE_INDEX = -1;
+    public const int SQL_DIAG_CREATE_TABLE = 77;
+    public const int SQL_DIAG_CREATE_VIEW = 84;
+    public const int SQL_DIAG_DELETE_WHERE = 19;
+    public const int SQL_DIAG_DROP_INDEX = -2;
+    public const int SQL_DIAG_DROP_TABLE = 32;
+    public const int SQL_DIAG_DROP_VIEW = 36;
+    public const int SQL_DIAG_INSERT = 50;
+    public const int SQL_DIAG_SELECT_CURSOR = 85;
+    public const int SQL_DIAG_UPDATE_WHERE = 82;
+
     // SQLGetInfo types (sql.h lines 430-500; sqlext.h lines 770-875, 2135)
     public const ushort SQL_MAX_DRIVER_CONNECTIONS = 0;
     public const ushort SQL_MAX_CONCURRENT_ACTIVITIES = 1;
@@ -723,6 +740,7 @@ internal static class OdbcAbiConstants
     public const ushort SQL_ACCESSIBLE_TABLES = 19;
     public const ushort SQL_ACCESSIBLE_PROCEDURES = 20;
     public const ushort SQL_CURSOR_COMMIT_BEHAVIOR = 23;
+    public const ushort SQL_CURSOR_ROLLBACK_BEHAVIOR = 24;
     public const ushort SQL_DATA_SOURCE_READ_ONLY = 25;
     public const ushort SQL_DEFAULT_TXN_ISOLATION = 26;
     public const ushort SQL_IDENTIFIER_CASE = 28;
@@ -766,6 +784,9 @@ internal static class OdbcAbiConstants
     public const uint SQL_SCCO_READ_ONLY = 0x00000001;
     public const ushort SQL_TC_NONE = 0;
     public const ushort SQL_TC_DML = 1;
+    public const ushort SQL_TC_ALL = 2;
+    public const ushort SQL_TC_DDL_COMMIT = 3;
+    public const ushort SQL_TC_DDL_IGNORE = 4;
     public const uint SQL_TXN_READ_UNCOMMITTED = 0x00000001;
     public const uint SQL_TXN_READ_COMMITTED = 0x00000002;
     public const uint SQL_TXN_REPEATABLE_READ = 0x00000004;
@@ -783,6 +804,7 @@ internal static class OdbcAbiConstants
     public const ushort SQL_API_SQLBINDPARAMETER = 72;
     public const ushort SQL_API_SQLBULKOPERATIONS = 24;
     public const ushort SQL_API_SQLCANCEL = 5;
+    public const ushort SQL_API_SQLCANCELHANDLE = 1550;
     public const ushort SQL_API_SQLCLOSECURSOR = 1003;
     public const ushort SQL_API_SQLCOLATTRIBUTE = 6;
     public const ushort SQL_API_SQLCONNECT = 7;
