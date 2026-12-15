@@ -1340,12 +1340,14 @@ internal sealed unsafe class DatabaseObject : DaoObject
         if (PendingDeferredTableDefRefusal(
                 "NotModelled.OpenRecordsetWithPendingDeferredTableDef",
                 "OpenRecordset",
-                allowFieldAppendFlush: args.Length > 1 && Args.Int32(args[1], omitted: null) == 4 && Args.Text(args[0]) is { } openSql && openSql.TrimStart().StartsWith("SELECT", StringComparison.OrdinalIgnoreCase),
-                allowTableAppendOpenFlush: args.Length > 1 && Args.Int32(args[1], omitted: null) == 1 && !string.IsNullOrWhiteSpace(Args.Text(args[0])) && !Args.Text(args[0])!.TrimStart().StartsWith("SELECT", StringComparison.OrdinalIgnoreCase)) is { } deferredRefusal)
+                allowFieldAppendFlush: args.Length > 1 && Args.Int32(args[1], omitted: null) == 4 && Args.SqlText(args[0]) is { } openSql && openSql.TrimStart().StartsWith("SELECT", StringComparison.OrdinalIgnoreCase),
+                allowTableAppendOpenFlush: args.Length > 1 && Args.Int32(args[1], omitted: null) == 1 && !string.IsNullOrWhiteSpace(Args.SqlText(args[0])) && !Args.SqlText(args[0])!.TrimStart().StartsWith("SELECT", StringComparison.OrdinalIgnoreCase)) is { } deferredRefusal)
         {
             return deferredRefusal;
         }
-        string? name = Args.Text(args[0]);
+        // evidence/r-def-expr-sql/str-sql-text-edge-bytes (#7, #14, #21, #28, #84, #91, #98, #105, #126):
+        // ACE decodes SQL/source BSTRs with LPCWSTR semantics (odd-byte zero-extended + NUL-truncated).
+        string? name = Args.SqlText(args[0]);
         if (name is null)
         {
             return CallResult.Fail(Failure.NotImplemented("OpenRecordset with a null source"));
@@ -1791,7 +1793,8 @@ internal sealed unsafe class DatabaseObject : DaoObject
             // without IErrorInfo and leaves RecordsAffected unchanged.
             return Fail(3001, DaoErrors.InvalidArgument);
         }
-        string sql = Args.Text(query) ?? "";
+        // evidence/r-def-expr-sql/str-sql-text-edge-bytes (#180, #185): odd-byte zero-extended + NUL-truncated SQL BSTR.
+        string sql = Args.SqlText(query) ?? "";
         if (SelectRoute.IsSelect(sql))
         {
             if (PendingDeferredTableDefRefusal("NotModelled.ExecuteWithPendingDeferredTableDef", "Database.Execute") is { } deferredRefusal)

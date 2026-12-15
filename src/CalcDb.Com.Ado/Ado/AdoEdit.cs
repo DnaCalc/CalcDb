@@ -154,7 +154,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             ComplexColumnInfo? info = c.TypeCode == NativeTypes.Complex
                 ? complexInfos?.FirstOrDefault(i => string.Equals(i.ColumnName, c.Name, StringComparison.OrdinalIgnoreCase))
                 : null;
-            return AdoFieldDescriptor.FromTableColumn(c, complexInfo: info).WithServerKeysetUpdatable(updatable);
+            return AdoFieldDescriptor.FromTableColumn(c, complexInfo: info, baseTableName: tableName).WithServerKeysetUpdatable(updatable);
         })];
         ColumnDescriptor[] columnMap = [.. table.Columns];
         return new KeysetRowSource(session, tableName, table, columns, columnMap, rowIds, reader, overlay, editContext, lockPessimistic, fromTable: true, fromSavedQuery: false);

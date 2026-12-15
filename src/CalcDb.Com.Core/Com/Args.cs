@@ -64,4 +64,59 @@ public static unsafe class Args
         using OwnedVariant? i = OwnedVariant.ChangeType(Cell(arg), VarType.I4, SessionLocale.Lcid, out _);
         return i is null ? null : (int)i.Pointer->Int64;
     }
+
+    /// <summary>
+    /// A SQL/source BSTR argument decoded with ACE LPCWSTR semantics
+    /// (evidence/r-def-expr-sql/str-sql-text-edge-bytes #7, #14, #21, #28, #84, #91, #98, #105, #126, #180, #185):
+    /// reads raw BSTR bytes via <see cref="Bstrs.Bytes"/>, zero-extends an odd trailing byte into the low byte of a UTF-16
+    /// code unit (matching COM's trailing NUL wchar terminator), and truncates at the first NUL wchar (<c>'\0'</c>).
+    /// Preserves lone surrogates and non-ASCII code units verbatim.
+    /// </summary>
+    public static string? SqlText(nint arg)
+    {
+        if (arg == 0)
+        {
+            return null;
+        }
+        NativeVariant cell = ByRefValues.Dereference(Cell(arg));
+        if ((VarType)cell.Vt == VarType.Bstr)
+        {
+            return cell.Pointer == 0 ? null : DecodeSqlBstr(cell.Pointer);
+        }
+        using OwnedVariant? text = OwnedVariant.ChangeType(Cell(arg), VarType.Bstr, SessionLocale.Lcid, out _);
+        return text is null || text.Pointer->Pointer == 0 ? null : DecodeSqlBstr(text.Pointer->Pointer);
+    }
+
+    private static string DecodeSqlBstr(nint bstr)
+    {
+        ReadOnlySpan<byte> bytes = Bstrs.Bytes(bstr);
+        int byteLen = bytes.Length;
+        if (byteLen == 0)
+        {
+            return "";
+        }
+        int pairCount = byteLen >> 1;
+        bool hasOddByte = (byteLen & 1) != 0;
+        int maxChars = pairCount + (hasOddByte ? 1 : 0);
+        char[] chars = new char[maxChars];
+        int length = 0;
+        for (int i = 0; i < pairCount; i++)
+        {
+            char c = (char)(bytes[i * 2] | (bytes[(i * 2) + 1] << 8));
+            if (c == '\0')
+            {
+                return new string(chars, 0, length);
+            }
+            chars[length++] = c;
+        }
+        if (hasOddByte)
+        {
+            byte tail = bytes[byteLen - 1];
+            if (tail != 0)
+            {
+                chars[length++] = (char)tail;
+            }
+        }
+        return new string(chars, 0, length);
+    }
 }

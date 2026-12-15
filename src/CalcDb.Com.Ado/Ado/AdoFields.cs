@@ -30,7 +30,8 @@ internal sealed record AdoFieldDescriptor(
     bool DecimalActualSize19OnServer = false,
     Failure? MetadataRefusal = null,
     ComplexColumnInfo? ComplexInfo = null,
-    bool IsComplexChildValue = false)
+    bool IsComplexChildValue = false,
+    string? BaseTableName = null)
 {
     // FieldAttributeEnum bit combinations observed in r-ado-1b/fields-meta-mdb & fields-meta-expressions:
     //   2 (adFldMayDefer) | 8 (adFldUnknownUpdatable) | 16 (adFldFixed) | 32 (adFldIsNullable) | 64 (adFldMayBeNull) | 128 (adFldLong)
@@ -62,7 +63,8 @@ internal sealed record AdoFieldDescriptor(
         ColumnDescriptor col,
         string? aliasName = null,
         int sourceIndex = 0,
-        ComplexColumnInfo? complexInfo = null)
+        ComplexColumnInfo? complexInfo = null,
+        string? baseTableName = null)
     {
         string name = aliasName ?? col.Name;
         byte typeCode = col.CalculatedResultType ?? col.TypeCode;
@@ -73,14 +75,14 @@ internal sealed record AdoFieldDescriptor(
                 // evidence/r-cplx-rebuild/read-cx-ado (f6ba571307.a1) calls 23-32 (a1/a2) and 50-54 (a5):
                 // Through ADO, complex columns (dbComplexText 109, dbAttachment 101) report adLongVarWChar (203),
                 // DefinedSize=536870910, Precision=255, NumericScale=255, Attributes=234 (AttrBaseLongNullable).
-                return new(name, 203, 536870910, 255, 255, AttrBaseLongNullable, true, col, sourceIndex, ComplexInfo: complexInfo);
+                return new(name, 203, 536870910, 255, 255, AttrBaseLongNullable, true, col, sourceIndex, ComplexInfo: complexInfo, BaseTableName: baseTableName);
             }
             return Refused(
                 name,
                 "NotModelled.AdoComplexFieldType",
                 $"ADO Field metadata for complex column '{name}' (DAO complex type {complexInfo?.DaoComplexType?.ToString() ?? "unidentified"}) is not recorded");
         }
-        return typeCode switch
+        AdoFieldDescriptor desc = typeCode switch
         {
             NativeTypes.Boolean => new(name, 11, 2, 255, 255, AttrBaseFixedNotNull, true, col, sourceIndex),
             NativeTypes.Byte => new(name, 17, 1, 3, 255, AttrBaseFixedNullable, true, col, sourceIndex),
@@ -112,6 +114,7 @@ internal sealed record AdoFieldDescriptor(
             NativeTypes.ExtendedDateTime => new(name, 135, 42, 255, 255, AttrBaseVarNullable, true, col, sourceIndex),
             _ => Refused(name, "NotModelled.AdoFieldType", $"ADO Field metadata for native column type code {typeCode} ('{name}') is not recorded"),
         };
+        return baseTableName is null || desc.MetadataRefusal is not null ? desc : desc with { BaseTableName = baseTableName };
     }
 
     /// <summary>
@@ -130,16 +133,17 @@ internal sealed record AdoFieldDescriptor(
     {
         if (col.Origin == ColumnOrigin.BaseColumn && col.SourceColumn is { } src)
         {
+            string? baseTableName = sources is not null && src.SourceIndex >= 0 && src.SourceIndex < sources.Count
+                ? sources[src.SourceIndex].TableName
+                : null;
             ComplexColumnInfo? info = null;
             if (src.Column.TypeCode == NativeTypes.Complex
                 && resolveComplexColumn is not null
-                && sources is not null
-                && src.SourceIndex >= 0
-                && src.SourceIndex < sources.Count)
+                && baseTableName is not null)
             {
-                info = resolveComplexColumn(sources[src.SourceIndex].TableName, src.Column.Name);
+                info = resolveComplexColumn(baseTableName, src.Column.Name);
             }
-            return FromTableColumn(src.Column, col.Name, src.SourceIndex, info);
+            return FromTableColumn(src.Column, col.Name, src.SourceIndex, info, baseTableName);
         }
 
         if (col.Origin == ColumnOrigin.BaseColumn && col.SourceColumn is null)
@@ -384,7 +388,8 @@ internal sealed record AdoFieldDescriptor(
             col.Name,
             "NotModelled.AdoComplexChildField",
             $"ADO Field metadata for complex child column '{col.SourceField ?? col.Name}' (DAO complex type {cxInfo?.DaoComplexType?.ToString() ?? "unidentified"}) is not recorded")
-            with { IsComplexChildValue = true };
+            with
+        { IsComplexChildValue = true };
     }
 
     private static AdoFieldDescriptor Refused(string name, string predicate, string detail) =>
@@ -535,17 +540,17 @@ internal static unsafe class AdoFieldValues
             case VarType.Null:
                 return OwnedVariant.Null();
             case VarType.Bool:
-            {
-                bool b = (short)v.Int64 != 0;
-                return desc.AdoType == 2
-                    ? OwnedVariant.FromInt16(b ? (short)-1 : (short)0)
-                    : OwnedVariant.FromBoolean(b);
-            }
+                {
+                    bool b = (short)v.Int64 != 0;
+                    return desc.AdoType == 2
+                        ? OwnedVariant.FromInt16(b ? (short)-1 : (short)0)
+                        : OwnedVariant.FromBoolean(b);
+                }
             case VarType.UI1:
-            {
-                byte val = (byte)v.Int64;
-                return isClientCursor ? OwnedVariant.FromByte(val) : OwnedVariant.FromInt16(val);
-            }
+                {
+                    byte val = (byte)v.Int64;
+                    return isClientCursor ? OwnedVariant.FromByte(val) : OwnedVariant.FromInt16(val);
+                }
             case VarType.I2:
                 return OwnedVariant.FromInt16((short)v.Int64);
             case VarType.I4:
@@ -579,53 +584,53 @@ internal static unsafe class AdoFieldValues
                 }
                 return v.Pointer == 0 ? OwnedVariant.FromText("") : OwnedVariant.FromText(Bstrs.Chars(v.Pointer));
             case VarType.Decimal:
-            {
-                OwnedVariant adopted = OwnedVariant.Adopt(v);
-                if (isClientCursor && desc.AdoType == 131 && desc.NumericScale <= 28)
                 {
-                    DecimalValue dv = adopted.AsDecimal();
-                    if (dv.Scale > desc.NumericScale)
+                    OwnedVariant adopted = OwnedVariant.Adopt(v);
+                    if (isClientCursor && desc.AdoType == 131 && desc.NumericScale <= 28)
                     {
-                        // r-fix-wire-ado/fields-meta-decimal-expressions #282 (x7c Avg(N)): client CursorLocation=3
-                        // rounds VT_DECIMAL values whose runtime scale exceeds column NumericScale down to NumericScale.
-                        decimal rounded = decimal.Round(dv.ToDecimal(), desc.NumericScale, MidpointRounding.AwayFromZero);
-                        adopted.Dispose();
-                        return OwnedVariant.FromDecimal(DecimalValue.FromDecimal(rounded));
+                        DecimalValue dv = adopted.AsDecimal();
+                        if (dv.Scale > desc.NumericScale)
+                        {
+                            // r-fix-wire-ado/fields-meta-decimal-expressions #282 (x7c Avg(N)): client CursorLocation=3
+                            // rounds VT_DECIMAL values whose runtime scale exceeds column NumericScale down to NumericScale.
+                            decimal rounded = decimal.Round(dv.ToDecimal(), desc.NumericScale, MidpointRounding.AwayFromZero);
+                            adopted.Dispose();
+                            return OwnedVariant.FromDecimal(DecimalValue.FromDecimal(rounded));
+                        }
                     }
+                    return adopted;
                 }
-                return adopted;
-            }
             case VarType.Array | VarType.UI1:
-            {
-                if (desc.AdoType is not (204 or 205))
                 {
-                    refusal = Failure.NotModelled(
-                        "NotModelled.AdoSqlBinaryFieldType",
-                        $"ADO Field.Value of SQL VT_ARRAY|VT_UI1 for ADO field type {desc.AdoType} ('{desc.Name}') is not recorded");
-                    return null;
+                    if (desc.AdoType is not (204 or 205))
+                    {
+                        refusal = Failure.NotModelled(
+                            "NotModelled.AdoSqlBinaryFieldType",
+                            $"ADO Field.Value of SQL VT_ARRAY|VT_UI1 for ADO field type {desc.AdoType} ('{desc.Name}') is not recorded");
+                        return null;
+                    }
+                    nint psa = v.Pointer;
+                    if (psa == 0)
+                    {
+                        refusal = Failure.NotModelled(
+                            "NotModelled.AdoSqlBinaryNullArray",
+                            $"ADO Field.Value of null SQL VT_ARRAY|VT_UI1 SAFEARRAY for '{desc.Name}' is not recorded");
+                        return null;
+                    }
+                    (int Lower, int Count)[] shape = SafeArrays.Shape(psa);
+                    if (shape.Length != 1 || shape[0].Lower != 0 || shape[0].Count <= 0)
+                    {
+                        refusal = Failure.NotModelled(
+                            "NotModelled.AdoSqlBinaryArrayShape",
+                            $"ADO Field.Value of SQL VT_ARRAY|VT_UI1 with shape dims={shape.Length}, lower={(shape.Length > 0 ? shape[0].Lower : 0)}, count={(shape.Length > 0 ? shape[0].Count : 0)} for '{desc.Name}' is not recorded");
+                        return null;
+                    }
+                    int count = shape[0].Count;
+                    nint copy = SafeArrays.Create(VarType.UI1, (0, count));
+                    new ReadOnlySpan<byte>(SafeArrays.ElementPointer(psa, 0), count)
+                        .CopyTo(new Span<byte>(SafeArrays.ElementPointer(copy, 0), count));
+                    return OwnedVariant.TakeArray(copy, VarType.UI1);
                 }
-                nint psa = v.Pointer;
-                if (psa == 0)
-                {
-                    refusal = Failure.NotModelled(
-                        "NotModelled.AdoSqlBinaryNullArray",
-                        $"ADO Field.Value of null SQL VT_ARRAY|VT_UI1 SAFEARRAY for '{desc.Name}' is not recorded");
-                    return null;
-                }
-                (int Lower, int Count)[] shape = SafeArrays.Shape(psa);
-                if (shape.Length != 1 || shape[0].Lower != 0 || shape[0].Count <= 0)
-                {
-                    refusal = Failure.NotModelled(
-                        "NotModelled.AdoSqlBinaryArrayShape",
-                        $"ADO Field.Value of SQL VT_ARRAY|VT_UI1 with shape dims={shape.Length}, lower={(shape.Length > 0 ? shape[0].Lower : 0)}, count={(shape.Length > 0 ? shape[0].Count : 0)} for '{desc.Name}' is not recorded");
-                    return null;
-                }
-                int count = shape[0].Count;
-                nint copy = SafeArrays.Create(VarType.UI1, (0, count));
-                new ReadOnlySpan<byte>(SafeArrays.ElementPointer(psa, 0), count)
-                    .CopyTo(new Span<byte>(SafeArrays.ElementPointer(copy, 0), count));
-                return OwnedVariant.TakeArray(copy, VarType.UI1);
-            }
             default:
                 refusal = Failure.NotImplemented($"ADO Field.Value of SQL variant type {(VarType)v.Vt}");
                 return null;
@@ -667,24 +672,24 @@ internal static unsafe class AdoFieldValues
             case VarType.Bstr:
                 return cell->Pointer == 0 ? OwnedVariant.NullBstr() : OwnedVariant.FromText(Bstrs.Chars(cell->Pointer));
             case VarType.Array | VarType.UI1:
-            {
-                nint psa = cell->Pointer;
-                if (psa == 0)
                 {
-                    return OwnedVariant.Null();
+                    nint psa = cell->Pointer;
+                    if (psa == 0)
+                    {
+                        return OwnedVariant.Null();
+                    }
+                    (int lower, int count) = SafeArrays.Shape(psa)[0];
+                    if (count < 0)
+                    {
+                        return OwnedVariant.Null();
+                    }
+                    if (count == 0)
+                    {
+                        return ByteArray([]);
+                    }
+                    byte[] copy = new Span<byte>(SafeArrays.ElementPointer(psa, lower), count).ToArray();
+                    return ByteArray(copy);
                 }
-                (int lower, int count) = SafeArrays.Shape(psa)[0];
-                if (count < 0)
-                {
-                    return OwnedVariant.Null();
-                }
-                if (count == 0)
-                {
-                    return ByteArray([]);
-                }
-                byte[] copy = new Span<byte>(SafeArrays.ElementPointer(psa, lower), count).ToArray();
-                return ByteArray(copy);
-            }
             default:
                 throw new InvalidOperationException($"Unsupported cloned ADO variant type {(VarType)cell->Vt}.");
         }
@@ -877,7 +882,11 @@ internal sealed unsafe class AdoFieldsObject : AdoObject
         _fieldGeneration++;
         foreach (AdoFieldObject? wrapper in _wrappers)
         {
-            wrapper?.Release();
+            if (wrapper is not null)
+            {
+                wrapper.InvalidateProperties();
+                wrapper.Release();
+            }
         }
         _wrappers = [];
     }
@@ -933,27 +942,27 @@ internal sealed unsafe class AdoFieldsObject : AdoObject
         {
             case VarType.I2:
             case VarType.I4:
-            {
-                long i = (VarType)v->Vt == VarType.I2 ? (short)v->Int64 : (int)v->Int64;
-                if (i >= 0 && i < _columns.Length)
                 {
-                    ordinal = (int)i;
-                }
-                break;
-            }
-            case VarType.Bstr:
-            {
-                string name = v->Pointer != 0 ? Marshal.PtrToStringBSTR(v->Pointer) : "";
-                for (int k = 0; k < _columns.Length; k++)
-                {
-                    if (string.Equals(_columns[k].Name, name, StringComparison.OrdinalIgnoreCase))
+                    long i = (VarType)v->Vt == VarType.I2 ? (short)v->Int64 : (int)v->Int64;
+                    if (i >= 0 && i < _columns.Length)
                     {
-                        ordinal = k;
-                        break;
+                        ordinal = (int)i;
                     }
+                    break;
                 }
-                break;
-            }
+            case VarType.Bstr:
+                {
+                    string name = v->Pointer != 0 ? Marshal.PtrToStringBSTR(v->Pointer) : "";
+                    for (int k = 0; k < _columns.Length; k++)
+                    {
+                        if (string.Equals(_columns[k].Name, name, StringComparison.OrdinalIgnoreCase))
+                        {
+                            ordinal = k;
+                            break;
+                        }
+                    }
+                    break;
+                }
             default:
                 return NotImplemented($"Fields.Item with index type {(VarType)v->Vt}");
         }
@@ -1128,12 +1137,13 @@ internal sealed unsafe class AdoFieldObject : AdoObject
         .Get("OriginalValue", (self, args) => Live(self, f => f.GetOriginalValue()))
         .Get("UnderlyingValue", (self, args) => Live(self, f => f.GetUnderlyingValue()))
         .Get("Status", (self, args) => Live(self, f => f.GetStatus()))
-        .Get("Properties", (self, args) => Live(self, _ => NotImplemented("Field.Properties (not recorded for ADO)")));
+        .Get("Properties", (self, args) => Live(self, f => f.GetProperties()));
 
     private readonly AdoFieldsObject _fields;
     private readonly int _ordinal;
     private readonly int _generation;
     private bool _getChunkNamedArg;
+    private PropertiesObject? _properties;
 
     public AdoFieldObject(AdoFieldsObject fields, int ordinal, int generation) : base(Decl, Vtable, "ADODB.Field")
     {
@@ -1266,7 +1276,89 @@ internal sealed unsafe class AdoFieldObject : AdoObject
         return rs.ReadFieldActualSize(_ordinal, this);
     }
 
-    protected override void OnFinalRelease() => _fields.Release();
+    private CallResult GetProperties()
+    {
+        if (_fields.Recordset is not { IsOpen: true } rs)
+        {
+            return NotImplemented("Field.Properties on a closed Recordset (not recorded)");
+        }
+        if (rs.IsMdb)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoFieldPropertiesMdb",
+                "Field.Properties on a Jet 4 MDB Recordset is not recorded"));
+        }
+        if (rs.IsClientCursor)
+        {
+            if (rs.CurrentLockTypeValue != 1 || rs.CurrentCursorTypeValue != 3)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AdoClientFieldPropertiesWritable",
+                    $"Field.Properties on client cursor ({rs.CurrentCursorTypeValue}, {rs.CurrentLockTypeValue}) (only (3, 1) is recorded)"));
+            }
+            if (!rs.IsDirectSqlSelectSource)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AdoFieldPropertiesSource",
+                    "Field.Properties outside a direct SQL SELECT Recordset is not recorded"));
+            }
+            if (!Desc.IsBaseTableColumn)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AdoFieldPropertiesExpression",
+                    $"Field.Properties on non-base-table column '{Desc.Name}' is not recorded"));
+            }
+            _properties ??= new PropertiesObject(
+                AceProperties.CreateFieldClientReadOnlySlots(),
+                () => _fields.ClearRecordsetConnectionErrors(),
+                static _ => { },
+                PropertiesMode.Field);
+            return Object(_properties);
+        }
+        if (rs.CurrentLockTypeValue != 1 || rs.CurrentCursorTypeValue is not (0 or 1))
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoServerFieldPropertiesCursor",
+                $"Field.Properties on server cursor ({rs.CurrentCursorTypeValue}, {rs.CurrentLockTypeValue}) (only read-only ForwardOnly/Keyset is recorded)"));
+        }
+        if (!rs.IsDirectSqlSelectSource)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoFieldPropertiesSource",
+                "Field.Properties outside a direct SQL SELECT Recordset is not recorded"));
+        }
+        if (!Desc.IsBaseTableColumn || Desc.BaseColumn is null || string.IsNullOrEmpty(Desc.BaseTableName))
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoFieldPropertiesExpression",
+                $"Field.Properties on non-base-table column '{Desc.Name}' is not recorded"));
+        }
+        if (rs.DatabaseCollatingOrder is int collating && collating != 1033)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoFieldPropertiesCollatingOrder",
+                $"Field.Properties on database with collating order {collating} (only General 1033 is recorded)"));
+        }
+        _properties ??= new PropertiesObject(
+            AceProperties.CreateFieldServerSlots(Desc),
+            () => _fields.ClearRecordsetConnectionErrors(),
+            static _ => { },
+            PropertiesMode.Field);
+        return Object(_properties);
+    }
+
+    internal void InvalidateProperties()
+    {
+        _properties?.Invalidate();
+        _properties?.Release();
+        _properties = null;
+    }
+
+    protected override void OnFinalRelease()
+    {
+        InvalidateProperties();
+        _fields.Release();
+    }
 }
 
 /// <summary>

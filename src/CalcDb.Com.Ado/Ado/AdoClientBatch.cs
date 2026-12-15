@@ -324,7 +324,7 @@ internal sealed unsafe class ClientRowBuffer
             ComplexColumnInfo? info = c.TypeCode == NativeTypes.Complex
                 ? complexInfos?.FirstOrDefault(i => string.Equals(i.ColumnName, c.Name, StringComparison.OrdinalIgnoreCase))
                 : null;
-            return AdoFieldDescriptor.FromTableColumn(c, complexInfo: info);
+            return AdoFieldDescriptor.FromTableColumn(c, complexInfo: info, baseTableName: tableName);
         })];
         if (columns.Any(static c => c.AdoType is 204 or 205))
         {
@@ -1686,33 +1686,33 @@ internal sealed unsafe class ClientRowBuffer
             case 7:
                 return CoerceScalarForAdoType(in incoming, VarType.Date, isByte: false, errorIid, out providerError);
             case 131:
-            {
-                OwnedVariant? coercedDec = CoerceScalarForAdoType(in incoming, VarType.Decimal, isByte: false, errorIid, out providerError);
-                return coercedDec is null
-                    ? null
-                    : RescaleNumericForClient(coercedDec, desc.Precision, desc.NumericScale, errorIid, out providerError, out refusal);
-            }
-            case 202 or 203:
-            {
-                OwnedVariant? coercedText = incoming.Type == VarType.Bstr
-                    ? OwnedVariant.FromText(Args.Text((nint)System.Runtime.CompilerServices.Unsafe.AsPointer(ref System.Runtime.CompilerServices.Unsafe.AsRef(in incoming))) ?? "")
-                    : CoerceScalarForAdoType(in incoming, VarType.Bstr, isByte: false, errorIid, out providerError);
-                if (coercedText is null)
                 {
-                    return null;
+                    OwnedVariant? coercedDec = CoerceScalarForAdoType(in incoming, VarType.Decimal, isByte: false, errorIid, out providerError);
+                    return coercedDec is null
+                        ? null
+                        : RescaleNumericForClient(coercedDec, desc.Precision, desc.NumericScale, errorIid, out providerError, out refusal);
                 }
-                if (desc.AdoType == 202 && desc.DefinedSize > 0)
+            case 202 or 203:
                 {
-                    string text = Args.Text((nint)coercedText.Pointer) ?? "";
-                    if (text.Length > desc.DefinedSize)
+                    OwnedVariant? coercedText = incoming.Type == VarType.Bstr
+                        ? OwnedVariant.FromText(Args.Text((nint)System.Runtime.CompilerServices.Unsafe.AsPointer(ref System.Runtime.CompilerServices.Unsafe.AsRef(in incoming))) ?? "")
+                        : CoerceScalarForAdoType(in incoming, VarType.Bstr, isByte: false, errorIid, out providerError);
+                    if (coercedText is null)
                     {
-                        coercedText.Dispose();
-                        providerError = AdoSqlErrors.MultipleStepOn(errorIid);
                         return null;
                     }
+                    if (desc.AdoType == 202 && desc.DefinedSize > 0)
+                    {
+                        string text = Args.Text((nint)coercedText.Pointer) ?? "";
+                        if (text.Length > desc.DefinedSize)
+                        {
+                            coercedText.Dispose();
+                            providerError = AdoSqlErrors.MultipleStepOn(errorIid);
+                            return null;
+                        }
+                    }
+                    return coercedText;
                 }
-                return coercedText;
-            }
             case 204 or 205:
                 if (incoming.Type == (VarType.Array | VarType.UI1))
                 {
@@ -1927,12 +1927,12 @@ internal sealed unsafe class ClientRowBuffer
                 providerError = AdoSqlErrors.MultipleStepOn(errorIid);
                 return null;
             case NativeTypes.Numeric:
-            {
-                OwnedVariant? coercedDec = CoerceScalar(in incoming, VarType.Decimal, col, errorIid, out providerError, out refusal);
-                return coercedDec is null
-                    ? null
-                    : RescaleNumericForClient(coercedDec, col.NumericPrecision, col.NumericScale, errorIid, out providerError, out refusal);
-            }
+                {
+                    OwnedVariant? coercedDec = CoerceScalar(in incoming, VarType.Decimal, col, errorIid, out providerError, out refusal);
+                    return coercedDec is null
+                        ? null
+                        : RescaleNumericForClient(coercedDec, col.NumericPrecision, col.NumericScale, errorIid, out providerError, out refusal);
+                }
             case NativeTypes.Complex:
                 refusal = Failure.NotModelled(
                     "NotModelled.AdoComplexWrite",

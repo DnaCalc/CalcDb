@@ -23,6 +23,10 @@ internal static unsafe class AdoBulk
         {
             return rs.FailChunkNavigation("GetRows");
         }
+        if (rs.RefuseIfPendingForwardGetRowsZero("GetRows") is { } pendingZeroFail)
+        {
+            return pendingZeroFail;
+        }
 
         nint rowsArg = args.Length > 0 ? args[0] : 0;
         nint startArg = args.Length > 1 ? args[1] : 0;
@@ -36,7 +40,27 @@ internal static unsafe class AdoBulk
             {
                 return rs.FailWrongType();
             }
-            if (r != -1 && r <= 0)
+            if (r == 0)
+            {
+                // evidence/r-oledb-odbc/fetch-batches (#27-33 ForwardOnly CacheSize=-1, #70-76 Keyset CacheSize=3):
+                // GetRows(0) is recorded only on ACCDB server read-only ForwardOnly (CacheSize=-1) and Keyset (CacheSize=3) cursors
+                // positioned on a live row; unrecorded cursors/states refuse by name.
+                bool recordedZero = !rs.IsMdb
+                    && !rs.IsClientCursor
+                    && !rs.IsAtBofOrEof
+                    && rs.CurrentLockTypeValue == 1
+                    && ((rs.CurrentCursorTypeValue == 0 && rs.CacheSizeValue == -1)
+                        || (rs.CurrentCursorTypeValue == 1 && rs.CacheSizeValue == 3));
+                if (!recordedZero)
+                {
+                    return CallResult.Fail(Failure.NotModelled(
+                        "NotModelled.AdoGetRowsZero",
+                        $"Recordset.GetRows(0) on isMdb={rs.IsMdb}, client={rs.IsClientCursor}, cursor=({rs.CurrentCursorTypeValue}, {rs.CurrentLockTypeValue}), CacheSize={rs.CacheSizeValue}, bofOrEof={rs.IsAtBofOrEof} is not recorded"));
+                }
+                rs.OnGetRowsZeroFailed();
+                return rs.FailNotAllowedInContext();
+            }
+            if (r != -1 && r < 0)
             {
                 return CallResult.Fail(Failure.NotImplemented($"Recordset.GetRows(Rows={r}) (not recorded)"));
             }
@@ -397,11 +421,11 @@ internal static unsafe class AdoBulk
         {
             if (rs.IsAtBofOrEof)
             {
-                if (maxRows == -1)
+                if (maxRows == -1 || maxRows > 0)
                 {
-                    // r-fix-wire-ado/ado-command-parameters-fresh #115, #125:
-                    // Recordset.GetRows(-1) on an empty recordset (BOF/EOF) fails 0x800A0BCD (NoCurrentRecord).
-                    failure = rs.Fail(AdoErrors.NoCurrentRecord);
+                    // r-fix-wire-ado/ado-command-parameters-fresh #115, #125; evidence/r-oledb-odbc/fetch-batches #31, #35, #39, #43, #86:
+                    // Recordset.GetRows(-1 or positive) at BOF/EOF clears Connection.Errors and fails 0x800A0BCD (NoCurrentRecord).
+                    failure = rs.FailNoCurrentRecord();
                     return false;
                 }
                 failure = CallResult.Fail(Failure.NotImplemented("Recordset.GetRows at BOF/EOF with default Start (not recorded)"));
