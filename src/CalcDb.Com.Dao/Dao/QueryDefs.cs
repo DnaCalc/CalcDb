@@ -1944,6 +1944,7 @@ internal sealed unsafe class QueryFieldObject : DaoObject
     private bool IsRecordedQueryFieldSize() =>
         (Column.Origin is ColumnOrigin.BaseColumn or ColumnOrigin.GroupKey && Column.SourceColumn is not null)
         || (Column.Origin == ColumnOrigin.DerivedColumn && Column.Size is not null)
+        || (Column.Origin == ColumnOrigin.Parameter && Column.Size is not null)
         || IsRecordedUnionColumn()
         || IsRecordedExpressionOrAggregate()
         || IsRecordedCrosstabPivotColumn();

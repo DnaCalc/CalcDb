@@ -2815,9 +2815,11 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 break;
             }
         }
-        if (draft.Request(out string? notWritten, ruleBinder) is not { } request)
+        if (draft.Request(out string? notWritten, out string? notModelledCode, ruleBinder) is not { } request)
         {
-            return CallResult.Fail(Failure.NotImplemented(notWritten!));
+            return CallResult.Fail(notModelledCode is not null
+                ? Failure.NotModelled(notModelledCode, notWritten!)
+                : Failure.NotImplemented(notWritten!));
         }
         if (OpenSchemaWriter(out string? writerFailure) is not { } writer)
         {
@@ -2930,9 +2932,11 @@ internal sealed unsafe class DatabaseObject : DaoObject
             // r-def-cursor-dao/err-dup-field-append #28: open recordset on table fails 3211 from DAO.TableDef without IErrorInfo.
             return CallResult.Fail(Failure.Dao(3211, "DAO.TableDef", DaoErrors.TableInUse(tableDef.Name)));
         }
-        if (field.ToNewField(forAttachedTable: true, out string? notWritten) is not { } newField)
+        if (field.ToNewField(forAttachedTable: true, out string? notWritten, out string? notModelledCode) is not { } newField)
         {
-            return CallResult.Fail(Failure.NotImplemented(notWritten!));
+            return CallResult.Fail(notModelledCode is not null
+                ? Failure.NotModelled(notModelledCode, notWritten!)
+                : Failure.NotImplemented(notWritten!));
         }
         if (OpenSchemaWriter(out string? writerFailure) is not { } writer)
         {

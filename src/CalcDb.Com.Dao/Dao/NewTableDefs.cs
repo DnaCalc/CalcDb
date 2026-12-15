@@ -29,12 +29,16 @@ internal sealed unsafe class NewTableDefObject : DaoObject
         .Put("Connect", (self, args) => { nint value = args[^1]; return ForwardOrDraft(self, "Connect", InvokeKind.PropertyPut, args, t => { t._connect = Args.Text(value) ?? ""; return CallResult.Nothing; }); })
         .Get("SourceTableName", (self, args) => ForwardOrDraft(self, "SourceTableName", InvokeKind.PropertyGet, args, t => Text(t._sourceTableName)))
         .Put("SourceTableName", (self, args) => { nint value = args[^1]; return ForwardOrDraft(self, "SourceTableName", InvokeKind.PropertyPut, args, t => { t._sourceTableName = Args.Text(value) ?? ""; return CallResult.Nothing; }); })
-        .Get("Updatable", (self, args) => ForwardOrDraft(self, "Updatable", InvokeKind.PropertyGet, args, _ => CallResult.Fail(Failure.NotImplemented("Draft TableDef.Updatable get is not recorded"))))
-        .Get("RecordCount", (self, args) => ForwardOrDraft(self, "RecordCount", InvokeKind.PropertyGet, args, _ => CallResult.Fail(Failure.NotImplemented("Draft TableDef.RecordCount get is not recorded"))))
-        .Get("ValidationRule", (self, args) => ForwardOrDraft(self, "ValidationRule", InvokeKind.PropertyGet, args, _ => CallResult.Fail(Failure.NotImplemented("Draft TableDef.ValidationRule get is not recorded"))))
-        .Put("ValidationRule", (self, args) => ForwardOrDraft(self, "ValidationRule", InvokeKind.PropertyPut, args, _ => CallResult.Fail(Failure.NotImplemented("Draft TableDef.ValidationRule put is not recorded"))))
-        .Get("ValidationText", (self, args) => ForwardOrDraft(self, "ValidationText", InvokeKind.PropertyGet, args, _ => CallResult.Fail(Failure.NotImplemented("Draft TableDef.ValidationText get is not recorded"))))
-        .Put("ValidationText", (self, args) => ForwardOrDraft(self, "ValidationText", InvokeKind.PropertyPut, args, _ => CallResult.Fail(Failure.NotImplemented("Draft TableDef.ValidationText put is not recorded"))))
+        .Get("Updatable", (self, args) => ForwardOrDraft(self, "Updatable", InvokeKind.PropertyGet, args, t => t._database.ReadOnly
+            ? CallResult.Fail(Failure.NotModelled("NotModelled.DraftTableDefUpdatableReadOnly", "draft TableDef.Updatable on a read-only Database is not recorded"))
+            : t._database.InheritedWritable
+                ? DatabaseObject.InheritedWriteRefusal("draft TableDef.Updatable")
+                : Bool(true)))
+        .Get("RecordCount", (self, args) => ForwardOrDraft(self, "RecordCount", InvokeKind.PropertyGet, args, _ => Int32(0)))
+        .Get("ValidationRule", (self, args) => ForwardOrDraft(self, "ValidationRule", InvokeKind.PropertyGet, args, t => Text(t._validationRule)))
+        .Put("ValidationRule", (self, args) => { nint value = args[^1]; return ForwardOrDraft(self, "ValidationRule", InvokeKind.PropertyPut, args, t => t.SetValidationRule(value)); })
+        .Get("ValidationText", (self, args) => ForwardOrDraft(self, "ValidationText", InvokeKind.PropertyGet, args, t => Text(t._validationText)))
+        .Put("ValidationText", (self, args) => { nint value = args[^1]; return ForwardOrDraft(self, "ValidationText", InvokeKind.PropertyPut, args, t => t.SetValidationText(value)); })
         .Get("ConflictTable", (self, args) => ForwardOrDraft(self, "ConflictTable", InvokeKind.PropertyGet, args, _ => CallResult.Fail(Failure.NotImplemented("Draft TableDef.ConflictTable get is not recorded"))))
         .Get("ReplicaFilter", (self, args) => ForwardOrDraft(self, "ReplicaFilter", InvokeKind.PropertyGet, args, _ => CallResult.Fail(Failure.NotImplemented("Draft TableDef.ReplicaFilter get is not recorded"))))
         .Method("CreateField", (self, args) => { nint name = args.Length > 0 ? args[0] : 0, type = args.Length > 1 ? args[1] : 0, size = args.Length > 2 ? args[2] : 0; return ForwardOrDraft(self, "CreateField", InvokeKind.Method, args, t => t.CreateField(name, type, size)); })
@@ -62,6 +66,8 @@ internal sealed unsafe class NewTableDefObject : DaoObject
     private string _connect;
     private string _sourceTableName;
     private readonly int _draftAttributes;
+    private string _validationRule = "";
+    private string _validationText = "";
 
     public NewTableDefObject(DatabaseObject database, string name, int attributes = 0, string sourceTableName = "", string connect = "") : base(Decl, Vtable, database.Engine, "DAO.TableDef")
     {
@@ -135,15 +141,50 @@ internal sealed unsafe class NewTableDefObject : DaoObject
     protected override bool IsCollectionPropertyGet(MemberDecl member) =>
         member.Name is "Fields" or "Indexes" or "Properties";
 
-    protected override Failure? ScalarArgumentRefusal(MemberDecl member, int parameter, VarType sourceType) =>
-        _attachedTableDef is not null
-        && member.Kind == InvokeKind.PropertyPut
-        && member.Name is "ValidationRule" or "ValidationText" or "Name"
-        && sourceType != VarType.Bstr
-            ? Failure.NotImplemented($"TableDef.{member.Name} put of variant type {sourceType} (not recorded)")
-            : _attachedTableDef is not null && member.Kind == InvokeKind.PropertyPut && member.Name == "Attributes" && sourceType is not (VarType.I4 or VarType.I2)
-                ? Failure.NotImplemented($"TableDef.Attributes put of variant type {sourceType} (not recorded)")
-                : null;
+    protected override Failure? ScalarArgumentRefusal(MemberDecl member, int parameter, VarType sourceType)
+    {
+        if (member.Kind != InvokeKind.PropertyPut)
+        {
+            return null;
+        }
+        if (_attachedTableDef is not null)
+        {
+            if (member.Name is "ValidationRule" or "ValidationText" or "Name" && sourceType != VarType.Bstr)
+            {
+                return Failure.NotImplemented($"TableDef.{member.Name} put of variant type {sourceType} (not recorded)");
+            }
+            if (member.Name == "Attributes" && sourceType is not (VarType.I4 or VarType.I2))
+            {
+                return Failure.NotImplemented($"TableDef.Attributes put of variant type {sourceType} (not recorded)");
+            }
+            return null;
+        }
+        if (member.Name is "ValidationRule" or "ValidationText" && sourceType != VarType.Bstr)
+        {
+            return Failure.NotModelled("NotModelled.DraftTableDefProperty", $"Draft TableDef.{member.Name} put of variant type {sourceType} is not recorded");
+        }
+        return null;
+    }
+
+    private CallResult SetValidationRule(nint value)
+    {
+        if (Args.TypeOf(value) != VarType.Bstr)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.DraftTableDefProperty", $"Draft TableDef.ValidationRule put of variant type {Args.TypeOf(value)} is not recorded"));
+        }
+        _validationRule = Args.Text(value) ?? "";
+        return CallResult.Nothing;
+    }
+
+    private CallResult SetValidationText(nint value)
+    {
+        if (Args.TypeOf(value) != VarType.Bstr)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.DraftTableDefProperty", $"Draft TableDef.ValidationText put of variant type {Args.TypeOf(value)} is not recorded"));
+        }
+        _validationText = Args.Text(value) ?? "";
+        return CallResult.Nothing;
+    }
 
     private static CallResult ForwardOrDraft(ComObject self, string memberName, InvokeKind kind, ReadOnlySpan<nint> args, Func<NewTableDefObject, CallResult> draftOp)
     {
@@ -165,15 +206,23 @@ internal sealed unsafe class NewTableDefObject : DaoObject
         NewFieldObject.Create(Engine, forAttachedTable: false, isJet4: _database.Profile.Format == FileFormat.Jet4, name, type, size);
 
     /// <summary>The typed request this draft appends as: its fields in Append order, by the DAO route.</summary>
-    public CreateTableRequest? Request(out string? notWritten, IMutationRuleBinder? ruleBinder = null)
+    public CreateTableRequest? Request(out string? notWritten, out string? notModelledCode, IMutationRuleBinder? ruleBinder = null)
     {
         notWritten = null;
+        notModelledCode = null;
+        if (_validationRule.Length > 0 || _validationText.Length > 0)
+        {
+            notModelledCode = "NotModelled.DraftTableDefValidationAppend";
+            notWritten = $"TableDefs.Append of draft TableDef '{Name}' with table-level ValidationRule/ValidationText requires CalcDb.Catalog CreateTableRequest support (r-q49-dt2-draftprops/draft-field-valrule-*, draft-props-full-*)";
+            return null;
+        }
         List<NewField> fields = [];
         foreach (NewFieldObject f in Fields.Members)
         {
-            if (f.ToNewField(forAttachedTable: false, out string? fieldNotWritten) is not { } field)
+            if (f.ToNewField(forAttachedTable: false, out string? fieldNotWritten, out string? fieldNotModelled) is not { } field)
             {
                 notWritten = fieldNotWritten;
+                notModelledCode = fieldNotModelled;
                 return null;
             }
             fields.Add(field);
@@ -325,17 +374,17 @@ internal sealed unsafe class NewFieldObject : DaoObject
         // r-q61-ready-gate/dao-draft-setters-after-attach-txn-accdb call 35: Field.Size put on an attached field returns 3219 ("Invalid operation.", DAO.Field).
         .Put("Size", (self, args) => { nint val = args[^1]; return ForwardOrDraft(self, "Size", InvokeKind.PropertyPut, args, f => f.SetSize(val)); })
         .Get("Attributes", (self, args) => ForwardOrDraft(self, "Attributes", InvokeKind.PropertyGet, args, f => Int32(f._attributes)))
-        .Get("OrdinalPosition", (self, args) => ForwardOrDraft(self, "OrdinalPosition", InvokeKind.PropertyGet, args, _ => CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldOrdinalPosition", "Field.OrdinalPosition on an unappended draft Field is not recorded"))))
-        .Put("OrdinalPosition", (self, args) => ForwardOrDraft(self, "OrdinalPosition", InvokeKind.PropertyPut, args, _ => CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldOrdinalPositionPut", "Field.OrdinalPosition put on an unappended draft Field is not recorded"))))
+        .Get("OrdinalPosition", (self, args) => ForwardOrDraft(self, "OrdinalPosition", InvokeKind.PropertyGet, args, f => Int16(f._ordinalPosition)))
+        .Put("OrdinalPosition", (self, args) => { nint val = args[^1]; return ForwardOrDraft(self, "OrdinalPosition", InvokeKind.PropertyPut, args, f => f.SetOrdinalPosition(val)); })
         .Get("CollectionIndex", (self, args) => ForwardOrDraft(self, "CollectionIndex", InvokeKind.PropertyGet, args, _ => CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldCollectionIndex", "Field.CollectionIndex on an unappended draft Field is not recorded"))))
-        .Get("Required", (self, args) => ForwardOrDraft(self, "Required", InvokeKind.PropertyGet, args, f => f.IsAttachedDecimal ? Bool(f.RequiredPut ?? false) : CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldRequired", "Field.Required get on an unappended non-Decimal draft Field is not recorded"))))
-        .Get("AllowZeroLength", (self, args) => ForwardOrDraft(self, "AllowZeroLength", InvokeKind.PropertyGet, args, f => f.IsAttachedDecimal ? Bool(f.AllowZeroLengthPut ?? false) : CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldAllowZeroLength", "Field.AllowZeroLength get on an unappended non-Decimal draft Field is not recorded"))))
-        .Get("CollatingOrder", (self, args) => ForwardOrDraft(self, "CollatingOrder", InvokeKind.PropertyGet, args, _ => CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldCollatingOrder", "Field.CollatingOrder on an unappended draft Field is not recorded"))))
+        .Get("Required", (self, args) => ForwardOrDraft(self, "Required", InvokeKind.PropertyGet, args, f => Bool(f.RequiredPut ?? false)))
+        .Get("AllowZeroLength", (self, args) => ForwardOrDraft(self, "AllowZeroLength", InvokeKind.PropertyGet, args, f => Bool(f.AllowZeroLengthPut ?? false)))
+        .Get("CollatingOrder", (self, args) => ForwardOrDraft(self, "CollatingOrder", InvokeKind.PropertyGet, args, f => f.Type == DbLong ? Int32(1024) : CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldCollatingOrder", $"Field.CollatingOrder on an unappended draft Field of DAO type {f.Type} is not recorded (dbLong is recorded in r-q49-dt2-draftprops/draft-props-errors-*)"))))
         .Get("SourceTable", (self, args) => ForwardOrDraft(self, "SourceTable", InvokeKind.PropertyGet, args, _ => CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldSourceTable", "Field.SourceTable on an unappended draft Field is not recorded"))))
         .Get("SourceField", (self, args) => ForwardOrDraft(self, "SourceField", InvokeKind.PropertyGet, args, _ => CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldSourceField", "Field.SourceField on an unappended draft Field is not recorded"))))
-        .Get("DefaultValue", (self, args) => ForwardOrDraft(self, "DefaultValue", InvokeKind.PropertyGet, args, _ => CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldDefaultValueGet", "Field.DefaultValue get on an unappended draft Field is not recorded"))))
-        .Get("ValidationRule", (self, args) => ForwardOrDraft(self, "ValidationRule", InvokeKind.PropertyGet, args, _ => CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldValidationRuleGet", "Field.ValidationRule get on an unappended draft Field is not recorded"))))
-        .Get("ValidationText", (self, args) => ForwardOrDraft(self, "ValidationText", InvokeKind.PropertyGet, args, _ => CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldValidationTextGet", "Field.ValidationText get on an unappended draft Field is not recorded"))))
+        .Get("DefaultValue", (self, args) => ForwardOrDraft(self, "DefaultValue", InvokeKind.PropertyGet, args, f => Text(f.PropertiesPut.GetValueOrDefault("DefaultValue") ?? "")))
+        .Get("ValidationRule", (self, args) => ForwardOrDraft(self, "ValidationRule", InvokeKind.PropertyGet, args, f => Text(f.PropertiesPut.GetValueOrDefault("ValidationRule") ?? "")))
+        .Get("ValidationText", (self, args) => ForwardOrDraft(self, "ValidationText", InvokeKind.PropertyGet, args, f => Text(f.PropertiesPut.GetValueOrDefault("ValidationText") ?? "")))
         .Get("IsComplex", (self, args) => ForwardOrDraft(self, "IsComplex", InvokeKind.PropertyGet, args, f => Bool(f.Type is DbComplexText or DbComplexLong or DbAttachment)))
         .Get("AppendOnly", (self, args) => ForwardOrDraft(self, "AppendOnly", InvokeKind.PropertyGet, args, f => f._appendOnly is { } ao ? Bool(ao) : CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldAppendOnly", "Field.AppendOnly on an unappended draft Field is not recorded"))))
         .Put("AppendOnly", (self, args) => { nint val = args[^1]; return ForwardOrDraft(self, "AppendOnly", InvokeKind.PropertyPut, args, f => f.SetAppendOnly(val)); })
@@ -369,6 +418,8 @@ internal sealed unsafe class NewFieldObject : DaoObject
 
     private bool _refreshed;
     private int _attributes;
+    private short _ordinalPosition;
+    private bool _ordinalPositionSet;
     private bool? _appendOnly;
     private DefinitionCollection? _attachedOwner;
     private DefinitionFieldObject? _attachedField;
@@ -434,7 +485,18 @@ internal sealed unsafe class NewFieldObject : DaoObject
         }
         if (!IsAttached)
         {
-            return null;
+            return member.Name switch
+            {
+                "OrdinalPosition" when sourceType is not (VarType.I2 or VarType.I4) =>
+                    Failure.NotModelled("NotModelled.DraftFieldOrdinalPositionPut", $"Draft Field.OrdinalPosition put of variant type {sourceType} is not recorded"),
+                "Attributes" when sourceType is not (VarType.I2 or VarType.I4) =>
+                    Failure.NotModelled("NotModelled.DraftFieldProperty", $"Draft Field.Attributes put of variant type {sourceType} is not recorded"),
+                "Required" or "AllowZeroLength" when sourceType != VarType.Bool =>
+                    Failure.NotModelled("NotModelled.DraftFieldProperty", $"Draft Field.{member.Name} put of variant type {sourceType} is not recorded"),
+                "DefaultValue" or "ValidationRule" or "ValidationText" or "Expression" when sourceType != VarType.Bstr =>
+                    Failure.NotModelled("NotModelled.DraftFieldProperty", $"Draft Field.{member.Name} put of variant type {sourceType} is not recorded"),
+                _ => null,
+            };
         }
         if (member.Name == "OrdinalPosition")
         {
@@ -475,6 +537,29 @@ internal sealed unsafe class NewFieldObject : DaoObject
             return sourceType is not (VarType.Bstr or VarType.Null)
                 ? Failure.NotImplemented($"Field.{member.Name} put of variant type {sourceType} (qualified.md r-q37 Open)")
                 : null;
+        }
+        return null;
+    }
+
+    protected override Failure? ArgumentConversionFailure(MemberDecl member, ArgumentConversion conversion)
+    {
+        if (member.Kind != InvokeKind.PropertyPut)
+        {
+            return null;
+        }
+        if (!IsAttached && !Invalid && member.Name == "OrdinalPosition"
+            && conversion.Reason == ArgumentConversionReason.Overflow
+            && conversion.SourceType == VarType.I4)
+        {
+            // r-q49-dt2-draftprops/draft-props-errors-accdb & r-q49-dt2-draftprops/draft-props-errors-mdb call 108:
+            // draft Field.OrdinalPosition = 32768 (VT_I4 overflow into VT_I2) fails DAO 3001 ("Invalid argument.") from DAO.Field with IErrorInfo.
+            return Failure.Dao(3001, Source, DaoErrors.InvalidArgument) with { PublishesErrorInfo = true };
+        }
+        if (IsAttached && !Invalid && member.Name is "ValidationRule" or "ValidationText"
+            && conversion.Reason == ArgumentConversionReason.TypeMismatch
+            && conversion.SourceType == VarType.Null)
+        {
+            return Failure.Dao(3421, Source, DaoErrors.ConversionError) with { PublishesErrorInfo = true };
         }
         return null;
     }
@@ -521,6 +606,12 @@ internal sealed unsafe class NewFieldObject : DaoObject
         else
         {
             fieldType = Args.Int32(type, null);
+            if (fieldType is null && !forAttachedTable && Args.TypeOf(type) == VarType.Bstr)
+            {
+                // r-q49-dt2-draftprops/draft-props-errors-accdb & r-q49-dt2-draftprops/draft-props-errors-mdb call 73:
+                // draft CreateField("B2", "bad") fails DAO 3421 ("Data type conversion error.") from DAO.TableDef without IErrorInfo.
+                return CallResult.Fail(Failure.Dao(3421, "DAO.TableDef", DaoErrors.ConversionError));
+            }
         }
 
         bool sizeOmitted = size == 0 || TypedCall.IsMissing(Args.Cell(size));
@@ -540,14 +631,22 @@ internal sealed unsafe class NewFieldObject : DaoObject
         else
         {
             fieldSize = Args.Int32(size, null);
+            if (fieldSize is null && !forAttachedTable && Args.TypeOf(size) == VarType.Bstr)
+            {
+                // r-q49-dt2-draftprops/draft-props-errors-accdb & r-q49-dt2-draftprops/draft-props-errors-mdb call 83:
+                // draft CreateField("B4", 10, "bad") fails DAO 3421 ("Data type conversion error.") from DAO.TableDef without IErrorInfo.
+                return CallResult.Fail(Failure.Dao(3421, "DAO.TableDef", DaoErrors.ConversionError));
+            }
         }
 
         if (fieldType is not int t || fieldSize is not int s)
         {
             return CallResult.Fail(Failure.NotImplemented("CreateField with a Type or Size that does not convert to a number"));
         }
-        if (t == 9999)
+        if (t == 9999 || (!forAttachedTable && t == -1))
         {
+            // r-dao-1-err-1/draft-tabledef-field (9999), r-q49-dt2-draftprops/draft-props-errors-accdb & r-q49-dt2-draftprops/draft-props-errors-mdb call 68 (-1 on draft):
+            // invalid field type fails DAO 3259 ("Invalid field data type.") from DAO.Field without IErrorInfo.
             return CallResult.Fail(Failure.Dao(3259, "DAO.Field", DaoErrors.InvalidFieldType));
         }
         if (t is >= 101 and <= 109)
@@ -661,9 +760,16 @@ internal sealed unsafe class NewFieldObject : DaoObject
         return result;
     }
 
-    public NewField? ToNewField(bool forAttachedTable, out string? notWritten)
+    public NewField? ToNewField(bool forAttachedTable, out string? notWritten, out string? notModelledCode)
     {
         notWritten = null;
+        notModelledCode = null;
+        if (_ordinalPositionSet)
+        {
+            notModelledCode = "NotModelled.DraftFieldOrdinalPositionAppend";
+            notWritten = $"{(forAttachedTable ? "Fields.Append" : "TableDefs.Append")} of field '{Name}' with explicit OrdinalPosition={_ordinalPosition} requires CalcDb.Catalog SchemaWriter TDEF ColumnId/ordering support (r-q49-dt2-draftprops/draft-field-attrs-ordpos-*)";
+            return null;
+        }
         if (forAttachedTable && PropertiesPut.Count > 0)
         {
             notWritten = $"Fields.Append of a field with {string.Join(", ", PropertiesPut.Keys)} put (not written yet: W-07/native-metadata-write)";
@@ -681,6 +787,40 @@ internal sealed unsafe class NewFieldObject : DaoObject
         string? validationRule = PropertiesPut.GetValueOrDefault("ValidationRule");
         string? validationText = PropertiesPut.GetValueOrDefault("ValidationText");
         string? expression = PropertiesPut.GetValueOrDefault("Expression");
+        bool isAutoIncr = (_attributes & 16) != 0;
+        if (!forAttachedTable)
+        {
+            if (isAutoIncr && (IsAttachedDecimal || Type is not (DbLong or DbGUID)))
+            {
+                notModelledCode = "NotModelled.DraftFieldAutoIncrInvalidTypeAppend";
+                notWritten = $"TableDefs.Append of a field of DAO type {Type} with dbAutoIncrField (16) requires CalcDb.Catalog failed-append page allocation/freeing for DAO 3001 (r-q49-dt2-draftprops/draft-props-errors-accdb #144)";
+                return null;
+            }
+            bool allowedDraftAttrs = _attributes == 0
+                || (!IsAttachedDecimal && _attributes == 16 && Type is DbLong or DbGUID)
+                || (!IsAttachedDecimal && _attributes == 1 && Type == DbLong)
+                || (!IsAttachedDecimal && _attributes == 2 && Type == DbText);
+            if (!allowedDraftAttrs)
+            {
+                notModelledCode = "NotModelled.DraftFieldAttributesAppend";
+                notWritten = $"TableDefs.Append of field '{Name}' (DAO type {Type}) with Attributes={_attributes} is not recorded";
+                return null;
+            }
+        }
+        else
+        {
+            if (isAutoIncr)
+            {
+                notWritten = "attached TableDef.Fields.Append of an AutoNumber (dbAutoIncrField) field is not recorded";
+                return null;
+            }
+            if (_attributes != 0)
+            {
+                notModelledCode = "NotModelled.AttachedFieldAttributesAppend";
+                notWritten = $"attached TableDef.Fields.Append of field '{Name}' with explicit Attributes={_attributes} is not recorded";
+                return null;
+            }
+        }
         if (IsAttachedDecimal)
         {
             if (AllowZeroLengthPut == true)
@@ -698,23 +838,6 @@ internal sealed unsafe class NewFieldObject : DaoObject
                 ValidationRule: validationRule,
                 ValidationText: validationText,
                 Expression: expression);
-        }
-        bool isAutoIncr = (_attributes & 16) != 0;
-        if (!forAttachedTable)
-        {
-            if (isAutoIncr && Type is not (DbLong or DbGUID))
-            {
-                notWritten = $"TableDefs.Append of a field of DAO type {Type} with dbAutoIncrField (16) is not recorded";
-                return null;
-            }
-        }
-        else
-        {
-            if (isAutoIncr)
-            {
-                notWritten = "attached TableDef.Fields.Append of an AutoNumber (dbAutoIncrField) field is not recorded";
-                return null;
-            }
         }
 
         bool required = RequiredPut ?? false;
@@ -815,11 +938,43 @@ internal sealed unsafe class NewFieldObject : DaoObject
 
     private CallResult SetAttributes(nint value)
     {
-        if (Args.Int32(value, null) != 16)
+        if (Args.Int32(value, null) is not int attrs)
         {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldProperty", $"a draft field's Attributes put of a value other than dbAutoIncrField (16) is not recorded"));
+            return CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldProperty", $"a draft field's Attributes put of a {Args.TypeOf(value)} value is not recorded"));
         }
-        _attributes = 16;
+        // r-q49-dt2-draftprops/draft-field-attrs-ordpos-accdb & r-q49-dt2-draftprops/draft-field-attrs-ordpos-mdb #12, #21, #30 (16, 1, 2);
+        // r-q49-dt2-draftprops/draft-props-errors-accdb & r-q49-dt2-draftprops/draft-props-errors-mdb #93, #98, #137 (-1, 9999, 16 on Text):
+        // draft Field.Attributes accepts any Int32 and reads it back verbatim until TableDefs.Append.
+        _attributes = attrs;
+        return CallResult.Nothing;
+    }
+
+    private CallResult SetOrdinalPosition(nint value)
+    {
+        if (Args.Int32(value, null) is not int pos)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldOrdinalPositionPut", $"a draft field's OrdinalPosition put of a {Args.TypeOf(value)} value is not recorded"));
+        }
+        if (pos > short.MaxValue)
+        {
+            // r-q49-dt2-draftprops/draft-props-errors-accdb & r-q49-dt2-draftprops/draft-props-errors-mdb call 108:
+            // draft Field.OrdinalPosition = 32768 fails DAO 3001 ("Invalid argument.") from DAO.Field with IErrorInfo and keeps prior value.
+            return Fail(3001, DaoErrors.InvalidArgument, publishesErrorInfo: true);
+        }
+        if (pos < short.MinValue)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldOrdinalPositionPut", $"a draft field's OrdinalPosition put of negative Int16 overflow {pos} is not recorded"));
+        }
+        if (pos < 0)
+        {
+            // r-q49-dt2-draftprops/draft-props-errors-accdb & r-q49-dt2-draftprops/draft-props-errors-mdb call 103:
+            // draft Field.OrdinalPosition = -1 fails DAO 3219 ("Invalid operation.") from DAO.Field without IErrorInfo and keeps prior value.
+            return Fail(3219, DaoErrors.InvalidOperation);
+        }
+        // r-q49-dt2-draftprops/draft-field-attrs-ordpos-accdb & r-q49-dt2-draftprops/draft-field-attrs-ordpos-mdb calls 51, 60, 68, 88, 95:
+        // non-negative Int16 OrdinalPosition is stored and read back verbatim.
+        _ordinalPosition = (short)pos;
+        _ordinalPositionSet = true;
         return CallResult.Nothing;
     }
 
@@ -863,11 +1018,16 @@ internal sealed unsafe class NewFieldObject : DaoObject
             return CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldProperty", $"a draft field's AllowZeroLength put of a {Args.TypeOf(value)} value is not recorded"));
         }
         bool azl = Args.Bool(value, omitted: false)!.Value;
-        if (IsAttachedDecimal && azl)
+        if ((IsAttachedDecimal || Type == DbLong) && azl)
         {
-            // evidence/r-q53-conv-abspos-subq-loc/dao-draft-decimal-accdb, dao-draft-decimal-mdb call 99:
-            // AllowZeroLength = True on a dbDecimal (20) field fails 3219 from DAO.Field and stays False.
+            // evidence/r-q53-conv-abspos-subq-loc/dao-draft-decimal-accdb, dao-draft-decimal-mdb call 99 (dbDecimal),
+            // evidence/r-q49-dt2-draftprops/draft-props-errors-accdb, draft-props-errors-mdb calls 88, 118 (dbLong):
+            // AllowZeroLength = True fails 3219 from DAO.Field without IErrorInfo and stays False.
             return Fail(3219, DaoErrors.InvalidOperation);
+        }
+        if (azl && Type is not (DbText or DbMemo))
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldAllowZeroLengthType", $"a draft field's AllowZeroLength = True on DAO type {Type} is not recorded"));
         }
         AllowZeroLengthPut = azl;
         return CallResult.Nothing;
