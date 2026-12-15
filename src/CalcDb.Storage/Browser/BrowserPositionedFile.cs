@@ -37,7 +37,8 @@ public sealed class BrowserPositionedFile : IPositionedFile
         BrowserMailboxTransferClient? BrokerClient,
         BrokerHandle BrokerHandle,
         int MaxChunkBytes,
-        SemaphoreSlim? CloseMailboxGate);
+        SemaphoreSlim? CloseMailboxGate,
+        bool SerializeReadsWithGate = false);
 
     private readonly Lock _routeLock = new();
     private readonly BrowserFileSession _session;
@@ -58,11 +59,12 @@ public sealed class BrowserPositionedFile : IPositionedFile
         BrokerHandle brokerHandle,
         int maxChunkBytes,
         ulong maxFormatExtent,
-        SemaphoreSlim? closeMailboxGate = null)
+        SemaphoreSlim? closeMailboxGate = null,
+        bool serializeReadsWithGate = false)
     {
         _session = session;
         _storagePartitionId = storagePartitionId;
-        _routeState = new RouteState(directBackend, brokerClient, brokerHandle, maxChunkBytes, closeMailboxGate);
+        _routeState = new RouteState(directBackend, brokerClient, brokerHandle, maxChunkBytes, closeMailboxGate, serializeReadsWithGate);
         _maxFormatExtent = maxFormatExtent;
     }
 
@@ -98,7 +100,8 @@ public sealed class BrowserPositionedFile : IPositionedFile
         int mailboxArenaCapacity,
         string storagePartitionId = "opfs:default",
         ulong maxFormatExtent = ulong.MaxValue,
-        SemaphoreSlim? sharedMailboxGate = null)
+        SemaphoreSlim? sharedMailboxGate = null,
+        bool serializeReadsWithGate = false)
     {
         ArgumentNullException.ThrowIfNull(session);
         ArgumentNullException.ThrowIfNull(brokerClient);
@@ -120,7 +123,19 @@ public sealed class BrowserPositionedFile : IPositionedFile
             brokerHandle: brokerHandle,
             maxChunkBytes: mailboxArenaCapacity,
             maxFormatExtent: maxFormatExtent,
-            closeMailboxGate: sharedMailboxGate);
+            closeMailboxGate: sharedMailboxGate,
+            serializeReadsWithGate: serializeReadsWithGate);
+    }
+
+    /// <summary>
+    /// Executes a direct non-PageSource read/extent operation serialized against this file's shared F-161 mailbox
+    /// gate (when broker-routed) so concurrent broker callers cannot race the single-slot mailbox.
+    /// </summary>
+    public T ExecuteWithMailboxGate<T>(Func<T> action, CancellationToken cancellation = default)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+        RouteState state = Volatile.Read(ref _routeState);
+        return ExecuteWithBrokerGate(state, action, cancellation);
     }
 
     public ulong Incarnation => _session.FileIncarnation;
@@ -266,15 +281,17 @@ public sealed class BrowserPositionedFile : IPositionedFile
                 return receipt;
             }
 
-            BrowserTransferResult result = state.BrokerClient!.ExecuteSingleRequest(
-                BrowserMailboxOp.Flush,
-                state.BrokerHandle,
-                Incarnation,
-                _session.Binding.CanonicalEntryKey,
-                fileOffset: 0,
-                requestedByteCount: 0,
-                writeOrPathPayload: ReadOnlySpan<byte>.Empty,
-                readDestination: Span<byte>.Empty);
+            BrowserTransferResult result = ExecuteWithBrokerGate(state, () =>
+                state.BrokerClient!.ExecuteSingleRequest(
+                    BrowserMailboxOp.Flush,
+                    state.BrokerHandle,
+                    Incarnation,
+                    _session.Binding.CanonicalEntryKey,
+                    fileOffset: 0,
+                    requestedByteCount: 0,
+                    writeOrPathPayload: ReadOnlySpan<byte>.Empty,
+                    readDestination: Span<byte>.Empty),
+                CancellationToken.None);
 
             ThrowIfCohortAbandoned(result);
             int? flushCause = result.Response?.NativeCauseCode is int code and not 0 ? code : null;
@@ -319,15 +336,26 @@ public sealed class BrowserPositionedFile : IPositionedFile
                 return raw.ObservedExtent.Value;
             }
 
-            BrowserTransferResult result = state.BrokerClient!.ExecuteSingleRequest(
-                BrowserMailboxOp.GetExtent,
-                state.BrokerHandle,
-                Incarnation,
-                _session.Binding.CanonicalEntryKey,
-                fileOffset: 0,
-                requestedByteCount: 0,
-                writeOrPathPayload: ReadOnlySpan<byte>.Empty,
-                readDestination: Span<byte>.Empty);
+            BrowserTransferResult result = state.SerializeReadsWithGate
+                ? ExecuteWithBrokerGate(state, () =>
+                    state.BrokerClient!.ExecuteSingleRequest(
+                        BrowserMailboxOp.GetExtent,
+                        state.BrokerHandle,
+                        Incarnation,
+                        _session.Binding.CanonicalEntryKey,
+                        fileOffset: 0,
+                        requestedByteCount: 0,
+                        writeOrPathPayload: ReadOnlySpan<byte>.Empty,
+                        readDestination: Span<byte>.Empty))
+                : state.BrokerClient!.ExecuteSingleRequest(
+                    BrowserMailboxOp.GetExtent,
+                    state.BrokerHandle,
+                    Incarnation,
+                    _session.Binding.CanonicalEntryKey,
+                    fileOffset: 0,
+                    requestedByteCount: 0,
+                    writeOrPathPayload: ReadOnlySpan<byte>.Empty,
+                    readDestination: Span<byte>.Empty);
 
             ThrowIfCohortAbandoned(result);
             if (result.OutcomeKind != BrowserTransferOutcomeKind.Completed || !result.ResultExtent.HasValue)
@@ -446,15 +474,17 @@ public sealed class BrowserPositionedFile : IPositionedFile
                 return receipt;
             }
 
-            BrowserTransferResult result = state.BrokerClient!.ExecuteSingleRequest(
-                BrowserMailboxOp.Truncate,
-                state.BrokerHandle,
-                Incarnation,
-                _session.Binding.CanonicalEntryKey,
-                fileOffset: extent,
-                requestedByteCount: 0,
-                writeOrPathPayload: ReadOnlySpan<byte>.Empty,
-                readDestination: Span<byte>.Empty);
+            BrowserTransferResult result = ExecuteWithBrokerGate(state, () =>
+                state.BrokerClient!.ExecuteSingleRequest(
+                    BrowserMailboxOp.Truncate,
+                    state.BrokerHandle,
+                    Incarnation,
+                    _session.Binding.CanonicalEntryKey,
+                    fileOffset: extent,
+                    requestedByteCount: 0,
+                    writeOrPathPayload: ReadOnlySpan<byte>.Empty,
+                    readDestination: Span<byte>.Empty),
+                CancellationToken.None);
 
             ThrowIfCohortAbandoned(result);
             if (result.ResultExtent.HasValue)
@@ -510,15 +540,16 @@ public sealed class BrowserPositionedFile : IPositionedFile
 
         if (state.BrokerClient is { } client && !state.BrokerHandle.IsAbsent && !_session.IsRevoked)
         {
-            BrowserTransferResult closeRes = client.ExecuteSingleRequest(
-                BrowserMailboxOp.CloseHandle,
-                state.BrokerHandle,
-                Incarnation,
-                _session.Binding.CanonicalEntryKey,
-                fileOffset: 0,
-                requestedByteCount: 0,
-                writeOrPathPayload: ReadOnlySpan<byte>.Empty,
-                readDestination: Span<byte>.Empty);
+            BrowserTransferResult closeRes = ExecuteWithBrokerGate(state, () =>
+                client.ExecuteSingleRequest(
+                    BrowserMailboxOp.CloseHandle,
+                    state.BrokerHandle,
+                    Incarnation,
+                    _session.Binding.CanonicalEntryKey,
+                    fileOffset: 0,
+                    requestedByteCount: 0,
+                    writeOrPathPayload: ReadOnlySpan<byte>.Empty,
+                    readDestination: Span<byte>.Empty));
 
             if (closeRes.OutcomeKind == BrowserTransferOutcomeKind.Completed &&
                 closeRes.Response?.TerminalStatus == BrowserMailboxTerminalStatus.Complete)
@@ -804,16 +835,48 @@ public sealed class BrowserPositionedFile : IPositionedFile
         while (offsetInBuf < total)
         {
             int chunkLen = Math.Min(state.MaxChunkBytes, total - offsetInBuf);
-            BrowserTransferResult chunkResult = state.BrokerClient!.ExecuteSingleRequest(
-                BrowserMailboxOp.Read,
-                state.BrokerHandle,
-                Incarnation,
-                _session.Binding.CanonicalEntryKey,
-                fileOffset: offset + (ulong)offsetInBuf,
-                requestedByteCount: (uint)chunkLen,
-                writeOrPathPayload: ReadOnlySpan<byte>.Empty,
-                readDestination: buffer.Span.Slice(offsetInBuf, chunkLen),
-                cancellation: cancellation);
+            ulong chunkStart = offset + (ulong)offsetInBuf;
+            BrowserTransferResult chunkResult;
+            try
+            {
+                chunkResult = state.SerializeReadsWithGate
+                    ? ExecuteWithBrokerGate(state, () =>
+                        state.BrokerClient!.ExecuteSingleRequest(
+                            BrowserMailboxOp.Read,
+                            state.BrokerHandle,
+                            Incarnation,
+                            _session.Binding.CanonicalEntryKey,
+                            fileOffset: chunkStart,
+                            requestedByteCount: (uint)chunkLen,
+                            writeOrPathPayload: ReadOnlySpan<byte>.Empty,
+                            readDestination: buffer.Span.Slice(offsetInBuf, chunkLen),
+                            cancellation: cancellation),
+                        cancellation)
+                    : state.BrokerClient!.ExecuteSingleRequest(
+                        BrowserMailboxOp.Read,
+                        state.BrokerHandle,
+                        Incarnation,
+                        _session.Binding.CanonicalEntryKey,
+                        fileOffset: chunkStart,
+                        requestedByteCount: (uint)chunkLen,
+                        writeOrPathPayload: ReadOnlySpan<byte>.Empty,
+                        readDestination: buffer.Span.Slice(offsetInBuf, chunkLen),
+                        cancellation: cancellation);
+            }
+            catch (OperationCanceledException)
+            {
+                return new TransferReceipt
+                {
+                    FileIncarnation = Incarnation,
+                    RequestId = reqId,
+                    RequestGeneration = lastRequestGeneration,
+                    Attempted = fullRange,
+                    Status = TransferStatus.Cancelled,
+                    BackendReportedCount = hasRaw ? totalRaw : null,
+                    ProvenPrefixBytes = totalProven,
+                    PossibleEffect = null,
+                };
+            }
 
             ThrowIfCohortAbandoned(chunkResult);
             if (chunkResult.Attempt is not null)
@@ -908,16 +971,36 @@ public sealed class BrowserPositionedFile : IPositionedFile
         {
             int chunkLen = Math.Min(state.MaxChunkBytes, total - offsetInBuf);
             ulong chunkStart = offset + (ulong)offsetInBuf;
-            BrowserTransferResult chunkResult = state.BrokerClient!.ExecuteSingleRequest(
-                BrowserMailboxOp.Write,
-                state.BrokerHandle,
-                Incarnation,
-                _session.Binding.CanonicalEntryKey,
-                fileOffset: chunkStart,
-                requestedByteCount: (uint)chunkLen,
-                writeOrPathPayload: buffer.Span.Slice(offsetInBuf, chunkLen),
-                readDestination: Span<byte>.Empty,
-                cancellation: cancellation);
+            BrowserTransferResult chunkResult;
+            try
+            {
+                chunkResult = ExecuteWithBrokerGate(state, () =>
+                    state.BrokerClient!.ExecuteSingleRequest(
+                        BrowserMailboxOp.Write,
+                        state.BrokerHandle,
+                        Incarnation,
+                        _session.Binding.CanonicalEntryKey,
+                        fileOffset: chunkStart,
+                        requestedByteCount: (uint)chunkLen,
+                        writeOrPathPayload: buffer.Span.Slice(offsetInBuf, chunkLen),
+                        readDestination: Span<byte>.Empty,
+                        cancellation: cancellation),
+                    cancellation);
+            }
+            catch (OperationCanceledException)
+            {
+                return new TransferReceipt
+                {
+                    FileIncarnation = Incarnation,
+                    RequestId = reqId,
+                    RequestGeneration = lastRequestGeneration,
+                    Attempted = fullRange,
+                    Status = TransferStatus.Cancelled,
+                    BackendReportedCount = hasRaw ? totalRaw : null,
+                    ProvenPrefixBytes = totalProven,
+                    PossibleEffect = null,
+                };
+            }
 
             ThrowIfCohortAbandoned(chunkResult);
             if (chunkResult.Attempt is not null)
@@ -991,6 +1074,32 @@ public sealed class BrowserPositionedFile : IPositionedFile
             ProvenPrefixBytes = totalProven,
             PossibleEffect = null,
         };
+    }
+
+    private static T ExecuteWithBrokerGate<T>(RouteState state, Func<T> action, CancellationToken cancellation = default)
+    {
+        SemaphoreSlim? gate = state.CloseMailboxGate;
+        if (gate is null)
+        {
+            return action();
+        }
+
+        gate.Wait(cancellation);
+        try
+        {
+            return action();
+        }
+        finally
+        {
+            try
+            {
+                gate.Release();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Ignore if cohort mailbox gate was concurrently disposed during shutdown.
+            }
+        }
     }
 
     private static void ThrowIfCohortAbandoned(BrowserTransferResult result)

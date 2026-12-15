@@ -246,6 +246,23 @@ public sealed class BrowserMount
     }
 
     /// <summary>
+    /// Remove a previously admitted entry from this mount (used when rolling back an incomplete <c>WASM-CREATE</c>
+    /// creation attempt so no placeholder admission lingers; <c>II-14 §5.1</c>, <c>T-PLAT-65</c>).
+    /// </summary>
+    public bool RevokeEntry(string relativePath)
+    {
+        if (string.IsNullOrWhiteSpace(relativePath))
+        {
+            return false;
+        }
+        string canonical = NormalizeRelativeKey(relativePath);
+        lock (_gate)
+        {
+            return _admittedEntries.Remove(canonical);
+        }
+    }
+
+    /// <summary>
     /// Register a host-known alias path pointing to an existing canonical entry key.
     /// Per II-14 §5, possession of an alias never upgrades the rights attached to the alias or entry.
     /// </summary>

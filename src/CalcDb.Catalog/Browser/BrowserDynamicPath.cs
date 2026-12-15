@@ -437,6 +437,152 @@ public sealed class BrowserDynamicBrokerCohort : IDisposable
         };
     }
 
+    /// <summary>
+    /// Allocates one dynamically grown temporary spill backing file through this cohort's storage broker over the
+    /// F-161 mailbox (<c>WASM-SPILL</c>, <c>T-PLAT-06</c>, <c>II-14 §§4, 10</c>). Returns <c>null</c> cleanly if the
+    /// cohort is failed, retired, shutting down, or if mount/broker quota refuses creation.
+    /// </summary>
+    public IPositionedFile? TryAllocateBrokerSpillBacking(int spillSlotIndex, CancellationToken cancellation = default)
+    {
+        if (IsDisposed || IsShuttingDown || IsFailed || Mailbox.IsRetired || !Mount.AllowsCreate)
+        {
+            return null;
+        }
+
+        string spillPath = $"__calcdb_spill_{SessionNonce}_{spillSlotIndex}_{Interlocked.Increment(ref _nextSpillSeq)}.tmp";
+        BrowserPathResolutionResult resolved = Mount.ResolvePath(spillPath, forCreate: true);
+        if (!resolved.IsAdmitted || string.IsNullOrWhiteSpace(resolved.CanonicalEntryKey))
+        {
+            return null;
+        }
+
+        byte[] pathUtf8 = Encoding.UTF8.GetBytes(spillPath);
+        if (pathUtf8.Length == 0 || pathUtf8.Length > Mailbox.ArenaCapacity)
+        {
+            return null;
+        }
+
+        BrokerHandle handle;
+        EntryBinding? binding;
+        try
+        {
+            (handle, binding) = ExecuteMailboxExclusive(() =>
+            {
+                if (IsDisposed || IsShuttingDown || IsFailed || Mailbox.IsRetired)
+                {
+                    return (BrokerHandle.Absent, (EntryBinding?)null);
+                }
+                Broker.AcknowledgeCancellationBaseline(Mailbox.LoadCancellationGeneration());
+                BrowserTransferResult acq = TransferClient.ExecuteSingleRequest(
+                    BrowserMailboxOp.AcquireHandle,
+                    inputHandle: BrokerHandle.Absent,
+                    fileIncarnation: Mount.MountIncarnation,
+                    canonicalEntryKey: resolved.CanonicalEntryKey,
+                    fileOffset: 0,
+                    requestedByteCount: 0,
+                    writeOrPathPayload: pathUtf8,
+                    readDestination: Span<byte>.Empty,
+                    flags: BrowserMailboxRequestOptions.CreateIfAbsent | BrowserMailboxRequestOptions.ExclusiveCreate,
+                    cancellation: cancellation);
+
+                if (acq.OutcomeKind != BrowserTransferOutcomeKind.Completed ||
+                    acq.Response?.TerminalStatus != BrowserMailboxTerminalStatus.Complete ||
+                    acq.AcquiredHandle is not { IsAbsent: false } acquired)
+                {
+                    return (BrokerHandle.Absent, (EntryBinding?)null);
+                }
+
+                if (!HandleTable.TryGetEntryBinding(acquired, out EntryBinding? b) || b is null)
+                {
+                    _ = TransferClient.ExecuteSingleRequest(
+                        BrowserMailboxOp.CloseHandle,
+                        inputHandle: acquired,
+                        fileIncarnation: Mount.MountIncarnation,
+                        canonicalEntryKey: resolved.CanonicalEntryKey,
+                        fileOffset: 0,
+                        requestedByteCount: 0,
+                        writeOrPathPayload: ReadOnlySpan<byte>.Empty,
+                        readDestination: Span<byte>.Empty);
+                    return (BrokerHandle.Absent, (EntryBinding?)null);
+                }
+
+                return (acquired, b);
+            }, cancellation);
+        }
+        catch
+        {
+            return null;
+        }
+
+        if (handle.IsAbsent || binding is null)
+        {
+            return null;
+        }
+
+        BrowserFileSession spillSession = new(
+            binding.EntryIncarnation,
+            binding,
+            FaultProfile,
+            observedExtent: 0);
+        Supervisor.RegisterSession(spillSession);
+
+        BrowserPositionedFile positioned = BrowserPositionedFile.CreateBrokered(
+            spillSession,
+            TransferClient,
+            handle,
+            Mailbox.ArenaCapacity,
+            Options.StoragePartitionId,
+            sharedMailboxGate: SharedMailboxGate,
+            serializeReadsWithGate: true);
+
+        return new BrokerSpillPositionedFile(this, positioned, binding.CanonicalEntryKey, binding.EntryIncarnation);
+    }
+
+    private long _nextSpillSeq;
+
+    /// <summary>
+    /// Disposes a broker-backed temporary spill file by closing its broker handle, unregistering its short-lived
+    /// session from <see cref="BrowserLifecycleSupervisor"/>, and removing its owned temporary namespace entry
+    /// (matching exact canonical key + incarnation; <c>WASM-SPILL</c>, <c>T-PLAT-06/16</c>).
+    /// </summary>
+    private sealed class BrokerSpillPositionedFile(
+        BrowserDynamicBrokerCohort cohort,
+        BrowserPositionedFile inner,
+        string canonicalEntryKey,
+        ulong incarnation) : IPositionedFile
+    {
+        private int _disposed;
+
+        public ulong Incarnation => inner.Incarnation;
+        public FileIdentity Identity => inner.Identity;
+        public TransferReceipt ReadAt(ulong offset, Memory<byte> buffer, CancellationToken cancellation = default) =>
+            inner.ReadAt(offset, buffer, cancellation);
+        public TransferReceipt WriteAt(ulong offset, ReadOnlyMemory<byte> buffer, CancellationToken cancellation = default) =>
+            inner.WriteAt(offset, buffer, cancellation);
+        public FileOperationResult Flush() => inner.Flush();
+        public ulong GetExtent() => inner.GetExtent();
+        public FileOperationResult SetExtent(ulong extent) => inner.SetExtent(extent);
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                try
+                {
+                    inner.Dispose();
+                }
+                finally
+                {
+                    cohort.Supervisor.UnregisterSession(inner.Session);
+                    if (cohort.NamespaceBackend is InMemoryBrowserNamespaceBackend memNs)
+                    {
+                        memNs.RemoveEntryIfIncarnationMatches(canonicalEntryKey, incarnation);
+                    }
+                }
+            }
+        }
+    }
+
     internal bool TryTrackLease(TrackedDynamicLease lease)
     {
         lock (_gate)
@@ -507,7 +653,7 @@ public sealed class BrowserDynamicBrokerCohort : IDisposable
 /// <see cref="BrowserOpenRouteLease"/> backed by <see cref="BrowserPositionedFile"/> and
 /// <see cref="BrowserReadCacheSession"/>.
 /// </summary>
-public sealed class BrowserDynamicRouteAcquirer : IBrowserDynamicRouteAcquirer, IDisposable
+public sealed class BrowserDynamicRouteAcquirer : IBrowserDynamicRouteAcquirer, IBrowserDynamicCreateAcquirer, IDisposable
 {
     private const string WorkspaceErrorSource = "DAO.Workspace";
 
@@ -591,7 +737,7 @@ public sealed class BrowserDynamicRouteAcquirer : IBrowserDynamicRouteAcquirer, 
         {
             return Fail(PortableHResults.E_FAIL, "ExecutionPolicy.BrokerCannotInvokeRuntime", "Storage broker is VFS-only and cannot invoke CalcVBA or the runtime owner (II-14 §4).");
         }
-        if (!request.ReadOnly)
+        if (!request.ReadOnly && !request.AllowWritable)
         {
             return Refuse("NotImplemented.BrowserWritableOpen", "W-08/browser-dynamic-path admits ReadOnly=true dynamic opens only; writable browser mutation belongs to W-08/browser-query-write.");
         }
@@ -703,6 +849,10 @@ public sealed class BrowserDynamicRouteAcquirer : IBrowserDynamicRouteAcquirer, 
             // operation never poisons subsequent clean opens (II-14 §8, WASM-CANCEL).
             cohort.Broker.AcknowledgeCancellationBaseline(cohort.Mailbox.LoadCancellationGeneration());
 
+            BrowserMailboxRequestOptions acqFlags = request.ReadOnly
+                ? BrowserMailboxRequestOptions.ReadOnly
+                : BrowserMailboxRequestOptions.None;
+
             BrowserTransferResult acqResult = cohort.TransferClient.ExecuteSingleRequest(
                 BrowserMailboxOp.AcquireHandle,
                 inputHandle: BrokerHandle.Absent,
@@ -712,7 +862,7 @@ public sealed class BrowserDynamicRouteAcquirer : IBrowserDynamicRouteAcquirer, 
                 requestedByteCount: 0,
                 writeOrPathPayload: pathUtf8,
                 readDestination: Span<byte>.Empty,
-                flags: BrowserMailboxRequestOptions.ReadOnly,
+                flags: acqFlags,
                 cancellation: request.Cancellation);
 
             if (acqResult.OutcomeKind == BrowserTransferOutcomeKind.AbandonedSession)
@@ -800,14 +950,18 @@ public sealed class BrowserDynamicRouteAcquirer : IBrowserDynamicRouteAcquirer, 
             // 6. Optional cohort cooperating Web Lock acquisition (released on close, error, cancel, or caller/broker loss).
             if (cohort.Options.AcquireCohortWebLock && cohort.Options.LockCoordinator is { } lockCoord)
             {
-                CooperatingLockMode lockMode = request.Exclusive ? CooperatingLockMode.Exclusive : CooperatingLockMode.Shared;
+                bool requireExclusive = request.Exclusive || !request.ReadOnly;
+                CooperatingLockMode lockMode = requireExclusive ? CooperatingLockMode.Exclusive : CooperatingLockMode.Shared;
+                CooperatingHostOperation lockOp = !request.ReadOnly
+                    ? CooperatingHostOperation.WriterSession
+                    : CooperatingHostOperation.ReaderSession;
                 string lockOwner = $"{cohort.Options.CallerWorkerId}:{cohort.SessionNonce}:{acquiredHandle.Slot}:{acquiredHandle.Generation}";
                 CooperatingLockGrantResult lockRes = lockCoord.TryAcquire(
                     cohort.Options.StoragePartitionId,
                     binding.CanonicalEntryKey,
                     lockOwner,
                     lockMode,
-                    CooperatingHostOperation.ReaderSession);
+                    lockOp);
                 if (!lockRes.Granted || lockRes.Grant is null)
                 {
                     CloseHandleQuietlyLocked(cohort, acquiredHandle, binding.EntryIncarnation, binding.CanonicalEntryKey);
@@ -1090,6 +1244,722 @@ public sealed class BrowserDynamicRouteAcquirer : IBrowserDynamicRouteAcquirer, 
         }
     }
 
+    /// <summary>
+    /// Dynamically creates a brand-new database image over this cohort's storage broker (<c>W-08/browser-query-write</c>,
+    /// <c>II-14 §5.1</c>, <c>R-WASM-1 WASM-CREATE</c>, <c>T-PLAT-65</c>): holds exclusive namespace admission across
+    /// absent-entry check and creation request, never overwrites an existing entry, writes the complete synthesized
+    /// native page image before publishing any binding, and removes only the proved owned entry on incomplete-image
+    /// failure while preserving accepted databases if public reply delivery fails.
+    /// </summary>
+    public BrowserCreateDatabaseResult TryCreateDynamic(
+        BrowserCreateDatabaseRequest request,
+        byte[][] synthesizedPages)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(synthesizedPages);
+        if (synthesizedPages.Length == 0 || synthesizedPages[0].Length < 512)
+        {
+            throw new ArgumentException("Synthesized database image must contain at least one page.", nameof(synthesizedPages));
+        }
+
+        if (IsDisposed)
+        {
+            return CreateFail(PortableHResults.E_FAIL, "BrowserDynamicCreate.AcquirerDisposed", "BrowserDynamicRouteAcquirer has been disposed.");
+        }
+
+        BrowserExecutionProfile exec = request.ActiveBinding.ExecutionProfile;
+        if (exec.SuspensionPolicy == SuspensionPolicy.JspiUnqualifiedRefused)
+        {
+            return CreateRefuse("NotModelled.JspiSuspension", "JSPI stack suspension is unqualified; dynamic browser creation requires synchronous BlockedCallerLocal mailbox wait (II-14 §§2, 4, 5.1).");
+        }
+        if (exec.IsPrestagedOnly || request.ActiveBinding.StorageProfile.Enumeration == NamespaceEnumerationSemantics.FixedPrestagedSetOnly)
+        {
+            return CreateRefuse("NotImplemented.DynamicAcquisitionPrestagedOnly", $"Database '{request.RequestedName}' cannot be created dynamically on a prestaged-only session (II-14 §§4, 5.1).");
+        }
+        if (string.IsNullOrWhiteSpace(exec.StorageBrokerId))
+        {
+            return CreateFail(PortableHResults.E_FAIL, "ExecutionPolicy.MissingStorageBroker", "Dynamic browser database creation requires a dedicated storage broker (II-14 §4, F-160).");
+        }
+        if (exec.StorageBrokerCanInvokeRuntime)
+        {
+            return CreateFail(PortableHResults.E_FAIL, "ExecutionPolicy.BrokerCannotInvokeRuntime", "Storage broker is VFS-only and cannot invoke CalcVBA or the runtime owner (II-14 §4).");
+        }
+
+        BrowserDynamicBrokerCohort cohort = Cohort;
+        if (cohort.IsDisposed || cohort.IsShuttingDown)
+        {
+            return CreateFail(PortableHResults.E_FAIL, "BrowserDynamicCreate.CohortClosed", "Browser dynamic broker cohort is shutting down or disposed.");
+        }
+        if (!cohort.Mount.AllowsDynamicAcquisition)
+        {
+            return CreateRefuse("NotModelled.BrowserDynamicAcquisitionDisabled", $"Browser mount '{cohort.Mount.MountId}' does not permit dynamic runtime acquisition.");
+        }
+        if (!cohort.Mount.AllowsCreate)
+        {
+            return CreateRefuse("NotModelled.BrowserCreateNotAdmitted", $"Browser mount '{cohort.Mount.MountId}' does not permit creating new database entries (II-14 §5.1).");
+        }
+        if (cohort.Supervisor.IsSessionFailed)
+        {
+            return CreateFail(
+                PortableHResults.E_FAIL,
+                "BrowserBrokerLoss.CohortFailed",
+                $"Storage broker cohort failed ({cohort.Supervisor.FailureRecord?.ObservationKind}); dynamic creation requires a fresh replacement cohort (II-14 §8).");
+        }
+        if (cohort.Mailbox.IsRetired)
+        {
+            return CreateFail(
+                PortableHResults.E_FAIL,
+                "BrowserMailbox.RetiredRequiresFreshSession",
+                "Shared mailbox is retired; dynamic creation requires a fresh cohort and mailbox (II-14 §6, T-PLAT-08).");
+        }
+
+        BrowserPathResolutionResult resolved = cohort.Mount.ResolvePath(request.RequestedName, forCreate: true);
+        if (!resolved.IsAdmitted || string.IsNullOrWhiteSpace(resolved.CanonicalEntryKey))
+        {
+            return CreateRefuse(resolved.RefusalReason ?? "NotModelled.UnadmittedBrowserPath", resolved.Detail);
+        }
+
+        byte[] pathUtf8 = Encoding.UTF8.GetBytes(request.RequestedName);
+        if (pathUtf8.Length == 0 || pathUtf8.Length > cohort.Mailbox.ArenaCapacity)
+        {
+            return CreateFail(
+                PortableHResults.E_INVALIDARG,
+                "BrowserMailbox.PathExceedsArenaCapacity",
+                $"Requested create path UTF-8 length ({pathUtf8.Length}) exceeds fixed mailbox arena capacity ({cohort.Mailbox.ArenaCapacity} bytes; II-14 §6, T-PLAT-07).");
+        }
+
+        if (request.Cancellation.IsCancellationRequested)
+        {
+            return CreateFail(
+                PortableHResults.E_FAIL,
+                "BrowserDynamicCreate.Cancelled",
+                $"CreateDatabase for '{request.RequestedName}' was cancelled before namespace acquisition (WASM-CREATE, WASM-CANCEL).");
+        }
+
+        // II-14 §5.1: retain exclusive namespace admission across absent-entry check and creation request.
+        CooperatingLockGrant? exclusiveNamespaceLock = null;
+        if (cohort.Options.AcquireCohortWebLock && cohort.Options.LockCoordinator is { } lockCoord)
+        {
+            string lockOwner = $"{cohort.Options.CallerWorkerId}:{cohort.SessionNonce}:create:{resolved.CanonicalEntryKey}";
+            CooperatingLockGrantResult lockRes = lockCoord.TryAcquire(
+                cohort.Options.StoragePartitionId,
+                resolved.CanonicalEntryKey,
+                lockOwner,
+                CooperatingLockMode.Exclusive,
+                CooperatingHostOperation.WriterSession);
+            if (!lockRes.Granted || lockRes.Grant is null)
+            {
+                string lockCode = lockRes.RefusalReason ?? "BrowserLock.IncompatibleLockHeld";
+                return lockCode.StartsWith("NotModelled.", StringComparison.Ordinal)
+                    ? CreateRefuse(lockCode, lockRes.Detail)
+                    : CreateFail(PortableHResults.E_FAIL, lockCode, lockRes.Detail);
+            }
+            exclusiveNamespaceLock = lockRes.Grant;
+        }
+
+        HostInvocationRecord outerInvocation = cohort.Supervisor.BeginHostInvocation($"DynamicCreate:{resolved.CanonicalEntryKey}");
+        BrokerHandle acquiredHandle = BrokerHandle.Absent;
+        EntryBinding? binding = null;
+        AcquisitionAttempt? acquisitionAttempt = null;
+        CreationAttempt? creationAttempt = null;
+        bool acquiredHandleLiveOnBroker = false;
+
+        try
+        {
+            cohort.SharedMailboxGate.Wait(request.Cancellation);
+        }
+        catch (OperationCanceledException)
+        {
+            exclusiveNamespaceLock?.Release();
+            outerInvocation.CloseByFailure("Cancelled while awaiting broker mailbox slot for CreateDatabase.", hasUncertainEffects: false);
+            return CreateFail(PortableHResults.E_FAIL, "BrowserDynamicCreate.Cancelled", $"CreateDatabase for '{request.RequestedName}' was cancelled while awaiting mailbox slot.");
+        }
+        catch (ObjectDisposedException)
+        {
+            exclusiveNamespaceLock?.Release();
+            outerInvocation.CloseByFailure("Cohort disposed while awaiting mailbox slot for CreateDatabase.", hasUncertainEffects: false);
+            return CreateFail(PortableHResults.E_FAIL, "BrowserDynamicCreate.CohortClosed", "Browser dynamic broker cohort was disposed.");
+        }
+
+        try
+        {
+            if (cohort.IsDisposed || cohort.IsShuttingDown)
+            {
+                exclusiveNamespaceLock?.Release();
+                outerInvocation.CloseByFailure("Cohort closed before CreateDatabase acquisition.", hasUncertainEffects: false);
+                return CreateFail(PortableHResults.E_FAIL, "BrowserDynamicCreate.CohortClosed", "Browser dynamic broker cohort is shutting down or disposed.");
+            }
+            if (cohort.Supervisor.IsSessionFailed)
+            {
+                exclusiveNamespaceLock?.Release();
+                outerInvocation.CloseByFailure("Cohort failed before CreateDatabase acquisition.", hasUncertainEffects: false);
+                return CreateFail(PortableHResults.E_FAIL, "BrowserBrokerLoss.CohortFailed", $"Storage broker cohort failed ({cohort.Supervisor.FailureRecord?.ObservationKind}).");
+            }
+            if (cohort.Mailbox.IsRetired)
+            {
+                exclusiveNamespaceLock?.Release();
+                outerInvocation.CloseByFailure("Mailbox retired before CreateDatabase acquisition.", hasUncertainEffects: false);
+                return CreateFail(PortableHResults.E_FAIL, "BrowserMailbox.RetiredRequiresFreshSession", "Shared mailbox is retired.");
+            }
+
+            cohort.Broker.AcknowledgeCancellationBaseline(cohort.Mailbox.LoadCancellationGeneration());
+
+            int acquisitionsBefore = cohort.Broker.RecordedAcquisitions.Count;
+            BrowserTransferResult acqResult = cohort.TransferClient.ExecuteSingleRequest(
+                BrowserMailboxOp.AcquireHandle,
+                inputHandle: BrokerHandle.Absent,
+                fileIncarnation: cohort.Mount.MountIncarnation,
+                canonicalEntryKey: resolved.CanonicalEntryKey,
+                fileOffset: 0,
+                requestedByteCount: 0,
+                writeOrPathPayload: pathUtf8,
+                readDestination: Span<byte>.Empty,
+                flags: BrowserMailboxRequestOptions.CreateIfAbsent | BrowserMailboxRequestOptions.ExclusiveCreate,
+                cancellation: request.Cancellation);
+
+            IReadOnlyList<AcquisitionAttempt> recordedAcqs = cohort.Broker.RecordedAcquisitions;
+            if (recordedAcqs.Count > acquisitionsBefore)
+            {
+                acquisitionAttempt = recordedAcqs[^1];
+            }
+
+            if (acqResult.OutcomeKind == BrowserTransferOutcomeKind.AbandonedSession)
+            {
+                if (acquisitionAttempt is not null)
+                {
+                    creationAttempt = new CreationAttempt(acquisitionAttempt, checked((uint)synthesizedPages[0].Length), synthesizedPages.Length, hasExclusiveNamespaceAdmission: true);
+                    creationAttempt.RecordFailure(CreationFailurePoint.CreationRequestedEntryUnknown, acqResult.Detail ?? "Broker cohort abandoned during CreateDatabase acquisition.");
+                }
+                exclusiveNamespaceLock?.Release();
+                outerInvocation.CloseByFailure(acqResult.Detail ?? "Broker cohort abandoned during CreateDatabase acquisition.", hasUncertainEffects: true);
+                throw new BrowserCohortAbandonedException(
+                    acqResult.FailureRecord,
+                    acqResult.Attempt,
+                    acqResult.Detail ?? "Browser storage cohort ended via EndSession during CreateDatabase acquisition (II-14 §§5.1, 8; T-PLAT-65).");
+            }
+
+            if (acqResult.OutcomeKind == BrowserTransferOutcomeKind.FailedCall)
+            {
+                if (acquisitionAttempt is not null)
+                {
+                    creationAttempt = new CreationAttempt(acquisitionAttempt, checked((uint)synthesizedPages[0].Length), synthesizedPages.Length, hasExclusiveNamespaceAdmission: true);
+                    creationAttempt.RecordFailure(CreationFailurePoint.CreationRequestedEntryUnknown, acqResult.Detail ?? "Broker loss ReturnError during CreateDatabase acquisition.");
+                }
+                exclusiveNamespaceLock?.Release();
+                outerInvocation.CloseByFailure(acqResult.Detail ?? "Broker loss ReturnError during CreateDatabase acquisition.", hasUncertainEffects: true);
+                return new BrowserCreateDatabaseResult(
+                    false,
+                    null,
+                    creationAttempt,
+                    new PortableServiceFailure(
+                        PortableHResults.E_FAIL,
+                        "BrowserRead.BrokerLossReturnError",
+                        acqResult.FailureRecord?.Detail ?? acqResult.Detail ?? "Storage broker failed during CreateDatabase (ReturnError exit).",
+                        Source: WorkspaceErrorSource));
+            }
+
+            if (acqResult.OutcomeKind == BrowserTransferOutcomeKind.MailboxRetiredOrExhausted)
+            {
+                exclusiveNamespaceLock?.Release();
+                outerInvocation.CloseByFailure(acqResult.Detail ?? "Mailbox retired during CreateDatabase.", hasUncertainEffects: false);
+                return CreateFail(PortableHResults.E_FAIL, "BrowserMailbox.RetiredRequiresFreshSession", acqResult.Detail ?? "Shared mailbox retired.");
+            }
+
+            if (acqResult.Response is not { } resp)
+            {
+                exclusiveNamespaceLock?.Release();
+                outerInvocation.CloseByFailure(acqResult.Detail ?? "No mailbox response for CreateDatabase.", hasUncertainEffects: false);
+                return CreateFail(PortableHResults.E_FAIL, "BrowserDynamicCreate.AcquisitionFailed", acqResult.Detail ?? "CreateDatabase AcquireHandle produced no response.");
+            }
+
+            if (resp.TerminalStatus == BrowserMailboxTerminalStatus.Cancelled)
+            {
+                bool cleanedProvedOwned = false;
+                if (acquisitionAttempt is not null)
+                {
+                    creationAttempt = new CreationAttempt(acquisitionAttempt, checked((uint)synthesizedPages[0].Length), synthesizedPages.Length, hasExclusiveNamespaceAdmission: true);
+                    CreationFailurePoint fp = acquisitionAttempt.CanRemoveProvedOwnedEntry
+                        ? CreationFailurePoint.NewEntryAcquiredImageIncomplete
+                        : (acquisitionAttempt.CreationKnowledge == CreationKnowledge.KnownAbsent
+                            ? CreationFailurePoint.BeforeNamespaceCreation
+                            : CreationFailurePoint.CreationRequestedEntryUnknown);
+                    creationAttempt.RecordFailure(fp, "CreateDatabase cancelled during namespace acquisition.");
+
+                    if (acquisitionAttempt.CanRemoveProvedOwnedEntry &&
+                        acquisitionAttempt.ObservedEntry is { } cancelledBinding)
+                    {
+                        BrokerHandle? cancelledHandleOpt = acqResult.AcquiredHandle ?? acquisitionAttempt.AcquiredHandle;
+                        if (cancelledHandleOpt is { IsAbsent: false } cancelledHandle && !cohort.IsFailed)
+                        {
+                            try
+                            {
+                                cohort.ExecuteMailboxExclusive(() =>
+                                {
+                                    CloseHandleQuietlyLocked(cohort, cancelledHandle, cancelledBinding.EntryIncarnation, cancelledBinding.CanonicalEntryKey);
+                                    return true;
+                                });
+                            }
+                            catch
+                            {
+                                // Best-effort close on cancelled acquisition.
+                            }
+                        }
+                        if (cohort.NamespaceBackend is InMemoryBrowserNamespaceBackend memNs)
+                        {
+                            cleanedProvedOwned = memNs.RemoveEntryIfIncarnationMatches(
+                                cancelledBinding.CanonicalEntryKey,
+                                cancelledBinding.EntryIncarnation);
+                        }
+                    }
+                }
+                exclusiveNamespaceLock?.Release();
+                outerInvocation.CloseByFailure("CreateDatabase cancelled in flight.", hasUncertainEffects: !cleanedProvedOwned && acquisitionAttempt?.CreationKnowledge != CreationKnowledge.KnownAbsent);
+                return new BrowserCreateDatabaseResult(
+                    false,
+                    null,
+                    creationAttempt,
+                    new PortableServiceFailure(
+                        PortableHResults.E_FAIL,
+                        "BrowserDynamicCreate.Cancelled",
+                        $"CreateDatabase for '{request.RequestedName}' was cancelled during namespace acquisition (WASM-CREATE, WASM-CANCEL).",
+                        Source: WorkspaceErrorSource));
+            }
+
+            if (resp.TerminalStatus != BrowserMailboxTerminalStatus.Complete || acqResult.AcquiredHandle is not { IsAbsent: false } handle)
+            {
+                exclusiveNamespaceLock?.Release();
+                outerInvocation.CloseByFailure(acqResult.Detail ?? "CreateDatabase AcquireHandle failed.", hasUncertainEffects: false);
+                if (resp.NativeCauseCode == BrowserReceiptTranslator.CauseAlreadyExists)
+                {
+                    return new BrowserCreateDatabaseResult(
+                        false,
+                        null,
+                        creationAttempt,
+                        PortableDaoErrorBridge.MakeDaoFailure(3204, WorkspaceErrorSource, "Database already exists."));
+                }
+                BrowserRouteAcquireResult mapped = MapAcquisitionFailure(request.RequestedName, resp, acqResult.Detail);
+                return new BrowserCreateDatabaseResult(false, null, creationAttempt, mapped.Failure);
+            }
+
+            acquiredHandle = handle;
+            acquiredHandleLiveOnBroker = true;
+
+            if (!cohort.HandleTable.TryGetEntryBinding(acquiredHandle, out binding) || binding is null)
+            {
+                CloseHandleQuietlyLocked(cohort, acquiredHandle, cohort.Mount.MountIncarnation, resolved.CanonicalEntryKey);
+                acquiredHandleLiveOnBroker = false;
+                exclusiveNamespaceLock?.Release();
+                outerInvocation.CloseByFailure("Created handle binding unavailable.", hasUncertainEffects: false);
+                return CreateFail(PortableHResults.E_FAIL, "BrowserIdentity.BindingUnavailable", $"Handle {acquiredHandle} binding was not found in BrokerHandleTable.");
+            }
+
+            if (!string.Equals(binding.CanonicalEntryKey, resolved.CanonicalEntryKey, StringComparison.Ordinal))
+            {
+                CloseHandleQuietlyLocked(cohort, acquiredHandle, binding.EntryIncarnation, binding.CanonicalEntryKey);
+                acquiredHandleLiveOnBroker = false;
+                exclusiveNamespaceLock?.Release();
+                outerInvocation.CloseByFailure("Canonical entry key mismatch on created entry.", hasUncertainEffects: false);
+                return CreateFail(PortableHResults.E_FAIL, "BrowserIdentity.CanonicalKeyMismatch", $"Created binding key '{binding.CanonicalEntryKey}' disagrees with mount key '{resolved.CanonicalEntryKey}'.");
+            }
+
+            if (acquisitionAttempt is not null)
+            {
+                creationAttempt = new CreationAttempt(
+                    acquisitionAttempt,
+                    checked((uint)synthesizedPages[0].Length),
+                    synthesizedPages.Length,
+                    hasExclusiveNamespaceAdmission: true);
+            }
+        }
+        finally
+        {
+            try
+            {
+                cohort.SharedMailboxGate.Release();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
+        // Write synthesized pages through BrowserPositionedFile before publishing any Database binding (II-14 §5.1, T-PLAT-65).
+        BrowserFileSession? fileSession = null;
+        BrowserPositionedFile? positionedFile = null;
+        BrowserReadCacheSession? cacheSession = null;
+        BrowserDynamicBrokerCohort.TrackedDynamicLease? tracked = null;
+        BrowserMemoryReservation? phaseBufferReservation = null;
+        ulong pageSize = (ulong)synthesizedPages[0].Length;
+
+        try
+        {
+            fileSession = new BrowserFileSession(
+                binding!.EntryIncarnation,
+                binding,
+                cohort.FaultProfile,
+                observedExtent: 0,
+                lease: exclusiveNamespaceLock);
+            cohort.Supervisor.RegisterSession(fileSession);
+
+            positionedFile = BrowserPositionedFile.CreateBrokered(
+                fileSession,
+                cohort.TransferClient,
+                acquiredHandle,
+                cohort.Mailbox.ArenaCapacity,
+                cohort.Options.StoragePartitionId,
+                sharedMailboxGate: cohort.SharedMailboxGate);
+
+            if (cohort.MemoryBudget is { } memBudget)
+            {
+                BrowserMemoryReservationResult phaseRes = memBudget.TryReserveLinear(
+                    BrowserLinearMemoryCategory.StoredPhaseBuffers,
+                    checked((long)pageSize),
+                    $"CreateDatabase.PhaseImage({binding.CanonicalEntryKey})");
+                if (!phaseRes.Admitted)
+                {
+                    creationAttempt?.RecordFailure(CreationFailurePoint.NewEntryAcquiredImageIncomplete, phaseRes.Detail);
+                    CleanupIncompleteCreatedEntry(cohort, positionedFile, binding, exclusiveNamespaceLock);
+                    acquiredHandleLiveOnBroker = false;
+                    outerInvocation.CloseByFailure(phaseRes.Detail, hasUncertainEffects: false);
+                    return new BrowserCreateDatabaseResult(
+                        false,
+                        null,
+                        creationAttempt,
+                        new PortableServiceFailure(PortableHResults.E_OUTOFMEMORY, phaseRes.RefusalReason ?? "BrowserMemory.LinearBudgetExhausted", phaseRes.Detail, Source: WorkspaceErrorSource));
+                }
+                phaseBufferReservation = phaseRes.Reservation;
+            }
+
+            for (int p = 0; p < synthesizedPages.Length; p++)
+            {
+                byte[] pageBytes = synthesizedPages[p];
+                ulong pageOffset = checked((ulong)p * pageSize);
+                TransferReceipt wr = positionedFile.WriteAt(pageOffset, pageBytes, request.Cancellation);
+                if (wr.Status != TransferStatus.Complete || wr.ProvenPrefixBytes != (ulong)pageBytes.Length || wr.PossibleEffect is not null)
+                {
+                    string failCode = wr.Status == TransferStatus.Cancelled
+                        ? "BrowserDynamicCreate.Cancelled"
+                        : (wr.NativeError == BrowserReceiptTranslator.CauseQuotaExceeded
+                            ? "BrowserCreate.QuotaExceeded"
+                            : "BrowserCreate.IncompleteImageWrite");
+                    int failHr = wr.NativeError == BrowserReceiptTranslator.CauseQuotaExceeded
+                        ? PortableHResults.E_OUTOFMEMORY
+                        : PortableHResults.E_FAIL;
+                    string failDetail = $"CreateDatabase page {p}/{synthesizedPages.Length} write did not complete cleanly (status={wr.Status}, proven={wr.ProvenPrefixBytes}/{pageBytes.Length}, cause={wr.NativeError?.ToString() ?? "none"}).";
+                    creationAttempt?.RecordFailure(CreationFailurePoint.NewEntryAcquiredImageIncomplete, failDetail);
+                    phaseBufferReservation?.Dispose();
+                    phaseBufferReservation = null;
+                    CleanupIncompleteCreatedEntry(cohort, positionedFile, binding, exclusiveNamespaceLock);
+                    acquiredHandleLiveOnBroker = false;
+                    outerInvocation.CloseByFailure(failDetail, hasUncertainEffects: wr.PossibleEffect is not null);
+                    return new BrowserCreateDatabaseResult(
+                        false,
+                        null,
+                        creationAttempt,
+                        new PortableServiceFailure(failHr, failCode, failDetail, Source: WorkspaceErrorSource));
+                }
+            }
+
+            BrowserOperationReceipt flushReceipt = positionedFile.FlushDetailed();
+            phaseBufferReservation?.Dispose();
+            phaseBufferReservation = null;
+
+            if (!flushReceipt.Succeeded)
+            {
+                string flushDetail = flushReceipt.Detail ?? $"CreateDatabase flush failed (cause={flushReceipt.NativeError?.ToString() ?? "none"}).";
+                creationAttempt?.RecordFailure(CreationFailurePoint.NewEntryAcquiredImageIncomplete, flushDetail);
+                CleanupIncompleteCreatedEntry(cohort, positionedFile, binding, exclusiveNamespaceLock);
+                acquiredHandleLiveOnBroker = false;
+                outerInvocation.CloseByFailure(flushDetail, hasUncertainEffects: true);
+                return new BrowserCreateDatabaseResult(
+                    false,
+                    null,
+                    creationAttempt,
+                    new PortableServiceFailure(
+                        flushReceipt.NativeError == BrowserReceiptTranslator.CauseQuotaExceeded ? PortableHResults.E_OUTOFMEMORY : PortableHResults.E_FAIL,
+                        flushReceipt.NativeError == BrowserReceiptTranslator.CauseQuotaExceeded ? "BrowserCreate.QuotaExceeded" : "BrowserCreate.FlushFailed",
+                        flushDetail,
+                        Source: WorkspaceErrorSource));
+            }
+
+            creationAttempt?.RecordImageCompleted(flushCompleted: true);
+
+            if (cohort.MemoryBudget is { } budget)
+            {
+                BrowserReadCacheCreationResult createdCache = BrowserReadCacheSession.TryCreateWithBudget(
+                    positionedFile,
+                    cohort.Options.PageSize,
+                    cohort.Options.DefaultFrameCount,
+                    budget,
+                    linearMemory: cohort.Options.LinearMemory,
+                    brokerMailbox: cohort.Mailbox,
+                    supervisor: cohort.Supervisor,
+                    ownsFile: true,
+                    sharedBrokerSlotGate: cohort.SharedMailboxGate);
+
+                if (!createdCache.Succeeded || createdCache.Session is null)
+                {
+                    creationAttempt?.RecordFailure(CreationFailurePoint.CompleteFileAcceptedReplyLost, createdCache.Detail);
+                    CloseHandleSerialized(cohort, positionedFile);
+                    positionedFile.Dispose();
+                    exclusiveNamespaceLock?.Release();
+                    outerInvocation.CloseByFailure(createdCache.Detail, hasUncertainEffects: false);
+                    return new BrowserCreateDatabaseResult(
+                        false,
+                        null,
+                        creationAttempt,
+                        new PortableServiceFailure(PortableHResults.E_OUTOFMEMORY, createdCache.RefusalReason ?? "BrowserMemory.BudgetExhausted", createdCache.Detail, Source: WorkspaceErrorSource));
+                }
+
+                cacheSession = createdCache.Session;
+            }
+            else
+            {
+                cacheSession = new BrowserReadCacheSession(
+                    positionedFile,
+                    cohort.Options.PageSize,
+                    cohort.Options.DefaultFrameCount,
+                    linearMemory: cohort.Options.LinearMemory,
+                    brokerMailbox: cohort.Mailbox,
+                    supervisor: cohort.Supervisor,
+                    ownsFile: true,
+                    sharedBrokerSlotGate: cohort.SharedMailboxGate);
+            }
+
+            BrowserPositionedFile localPositioned = positionedFile;
+            BrowserFileSession localSession = fileSession;
+            Func<BrowserPrimitiveResult> serializedCloseHandle = () => CloseHandleSerialized(cohort, localPositioned);
+
+            tracked = new BrowserDynamicBrokerCohort.TrackedDynamicLease(
+                binding.CanonicalEntryKey,
+                acquiredHandle,
+                cacheSession,
+                exclusiveNamespaceLock,
+                serializedCloseHandle);
+
+            if (!cohort.TryTrackLease(tracked) || !outerInvocation.TryDeliverSuccess(acquiredHandle))
+            {
+                // II-14 §5.1 row 4: complete file accepted, reply lost -> preserve accepted database (do NOT delete it!).
+                creationAttempt?.RecordFailure(CreationFailurePoint.CompleteFileAcceptedReplyLost, "Complete created database accepted on storage, but public reply delivery failed.");
+                cohort.UntrackLease(tracked);
+                if (tracked.TryMarkReleased())
+                {
+                    if (!cohort.IsFailed && !localSession.IsRevoked && !localSession.IsClosed)
+                    {
+                        _ = serializedCloseHandle();
+                    }
+                    exclusiveNamespaceLock?.Release();
+                    cacheSession.Dispose();
+                }
+
+                if (cohort.Supervisor.FailureRecord is { SelectedExit: BrowserFailureExitKind.EndSession } endFailure)
+                {
+                    throw new BrowserCohortAbandonedException(endFailure, null, endFailure.Detail);
+                }
+
+                return new BrowserCreateDatabaseResult(
+                    false,
+                    null,
+                    creationAttempt,
+                    new PortableServiceFailure(
+                        PortableHResults.E_FAIL,
+                        cohort.Supervisor.IsSessionFailed ? "BrowserRead.BrokerLossReturnError" : "BrowserCreate.ReplyLostAfterAcceptance",
+                        cohort.Supervisor.FailureRecord?.Detail ?? "Database image accepted on storage, but cohort closed before reply delivery (II-14 §5.1).",
+                        Source: WorkspaceErrorSource));
+            }
+
+            if (creationAttempt is not null && !creationAttempt.TryPublishPublicBinding(out string? pubRefusal))
+            {
+                string detail = $"CreationAttempt refused publication: {pubRefusal}.";
+                creationAttempt.RecordFailure(CreationFailurePoint.CompleteFileAcceptedReplyLost, detail);
+                cohort.UntrackLease(tracked);
+                if (tracked.TryMarkReleased())
+                {
+                    if (!cohort.IsFailed && !localSession.IsRevoked && !localSession.IsClosed)
+                    {
+                        _ = serializedCloseHandle();
+                    }
+                    exclusiveNamespaceLock?.Release();
+                    cacheSession.Dispose();
+                }
+                return new BrowserCreateDatabaseResult(
+                    false,
+                    null,
+                    creationAttempt,
+                    new PortableServiceFailure(PortableHResults.E_FAIL, pubRefusal ?? "BrowserCreate.IncompletePlaceholder", detail, Source: WorkspaceErrorSource));
+            }
+
+            BrowserReaderDomainOptions domainOptions = new()
+            {
+                TargetDeclaration = request.ActiveBinding.TargetDeclaration,
+                ExecutionProfile = request.ActiveBinding.ExecutionProfile with
+                {
+                    DefaultDatabaseRoute = StorageRouteKind.BrokerOwnedHandle,
+                },
+                StorageProfile = request.ActiveBinding.StorageProfile with
+                {
+                    RouteKind = StorageRouteKind.BrokerOwnedHandle,
+                },
+                ActiveBinding = request.ActiveBinding,
+                ParticipantContext = DomainParticipantContext.FromBinding(request.ActiveBinding),
+            };
+
+            BrowserDatabaseOpenOptions openOptions = (cohort.Options.DatabaseOpenOptionsTemplate ?? new BrowserDatabaseOpenOptions()) with
+            {
+                DomainOptions = domainOptions,
+                OwnsCacheSession = false,
+            };
+
+            BrowserDynamicBrokerCohort.TrackedDynamicLease localTracked = tracked;
+            Action onRelease = () =>
+            {
+                cohort.UntrackLease(localTracked);
+                if (localTracked.TryMarkReleased())
+                {
+                    if (!cohort.IsFailed && !localSession.IsRevoked && !localSession.IsClosed)
+                    {
+                        _ = serializedCloseHandle();
+                    }
+                    exclusiveNamespaceLock?.Release();
+                }
+            };
+
+            BrowserOpenRouteLease lease = new(
+                canonicalFileKey: binding.CanonicalEntryKey,
+                routeKind: StorageRouteKind.BrokerOwnedHandle,
+                cacheSession: cacheSession,
+                openOptions: openOptions,
+                readerAdmission: null,
+                ownsCacheSession: true,
+                onRelease: onRelease,
+                isSharedCacheSession: false,
+                snapshotGenerationTag: null,
+                lifecycleSupervisor: cohort.Supervisor,
+                closeHandleAction: serializedCloseHandle);
+
+            return new BrowserCreateDatabaseResult(true, lease, creationAttempt, null);
+        }
+        catch (BrowserCohortAbandonedException)
+        {
+            phaseBufferReservation?.Dispose();
+            CreationFailurePoint fp = creationAttempt is { ImageWritesCompleted: true }
+                ? CreationFailurePoint.CompleteFileAcceptedReplyLost
+                : CreationFailurePoint.NewEntryAcquiredImageIncomplete;
+            creationAttempt?.RecordFailure(fp, "Broker cohort abandoned mid-creation (WASM-CREATE / CRASH-NEW).");
+            if (tracked is not null)
+            {
+                cohort.UntrackLease(tracked);
+                tracked.TryMarkReleased();
+            }
+            if (cacheSession is not null)
+            {
+                cacheSession.Dispose();
+            }
+            else
+            {
+                positionedFile?.Dispose();
+            }
+            exclusiveNamespaceLock?.Release();
+            outerInvocation.CloseByFailure("Broker cohort abandoned mid-creation.", hasUncertainEffects: true);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            phaseBufferReservation?.Dispose();
+            bool imageAlreadyAccepted = creationAttempt is { ImageWritesCompleted: true };
+            creationAttempt?.RecordFailure(
+                imageAlreadyAccepted ? CreationFailurePoint.CompleteFileAcceptedReplyLost : CreationFailurePoint.NewEntryAcquiredImageIncomplete,
+                $"Unexpected CreateDatabase error: {ex.Message}");
+            if (tracked is not null)
+            {
+                cohort.UntrackLease(tracked);
+                tracked.TryMarkReleased();
+            }
+            if (imageAlreadyAccepted)
+            {
+                // II-14 §5.1 row 4: never silently delete an already-accepted complete database!
+                if (cacheSession is not null)
+                {
+                    cacheSession.Dispose();
+                }
+                else
+                {
+                    positionedFile?.Dispose();
+                }
+                exclusiveNamespaceLock?.Release();
+            }
+            else if (positionedFile is not null && binding is not null)
+            {
+                CleanupIncompleteCreatedEntry(cohort, positionedFile, binding, exclusiveNamespaceLock, cacheSession);
+            }
+            else
+            {
+                if (acquiredHandleLiveOnBroker && !cohort.IsFailed && binding is not null)
+                {
+                    try
+                    {
+                        cohort.ExecuteMailboxExclusive(() =>
+                        {
+                            CloseHandleQuietlyLocked(cohort, acquiredHandle, binding.EntryIncarnation, binding.CanonicalEntryKey);
+                            return true;
+                        });
+                    }
+                    catch
+                    {
+                    }
+                    if (cohort.NamespaceBackend is InMemoryBrowserNamespaceBackend memNs)
+                    {
+                        memNs.RemoveEntryIfIncarnationMatches(binding.CanonicalEntryKey, binding.EntryIncarnation);
+                    }
+                }
+                exclusiveNamespaceLock?.Release();
+            }
+            outerInvocation.CloseByFailure($"CreateDatabase threw {ex.GetType().Name}: {ex.Message}", hasUncertainEffects: true);
+            throw;
+        }
+    }
+
+    private static void CleanupIncompleteCreatedEntry(
+        BrowserDynamicBrokerCohort cohort,
+        BrowserPositionedFile positionedFile,
+        EntryBinding binding,
+        CooperatingLockGrant? exclusiveNamespaceLock,
+        BrowserReadCacheSession? cacheSession = null)
+    {
+        if (!cohort.IsFailed)
+        {
+            try
+            {
+                _ = CloseHandleSerialized(cohort, positionedFile);
+            }
+            catch
+            {
+            }
+        }
+
+        if (cacheSession is not null)
+        {
+            cacheSession.Dispose();
+        }
+        else
+        {
+            positionedFile.Dispose();
+        }
+
+        // II-14 §5.1: remove ONLY the proved owned entry matching exact canonical key + incarnation after I/O settlement.
+        if (cohort.NamespaceBackend is InMemoryBrowserNamespaceBackend memNs)
+        {
+            memNs.RemoveEntryIfIncarnationMatches(binding.CanonicalEntryKey, binding.EntryIncarnation);
+        }
+
+        exclusiveNamespaceLock?.Release();
+    }
+
+    private static BrowserCreateDatabaseResult CreateRefuse(string code, string detail) =>
+        new(false, null, null, PortableDaoErrorBridge.MakeRefusal(code, detail, WorkspaceErrorSource));
+
+    private static BrowserCreateDatabaseResult CreateFail(int hresult, string code, string detail) =>
+        new(false, null, null, new PortableServiceFailure(hresult, code, detail, Source: WorkspaceErrorSource));
+
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) == 0 && _ownsCohort)
@@ -1107,7 +1977,8 @@ public sealed class BrowserDynamicRouteAcquirer : IBrowserDynamicRouteAcquirer, 
 
         try
         {
-            return cohort.ExecuteMailboxExclusive(() => file.CloseActiveHandleExplicit());
+            // BrowserPositionedFile.CloseActiveHandleExplicit() already serializes on SharedMailboxGate via ExecuteWithBrokerGate.
+            return file.CloseActiveHandleExplicit();
         }
         catch (ObjectDisposedException)
         {
@@ -1197,7 +2068,7 @@ public sealed class BrowserDynamicRouteAcquirer : IBrowserDynamicRouteAcquirer, 
 /// unprepared mounted names dynamically acquire <see cref="StorageRouteKind.BrokerOwnedHandle"/> through the F-161
 /// mailbox; prestaged-only sessions refuse unprepared names honestly before invoking the broker.
 /// </summary>
-public sealed class BrowserDynamicPathRouteProvider : IBrowserDatabaseRouteProvider, IDisposable
+public sealed class BrowserDynamicPathRouteProvider : IBrowserDatabaseRouteProvider, IBrowserDynamicCreateAcquirer, IDisposable
 {
     private readonly PrestagedBrowserRouteProvider _prepared;
     private readonly bool _ownsAcquirer;
@@ -1246,6 +2117,24 @@ public sealed class BrowserDynamicPathRouteProvider : IBrowserDatabaseRouteProvi
         }
 
         return _prepared.TryAcquire(request);
+    }
+
+    public BrowserCreateDatabaseResult TryCreateDynamic(BrowserCreateDatabaseRequest request, byte[][] synthesizedPages)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return new BrowserCreateDatabaseResult(
+                false,
+                null,
+                null,
+                new PortableServiceFailure(
+                    PortableHResults.E_FAIL,
+                    "BrowserRoute.ProviderDisposed",
+                    "BrowserDynamicPathRouteProvider has been disposed.",
+                    Source: "DAO.Workspace"));
+        }
+
+        return _prepared.TryCreateDynamic(request, synthesizedPages);
     }
 
     public void Dispose()

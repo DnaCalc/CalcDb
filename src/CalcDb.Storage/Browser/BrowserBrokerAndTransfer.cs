@@ -53,12 +53,14 @@ public sealed class InMemoryBrowserBackend : IBrowserSyncHandleBackend
     private ulong _length;
     private ulong _incarnation = 1;
     private bool _closed;
+    private readonly Action<byte[]>? _onLiveBytesChanged;
 
     public InMemoryBrowserBackend(
         string backendHandleId,
         ReadOnlySpan<byte> initialBytes = default,
         string modeRequested = "readwrite",
-        string? modeEffective = null)
+        string? modeEffective = null,
+        Action<byte[]>? onLiveBytesChanged = null)
     {
         if (string.IsNullOrWhiteSpace(backendHandleId))
         {
@@ -76,6 +78,7 @@ public sealed class InMemoryBrowserBackend : IBrowserSyncHandleBackend
         ModeEffective = modeEffective ?? modeRequested;
         _data = initialBytes.ToArray();
         _length = (ulong)_data.Length;
+        _onLiveBytesChanged = onLiveBytesChanged;
     }
 
     public string BackendHandleId { get; }
@@ -194,6 +197,8 @@ public sealed class InMemoryBrowserBackend : IBrowserSyncHandleBackend
 
     public BrowserPrimitiveResult Write(ulong offset, ReadOnlySpan<byte> source)
     {
+        byte[]? liveCopy = null;
+        BrowserPrimitiveResult result;
         lock (_gate)
         {
             WriteCalls++;
@@ -222,8 +227,10 @@ public sealed class InMemoryBrowserBackend : IBrowserSyncHandleBackend
                         {
                             _length = (ulong)partialEnd;
                         }
+                        liveCopy = SnapshotLiveBytesLocked();
                     }
-                    return fault;
+                    result = fault;
+                    goto NotifyAndReturn;
                 }
             }
 
@@ -234,8 +241,16 @@ public sealed class InMemoryBrowserBackend : IBrowserSyncHandleBackend
             {
                 _length = (ulong)end;
             }
-            return BrowserPrimitiveResult.OkTransfer((ulong)source.Length, _length);
+            liveCopy = SnapshotLiveBytesLocked();
+            result = BrowserPrimitiveResult.OkTransfer((ulong)source.Length, _length);
         }
+
+    NotifyAndReturn:
+        if (liveCopy is not null)
+        {
+            _onLiveBytesChanged?.Invoke(liveCopy);
+        }
+        return result;
     }
 
     public BrowserPrimitiveResult Flush()
@@ -269,6 +284,8 @@ public sealed class InMemoryBrowserBackend : IBrowserSyncHandleBackend
 
     public BrowserPrimitiveResult Truncate(ulong newSize)
     {
+        byte[]? liveCopy;
+        BrowserPrimitiveResult result;
         lock (_gate)
         {
             TruncateCalls++;
@@ -292,8 +309,15 @@ public sealed class InMemoryBrowserBackend : IBrowserSyncHandleBackend
                 _data.AsSpan((int)_length, target - (int)_length).Clear();
             }
             _length = newSize;
-            return BrowserPrimitiveResult.OkOperation(_length);
+            liveCopy = SnapshotLiveBytesLocked();
+            result = BrowserPrimitiveResult.OkOperation(_length);
         }
+
+        if (liveCopy is not null)
+        {
+            _onLiveBytesChanged?.Invoke(liveCopy);
+        }
+        return result;
     }
 
     public BrowserPrimitiveResult Close()
@@ -311,6 +335,20 @@ public sealed class InMemoryBrowserBackend : IBrowserSyncHandleBackend
     }
 
     public void Dispose() => Close();
+
+    private byte[]? SnapshotLiveBytesLocked()
+    {
+        if (_onLiveBytesChanged is null)
+        {
+            return null;
+        }
+        byte[] copy = new byte[_length];
+        if (_length > 0)
+        {
+            Array.Copy(_data, 0, copy, 0, (int)_length);
+        }
+        return copy;
+    }
 
     private void EnsureCapacityLocked(int required)
     {
@@ -390,6 +428,13 @@ public sealed class InMemoryBrowserNamespaceBackend : IBrowserNamespaceBackend
     /// </summary>
     public Func<string, AcquisitionAttempt, Task>? OnBeforeAcquireAsync { get; set; }
 
+    /// <summary>
+    /// Optional hook invoked whenever this namespace backend constructs an <see cref="InMemoryBrowserBackend"/>
+    /// (enables deterministic <c>WASM-CRASH</c> / <c>CRASH-RELATION</c> / <c>T-PLAT-17/20/65</c> fault injection on
+    /// dynamically opened or created handles).
+    /// </summary>
+    public Action<string, InMemoryBrowserBackend>? OnBackendCreated { get; set; }
+
     /// <summary>Total backend handles created by this namespace backend across broker and direct acquisitions.</summary>
     public int CreatedBackendsCount
     {
@@ -407,18 +452,20 @@ public sealed class InMemoryBrowserNamespaceBackend : IBrowserNamespaceBackend
     {
         get
         {
+            InMemoryBrowserBackend[] snapshot;
             lock (_gate)
             {
-                int closed = 0;
-                foreach (InMemoryBrowserBackend b in _issuedBackends)
-                {
-                    if (b.IsClosed)
-                    {
-                        closed++;
-                    }
-                }
-                return closed;
+                snapshot = [.. _issuedBackends];
             }
+            int closed = 0;
+            foreach (InMemoryBrowserBackend b in snapshot)
+            {
+                if (b.IsClosed)
+                {
+                    closed++;
+                }
+            }
+            return closed;
         }
     }
 
@@ -427,18 +474,20 @@ public sealed class InMemoryBrowserNamespaceBackend : IBrowserNamespaceBackend
     {
         get
         {
+            InMemoryBrowserBackend[] snapshot;
             lock (_gate)
             {
-                int open = 0;
-                foreach (InMemoryBrowserBackend b in _issuedBackends)
-                {
-                    if (!b.IsClosed)
-                    {
-                        open++;
-                    }
-                }
-                return open;
+                snapshot = [.. _issuedBackends];
             }
+            int open = 0;
+            foreach (InMemoryBrowserBackend b in snapshot)
+            {
+                if (!b.IsClosed)
+                {
+                    open++;
+                }
+            }
+            return open;
         }
     }
 
@@ -486,6 +535,87 @@ public sealed class InMemoryBrowserNamespaceBackend : IBrowserNamespaceBackend
         }
 
         return (resolved.CanonicalEntryKey, incarnation);
+    }
+
+    /// <summary>Checks whether <paramref name="relativePath"/> currently resolves to a live entry in this namespace.</summary>
+    public bool EntryExists(string relativePath)
+    {
+        BrowserPathResolutionResult resolved = Mount.ResolvePath(relativePath, forCreate: false);
+        if (string.IsNullOrWhiteSpace(resolved.CanonicalEntryKey))
+        {
+            return false;
+        }
+        lock (_gate)
+        {
+            return _entries.ContainsKey(resolved.CanonicalEntryKey);
+        }
+    }
+
+    /// <summary>
+    /// Exports a byte-exact snapshot of the mounted entry at <paramref name="relativePath"/>
+    /// (for native opener / <c>Inspector.Inspect</c> verification and <c>T-PLAT-20</c> export checks).
+    /// </summary>
+    public bool TrySnapshotEntryBytes(string relativePath, out byte[]? bytes)
+    {
+        BrowserPathResolutionResult resolved = Mount.ResolvePath(relativePath, forCreate: false);
+        if (string.IsNullOrWhiteSpace(resolved.CanonicalEntryKey))
+        {
+            bytes = null;
+            return false;
+        }
+        lock (_gate)
+        {
+            if (_entries.TryGetValue(resolved.CanonicalEntryKey, out MountedEntryRecord? record))
+            {
+                bytes = [.. record.Bytes];
+                return true;
+            }
+        }
+        bytes = null;
+        return false;
+    }
+
+    /// <summary>
+    /// Removes <paramref name="canonicalEntryKey"/> ONLY when its live <c>Incarnation</c> equals
+    /// <paramref name="expectedIncarnation"/> (safe <c>WASM-CREATE</c> / <c>II-14 §5.1</c> cleanup of a newly created
+    /// owned placeholder without ever deleting a pre-existing or replaced entry).
+    /// </summary>
+    public bool RemoveEntryIfIncarnationMatches(string canonicalEntryKey, ulong expectedIncarnation)
+    {
+        if (string.IsNullOrWhiteSpace(canonicalEntryKey) || expectedIncarnation == 0)
+        {
+            return false;
+        }
+        bool removed;
+        lock (_gate)
+        {
+            if (_entries.TryGetValue(canonicalEntryKey, out MountedEntryRecord? existing) &&
+                existing.Incarnation == expectedIncarnation)
+            {
+                removed = _entries.Remove(canonicalEntryKey);
+            }
+            else
+            {
+                removed = false;
+            }
+        }
+        if (removed && TryExtractRelativeKey(canonicalEntryKey, out string relativeKey))
+        {
+            Mount.RevokeEntry(relativeKey);
+        }
+        return removed;
+    }
+
+    private bool TryExtractRelativeKey(string canonicalEntryKey, out string relativeKey)
+    {
+        string prefix = $"{Mount.MountId}:{Mount.MountIncarnation}/";
+        if (canonicalEntryKey.StartsWith(prefix, StringComparison.Ordinal) && canonicalEntryKey.Length > prefix.Length)
+        {
+            relativeKey = canonicalEntryKey[prefix.Length..];
+            return true;
+        }
+        relativeKey = string.Empty;
+        return false;
     }
 
     /// <summary>Remove a mounted entry (subsequent acquisitions return <c>NotFoundError</c>; <c>T-PLAT-19</c>).</summary>
@@ -594,8 +724,13 @@ public sealed class InMemoryBrowserNamespaceBackend : IBrowserNamespaceBackend
             return false;
         }
 
+        BrowserAccessRights effectiveRights = resolved.AdmittedRights ?? recordRights;
+        Action<byte[]>? writeSync = effectiveRights != BrowserAccessRights.ReadOnly
+            ? updated => SyncEntryBytesIfIncarnationMatches(canonicalEntryKey, incarnation, updated)
+            : null;
         string handleId = $"direct:{canonicalEntryKey}#{incarnation}:{Interlocked.Increment(ref _nextHandleSeq)}";
-        InMemoryBrowserBackend directBackend = new(handleId, snapshot, handleModeRequested, handleModeEffective);
+        InMemoryBrowserBackend directBackend = new(handleId, snapshot, handleModeRequested, handleModeEffective, writeSync);
+        OnBackendCreated?.Invoke(canonicalEntryKey, directBackend);
         EntryBinding directBinding = new(
             canonicalEntryKey: canonicalEntryKey,
             originalRequestedPath: requestedPath,
@@ -664,6 +799,10 @@ public sealed class InMemoryBrowserNamespaceBackend : IBrowserNamespaceBackend
                         HandleModeEffective = "readwrite",
                     };
                     _entries[canonicalEntryKey] = record;
+                    if (TryExtractRelativeKey(canonicalEntryKey, out string createdRelKey))
+                    {
+                        Mount.AdmitEntry(createdRelKey, BrowserAccessRights.CreateAndReadWrite);
+                    }
                     snapshot = [];
                     incarnation = newIncarnation;
                     existedBefore = false;
@@ -687,7 +826,7 @@ public sealed class InMemoryBrowserNamespaceBackend : IBrowserNamespaceBackend
                     Binding: null,
                     BackendHandle: null,
                     ExistedBefore: true,
-                    NativeCauseCode: BrowserReceiptTranslator.CausePermissionDenied,
+                    NativeCauseCode: BrowserReceiptTranslator.CauseAlreadyExists,
                     ExceptionName: "InvalidModificationError",
                     FailureDetail: $"Exclusive create refused because entry '{canonicalEntryKey}' already exists (II-14 §5.1).");
             }
@@ -732,8 +871,12 @@ public sealed class InMemoryBrowserNamespaceBackend : IBrowserNamespaceBackend
                 FailureDetail: $"{modeCheck.RefusalReason}: {modeCheck.Detail}");
         }
 
+        Action<byte[]>? writeSync = requestedRights != BrowserAccessRights.ReadOnly
+            ? updated => SyncEntryBytesIfIncarnationMatches(canonicalEntryKey, incarnation, updated)
+            : null;
         string handleId = $"broker:{canonicalEntryKey}#{incarnation}:{Interlocked.Increment(ref _nextHandleSeq)}";
-        InMemoryBrowserBackend backend = new(handleId, snapshot, recordModeRequested, recordModeEffective);
+        InMemoryBrowserBackend backend = new(handleId, snapshot, recordModeRequested, recordModeEffective, writeSync);
+        OnBackendCreated?.Invoke(canonicalEntryKey, backend);
         EntryBinding binding = new(
             canonicalEntryKey: canonicalEntryKey,
             originalRequestedPath: originalRequestedPath,
@@ -756,6 +899,18 @@ public sealed class InMemoryBrowserNamespaceBackend : IBrowserNamespaceBackend
             Binding: binding,
             BackendHandle: backend,
             ExistedBefore: existedBefore);
+    }
+
+    private void SyncEntryBytesIfIncarnationMatches(string canonicalEntryKey, ulong expectedIncarnation, byte[] updatedBytes)
+    {
+        lock (_gate)
+        {
+            if (_entries.TryGetValue(canonicalEntryKey, out MountedEntryRecord? record) &&
+                record.Incarnation == expectedIncarnation)
+            {
+                record.Bytes = updatedBytes;
+            }
+        }
     }
 }
 

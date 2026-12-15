@@ -593,9 +593,12 @@ public sealed class BrowserSpillBackingPool
 {
     private readonly Lock _gate = new();
     private readonly Queue<IPositionedFile> _preparedBacking;
+    private readonly HashSet<IPositionedFile> _checkedOut = new(ReferenceEqualityComparer.Instance);
+    private readonly HashSet<IPositionedFile> _preparedSet = new(ReferenceEqualityComparer.Instance);
     private readonly Func<int, IPositionedFile?>? _brokerGrowthAllocator;
     private readonly int _maxTotalBackings;
     private int _allocatedTotal;
+    private int _releasedTotal;
 
     public BrowserSpillBackingPool(
         IEnumerable<IPositionedFile> preparedBacking,
@@ -604,10 +607,16 @@ public sealed class BrowserSpillBackingPool
     {
         ArgumentNullException.ThrowIfNull(preparedBacking);
         _preparedBacking = new Queue<IPositionedFile>(preparedBacking);
+        foreach (IPositionedFile prepared in _preparedBacking)
+        {
+            _preparedSet.Add(prepared);
+        }
         ArgumentOutOfRangeException.ThrowIfLessThan(maxTotalBackings, _preparedBacking.Count);
         _maxTotalBackings = maxTotalBackings;
         _brokerGrowthAllocator = brokerGrowthAllocator;
     }
+
+    public int MaxTotalBackings => _maxTotalBackings;
 
     public int PreparedAvailable
     {
@@ -631,6 +640,28 @@ public sealed class BrowserSpillBackingPool
         }
     }
 
+    public int ActiveCheckedOut
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _checkedOut.Count;
+            }
+        }
+    }
+
+    public int ReleasedTotal
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _releasedTotal;
+            }
+        }
+    }
+
     public BrowserSpillBackingResult AcquireBacking()
     {
         int reservedSlotIndex;
@@ -640,10 +671,12 @@ public sealed class BrowserSpillBackingPool
         {
             if (_preparedBacking.Count > 0)
             {
+                IPositionedFile prepared = _preparedBacking.Dequeue();
                 _allocatedTotal++;
+                _checkedOut.Add(prepared);
                 return new BrowserSpillBackingResult(
                     true,
-                    _preparedBacking.Dequeue(),
+                    prepared,
                     false,
                     null,
                     "Acquired pre-prepared direct spill backing.");
@@ -703,11 +736,97 @@ public sealed class BrowserSpillBackingPool
                 "Broker failed to allocate additional spill backing (quota or storage refusal).");
         }
 
+        lock (_gate)
+        {
+            _checkedOut.Add(grown);
+        }
+
         return new BrowserSpillBackingResult(
             true,
             grown,
             true,
             null,
             "Acquired dynamically grown spill backing via broker.");
+    }
+
+    /// <summary>
+    /// Reclaims a previously acquired spill backing (<c>WASM-SPILL</c>, <c>T-PLAT-06/16</c>):
+    /// returns reusable prepared backings (truncated to 0 bytes) to the prepared queue when requested, or disposes
+    /// dynamically grown broker backings and decrements <see cref="AllocatedTotal"/> cleanly.
+    /// </summary>
+    public bool ReleaseBacking(IPositionedFile backing, bool returnPreparedToPool = true)
+    {
+        ArgumentNullException.ThrowIfNull(backing);
+
+        bool wasPrepared;
+        lock (_gate)
+        {
+            if (!_checkedOut.Remove(backing))
+            {
+                return false;
+            }
+            wasPrepared = _preparedSet.Contains(backing);
+        }
+
+        bool recycled = false;
+        if (wasPrepared && returnPreparedToPool)
+        {
+            try
+            {
+                FileOperationResult trunc = backing.SetExtent(0);
+                recycled = trunc.Succeeded;
+            }
+            catch
+            {
+                recycled = false;
+            }
+        }
+
+        if (!recycled)
+        {
+            try
+            {
+                backing.Dispose();
+            }
+            catch
+            {
+                // Best-effort disposal during spill settlement; slot capacity still reclaims.
+            }
+        }
+
+        lock (_gate)
+        {
+            if (recycled)
+            {
+                _preparedBacking.Enqueue(backing);
+            }
+            if (_allocatedTotal > 0)
+            {
+                _allocatedTotal--;
+            }
+            _releasedTotal++;
+        }
+
+        return true;
+    }
+
+    /// <summary>Reclaims all currently checked-out spill backings (used on cancellation, close, or broker-loss cleanup).</summary>
+    public int ReclaimAll(bool returnPreparedToPool = false)
+    {
+        IPositionedFile[] snapshot;
+        lock (_gate)
+        {
+            snapshot = [.. _checkedOut];
+        }
+
+        int reclaimed = 0;
+        foreach (IPositionedFile backing in snapshot)
+        {
+            if (ReleaseBacking(backing, returnPreparedToPool))
+            {
+                reclaimed++;
+            }
+        }
+        return reclaimed;
     }
 }
