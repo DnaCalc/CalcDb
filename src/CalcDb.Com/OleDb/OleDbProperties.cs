@@ -134,8 +134,7 @@ internal sealed unsafe class OleDbDataSourceProperties
     /// <summary>
     /// Validates <c>DBPROP_INIT_MODE</c> against the ACE mode matrix (<c>r-oledb-odbc/prop-modes</c>,
     /// <c>r-q41-create-session-counter/excl-open-ado-*</c>): Modes 0, 1, 3, 12, 13, 16, 17, 19 are admitted
-    /// (note: Modes 12/13 open read-only via <c>SessionFile.OpenReader</c> in this read-only slice without
-    /// exclusive file-lock enforcement, which stays open for <c>W-L5/commands-updates-consumers</c> <c>wqqp</c>);
+    /// (Modes 12/13 open with exclusive lock semantics via <c>ComDatabaseSession</c> in <c>W-L5/commands-updates-consumers</c>);
     /// Modes 2, 5, 11, 15 fail Open with <c>DB_E_ERRORSOCCURRED</c> (0x80040E21).
     /// </summary>
     public static bool IsSupportedOpenMode(int mode) => mode is
@@ -796,25 +795,39 @@ internal sealed unsafe class OleDbDataSourceProperties
 }
 
 /// <summary>
-/// Immutable negotiated rowset property policy (<c>DBPROPSET_ROWSET</c>; W-L5/factory-rowset, <c>OLE-PROP</c>, II-14 §27).
-/// Effective properties and <c>QueryInterface</c> support are guaranteed to agree: <c>IRowsetLocate</c> is exposed
-/// if and only if <see cref="IRowsetLocate"/> is true, and <c>IRowsetChange</c> / <c>IRowsetUpdate</c> are refused
-/// until <c>W-L5/commands-updates-consumers</c> (<c>wqqp</c>).
+/// Immutable negotiated rowset property policy (<c>DBPROPSET_ROWSET</c>; W-L5/factory-rowset &amp;
+/// W-L5/commands-updates-consumers, <c>OLE-PROP</c>, II-14 §27).
+/// Effective properties and <c>QueryInterface</c> support are guaranteed to agree: <c>IRowsetLocate</c>,
+/// <c>IRowsetChange</c>, and <c>IRowsetUpdate</c> are exposed if and only if their effective properties are true.
+/// Each rowset stores its accepted property <see cref="Generation"/> snapshot so subsequent command-property
+/// edits never mutate an existing rowset.
 /// </summary>
 internal sealed unsafe class OleDbRowsetProperties
 {
     public bool Bookmarks { get; init; }
     public bool IRowsetLocate { get; init; }
+    public bool IRowsetChange { get; init; }
+    public bool IRowsetUpdate { get; init; }
+    public int Updatability { get; init; }
+    public bool OwnInsert { get; init; }
+    public bool OwnUpdateDelete { get; init; }
+    public bool CommitPreserve { get; init; }
+    public bool AbortPreserve { get; init; }
     public bool CanHoldRows { get; init; }
     public bool CanFetchBackwards { get; init; }
     public bool CanScrollBackwards { get; init; }
     public int MaxOpenRows { get; init; }
     public int MaxRows { get; init; }
+    public long Generation { get; init; }
+    /// <summary>True when <c>DBPROP_IRowsetLocate</c> or <c>DBPROP_BOOKMARKS</c> was explicitly set to <c>false</c> via <c>SetProperties</c>.</summary>
+    public bool ExplicitLocateDisabled { get; init; }
 
     public static OleDbRowsetProperties Default { get; } = new();
 
     /// <summary>
     /// Negotiate requested <c>DBPROPSET_ROWSET</c> sets before creating a rowset (II-14 §27).
+    /// When <paramref name="baseline"/> is supplied (e.g. incremental <c>ICommandProperties::SetProperties</c>),
+    /// properties omitted from <paramref name="sets"/> inherit their current values from <paramref name="baseline"/>.
     /// Returns <see cref="HResults.S_OK"/>, <see cref="OleDbHResults.DB_S_ERRORSOCCURRED"/> (rowset still created;
     /// optional failures only), or <see cref="OleDbHResults.DB_E_ERRORSOCCURRED"/> (required failure; rowset refused).
     /// </summary>
@@ -822,9 +835,12 @@ internal sealed unsafe class OleDbRowsetProperties
         in Guid requestedIid,
         uint setCount,
         DbPropSet* sets,
-        out OleDbRowsetProperties effective)
+        out OleDbRowsetProperties effective,
+        bool allowUpdates = true,
+        long generation = 0,
+        OleDbRowsetProperties? baseline = null)
     {
-        effective = Default;
+        effective = baseline ?? Default;
         if (setCount > 0 && sets is null)
         {
             return HResults.E_INVALIDARG;
@@ -834,20 +850,33 @@ internal sealed unsafe class OleDbRowsetProperties
         bool bookmarksRequired = false;
         bool? reqLocate = null;
         bool locateRequired = false;
+        bool? reqChange = null;
+        bool changeRequired = false;
+        bool? reqUpdate = null;
+        bool updateRequired = false;
+        int? reqUpdatability = null;
+        bool updatabilityRequired = false;
+        bool? reqOwnInsert = null;
+        bool? reqOwnUpdateDelete = null;
+        bool? reqCommitPreserve = null;
+        bool? reqAbortPreserve = null;
         bool? reqCanHoldRows = null;
         bool? reqCanFetchBackwards = null;
         bool fetchBackRequired = false;
         bool? reqCanScrollBackwards = null;
         bool scrollBackRequired = false;
-        int maxOpenRows = 0;
-        int maxRows = 0;
+        int maxOpenRows = baseline?.MaxOpenRows ?? 0;
+        int maxRows = baseline?.MaxRows ?? 0;
 
         int requiredFailures = 0;
         int optionalFailures = 0;
 
-        // Track all occurrences of bookmark/locate and fetch/scroll requests so duplicate entries and conflicts update accurately.
+        // Track all occurrences of interdependent properties so duplicate entries and conflicts update accurately.
         List<(uint Set, uint Prop)>? locatePropRefs = null;
         List<(uint Set, uint Prop)>? bookmarkPropRefs = null;
+        List<(uint Set, uint Prop)>? changePropRefs = null;
+        List<(uint Set, uint Prop)>? updatePropRefs = null;
+        List<(uint Set, uint Prop)>? updatabilityPropRefs = null;
         List<(uint Set, uint Prop)>? fetchBackPropRefs = null;
         List<(uint Set, uint Prop)>? scrollBackPropRefs = null;
 
@@ -880,6 +909,7 @@ internal sealed unsafe class OleDbRowsetProperties
                     prop.PropertyId,
                     in prop.Value,
                     isRequired,
+                    allowUpdates,
                     s,
                     p,
                     ref reqBookmarks,
@@ -888,6 +918,19 @@ internal sealed unsafe class OleDbRowsetProperties
                     ref reqLocate,
                     ref locateRequired,
                     ref locatePropRefs,
+                    ref reqChange,
+                    ref changeRequired,
+                    ref changePropRefs,
+                    ref reqUpdate,
+                    ref updateRequired,
+                    ref updatePropRefs,
+                    ref reqUpdatability,
+                    ref updatabilityRequired,
+                    ref updatabilityPropRefs,
+                    ref reqOwnInsert,
+                    ref reqOwnUpdateDelete,
+                    ref reqCommitPreserve,
+                    ref reqAbortPreserve,
                     ref reqCanHoldRows,
                     ref reqCanFetchBackwards,
                     ref fetchBackRequired,
@@ -930,30 +973,68 @@ internal sealed unsafe class OleDbRowsetProperties
             }
         }
 
+        // 1b. Requested interface IRowsetChange / IRowsetUpdate implies corresponding DBPROP (if updates allowed).
+        if (requestedIid == OleDbIids.IRowsetChange || requestedIid == OleDbIids.IRowsetUpdate)
+        {
+            if (!allowUpdates)
+            {
+                requiredFailures++;
+            }
+            else
+            {
+                if (reqChange == false)
+                {
+                    MarkConflicting(sets, changePropRefs);
+                    if (changeRequired) requiredFailures++; else { optionalFailures++; reqChange = true; }
+                }
+                else
+                {
+                    reqChange = true;
+                    changeRequired = true;
+                }
+
+                if (requestedIid == OleDbIids.IRowsetUpdate)
+                {
+                    if (reqUpdate == false)
+                    {
+                        MarkConflicting(sets, updatePropRefs);
+                        if (updateRequired) requiredFailures++; else { optionalFailures++; reqUpdate = true; }
+                    }
+                    else
+                    {
+                        reqUpdate = true;
+                        updateRequired = true;
+                    }
+                }
+            }
+        }
+
         // 2. IRowsetLocate = true requires Bookmarks = true (conflict if Bookmarks = false was also requested).
-        bool finalLocate = reqLocate ?? false;
-        bool finalBookmarks = reqBookmarks ?? false;
+        bool finalLocate = reqLocate ?? (baseline?.IRowsetLocate ?? false);
+        bool finalBookmarks = reqBookmarks ?? (baseline?.Bookmarks ?? false);
         if (finalLocate && reqBookmarks == false)
         {
-            if (bookmarksRequired)
+            if (reqLocate is null)
+            {
+                // IRowsetLocate came only from baseline; turning off Bookmarks disables inherited IRowsetLocate cleanly.
+                finalLocate = false;
+            }
+            else if (bookmarksRequired)
             {
                 MarkConflicting(sets, locatePropRefs);
                 if (locateRequired)
                 {
-                    // Both REQUIRED -> mark both conflicting and fail DB_E_ERRORSOCCURRED.
                     MarkConflicting(sets, bookmarkPropRefs);
                     requiredFailures++;
                 }
                 else
                 {
-                    // Bookmarks=false (REQUIRED) wins over IRowsetLocate=true (OPTIONAL): keep winner OK!
                     optionalFailures++;
                     finalLocate = false;
                 }
             }
             else
             {
-                // IRowsetLocate=true wins over Bookmarks=false (OPTIONAL): mark only the losing OPTIONAL Bookmarks conflicting.
                 MarkConflicting(sets, bookmarkPropRefs);
                 optionalFailures++;
                 finalBookmarks = true;
@@ -965,34 +1046,131 @@ internal sealed unsafe class OleDbRowsetProperties
         }
         else if (finalBookmarks && reqLocate is null)
         {
-            // Bookmarks enabled exposes IRowsetLocate consistently with OLE DB bookmark rowsets.
             finalLocate = true;
         }
 
-        // 3. CanFetchBackwards = true requires CanScrollBackwards = true (conflict if CanScrollBackwards = false was requested).
-        bool finalFetchBack = reqCanFetchBackwards ?? false;
-        bool finalScrollBack = reqCanScrollBackwards ?? false;
+        // 3. IRowsetUpdate = true requires IRowsetChange = true, and Updatability != 0 implies IRowsetChange = true.
+        bool finalUpdate = reqUpdate ?? (baseline?.IRowsetUpdate ?? false);
+        bool finalChange = reqChange ?? (baseline?.IRowsetChange ?? false);
+        if (finalUpdate && reqChange == false)
+        {
+            if (reqUpdate is null)
+            {
+                finalUpdate = false;
+            }
+            else if (changeRequired)
+            {
+                MarkConflicting(sets, updatePropRefs);
+                if (updateRequired)
+                {
+                    MarkConflicting(sets, changePropRefs);
+                    requiredFailures++;
+                }
+                else
+                {
+                    optionalFailures++;
+                    finalUpdate = false;
+                }
+            }
+            else
+            {
+                MarkConflicting(sets, changePropRefs);
+                optionalFailures++;
+                finalChange = true;
+            }
+        }
+        else if (finalUpdate)
+        {
+            finalChange = true;
+        }
+
+        int inheritedUpdatability = baseline is not null && baseline.Updatability != 0
+            ? baseline.Updatability
+            : OleDbConstants.DBPROPVAL_UP_ALL;
+        int finalUpdatability = reqUpdatability ?? (finalChange ? inheritedUpdatability : 0);
+        if (reqUpdatability is > 0 && reqChange == false)
+        {
+            if (changeRequired)
+            {
+                MarkConflicting(sets, updatabilityPropRefs);
+                if (updatabilityRequired)
+                {
+                    MarkConflicting(sets, changePropRefs);
+                    requiredFailures++;
+                }
+                else
+                {
+                    optionalFailures++;
+                    finalUpdatability = 0;
+                }
+            }
+            else
+            {
+                MarkConflicting(sets, changePropRefs);
+                optionalFailures++;
+                finalChange = true;
+            }
+        }
+        else if (reqUpdatability is > 0)
+        {
+            finalChange = true;
+        }
+        else if (finalChange && reqUpdatability == 0)
+        {
+            if (reqChange is null && reqUpdate is null)
+            {
+                finalChange = false;
+                finalUpdate = false;
+            }
+            else if (updatabilityRequired)
+            {
+                MarkConflicting(sets, changePropRefs);
+                MarkConflicting(sets, updatePropRefs);
+                if (changeRequired || updateRequired)
+                {
+                    MarkConflicting(sets, updatabilityPropRefs);
+                    requiredFailures++;
+                }
+                else
+                {
+                    optionalFailures++;
+                    finalChange = false;
+                    finalUpdate = false;
+                }
+            }
+            else
+            {
+                MarkConflicting(sets, updatabilityPropRefs);
+                optionalFailures++;
+                finalUpdatability = OleDbConstants.DBPROPVAL_UP_ALL;
+            }
+        }
+
+        // 4. CanFetchBackwards = true requires CanScrollBackwards = true (conflict if CanScrollBackwards = false was requested).
+        bool finalFetchBack = reqCanFetchBackwards ?? (baseline?.CanFetchBackwards ?? false);
+        bool finalScrollBack = reqCanScrollBackwards ?? (baseline?.CanScrollBackwards ?? false);
         if (finalFetchBack && reqCanScrollBackwards == false)
         {
-            if (scrollBackRequired)
+            if (reqCanFetchBackwards is null)
+            {
+                finalFetchBack = false;
+            }
+            else if (scrollBackRequired)
             {
                 MarkConflicting(sets, fetchBackPropRefs);
                 if (fetchBackRequired)
                 {
-                    // Both REQUIRED -> mark both conflicting and fail DB_E_ERRORSOCCURRED.
                     MarkConflicting(sets, scrollBackPropRefs);
                     requiredFailures++;
                 }
                 else
                 {
-                    // CanScrollBackwards=false (REQUIRED) wins over CanFetchBackwards=true (OPTIONAL): keep winner OK!
                     optionalFailures++;
                     finalFetchBack = false;
                 }
             }
             else
             {
-                // CanFetchBackwards=true wins over CanScrollBackwards=false (OPTIONAL): mark only the losing OPTIONAL property conflicting.
                 MarkConflicting(sets, scrollBackPropRefs);
                 optionalFailures++;
                 finalScrollBack = true;
@@ -1008,19 +1186,92 @@ internal sealed unsafe class OleDbRowsetProperties
             return OleDbHResults.DB_E_ERRORSOCCURRED;
         }
 
+        bool explicitLocateDisabled = reqLocate == false || reqBookmarks == false
+            ? !finalLocate
+            : (reqLocate == true || reqBookmarks == true ? false : (baseline?.ExplicitLocateDisabled ?? false));
+
         effective = new OleDbRowsetProperties
         {
             Bookmarks = finalBookmarks,
             IRowsetLocate = finalLocate,
-            CanHoldRows = reqCanHoldRows ?? false,
+            IRowsetChange = finalChange,
+            IRowsetUpdate = finalUpdate,
+            Updatability = finalChange ? finalUpdatability : 0,
+            OwnInsert = reqOwnInsert ?? (baseline is not null && baseline.IRowsetChange == finalChange ? baseline.OwnInsert : finalChange),
+            OwnUpdateDelete = reqOwnUpdateDelete ?? (baseline is not null && baseline.IRowsetChange == finalChange ? baseline.OwnUpdateDelete : finalChange),
+            CommitPreserve = reqCommitPreserve ?? (baseline?.CommitPreserve ?? false),
+            AbortPreserve = reqAbortPreserve ?? (baseline?.AbortPreserve ?? false),
+            CanHoldRows = reqCanHoldRows ?? (baseline?.CanHoldRows ?? false),
             CanFetchBackwards = finalFetchBack,
             CanScrollBackwards = finalScrollBack,
             MaxOpenRows = maxOpenRows,
             MaxRows = maxRows,
+            Generation = generation,
+            ExplicitLocateDisabled = explicitLocateDisabled,
         };
 
         return optionalFailures > 0 ? OleDbHResults.DB_S_ERRORSOCCURRED : HResults.S_OK;
     }
+
+    public OleDbRowsetProperties WithReadOnlyOverride(long generation) => new()
+    {
+        Bookmarks = Bookmarks,
+        IRowsetLocate = IRowsetLocate,
+        IRowsetChange = false,
+        IRowsetUpdate = false,
+        Updatability = 0,
+        OwnInsert = false,
+        OwnUpdateDelete = false,
+        CommitPreserve = CommitPreserve,
+        AbortPreserve = AbortPreserve,
+        CanHoldRows = CanHoldRows,
+        CanFetchBackwards = CanFetchBackwards,
+        CanScrollBackwards = CanScrollBackwards,
+        MaxOpenRows = MaxOpenRows,
+        MaxRows = MaxRows,
+        Generation = generation,
+        ExplicitLocateDisabled = ExplicitLocateDisabled,
+    };
+
+    public OleDbRowsetProperties WithLocateEnabled(long generation) => new()
+    {
+        Bookmarks = true,
+        IRowsetLocate = true,
+        IRowsetChange = IRowsetChange,
+        IRowsetUpdate = IRowsetUpdate,
+        Updatability = Updatability,
+        OwnInsert = OwnInsert,
+        OwnUpdateDelete = OwnUpdateDelete,
+        CommitPreserve = CommitPreserve,
+        AbortPreserve = AbortPreserve,
+        CanHoldRows = CanHoldRows,
+        CanFetchBackwards = CanFetchBackwards,
+        CanScrollBackwards = CanScrollBackwards,
+        MaxOpenRows = MaxOpenRows,
+        MaxRows = MaxRows,
+        Generation = generation,
+        ExplicitLocateDisabled = false,
+    };
+
+    public OleDbRowsetProperties WithGeneration(long generation) => new()
+    {
+        Bookmarks = Bookmarks,
+        IRowsetLocate = IRowsetLocate,
+        IRowsetChange = IRowsetChange,
+        IRowsetUpdate = IRowsetUpdate,
+        Updatability = Updatability,
+        OwnInsert = OwnInsert,
+        OwnUpdateDelete = OwnUpdateDelete,
+        CommitPreserve = CommitPreserve,
+        AbortPreserve = AbortPreserve,
+        CanHoldRows = CanHoldRows,
+        CanFetchBackwards = CanFetchBackwards,
+        CanScrollBackwards = CanScrollBackwards,
+        MaxOpenRows = MaxOpenRows,
+        MaxRows = MaxRows,
+        Generation = generation,
+        ExplicitLocateDisabled = ExplicitLocateDisabled,
+    };
 
     private static void MarkConflicting(DbPropSet* sets, List<(uint Set, uint Prop)>? refs)
     {
@@ -1038,6 +1289,7 @@ internal sealed unsafe class OleDbRowsetProperties
         uint propId,
         in NativeVariant val,
         bool isRequired,
+        bool allowUpdates,
         uint setIndex,
         uint propIndex,
         ref bool? reqBookmarks,
@@ -1046,6 +1298,19 @@ internal sealed unsafe class OleDbRowsetProperties
         ref bool? reqLocate,
         ref bool locateRequired,
         ref List<(uint Set, uint Prop)>? locatePropRefs,
+        ref bool? reqChange,
+        ref bool changeRequired,
+        ref List<(uint Set, uint Prop)>? changePropRefs,
+        ref bool? reqUpdate,
+        ref bool updateRequired,
+        ref List<(uint Set, uint Prop)>? updatePropRefs,
+        ref int? reqUpdatability,
+        ref bool updatabilityRequired,
+        ref List<(uint Set, uint Prop)>? updatabilityPropRefs,
+        ref bool? reqOwnInsert,
+        ref bool? reqOwnUpdateDelete,
+        ref bool? reqCommitPreserve,
+        ref bool? reqAbortPreserve,
         ref bool? reqCanHoldRows,
         ref bool? reqCanFetchBackwards,
         ref bool fetchBackRequired,
@@ -1093,6 +1358,88 @@ internal sealed unsafe class OleDbRowsetProperties
                 reqLocate = loc;
                 locateRequired |= isRequired;
                 (locatePropRefs ??= []).Add((setIndex, propIndex));
+                return OleDbConstants.DBPROPSTATUS_OK;
+
+            case OleDbPropIds.IRowsetChange:
+                if (!OleDbVariantHelper.TryGetBool(val, out bool chg))
+                {
+                    return OleDbConstants.DBPROPSTATUS_BADVALUE;
+                }
+                if (chg && !allowUpdates)
+                {
+                    return OleDbConstants.DBPROPSTATUS_NOTSUPPORTED;
+                }
+                reqChange = chg;
+                changeRequired |= isRequired;
+                (changePropRefs ??= []).Add((setIndex, propIndex));
+                return OleDbConstants.DBPROPSTATUS_OK;
+
+            case OleDbPropIds.IRowsetUpdate:
+                if (!OleDbVariantHelper.TryGetBool(val, out bool upd))
+                {
+                    return OleDbConstants.DBPROPSTATUS_BADVALUE;
+                }
+                if (upd && !allowUpdates)
+                {
+                    return OleDbConstants.DBPROPSTATUS_NOTSUPPORTED;
+                }
+                reqUpdate = upd;
+                updateRequired |= isRequired;
+                (updatePropRefs ??= []).Add((setIndex, propIndex));
+                return OleDbConstants.DBPROPSTATUS_OK;
+
+            case OleDbPropIds.Updatability:
+                if (!OleDbVariantHelper.TryGetI4(val, out int updMask) || (updMask & ~OleDbConstants.DBPROPVAL_UP_ALL) != 0)
+                {
+                    return OleDbConstants.DBPROPSTATUS_BADVALUE;
+                }
+                if (updMask != 0 && !allowUpdates)
+                {
+                    return OleDbConstants.DBPROPSTATUS_NOTSUPPORTED;
+                }
+                reqUpdatability = updMask;
+                updatabilityRequired |= isRequired;
+                (updatabilityPropRefs ??= []).Add((setIndex, propIndex));
+                return OleDbConstants.DBPROPSTATUS_OK;
+
+            case OleDbPropIds.OwnInsert:
+                if (!OleDbVariantHelper.TryGetBool(val, out bool ownIns))
+                {
+                    return OleDbConstants.DBPROPSTATUS_BADVALUE;
+                }
+                if (ownIns && !allowUpdates)
+                {
+                    return OleDbConstants.DBPROPSTATUS_NOTSUPPORTED;
+                }
+                reqOwnInsert = ownIns;
+                return OleDbConstants.DBPROPSTATUS_OK;
+
+            case OleDbPropIds.OwnUpdateDelete:
+                if (!OleDbVariantHelper.TryGetBool(val, out bool ownUpdDel))
+                {
+                    return OleDbConstants.DBPROPSTATUS_BADVALUE;
+                }
+                if (ownUpdDel && !allowUpdates)
+                {
+                    return OleDbConstants.DBPROPSTATUS_NOTSUPPORTED;
+                }
+                reqOwnUpdateDelete = ownUpdDel;
+                return OleDbConstants.DBPROPSTATUS_OK;
+
+            case OleDbPropIds.CommitPreserve:
+                if (!OleDbVariantHelper.TryGetBool(val, out bool commitPres))
+                {
+                    return OleDbConstants.DBPROPSTATUS_BADVALUE;
+                }
+                reqCommitPreserve = commitPres;
+                return OleDbConstants.DBPROPSTATUS_OK;
+
+            case OleDbPropIds.AbortPreserve:
+                if (!OleDbVariantHelper.TryGetBool(val, out bool abortPres))
+                {
+                    return OleDbConstants.DBPROPSTATUS_BADVALUE;
+                }
+                reqAbortPreserve = abortPres;
                 return OleDbConstants.DBPROPSTATUS_OK;
 
             case OleDbPropIds.CanHoldRows:
@@ -1143,30 +1490,15 @@ internal sealed unsafe class OleDbRowsetProperties
             case OleDbPropIds.ImmobileRows:
             case OleDbPropIds.LiteralBookmarks:
             case OleDbPropIds.OrderedBookmarks:
-            case OleDbPropIds.CommitPreserve:
-            case OleDbPropIds.AbortPreserve:
                 return OleDbConstants.DBPROPSTATUS_NOTSETTABLE;
 
-            // Mutation interfaces/properties belong to W-L5/commands-updates-consumers (wqqp):
-            // setting false/0 is accepted; setting true/non-zero is cleanly refused DBPROPSTATUS_NOTSUPPORTED.
-            case OleDbPropIds.IRowsetChange:
-            case OleDbPropIds.IRowsetUpdate:
-            case OleDbPropIds.OwnInsert:
-            case OleDbPropIds.OwnUpdateDelete:
             case OleDbPropIds.OtherInsert:
             case OleDbPropIds.OtherUpdateDelete:
-                if (!OleDbVariantHelper.TryGetBool(val, out bool mutFlag))
+                if (!OleDbVariantHelper.TryGetBool(val, out bool otherFlag))
                 {
                     return OleDbConstants.DBPROPSTATUS_BADVALUE;
                 }
-                return !mutFlag ? OleDbConstants.DBPROPSTATUS_OK : OleDbConstants.DBPROPSTATUS_NOTSUPPORTED;
-
-            case OleDbPropIds.Updatability:
-                if (!OleDbVariantHelper.TryGetI4(val, out int upd))
-                {
-                    return OleDbConstants.DBPROPSTATUS_BADVALUE;
-                }
-                return upd == 0 ? OleDbConstants.DBPROPSTATUS_OK : OleDbConstants.DBPROPSTATUS_NOTSUPPORTED;
+                return !otherFlag ? OleDbConstants.DBPROPSTATUS_OK : OleDbConstants.DBPROPSTATUS_NOTSUPPORTED;
 
             default:
                 return OleDbConstants.DBPROPSTATUS_NOTSUPPORTED;
@@ -1332,15 +1664,27 @@ internal sealed unsafe class OleDbRowsetProperties
                 value = OleDbVariantHelper.FromBool(Bookmarks);
                 return true;
             case OleDbPropIds.ImmobileRows:
-            case OleDbPropIds.IRowsetChange:
-            case OleDbPropIds.IRowsetUpdate:
-            case OleDbPropIds.OwnInsert:
-            case OleDbPropIds.OwnUpdateDelete:
             case OleDbPropIds.OtherInsert:
             case OleDbPropIds.OtherUpdateDelete:
-            case OleDbPropIds.CommitPreserve:
-            case OleDbPropIds.AbortPreserve:
                 value = OleDbVariantHelper.FromBool(false);
+                return true;
+            case OleDbPropIds.IRowsetChange:
+                value = OleDbVariantHelper.FromBool(IRowsetChange);
+                return true;
+            case OleDbPropIds.IRowsetUpdate:
+                value = OleDbVariantHelper.FromBool(IRowsetUpdate);
+                return true;
+            case OleDbPropIds.OwnInsert:
+                value = OleDbVariantHelper.FromBool(OwnInsert);
+                return true;
+            case OleDbPropIds.OwnUpdateDelete:
+                value = OleDbVariantHelper.FromBool(OwnUpdateDelete);
+                return true;
+            case OleDbPropIds.CommitPreserve:
+                value = OleDbVariantHelper.FromBool(CommitPreserve);
+                return true;
+            case OleDbPropIds.AbortPreserve:
+                value = OleDbVariantHelper.FromBool(AbortPreserve);
                 return true;
             case OleDbPropIds.CanHoldRows:
                 value = OleDbVariantHelper.FromBool(CanHoldRows);
@@ -1358,7 +1702,7 @@ internal sealed unsafe class OleDbRowsetProperties
                 value = OleDbVariantHelper.FromI4(MaxRows);
                 return true;
             case OleDbPropIds.Updatability:
-                value = OleDbVariantHelper.FromI4(0);
+                value = OleDbVariantHelper.FromI4(Updatability);
                 return true;
             default:
                 value = default;
