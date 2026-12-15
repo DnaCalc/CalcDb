@@ -576,14 +576,23 @@ public sealed unsafe class Wave85ComDaoTxnParamsMetaTests : IDisposable
             Ok(Method(ut7, "Close"));
         }
 
-        // Lower-layer CalcDb.Sql refusals (outside Track 2 ownership) remain cleanly refused by name:
-        // - ub3 / ut8: src/CalcDb.Sql/SqlUnion.cs:96 (NotModelled.UnionType: Null first arm of distinct UNION over non-text)
-        // - ut5: src/CalcDb.Sql/SelectCursor.cs:6006 (NotModelled.RepresentativeSpelling: equal values spelled differently)
-        // - ut6: src/CalcDb.Sql/SelectCursor.cs:4457 (NotModelled.UnionMemo: distinct UNION over Memo)
-        AssertNotModelled(Method(db, "OpenRecordset", "SELECT Null AS v FROM L UNION SELECT id FROM L", 4), "NotModelled.UnionType");
-        AssertNotModelled(Method(db, "OpenRecordset", "SELECT Null AS v FROM L UNION SELECT c FROM N", 4), "NotModelled.UnionType");
+        // ub3 / ut8 (Wave 86 Track 1: r-sql-1/union-binding #26, r-sql-1/union-types #76): Null-first pure distinct UNION
+        // over Long / Currency now opens cleanly with Type=10, Size=255; ut5 / ut6 stay refused at RepresentativeSpelling.
+        foreach (string nullFirstSql in new[]
+        {
+            "SELECT Null AS v FROM L UNION SELECT id FROM L",
+            "SELECT Null AS v FROM L UNION SELECT c FROM N",
+        })
+        {
+            SelectRecordsetObject nf = OpenSelect(db, nullFirstSql, 4);
+            SelectFieldsObject nfFlds = Recover<SelectFieldsObject>(Ok(Get(nf, "Fields")));
+            SelectFieldObject nf0 = Recover<SelectFieldObject>(Ok(Get(nfFlds, "Item", 0)));
+            Assert.Equal(10, Int16Value(Ok(Get(nf0, "Type"))));
+            Assert.Equal(255, IntValue(Get(nf0, "Size")));
+            Ok(Method(nf, "Close"));
+        }
         AssertNotModelled(Method(db, "OpenRecordset", "SELECT name AS v FROM L UNION SELECT t FROM S", 4), "NotModelled.RepresentativeSpelling");
-        AssertNotModelled(Method(db, "OpenRecordset", "SELECT t AS v FROM S UNION SELECT m FROM S", 4), "NotModelled.UnionMemo");
+        AssertNotModelled(Method(db, "OpenRecordset", "SELECT t AS v FROM S UNION SELECT m FROM S", 4), "NotModelled.RepresentativeSpelling");
     }
 
     [Fact]
