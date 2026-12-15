@@ -33,7 +33,8 @@ public sealed class BrowserPortableCallerRuntime : IDisposable
         PortableWasmAbiHandleTable handles,
         BrowserFileRouteRegistry fileRoutes,
         IBrowserDatabaseRouteProvider routeProvider,
-        IBrowserReaderAdmissionPolicy? readerAdmissionPolicy)
+        IBrowserReaderAdmissionPolicy? readerAdmissionPolicy,
+        IBrowserQueryWriteSeam? queryWriteSeam)
     {
         ActiveBinding = activeBinding;
         RuntimeDomain = DomainParticipantContext.FromBinding(activeBinding);
@@ -47,6 +48,7 @@ public sealed class BrowserPortableCallerRuntime : IDisposable
         FileRoutes = fileRoutes;
         RouteProvider = routeProvider;
         ReaderAdmissionPolicy = readerAdmissionPolicy;
+        QueryWriteSeam = queryWriteSeam;
     }
 
     public ActiveDeploymentBinding ActiveBinding { get; }
@@ -61,6 +63,7 @@ public sealed class BrowserPortableCallerRuntime : IDisposable
     public BrowserFileRouteRegistry FileRoutes { get; }
     public IBrowserDatabaseRouteProvider RouteProvider { get; }
     public IBrowserReaderAdmissionPolicy? ReaderAdmissionPolicy { get; }
+    public IBrowserQueryWriteSeam? QueryWriteSeam { get; }
 
     /// <summary>Honest provenance marker: always <c>false</c> for constructed-model browser runs (<c>R-WASM-1</c>).</summary>
     public bool IsObservedBrowserRuntime => Provenance.IsObservedBrowserRuntime;
@@ -80,7 +83,8 @@ public sealed class BrowserPortableCallerRuntime : IDisposable
         IBrowserDatabaseRouteProvider routeProvider,
         IBrowserReaderAdmissionPolicy? readerAdmissionPolicy = null,
         IEnumerable<string>? admittedHostCapabilities = null,
-        BrowserFileRouteRegistry? fileRoutes = null)
+        BrowserFileRouteRegistry? fileRoutes = null,
+        IBrowserQueryWriteSeam? queryWriteSeam = null)
     {
         ArgumentNullException.ThrowIfNull(activeBinding);
         ArgumentNullException.ThrowIfNull(routeProvider);
@@ -137,7 +141,8 @@ public sealed class BrowserPortableCallerRuntime : IDisposable
             handles,
             effectiveRoutes,
             routeProvider,
-            readerAdmissionPolicy);
+            readerAdmissionPolicy,
+            queryWriteSeam);
 
         // Register both DAO compatibility identity (DAO.DBEngine.120) and CalcDb own identity (CalcDb.DBEngine.120).
         PortableServiceResult<bool> regCompat = activation.RegisterClass(

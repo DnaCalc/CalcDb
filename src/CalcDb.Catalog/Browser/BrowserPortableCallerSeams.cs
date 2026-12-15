@@ -17,7 +17,8 @@ public sealed record BrowserOpenRouteRequest(
     bool Exclusive,
     string Connect,
     ActiveDeploymentBinding ActiveBinding,
-    CallDomainId CallDomain);
+    CallDomainId CallDomain,
+    CancellationToken Cancellation = default);
 
 /// <summary>
 /// Disposable multi-reader admission lease returned by <see cref="IBrowserReaderAdmissionPolicy"/>
@@ -101,6 +102,19 @@ public interface IBrowserDynamicRouteAcquirer
 }
 
 /// <summary>
+/// Extension seam for downstream <c>W-08/browser-query-write</c> (<c>stzj</c>, <c>II-16 §24</c> F-221 line 690):
+/// enables future writable browser opens, <c>CreateDatabase</c>, and Access SQL queries/action statements over
+/// direct or broker-owned sessions without duplicating <see cref="PortableDaoDbEngine"/> or <see cref="PortableDaoDatabase"/>.
+/// Absent in <c>W-08/browser-dynamic-path</c>, keeping writable opens (<c>NotImplemented.BrowserWritableOpen</c>) and
+/// SQL queries (<c>NotModelled.BrowserQueryOrWrite</c>) honestly refused.
+/// </summary>
+public interface IBrowserQueryWriteSeam
+{
+    bool SupportsWritableOpen { get; }
+    bool SupportsSqlQueries { get; }
+}
+
+/// <summary>
 /// Owned route lease returned by <see cref="IBrowserDatabaseRouteProvider.TryAcquire"/> and released deterministically
 /// when the opened <see cref="PortableDaoDatabase"/> closes.
 /// </summary>
@@ -118,7 +132,9 @@ public sealed class BrowserOpenRouteLease : IDisposable
         bool ownsCacheSession = false,
         Action? onRelease = null,
         bool isSharedCacheSession = false,
-        ulong? snapshotGenerationTag = null)
+        ulong? snapshotGenerationTag = null,
+        BrowserLifecycleSupervisor? lifecycleSupervisor = null,
+        Func<BrowserPrimitiveResult>? closeHandleAction = null)
     {
         ArgumentNullException.ThrowIfNull(cacheSession);
         CanonicalFileKey = canonicalFileKey;
@@ -130,6 +146,8 @@ public sealed class BrowserOpenRouteLease : IDisposable
         _onRelease = onRelease;
         IsSharedCacheSession = isSharedCacheSession;
         SnapshotGenerationTag = snapshotGenerationTag;
+        LifecycleSupervisor = lifecycleSupervisor;
+        CloseHandleAction = closeHandleAction;
     }
 
     public string CanonicalFileKey { get; }
@@ -140,6 +158,8 @@ public sealed class BrowserOpenRouteLease : IDisposable
     public bool OwnsCacheSession { get; }
     public bool IsSharedCacheSession { get; }
     public ulong? SnapshotGenerationTag { get; }
+    public BrowserLifecycleSupervisor? LifecycleSupervisor { get; }
+    public Func<BrowserPrimitiveResult>? CloseHandleAction { get; }
     public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
 
     public void Dispose()

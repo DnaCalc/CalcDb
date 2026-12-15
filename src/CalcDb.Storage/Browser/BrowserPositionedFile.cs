@@ -1,5 +1,29 @@
 namespace CalcDb.Storage.Browser;
 
+/// <summary>Result returned by the reacquisition delegate when quiescently migrating a <see cref="BrowserPositionedFile"/> from direct to broker route (<c>II-14 §5</c>).</summary>
+public sealed record BrowserBrokerRouteReacquisition(
+    bool Succeeded,
+    EntryBinding? NewBinding,
+    BrowserMailboxTransferClient? BrokerClient,
+    BrokerHandle BrokerHandle,
+    int MailboxArenaCapacity,
+    ulong ObservedExtent,
+    bool ViewContinuityVerified,
+    IBrowserLease? NewLease = null,
+    Action? CloseOnRollback = null,
+    string? FailureReason = null,
+    SemaphoreSlim? SharedMailboxGate = null);
+
+/// <summary>Result returned by the reacquisition delegate when quiescently migrating a <see cref="BrowserPositionedFile"/> from broker to direct route (<c>II-14 §5</c>).</summary>
+public sealed record BrowserDirectRouteReacquisition(
+    bool Succeeded,
+    EntryBinding? NewBinding,
+    IBrowserSyncHandleBackend? DirectBackend,
+    ulong ObservedExtent,
+    bool ViewContinuityVerified,
+    IBrowserLease? NewLease = null,
+    string? FailureReason = null);
+
 /// <summary>
 /// Positioned browser storage adapter implementing <see cref="IPositionedFile"/> over either a direct prepared handle
 /// (<see cref="BrowserRouteKind.DirectPreparedHandle"/> / <see cref="BrowserRouteKind.PrestagedDirectOnly"/>) or a
@@ -8,11 +32,17 @@ namespace CalcDb.Storage.Browser;
 /// </summary>
 public sealed class BrowserPositionedFile : IPositionedFile
 {
+    private sealed record RouteState(
+        IBrowserSyncHandleBackend? DirectBackend,
+        BrowserMailboxTransferClient? BrokerClient,
+        BrokerHandle BrokerHandle,
+        int MaxChunkBytes,
+        SemaphoreSlim? CloseMailboxGate);
+
+    private readonly Lock _routeLock = new();
     private readonly BrowserFileSession _session;
-    private readonly IBrowserSyncHandleBackend? _directBackend;
-    private readonly BrowserMailboxTransferClient? _brokerClient;
-    private readonly BrokerHandle _brokerHandle;
-    private readonly int _maxChunkBytes;
+    private RouteState _routeState;
+    private bool _handleClosedExplicitly;
     private readonly ulong _maxFormatExtent;
     private readonly string _storagePartitionId;
     private long _nextRequestId;
@@ -27,14 +57,12 @@ public sealed class BrowserPositionedFile : IPositionedFile
         BrowserMailboxTransferClient? brokerClient,
         BrokerHandle brokerHandle,
         int maxChunkBytes,
-        ulong maxFormatExtent)
+        ulong maxFormatExtent,
+        SemaphoreSlim? closeMailboxGate = null)
     {
         _session = session;
         _storagePartitionId = storagePartitionId;
-        _directBackend = directBackend;
-        _brokerClient = brokerClient;
-        _brokerHandle = brokerHandle;
-        _maxChunkBytes = maxChunkBytes;
+        _routeState = new RouteState(directBackend, brokerClient, brokerHandle, maxChunkBytes, closeMailboxGate);
         _maxFormatExtent = maxFormatExtent;
     }
 
@@ -69,7 +97,8 @@ public sealed class BrowserPositionedFile : IPositionedFile
         BrokerHandle brokerHandle,
         int mailboxArenaCapacity,
         string storagePartitionId = "opfs:default",
-        ulong maxFormatExtent = ulong.MaxValue)
+        ulong maxFormatExtent = ulong.MaxValue,
+        SemaphoreSlim? sharedMailboxGate = null)
     {
         ArgumentNullException.ThrowIfNull(session);
         ArgumentNullException.ThrowIfNull(brokerClient);
@@ -90,7 +119,8 @@ public sealed class BrowserPositionedFile : IPositionedFile
             brokerClient: brokerClient,
             brokerHandle: brokerHandle,
             maxChunkBytes: mailboxArenaCapacity,
-            maxFormatExtent: maxFormatExtent);
+            maxFormatExtent: maxFormatExtent,
+            closeMailboxGate: sharedMailboxGate);
     }
 
     public ulong Incarnation => _session.FileIncarnation;
@@ -98,6 +128,9 @@ public sealed class BrowserPositionedFile : IPositionedFile
     public FileIdentity Identity => _session.Binding.ToFileIdentity(_storagePartitionId);
 
     public BrowserFileSession Session => _session;
+
+    /// <summary>Currently active broker handle token, or <see cref="BrokerHandle.Absent"/> when on a direct route.</summary>
+    public BrokerHandle CurrentBrokerHandle => Volatile.Read(ref _routeState).BrokerHandle;
 
     public BrowserVerificationOrigin VerificationOrigin => _session.FaultProfile.VerificationOrigin;
 
@@ -122,12 +155,13 @@ public sealed class BrowserPositionedFile : IPositionedFile
 
         try
         {
-            if (_directBackend is not null)
+            RouteState state = Volatile.Read(ref _routeState);
+            if (state.DirectBackend is { } direct)
             {
                 BrowserPrimitiveResult raw;
                 try
                 {
-                    raw = _directBackend.Read(offset, buffer.Span);
+                    raw = direct.Read(offset, buffer.Span);
                 }
                 catch (Exception ex)
                 {
@@ -137,7 +171,7 @@ public sealed class BrowserPositionedFile : IPositionedFile
                 return BrowserReceiptTranslator.TranslateRead(Incarnation, reqId, reqId, rangeCheck.Range, raw);
             }
 
-            return ReadViaBroker(reqId, offset, buffer, rangeCheck.Range, cancellation);
+            return ReadViaBroker(state, reqId, offset, buffer, rangeCheck.Range, cancellation);
         }
         finally
         {
@@ -166,12 +200,13 @@ public sealed class BrowserPositionedFile : IPositionedFile
 
         try
         {
-            if (_directBackend is not null)
+            RouteState state = Volatile.Read(ref _routeState);
+            if (state.DirectBackend is { } direct)
             {
                 BrowserPrimitiveResult raw;
                 try
                 {
-                    raw = _directBackend.Write(offset, buffer.Span);
+                    raw = direct.Write(offset, buffer.Span);
                 }
                 catch (Exception ex)
                 {
@@ -185,7 +220,7 @@ public sealed class BrowserPositionedFile : IPositionedFile
                 return BrowserReceiptTranslator.TranslateWrite(Incarnation, reqId, reqId, rangeCheck.Range, raw, _session.FaultProfile);
             }
 
-            return WriteViaBroker(reqId, offset, buffer, rangeCheck.Range, cancellation);
+            return WriteViaBroker(state, reqId, offset, buffer, rangeCheck.Range, cancellation);
         }
         finally
         {
@@ -213,12 +248,13 @@ public sealed class BrowserPositionedFile : IPositionedFile
 
         try
         {
-            if (_directBackend is not null)
+            RouteState state = Volatile.Read(ref _routeState);
+            if (state.DirectBackend is { } direct)
             {
                 BrowserPrimitiveResult raw;
                 try
                 {
-                    raw = _directBackend.Flush();
+                    raw = direct.Flush();
                 }
                 catch (Exception ex)
                 {
@@ -230,9 +266,9 @@ public sealed class BrowserPositionedFile : IPositionedFile
                 return receipt;
             }
 
-            BrowserTransferResult result = _brokerClient!.ExecuteSingleRequest(
+            BrowserTransferResult result = state.BrokerClient!.ExecuteSingleRequest(
                 BrowserMailboxOp.Flush,
-                _brokerHandle,
+                state.BrokerHandle,
                 Incarnation,
                 _session.Binding.CanonicalEntryKey,
                 fileOffset: 0,
@@ -271,9 +307,10 @@ public sealed class BrowserPositionedFile : IPositionedFile
 
         try
         {
-            if (_directBackend is not null)
+            RouteState state = Volatile.Read(ref _routeState);
+            if (state.DirectBackend is { } direct)
             {
-                BrowserPrimitiveResult raw = _directBackend.GetSize();
+                BrowserPrimitiveResult raw = direct.GetSize();
                 if (!raw.Succeeded || !raw.ObservedExtent.HasValue)
                 {
                     throw new IOException($"Browser GetSize failed: {raw.Detail ?? raw.ExceptionName}");
@@ -282,9 +319,9 @@ public sealed class BrowserPositionedFile : IPositionedFile
                 return raw.ObservedExtent.Value;
             }
 
-            BrowserTransferResult result = _brokerClient!.ExecuteSingleRequest(
+            BrowserTransferResult result = state.BrokerClient!.ExecuteSingleRequest(
                 BrowserMailboxOp.GetExtent,
-                _brokerHandle,
+                state.BrokerHandle,
                 Incarnation,
                 _session.Binding.CanonicalEntryKey,
                 fileOffset: 0,
@@ -361,11 +398,12 @@ public sealed class BrowserPositionedFile : IPositionedFile
         try
         {
             ulong? extentBefore = _session.ObservedExtent;
-            if (_directBackend is not null)
+            RouteState state = Volatile.Read(ref _routeState);
+            if (state.DirectBackend is { } direct)
             {
                 try
                 {
-                    if (_directBackend.GetSize() is { Succeeded: true, ObservedExtent: ulong liveBefore })
+                    if (direct.GetSize() is { Succeeded: true, ObservedExtent: ulong liveBefore })
                     {
                         extentBefore = liveBefore;
                     }
@@ -378,7 +416,7 @@ public sealed class BrowserPositionedFile : IPositionedFile
                 BrowserPrimitiveResult raw;
                 try
                 {
-                    raw = _directBackend.Truncate(extent);
+                    raw = direct.Truncate(extent);
                 }
                 catch (Exception ex)
                 {
@@ -388,7 +426,7 @@ public sealed class BrowserPositionedFile : IPositionedFile
                 ulong? observedAfter = raw.ObservedExtent;
                 try
                 {
-                    if (_directBackend.GetSize() is { Succeeded: true, ObservedExtent: ulong after })
+                    if (direct.GetSize() is { Succeeded: true, ObservedExtent: ulong after })
                     {
                         observedAfter = after;
                     }
@@ -408,9 +446,9 @@ public sealed class BrowserPositionedFile : IPositionedFile
                 return receipt;
             }
 
-            BrowserTransferResult result = _brokerClient!.ExecuteSingleRequest(
+            BrowserTransferResult result = state.BrokerClient!.ExecuteSingleRequest(
                 BrowserMailboxOp.Truncate,
-                _brokerHandle,
+                state.BrokerHandle,
                 Incarnation,
                 _session.Binding.CanonicalEntryKey,
                 fileOffset: extent,
@@ -447,6 +485,227 @@ public sealed class BrowserPositionedFile : IPositionedFile
         }
     }
 
+    /// <summary>
+    /// Explicitly close the currently active direct or broker handle and return its <see cref="BrowserPrimitiveResult"/>
+    /// for <see cref="BrowserCloseCoordinator.ExecuteControlledClose"/> (<c>WASM-CLOSE</c>, <c>II-14 §8</c>).
+    /// Idempotent with <see cref="Dispose"/> so a subsequent dispose never sends a duplicate <c>CloseHandle</c>.
+    /// </summary>
+    public BrowserPrimitiveResult CloseActiveHandleExplicit()
+    {
+        RouteState state;
+        lock (_routeLock)
+        {
+            if (_handleClosedExplicitly)
+            {
+                return BrowserPrimitiveResult.OkOperation(_session.ObservedExtent);
+            }
+            _handleClosedExplicitly = true;
+            state = _routeState;
+        }
+
+        if (state.DirectBackend is { } direct)
+        {
+            return direct.Close();
+        }
+
+        if (state.BrokerClient is { } client && !state.BrokerHandle.IsAbsent && !_session.IsRevoked)
+        {
+            BrowserTransferResult closeRes = client.ExecuteSingleRequest(
+                BrowserMailboxOp.CloseHandle,
+                state.BrokerHandle,
+                Incarnation,
+                _session.Binding.CanonicalEntryKey,
+                fileOffset: 0,
+                requestedByteCount: 0,
+                writeOrPathPayload: ReadOnlySpan<byte>.Empty,
+                readDestination: Span<byte>.Empty);
+
+            if (closeRes.OutcomeKind == BrowserTransferOutcomeKind.Completed &&
+                closeRes.Response?.TerminalStatus == BrowserMailboxTerminalStatus.Complete)
+            {
+                return BrowserPrimitiveResult.OkOperation(_session.ObservedExtent);
+            }
+
+            int cause = closeRes.Response?.NativeCauseCode is int c and not 0
+                ? c
+                : BrowserReceiptTranslator.CauseSessionRevoked;
+            return BrowserPrimitiveResult.Failure(
+                cause,
+                BrowserReceiptTranslator.MapCauseToExceptionName(cause) ?? "InvalidStateError",
+                closeRes.Detail ?? "Broker CloseHandle did not complete cleanly.");
+        }
+
+        return BrowserPrimitiveResult.OkOperation(_session.ObservedExtent);
+    }
+
+    /// <summary>
+    /// Quiescently migrate this file from <see cref="BrowserRouteKind.DirectPreparedHandle"/> to
+    /// <see cref="BrowserRouteKind.BrokerOwnedHandle"/> via <see cref="BrowserFileSession.MigrateRoute"/> (<c>II-14 §5</c>).
+    /// Swaps the immutable route state atomically BEFORE <c>MigrateRoute</c> clears its migrating gate so no concurrent
+    /// request can ever observe the closed old route, and closes any newly acquired broker handle on rejection (zero leaks).
+    /// </summary>
+    public RouteMigrationResult MigrateToBroker(Func<EntryBinding, BrowserBrokerRouteReacquisition> reacquireBrokerRoute)
+    {
+        ArgumentNullException.ThrowIfNull(reacquireBrokerRoute);
+
+        BrowserBrokerRouteReacquisition? acquired = null;
+        RouteMigrationResult result = _session.MigrateRoute(
+            BrowserRouteKind.BrokerOwnedHandle,
+            closeOldRoute: () =>
+            {
+                RouteState oldState;
+                lock (_routeLock)
+                {
+                    oldState = _routeState;
+                    _handleClosedExplicitly = true;
+                }
+                oldState.DirectBackend?.Close();
+            },
+            reacquire: oldBinding =>
+            {
+                acquired = reacquireBrokerRoute(oldBinding);
+                if (!acquired.Succeeded || acquired.NewBinding is null || acquired.BrokerClient is null || acquired.BrokerHandle.IsAbsent || acquired.MailboxArenaCapacity < 1)
+                {
+                    return new RouteReacquisitionOutcome(
+                        false,
+                        acquired.NewBinding,
+                        acquired.ObservedExtent,
+                        acquired.ViewContinuityVerified,
+                        acquired.NewLease,
+                        acquired.FailureReason ?? "BrowserMigration.BrokerReacquisitionFailed");
+                }
+
+                return new RouteReacquisitionOutcome(
+                    true,
+                    acquired.NewBinding,
+                    acquired.ObservedExtent,
+                    acquired.ViewContinuityVerified,
+                    acquired.NewLease);
+            },
+            onBeforeComplete: () =>
+            {
+                if (acquired is not null)
+                {
+                    lock (_routeLock)
+                    {
+                        Volatile.Write(
+                            ref _routeState,
+                            new RouteState(
+                                DirectBackend: null,
+                                BrokerClient: acquired.BrokerClient,
+                                BrokerHandle: acquired.BrokerHandle,
+                                MaxChunkBytes: acquired.MailboxArenaCapacity,
+                                CloseMailboxGate: acquired.SharedMailboxGate));
+                        _handleClosedExplicitly = false;
+                    }
+                }
+            });
+
+        if (!result.Succeeded && acquired is { BrokerHandle.IsAbsent: false })
+        {
+            if (acquired.CloseOnRollback is not null)
+            {
+                acquired.CloseOnRollback();
+            }
+            else if (acquired.BrokerClient is not null)
+            {
+                _ = acquired.BrokerClient.ExecuteSingleRequest(
+                    BrowserMailboxOp.CloseHandle,
+                    acquired.BrokerHandle,
+                    Incarnation,
+                    acquired.NewBinding?.CanonicalEntryKey ?? _session.Binding.CanonicalEntryKey,
+                    fileOffset: 0,
+                    requestedByteCount: 0,
+                    writeOrPathPayload: ReadOnlySpan<byte>.Empty,
+                    readDestination: Span<byte>.Empty);
+            }
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// Quiescently migrate this file from <see cref="BrowserRouteKind.BrokerOwnedHandle"/> to
+    /// <see cref="BrowserRouteKind.DirectPreparedHandle"/> via <see cref="BrowserFileSession.MigrateRoute"/> (<c>II-14 §5</c>).
+    /// Swaps the immutable route state atomically BEFORE <c>MigrateRoute</c> clears its migrating gate, and closes any
+    /// newly acquired direct handle on rejection (zero leaks).
+    /// </summary>
+    public RouteMigrationResult MigrateToDirect(Func<EntryBinding, BrowserDirectRouteReacquisition> reacquireDirectRoute)
+    {
+        ArgumentNullException.ThrowIfNull(reacquireDirectRoute);
+
+        BrowserDirectRouteReacquisition? acquired = null;
+        RouteMigrationResult result = _session.MigrateRoute(
+            BrowserRouteKind.DirectPreparedHandle,
+            closeOldRoute: () =>
+            {
+                RouteState oldState;
+                lock (_routeLock)
+                {
+                    oldState = _routeState;
+                    _handleClosedExplicitly = true;
+                }
+                if (oldState.BrokerClient is { } oldClient && !oldState.BrokerHandle.IsAbsent)
+                {
+                    _ = oldClient.ExecuteSingleRequest(
+                        BrowserMailboxOp.CloseHandle,
+                        oldState.BrokerHandle,
+                        Incarnation,
+                        _session.Binding.CanonicalEntryKey,
+                        fileOffset: 0,
+                        requestedByteCount: 0,
+                        writeOrPathPayload: ReadOnlySpan<byte>.Empty,
+                        readDestination: Span<byte>.Empty);
+                }
+            },
+            reacquire: oldBinding =>
+            {
+                acquired = reacquireDirectRoute(oldBinding);
+                if (!acquired.Succeeded || acquired.NewBinding is null || acquired.DirectBackend is null)
+                {
+                    return new RouteReacquisitionOutcome(
+                        false,
+                        acquired.NewBinding,
+                        acquired.ObservedExtent,
+                        acquired.ViewContinuityVerified,
+                        acquired.NewLease,
+                        acquired.FailureReason ?? "BrowserMigration.DirectReacquisitionFailed");
+                }
+
+                return new RouteReacquisitionOutcome(
+                    true,
+                    acquired.NewBinding,
+                    acquired.ObservedExtent,
+                    acquired.ViewContinuityVerified,
+                    acquired.NewLease);
+            },
+            onBeforeComplete: () =>
+            {
+                if (acquired is not null)
+                {
+                    lock (_routeLock)
+                    {
+                        Volatile.Write(
+                            ref _routeState,
+                            new RouteState(
+                                DirectBackend: acquired.DirectBackend,
+                                BrokerClient: null,
+                                BrokerHandle: BrokerHandle.Absent,
+                                MaxChunkBytes: int.MaxValue,
+                                CloseMailboxGate: null));
+                        _handleClosedExplicitly = false;
+                    }
+                }
+            });
+
+        if (!result.Succeeded && acquired?.DirectBackend is not null)
+        {
+            acquired.DirectBackend.Close();
+        }
+
+        return result;
+    }
+
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
@@ -454,21 +713,60 @@ public sealed class BrowserPositionedFile : IPositionedFile
             return;
         }
 
-        if (_directBackend is not null)
+        RouteState state;
+        bool alreadyClosed;
+        lock (_routeLock)
         {
-            _directBackend.Close();
+            alreadyClosed = _handleClosedExplicitly;
+            _handleClosedExplicitly = true;
+            state = _routeState;
         }
-        else if (_brokerClient is not null && !_session.IsRevoked && !_session.IsClosed)
+
+        if (!alreadyClosed)
         {
-            _ = _brokerClient.ExecuteSingleRequest(
-                BrowserMailboxOp.CloseHandle,
-                _brokerHandle,
-                Incarnation,
-                _session.Binding.CanonicalEntryKey,
-                fileOffset: 0,
-                requestedByteCount: 0,
-                writeOrPathPayload: ReadOnlySpan<byte>.Empty,
-                readDestination: Span<byte>.Empty);
+            if (state.DirectBackend is { } direct)
+            {
+                direct.Close();
+            }
+            else if (state.BrokerClient is { } client && !state.BrokerHandle.IsAbsent && !_session.IsRevoked && !_session.IsClosed)
+            {
+                bool acquiredGate = false;
+                try
+                {
+                    if (state.CloseMailboxGate is { } gate)
+                    {
+                        gate.Wait();
+                        acquiredGate = true;
+                    }
+
+                    _ = client.ExecuteSingleRequest(
+                        BrowserMailboxOp.CloseHandle,
+                        state.BrokerHandle,
+                        Incarnation,
+                        _session.Binding.CanonicalEntryKey,
+                        fileOffset: 0,
+                        requestedByteCount: 0,
+                        writeOrPathPayload: ReadOnlySpan<byte>.Empty,
+                        readDestination: Span<byte>.Empty);
+                }
+                catch (ObjectDisposedException)
+                {
+                    // Cohort mailbox gate was concurrently disposed during shutdown.
+                }
+                finally
+                {
+                    if (acquiredGate)
+                    {
+                        try
+                        {
+                            state.CloseMailboxGate!.Release();
+                        }
+                        catch (ObjectDisposedException)
+                        {
+                        }
+                    }
+                }
+            }
         }
 
         _session.Lease?.Release();
@@ -479,7 +777,7 @@ public sealed class BrowserPositionedFile : IPositionedFile
     /// Split oversized broker reads BEFORE publication into sequential bounded-arena chunks without reordering (II-14 §6).
     /// Short reads stop immediately and never zero-fill missing trailing bytes.
     /// </summary>
-    private TransferReceipt ReadViaBroker(ulong reqId, ulong offset, Memory<byte> buffer, ByteRange fullRange, CancellationToken cancellation)
+    private TransferReceipt ReadViaBroker(RouteState state, ulong reqId, ulong offset, Memory<byte> buffer, ByteRange fullRange, CancellationToken cancellation)
     {
         int total = buffer.Length;
         if (total == 0)
@@ -505,10 +803,10 @@ public sealed class BrowserPositionedFile : IPositionedFile
 
         while (offsetInBuf < total)
         {
-            int chunkLen = Math.Min(_maxChunkBytes, total - offsetInBuf);
-            BrowserTransferResult chunkResult = _brokerClient!.ExecuteSingleRequest(
+            int chunkLen = Math.Min(state.MaxChunkBytes, total - offsetInBuf);
+            BrowserTransferResult chunkResult = state.BrokerClient!.ExecuteSingleRequest(
                 BrowserMailboxOp.Read,
-                _brokerHandle,
+                state.BrokerHandle,
                 Incarnation,
                 _session.Binding.CanonicalEntryKey,
                 fileOffset: offset + (ulong)offsetInBuf,
@@ -582,7 +880,7 @@ public sealed class BrowserPositionedFile : IPositionedFile
     /// Split oversized broker writes BEFORE publication into sequential bounded-arena chunks without reordering (II-14 §6).
     /// Any short/failed/uncertain chunk stops immediately with exact proven prefix and possible-effect range.
     /// </summary>
-    private TransferReceipt WriteViaBroker(ulong reqId, ulong offset, ReadOnlyMemory<byte> buffer, ByteRange fullRange, CancellationToken cancellation)
+    private TransferReceipt WriteViaBroker(RouteState state, ulong reqId, ulong offset, ReadOnlyMemory<byte> buffer, ByteRange fullRange, CancellationToken cancellation)
     {
         int total = buffer.Length;
         if (total == 0)
@@ -608,11 +906,11 @@ public sealed class BrowserPositionedFile : IPositionedFile
 
         while (offsetInBuf < total)
         {
-            int chunkLen = Math.Min(_maxChunkBytes, total - offsetInBuf);
+            int chunkLen = Math.Min(state.MaxChunkBytes, total - offsetInBuf);
             ulong chunkStart = offset + (ulong)offsetInBuf;
-            BrowserTransferResult chunkResult = _brokerClient!.ExecuteSingleRequest(
+            BrowserTransferResult chunkResult = state.BrokerClient!.ExecuteSingleRequest(
                 BrowserMailboxOp.Write,
-                _brokerHandle,
+                state.BrokerHandle,
                 Incarnation,
                 _session.Binding.CanonicalEntryKey,
                 fileOffset: chunkStart,

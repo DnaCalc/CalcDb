@@ -628,6 +628,58 @@ public sealed class BrokerHandleTable
         }
     }
 
+    /// <summary>Number of currently reserved slots awaiting backend acquisition binding (II-14 §5).</summary>
+    public int ReservedCount
+    {
+        get
+        {
+            lock (_gate)
+            {
+                int count = 0;
+                for (int i = 0; i < _slots.Length; i++)
+                {
+                    if (_slots[i].Reserved)
+                    {
+                        count++;
+                    }
+                }
+                return count;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Read-only metadata lookup for a live non-retired <paramref name="handle"/>.
+    /// Exposes only the entry's <see cref="EntryBinding"/> metadata; never transfers or exposes the broker's
+    /// untransferable <see cref="IBrowserSyncHandleBackend"/> (II-14 §§4, 5).
+    /// </summary>
+    public bool TryGetEntryBinding(BrokerHandle handle, out EntryBinding? binding)
+    {
+        lock (_gate)
+        {
+            binding = null;
+            if (handle.IsAbsent || handle.SessionNonce != SessionNonce)
+            {
+                return false;
+            }
+
+            int index = (int)handle.Slot - 1;
+            if (index < 0 || index >= _slots.Length)
+            {
+                return false;
+            }
+
+            BrokerHandleEntry? current = _slots[index].ActiveEntry;
+            if (current is null || current.IsRetired || current.Handle != handle)
+            {
+                return false;
+            }
+
+            binding = current.Binding;
+            return true;
+        }
+    }
+
     /// <summary>Reserve a handle-table slot before starting backend acquisition (II-14 §5).</summary>
     public bool TryReserveSlot(ulong ownerAttemptId, out BrokerHandleReservation? reservation, out string? refusalReason)
     {
@@ -1441,7 +1493,8 @@ public sealed class BrowserFileSession
     public RouteMigrationResult MigrateRoute(
         BrowserRouteKind targetRoute,
         Action closeOldRoute,
-        Func<EntryBinding, RouteReacquisitionOutcome> reacquire)
+        Func<EntryBinding, RouteReacquisitionOutcome> reacquire,
+        Action? onBeforeComplete = null)
     {
         ArgumentNullException.ThrowIfNull(closeOldRoute);
         ArgumentNullException.ThrowIfNull(reacquire);
@@ -1599,6 +1652,10 @@ public sealed class BrowserFileSession
                     "BrowserMigration.SessionRevokedOrClosedDuringMigration",
                     "Session was concurrently revoked or closed during route migration; newly acquired lease released.");
             }
+
+            // Invoke route-adapter swap callback BEFORE finally clears _migrating = false so no concurrent
+            // TryBeginRequest() can ever observe the closed old route (Gate 4 Finding #1, II-14 §5).
+            onBeforeComplete?.Invoke();
 
             return new RouteMigrationResult(true, targetRoute, null, $"Quiescently migrated route {oldBinding.Route} -> {targetRoute} with verified continuity.");
         }

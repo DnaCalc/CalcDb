@@ -51,6 +51,8 @@ public static class BrowserReceiptTranslator
     public const int CauseAdapterViolation = -2006;
     public const int CauseSessionRevoked = -2007;
     public const int CauseBackendException = -2008;
+    public const int CauseNotFound = -2009;
+    public const int CauseReadWriteUnsafeProhibited = -2010;
 
     /// <summary>
     /// Validate a 64-bit positioned range before narrowing into any browser primitive call (II-14 §§7, 10; T-PLAT-07).
@@ -351,6 +353,7 @@ public static class BrowserReceiptTranslator
         "NotReadableError" => CauseNotReadable,
         "NoModificationAllowedError" or "NotAllowedError" or "SecurityError" => CausePermissionDenied,
         "RangeError" => CauseRangeOverflow,
+        "NotFoundError" => CauseNotFound,
         _ => CauseBackendException,
     };
 
@@ -362,6 +365,8 @@ public static class BrowserReceiptTranslator
         CauseRangeOverflow => "RangeError",
         CauseSessionRevoked => "InvalidStateError",
         CauseBackendException => "UnknownError",
+        CauseNotFound => "NotFoundError",
+        CauseReadWriteUnsafeProhibited => "ReadWriteUnsafeProhibited",
         _ => null,
     };
 }

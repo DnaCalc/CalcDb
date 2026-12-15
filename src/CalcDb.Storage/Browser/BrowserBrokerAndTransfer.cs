@@ -324,6 +324,442 @@ public sealed class InMemoryBrowserBackend : IBrowserSyncHandleBackend
 }
 
 /// <summary>
+/// Structured reclamation report produced by <see cref="BrowserStorageBroker.ReclaimOrphanedHandlesAfterCallerLoss"/>
+/// when a caller worker dies or disconnects mid-acquisition or while holding broker-owned handles
+/// (<c>W-08/browser-dynamic-path</c>, <c>WASM-CALLER-LOSS</c>, <c>II-14 §8</c>, <c>T-PLAT-12</c>).
+/// Keeps known cleanup separate from residual uncertainty and never authorizes replay or mailbox recycling.
+/// </summary>
+public sealed record BrowserCallerLossReclamationReport
+{
+    public required int ReclaimedHandlesCount { get; init; }
+    public required int LateAcquisitionsSettledCount { get; init; }
+    public required int RemainingActiveHandles { get; init; }
+    public required int RemainingReservedSlots { get; init; }
+    public required bool MailboxQuarantined { get; init; }
+    public required bool DrainCompletedWithinTimeout { get; init; }
+    public required IReadOnlyList<BrokerHandle> ReclaimedHandles { get; init; }
+    public required IReadOnlyList<string> CleanupErrors { get; init; }
+    public required IReadOnlyList<ResidualAttemptRecord> RetainedResidualAttempts { get; init; }
+}
+
+/// <summary>
+/// Concrete, thread-safe, fault/delay-injectable in-memory <see cref="IBrowserNamespaceBackend"/> paired with a
+/// <see cref="BrowserMount"/> (<c>W-08/browser-dynamic-path</c>, <c>II-14 §§4, 5, 9</c>, <c>T-PLAT-05..14/19</c>).
+/// Explicitly marked <see cref="BrowserVerificationOrigin.ConstructedModel"/>; tracks persistent per-entry
+/// <c>EntryIncarnation</c> independently of locator paths (<c>T-PLAT-19</c>) and counts created vs closed handles.
+/// </summary>
+public sealed class InMemoryBrowserNamespaceBackend : IBrowserNamespaceBackend
+{
+    private readonly Lock _gate = new();
+    private readonly Dictionary<string, MountedEntryRecord> _entries = new(StringComparer.Ordinal);
+    private readonly List<InMemoryBrowserBackend> _issuedBackends = [];
+    private long _nextIncarnation = 100;
+    private long _nextHandleSeq;
+    private int _acquireCallCount;
+
+    private sealed class MountedEntryRecord
+    {
+        public required string CanonicalEntryKey { get; init; }
+        public required byte[] Bytes { get; set; }
+        public required ulong Incarnation { get; set; }
+        public required BrowserAccessRights Rights { get; set; }
+        public required BrowserAdmissionProfile AdmissionProfile { get; set; }
+        public required bool IsSameEntryLocatorOnly { get; set; }
+        public required string HandleModeRequested { get; set; }
+        public required string HandleModeEffective { get; set; }
+    }
+
+    public InMemoryBrowserNamespaceBackend(BrowserMount mount)
+    {
+        ArgumentNullException.ThrowIfNull(mount);
+        Mount = mount;
+    }
+
+    public BrowserMount Mount { get; }
+
+    public BrowserVerificationOrigin VerificationOrigin => BrowserVerificationOrigin.ConstructedModel;
+
+    public bool IsObservedBrowserRuntime => false;
+
+    public int AcquireCallCount => Volatile.Read(ref _acquireCallCount);
+
+    /// <summary>
+    /// Optional asynchronous hook invoked inside <see cref="AcquireEntryAsync"/> before resolving the entry,
+    /// enabling deterministic tests for blocking caller wait without JSPI (<c>T-PLAT-05</c>), mid-acquisition
+    /// cancellation (<c>WASM-CANCEL</c>), caller loss (<c>WASM-CALLER-LOSS</c>), and broker kill (<c>WASM-BROKER-LOSS</c>).
+    /// </summary>
+    public Func<string, AcquisitionAttempt, Task>? OnBeforeAcquireAsync { get; set; }
+
+    /// <summary>Total backend handles created by this namespace backend across broker and direct acquisitions.</summary>
+    public int CreatedBackendsCount
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _issuedBackends.Count;
+            }
+        }
+    }
+
+    /// <summary>Count of backend handles created by this namespace backend that are currently closed.</summary>
+    public int ClosedBackendsCount
+    {
+        get
+        {
+            lock (_gate)
+            {
+                int closed = 0;
+                foreach (InMemoryBrowserBackend b in _issuedBackends)
+                {
+                    if (b.IsClosed)
+                    {
+                        closed++;
+                    }
+                }
+                return closed;
+            }
+        }
+    }
+
+    /// <summary>Count of backend handles created by this namespace backend that are still open.</summary>
+    public int OpenBackendsCount
+    {
+        get
+        {
+            lock (_gate)
+            {
+                int open = 0;
+                foreach (InMemoryBrowserBackend b in _issuedBackends)
+                {
+                    if (!b.IsClosed)
+                    {
+                        open++;
+                    }
+                }
+                return open;
+            }
+        }
+    }
+
+    /// <summary>Register a mounted database image under <see cref="Mount"/> and return its canonical key and incarnation.</summary>
+    public (string CanonicalEntryKey, ulong Incarnation) RegisterFile(
+        string relativePath,
+        ReadOnlySpan<byte> imageBytes,
+        BrowserAccessRights rights = BrowserAccessRights.ReadOnly,
+        BrowserAdmissionProfile admissionProfile = BrowserAdmissionProfile.ExclusiveBroker,
+        bool isSameEntryLocatorOnly = false,
+        string? handleModeRequested = null,
+        string? handleModeEffective = null,
+        bool admitInMount = true)
+    {
+        if (admitInMount)
+        {
+            Mount.AdmitEntry(relativePath, rights);
+        }
+
+        BrowserPathResolutionResult resolved = Mount.ResolvePath(relativePath);
+        if (!resolved.IsAdmitted || string.IsNullOrWhiteSpace(resolved.CanonicalEntryKey))
+        {
+            throw new InvalidOperationException($"Path '{relativePath}' is not admitted in mount '{Mount.MountId}': {resolved.Detail}");
+        }
+
+        string requestedMode = handleModeRequested ?? (rights == BrowserAccessRights.ReadOnly ? "read-only" : "readwrite");
+        string effectiveMode = handleModeEffective ?? requestedMode;
+
+        ulong incarnation = (ulong)Interlocked.Increment(ref _nextIncarnation);
+        MountedEntryRecord record = new()
+        {
+            CanonicalEntryKey = resolved.CanonicalEntryKey,
+            Bytes = imageBytes.ToArray(),
+            Incarnation = incarnation,
+            Rights = rights,
+            AdmissionProfile = admissionProfile,
+            IsSameEntryLocatorOnly = isSameEntryLocatorOnly,
+            HandleModeRequested = requestedMode,
+            HandleModeEffective = effectiveMode,
+        };
+
+        lock (_gate)
+        {
+            _entries[resolved.CanonicalEntryKey] = record;
+        }
+
+        return (resolved.CanonicalEntryKey, incarnation);
+    }
+
+    /// <summary>Remove a mounted entry (subsequent acquisitions return <c>NotFoundError</c>; <c>T-PLAT-19</c>).</summary>
+    public bool RemoveFile(string relativePath)
+    {
+        BrowserPathResolutionResult resolved = Mount.ResolvePath(relativePath);
+        if (string.IsNullOrWhiteSpace(resolved.CanonicalEntryKey))
+        {
+            return false;
+        }
+        lock (_gate)
+        {
+            return _entries.Remove(resolved.CanonicalEntryKey);
+        }
+    }
+
+    /// <summary>
+    /// Simulate removing and recreating the file at <paramref name="relativePath"/> with new bytes and a strictly
+    /// newer <c>EntryIncarnation</c> (<c>WASM-IDENTITY</c>, <c>T-PLAT-19</c>).
+    /// </summary>
+    public ulong SimulateRemoveAndRecreate(string relativePath, ReadOnlySpan<byte> replacementBytes)
+    {
+        BrowserPathResolutionResult resolved = Mount.ResolvePath(relativePath);
+        if (!resolved.IsAdmitted || string.IsNullOrWhiteSpace(resolved.CanonicalEntryKey))
+        {
+            throw new InvalidOperationException($"Path '{relativePath}' is not admitted in mount '{Mount.MountId}': {resolved.Detail}");
+        }
+
+        ulong nextIncarnation = (ulong)Interlocked.Increment(ref _nextIncarnation);
+        lock (_gate)
+        {
+            if (!_entries.TryGetValue(resolved.CanonicalEntryKey, out MountedEntryRecord? existing))
+            {
+                throw new InvalidOperationException($"Canonical entry '{resolved.CanonicalEntryKey}' is not registered.");
+            }
+            existing.Bytes = replacementBytes.ToArray();
+            existing.Incarnation = nextIncarnation;
+        }
+        return nextIncarnation;
+    }
+
+    /// <summary>Query the current live persistent incarnation of <paramref name="canonicalEntryKey"/> (<c>WASM-IDENTITY</c>).</summary>
+    public bool TryGetLiveIncarnation(string canonicalEntryKey, out ulong incarnation)
+    {
+        lock (_gate)
+        {
+            if (_entries.TryGetValue(canonicalEntryKey, out MountedEntryRecord? existing))
+            {
+                incarnation = existing.Incarnation;
+                return true;
+            }
+        }
+        incarnation = 0;
+        return false;
+    }
+
+    /// <summary>
+    /// Create a direct-route <see cref="InMemoryBrowserBackend"/> and matching <see cref="EntryBinding"/> for the same
+    /// mounted canonical entry and incarnation (used for prepared direct handles and quiescent <c>Direct &lt;-&gt; Broker</c>
+    /// route migration; <c>II-14 §§4, 5</c>).
+    /// </summary>
+    public bool TryCreateDirectBackend(
+        string requestedPath,
+        out EntryBinding? binding,
+        out InMemoryBrowserBackend? backend,
+        out ulong observedExtent,
+        BrowserAdmissionProfile admissionProfile = BrowserAdmissionProfile.ExclusiveDirect)
+    {
+        binding = null;
+        backend = null;
+        observedExtent = 0;
+
+        BrowserPathResolutionResult resolved = Mount.ResolvePath(requestedPath);
+        if (!resolved.IsAdmitted || string.IsNullOrWhiteSpace(resolved.CanonicalEntryKey))
+        {
+            return false;
+        }
+
+        byte[] snapshot;
+        ulong incarnation;
+        string canonicalEntryKey;
+        BrowserAccessRights recordRights;
+        bool isSameEntryLocatorOnly;
+        string handleModeRequested;
+        string handleModeEffective;
+        lock (_gate)
+        {
+            if (!_entries.TryGetValue(resolved.CanonicalEntryKey, out MountedEntryRecord? record))
+            {
+                return false;
+            }
+            snapshot = [.. record.Bytes];
+            incarnation = record.Incarnation;
+            canonicalEntryKey = record.CanonicalEntryKey;
+            recordRights = record.Rights;
+            isSameEntryLocatorOnly = record.IsSameEntryLocatorOnly;
+            handleModeRequested = record.HandleModeRequested;
+            handleModeEffective = record.HandleModeEffective;
+        }
+
+        BrowserAdmissionDecision modeCheck = BrowserAdmissionPolicy.ValidateRequestedHandleMode(
+            handleModeRequested,
+            handleModeEffective);
+        if (!modeCheck.IsAdmitted)
+        {
+            return false;
+        }
+
+        string handleId = $"direct:{canonicalEntryKey}#{incarnation}:{Interlocked.Increment(ref _nextHandleSeq)}";
+        InMemoryBrowserBackend directBackend = new(handleId, snapshot, handleModeRequested, handleModeEffective);
+        EntryBinding directBinding = new(
+            canonicalEntryKey: canonicalEntryKey,
+            originalRequestedPath: requestedPath,
+            entryIncarnation: incarnation,
+            route: BrowserRouteKind.DirectPreparedHandle,
+            effectiveRights: resolved.AdmittedRights ?? recordRights,
+            admissionProfile: admissionProfile,
+            aliasEvidence: !string.Equals(requestedPath, canonicalEntryKey, StringComparison.Ordinal) ? requestedPath : null,
+            isSameEntryLocatorOnly: isSameEntryLocatorOnly,
+            handleModeRequested: handleModeRequested,
+            handleModeEffective: handleModeEffective);
+
+        lock (_gate)
+        {
+            _issuedBackends.Add(directBackend);
+        }
+
+        binding = directBinding;
+        backend = directBackend;
+        observedExtent = (ulong)snapshot.Length;
+        return true;
+    }
+
+    public async Task<BrowserNamespaceOpenResult> AcquireEntryAsync(
+        string canonicalEntryKey,
+        string originalRequestedPath,
+        BrowserAccessRights requestedRights,
+        bool createIfAbsent,
+        bool exclusiveCreate,
+        AcquisitionAttempt attempt,
+        CancellationToken cancellation)
+    {
+        Interlocked.Increment(ref _acquireCallCount);
+
+        if (OnBeforeAcquireAsync is { } hook)
+        {
+            await hook(canonicalEntryKey, attempt).ConfigureAwait(false);
+        }
+
+        cancellation.ThrowIfCancellationRequested();
+
+        byte[] snapshot;
+        ulong incarnation;
+        bool existedBefore;
+        BrowserAccessRights recordRights;
+        BrowserAdmissionProfile recordAdmissionProfile;
+        bool recordLocatorOnly;
+        string recordModeRequested;
+        string recordModeEffective;
+        lock (_gate)
+        {
+            if (!_entries.TryGetValue(canonicalEntryKey, out MountedEntryRecord? record))
+            {
+                if (createIfAbsent && Mount.AllowsCreate && requestedRights == BrowserAccessRights.CreateAndReadWrite)
+                {
+                    ulong newIncarnation = (ulong)Interlocked.Increment(ref _nextIncarnation);
+                    record = new MountedEntryRecord
+                    {
+                        CanonicalEntryKey = canonicalEntryKey,
+                        Bytes = [],
+                        Incarnation = newIncarnation,
+                        Rights = BrowserAccessRights.CreateAndReadWrite,
+                        AdmissionProfile = BrowserAdmissionProfile.ExclusiveBroker,
+                        IsSameEntryLocatorOnly = false,
+                        HandleModeRequested = "readwrite",
+                        HandleModeEffective = "readwrite",
+                    };
+                    _entries[canonicalEntryKey] = record;
+                    snapshot = [];
+                    incarnation = newIncarnation;
+                    existedBefore = false;
+                }
+                else
+                {
+                    return new BrowserNamespaceOpenResult(
+                        Succeeded: false,
+                        Binding: null,
+                        BackendHandle: null,
+                        ExistedBefore: false,
+                        NativeCauseCode: BrowserReceiptTranslator.CauseNotFound,
+                        ExceptionName: "NotFoundError",
+                        FailureDetail: $"Mounted browser entry '{originalRequestedPath}' (canonical '{canonicalEntryKey}') was not found.");
+                }
+            }
+            else if (exclusiveCreate)
+            {
+                return new BrowserNamespaceOpenResult(
+                    Succeeded: false,
+                    Binding: null,
+                    BackendHandle: null,
+                    ExistedBefore: true,
+                    NativeCauseCode: BrowserReceiptTranslator.CausePermissionDenied,
+                    ExceptionName: "InvalidModificationError",
+                    FailureDetail: $"Exclusive create refused because entry '{canonicalEntryKey}' already exists (II-14 §5.1).");
+            }
+            else
+            {
+                snapshot = [.. record.Bytes];
+                incarnation = record.Incarnation;
+                existedBefore = true;
+            }
+
+            recordRights = record.Rights;
+            recordAdmissionProfile = record.AdmissionProfile;
+            recordLocatorOnly = record.IsSameEntryLocatorOnly;
+            recordModeRequested = record.HandleModeRequested;
+            recordModeEffective = record.HandleModeEffective;
+        }
+
+        if (requestedRights > recordRights)
+        {
+            return new BrowserNamespaceOpenResult(
+                Succeeded: false,
+                Binding: null,
+                BackendHandle: null,
+                ExistedBefore: existedBefore,
+                NativeCauseCode: BrowserReceiptTranslator.CausePermissionDenied,
+                ExceptionName: "NotAllowedError",
+                FailureDetail: $"Requested rights {requestedRights} exceed mounted entry rights {recordRights} for '{canonicalEntryKey}'.");
+        }
+
+        BrowserAdmissionDecision modeCheck = BrowserAdmissionPolicy.ValidateRequestedHandleMode(
+            recordModeRequested,
+            recordModeEffective);
+        if (!modeCheck.IsAdmitted)
+        {
+            return new BrowserNamespaceOpenResult(
+                Succeeded: false,
+                Binding: null,
+                BackendHandle: null,
+                ExistedBefore: existedBefore,
+                NativeCauseCode: BrowserReceiptTranslator.CauseReadWriteUnsafeProhibited,
+                ExceptionName: "ReadWriteUnsafeProhibited",
+                FailureDetail: $"{modeCheck.RefusalReason}: {modeCheck.Detail}");
+        }
+
+        string handleId = $"broker:{canonicalEntryKey}#{incarnation}:{Interlocked.Increment(ref _nextHandleSeq)}";
+        InMemoryBrowserBackend backend = new(handleId, snapshot, recordModeRequested, recordModeEffective);
+        EntryBinding binding = new(
+            canonicalEntryKey: canonicalEntryKey,
+            originalRequestedPath: originalRequestedPath,
+            entryIncarnation: incarnation,
+            route: BrowserRouteKind.BrokerOwnedHandle,
+            effectiveRights: requestedRights,
+            admissionProfile: recordAdmissionProfile,
+            aliasEvidence: !string.Equals(originalRequestedPath, canonicalEntryKey, StringComparison.Ordinal) ? originalRequestedPath : null,
+            isSameEntryLocatorOnly: recordLocatorOnly,
+            handleModeRequested: recordModeRequested,
+            handleModeEffective: recordModeEffective);
+
+        lock (_gate)
+        {
+            _issuedBackends.Add(backend);
+        }
+
+        return new BrowserNamespaceOpenResult(
+            Succeeded: true,
+            Binding: binding,
+            BackendHandle: backend,
+            ExistedBefore: existedBefore);
+    }
+}
+
+/// <summary>
 /// Event-driven dedicated storage broker executing <c>OnBrokerWake</c> over a fixed <see cref="BrowserMailbox"/>
 /// (II-14 §§4–8, F-160, F-161, T-PLAT-05, 07, 08, 09, 12, 13).
 /// Never invokes CalcVBA, never blocks its event loop waiting on its own async acquisition, claims each requested
@@ -339,6 +775,9 @@ public sealed class BrowserStorageBroker
     private long _nextBrokerRequestId;
     private uint _acknowledgedCancellationGeneration;
     private int _isDead;
+    private int _duplicateWakesIgnored;
+    private int _staleOrWrongSessionWakesIgnored;
+    private int _claimedRequestsCount;
 
     public BrowserStorageBroker(
         BrowserMailbox mailbox,
@@ -388,11 +827,11 @@ public sealed class BrowserStorageBroker
 
     public bool IsKilled => Volatile.Read(ref _isDead) != 0;
 
-    public int DuplicateWakesIgnored { get; private set; }
+    public int DuplicateWakesIgnored => Volatile.Read(ref _duplicateWakesIgnored);
 
-    public int StaleOrWrongSessionWakesIgnored { get; private set; }
+    public int StaleOrWrongSessionWakesIgnored => Volatile.Read(ref _staleOrWrongSessionWakesIgnored);
 
-    public int ClaimedRequestsCount { get; private set; }
+    public int ClaimedRequestsCount => Volatile.Read(ref _claimedRequestsCount);
 
     public IReadOnlyList<AcquisitionAttempt> RecordedAcquisitions
     {
@@ -407,7 +846,7 @@ public sealed class BrowserStorageBroker
 
     /// <summary>Advance the broker's acknowledged cancellation baseline when a new outer admitted call starts (II-14 §8).</summary>
     public void AcknowledgeCancellationBaseline(uint cancellationGeneration) =>
-        _acknowledgedCancellationGeneration = cancellationGeneration;
+        Volatile.Write(ref _acknowledgedCancellationGeneration, cancellationGeneration);
 
     /// <summary>Simulate abrupt worker kill (browser-level kill with or without error event; T-PLAT-13).</summary>
     public void KillBroker() => Interlocked.Exchange(ref _isDead, 1);
@@ -424,6 +863,97 @@ public sealed class BrowserStorageBroker
         {
             Task.WaitAll(snapshot, timeout);
         }
+    }
+
+    /// <summary>
+    /// Deterministic <c>WASM-CALLER-LOSS</c> (<c>T-PLAT-12</c>, <c>II-14 §8</c>) reclamation:
+    /// after the lifecycle supervisor has declared cohort failure (quarantining the mailbox and marking in-flight
+    /// attempts <see cref="RequestOwnershipState.Residual"/>/<see cref="RequestOwnershipState.AbandonedSession"/>),
+    /// drains in-flight asynchronous acquisition continuations (so late handles are captured and closed cleanly) and
+    /// retires/closes every orphaned <see cref="BrokerHandleTable"/> handle belonging to this dead caller cohort
+    /// without recycling the quarantined mailbox or wedging sibling cohorts.
+    /// </summary>
+    public BrowserCallerLossReclamationReport ReclaimOrphanedHandlesAfterCallerLoss(TimeSpan? drainTimeout = null)
+    {
+        TimeSpan effectiveTimeout = drainTimeout ?? TimeSpan.FromSeconds(5);
+        bool drainCompleted = true;
+        Task[] pending;
+        lock (_gate)
+        {
+            pending = [.. _pendingAsyncContinuations];
+        }
+        if (pending.Length > 0)
+        {
+            try
+            {
+                drainCompleted = Task.WaitAll(pending, effectiveTimeout);
+            }
+            catch
+            {
+                // Individual continuation exceptions are already captured on their AcquisitionAttempt.
+            }
+        }
+
+        List<BrokerHandle> reclaimed = [];
+        List<string> cleanupErrors = [];
+        IReadOnlyList<BrokerHandleEntry> liveEntries = HandleTable.SnapshotLiveEntries();
+        foreach (BrokerHandleEntry entry in liveEntries)
+        {
+            Lock slotLock = _perSlotLocks.GetOrAdd(entry.Handle.Slot, static _ => new Lock());
+            lock (slotLock)
+            {
+                if (!HandleTable.TryRetireHandle(entry.Handle, out BrokerHandleEntry? retired) || retired is null)
+                {
+                    continue;
+                }
+
+                try
+                {
+                    BrowserPrimitiveResult closeRes = retired.Backend.Close();
+                    if (!closeRes.Succeeded)
+                    {
+                        cleanupErrors.Add($"Close({retired.Handle}) failed: {closeRes.Detail ?? closeRes.ExceptionName}");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    cleanupErrors.Add($"Close({retired.Handle}) threw {ex.GetType().Name}: {ex.Message}");
+                }
+
+                reclaimed.Add(retired.Handle);
+            }
+        }
+
+        int lateSettled = 0;
+        lock (_gate)
+        {
+            foreach (AcquisitionAttempt attempt in _acquisitions)
+            {
+                if (attempt.LateHandleCaptured && attempt.CleanupCompleted)
+                {
+                    lateSettled++;
+                }
+            }
+        }
+
+        IReadOnlyList<ResidualAttemptRecord> retainedResidual = Supervisor is not null
+            ? Supervisor.RetainedAttempts
+                .Where(static a => a.OwnershipState is RequestOwnershipState.Residual or RequestOwnershipState.AbandonedSession or RequestOwnershipState.FailedCall)
+                .ToArray()
+            : [];
+
+        return new BrowserCallerLossReclamationReport
+        {
+            ReclaimedHandlesCount = reclaimed.Count,
+            LateAcquisitionsSettledCount = lateSettled,
+            RemainingActiveHandles = HandleTable.ActiveCount,
+            RemainingReservedSlots = HandleTable.ReservedCount,
+            MailboxQuarantined = Mailbox.IsRetired || Mailbox.LoadSessionFailure() == BrowserSessionFailureState.Failed,
+            DrainCompletedWithinTimeout = drainCompleted,
+            ReclaimedHandles = reclaimed,
+            CleanupErrors = cleanupErrors,
+            RetainedResidualAttempts = retainedResidual,
+        };
     }
 
     /// <summary>
@@ -445,7 +975,7 @@ public sealed class BrowserStorageBroker
             mailbox.MailboxIncarnationId != Mailbox.MailboxIncarnationId ||
             announcedSessionGeneration != Mailbox.SessionGeneration)
         {
-            StaleOrWrongSessionWakesIgnored++;
+            Interlocked.Increment(ref _staleOrWrongSessionWakesIgnored);
             return false;
         }
 
@@ -463,11 +993,11 @@ public sealed class BrowserStorageBroker
 
         if (!Mailbox.TryBrokerClaimRequested(announcedSessionGeneration, announcedRequestGeneration, out BrowserMailboxRequestFields claimed))
         {
-            DuplicateWakesIgnored++;
+            Interlocked.Increment(ref _duplicateWakesIgnored);
             return false;
         }
 
-        ClaimedRequestsCount++;
+        Interlocked.Increment(ref _claimedRequestsCount);
         OnAfterClaimForTest?.Invoke(claimed);
 
         if (KillCut == BrokerKillCut.AfterClaimBeforePrimitive)
@@ -492,7 +1022,7 @@ public sealed class BrowserStorageBroker
         // Check atomic cancellation before starting a synchronous file effect (II-14 §8, WASM-CANCEL).
         // Cleanup CloseHandle is exempt so a prior call's cancellation never blocks releasing handles (WASM-CLOSE).
         if (claimed.Operation != BrowserMailboxOp.CloseHandle &&
-            Mailbox.LoadCancellationGeneration() > _acknowledgedCancellationGeneration)
+            Mailbox.LoadCancellationGeneration() > Volatile.Read(ref _acknowledgedCancellationGeneration))
         {
             PublishPreSubmissionCancelled(claimed);
             return true;
@@ -554,7 +1084,7 @@ public sealed class BrowserStorageBroker
         }
 
         uint cancelGenAtStart = Mailbox.LoadCancellationGeneration();
-        bool alreadyCancelledBeforeStart = cancelGenAtStart > _acknowledgedCancellationGeneration;
+        bool alreadyCancelledBeforeStart = cancelGenAtStart > Volatile.Read(ref _acknowledgedCancellationGeneration);
 
         // Start exactly one owned async continuation and immediately return to broker event loop (II-14 §§4, 6; T-PLAT-05).
         Task continuation = Task.Run(async () =>
@@ -648,10 +1178,19 @@ public sealed class BrowserStorageBroker
                 }
                 else
                 {
-                    // Publication failed or session died before Done: retire handle and close backend handle so nothing leaks (II-14 §5).
-                    HandleTable.TryRetireHandle(acquiredHandle, out _);
+                    // Publication failed or session died before Done: retire handle under per-slot lock and close only if we retired it (II-14 §5).
+                    Lock slotLock = _perSlotLocks.GetOrAdd(acquiredHandle.Slot, static _ => new Lock());
+                    bool retiredHere;
+                    lock (slotLock)
+                    {
+                        retiredHere = HandleTable.TryRetireHandle(acquiredHandle, out _);
+                    }
                     attempt.MarkFailed("Session failed or broker stopped before acquisition publication.", cleanupOwed: true);
-                    attempt.SettleCleanup(() => openResult.BackendHandle.Close(), "Closed acquired backend handle after failed publication.");
+                    attempt.SettleCleanup(
+                        retiredHere ? () => openResult.BackendHandle.Close() : null,
+                        retiredHere
+                            ? "Closed acquired backend handle after failed publication."
+                            : "Handle already retired and closed by caller-loss reclamation.");
                 }
             }
             catch (Exception ex)
