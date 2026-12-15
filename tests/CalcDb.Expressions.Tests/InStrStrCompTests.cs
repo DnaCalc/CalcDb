@@ -166,21 +166,46 @@ public sealed class InStrStrCompTests
     }
 
     [Theory]
-    [InlineData("InStr('\uFF21', 'a')", "NotModelled.InStrWidthFold")]
-    [InlineData("InStr(1, '\uFF21', 'A', 1)", "NotModelled.InStrWidthFold")]
-    [InlineData("InStr('a', '\uFF21')", "NotModelled.InStrWidthFold")]
-    [InlineData("StrComp('a' & Chr(0), 'a', 1)", "NotModelled.StrCompEmbeddedNul")]
-    [InlineData("StrComp(Chr(0) & 'a', 'A', 1)", "NotModelled.StrCompEmbeddedNul")]
-    [InlineData("StrComp('a' & Chr(0) & 'b', 'a' & Chr(0) & 'B', 1)", "NotModelled.StrCompEmbeddedNul")]
-    public void Text_compare_refuses_unmodelled_width_and_embedded_nul_cases(string text, string expectedOpen)
+    [InlineData("InStr('\uFF21', 'a')", 0)]
+    [InlineData("InStr(1, '\uFF21', 'A', 1)", 0)]
+    [InlineData("InStr('a', '\uFF21')", 0)]
+    [InlineData("InStr('\uFF21', '\uFF21')", 1)]
+    [InlineData("InStr(1, '\uFF21', '\uFF21', 1)", 1)]
+    [InlineData("InStr('\uFEFFbom', 'b')", 1)]
+    public void InStr_text_compare_matches_ace16_width_mismatch_and_leading_bom(string text, int expected)
     {
+        // evidence/r-def-expr-sql/str-stored-instr-strcomp (#8[19], #15[6], #36[19], #64[19]).
         using BoundExpression expr = Bind(text);
         if (QueryContext.TextOrder is not null)
         {
-            Assert.False(expr.Evaluate(EmptyRow.Instance));
-            Assert.NotNull(expr.LastFailure);
-            Assert.True(expr.LastFailure!.IsNotModelled);
-            Assert.Equal(expectedOpen, expr.LastFailure.NotModelled);
+            Assert.True(expr.Evaluate(EmptyRow.Instance), expr.LastFailure?.ToString());
+            Assert.Equal((ushort)VarType.I4, expr.Value.Vt);
+            Assert.Equal(expected, (int)expr.Value.Int64);
+        }
+        else
+        {
+            AssertTextCompareRefused(expr);
+        }
+    }
+
+    [Theory]
+    [InlineData("StrComp('a' & Chr(0), 'a', 1)", 0)]
+    [InlineData("StrComp(Chr(0) & 'a', 'A', 1)", 0)]
+    [InlineData("StrComp('a' & Chr(0) & 'b', 'a' & Chr(0) & 'B', 1)", 0)]
+    [InlineData("StrComp(Chr(0), '\uFFFE', 1)", 0)]
+    [InlineData("StrComp('', '\uFFFE', 1)", -1)]
+    [InlineData("StrComp('\uFFFE', '', 1)", 1)]
+    [InlineData("StrComp(Chr(0), '', 1)", 1)]
+    public void StrComp_text_compare_matches_ace16_embedded_nul_and_empty_ordering(string text, short expected)
+    {
+        // evidence/r-def-expr-sql/str-stored-instr-strcomp (#78, #99) and
+        // evidence/r-def-expr-sql/str-self-join-equality-classes (#21).
+        using BoundExpression expr = Bind(text);
+        if (QueryContext.TextOrder is not null)
+        {
+            Assert.True(expr.Evaluate(EmptyRow.Instance), expr.LastFailure?.ToString());
+            Assert.Equal((ushort)VarType.I2, expr.Value.Vt);
+            Assert.Equal(expected, (short)expr.Value.Int64);
         }
         else
         {

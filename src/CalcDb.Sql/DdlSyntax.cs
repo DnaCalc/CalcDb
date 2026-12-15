@@ -852,6 +852,7 @@ public static class DdlParser
             DdlNullability nullability = DdlNullability.Unspecified;
             var constraints = new List<DdlColumnConstraint>();
             bool withCompression = false;
+            bool multiValue = false;
             string? defaultExpression = null;
 
             while (!AtEnd() && !IsSymbol(',') && !IsSymbol(')') && !IsSymbol(';'))
@@ -960,6 +961,14 @@ public static class DdlParser
                         "NotModelled.DdlAlterColumnCheck",
                         "column-level CHECK constraint in ALTER TABLE ADD COLUMN via ADO is not modelled");
                     return null;
+                }
+
+                if (!allowAdoCheck && isAlter && !multiValue && dataType.Kind == DdlTypeKind.Long && TakeWord("MULTIVALUE"))
+                {
+                    // evidence/r-def-cat-txn/cx-ddl-complex-keywords (5a768c4a5b.a1 #32, #48[2]):
+                    // DAO ALTER TABLE X7 ADD COLUMN B LONG MULTIVALUE succeeds and adds a plain LONG column (Type=4, Attributes=1).
+                    multiValue = true;
+                    continue;
                 }
 
                 // Unsupported column modifiers (DEFAULT on DAO, WITH COMPRESSION on DAO, CHECK, COLLATE, COMMENT, AUTO_INCREMENT,
@@ -1132,7 +1141,7 @@ public static class DdlParser
             return false;
         }
 
-        private DdlDataType? ParseDataType(bool isAlter, bool allowAnsi92, out SqlFailure? failure)
+        private DdlDataType? ParseDataType(bool isAlter, bool allowAnsi92, out SqlFailure? failure, bool isAlterColumn = false)
         {
             SqlFailure InvalidType() => isAlter
                 ? Open("NotModelled.DdlAlterTypeSyntax", "invalid type or type parameter in ALTER TABLE")
@@ -1188,6 +1197,14 @@ public static class DdlParser
                 return new DdlDataType(DdlTypeKind.Decimal);
             }
 
+            if (!allowAdoCheck && isAlter && !isAlterColumn && word is not null
+                && string.Equals(word, "ATTACHMENT", StringComparison.OrdinalIgnoreCase))
+            {
+                // evidence/r-def-cat-txn/cx-ddl-complex-keywords (5a768c4a5b.a1 #28: ALTER TABLE X7 ADD COLUMN A ATTACHMENT):
+                // DAO ALTER TABLE ADD COLUMN rejects ATTACHMENT with 3292 ("Syntax error in field definition.").
+                failure = Syntax(3292, SqlMessages.FieldDefinitionSyntaxError);
+                return null;
+            }
             if (!allowAdoCheck && word is not null && string.Equals(word, "UNIQUEIDENTIFIER", StringComparison.OrdinalIgnoreCase))
             {
                 // evidence/r-q2-fmt-sort/ado-ddl-guid-accdb, evidence/r-q67-ready-gate/calc-recompute-and-text-date-accdb (69ae3fe147.a1 call 502):
@@ -1954,7 +1971,7 @@ public static class DdlParser
                         failure = Syntax(3293, SqlMessages.AlterTableSyntaxError);
                         return null;
                     }
-                    DdlDataType? dataType = ParseDataType(isAlter: true, allowAnsi92: false, out failure);
+                    DdlDataType? dataType = ParseDataType(isAlter: true, allowAnsi92: false, out failure, isAlterColumn: true);
                     if (dataType is null)
                     {
                         return null;

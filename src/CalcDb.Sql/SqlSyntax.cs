@@ -1904,6 +1904,11 @@ public static class SqlParser
                 {
                     return SqlFailure.Ace(SqlPhase.Parse, 3141, SelectSyntaxError);
                 }
+                if (alias.Length > 64)
+                {
+                    // evidence/r-def-expr-sql/str-sql-text-edge-bytes (#161: 64-char alias succeeds; #168: 65-char alias fails 3068).
+                    return SqlFailure.Ace(SqlPhase.Parse, 3068, "Not a valid alias name.");
+                }
             }
             statement.Items.Add(new SelectItem(expression, false, null, alias, offset));
             if (!IsSymbol(',') && !IsWord("FROM") && !(allowInto && IsWord("INTO")) && !AtEnd() && !(_armDepth == 0 && IsSymbol(';')) && !(_armDepth > 0 && IsSymbol(')')) && !(allowWith && (IsSymbol(';') || IsWord("WITH"))))

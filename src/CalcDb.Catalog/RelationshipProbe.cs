@@ -194,9 +194,10 @@ internal sealed class CatalogRelationshipProbe(
                     anyOrigNull = true;
                 }
             }
-            // Updating a child FK column to or from Null is not recorded (only INSERT all-Null/partial-Null and
-            // non-Null -> non-Null UPDATE are recorded: rel-orphan-insert, edit-fk-violation).
-            if (isEdit && (anyOrigNull || nullCount > 0))
+            // Updating a child FK column to Null, a compound FK from Null, or a recordset Edit/Update from Null is not recorded;
+            // SQL UPDATE of a single-column Long FK from Null to non-Null runs the parent PK lookup
+            // (evidence/r-def-cat-txn/cat-rel-cascade-cycle 58eafda6ec.a1 #45: UPDATE A SET BID = 1 WHERE ID = 1).
+            if (isEdit && (nullCount > 0 || (anyOrigNull && (fkCols.Length != 1 || !workspace.InStatement))))
             {
                 openDetail ??= $"updating a child foreign-key column to or from Null on relationship '{r.Name}' is not recorded";
                 continue;
@@ -507,7 +508,7 @@ internal sealed class CatalogRelationshipProbe(
                 AddDistinct(parentFailures, r.ForeignTable);
                 continue;
             }
-            if (!TryPlanDeleteCascades(r, isSelfRef, childCtx, childMatches, workspace, ref cascades, out string? cascadeOpen))
+            if (!TryPlanDeleteCascades(r, isSelfRef, self, childCtx, childMatches, workspace, ref cascades, out string? cascadeOpen))
             {
                 openDetail ??= cascadeOpen;
             }
@@ -628,6 +629,7 @@ internal sealed class CatalogRelationshipProbe(
     private bool TryPlanDeleteCascades(
         Relationship r,
         bool isSelfRef,
+        RowId rootSelf,
         TableEditContext childCtx,
         List<RowId> childMatches,
         TransactionCoordinator workspace,
@@ -646,19 +648,9 @@ internal sealed class CatalogRelationshipProbe(
             openDetail = $"delete cascade on '{r.Name}' inside a nested explicit transaction (depth {workspace.Depth}) is not recorded";
             return false;
         }
-        if (isSelfRef)
-        {
-            openDetail = $"self-referencing delete cascade on '{r.Name}' is not recorded";
-            return false;
-        }
         if (r.Columns.Count != 1)
         {
             openDetail = $"compound-key delete cascade on '{r.Name}' is not recorded";
-            return false;
-        }
-        if (context.HasEnforcedParentRelationships(childName))
-        {
-            openDetail = $"multi-level delete cascade through child table '{childName}' on '{r.Name}' is not recorded";
             return false;
         }
         foreach (RelationshipColumn rc in r.Columns)
@@ -669,20 +661,156 @@ internal sealed class CatalogRelationshipProbe(
                 return false;
             }
         }
-        cascades ??= [];
+
+        // Single-hop fast path when child table has no enforced parent relationships of its own.
+        if (!isSelfRef && !context.HasEnforcedParentRelationships(childName))
+        {
+            cascades ??= [];
+            foreach (RowId childRow in childMatches)
+            {
+                if (workspace.HasAcceptedChange(childCtx.Semantics, childRow))
+                {
+                    openDetail = $"delete cascade on '{r.Name}' meets child row {childRow} already changed by this Workspace";
+                    return false;
+                }
+                if (cascades.Any(s => s.Kind == RowChangeKind.Delete && ReferenceEquals(s.TargetContext, childCtx) && s.TargetRow == childRow))
+                {
+                    continue;
+                }
+                cascades.Add(new CascadeStep(childCtx, childRow, RowChangeKind.Delete, null));
+            }
+            return true;
+        }
+
+        // Recursive / cyclic delete cascade BFS:
+        // - evidence/r-def-cat-txn/cat-rel-self-reference-cascade (304e55f8dd.a1 #32, #40): self-referencing 1-col Long delete cascade (S -> S).
+        // - evidence/r-def-cat-txn/cat-rel-cascade-cycle (58eafda6ec.a1 #49): mutual 2-table 1-col Long delete cascade cycle (A <-> B).
+        // Any multi-level graph outside these two recorded shapes (e.g., 3-table chain A -> B -> C or non-cascade blocking child) stays refused by name.
+        static string NormName(string n) => n.Normalize(NormalizationForm.FormC).ToUpperInvariant();
+        string rootNorm = NormName(tableName);
+        string childNorm = NormName(childName);
+
+        var visited = new HashSet<(string TableNorm, RowId Row)> { (rootNorm, rootSelf) };
+        var queue = new Queue<(TableEditContext Ctx, RowId Row)>();
         foreach (RowId childRow in childMatches)
         {
-            if (workspace.HasAcceptedChange(childCtx.Semantics, childRow))
+            if (visited.Add((childNorm, childRow)))
             {
-                openDetail = $"delete cascade on '{r.Name}' meets child row {childRow} already changed by this Workspace";
+                queue.Enqueue((childCtx, childRow));
+            }
+        }
+
+        List<CascadeStep> planned = [];
+        var source = new PageSource(context.Cache, workspace.OverlayOf(context.Cache));
+        while (queue.Count > 0)
+        {
+            (TableEditContext curCtx, RowId curRow) = queue.Dequeue();
+            string curName = curCtx.Semantics.TableName;
+            if (workspace.HasAcceptedChange(curCtx.Semantics, curRow))
+            {
+                openDetail = $"delete cascade on '{r.Name}' meets child row {curRow} already changed by this Workspace";
                 return false;
             }
-            if (cascades.Any(s => s.Kind == RowChangeKind.Delete && ReferenceEquals(s.TargetContext, childCtx) && s.TargetRow == childRow))
+            if ((cascades is null || !cascades.Any(s => s.Kind == RowChangeKind.Delete && ReferenceEquals(s.TargetContext, curCtx) && s.TargetRow == curRow))
+                && !planned.Any(s => ReferenceEquals(s.TargetContext, curCtx) && s.TargetRow == curRow))
+            {
+                planned.Add(new CascadeStep(curCtx, curRow, RowChangeKind.Delete, null));
+            }
+
+            List<Relationship> curAsParent = [];
+            foreach (Relationship candidateRel in context.Relationships)
+            {
+                if (CatalogRelationshipContext.NamesEqual(candidateRel.Table, curName)
+                    && !CatalogRelationshipContext.IsDontEnforce(candidateRel.Attributes))
+                {
+                    curAsParent.Add(candidateRel);
+                }
+            }
+            if (curAsParent.Count == 0)
             {
                 continue;
             }
-            cascades.Add(new CascadeStep(childCtx, childRow, RowChangeKind.Delete, null));
+
+            TableDefinition curTable = curCtx.Semantics.Table;
+            using RowView? resolved = RowResolver.Resolve(source, context.Format, curRow, out TraversalFailure? readFail);
+            if (resolved is not { } curView)
+            {
+                openDetail = $"delete cascade on '{r.Name}' could not read row {curRow} of '{curName}': {readFail?.Predicate ?? "deleted"}";
+                return false;
+            }
+
+            string expectedMutualForeign = CatalogRelationshipContext.NamesEqual(curName, tableName) ? childName : tableName;
+            foreach (Relationship nextRel in curAsParent)
+            {
+                bool nextIsSelfRef = CatalogRelationshipContext.NamesEqual(nextRel.Table, nextRel.ForeignTable);
+                bool allowedEdge = isSelfRef
+                    ? nextIsSelfRef && CatalogRelationshipContext.NamesEqual(nextRel.Name, r.Name)
+                    : !nextIsSelfRef && CatalogRelationshipContext.NamesEqual(nextRel.ForeignTable, expectedMutualForeign);
+                if (!allowedEdge
+                    || !CatalogRelationshipContext.IsAdmittedAttributes(nextRel.Attributes)
+                    || (nextRel.Attributes & CatalogRelationshipContext.DbRelationDeleteCascade) == 0
+                    || nextRel.Columns.Count != 1)
+                {
+                    openDetail = $"multi-level delete cascade through child table '{curName}' on '{nextRel.Name}' is not recorded";
+                    return false;
+                }
+                if (context.HasOtherEnforcedChildRelationshipOnColumn(nextRel.ForeignTable, nextRel.Name, nextRel.Columns[0].Foreign))
+                {
+                    openDetail = $"delete cascade into shared foreign-key column '{nextRel.ForeignTable}.{nextRel.Columns[0].Foreign}' is not recorded";
+                    return false;
+                }
+                if (!TryResolveColumns(curTable, nextRel.Columns, foreign: false, out ColumnDescriptor[]? curRefCols)
+                    || !AllLongColumns(curRefCols!, out _))
+                {
+                    openDetail = $"delete cascade on '{nextRel.Name}' referenced column on '{curName}' is not a single LONG column";
+                    return false;
+                }
+                NativeValue keyVal = FieldDecoder.Read(curView, curTable, curRefCols![0], source, context.Format);
+                if (keyVal.Kind == NativeKind.Null)
+                {
+                    continue;
+                }
+                if (keyVal.Kind != NativeKind.Long)
+                {
+                    openDetail = $"delete cascade on '{nextRel.Name}' referenced key value kind {keyVal.Kind} is not LONG";
+                    return false;
+                }
+                TableEditContext? nextCtx = context.ResolveEditContext(nextRel.ForeignTable);
+                if (nextCtx is null)
+                {
+                    openDetail = $"child table '{nextRel.ForeignTable}' of relationship '{nextRel.Name}' could not be opened";
+                    return false;
+                }
+                TableDefinition nextTable = nextCtx.Semantics.Table;
+                string[] nextFkCols = [nextRel.Columns[0].Foreign];
+                if (!TryFindIndex(nextTable, nextFkCols, preferredName: nextRel.Name, requirePrimaryKey: false, out LogicalIndex? nextIndex, out ColumnDescriptor[]? nextIndexCols)
+                    || !AllLongColumns(nextIndexCols!, out _))
+                {
+                    openDetail = $"child table '{nextRel.ForeignTable}' has no matching LONG index for '{nextRel.Name}'";
+                    return false;
+                }
+                if (!TryFindMatchingRows(nextTable, nextIndex!, nextIndexCols!, [keyVal], workspace, nextIsSelfRef ? curRow : null, stopAfterFirst: false, out List<RowId> nextMatches, out bool hitSelfOnly, out string? probeFail))
+                {
+                    openDetail = $"relationship '{nextRel.Name}' child lookup failed: {probeFail}";
+                    return false;
+                }
+                if (hitSelfOnly)
+                {
+                    openDetail = $"deleting a self-referencing row referencing itself on '{nextRel.Name}' is not recorded";
+                    return false;
+                }
+                string nextNorm = NormName(nextCtx.Semantics.TableName);
+                foreach (RowId nextRow in nextMatches)
+                {
+                    if (visited.Add((nextNorm, nextRow)))
+                    {
+                        queue.Enqueue((nextCtx, nextRow));
+                    }
+                }
+            }
         }
+        cascades ??= [];
+        cascades.AddRange(planned);
         return true;
     }
 

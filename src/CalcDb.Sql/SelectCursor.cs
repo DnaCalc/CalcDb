@@ -385,9 +385,15 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             // VT_DATE coerces to VT_DECIMAL and still counts as missing (3061) at OpenRecordset.
             // evidence/r-wire/param-select-binary (a1ca51f2e2.a1 #66-#68): a LongBinary parameter (DaoType 11) set via
             // empty VT_ARRAY|VT_UI1 [0+0] stores a null SAFEARRAY and counts as missing (3061) at OpenRecordset.
+            // evidence/r-def-expr-sql/str-parameter-compare-and-length (4eef9022d1.a1 #79..#144): a LongText parameter
+            // (DaoType 12) referenced in WHERE fails 3061 for every non-Null value (succeeding with 0 rows only on Null).
             bool absent = parameters is null || i >= parameters.Count || parameters[i] is null
                 || (plan.Parameters[i].DaoType == 20 && parameters[i]!.Value.Vt == (ushort)VarType.Decimal)
-                || (plan.Parameters[i].DaoType == 11 && parameters[i]!.Value.Vt == (ushort)(VarType.Array | VarType.UI1) && parameters[i]!.Value.Pointer == 0);
+                || (plan.Parameters[i].DaoType == 11 && parameters[i]!.Value.Vt == (ushort)(VarType.Array | VarType.UI1) && parameters[i]!.Value.Pointer == 0)
+                || (plan.Parameters[i].DaoType == 12
+                    && parameters[i]!.Value.Vt != (ushort)VarType.Null
+                    && plan.Where is not null
+                    && plan.Where.UsesSlotInRange(BoundSelect.ParameterSlot0 + i, BoundSelect.ParameterSlot0 + i + 1));
             missing += absent ? 1 : 0;
         }
         if (missing > 0)
@@ -1966,6 +1972,32 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     // 9; otherwise its operator's type where recorded (1 <> Null and False And Null are 3, 7 & Null is 10).
                     _types[i] = _constants[i].Vt == (ushort)VarType.Null ? 9 : c.NonNullType;
                     _open[i] = null;
+                }
+                else if (c.TypeRule == ColumnTypeRule.DoubleAtOpen && _constants[i].Vt == (ushort)VarType.R8)
+                {
+                    // evidence/r-expr-1/c-date-payloads (bd3dea3b00.a1 #180[0].1[2].1): [ua] - [ub] evaluated to VT_R8 is 7 (Double).
+                    _types[i] = 7;
+                    _open[i] = null;
+                }
+                else if (c.Origin == ColumnOrigin.Parameter
+                    && _types[i] is null
+                    && c.Program.BareSlot is int paramSlot
+                    && paramSlot >= BoundSelect.ParameterSlot0
+                    && !plan.Parameters[paramSlot - BoundSelect.ParameterSlot0].Declared)
+                {
+                    // evidence/r-expr-1/a-parameter-inputs (d375f6c653.a1 #160..#256): an undeclared bare parameter
+                    // projected at open has Field.Type = 0 when Null (VT_NULL / VT_EMPTY / Missing / "") and 10 when VT_BSTR.
+                    // Declared Value parameters keep FieldType = null / NotModelled.ParameterFieldType.
+                    if (_constants[i].Vt == (ushort)VarType.Null)
+                    {
+                        _types[i] = 0;
+                        _open[i] = null;
+                    }
+                    else if (_constants[i].Vt == (ushort)VarType.Bstr)
+                    {
+                        _types[i] = 10;
+                        _open[i] = null;
+                    }
                 }
             }
             if (plan.ShadowedAlias is { } shadowedAlias)
