@@ -261,8 +261,10 @@ public sealed class StatisticalAggregateTests
 
     /// <summary>
     /// <c>r-par-1/fold-double-large-var</c> and <c>r-par-1/fold-double-routes-var-minmax</c>:
-    /// unindexed FL and plain FO match bit-for-bit; indexed GROUP BY (FLI) and derived table with ORDER BY
-    /// refuse cleanly with <c>NotModelled.FeedOrderIndex</c> and <c>NotModelled.FeedOrderDerived</c>.
+    /// unindexed FL, derived bare-column <c>ORDER BY</c> over FL (calls 25..55: ACE elides the inner <c>ORDER BY</c>
+    /// and scans FL in physical order), and plain FO match bit-for-bit; indexed GROUP BY (FLI) and non-elided derived
+    /// tables with <c>TOP</c> + <c>ORDER BY</c> refuse cleanly with <c>NotModelled.FeedOrderIndex</c> and
+    /// <c>NotModelled.FeedOrderDerived</c>.
     /// </summary>
     [Fact]
     public void Double_large_and_routes_match_and_guard_unrecorded_feed_orders()
@@ -302,8 +304,18 @@ public sealed class StatisticalAggregateTests
             AssertDoubleExact(cur, 3, 7354347395230782.0);
         }
 
+        // r-par-1/fold-double-large-var call 35: derived bare-column ORDER BY over FL g = 2 matches scan-order FL g = 2 bit-for-bit.
+        using (BoundSelect plan = Prepare(db, "SELECT Var(d) AS v, VarP(d) AS vp, StDev(d) AS sd, StDevP(d) AS sdp FROM (SELECT d FROM FL WHERE g = 2 ORDER BY d DESC)"))
+        using (SelectCursor cur = OpenSnapshot(db, plan))
+        {
+            AssertDoubleExact(cur, 0, 1.9802206105591082E+28);
+            AssertDoubleExact(cur, 1, 1.9797372762631455E+28);
+            AssertDoubleExact(cur, 2, 140720311631232.12);
+            AssertDoubleExact(cur, 3, 140703137003520.48);
+        }
+
         AssertOpenNotModelled(db, "SELECT g, Var(d) AS v FROM FLI GROUP BY g", "NotModelled.FeedOrderIndex");
-        AssertOpenNotModelled(db, "SELECT Var(d) AS v FROM (SELECT d FROM FL WHERE g = 2 ORDER BY d DESC)", "NotModelled.FeedOrderDerived");
+        AssertOpenNotModelled(db, "SELECT Var(d) AS v FROM (SELECT TOP 10 d FROM FL WHERE g = 2 ORDER BY d DESC)", "NotModelled.FeedOrderDerived");
     }
 
     /// <summary>

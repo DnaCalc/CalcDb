@@ -122,8 +122,12 @@ public sealed class SelectFormsTests
         int[] ids = ReadInts(db, "SELECT id FROM MMP ORDER BY m, id");
         Assert.True(ids.Length > 0);
 
-        // Memo expression in ORDER BY stays NotModelled.LongValueOrder.
-        using BoundSelect? exprOrder = BoundSelect.Prepare("SELECT id FROM MMP ORDER BY m & '', id", db, out SqlFailure? fail);
+        // r-sql-13b/memo-order-scope #35: ORDER BY m & '', id sorts by the 255-unit prefix, matching ORDER BY m, id.
+        int[] concatIds = ReadInts(db, "SELECT id FROM MMP ORDER BY m & '', id");
+        Assert.Equal(ids, concatIds);
+
+        // Unprobed Memo expressions in ORDER BY (e.g. UCase(m)) stay NotModelled.LongValueOrder.
+        using BoundSelect? exprOrder = BoundSelect.Prepare("SELECT id FROM MMP ORDER BY UCase(m), id", db, out SqlFailure? fail);
         Assert.Null(exprOrder);
         Assert.Equal("NotModelled.LongValueOrder", fail?.NotModelled);
     }

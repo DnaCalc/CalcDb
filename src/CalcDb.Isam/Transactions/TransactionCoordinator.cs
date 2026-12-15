@@ -5845,8 +5845,9 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
 
         if (unrecorded is null && !isAccdbOrHeaderless)
         {
-            // Jet 4 MDB statement Rollback counters are recorded only at external depth 0:
-            // - after 3022: no AutoNumber column (existing or new page: noan-dup-row2-mdb-existing, noan-dup-row2-mdb-newpage),
+            // Jet 4 MDB statement Rollback counters are recorded at external depth 0 (plus depth-1 non-AutoNumber 3022 after earlier accepted rows):
+            // - after 3022: no AutoNumber column (existing or new page: noan-dup-row2-mdb-existing, noan-dup-row2-mdb-newpage;
+            //   depth-1 existing page after earlier accepted rows: r-txn-1/stmt-unique-middle-fail-d1-mdb #12),
             //   consumed generated unit-increment AutoNumber taking a new page (ins-dup-fail-mdb), or
             //   all-explicit unit-increment AutoNumbers after earlier accepted row(s) on existing or new page
             //   (cxb6: rb-exp-an-existing-mdb, rb-exp-an-newpage-mdb);
@@ -5858,13 +5859,23 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             bool admittedMdbNonAutoOther = !hasAutoNumberTarget
                 && _statementRefusal is MutationError.RelatedRecordRequired or MutationError.Required or MutationError.RuleWithText
                 && top.Changes.Count > 0;
-            bool admittedMdb = isJet4Mdb
-                && !inExplicitTxn
-                && ((_statementRefusal == MutationError.Duplicate
-                        && (!hasAutoNumberTarget
-                            || (!hasExplicitAutoNumber && hasConsumedAutoNumber && tookPage)
-                            || admittedMdbExplicit))
-                    || admittedMdbNonAutoOther);
+            // evidence/r-txn-1/stmt-unique-middle-fail-d1-mdb (3ae613fae3.a1 #12), backed by kept-page counters in
+            // r-q29-stmt-rollback-counters/noan-dup-row2-mdb-existing: depth-1 BeginTrans Jet 4 MDB non-AutoNumber
+            // dbFailOnError 3022 after earlier accepted rows on existing pages merges the reached TableDef counter snapshot into the outer level.
+            bool admittedMdbDepth1NonAutoDup = isJet4Mdb
+                && _frames.Count == 1
+                && !tookPage
+                && !hasAutoNumberTarget
+                && _statementRefusal == MutationError.Duplicate
+                && top.Changes.Count > 0;
+            bool admittedMdb = admittedMdbDepth1NonAutoDup
+                || (isJet4Mdb
+                    && !inExplicitTxn
+                    && ((_statementRefusal == MutationError.Duplicate
+                            && (!hasAutoNumberTarget
+                                || (!hasExplicitAutoNumber && hasConsumedAutoNumber && tookPage)
+                                || admittedMdbExplicit))
+                        || admittedMdbNonAutoOther));
             if (!admittedMdb)
             {
                 if (isJet4Mdb && hasExplicitAutoNumber)

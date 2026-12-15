@@ -132,6 +132,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     private readonly PopulationMode _populationMode;
     private readonly string? _populationOpenName;
     private readonly string? _populationOpenDetail;
+    private readonly Dictionary<int, SqlFailure>? _unionRowMoveFailures;
     private SqlFailure? _stickyFetchFailure;
     private SqlFailure? _lastPausedWhereFailure;
     private bool _moved;
@@ -177,6 +178,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         _populationMode = prepared.PopulationMode;
         _populationOpenName = prepared.PopulationOpenName;
         _populationOpenDetail = prepared.PopulationOpenDetail;
+        _unionRowMoveFailures = prepared.UnionRowMoveFailures;
         Updatable = plan.TryUpdatable(kind, out string? updatableOpen);
         UpdatableOpen = updatableOpen;
         bool forwardOnly = kind == ResultKind.ForwardOnly;
@@ -351,7 +353,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         CancellationToken cancellationToken = default) =>
         OpenCore(plan, database, kind, parameters, observableColumns: null, out failure, derived, queryTextRoundTrip: true, executionOptions: executionOptions, cancellationToken: cancellationToken);
 
-    internal static SelectCursor? OpenCore(BoundSelect plan, ISqlDatabase database, ResultKind kind, IReadOnlyList<NativeVariant?>? parameters, bool[]? observableColumns, out SqlFailure? failure, bool derived = false, bool queryTextRoundTrip = true, SqlExecutionOptions? executionOptions = null, CancellationToken cancellationToken = default)
+    internal static SelectCursor? OpenCore(BoundSelect plan, ISqlDatabase database, ResultKind kind, IReadOnlyList<NativeVariant?>? parameters, bool[]? observableColumns, out SqlFailure? failure, bool derived = false, bool queryTextRoundTrip = true, SqlExecutionOptions? executionOptions = null, bool elideOrderBy = false, CancellationToken cancellationToken = default)
     {
         if (plan.WithOwnerAccess && !plan.IsCrosstab)
         {
@@ -461,7 +463,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 MaxHashRepartitionDepth = executionOptions.MaxHashRepartitionDepth,
             }
             : executionOptions;
-        var preparing = new Preparer(plan, readers, kind, values, database, observableColumns, outerValues: [], isSubquery: false, derived, effectiveOptions, cancellationToken);
+        var preparing = new Preparer(plan, readers, kind, values, database, observableColumns, outerValues: [], isSubquery: false, derived, effectiveOptions, elideOrderBy, cancellationToken);
         Prepared? prepared = preparing.Run(out failure);
         if (prepared is null)
         {
@@ -587,6 +589,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             FetchFailure = sticky;
             return MoveOutcome.NotSupported;
         }
+        if (_unionRowMoveFailures is { Count: > 0 })
+        {
+            FetchFailure = SqlFailure.Open(SqlPhase.Fetch, "NotModelled.UnionAllRowFailure", "MoveLast on a UNION ALL containing a failing row is not recorded (r-sql-1/union-error-order records MoveNext only)");
+            return MoveOutcome.NotSupported;
+        }
         FetchFailure = null;
         _moved = true;
         PositionTag savedTag = _position.Tag;
@@ -607,6 +614,17 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         PositionTag savedTag = _position.Tag;
         int? savedCurrent = _position.Current;
         MoveOutcome outcome = _position.MoveNext();
+        if (_unionRowMoveFailures is not null
+            && outcome == MoveOutcome.Moved
+            && _position.Current is int cur
+            && _unionRowMoveFailures.TryGetValue(cur, out SqlFailure? rowFail))
+        {
+            // r-sql-1/union-error-order (706a77244a.a1 calls #20[1].3, #30[4].3):
+            // MoveNext into a failing UNION ALL row raises ACE 3071 (DAO.Recordset) while leaving the cursor on
+            // that row (EOF = False, Value = Null); the next MoveNext clears FetchFailure and advances cleanly.
+            FetchFailure = rowFail;
+            return outcome;
+        }
         return FinishMove(outcome, savedTag, savedCurrent, checkAnyFailure: false, trackEnd: _position.Eof);
     }
 
@@ -615,6 +633,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         if (_stickyFetchFailure is { } sticky)
         {
             FetchFailure = sticky;
+            return MoveOutcome.NotSupported;
+        }
+        if (_unionRowMoveFailures is { Count: > 0 })
+        {
+            FetchFailure = SqlFailure.Open(SqlPhase.Fetch, "NotModelled.UnionAllRowFailure", "MovePrevious on a UNION ALL containing a failing row is not recorded (r-sql-1/union-error-order records MoveNext only)");
             return MoveOutcome.NotSupported;
         }
         FetchFailure = null;
@@ -627,6 +650,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         if (_stickyFetchFailure is { } sticky)
         {
             FetchFailure = sticky;
+            return MoveOutcome.NotSupported;
+        }
+        if (_unionRowMoveFailures is { Count: > 0 })
+        {
+            FetchFailure = SqlFailure.Open(SqlPhase.Fetch, "NotModelled.UnionAllRowFailure", "Move on a UNION ALL containing a failing row is not recorded (r-sql-1/union-error-order records MoveNext only)");
             return MoveOutcome.NotSupported;
         }
         FetchFailure = null;
@@ -1488,6 +1516,9 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
 
         /// <summary>Storage-ordered candidate <see cref="RowId"/>s narrowed by an indexed AND-conjunct range.</summary>
         public RowId[]? StreamCandidates { get; init; }
+
+        /// <summary>Per-row <c>MoveNext</c> failures (ACE 3071) recorded for pure <c>UNION ALL</c> failing rows (<c>r-sql-1/union-error-order</c>).</summary>
+        public Dictionary<int, SqlFailure>? UnionRowMoveFailures { get; init; }
     }
 
     /// <summary>
@@ -1732,12 +1763,14 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         bool isSubquery,
         bool derived,
         SqlExecutionOptions? executionOptions = null,
+        bool elideOrderBy = false,
         CancellationToken cancellationToken = default) : IExpressionRow
     {
         private bool UseSpill => executionOptions is not null && (executionOptions.Budget is not null || executionOptions.TempStore is not null);
         private SqlExecutionBudget GetSpillBudget() => executionOptions?.Budget ?? new SqlExecutionBudget(long.MaxValue / 4);
         private bool _spilledTopAlreadyCut;
         private bool _spilledAllOrderKeysEqual;
+        private Dictionary<int, SqlFailure>? _unionRowMoveFailures;
         private readonly List<NativeVariant> _slots = [];
         private readonly List<NativeVariant> _derivedSlots = [];
         private readonly List<NativeVariant[]>?[]? _joinedDerived = plan.Sources.Count > 1 && plan.Sources.Any(static s => s.Subquery is not null) ? new List<NativeVariant[]>[plan.Sources.Count] : null;
@@ -2017,6 +2050,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     break;
                 }
             }
+            bool hasOrder = !elideOrderBy && plan.Order.Count > 0;
             bool streams = !plan.IsUnion
                 && !hasSubquery
                 && plan.Sources.Count > 0
@@ -2024,7 +2058,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 && !hasSelectSubquery
                 && plan.Tree is null
                 && !plan.Grouped
-                && plan.Order.Count == 0
+                && !hasOrder
                 && plan.Predicate != SelectPredicate.Distinct
                 && plan.Top is null
                 && plan.ComplexExpansionList.Count == 0;
@@ -2084,7 +2118,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             {
                 if (TryFloatIndexRangeRows(out List<ResultRow>? floatRows, out failure))
                 {
-                    if (floatRows is not null && plan.Order.Count == 0)
+                    if (floatRows is not null && !hasOrder)
                     {
                         floatRows.Sort(static (a, b) => a.Root.Page != b.Root.Page ? a.Root.Page.CompareTo(b.Root.Page) : a.Root.Row.CompareTo(b.Root.Row));
                         for (int i = 0; i < floatRows.Count; i++)
@@ -2117,6 +2151,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 SubqueryCells = _subqueryCells, IsSubquery = isSubquery, Ambiguity = ambiguity,
                 PopulationMode = popMode, PopulationOpenName = popOpenName, PopulationOpenDetail = popOpenDetail,
                 StreamIndex = streamIndex, StreamCandidates = streamCandidates,
+                UnionRowMoveFailures = _unionRowMoveFailures,
             };
         }
 
@@ -2825,7 +2860,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 bool[] referenced = plan.Sources[0].ReferencedColumns!;
                 bool anyReferenced = referenced.Any(r => r);
                 _derivedWidth = anyReferenced ? referenced.Length : 0;
-                SelectCursor? child = OpenCore(sub, database, ResultKind.Snapshot, null, referenced, out failure, executionOptions: executionOptions, cancellationToken: cancellationToken);
+                bool elideInnerOrder = CanElideDerivedOrderForAggregate(plan);
+                SelectCursor? child = OpenCore(sub, database, ResultKind.Snapshot, null, referenced, out failure, executionOptions: executionOptions, elideOrderBy: elideInnerOrder, cancellationToken: cancellationToken);
                 if (child is null)
                 {
                     return null;
@@ -3667,6 +3703,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             return true;
         }
 
+        private bool _hasWhereMatch;
+
         /// <summary>Whether a row passes the WHERE; null with the failure when the WHERE fails on it.</summary>
         private bool? Where(ResultRow row, out SqlFailure? failure)
         {
@@ -3740,8 +3778,23 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     failure = At(wf);
                     return null;
                 }
+                if (kind == ResultKind.Snapshot
+                    && plan.Tree is JoinNode { Kind: JoinKind.Left, Left: TableNode, Right: TableNode }
+                    && !plan.Grouped
+                    && wf.Number == AceError.TypeMismatch
+                    && (plan.Order.Count > 0 || !_hasWhereMatch))
+                {
+                    // r-sql-1/j-on-variants (df5ed6b170.a1 call 46: SELECT L.id, R.rid FROM L LEFT JOIN R ON L.id = R.lid WHERE CLng(L.name) > 0):
+                    // a TypeMismatch (3464) in the WHERE of a 2-table non-grouped LEFT JOIN Snapshot (ordered or before any matching row) fails OpenRecordset with ACE 3464.
+                    failure = At(wf);
+                    return null;
+                }
                 failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.WhereFailureAtOpen", wf.ToString());
                 return null;
+            }
+            if (t == RowTest.Match)
+            {
+                _hasWhereMatch = true;
             }
             return t == RowTest.Match;
         }
@@ -4431,7 +4484,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 // outside the identified two-table join cases, the row order of a join is not identified.
                 _runs.Add((0, rows.Count, _joinOrderOpenReason ?? "the row order of a join is not identified (PAR-ORDER)"));
             }
-            if (plan.Order.Count > 0)
+            if (!elideOrderBy && plan.Order.Count > 0)
             {
                 rows = Sorted(rows, out failure);
                 if (rows is null)
@@ -4461,6 +4514,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         private List<ResultRow>? Union(out SqlFailure? failure)
         {
             failure = null;
+            if (plan.Order.Count > 0 && plan.ColumnList.Any(static c => c.Union.RawBytesSource != VarType.Empty))
+            {
+                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.UnionType", "ORDER BY on a Null-first distinct UNION over a non-text type is not recorded");
+                return null;
+            }
             List<BoundSelect> arms = plan.Arms!;
             int width = plan.ColumnList.Count;
             _slotWidth = width;
@@ -4495,7 +4553,27 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         {
                             if (!cursor.Read(c, out NativeVariant value, out SqlFailure? read, anyOrder: true, out bool rowUnordered))
                             {
-                                failure = read!.IsNotModelled ? read with { Phase = SqlPhase.Open }
+                                if (!read!.IsNotModelled
+                                    && read.Number == AceError.TypeMismatch
+                                    && kind == ResultKind.Snapshot
+                                    && observableColumns is null
+                                    && !isSubquery
+                                    && plan.ArmAll.All(static all => all)
+                                    && plan.Order.Count == 0
+                                    && width == 1
+                                    && current.Count > 0)
+                                {
+                                    // r-sql-1/union-error-order (706a77244a.a1 ue2 #16..#24, ue3 #26..#34):
+                                    // a top-level pure UNION ALL (no ORDER BY) opens when a non-first row fails evaluation;
+                                    // MoveNext into that row raises ACE 3071 (DAO.Recordset), then Value reads Null.
+                                    // Derived-table / subquery UNION ALL keeps NotModelled.UnionAllRowFailure because outer
+                                    // TOP may stop before reaching a late failing arm (r-par-1/err-union-bad-late-arm #114).
+                                    _unionRowMoveFailures ??= [];
+                                    _unionRowMoveFailures[current.Count] = SqlFailure.Ace(SqlPhase.Fetch, AceError.ExpressionTooComplex, AceError.Describe(AceError.ExpressionTooComplex));
+                                    _slots.Add(new NativeVariant { Vt = (ushort)VarType.Null });
+                                    continue;
+                                }
+                                failure = read.IsNotModelled ? read with { Phase = SqlPhase.Open }
                                     : plan.ArmAll.Any(all => all) ? SqlFailure.Open(SqlPhase.Open, "NotModelled.UnionAllRowFailure", $"a failing value in a UNION ALL arm ({read}): ACE raises 3071 at MoveNext and reads Null")
                                     : read with { Phase = SqlPhase.Open };
                                 return null;
@@ -4523,10 +4601,14 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 }
                 if (a > 0 && !plan.ArmAll[a - 1])
                 {
-                    if (plan.ColumnList.Any(c => c.Union.DaoType == 12))
+                    for (int c = 0; c < width; c++)
                     {
-                        failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.UnionMemo", "a UNION removing duplicates over a Memo column (its comparison is not recorded)");
-                        return null;
+                        if (plan.ColumnList[c].Union.DaoType == 12)
+                        {
+                            // r-sql-1/union-types & union-types-mdb (319d8d2279.a1 & 63df53cfcd.a1 ut6 #56-60, row 11 = 255 'p's):
+                            // distinct UNION over a Memo column truncates values to their first 255 UTF-16 code units before deduplicating.
+                            TruncateUnionMemoColumn(current, width, c);
+                        }
                     }
                     current = Distinct(current, width, out failure);
                     if (failure is not null)
@@ -4534,6 +4616,18 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         return null;
                     }
                     unordered.Clear();
+                }
+            }
+            for (int c = 0; c < width; c++)
+            {
+                VarType rawSrc = plan.ColumnList[c].Union.RawBytesSource;
+                if (rawSrc != VarType.Empty)
+                {
+                    if (ConvertUnionColumnToRawBytesText(current, width, c, rawSrc) is { } rawFail)
+                    {
+                        failure = rawFail;
+                        return null;
+                    }
                 }
             }
             foreach ((int start, int count) in unordered)
@@ -4547,6 +4641,77 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 return Sorted(rows, out failure);
             }
             return rows;
+        }
+
+        private void TruncateUnionMemoColumn(List<int> rows, int width, int column)
+        {
+            for (int i = 0; i < rows.Count; i++)
+            {
+                int slotIdx = (rows[i] * width) + column;
+                NativeVariant v = _slots[slotIdx];
+                if (v.Vt == (ushort)VarType.Bstr && Bstrs.Chars(v.Pointer).Length > 255)
+                {
+                    nint truncated = Bstrs.FromUnits(255, v.Pointer, static (dest, src) => Bstrs.Chars(src)[..255].CopyTo(dest));
+                    SelectValues.Clear(ref v);
+                    _slots[slotIdx] = new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = truncated };
+                }
+            }
+        }
+
+        private SqlFailure? ConvertUnionColumnToRawBytesText(List<int> rows, int width, int column, VarType rawSource)
+        {
+            int nonNullCount = 0;
+            bool hasNegative = false;
+            for (int i = 0; i < rows.Count; i++)
+            {
+                NativeVariant v = _slots[(rows[i] * width) + column];
+                if (v.Vt == (ushort)VarType.Null)
+                {
+                    continue;
+                }
+                nonNullCount++;
+                if ((rawSource == VarType.I4 && (int)v.Int64 < 0)
+                    || (rawSource == VarType.Currency && v.Int64 < 0))
+                {
+                    hasNegative = true;
+                }
+            }
+            if (nonNullCount >= 2 && (hasNegative || rawSource is VarType.R8 or VarType.Date || (rawSource == VarType.Bool && width > 1)))
+            {
+                return SqlFailure.Open(
+                    SqlPhase.Open,
+                    "NotModelled.UnionType",
+                    $"a Null first arm of a distinct UNION over {rawSource} with multiple {(hasNegative ? "including negative " : "")}values: order is not recorded");
+            }
+            for (int i = 0; i < rows.Count; i++)
+            {
+                int slotIdx = (rows[i] * width) + column;
+                NativeVariant v = _slots[slotIdx];
+                if (v.Vt == (ushort)VarType.Null)
+                {
+                    continue;
+                }
+                nint bstr = rawSource switch
+                {
+                    VarType.Bool => Bstrs.FromUnits(0, 0, static (_, _) => { }),
+                    VarType.I4 => Bstrs.FromUnits(2, (uint)(int)v.Int64, static (dest, bits) =>
+                    {
+                        dest[0] = (char)(bits & 0xFFFF);
+                        dest[1] = (char)((bits >> 16) & 0xFFFF);
+                    }),
+                    VarType.Currency or VarType.R8 or VarType.Date => Bstrs.FromUnits(4, (ulong)v.Int64, static (dest, bits) =>
+                    {
+                        dest[0] = (char)(bits & 0xFFFF);
+                        dest[1] = (char)((bits >> 16) & 0xFFFF);
+                        dest[2] = (char)((bits >> 32) & 0xFFFF);
+                        dest[3] = (char)((bits >> 48) & 0xFFFF);
+                    }),
+                    _ => 0,
+                };
+                SelectValues.Clear(ref v);
+                _slots[slotIdx] = new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = bstr };
+            }
+            return null;
         }
 
         /// <summary>Union rows without duplicates, ascending, each set of equal rows shown by its first (SQL-EQ).</summary>
@@ -5502,6 +5667,12 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             if (plan.Order.Any(o => o.MemoPrefix))
             {
+                // r-sql-13b/memo-order-scope (ddb04d905d.a1 qs5 #45: SELECT id, p FROM MMP ORDER BY m, 15 rows):
+                // single-key ascending Snapshot ORDER BY over Memo (non-derived, no TOP, <= 15 rows) preserves insertion/storage order (+1) for ties.
+                if (!plan.Grouped && !derived && plan.Top is null && kind == ResultKind.Snapshot && count <= 15 && plan.Order.Count == 1 && !plan.Order[0].Descending)
+                {
+                    return (1, TieDisposition.StorageOrder, null);
+                }
                 // r-q64-ready-gate/roworder-multikey-ties-and-derived-accdb (0a884ddbeb.a1) TMemo18:
                 // all-equal Memo prefix ties preserve insertion/PK order (+1) on Snapshot and ForwardOnly.
                 if (!plan.Grouped && kind is ResultKind.Snapshot or ResultKind.ForwardOnly)
@@ -5514,6 +5685,12 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             bool mixed = plan.Order.Any(o => o.Descending != descending);
             if (plan.Grouped)
             {
+                // r-sql-13b/memo-distinct-scope (0fdf906886.a1 qs3 #25..#29: SELECT p, Count(*) AS n FROM MMP GROUP BY p, m ORDER BY p):
+                // an ascending Snapshot ORDER BY (no TOP/HAVING) that is a prefix of the GROUP BY keys preserves the GROUP BY ascending key order (+1).
+                if (kind == ResultKind.Snapshot && plan.Top is null && plan.Having is null && IsAscendingGroupKeyPrefix())
+                {
+                    return (1, TieDisposition.StorageOrder, null);
+                }
                 // evidence/r-par-1/order-join-ties-top-and-group-ties (061eb7d967.a1) calls g11..g14 (TOP + GROUP BY <= 15)
                 // and evidence/r-q64-ready-gate/roworder-multikey-ties-and-derived-accdb (0a884ddbeb.a1) TGrp (18 tied groups):
                 // TOP-sliced <= 15 groups reverse (-1); >= 16 all-equal Snapshot/ForwardOnly groups use ACE 16 quicksort.
@@ -7538,6 +7715,34 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             return true;
         }
 
+        private bool IsAscendingGroupKeyPrefix()
+        {
+            if (plan.Order.Count == 0 || plan.Order.Count > plan.Keys.Count)
+            {
+                return false;
+            }
+            for (int i = 0; i < plan.Order.Count; i++)
+            {
+                OrderKey o = plan.Order[i];
+                if (o.Descending || o.Program.BareSlot != i)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static bool CanElideDerivedOrderForAggregate(BoundSelect plan) =>
+            plan.Grouped
+            && plan.Keys.Count == 0
+            && plan.Where is null
+            && plan.Aggregates.Count > 0
+            && plan.Tree is null
+            && plan.Sources.Count == 1
+            && plan.Sources[0].Subquery is { Order.Count: > 0, Top: null, Grouped: false, Predicate: SelectPredicate.All, Arms: null, Tree: null, Sources.Count: 1 } inner
+            && inner.Sources[0].Subquery is null
+            && inner.Order.All(static o => o.Program.BareField is not null);
+
         private bool HasOrderSensitiveAggregate() =>
             plan.Aggregates.Any(a => a.Kind is AggregateKind.First or AggregateKind.Last
                 || (a.Kind is AggregateKind.Sum or AggregateKind.Avg or AggregateKind.Var or AggregateKind.VarP or AggregateKind.StDev or AggregateKind.StDevP && a.FloatingInput));
@@ -7588,11 +7793,13 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             SourceSlot s = plan.Sources[0];
             if (s.Subquery is { Order.Count: > 0 })
             {
-                // r-sql-1/agg-order calls 26, 36 and r-par-1/fold-double-large-reordered calls 5 to 115 (Sum(d) over a derived
-                // table with ORDER BY id, id DESC, d or d DESC), r-sql-1/agg-first-last call 26 (First and Last of d over
-                // ORDER BY id DESC: 2 and Null, the reverse of the ORDER BY), r-par-1/fold-double-large-var calls 25 to 55
-                // (Var/VarP/StDev/StDevP over derived ORDER BY d DESC): the rows do not reach the aggregate in the derived
-                // table's order, and the order they do reach it in is not identified.
+                if (CanElideDerivedOrderForAggregate(plan))
+                {
+                    // r-sql-1/agg-first-last (#26), r-sql-1/agg-order (#26, #36), r-par-1/fold-double-large-reordered (#5..#115),
+                    // and r-par-1/fold-double-large-var (#25..#55): ACE elides bare-column ORDER BY on a non-TOP, non-DISTINCT,
+                    // non-grouped, single-base-table derived subquery feeding an outer aggregate, scanning the base table in physical order.
+                    return null;
+                }
                 return SqlFailure.Open(SqlPhase.Open, "NotModelled.FeedOrderDerived", "an order-sensitive aggregate (First, Last, or a floating Sum, Avg, Var, VarP, StDev, StDevP) over a derived table with ORDER BY");
             }
             if (checkIndexedKeys && HasIndexedGroupKey())
@@ -7878,7 +8085,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         s.Seen = true;
                         break;
                     }
-                    if (!RelationalOrder.TryCompare(v, s.Value, Collation, out int c))
+                    bool compared = a.FieldType == 15
+                        ? RelationalOrder.TryCompareGuid(v, s.Value, out int c)
+                        : RelationalOrder.TryCompare(v, s.Value, Collation, out c);
+                    if (!compared)
                     {
                         failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.MixedOrderTypes", "Min or Max over values the relational order does not rank");
                         return false;

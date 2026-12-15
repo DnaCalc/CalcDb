@@ -1013,12 +1013,27 @@ public sealed class EditFrame : IDisposable
                         // evidence/r-q75-lab-ready-gate/mdb-readonly-rollback-large-dynaset-and-lval-accdb (1ca78a405e.a1 calls 52-64):
                         // inside a depth-1 BeginTrans in a Jet 4 MDB, a single-row VALUES insert hitting 3022 after earlier
                         // accepted work on existing pages stages TableDef counter updates into the transaction overlay (0 bytes on disk before Rollback).
+                        // evidence/r-txn-1/stmt-unique-middle-fail-d1-mdb (3ae613fae3.a1 #12) and
+                        // evidence/r-txn-1b/implicit-unique-middle-nofail-mdb (bdb2b87848.a1 #7), backed by kept-page
+                        // counters in r-q29-stmt-rollback-counters/noan-dup-row2-mdb-existing:
+                        // Jet 4 MDB non-AutoNumber INSERT...SELECT hitting 3022 on an existing page stages TableDef
+                        // counter side effects both inside depth-1 dbFailOnError and in depth-0 plain no-fail execution.
                         bool allowJet4MdbSideEffect = (_workspace.InAutocommitFailOnErrorStatementLevel
                                 && (s.AutoNumber is null
                                     || (reseedRefuseAuto && _table.Counter is { Increment: 1 })
                                     || (_table.Counter is { Increment: 1 }
                                         && (_workspace.HasStatementGlobalMapAllocation(refuseWriter.File)
                                             || (!_workspace.HasStatementAcceptedChanges && !_workspace.HasStatementConsumedAutoNumbers)))))
+                            || (_workspace.InExplicitTxnFailOnErrorStatementLevel
+                                && s.AutoNumber is null
+                                && _workspace.HasStatementAcceptedChanges
+                                && !_workspace.HasStatementGlobalMapAllocation(refuseWriter.File))
+                            || (_workspace.InStatement
+                                && _workspace.Depth == 0
+                                && !_workspace.InAutocommitFailOnErrorStatementLevel
+                                && s.AutoNumber is null
+                                && _workspace.HasParticipant(refuseWriter.File)
+                                && !_workspace.HasStatementGlobalMapAllocation(refuseWriter.File))
                             || (_workspace.InExplicitTxnPlainStatement
                                 && !reseedRefuseAuto
                                 && _table.Counter is { Increment: 1 }

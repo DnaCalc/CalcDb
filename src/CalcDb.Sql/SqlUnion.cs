@@ -8,7 +8,7 @@ namespace CalcDb.Sql;
 /// How a union column converts each arm's value (II-11 §15: the arm-to-output conversion policy): to the column's
 /// VARIANT type, with its DAO type.
 /// </summary>
-internal readonly record struct UnionConversion(VarType Target, int DaoType, bool NullToFalse = false);
+internal readonly record struct UnionConversion(VarType Target, int DaoType, bool NullToFalse = false, VarType RawBytesSource = VarType.Empty);
 
 /// <summary>
 /// The output type of a union column (qualified.md R-SQL-1 SQL-UNION-01..04 and the Null-first follow-up;
@@ -104,9 +104,20 @@ internal static class UnionTypes
                 size = 255;
                 return null;
             }
-            // r-q-expr-sql/union-null-first, r-sql-1/union-types: the values are the raw bytes of the typed ones, but the rows
-            // come out in the typed values' order (1000 before 10000), not the texts' (r-sql-1/union-types #824, #832).
-            return Open("a Null first arm of a distinct UNION over a non-text type: Text of raw bytes in an order not identified");
+            if (type is 1 or 4 or 5 or 7 or 8 && types.All(t => t == type))
+            {
+                // r-sql-1/union-binding (968666d2bf.a1 ub3 #26-30: Long), r-sql-1/union-types & union-types-mdb
+                // (319d8d2279.a1 & 63df53cfcd.a1 ut8 #76-80: Currency), and r-q-expr-sql/union-null-first (79a485d401.a1
+                // #7-15 Long, #52-60 Double, #97-105 Date, #142-150 Currency, #232-240 Yes/No):
+                // a Null-literal first arm of a pure distinct UNION over Yes/No, Long, Currency, Double or Date publishes
+                // Field.Type 10 (Text), Field.Size 255, deduplicates/orders on the typed value (with Yes/No Null -> False),
+                // and outputs each surviving non-Null value's raw little-endian bytes interpreted as UTF-16 code units.
+                UnionConversion typed = Of(type);
+                conversion = new UnionConversion(typed.Target, DaoType: 10, NullToFalse: type == 1, RawBytesSource: typed.Target);
+                size = 255;
+                return null;
+            }
+            return Open($"a Null first arm of a distinct UNION over DAO type {type}: Text of raw bytes is not recorded");
         }
         if (hasNull && type == 1 && armAll.Any(all => !all))
         {

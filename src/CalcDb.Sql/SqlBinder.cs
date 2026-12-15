@@ -2384,7 +2384,8 @@ public sealed class BoundSelect : IDisposable
             {
                 if (ReferenceEquals(aggregates[i].Node, node))
                 {
-                    return new SlotBinding(keys.Count + i, aggregates[i].Result, StaticType.Value, OperandOrigin.Field, aggregates[i].FieldType == 26);
+                    bool isGuidAgg = aggregates[i].FieldType == 15;
+                    return new SlotBinding(keys.Count + i, aggregates[i].Result, StaticType.Value, OperandOrigin.Field, aggregates[i].FieldType == 26, IsGuid: isGuidAgg, AllowBareGuid: isGuidAgg);
                 }
             }
             if (node is { Kind: SyntaxKind.Name, Text: { } name } && input.TryDerivedColumn(name, out _, out _, out _, out _))
@@ -4043,6 +4044,14 @@ public sealed class BoundSelect : IDisposable
                         // r-sql-13b/memo-order-scope #25 (Left(m, 255)), r-sql-13b/memo-distinct-scope #35 (Len(m)):
                         // expressions over Memo fields whose result is bounded Text (<= 255) or numeric/boolean are not Memo-typed.
                     }
+                    else if (!key.Fields.Any(b => EffectiveType(b.Column) is NativeTypes.Ole or NativeTypes.Binary || b.Column.CalculatedResultType is not null)
+                        && IsMemoConcatLiteralOrderExpression(keyRoot))
+                    {
+                        // r-sql-13b/memo-order-scope #35 (ORDER BY m & '', id): stored Memo concatenated with a string literal
+                        // sorts on the first 255 UTF-16 code units (p = 256..1000 tie and fall through to id ASC).
+                        // Calculated Memo expressions stay NotModelled.LongValueOrder (Wave67ParityItem4Tests).
+                        memoPrefix = true;
+                    }
                     else
                     {
                         key.Dispose();
@@ -4228,18 +4237,21 @@ public sealed class BoundSelect : IDisposable
             {
                 return true;
             }
-            // r-sql-13b/memo-order-scope #25: ORDER BY Left(m, 255) over a bare Memo column.
+            // r-sql-13b/memo-order-scope #25: ORDER BY Left(m, 255) over a bare Memo column (255 parses as VT_I2).
             if (fn.Equals("Left", StringComparison.OrdinalIgnoreCase)
                 && root.Items.Count == 2
                 && root.Items[0] is { Kind: SyntaxKind.Name }
                 && root.Items[1] is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Number } lenLit
-                && lenLit.Value.Vt == (ushort)VarType.I4
-                && lenLit.Value.Int64 is >= 0 and <= 255)
+                && lenLit.Value.Vt is (ushort)VarType.I2 or (ushort)VarType.I4
+                && (lenLit.Value.Vt == (ushort)VarType.I2 ? (short)lenLit.Value.Int64 : (int)lenLit.Value.Int64) is >= 0 and <= 255)
             {
                 return true;
             }
             return false;
         }
+
+        private static bool IsMemoConcatLiteralOrderExpression(SyntaxNode root) =>
+            root is { Kind: SyntaxKind.Binary, Operation: ScalarOperation.Concatenate, Left: { Kind: SyntaxKind.Name }, Right: { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text, Text: "" } };
 
         /// <summary>
         /// <c>IIf(cond, a, b)</c> with one Text literal branch and one numeric literal branch has static Text type
@@ -5769,6 +5781,13 @@ public sealed class BoundSelect : IDisposable
                             st = new StaticTypeResult(OperandKind.Double, 7, true);
                             knownProjected = true;
                         }
+                        // r-sql-13b/memo-distinct-scope call 15: grouping by and projecting a Long base column from a derived subquery
+                        // (`SELECT p, Count(*) AS n FROM (SELECT DISTINCT p, m FROM MMP) GROUP BY p ORDER BY p`, Type 4, Size 4).
+                        else if (inner.TypeRule == ColumnTypeRule.Bound && inner.FieldType == 4 && inner.Origin == ColumnOrigin.BaseColumn)
+                        {
+                            st = new StaticTypeResult(OperandKind.Long, 4, true);
+                            knownProjected = true;
+                        }
                     }
                     bound.Keys.Add(key);
                     bound.KeyMemoPrefix.Add(false);
@@ -6037,7 +6056,7 @@ public sealed class BoundSelect : IDisposable
                 output.Item = item.Alias is { } itemAlias && item.Expression!.Syntax.Root is { Kind: SyntaxKind.Name }
                     ? itemAlias
                     : item.Expression!.Text(syntax.Source);
-                if (Program(item.Expression, output, out BoundExpression? program) is { } f)
+                if (Program(item.Expression, output, out BoundExpression? program, allowBareGuid: true) is { } f)
                 {
                     return f;
                 }
@@ -6372,6 +6391,7 @@ public sealed class BoundSelect : IDisposable
             8 => 8,
             10 => 0,
             12 => 0,
+            15 => 16,
             16 => 8,
             20 => 16,
             26 => 42,
@@ -6405,7 +6425,7 @@ public sealed class BoundSelect : IDisposable
                 // r-sql-13b/agg-expression-composition calls 115, 125: Sum(Sum(v)) and Max(Count(*)) fail 3095.
                 return SqlFailure.Ace(SqlPhase.Bind, 3095, $"Cannot have aggregate function in expression ({CallText(node, fragment)}).");
             }
-            if (Program(node.Items[0], fragment, _scope, out BoundExpression? argument) is { } f)
+            if (Program(node.Items[0], fragment, _scope, out BoundExpression? argument, allowBareGuid: node.Items[0].Kind == SyntaxKind.Name) is { } f)
             {
                 return f;
             }
@@ -6436,6 +6456,12 @@ public sealed class BoundSelect : IDisposable
                 argument.Dispose();
                 // evidence/r-q49-dt2-draftprops/dt2-select-aggregates-dao-ado-accdb: SUM(D) and AVG(D) fail 3464.
                 return SqlFailure.Ace(SqlPhase.Bind, 3464, SqlMessages.DataTypeMismatch);
+            }
+            if (t == NativeTypes.Guid && kind == AggregateKind.Sum)
+            {
+                argument.Dispose();
+                // r-sql-13b/agg-yesno-memo-guid #85: Sum(gd) fails ACE 3600 ("Aggregation expressions cannot use GUIDs.").
+                return SqlFailure.Ace(SqlPhase.Bind, 3600, "Aggregation expressions cannot use GUIDs.");
             }
             if (t == NativeTypes.Numeric && field.Column.CalculatedResultType is null && field.Column.NumericPrecision <= 28
                 && kind is AggregateKind.Var or AggregateKind.VarP or AggregateKind.StDev or AggregateKind.StDevP
@@ -6475,6 +6501,8 @@ public sealed class BoundSelect : IDisposable
                 AggregateKind.Min or AggregateKind.Max when t is NativeTypes.ExtendedDateTime => (VarType.Array | VarType.UI1, 26),
                 AggregateKind.Min or AggregateKind.Max or AggregateKind.First or AggregateKind.Last when t is NativeTypes.Boolean => (VarType.I2, 3),
                 AggregateKind.First or AggregateKind.Last when t is NativeTypes.Memo => (VarType.Bstr, 12),
+                // r-sql-13b/agg-yesno-memo-guid #75..#79: Min, Max, First over GUID return Type 15, Size 16 ("{guid {...}}").
+                AggregateKind.Min or AggregateKind.Max or AggregateKind.First when t is NativeTypes.Guid => (VarType.Bstr, 15),
                 AggregateKind.Min or AggregateKind.Max or AggregateKind.First or AggregateKind.Last when t is NativeTypes.Integer or NativeTypes.Long or NativeTypes.Currency
                     or NativeTypes.Single or NativeTypes.Double or NativeTypes.DateTime or NativeTypes.Text => (Declared(field.Column), t),
                 _ => null,
@@ -6529,9 +6557,9 @@ public sealed class BoundSelect : IDisposable
         /// <item>Sum of a Double derived-table column is Double (r-par-1/err-aggregate-and-groups calls 105, 125:
         /// <c>Sum(e)</c> over <c>1 / zm AS e</c>, Type 7, VT_R8 10 and 49); Min and Max of a Long stored or aggregate
         /// column of a derived table are Long (r-sql-13b/agg-expression-composition <c>Max(n)</c> over
-        /// <c>Count(*) AS n</c>: Type 4, Size 4, VT_I4 3). Over a derived table with ORDER BY the feed
-        /// order is not identified (SelectCursor.FeedOrderOpen); First and Last of a derived column have only that case
-        /// (r-sql-1/agg-first-last call 26) and stay named.</item>
+        /// <c>Count(*) AS n</c>: Type 4, Size 4, VT_I4 3); First and Last of a Double base column of a derived table are Double
+        /// (r-sql-1/agg-first-last call 26: <c>First(d)</c>, <c>Last(d)</c> over <c>SELECT d FROM AG WHERE g = 9 ORDER BY id DESC</c>;
+        /// non-elided derived ORDER BY shapes still refuse via SelectCursor.FeedOrderOpen).</item>
         /// </list>
         /// Min and Max need the evaluator's value type to be the DAO type's; an argument over parameters, an expression
         /// whose static type is not identified and every other kind/type pair (First and Last of any expression among
@@ -6555,6 +6583,9 @@ public sealed class BoundSelect : IDisposable
                     (AggregateKind.Var or AggregateKind.VarP or AggregateKind.StDev or AggregateKind.StDevP, 7) => (VarType.R8, 7, true),
                     // r-q2-expr-sql/fold-many-FG calls 19, 23[0].1[2..3]: Min/Max over a Long GroupKey column from a derived subquery returns Long (Type 4).
                     (AggregateKind.Min or AggregateKind.Max, 4) when inner.Origin is ColumnOrigin.BaseColumn or ColumnOrigin.Aggregate or ColumnOrigin.GroupKey => (VarType.I4, 4, false),
+                    // r-sql-1/agg-first-last call 26: First/Last over a Double base column from a derived subquery returns Double (Type 7, Size 8;
+                    // floatingInput: true so FeedOrderOpen refuses non-elided derived ORDER BY shapes).
+                    (AggregateKind.First or AggregateKind.Last, 7) when inner.Origin == ColumnOrigin.BaseColumn => (VarType.R8, 7, true),
                     _ => null,
                 };
             }
