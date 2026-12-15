@@ -392,6 +392,59 @@ public sealed partial class PageCache
         }
     }
 
+    /// <summary>Snapshot of active reader/history retention preventing reclamation, distinct from cache residency (II-09 §34, T-LOCK-60).</summary>
+    public readonly record struct CacheRetentionSnapshot(
+        int HistoryPages,
+        int RetainedHistoryImages,
+        long RetainedHistoryBytes,
+        int OwnedResidentFrames,
+        int RegisteredViews,
+        int VisibleIntervals,
+        int PendingLoads);
+
+    /// <summary>
+    /// Measure images currently kept alive by registered views, visible intervals, or active owners separately from
+    /// ordinary cache residency (II-09 §34, T-LOCK-60).
+    /// </summary>
+    public CacheRetentionSnapshot CaptureRetentionAccounting()
+    {
+        lock (_latch)
+        {
+            int historyImages = 0;
+            foreach (ulong pageNumber in _historyPages)
+            {
+                if (_pages.TryGetValue(pageNumber, out PageEntry? entry) && entry.Versions is { Count: > 1 } versions)
+                {
+                    historyImages += versions.Count - 1;
+                }
+            }
+
+            int ownedResident = 0;
+            int pendingLoads = 0;
+            for (int i = 0; i < _slots.Length; i++)
+            {
+                FrameSlot s = _slots[i];
+                if (s.State == FrameState.Loading)
+                {
+                    pendingLoads++;
+                }
+                else if (s.Record is { Owners: > 0 })
+                {
+                    ownedResident++;
+                }
+            }
+
+            return new CacheRetentionSnapshot(
+                HistoryPages: _historyPages.Count,
+                RetainedHistoryImages: historyImages,
+                RetainedHistoryBytes: checked((long)historyImages * PageSize),
+                OwnedResidentFrames: ownedResident,
+                RegisteredViews: _viewCount,
+                VisibleIntervals: _viewSerials.Count,
+                PendingLoads: pendingLoads);
+        }
+    }
+
     internal ImageId? ResolveView(ReadView view, ulong pageNumber)
     {
         lock (_latch)

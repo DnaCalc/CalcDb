@@ -309,6 +309,8 @@ public sealed class SharedLockRequestCoordinator
         IReadOnlyCollection<LockResource>? existingHeldLocalLocks = null,
         Func<ulong>? currentOwnerIncarnation = null,
         Action<LockRequest, NativeRangeRequest>? beforeNativeStep = null,
+        CoordinationMeasurementTracker? tracker = null,
+        NetworkSessionSupervisor? networkSupervisor = null,
         CancellationToken cancellation = default)
     {
         ArgumentNullException.ThrowIfNull(request);
@@ -338,6 +340,8 @@ public sealed class SharedLockRequestCoordinator
                 currentOwnerIncarnation,
                 beforeNativeStep,
                 slotCts,
+                tracker,
+                networkSupervisor,
                 cancellation);
         }
         finally
@@ -368,8 +372,23 @@ public sealed class SharedLockRequestCoordinator
         Func<ulong>? currentOwnerIncarnation,
         Action<LockRequest, NativeRangeRequest>? beforeNativeStep,
         CancellationTokenSource? slotCts,
+        CoordinationMeasurementTracker? tracker,
+        NetworkSessionSupervisor? networkSupervisor,
         CancellationToken cancellation)
     {
+        if (networkSupervisor is not null && !networkSupervisor.CanAdmitFreshOperation(isMutation: false, out string? netRefusal))
+        {
+            lock (_latch)
+            {
+                request.State = LockRequestState.Failed;
+                request.PrimaryOutcome = LockRequestPrimaryOutcome.PlanFailed;
+                request.SecondaryReleaseOutcome = SecondaryReleaseOutcome.NotNeeded;
+                request.FailureDetail = netRefusal;
+                request.CompletionGeneration++;
+                _activeRequests.Remove(request.RequestId);
+            }
+            return new LockRequestResult(false, request, null, netRefusal);
+        }
 
         if (budgetPolicy is not null)
         {
@@ -407,6 +426,7 @@ public sealed class SharedLockRequestCoordinator
                 request.State = LockRequestState.LocallyQueued;
             }
 
+            tracker?.RecordLocalOwnerLookup(request.LocalConflictFootprint.Count);
             LockAcquisition localAcq = localLocks.Acquire(
                 request.LockerId,
                 [.. request.LocalConflictFootprint],
@@ -414,8 +434,17 @@ public sealed class SharedLockRequestCoordinator
                 request.SelectedWaitPolicy,
                 scheduler);
 
+            if (localAcq.Waits > 0)
+            {
+                tracker?.RecordWaitNodeCreation(localAcq.Waits);
+            }
+
             if (!localAcq.Granted)
             {
+                if (localAcq.Conflict is { } contended)
+                {
+                    tracker?.RecordContendedPage(contended.Resource.Page);
+                }
                 lock (_latch)
                 {
                     if (localAcq.Conflict is { } c)
@@ -506,11 +535,88 @@ public sealed class SharedLockRequestCoordinator
                 request.NativeRequestOwners.Add(nativeReq.RequestId);
             }
 
+            if (networkSupervisor is not null)
+            {
+                NetworkFaultInjectionDecision acqFault = networkSupervisor.CheckFaultBoundary(
+                    NetworkFaultBoundary.Acquisition,
+                    nativeReq.RequestId,
+                    nativeReq.ParentAttemptId,
+                    request.LockerId,
+                    targetDetail: $"{nativeReq.ResourceNamespace}:0x{nativeReq.Offset:X}+0x{nativeReq.Length:X}");
+                if (acqFault.InjectFault)
+                {
+                    return SettleCancelledOrFailedWithGrants(
+                        request,
+                        held,
+                        acquiredNative,
+                        localLocks,
+                        localLifetime,
+                        nativeAdapter,
+                        isCancellation: false,
+                        lateGrantReceived: false,
+                        failureDetail: acqFault.Detail ?? $"Network fault at Acquisition ({acqFault.Disposition}).",
+                        nativeError: acqFault.NativeError,
+                        networkSupervisor: networkSupervisor);
+                }
+            }
+
             // Pass the linked cancellation token (caller token + per-slot RequestCancellation token) so blocking
             // native waits cancel promptly, while late grants arriving after a cancel race still settle via F-78.
+            tracker?.RecordExternalAcquisition();
+            tracker?.RecordSynchronizationCrossing();
             NativeRangeAcquireResult natResult = nativeAdapter.Acquire(nativeReq, canonicalAliasGroup: null, linkedCts.Token);
             if (natResult.Granted && natResult.Grant is { } grant)
             {
+                if (networkSupervisor is not null)
+                {
+                    NetworkFaultInjectionDecision notifyFault = networkSupervisor.CheckFaultBoundary(
+                        NetworkFaultBoundary.GrantNotification,
+                        nativeReq.RequestId,
+                        nativeReq.ParentAttemptId,
+                        request.LockerId,
+                        targetDetail: $"grant={grant.GrantId}");
+                    if (notifyFault.InjectFault)
+                    {
+                        acquiredNative.Add((grant, natResult.BorrowedExisting));
+                        lock (_latch)
+                        {
+                            request.AcquiredGrantOwners.Add(grant);
+                        }
+                        held.AddExactNativeGrant(grant, natResult.BorrowedExisting);
+                        if (notifyFault.Disposition == NetworkChannelDisposition.DurableOpenPreservedEvidenceSuspended)
+                        {
+                            // Preserve old grant/request identity under suspended durable open without discarding it.
+                            networkSupervisor.RetainGrantUnderSuspendedEvidence(grant, nativeReq);
+                            held.RecordRemainingReleaseObligation(grant);
+                            lock (_latch)
+                            {
+                                request.State = LockRequestState.RetainedReleaseObligation;
+                                request.PrimaryOutcome = LockRequestPrimaryOutcome.PlanUnresolved;
+                                request.SecondaryReleaseOutcome = SecondaryReleaseOutcome.ReleaseUncertain;
+                                request.FailureDetail = notifyFault.Detail ?? "Durable-open interruption during GrantNotification; grant retained.";
+                                request.CompletionGeneration++;
+                                _activeRequests.Remove(request.RequestId);
+                            }
+                            return new LockRequestResult(false, request, held, request.FailureDetail, notifyFault.NativeError);
+                        }
+
+                        return SettleCancelledOrFailedWithGrants(
+                            request,
+                            held,
+                            acquiredNative,
+                            localLocks,
+                            localLifetime,
+                            nativeAdapter,
+                            isCancellation: false,
+                            lateGrantReceived: true,
+                            failureDetail: notifyFault.Detail ?? $"Network fault during GrantNotification ({notifyFault.Disposition}).",
+                            nativeError: notifyFault.NativeError,
+                            networkSupervisor: networkSupervisor);
+                    }
+
+                    networkSupervisor.TryRegisterGrant(grant, nativeReq, out _);
+                }
+
                 acquiredNative.Add((grant, natResult.BorrowedExisting));
                 lock (_latch)
                 {
@@ -532,7 +638,8 @@ public sealed class SharedLockRequestCoordinator
                         isCancellation: true,
                         lateGrantReceived: true,
                         failureDetail: "Late native grant arrived after cancellation or Close; grant retained and settled via exact release (F-78).",
-                        nativeError: null);
+                        nativeError: null,
+                        networkSupervisor: networkSupervisor);
                 }
                 continue;
             }
@@ -550,7 +657,8 @@ public sealed class SharedLockRequestCoordinator
                 isCancellation: abortedByCancellation,
                 lateGrantReceived: false,
                 failureDetail: natResult.FailureDetail ?? $"Native range request {nativeReq.RequestId} failed ({natResult.Outcome}).",
-                nativeError: natResult.NativeError);
+                nativeError: natResult.NativeError,
+                networkSupervisor: networkSupervisor);
         }
 
         lock (_latch)
@@ -653,7 +761,8 @@ public sealed class SharedLockRequestCoordinator
         bool isCancellation,
         bool lateGrantReceived,
         string failureDetail,
-        int? nativeError)
+        int? nativeError,
+        NetworkSessionSupervisor? networkSupervisor = null)
     {
         lock (_latch)
         {
@@ -666,6 +775,22 @@ public sealed class SharedLockRequestCoordinator
         for (int j = acquiredNative.Count - 1; j >= 0; j--)
         {
             NativeGrant grant = acquiredNative[j].Grant;
+            if (networkSupervisor is not null)
+            {
+                NetworkFaultInjectionDecision unlockFault = networkSupervisor.CheckFaultBoundary(
+                    NetworkFaultBoundary.Unlock,
+                    grant.OriginalRequestId,
+                    request.RequestId,
+                    request.LockerId,
+                    targetDetail: $"grant={grant.GrantId}");
+                if (unlockFault.InjectFault)
+                {
+                    grant.MarkReleaseFailedRetained(unlockFault.Detail ?? $"Network fault at Unlock ({unlockFault.Disposition}).");
+                    anyReleaseFailed = true;
+                    held.RecordRemainingReleaseObligation(grant);
+                    continue;
+                }
+            }
             NativeRangeReleaseResult rel = ReleaseGrantExact(nativeAdapter, grant, request.LockerId);
             if (rel.Succeeded)
             {
@@ -715,9 +840,7 @@ public sealed class SharedLockRequestCoordinator
     }
 
     private static NativeRangeReleaseResult ReleaseGrantExact(INativeRangeAdapter adapter, NativeGrant grant, LockerId locker) =>
-        adapter is PortableNativeRangeAdapter portable
-            ? portable.Release(grant, locker)
-            : adapter.Release(grant);
+        adapter.Release(grant, locker);
 }
 
 /// <summary>Owned lease on a per-file <see cref="ExternalPublicationGate"/> (II-09 §24, F-77).</summary>
@@ -1091,17 +1214,31 @@ public sealed record RetiredPageRecord(
 public readonly record struct MemoReadHold(LockerId Reader, uint RowRootPage, byte RowSlot, uint LvPage);
 
 /// <summary>
-/// Manages retired LV/data pages and active memo-reader holds (II-09 §26, R-LOCK-4 <c>WRITE-LV</c>, T-LOCK-47).
+/// Active LV-definition-to-chunk capture or registered <see cref="ReadView"/> hold preventing early LVAL retirement,
+/// native-map freeing, or reuse while a local or external reader references <see cref="LvPage"/> (II-09 §26, T-LOCK-47).
+/// </summary>
+public readonly record struct ActiveLvCaptureHold(
+    ulong CaptureId,
+    LockerId Reader,
+    uint LvPage,
+    ulong? RegisteredViewSerial,
+    bool IsExternalReader);
+
+/// <summary>
+/// Manages retired LV/data pages, active memo-reader holds, and live LV-definition->chunk / <see cref="ReadView"/>
+/// captures (II-09 §26, R-LOCK-4 <c>WRITE-LV</c>, T-LOCK-47).
 /// Ensures a quarantined page stays marked non-free in the native allocation map until the active sharing profile's
-/// reuse transition completes (never putting a page on a private-only do-not-reuse list while marking it free for
-/// external ACE).
+/// reuse transition completes and every referencing local/external view or capture releases it (never putting a page
+/// on a private-only do-not-reuse list while marking it free for external ACE).
 /// </summary>
 public sealed class RetiredPageQuarantine
 {
     private readonly Lock _latch = new();
     private readonly Dictionary<uint, RetiredPageEntry> _retired = [];
     private readonly List<MemoReadHold> _memoHolds = [];
+    private readonly List<ActiveLvCaptureHold> _lvCaptureHolds = [];
     private readonly HashSet<LockerId> _activeParticipants = [];
+    private ulong _nextCaptureId;
 
     public RetiredPageQuarantine(RetiredPageReusePolicy policy, IReadOnlyList<string> supportingCaptureIds)
     {
@@ -1129,7 +1266,105 @@ public sealed class RetiredPageQuarantine
         {
             _activeParticipants.Remove(participant);
             _memoHolds.RemoveAll(h => h.Reader == participant);
+            _lvCaptureHolds.RemoveAll(h => h.Reader == participant && h.RegisteredViewSerial is null);
             EvaluateEligibilityLocked();
+        }
+    }
+
+    /// <summary>
+    /// Register an active LV-definition-to-chunk capture or registered <see cref="ReadView"/> reference to
+    /// <paramref name="lvPage"/> (II-09 §26, T-LOCK-47). While held, <paramref name="lvPage"/> cannot be marked free
+    /// in the native global/object map or reused.
+    /// </summary>
+    public ActiveLvCaptureHold RegisterLvCaptureHold(
+        LockerId reader,
+        uint lvPage,
+        ulong? registeredViewSerial = null,
+        bool isExternalReader = false)
+    {
+        lock (_latch)
+        {
+            _activeParticipants.Add(reader);
+            var hold = new ActiveLvCaptureHold(++_nextCaptureId, reader, lvPage, registeredViewSerial, isExternalReader);
+            _lvCaptureHolds.Add(hold);
+            return hold;
+        }
+    }
+
+    /// <summary>Release a previously registered <see cref="ActiveLvCaptureHold"/> and re-evaluate reuse eligibility.</summary>
+    public bool ReleaseLvCaptureHold(ulong captureId)
+    {
+        lock (_latch)
+        {
+            int removed = _lvCaptureHolds.RemoveAll(h => h.CaptureId == captureId);
+            if (removed > 0)
+            {
+                EvaluateEligibilityLocked();
+                return true;
+            }
+            return false;
+        }
+    }
+
+    /// <summary>Release all LV capture holds associated with a closed <see cref="ReadView"/> serial.</summary>
+    public int ReleaseReadViewHolds(ulong registeredViewSerial)
+    {
+        lock (_latch)
+        {
+            int removed = _lvCaptureHolds.RemoveAll(h => h.RegisteredViewSerial == registeredViewSerial);
+            if (removed > 0)
+            {
+                EvaluateEligibilityLocked();
+            }
+            return removed;
+        }
+    }
+
+    /// <summary>Active LV-definition->chunk or <see cref="ReadView"/> holds referencing <paramref name="lvPage"/>.</summary>
+    public IReadOnlyList<ActiveLvCaptureHold> GetActiveLvHolds(uint lvPage)
+    {
+        lock (_latch)
+        {
+            return [.. _lvCaptureHolds.Where(h => h.LvPage == lvPage)];
+        }
+    }
+
+    /// <summary>
+    /// Guard native global/object allocation map release for a retired LVAL page (II-09 §26, T-LOCK-47): refuses to
+    /// mark the native map bit free while the page is quarantined or referenced by any active local/external view or
+    /// LV capture (preventing private-only quarantine with a prematurely freed native bitmap).
+    /// </summary>
+    public bool TryReleaseNativeMapBit(uint pageNumber, LockerId owner, out string? refusalReason)
+    {
+        lock (_latch)
+        {
+            if (!_retired.TryGetValue(pageNumber, out RetiredPageEntry? entry))
+            {
+                refusalReason = null;
+                return true;
+            }
+
+            if (!IsQualified)
+            {
+                refusalReason = $"NotModelled.UnqualifiedRetiredPagePolicy: cannot mark native map free for retired page {pageNumber} without qualified capture.";
+                return false;
+            }
+
+            if (HasActiveLvReferenceLocked(pageNumber, out string? activeRefDetail))
+            {
+                refusalReason = $"Cannot mark native map free for retired LV page {pageNumber}: {activeRefDetail}";
+                return false;
+            }
+
+            if (entry.State != RetiredPageState.EligibleForReuse)
+            {
+                refusalReason = $"Retired LV page {pageNumber} is still {entry.State} (activeParticipants={_activeParticipants.Count}); native map bit must remain non-free (II-09 §26).";
+                return false;
+            }
+
+            entry.IsNativeMapFree = true;
+            refusalReason = null;
+            return true;
         }
     }
 
@@ -1223,9 +1458,9 @@ public sealed class RetiredPageQuarantine
                 return false;
             }
 
-            if (_memoHolds.Exists(h => h.LvPage == pageNumber))
+            if (HasActiveLvReferenceLocked(pageNumber, out string? activeRefDetail))
             {
-                refusalReason = $"Retired page {pageNumber} still has an active memo reader hold; native map remains non-free.";
+                refusalReason = $"Retired page {pageNumber} cannot be reused while live references remain: {activeRefDetail}";
                 return false;
             }
 
@@ -1279,6 +1514,30 @@ public sealed class RetiredPageQuarantine
         return entry.ToRecord();
     }
 
+    private bool HasActiveLvReferenceLocked(uint pageNumber, out string? detail)
+    {
+        foreach (MemoReadHold hold in _memoHolds)
+        {
+            if (hold.LvPage == pageNumber)
+            {
+                detail = $"active memo reader hold by locker {hold.Reader.Value} on row ({hold.RowRootPage},{hold.RowSlot}); native map remains non-free.";
+                return true;
+            }
+        }
+        foreach (ActiveLvCaptureHold hold in _lvCaptureHolds)
+        {
+            if (hold.LvPage == pageNumber)
+            {
+                string kind = hold.IsExternalReader ? "external" : "local";
+                string viewSuffix = hold.RegisteredViewSerial is { } serial ? $" (ReadView serial {serial})" : string.Empty;
+                detail = $"active {kind} LV capture {hold.CaptureId} held by locker {hold.Reader.Value}{viewSuffix}; native map remains non-free.";
+                return true;
+            }
+        }
+        detail = null;
+        return false;
+    }
+
     private void EvaluateEligibilityLocked()
     {
         if (!IsQualified || _activeParticipants.Count != 0)
@@ -1287,7 +1546,7 @@ public sealed class RetiredPageQuarantine
         }
         foreach (RetiredPageEntry entry in _retired.Values)
         {
-            if (entry.State == RetiredPageState.Quarantined && !_memoHolds.Exists(h => h.LvPage == entry.PageNumber))
+            if (entry.State == RetiredPageState.Quarantined && !HasActiveLvReferenceLocked(entry.PageNumber, out _))
             {
                 entry.State = RetiredPageState.EligibleForReuse;
             }
@@ -1439,9 +1698,7 @@ public sealed class LockBudgetPolicy
         List<NativeGrant> stillRetained = [];
         foreach (NativeGrant pageGrant in heldPageGrants)
         {
-            NativeRangeReleaseResult rel = adapter is PortableNativeRangeAdapter portable
-                ? portable.Release(pageGrant, locker)
-                : adapter.Release(pageGrant);
+            NativeRangeReleaseResult rel = adapter.Release(pageGrant, locker);
             if (!rel.Succeeded)
             {
                 stillRetained.Add(pageGrant);
@@ -1456,5 +1713,316 @@ public sealed class LockBudgetPolicy
             Detail: stillRetained.Count == 0
                 ? $"Promoted {heldPageGrants.Count} page grants to table grant {promotedResult.Grant.GrantId} and released individual grants."
                 : $"Table grant {promotedResult.Grant.GrantId} acquired; retained {stillRetained.Count} page grants whose release failed.");
+    }
+}
+
+/// <summary>Lifecycle state of an explicit <see cref="LockPromotionAttempt"/> (II-09 §26, T-LOCK-47).</summary>
+public enum LockPromotionState : byte
+{
+    Prepared,
+    AcquiringTableGrant,
+    ReleasingPageGrants,
+    Promoted,
+    ContentionRolledBack,
+    UnqualifiedRetained,
+    PartialReleaseRetained,
+}
+
+/// <summary>Reason why page-to-table lock promotion was attempted (II-09 §26, R-LOCK-4 WRITE-PROMOTE).</summary>
+public enum LockPromotionTrigger : byte
+{
+    LockBudgetThresholdExceeded,
+    SchemaOrBulkPromotionRequested,
+}
+
+/// <summary>
+/// Full typed outcome of an atomic <see cref="LockPromotionAttempt"/> (II-09 §26, R-LOCK-4 WRITE-PROMOTE, T-LOCK-47).
+/// Guarantees original page grants are NEVER silently dropped before table confirmation and promotion failure NEVER
+/// causes an early commit.
+/// </summary>
+public sealed record LockPromotionAttemptResult(
+    bool Promoted,
+    LockPromotionState State,
+    LockPromotionTrigger Trigger,
+    bool OriginalPageGrantsRetained,
+    bool CommittedEarly,
+    int? DaoError,
+    NativeGrant? TableGrant,
+    IReadOnlyList<NativeGrant> RetainedPageGrants,
+    IReadOnlyList<NativeGrant> RetainedReleaseObligations,
+    string Detail);
+
+/// <summary>
+/// Explicit page-to-table lock promotion state machine (II-09 §26, R-LOCK-4 <c>WRITE-PROMOTE</c>, <c>T-LOCK-47</c>).
+/// Upgrades held page/record locks to a table-level lock while preserving atomic lock-order safety:
+/// <list type="bullet">
+/// <item>Validates handle incarnation (if a <see cref="NetworkSessionSupervisor"/> is bound) before promotion.</item>
+/// <item>Retains all original page grants until the broader table grant is confirmed (zero silent gap).</item>
+/// <item>On contention with another active participant, keeps original page grants intact, never commits early, and
+/// surfaces exact ACE contention (<c>3260</c> cross-process, <c>3188</c> same-process session, <c>3218</c> row-mode).</item>
+/// </list>
+/// </summary>
+public sealed class LockPromotionAttempt
+{
+    public LockPromotionAttempt(
+        LockerId locker,
+        ulong tableDefPage,
+        LockPromotionTrigger trigger,
+        IReadOnlyList<NativeGrant> heldPageGrants,
+        NativeRangeRequest tablePromotionRequest,
+        bool isSameProcessConflictMode = false,
+        bool isRowLockGranularity = false)
+    {
+        ArgumentNullException.ThrowIfNull(heldPageGrants);
+        ArgumentNullException.ThrowIfNull(tablePromotionRequest);
+        Locker = locker;
+        TableDefPage = tableDefPage;
+        Trigger = trigger;
+        HeldPageGrants = [.. heldPageGrants];
+        TablePromotionRequest = tablePromotionRequest;
+        IsSameProcessConflictMode = isSameProcessConflictMode;
+        IsRowLockGranularity = isRowLockGranularity;
+    }
+
+    public LockerId Locker { get; }
+
+    public ulong TableDefPage { get; }
+
+    public LockPromotionTrigger Trigger { get; }
+
+    public IReadOnlyList<NativeGrant> HeldPageGrants { get; }
+
+    public NativeRangeRequest TablePromotionRequest { get; }
+
+    public bool IsSameProcessConflictMode { get; }
+
+    public bool IsRowLockGranularity { get; }
+
+    public LockPromotionState State { get; private set; } = LockPromotionState.Prepared;
+
+    public LockPromotionAttemptResult Execute(
+        NativeSharingProfile profile,
+        INativeRangeAdapter adapter,
+        LockBudgetPolicy? budgetPolicy = null,
+        LocalLockManager? localLocks = null,
+        NetworkSessionSupervisor? networkSupervisor = null,
+        CoordinationMeasurementTracker? tracker = null)
+    {
+        ArgumentNullException.ThrowIfNull(profile);
+        ArgumentNullException.ThrowIfNull(adapter);
+
+        // Verify network handle incarnation validity for every original page grant before attempting promotion.
+        if (networkSupervisor is not null)
+        {
+            if (!networkSupervisor.CanAdmitFreshOperation(isMutation: true, out string? netRefusal))
+            {
+                State = LockPromotionState.ContentionRolledBack;
+                return new LockPromotionAttemptResult(
+                    Promoted: false,
+                    State: State,
+                    Trigger: Trigger,
+                    OriginalPageGrantsRetained: true,
+                    CommittedEarly: false,
+                    DaoError: 3260,
+                    TableGrant: null,
+                    RetainedPageGrants: HeldPageGrants,
+                    RetainedReleaseObligations: [],
+                    Detail: $"Promotion refused by network session supervisor without dropping page grants or committing early: {netRefusal}");
+            }
+
+            foreach (NativeGrant pageGrant in HeldPageGrants)
+            {
+                GrantOwnershipCheck check = networkSupervisor.ValidateGrantForCurrentIncarnation(pageGrant);
+                if (!check.ValidForCurrentHandle)
+                {
+                    State = LockPromotionState.ContentionRolledBack;
+                    return new LockPromotionAttemptResult(
+                        Promoted: false,
+                        State: State,
+                        Trigger: Trigger,
+                        OriginalPageGrantsRetained: true,
+                        CommittedEarly: false,
+                        DaoError: 3260,
+                        TableGrant: null,
+                        RetainedPageGrants: HeldPageGrants,
+                        RetainedReleaseObligations: [],
+                        Detail: $"Promotion refused because page grant {pageGrant.GrantId} failed incarnation check: {check.Reason}");
+                }
+            }
+        }
+
+        int? threshold = profile.EngineAndFileContext.PageToTablePromotionThreshold;
+        bool triggeredByBudget = Trigger == LockPromotionTrigger.LockBudgetThresholdExceeded
+            && budgetPolicy is not null
+            && HeldPageGrants.Count >= budgetPolicy.MaxLocksPerFile;
+
+        if (!profile.StructuralAndAllocationRecipes.IsQualified)
+        {
+            State = LockPromotionState.UnqualifiedRetained;
+            return new LockPromotionAttemptResult(
+                Promoted: false,
+                State: State,
+                Trigger: Trigger,
+                OriginalPageGrantsRetained: true,
+                CommittedEarly: false,
+                DaoError: triggeredByBudget ? LockBudgetPolicy.MaxLocksPerFileDaoError : null,
+                TableGrant: null,
+                RetainedPageGrants: HeldPageGrants,
+                RetainedReleaseObligations: [],
+                Detail: "NotModelled.UnqualifiedPromotionPolicy: StructuralAndAllocationRecipes lacks supporting captures; original page grants retained intact without early commit.");
+        }
+
+        if (threshold is null && Trigger == LockPromotionTrigger.LockBudgetThresholdExceeded)
+        {
+            State = LockPromotionState.UnqualifiedRetained;
+            return new LockPromotionAttemptResult(
+                Promoted: false,
+                State: State,
+                Trigger: Trigger,
+                OriginalPageGrantsRetained: true,
+                CommittedEarly: false,
+                DaoError: triggeredByBudget ? LockBudgetPolicy.MaxLocksPerFileDaoError : null,
+                TableGrant: null,
+                RetainedPageGrants: HeldPageGrants,
+                RetainedReleaseObligations: [],
+                Detail: "No page-to-table promotion threshold observed in active profile (WRITE-PROMOTE); original page grants retained intact.");
+        }
+
+        if (threshold is int minGrants && Trigger == LockPromotionTrigger.LockBudgetThresholdExceeded && HeldPageGrants.Count < minGrants && !triggeredByBudget)
+        {
+            State = LockPromotionState.UnqualifiedRetained;
+            return new LockPromotionAttemptResult(
+                Promoted: false,
+                State: State,
+                Trigger: Trigger,
+                OriginalPageGrantsRetained: true,
+                CommittedEarly: false,
+                DaoError: null,
+                TableGrant: null,
+                RetainedPageGrants: HeldPageGrants,
+                RetainedReleaseObligations: [],
+                Detail: $"Held page grants ({HeldPageGrants.Count}) below profile promotion threshold ({minGrants}); original page grants retained.");
+        }
+
+        // Atomic lock-order safety: acquire broader table lock while EVERY original page grant remains actively held.
+        State = LockPromotionState.AcquiringTableGrant;
+
+        LockResource tableLocalRes = new(TableDefPage, LockPurpose.TableDef);
+        bool acquiredLocalTableLock = false;
+        if (localLocks is not null)
+        {
+            tracker?.RecordLocalOwnerLookup();
+            LockConflict? probe = localLocks.Probe(Locker, [tableLocalRes]);
+            if (probe is not null)
+            {
+                tracker?.RecordContendedPage(TableDefPage);
+                State = LockPromotionState.ContentionRolledBack;
+                return new LockPromotionAttemptResult(
+                    Promoted: false,
+                    State: State,
+                    Trigger: Trigger,
+                    OriginalPageGrantsRetained: true,
+                    CommittedEarly: false,
+                    DaoError: 3188,
+                    TableGrant: null,
+                    RetainedPageGrants: HeldPageGrants,
+                    RetainedReleaseObligations: [],
+                    Detail: $"Table promotion collided with same-process locker {probe.Value.Holder.Value} on table page {TableDefPage} (3188); all {HeldPageGrants.Count} page grants retained intact without early commit.");
+            }
+            LockAcquisition localAcq = localLocks.Acquire(
+                Locker,
+                [tableLocalRes],
+                LockLifetime.Transaction,
+                LockWaitPolicy.NoWait,
+                ThreadLockScheduler.System);
+            if (!localAcq.Granted)
+            {
+                tracker?.RecordContendedPage(TableDefPage);
+                State = LockPromotionState.ContentionRolledBack;
+                return new LockPromotionAttemptResult(
+                    Promoted: false,
+                    State: State,
+                    Trigger: Trigger,
+                    OriginalPageGrantsRetained: true,
+                    CommittedEarly: false,
+                    DaoError: 3188,
+                    TableGrant: null,
+                    RetainedPageGrants: HeldPageGrants,
+                    RetainedReleaseObligations: [],
+                    Detail: $"Local table lock acquisition for promotion failed on page {TableDefPage} (3188); all {HeldPageGrants.Count} page grants retained intact without early commit.");
+            }
+            acquiredLocalTableLock = true;
+        }
+
+        tracker?.RecordExternalAcquisition();
+        tracker?.RecordSynchronizationCrossing();
+        NativeRangeAcquireResult promotedResult = adapter.Acquire(TablePromotionRequest, canonicalAliasGroup: null);
+        if (!promotedResult.Granted || promotedResult.Grant is null)
+        {
+            if (acquiredLocalTableLock && localLocks is not null)
+            {
+                localLocks.Release(Locker, [tableLocalRes], LockLifetime.Transaction);
+            }
+            tracker?.RecordContendedPage(TableDefPage);
+            int aceError = IsSameProcessConflictMode
+                ? 3188
+                : IsRowLockGranularity ? 3218 : 3260;
+            State = LockPromotionState.ContentionRolledBack;
+            return new LockPromotionAttemptResult(
+                Promoted: false,
+                State: State,
+                Trigger: Trigger,
+                OriginalPageGrantsRetained: true,
+                CommittedEarly: false,
+                DaoError: aceError,
+                TableGrant: null,
+                RetainedPageGrants: HeldPageGrants,
+                RetainedReleaseObligations: [],
+                Detail: $"Table promotion native acquisition collided with active participant (ACE {aceError}: {promotedResult.FailureDetail ?? promotedResult.Outcome.ToString()}); all {HeldPageGrants.Count} original page grants retained intact without early commit.");
+        }
+
+        networkSupervisor?.TryRegisterGrant(promotedResult.Grant, TablePromotionRequest, out _);
+
+        // Table grant confirmed! Now release individual page grants in reverse acquisition order using the borrower-aware overload.
+        State = LockPromotionState.ReleasingPageGrants;
+        List<NativeGrant> failedReleases = [];
+        for (int i = HeldPageGrants.Count - 1; i >= 0; i--)
+        {
+            NativeGrant pageGrant = HeldPageGrants[i];
+            NativeRangeReleaseResult rel = adapter.Release(pageGrant, Locker);
+            if (!rel.Succeeded)
+            {
+                failedReleases.Add(pageGrant);
+            }
+        }
+
+        if (failedReleases.Count > 0)
+        {
+            State = LockPromotionState.PartialReleaseRetained;
+            return new LockPromotionAttemptResult(
+                Promoted: true,
+                State: State,
+                Trigger: Trigger,
+                OriginalPageGrantsRetained: true,
+                CommittedEarly: false,
+                DaoError: null,
+                TableGrant: promotedResult.Grant,
+                RetainedPageGrants: failedReleases,
+                RetainedReleaseObligations: failedReleases,
+                Detail: $"Table grant {promotedResult.Grant.GrantId} confirmed; retained {failedReleases.Count} page grant(s) whose native release failed.");
+        }
+
+        State = LockPromotionState.Promoted;
+        return new LockPromotionAttemptResult(
+            Promoted: true,
+            State: State,
+            Trigger: Trigger,
+            OriginalPageGrantsRetained: false,
+            CommittedEarly: false,
+            DaoError: null,
+            TableGrant: promotedResult.Grant,
+            RetainedPageGrants: [],
+            RetainedReleaseObligations: [],
+            Detail: $"Atomically promoted {HeldPageGrants.Count} page grants on table page {TableDefPage} to table grant {promotedResult.Grant.GrantId}.");
     }
 }
