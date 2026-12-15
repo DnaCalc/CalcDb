@@ -761,7 +761,7 @@ internal static unsafe class SelectRoute
     internal static JoinKeys? ExtractJoinKeys(SelectSyntax syntax, BoundSelect plan)
     {
         if (plan.IsUnion
-            || plan.Predicate != SelectPredicate.All
+            || plan.Predicate is not (SelectPredicate.All or SelectPredicate.DistinctRow)
             || plan.Top is not null
             || plan.Sources.Count != 2
             || plan.Sources[0].Table is null

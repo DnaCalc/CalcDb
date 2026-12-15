@@ -215,10 +215,15 @@ public sealed unsafe class Wave38ComDaoR58Tests : IDisposable
         }
         Ok(Method(rsSame, "Close"));
 
-        // Draft CreateField OrdinalPosition put stays refused by name before Append; attached NewFieldObject rejects
-        // non-integer OrdinalPosition put (NotImplemented) and receives updated ColumnId when Fields.Refresh() runs.
+        // Draft CreateField OrdinalPosition put/get now matches r-q49-dt2-draftprops/draft-field-attrs-ordpos-accdb
+        // and r-q49-dt2-draftprops/draft-props-errors-accdb (0..32767 accepted on draft; Append with explicit
+        // OrdinalPosition stays refused as NotModelled.DraftFieldOrdinalPositionAppend pending Catalog support);
+        // attached NewFieldObject rejects non-integer OrdinalPosition put (NotImplemented) and receives updated
+        // ColumnId when Fields.Refresh() runs.
         DispatchObject draftCol = Recover<DispatchObject>(Ok(Method(t, "CreateField", "ExtraCol", 4)));
-        Assert.Equal(FailureKind.NotModelled, Fail(Put(draftCol, "OrdinalPosition", 0)).Kind);
+        Ok(Put(draftCol, "OrdinalPosition", 0));
+        Assert.Equal((short)0, Int16Value(Ok(Get(draftCol, "OrdinalPosition"))));
+        Assert.Equal(FailureKind.NotModelled, Fail(Method(tf, "Append", draftCol)).Kind);
         string path2 = CopyFixture(Dao1bRichAccdb, ".accdb");
         DatabaseObject dbAttach = OpenDaoPath(path2, readOnly: false);
         DispatchObject tAttach = Item(Recover<DispatchObject>(Ok(Get(dbAttach, "TableDefs"))), "Typed");
