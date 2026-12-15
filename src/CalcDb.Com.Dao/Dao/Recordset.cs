@@ -1744,7 +1744,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             {
                 Database.RecordInsertedIdentity(frame, outcome, _explicitAutoNumberInAddNew);
             }
-            CaptureSeeChangesRow(invalidateChild: false);
+            CaptureSeeChangesRow(invalidateChild: true);
             ClearChunkAppends();
         }
         return result;
@@ -1845,6 +1845,13 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         : RecordsetType is 1 or 2 ? TableHold.Locked
         : RecordsetType == 4 ? TableHold.TableSnapshot
         : TableHold.ForwardOnly;
+
+    public bool HoldsLinkedTarget(ComDatabaseSession targetSession, string sourceTableName) =>
+        _family.Live.Count > 0
+        && RecordsetType == 2
+        && _linkedTargetSession is not null
+        && ReferenceEquals(_linkedTargetSession, targetSession)
+        && string.Equals(_entry.Name, sourceTableName, StringComparison.OrdinalIgnoreCase);
 
     public void Committed(ExplicitFrame level, bool outermost, bool hadOverlay)
     {
@@ -2237,6 +2244,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     {
         if (r.Failure is null)
         {
+            _childRowToken++;
             ClearChunkAppends();
         }
         return r;
@@ -3971,7 +3979,12 @@ internal sealed unsafe class ErrorObject : DaoObject
     private static readonly InterfaceDecl Decl = DaoTypes.Error;
     private static readonly nint Vtable = DualEntries.Build(Decl);
     private static readonly OperationTable Operations = new OperationTable(Decl)
-        .Get("Number", (self, args) => Int32(((ErrorObject)self)._failure.Number))
+        .Get("Number", (self, args) =>
+        {
+            Failure f = ((ErrorObject)self)._failure;
+            // r-fix-cat-txn/att-file-failures-reacquired call 98[0].0: HRESULT 0x800C000E exposes Error.Number = -30020.
+            return Int32(f.Scode == unchecked((int)0x800C000E) ? -30020 : f.Number);
+        })
         .Get("Description", (self, args) => Text(((ErrorObject)self)._failure.Description))
         .Get("Source", (self, args) => Text(((ErrorObject)self)._failure.Source))
         .Get("HelpContext", (self, args) => Int32(((ErrorObject)self)._failure.HelpContext))

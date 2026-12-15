@@ -963,6 +963,17 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 "NotModelled.NewPasswordInTransaction",
                 "Database.NewPassword with an active transaction overlay is not recorded"));
         }
+        if (_workspace.Transactions.TryPeekDeferredCatalogCommit(Cache, out DeferredCatalogCommit? pendingNewPwd)
+            && pendingNewPwd is { Kind: DeferredCatalogCommitKind.QueryDef or DeferredCatalogCommitKind.TableDefAppend })
+        {
+            // r-enc-link/create-enc-accdb-newpwd & create-enc-mdb-newpwd call 32:
+            // CreateQueryDef on an exclusive session queues a deferred catalog commit that must flush before NewPassword.
+            (MutationOpen flushOpen, string? flushDetail) = _workspace.Transactions.FlushDeferredCatalogCommitIfAny(Cache);
+            if (flushOpen != MutationOpen.None)
+            {
+                return EditPublication.Open(flushOpen, flushDetail);
+            }
+        }
         if (_workspace.Transactions.TryPeekDeferredCatalogCommit(Cache, out _)
             || _workspace.Transactions.PeekDeferredCloseEdits(Cache).Count > 0)
         {
@@ -1152,28 +1163,85 @@ internal sealed unsafe class DatabaseObject : DaoObject
         return hold;
     }
 
-    /// <summary>How the open recordsets of every Database handle of this engine sharing this file hold <paramref name="table"/>.</summary>
-    internal TableHold SharedHold(string table)
+    internal bool AnyLinkedSourceTargets(IEnumerable<string> sourceTableNames, ComDatabaseSession targetSession, string sourceTableName)
     {
-        if (_pooled.Holders == 1)
+        if (Catalog.TablesContainer is not int container)
         {
-            return Hold(table);
+            return false;
         }
-        TableHold hold = TableHold.None;
-        foreach (DatabaseObject d in Engine.Sessions)
+        foreach (string name in sourceTableNames)
         {
-            if (d.Closed || !ReferenceEquals(d._pooled, _pooled))
+            CatalogEntry? linked = Catalog.Entries.FirstOrDefault(e =>
+                e.ParentId == container && e.Type == 6 && NamesEqual(e.Name, name));
+            if (linked is null
+                || string.IsNullOrWhiteSpace(linked.Database)
+                || string.IsNullOrWhiteSpace(linked.ForeignName)
+                || !string.Equals(linked.ForeignName, sourceTableName, StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
-            TableHold h = d.Hold(table);
-            if (h == TableHold.Locked)
+            string fullPath;
+            try
             {
-                return h;
+                fullPath = Path.GetFullPath(linked.Database);
             }
-            if (h != TableHold.None && hold == TableHold.None)
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
             {
-                hold = h;
+                continue;
+            }
+            if (_linkedSessions.TryGetValue(fullPath, out (PooledFileSession Pooled, bool IsOwnWriter) held)
+                && !held.Pooled.Session.Closed
+                && ReferenceEquals(held.Pooled.Session, targetSession))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private bool HoldsLinkedTarget(ComDatabaseSession targetSession, string sourceTableName)
+    {
+        foreach (IDatabaseRecordset r in _recordsets)
+        {
+            if (r.HoldsLinkedTarget(targetSession, sourceTableName))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>How the open recordsets of every Database handle of this engine sharing this file hold <paramref name="table"/>.</summary>
+    internal TableHold SharedHold(string table)
+    {
+        TableHold hold = Hold(table);
+        if (hold == TableHold.Locked)
+        {
+            return hold;
+        }
+        foreach (DatabaseObject d in Engine.Sessions)
+        {
+            if (d.Closed || ReferenceEquals(d, this))
+            {
+                continue;
+            }
+            if (ReferenceEquals(d._pooled, _pooled))
+            {
+                TableHold h = d.Hold(table);
+                if (h == TableHold.Locked)
+                {
+                    return h;
+                }
+                if (h != TableHold.None && hold == TableHold.None)
+                {
+                    hold = h;
+                }
+            }
+            else if (d.HoldsLinkedTarget(_session, table))
+            {
+                // r-fix-cat-txn/link-schema-change-own-source call 33:
+                // an open Recordset over a linked TableDef in another DatabaseObject locks the source table against DDL (DAO 3211).
+                return TableHold.Locked;
             }
         }
         return hold;
@@ -2153,7 +2221,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         IEnumerable<CatalogEntry> raw = Catalog.TablesContainer is int container
             ? Catalog.Entries.Where(e => e.ParentId == container && (e.Type == Format.Catalog.LocalTableType || e.Type is 4 or 6))
             : Catalog.LocalTables(Format);
-        CatalogEntry[] filtered = [.. raw.Where(e => (e.Flags & HiddenFromTableDefs) == 0)];
+        CatalogEntry[] filtered = [.. raw.Where(e => (e.Flags & HiddenFromTableDefs) == 0 && !CatalogObjectClassifier.IsHiddenComplexTableEntry(e))];
         if (!TrySortByNameOrder(filtered, static e => e.Name, out CatalogEntry[] tables, out string? sortFailure))
         {
             return ([], static (_, _) => throw new InvalidOperationException(), sortFailure);
@@ -2233,9 +2301,20 @@ internal sealed unsafe class DatabaseObject : DaoObject
         return result;
     }
 
-    internal ComDatabaseSession? AcquireLinkedSession(string databasePath, out LinkedTargetError error, out string? failure, out string fullPath)
+    internal ComDatabaseSession? AcquireLinkedSession(string databasePath, out LinkedTargetError error, out string? failure, out string fullPath, string? password = null) =>
+        AcquireLinkedSession(databasePath, out error, out failure, out fullPath, out _, password, allowUnambiguousStoredFallback: true);
+
+    internal ComDatabaseSession? AcquireLinkedSession(
+        string databasePath,
+        out LinkedTargetError error,
+        out string? failure,
+        out string fullPath,
+        out bool invalidPassword,
+        string? password,
+        bool allowUnambiguousStoredFallback)
     {
         failure = null;
+        invalidPassword = false;
         try
         {
             fullPath = Path.GetFullPath(databasePath);
@@ -2247,6 +2326,10 @@ internal sealed unsafe class DatabaseObject : DaoObject
             failure = $"linked database path '{databasePath}' is invalid";
             return null;
         }
+        if (password is null && allowUnambiguousStoredFallback)
+        {
+            password = FindUnambiguousStoredLinkedPassword(fullPath);
+        }
         if (string.Equals(fullPath, Name, StringComparison.OrdinalIgnoreCase))
         {
             error = LinkedTargetError.None;
@@ -2254,12 +2337,26 @@ internal sealed unsafe class DatabaseObject : DaoObject
         }
         if (_linkedSessions.TryGetValue(fullPath, out (PooledFileSession Pooled, bool IsOwnWriter) held) && !held.Pooled.Session.Closed)
         {
+            if (!VerifyPooledSessionPassword(held.Pooled.Session, password))
+            {
+                invalidPassword = true;
+                error = LinkedTargetError.ReadFailure;
+                failure = $"linked database '{fullPath}' could not be authenticated";
+                return null;
+            }
             error = LinkedTargetError.None;
             return held.Pooled.Session;
         }
         if (FileSessionPool.Find(fullPath, Engine.Binding.Identity) is { } existingPooled)
         {
             ComDatabaseSession joinedSession = existingPooled.Session;
+            if (!VerifyPooledSessionPassword(joinedSession, password))
+            {
+                invalidPassword = true;
+                error = LinkedTargetError.ReadFailure;
+                failure = $"linked database '{fullPath}' could not be authenticated";
+                return null;
+            }
             if (existingPooled.Admit(new FileBinding(false, ReadOnly, _workspace.UserName), joinedSession.Profile.Format == FileFormat.Jet4) != InProcessRefusal.None)
             {
                 error = LinkedTargetError.ReadFailure;
@@ -2318,9 +2415,10 @@ internal sealed unsafe class DatabaseObject : DaoObject
             return null;
         }
         FormatDescriptor format = profile.Descriptor;
-        if (!DatabaseProtection.TryAuthenticate(header, null, out _, out IFormatPageCipher cipher, out _, format))
+        if (!DatabaseProtection.TryAuthenticate(header, password, out _, out IFormatPageCipher cipher, out _, format))
         {
             file.Dispose();
+            invalidPassword = true;
             error = LinkedTargetError.ReadFailure;
             failure = $"linked database '{fullPath}' could not be authenticated";
             return null;
@@ -2414,9 +2512,21 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             return CallResult.Fail(Failure.NotImplemented($"OpenRecordset on linked table '{linkedEntry.Name}' without target metadata"));
         }
-        ComDatabaseSession? targetSession = AcquireLinkedSession(linkedEntry.Database, out LinkedTargetError err, out string? openFail, out string fullPath);
+        string? linkPwd = ExtractPasswordFromConnect(linkedEntry.Connect ?? SessionLinkedConnect(linkedEntry.Id));
+        ComDatabaseSession? targetSession = AcquireLinkedSession(
+            linkedEntry.Database,
+            out LinkedTargetError err,
+            out string? openFail,
+            out string fullPath,
+            out bool invalidPassword,
+            linkPwd,
+            allowUnambiguousStoredFallback: false);
         if (targetSession is null)
         {
+            if (invalidPassword)
+            {
+                return Fail(3031, "Not a valid password.");
+            }
             return err switch
             {
                 LinkedTargetError.UnrecognizedFormat => Fail(3343, $"Unrecognized database format '{fullPath}'."),
@@ -2486,7 +2596,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         return CallResult.Fail(Failure.NotImplemented(fallbackPrefix + traversal?.Predicate));
     }
 
-    internal (TableDefinition? Definition, PropertyBlob? Blob, LinkedTargetError Error, string? Failure, string FullPath) InspectLinkedTable(string databasePath, string sourceTableName)
+    internal (TableDefinition? Definition, PropertyBlob? Blob, LinkedTargetError Error, string? Failure, string FullPath) InspectLinkedTable(string databasePath, string sourceTableName, string? connect = null)
     {
         string fullPath;
         try
@@ -2504,24 +2614,204 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 ? (null, null, LinkedTargetError.ObjectNotFound, $"target table '{sourceTableName}' not found", fullPath)
                 : (Definition(local, out string? defFail), Blob(local, out _), LinkedTargetError.None, defFail, fullPath);
         }
+        string? password = ExtractPasswordFromConnect(connect);
         if (FileSessionPool.Find(fullPath, Engine.Binding.Identity) is { } pooled && !pooled.Session.Closed)
         {
             ComDatabaseSession s = pooled.Session;
+            if (!VerifyPooledSessionPassword(s, password))
+            {
+                return (null, null, LinkedTargetError.ReadFailure, $"linked database '{fullPath}' could not be authenticated", fullPath);
+            }
             CatalogEntry? ent = s.Catalog.LocalTables(s.Format).FirstOrDefault(e => string.Equals(e.Name, sourceTableName, StringComparison.OrdinalIgnoreCase));
             return ent is null
                 ? (null, null, LinkedTargetError.ObjectNotFound, $"target table '{sourceTableName}' not found", fullPath)
                 : (s.Definition(ent, out string? defFail), s.Blob(ent, out _), LinkedTargetError.None, defFail, fullPath);
         }
-        using LinkedTargetSession? target = LinkedTargetSession.Open(fullPath, out LinkedTargetError err, out string? openFail);
-        if (target is null)
+        if (!TryInspectLinkedTargetFile(fullPath, password, sourceTableName, out _, out TableDefinition? def, out PropertyBlob? blob, out _, out LinkedTargetError err, out _, out string? openFail))
         {
             return (null, null, err, openFail ?? $"Could not open linked database '{fullPath}'", fullPath);
         }
-        if (!target.TryResolveTable(sourceTableName, out _, out TableDefinition? def, out PropertyBlob? blob, out string? resFail))
-        {
-            return (null, null, LinkedTargetError.ObjectNotFound, resFail, fullPath);
-        }
         return (def, blob, LinkedTargetError.None, null, fullPath);
+    }
+
+    private static bool VerifyPooledSessionPassword(ComDatabaseSession session, string? password)
+    {
+        using PagePin? page0 = session.Cache.Pin(0).Pin;
+        if (page0 is null)
+        {
+            return false;
+        }
+        return DatabaseProtection.TryAuthenticate(page0.Bytes, password, out _, out _, out _, session.Format);
+    }
+
+    private string? FindUnambiguousStoredLinkedPassword(string fullPath)
+    {
+        if (Catalog.TablesContainer is not int container)
+        {
+            return null;
+        }
+        string? agreed = null;
+        bool sawMatch = false;
+        foreach (CatalogEntry e in Catalog.Entries)
+        {
+            if (e.ParentId != container || e.Type != 6 || string.IsNullOrWhiteSpace(e.Database))
+            {
+                continue;
+            }
+            string candidatePath;
+            try
+            {
+                candidatePath = Path.GetFullPath(e.Database);
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                continue;
+            }
+            if (!string.Equals(candidatePath, fullPath, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            string? pwd = ExtractPasswordFromConnect(e.Connect);
+            if (!sawMatch)
+            {
+                agreed = pwd;
+                sawMatch = true;
+            }
+            else if (!string.Equals(agreed, pwd, StringComparison.Ordinal))
+            {
+                // Never borrow one link's saved password for another link targeting the same file without that password.
+                return null;
+            }
+        }
+        return agreed;
+    }
+
+    internal static string? ExtractPasswordFromConnect(string? connect)
+    {
+        if (string.IsNullOrWhiteSpace(connect))
+        {
+            return null;
+        }
+        foreach (string segment in connect.Split(';'))
+        {
+            int eq = segment.IndexOf('=');
+            if (eq > 0 && segment.AsSpan(0, eq).Trim().Equals("PWD", StringComparison.OrdinalIgnoreCase))
+            {
+                return segment[(eq + 1)..];
+            }
+        }
+        return null;
+    }
+
+    private static bool TryInspectLinkedTargetFile(
+        string fullPath,
+        string? password,
+        string sourceTableName,
+        out CatalogEntry? entry,
+        out TableDefinition? definition,
+        out PropertyBlob? blob,
+        out bool targetIsAce,
+        out LinkedTargetError error,
+        out bool invalidPassword,
+        out string? detail)
+    {
+        entry = null;
+        definition = null;
+        blob = null;
+        targetIsAce = false;
+        error = LinkedTargetError.None;
+        invalidPassword = false;
+        detail = null;
+
+        if (!File.Exists(fullPath))
+        {
+            error = LinkedTargetError.FileNotFound;
+            detail = $"Could not find file '{fullPath}'.";
+            return false;
+        }
+        if (SessionFile.OpenReader(fullPath, out OpenResult opened) is not { } file)
+        {
+            error = opened.PathNotFound ? LinkedTargetError.FileNotFound : LinkedTargetError.ReadFailure;
+            detail = $"cannot open linked database '{fullPath}' for reading (Win32 {opened.NativeError})";
+            return false;
+        }
+        using (file)
+        {
+            byte[] headerBytes = new byte[4096];
+            if (file.GetExtent() < (ulong)headerBytes.Length || file.ReadAt(0, headerBytes).Status != TransferStatus.Complete)
+            {
+                error = LinkedTargetError.UnrecognizedFormat;
+                detail = $"linked database '{fullPath}' is shorter than one page or unreadable";
+                return false;
+            }
+            ProfileRefusal refusal = ProfileSelector.Select(headerBytes, out FileProfile? profile);
+            if (profile is null)
+            {
+                error = LinkedTargetError.UnrecognizedFormat;
+                detail = $"linked database '{fullPath}' has an unrecorded file profile ({refusal})";
+                return false;
+            }
+            FormatDescriptor format = profile.Descriptor;
+            targetIsAce = DatabaseHeader.IsAccdb(headerBytes, format);
+            if (!DatabaseProtection.TryAuthenticate(headerBytes, password, out DatabaseProtectionInfo? info, out IFormatPageCipher cipher, out string? authFail, format))
+            {
+                if (info is not null && info.Kind != DatabaseProtectionKind.UnsupportedProvider)
+                {
+                    invalidPassword = true;
+                }
+                error = LinkedTargetError.ReadFailure;
+                detail = authFail ?? $"linked database '{fullPath}' could not be authenticated";
+                return false;
+            }
+            ulong pageCount = file.GetExtent() / (ulong)format.PageSize;
+            PageCache cache = file.CreateCache(format.PageSize, 256, null, cipher, out EncryptedDatabaseFile encFile);
+            using (encFile)
+            {
+                CatalogSnapshot? catalog = CatalogBootstrap.Open(cache, format, pageCount, out CatalogFailure? catFail, readProperties: true);
+                if (catalog is null)
+                {
+                    error = LinkedTargetError.ReadFailure;
+                    detail = $"linked database '{fullPath}' catalog cannot be read ({catFail})";
+                    return false;
+                }
+                entry = catalog.LocalTables(format).FirstOrDefault(e =>
+                    string.Equals(e.Name, sourceTableName, StringComparison.OrdinalIgnoreCase));
+                if (entry is null)
+                {
+                    error = LinkedTargetError.ObjectNotFound;
+                    detail = $"target table '{sourceTableName}' not found";
+                    return false;
+                }
+                TableDefSegmentView? view = TableDefSegmentView.Open(
+                    (uint)entry.Id,
+                    p =>
+                    {
+                        using PagePin? pin = cache.Pin(p).Pin;
+                        return pin is null ? null : (ReadOnlyMemory<byte>?)pin.Bytes.ToArray();
+                    },
+                    format,
+                    64,
+                    out string? tdefFail);
+                if (view is null)
+                {
+                    error = LinkedTargetError.ReadFailure;
+                    detail = tdefFail;
+                    return false;
+                }
+                TableDefinition? raw = TableDefDecoder.Decode(view, (uint)entry.Id, format, out tdefFail);
+                if (raw is null)
+                {
+                    error = LinkedTargetError.ReadFailure;
+                    detail = tdefFail;
+                    return false;
+                }
+                blob = entry.Properties is { Length: > 0 } cachedProps ? PropertyBlob.Read(cachedProps, out _) : null;
+                definition = raw.Columns.Any(c => ScalarCodecs.IsCalculated(c, format.Payload))
+                    ? ScalarCodecs.BindCalculatedResults(raw, blob, format.Payload)
+                    : raw;
+                return true;
+            }
+        }
     }
 
     internal CallResult RefreshLinkedTable(TableDefObject tableDef, string connectText)
@@ -2538,7 +2828,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             return CallResult.Fail(Failure.Dao(3078, "DAO.TableDef", SqlMessages.NoInputTable(tableDef.Name)));
         }
-        if (!TryParseLinkedConnectDatabase(connectText, out string rawPath))
+        if (!TryParseLinkedConnect(connectText, out string rawPath, out string? password))
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.LinkedTableDefConnect", $"TableDef.RefreshLink Connect '{connectText}' without ';DATABASE=' prefix is not recorded"));
         }
@@ -2552,19 +2842,20 @@ internal sealed unsafe class DatabaseObject : DaoObject
             return CallResult.Fail(Failure.Dao(3024, "DAO.TableDef", DaoErrors.FileNotFound(rawPath)));
         }
         string sourceTable = tableDef.Entry.ForeignName ?? "";
-        using LinkedTargetSession? target = LinkedTargetSession.Open(fullPath, out LinkedTargetError err, out string? openFail);
-        if (target is null)
+        if (!TryInspectLinkedTargetFile(fullPath, password, sourceTable, out _, out TableDefinition? targetDef, out PropertyBlob? targetBlob, out _, out LinkedTargetError err, out bool invalidPassword, out string? openFail))
         {
+            if (invalidPassword)
+            {
+                // r-enc-link/link-credentials calls 12, 28: wrong or missing password on RefreshLink fails DAO 3031 from DAO.TableDef.
+                return CallResult.Fail(Failure.Dao(3031, "DAO.TableDef", "Not a valid password."));
+            }
             return err switch
             {
                 LinkedTargetError.FileNotFound => CallResult.Fail(Failure.Dao(3024, "DAO.TableDef", DaoErrors.FileNotFound(fullPath))),
                 LinkedTargetError.UnrecognizedFormat => CallResult.Fail(Failure.Dao(3343, "DAO.TableDef", $"Unrecognized database format '{fullPath}'.")),
+                LinkedTargetError.ObjectNotFound => CallResult.Fail(Failure.Dao(3011, "DAO.TableDef", DaoErrors.ObjectNotFound(sourceTable))),
                 _ => CallResult.Fail(Failure.NotImplemented("RefreshLink target: " + openFail)),
             };
-        }
-        if (!target.TryResolveTable(sourceTable, out CatalogEntry? targetEntry, out TableDefinition? targetDef, out PropertyBlob? targetBlob, out _))
-        {
-            return CallResult.Fail(Failure.Dao(3011, "DAO.TableDef", DaoErrors.ObjectNotFound(sourceTable)));
         }
         TransactionCoordinator workspace = _workspace.Transactions;
         if (workspace.Depth > 0)
@@ -2580,9 +2871,11 @@ internal sealed unsafe class DatabaseObject : DaoObject
             return CallResult.Fail(Failure.NotImplemented("RefreshLink: " + writerFailure));
         }
         ulong nowBits = SchemaWriter.DateBits(DateTime.Now);
+        bool savePwd = (tableDef.Entry.Flags & TableDefObject.CatalogAttachSavePwdFlag) != 0 && password is not null;
+        string? storedConnect = savePwd ? $"MS Access;PWD={password};" : null;
         SchemaOutcome outcome = writer.RefreshLink(
             workspace,
-            new RefreshLinkedTableRequest(tableDef.Name, fullPath, Connect: null, Route: SchemaRoute.Dao),
+            new RefreshLinkedTableRequest(tableDef.Name, fullPath, Connect: storedConnect, Route: SchemaRoute.Dao, SavePassword: savePwd),
             nowBits,
             nowBits);
         if (outcome.Refused is { } refused)
@@ -2623,16 +2916,40 @@ internal sealed unsafe class DatabaseObject : DaoObject
         return CallResult.Nothing;
     }
 
-    private static bool TryParseLinkedConnectDatabase(string connect, out string databasePath)
+    private static bool TryParseLinkedConnect(string connect, out string databasePath, out string? password)
     {
-        const string prefix = ";DATABASE=";
-        if (connect.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) && connect.Length > prefix.Length)
-        {
-            databasePath = connect[prefix.Length..].Trim();
-            return databasePath.Length > 0;
-        }
         databasePath = "";
-        return false;
+        password = null;
+        if (string.IsNullOrWhiteSpace(connect))
+        {
+            return false;
+        }
+        string[] parts = connect.Split(';');
+        // Provider token before the first ';' must be empty or "MS Access" (ODBC/other providers stay refused).
+        string provider = parts[0].Trim();
+        if (provider.Length > 0 && !provider.Equals("MS Access", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        for (int i = 1; i < parts.Length; i++)
+        {
+            int eq = parts[i].IndexOf('=');
+            if (eq <= 0)
+            {
+                continue;
+            }
+            ReadOnlySpan<char> key = parts[i].AsSpan(0, eq).Trim();
+            string val = parts[i][(eq + 1)..];
+            if (key.Equals("DATABASE", StringComparison.OrdinalIgnoreCase))
+            {
+                databasePath = val.Trim();
+            }
+            else if (key.Equals("PWD", StringComparison.OrdinalIgnoreCase))
+            {
+                password = val;
+            }
+        }
+        return databasePath.Length > 0;
     }
 
     private CallResult AppendLinkedTableDef(DefinitionCollection tableDefs, NewTableDefObject draft)
@@ -2641,7 +2958,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             return tableDefs.Fail(3125, DaoErrors.InvalidName(draft.Name));
         }
-        if (!TryParseLinkedConnectDatabase(draft.Connect, out string rawPath))
+        if (!TryParseLinkedConnect(draft.Connect, out string rawPath, out string? password))
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.LinkedTableDefConnect", $"TableDefs.Append of linked table '{draft.Name}' Connect '{draft.Connect}' without ';DATABASE=' prefix is not recorded"));
         }
@@ -2671,42 +2988,42 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             return CallResult.Fail(Failure.Dao(3024, "DAO.TableDef", DaoErrors.FileNotFound(rawPath)));
         }
-        using LinkedTargetSession? target = LinkedTargetSession.Open(fullPath, out LinkedTargetError err, out string? openFail);
-        if (target is null)
+        if (!TryInspectLinkedTargetFile(fullPath, password, draft.SourceTableName, out CatalogEntry? targetEntry, out _, out _, out bool targetIsAce, out LinkedTargetError err, out bool invalidPassword, out string? openFail) || targetEntry is null)
         {
-            // f814d88706.a1 call 47: missing target file fails 3024 from DAO.TableDef without IErrorInfo.
-            return err == LinkedTargetError.FileNotFound
-                ? CallResult.Fail(Failure.Dao(3024, "DAO.TableDef", DaoErrors.FileNotFound(fullPath)))
-                : CallResult.Fail(Failure.NotImplemented("TableDefs.Append linked target: " + openFail));
-        }
-        if (!Profile.IsAce)
-        {
-            PinResult targetPage0 = target.Cache.Pin(0);
-            if (targetPage0.Succeeded && targetPage0.Pin is { } pin)
+            if (invalidPassword)
             {
-                bool targetIsAce;
-                using (pin)
-                {
-                    targetIsAce = DatabaseHeader.IsAccdb(pin.Bytes, target.Format);
-                }
-                if (targetIsAce)
-                {
-                    // r-def-cat-txn/link-mdb-host-accdb-source (e4fd09bc56.a1 calls 6-8):
-                    // Jet 4 MDB host cannot link an ACCDB source: fails 3845 (0x800A0F05) from DAO.TableDefs, HelpFile=null, HelpContext=-1, no IErrorInfo.
-                    return CallResult.Fail(new Failure(
-                        FailureKind.Dao,
-                        unchecked((int)0x800A0F05),
-                        "DAO.TableDefs",
-                        DaoErrors.LinkLaterVersionNotSupported,
-                        HelpFile: null,
-                        HelpContext: -1));
-                }
+                return CallResult.Fail(Failure.Dao(3031, "DAO.TableDef", "Not a valid password."));
             }
+            if (!Profile.IsAce && targetIsAce)
+            {
+                // r-def-cat-txn/link-mdb-host-accdb-source (e4fd09bc56.a1 calls 6-8):
+                // Jet 4 MDB host cannot link an ACCDB source: fails 3845 (0x800A0F05) from DAO.TableDefs, HelpFile=null, HelpContext=-1, no IErrorInfo.
+                return CallResult.Fail(new Failure(
+                    FailureKind.Dao,
+                    unchecked((int)0x800A0F05),
+                    "DAO.TableDefs",
+                    DaoErrors.LinkLaterVersionNotSupported,
+                    HelpFile: null,
+                    HelpContext: -1));
+            }
+            return err switch
+            {
+                // f814d88706.a1 call 47: missing target file fails 3024 from DAO.TableDef without IErrorInfo.
+                LinkedTargetError.FileNotFound => CallResult.Fail(Failure.Dao(3024, "DAO.TableDef", DaoErrors.FileNotFound(fullPath))),
+                // f814d88706.a1 call 44: missing source table fails 3011 from DAO.TableDefs without IErrorInfo.
+                LinkedTargetError.ObjectNotFound => tableDefs.Fail(3011, DaoErrors.ObjectNotFound(draft.SourceTableName)),
+                _ => CallResult.Fail(Failure.NotImplemented("TableDefs.Append linked target: " + openFail)),
+            };
         }
-        if (!target.TryResolveTable(draft.SourceTableName, out CatalogEntry? targetEntry, out _, out _, out _) || targetEntry is null)
+        if (!Profile.IsAce && targetIsAce)
         {
-            // f814d88706.a1 call 44: missing source table fails 3011 from DAO.TableDefs without IErrorInfo.
-            return tableDefs.Fail(3011, DaoErrors.ObjectNotFound(draft.SourceTableName));
+            return CallResult.Fail(new Failure(
+                FailureKind.Dao,
+                unchecked((int)0x800A0F05),
+                "DAO.TableDefs",
+                DaoErrors.LinkLaterVersionNotSupported,
+                HelpFile: null,
+                HelpContext: -1));
         }
         if (FlushPendingDeferredTableDefForExecute() is { } flushErr)
         {
@@ -2717,9 +3034,11 @@ internal sealed unsafe class DatabaseObject : DaoObject
             return CallResult.Fail(Failure.NotImplemented("TableDefs.Append: " + writerFailure));
         }
         ulong appendBits = SchemaWriter.DateBits(DateTime.Now);
+        bool savePwd = (draft.DraftAttributes & TableDefObject.AttachSavePwdFlag) != 0 && password is not null;
+        string? storedConnect = savePwd ? $"MS Access;PWD={password};" : null;
         SchemaOutcome outcome = writer.CreateLinkedTable(
             workspace,
-            new CreateLinkedTableRequest(draft.Name, targetEntry.Name, fullPath, Connect: null, Route: SchemaRoute.Dao),
+            new CreateLinkedTableRequest(draft.Name, targetEntry.Name, fullPath, Connect: storedConnect, Route: SchemaRoute.Dao, SavePassword: savePwd),
             appendBits,
             appendBits);
         if (outcome.Refused is { } refused)
@@ -2970,7 +3289,13 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             return CallResult.Fail(Failure.NotImplemented("Fields.Append: " + writerFailure));
         }
-        SchemaOutcome outcome = writer.AddField(workspace, new AddFieldRequest(tableDef.Name, newField, SchemaRoute.Dao), SchemaWriter.DateBits(DateTime.Now));
+        IMutationRuleBinder? addFieldRuleBinder = newField.Expression is not null
+            ? (_overlayRuleBinder ??= new ExpressionRuleBinder(CreateExpressionContext(ExpressionUse.Query)))
+            : null;
+        SchemaOutcome outcome = writer.AddField(
+            workspace,
+            new AddFieldRequest(tableDef.Name, newField, SchemaRoute.Dao, RuleBinder: addFieldRuleBinder),
+            SchemaWriter.DateBits(DateTime.Now));
         if (outcome.Refused is { } refused)
         {
             if (outcome.PublishedAny && SchemaPublished(outcome.ExtentPages) is { } staleRefused)
@@ -2981,6 +3306,36 @@ internal sealed unsafe class DatabaseObject : DaoObject
             {
                 3191 => CallResult.Fail(Failure.Dao(3191, "DAO.TableDef", "Cannot define field more than once.")),
                 3125 => CallResult.Fail(Failure.Dao(3125, "DAO.TableDef", DaoErrors.InvalidName(newField.Name))),
+                // r-cplx-rebuild/calc-admission call 11, r-fix-cat-txn/calc-admission-refreshed call 17, r-cplx-rebuild/create-cx-calc calls 52, 72:
+                // disallowed calculated column expression fails DAO 3859 (0x800A0F13) from DAO.TableDef, HelpFile=null, HelpContext=-1.
+                3859 => CallResult.Fail(new Failure(
+                    FailureKind.Dao,
+                    unchecked((int)0x800A0F13),
+                    "DAO.TableDef",
+                    refused.Message ?? $"The expression {newField.Expression} cannot be used in a calculated column.",
+                    HelpFile: null,
+                    HelpContext: -1)),
+                3866 => CallResult.Fail(new Failure(
+                    FailureKind.Dao,
+                    unchecked((int)0x800A0F1A),
+                    "DAO.TableDef",
+                    refused.Message ?? "The expression cannot be saved because it refers to itself.",
+                    HelpFile: null,
+                    HelpContext: -1)),
+                3867 => CallResult.Fail(new Failure(
+                    FailureKind.Dao,
+                    unchecked((int)0x800A0F1B),
+                    "DAO.TableDef",
+                    refused.Message ?? "The expression cannot be saved because it refers to another table.",
+                    HelpFile: null,
+                    HelpContext: -1)),
+                3950 => CallResult.Fail(new Failure(
+                    FailureKind.Dao,
+                    unchecked((int)0x800A0F6E),
+                    "DAO.TableDef",
+                    refused.Message ?? "Syntax error in expression.",
+                    HelpFile: null,
+                    HelpContext: -1)),
                 _ => CallResult.Fail(Failure.NotImplemented("Fields.Append: " + refused.NotWritten)),
             };
         }
@@ -4223,6 +4578,8 @@ internal sealed unsafe class DatabaseObject : DaoObject
         // TableDefs.Refresh clears cached TableDef.RecordCount and Index.DistinctCount so the next read sees live counts.
         _sessionTableDefRowCounts?.Clear();
         _sessionIndexDistinctCounts?.Clear();
+        // r-fix-cat-txn/link-relink-bad-targets-own-link call 23: TableDefs.Refresh clears session linked-Connect overrides so re-fetched TableDefs read canonical catalog Connect.
+        _linkedSessionConnects?.Clear();
         foreach (TableDefObject t in _heldTableDefs.ToArray())
         {
             if (DroppedByPeer(t.Entry) || t.LocallyDropped)

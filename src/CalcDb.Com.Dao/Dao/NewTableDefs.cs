@@ -24,7 +24,7 @@ internal sealed unsafe class NewTableDefObject : DaoObject
         // A draft's Name put is kept and read back (draft-tabledef-field: Name = "D1x", then "D1x"); a name is checked at Append.
         .Put("Name", (self, args) => { nint value = args[^1]; return ForwardOrDraft(self, "Name", InvokeKind.PropertyPut, args, t => { t.Name = Args.Text(value) ?? ""; return CallResult.Nothing; }); })
         .Get("Attributes", (self, args) => ForwardOrDraft(self, "Attributes", InvokeKind.PropertyGet, args, t => Int32(t._draftAttributes)))
-        .Put("Attributes", (self, args) => { nint value = args[^1]; return ForwardOrDraft(self, "Attributes", InvokeKind.PropertyPut, args, _ => CallResult.Fail(Failure.NotImplemented("Draft TableDef.Attributes put is not recorded"))); })
+        .Put("Attributes", (self, args) => { nint value = args[^1]; return ForwardOrDraft(self, "Attributes", InvokeKind.PropertyPut, args, t => t.SetDraftAttributes(value)); })
         .Get("Connect", (self, args) => ForwardOrDraft(self, "Connect", InvokeKind.PropertyGet, args, t => Text(t._connect)))
         .Put("Connect", (self, args) => { nint value = args[^1]; return ForwardOrDraft(self, "Connect", InvokeKind.PropertyPut, args, t => { t._connect = Args.Text(value) ?? ""; return CallResult.Nothing; }); })
         .Get("SourceTableName", (self, args) => ForwardOrDraft(self, "SourceTableName", InvokeKind.PropertyGet, args, t => Text(t._sourceTableName)))
@@ -65,7 +65,7 @@ internal sealed unsafe class NewTableDefObject : DaoObject
     private TableDefObject? _attachedTableDef;
     private string _connect;
     private string _sourceTableName;
-    private readonly int _draftAttributes;
+    private int _draftAttributes;
     private string _validationRule = "";
     private string _validationText = "";
 
@@ -86,6 +86,23 @@ internal sealed unsafe class NewTableDefObject : DaoObject
     public string Connect => _connect;
 
     public string SourceTableName => _sourceTableName;
+
+    public int DraftAttributes => _draftAttributes;
+
+    private CallResult SetDraftAttributes(nint value)
+    {
+        if (Args.Int32(value, omitted: null) is not int attrs)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.DraftTableDefAttributes", $"draft TableDef.Attributes put of variant type {Args.TypeOf(value)} is not recorded"));
+        }
+        if (attrs is not (0 or TableDefObject.AttachSavePwdFlag))
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.DraftTableDefAttributes", $"draft TableDef.Attributes put of {attrs} is not recorded (only 0 and dbAttachSavePWD=131072 are recorded in r-enc-link/create-linked)"));
+        }
+        // r-enc-link/create-linked call 39: lkp.Attributes = 131072 (dbAttachSavePWD) before TableDefs.Append.
+        _draftAttributes = attrs;
+        return CallResult.Nothing;
+    }
 
     public DateTime Created { get; }
 
@@ -362,7 +379,13 @@ internal sealed unsafe class NewFieldObject : DaoObject
     public const short DbDecimal = 20;
     public const short DbDateTimeExtended = 26;
     public const short DbAttachment = 101;
+    public const short DbComplexByte = 102;
+    public const short DbComplexInteger = 103;
     public const short DbComplexLong = 104;
+    public const short DbComplexSingle = 105;
+    public const short DbComplexDouble = 106;
+    public const short DbComplexGUID = 107;
+    public const short DbComplexDecimal = 108;
     public const short DbComplexText = 109;
 
     internal enum DraftExtendedKind : byte
@@ -384,7 +407,7 @@ internal sealed unsafe class NewFieldObject : DaoObject
             {
                 return f.Fail(3420, DaoErrors.ObjectInvalid);
             }
-            if (f._attachedField is not null && !f._refreshed && f.Type is DbComplexText or DbComplexLong or DbAttachment)
+            if (f._attachedField is not null && !f._refreshed && f.Type is >= DbAttachment and <= DbComplexText)
             {
                 // r-q63-ready-gate/complex-fields-and-column-history-accdb calls 53[2..3].1:
                 // immediately after Fields.Append on the same TableDef before Refresh/reopen, ACE reports raw Complex code 18;
@@ -408,7 +431,7 @@ internal sealed unsafe class NewFieldObject : DaoObject
         .Get("DefaultValue", (self, args) => ForwardOrDraft(self, "DefaultValue", InvokeKind.PropertyGet, args, f => Text(f.PropertiesPut.GetValueOrDefault("DefaultValue") ?? "")))
         .Get("ValidationRule", (self, args) => ForwardOrDraft(self, "ValidationRule", InvokeKind.PropertyGet, args, f => Text(f.PropertiesPut.GetValueOrDefault("ValidationRule") ?? "")))
         .Get("ValidationText", (self, args) => ForwardOrDraft(self, "ValidationText", InvokeKind.PropertyGet, args, f => Text(f.PropertiesPut.GetValueOrDefault("ValidationText") ?? "")))
-        .Get("IsComplex", (self, args) => ForwardOrDraft(self, "IsComplex", InvokeKind.PropertyGet, args, f => Bool(f.Type is DbComplexText or DbComplexLong or DbAttachment)))
+        .Get("IsComplex", (self, args) => ForwardOrDraft(self, "IsComplex", InvokeKind.PropertyGet, args, f => Bool(f.Type is >= DbAttachment and <= DbComplexText)))
         .Get("AppendOnly", (self, args) => ForwardOrDraft(self, "AppendOnly", InvokeKind.PropertyGet, args, f => f._appendOnly is { } ao ? Bool(ao) : CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldAppendOnly", "Field.AppendOnly on an unappended draft Field is not recorded"))))
         .Put("AppendOnly", (self, args) => { nint val = args[^1]; return ForwardOrDraft(self, "AppendOnly", InvokeKind.PropertyPut, args, f => f.SetAppendOnly(val)); })
         .Get("Expression", (self, args) => ForwardOrDraft(self, "Expression", InvokeKind.PropertyGet, args, f => f.PropertiesPut.TryGetValue("Expression", out string? expr) ? Text(expr) : CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldExpression", "Field.Expression on an unappended draft Field is not recorded"))))
@@ -674,12 +697,13 @@ internal sealed unsafe class NewFieldObject : DaoObject
         }
         if (t is >= 101 and <= 109)
         {
-            if (forAttachedTable && !isJet4 && t is DbAttachment or DbComplexLong or DbComplexText)
+            if (forAttachedTable && !isJet4)
             {
                 // evidence/r-q63-ready-gate/complex-fields-and-column-history-accdb calls 26-34;
-                // evidence/r-q68-ready-gate/edit-pub-and-cx-history-persist-accdb (50cf0fcf65.a1 calls 84-89):
-                // attached CreateField("Tags", 109), CreateField("Nums", 104), and CreateField("Att", 101) on ACCDB
-                // return a draft Field (Type=109/104/101, Size=4, Attributes=0) ready for TableDef.Fields.Append.
+                // evidence/r-q68-ready-gate/edit-pub-and-cx-history-persist-accdb (50cf0fcf65.a1 calls 84-89);
+                // evidence/r-fix-cat-txn/create-cx-types-accdb (4bc0cb15ada7):
+                // attached CreateField(name, 101..109) on ACCDB returns a draft Field (Type=101..109, Size=4, Attributes=0)
+                // ready for TableDef.Fields.Append.
                 var cxField = new NewFieldObject(engine, fieldName, (short)t, size: 4, isAttachedDecimal: false);
                 CallResult cxResult = Object(cxField);
                 cxField.Release();
@@ -796,8 +820,14 @@ internal sealed unsafe class NewFieldObject : DaoObject
         short? ordinalPosition = !forAttachedTable && _ordinalPositionSet ? _ordinalPosition : null;
         if (forAttachedTable && PropertiesPut.Count > 0)
         {
-            notWritten = $"Fields.Append of a field with {string.Join(", ", PropertiesPut.Keys)} put (not written yet: W-07/native-metadata-write)";
-            return null;
+            // r-cplx-rebuild/calc-admission, r-fix-cat-txn/calc-admission-refreshed, r-cplx-rebuild/create-cx-calc:
+            // Expression put is admitted on attached TableDef.Fields.Append; other draft properties remain refused.
+            string[] unrecorded = [.. PropertiesPut.Keys.Where(k => !string.Equals(k, "Expression", StringComparison.Ordinal))];
+            if (unrecorded.Length > 0)
+            {
+                notWritten = $"Fields.Append of a field with {string.Join(", ", unrecorded)} put (not written yet: W-07/native-metadata-write)";
+                return null;
+            }
         }
         foreach (string key in PropertiesPut.Keys)
         {
@@ -911,9 +941,15 @@ internal sealed unsafe class NewFieldObject : DaoObject
                 return new NewField(Name, NewFieldType.Ole, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, Expression: expression, OrdinalPosition: ordinalPosition);
             case DbMemo:
                 return new NewField(Name, NewFieldType.Memo, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, Expression: expression, AppendOnly: _appendOnly ?? false, OrdinalPosition: ordinalPosition);
-            case DbComplexText:
-            case DbComplexLong:
             case DbAttachment:
+            case DbComplexByte:
+            case DbComplexInteger:
+            case DbComplexLong:
+            case DbComplexSingle:
+            case DbComplexDouble:
+            case DbComplexGUID:
+            case DbComplexDecimal:
+            case DbComplexText:
                 if (!forAttachedTable)
                 {
                     notWritten = $"TableDefs.Append of complex DAO type {Type} is not recorded";
@@ -923,8 +959,14 @@ internal sealed unsafe class NewFieldObject : DaoObject
                     Name,
                     Type switch
                     {
-                        DbComplexText => NewFieldType.ComplexText,
+                        DbComplexByte => NewFieldType.ComplexByte,
+                        DbComplexInteger => NewFieldType.ComplexShort,
                         DbComplexLong => NewFieldType.ComplexLong,
+                        DbComplexSingle => NewFieldType.ComplexSingle,
+                        DbComplexDouble => NewFieldType.ComplexDouble,
+                        DbComplexGUID => NewFieldType.ComplexGuid,
+                        DbComplexDecimal => NewFieldType.ComplexDecimal,
+                        DbComplexText => NewFieldType.ComplexText,
                         _ => NewFieldType.Attachment,
                     },
                     Required: required,

@@ -463,8 +463,10 @@ public sealed unsafe class Wave45TrackBComTests : IDisposable
         Ok(Put(fNotesPre, "AppendOnly", true));
         Ok(Method(tdf, "Append", fNotesPre));
 
-        // Unrecorded complex field types (e.g. 102..108) stay cleanly refused with NotModelled.DaoCreateFieldComplexType.
-        Failure fBadComplex = Fail(Method(tdLive, "CreateField", "BadComplex", 102));
+        // Draft (unattached) CreateField of complex types stays refused with NotModelled.DaoCreateFieldComplexType
+        // (attached ACCDB 101..109 are recorded in r-fix-cat-txn/create-cx-types-accdb).
+        DispatchObject draftComplexTable = Recover<DispatchObject>(Ok(Method(db, "CreateTableDef", "DraftBadComplex")));
+        Failure fBadComplex = Fail(Method(draftComplexTable, "CreateField", "BadComplex", 102));
         Assert.Equal(FailureKind.NotModelled, fBadComplex.Kind);
         Assert.StartsWith("NotModelled.DaoCreateFieldComplexType:", fBadComplex.Description, StringComparison.Ordinal);
 
@@ -561,6 +563,10 @@ public sealed unsafe class Wave45TrackBComTests : IDisposable
         Assert.Equal((short)101, Int16Value(Ok(Get(cxAtt, "Type"))));
         Assert.True(BoolValue(Ok(Get(cxAtt, "IsComplex"))));
         DispatchObject cxTagsChild = Recover<DispatchObject>(Ok(Get(cxTags, "Value")));
+        // r-fix-cat-txn/edit-workspace-transactions-child-only calls 35/39, r-cplx-rebuild/desc-rename-drop calls 37/41:
+        // ACE populates complex child RecordCount lazily (1 before traversal when non-empty; 2 after MoveLast).
+        Assert.Equal(1, Int32Value(Ok(Get(cxTagsChild, "RecordCount"))));
+        Ok(Method(cxTagsChild, "MoveLast"));
         Assert.Equal(2, Int32Value(Ok(Get(cxTagsChild, "RecordCount"))));
         Ok(Method(cxTagsChild, "Close"));
         Ok(Method(cx, "Close"));

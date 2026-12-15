@@ -2128,6 +2128,9 @@ internal sealed unsafe class WorkspaceObject : DaoObject
                 return Fail(3170, DaoErrors.CouldNotFindInstallableIsam);
             case 2:
                 return Fail(3001, DaoErrors.InvalidArgument); // r-q-cat-txn-lock/cat-new-argument-forms: dbEncrypt alone -> 3001
+            case 130 when vt == VarType.I4:
+                // r-enc-link/create-enc-accdb-enc call 4: dbVersion120 | dbEncrypt (130) fails DAO 3001 from DAO.Workspace without creating a file.
+                return Fail(3001, DaoErrors.InvalidArgument);
             case 192:
                 return CallResult.Fail(Failure.NotModelled(
                     "NotModelled.CreateJet4Mdb",

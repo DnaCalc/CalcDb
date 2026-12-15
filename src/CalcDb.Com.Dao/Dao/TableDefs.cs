@@ -429,6 +429,9 @@ internal sealed unsafe class TableDefObject : DaoObject
 {
     internal const int SystemObjectFlag = unchecked((int)0x80000000);
     internal const int AttachedTableFlag = 0x40000000;
+    internal const int AttachSavePwdFlag = 0x00020000;
+    // r-enc-link/create-linked (71871f1208ea): MSysObjects.Flags stores 0x20000000 for dbAttachSavePWD (DAO exposes 0x00020000).
+    internal const int CatalogAttachSavePwdFlag = 0x20000000;
     private const int InternalTableFlagsMask = 0x00040000 | 0x00000008;
 
     private static readonly InterfaceDecl Decl = DaoTypes.TableDef;
@@ -437,7 +440,9 @@ internal sealed unsafe class TableDefObject : DaoObject
         .Get("Name", (self, args) => Live(self, t => Text(t._entry.Name)))
         .Put("Name", (self, args) => { nint value = args[^1]; return Live(self, t => t.PutName(value)); })
         .Get("Attributes", (self, args) => Live(self, t => t.IsLinked
-            ? t._entry.Type == 6 ? Int32(AttachedTableFlag) : t.LinkedNotModelled("TableDef.Attributes")
+            ? t._entry.Type == 6
+                ? Int32(AttachedTableFlag | ((t._sessionAttributesOverride ?? ((t._entry.Flags & CatalogAttachSavePwdFlag) != 0 ? AttachSavePwdFlag : 0)) & AttachSavePwdFlag))
+                : t.LinkedNotModelled("TableDef.Attributes")
             : Int32((t._sessionAttributesOverride ?? t._entry.Flags) & ~InternalTableFlagsMask)))
         .Put("Attributes", (self, args) => { nint value = args[^1]; return Live(self, t => t.IsLinked ? t.LinkedNotModelled("TableDef.Attributes put") : t.PutAttributes(value)); })
         .Get("Connect", (self, args) => Live(self, t => t.IsLinked
@@ -516,7 +521,7 @@ internal sealed unsafe class TableDefObject : DaoObject
             && !string.IsNullOrWhiteSpace(_entry.Database)
             && !string.IsNullOrWhiteSpace(_entry.ForeignName))
         {
-            (Definition, Blob, _linkedTargetError, _definitionFailure, _) = _owner.Database.InspectLinkedTable(_entry.Database, _entry.ForeignName);
+            (Definition, Blob, _linkedTargetError, _definitionFailure, _) = _owner.Database.InspectLinkedTable(_entry.Database, _entry.ForeignName, _entry.Connect);
             _blobFailure = Definition is null ? _definitionFailure : null;
         }
     }
@@ -524,7 +529,9 @@ internal sealed unsafe class TableDefObject : DaoObject
     private string EffectiveConnect =>
         _sessionConnect
         ?? _owner.Database.SessionLinkedConnect(_entry.Id)
-        ?? (string.IsNullOrEmpty(_entry.Database) ? "" : ";DATABASE=" + _entry.Database);
+        ?? (string.IsNullOrEmpty(_entry.Database)
+            ? ""
+            : (string.IsNullOrEmpty(_entry.Connect) ? "" : _entry.Connect.TrimEnd(';')) + ";DATABASE=" + _entry.Database);
 
     internal void SetSessionConnect(string connect)
     {
@@ -633,6 +640,8 @@ internal sealed unsafe class TableDefObject : DaoObject
                 _owner.Database.InvalidateIndexDistinctCounts(_entry.Id);
                 Refresh();
                 _sessionAttributesOverride = null;
+                _sessionConnect = null;
+                _pendingConnect = null;
                 _fields?.Relist();
                 _indexes?.Relist();
             }
@@ -640,6 +649,8 @@ internal sealed unsafe class TableDefObject : DaoObject
             {
                 _entry = updated;
                 _sessionAttributesOverride = null;
+                _sessionConnect = null;
+                _pendingConnect = null;
                 if (!IsLinked)
                 {
                     Definition = _owner.Database.Definition(_entry, out _definitionFailure);

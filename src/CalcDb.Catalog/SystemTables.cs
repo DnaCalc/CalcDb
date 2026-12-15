@@ -46,7 +46,8 @@ public static class CatalogObjectClassifier
 
     public static bool IsHiddenComplexTableEntry(CatalogEntry entry) =>
         entry.Flags is HiddenComplexTableFlags or VersionHistoryComplexTypeFlags
-        || IsComplexBackingTableName(entry.Name);
+        || (((entry.Flags & unchecked((int)0x80000000)) != 0 || (entry.Flags & 0x00000008) != 0)
+            && IsComplexBackingTableName(entry.Name));
 
     public static bool IsInternalComplexIndex(TableDefinition table, PhysicalIndexSpec phys)
     {
@@ -156,8 +157,14 @@ public sealed record ComplexColumnInfo(
 /// <summary>Shared reader for <c>MSysComplexColumns</c> across Catalog, ISAM, SQL, and DAO.</summary>
 public static class ComplexColumnsCatalog
 {
-    public const int ComplexTypeTextObjectId = 37;
+    public const int ComplexTypeByteObjectId = 23;
+    public const int ComplexTypeShortObjectId = 25;
     public const int ComplexTypeLongObjectId = 27;
+    public const int ComplexTypeSingleObjectId = 29;
+    public const int ComplexTypeDoubleObjectId = 31;
+    public const int ComplexTypeGuidObjectId = 33;
+    public const int ComplexTypeDecimalObjectId = 35;
+    public const int ComplexTypeTextObjectId = 37;
     public const int ComplexTypeAttachmentObjectId = 39;
 
     public static IReadOnlyList<ComplexColumnInfo>? ReadForTable(
@@ -208,9 +215,15 @@ public static class ComplexColumnsCatalog
             string flatName = flatEntry?.Name ?? "";
             int? daoType = typeObjId switch
             {
-                ComplexTypeTextObjectId => 109,
-                ComplexTypeLongObjectId => 104,
                 ComplexTypeAttachmentObjectId => 101,
+                ComplexTypeByteObjectId => 102,
+                ComplexTypeShortObjectId => 103,
+                ComplexTypeLongObjectId => 104,
+                ComplexTypeSingleObjectId => 105,
+                ComplexTypeDoubleObjectId => 106,
+                ComplexTypeGuidObjectId => 107,
+                ComplexTypeDecimalObjectId => 108,
+                ComplexTypeTextObjectId => 109,
                 _ => null,
             };
             result.Add(new ComplexColumnInfo(complexId, typeObjId, flatId, tableId, colName, flatName, daoType));
