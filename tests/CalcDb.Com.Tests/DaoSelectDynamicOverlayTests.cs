@@ -173,9 +173,13 @@ public sealed unsafe class DaoSelectDynamicOverlayTests : IDisposable
         SelectFieldObject heldV = GetField(rq, "V");
         Ok(Method(ws, "Rollback"));
 
-        AssertNotModelled(Method(rq, "MoveFirst"), "NotModelled.Txn.RecordsetAfterRollback");
-        AssertNotModelled(Get(rq, "EOF"), "NotModelled.Txn.RecordsetAfterRollback");
-        AssertNotModelled(Get(heldV, "Value"), "NotModelled.Txn.RecordsetAfterRollback");
+        // r-txn-1b/temp-querydef-recordset-rollback (#18-#21), r-txn-1b/rs-types-after-rollback (#126):
+        // after outermost Rollback, MoveFirst fails 3420 (DAO.Recordset), EOF preserves True,
+        // held Field.Value fails 3420 (DAO.Field with IErrorInfo), while unrecorded members refuse by name.
+        AssertDaoError(Method(rq, "MoveFirst"), 3420, "DAO.Recordset", publishesErrorInfo: false);
+        Assert.True(BoolValue(Ok(Get(rq, "EOF"))));
+        AssertDaoError(Get(heldV, "Value"), 3420, "DAO.Field", publishesErrorInfo: true);
+        AssertNotModelled(Method(rq, "MoveNext"), "NotModelled.Txn.RecordsetAfterRollback");
         Ok(Method(rq, "Close"));
         AssertDaoError(Get(rq, "EOF"), 3420, "DAO.Recordset");
     }
@@ -756,10 +760,15 @@ public sealed unsafe class DaoSelectDynamicOverlayTests : IDisposable
         SelectFieldObject kdV = GetField(kd, "V");
         Ok(Method(ws, "Rollback"));
 
-        AssertNotModelled(Get(ks, "RecordCount"), "NotModelled.Txn.RecordsetAfterRollback");
-        AssertNotModelled(Get(kd, "RecordCount"), "NotModelled.Txn.RecordsetAfterRollback");
-        AssertNotModelled(Get(ksV, "Value"), "NotModelled.Txn.RecordsetAfterRollback");
-        AssertNotModelled(Get(kdV, "Value"), "NotModelled.Txn.RecordsetAfterRollback");
+        // r-txn-1b/rs-types-after-rollback (#113, #117, #122, #126): after outermost Rollback,
+        // RecordCount fails 3420 (DAO.Recordset) and Field.Value fails 3420 (DAO.Field with IErrorInfo);
+        // unrecorded members stay refused by name.
+        AssertDaoError(Get(ks, "RecordCount"), 3420, "DAO.Recordset", publishesErrorInfo: false);
+        AssertDaoError(Get(kd, "RecordCount"), 3420, "DAO.Recordset", publishesErrorInfo: false);
+        AssertDaoError(Get(ksV, "Value"), 3420, "DAO.Field", publishesErrorInfo: true);
+        AssertDaoError(Get(kdV, "Value"), 3420, "DAO.Field", publishesErrorInfo: true);
+        AssertNotModelled(Method(ks, "MoveNext"), "NotModelled.Txn.RecordsetAfterRollback");
+        AssertNotModelled(Method(kd, "MoveNext"), "NotModelled.Txn.RecordsetAfterRollback");
         Ok(Method(ks, "Close"));
         Ok(Method(kd, "Close"));
     }

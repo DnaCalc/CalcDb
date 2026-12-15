@@ -1531,6 +1531,7 @@ internal sealed unsafe class WorkspaceObject : DaoObject
             return refused;
         }
         List<RecordsetObject>? pendingAddNew = null;
+        List<SelectRecordsetObject>? pendingSelectAddNew = null;
         if (level is { Level: 1 })
         {
             foreach (DatabaseObject d in _databases)
@@ -1544,6 +1545,10 @@ internal sealed unsafe class WorkspaceObject : DaoObject
                     if (r is RecordsetObject rs)
                     {
                         rs.CollectPendingAddNewForRollback(pendingAddNew ??= []);
+                    }
+                    else if (r is SelectRecordsetObject srs)
+                    {
+                        srs.CollectPendingAddNewForRollback(pendingSelectAddNew ??= []);
                     }
                 }
             }
@@ -1561,6 +1566,13 @@ internal sealed unsafe class WorkspaceObject : DaoObject
                 foreach (RecordsetObject rs in pendingAddNew)
                 {
                     rs.MarkReadsNullAfterAddNewRollback();
+                }
+            }
+            if (pendingSelectAddNew is not null)
+            {
+                foreach (SelectRecordsetObject srs in pendingSelectAddNew)
+                {
+                    srs.MarkReadsNullAfterAddNewRollback();
                 }
             }
             SettleClosedTransactionSessions();

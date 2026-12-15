@@ -100,6 +100,9 @@ internal sealed unsafe class QueryDefObject : DaoObject
     private ExpressionHostContext? _planHostContext;
     private int _catalogEpoch;
     private int? _temporaryMaxRecords;
+    private Isam.Transactions.ExplicitFrame[]? _temporaryOpenLevels;
+    private bool _rolledBackInvalid;
+    private bool _rolledBackNotRecorded;
     private bool _released;
 
     internal bool IsReleased => _released;
@@ -148,6 +151,11 @@ internal sealed unsafe class QueryDefObject : DaoObject
         _database = database;
         _mode = mode;
         _rawSql = sql;
+        if (mode == QueryDefMode.Temporary && database.Workspace.Transactions.Depth > 0)
+        {
+            _temporaryOpenLevels = [.. database.Workspace.Transactions.Frames];
+            database.TrackTemporaryQueryDef(this);
+        }
         database.AddRef();
     }
 
@@ -200,6 +208,42 @@ internal sealed unsafe class QueryDefObject : DaoObject
     /// fails 3420 (<c>r-cat-1/held-querydef-lifetime</c>, <c>r-def-cursor-dao/err-held-querydef-after-delete</c>).
     /// </summary>
     public void MarkDeleted() => _deleted = true;
+
+    /// <summary>
+    /// A Rollback of a transaction level inside which this temporary QueryDef was created
+    /// (r-txn-1b/temp-querydef-recordset-rollback #22): outermost rollback invalidates it so
+    /// <c>OpenRecordset</c> fails 3420 from <c>DAO.Database</c> without an <c>IErrorInfo</c>;
+    /// inner-level rollbacks and unrecorded members stay refused by name.
+    /// </summary>
+    internal void RolledBack(Isam.Transactions.ExplicitFrame level, bool outermost)
+    {
+        if (_temporaryOpenLevels is not null && Array.IndexOf(_temporaryOpenLevels, level) >= 0)
+        {
+            if (!_rolledBackNotRecorded
+                && _temporaryOpenLevels.Length == 1
+                && outermost
+                && Database.Profile.Format != FileFormat.Jet4)
+            {
+                _rolledBackInvalid = true;
+            }
+            else
+            {
+                _rolledBackInvalid = false;
+                _rolledBackNotRecorded = true;
+            }
+        }
+    }
+
+    protected override Operation? Find(MemberDecl member)
+    {
+        if ((_rolledBackInvalid || _rolledBackNotRecorded) && !Invalid && member.Name is not ("Close" or "OpenRecordset"))
+        {
+            return (self, args) => CallResult.Fail(Failure.NotModelled(
+                "NotModelled.Txn.TempQueryDefAfterRollback",
+                $"QueryDef.{member.Name} on a temporary QueryDef after its creating transaction level rolled back (not recorded)"));
+        }
+        return base.Find(member);
+    }
 
     /// <summary>
     /// Transition a Draft QueryDef to Saved in place when <c>QueryDefs.Append(draft)</c> publishes it, preserving
@@ -722,6 +766,29 @@ internal sealed unsafe class QueryDefObject : DaoObject
         bool optionsMissing = optionsArg == 0 || TypedCall.IsMissing(&optionsDeref);
         NativeVariant lockEditDeref = lockEditArg != 0 ? ByRefValues.Dereference(Args.Cell(lockEditArg)) : default;
         bool lockEditMissing = lockEditArg == 0 || TypedCall.IsMissing(&lockEditDeref);
+        if (_rolledBackInvalid)
+        {
+            // r-txn-1b/temp-querydef-recordset-rollback call 22: OpenRecordset(dbOpenDynaset) on a temporary QueryDef
+            // created inside a rolled-back depth-1 transaction fails 3420 from DAO.Database without IErrorInfo;
+            // other Type/Options/LockEdit shapes stay refused by name.
+            if (!typeMissing
+                && (VarType)typeDeref.Vt is not (VarType.Empty or VarType.Null)
+                && Args.Int32((nint)(&typeDeref), omitted: null) == 2
+                && optionsMissing
+                && lockEditMissing)
+            {
+                return CallResult.Fail(Failure.Dao(3420, "DAO.Database", DaoErrors.ObjectInvalid));
+            }
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.Txn.TempQueryDefAfterRollback",
+                "QueryDef.OpenRecordset with unrecorded arguments on a temporary QueryDef after rollback"));
+        }
+        if (_rolledBackNotRecorded)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.Txn.TempQueryDefAfterRollback",
+                "QueryDef.OpenRecordset on a temporary QueryDef after an unrecorded transaction rollback"));
+        }
         if (!typeMissing)
         {
             VarType typeVt = (VarType)typeDeref.Vt;
@@ -1368,6 +1435,10 @@ internal sealed unsafe class QueryDefObject : DaoObject
         }
         else
         {
+            if (_temporaryOpenLevels is not null)
+            {
+                _database.ForgetTemporaryQueryDef(this);
+            }
             if (ObjectId is int objectId)
             {
                 _database.ForgetPendingQueryDef(objectId, this);

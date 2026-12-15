@@ -2086,15 +2086,53 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
 
     /// <summary>
     /// A table-type or dynaset recordset opened inside the level the outermost Rollback ended (r-cursor-1/edit-rollback-no-change,
-    /// edit-rollback-cancel-only, edit-rollback-table, edit-cancel-rollback): EditMode 0; Move 0, MoveFirst and Bookmark
-    /// 3420 from DAO.Recordset without an IErrorInfo; LastModified a null array; Close succeeds.
+    /// edit-rollback-cancel-only, edit-rollback-table, edit-cancel-rollback; r-txn-1b/rs-types-after-rollback kt,
+    /// r-txn-1b/ddl-drop-table-with-open-recordset rs): EditMode 0; BOF and EOF preserve pre-rollback state on table-type
+    /// (TableCursor); RecordCount fails 3420 on table-type; Move 0, MoveFirst and Bookmark fail 3420 from DAO.Recordset
+    /// without an IErrorInfo; AbsolutePosition and Requery fail 3251 on table-type (TableCursor) and stay refused by name
+    /// on dynaset; Fields returns the Fields collection (Count and Item succeed, Field.Value fails 3420 from DAO.Field
+    /// with IErrorInfo); LastModified a null array; Close succeeds (after Close, all members fail 3420 via Live).
     /// </summary>
     private static readonly OperationTable InvalidOperations = new OperationTable(Decl)
-        .Get("EditMode", (self, args) => Int16(0))
-        .Method("Move", (self, args) => Args.Int32(args[0], omitted: null) == 0 && (args.Length < 2 || args[1] == 0) ? ((RecordsetObject)self).Fail(3420, DaoErrors.ObjectInvalid) : ((RecordsetObject)self).AfterRollbackNamed(Decl.Member("Move", InvokeKind.Method))(self, args))
-        .Method("MoveFirst", (self, args) => ((RecordsetObject)self).Fail(3420, DaoErrors.ObjectInvalid))
-        .Get("Bookmark", (self, args) => ((RecordsetObject)self).Fail(3420, DaoErrors.ObjectInvalid))
-        .Get("LastModified", (self, args) => NullArray)
+        .Get("EditMode", (self, args) => Live(self, _ => Int16(0)))
+        .Get("BOF", (self, args) =>
+        {
+            var r = (RecordsetObject)self;
+            return r.Closed
+                ? r.Fail(3420, DaoErrors.ObjectInvalid)
+                : r.Cursor is TableCursor
+                    ? Operations.Find(Decl.Member("BOF", InvokeKind.PropertyGet))!(self, args)
+                    : r.AfterRollbackNamed(Decl.Member("BOF", InvokeKind.PropertyGet))(self, args);
+        })
+        .Get("EOF", (self, args) =>
+        {
+            var r = (RecordsetObject)self;
+            return r.Closed
+                ? r.Fail(3420, DaoErrors.ObjectInvalid)
+                : r.Cursor is TableCursor
+                    ? Operations.Find(Decl.Member("EOF", InvokeKind.PropertyGet))!(self, args)
+                    : r.AfterRollbackNamed(Decl.Member("EOF", InvokeKind.PropertyGet))(self, args);
+        })
+        .Get("RecordCount", (self, args) => Live(self, r => r.Cursor is TableCursor
+            ? r.Fail(3420, DaoErrors.ObjectInvalid)
+            : r.AfterRollbackNamed(Decl.Member("RecordCount", InvokeKind.PropertyGet))(r, default)))
+        .Get("AbsolutePosition", (self, args) => Live(self, r => r.Cursor is TableCursor
+            ? r.Fail(3251, DaoErrors.NotSupportedForType)
+            : r.AfterRollbackNamed(Decl.Member("AbsolutePosition", InvokeKind.PropertyGet))(r, default)))
+        .Get("Fields", (self, args) => Live(self, r => Object(r.FieldsCollection)))
+        .Method("Move", (self, args) =>
+        {
+            bool isMoveZero = Args.Int32(args[0], omitted: null) == 0 && (args.Length < 2 || args[1] == 0);
+            return Live(self, r => isMoveZero
+                ? r.Fail(3420, DaoErrors.ObjectInvalid)
+                : r.AfterRollbackNamed(Decl.Member("Move", InvokeKind.Method))(r, default));
+        })
+        .Method("MoveFirst", (self, args) => Live(self, r => r.Fail(3420, DaoErrors.ObjectInvalid)))
+        .Method("Requery", (self, args) => Live(self, r => r.Cursor is TableCursor
+            ? r.Fail(3251, DaoErrors.NotSupportedForType)
+            : r.AfterRollbackNamed(Decl.Member("Requery", InvokeKind.Method))(r, default)))
+        .Get("Bookmark", (self, args) => Live(self, r => r.Fail(3420, DaoErrors.ObjectInvalid)))
+        .Get("LastModified", (self, args) => Live(self, _ => NullArray))
         .Method("Close", (self, args) => Live(self, r => r.Close()));
 
     /// <summary>
@@ -3016,7 +3054,7 @@ internal sealed unsafe class FieldsObject : DaoObject, IDaoEnumerableCollection
         {
             return f.Recordset.Fail(3420, DaoErrors.ObjectInvalid);
         }
-        if (f.Recordset.AfterRollback == RecordsetAfterRollback.Valid)
+        if (f.Recordset.AfterRollback is RecordsetAfterRollback.Valid or RecordsetAfterRollback.Invalid)
         {
             return op(f);
         }
@@ -3044,7 +3082,7 @@ internal sealed unsafe class FieldsObject : DaoObject, IDaoEnumerableCollection
                 return AfterRollbackNamed("Fields.Item");
             }
         }
-        else if (Recordset.AfterRollback != RecordsetAfterRollback.Valid)
+        else if (Recordset.AfterRollback is not (RecordsetAfterRollback.Valid or RecordsetAfterRollback.Invalid))
         {
             return AfterRollbackNamed("Fields.Item");
         }
