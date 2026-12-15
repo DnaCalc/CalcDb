@@ -87,6 +87,12 @@ public sealed class SyntaxNode
 
     public string? Text { get; init; }
 
+    /// <summary>Raw source spelling of a bracketed or dot-qualified function call name (e.g. <c>[CDec]</c>, <c>VBA.CDec</c>, <c>[VBA].[CDec]</c>; <c>r-fix-expr-sql/cdec-argument-forms</c>).</summary>
+    public string? RawText { get; init; }
+
+    /// <summary>True when a name or call head was written with bracket/backtick quoting (<c>[CDec](1)</c>).</summary>
+    public bool Bracketed { get; init; }
+
     public byte[]? Bytes { get; init; }
 
     public bool Negated { get; init; }
@@ -1208,7 +1214,8 @@ public sealed unsafe class ExpressionSyntax : IDisposable
                     }
                     if (IsSymbol("("))
                     {
-                        var call = new SyntaxNode { Kind = SyntaxKind.Call, Text = t.Text, Items = Arguments(out int closeOffset), Offset = t.Start, CloseOffset = closeOffset };
+                        string? rawCallText = t.Bracketed || t.Text.Contains('.') ? source[t.Start..(t.Start + t.Length)] : null;
+                        var call = new SyntaxNode { Kind = SyntaxKind.Call, Text = t.Text, RawText = rawCallText, Bracketed = t.Bracketed, Items = Arguments(out int closeOffset), Offset = t.Start, CloseOffset = closeOffset };
                         if (IsSymbol("("))
                         {
                             // r-expr-1b/route-mdb-battery #131, route-ado-and-dao-battery #129/#273: Split('a b', ' ')(1).

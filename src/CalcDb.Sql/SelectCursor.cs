@@ -140,11 +140,15 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     private int _group = -1;
     private int _derivedRow = -1;
 
+    /// <summary>Whether the open identified the row order of a join (used by joined UPDATE to guard duplicate-target ordering).</summary>
+    internal bool JoinOrderIdentified { get; }
+
     private SelectCursor(BoundSelect plan, RowReader?[] readers, Prepared prepared, ResultKind kind)
     {
         _plan = plan;
         _database = prepared.Database;
         Kind = kind;
+        JoinOrderIdentified = prepared.JoinOrderIdentified;
         _readers = readers;
         _tuples = prepared.Tuples;
         _nullExtended = new bool[readers.Length];
@@ -1526,6 +1530,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
 
         public bool IsSubquery { get; init; }
 
+        public bool JoinOrderIdentified { get; init; }
+
         public Ambiguity? Ambiguity { get; init; }
 
         public PopulationMode PopulationMode { get; init; }
@@ -2171,7 +2177,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 Columns = _columns, PivotCells = _pivotCells, RowHeadingCount = _rowHeadingCount, PivotWidth = _pivotWidth,
                 Constants = _constants, ConstantIsGuid = _constantIsGuid, Types = _types, TypeOpen = _open, ReadFailures = _reads, Rows = rows, Slots = _slots, SlotWidth = _slotWidth,
                 DerivedSlots = _derivedSlots, DerivedWidth = _derivedWidth, JoinedDerived = _joinedDerived, ComplexSlots = _complexSlots, ComplexWidth = _complexWidth, Tuples = _tuples, Parameters = parameters, OuterValues = outerValues,
-                SubqueryCells = _subqueryCells, IsSubquery = isSubquery, Ambiguity = ambiguity,
+                SubqueryCells = _subqueryCells, IsSubquery = isSubquery, JoinOrderIdentified = _joinOrderIdentified, Ambiguity = ambiguity,
                 PopulationMode = popMode, PopulationOpenName = popOpenName, PopulationOpenDetail = popOpenDetail,
                 StreamIndex = streamIndex, StreamCandidates = streamCandidates,
                 UnionRowMoveFailures = _unionRowMoveFailures,
@@ -4286,8 +4292,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     (List<RowId?[]> outer, List<RowId?[]> inner) = rightPreserved ? (right, left) : (left, right);
                     var list = new List<RowId?[]>();
                     int maxMatchesPerOuter = 0;
+                    List<(int Start, int Count)>? multiMatchRuns = null;
                     foreach (RowId?[] o in outer)
                     {
+                        int outerStart = list.Count;
                         int matches = 0;
                         foreach (RowId?[] i in inner)
                         {
@@ -4309,6 +4317,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                                 list.Add(t);
                             }
                         }
+                        if (matches > 1)
+                        {
+                            (multiMatchRuns ??= []).Add((outerStart, matches));
+                        }
                         if (matches > maxMatchesPerOuter)
                         {
                             maxMatchesPerOuter = matches;
@@ -4323,18 +4335,44 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         && plan.Where is null
                         && join.Kind is JoinKind.Inner or JoinKind.Left
                         && join.OnSyntax.Syntax.Root is { Kind: SyntaxKind.Binary, Operation: ScalarOperation.Equal }
-                        && join.Left is TableNode leftTable && plan.Sources[leftTable.Slots[0]].Subquery is not null
-                        && join.Right is TableNode rightTable && plan.Sources[rightTable.Slots[0]].Subquery is not null
-                        && _joinedDerivedOrdered![leftTable.Slots[0]]
-                        && _joinedDerivedOrdered[rightTable.Slots[0]]
-                        && left.Count <= 6 && right.Count <= 6
-                        && (join.Kind == JoinKind.Left || maxMatchesPerOuter <= 1))
+                        && join.Left is TableNode leftTable
+                        && join.Right is TableNode rightTable
+                        && left.Count <= 6 && right.Count <= 6)
                     {
-                        // r-sql-1/b-saved-nesting #26 (QL AS a INNER JOIN QL2 AS b) and r-sql-13b/sub-derived-table-forms #75
-                        // ((SELECT a FROM JA) AS d LEFT JOIN (SELECT b FROM JB) AS e): two-way Snapshot equality INNER/LEFT
-                        // join over small ordered derived/saved sources (without ambiguous INNER multi-matches) preserves
-                        // left-outer, right-inner row order.
-                        _joinOrderIdentified = true;
+                        if (plan.Sources[leftTable.Slots[0]].Subquery is not null
+                            && plan.Sources[rightTable.Slots[0]].Subquery is not null
+                            && _joinedDerivedOrdered![leftTable.Slots[0]]
+                            && _joinedDerivedOrdered[rightTable.Slots[0]]
+                            && (join.Kind == JoinKind.Left || maxMatchesPerOuter <= 1))
+                        {
+                            // r-sql-1/b-saved-nesting #26 (QL AS a INNER JOIN QL2 AS b) and r-sql-13b/sub-derived-table-forms #75
+                            // ((SELECT a FROM JA) AS d LEFT JOIN (SELECT b FROM JB) AS e): two-way Snapshot equality INNER/LEFT
+                            // join over small ordered derived/saved sources (without ambiguous INNER multi-matches) preserves
+                            // left-outer, right-inner row order.
+                            _joinOrderIdentified = true;
+                        }
+                        else if (join.Kind == JoinKind.Left
+                            && plan.Sources[leftTable.Slots[0]].Subquery is null
+                            && plan.Sources[rightTable.Slots[0]].Subquery is null
+                            && plan.Sources[leftTable.Slots[0]].Table.PhysicalIndexes.Count == 0
+                            && plan.Sources[rightTable.Slots[0]].Table.PhysicalIndexes.Count == 0
+                            && readers[leftTable.Slots[0]]!.Scan.Navigator.PageCount <= 1
+                            && readers[rightTable.Slots[0]]!.Scan.Navigator.PageCount <= 1)
+                        {
+                            // r-fix-expr-sql/nz-free-forms (calls 30, 34): small single-page unindexed base-table Snapshot
+                            // LEFT JOIN on an equality expression (IIf(IsNull(JA.a), 0, JA.a) = IIf(IsNull(JB.b), 0, JB.b))
+                            // preserves left-outer storage order; inner multi-match order for a single outer row was not
+                            // distinguished in the record (JB.b = 1 on both matches), so mark multi-match runs ambiguous
+                            // when a distinguishing inner column is projected.
+                            _joinOrderIdentified = true;
+                            if (multiMatchRuns is not null)
+                            {
+                                foreach ((int start, int matchCount) in multiMatchRuns)
+                                {
+                                    _runs.Add((start, matchCount, "the order of unindexed inner matches on a non-column equality ON expression is not recorded"));
+                                }
+                            }
+                        }
                     }
                     return list;
                 }
@@ -5822,6 +5860,22 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 // and evidence/r-q64-ready-gate/roworder-multikey-ties-and-derived-accdb (0a884ddbeb.a1) TGrp (18 tied groups):
                 // TOP-sliced <= 15 groups reverse (-1); >= 16 all-equal Snapshot/ForwardOnly groups use ACE 16 quicksort.
                 if (plan.Top is not null && !mixed && count <= 15)
+                {
+                    return (-1, TieDisposition.StorageOrder, null);
+                }
+                // r-sql-13b/group-aggregate-placement (call 115: GROUP BY g ORDER BY Sum(v)) and
+                // r-fix-expr-sql/agg-occur-convertible (calls 7, 25, 61: GROUP BY t HAVING Sum(CLng(t)) > 0 ORDER BY Sum(CLng(t)) [DESC]):
+                // non-derived Snapshot single-key GROUP BY of <= 15 groups (with or without HAVING) ordered by a single bare
+                // aggregate lists tied groups in reverse group-key order (-1) for both ASC and DESC.
+                if (kind == ResultKind.Snapshot
+                    && !derived
+                    && plan.Top is null
+                    && plan.Keys.Count == 1
+                    && count <= 15
+                    && plan.Order.Count == 1
+                    && plan.Order[0].Program.BareSlot is int aggSlot
+                    && aggSlot >= plan.Keys.Count
+                    && aggSlot < plan.Keys.Count + plan.Aggregates.Count)
                 {
                     return (-1, TieDisposition.StorageOrder, null);
                 }
@@ -7508,9 +7562,32 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 _rowHeadingCount = xtab.RowHeadingCount;
                 _pivotWidth = pivotCount;
                 var runtimeCols = new ResultColumn[totalCols];
+                HashSet<string>? pivotInHeadings = null;
+                if (xtab.PivotIn is { } pivotInList)
+                {
+                    pivotInHeadings = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var entry in pivotInList)
+                    {
+                        pivotInHeadings.Add(entry.Heading);
+                    }
+                }
                 for (int i = 0; i < _rowHeadingCount; i++)
                 {
-                    runtimeCols[i] = plan.ColumnList[i];
+                    ResultColumn col = plan.ColumnList[i];
+                    if (pivotInHeadings is not null
+                        && !col.HasExplicitAlias
+                        && col.SourceColumn is { SourceIndex: int src }
+                        && !string.IsNullOrEmpty(col.SourceTable)
+                        && string.Equals(plan.Sources[src].ScopeName, plan.Sources[src].TableName, StringComparison.OrdinalIgnoreCase)
+                        && string.Equals(col.Name, col.SourceField, StringComparison.OrdinalIgnoreCase)
+                        && pivotInHeadings.Contains(col.Name))
+                    {
+                        // r-sql-13b/pivot-in-list-forms (calls 65, 67[0].0): an unaliased row-heading column from an
+                        // unaliased table whose name collides case-insensitively with a PIVOT IN(...) heading is
+                        // qualified as "Table.Column".
+                        col = col.WithName($"{col.SourceTable}.{col.Name}");
+                    }
+                    runtimeCols[i] = col;
                 }
                 for (int p = 0; p < pivotCount; p++)
                 {
@@ -8172,7 +8249,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         {
                             if (a.DecimalSumToDouble)
                             {
-                                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.DecimalSumOverflow", "overflow of DECIMAL(28,20) Sum(x * 1) is not recorded");
+                                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.DecimalSumOverflow", "overflow of DECIMAL(28,20) Sum(x * 1) or Avg(x) is not recorded");
                                 return false;
                             }
                             // r-q53-conv-abspos-subq-loc/groupby-expr-decagg-dao-*, subq-grp-decagg-ado-*:
@@ -8399,6 +8476,15 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     return new NativeVariant { Vt = (ushort)VarType.R8, Double = (double)s.DecimalSum };
                 case AggregateKind.Sum when s.Seen:
                     return a.Result == VarType.Currency ? new NativeVariant { Vt = (ushort)VarType.Currency, Int64 = s.Money } : new NativeVariant { Vt = (ushort)VarType.R8, Double = s.Sum };
+                case AggregateKind.Avg when s.Seen && a.DecimalSumToDouble:
+                    // r-fix-expr-sql/fold-decimal-avg-var-forms (04deca2ebd.a1 calls 306, 396, 486):
+                    // Avg(x) over DECIMAL(28, 20) computes the exact Decimal quotient and publishes VT_R8 (1, 0.2, 0.5).
+                    if (Exceeds28Digits(s.DecimalSum))
+                    {
+                        failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.DecimalSumOverflow", "overflow of DECIMAL(28,20) Avg(x) beyond 28 digits is not recorded");
+                        return ScalarLiterals.Null;
+                    }
+                    return new NativeVariant { Vt = (ushort)VarType.R8, Double = (double)(s.DecimalSum / s.Count) };
                 case AggregateKind.Avg when s.Seen && a.Result == VarType.Decimal:
                 {
                     if (Exceeds28Digits(s.DecimalSum))

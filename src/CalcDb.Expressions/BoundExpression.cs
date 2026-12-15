@@ -3345,6 +3345,28 @@ public sealed unsafe partial class BoundExpression : IDisposable
             {
                 throw Fail(3859, $"Function '{node.Text}' cannot be used in a calculated column.");
             }
+            if (node.Bracketed || (Query && hostContext is null && node.Text!.Contains('.')))
+            {
+                // r-fix-expr-sql/cdec-argument-forms (952cd70a13.a1 calls 128, 139, 150, 271, 282):
+                // exactly the 5 recorded raw spellings ([CDec], VBA.CDec, [VBA].[CDec], VBA.CCur, [VBA].[CDbl])
+                // fail 3085 with their raw source spelling; unprobed bracketed, backticked, or mixed-qualified
+                // spellings stay NotModelled.Function.
+                string display = node.RawText ?? node.Text!;
+                bool recordedRawUndefined = Query && hostContext is null && (
+                    display.Equals("[CDec]", StringComparison.OrdinalIgnoreCase)
+                    || display.Equals("VBA.CDec", StringComparison.OrdinalIgnoreCase)
+                    || display.Equals("[VBA].[CDec]", StringComparison.OrdinalIgnoreCase)
+                    || display.Equals("VBA.CCur", StringComparison.OrdinalIgnoreCase)
+                    || display.Equals("[VBA].[CDbl]", StringComparison.OrdinalIgnoreCase));
+                if (recordedRawUndefined)
+                {
+                    throw new BindError(ExpressionFailure.Ace(ExpressionPhase.Bind, 3085, ExpressionMessages.UndefinedFunction(display)) with { Site = node.Offset, Subject = display });
+                }
+                if (node.Bracketed)
+                {
+                    throw Open("NotModelled.Function", $"bracketed function '{display}' is not recorded");
+                }
+            }
             if (Query && node.Text!.Equals("ColumnHistory", StringComparison.OrdinalIgnoreCase))
             {
                 // evidence/r-q63-ready-gate/complex-fields-and-column-history-accdb/r-q63-ready-gate.complex-fields-and-column-history-accdb.a1.json call 125:
@@ -3444,6 +3466,32 @@ public sealed unsafe partial class BoundExpression : IDisposable
                 return BindExpressionFunction(fn, node, entry, at);
             }
             int n = node.Items.Count;
+            ScalarOperation op = entry.Operation!.Value;
+            if (op == ScalarOperation.CDec)
+            {
+                if (calculatedColumn)
+                {
+                    // evidence/r-q76-lab-ready-gate/calc-decimal00-avg-currency-and-joined-delete (6e2891041b.a1 call 26):
+                    // CDec(12) in a calculated column fails TableDefs.Append with 3950 ("Syntax error in expression.").
+                    throw Fail(3950, "Syntax error in expression.");
+                }
+                if (n != 2)
+                {
+                    throw WrongArity(node.Text!, n, node.Offset);
+                }
+                if (Query && hostContext is null && !node.Bracketed
+                    && node.Items[0] is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Number, Value.Vt: (ushort)VarType.I2 or (ushort)VarType.I4, Value.Int64: 1 }
+                    && node.Items[1] is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Number, Value.Vt: (ushort)VarType.I2 or (ushort)VarType.I4, Value.Int64: 2 })
+                {
+                    // r-fix-expr-sql/cdec-argument-forms (952cd70a13.a1 call 29):
+                    // SELECT CDec(1, 2) AS v FROM One succeeds with Field.Type 4 (Long), Value VT_I4 0 (unexplained;
+                    // no second 2-arg pair was probed, so other 2-arg CDec calls stay NotModelled.Function).
+                    Program.Add(new Instruction(Op.LoadConstant, Constants.Count, 0));
+                    Constants.Add(new NativeVariant { Vt = (ushort)VarType.I4, Int64 = 0 });
+                    return new Bound(StaticType.Value, OperandContract.FunctionResult, 1);
+                }
+                throw Open("NotModelled.Function", "2-argument CDec outside the recorded standalone Query CDec(1, 2) witness is not recorded");
+            }
             var contracts = new OperandContract[Math.Max(n, 2)];
             int depth = 1;
             for (int i = 0; i < n; i++)
@@ -3455,13 +3503,6 @@ public sealed unsafe partial class BoundExpression : IDisposable
             if (n is < 1 or > 3)
             {
                 throw WrongArity(node.Text!, n, node.Offset);
-            }
-            ScalarOperation op = entry.Operation!.Value;
-            if (calculatedColumn && op == ScalarOperation.CDec)
-            {
-                // evidence/r-q76-lab-ready-gate/calc-decimal00-avg-currency-and-joined-delete (6e2891041b.a1 call 26):
-                // CDec(12) in a calculated column fails TableDefs.Append with 3950 ("Syntax error in expression.").
-                throw Fail(3950, "Syntax error in expression.");
             }
             int d = Descriptor(op, node.Offset, n, contracts[0], contracts[1]);
             bool booleanTag = n == 1 && op is ScalarOperation.CBool or ScalarOperation.IsNull or ScalarOperation.IsEmpty or ScalarOperation.IsError;
@@ -3490,8 +3531,8 @@ public sealed unsafe partial class BoundExpression : IDisposable
                 {
                     CheckNestedWrongArityNode(arg);
                 }
-                FunctionInventory.Entry? maybe = FunctionInventory.Resolve(name);
-                if (maybe is { Availability: FunctionAvailability.Available, Operation: ScalarOperation.CDec })
+                FunctionInventory.Entry? maybe = node.Bracketed ? null : FunctionInventory.Resolve(name);
+                if (maybe is { Availability: FunctionAvailability.Available, Operation: ScalarOperation.CDec } && node.Items.Count != 2)
                 {
                     // r-def-expr-sql/expr-clnglng-clngptr calls 161, 168: 1-arg CDec inside an unknown function fails 3075.
                     throw WrongArity(name, node.Items.Count, node.Offset);

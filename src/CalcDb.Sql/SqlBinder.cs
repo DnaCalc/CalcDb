@@ -456,9 +456,13 @@ public sealed class ResultColumn
     /// </summary>
     internal bool FoldsAtOpen => Program.IsConstant && Root is { } root && BoundSelect.Walk(root).Any(n => n.Kind is SyntaxKind.Call or SyntaxKind.In);
 
+    /// <summary>True when this column was given an explicit <c>AS alias</c> in the SELECT list.</summary>
+    internal bool HasExplicitAlias { get; set; }
+
     /// <summary>Return a copy of this column metadata under <paramref name="name"/>, borrowing <see cref="Program"/>.</summary>
     internal ResultColumn WithName(string name) => new(name, Program, Root)
     {
+        HasExplicitAlias = HasExplicitAlias,
         Origin = Origin,
         Aggregate = Aggregate,
         AggregateColumn = AggregateColumn,
@@ -4749,6 +4753,13 @@ public sealed class BoundSelect : IDisposable
                     // r-q47-bigint-expr-edges/meta-dollar-str-dao-ado-accdb (String$/Right$): 10 (Text, VT_BSTR).
                     return new(OperandKind.Text, 10, true);
                 }
+                if (name.Equals("CDec", StringComparison.OrdinalIgnoreCase)
+                    && root.Items[0] is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Number, Value.Vt: (ushort)VarType.I2 or (ushort)VarType.I4, Value.Int64: 1 }
+                    && root.Items[1] is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Number, Value.Vt: (ushort)VarType.I2 or (ushort)VarType.I4, Value.Int64: 2 })
+                {
+                    // r-fix-expr-sql/cdec-argument-forms (952cd70a13.a1 call 29): standalone 2-arg CDec(1, 2) returns Long (Type 4, Size 4, VT_I4 0).
+                    return new(OperandKind.Long, 4, true);
+                }
             }
             if (arity == 3)
             {
@@ -5878,6 +5889,7 @@ public sealed class BoundSelect : IDisposable
                             && !string.Equals(a, source.TableName, StringComparison.Ordinal));
                         column.SourceTable = aliasCaseCollision ? null : source.TableName;
                         column.SourceField = field.Column.Name;
+                        column.HasExplicitAlias = explicitAlias is not null;
                         if (explicitAlias is null)
                         {
                             column = Renamed(column, field.Column.Name);
@@ -5955,7 +5967,9 @@ public sealed class BoundSelect : IDisposable
                     {
                         column.TypeRule = ColumnTypeRule.Bound;
                         column.FieldType = aggType;
-                        column.Size = AggregateSize(aggType);
+                        // r-fix-expr-sql/fold-decimal-avg-var-forms (04deca2ebd.a1 calls 304[0].2, 394[0].2, 484[0].2):
+                        // Avg(x) over DECIMAL(28, 20) publishes Field.Type = 7 (Double) with Field.Size = 16.
+                        column.Size = agg.DecimalSumToDouble && agg.Kind == AggregateKind.Avg ? 16 : AggregateSize(aggType);
                         column.TypeOpen = null;
                         column.SourceTable = "";
                         column.SourceField = "";
@@ -6426,6 +6440,7 @@ public sealed class BoundSelect : IDisposable
         /// <summary>A column under another name (a bare key column takes the key's name, not ExprNNNN; a qualified one its qualified name).</summary>
         private ResultColumn Renamed(ResultColumn c, string name) => new(name, c.Program, c.Root)
         {
+            HasExplicitAlias = c.HasExplicitAlias,
             Origin = c.Origin,
             Aggregate = c.Aggregate,
             AggregateColumn = c.AggregateColumn,
@@ -6561,6 +6576,10 @@ public sealed class BoundSelect : IDisposable
                 // overflows at open as Sum's does (calls 5, 15, 35, 45, 55, 105, 115: error 6; r-fix-expr-sql/
                 // agg-sum-boundary-per-group calls 134, 170). The quotient is SelectCursor's (Finish).
                 AggregateKind.Avg when t is NativeTypes.Currency => (VarType.Currency, 5),
+                // r-fix-expr-sql/fold-decimal-avg-var-forms (04deca2ebd.a1 calls 295, 304, 306, 385, 394, 396, 475, 484, 486):
+                // AVG over DECIMAL(28, 20) returns Double (Type 7, Size 16, VT_R8 from exact Decimal quotient).
+                AggregateKind.Avg
+                    when t == NativeTypes.Numeric && field.Column.CalculatedResultType is null && field.Column.NumericPrecision == 28 && field.Column.NumericScale == 20 => (VarType.R8, 7),
                 // r-q53-conv-abspos-subq-loc/groupby-expr-decagg-dao-*, subq-grp-decagg-ado-*, r-fix-expr-sql/fold-decimal-*:
                 // SUM, AVG, MIN, MAX, FIRST, LAST over explicit-precision DECIMAL(p <= 28, s) are Decimal (Type 20, Size 16).
                 AggregateKind.Sum or AggregateKind.Avg or AggregateKind.Min or AggregateKind.Max or AggregateKind.First or AggregateKind.Last
@@ -6588,7 +6607,12 @@ public sealed class BoundSelect : IDisposable
             }
             bool floating = kind is AggregateKind.Sum or AggregateKind.Avg or AggregateKind.Var or AggregateKind.VarP or AggregateKind.StDev or AggregateKind.StDevP
                 && t is NativeTypes.Double or NativeTypes.Single;
-            bound.Aggregates.Add(new AggregateSpec(kind, node, argument, r.result, r.type, field.Column, floating));
+            bool decimalAvgToDouble = kind == AggregateKind.Avg
+                && t == NativeTypes.Numeric
+                && field.Column.CalculatedResultType is null
+                && field.Column.NumericPrecision == 28
+                && field.Column.NumericScale == 20;
+            bound.Aggregates.Add(new AggregateSpec(kind, node, argument, r.result, r.type, field.Column, floating, decimalAvgToDouble));
             return null;
         }
 
@@ -6695,6 +6719,15 @@ public sealed class BoundSelect : IDisposable
             }
             if (argument.UsesSlots)
             {
+                // r-sql-13b/params-positions (calls 173..195): PARAMETERS p Long; SELECT Sum(x * p) AS s FROM CX;
+                // Sum over a Long base column multiplied by a declared Long parameter returns Double (Type 7, Size 8, VT_R8).
+                if (kind == AggregateKind.Sum
+                    && !argument.UsesSlotInRange(0, BoundSelect.ParameterSlot0)
+                    && root is { Kind: SyntaxKind.Binary, Operation: ScalarOperation.Multiply, Left: { } ml, Right: { } mr }
+                    && IsLongColumnAndDeclaredLongParameter(ml, mr))
+                {
+                    return (VarType.R8, 7, false, false);
+                }
                 return null;
             }
             StaticTypeResult s = StaticTypeOf(root, null);
@@ -6732,6 +6765,18 @@ public sealed class BoundSelect : IDisposable
                 _ => null,
             };
         }
+        private bool IsLongColumnAndDeclaredLongParameter(SyntaxNode left, SyntaxNode right) =>
+            (IsLongBaseColumn(left) && IsDeclaredLongParameter(right))
+            || (IsLongBaseColumn(right) && IsDeclaredLongParameter(left));
+
+        private bool IsLongBaseColumn(SyntaxNode node) =>
+            Field(node) is { CalculatedResultType: null, TypeCode: NativeTypes.Long };
+
+        private bool IsDeclaredLongParameter(SyntaxNode node) =>
+            node is { Kind: SyntaxKind.Name, Text: { } name }
+            && _scope.Slot(name) is null
+            && bound.ParameterList.Find(p => p.Is(name)) is { Declared: true, FieldType: 4 };
+
         private bool TryConditionalNumericFieldSum(SyntaxNode root, out (VarType Result, int Type, bool Floating) rule)
         {
             rule = default;
