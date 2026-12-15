@@ -2967,6 +2967,91 @@ public sealed partial class SchemaWriterTests
         Assert.Equal(aceAfterSetup, session.File.Snapshot());
     }
 
+    [Theory]
+    [InlineData("multirow-accdb")]
+    [InlineData("multirow-mdb")]
+    public void R_q42_multirow_3317_statement_rollback_matches_ace_kept_pages_byte_for_byte(string question)
+    {
+        // Replays evidence/r-q42-field-rule-and/multirow-accdb & multirow-mdb kept images:
+        // h0 (after-setup) -> h1 (after-ins-dao128: +3 commits, TDEF +1/+1) -> h2 (after-ins-ado: +3 commits, TDEF +2/+2).
+        byte[] aceAfterSetup = Kept.ReadHandle(question, "h0", "r-q42-field-rule-and");
+        byte[] aceAfterDao128 = Kept.ReadHandle(question, "h1", "r-q42-field-rule-and");
+        byte[] aceAfterAdo = Kept.ReadHandle(question, "h2", "r-q42-field-rule-and");
+
+        byte[] RunRolledBack3317Insert(byte[] startBytes)
+        {
+            using var session = new Session(startBytes);
+            TableDefinition tDef = OpenTableDef(session, "T");
+            using MutationSemantics sem = MutationSemantics.Compile("T", tDef, null, NoTestRules.Instance, D.IndexDescriptor);
+            ulong curExtent = Math.Max(session.Pages, session.Cache.KnownExtentPages);
+            var writer = new SameWidthWriter(new TableFootprints(session.Cache, D, tDef, curExtent));
+
+            using (StatementScope stmt = session.Workspace.BeginStatement(isInsertSelect: true))
+            {
+                Assert.Null(session.Workspace.BeginTrans());
+                NativeValue[] row1 = new NativeValue[tDef.Columns.Count];
+                Array.Fill(row1, NativeValue.Null);
+                for (int ci = 0; ci < tDef.Columns.Count; ci++)
+                {
+                    if (tDef.Columns[ci].Name == "ID")
+                    {
+                        row1[ci] = new(NativeKind.Long) { Integer = 1 };
+                    }
+                    else if (tDef.Columns[ci].Name == "W")
+                    {
+                        row1[ci] = new(NativeKind.Text) { Text = "z" };
+                    }
+                }
+                CompiledChange ins1 = writer.CompileInsert(sem, row1, null, session.Workspace.OverlayOf(session.Cache));
+                Assert.True(ins1.Change is not null, ins1.NotWritten);
+                AcceptOutcome acc1 = session.Workspace.Accept(new AcceptedRowChange(sem, RowChangeKind.Insert, null, [], [], null, ins1));
+                Assert.True(acc1.Accepted, $"{acc1.Open} {acc1.Detail}");
+
+                // Row 2 fails with textless field ValidationRule 3317 (not CHECK constraint).
+                session.Workspace.NoteStatementRefusal(MutationError.RuleWithoutText, isCheckConstraint: false, isFieldRule: true);
+                ResolutionOutcome rb = session.Workspace.Rollback();
+                Assert.True(rb.Succeeded, $"{rb.Open} {rb.Detail}");
+                ResolutionOutcome end = stmt.Complete();
+                Assert.Equal(MutationOpen.None, end.Open);
+                Assert.Null(end.Error);
+            }
+
+            session.Close();
+            return session.File.Snapshot();
+        }
+
+        byte[] afterDao128 = RunRolledBack3317Insert(aceAfterSetup);
+        Assert.Equal(aceAfterDao128, afterDao128);
+
+        byte[] afterAdo = RunRolledBack3317Insert(afterDao128);
+        Assert.Equal(aceAfterAdo, afterAdo);
+
+        // Refused neighbour (H2): table-level textless ValidationRule 3317 (isFieldRule: false) stays MutationOpen.CounterWrite.
+        using (var tableRuleSession = new Session(aceAfterSetup))
+        {
+            TableDefinition tDef = OpenTableDef(tableRuleSession, "T");
+            using MutationSemantics sem = MutationSemantics.Compile("T", tDef, null, NoTestRules.Instance, D.IndexDescriptor);
+            ulong curExtent = Math.Max(tableRuleSession.Pages, tableRuleSession.Cache.KnownExtentPages);
+            var writer = new SameWidthWriter(new TableFootprints(tableRuleSession.Cache, D, tDef, curExtent));
+            using StatementScope stmt = tableRuleSession.Workspace.BeginStatement(isInsertSelect: true);
+            Assert.Null(tableRuleSession.Workspace.BeginTrans());
+            NativeValue[] row1 = new NativeValue[tDef.Columns.Count];
+            Array.Fill(row1, NativeValue.Null);
+            for (int ci = 0; ci < tDef.Columns.Count; ci++)
+            {
+                if (tDef.Columns[ci].Name == "ID") row1[ci] = new(NativeKind.Long) { Integer = 1 };
+                else if (tDef.Columns[ci].Name == "W") row1[ci] = new(NativeKind.Text) { Text = "z" };
+            }
+            CompiledChange ins1 = writer.CompileInsert(sem, row1, null, tableRuleSession.Workspace.OverlayOf(tableRuleSession.Cache));
+            Assert.True(ins1.Change is not null, ins1.NotWritten);
+            Assert.True(tableRuleSession.Workspace.Accept(new AcceptedRowChange(sem, RowChangeKind.Insert, null, [], [], null, ins1)).Accepted);
+            tableRuleSession.Workspace.NoteStatementRefusal(MutationError.RuleWithoutText, isCheckConstraint: false, isFieldRule: false);
+            _ = tableRuleSession.Workspace.Rollback();
+            ResolutionOutcome end = stmt.Complete();
+            Assert.Equal(MutationOpen.CounterWrite, end.Open);
+        }
+    }
+
     [Fact]
     public void Session_reserved_extent_unrecorded_neighbours_refuse_without_writing()
     {

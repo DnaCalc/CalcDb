@@ -1237,9 +1237,37 @@ public sealed unsafe class ExpressionSyntax : IDisposable
                 case TokenKind.Symbol when t.Text == ")":
                     // r-sql-13b/agg-distinct-forms #65 (Count(DISTINCT *)), r-q25-nz-3141/alias-precedence-forms #5/#14/#17/#26 ((1 + )).
                     throw new SyntaxError(ExpressionMessages.ExtraParenthesis, exactExcerpt: true, fullClauseExcerpt: true);
+                case TokenKind.Symbol when t.Text == "&" && IsRecordedVbaHexLiteral(t.Start):
+                    // r-wire/expr-literal-tags calls 279, 286, 290, 297, 301, 308:
+                    // VBA hex literals (&H7FFFFFFF, &HFFFF, &H80000000&, bare or inside TypeName(...)) fail 3075
+                    // "Syntax error (missing operator) in query expression '<full clause expr>'." in SQL SELECT,
+                    // while FindFirst("N = &H14") still returns 3077 "Syntax error (missing operator) in expression.".
+                    throw new SyntaxError(ExpressionMessages.MissingOperator, fullClauseExcerpt: true);
                 default:
                     throw new SyntaxError(ExpressionMessages.MissingOperator);
             }
+        }
+
+        private bool IsRecordedVbaHexLiteral(int ampOffset)
+        {
+            if (ampOffset < 0
+                || ampOffset + 2 >= source.Length
+                || source[ampOffset] != '&'
+                || source[ampOffset + 1] is not ('H' or 'h')
+                || !char.IsAsciiHexDigit(source[ampOffset + 2]))
+            {
+                return false;
+            }
+            int p = ampOffset + 2;
+            while (p < source.Length && char.IsAsciiHexDigit(source[p]))
+            {
+                p++;
+            }
+            if (p < source.Length && source[p] == '&')
+            {
+                p++;
+            }
+            return p >= source.Length || (!IsNamePart(source[p]) && !char.IsAsciiDigit(source[p]));
         }
 
         /// <summary>A call's arguments: <c>()</c>, <c>(*)</c> (SQL Count; the binder admits it only there) or a list.</summary>

@@ -218,6 +218,36 @@ public sealed class W14ExprStopsTests
         }
     }
 
+    [Fact]
+    public void Wave95_vba_hex_literal_sets_full_clause_excerpt_while_concat_survives()
+    {
+        // evidence/r-wire/expr-literal-tags calls 279, 286, 290, 297, 301, 308:
+        // VBA hex literals (&H...) fail 3077/3075 MissingOperator with FullClauseExcerpt=true.
+        foreach (string expr in new[] { "&H7FFFFFFF", "TypeName(&H7FFFFFFF)", "&HFFFF", "&H80000000&", "TypeName(&H80000000&)" })
+        {
+            using ExpressionSyntax syn = ExpressionSyntax.ParseFragment(expr, 0, out _);
+            Assert.NotNull(syn.Failure);
+            Assert.Equal(3077, syn.Failure!.Number);
+            Assert.Equal(ExpressionMessages.MissingOperator, syn.Failure.Message);
+            Assert.True(syn.Failure.FullClauseExcerpt, expr);
+        }
+
+        // Refused neighbours (M3): malformed non-hex tokens (&H1G, &H1_bad) do not match VBA hex literal.
+        foreach (string malformed in new[] { "&H1G", "&H1_bad", "&H" })
+        {
+            using ExpressionSyntax syn = ExpressionSyntax.ParseFragment(malformed, 0, out _);
+            Assert.NotNull(syn.Failure);
+            Assert.Equal(3077, syn.Failure!.Number);
+            Assert.False(syn.Failure.FullClauseExcerpt, malformed);
+        }
+
+        // Neighbour: binary '&' string concatenation with a right-hand identifier starting with H still parses as Concatenate.
+        using ExpressionSyntax concat = ExpressionSyntax.Parse("'x'&H1");
+        Assert.Null(concat.Failure);
+        Assert.Equal(SyntaxKind.Binary, concat.Root!.Kind);
+        Assert.Equal(ScalarOperation.Concatenate, concat.Root.Operation);
+    }
+
     private sealed class EmptySchema : ExpressionSchema
     {
         public override ColumnBinding? Resolve(string name, out ExpressionFailure? failure)

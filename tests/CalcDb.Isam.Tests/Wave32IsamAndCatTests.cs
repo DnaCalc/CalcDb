@@ -141,4 +141,46 @@ public sealed class Wave32IsamAndCatTests
             Assert.Equal(MutationError.DecimalScaleTruncation, cyFrac.Error?.Number);
         }
     }
+
+    [Fact]
+    public void SqlUpdate_whole_decimal_into_Decimal_38_0_succeeds_while_fraction_and_non_decimal_refuse()
+    {
+        // evidence/r-q32-dao-select-lv/create-accdb, create-mdb (calls 64-65):
+        // UPDATE T SET FDec = 7 / 12345 into DAO-created Decimal(38, 0) passes whole-number VT_DECIMAL with SqlUpdateOrDynaset.
+        ColumnDescriptor dec38 = NumericCol(38, 0);
+
+        ConversionResult whole7 = AssignmentConversion.Convert(DecimalVariant(7m), dec38, 1033, allowDaoConversions: false, dt2Mode: ExtendedDateTimeWriteMode.SqlUpdateOrDynaset, allowSqlUpdateDraftDecimal38: true);
+        Assert.True(whole7.Succeeded);
+        Assert.Equal((UInt128)7, whole7.Value.Decimal.Magnitude);
+        Assert.Equal((byte)0, whole7.Value.Decimal.Scale);
+        Assert.False(whole7.Value.Decimal.Negative);
+
+        ConversionResult whole12345 = AssignmentConversion.Convert(DecimalVariant(12345m), dec38, 1033, allowDaoConversions: false, dt2Mode: ExtendedDateTimeWriteMode.SqlUpdateOrDynaset, allowSqlUpdateDraftDecimal38: true);
+        Assert.True(whole12345.Succeeded);
+        Assert.Equal((UInt128)12345, whole12345.Value.Decimal.Magnitude);
+
+        // Trailing zero decimal scale normalizes cleanly to whole number.
+        ConversionResult trailingZero = AssignmentConversion.Convert(DecimalVariant(7.00m), dec38, 1033, allowDaoConversions: false, dt2Mode: ExtendedDateTimeWriteMode.SqlUpdateOrDynaset, allowSqlUpdateDraftDecimal38: true);
+        Assert.True(trailingZero.Succeeded);
+        Assert.Equal((UInt128)7, trailingZero.Value.Decimal.Magnitude);
+
+        // Refused neighbour (H3): DAO SELECT dynaset put (allowSqlUpdateDraftDecimal38: false) stays ColumnType.
+        ConversionResult dynasetPut = AssignmentConversion.Convert(DecimalVariant(7m), dec38, 1033, allowDaoConversions: false, dt2Mode: ExtendedDateTimeWriteMode.SqlUpdateOrDynaset, allowSqlUpdateDraftDecimal38: false);
+        Assert.False(dynasetPut.Succeeded);
+        Assert.Equal(MutationOpen.ColumnType, dynasetPut.Open);
+
+        // Refused neighbour: non-zero fractional VT_DECIMAL on SqlUpdateOrDynaset refuses ConversionNotRecorded (not truncated).
+        ConversionResult frac = AssignmentConversion.Convert(DecimalVariant(7.5m), dec38, 1033, allowDaoConversions: false, dt2Mode: ExtendedDateTimeWriteMode.SqlUpdateOrDynaset, allowSqlUpdateDraftDecimal38: true);
+        Assert.False(frac.Succeeded);
+        Assert.Equal(MutationOpen.ConversionNotRecorded, frac.Open);
+
+        // Refused neighbour: non-VT_DECIMAL incoming (e.g. VT_I4 / VT_BSTR) on SqlUpdateOrDynaset without allowDaoConversions stays ColumnType.
+        using OwnedVariant i4 = OwnedVariant.FromInt32(7);
+        unsafe
+        {
+            ConversionResult nonDec = AssignmentConversion.Convert(*i4.Pointer, dec38, 1033, allowDaoConversions: false, dt2Mode: ExtendedDateTimeWriteMode.SqlUpdateOrDynaset, allowSqlUpdateDraftDecimal38: true);
+            Assert.False(nonDec.Succeeded);
+            Assert.Equal(MutationOpen.ColumnType, nonDec.Open);
+        }
+    }
 }
