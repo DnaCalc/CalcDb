@@ -497,13 +497,19 @@ internal enum AggregateKind : byte
 }
 
 /// <summary>An aggregate occurrence: its function, its argument over the input row, and its result type.</summary>
-internal sealed class AggregateSpec(AggregateKind kind, SyntaxNode node, BoundExpression? argument, VarType result, int fieldType, ColumnDescriptor? sourceColumn = null, bool floatingInput = false)
+internal sealed class AggregateSpec(AggregateKind kind, SyntaxNode node, BoundExpression? argument, VarType result, int fieldType, ColumnDescriptor? sourceColumn = null, bool floatingInput = false, bool decimalSumToDouble = false)
 {
     /// <summary>
     /// Whether a Sum, Avg, Var, VarP, StDev or StDevP adds floating values (a Double or Single field, a Double expression
     /// or derived column), so its result depends on the feed order (PAR-FOLD).
     /// </summary>
     public bool FloatingInput { get; } = floatingInput;
+
+    /// <summary>
+    /// Whether a Sum over <c>DECIMAL(28, 20) * literal</c> accumulates in exact 96-bit Decimal and publishes as Double
+    /// (<c>r-fix-expr-sql/fold-decimal-avg-var-forms</c> #331/#421/#511: <c>Sum(x * 1)</c> on <c>FD20 g=2</c> is exact <c>VT_R8 0.6</c>).
+    /// </summary>
+    public bool DecimalSumToDouble { get; } = decimalSumToDouble;
 
     public AggregateKind Kind { get; } = kind;
 
@@ -1557,6 +1563,8 @@ public sealed class BoundSelect : IDisposable
                 TypeRule = ColumnTypeRule.Bound,
                 FieldType = UnionTypes.DaoType(conversion),
                 Size = size,
+                DecimalPrecision = conversion.DecimalPrecision,
+                DecimalScale = conversion.DecimalScale,
                 Origin = ColumnOrigin.Union,
                 SourceTable = "",
                 SourceField = "",
@@ -2938,7 +2946,20 @@ public sealed class BoundSelect : IDisposable
             }
             if (bound.SourceList.Count > 32)
             {
-                return Open("NotModelled.SourceCount", $"{bound.SourceList.Count} sources (32 comma-joined tables open, 33 fail 3360)");
+                // r-fix-expr-sql/join-limit-comma-tables calls 18 (33), 29 (34), 40 (50): > 32 comma-joined tables fail 3360.
+                if (items.Count > 1 && items.All(static i => i is TableNode))
+                {
+                    return SqlFailure.Ace(SqlPhase.Bind, 3360, "Query is too complex.");
+                }
+                return Open("NotModelled.SourceCount", $"{bound.SourceList.Count} sources (32 comma-joined tables open, >32 comma-joined fail 3360)");
+            }
+            if (items is [JoinNode rootJoin]
+                && bound.SourceList.Count == 32
+                && bound.SourceList.All(static s => s.Subquery is null)
+                && IsLeftDeepInnerJoinChain(rootJoin))
+            {
+                // r-fix-expr-sql/join-limit-nest-32 call 7: 32 left-nested base-table INNER JOINs (31 joins, 30 parens) fail 3072 "Invalid argument to function."
+                return SqlFailure.Ace(SqlPhase.Bind, 3072, "Invalid argument to function.");
             }
             foreach (IGrouping<string, SourceSlot> same in bound.SourceList.Where(s => s.ScopeName.Length > 0).GroupBy(s => s.ScopeName, StringComparer.OrdinalIgnoreCase).Where(g => g.Count() > 1))
             {
@@ -2953,6 +2974,14 @@ public sealed class BoundSelect : IDisposable
             }
             return null;
         }
+
+        private static bool IsLeftDeepInnerJoinChain(SourceNode node) => node switch
+        {
+            JoinNode j => j.Kind == JoinKind.Inner
+                && j.Right is TableNode
+                && (j.Left is TableNode || (j.Left is JoinNode leftJoin && IsLeftDeepInnerJoinChain(leftJoin))),
+            _ => false,
+        };
 
         private SqlFailure? Tree(SourceSyntax source, out SourceNode? node)
         {
@@ -3765,6 +3794,15 @@ public sealed class BoundSelect : IDisposable
                 }
                 if (a is null || b is null || Family(a) == Family(b))
                 {
+                    continue;
+                }
+                if (n.Operation == ScalarOperation.Equal
+                    && a.CalculatedResultType is null
+                    && b.CalculatedResultType is null
+                    && ((EffectiveType(a) == NativeTypes.Currency && EffectiveType(b) == NativeTypes.Numeric && b.NumericPrecision <= 28)
+                        || (EffectiveType(a) == NativeTypes.Numeric && a.NumericPrecision <= 28 && EffectiveType(b) == NativeTypes.Currency)))
+                {
+                    // r-fix-expr-sql/eq-decimal-bigint-groups call 29: INNER JOIN ON Currency = DECIMAL(p<=28,s) opens.
                     continue;
                 }
                 if (n.Operation == ScalarOperation.Equal && Family(a) + Family(b) == 1)
@@ -5845,6 +5883,37 @@ public sealed class BoundSelect : IDisposable
                             column = Renamed(column, field.Column.Name);
                         }
                     }
+                    else if (bound.Keys[slot].BareSlot is int keyDerivedSlot
+                        && keyDerivedSlot >= DerivedSlot0
+                        && keyDerivedSlot < ComplexSlot0
+                        && DecodeDerivedSlot(keyDerivedSlot) is (int mSrc, int mCol)
+                        && mSrc < bound.SourceList.Count
+                        && bound.SourceList[mSrc].Subquery is { } keySubq)
+                    {
+                        // r-sql-13b/pivot-clause-forms #155, r-sql-13b/memo-distinct-scope #15,
+                        // r-fix-expr-sql/eq-decimal-bigint-groups #76..#130:
+                        // a GROUP BY key drawn directly from a derived table inherits its derived column's type and size
+                        // for recorded scalar types only (Memo/OLE/Binary/unprobed types stay refused).
+                        ResultColumn innerCol = keySubq.Columns[mCol];
+                        if (innerCol.TypeRule != ColumnTypeRule.Bound || innerCol.FieldType is not (3 or 4 or 5 or 7 or 10 or 20))
+                        {
+                            return Open("NotModelled.GroupByExpression", $"a projected derived-table GROUP BY key of type {innerCol.FieldType?.ToString() ?? "unrecorded"}");
+                        }
+                        column.Origin = ColumnOrigin.GroupKey;
+                        column.IsGroupExpressionKey = false;
+                        column.TypeRule = innerCol.TypeRule;
+                        column.FieldType = innerCol.FieldType;
+                        column.TypeOpen = innerCol.TypeOpen;
+                        column.Size = innerCol.Size;
+                        column.DecimalPrecision = innerCol.DecimalPrecision;
+                        column.DecimalScale = innerCol.DecimalScale;
+                        column.SourceTable = "";
+                        column.SourceField = "";
+                        if (explicitAlias is null)
+                        {
+                            column = Renamed(column, innerCol.Name);
+                        }
+                    }
                     else
                     {
                         // r-q53-conv-abspos-subq-loc/groupby-expr-decagg-dao-*, subq-grp-decagg-ado-*,
@@ -5862,20 +5931,6 @@ public sealed class BoundSelect : IDisposable
                         column.Size = ft switch { 3 => 2, 4 => 4, 7 => 8, 10 => 0, _ => null };
                         column.SourceTable = "";
                         column.SourceField = "";
-                        if (bound.Keys[slot].BareSlot is int keyDerivedSlot
-                            && keyDerivedSlot >= DerivedSlot0
-                            && keyDerivedSlot < ComplexSlot0
-                            && DecodeDerivedSlot(keyDerivedSlot) is (int mSrc, int mCol)
-                            && mSrc < bound.SourceList.Count
-                            && bound.SourceList[mSrc].Subquery is { } keySubq)
-                        {
-                            column.Origin = ColumnOrigin.GroupKey;
-                            column.IsGroupExpressionKey = false;
-                            if (explicitAlias is null)
-                            {
-                                column = Renamed(column, keySubq.Columns[mCol].Name);
-                            }
-                        }
                     }
                 }
                 else if (slot < OuterSlot0)
@@ -5885,28 +5940,42 @@ public sealed class BoundSelect : IDisposable
                     column.Origin = ColumnOrigin.Aggregate;
                     column.Aggregate = ToResultAggregateKind(agg.Kind);
                     column.AggregateColumn = agg.SourceColumn;
-                    column.TypeRule = ColumnTypeRule.Bound;
-                    column.FieldType = aggType;
-                    column.Size = AggregateSize(aggType);
-                    column.TypeOpen = null;
-                    column.SourceTable = "";
-                    column.SourceField = "";
-                    if (aggType == 20 && agg.SourceColumn is { TypeCode: NativeTypes.Numeric, CalculatedResultType: null } decCol)
+                    if (agg.SourceColumn is { TypeCode: NativeTypes.Numeric, CalculatedResultType: null, NumericPrecision: 38, NumericScale: 0 })
                     {
-                        // ADO Field.Precision/NumericScale metadata (r-q53-conv-abspos-subq-loc/subq-grp-decagg-ado-*,
-                        // r-fix-wire-ado/fields-meta-decimal-expressions): SUM(DECIMAL(p,s)) -> (28, s);
-                        // AVG(DECIMAL(18,4)) -> (28, 10) (note: DAO Field.Properties("Scale") reports 4 in
-                        // groupby-expr-decagg-dao-* call 122[2], and CalcDb.Com.Dao keeps query Decimal Scale NotModelled);
-                        // MIN/MAX/FIRST/LAST -> (p, s).
-                        (byte? dp, byte? ds) = agg.Kind switch
+                        // r-dec-read/{accdb,mdb}-daofield-ado-put #181 only reads f.Value (VT_NULL on 0 rows);
+                        // Field.Type, Field.Size, Precision, and NumericScale for Precision-38 Scale-0 Decimal aggregates are not recorded.
+                        column.TypeRule = ColumnTypeRule.NotModelled;
+                        column.FieldType = null;
+                        column.Size = null;
+                        column.TypeOpen = "NotModelled.AggregateFieldType";
+                        column.SourceTable = "";
+                        column.SourceField = "";
+                    }
+                    else
+                    {
+                        column.TypeRule = ColumnTypeRule.Bound;
+                        column.FieldType = aggType;
+                        column.Size = AggregateSize(aggType);
+                        column.TypeOpen = null;
+                        column.SourceTable = "";
+                        column.SourceField = "";
+                        if (aggType == 20 && agg.SourceColumn is { TypeCode: NativeTypes.Numeric, CalculatedResultType: null, NumericPrecision: <= 28 } decCol)
                         {
-                            AggregateKind.Sum => ((byte?)28, (byte?)decCol.NumericScale),
-                            AggregateKind.Avg when decCol.NumericPrecision == 18 && decCol.NumericScale == 4 => ((byte?)28, (byte?)10),
-                            AggregateKind.Min or AggregateKind.Max or AggregateKind.First or AggregateKind.Last => ((byte?)decCol.NumericPrecision, (byte?)decCol.NumericScale),
-                            _ => ((byte?)null, (byte?)null),
-                        };
-                        column.DecimalPrecision = dp;
-                        column.DecimalScale = ds;
+                            // ADO Field.Precision/NumericScale metadata (r-q53-conv-abspos-subq-loc/subq-grp-decagg-ado-*,
+                            // r-fix-wire-ado/fields-meta-decimal-expressions): SUM(DECIMAL(p,s)) -> (28, s);
+                            // AVG(DECIMAL(18,4)) -> (28, 10) (note: DAO Field.Properties("Scale") reports 4 in
+                            // groupby-expr-decagg-dao-* call 122[2], and CalcDb.Com.Dao keeps query Decimal Scale NotModelled);
+                            // MIN/MAX/FIRST/LAST -> (p, s).
+                            (byte? dp, byte? ds) = agg.Kind switch
+                            {
+                                AggregateKind.Sum => ((byte?)28, (byte?)decCol.NumericScale),
+                                AggregateKind.Avg when decCol.NumericPrecision == 18 && decCol.NumericScale == 4 => ((byte?)28, (byte?)10),
+                                AggregateKind.Min or AggregateKind.Max or AggregateKind.First or AggregateKind.Last => ((byte?)decCol.NumericPrecision, (byte?)decCol.NumericScale),
+                                _ => ((byte?)null, (byte?)null),
+                            };
+                            column.DecimalPrecision = dp;
+                            column.DecimalScale = ds;
+                        }
                     }
                 }
                 else if (slot < DerivedSlot0 && outerChain is not null)
@@ -6441,7 +6510,7 @@ public sealed class BoundSelect : IDisposable
                     argument.Dispose();
                     return Open("NotModelled.AggregateArgumentType", $"{node.Text} of an expression: no recorded rule for its kind and static type");
                 }
-                bound.Aggregates.Add(new AggregateSpec(kind, node, argument, er.Result, er.Type, floatingInput: er.Floating));
+                bound.Aggregates.Add(new AggregateSpec(kind, node, argument, er.Result, er.Type, floatingInput: er.Floating, decimalSumToDouble: er.DecimalSumToDouble));
                 return null;
             }
             byte t = field.Column.CalculatedResultType ?? field.Column.TypeCode;
@@ -6496,6 +6565,11 @@ public sealed class BoundSelect : IDisposable
                 // SUM, AVG, MIN, MAX, FIRST, LAST over explicit-precision DECIMAL(p <= 28, s) are Decimal (Type 20, Size 16).
                 AggregateKind.Sum or AggregateKind.Avg or AggregateKind.Min or AggregateKind.Max or AggregateKind.First or AggregateKind.Last
                     when t == NativeTypes.Numeric && field.Column.CalculatedResultType is null && field.Column.NumericPrecision <= 28 => (VarType.Decimal, 20),
+                // r-dec-read/{accdb,mdb}-daofield-{dao-put,sql-literal} (calls 186/97: non-empty table fails 3464 at open) and
+                // r-dec-read/{accdb,mdb}-daofield-ado-put (call 181: empty table returns Null): DAO CreateField(20) Precision-38 Scale-0
+                // DECIMAL admits SUM/MIN/MAX to execution where SelectCursor.Step applies the exact empty-vs-non-null rule.
+                AggregateKind.Sum or AggregateKind.Min or AggregateKind.Max
+                    when t == NativeTypes.Numeric && field.Column.CalculatedResultType is null && field.Column.NumericPrecision == 38 && field.Column.NumericScale == 0 => (VarType.Decimal, 20),
                 AggregateKind.Min or AggregateKind.Max when t is NativeTypes.Byte => (VarType.I4, 4),
                 AggregateKind.Min or AggregateKind.Max when t is NativeTypes.BigInt => (VarType.I8, 16),
                 AggregateKind.Min or AggregateKind.Max when t is NativeTypes.ExtendedDateTime => (VarType.Array | VarType.UI1, 26),
@@ -6565,7 +6639,7 @@ public sealed class BoundSelect : IDisposable
         /// whose static type is not identified and every other kind/type pair (First and Last of any expression among
         /// them) stay named.
         /// </summary>
-        private (VarType Result, int Type, bool Floating)? ExpressionAggregateRule(AggregateKind kind, SyntaxNode root, BoundExpression argument)
+        private (VarType Result, int Type, bool Floating, bool DecimalSumToDouble)? ExpressionAggregateRule(AggregateKind kind, SyntaxNode root, BoundExpression argument)
         {
             if (argument.BareSlot is int slot && slot >= DerivedSlot0 && slot < ComplexSlot0)
             {
@@ -6577,15 +6651,19 @@ public sealed class BoundSelect : IDisposable
                 }
                 return (kind, inner.FieldType) switch
                 {
-                    (AggregateKind.Sum, 7) => (VarType.R8, 7, true),
+                    // r-par-1/err-aggregate-and-groups, r-fix-expr-sql/fold-double-routes-materialized call 331 (QFoDesc):
+                    // Sum and Avg over a Double derived-table column return Double (Type 7, Size 8).
+                    (AggregateKind.Sum or AggregateKind.Avg, 7) => (VarType.R8, 7, true, false),
+                    // r-sql-13b/pivot-clause-forms call 155: TRANSFORM Sum(amt) over a Long base column from a derived subquery returns Double (Type 7, Size 8).
+                    (AggregateKind.Sum, 4) when inner.Origin == ColumnOrigin.BaseColumn => (VarType.R8, 7, false, false),
                     // r-par-1/fold-double-large-var, fold-double-routes-var-minmax: Var/VarP/StDev/StDevP over a Double derived column
                     // (floatingInput: true so FeedOrderOpen refuses derived ORDER BY whose ACE feed order is unrecorded).
-                    (AggregateKind.Var or AggregateKind.VarP or AggregateKind.StDev or AggregateKind.StDevP, 7) => (VarType.R8, 7, true),
+                    (AggregateKind.Var or AggregateKind.VarP or AggregateKind.StDev or AggregateKind.StDevP, 7) => (VarType.R8, 7, true, false),
                     // r-q2-expr-sql/fold-many-FG calls 19, 23[0].1[2..3]: Min/Max over a Long GroupKey column from a derived subquery returns Long (Type 4).
-                    (AggregateKind.Min or AggregateKind.Max, 4) when inner.Origin is ColumnOrigin.BaseColumn or ColumnOrigin.Aggregate or ColumnOrigin.GroupKey => (VarType.I4, 4, false),
+                    (AggregateKind.Min or AggregateKind.Max, 4) when inner.Origin is ColumnOrigin.BaseColumn or ColumnOrigin.Aggregate or ColumnOrigin.GroupKey => (VarType.I4, 4, false, false),
                     // r-sql-1/agg-first-last call 26: First/Last over a Double base column from a derived subquery returns Double (Type 7, Size 8;
                     // floatingInput: true so FeedOrderOpen refuses non-elided derived ORDER BY shapes).
-                    (AggregateKind.First or AggregateKind.Last, 7) when inner.Origin == ColumnOrigin.BaseColumn => (VarType.R8, 7, true),
+                    (AggregateKind.First or AggregateKind.Last, 7) when inner.Origin == ColumnOrigin.BaseColumn => (VarType.R8, 7, true, false),
                     _ => null,
                 };
             }
@@ -6597,13 +6675,13 @@ public sealed class BoundSelect : IDisposable
                 if (kind == AggregateKind.Sum && p.DaoType == 10 && !p.Declared)
                 {
                     bound.HasImplicitAggregateParameter = true;
-                    return (VarType.R8, 7, false);
+                    return (VarType.R8, 7, false, false);
                 }
                 return (kind, p.FieldType) switch
                 {
-                    (AggregateKind.Sum, 5) => (VarType.Currency, 5, false),
-                    (AggregateKind.Sum, 7) => (VarType.R8, 7, true),
-                    (AggregateKind.Sum, 4) => (VarType.R8, 7, false),
+                    (AggregateKind.Sum, 5) => (VarType.Currency, 5, false, false),
+                    (AggregateKind.Sum, 7) => (VarType.R8, 7, true, false),
+                    (AggregateKind.Sum, 4) => (VarType.R8, 7, false, false),
                     _ => null,
                 };
             }
@@ -6613,7 +6691,7 @@ public sealed class BoundSelect : IDisposable
             }
             if (kind == AggregateKind.Sum && TryConditionalNumericFieldSum(root, out (VarType Result, int Type, bool Floating) condSum))
             {
-                return condSum;
+                return (condSum.Result, condSum.Type, condSum.Floating, false);
             }
             if (argument.UsesSlots)
             {
@@ -6623,18 +6701,34 @@ public sealed class BoundSelect : IDisposable
             return (kind, s.FieldType) switch
             {
                 // r-sql-1/agg-arg-kinds call 6: Sum(True) -> Double (7), Sum(2.5) -> Decimal (20), Sum('3') -> Double (7).
-                (AggregateKind.Sum, 3) when s.InnerMatchesDao && s.Kind == OperandKind.BooleanLiteral => (VarType.R8, 7, false),
-                (AggregateKind.Sum, 20) when s.InnerMatchesDao && s.Kind == OperandKind.DecimalLiteral => (VarType.Decimal, 20, false),
-                (AggregateKind.Sum, 10) when root is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text } => (VarType.R8, 7, false),
-                (AggregateKind.Sum or AggregateKind.Avg, 4) when s.InnerMatchesDao => (VarType.R8, 7, false),
+                (AggregateKind.Sum, 3) when s.InnerMatchesDao && s.Kind == OperandKind.BooleanLiteral => (VarType.R8, 7, false, false),
+                // r-sql-1/agg-arg-kinds call 6 (Sum(2.5) -> Decimal 20):
+                (AggregateKind.Sum, 20) when s.InnerMatchesDao && s.Kind == OperandKind.DecimalLiteral => (VarType.Decimal, 20, false, false),
+                // r-par-1/fold-decimal-avg-var-forms (FD scale 4: Sum(x * 1) -> Decimal 20),
+                // r-fix-expr-sql/fold-decimal-avg-var-forms (FD0 scale 0: Sum(x * 1) -> Decimal 20, 3761 on >28 digits):
+                (AggregateKind.Sum, 20) when s.InnerMatchesDao
+                    && s.Kind == OperandKind.StoredDecimal
+                    && s.DecimalPrecision <= 28
+                    && s.DecimalScale is 0 or 4
+                    && root is { Kind: SyntaxKind.Binary, Operation: ScalarOperation.Multiply, Left: { } ml0, Right: { } mr0 }
+                    && OperandOf(ml0, null) is { Kind: OperandKind.StoredDecimal, DecimalPrecision: <= 28, DecimalScale: 0 or 4 }
+                    && OperandOf(mr0, null) is { Kind: OperandKind.LongLiteral } => (VarType.Decimal, 20, false, false),
+                (AggregateKind.Sum, 10) when root is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text } => (VarType.R8, 7, false, false),
+                (AggregateKind.Sum or AggregateKind.Avg, 4) when s.InnerMatchesDao => (VarType.R8, 7, false, false),
+                // r-fix-expr-sql/fold-decimal-avg-var-forms (FD20 DECIMAL(28,20): calls 331, 421, 511):
+                // Sum(x * 1) over DECIMAL(28, 20) accumulates in exact Decimal and publishes as Double (7, VT_R8 0.6 on g=2),
+                // leaving bare projection M28_20 * 1 unrecorded.
+                (AggregateKind.Sum, null) when root is { Kind: SyntaxKind.Binary, Operation: ScalarOperation.Multiply, Left: { } ml, Right: { } mr }
+                    && OperandOf(ml, null) is { Kind: OperandKind.StoredDecimal, DecimalPrecision: 28, DecimalScale: 20 }
+                    && OperandOf(mr, null) is { Kind: OperandKind.LongLiteral } => (VarType.R8, 7, false, true),
                 // evidence/r-q75-lab-ready-gate/maketable-computed-join-aggs-and-derived-join-accdb (f3a72f48de.a1 call 53):
                 // SUM(C.Val * 1.5) over a join (Double * DecimalLiteral, InnerMatchesDao == false) binds as Double (7) with Floating = true.
-                (AggregateKind.Sum, 7) when s.InnerMatchesDao || (s.Kind == OperandKind.Double && root is { Kind: SyntaxKind.Binary, Operation: ScalarOperation.Multiply } && argument.Fields.Count > 0) => (VarType.R8, 7, true),
-                (AggregateKind.Sum or AggregateKind.Avg, 7) when s.InnerMatchesDao => (VarType.R8, 7, true),
-                (AggregateKind.Sum or AggregateKind.Avg or AggregateKind.Min or AggregateKind.Max, 5) when s.InnerMatchesDao => (VarType.Currency, 5, false),
-                (AggregateKind.Min or AggregateKind.Max, 4) when s.InnerMatchesDao => (VarType.I4, 4, false),
-                (AggregateKind.Min or AggregateKind.Max, 7) when s.InnerMatchesDao => (VarType.R8, 7, false),
-                (AggregateKind.Min or AggregateKind.Max, 10) when s.InnerMatchesDao => (VarType.Bstr, 10, false),
+                (AggregateKind.Sum, 7) when s.InnerMatchesDao || (s.Kind == OperandKind.Double && root is { Kind: SyntaxKind.Binary, Operation: ScalarOperation.Multiply } && argument.Fields.Count > 0) => (VarType.R8, 7, true, false),
+                (AggregateKind.Sum or AggregateKind.Avg, 7) when s.InnerMatchesDao => (VarType.R8, 7, true, false),
+                (AggregateKind.Sum or AggregateKind.Avg or AggregateKind.Min or AggregateKind.Max, 5) when s.InnerMatchesDao => (VarType.Currency, 5, false, false),
+                (AggregateKind.Min or AggregateKind.Max, 4) when s.InnerMatchesDao => (VarType.I4, 4, false, false),
+                (AggregateKind.Min or AggregateKind.Max, 7) when s.InnerMatchesDao => (VarType.R8, 7, false, false),
+                (AggregateKind.Min or AggregateKind.Max, 10) when s.InnerMatchesDao => (VarType.Bstr, 10, false, false),
                 _ => null,
             };
         }

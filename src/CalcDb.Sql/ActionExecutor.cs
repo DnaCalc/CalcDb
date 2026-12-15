@@ -1981,6 +1981,9 @@ public static unsafe class ActionExecutor
     private static SqlFailure MapWhereFailure(BoundAction plan, ExpressionFailure wf) =>
         wf.IsNotModelled
             ? SqlFailure.Open(SqlPhase.Execute, wf.NotModelled!, wf.Message)
+            : wf.Number == 3354 && plan.Kind == ActionKind.Delete
+                // r-fix-expr-sql/delete-forms-reseeded call 720: DELETE FROM Dm WHERE ID = (SELECT ID FROM Dm) -> 3354.
+                ? SqlFailure.Ace(SqlPhase.Execute, 3354, SqlMessages.SubqueryMultipleRows)
             : wf.Number == 3167
                 ? SqlFailure.Open(SqlPhase.Execute, "NotModelled.ActionDeletedRecord", "deleted row encountered while evaluating action WHERE (not recorded)")
                 : SqlFailure.Open(SqlPhase.Execute, "NotModelled.ActionWhereError", $"WHERE expression failed during {plan.Kind}: {wf}");

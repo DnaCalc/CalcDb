@@ -740,6 +740,25 @@ public static class SqlParser
                 {
                     return new SqlFailure(SqlPhase.Parse, 3075, SqlFailure.TruncateAceDescription($"Expression too complex{SqlFailure.QueryExpression}{s[start..].TrimEnd()}'.")) { ExcerptExact = false };
                 }
+                if (f.NotModelled == "NotModelled.Subquery" && IsUnparenthesizedExistsSelect(start))
+                {
+                    // r-sql-13b/sub-exists-vs-in-null call 125: WHERE EXISTS SELECT * FROM CX fails 3075
+                    // "Syntax error in query expression 'EXISTS SELECT * FROM CX'."
+                    (int spanEnd, bool hasTrailingClause) = ScanUnparenthesizedExistsEnd(start);
+                    return new SqlFailure(SqlPhase.Parse, 3075, $"Syntax error{SqlFailure.QueryExpression}{s[start..spanEnd].TrimEnd()}'.") { ExcerptExact = !hasTrailingClause };
+                }
+                if (!f.IsNotModelled
+                    && f.Message == ExpressionMessages.MissingOperator
+                    && f.Site > start
+                    && f.Site < s.Length
+                    && s[f.Site - 1] == '&'
+                    && s[f.Site] is 'H' or 'h')
+                {
+                    // r-wire/expr-literal-tags calls 279, 286, 290, 297, 301, 308: &H... hex literals fail 3075
+                    // quoting the full expression span ('&H7FFFFFFF', 'TypeName(&H7FFFFFFF)', '&H80000000&').
+                    int spanEnd = ScanClauseExpressionEnd(start);
+                    return SqlFailure.Of(f with { Site = spanEnd, ExactExcerpt = true }, SqlPhase.Parse, s, start, spanEnd);
+                }
                 if (f.Message == ExpressionMessages.CommaSyntax || f.FullClauseExcerpt)
                 {
                     int spanEnd = ScanClauseExpressionEnd(start);
@@ -850,12 +869,78 @@ public static class SqlParser
             return deepest;
         }
 
+        private bool IsUnparenthesizedExistsSelect(int start)
+        {
+            int p = start;
+            if (p + 6 > s.Length || !s.AsSpan(p, 6).Equals("EXISTS", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+            p += 6;
+            if (p >= s.Length || !char.IsWhiteSpace(s[p]))
+            {
+                return false;
+            }
+            while (p < s.Length && char.IsWhiteSpace(s[p]))
+            {
+                p++;
+            }
+            return p + 6 <= s.Length
+                && s.AsSpan(p, 6).Equals("SELECT", StringComparison.OrdinalIgnoreCase)
+                && (p + 6 == s.Length || !IsWordPart(s[p + 6]));
+        }
+
+        private static void CollectSubquerySpans(SyntaxNode? node, List<(int Start, int End)> spans)
+        {
+            if (node is null)
+            {
+                return;
+            }
+            if (node.Subquery is not null && node.CloseOffset >= node.Offset)
+            {
+                CollectSubquerySpans(node.Left, spans);
+                spans.Add((node.Offset, node.CloseOffset));
+                return;
+            }
+            CollectSubquerySpans(node.Left, spans);
+            CollectSubquerySpans(node.Right, spans);
+            for (int i = 0; i < node.Items.Count; i++)
+            {
+                CollectSubquerySpans(node.Items[i], spans);
+            }
+        }
+
         private SqlFailure? Complexity(Fragment fragment)
         {
-            int depth = 0, deepest = 0, ands = 0;
+            // r-sql-13b/sub-nesting-depth calls 5..55: expression parenthesis depth is per-expression, not cumulative
+            // across nested SELECT subqueries (32 and 49 nested subqueries open; 50 nested = 51 SELECTs fail 3360 in binder).
+            List<(int Start, int End)>? subSpans = null;
+            if (fragment.Syntax.Root is { } root)
+            {
+                var found = new List<(int Start, int End)>();
+                CollectSubquerySpans(root, found);
+                if (found.Count > 0)
+                {
+                    found.Sort(static (a, b) => a.Start.CompareTo(b.Start));
+                    subSpans = found;
+                }
+            }
+            int depth = 0, deepest = 0, ands = 0, spanIdx = 0;
             char quote = '\0';
             for (int i = fragment.Start; i < fragment.End; i++)
             {
+                if (quote == '\0' && subSpans is not null)
+                {
+                    while (spanIdx < subSpans.Count && subSpans[spanIdx].End < i)
+                    {
+                        spanIdx++;
+                    }
+                    if (spanIdx < subSpans.Count && i >= subSpans[spanIdx].Start && i <= subSpans[spanIdx].End)
+                    {
+                        i = subSpans[spanIdx].End;
+                        continue;
+                    }
+                }
                 char c = s[i];
                 if (quote != '\0')
                 {
@@ -887,11 +972,22 @@ public static class SqlParser
             {
                 return Open("NotModelled.ExpressionDepth", $"parentheses {deepest} deep: the limit lies between 28 and 31");
             }
-            return ands > 97 ? Open("NotModelled.AndChain", $"{ands} ANDs: 97 open, 98 failed 3072 and 100 3360") : null;
+            // r-sql-1/b-limit-and-nesting: 50 ANDs open (qualified.md follow-up: up to 97 conjuncts = 96 ANDs open),
+            // 98..99 ANDs (calls 16, 26) fail 3072 "Expression too complex", and >= 100 ANDs (calls 36, 46, 56, 66)
+            // fail 3360 "Query is too complex."; 97 ANDs (98 conjuncts) sits at the unrecorded single-count boundary.
+            if (ands >= 100)
+            {
+                return SqlFailure.Ace(SqlPhase.Parse, 3360, "Query is too complex.");
+            }
+            if (ands is 98 or 99)
+            {
+                return SqlFailure.Ace(SqlPhase.Parse, 3072, "Expression too complex");
+            }
+            return ands == 97 ? Open("NotModelled.AndChain", "97 ANDs (98 conjuncts): boundary between 97 conjuncts opening and 98 ANDs failing 3072 is unrecorded") : null;
         }
 
         /// <summary>An expression followed by something its clause cannot continue with: ACE reads to the clause end and reports it.</summary>
-        private SqlFailure MissingOperator(int start)
+        private SqlFailure MissingOperator(int start, bool trimLastChar = false)
         {
             Skip();
             int stop = _p < s.Length ? ScanClauseExpressionEnd(_p, skipFirstKeyword: true) : _p;
@@ -907,7 +1003,12 @@ public static class SqlParser
                     stop++;
                 }
             }
-            return new SqlFailure(SqlPhase.Parse, 3075, $"Syntax error (missing operator){SqlFailure.QueryExpression}{s[start..stop]}'.") { ExcerptExact = false };
+            bool trimmed = trimLastChar && stop == s.Length && stop > start + 1 && s[stop - 1] != ';';
+            if (trimmed)
+            {
+                stop--;
+            }
+            return new SqlFailure(SqlPhase.Parse, 3075, $"Syntax error (missing operator){SqlFailure.QueryExpression}{s[start..stop]}'.") { ExcerptExact = trimmed };
         }
 
         public SqlFailure? LeadingParameters(SelectSyntax statement)
@@ -1334,7 +1435,7 @@ public static class SqlParser
                                 break;
                             }
                         }
-                        return new SqlFailure(SqlPhase.Parse, 3075, $"{ExpressionMessages.MissingParenthesis}{SqlFailure.QueryExpression}{s[pivotStart.._p].TrimEnd()}'.") { ExcerptExact = false };
+                        return new SqlFailure(SqlPhase.Parse, 3075, $"{StripInExpression(ExpressionMessages.MissingParenthesis)}{SqlFailure.QueryExpression}{s[pivotStart.._p].TrimEnd()}'.") { ExcerptExact = true };
                     }
                     if (c is ',' or ')')
                     {
@@ -1344,7 +1445,7 @@ public static class SqlParser
                 }
                 if (_p >= s.Length)
                 {
-                    return new SqlFailure(SqlPhase.Parse, 3075, $"{ExpressionMessages.MissingParenthesis}{SqlFailure.QueryExpression}{s[pivotStart..].TrimEnd()}'.") { ExcerptExact = false };
+                    return new SqlFailure(SqlPhase.Parse, 3075, $"{StripInExpression(ExpressionMessages.MissingParenthesis)}{SqlFailure.QueryExpression}{s[pivotStart..].TrimEnd()}'.") { ExcerptExact = false };
                 }
                 int itemEnd = _p;
                 string raw = s[itemStart..itemEnd].Trim();
@@ -1360,7 +1461,7 @@ public static class SqlParser
                     if (parsed.Failure is { } itemFailure)
                     {
                         int stop = FindCloseParenAfter(_p);
-                        return new SqlFailure(SqlPhase.Parse, 3075, $"{itemFailure.Message}{SqlFailure.QueryExpression}{s[pivotStart..stop].TrimEnd()}'.") { ExcerptExact = false };
+                        return new SqlFailure(SqlPhase.Parse, 3075, $"{StripInExpression(itemFailure.Message)}{SqlFailure.QueryExpression}{s[pivotStart..stop].TrimEnd()}'.") { ExcerptExact = false };
                     }
                     int rawLen = raw.Length;
                     while (consumed < rawLen && char.IsWhiteSpace(raw[consumed]))
@@ -1369,8 +1470,9 @@ public static class SqlParser
                     }
                     if (consumed < rawLen)
                     {
+                        // r-sql-13b/pivot-in-list-forms #185: PIVOT p IN ('a' 'b') fails 3075 "Syntax error (missing operator) in query expression 'p IN ('a' 'b')'."
                         int stop = FindCloseParenAfter(_p);
-                        return new SqlFailure(SqlPhase.Parse, 3075, $"{ExpressionMessages.MissingOperator}{SqlFailure.QueryExpression}{s[pivotStart..stop].TrimEnd()}'.") { ExcerptExact = false };
+                        return new SqlFailure(SqlPhase.Parse, 3075, $"{StripInExpression(ExpressionMessages.MissingOperator)}{SqlFailure.QueryExpression}{s[pivotStart..stop].TrimEnd()}'.") { ExcerptExact = true };
                     }
                 }
                 bool isQuoted = raw.Length >= 2 && ((raw[0] == '\'' && raw[^1] == '\'') || (raw[0] == '"' && raw[^1] == '"'));
@@ -1385,6 +1487,12 @@ public static class SqlParser
                 }
                 return SqlFailure.Ace(SqlPhase.Parse, 3143, TransformSyntaxError);
             }
+        }
+
+        private static string StripInExpression(string message)
+        {
+            const string Suffix = " in expression.";
+            return message.EndsWith(Suffix, StringComparison.Ordinal) ? message[..^Suffix.Length] : message;
         }
 
         private int FindCloseParenAfter(int p)
@@ -2108,9 +2216,10 @@ public static class SqlParser
                 }
                 if (JoinWord(peekOnly: true) is not null || IsWord("ON"))
                 {
-                    // r-sql-13b/join-nesting-four-tables (unparenthesized JOIN), r-sql-13b/join-keyword-forms #95 (duplicate ON):
-                    // the ON expression reads on into the next JOIN or duplicate ON and fails 3075.
-                    return MissingOperator(onStart);
+                    // r-sql-1/b-join-nesting #36, r-sql-13b/join-nesting-four-tables #25/#35/#45/#55/#95/#115
+                    // (unparenthesized JOIN), and r-sql-13b/join-keyword-forms #95 (duplicate ON):
+                    // ACE reads on into the next JOIN or duplicate ON and omits the final character in the 3075 quote.
+                    return MissingOperator(onStart, trimLastChar: true);
                 }
                 source = new JoinSource(kind, source!, right!, on!, at);
             }
@@ -2261,6 +2370,63 @@ public static class SqlParser
                 alias = bare;
             }
             return null;
+        }
+
+        private (int End, bool HasTrailingClause) ScanUnparenthesizedExistsEnd(int start)
+        {
+            int p = start;
+            char quote = '\0';
+            bool sawFrom = false;
+            bool hasTrailingClause = false;
+            while (p < s.Length)
+            {
+                char c = s[p];
+                if (quote != '\0')
+                {
+                    if ((quote == '[' && c == ']') || (quote != '[' && c == quote))
+                    {
+                        quote = '\0';
+                    }
+                    p++;
+                    continue;
+                }
+                if (c is '\'' or '"' or '[' or '`' or '#')
+                {
+                    quote = c;
+                    p++;
+                    continue;
+                }
+                if (c == ';')
+                {
+                    break;
+                }
+                if (IsWordStart(c) && (p == start || !IsWordPart(s[p - 1])))
+                {
+                    int wEnd = p + 1;
+                    while (wEnd < s.Length && IsWordPart(s[wEnd]))
+                    {
+                        wEnd++;
+                    }
+                    ReadOnlySpan<char> word = s.AsSpan(p, wEnd - p);
+                    if (word.Equals("FROM", StringComparison.OrdinalIgnoreCase))
+                    {
+                        sawFrom = true;
+                    }
+                    else if (sawFrom
+                        && (word.Equals("WHERE", StringComparison.OrdinalIgnoreCase)
+                            || word.Equals("GROUP", StringComparison.OrdinalIgnoreCase)
+                            || word.Equals("HAVING", StringComparison.OrdinalIgnoreCase)
+                            || word.Equals("ORDER", StringComparison.OrdinalIgnoreCase)
+                            || word.Equals("UNION", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        hasTrailingClause = true;
+                    }
+                    p = wEnd;
+                    continue;
+                }
+                p++;
+            }
+            return (p, hasTrailingClause);
         }
     }
 }

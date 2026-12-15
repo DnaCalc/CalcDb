@@ -72,7 +72,7 @@ public static class QueryDefinitionCompiler
         string lead = LeadKeyword(sql);
         if (lead.Equals("SELECT", StringComparison.OrdinalIgnoreCase) || lead == "(")
         {
-            return CompileSelectOrUnion(sql, startFlag, allowOwnerAccess);
+            return CompileSelectOrUnion(sql, startFlag);
         }
         if (lead.Equals("UPDATE", StringComparison.OrdinalIgnoreCase)
             || lead.Equals("DELETE", StringComparison.OrdinalIgnoreCase)
@@ -169,16 +169,16 @@ public static class QueryDefinitionCompiler
         return QueryDefinitionCompilation.Ok(QueryFamily.PassThrough, b.Build());
     }
 
-    private static QueryDefinitionCompilation CompileSelectOrUnion(string sql, short startFlag = 0, bool allowOwnerAccess = false)
+    private static QueryDefinitionCompilation CompileSelectOrUnion(string sql, short startFlag = 0)
     {
         using SelectSyntax? select = SqlParser.ParseForDefinition(sql, out SqlFailure? failure);
         if (select is null)
         {
             return QueryDefinitionCompilation.Fail(failure!);
         }
-        if (select.WithOwnerAccess && (!allowOwnerAccess || select.IsUnion || select.IntoTarget is not null))
+        if (select.WithOwnerAccess && (select.IsUnion || select.IntoTarget is not null))
         {
-            return Open("NotModelled.QueryDefOwnerAccess", "CreateQueryDef with WITH OWNERACCESS OPTION (only ADO CREATE VIEW plain SELECT is recorded in r-q50-jk44-ddl-vis/ddl-view-create-drop-accdb, ddl-view-create-drop-mdb)");
+            return Open("NotModelled.QueryDefOwnerAccess", "CreateQueryDef combining WITH OWNERACCESS OPTION with UNION or SELECT INTO (only plain SELECT WITH OWNERACCESS OPTION is recorded in r-q-expr-sql/act-owneraccess-routes and r-q50-jk44-ddl-vis/ddl-view-create-drop-*)");
         }
         if (select.IsUnion)
         {

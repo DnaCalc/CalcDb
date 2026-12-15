@@ -357,14 +357,34 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     {
         if (plan.WithOwnerAccess && !plan.IsCrosstab)
         {
-            // r-q50-jk44-ddl-vis/ddl-view-create-drop-accdb, ddl-view-create-drop-mdb only inspect QueryDef metadata
-            // (Type/SQL/Parameters) on WITH OWNERACCESS OPTION views; executing a SELECT with WITH OWNERACCESS OPTION is unrecorded.
-            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.WithOwnerAccessOption", "executing a SELECT with WITH OWNERACCESS OPTION is not recorded");
-            return null;
+            // evidence/r-q-expr-sql/act-owneraccess-routes (#13..#63 ACCDB, #153..#203 MDB) & r-sql-2-3/act-owneraccess:
+            // only plain single-table (or FROM-less) SELECT ... WITH OWNERACCESS OPTION is recorded.
+            bool plainOwnerAccess = !plan.IsUnion
+                && plan.Sources.Count <= 1
+                && plan.Sources.All(static s => s.Subquery is null)
+                && plan.Predicate == SelectPredicate.All
+                && plan.Top is null
+                && plan.Parameters.Count == 0
+                && plan.Where is null
+                && plan.Keys.Count == 0
+                && plan.Aggregates.Count == 0
+                && plan.Having is null
+                && plan.Order.Count == 0;
+            if (!plainOwnerAccess)
+            {
+                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.WithOwnerAccessOption", "WITH OWNERACCESS OPTION on a query with clauses beyond plain single-table SELECT");
+                return null;
+            }
         }
         if (plan.ParametersFailure is not null)
         {
-            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.ParameterDeclarations", "an open of a statement declaring one parameter with two types (3060 at Parameters)");
+            if (plan.ParametersFailure.Number == 3060)
+            {
+                // r-sql-1/b-parameters call 51: opening a query that declares one parameter with two types fails 3060.
+                failure = plan.ParametersFailure with { Phase = SqlPhase.Open };
+                return null;
+            }
+            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.ParameterDeclarations", $"an open of a statement with deferred parameter failure {plan.ParametersFailure.Number}");
             return null;
         }
         if (!derived && database is ISqlActionDatabase actionDb && actionDb.Workspace.Depth > TransactionCoordinator.MaxWriteDepth)
@@ -4744,7 +4764,9 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 int row = rows[order[i]];
                 if (kept.Count > 0 && CompareTuple(_slots, kept[^1] * width, row * width, width, out _) == 0)
                 {
-                    if (!SameTuple(_slots, kept[^1] * width, row * width, width))
+                    // r-sql-13b/union-dedup-cross-type #85 ('a' UNION 'A' -> 'a'), #95 ('a' UNION 'a ' -> 'a'):
+                    // distinct UNION keeps the first arm's spelling for admitted non-Memo Text ties.
+                    if (!SameTupleOrAdmittedSpelling(_slots, kept[^1] * width, row * width, width, observable: null, plan.ColumnList))
                     {
                         failure = Spelling();
                         return rows;
@@ -4767,7 +4789,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 GetSpillBudget(),
                 executionOptions!.TempStore,
                 executionOptions,
-                duplicateValidator: (rep, cur) => SameTupleVariants(rep, cur, width) ? null : Spelling(),
+                duplicateValidator: (rep, cur) => SameTupleOrAdmittedSpellingVariants(rep, cur, width, observable: null, plan.ColumnList) ? null : Spelling(),
                 cancellation: cancellationToken);
 
             var keyRow = new NativeVariant[width];
@@ -4834,9 +4856,49 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     : Copy(value);
                 return null;
             }
+            if (to.Target == VarType.Decimal)
+            {
+                // r-fix-expr-sql/union-types-decimal (#25, #61) & r-fix-expr-sql/eq-decimal-bigint-groups (#94):
+                // DECIMAL(18,4) first + Currency converts Currency to VT_DECIMAL and rescales to scale 4 (distinct UNION
+                // or derived UNION ALL) or scale 10 (top-level pure UNION ALL).
+                DecimalValue dv;
+                if (vt == VarType.Decimal)
+                {
+                    dv = OwnedVariant.ReadDecimal(value);
+                }
+                else if (vt == VarType.Currency)
+                {
+                    long rawCy = value.Int64;
+                    bool neg = rawCy < 0;
+                    ulong absCy = neg ? unchecked((ulong)(-rawCy)) : (ulong)rawCy;
+                    dv = new DecimalValue(Scale: 4, Negative: neg, High32: 0, Low64: absCy);
+                }
+                else
+                {
+                    return SqlFailure.Open(SqlPhase.Open, "NotModelled.UnionConversion", $"a {vt} value to the union column's Decimal");
+                }
+                byte? targetScale = !derived && !isSubquery && plan.ArmAll.All(static all => all)
+                    ? to.TopLevelUnionAllDecimalScale ?? to.DecimalScale
+                    : to.DecimalScale;
+                if (targetScale is byte ts && dv.Scale != ts)
+                {
+                    if (!TryRescaleDecimalExact(dv, ts, out dv))
+                    {
+                        return SqlFailure.Open(SqlPhase.Open, "NotModelled.UnionConversion", $"rescaling Decimal(scale={dv.Scale}) to scale {ts} in UNION");
+                    }
+                }
+                result = OwnedVariant.DecimalCell(dv);
+                return null;
+            }
             if (vt == to.Target)
             {
                 result = Copy(value);
+                return null;
+            }
+            if (vt == VarType.I8 && to.Target == VarType.R8)
+            {
+                // r-fix-expr-sql/eq-decimal-bigint-groups (#112, #130): BigInt UNION ALL Double converts VT_I8 to VT_R8.
+                result = new NativeVariant { Vt = (ushort)VarType.R8, Double = (double)value.Int64 };
                 return null;
             }
             NativeVariant source = value;
@@ -4863,6 +4925,37 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             bool ok = (VarType)source.Vt == to.Target ? (result = Copy(source)).Vt != 0 : SqlParameters.Convert(source, op, plan.Context, out result);
             SelectValues.Clear(ref widened);
             return ok ? null : SqlFailure.Open(SqlPhase.Open, "NotModelled.UnionConversion", $"a {vt} value to the union column's {to.Target}");
+        }
+
+        private static bool TryRescaleDecimalExact(DecimalValue dv, byte targetScale, out DecimalValue rescaled)
+        {
+            rescaled = dv;
+            UInt128 mag = ((UInt128)dv.High32 << 64) | dv.Low64;
+            UInt128 max96 = ((UInt128)uint.MaxValue << 64) | ulong.MaxValue;
+            if (dv.Scale < targetScale)
+            {
+                for (int s = dv.Scale; s < targetScale; s++)
+                {
+                    if (mag > max96 / 10)
+                    {
+                        return false;
+                    }
+                    mag *= 10;
+                }
+            }
+            else if (dv.Scale > targetScale)
+            {
+                for (int s = dv.Scale; s > targetScale; s--)
+                {
+                    if (mag % 10 != 0)
+                    {
+                        return false;
+                    }
+                    mag /= 10;
+                }
+            }
+            rescaled = new DecimalValue(targetScale, dv.Negative, (uint)(mag >> 64), (ulong)mag);
+            return true;
         }
 
         /// <summary>
@@ -7172,6 +7265,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             var rowStates = new List<AggregateState>();
             var cellStates = new Dictionary<(int Group, int Bucket), AggregateState[]>();
             var dynBuckets = new List<(NativeVariant Key, string Heading, int BucketIndex)>();
+            bool dynHeadingTextMode = false;
             NativeVariant[]? fixedTextVariants = null;
             if (xtab.PivotIn is { } fixedIn)
             {
@@ -7311,7 +7405,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     }
                     else
                     {
-                        if (!FindOrInsertDynamicPivotBucket(pivotVal, dynBuckets, out bucketIndex, out failure))
+                        if (!FindOrInsertDynamicPivotBucket(pivotVal, dynBuckets, ref dynHeadingTextMode, out bucketIndex, out failure))
                         {
                             return null;
                         }
@@ -7541,41 +7635,89 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             return false;
         }
 
+        private static nint AllocBstr(string text) =>
+            Bstrs.FromUnits(text.Length, text, static (dest, s) => s.AsSpan().CopyTo(dest));
+
         private bool FindOrInsertDynamicPivotBucket(
             in NativeVariant pivotVal,
             List<(NativeVariant Key, string Heading, int BucketIndex)> dynBuckets,
+            ref bool headingTextMode,
             out int bucketIndex,
             out SqlFailure? failure)
         {
             failure = null;
-            int lo = 0, hi = dynBuckets.Count;
-            while (lo < hi)
+            NativeVariant probe = pivotVal;
+            NativeVariant ownedText = default;
+            static bool IsDynamicPivotNumericMixVarType(ushort vt) => vt == (ushort)VarType.I4;
+            try
             {
-                int mid = (lo + hi) / 2;
-                if (!RelationalOrder.TryCompare(pivotVal, dynBuckets[mid].Key, Collation, out int cmp))
+                if (headingTextMode && pivotVal.Vt is not ((ushort)VarType.Null or (ushort)VarType.Empty or (ushort)VarType.Bstr))
                 {
-                    bucketIndex = -1;
-                    failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.MixedOrderTypes", "PIVOT over values the relational order does not rank");
-                    return false;
+                    if (!IsDynamicPivotNumericMixVarType(pivotVal.Vt))
+                    {
+                        bucketIndex = -1;
+                        failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.MixedOrderTypes", "PIVOT over mixed heading types beyond Long and Text");
+                        return false;
+                    }
+                    string h = CrosstabHeading.FormatRuntimeValue(pivotVal, plan.Context, out _);
+                    ownedText = new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = AllocBstr(h) };
+                    probe = ownedText;
                 }
-                if (cmp == 0)
+                int lo = 0, hi = dynBuckets.Count;
+                while (lo < hi)
                 {
-                    bucketIndex = dynBuckets[mid].BucketIndex;
-                    return true;
+                    int mid = (lo + hi) / 2;
+                    if (!RelationalOrder.TryCompare(probe, dynBuckets[mid].Key, Collation, out int cmp))
+                    {
+                        // r-fix-expr-sql/pivot-headings-clean call 61: PIVOT IIf(ID Mod 2 = 0, PN, CStr(PN)) mixes Long (VT_I4)
+                        // and BSTR values; promote dynamic pivot keys to heading text and merge/order by heading text.
+                        bool mixedLongAndText = !headingTextMode
+                            && ((pivotVal.Vt == (ushort)VarType.Bstr && IsDynamicPivotNumericMixVarType(dynBuckets[mid].Key.Vt))
+                                || (dynBuckets[mid].Key.Vt == (ushort)VarType.Bstr && IsDynamicPivotNumericMixVarType(pivotVal.Vt)))
+                            && dynBuckets.All(static b => b.Key.Vt is (ushort)VarType.Null or (ushort)VarType.Empty or (ushort)VarType.Bstr || IsDynamicPivotNumericMixVarType(b.Key.Vt));
+                        if (mixedLongAndText)
+                        {
+                            headingTextMode = true;
+                            for (int i = 0; i < dynBuckets.Count; i++)
+                            {
+                                (NativeVariant oldKey, string oldHeading, int oldIdx) = dynBuckets[i];
+                                if (oldKey.Vt is not ((ushort)VarType.Null or (ushort)VarType.Empty or (ushort)VarType.Bstr))
+                                {
+                                    SelectValues.Clear(ref oldKey);
+                                    NativeVariant textKey = new() { Vt = (ushort)VarType.Bstr, Pointer = AllocBstr(oldHeading) };
+                                    dynBuckets[i] = (textKey, oldHeading, oldIdx);
+                                }
+                            }
+                            dynBuckets.Sort((a, b) => RelationalOrder.TryCompare(a.Key, b.Key, Collation, out int c) ? c : 0);
+                            return FindOrInsertDynamicPivotBucket(pivotVal, dynBuckets, ref headingTextMode, out bucketIndex, out failure);
+                        }
+                        bucketIndex = -1;
+                        failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.MixedOrderTypes", "PIVOT over values the relational order does not rank");
+                        return false;
+                    }
+                    if (cmp == 0)
+                    {
+                        bucketIndex = dynBuckets[mid].BucketIndex;
+                        return true;
+                    }
+                    if (cmp < 0)
+                    {
+                        hi = mid;
+                    }
+                    else
+                    {
+                        lo = mid + 1;
+                    }
                 }
-                if (cmp < 0)
-                {
-                    hi = mid;
-                }
-                else
-                {
-                    lo = mid + 1;
-                }
+                string heading = CrosstabHeading.FormatRuntimeValue(pivotVal, plan.Context, out _);
+                bucketIndex = dynBuckets.Count;
+                dynBuckets.Insert(lo, (Copy(probe), heading, bucketIndex));
+                return true;
             }
-            string heading = CrosstabHeading.FormatRuntimeValue(pivotVal, plan.Context, out _);
-            bucketIndex = dynBuckets.Count;
-            dynBuckets.Insert(lo, (Copy(pivotVal), heading, bucketIndex));
-            return true;
+            finally
+            {
+                SelectValues.Clear(ref ownedText);
+            }
         }
 
         private static int MatchFixedPivotBucket(
@@ -7928,6 +8070,26 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             NativeVariant v = argument.Value;
             bool isNull = v.Vt == (ushort)VarType.Null;
+            if (a.SourceColumn is { TypeCode: NativeTypes.Numeric, CalculatedResultType: null, NumericPrecision: 38, NumericScale: 0 }
+                && a.Kind is AggregateKind.Sum or AggregateKind.Min or AggregateKind.Max)
+            {
+                // r-dec-read/{accdb,mdb}-daofield-{dao-put,sql-literal} (calls 186, 97): SELECT SUM(N), MAX(N), MIN(N)
+                // over non-null rows of a DAO CreateField(20) Precision-38 Scale-0 Decimal column fails 3464 at open;
+                // r-dec-read/{accdb,mdb}-daofield-ado-put (call 181): 0 matching rows succeed with (Null, Null, Null).
+                // Isolated MIN/MAX over non-null rows or rows with Null N have no deciding record and stay refused.
+                if (isNull)
+                {
+                    failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.AggregateArgumentType", $"{a.Kind} over Precision-38 Scale-0 Decimal with Null row: no recorded rule");
+                    return false;
+                }
+                if (a.Kind == AggregateKind.Sum)
+                {
+                    failure = SqlFailure.Ace(SqlPhase.Open, 3464, SqlMessages.DataTypeMismatch);
+                    return false;
+                }
+                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.AggregateArgumentType", $"{a.Kind} over non-null Precision-38 Scale-0 Decimal without preceding SUM: no recorded rule");
+                return false;
+            }
             switch (a.Kind)
             {
                 case AggregateKind.Count:
@@ -7993,7 +8155,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         }
                         s.Money = next;
                     }
-                    else if (a.Result == VarType.Decimal)
+                    else if (a.Result == VarType.Decimal || a.DecimalSumToDouble)
                     {
                         if (v.Vt != (ushort)VarType.Decimal)
                         {
@@ -8008,6 +8170,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         }
                         catch (OverflowException)
                         {
+                            if (a.DecimalSumToDouble)
+                            {
+                                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.DecimalSumOverflow", "overflow of DECIMAL(28,20) Sum(x * 1) is not recorded");
+                                return false;
+                            }
                             // r-q53-conv-abspos-subq-loc/groupby-expr-decagg-dao-*, subq-grp-decagg-ado-*:
                             // Decimal Sum/Avg exceeding 96-bit Decimal range overflows (6 DAO / 0x80040E57 ADO) at open.
                             failure = SqlFailure.Ace(SqlPhase.Open, AceError.Overflow, AceError.Describe(AceError.Overflow));
@@ -8228,6 +8395,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         return ScalarLiterals.Null;
                     }
                     return OwnedVariant.DecimalCell(DecimalValue.FromDecimal(s.DecimalSum));
+                case AggregateKind.Sum when s.Seen && a.DecimalSumToDouble:
+                    return new NativeVariant { Vt = (ushort)VarType.R8, Double = (double)s.DecimalSum };
                 case AggregateKind.Sum when s.Seen:
                     return a.Result == VarType.Currency ? new NativeVariant { Vt = (ushort)VarType.Currency, Int64 = s.Money } : new NativeVariant { Vt = (ushort)VarType.R8, Double = s.Sum };
                 case AggregateKind.Avg when s.Seen && a.Result == VarType.Decimal:
