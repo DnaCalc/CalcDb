@@ -273,6 +273,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     private string _sort = "";
     private bool _noMatch;
     private int _selectOrdinal;
+
+    internal int CurrentSelectOrdinal => _selectOrdinal;
     private int _addedRowIndex = -1;
     private bool _addedRowEof;
     private HashSet<RowId>? _deletedRows;
@@ -1890,6 +1892,27 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                     _selectFamily.FullyPopulated = true;
                 }
                 SyncEmptyAllDeleted();
+            }
+            CaptureNewlyPopulatedSnapshotRows(_selectOrdinal);
+        }
+        else if (!_isDerived
+            && outcome == MoveOutcome.Moved
+            && !Cursor.Bof
+            && !Cursor.Eof
+            && Cursor.FetchFailure is { IsNotModelled: false, Phase: SqlPhase.Fetch, Number: AceError.ExpressionTooComplex })
+        {
+            // r-sql-1/union-error-order (706a77244a.a1 ue2 #20[1].3, ue3 #30[4].3):
+            // MoveNext into a failing UNION ALL row raises DAO 3071 while advancing the cursor onto that row;
+            // keep _selectOrdinal aligned with the cursor so AbsolutePosition/PercentPosition do not drift afterward.
+            _deletedCurrent = false;
+            _deletedCursorOrdinal = -1;
+            _deletedAddedRowIndex = -1;
+            _noMatch = false;
+            _selectOrdinal = nextOrdinal;
+            _lastRowViaDirectMoveLast = false;
+            if (_selectOrdinal > 0)
+            {
+                _visitedIntermediateRow = true;
             }
             CaptureNewlyPopulatedSnapshotRows(_selectOrdinal);
         }

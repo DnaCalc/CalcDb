@@ -77,7 +77,8 @@ public sealed record NewField(
     string? Expression = null,
     bool AppendOnly = false,
     bool AutoGenerateGuid = false,
-    bool FixedLayout = false);
+    bool FixedLayout = false,
+    short? OrdinalPosition = null);
 
 /// <summary>
 /// An index of a table (II-11 §28 constraint or CREATE INDEX): its name, its fields in key order, its option flags
@@ -123,7 +124,9 @@ public sealed record CreateTableRequest(
     bool IsMakeTable = false,
     NewCheckConstraint? CheckConstraint = null,
     IMutationRuleBinder? RuleBinder = null,
-    bool IsAdox = false)
+    bool IsAdox = false,
+    string? ValidationRule = null,
+    string? ValidationText = null)
 {
     public IReadOnlyList<NewIndex> AllIndexes => Indexes ?? [];
 }
@@ -655,14 +658,38 @@ public sealed partial class SchemaWriter
     /// </summary>
     public SchemaRefusal? Check(CreateTableRequest request, bool exclusiveSession = false) => CheckCore(request, out _, exclusiveSession);
 
+    private enum DaoDraftFailStage : byte
+    {
+        None,
+        BeforeFieldAdded,
+        DuringFieldProperty,
+        DuringTableProperty,
+    }
+
+    private readonly record struct DaoDraftErrorInfo(
+        int Error,
+        string? Message,
+        int FailingFieldIndex,
+        DaoDraftFailStage Stage);
+
     private SchemaRefusal? CheckCore(
         CreateTableRequest request,
         out PreparedForeignKey? preparedFk,
         bool exclusiveSession = false,
         IReadOnlyList<uint>? sessionReserved = null,
+        bool allowExclusiveMultiFieldRollbackPrefix = false) =>
+        CheckCore(request, out preparedFk, out _, exclusiveSession, sessionReserved, allowExclusiveMultiFieldRollbackPrefix);
+
+    private SchemaRefusal? CheckCore(
+        CreateTableRequest request,
+        out PreparedForeignKey? preparedFk,
+        out DaoDraftErrorInfo draftError,
+        bool exclusiveSession = false,
+        IReadOnlyList<uint>? sessionReserved = null,
         bool allowExclusiveMultiFieldRollbackPrefix = false)
     {
         preparedFk = null;
+        draftError = default;
         if (FileRefusal(allowJet4Mdb: true, out bool isJet4Mdb) is { } file)
         {
             return file;
@@ -753,6 +780,61 @@ public sealed partial class SchemaWriter
         {
             return new SchemaRefusal(null, $"ADOX CreateTable {request.Name} (mdb={isJet4Mdb}, route={request.Route}, makeTable={request.IsMakeTable}, idx={request.AllIndexes.Count}, fk={request.ForeignKey is not null}, chk={request.CheckConstraint is not null}, excl={exclusiveSession}) is recorded only for plain shared ACCDB tables without draft constraints (r-q68-ready-gate/adox-autogenerate-and-ado-ddl-guid-accdb)");
         }
+        if (request.ValidationRule is not null || request.ValidationText is not null)
+        {
+            if (request.Route != SchemaRoute.Dao || exclusiveSession || request.AllIndexes.Count > 0 || request.ForeignKey is not null
+                || request.Fields.Any(static f => f.Expression is not null)
+                || request.ValidationRule is null || request.ValidationRule.Length == 0 || request.ValidationRule.Contains('\0')
+                || (request.ValidationText is not null && (request.ValidationText.Length == 0 || request.ValidationText.Contains('\0'))))
+            {
+                return new SchemaRefusal(null, $"CREATE TABLE / draft TableDefs.Append table-level ValidationRule/ValidationText is recorded only for shared ACCDB/MDB DAO non-indexed non-calculated tables with non-empty ValidationRule (r-q49-dt2-draftprops/draft-field-valrule-*, draft-props-full-*, draft-props-errors-*)");
+            }
+        }
+        bool anyOrdPos = request.Fields.Any(static f => f.OrdinalPosition is not null);
+        if (anyOrdPos)
+        {
+            if (request.Route != SchemaRoute.Dao || exclusiveSession || request.IsMakeTable || request.AllIndexes.Count > 0 || request.ForeignKey is not null
+                || request.Fields.Any(static f => f.Expression is not null))
+            {
+                return new SchemaRefusal(null, "explicit Field.OrdinalPosition on CREATE TABLE is recorded only for shared ACCDB/MDB DAO non-indexed non-calculated TableDefs.Append (r-q49-dt2-draftprops/draft-field-attrs-ordpos-*)");
+            }
+            int unsetCount = 0;
+            bool seenUnset = false;
+            short maxExplicit = -1;
+            foreach (NewField fOrd in request.Fields)
+            {
+                if (fOrd.OrdinalPosition is { } pos)
+                {
+                    if (pos < 0)
+                    {
+                        return new SchemaRefusal(null, $"explicit Field.OrdinalPosition={pos} on '{fOrd.Name}' must be non-negative");
+                    }
+                    if (seenUnset)
+                    {
+                        return new SchemaRefusal(null, $"explicit Field.OrdinalPosition on '{fOrd.Name}' after an unset field is not recorded (r-q49-dt2-draftprops/draft-field-attrs-ordpos-* records all-explicit or trailing single unset)");
+                    }
+                    if (pos > maxExplicit)
+                    {
+                        maxExplicit = pos;
+                    }
+                }
+                else
+                {
+                    seenUnset = true;
+                    unsetCount++;
+                }
+            }
+            if (unsetCount > 1 || (unsetCount == 1 && maxExplicit >= short.MaxValue))
+            {
+                return new SchemaRefusal(null, $"partial Field.OrdinalPosition with {unsetCount} unset field(s) (maxExplicit={maxExplicit}) is not recorded (r-q49-dt2-draftprops/draft-field-attrs-ordpos-* records TOrdSame: explicit prefix + 1 trailing unset -> max+1)");
+            }
+        }
+        bool canRecordDaoDraftErrorRollback = request.Route == SchemaRoute.Dao
+            && !exclusiveSession
+            && request.AllIndexes.Count == 0
+            && request.ForeignKey is null
+            && !anyOrdPos
+            && request.Fields.All(static x => x.Expression is null);
         int counterCount = 0;
         int lvalCount = 0;
         int firstLvalIdx = -1;
@@ -803,6 +885,14 @@ public sealed partial class SchemaWriter
             }
             if (f.AutoIncr && f.Type != NewFieldType.Guid)
             {
+                if (canRecordDaoDraftErrorRollback && f.Type == NewFieldType.Text && request.Fields.Take(i).All(static p => p.Type == NewFieldType.Counter))
+                {
+                    // evidence/r-q49-dt2-draftprops/draft-props-errors-accdb (p44-45) & -mdb (p21-22) call 144 (E_AutoText):
+                    // AutoIncr (Attributes=16) on a Text field fails DAO 3001 ("Invalid argument.", DAO.TableDef) after
+                    // allocating and freeing a 0-column TableDef (DefinitionLength=0x0FF8) and map page.
+                    draftError = new DaoDraftErrorInfo(3001, null, i, DaoDraftFailStage.BeforeFieldAdded);
+                    return new SchemaRefusal(3001, null);
+                }
                 return new SchemaRefusal(null, $"AutoIncr flag on {f.Type} field {f.Name}: use NewFieldType.Counter for Long AutoNumber");
             }
             bool bypassExclPropCheck = allowExclusiveMultiFieldRollbackPrefix || isExclCalculated || isExclCounterScalarProps;
@@ -891,6 +981,14 @@ public sealed partial class SchemaWriter
                 case NewFieldType.Text:
                     if (f.Size is < 1 or > 255)
                     {
+                        if (canRecordDaoDraftErrorRollback && f.Size > 255 && request.Fields.Take(i).All(static p => p.Type == NewFieldType.Counter))
+                        {
+                            // evidence/r-q49-dt2-draftprops/draft-props-errors-accdb (p60-61) & -mdb (p37-38) call 252 (E_Text256):
+                            // Text(256) fails DAO 3017 ("The size of a field is too long.", DAO.TableDef) after allocating
+                            // and freeing a 0-column TableDef (DefinitionLength=0x0FF8) and map page.
+                            draftError = new DaoDraftErrorInfo(3017, null, i, DaoDraftFailStage.BeforeFieldAdded);
+                            return new SchemaRefusal(3017, null);
+                        }
                         return new SchemaRefusal(null, $"Text field {f.Name} of size {f.Size}");
                     }
                     if (f.FixedLayout)
@@ -921,6 +1019,14 @@ public sealed partial class SchemaWriter
                     counterCount++;
                     if (counterCount > 1)
                     {
+                        if (canRecordDaoDraftErrorRollback && request.Fields.Take(i).All(static p => p.Type == NewFieldType.Counter))
+                        {
+                            // evidence/r-q49-dt2-draftprops/draft-props-errors-accdb (p46-47) & -mdb (p23-24) call 160 (E_TwoAuto):
+                            // a second AutoNumber field fails DAO 3090 ("Resultant table not allowed to have more than one AutoNumber field.",
+                            // DAO.TableDef) after allocating and freeing a 1-AutoNumber-column TableDef and map page.
+                            draftError = new DaoDraftErrorInfo(3090, null, i, DaoDraftFailStage.BeforeFieldAdded);
+                            return new SchemaRefusal(3090, null);
+                        }
                         return new SchemaRefusal(null, "multiple Counter fields in one table");
                     }
                     if (isJet4Mdb && (f.Seed is not null || f.Increment is not null))
@@ -1432,8 +1538,14 @@ public sealed partial class SchemaWriter
         }
         if (request.Route == SchemaRoute.Dao)
         {
-            List<DaoPropertyStep> daoSteps = BuildDaoPropertySteps(request.Fields);
-            if (daoSteps.Count > 0 && CheckLvPropSteps(request, daoSteps, allowMultiLvalWrite: true, allowWithIndexesAndSharedLval: exclusiveSession || request.AllIndexes.Count > 0, sessionReserved: sessionReserved) is { } daoLvRefusal)
+            if (request.RuleBinder is { } daoBinder
+                && (request.ValidationRule is not null || request.Fields.Any(static f => f.DefaultValue is not null || f.ValidationRule is not null))
+                && ValidateDaoDraftExpressions(request, probeSpec, daoBinder, canRecordDaoDraftErrorRollback, out draftError) is { } exprRefusal)
+            {
+                return exprRefusal;
+            }
+            List<DaoPropertyStep> daoSteps = BuildDaoPropertySteps(request.Fields, tableValidationRule: request.ValidationRule, tableValidationText: request.ValidationText);
+            if (daoSteps.Count > 0 && CheckLvPropSteps(request, daoSteps, allowMultiLvalWrite: true, allowWithIndexesAndSharedLval: exclusiveSession || request.AllIndexes.Count > 0, sessionReserved: sessionReserved, allowSharedLval: true) is { } daoLvRefusal)
             {
                 return daoLvRefusal;
             }
@@ -1565,6 +1677,128 @@ public sealed partial class SchemaWriter
         return null;
     }
 
+    private static SchemaRefusal? ValidateDaoDraftExpressions(
+        CreateTableRequest request,
+        TableDefSpec probeSpec,
+        IMutationRuleBinder binder,
+        bool canRecordRollback,
+        out DaoDraftErrorInfo draftError)
+    {
+        draftError = default;
+        var cols = new ColumnDescriptor[probeSpec.Columns.Count];
+        for (int i = 0; i < cols.Length; i++)
+        {
+            ColumnSpec cs = probeSpec.Columns[i];
+            cols[i] = new ColumnDescriptor
+            {
+                Ordinal = i,
+                Name = cs.Name,
+                TypeCode = cs.TypeCode,
+                PhysicalNumber = cs.PhysicalNumber,
+                VariableIndex = cs.VariableIndex,
+                ColumnId = cs.ColumnId,
+                TypeInfo = cs.TypeInfo,
+                Flags = cs.Flags,
+                ExtendedFlags = cs.ExtendedFlags,
+                FixedOffset = cs.FixedOffset,
+                Length = cs.Length,
+                IsFixed = (cs.Flags & 0x01) != 0,
+            };
+        }
+        var table = new TableDefinition
+        {
+            FirstPage = 0,
+            Segments = [],
+            RowCount = 0,
+            TableType = UserTableType,
+            MaxColumns = cols.Length,
+            VariableColumns = probeSpec.VariableColumns,
+            ColumnCount = cols.Length,
+            LogicalIndexCount = 0,
+            RealIndexCount = 0,
+            OwnedMap = default,
+            FreeMap = default,
+            Columns = cols,
+        };
+        for (int i = 0; i < request.Fields.Count; i++)
+        {
+            NewField f = request.Fields[i];
+            ColumnDescriptor col = cols.First(c => c.PhysicalNumber == i);
+            if (f.DefaultValue is { } defText)
+            {
+                string defSource = defText.Trim();
+                if (defSource.StartsWith('='))
+                {
+                    defSource = defSource[1..].TrimStart();
+                }
+                using IFieldDefault? boundDef = binder.BindDefault(table, col, defSource, out string? defNotAdmitted);
+                if (boundDef is null)
+                {
+                    if (canRecordRollback
+                        && defNotAdmitted is not null
+                        && defNotAdmitted.Contains("Syntax error (missing operator)", StringComparison.Ordinal))
+                    {
+                        // evidence/r-q49-dt2-draftprops/draft-props-errors-accdb (p56-57) & -mdb (p33-34) call 223 (E_BadDefSyn):
+                        // syntax error in draft Field.DefaultValue fails DAO 3320 from DAO.Field after committing field A
+                        // and then deleting column A from TDEF and dropping.
+                        const string msg = "Syntax error (missing operator) in table-level validation expression.";
+                        draftError = new DaoDraftErrorInfo(3320, msg, i, DaoDraftFailStage.DuringFieldProperty);
+                        return new SchemaRefusal(3320, null, msg);
+                    }
+                    return new SchemaRefusal(null, $"DAO TableDefs.Append field '{f.Name}' DefaultValue '{defText}' failed binding ({defNotAdmitted}): only missing-operator 3320 rollback is recorded (r-q49-dt2-draftprops/draft-props-errors-*)");
+                }
+            }
+            if (f.ValidationRule is { } ruleText)
+            {
+                using IMutationRule? boundRule = binder.BindFieldRule(table, col, ruleText, out string? ruleNotAdmitted);
+                if (boundRule is null)
+                {
+                    if (canRecordRollback
+                        && ruleNotAdmitted is not null
+                        && ruleNotAdmitted.Contains("Syntax error (missing operator)", StringComparison.Ordinal))
+                    {
+                        // evidence/r-q49-dt2-draftprops/draft-props-errors-accdb (p48-49) & -mdb (p25-26) call 175 (E_FValSyn):
+                        // syntax error in draft Field.ValidationRule fails DAO 3320 from DAO.Field after committing field A
+                        // and then deleting column A from TDEF and dropping.
+                        const string msg = "Syntax error (missing operator) in table-level validation expression.";
+                        draftError = new DaoDraftErrorInfo(3320, msg, i, DaoDraftFailStage.DuringFieldProperty);
+                        return new SchemaRefusal(3320, null, msg);
+                    }
+                    if (canRecordRollback
+                        && ruleNotAdmitted is not null
+                        && ruleNotAdmitted.StartsWith("NotModelled.FieldRuleForm:", StringComparison.Ordinal))
+                    {
+                        // evidence/r-q49-dt2-draftprops/draft-props-errors-accdb (p50-52) & -mdb (p27-29) call 193 (E_FValCross):
+                        // cross-column draft Field.ValidationRule fails DAO 3783 from DAO.Field after committing fields A+B
+                        // (spilling LvProp LVAL), then deleting column B from TDEF, dropping, and releasing the LVAL page (0x09).
+                        const string msg = "Invalid SQL syntax - cannot use multiple columns in a column-level CHECK constraint.";
+                        draftError = new DaoDraftErrorInfo(3783, msg, i, DaoDraftFailStage.DuringFieldProperty);
+                        return new SchemaRefusal(3783, null, msg);
+                    }
+                    return new SchemaRefusal(null, $"DAO TableDefs.Append field '{f.Name}' ValidationRule '{ruleText}' failed binding ({ruleNotAdmitted}): only missing-operator 3320 and cross-column 3783 rollbacks are recorded (r-q49-dt2-draftprops/draft-props-errors-*)");
+                }
+            }
+        }
+        if (request.ValidationRule is { } tdRule)
+        {
+            using IMutationRule? boundTdRule = binder.BindTableRule(table, tdRule, out string? tdNotAdmitted, out string? missingField);
+            if (boundTdRule is null)
+            {
+                if (canRecordRollback && missingField is not null)
+                {
+                    // evidence/r-q49-dt2-draftprops/draft-props-errors-accdb (p58-59) & -mdb (p35-36) call 238 (E_TdValMiss):
+                    // unknown field in draft TableDef.ValidationRule fails DAO 3799 from DAO.TableDef after committing all
+                    // fields and then dropping the table.
+                    string msg = $"Could not find field '{missingField}'.";
+                    draftError = new DaoDraftErrorInfo(3799, msg, request.Fields.Count, DaoDraftFailStage.DuringTableProperty);
+                    return new SchemaRefusal(3799, null, msg);
+                }
+                return new SchemaRefusal(null, $"DAO TableDefs.Append TableDef.ValidationRule '{tdRule}' failed binding ({tdNotAdmitted}): only missing-field 3799 rollback is recorded (r-q49-dt2-draftprops/draft-props-errors-*)");
+            }
+        }
+        return null;
+    }
+
     private readonly record struct DaoPropertyStep(string[] Names, PropertyMap[] Maps, string FieldName);
 
     private static StoredProperty[] DaoPropertiesFor(NewField f)
@@ -1615,7 +1849,9 @@ public sealed partial class SchemaWriter
     private static List<DaoPropertyStep> BuildDaoPropertySteps(
         IReadOnlyList<NewField> fields,
         IReadOnlyList<string>? baseNames = null,
-        IReadOnlyList<PropertyMap>? baseMaps = null)
+        IReadOnlyList<PropertyMap>? baseMaps = null,
+        string? tableValidationRule = null,
+        string? tableValidationText = null)
     {
         List<string> names = baseNames is null ? [] : [.. baseNames];
         List<PropertyMap> maps = baseMaps is null ? [] : [.. baseMaps];
@@ -1711,6 +1947,40 @@ public sealed partial class SchemaWriter
                     maps[objIdx] = new PropertyMap(PropertySectionKind.ObjectValues, "", [.. objProps]);
                     steps.Add(new DaoPropertyStep([.. names], [.. maps], f.Name));
                 }
+            }
+        }
+        if (tableValidationRule is not null || tableValidationText is not null)
+        {
+            // evidence/r-q49-dt2-draftprops/draft-field-valrule-accdb (p44 0x0e58..0x0f35),
+            // draft-props-full-accdb (p44 0x0fb0..0x0fff), and -mdb counterparts (p21):
+            // during DAO TableDefs.Append, table-level ValidationRule and ValidationText are written in two
+            // separate commits to ObjectValues("") AFTER all ColumnValues, both using NativeTypes.Text (0x0A).
+            int objIdx = maps.FindIndex(m => m.Kind == PropertySectionKind.ObjectValues && m.MapName.Length == 0);
+            List<StoredProperty> objProps = objIdx >= 0 ? [.. maps[objIdx].Properties] : [];
+            if (objIdx < 0)
+            {
+                objIdx = maps.Count;
+                maps.Add(new PropertyMap(PropertySectionKind.ObjectValues, "", []));
+            }
+            if (tableValidationRule is not null)
+            {
+                if (!names.Contains("ValidationRule", StringComparer.Ordinal))
+                {
+                    names.Add("ValidationRule");
+                }
+                objProps.Add(new StoredProperty("ValidationRule", 0x01, NativeTypes.Text, System.Text.Encoding.Unicode.GetBytes(tableValidationRule)));
+                maps[objIdx] = new PropertyMap(PropertySectionKind.ObjectValues, "", [.. objProps]);
+                steps.Add(new DaoPropertyStep([.. names], [.. maps], ""));
+            }
+            if (tableValidationText is not null)
+            {
+                if (!names.Contains("ValidationText", StringComparer.Ordinal))
+                {
+                    names.Add("ValidationText");
+                }
+                objProps.Add(new StoredProperty("ValidationText", 0x01, NativeTypes.Text, System.Text.Encoding.Unicode.GetBytes(tableValidationText)));
+                maps[objIdx] = new PropertyMap(PropertySectionKind.ObjectValues, "", [.. objProps]);
+                steps.Add(new DaoPropertyStep([.. names], [.. maps], ""));
             }
         }
         return steps;
@@ -1897,7 +2167,8 @@ public sealed partial class SchemaWriter
         IReadOnlyList<DaoPropertyStep> steps,
         bool allowMultiLvalWrite,
         bool allowWithIndexesAndSharedLval = false,
-        IReadOnlyList<uint>? sessionReserved = null)
+        IReadOnlyList<uint>? sessionReserved = null,
+        bool allowSharedLval = false)
     {
         int pageDataCapacity = _d.PageSize - _d.DataPage.SlotBase;
         bool hasLval = false;
@@ -1945,7 +2216,7 @@ public sealed partial class SchemaWriter
         int sharedOtherLiveBytes = 0;
         if (freePages.Count > 0)
         {
-            if (!allowWithIndexesAndSharedLval)
+            if (!allowWithIndexesAndSharedLval && !allowSharedLval)
             {
                 return new SchemaRefusal(null, $"MSysObjects.LvProp free map already holds {freePages.Count} page(s) ({string.Join(", ", freePages)}): sharing an MSysObjects.LvProp LVAL page with another table is not recorded");
             }
@@ -2137,8 +2408,16 @@ public sealed partial class SchemaWriter
     {
         bool exclusiveSession = workspace.IsExclusiveSession(_cache);
         IReadOnlyList<uint> sessionReserved = workspace.SessionReservedPages(_cache);
-        if (CheckCore(request, out PreparedForeignKey? preparedFk, exclusiveSession, sessionReserved, allowExclusiveMultiFieldRollbackPrefix) is { } refused)
+        if (CheckCore(request, out PreparedForeignKey? preparedFk, out DaoDraftErrorInfo draftError, exclusiveSession, sessionReserved, allowExclusiveMultiFieldRollbackPrefix) is { } refused)
         {
+            if (draftError.Stage != DaoDraftFailStage.None && request.Route == SchemaRoute.Dao)
+            {
+                if (acceptsError is not null && !acceptsError(draftError.Error))
+                {
+                    return new SchemaOutcome(refused, default, _pageCount, PublishedAny: false);
+                }
+                return CreateTableDaoDraftErrorRollback(workspace, request, draftError, dateCreateBits, dateUpdateBits, sessionReserved, refused);
+            }
             if (refused.Error == 3191 && request.Route == SchemaRoute.Dao)
             {
                 return CreateTableDaoDuplicateRollback(workspace, request, dateCreateBits, dateUpdateBits, refused);
@@ -2340,7 +2619,7 @@ public sealed partial class SchemaWriter
             return new SchemaOutcome(new SchemaRefusal(null, "ADOX CreateTable inside BeginTrans is not recorded"), default, _pageCount);
         }
         List<DaoPropertyStep> daoSteps = request.Route == SchemaRoute.Dao
-            ? BuildDaoPropertySteps(request.Fields)
+            ? BuildDaoPropertySteps(request.Fields, tableValidationRule: request.ValidationRule, tableValidationText: request.ValidationText)
             : isAdox
                 ? BuildAdoxPropertySteps(request.Fields)
                 : [];
@@ -2406,16 +2685,69 @@ public sealed partial class SchemaWriter
             }
             else
             {
-                if (!exclusiveSession || request.Fields.Any(f => f.Expression is not null))
+                if (!exclusiveSession
+                    && !request.Fields.Any(f => f.Expression is not null)
+                    && request.AllIndexes.Count == 0
+                    && request.ForeignKey is null
+                    && !request.Fields.Any(static f => f.Type is NewFieldType.BigInt or NewFieldType.DateTime2))
                 {
-                    // evidence/r-q-cursor-dao/draft-correct-after-failure, evidence/r-cat-1/names:
-                    // flush a pending shared-session TableDefAppend deferred commit before a subsequent validated DAO TableDefs.Append.
+                    // evidence/r-q49-dt2-draftprops/draft-field-defaults-*, draft-field-attrs-ordpos-*, draft-field-valrule-*:
+                    // consecutive shared-session DAO TableDefs.Append calls absorb a still-pending TableDefAppend deferred
+                    // commit into Commit 1 (+0 extra commits) within ObservedSameBurstMax, flush after ObservedNewBurstMin,
+                    // and refuse the unobserved [ObservedSameBurstMax, ObservedNewBurstMin) gap.
+                    if (priorDeferred.QueuedAt is { } queuedAt)
+                    {
+                        TimeSpan elapsed = workspace.Clock() - queuedAt;
+                        if (elapsed < TransactionCoordinator.ObservedSameBurstMax)
+                        {
+                            absorbedDeferred = priorDeferred;
+                        }
+                        else if (elapsed >= TransactionCoordinator.ObservedNewBurstMin)
+                        {
+                            (MutationOpen flushOpen, string? flushDetail) = workspace.FlushDeferredCatalogCommit(_cache);
+                            if (flushOpen != MutationOpen.None)
+                            {
+                                return new SchemaOutcome(null, new AcceptOutcome(false, null, flushOpen, flushDetail), _pageCount);
+                            }
+                            flushedPriorDeferred = true;
+                        }
+                        else
+                        {
+                            return new SchemaOutcome(
+                                null,
+                                new AcceptOutcome(
+                                    false,
+                                    null,
+                                    MutationOpen.CommitBurstGap,
+                                    $"elapsed {elapsed.TotalSeconds:F3} s since the previous DAO TableDefs.Append falls in the unobserved [{TransactionCoordinator.ObservedSameBurstMax.TotalSeconds:F2} s, {TransactionCoordinator.ObservedNewBurstMin.TotalSeconds:F1} s) deferred-TableDef window (evidence/r-q41-create-session-counter/ddl-tabledefs-append-*, r-q49-dt2-draftprops/draft-field-*)"),
+                                _pageCount);
+                        }
+                    }
+                    else
+                    {
+                        absorbedDeferred = priorDeferred;
+                    }
+                }
+                else if (request.Fields.Any(f => f.Expression is not null))
+                {
+                    // Calculated-column follow-up appends flush pending TableDefAppend before committing.
                     (MutationOpen flushOpen, string? flushDetail) = workspace.FlushDeferredCatalogCommit(_cache);
                     if (flushOpen != MutationOpen.None)
                     {
                         return new SchemaOutcome(null, new AcceptOutcome(false, null, flushOpen, flushDetail), _pageCount);
                     }
                     flushedPriorDeferred = true;
+                }
+                else if (!exclusiveSession)
+                {
+                    return new SchemaOutcome(
+                        null,
+                        new AcceptOutcome(
+                            false,
+                            null,
+                            MutationOpen.Publication,
+                            $"a shared DAO TableDefs.Append with draft indexes, ForeignKey, or BigInt/DateTime2 while a prior deferred TableDef write (page {priorDeferred.PendingTableDefPage}) is pending is not recorded"),
+                        _pageCount);
                 }
                 else
                 {
@@ -2474,27 +2806,38 @@ public sealed partial class SchemaWriter
         }
 
         bool deferCatalogCountsAfterQueryDef = absorbedDeferred is { Kind: DeferredCatalogCommitKind.QueryDef };
-        bool daoHasPreAppendProps = request.Route == SchemaRoute.Dao
-            && !exclusiveSession
-            && request.Fields.Any(f =>
+        bool daoWithDraftIndexes = request.Route == SchemaRoute.Dao && request.AllIndexes.Count > 0;
+        // evidence/r-q49-dt2-draftprops/draft-field-defaults-*, draft-field-attrs-ordpos-*, draft-field-valrule-*,
+        // draft-props-full-*, draft-props-errors-*, dt2-dao-createfield-addnew-accdb, r-q47/bi-dao-createfield-addnew-accdb:
+        // on shared-session DAO TableDefs.Append, MSysObjects (page 2) counts update live only when the table has
+        // DefaultValue, field/table ValidationRule, calculated Expression, BigInt, or DateTime2; plain/Required/AZL/OrdPos
+        // tables defer both page 2 (MSysObjects) and page 3 (MSysACEs) counts to Close.
+        bool daoUpdatesObjectsCountsLive = request.ValidationRule is not null
+            || request.Fields.Any(static f =>
                 f.DefaultValue is not null
                 || f.ValidationRule is not null
-                || f.ValidationText is not null
-                || f.AllowZeroLength
                 || f.Expression is not null
-                || (f.Required && f.Type != NewFieldType.Decimal));
-        bool deferCatalogCountsAfterDaoWithReserved = request.Route == SchemaRoute.Dao
+                || f.Type is NewFieldType.BigInt or NewFieldType.DateTime2);
+        bool deferDaoObjectsCountsToClose = request.Route == SchemaRoute.Dao
             && !exclusiveSession
             && workspace.Depth == 0
-            && sessionReserved.Count > 0
-            && !deferCatalogCountsAfterQueryDef;
-        bool deferCatalogCounts = !suppressDeferredTableDefAppend && (deferCatalogCountsAfterQueryDef || deferCatalogCountsAfterDaoWithReserved);
-        bool deferAcesCounts = !suppressDeferredTableDefAppend && (deferCatalogCountsAfterQueryDef || daoHasPreAppendProps || deferCatalogCountsAfterDaoWithReserved);
+            && !suppressDeferredTableDefAppend
+            && !deferCatalogCountsAfterQueryDef
+            && !daoWithDraftIndexes
+            && !daoUpdatesObjectsCountsLive;
+        bool deferDaoAcesCountsToClose = request.Route == SchemaRoute.Dao
+            && !exclusiveSession
+            && workspace.Depth == 0
+            && !suppressDeferredTableDefAppend
+            && !deferCatalogCountsAfterQueryDef
+            && !daoWithDraftIndexes;
+        bool deferCatalogCounts = !suppressDeferredTableDefAppend && (deferCatalogCountsAfterQueryDef || deferDaoObjectsCountsToClose);
+        bool deferAcesCounts = !suppressDeferredTableDefAppend && (deferCatalogCountsAfterQueryDef || deferDaoAcesCountsToClose);
         bool allowedWithReserved =
             (request.Route is SchemaRoute.Sql or SchemaRoute.Ado && !request.IsMakeTable)
             || (hasDefault && preparedFk is null && !hasExtendedType)
             || (request.IsMakeTable && preparedFk is null && !request.Fields.Any(f => f.Required))
-            || (request.Route == SchemaRoute.Dao && !hasExtendedType && preparedFk is null && request.AllIndexes.Count == 0 && !request.Fields.Any(f => f.Required))
+            || (request.Route == SchemaRoute.Dao && !hasExtendedType && preparedFk is null && request.AllIndexes.Count == 0)
             || deferCatalogCountsAfterQueryDef;
         if (sessionReserved.Count > 0 && !allowedWithReserved)
         {
@@ -2541,9 +2884,8 @@ public sealed partial class SchemaWriter
                                 || request.Fields.Any(f => f.Required || f.Type == NewFieldType.Guid)
                                 || (request.Route == SchemaRoute.Sql && IsJet4Mdb(PinCopy(0) ?? []))
                                 || workspace.ReleasesAtClose(_cache)))))
-                || daoHasPreAppendProps
+                || (request.Route == SchemaRoute.Dao && !exclusiveSession && !daoWithDraftIndexes)
                 || deferCatalogCountsAfterQueryDef);
-        bool daoWithDraftIndexes = request.Route == SchemaRoute.Dao && request.AllIndexes.Count > 0;
         if (daoWithDraftIndexes && workspace.IsExclusiveSession(_cache) && IsJet4Mdb(PinCopy(0) ?? []))
         {
             return new SchemaOutcome(new SchemaRefusal(null, "DAO TableDefs.Append with draft indexes in an exclusive session is not recorded (evidence/r-q52-ddl-make-domain/dao-idx-empty-accdb, dao-idx-empty-mdb record shared sessions)"), default, _pageCount, PublishedAny: flushedPriorDeferred);
@@ -2560,7 +2902,7 @@ public sealed partial class SchemaWriter
         AcceptOutcome accepted = workspace.AcceptSchemaChange(
             _cache,
             ObjectSemantics,
-            p => CompileCreateTable(p, compileRequest, preparedFk, dateCreateBits, dateUpdateBits, initialLvProp: null, firstDaoStep: request.Route == SchemaRoute.Dao && daoSteps.Count > 0 ? daoSteps[0] : null, out tdefPage, out _, out objectRow, out _, out extent, absorbedDeferred, sessionReserved, useSessionExtentReservation, deferCatalogCounts: deferCatalogCounts, allowNonContiguousReserved: !isAdox && workspace.AllowNonContiguousReserved(_cache) && (allowSharedRollbackExtent || (!request.IsMakeTable && !exclusiveSession && (workspace.Depth == 0 ? request.Route is SchemaRoute.Sql or SchemaRoute.Ado : request.Route == SchemaRoute.Dao))), allowSharedLvalPage: exclusiveSession || isAdox || allowSqlSinglePkSharedLval, deferAcesCounts: deferAcesCounts, reusableExtentSession: !isAdox && workspace.Depth == 0 && !exclusiveSession && workspace.HasReusableExtentSession(_cache), allowPastExtentGap: !exclusiveSession),
+            p => CompileCreateTable(p, compileRequest, preparedFk, dateCreateBits, dateUpdateBits, initialLvProp: null, firstDaoStep: request.Route == SchemaRoute.Dao && daoSteps.Count > 0 ? daoSteps[0] : null, out tdefPage, out _, out objectRow, out _, out extent, absorbedDeferred, sessionReserved, useSessionExtentReservation, deferCatalogCounts: deferCatalogCounts, allowNonContiguousReserved: !isAdox && workspace.AllowNonContiguousReserved(_cache) && (allowSharedRollbackExtent || (!request.IsMakeTable && !exclusiveSession && (workspace.Depth == 0 ? request.Route is SchemaRoute.Sql or SchemaRoute.Ado : request.Route == SchemaRoute.Dao))), allowSharedLvalPage: request.Route == SchemaRoute.Dao || exclusiveSession || isAdox || allowSqlSinglePkSharedLval, deferAcesCounts: deferAcesCounts, reusableExtentSession: !isAdox && workspace.Depth == 0 && !exclusiveSession && workspace.HasReusableExtentSession(_cache), allowPastExtentGap: !exclusiveSession),
             allowPendingDeferredKind: absorbedDeferred?.Kind,
             baseExtentPages: _pageCount);
         if (!accepted.Accepted)
@@ -2582,6 +2924,17 @@ public sealed partial class SchemaWriter
         }
         if (daoSteps.Count == 0 && !daoWithDraftIndexes)
         {
+            if (deferDaoObjectsCountsToClose)
+            {
+                TableDefinition objectsDefZero = _catalog.ObjectTable;
+                int[] objIdxIncrementsZero = [.. objectsDefZero.PhysicalIndexes.Select(i => i.Number)];
+                workspace.AppendDeferredCloseEdits(_cache, [new PageEdit(objectsDefZero.FirstPage, new TableDefUniqueCountsDelta(objIdxIncrementsZero, _d, rowCountDelta: 1), PageRole.Catalog)]);
+            }
+            if (deferDaoAcesCountsToClose && SystemTable("MSysACEs", out _) is { } acesDefZero)
+            {
+                int[] aceIdxIncrementsZero = acesDefZero.PhysicalIndexes.Count > 0 ? [acesDefZero.PhysicalIndexes[0].Number] : [];
+                workspace.AppendDeferredCloseEdits(_cache, [new PageEdit(acesDefZero.FirstPage, new TableDefUniqueCountsDelta(aceIdxIncrementsZero, _d, rowCountDelta: DefaultAdminSecurity.NewTableAces.Count), PageRole.Catalog)]);
+            }
             // evidence/r-q46-dao-ddl-multi/cf-autoincr-accdb, cf-autoincr-mdb: AutoNumber-only table writes 0 LvProp
             // properties (no Commit 2 to force Commit 1 synchronously, so ACE's write-behind writes Commit 1 at ~500ms:
             // 0 B at after-append-return, +1 at after-append-1500ms, +1 at after-close = +2 total). Per
@@ -2598,7 +2951,7 @@ public sealed partial class SchemaWriter
             AcceptOutcome step = workspace.AcceptSchemaChange(
                 _cache,
                 ObjectSemantics,
-                p => CompileDaoPropertyStep(p, objectRow, propStep, dateUpdateBits, published, sessionReserved: stepReserved, useSessionExtentReservation: false, allowSharedLvalPage: exclusiveSession || daoWithDraftIndexes || isAdox, out extent));
+                p => CompileDaoPropertyStep(p, objectRow, propStep, dateUpdateBits, published, sessionReserved: stepReserved, useSessionExtentReservation: false, allowSharedLvalPage: request.Route == SchemaRoute.Dao || exclusiveSession || daoWithDraftIndexes || isAdox, out extent));
             bool stepOk = workspace.Depth > 0 ? step.Accepted : Published(step);
             if (!stepOk)
             {
@@ -2661,8 +3014,19 @@ public sealed partial class SchemaWriter
         {
             TableDefinition objectsDef = _catalog.ObjectTable;
             int[] objIdxIncrements = [.. objectsDef.PhysicalIndexes.Select(i => i.Number)];
-            deferredTdefEdits.Add(new PageEdit(objectsDef.FirstPage, new TableDefUniqueCountsDelta(objIdxIncrements, _d, rowCountDelta: 1), PageRole.Catalog));
-            deferredTdefFootprint.Add(new LockResource(objectsDef.FirstPage, LockPurpose.TableDef));
+            var objCountEdit = new PageEdit(objectsDef.FirstPage, new TableDefUniqueCountsDelta(objIdxIncrements, _d, rowCountDelta: 1), PageRole.Catalog);
+            if (deferCatalogCountsAfterQueryDef)
+            {
+                deferredTdefEdits.Add(objCountEdit);
+                deferredTdefFootprint.Add(new LockResource(objectsDef.FirstPage, LockPurpose.TableDef));
+            }
+            else
+            {
+                // evidence/r-q49-dt2-draftprops/draft-field-defaults-*, draft-field-attrs-ordpos-*, draft-props-errors-*:
+                // MSysObjects TableDef counts for tables without DefaultValue/ValidationRule/Expression/BigInt/DateTime2
+                // defer until Database.Close (not flushed by the 1500 ms deferred-TableDef pause).
+                workspace.AppendDeferredCloseEdits(_cache, [objCountEdit]);
+            }
         }
         if (deferAcesCounts && SystemTable("MSysACEs", out _) is { } acesDef)
         {
@@ -2689,6 +3053,304 @@ public sealed partial class SchemaWriter
                 QueuedAt: workspace.Clock(),
                 PendingTableDefPage: tdefPage));
         return new SchemaOutcome(null, accepted, extent, PublishedAny: true);
+    }
+
+    /// <summary>
+    /// Failed shared-session DAO <c>TableDefs.Append</c> rollback matching all 7 error cases of
+    /// <c>evidence/r-q49-dt2-draftprops/draft-props-errors-accdb</c> (pages 44–61) and
+    /// <c>draft-props-errors-mdb</c> (pages 21–38):
+    /// <list type="bullet">
+    /// <item><see cref="DaoDraftFailStage.BeforeFieldAdded"/> (<c>E_AutoText</c> 3001, <c>E_TwoAuto</c> 3090,
+    /// <c>E_Text256</c> 3017) with 0 prefix LvProp steps: single commit creating + dropping TDEF
+    /// (<c>DefinitionLength = 0x0FF8</c> when 0 columns) and map page (2 deleted rows), inserting + deleting
+    /// <c>MSysObjects</c> and <c>MSysACEs</c>, draining prior deferred close counts, and queueing pages in
+    /// <see cref="PhysicalChange.ReleasedAtClose"/>.</item>
+    /// <item><see cref="DaoDraftFailStage.DuringFieldProperty"/> (<c>E_FValSyn</c> 3320, <c>E_FValCross</c> 3783,
+    /// <c>E_BadDefSyn</c> 3320): commits prefix fields + failing field's <c>Required=False</c> (spilling LvProp LVAL on
+    /// <c>E_FValCross</c>), then shrinks TDEF in-place (preserving leftover column tail with <c>00 00</c> after
+    /// <c>FF FF</c>), drops TDEF (<c>0x08</c>), deletes <c>MSysObjects</c> (releasing emptied LVAL page <c>0x09</c>),
+    /// deletes <c>MSysACEs</c> and map rows, and drains prior deferred close counts.</item>
+    /// <item><see cref="DaoDraftFailStage.DuringTableProperty"/> (<c>E_TdValMiss</c> 3799): commits all fields, then
+    /// drops TDEF intact (<c>0x08</c>) with the same catalog cleanup.</item>
+    /// </list>
+    /// </summary>
+    private SchemaOutcome CreateTableDaoDraftErrorRollback(
+        TransactionCoordinator workspace,
+        CreateTableRequest request,
+        DaoDraftErrorInfo draftError,
+        ulong dateCreateBits,
+        ulong dateUpdateBits,
+        IReadOnlyList<uint> sessionReserved,
+        SchemaRefusal refused)
+    {
+        if (workspace.Depth > 0 || workspace.IsExclusiveSession(_cache) || request.AllIndexes.Count > 0 || request.ForeignKey is not null)
+        {
+            return new SchemaOutcome(
+                new SchemaRefusal(null, $"DAO TableDefs.Append error {draftError.Error} rollback outside shared depth-0 non-indexed session is not recorded (r-q49-dt2-draftprops/draft-props-errors-*)"),
+                default,
+                _pageCount);
+        }
+        if (HasPendingCatalogCloseEdits(workspace) || workspace.HasDeferredDeleteCounts(_cache) || workspace.PendingRolledBackPages(_cache).Count > 0)
+        {
+            return new SchemaOutcome(
+                new SchemaRefusal(null, $"DAO TableDefs.Append error {draftError.Error} rollback while pending catalog close edits, deferred delete counts, or rolled-back pages exist is not recorded"),
+                default,
+                _pageCount);
+        }
+        if (sessionReserved.Count < 2)
+        {
+            return new SchemaOutcome(
+                new SchemaRefusal(null, $"DAO TableDefs.Append error {draftError.Error} rollback without an active 32-page session extent reservation ({sessionReserved.Count} reserved pages) is not recorded (r-q49-dt2-draftprops/draft-props-errors-*)"),
+                default,
+                _pageCount);
+        }
+        DeferredCatalogCommit? absorbedDeferred = null;
+        bool flushedPriorDeferred = false;
+        if (workspace.TryPeekDeferredCatalogCommit(_cache, out DeferredCatalogCommit? priorDeferred))
+        {
+            if (priorDeferred!.Kind != DeferredCatalogCommitKind.TableDefAppend)
+            {
+                return new SchemaOutcome(
+                    new SchemaRefusal(null, $"DAO TableDefs.Append error {draftError.Error} rollback while a non-TableDefAppend deferred catalog commit is pending is not recorded"),
+                    default,
+                    _pageCount);
+            }
+            if (priorDeferred.QueuedAt is { } queuedAt)
+            {
+                TimeSpan elapsed = workspace.Clock() - queuedAt;
+                if (elapsed < TransactionCoordinator.ObservedSameBurstMax)
+                {
+                    absorbedDeferred = priorDeferred;
+                }
+                else if (elapsed >= TransactionCoordinator.ObservedNewBurstMin)
+                {
+                    (MutationOpen flushOpen, string? flushDetail) = workspace.FlushDeferredCatalogCommit(_cache);
+                    if (flushOpen != MutationOpen.None)
+                    {
+                        return new SchemaOutcome(null, new AcceptOutcome(false, null, flushOpen, flushDetail), _pageCount);
+                    }
+                    flushedPriorDeferred = true;
+                }
+                else
+                {
+                    return new SchemaOutcome(
+                        null,
+                        new AcceptOutcome(
+                            false,
+                            null,
+                            MutationOpen.CommitBurstGap,
+                            $"elapsed {elapsed.TotalSeconds:F3} s since the previous DAO TableDefs.Append falls in the unobserved [{TransactionCoordinator.ObservedSameBurstMax.TotalSeconds:F2} s, {TransactionCoordinator.ObservedNewBurstMin.TotalSeconds:F1} s) deferred-TableDef window"),
+                        _pageCount);
+                }
+            }
+            else
+            {
+                absorbedDeferred = priorDeferred;
+            }
+        }
+        IReadOnlyList<PageEdit> drainedCloseEdits = workspace.PeekDeferredCloseEdits(_cache);
+        const bool reserveExtent = false;
+
+        if (draftError.Stage == DaoDraftFailStage.BeforeFieldAdded)
+        {
+            NewField[] prefix = [.. request.Fields.Take(draftError.FailingFieldIndex)];
+            if (prefix.Any(static f => f.Expression is not null || f.Type is NewFieldType.Memo or NewFieldType.Ole or NewFieldType.BigInt or NewFieldType.DateTime2 || f.OrdinalPosition is not null))
+            {
+                return new SchemaOutcome(
+                    new SchemaRefusal(null, $"DAO TableDefs.Append error {draftError.Error} rollback with Memo/OLE/Calculated/Extended/OrdinalPosition prefix is not recorded"),
+                    default,
+                    _pageCount,
+                    PublishedAny: flushedPriorDeferred);
+            }
+            List<DaoPropertyStep> prefixSteps = BuildDaoPropertySteps(prefix);
+            if (prefixSteps.Count > 0)
+            {
+                return new SchemaOutcome(
+                    new SchemaRefusal(null, $"DAO TableDefs.Append error {draftError.Error} rollback after {prefixSteps.Count} committed LvProp prefix step(s) is not recorded (r-q49-dt2-draftprops/draft-props-errors-* records 0-step prefixes)"),
+                    default,
+                    _pageCount,
+                    PublishedAny: flushedPriorDeferred);
+            }
+            CreateTableRequest prefixReq = request with { Fields = prefix, ValidationRule = null, ValidationText = null, RuleBinder = null };
+            ulong extent = _pageCount;
+            AcceptOutcome combined = workspace.AcceptSchemaChange(
+                _cache,
+                ObjectSemantics,
+                p => CompileCreateAndDropDaoTable(
+                    p,
+                    prefixReq,
+                    dateCreateBits,
+                    dateUpdateBits,
+                    absorbedDeferred,
+                    drainedCloseEdits,
+                    sessionReserved,
+                    reserveExtent,
+                    out extent),
+                allowPendingDeferredKind: absorbedDeferred?.Kind,
+                baseExtentPages: _pageCount);
+            if (!Published(combined))
+            {
+                return new SchemaOutcome(null, combined, _pageCount, PublishedAny: flushedPriorDeferred);
+            }
+            if (absorbedDeferred is not null)
+            {
+                workspace.ClearDeferredCatalogCommit(_cache);
+            }
+            if (drainedCloseEdits.Count > 0)
+            {
+                workspace.ClearDeferredCloseEdits(_cache);
+            }
+            return new SchemaOutcome(refused, combined, extent, PublishedAny: true);
+        }
+
+        if (draftError.Stage is DaoDraftFailStage.DuringFieldProperty or DaoDraftFailStage.DuringTableProperty)
+        {
+            bool shrinkLastColumn = draftError.Stage == DaoDraftFailStage.DuringFieldProperty;
+            int addedCount = shrinkLastColumn ? draftError.FailingFieldIndex + 1 : request.Fields.Count;
+            NewField[] addedFields = new NewField[addedCount];
+            for (int i = 0; i < addedCount; i++)
+            {
+                NewField src = request.Fields[i];
+                if (src.Expression is not null || src.Type is NewFieldType.Memo or NewFieldType.Ole or NewFieldType.BigInt or NewFieldType.DateTime2 || src.OrdinalPosition is not null)
+                {
+                    return new SchemaOutcome(
+                        new SchemaRefusal(null, $"DAO TableDefs.Append error {draftError.Error} rollback with Memo/OLE/Calculated/Extended/OrdinalPosition column '{src.Name}' is not recorded"),
+                        default,
+                        _pageCount,
+                        PublishedAny: flushedPriorDeferred);
+                }
+                if (shrinkLastColumn && i == addedCount - 1)
+                {
+                    int propCount = (src.DefaultValue is not null ? 1 : 0) + (src.ValidationRule is not null ? 1 : 0) + (src.ValidationText is not null ? 1 : 0);
+                    if (src.Type != NewFieldType.Long || src.Required || src.AllowZeroLength || propCount != 1 || src.ValidationText is not null)
+                    {
+                        return new SchemaOutcome(
+                            new SchemaRefusal(null, $"DAO TableDefs.Append error {draftError.Error} rollback on non-Long, Required/AZL, or multi-property failing field '{src.Name}' is not recorded (r-q49-dt2-draftprops/draft-props-errors-* records single DefaultValue or ValidationRule on Long)"),
+                            default,
+                            _pageCount,
+                            PublishedAny: flushedPriorDeferred);
+                    }
+                    addedFields[i] = src with { DefaultValue = null, ValidationRule = null, ValidationText = null };
+                }
+                else
+                {
+                    if (src.Type != NewFieldType.Long || src.Required || src.AllowZeroLength || src.DefaultValue is not null || src.ValidationRule is not null || src.ValidationText is not null)
+                    {
+                        return new SchemaOutcome(
+                            new SchemaRefusal(null, $"DAO TableDefs.Append error {draftError.Error} rollback with decorated or non-Long prefix column '{src.Name}' is not recorded (r-q49-dt2-draftprops/draft-props-errors-* records plain Long prefix columns)"),
+                            default,
+                            _pageCount,
+                            PublishedAny: flushedPriorDeferred);
+                    }
+                    addedFields[i] = src;
+                }
+            }
+            CreateTableRequest addedReq = request with { Fields = addedFields, ValidationRule = null, ValidationText = null, RuleBinder = null };
+            List<DaoPropertyStep> steps = BuildDaoPropertySteps(addedReq.Fields);
+            if (steps.Count == 0)
+            {
+                return new SchemaOutcome(
+                    new SchemaRefusal(null, $"DAO TableDefs.Append error {draftError.Error} rollback with 0 LvProp steps is not recorded"),
+                    default,
+                    _pageCount,
+                    PublishedAny: flushedPriorDeferred);
+            }
+            if (CheckLvPropSteps(addedReq, steps, allowMultiLvalWrite: true, allowWithIndexesAndSharedLval: false, sessionReserved: sessionReserved, allowSharedLval: true) is { } lvRefusal)
+            {
+                return new SchemaOutcome(lvRefusal, default, _pageCount, PublishedAny: flushedPriorDeferred);
+            }
+            ulong extent = _pageCount;
+            uint tdefPage = 0;
+            uint mapPage = 0;
+            RowId objectRow = default;
+            List<RowId> aceRows = [];
+            AcceptOutcome createStep = workspace.AcceptSchemaChange(
+                _cache,
+                ObjectSemantics,
+                p => CompileCreateTable(
+                    p,
+                    addedReq,
+                    preparedFk: null,
+                    dateCreateBits,
+                    dateUpdateBits,
+                    initialLvProp: null,
+                    firstDaoStep: steps[0],
+                    out tdefPage,
+                    out mapPage,
+                    out objectRow,
+                    out aceRows,
+                    out extent,
+                    absorbedDeferred: absorbedDeferred,
+                    sessionReserved: sessionReserved,
+                    useSessionExtentReservation: reserveExtent,
+                    deferCatalogCounts: false,
+                    allowSharedLvalPage: true,
+                    deferAcesCounts: false,
+                    unfinalizedLastColumnId: shrinkLastColumn),
+                allowPendingDeferredKind: absorbedDeferred?.Kind,
+                baseExtentPages: _pageCount);
+            if (!Published(createStep))
+            {
+                return new SchemaOutcome(null, createStep, _pageCount);
+            }
+            if (absorbedDeferred is not null)
+            {
+                workspace.ClearDeferredCatalogCommit(_cache);
+            }
+            for (int s = 1; s < steps.Count; s++)
+            {
+                DaoPropertyStep propStep = steps[s];
+                ulong published = extent;
+                IReadOnlyList<uint> stepReserved = workspace.SessionReservedPages(_cache);
+                AcceptOutcome step = workspace.AcceptSchemaChange(
+                    _cache,
+                    ObjectSemantics,
+                    p => CompileDaoPropertyStep(p, objectRow, propStep, dateUpdateBits, published, sessionReserved: stepReserved, useSessionExtentReservation: false, allowSharedLvalPage: true, out extent));
+                if (!Published(step))
+                {
+                    return new SchemaOutcome(null, step, Math.Max(published, _cache.KnownExtentPages), PublishedAny: true);
+                }
+            }
+            TableDefSpec? shrunkSpec = null;
+            if (shrinkLastColumn)
+            {
+                TableDefSpec addedSpec = Spec(addedReq, mapPage);
+                List<ColumnSpec> keptCols = [.. addedSpec.Columns.Take(addedSpec.Columns.Count - 1)];
+                ushort keptVars = (ushort)keptCols.Count(static c => (c.Flags & 0x01) == 0);
+                shrunkSpec = addedSpec with
+                {
+                    MaxColumns = (ushort)addedSpec.Columns.Count,
+                    VariableColumns = keptVars,
+                    Columns = keptCols,
+                };
+            }
+            ulong publishedBeforeDrop = extent;
+            AcceptOutcome dropStep = workspace.AcceptSchemaChange(
+                _cache,
+                ObjectSemantics,
+                p => CompileDropCreatedTable(
+                    p,
+                    tdefPage,
+                    mapPage,
+                    objectRow,
+                    aceRows,
+                    publishedBeforeDrop,
+                    queueReleasedAtClose: true,
+                    shrunkTableDefSpec: shrunkSpec,
+                    extraCloseEdits: drainedCloseEdits,
+                    catalogDelete: true));
+            if (!Published(dropStep))
+            {
+                return new SchemaOutcome(null, dropStep, Math.Max(publishedBeforeDrop, _cache.KnownExtentPages), PublishedAny: true);
+            }
+            if (drainedCloseEdits.Count > 0)
+            {
+                workspace.ClearDeferredCloseEdits(_cache);
+            }
+            return new SchemaOutcome(refused, dropStep, extent, PublishedAny: true);
+        }
+
+        return new SchemaOutcome(new SchemaRefusal(null, $"unhandled DAO draft error stage {draftError.Stage}"), default, _pageCount);
     }
 
     /// <summary>
@@ -6140,9 +6802,31 @@ public sealed partial class SchemaWriter
         }
         DeferredCatalogCommit? priorDeferred = null;
         bool exclusiveAccdb = !isJet4Mdb && workspace.IsExclusiveSession(_cache);
-        IReadOnlyList<PageEdit> absorbedCloseEdits = exclusiveAccdb && !HasNonObjectRowCatalogCloseEdits(workspace)
-            ? workspace.PeekDeferredCloseEdits(_cache)
-            : [];
+        IReadOnlyList<PageEdit> allCloseEdits = workspace.PeekDeferredCloseEdits(_cache);
+        List<PageEdit> absorbedCloseEdits = [];
+        List<PageEdit> remainingCloseEdits = [];
+        if (exclusiveAccdb && !HasNonObjectRowCatalogCloseEdits(workspace))
+        {
+            absorbedCloseEdits.AddRange(allCloseEdits);
+        }
+        else if (!exclusiveAccdb && !HasPendingCatalogCloseEdits(workspace))
+        {
+            // evidence/r-q61-ready-gate/dao-draft-setters-after-attach-txn-accdb (0ce50534c5): pre-Close DAO TableDef.Name
+            // rename absorbs pending MSysObjects count edits (page 2) while leaving MSysACEs counts (page 3) deferred
+            // until Database.Close.
+            uint objectsPage = _catalog.ObjectTable.FirstPage;
+            foreach (PageEdit edit in allCloseEdits)
+            {
+                if (edit.Page == objectsPage && edit.Delta is TableDefUniqueCountsDelta)
+                {
+                    absorbedCloseEdits.Add(edit);
+                }
+                else
+                {
+                    remainingCloseEdits.Add(edit);
+                }
+            }
+        }
         if (workspace.HasDeferredDeleteCounts(_cache)
             || (workspace.TryPeekDeferredCatalogCommit(_cache, out priorDeferred) && priorDeferred!.Kind != DeferredCatalogCommitKind.TableDefAppend)
             || (exclusiveAccdb ? HasNonObjectRowCatalogCloseEdits(workspace) : HasPendingCatalogCloseEdits(workspace)))
@@ -6224,6 +6908,10 @@ public sealed partial class SchemaWriter
             if (absorbedCloseEdits.Count > 0)
             {
                 workspace.ClearDeferredCloseEdits(_cache);
+                if (remainingCloseEdits.Count > 0)
+                {
+                    workspace.AppendDeferredCloseEdits(_cache, remainingCloseEdits);
+                }
             }
         }
         return new SchemaOutcome(null, accepted, _pageCount, PublishedAny: Published(accepted));
@@ -10911,7 +11599,8 @@ public sealed partial class SchemaWriter
         bool allowSharedLvalPage = false,
         bool? deferAcesCounts = null,
         bool reusableExtentSession = false,
-        bool allowPastExtentGap = false)
+        bool allowPastExtentGap = false,
+        bool unfinalizedLastColumnId = false)
     {
         tdefPage = 0;
         mapPage = 0;
@@ -10973,6 +11662,14 @@ public sealed partial class SchemaWriter
             leaves.Add(leaf);
         }
         TableDefSpec spec = Spec(request, mapPage);
+        if (unfinalizedLastColumnId && spec.Columns.Count > 0)
+        {
+            // evidence/r-q49-dt2-draftprops/draft-props-errors-accdb (p50 0x61) & -mdb (p27 0x61):
+            // when a field fails validation before OrdinalPosition finalization, its in-progress descriptor's ColumnId is 0.
+            List<ColumnSpec> adjustedCols = [.. spec.Columns];
+            adjustedCols[^1] = adjustedCols[^1] with { ColumnId = 0 };
+            spec = spec with { Columns = adjustedCols };
+        }
         for (int i = 0; i < initialIndexCount; i++)
         {
             spec = WithIndex(spec, request.AllIndexes[i], new RowLocator(mapPage, (byte)(2 + i)), leaves[i]);
@@ -11288,11 +11985,160 @@ public sealed partial class SchemaWriter
     }
 
     /// <summary>
+    /// Compile a single-commit create-and-drop for a failed DAO <c>TableDefs.Append</c> with 0 prefix LvProp steps
+    /// (<c>evidence/r-q49-dt2-draftprops/draft-props-errors-accdb</c> pages 44–47 &amp; 60–61, <c>-mdb</c> pages 21–24
+    /// &amp; 37–38: <c>E_AutoText</c> 3001, <c>E_TwoAuto</c> 3090, <c>E_Text256</c> 3017).
+    /// </summary>
+    private CompiledChange CompileCreateAndDropDaoTable(
+        FileParticipant p,
+        CreateTableRequest prefixRequest,
+        ulong dateCreateBits,
+        ulong dateUpdateBits,
+        DeferredCatalogCommit? absorbedDeferred,
+        IReadOnlyList<PageEdit> extraCloseEdits,
+        IReadOnlyList<uint> sessionReserved,
+        bool useSessionExtentReservation,
+        out ulong extent)
+    {
+        extent = _pageCount;
+        var work = new Work(p);
+        if (absorbedDeferred is not null)
+        {
+            foreach (PageEdit edit in absorbedDeferred.Edits)
+            {
+                if (!work.Apply(edit))
+                {
+                    return work.NotWritten();
+                }
+            }
+        }
+        var allocator = new PageAllocator(_cache, _d, _pageCount, sessionReserved);
+        uint firstFreeBefore = 0;
+        byte[] globalMapBefore = [];
+        bool captureForExtent = useSessionExtentReservation && !allocator.HasSessionReservedPages;
+        if (captureForExtent && !allocator.TryCaptureGlobalFreeMap(p.Overlay, out firstFreeBefore, out globalMapBefore, out string? captureFailure, allowFreeInsideExtent: true))
+        {
+            return NotWritten(captureFailure);
+        }
+        if (work.Allocate(allocator) is not { } tdefPage
+            || work.Allocate(allocator) is not { } mapPage)
+        {
+            return work.NotWritten();
+        }
+        extent = allocator.ExtentPages;
+        TableDefSpec spec = Spec(prefixRequest, mapPage);
+        byte[] tdefBytes = new byte[_d.PageSize];
+        TableDefEncoder.Encode(tdefBytes, spec, _d);
+        if (spec.Columns.Count == 0)
+        {
+            // evidence/r-q49-dt2-draftprops/draft-props-errors-accdb (p44, p60 offset 0x08) & -mdb (p21, p37):
+            // a freshly initialized 0-column TableDef page carries DefinitionLength = 0x0FF8 (PageSize - 8) until a column is added.
+            _d.TableDef.DefinitionLength.Write(tdefBytes, (ulong)(_d.PageSize - _d.TableDef.ContinuationDataOffset));
+        }
+        tdefBytes[_d.DataPage.Kind.Offset] = DroppedTableDefKind;
+        byte[] mapBytes = new byte[_d.PageSize];
+        MapPages.Initialize(mapBytes, [[], []], _d);
+        if (!work.Apply(new PageEdit(tdefPage, new WholePage(tdefBytes), PageRole.Catalog))
+            || !work.Apply(new PageEdit(mapPage, new WholePage(mapBytes), PageRole.Map))
+            || !work.Apply(new PageEdit(mapPage, new DataPageDeleteDelta(0, _d), PageRole.Map))
+            || !work.Apply(new PageEdit(mapPage, new DataPageDeleteDelta(1, _d), PageRole.Map)))
+        {
+            return work.NotWritten();
+        }
+        if (PinCopy(0) is not { } page0)
+        {
+            return NotWritten("page 0 could not be read for the SID keystream");
+        }
+        byte[] keystream = DefaultAdminSecurity.Keystream(page0, _d);
+        TableDefinition objects = _catalog.ObjectTable;
+        NativeValue[] row = new NativeValue[objects.Columns.Count];
+        Array.Fill(row, NativeValue.Null);
+        Set(objects, row, "Id", Long((int)tdefPage));
+        Set(objects, row, "ParentId", Long(_catalog.TablesContainer!.Value));
+        Set(objects, row, "Name", new NativeValue(NativeKind.Text) { Text = prefixRequest.Name });
+        Set(objects, row, "Type", new NativeValue(NativeKind.Integer) { Integer = TableObjectType });
+        Set(objects, row, "Flags", Long(NewTableFlags));
+        Set(objects, row, "DateCreate", new NativeValue(NativeKind.DateTime) { Bits = dateCreateBits });
+        Set(objects, row, "DateUpdate", new NativeValue(NativeKind.DateTime) { Bits = dateUpdateBits });
+        Set(objects, row, "Owner", new NativeValue(NativeKind.Binary) { Bytes = DefaultAdminSecurity.Mask(DefaultAdminSecurity.Admin, keystream) });
+        if (!work.Insert(this, objects, row, out RowId objectRow, extent: allocator.ExtentPages, externalAllocator: allocator))
+        {
+            return work.NotWritten();
+        }
+        if (SystemTable("MSysACEs", out string? acesFailure) is not { } aces)
+        {
+            return NotWritten(acesFailure);
+        }
+        List<RowId> aceRows = [];
+        foreach ((byte[] sid, int acm) in DefaultAdminSecurity.NewTableAces)
+        {
+            NativeValue[] ace = new NativeValue[aces.Columns.Count];
+            Array.Fill(ace, NativeValue.Null);
+            Set(aces, ace, "ObjectId", Long((int)tdefPage));
+            Set(aces, ace, "SID", new NativeValue(NativeKind.Binary) { Bytes = DefaultAdminSecurity.Mask(sid, keystream) });
+            Set(aces, ace, "ACM", Long(acm));
+            Set(aces, ace, "FInheritable", new NativeValue(NativeKind.Boolean) { Boolean = false });
+            if (!work.Insert(this, aces, ace, out RowId aceRow, extent: allocator.ExtentPages, externalAllocator: allocator))
+            {
+                return work.NotWritten();
+            }
+            aceRows.Add(aceRow);
+        }
+        if (!work.Delete(this, objects, objectRow, allocator.ExtentPages, catalogDelete: true))
+        {
+            return work.NotWritten();
+        }
+        foreach (RowId aceRow in aceRows)
+        {
+            if (!work.Delete(this, aces, aceRow, allocator.ExtentPages, catalogDelete: true))
+            {
+                return work.NotWritten();
+            }
+        }
+        foreach (PageEdit closeEdit in extraCloseEdits)
+        {
+            if (!work.Apply(closeEdit))
+            {
+                return work.NotWritten();
+            }
+        }
+        List<uint> releasedAtClose = [tdefPage, mapPage];
+        List<uint> reservedExtentPages = [];
+        if (captureForExtent && allocator.AllocatedCount > 0 && CanReserveWithinBlock(allocator, firstFreeBefore, globalMapBefore))
+        {
+            List<PageEdit> reserveEdits = [];
+            List<uint> reserved = [];
+            if (!allocator.TryReserveExtent(firstFreeBefore, globalMapBefore, reserveEdits, reserved, out string? reserveFailure, allowCrossByteWithinBlock: true))
+            {
+                work.Fail(reserveFailure!);
+                return work.NotWritten();
+            }
+            foreach (PageEdit edit in reserveEdits)
+            {
+                if (!work.Apply(edit))
+                {
+                    return work.NotWritten();
+                }
+            }
+            reservedExtentPages.AddRange(reserved);
+            releasedAtClose.AddRange(reserved);
+        }
+        extent = PageAllocator.ExtentOf(_cache, Math.Max(extent, allocator.ExtentPages), p.Overlay);
+        return work.Change(
+            _cache,
+            releasedAtClose,
+            hasReservedExtent: reservedExtentPages.Count > 0,
+            reservedExtentPages: reservedExtentPages,
+            consumedReservedPages: allocator.ConsumedReservedPages);
+    }
+
+    /// <summary>
     /// Compile the rollback drop of a table just inserted in Commit 1 of a failing draft DAO TableDefs.Append
-    /// (evidence/r-q28-schema-write-open/pair-dao-*): deletes the MSysObjects row and its two MSysACEs rows, deletes
-    /// both map rows on <paramref name="mapPage"/>, marks <paramref name="tdefPage"/> kind <see cref="DroppedTableDefKind"/>
-    /// (0x08), and queues <c>[tdefPage, mapPage]</c> in <see cref="PhysicalChange.ReleasedAtClose"/> so page 1 frees
-    /// them at Database.Close.
+    /// (evidence/r-q28-schema-write-open/pair-dao-*, evidence/r-q49-dt2-draftprops/draft-props-errors-*): deletes the
+    /// MSysObjects row (and releases any emptied LvProp LVAL page as 0x09 when <paramref name="catalogDelete"/> is true)
+    /// and its two MSysACEs rows, deletes both map rows on <paramref name="mapPage"/>, optionally shrinks
+    /// <paramref name="tdefPage"/> in-place, marks <paramref name="tdefPage"/> kind <see cref="DroppedTableDefKind"/>
+    /// (0x08), and queues freed pages in <see cref="PhysicalChange.ReleasedAtClose"/> so page 1 frees them at Close.
     /// </summary>
     private CompiledChange CompileDropCreatedTable(
         FileParticipant p,
@@ -11301,27 +12147,30 @@ public sealed partial class SchemaWriter
         RowId objectRow,
         IReadOnlyList<RowId> aceRows,
         ulong currentExtent,
-        bool queueReleasedAtClose = true)
+        bool queueReleasedAtClose = true,
+        TableDefSpec? shrunkTableDefSpec = null,
+        IReadOnlyList<PageEdit>? extraCloseEdits = null,
+        bool catalogDelete = false)
     {
         var work = new Work(p);
         if (SystemTable("MSysACEs", out string? acesFailure) is not { } aces)
         {
             return NotWritten(acesFailure);
         }
-        if (!work.Delete(this, _catalog.ObjectTable, objectRow, currentExtent))
+        List<uint> freedPages = [tdefPage, mapPage];
+        if (!work.Delete(this, _catalog.ObjectTable, objectRow, currentExtent, catalogDelete: catalogDelete, releasedAtClose: catalogDelete ? freedPages : null))
         {
             return work.NotWritten();
         }
         foreach (RowId aceRow in aceRows)
         {
-            if (!work.Delete(this, aces, aceRow, currentExtent))
+            if (!work.Delete(this, aces, aceRow, currentExtent, catalogDelete: catalogDelete))
             {
                 return work.NotWritten();
             }
         }
         var allocator = new PageAllocator(_cache, _d, currentExtent);
-        uint[] freedPages = [tdefPage, mapPage];
-        foreach (uint freed in freedPages)
+        foreach (uint freed in new[] { tdefPage, mapPage })
         {
             if (allocator.Free(p.Overlay, freed, out string? freeFailure) is not { } freeEdit)
             {
@@ -11332,11 +12181,24 @@ public sealed partial class SchemaWriter
                 return work.NotWritten();
             }
         }
+        IPageDelta tdefDropDelta = shrunkTableDefSpec is not null
+            ? new ShrinkAndDropTableDefDelta(shrunkTableDefSpec, _d)
+            : new BytePatch(_d.DataPage.Kind.Offset, [DroppedTableDefKind]);
         if (!work.Apply(new PageEdit(mapPage, new DataPageDeleteDelta(0, _d), PageRole.Map))
             || !work.Apply(new PageEdit(mapPage, new DataPageDeleteDelta(1, _d), PageRole.Map))
-            || !work.Apply(new PageEdit(tdefPage, new BytePatch(_d.DataPage.Kind.Offset, [DroppedTableDefKind]), PageRole.Catalog)))
+            || !work.Apply(new PageEdit(tdefPage, tdefDropDelta, PageRole.Catalog)))
         {
             return work.NotWritten();
+        }
+        if (extraCloseEdits is not null)
+        {
+            foreach (PageEdit closeEdit in extraCloseEdits)
+            {
+                if (!work.Apply(closeEdit))
+                {
+                    return work.NotWritten();
+                }
+            }
         }
         return work.Change(_cache, queueReleasedAtClose ? freedPages : null);
     }
@@ -15580,6 +16442,19 @@ public sealed partial class SchemaWriter
         ushort variables = 0;
         uint autoNumber = 0;
         int autoNumberIncrement = 1;
+        bool anyExplicitOrdinal = false;
+        short maxExplicitOrdinal = -1;
+        for (int i = 0; i < request.Fields.Count; i++)
+        {
+            if (request.Fields[i].OrdinalPosition is { } explicitOrd)
+            {
+                anyExplicitOrdinal = true;
+                if (explicitOrd > maxExplicitOrdinal)
+                {
+                    maxExplicitOrdinal = explicitOrd;
+                }
+            }
+        }
         for (int i = 0; i < request.Fields.Count; i++)
         {
             NewField f = request.Fields[i];
@@ -15588,7 +16463,12 @@ public sealed partial class SchemaWriter
             uint typeInfo = request.Route == SchemaRoute.Dao
                 ? (f.Type == NewFieldType.Text ? sortInfo : 0u)
                 : sortInfo;
-            ushort colId = request.IsMakeTable ? (ushort)(i + 1) : (ushort)i;
+            // evidence/r-q49-dt2-draftprops/draft-field-attrs-ordpos-accdb (pages 45 TOrd, 47 TOrdSame) & -mdb (pages 22, 24):
+            // explicit OrdinalPosition sets ColumnId (unset trailing field receives max(explicit) + 1) while PhysicalNumber,
+            // VariableIndex, and FixedOffset stay in append order and TDEF column descriptors sort stably by ColumnId.
+            ushort colId = anyExplicitOrdinal
+                ? (ushort)(f.OrdinalPosition ?? (short)(maxExplicitOrdinal + 1))
+                : request.IsMakeTable ? (ushort)(i + 1) : (ushort)i;
             if (f.Expression is not null)
             {
                 // r-q59-ready-gate/calc-field-expression-accdb (pg1 page 42): calculated columns always use
@@ -15794,15 +16674,18 @@ public sealed partial class SchemaWriter
                     throw new InvalidOperationException($"Unchecked field type {f.Type}.");
             }
         }
+        List<ColumnSpec> orderedColumns = anyExplicitOrdinal
+            ? [.. columns.OrderBy(static c => c.ColumnId)]
+            : columns;
         return new TableDefSpec(
             TableType: UserTableType,
             RowCount: 0,
             AutoNumber: autoNumber,
-            MaxColumns: (ushort)columns.Count,
+            MaxColumns: (ushort)orderedColumns.Count,
             VariableColumns: variables,
             OwnedMap: new RowLocator(mapPage, 0),
             FreeMap: new RowLocator(mapPage, 1),
-            Columns: columns,
+            Columns: orderedColumns,
             PhysicalIndexes: [],
             LogicalIndexes: [],
             LvalColumnMaps: lvalMaps,
@@ -16522,6 +17405,28 @@ public sealed partial class SchemaWriter
             {
                 throw new FormatViolationException($"TableDef UniqueEntryCount update: {failure}");
             }
+        }
+    }
+
+    /// <summary>
+    /// Shrink a single-page TableDef in place when removing a column that failed validation during draft
+    /// <c>TableDefs.Append</c>, then mark it dropped (<see cref="DroppedTableDefKind"/>, <c>0x08</c>) while preserving
+    /// leftover bytes beyond the 4-byte <c>FF FF 00 00</c> stream terminator
+    /// (<c>evidence/r-q49-dt2-draftprops/draft-props-errors-accdb</c> pages 48, 50, 56; <c>-mdb</c> pages 25, 27, 33).
+    /// </summary>
+    private sealed class ShrinkAndDropTableDefDelta(TableDefSpec shrunkSpec, FormatDescriptor d) : IPageDelta
+    {
+        public void Apply(Span<byte> decodedPage)
+        {
+            byte[] encoded = new byte[d.PageSize];
+            int len = TableDefEncoder.Encode(encoded, shrunkSpec, d);
+            encoded.AsSpan(0, len).CopyTo(decodedPage);
+            if (len + 2 <= decodedPage.Length)
+            {
+                decodedPage[len] = 0;
+                decodedPage[len + 1] = 0;
+            }
+            decodedPage[d.DataPage.Kind.Offset] = DroppedTableDefKind;
         }
     }
 

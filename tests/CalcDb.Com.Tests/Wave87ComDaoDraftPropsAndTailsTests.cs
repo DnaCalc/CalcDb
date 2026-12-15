@@ -100,27 +100,10 @@ public sealed unsafe class Wave87ComDaoDraftPropsAndTailsTests : IDisposable
         Ok(Method(tds, "Append", t1));
         Assert.Empty(_engine.Errors);
 
-        // Appending a second LvProp-spilling table in the same database currently stops at
-        // Catalog SchemaWriter.CheckLvPropSteps (allowWithIndexesAndSharedLval=false for SchemaRoute.Dao).
-        // Verify each of TDefTxt, TDefExpr, and TReqZlen end-to-end on its own database copy below,
-        // and verify the shared-LvProp boundary stays explicitly refused until Wave 88 Track 1.
-        NewTableDefObject t2Same = Recover<NewTableDefObject>(Ok(Method(db, "CreateTableDef", "TDefTxt")));
-        NewFieldsObject t2SameFs = Recover<NewFieldsObject>(Ok(Get(t2Same, "Fields")));
-        Ok(Method(t2SameFs, "Append", Recover<NewFieldObject>(Ok(Method(t2Same, "CreateField", "ID", 4)))));
-        NewFieldObject t2SameF2 = Recover<NewFieldObject>(Ok(Method(t2Same, "CreateField", "S", 10, 20)));
-        Ok(Put(t2SameF2, "DefaultValue", "\"abc\""));
-        Ok(Method(t2SameFs, "Append", t2SameF2));
-        CallResult sharedLvPropRefusal = Method(tds, "Append", t2Same);
-        Assert.NotNull(sharedLvPropRefusal.Failure);
-        Assert.Equal(FailureKind.NotImplemented, sharedLvPropRefusal.Failure!.Kind);
-        Assert.Contains("MSysObjects.LvProp free map already holds 1 page(s)", sharedLvPropRefusal.Failure.Description);
-        Ok(Method(db, "Close"));
-
-        // TDefTxt on fresh copy: ID Long, S Text(20) DefaultValue="\"abc\"" (calls #32..#47)
-        string pathTxt = CopyFixture(fixture, ext);
-        DatabaseObject dbTxt = OpenPath(pathTxt, readOnly: false);
-        DefinitionCollection tdsTxt = Recover<DefinitionCollection>(Ok(Get(dbTxt, "TableDefs")));
-        NewTableDefObject t2 = Recover<NewTableDefObject>(Ok(Method(dbTxt, "CreateTableDef", "TDefTxt")));
+        // Shared MSysObjects.LvProp LVAL page reuse (Wave 88 Item 1): all 4 tables append in the SAME database
+        // (evidence/r-q49-dt2-draftprops/draft-field-defaults-accdb & -mdb calls #8..#125).
+        // TDefTxt: ID Long, S Text(20) DefaultValue="\"abc\"" (calls #32..#47)
+        NewTableDefObject t2 = Recover<NewTableDefObject>(Ok(Method(db, "CreateTableDef", "TDefTxt")));
         NewFieldsObject t2fs = Recover<NewFieldsObject>(Ok(Get(t2, "Fields")));
         NewFieldObject t2f1 = Recover<NewFieldObject>(Ok(Method(t2, "CreateField", "ID", 4)));
         Ok(Method(t2fs, "Append", t2f1));
@@ -129,14 +112,10 @@ public sealed unsafe class Wave87ComDaoDraftPropsAndTailsTests : IDisposable
         Ok(Put(t2f2, "DefaultValue", "\"abc\""));
         Assert.Equal("\"abc\"", TextValue(Ok(Get(t2f2, "DefaultValue"))));
         Ok(Method(t2fs, "Append", t2f2));
-        Ok(Method(tdsTxt, "Append", t2));
-        Ok(Method(dbTxt, "Close"));
+        Ok(Method(tds, "Append", t2));
 
-        // TDefExpr on fresh copy: ID Long, D DateTime DefaultValue="Date()" (calls #56..#70)
-        string pathExpr = CopyFixture(fixture, ext);
-        DatabaseObject dbExpr = OpenPath(pathExpr, readOnly: false);
-        DefinitionCollection tdsExpr = Recover<DefinitionCollection>(Ok(Get(dbExpr, "TableDefs")));
-        NewTableDefObject t3 = Recover<NewTableDefObject>(Ok(Method(dbExpr, "CreateTableDef", "TDefExpr")));
+        // TDefExpr: ID Long, D DateTime DefaultValue="Date()" (calls #56..#70)
+        NewTableDefObject t3 = Recover<NewTableDefObject>(Ok(Method(db, "CreateTableDef", "TDefExpr")));
         NewFieldsObject t3fs = Recover<NewFieldsObject>(Ok(Get(t3, "Fields")));
         NewFieldObject t3f1 = Recover<NewFieldObject>(Ok(Method(t3, "CreateField", "ID", 4)));
         Ok(Method(t3fs, "Append", t3f1));
@@ -144,14 +123,10 @@ public sealed unsafe class Wave87ComDaoDraftPropsAndTailsTests : IDisposable
         Ok(Put(t3f2, "DefaultValue", "Date()"));
         Assert.Equal("Date()", TextValue(Ok(Get(t3f2, "DefaultValue"))));
         Ok(Method(t3fs, "Append", t3f2));
-        Ok(Method(tdsExpr, "Append", t3));
-        Ok(Method(dbExpr, "Close"));
+        Ok(Method(tds, "Append", t3));
 
-        // TReqZlen on fresh copy: ID Long, Req Text(10) Required=True, ZlOn Text(10) AZL=True, ZlOff Text(10) AZL=False, Mem Memo AZL=True (calls #79..#120)
-        string pathReq = CopyFixture(fixture, ext);
-        DatabaseObject dbReq = OpenPath(pathReq, readOnly: false);
-        DefinitionCollection tdsReq = Recover<DefinitionCollection>(Ok(Get(dbReq, "TableDefs")));
-        NewTableDefObject t4 = Recover<NewTableDefObject>(Ok(Method(dbReq, "CreateTableDef", "TReqZlen")));
+        // TReqZlen: ID Long, Req Text(10) Required=True, ZlOn Text(10) AZL=True, ZlOff Text(10) AZL=False, Mem Memo AZL=True (calls #79..#120)
+        NewTableDefObject t4 = Recover<NewTableDefObject>(Ok(Method(db, "CreateTableDef", "TReqZlen")));
         NewFieldsObject t4fs = Recover<NewFieldsObject>(Ok(Get(t4, "Fields")));
         NewFieldObject t4f0 = Recover<NewFieldObject>(Ok(Method(t4, "CreateField", "ID", 4)));
         Ok(Method(t4fs, "Append", t4f0));
@@ -179,76 +154,58 @@ public sealed unsafe class Wave87ComDaoDraftPropsAndTailsTests : IDisposable
         Assert.True(BoolValue(Ok(Get(t4f4, "AllowZeroLength"))));
         Ok(Method(t4fs, "Append", t4f4));
 
-        Ok(Method(tdsReq, "Append", t4));
-        Ok(Method(dbReq, "Close"));
+        Ok(Method(tds, "Append", t4));
+        Ok(Method(db, "Close"));
 
-        // Reopen each read-only and verify all 4 tables' persisted Field metadata (calls #141..#192)
-        DatabaseObject dbroNum = OpenPath(path, readOnly: true);
-        AssertTableFields(Recover<DefinitionCollection>(Ok(Get(dbroNum, "TableDefs"))), "TDefNum",
+        // Reopen read-only and verify all 4 tables' persisted Field metadata (calls #141..#192)
+        DatabaseObject dbro = OpenPath(path, readOnly: true);
+        DefinitionCollection tdsr = Recover<DefinitionCollection>(Ok(Get(dbro, "TableDefs")));
+        AssertTableFields(tdsr, "TDefNum",
             ("ID", 4, 4, 1, 0, false, false, "", "", ""),
             ("N", 4, 4, 1, 1, false, false, "5", "", ""));
-        Ok(Method(dbroNum, "Close"));
-
-        DatabaseObject dbroTxt = OpenPath(pathTxt, readOnly: true);
-        AssertTableFields(Recover<DefinitionCollection>(Ok(Get(dbroTxt, "TableDefs"))), "TDefTxt",
+        AssertTableFields(tdsr, "TDefTxt",
             ("ID", 4, 4, 1, 0, false, false, "", "", ""),
             ("S", 10, 20, 2, 1, false, false, "\"abc\"", "", ""));
-        Ok(Method(dbroTxt, "Close"));
-
-        DatabaseObject dbroExpr = OpenPath(pathExpr, readOnly: true);
-        AssertTableFields(Recover<DefinitionCollection>(Ok(Get(dbroExpr, "TableDefs"))), "TDefExpr",
+        AssertTableFields(tdsr, "TDefExpr",
             ("ID", 4, 4, 1, 0, false, false, "", "", ""),
             ("D", 8, 8, 1, 1, false, false, "Date()", "", ""));
-        Ok(Method(dbroExpr, "Close"));
-
-        DatabaseObject dbroReq = OpenPath(pathReq, readOnly: true);
-        AssertTableFields(Recover<DefinitionCollection>(Ok(Get(dbroReq, "TableDefs"))), "TReqZlen",
+        AssertTableFields(tdsr, "TReqZlen",
             ("ID", 4, 4, 1, 0, false, false, "", "", ""),
             ("Req", 10, 10, 2, 1, true, false, "", "", ""),
             ("ZlOn", 10, 10, 2, 2, false, true, "", "", ""),
             ("ZlOff", 10, 10, 2, 3, false, false, "", "", ""),
             ("Mem", 12, 0, 2, 4, false, true, "", "", ""));
-        Ok(Method(dbroReq, "Close"));
+        Ok(Method(dbro, "Close"));
 
         // Reopen read-write and test DML enforcement + readback (calls #194..#260)
-        DatabaseObject db2Num = OpenPath(path, readOnly: false);
-        Ok(Method(db2Num, "Execute", "INSERT INTO TDefNum (ID) VALUES (1)", 128));
-        Ok(Method(db2Num, "Close"));
-
-        DatabaseObject db2Txt = OpenPath(pathTxt, readOnly: false);
-        Ok(Method(db2Txt, "Execute", "INSERT INTO TDefTxt (ID) VALUES (1)", 128));
-        Ok(Method(db2Txt, "Close"));
-
-        DatabaseObject db2Req = OpenPath(pathReq, readOnly: false);
-        Ok(Method(db2Req, "Execute", "INSERT INTO TReqZlen (ID, Req, ZlOn, ZlOff, Mem) VALUES (1, 'ok', '', 'x', '')", 128));
+        DatabaseObject db2 = OpenPath(path, readOnly: false);
+        Ok(Method(db2, "Execute", "INSERT INTO TDefNum (ID) VALUES (1)", 128));
+        Ok(Method(db2, "Execute", "INSERT INTO TDefTxt (ID) VALUES (1)", 128));
+        Ok(Method(db2, "Execute", "INSERT INTO TReqZlen (ID, Req, ZlOn, ZlOff, Mem) VALUES (1, 'ok', '', 'x', '')", 128));
         AssertDaoError(
-            Method(db2Req, "Execute", "INSERT INTO TReqZlen (ID, ZlOn, ZlOff) VALUES (2, '', 'x')", 128),
+            Method(db2, "Execute", "INSERT INTO TReqZlen (ID, ZlOn, ZlOff) VALUES (2, '', 'x')", 128),
             3314, "DAO.Database", "You must enter a value in the 'TReqZlen.Req' field.", publishesErrorInfo: false);
         AssertDaoError(
-            Method(db2Req, "Execute", "INSERT INTO TReqZlen (ID, Req, ZlOff) VALUES (3, 'ok', '')", 128),
+            Method(db2, "Execute", "INSERT INTO TReqZlen (ID, Req, ZlOff) VALUES (3, 'ok', '')", 128),
             3315, "DAO.Database", "Field 'TReqZlen.ZlOff' cannot be a zero-length string.", publishesErrorInfo: false);
-        Ok(Method(db2Req, "Close"));
+        Ok(Method(db2, "Close"));
 
-        DatabaseObject dbrNum = OpenPath(path, readOnly: true);
-        SelectRecordsetObject rsNum = OpenSelect(dbrNum, "SELECT ID, N FROM TDefNum ORDER BY ID", 4);
+        DatabaseObject dbr = OpenPath(path, readOnly: true);
+        SelectRecordsetObject rsNum = OpenSelect(dbr, "SELECT ID, N FROM TDefNum ORDER BY ID", 4);
         Assert.Equal(1, IntValue(Ok(SelectFieldValue(rsNum, "ID"))));
         Assert.Equal(5, IntValue(Ok(SelectFieldValue(rsNum, "N"))));
         Ok(Method(rsNum, "MoveNext"));
         Assert.True(BoolValue(Ok(Get(rsNum, "EOF"))));
         Ok(Method(rsNum, "Close"));
-        Ok(Method(dbrNum, "Close"));
 
-        DatabaseObject dbrTxt = OpenPath(pathTxt, readOnly: true);
-        SelectRecordsetObject rsTxt = OpenSelect(dbrTxt, "SELECT ID, S FROM TDefTxt ORDER BY ID", 4);
+        SelectRecordsetObject rsTxt = OpenSelect(dbr, "SELECT ID, S FROM TDefTxt ORDER BY ID", 4);
         Assert.Equal(1, IntValue(Ok(SelectFieldValue(rsTxt, "ID"))));
         Assert.Equal("abc", TextValue(Ok(SelectFieldValue(rsTxt, "S"))));
         Ok(Method(rsTxt, "MoveNext"));
         Assert.True(BoolValue(Ok(Get(rsTxt, "EOF"))));
         Ok(Method(rsTxt, "Close"));
-        Ok(Method(dbrTxt, "Close"));
 
-        DatabaseObject dbrReq = OpenPath(pathReq, readOnly: true);
-        SelectRecordsetObject rsReq = OpenSelect(dbrReq, "SELECT ID, Req, ZlOn, ZlOff, Mem FROM TReqZlen ORDER BY ID", 4);
+        SelectRecordsetObject rsReq = OpenSelect(dbr, "SELECT ID, Req, ZlOn, ZlOff, Mem FROM TReqZlen ORDER BY ID", 4);
         Assert.Equal(1, IntValue(Ok(SelectFieldValue(rsReq, "ID"))));
         Assert.Equal("ok", TextValue(Ok(SelectFieldValue(rsReq, "Req"))));
         Assert.Equal("", TextValue(Ok(SelectFieldValue(rsReq, "ZlOn"))));
@@ -257,7 +214,7 @@ public sealed unsafe class Wave87ComDaoDraftPropsAndTailsTests : IDisposable
         Ok(Method(rsReq, "MoveNext"));
         Assert.True(BoolValue(Ok(Get(rsReq, "EOF"))));
         Ok(Method(rsReq, "Close"));
-        Ok(Method(dbrReq, "Close"));
+        Ok(Method(dbr, "Close"));
     }
 
     [Theory]
@@ -295,7 +252,7 @@ public sealed unsafe class Wave87ComDaoDraftPropsAndTailsTests : IDisposable
 
         Ok(Method(tds, "Append", t1));
 
-        // TOrd: draft OrdinalPosition get/put work, Append refused cleanly pending Catalog NewField.OrdinalPosition.
+        // TOrd: draft OrdinalPosition ordering (Wave 88 Item 2; r-q49-dt2-draftprops/draft-field-attrs-ordpos-*)
         NewTableDefObject t2 = Recover<NewTableDefObject>(Ok(Method(db, "CreateTableDef", "TOrd")));
         NewFieldsObject t2fs = Recover<NewFieldsObject>(Ok(Get(t2, "Fields")));
         NewFieldObject fA = Recover<NewFieldObject>(Ok(Method(t2, "CreateField", "A", 4)));
@@ -309,16 +266,32 @@ public sealed unsafe class Wave87ComDaoDraftPropsAndTailsTests : IDisposable
         Assert.Equal((short)0, Int16Value(Ok(Get(fB, "OrdinalPosition"))));
         Ok(Method(t2fs, "Append", fB));
 
-        AssertNotModelled(Method(tds, "Append", t2), "NotModelled.DraftFieldOrdinalPositionAppend");
+        NewFieldObject fC = Recover<NewFieldObject>(Ok(Method(t2, "CreateField", "C", 4)));
+        Ok(Put(fC, "OrdinalPosition", (short)1));
+        Assert.Equal((short)1, Int16Value(Ok(Get(fC, "OrdinalPosition"))));
+        Ok(Method(t2fs, "Append", fC));
+
+        Ok(Method(tds, "Append", t2));
+
+        // Attached TableDef.Fields.Append with explicit OrdinalPosition remains unrecorded and refused by name.
+        TableDefObject attachedAttr = Recover<TableDefObject>(Ok(Get(tds, "Item", "TAttr")));
+        DefinitionCollection attachedAttrFields = Recover<DefinitionCollection>(Ok(Get(attachedAttr, "Fields")));
+        NewFieldObject attachedOrdField = Recover<NewFieldObject>(Ok(Method(attachedAttr, "CreateField", "Extra", 4)));
+        Ok(Put(attachedOrdField, "OrdinalPosition", (short)0));
+        AssertNotModelled(Method(attachedAttrFields, "Append", attachedOrdField), "NotModelled.DraftFieldOrdinalPositionAppend");
         Ok(Method(db, "Close"));
 
-        // Verify persisted TAttr metadata after reopen (ID Attr=17, F Attr=1, V Attr=2).
+        // Verify persisted TAttr & TOrd metadata after reopen.
         DatabaseObject dbro = OpenPath(path, readOnly: true);
         DefinitionCollection tdsr = Recover<DefinitionCollection>(Ok(Get(dbro, "TableDefs")));
         AssertTableFields(tdsr, "TAttr",
             ("ID", 4, 4, 17, 0, false, false, "", "", ""),
             ("F", 4, 4, 1, 1, false, false, "", "", ""),
             ("V", 10, 10, 2, 2, false, false, "", "", ""));
+        AssertTableFields(tdsr, "TOrd",
+            ("B", 10, 10, 2, 0, false, false, "", "", ""),
+            ("C", 4, 4, 1, 1, false, false, "", "", ""),
+            ("A", 4, 4, 1, 2, false, false, "", "", ""));
         Ok(Method(dbro, "Close"));
     }
 
@@ -349,7 +322,7 @@ public sealed unsafe class Wave87ComDaoDraftPropsAndTailsTests : IDisposable
         Ok(Method(t1fs, "Append", fQty));
         Ok(Method(tds, "Append", t1));
 
-        // TTVal: draft TableDef ValidationRule/ValidationText get/put work; Append refused cleanly pending Catalog CreateTableRequest support.
+        // TTVal: draft TableDef ValidationRule/ValidationText append (Wave 88 Item 3; r-q49-dt2-draftprops/draft-field-valrule-*)
         NewTableDefObject t2 = Recover<NewTableDefObject>(Ok(Method(db, "CreateTableDef", "TTVal")));
         Assert.Equal("", TextValue(Ok(Get(t2, "ValidationRule"))));
         Assert.Equal("", TextValue(Ok(Get(t2, "ValidationText"))));
@@ -360,15 +333,27 @@ public sealed unsafe class Wave87ComDaoDraftPropsAndTailsTests : IDisposable
         NewFieldsObject t2fs = Recover<NewFieldsObject>(Ok(Get(t2, "Fields")));
         Ok(Method(t2fs, "Append", Recover<NewFieldObject>(Ok(Method(t2, "CreateField", "A", 4)))));
         Ok(Method(t2fs, "Append", Recover<NewFieldObject>(Ok(Method(t2, "CreateField", "B", 4)))));
-        AssertNotModelled(Method(tds, "Append", t2), "NotModelled.DraftTableDefValidationAppend");
+        Ok(Method(tds, "Append", t2));
+        Assert.Equal("[A] < [B]", TextValue(Ok(Get(t2, "ValidationRule"))));
+        Assert.Equal("A must be less than B", TextValue(Ok(Get(t2, "ValidationText"))));
+
+        // Unrecorded table-level ValidationText without ValidationRule stays refused by name.
+        NewTableDefObject tTextOnly = Recover<NewTableDefObject>(Ok(Method(db, "CreateTableDef", "TTextOnly")));
+        Ok(Put(tTextOnly, "ValidationText", "orphan table text"));
+        NewFieldsObject tTextOnlyFs = Recover<NewFieldsObject>(Ok(Get(tTextOnly, "Fields")));
+        Ok(Method(tTextOnlyFs, "Append", Recover<NewFieldObject>(Ok(Method(tTextOnly, "CreateField", "A", 4)))));
+        AssertNotModelled(Method(tds, "Append", tTextOnly), "NotModelled.DraftTableDefValidationAppend");
         Ok(Method(db, "Close"));
 
-        // Verify TFVal persisted metadata & runtime validation enforcement.
+        // Verify TFVal & TTVal persisted metadata & runtime validation enforcement.
         DatabaseObject dbro = OpenPath(path, readOnly: true);
         DefinitionCollection tdsr = Recover<DefinitionCollection>(Ok(Get(dbro, "TableDefs")));
         AssertTableFields(tdsr, "TFVal",
             ("ID", 4, 4, 1, 0, false, false, "", "", ""),
             ("Qty", 4, 4, 1, 1, false, false, "", ">0", "Qty must be positive"));
+        TableDefObject tdr1 = Recover<TableDefObject>(Ok(Get(tdsr, "Item", "TTVal")));
+        Assert.Equal("[A] < [B]", TextValue(Ok(Get(tdr1, "ValidationRule"))));
+        Assert.Equal("A must be less than B", TextValue(Ok(Get(tdr1, "ValidationText"))));
         Ok(Method(dbro, "Close"));
 
         DatabaseObject db2 = OpenPath(path, readOnly: false);
@@ -376,6 +361,10 @@ public sealed unsafe class Wave87ComDaoDraftPropsAndTailsTests : IDisposable
         AssertDaoError(
             Method(db2, "Execute", "INSERT INTO TFVal (ID, Qty) VALUES (2, 0)", 128),
             3316, "DAO.Database", "Qty must be positive", publishesErrorInfo: false);
+        Ok(Method(db2, "Execute", "INSERT INTO TTVal (A, B) VALUES (1, 5)", 128));
+        AssertDaoError(
+            Method(db2, "Execute", "INSERT INTO TTVal (A, B) VALUES (5, 1)", 128),
+            3316, "DAO.Database", "A must be less than B", publishesErrorInfo: false);
         Ok(Method(db2, "Close"));
     }
 
@@ -467,13 +456,21 @@ public sealed unsafe class Wave87ComDaoDraftPropsAndTailsTests : IDisposable
         NewFieldObject fInt = Recover<NewFieldObject>(Ok(Method(td0, "CreateField", "I", 3)));
         AssertNotModelled(Put(fInt, "AllowZeroLength", true), "NotModelled.DraftFieldAllowZeroLengthType");
 
-        // Unmodelled Catalog error append (AutoIncr on Text) stays refused cleanly by name.
+        // Recorded Text AutoIncr fails DAO 3001 (Wave 88 Item 4; r-q49-dt2-draftprops/draft-props-errors-* call #144);
+        // unrecorded non-Text/non-Long/non-GUID AutoIncr (e.g., DbInteger) stays refused cleanly by name.
         NewTableDefObject eAuto = Recover<NewTableDefObject>(Ok(Method(db, "CreateTableDef", "E_AutoText")));
         NewFieldsObject eAutoFs = Recover<NewFieldsObject>(Ok(Get(eAuto, "Fields")));
         NewFieldObject eAutoF = Recover<NewFieldObject>(Ok(Method(eAuto, "CreateField", "S", 10, 10)));
         Ok(Put(eAutoF, "Attributes", 16));
         Ok(Method(eAutoFs, "Append", eAutoF));
-        AssertNotModelled(Method(tds, "Append", eAuto), "NotModelled.DraftFieldAutoIncrInvalidTypeAppend");
+        AssertDaoError(Method(tds, "Append", eAuto), 3001, "DAO.TableDef", "Invalid argument.", publishesErrorInfo: false);
+
+        NewTableDefObject eAutoInt = Recover<NewTableDefObject>(Ok(Method(db, "CreateTableDef", "E_AutoInt")));
+        NewFieldsObject eAutoIntFs = Recover<NewFieldsObject>(Ok(Get(eAutoInt, "Fields")));
+        NewFieldObject eAutoIntF = Recover<NewFieldObject>(Ok(Method(eAutoInt, "CreateField", "N", 3)));
+        Ok(Put(eAutoIntF, "Attributes", 16));
+        Ok(Method(eAutoIntFs, "Append", eAutoIntF));
+        AssertNotModelled(Method(tds, "Append", eAutoInt), "NotModelled.DraftFieldAutoIncrInvalidTypeAppend");
 
         Ok(Method(db, "Close"));
     }

@@ -91,6 +91,10 @@ internal sealed unsafe class NewTableDefObject : DaoObject
 
     internal TableDefObject? AttachedTableDef => _attachedTableDef;
 
+    internal string DraftValidationRule => _validationRule;
+
+    internal string DraftValidationText => _validationText;
+
     internal void MarkAppended(ulong dateBits) => _appendedDateBits = dateBits;
 
     internal void Attach(TableDefObject attachedTable)
@@ -104,12 +108,24 @@ internal sealed unsafe class NewTableDefObject : DaoObject
                 for (int i = 0; i < Fields.Members.Count; i++)
                 {
                     NewFieldObject df = Fields.Members[i];
-                    ColumnDescriptor? col = i < attachedDef.Columns.Count && string.Equals(attachedDef.Columns[i].Name, df.Name, StringComparison.OrdinalIgnoreCase)
-                        ? attachedDef.Columns[i]
-                        : attachedDef.Columns.FirstOrDefault(c => string.Equals(c.Name, df.Name, StringComparison.OrdinalIgnoreCase));
-                    if (col is not null)
+                    int colIdx = i < attachedDef.Columns.Count && string.Equals(attachedDef.Columns[i].Name, df.Name, StringComparison.OrdinalIgnoreCase)
+                        ? i
+                        : -1;
+                    if (colIdx < 0)
                     {
-                        df.Attach(attachedTable, attachedFields, col, i);
+                        for (int c = 0; c < attachedDef.Columns.Count; c++)
+                        {
+                            if (string.Equals(attachedDef.Columns[c].Name, df.Name, StringComparison.OrdinalIgnoreCase))
+                            {
+                                colIdx = c;
+                                break;
+                            }
+                        }
+                    }
+                    if (colIdx >= 0)
+                    {
+                        ColumnDescriptor col = attachedDef.Columns[colIdx];
+                        df.Attach(attachedTable, attachedFields, col, colIdx);
                         attachedFields.RegisterHeld(col.Name, df);
                     }
                 }
@@ -210,10 +226,10 @@ internal sealed unsafe class NewTableDefObject : DaoObject
     {
         notWritten = null;
         notModelledCode = null;
-        if (_validationRule.Length > 0 || _validationText.Length > 0)
+        if (_validationRule.Length == 0 && _validationText.Length > 0)
         {
             notModelledCode = "NotModelled.DraftTableDefValidationAppend";
-            notWritten = $"TableDefs.Append of draft TableDef '{Name}' with table-level ValidationRule/ValidationText requires CalcDb.Catalog CreateTableRequest support (r-q49-dt2-draftprops/draft-field-valrule-*, draft-props-full-*)";
+            notWritten = $"TableDefs.Append of draft TableDef '{Name}' with table-level ValidationText without ValidationRule is not recorded (r-q49-dt2-draftprops/draft-field-valrule-*, draft-props-full-*)";
             return null;
         }
         List<NewField> fields = [];
@@ -230,7 +246,14 @@ internal sealed unsafe class NewTableDefObject : DaoObject
         List<NewIndex>? indexes = Indexes.Members.Count > 0
             ? [.. Indexes.Members.Select(ix => ix.ToNewIndex())]
             : null;
-        return new CreateTableRequest(Name, fields, SchemaRoute.Dao, Indexes: indexes, RuleBinder: ruleBinder);
+        return new CreateTableRequest(
+            Name,
+            fields,
+            SchemaRoute.Dao,
+            Indexes: indexes,
+            RuleBinder: ruleBinder,
+            ValidationRule: _validationRule.Length > 0 ? _validationRule : null,
+            ValidationText: _validationText.Length > 0 ? _validationText : null);
     }
 
     protected override void OnFinalRelease()
@@ -764,12 +787,13 @@ internal sealed unsafe class NewFieldObject : DaoObject
     {
         notWritten = null;
         notModelledCode = null;
-        if (_ordinalPositionSet)
+        if (forAttachedTable && _ordinalPositionSet)
         {
             notModelledCode = "NotModelled.DraftFieldOrdinalPositionAppend";
-            notWritten = $"{(forAttachedTable ? "Fields.Append" : "TableDefs.Append")} of field '{Name}' with explicit OrdinalPosition={_ordinalPosition} requires CalcDb.Catalog SchemaWriter TDEF ColumnId/ordering support (r-q49-dt2-draftprops/draft-field-attrs-ordpos-*)";
+            notWritten = $"Fields.Append of field '{Name}' with explicit OrdinalPosition={_ordinalPosition} on an attached TableDef is not recorded (draft TableDefs.Append is recorded in r-q49-dt2-draftprops/draft-field-attrs-ordpos-*)";
             return null;
         }
+        short? ordinalPosition = !forAttachedTable && _ordinalPositionSet ? _ordinalPosition : null;
         if (forAttachedTable && PropertiesPut.Count > 0)
         {
             notWritten = $"Fields.Append of a field with {string.Join(", ", PropertiesPut.Keys)} put (not written yet: W-07/native-metadata-write)";
@@ -790,14 +814,14 @@ internal sealed unsafe class NewFieldObject : DaoObject
         bool isAutoIncr = (_attributes & 16) != 0;
         if (!forAttachedTable)
         {
-            if (isAutoIncr && (IsAttachedDecimal || Type is not (DbLong or DbGUID)))
+            if (isAutoIncr && (IsAttachedDecimal || Type is not (DbLong or DbGUID or DbText)))
             {
                 notModelledCode = "NotModelled.DraftFieldAutoIncrInvalidTypeAppend";
-                notWritten = $"TableDefs.Append of a field of DAO type {Type} with dbAutoIncrField (16) requires CalcDb.Catalog failed-append page allocation/freeing for DAO 3001 (r-q49-dt2-draftprops/draft-props-errors-accdb #144)";
+                notWritten = $"TableDefs.Append of a field of DAO type {Type} with dbAutoIncrField (16) is not recorded (Text DAO 3001 is recorded in r-q49-dt2-draftprops/draft-props-errors-*)";
                 return null;
             }
             bool allowedDraftAttrs = _attributes == 0
-                || (!IsAttachedDecimal && _attributes == 16 && Type is DbLong or DbGUID)
+                || (!IsAttachedDecimal && _attributes == 16 && Type is DbLong or DbGUID or DbText)
                 || (!IsAttachedDecimal && _attributes == 1 && Type == DbLong)
                 || (!IsAttachedDecimal && _attributes == 2 && Type == DbText);
             if (!allowedDraftAttrs)
@@ -837,7 +861,8 @@ internal sealed unsafe class NewFieldObject : DaoObject
                 DefaultValue: defaultValue,
                 ValidationRule: validationRule,
                 ValidationText: validationText,
-                Expression: expression);
+                Expression: expression,
+                OrdinalPosition: ordinalPosition);
         }
 
         bool required = RequiredPut ?? false;
@@ -849,7 +874,7 @@ internal sealed unsafe class NewFieldObject : DaoObject
                 notWritten = "attached TableDef.Fields.Append of dbBigInt is not recorded";
                 return null;
             }
-            return new NewField(Name, NewFieldType.BigInt, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, Expression: expression);
+            return new NewField(Name, NewFieldType.BigInt, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, Expression: expression, OrdinalPosition: ordinalPosition);
         }
         if (ExtendedKind == DraftExtendedKind.DateTime2)
         {
@@ -858,34 +883,34 @@ internal sealed unsafe class NewFieldObject : DaoObject
                 notWritten = "attached TableDef.Fields.Append of dbDateTimeExtended is not recorded";
                 return null;
             }
-            return new NewField(Name, NewFieldType.DateTime2, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, Expression: expression);
+            return new NewField(Name, NewFieldType.DateTime2, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, Expression: expression, OrdinalPosition: ordinalPosition);
         }
         switch (Type)
         {
             case DbBoolean:
-                return new NewField(Name, NewFieldType.YesNo, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, Expression: expression);
+                return new NewField(Name, NewFieldType.YesNo, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, Expression: expression, OrdinalPosition: ordinalPosition);
             case DbByte:
-                return new NewField(Name, NewFieldType.Byte, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, Expression: expression);
+                return new NewField(Name, NewFieldType.Byte, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, Expression: expression, OrdinalPosition: ordinalPosition);
             case DbInteger:
-                return new NewField(Name, NewFieldType.Short, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, Expression: expression);
+                return new NewField(Name, NewFieldType.Short, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, Expression: expression, OrdinalPosition: ordinalPosition);
             case DbLong:
-                return new NewField(Name, isAutoIncr ? NewFieldType.Counter : NewFieldType.Long, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, Expression: expression);
+                return new NewField(Name, isAutoIncr ? NewFieldType.Counter : NewFieldType.Long, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, Expression: expression, OrdinalPosition: ordinalPosition);
             case DbCurrency:
-                return new NewField(Name, NewFieldType.Currency, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, Expression: expression);
+                return new NewField(Name, NewFieldType.Currency, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, Expression: expression, OrdinalPosition: ordinalPosition);
             case DbSingle:
-                return new NewField(Name, NewFieldType.Single, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, Expression: expression);
+                return new NewField(Name, NewFieldType.Single, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, Expression: expression, OrdinalPosition: ordinalPosition);
             case DbDouble:
-                return new NewField(Name, NewFieldType.Double, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, Expression: expression);
+                return new NewField(Name, NewFieldType.Double, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, Expression: expression, OrdinalPosition: ordinalPosition);
             case DbDate:
-                return new NewField(Name, NewFieldType.DateTime, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, Expression: expression);
+                return new NewField(Name, NewFieldType.DateTime, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, Expression: expression, OrdinalPosition: ordinalPosition);
             case DbBinary:
-                return new NewField(Name, NewFieldType.VarBinary, Size: Size, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, Expression: expression);
+                return new NewField(Name, NewFieldType.VarBinary, Size: Size, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, Expression: expression, OrdinalPosition: ordinalPosition);
             case DbText:
-                return new NewField(Name, NewFieldType.Text, Size: Size == 0 ? 255 : Size, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, Expression: expression);
+                return new NewField(Name, NewFieldType.Text, Size: Size == 0 ? 255 : Size, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, AutoIncr: isAutoIncr, Expression: expression, OrdinalPosition: ordinalPosition);
             case DbLongBinary:
-                return new NewField(Name, NewFieldType.Ole, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, Expression: expression);
+                return new NewField(Name, NewFieldType.Ole, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, Expression: expression, OrdinalPosition: ordinalPosition);
             case DbMemo:
-                return new NewField(Name, NewFieldType.Memo, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, Expression: expression, AppendOnly: _appendOnly ?? false);
+                return new NewField(Name, NewFieldType.Memo, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, Expression: expression, AppendOnly: _appendOnly ?? false, OrdinalPosition: ordinalPosition);
             case DbComplexText:
             case DbComplexLong:
             case DbAttachment:
@@ -909,7 +934,7 @@ internal sealed unsafe class NewFieldObject : DaoObject
                     ValidationText: validationText,
                     Expression: expression);
             case DbGUID:
-                return new NewField(Name, NewFieldType.Guid, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, AutoIncr: isAutoIncr, Expression: expression);
+                return new NewField(Name, NewFieldType.Guid, Required: required, AllowZeroLength: azl, DefaultValue: defaultValue, ValidationRule: validationRule, ValidationText: validationText, AutoIncr: isAutoIncr, Expression: expression, OrdinalPosition: ordinalPosition);
             default:
                 notWritten = $"{(forAttachedTable ? "Fields.Append" : "TableDefs.Append")} of a field of DAO type {Type}";
                 return null;
