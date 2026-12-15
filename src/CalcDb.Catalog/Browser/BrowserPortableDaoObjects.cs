@@ -272,7 +272,8 @@ public sealed class PortableDaoDbEngine : PortableDaoObjectBase
         bool exclusive = false,
         bool readOnly = true,
         string connect = "",
-        CallDomainId? callDomain = null)
+        CallDomainId? callDomain = null,
+        CancellationToken cancellation = default)
     {
         if (string.IsNullOrWhiteSpace(name))
         {
@@ -286,7 +287,7 @@ public sealed class PortableDaoDbEngine : PortableDaoObjectBase
             return PortableServiceResult.Fail<PortableDaoDatabase>(
                 PortableDaoErrorBridge.MakeRefusal(
                     "NotImplemented.BrowserWritableOpen",
-                    "W-08/portable-caller browser direct-read slice admits ReadOnly=true opens only; writable browser mutation belongs to W-08/browser-query-write.",
+                    "W-08/portable-caller and W-08/browser-dynamic-path admit ReadOnly=true opens only; writable browser mutation belongs to W-08/browser-query-write.",
                     WorkspaceErrorSource));
         }
 
@@ -301,7 +302,7 @@ public sealed class PortableDaoDbEngine : PortableDaoObjectBase
         }
 
         CallDomainId effectiveCallDomain = callDomain is { IsValid: true } cd ? cd : Runtime.RuntimeDomain.CallDomain;
-        BrowserOpenRouteRequest request = new(name, readOnly, exclusive, connect, Runtime.ActiveBinding, effectiveCallDomain);
+        BrowserOpenRouteRequest request = new(name, readOnly, exclusive, connect, Runtime.ActiveBinding, effectiveCallDomain, cancellation);
         BrowserRouteAcquireResult acquired = Runtime.RouteProvider.TryAcquire(request);
         if (!acquired.Succeeded || acquired.Lease is null)
         {
@@ -419,7 +420,7 @@ public sealed class PortableDaoDbEngine : PortableDaoObjectBase
                 SupervisorFailureRecord? midOpenBrokerLoss =
                     (lease.ReaderAdmission ?? extraAdmissionLease) is IBrowserCooperatingReaderLease coopMidLoss
                         ? coopMidLoss.BrokerLossFailure
-                        : null;
+                        : lease.LifecycleSupervisor?.FailureRecord;
 
                 if (exclusiveRouteRegistered)
                 {
@@ -680,6 +681,10 @@ public sealed class PortableDaoDatabase : PortableDaoObjectBase
         {
             _brokerLossSubscription = coopLease.RegisterBrokerLossCallback(FaultFromBrokerLoss);
         }
+        else if (routeLease.LifecycleSupervisor is { } supervisor)
+        {
+            _brokerLossSubscription = supervisor.RegisterFailureObserver(FaultFromBrokerLoss);
+        }
     }
 
     public PortableDaoDbEngine Engine { get; }
@@ -844,8 +849,18 @@ public sealed class PortableDaoDatabase : PortableDaoObjectBase
         CatalogEntry? entry = Reader.Catalog.FindLocalTable(tableName, ignoreCase: true);
         if (entry is null)
         {
+            bool explicitTableType = !typeOmitted && recordsetType == PortableDaoTypeCatalog.DbOpenTable;
+            if (IsSavedQuery(tableName) || (!explicitTableType && LooksLikeSqlStatement(tableName)))
+            {
+                return PortableServiceResult.Fail<PortableDaoRecordset>(
+                    PortableDaoErrorBridge.MakeRefusal(
+                        "NotModelled.BrowserQueryOrWrite",
+                        $"Opening a SQL query or saved QueryDef ('{tableName}') is not modelled in W-08/browser-dynamic-path; browser query execution belongs to W-08/browser-query-write.",
+                        DaoSourceName));
+            }
+
             // Explicit Table-type (1) reports 3011 (r-oracle-1/failed-call-t1); omitted Type or non-table-type reports 3078 (r-dao-1-err-1/err-bind-types call 35).
-            PortableServiceFailure notFound = !typeOmitted && recordsetType == PortableDaoTypeCatalog.DbOpenTable
+            PortableServiceFailure notFound = explicitTableType
                 ? PortableDaoErrorBridge.MakeDaoFailure(3011, DaoSourceName, PortableDaoErrorBridge.ObjectNotFound(tableName))
                 : PortableDaoErrorBridge.MakeDaoFailure(3078, DaoSourceName, PortableDaoErrorBridge.NoInputTable(tableName));
             Engine.ErrorBridge.RecordFailure(notFound, DaoSourceName);
@@ -1174,8 +1189,27 @@ public sealed class PortableDaoDatabase : PortableDaoObjectBase
     /// registered for cooperating/reusable opens), releases the <see cref="BrowserFileRouteRegistry"/> or cooperating
     /// route-kind slot and admission lease, and disposes the route lease.
     /// </summary>
-    public BrowserCloseObservation? Close()
+    public BrowserCloseObservation? Close(
+        string? currentCallbackOwner = null,
+        IReadOnlySet<string>? suspendedAncestorOwners = null,
+        bool uiReplyDiscarded = false)
     {
+        // II-09 / II-14 §8: enforce ancestor/self-wait close refusal BEFORE mutating _closed or closing child recordsets.
+        BrowserFileSession fileSession = Reader.CacheSession.File.Session;
+        bool isSelfOrAncestorWait = suspendedAncestorOwners is not null && (
+            (!string.IsNullOrEmpty(currentCallbackOwner) && suspendedAncestorOwners.Contains(currentCallbackOwner)) ||
+            (fileSession.Lease is CooperatingLockGrant grant && suspendedAncestorOwners.Contains(grant.OwnerId)));
+        if (isSelfOrAncestorWait)
+        {
+            return new BrowserCloseObservation
+            {
+                Succeeded = false,
+                Refusal = BrowserCloseRefusal.AncestorSelfWaitRefused,
+                RefusalReason = "BrowserClose.AncestorSelfWaitRefused",
+                RemainingObligations = ["Close deferred/refused because callback would wait on suspended ancestor owner (II-09, II-14 §8)."],
+            };
+        }
+
         PortableDaoRecordset[] snapshot;
         lock (_gate)
         {
@@ -1188,8 +1222,6 @@ public sealed class PortableDaoDatabase : PortableDaoObjectBase
             snapshot = [.. _openRecordsets];
             _openRecordsets.Clear();
         }
-
-        Interlocked.Exchange(ref _brokerLossSubscription, null)?.Dispose();
 
         foreach (PortableDaoRecordset rs in snapshot)
         {
@@ -1207,11 +1239,38 @@ public sealed class PortableDaoDatabase : PortableDaoObjectBase
         BrowserCloseObservation? obs = null;
         if (detachSharedCacheSession)
         {
+            Interlocked.Exchange(ref _brokerLossSubscription, null)?.Dispose();
             Reader.Dispose();
         }
         else
         {
-            obs = Reader.Close(drainOpenCursors: true);
+            Func<BrowserPrimitiveResult>? closeBackend = _routeLease.CloseHandleAction ??
+                (_routeLease.OwnsCacheSession
+                    ? () => Reader.CacheSession.File.CloseActiveHandleExplicit()
+                    : null);
+            obs = Reader.Close(
+                drainOpenCursors: true,
+                currentCallbackOwner: currentCallbackOwner,
+                suspendedAncestorOwners: suspendedAncestorOwners,
+                closeBackendHandle: closeBackend,
+                uiReplyDiscarded: uiReplyDiscarded);
+
+            // II-14 §8: if BrowserCloseCoordinator refused close because active requests or reload sources still depend
+            // on the lease (or ancestor self-wait), keep the file lease, route registration, and broker-loss subscription
+            // alive and re-open _closed so a subsequent Close() after reload sources finish completes cleanly!
+            if (obs.Refusal is BrowserCloseRefusal.AncestorSelfWaitRefused or BrowserCloseRefusal.ReloadSourcesStillActive)
+            {
+                lock (_gate)
+                {
+                    if (Volatile.Read(ref _brokerLossFailure) is null)
+                    {
+                        Volatile.Write(ref _closed, 0);
+                    }
+                }
+                return obs;
+            }
+
+            Interlocked.Exchange(ref _brokerLossSubscription, null)?.Dispose();
         }
 
         if (_exclusiveRouteBinding is { } binding)
@@ -1244,10 +1303,128 @@ public sealed class PortableDaoDatabase : PortableDaoObjectBase
                 ReloadSourcesEnded = true,
                 HandleCloseObserved = false,
                 LeaseReleaseObserved = ActiveAdmissionLease is null || !ActiveAdmissionLease.IsHeld,
+                DiscardedUiReplyObserved = uiReplyDiscarded,
             };
         }
 
         return obs;
+    }
+
+    private bool IsSavedQuery(string sourceName)
+    {
+        if (Reader.Catalog.Snapshot.TablesContainer is int container)
+        {
+            foreach (CatalogEntry candidate in Reader.Catalog.Snapshot.Entries)
+            {
+                if (candidate.ParentId == container &&
+                    candidate.Type == 5 &&
+                    string.Equals(candidate.Name, sourceName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static bool LooksLikeSqlStatement(string sourceName)
+    {
+        ReadOnlySpan<char> trimmed = sourceName.AsSpan().Trim();
+        while (trimmed.Length > 0 && trimmed[0] == '(')
+        {
+            trimmed = trimmed[1..].TrimStart();
+        }
+
+        if (StartsWithSqlKeyword(trimmed, "SELECT"))
+        {
+            // Require structural SQL clause/punctuation so missing user tables like "Select Info" stay DAO 3078.
+            ReadOnlySpan<char> tail = trimmed[6..].TrimStart();
+            return tail.Length > 0 && (
+                tail[0] == '*' ||
+                char.IsAsciiDigit(tail[0]) ||
+                tail[0] == '\'' ||
+                tail[0] == '"' ||
+                ContainsWord(tail, "FROM") ||
+                ContainsWord(tail, "DISTINCT") ||
+                ContainsWord(tail, "TOP") ||
+                ContainsWord(tail, "AS") ||
+                tail.IndexOf(';') >= 0);
+        }
+
+        if (StartsWithSqlKeyword(trimmed, "TRANSFORM"))
+        {
+            return ContainsWord(trimmed, "SELECT") || ContainsWord(trimmed, "PIVOT");
+        }
+
+        if (StartsWithSqlKeyword(trimmed, "PARAMETERS"))
+        {
+            return trimmed.IndexOf(';') >= 0;
+        }
+
+        if (StartsWithSqlKeyword(trimmed, "INSERT"))
+        {
+            return StartsWithSqlKeyword(trimmed[6..].TrimStart(), "INTO");
+        }
+
+        if (StartsWithSqlKeyword(trimmed, "UPDATE"))
+        {
+            return ContainsWord(trimmed, "SET");
+        }
+
+        if (StartsWithSqlKeyword(trimmed, "DELETE"))
+        {
+            ReadOnlySpan<char> tail = trimmed[6..].TrimStart();
+            return tail.StartsWith('*') || ContainsWord(tail, "FROM");
+        }
+
+        if (StartsWithSqlKeyword(trimmed, "CREATE") ||
+            StartsWithSqlKeyword(trimmed, "ALTER") ||
+            StartsWithSqlKeyword(trimmed, "DROP"))
+        {
+            int kwLen = trimmed[0] is 'D' or 'd' ? 4 : (trimmed[0] is 'A' or 'a' ? 5 : 6);
+            ReadOnlySpan<char> tail = trimmed[kwLen..].TrimStart();
+            return StartsWithSqlKeyword(tail, "TABLE") ||
+                   StartsWithSqlKeyword(tail, "INDEX") ||
+                   StartsWithSqlKeyword(tail, "VIEW") ||
+                   StartsWithSqlKeyword(tail, "PROCEDURE") ||
+                   StartsWithSqlKeyword(tail, "UNIQUE") ||
+                   StartsWithSqlKeyword(tail, "DATABASE");
+        }
+
+        return false;
+    }
+
+    private static bool ContainsWord(ReadOnlySpan<char> text, string word)
+    {
+        int idx = 0;
+        while (idx <= text.Length - word.Length)
+        {
+            int found = text[idx..].IndexOf(word.AsSpan(), StringComparison.OrdinalIgnoreCase);
+            if (found < 0)
+            {
+                return false;
+            }
+            int pos = idx + found;
+            bool leftOk = pos == 0 || !char.IsLetterOrDigit(text[pos - 1]);
+            int after = pos + word.Length;
+            bool rightOk = after == text.Length || !char.IsLetterOrDigit(text[after]);
+            if (leftOk && rightOk)
+            {
+                return true;
+            }
+            idx = pos + 1;
+        }
+        return false;
+    }
+
+    private static bool StartsWithSqlKeyword(ReadOnlySpan<char> text, string keyword)
+    {
+        if (text.Length <= keyword.Length || !text.StartsWith(keyword.AsSpan(), StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        char boundary = text[keyword.Length];
+        return char.IsWhiteSpace(boundary) || boundary == '(' || boundary == '*';
     }
 
     protected override void OnFinalReleaseCore()

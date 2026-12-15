@@ -394,9 +394,10 @@ public sealed class BrowserPageSource : IPageSource, IDisposable
     private readonly ulong _maximumFileExtent;
     private readonly BrowserMemoryBudget? _memoryBudget;
     private readonly VersionedLinearMemoryBuffer? _linearMemory;
-    private readonly BrowserMailbox? _brokerMailbox;
-    private readonly BrowserLifecycleSupervisor? _supervisor;
-    private readonly SemaphoreSlim? _brokerSlotGate;
+    private volatile BrowserMailbox? _brokerMailbox;
+    private volatile BrowserLifecycleSupervisor? _supervisor;
+    private SemaphoreSlim? _brokerSlotGate;
+    private bool _ownsBrokerSlotGate;
     private readonly Lock _gateLifecycleLock = new();
     private int _activeGateUsers;
     private bool _gateDisposed;
@@ -412,7 +413,8 @@ public sealed class BrowserPageSource : IPageSource, IDisposable
         BrowserMemoryBudget? memoryBudget = null,
         VersionedLinearMemoryBuffer? linearMemory = null,
         BrowserMailbox? brokerMailbox = null,
-        BrowserLifecycleSupervisor? supervisor = null)
+        BrowserLifecycleSupervisor? supervisor = null,
+        SemaphoreSlim? sharedBrokerSlotGate = null)
     {
         ArgumentNullException.ThrowIfNull(file);
         ArgumentOutOfRangeException.ThrowIfLessThan(pageSize, 512u);
@@ -430,8 +432,69 @@ public sealed class BrowserPageSource : IPageSource, IDisposable
 
         if (file.Session.Route == BrowserRouteKind.BrokerOwnedHandle)
         {
-            _brokerSlotGate = new SemaphoreSlim(1, 1);
+            if (sharedBrokerSlotGate is not null)
+            {
+                _brokerSlotGate = sharedBrokerSlotGate;
+                _ownsBrokerSlotGate = false;
+            }
+            else
+            {
+                _brokerSlotGate = new SemaphoreSlim(1, 1);
+                _ownsBrokerSlotGate = true;
+            }
         }
+    }
+
+    /// <summary>
+    /// Update broker mailbox, supervisor, and optional shared single-slot gate after quiescent route migration
+    /// (<c>DirectPreparedHandle &lt;-&gt; BrokerOwnedHandle</c>, <c>II-14 §5</c>).
+    /// </summary>
+    public void UpdateBrokerContext(
+        BrowserMailbox? brokerMailbox,
+        BrowserLifecycleSupervisor? supervisor,
+        SemaphoreSlim? sharedBrokerSlotGate = null)
+    {
+        SemaphoreSlim? oldOwnedGate = null;
+        lock (_gateLifecycleLock)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+            if (_activeGateUsers > 0)
+            {
+                throw new InvalidOperationException("Cannot update broker context while broker page-load requests remain active (migration must be quiescent; II-14 §5).");
+            }
+
+            if (_ownsBrokerSlotGate && _brokerSlotGate is not null && !ReferenceEquals(_brokerSlotGate, sharedBrokerSlotGate))
+            {
+                oldOwnedGate = _brokerSlotGate;
+            }
+
+            _brokerMailbox = brokerMailbox;
+            _supervisor = supervisor;
+
+            if (_file.Session.Route == BrowserRouteKind.BrokerOwnedHandle)
+            {
+                if (sharedBrokerSlotGate is not null)
+                {
+                    _brokerSlotGate = sharedBrokerSlotGate;
+                    _ownsBrokerSlotGate = false;
+                }
+                else
+                {
+                    _brokerSlotGate = new SemaphoreSlim(1, 1);
+                    _ownsBrokerSlotGate = true;
+                }
+            }
+            else
+            {
+                _brokerSlotGate = null;
+                _ownsBrokerSlotGate = false;
+            }
+        }
+
+        oldOwnedGate?.Dispose();
     }
 
     public BrowserPositionedFile File => _file;
@@ -507,11 +570,12 @@ public sealed class BrowserPageSource : IPageSource, IDisposable
         bool acquiredGateUserRef = false;
         bool enteredBrokerQueue = false;
         bool enteredBrokerGate = false;
+        SemaphoreSlim? activeBrokerGate = null;
         try
         {
-            if (_brokerSlotGate is not null)
+            lock (_gateLifecycleLock)
             {
-                lock (_gateLifecycleLock)
+                if (_brokerSlotGate is not null)
                 {
                     if (_gateDisposed || Volatile.Read(ref _disposed) != 0)
                     {
@@ -523,15 +587,19 @@ public sealed class BrowserPageSource : IPageSource, IDisposable
                             profile,
                             nativeCauseCode: BrowserReceiptTranslator.CauseSessionRevoked);
                     }
+                    activeBrokerGate = _brokerSlotGate;
                     _activeGateUsers++;
                     acquiredGateUserRef = true;
                 }
+            }
 
+            if (activeBrokerGate is not null)
+            {
                 Counters.EnterBrokerQueue();
                 enteredBrokerQueue = true;
                 try
                 {
-                    _brokerSlotGate.Wait(unwanted);
+                    activeBrokerGate.Wait(unwanted);
                     enteredBrokerGate = true;
                 }
                 catch (OperationCanceledException)
@@ -610,7 +678,7 @@ public sealed class BrowserPageSource : IPageSource, IDisposable
             {
                 if (enteredBrokerGate)
                 {
-                    _brokerSlotGate!.Release();
+                    activeBrokerGate!.Release();
                 }
             }
             finally
@@ -628,7 +696,10 @@ public sealed class BrowserPageSource : IPageSource, IDisposable
                         if (Volatile.Read(ref _disposed) != 0 && _activeGateUsers == 0 && !_gateDisposed)
                         {
                             _gateDisposed = true;
-                            toDispose = _brokerSlotGate;
+                            if (_ownsBrokerSlotGate)
+                            {
+                                toDispose = _brokerSlotGate;
+                            }
                         }
                     }
                     toDispose?.Dispose();
@@ -648,7 +719,10 @@ public sealed class BrowserPageSource : IPageSource, IDisposable
                 if (_activeGateUsers == 0 && !_gateDisposed)
                 {
                     _gateDisposed = true;
-                    toDispose = _brokerSlotGate;
+                    if (_ownsBrokerSlotGate)
+                    {
+                        toDispose = _brokerSlotGate;
+                    }
                 }
             }
             toDispose?.Dispose();
@@ -1027,7 +1101,8 @@ public sealed class BrowserReadCacheSession : IDisposable
         VersionedLinearMemoryBuffer? linearMemory = null,
         BrowserMailbox? brokerMailbox = null,
         BrowserLifecycleSupervisor? supervisor = null,
-        bool ownsFile = false)
+        bool ownsFile = false,
+        SemaphoreSlim? sharedBrokerSlotGate = null)
         : this(
             file,
             pageSize,
@@ -1044,7 +1119,8 @@ public sealed class BrowserReadCacheSession : IDisposable
             brokerMailbox,
             supervisor,
             ownsFile,
-            initialBudgetReservation: null)
+            initialBudgetReservation: null,
+            sharedBrokerSlotGate: sharedBrokerSlotGate)
     {
     }
 
@@ -1064,7 +1140,8 @@ public sealed class BrowserReadCacheSession : IDisposable
         BrowserMailbox? brokerMailbox,
         BrowserLifecycleSupervisor? supervisor,
         bool ownsFile,
-        BrowserMemoryReservation? initialBudgetReservation)
+        BrowserMemoryReservation? initialBudgetReservation,
+        SemaphoreSlim? sharedBrokerSlotGate)
     {
         ArgumentNullException.ThrowIfNull(file);
         ArgumentOutOfRangeException.ThrowIfLessThan(pageSize, 512);
@@ -1086,7 +1163,8 @@ public sealed class BrowserReadCacheSession : IDisposable
             memoryBudget,
             linearMemory,
             brokerMailbox,
-            supervisor);
+            supervisor,
+            sharedBrokerSlotGate);
 
         Cache = new PageCache(
             Source,
@@ -1123,7 +1201,8 @@ public sealed class BrowserReadCacheSession : IDisposable
         VersionedLinearMemoryBuffer? linearMemory = null,
         BrowserMailbox? brokerMailbox = null,
         BrowserLifecycleSupervisor? supervisor = null,
-        bool ownsFile = false)
+        bool ownsFile = false,
+        SemaphoreSlim? sharedBrokerSlotGate = null)
     {
         ArgumentNullException.ThrowIfNull(file);
         ArgumentNullException.ThrowIfNull(memoryBudget);
@@ -1159,7 +1238,8 @@ public sealed class BrowserReadCacheSession : IDisposable
                 brokerMailbox,
                 supervisor,
                 ownsFile,
-                res.Reservation);
+                res.Reservation,
+                sharedBrokerSlotGate);
             return new BrowserReadCacheCreationResult(true, session, null, "Admitted browser read-cache session within joint memory budget.");
         }
         catch
@@ -1281,6 +1361,13 @@ public sealed class BrowserReadCacheSession : IDisposable
     /// <summary>Capture a unified snapshot of cache hits, storage crossings, mailbox bytes, queue occupancy, and memory peaks (II-14 §12).</summary>
     public BrowserStorageCrossingSnapshot SnapshotMetrics() =>
         Crossings.Snapshot(Cache.Counters, MemoryBudget?.Snapshot());
+
+    /// <summary>Update broker mailbox/supervisor/slot-gate context on the underlying <see cref="BrowserPageSource"/> after quiescent route migration (<c>II-14 §5</c>).</summary>
+    public void UpdateBrokerContext(
+        BrowserMailbox? brokerMailbox,
+        BrowserLifecycleSupervisor? supervisor,
+        SemaphoreSlim? sharedBrokerSlotGate = null) =>
+        Source.UpdateBrokerContext(brokerMailbox, supervisor, sharedBrokerSlotGate);
 
     /// <summary>Close cache admission so in-flight loads settle without publishing (T-PAGER-09/15).</summary>
     public void Close()
