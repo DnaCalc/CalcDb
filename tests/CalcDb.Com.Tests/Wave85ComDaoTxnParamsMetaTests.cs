@@ -561,15 +561,14 @@ public sealed unsafe class Wave85ComDaoTxnParamsMetaTests : IDisposable
             Ok(Method(rs, "Close"));
         }
 
-        // ut7 ("SELECT t AS v FROM S UNION ALL SELECT m FROM S"): Type=12 and Field.Properties succeed
-        // (Precision=1033, Scale=0, DecimalPlaces=3270); Field.Size (120) depends on lower-layer
-        // src/CalcDb.Sql/SqlUnion.cs:115-120 populating ResultColumn.Size for Text UNION ALL Memo.
+        // ut7 ("SELECT t AS v FROM S UNION ALL SELECT m FROM S"): Type=12, Size=120 (r-sql-1/union-types #499),
+        // and Field.Properties succeed (Precision=1033, Scale=0, DecimalPlaces=3270).
         {
             SelectRecordsetObject ut7 = OpenSelect(db, "SELECT t AS v FROM S UNION ALL SELECT m FROM S", 4);
             SelectFieldsObject flds = Recover<SelectFieldsObject>(Ok(Get(ut7, "Fields")));
             SelectFieldObject f0 = Recover<SelectFieldObject>(Ok(Get(flds, "Item", 0)));
             Assert.Equal(12, Int16Value(Ok(Get(f0, "Type"))));
-            AssertNotModelled(Get(f0, "Size"), "NotModelled.FieldSize");
+            Assert.Equal(120, Int32Value(Ok(Get(f0, "Size"))));
             PropertiesObject props = Recover<PropertiesObject>(Ok(Get(f0, "Properties")));
             Assert.Equal(1033, Int16Value(Ok(Get(Recover<PropertyObject>(Ok(Get(props, "Item", "Precision"))), "Value"))));
             Assert.Equal(0, Int16Value(Ok(Get(Recover<PropertyObject>(Ok(Get(props, "Item", "Scale"))), "Value"))));

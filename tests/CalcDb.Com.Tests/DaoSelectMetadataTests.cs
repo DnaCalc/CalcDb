@@ -106,13 +106,17 @@ public sealed unsafe class DaoSelectMetadataTests : IDisposable
     }
 
     [Fact]
-    public void SelectRecordset_DistinctRow_over_join_refuses_open_until_modelled()
+    public void SelectRecordset_DistinctRow_over_join_opens_and_refuses_unrecorded_grouped_shape()
     {
-        // r-sql-2-3/dr-updatable decides this dynaset's Updatable as True (BoundSelect.TryUpdatable already returns true),
-        // once SelectCursor.Open models DISTINCTROW over a join (currently refused as NotModelled.DistinctRow).
+        // r-sql-2-3/dr-updatable: two-table INNER JOIN DISTINCTROW now opens cleanly with Updatable = True,
+        // while unrecorded grouped DISTINCTROW stays refused as NotModelled.DistinctRow.
         DatabaseObject db = Open(Sql23Sel, readOnly: false);
-        CallResult result = Method(db, "OpenRecordset", "SELECT DISTINCTROW A.Label, A.Hidden FROM A INNER JOIN B ON A.Label = B.Label", 2);
-        AssertNotModelled(result, "NotModelled.DistinctRow");
+        SelectRecordsetObject rs = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset", "SELECT DISTINCTROW A.Label, A.Hidden FROM A INNER JOIN B ON A.Label = B.Label", 2)));
+        Assert.True(BoolValue(Ok(Get(rs, "Updatable"))));
+        Ok(Method(rs, "Close"));
+
+        CallResult grouped = Method(db, "OpenRecordset", "SELECT DISTINCTROW A.Label FROM A INNER JOIN B ON A.Label = B.Label GROUP BY A.Label", 2);
+        AssertNotModelled(grouped, "NotModelled.DistinctRow");
     }
 
     [Fact]
