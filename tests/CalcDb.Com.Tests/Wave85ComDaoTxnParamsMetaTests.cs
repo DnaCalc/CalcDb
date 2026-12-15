@@ -568,7 +568,7 @@ public sealed unsafe class Wave85ComDaoTxnParamsMetaTests : IDisposable
             SelectFieldsObject flds = Recover<SelectFieldsObject>(Ok(Get(ut7, "Fields")));
             SelectFieldObject f0 = Recover<SelectFieldObject>(Ok(Get(flds, "Item", 0)));
             Assert.Equal(12, Int16Value(Ok(Get(f0, "Type"))));
-            Assert.Equal(120, Int32Value(Ok(Get(f0, "Size"))));
+            Assert.Equal(120, IntValue(Get(f0, "Size")));
             PropertiesObject props = Recover<PropertiesObject>(Ok(Get(f0, "Properties")));
             Assert.Equal(1033, Int16Value(Ok(Get(Recover<PropertyObject>(Ok(Get(props, "Item", "Precision"))), "Value"))));
             Assert.Equal(0, Int16Value(Ok(Get(Recover<PropertyObject>(Ok(Get(props, "Item", "Scale"))), "Value"))));
