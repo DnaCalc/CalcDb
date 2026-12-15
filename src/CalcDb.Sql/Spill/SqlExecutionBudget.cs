@@ -378,4 +378,13 @@ public sealed class SqlExecutionOptions
 
     /// <summary>Maximum hash repartition depth before falling back to an ordered duplicate-run path on extreme skew (T-SQL-60).</summary>
     public int MaxHashRepartitionDepth { get; init; } = 4;
+
+    /// <summary>Optional live plan execution tracker receiving runtime spill/hash continuation events and counters (II-11 §32, T-SQL-82).</summary>
+    public CalcDb.Sql.Specialization.PlanExecutionTracker? PlanTracker { get; init; }
+
+    /// <summary>Installed operator ID receiving sort spill/merge continuation events when <see cref="PlanTracker"/> is set.</summary>
+    public int SortOperatorId { get; init; } = 1;
+
+    /// <summary>Installed operator ID receiving hash/aggregate spill continuation events when <see cref="PlanTracker"/> is set.</summary>
+    public int HashOperatorId { get; init; } = 1;
 }
