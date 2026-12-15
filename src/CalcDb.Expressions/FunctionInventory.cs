@@ -390,6 +390,9 @@ public static class FunctionInventory
         "USER", "DATABASE", "VERSION", "LAST_INSERT_ID", "DB_NAME", "OBJECT_ID",
         // r-expr-1/bind-names-and-literals (6d103e5942.a1 call 61: SELECT NoSuchFunc(1) FROM One -> 3085).
         "NoSuchFunc",
+        // r-fix-expr-sql/array-functions-split-only (0b22e64004.a1 calls 51, 95, 216, 227, 238):
+        // LBound, IRR, NPV, MIRR fail 3085 in standalone queries; unprobed Find criteria retain NotModelled.Function.
+        "LBound", "IRR", "NPV", "MIRR",
     };
 
     public static bool IsQueryOnlyUnknownFunction(string name) => QueryOnlyUnknownFunctions.Contains(name);

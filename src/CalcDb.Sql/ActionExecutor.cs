@@ -648,7 +648,11 @@ public static unsafe class ActionExecutor
                     }
                     if (!ConvertForColumn(expr.Value, plan.InsertColumns[i], plan.Context, errorSource, out converted[i], out SqlFailure? convFail, allowGuidLiteralText: expr.ValueIsGuid))
                     {
-                        if (convFail!.IsNotModelled || failOnError)
+                        // r-dec-read/{accdb,mdb}-sql-literal (1cb8bad712.a1 call 20): DECIMAL precision overflow (3761)
+                        // fails Database.Execute INSERT VALUES even without dbFailOnError, leaving no row inserted.
+                        if (convFail!.IsNotModelled
+                            || failOnError
+                            || (isInsertValues && errorSource == ActionErrorSource.Database && convFail.Number == MutationError.DecimalPrecisionTooSmall))
                         {
                             return ActionOutcome.Fail(convFail);
                         }
@@ -1227,6 +1231,36 @@ public static unsafe class ActionExecutor
 
         var rows = new List<(RowId[] RowIds, NativeVariant[] Values, bool RowConvertedToNull)>();
         var seenRowIds = new HashSet<(int Slot, RowId RowId)>();
+        bool hasDuplicateTarget = false;
+        // r-q-expr-sql/act-upd-join-layout (105930ad58.a1 calls 13, 34, 56, 78): single-target dbFailOnError DAO
+        // autocommit UPDATE over a two-table INNER JOIN with identified join order, a single-column unique ascending
+        // target join index, an unindexed or single-column ascending child join index, and plain non-target RHS
+        // applies each matched child row in child insertion order (last match wins) and counts all matches.
+        bool allowDuplicateTarget = false;
+        if (targetSlots.Count == 1
+            && failOnError
+            && errorSource == ActionErrorSource.Database
+            && database.Workspace.Depth == 0
+            && plan.Where is null
+            && joinCursor.JoinOrderIdentified
+            && plan.UpdateSelect!.TwoTable is { Form: TwoTableJoinForm.InnerEquality, IsCommaJoin: false } twoTable)
+        {
+            bool plainNonTargetRhs = plan.Assignments.All(a => !a.Value.UsesSubqueries
+                && !a.Value.UsesDomainFunctions
+                && a.Value.Fields.All(f => f.Source != targetSlots[0]));
+            bool targetLeft = targetSlots[0] == 0;
+            Format.PhysicalIndex? targetIndex = targetLeft ? twoTable.LeftIndex : twoTable.RightIndex;
+            bool targetAmbiguous = targetLeft ? twoTable.AmbiguousLeftIndex : twoTable.AmbiguousRightIndex;
+            Format.PhysicalIndex? childIndex = targetLeft ? twoTable.RightIndex : twoTable.LeftIndex;
+            bool childAmbiguous = targetLeft ? twoTable.AmbiguousRightIndex : twoTable.AmbiguousLeftIndex;
+            IndexDescriptorRules idxRules = FormatDescriptor.Jet4Family.IndexDescriptor;
+            allowDuplicateTarget = plainNonTargetRhs
+                && targetIndex is { Columns.Count: 1 }
+                && targetIndex.Columns[0].Ascending
+                && targetIndex.Unique(idxRules)
+                && !targetAmbiguous
+                && (childIndex is null || (childIndex.Columns.Count == 1 && childIndex.Columns[0].Ascending && !childAmbiguous));
+        }
         var joinedRow = new JoinedActionRowContext(joinCursor, plan.Subqueries, database, paramValues);
         bool keepRows = false;
         try
@@ -1267,7 +1301,11 @@ public static unsafe class ActionExecutor
                     }
                     if (!seenRowIds.Add((targetSlots[k], rowId)))
                     {
-                        return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.DuplicateJoinedUpdateTarget", "joined UPDATE matched the same target row more than once"));
+                        if (!allowDuplicateTarget)
+                        {
+                            return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.DuplicateJoinedUpdateTarget", "joined UPDATE matched the same target row more than once"));
+                        }
+                        hasDuplicateTarget = true;
                     }
                     rowIds[k] = rowId;
                 }
@@ -1308,6 +1346,28 @@ public static unsafe class ActionExecutor
                         return ActionOutcome.Fail(openFailure!);
                     }
                     cursors[k] = cursor;
+                    if (hasDuplicateTarget)
+                    {
+                        bool assignedColumnConstrained = slotAssignments[k].Any(aIdx =>
+                        {
+                            int physNum = plan.Assignments[aIdx].Column.PhysicalNumber;
+                            if (slot.Table.PhysicalIndexes.Any(ix => ix.Columns.Any(c => c.PhysicalNumber == physNum)))
+                            {
+                                return true;
+                            }
+                            ColumnSemantics? cs = editContext!.Semantics.Columns.FirstOrDefault(c => c.Column.PhysicalNumber == physNum);
+                            return cs is not null && (cs.Required || cs.AllowZeroLength == false || cs.Rule is not null);
+                        });
+                        if (editContext!.Semantics.HasCheckConstraints
+                            || editContext.HasRelationships
+                            || editContext.Semantics.HasCalculatedColumns
+                            || editContext.Semantics.HasAppendOnlyColumns
+                            || editContext.Semantics.TableRule is not null
+                            || assignedColumnConstrained)
+                        {
+                            return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.DuplicateJoinedUpdateTarget", "joined UPDATE matched the same target row more than once on a constrained/indexed column or table with rules/relationships"));
+                        }
+                    }
                     if (CheckMultiRowCheckUpdate(editContext!, rows.Count, database, errorSource, out SqlFailure? checkFail))
                     {
                         return ActionOutcome.Fail(checkFail!);
@@ -1322,6 +1382,19 @@ public static unsafe class ActionExecutor
                             && database.Workspace.Depth == 0
                             && editContext!.Semantics.HasCheckConstraints,
                     };
+                }
+
+                // When duplicate matches target the same single-table RowId (r-q-expr-sql/act-upd-join-layout),
+                // validate each intermediate match through Edit/Assign/Discard and commit the final match so
+                // the autocommit statement writes the last matched child value once while counting all matches.
+                Dictionary<RowId, int>? lastIndexByRow = null;
+                if (hasDuplicateTarget)
+                {
+                    lastIndexByRow = new Dictionary<RowId, int>(rows.Count);
+                    for (int i = 0; i < rows.Count; i++)
+                    {
+                        lastIndexByRow[rows[i].RowIds[0]] = i;
+                    }
                 }
 
                 int affected = 0;
@@ -1347,6 +1420,15 @@ public static unsafe class ActionExecutor
                                     continue;
                                 }
                                 return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.Storage", $"UPDATE bookmark failed on {rowId}: {bmFail}"));
+                            }
+                            if (lastIndexByRow is not null && lastIndexByRow[rowId] != i)
+                            {
+                                if (!ValidateSupersededSlotUpdateRow(plan, slotAssignments[k], frame, failOnError, values, out bool validated, out SqlFailure? valFail, allowEmptyLongBinary: errorSource == ActionErrorSource.AdoCommand))
+                                {
+                                    return ActionOutcome.Fail(valFail!);
+                                }
+                                anyApplied |= validated;
+                                continue;
                             }
                             if (!ApplyEvaluatedSlotUpdateRow(plan, slotAssignments[k], frame, failOnError, values, clearValues: false, out bool applied, out SqlFailure? writeFail, allowEmptyLongBinary: errorSource == ActionErrorSource.AdoCommand))
                             {
@@ -1467,6 +1549,55 @@ public static unsafe class ActionExecutor
         }
         failure = null;
         return true;
+    }
+
+    private static bool ValidateSupersededSlotUpdateRow(
+        BoundAction plan,
+        IReadOnlyList<int> assignmentIndexes,
+        EditFrame frame,
+        bool failOnError,
+        NativeVariant[] evaluated,
+        out bool validated,
+        out SqlFailure? failure,
+        bool allowEmptyLongBinary = false)
+    {
+        validated = false;
+        EditOutcome edit = frame.Edit();
+        if (!edit.Succeeded)
+        {
+            if (HandleEditOutcome(edit, failOnError, out SqlFailure? editFail))
+            {
+                failure = editFail;
+                return false;
+            }
+            failure = null;
+            return true;
+        }
+        try
+        {
+            for (int j = 0; j < assignmentIndexes.Count; j++)
+            {
+                int i = assignmentIndexes[j];
+                EditOutcome assignOutcome = frame.Assign(plan.Assignments[i].Column, evaluated[i], ExtendedDateTimeWriteMode.SqlUpdateOrDynaset, allowEmptyLongBinary: allowEmptyLongBinary);
+                if (!assignOutcome.Succeeded)
+                {
+                    if (HandleEditOutcome(assignOutcome, failOnError, out SqlFailure? assignFail))
+                    {
+                        failure = assignFail;
+                        return false;
+                    }
+                    failure = null;
+                    return true;
+                }
+            }
+            validated = true;
+            failure = null;
+            return true;
+        }
+        finally
+        {
+            frame.Discard();
+        }
     }
 
     private static bool ApplyEvaluatedSlotUpdateRow(
