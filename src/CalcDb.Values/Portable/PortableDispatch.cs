@@ -453,6 +453,15 @@ public sealed class PortableDispatchInvokeResult : IDisposable
         PortableExcepInfo? excepInfo = null) =>
         new(failure.HResult, null, failure, captureBranches ?? [], excepInfo);
 
+    /// <summary>Creates a failed dispatch result for pre-dispatch ABI/domain/resolution refusals.</summary>
+    public static PortableDispatchInvokeResult Failed(
+        PortableServiceFailure failure,
+        PortableExcepInfo? excepInfo = null)
+    {
+        ArgumentNullException.ThrowIfNull(failure);
+        return new(failure.HResult, null, failure, [], excepInfo);
+    }
+
     public void Dispose()
     {
         if (_disposed)
@@ -837,8 +846,10 @@ public sealed unsafe class PortableDispatchCoordinator
                 PortableErrorInfo errInfo = new()
                 {
                     InterfaceId = _typeInfo.TypeId,
-                    Source = _typeInfo.Name,
+                    Source = callFailure.Source ?? _typeInfo.Name,
                     Description = callFailure.Message,
+                    HelpFile = callFailure.HelpFile,
+                    HelpContext = callFailure.HelpContext,
                     HResult = callFailure.HResult,
                 };
                 int setHr = errorSlot?.SetErrorInfo(errInfo, budget) ?? PortableHResults.S_OK;
