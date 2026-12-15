@@ -2,6 +2,7 @@ using CalcDb.Com.Ado;
 using CalcDb.Com.Com;
 using CalcDb.Com.Dao;
 using CalcDb.Com.Host;
+using CalcDb.Com.OleDb;
 
 namespace CalcDb.Com.Activation;
 
@@ -59,12 +60,19 @@ internal static unsafe class ActivationProfile
 
     public static readonly ClassDescriptor CompatibilityTable = new(new Guid("00000609-0000-0010-8000-00AA006D2EA4"), "ADOX.Table", ActivationRole.Compatibility, AdoxTableObject.Create);
 
+    /// <summary>CalcDb's own OLE DB provider data-source class (W-L5/factory-rowset, <c>mzxs</c>; II-14 §27, §30).</summary>
+    public static readonly ClassDescriptor OwnOleDbProvider = new(OleDbDataSourceObject.OwnClsid, OleDbDataSourceObject.OwnProgId, ActivationRole.Own, OleDbDataSourceObject.CreateOwn);
+
+    /// <summary>Compatibility OLE DB provider identity <c>Microsoft.ACE.OLEDB.12.0</c> (<c>r-q2-ado-misc/ole-act-datasource-routes</c>; active host binding only).</summary>
+    public static readonly ClassDescriptor CompatibilityOleDbProvider = new(OleDbDataSourceObject.CompatibilityClsid, OleDbDataSourceObject.CompatibilityProgId, ActivationRole.Compatibility, OleDbDataSourceObject.CreateCompatibility);
+
     public static IReadOnlyList<ClassDescriptor> Classes { get; } =
     [
         OwnDBEngine, CompatibilityDBEngine,
         OwnConnection, OwnRecordset, OwnCommand, OwnStream, OwnRecord,
         CompatibilityConnection, CompatibilityRecordset, CompatibilityCommand, CompatibilityStream, CompatibilityRecord,
         CompatibilityCatalog, CompatibilityTable,
+        OwnOleDbProvider, CompatibilityOleDbProvider,
     ];
 
     /// <summary>The descriptor and the binding a factory for <paramref name="clsid"/> captures now, or the refusal.</summary>
@@ -122,8 +130,9 @@ internal sealed unsafe class ClassFactory(ClassDescriptor descriptor, HostBindin
     [System.Runtime.InteropServices.UnmanagedCallersOnly]
     private static int CreateInstanceEntry(nint self, nint outer, Guid* iid, nint* result)
     {
-        if (result is null)
+        if (result is null || iid is null)
         {
+            if (result is not null) *result = 0;
             return HResults.E_POINTER;
         }
         *result = 0;

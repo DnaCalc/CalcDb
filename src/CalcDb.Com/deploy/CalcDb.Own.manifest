@@ -9,5 +9,6 @@
     <comClass clsid="{7AF35BF5-1686-4FB7-AA3E-9DC4EF68ECD5}" progid="CalcDb.Command" threadingModel="Apartment" description="CalcDb ADO Command" />
     <comClass clsid="{95C5FB19-3B72-4FFA-868F-12A68495FF37}" progid="CalcDb.Stream" threadingModel="Apartment" description="CalcDb ADO Stream" />
     <comClass clsid="{2CA37905-9986-469E-8E8D-8E14E85E606E}" progid="CalcDb.Record" threadingModel="Apartment" description="CalcDb ADO Record" />
+    <comClass clsid="{E8C7F4D1-7A2B-4E93-9C41-6B8D2A15F012}" progid="CalcDb.OLEDB.12.0" threadingModel="Apartment" description="CalcDb OLE DB Provider" />
   </file>
 </assembly>
