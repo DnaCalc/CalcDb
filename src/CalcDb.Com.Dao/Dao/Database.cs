@@ -2807,12 +2807,21 @@ internal sealed unsafe class DatabaseObject : DaoObject
             return CallResult.Fail(Failure.NotImplemented("TableDefs.Append inside nested BeginTrans (depth > 1) is not recorded (qualified.md R-TXN-1 4nfc Open)"));
         }
         IMutationRuleBinder? ruleBinder = null;
-        foreach (NewFieldObject f in draft.Fields.Members)
+        if (draft.DraftValidationRule.Length > 0)
         {
-            if (f.PropertiesPut.ContainsKey("Expression"))
+            ruleBinder = _overlayRuleBinder ??= new ExpressionRuleBinder(CreateExpressionContext(ExpressionUse.Query));
+        }
+        else
+        {
+            foreach (NewFieldObject f in draft.Fields.Members)
             {
-                ruleBinder = _overlayRuleBinder ??= new ExpressionRuleBinder(CreateExpressionContext(ExpressionUse.Query));
-                break;
+                if (f.PropertiesPut.ContainsKey("Expression")
+                    || f.PropertiesPut.ContainsKey("DefaultValue")
+                    || f.PropertiesPut.ContainsKey("ValidationRule"))
+                {
+                    ruleBinder = _overlayRuleBinder ??= new ExpressionRuleBinder(CreateExpressionContext(ExpressionUse.Query));
+                    break;
+                }
             }
         }
         if (draft.Request(out string? notWritten, out string? notModelledCode, ruleBinder) is not { } request)
@@ -2838,11 +2847,29 @@ internal sealed unsafe class DatabaseObject : DaoObject
             {
                 3001 => CallResult.Fail(Failure.Dao(3001, "DAO.TableDef", DaoErrors.InvalidArgument)),
                 3010 => tableDefs.Fail(3010, DaoErrors.TableExists(request.Name)),
+                // Draft Text field Size > 255 fails 3017 from DAO.TableDef after allocating and freeing 0-col TDEF
+                // (evidence/r-q49-dt2-draftprops/draft-props-errors-accdb & -mdb call 252).
+                3017 => CallResult.Fail(Failure.Dao(3017, "DAO.TableDef", refused.Message ?? "The size of a field is too long.")),
+                // Two AutoNumber fields fail 3090 from DAO.TableDef after allocating and freeing 1-col TDEF
+                // (evidence/r-q49-dt2-draftprops/draft-props-errors-accdb & -mdb call 160).
+                3090 => CallResult.Fail(Failure.Dao(3090, "DAO.TableDef", refused.Message ?? "Resultant table not allowed to have more than one AutoNumber field.")),
                 // Invalid table names (including empty "") fail 3125 from DAO.TableDefs (r-cat-1/names, r-q15-ddl-open/empty-name-append).
                 3125 => tableDefs.Fail(3125, DaoErrors.InvalidName(request.Name)),
                 // Draft TableDefs.Append with a duplicate field fails 3191 from DAO.TableDef after writing and
                 // dropping the first field (evidence/r-q28-schema-write-open/pair-dao-*).
                 3191 => CallResult.Fail(Failure.Dao(3191, "DAO.TableDef", "Cannot define field more than once.")),
+                // Syntax error in draft Field.ValidationRule or Field.DefaultValue fails 3320 from DAO.Field
+                // after committing the column's Required=False and shrinking/dropping the TDEF
+                // (evidence/r-q49-dt2-draftprops/draft-props-errors-accdb & -mdb calls 175, 223).
+                3320 => CallResult.Fail(Failure.Dao(3320, "DAO.Field", refused.Message ?? "Syntax error (missing operator) in table-level validation expression.")),
+                // Cross-column draft Field.ValidationRule fails 3783 from DAO.Field with no HelpFile/HelpContext (-1)
+                // after committing the column's LvProp spill and shrinking/dropping TDEF + MSysObjects
+                // (evidence/r-q49-dt2-draftprops/draft-props-errors-accdb & -mdb call 193).
+                3783 => CallResult.Fail(Failure.Dao(3783, "DAO.Field", refused.Message ?? "Invalid SQL syntax - cannot use multiple columns in a column-level CHECK constraint.") with { HelpFile = null, HelpContext = -1 }),
+                // Table-level ValidationRule referencing an unknown field fails 3799 from DAO.TableDef
+                // after committing field properties and dropping the TDEF
+                // (evidence/r-q49-dt2-draftprops/draft-props-errors-accdb & -mdb call 238).
+                3799 => CallResult.Fail(Failure.Dao(3799, "DAO.TableDef", refused.Message!)),
                 // Invalid or circular calculated column expression fails 3859 from DAO.TableDef with no HelpFile/HelpContext (-1)
                 // (evidence/r-q59-ready-gate/calc-field-expression-accdb call 93, r-q-fmt-sort/calc-dependency-accdb call 23).
                 3859 => CallResult.Fail(Failure.Dao(3859, "DAO.TableDef", refused.Message ?? "Invalid calculated column expression.") with { HelpFile = null, HelpContext = -1 }),

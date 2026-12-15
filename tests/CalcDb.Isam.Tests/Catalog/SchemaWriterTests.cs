@@ -1198,20 +1198,35 @@ public sealed partial class SchemaWriterTests
     {
         byte[] fixture = Fixture();
 
-        // 1. Non-empty MSysObjects.LvProp free map: after one 2-field DAO table claims page 44, a second 2-field DAO
-        //    table is refused in Check before Commit 1 and writes zero bytes.
+        // 1. MSysObjects.LvProp free map: after one 2-field DAO table claims page 44, a second 2-field DAO
+        //    table reuses that 1 free LVAL page (evidence/r-q49-dt2-draftprops/draft-field-defaults-accdb),
+        //    whereas a free map holding 2+ pages is refused in Check before Commit 1 and writes zero bytes.
         using (var session = new Session(fixture))
         {
             session.Create(new("T1", [Long("a"), Long("b")], SchemaRoute.Dao), 1, 2);
-            byte[] beforeSecond = session.File.Snapshot();
-            SchemaRefusal? check = session.Writer().Check(new("T2", [Long("a"), Long("b")], SchemaRoute.Dao));
+            session.Create(new("T2", [Long("a"), Long("b")], SchemaRoute.Dao), 3, 4);
+            Assert.Equal(47 * D.PageSize, session.File.Snapshot().Length);
+
+            byte[] twoFree = session.File.Snapshot();
+            CatalogSnapshot cat = CatalogBootstrap.Open(session.Cache, D, session.Pages, out _)!;
+            ColumnDescriptor lvPropCol = cat.ObjectTable.Columns.Single(c => c.Name == "LvProp");
+            var lvMaps = cat.ObjectTable.LongValueMaps.Single(m => m.PhysicalNumber == lvPropCol.PhysicalNumber);
+            Span<byte> mapPage = twoFree.AsSpan((int)lvMaps.FreeMap.Page * D.PageSize, D.PageSize);
+            SlotView mapSlot = DataPages.CheckedSlot(mapPage, lvMaps.FreeMap.Row, D, out _)!.Value;
+            Span<byte> mapDecl = mapPage.Slice(mapSlot.Start, mapSlot.Length);
+            uint firstPage = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(mapDecl.Slice(1, 4));
+            int extraBit = (int)(45u - firstPage);
+            mapDecl[D.Map.InlineBitmapOffset + (extraBit / 8)] |= (byte)(1 << (extraBit % 8));
+
+            using var twoFreeSession = new Session(twoFree);
+            SchemaRefusal? check = twoFreeSession.Writer().Check(new("T3", [Long("a"), Long("b")], SchemaRoute.Dao));
             Assert.NotNull(check);
             Assert.Null(check.Value.Error);
             Assert.Contains("free map", check.Value.NotWritten);
-            SchemaOutcome second = session.Writer().CreateTable(session.Workspace, new("T2", [Long("a"), Long("b")], SchemaRoute.Dao), 3, 4);
-            Assert.False(second.PublishedAny);
-            Assert.NotNull(second.Refused?.NotWritten);
-            Assert.Equal(beforeSecond, session.File.Snapshot());
+            SchemaOutcome third = twoFreeSession.Writer().CreateTable(twoFreeSession.Workspace, new("T3", [Long("a"), Long("b")], SchemaRoute.Dao), 5, 6);
+            Assert.False(third.PublishedAny);
+            Assert.NotNull(third.Refused?.NotWritten);
+            Assert.Equal(twoFree, twoFreeSession.File.Snapshot());
         }
 
         // 2. Worst-case allocation reaching page 512 (inline map limit): point page 1's global free map at
@@ -2499,9 +2514,9 @@ public sealed partial class SchemaWriterTests
                     changedAtReturn.Add(p);
                 }
             }
-            // Pages 2 and 3 (MSysObjects/MSysACEs TDEF counts) are updated by CalcDb's Commit 1 (where ACE leaves them
-            // to Close); every other changed page matches r-q15-ddl-open/counter-dao-append-pages's at-return set.
-            Assert.Equal([0u, 1u, 2u, 3u, 7u, 8u, 10u, 17u, 41u, 42u, 43u], changedAtReturn);
+            // Matches r-q15-ddl-open/counter-dao-append-pages's exact at-return changed-page set:
+            // pages 2 and 3 (MSysObjects/MSysACEs TDEF counts) are deferred to Close (and flushed at s1.Close()).
+            Assert.Equal([0u, 1u, 7u, 8u, 10u, 17u, 41u, 42u, 43u], changedAtReturn);
             CatalogSnapshot cat = CatalogBootstrap.Open(s1.Cache, D, s1.Pages, out CatalogFailure? cf, readProperties: true)!;
             Assert.Null(cf);
             CatalogEntry t = cat.Entries.Single(e => e.Name == "T");
