@@ -240,11 +240,7 @@ public sealed class PrestagedBrowserRouteProvider : IBrowserDatabaseRouteProvide
             return new BrowserRouteAcquireResult(true, lease, null);
         }
 
-        if (_dynamicAcquirer is not null)
-        {
-            return _dynamicAcquirer.TryAcquireDynamic(request);
-        }
-
+        // II-14 §4: On a prestaged-only binding, refuse unprepared names BEFORE calling any dynamic acquirer.
         if (request.ActiveBinding.ExecutionProfile.IsPrestagedOnly ||
             request.ActiveBinding.StorageProfile.Enumeration == NamespaceEnumerationSemantics.FixedPrestagedSetOnly)
         {
@@ -253,8 +249,13 @@ public sealed class PrestagedBrowserRouteProvider : IBrowserDatabaseRouteProvide
                 null,
                 PortableDaoErrorBridge.MakeRefusal(
                     "NotImplemented.DynamicAcquisitionPrestagedOnly",
-                    $"Database '{request.RequestedName}' is not in the prestaged direct set and no W-08/browser-dynamic-path acquirer is bound (II-14 §4).",
-                    source: "DAO.DBEngine"));
+                    $"Database '{request.RequestedName}' is not in the prestaged direct set and prestaged-only sessions prohibit dynamic acquisition (II-14 §4).",
+                    source: "DAO.Workspace"));
+        }
+
+        if (_dynamicAcquirer is not null)
+        {
+            return _dynamicAcquirer.TryAcquireDynamic(request);
         }
 
         return new BrowserRouteAcquireResult(
@@ -262,7 +263,7 @@ public sealed class PrestagedBrowserRouteProvider : IBrowserDatabaseRouteProvide
             null,
             PortableDaoErrorBridge.MakeDaoFailure(
                 3024,
-                "DAO.DBEngine",
+                "DAO.Workspace",
                 PortableDaoErrorBridge.FileNotFound(request.RequestedName)));
     }
 

@@ -18,6 +18,8 @@ public sealed class BrowserPortableCallerRuntime : IDisposable
 {
     private readonly Lock _gate = new();
     private readonly List<PortableDaoDbEngine> _liveEngines = [];
+    private readonly HashSet<CallDomainId> _allocatedErrorDomains = [];
+    private readonly Dictionary<string, (StorageRouteKind RouteKind, int ActiveReaders)> _cooperatingRoutes = new(StringComparer.Ordinal);
     private int _disposed;
 
     private BrowserPortableCallerRuntime(
@@ -221,8 +223,18 @@ public sealed class BrowserPortableCallerRuntime : IDisposable
     }
 
     /// <summary>Gets or creates the isolated <see cref="PortableErrorSlot"/> for <paramref name="callDomain"/> (no Win32 TLS).</summary>
-    public PortableServiceResult<PortableErrorSlot> GetOrCreateErrorSlot(CallDomainId callDomain) =>
-        ErrorSlots.GetOrCreateSlot(callDomain);
+    public PortableServiceResult<PortableErrorSlot> GetOrCreateErrorSlot(CallDomainId callDomain)
+    {
+        PortableServiceResult<PortableErrorSlot> result = ErrorSlots.GetOrCreateSlot(callDomain);
+        if (result.Succeeded)
+        {
+            lock (_gate)
+            {
+                _allocatedErrorDomains.Add(callDomain);
+            }
+        }
+        return result;
+    }
 
     /// <summary>Resolves a typed live portable DAO object handle after enforcing <see cref="DomainPointerGuard"/>.</summary>
     public PortableServiceResult<T> ResolveHandle<T>(
@@ -312,7 +324,7 @@ public sealed class BrowserPortableCallerRuntime : IDisposable
         CallDomainId effectiveErrorDomain = errorCallDomain is { IsValid: true } explicitDomain
             ? explicitDomain
             : callerDomain.CallDomain;
-        PortableErrorSlot? slot = ErrorSlots.GetOrCreateSlot(effectiveErrorDomain).Value;
+        PortableErrorSlot? slot = GetOrCreateErrorSlot(effectiveErrorDomain).Value;
 
         return resolved.Value.InvokeDispatch(
             dispId,
@@ -357,7 +369,7 @@ public sealed class BrowserPortableCallerRuntime : IDisposable
         CallDomainId effectiveErrorDomain = errorCallDomain is { IsValid: true } explicitDomain
             ? explicitDomain
             : callerDomain.CallDomain;
-        PortableErrorSlot? slot = ErrorSlots.GetOrCreateSlot(effectiveErrorDomain).Value;
+        PortableErrorSlot? slot = GetOrCreateErrorSlot(effectiveErrorDomain).Value;
 
         return resolved.Value.InvokeDispatch(
             ids.Value[0],
@@ -385,25 +397,34 @@ public sealed class BrowserPortableCallerRuntime : IDisposable
     {
         ArgumentNullException.ThrowIfNull(callerDomain);
 
-        PortableServiceResult<PortableDaoObjectBase> resolved = Handles.Resolve<PortableDaoObjectBase>(
-            targetHandle,
-            callerDomain,
-            callerTarget);
-        if (!resolved.Succeeded || resolved.Value is null)
+        // Validate indirect call slot via DomainPointerGuard.ValidateIndirectCallSlot BEFORE object dereference
+        // so cross-call-domain invocations genuinely exercise CallDomainMismatch on the indirect call table (T-PLAT-02).
+        PortableServiceResult<uint> addrCheck = PortableObjectHandle.ValidateRawWasm32Address(targetHandle.Address);
+        if (!addrCheck.Succeeded)
         {
-            return MakeFailedDispatchResult(resolved.Failure!);
+            return MakeFailedDispatchResult(addrCheck.Failure!);
         }
 
-        PortableMemberDescriptor? slotMember = FindMemberByVtableSlot(resolved.Value.TypeInfo, vtableSlot);
+        if (!Handles.TryPeekInterfaceId(addrCheck.Value, out Guid primaryIid) ||
+            !TypeLibrary.TryGetTypeInfo(primaryIid, out PortableTypeInfo? peekTypeInfo) ||
+            peekTypeInfo is null)
+        {
+            return MakeFailedDispatchResult(new PortableServiceFailure(
+                PortableHResults.E_INVALIDARG,
+                "WasmAbi.UnknownOrRevokedHandle",
+                $"Handle 0x{addrCheck.Value:X8} is not live in memory domain '{RuntimeDomain.MemoryDomain.Value}'."));
+        }
+
+        PortableMemberDescriptor? slotMember = FindMemberByVtableSlot(peekTypeInfo, vtableSlot);
         if (slotMember is null)
         {
             return MakeFailedDispatchResult(new PortableServiceFailure(
                 PortableHResults.DISP_E_MEMBERNOTFOUND,
                 "WasmAbi.VtableSlotNotFound",
-                $"Type '{resolved.Value.TypeInfo.Name}' has no member at vtable slot {vtableSlot}."));
+                $"Type '{peekTypeInfo.Name}' has no member at vtable slot {vtableSlot}."));
         }
 
-        string actualSignature = $"{resolved.Value.TypeInfo.Name}.{slotMember.Name}:{slotMember.InvokeKind}:{slotMember.ReturnType}";
+        string actualSignature = $"{peekTypeInfo.Name}.{slotMember.Name}:{slotMember.InvokeKind}:{slotMember.ReturnType}";
         PortableServiceResult<bool> slotCheck = Handles.ValidateVtableCallSlot(
             callerDomain,
             vtableSlot,
@@ -414,10 +435,19 @@ public sealed class BrowserPortableCallerRuntime : IDisposable
             return MakeFailedDispatchResult(slotCheck.Failure!);
         }
 
+        PortableServiceResult<PortableDaoObjectBase> resolved = Handles.Resolve<PortableDaoObjectBase>(
+            targetHandle,
+            callerDomain,
+            callerTarget);
+        if (!resolved.Succeeded || resolved.Value is null)
+        {
+            return MakeFailedDispatchResult(resolved.Failure!);
+        }
+
         CallDomainId effectiveErrorDomain = errorCallDomain is { IsValid: true } explicitDomain
             ? explicitDomain
             : callerDomain.CallDomain;
-        PortableErrorSlot? slot = ErrorSlots.GetOrCreateSlot(effectiveErrorDomain).Value;
+        PortableErrorSlot? slot = GetOrCreateErrorSlot(effectiveErrorDomain).Value;
 
         return resolved.Value.InvokeDispatch(
             slotMember.DispId,
@@ -428,16 +458,25 @@ public sealed class BrowserPortableCallerRuntime : IDisposable
             slot);
     }
 
-    /// <summary>Initiates host detach (<c>F-156</c>): stops new activation and reports <c>Residual</c> vs <c>Detached</c>.</summary>
+    /// <summary>Initiates host detach (<c>F-156</c>): stops new activation and reports <c>Residual</c> whenever engines, handles, or leases remain.</summary>
     public PortableHostBindingState BeginDetach()
     {
         HostExtensions.RevokeAll();
-        return ActivationRegistry.BeginDetach();
+        PortableHostBindingState regState = ActivationRegistry.BeginDetach();
+        return regState == PortableHostBindingState.Detached && Handles.LiveHandleCount > 0
+            ? PortableHostBindingState.Residual
+            : regState;
     }
 
-    public PortableHostBindingState RefreshDetachState() => ActivationRegistry.RefreshDetachState();
+    public PortableHostBindingState RefreshDetachState()
+    {
+        PortableHostBindingState regState = ActivationRegistry.RefreshDetachState();
+        return regState == PortableHostBindingState.Detached && Handles.LiveHandleCount > 0
+            ? PortableHostBindingState.Residual
+            : regState;
+    }
 
-    public bool CanUnloadNow() => ActivationRegistry.CanUnloadNow();
+    public bool CanUnloadNow() => ActivationRegistry.CanUnloadNow() && Handles.LiveHandleCount == 0;
 
     /// <summary>Delivers a lifecycle event to subscribed <see cref="IPortableEventSink"/> listeners (<c>T-INT-45</c>).</summary>
     public PortableEventDeliveryReport DeliverLifecycleEvent(int dispId, IReadOnlyList<OwnedVariant> arguments)
@@ -460,10 +499,14 @@ public sealed class BrowserPortableCallerRuntime : IDisposable
         ConnectionPoints.DrainAllForShutdown();
 
         PortableDaoDbEngine[] engines;
+        CallDomainId[] errorDomains;
         lock (_gate)
         {
             engines = [.. _liveEngines];
             _liveEngines.Clear();
+            errorDomains = [.. _allocatedErrorDomains];
+            _allocatedErrorDomains.Clear();
+            _cooperatingRoutes.Clear();
         }
 
         foreach (PortableDaoDbEngine engine in engines)
@@ -472,6 +515,10 @@ public sealed class BrowserPortableCallerRuntime : IDisposable
         }
 
         Handles.RevokeAll();
+        foreach (CallDomainId domain in errorDomains)
+        {
+            ErrorSlots.RetireDomain(domain);
+        }
         ErrorSlots.RetireDomain(RuntimeDomain.CallDomain);
         ActivationRegistry.BeginDetach();
     }
@@ -483,6 +530,66 @@ public sealed class BrowserPortableCallerRuntime : IDisposable
             throw new InvalidOperationException($"Portable type library is missing required DAO interface '{interfaceId:D}'.");
         }
         return info;
+    }
+
+    /// <summary>
+    /// Enforces <c>II-14 §4</c> single-route-kind agreement per canonical file key across cooperating multi-reader opens
+    /// AND unifies cooperating readers with <see cref="FileRoutes"/> on the <c>0 -&gt; 1</c> transition so exclusive
+    /// (<c>Exclusive=true</c>) and cooperating (<c>Exclusive=false</c>) opens mutually exclude each other on the same
+    /// canonical file key without mixing <see cref="StorageRouteKind"/>.
+    /// </summary>
+    internal ExecutionPolicyValidationResult TryAcquireCooperatingRouteKind(FileSessionRouteBinding routeBinding)
+    {
+        lock (_gate)
+        {
+            if (_cooperatingRoutes.TryGetValue(routeBinding.CanonicalFileKey, out (StorageRouteKind RouteKind, int ActiveReaders) existing))
+            {
+                if (existing.RouteKind != routeBinding.RouteKind)
+                {
+                    return new ExecutionPolicyValidationResult(
+                        false,
+                        "FileRoute.CompetingRouteKindMismatch",
+                        $"File '{routeBinding.CanonicalFileKey}' already has cooperating reader(s) on route {existing.RouteKind}; mixing {routeBinding.RouteKind} is prohibited (II-14 §4).");
+                }
+                _cooperatingRoutes[routeBinding.CanonicalFileKey] = (existing.RouteKind, existing.ActiveReaders + 1);
+                return new ExecutionPolicyValidationResult(true, null, "Cooperating reader route kind matched.");
+            }
+
+            // 0 -> 1 transition acquires the single FileRoutes entry so exclusive opens and cooperating opens
+            // share one authoritative route registry (II-14 §4).
+            ExecutionPolicyValidationResult routeRes = FileRoutes.TryAcquireRoute(routeBinding);
+            if (!routeRes.IsAdmitted)
+            {
+                return routeRes;
+            }
+
+            _cooperatingRoutes.Add(routeBinding.CanonicalFileKey, (routeBinding.RouteKind, 1));
+            return new ExecutionPolicyValidationResult(true, null, "Acquired cooperating reader route kind.");
+        }
+    }
+
+    internal void ReleaseCooperatingRouteKind(string canonicalFileKey, StorageRouteKind routeKind)
+    {
+        lock (_gate)
+        {
+            if (_cooperatingRoutes.TryGetValue(canonicalFileKey, out (StorageRouteKind RouteKind, int ActiveReaders) existing) &&
+                existing.RouteKind == routeKind)
+            {
+                if (existing.ActiveReaders <= 1)
+                {
+                    _cooperatingRoutes.Remove(canonicalFileKey);
+                    FileRoutes.ReleaseRoute(
+                        canonicalFileKey,
+                        routeKind,
+                        ActiveBinding.HostBinding,
+                        ActiveBinding.ProgramGeneration);
+                }
+                else
+                {
+                    _cooperatingRoutes[canonicalFileKey] = (existing.RouteKind, existing.ActiveReaders - 1);
+                }
+            }
+        }
     }
 
     internal void UntrackEngine(PortableDaoDbEngine engine)
@@ -531,11 +638,6 @@ public sealed class BrowserPortableCallerRuntime : IDisposable
         return null;
     }
 
-    private PortableDispatchInvokeResult MakeFailedDispatchResult(PortableServiceFailure failure)
-    {
-        // Route through a zero-arg coordinator failure helper? PortableDispatchInvokeResult constructors are internal
-        // to CalcDb.Values; invoke an empty dispatch on a dummy? No: construct cleanly via PortableDispatchCoordinator
-        // or expose a public Fail factory on PortableDispatchInvokeResult.
-        return PortableDispatchInvokeResult.Failed(failure);
-    }
+    private PortableDispatchInvokeResult MakeFailedDispatchResult(PortableServiceFailure failure) =>
+        PortableDispatchInvokeResult.Failed(failure);
 }

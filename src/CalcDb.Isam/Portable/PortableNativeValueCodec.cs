@@ -55,6 +55,14 @@ public static unsafe class PortableNativeValueCodec
                 return PortableServiceResult.Ok<OwnedVariant>(OwnedVariant.FromDate(BitConverter.UInt64BitsToDouble(value.Bits)));
 
             case NativeKind.Decimal:
+                if (value.Decimal.Magnitude > (UInt128)decimal.MaxValue || value.Scale > TargetDeclarations.Wasm32Ilp32.Decimal.MaxScale)
+                {
+                    return PortableServiceResult.Fail<OwnedVariant>(
+                        PortableDaoErrorBridge.MakeRefusal(
+                            "NotModelled.DecimalPrecision38",
+                            $"Field '{fieldName}' Decimal magnitude exceeds 96-bit VT_DECIMAL range (precision > 28).",
+                            source: "DAO.Field"));
+                }
                 return PortableServiceResult.Ok<OwnedVariant>(OwnedVariant.FromDecimal(
                     new DecimalValue(value.Scale, value.Decimal.Negative, value.Decimal.High32, value.Decimal.Low64)));
 
@@ -112,16 +120,62 @@ public static unsafe class PortableNativeValueCodec
         }
     }
 
-    /// <summary>Computes DAO <c>Field.Attributes</c> for a read-only column (<c>R-FMT-1 FMT1-FAMILIES</c>).</summary>
-    public static int ComputeReadOnlyFieldAttributes(ColumnDescriptor column)
+    private const byte AutoGuidFlag = 0x40;
+    private const byte HyperlinkFlag = 0x80;
+    private const int HyperlinkFieldAttribute = 0x8000;
+
+    /// <summary>Computes DAO <c>Field.Attributes</c> for a read-only column (<c>R-FMT-1 FMT1-FAMILIES</c>, <c>TableDefs.cs:1926-1951</c>).</summary>
+    public static int? ComputeReadOnlyFieldAttributes(ColumnDescriptor column)
     {
         ArgumentNullException.ThrowIfNull(column);
+        if (column.CalculatedResultType is not null)
+        {
+            return 2; // dbVariableField on TableDef calculated columns (r-q59-ready-gate/calc-field-expression-accdb).
+        }
+        if ((column.Flags & HyperlinkFlag) != 0)
+        {
+            return HyperlinkFieldAttribute | (column.IsFixed ? 1 : 2);
+        }
+        if ((column.Flags & AutoGuidFlag) != 0 && column.TypeCode != NativeTypes.Guid)
+        {
+            return null;
+        }
         int attr = column.IsFixed ? 1 : 2; // dbFixedField (1) vs dbVariableField (2)
         if (column.IsAutoNumber)
         {
             attr |= 16; // dbAutoIncrField
         }
         return attr;
+    }
+
+    /// <summary>Computes DAO <c>Field.Size</c> including Decimal (16 for prec 1..28, 20 for prec 38) and Complex (4) (<c>TableDefs.cs:1977-2007</c>).</summary>
+    public static int? ComputeFieldSize(ColumnDescriptor column)
+    {
+        ArgumentNullException.ThrowIfNull(column);
+        if (column.CalculatedResultType is null)
+        {
+            if (column.TypeCode == NativeTypes.Numeric)
+            {
+                return column.NumericPrecision is >= 1 and <= 28 ? 16 : column.NumericPrecision == 38 ? 20 : null;
+            }
+            if (column.TypeCode == NativeTypes.Complex)
+            {
+                return 4;
+            }
+        }
+        return ColumnFacts.Size(column);
+    }
+
+    /// <summary>Computes DAO <c>Field.CollatingOrder</c> (<c>TableDefs.cs:1960-1962</c>: Decimal precision, else column sort word or 1024).</summary>
+    public static int ComputeFieldCollatingOrder(ColumnDescriptor column)
+    {
+        ArgumentNullException.ThrowIfNull(column);
+        if (column.TypeCode == NativeTypes.Numeric && column.CalculatedResultType is null)
+        {
+            return column.NumericPrecision;
+        }
+        ushort word = (ushort)column.TypeInfo;
+        return word == 0 ? 1024 : word;
     }
 
     /// <summary>Reads a 32-bit unsigned handle token from an <see cref="OwnedVariant"/> (<c>VT_I4</c>).</summary>
@@ -247,16 +301,19 @@ public static unsafe class PortableNativeValueCodec
         return false;
     }
 
+    /// <summary>Checks whether <paramref name="variant"/> is the COM omitted-argument sentinel <c>VT_ERROR(DISP_E_PARAMNOTFOUND)</c>.</summary>
+    public static bool IsMissingParam(OwnedVariant variant)
+    {
+        ArgumentNullException.ThrowIfNull(variant);
+        return variant.Type == VarType.Error &&
+               *(int*)&variant.Pointer->Int64 == PortableHResults.DISP_E_PARAMNOTFOUND;
+    }
+
     /// <summary>Checks whether <paramref name="variant"/> is <c>VT_EMPTY</c> or <c>VT_ERROR(DISP_E_PARAMNOTFOUND)</c>.</summary>
     public static bool IsMissingOrEmpty(OwnedVariant variant)
     {
         ArgumentNullException.ThrowIfNull(variant);
-        if (variant.Type == VarType.Empty)
-        {
-            return true;
-        }
-        return variant.Type == VarType.Error &&
-               *(int*)&variant.Pointer->Int64 == PortableHResults.DISP_E_PARAMNOTFOUND;
+        return variant.Type == VarType.Empty || IsMissingParam(variant);
     }
 
     /// <summary>
@@ -361,44 +418,42 @@ public static unsafe class PortableNativeValueCodec
             }
 
             case NativeTypes.Numeric:
-            {
-                using OwnedVariant? coerced = arg.Type == VarType.Decimal
-                    ? null
-                    : OwnedVariant.ChangeType(arg.Pointer, VarType.Decimal, lcid, out _);
-                OwnedVariant src = coerced ?? arg;
-                if (src.Type != VarType.Decimal)
-                {
-                    return ConversionError();
-                }
-                DecimalValue dec = src.AsDecimal();
-                NativeDecimal nd = new(dec.Negative, ((UInt128)dec.High32 << 64) | dec.Low64, dec.Scale);
-                return PortableServiceResult.Ok<SeekKey>(new SeekKey(KeyValue.OfNumeric(nd)));
-            }
+                // ACE coerces non-null Numeric Seek keys through Null key handling (Recordset.cs:988-993).
+                return PortableServiceResult.Ok<SeekKey>(new SeekKey(KeyValue.Null));
 
             case NativeTypes.Binary:
                 if (TryReadByteArray(arg, out byte[] raw))
                 {
-                    return PortableServiceResult.Ok<SeekKey>(new SeekKey(KeyValue.OfBytes(raw)));
+                    return raw.Length == 0
+                        ? PortableServiceResult.Ok<SeekKey>(new SeekKey(KeyValue.Null))
+                        : PortableServiceResult.Ok<SeekKey>(new SeekKey(KeyValue.OfBytes(raw)));
+                }
+                if (TryReadString(arg, out string binStr))
+                {
+                    byte[] rawStr = arg.BstrBytes() ?? [];
+                    return rawStr.Length == 0
+                        ? PortableServiceResult.Ok<SeekKey>(new SeekKey(KeyValue.Null))
+                        : PortableServiceResult.Ok<SeekKey>(new SeekKey(KeyValue.OfBytes(rawStr)));
                 }
                 return ConversionError();
 
             case NativeTypes.Guid:
-                if (TryReadByteArray(arg, out byte[] gb) && gb.Length == 16)
-                {
-                    return PortableServiceResult.Ok<SeekKey>(new SeekKey(KeyValue.OfBytes(gb)));
-                }
                 if (TryReadString(arg, out string gs))
                 {
                     string trimmed = gs.Trim();
                     if (trimmed.StartsWith("{guid ", StringComparison.OrdinalIgnoreCase) && trimmed.EndsWith('}'))
                     {
-                        trimmed = trimmed[6..^1].Trim();
-                    }
-                    if (Guid.TryParse(trimmed, out Guid parsed))
-                    {
-                        return PortableServiceResult.Ok<SeekKey>(new SeekKey(KeyValue.OfBytes(parsed.ToByteArray())));
+                        string inner = trimmed[6..^1].Trim();
+                        if (inner.StartsWith('{') && inner.EndsWith('}') && Guid.TryParse(inner, out Guid parsed))
+                        {
+                            return PortableServiceResult.Ok<SeekKey>(new SeekKey(KeyValue.OfBytes(parsed.ToByteArray())));
+                        }
                     }
                 }
+                return ConversionError();
+
+            case NativeTypes.BigInt:
+            case NativeTypes.ExtendedDateTime:
                 return ConversionError();
 
             default:

@@ -27,6 +27,7 @@ public sealed class PortableDaoErrorBridge
     // Exact ACE DAO error descriptions from retained oracle records (mirrored from DaoObject.cs).
     public const string InvalidArgument = "Invalid argument.";                                      // 3001 (R-ERR-1 ERR-EXCEP)
     public const string NoCurrentIndex = "Operation invalid without a current index.";              // 3019 (r-cursor-1/seek-arguments)
+    public const string UpdateWithoutAddNewOrEdit = "Update or CancelUpdate without AddNew or Edit."; // 3020 (r-cursor-1b/option-readonly-write)
     public const string NoCurrentRecord = "No current record.";                                     // 3021 (r-str-ado-act/str-after-eof-close)
     public const string ReadOnlyObject = "Cannot update. Database or object is read-only.";         // 3027 (r-cursor-1b/option-readonly-write)
     public const string NullToNonVariant = "You tried to assign the Null value to a variable that is not a Variant data type."; // 3162 (r-sort-3b/mix-seek-b)
@@ -39,6 +40,12 @@ public sealed class PortableDaoErrorBridge
     public const string RecordsetFieldOnly = "Property can be set only when the Field is part of a Recordset object's Fields collection."; // 3267 (r-dao-1b/field-properties-enumerated)
     public const string ObjectInvalid = "Object invalid or no longer set.";                         // 3420 (R-ACT-1 ACT-RETAIN)
     public const string ConversionError = "Data type conversion error.";                            // 3421 (r-cursor-1/seek-arguments)
+
+    public static string NoReadDefinitions(string name) =>
+        $"Could not read definitions; no read definitions permission for table or query '{name}'."; // 3110 (r-cat-1b/tabledef-members-ddl)
+
+    public static string NoReadPermission(string name) =>
+        $"Record(s) cannot be read; no read permission on '{name}'."; // 3112 (r-cat-1/catalog-accdb)
 
     public static string ObjectNotFound(string name) =>
         $"The Microsoft Access database engine could not find the object '{name}'. Make sure the object exists and that you spell its name and the path name correctly. If '{name}' is not a local object, check your network connection or contact the server administrator."; // 3011 (r-oracle-1/failed-call-t1)
@@ -86,7 +93,7 @@ public sealed class PortableDaoErrorBridge
         }
     }
 
-    /// <summary>Clears the live <c>DBEngine.Errors</c> collection at the start of a succeeding DAO operation.</summary>
+    /// <summary>Explicitly clears the live <c>DBEngine.Errors</c> collection (for test/reset use only; never called on succeeding DAO operations per <c>R-ORACLE-1 OR-OBS</c>).</summary>
     public void Clear()
     {
         lock (_gate)
@@ -115,13 +122,16 @@ public sealed class PortableDaoErrorBridge
         return entry;
     }
 
-    /// <summary>Records a <see cref="PortableServiceFailure"/> in <c>DBEngine.Errors</c> if it carries a DAO HRESULT.</summary>
+    /// <summary>Records a <see cref="PortableServiceFailure"/> in <c>DBEngine.Errors</c> only if it carries a DAO HRESULT (<c>0x800Axxxx</c>; <c>R-ORACLE-1 OR-OBS</c>).</summary>
     public void RecordFailure(PortableServiceFailure failure, string defaultSource)
     {
         ArgumentNullException.ThrowIfNull(failure);
-        int number = ExtractDaoErrorNumber(failure.HResult) ?? failure.HResult;
+        if (ExtractDaoErrorNumber(failure.HResult) is not int daoNumber)
+        {
+            return;
+        }
         string source = failure.Source ?? defaultSource;
-        RecordDaoError(number, source, failure.Message);
+        RecordDaoError(daoNumber, source, failure.Message);
     }
 
     /// <summary>Computes the exact ACE DAO HRESULT (<c>0x800A0000 | number</c>, <c>Outcome.cs</c>).</summary>

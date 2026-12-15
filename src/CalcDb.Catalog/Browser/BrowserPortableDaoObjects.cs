@@ -93,22 +93,27 @@ public abstract class PortableDaoObjectBase : PortableObjectBase, IPortableSuppo
         return PortableServiceResult.Fail<OwnedVariant?>(PortableDaoErrorBridge.MakeDaoFailure(number, source, description));
     }
 
+    /// <summary>
+    /// Returns a named <c>NotModelled.*</c>/<c>NotImplemented.*</c> refusal (<c>E_NOTIMPL</c>) without polluting
+    /// <c>DBEngine.Errors</c> (<c>R-ORACLE-1 OR-OBS</c>: only <c>0x800Axxxx</c> DAO failures populate <c>DBEngine.Errors</c>).
+    /// </summary>
     protected PortableServiceResult<OwnedVariant?> FailRefusal(
-        PortableDaoErrorBridge errors,
         string refusalCode,
-        string detail)
+        string detail,
+        string? sourceOverride = null)
     {
-        PortableServiceFailure refusal = PortableDaoErrorBridge.MakeRefusal(refusalCode, detail, DaoSourceName);
-        errors.RecordFailure(refusal, DaoSourceName);
+        PortableServiceFailure refusal = PortableDaoErrorBridge.MakeRefusal(refusalCode, detail, sourceOverride ?? DaoSourceName);
         return PortableServiceResult.Fail<OwnedVariant?>(refusal);
     }
 
     protected PortableServiceResult<OwnedVariant?> FailBrowser(
         PortableDaoErrorBridge errors,
-        BrowserReaderFailure failure)
+        BrowserReaderFailure failure,
+        string? sourceOverride = null)
     {
-        PortableServiceFailure mapped = PortableDaoErrorBridge.FromBrowserReaderFailure(failure, DaoSourceName);
-        errors.RecordFailure(mapped, DaoSourceName);
+        string source = sourceOverride ?? DaoSourceName;
+        PortableServiceFailure mapped = PortableDaoErrorBridge.FromBrowserReaderFailure(failure, source);
+        errors.RecordFailure(mapped, source);
         return PortableServiceResult.Fail<OwnedVariant?>(mapped);
     }
 
@@ -120,15 +125,20 @@ public abstract class PortableDaoObjectBase : PortableObjectBase, IPortableSuppo
 
 /// <summary>
 /// Portable <c>IEnumVARIANT</c> object handle wrapper returned by collection <c>_NewEnum</c> (<c>DISPID_NEWENUM = -4</c>,
-/// <c>FND-ENUM</c>, <c>T-INT-44</c>) so enumerators participate in 32-bit <c>WASM-ABI</c> handle &amp; lifetime tracking.
+/// <c>FND-ENUM</c>, <c>T-INT-44</c>). Retains an owning reference to its parent collection so releasing the collection
+/// handle while an enumerator is live never revives released items or leaks handles.
 /// </summary>
 public sealed class PortableDaoEnumeratorObject : PortableObjectBase, IDisposable
 {
     private static readonly Guid IidEnumVariant = new("00020404-0000-0000-C000-000000000046");
     private readonly BrowserPortableCallerRuntime _runtime;
+    private readonly PortableDaoObjectBase _ownerCollection;
     private int _disposed;
 
-    internal PortableDaoEnumeratorObject(BrowserPortableCallerRuntime runtime, PortableEnumVariant enumerator)
+    internal PortableDaoEnumeratorObject(
+        BrowserPortableCallerRuntime runtime,
+        PortableDaoObjectBase ownerCollection,
+        PortableEnumVariant enumerator)
         : base(
             Guid.NewGuid(),
             runtime.ActiveBinding.HostBinding,
@@ -136,15 +146,25 @@ public sealed class PortableDaoEnumeratorObject : PortableObjectBase, IDisposabl
             [IidEnumVariant])
     {
         _runtime = runtime;
+        _ownerCollection = ownerCollection;
         Enumerator = enumerator;
 
-        PortableServiceResult<PortableObjectHandle> reg = runtime.Handles.Register(this, IidEnumVariant);
-        if (!reg.Succeeded)
+        ownerCollection.AddRef();
+        try
         {
-            enumerator.Dispose();
-            throw new InvalidOperationException(reg.Failure?.Message ?? "Unable to register enumerator handle.");
+            PortableServiceResult<PortableObjectHandle> reg = runtime.Handles.Register(this, IidEnumVariant);
+            if (!reg.Succeeded)
+            {
+                enumerator.Dispose();
+                throw new InvalidOperationException(reg.Failure?.Message ?? "Unable to register enumerator handle.");
+            }
+            Handle = reg.Value;
         }
-        Handle = reg.Value;
+        catch
+        {
+            ownerCollection.Release();
+            throw;
+        }
     }
 
     public PortableObjectHandle Handle { get; }
@@ -164,35 +184,45 @@ public sealed class PortableDaoEnumeratorObject : PortableObjectBase, IDisposabl
         {
             return PortableServiceResult.Fail<PortableDaoEnumeratorObject>(cloned.Failure!);
         }
-        return PortableServiceResult.Ok<PortableDaoEnumeratorObject>(new PortableDaoEnumeratorObject(_runtime, cloned.Value));
+        return PortableServiceResult.Ok<PortableDaoEnumeratorObject>(
+            new PortableDaoEnumeratorObject(_runtime, _ownerCollection, cloned.Value));
     }
 
     protected override void OnFinalReleaseCore()
-    {
-        Dispose();
-    }
-
-    public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) == 0)
         {
             _runtime.Handles.Revoke(this);
             Enumerator.Dispose();
+            _ownerCollection.Release();
+        }
+    }
+
+    /// <summary>Idempotently drops the caller's single reference if still held (aligned with COM <see cref="PortableObjectBase.Release"/>).</summary>
+    public void Dispose()
+    {
+        if (Volatile.Read(ref _disposed) == 0 && RefCount > 0)
+        {
+            Release();
         }
     }
 }
 
 /// <summary>
-/// Browser portable <c>DAO.DBEngine</c> (<c>_DBEngine</c>, <c>W-08/portable-caller</c>, <c>69q3</c>):
+/// Browser portable <c>DAO.DbEngine</c> (<c>_DBEngine</c>, <c>W-08/portable-caller</c>, <c>69q3</c>):
 /// opens read-only <see cref="PortableDaoDatabase"/> instances through <see cref="IBrowserDatabaseRouteProvider"/>,
 /// <see cref="BrowserFileRouteRegistry"/>, optional <see cref="IBrowserReaderAdmissionPolicy"/>, and
-/// <see cref="BrowserDatabaseReader.TryOpen"/>, maintaining the live <see cref="PortableDaoErrorBridge"/> collection.
+/// <see cref="BrowserDatabaseReader.TryOpen"/>, maintaining the live <see cref="PortableDaoErrorBridge"/> collection
+/// (<c>R-ORACLE-1 OR-OBS</c>: latest DAO failure replaces earlier one; success never clears it).
 /// </summary>
 public sealed class PortableDaoDbEngine : PortableDaoObjectBase
 {
+    private const string WorkspaceErrorSource = "DAO.Workspace"; // DbEngine.cs:1670: OpenDatabase errors source from DAO.Workspace.
+    private const string AceEngineVersion = "16.0"; // DbEngine.cs:243 (r-dao-1-err-1/manifest-library).
+
     private readonly Lock _gate = new();
     private readonly List<PortableDaoDatabase> _openDatabases = [];
-    private PortableDaoErrors? _errorsObject;
+    private PortableDaoErrors? _errorsCache; // Non-owning cache: PortableDaoErrors holds AddRef on this DBEngine.
 
     internal PortableDaoDbEngine(
         BrowserPortableCallerRuntime runtime,
@@ -202,7 +232,7 @@ public sealed class PortableDaoDbEngine : PortableDaoObjectBase
             runtime,
             PortableDaoTypeCatalog.IidDbEngine,
             [PortableDaoTypeCatalog.IidDao],
-            "DAO.DBEngine",
+            "DAO.DbEngine",
             onFinalRelease)
     {
         _ = binding;
@@ -224,7 +254,8 @@ public sealed class PortableDaoDbEngine : PortableDaoObjectBase
 
     /// <summary>
     /// Opens a read-only database through the runtime's <see cref="IBrowserDatabaseRouteProvider"/>, enforcing
-    /// <see cref="BrowserFileRouteRegistry"/> single-route exclusivity and optional <see cref="IBrowserReaderAdmissionPolicy"/>.
+    /// <see cref="BrowserFileRouteRegistry"/> single-route exclusivity (or cooperating same-route-kind agreement under
+    /// <see cref="IBrowserReaderAdmissionPolicy"/>).
     /// </summary>
     public PortableServiceResult<PortableDaoDatabase> OpenDatabase(
         string name,
@@ -233,34 +264,30 @@ public sealed class PortableDaoDbEngine : PortableDaoObjectBase
         string connect = "",
         CallDomainId? callDomain = null)
     {
-        ErrorBridge.Clear();
-
         if (string.IsNullOrWhiteSpace(name))
         {
-            PortableServiceFailure badArg = PortableDaoErrorBridge.MakeDaoFailure(3001, DaoSourceName, PortableDaoErrorBridge.InvalidArgument);
-            ErrorBridge.RecordFailure(badArg, DaoSourceName);
+            PortableServiceFailure badArg = PortableDaoErrorBridge.MakeDaoFailure(3001, WorkspaceErrorSource, PortableDaoErrorBridge.InvalidArgument);
+            ErrorBridge.RecordFailure(badArg, WorkspaceErrorSource);
             return PortableServiceResult.Fail<PortableDaoDatabase>(badArg);
         }
 
         if (!readOnly)
         {
-            PortableServiceFailure refusal = PortableDaoErrorBridge.MakeRefusal(
-                "NotImplemented.BrowserWritableOpen",
-                "W-08/portable-caller browser direct-read slice admits ReadOnly=true opens only; writable browser mutation belongs to W-08/browser-query-write.",
-                DaoSourceName);
-            ErrorBridge.RecordFailure(refusal, DaoSourceName);
-            return PortableServiceResult.Fail<PortableDaoDatabase>(refusal);
+            return PortableServiceResult.Fail<PortableDaoDatabase>(
+                PortableDaoErrorBridge.MakeRefusal(
+                    "NotImplemented.BrowserWritableOpen",
+                    "W-08/portable-caller browser direct-read slice admits ReadOnly=true opens only; writable browser mutation belongs to W-08/browser-query-write.",
+                    WorkspaceErrorSource));
         }
 
         if (!string.IsNullOrWhiteSpace(connect) &&
             !connect.Trim().Equals(";", StringComparison.Ordinal))
         {
-            PortableServiceFailure refusal = PortableDaoErrorBridge.MakeRefusal(
-                "NotModelled.BrowserOpenConnectOption",
-                $"Connect string '{connect}' (database password / external ODBC / workgroup) is not modelled in browser direct-read W-08/portable-caller.",
-                DaoSourceName);
-            ErrorBridge.RecordFailure(refusal, DaoSourceName);
-            return PortableServiceResult.Fail<PortableDaoDatabase>(refusal);
+            return PortableServiceResult.Fail<PortableDaoDatabase>(
+                PortableDaoErrorBridge.MakeRefusal(
+                    "NotModelled.BrowserOpenConnectOption",
+                    $"Connect string '{connect}' (database password / external ODBC / workgroup) is not modelled in browser direct-read W-08/portable-caller.",
+                    WorkspaceErrorSource));
         }
 
         CallDomainId effectiveCallDomain = callDomain is { IsValid: true } cd ? cd : Runtime.RuntimeDomain.CallDomain;
@@ -269,14 +296,15 @@ public sealed class PortableDaoDbEngine : PortableDaoObjectBase
         if (!acquired.Succeeded || acquired.Lease is null)
         {
             PortableServiceFailure fail = acquired.Failure ??
-                PortableDaoErrorBridge.MakeDaoFailure(3024, DaoSourceName, PortableDaoErrorBridge.FileNotFound(name));
-            ErrorBridge.RecordFailure(fail, DaoSourceName);
+                PortableDaoErrorBridge.MakeDaoFailure(3024, WorkspaceErrorSource, PortableDaoErrorBridge.FileNotFound(name));
+            ErrorBridge.RecordFailure(fail, WorkspaceErrorSource);
             return PortableServiceResult.Fail<PortableDaoDatabase>(fail);
         }
 
         BrowserOpenRouteLease lease = acquired.Lease;
-        IBrowserReaderAdmissionLease? admissionLease = null;
-        bool routeRegistered = false;
+        IBrowserReaderAdmissionLease? extraAdmissionLease = null;
+        bool exclusiveRouteRegistered = false;
+        bool cooperatingRouteRegistered = false;
         FileSessionRouteBinding routeBinding = new(
             lease.CanonicalFileKey,
             lease.RouteKind,
@@ -285,19 +313,39 @@ public sealed class PortableDaoDbEngine : PortableDaoObjectBase
 
         try
         {
-            // Enforce F-160 / II-14 §4 single-route-per-file-session exclusivity unless a cooperating multi-reader policy admits shared readers.
-            if (Runtime.ReaderAdmissionPolicy is { } admissionPolicy)
+            // Single admission-lease ownership: if the route provider / dynamic acquirer already attached a
+            // ReaderAdmission lease, do not double-acquire from Runtime.ReaderAdmissionPolicy.
+            bool usesCooperatingAdmission = !exclusive && (lease.ReaderAdmission is not null || Runtime.ReaderAdmissionPolicy is not null);
+            if (usesCooperatingAdmission)
             {
-                BrowserReaderAdmissionResult adm = admissionPolicy.TryAcquireReader(lease.CanonicalFileKey, request, lease.CacheSession);
-                if (!adm.IsAdmitted)
+                // Enforce II-14 §4 single-route-kind agreement across cooperating readers AND mutual exclusion with exclusive opens via FileRoutes.
+                ExecutionPolicyValidationResult coopKind = Runtime.TryAcquireCooperatingRouteKind(routeBinding);
+                if (!coopKind.IsAdmitted)
                 {
                     lease.Dispose();
-                    PortableServiceFailure admFail = adm.Failure ??
-                        PortableDaoErrorBridge.MakeRefusal("BrowserReaderAdmission.Refused", $"Reader admission refused for '{name}'.", DaoSourceName);
-                    ErrorBridge.RecordFailure(admFail, DaoSourceName);
-                    return PortableServiceResult.Fail<PortableDaoDatabase>(admFail);
+                    return PortableServiceResult.Fail<PortableDaoDatabase>(new PortableServiceFailure(
+                        PortableHResults.E_FAIL,
+                        coopKind.RefusalCode ?? "FileRoute.CompetingRouteKindMismatch",
+                        coopKind.Detail,
+                        Source: WorkspaceErrorSource));
                 }
-                admissionLease = adm.Lease;
+                cooperatingRouteRegistered = true;
+
+                if (lease.ReaderAdmission is null && Runtime.ReaderAdmissionPolicy is { } admissionPolicy)
+                {
+                    BrowserReaderAdmissionResult adm = admissionPolicy.TryAcquireReader(lease.CanonicalFileKey, request, lease.CacheSession);
+                    if (!adm.IsAdmitted)
+                    {
+                        Runtime.ReleaseCooperatingRouteKind(lease.CanonicalFileKey, lease.RouteKind);
+                        cooperatingRouteRegistered = false;
+                        lease.Dispose();
+                        PortableServiceFailure admFail = adm.Failure ??
+                            PortableDaoErrorBridge.MakeRefusal("BrowserReaderAdmission.Refused", $"Reader admission refused for '{name}'.", WorkspaceErrorSource);
+                        ErrorBridge.RecordFailure(admFail, WorkspaceErrorSource);
+                        return PortableServiceResult.Fail<PortableDaoDatabase>(admFail);
+                    }
+                    extraAdmissionLease = adm.Lease;
+                }
             }
             else
             {
@@ -305,15 +353,13 @@ public sealed class PortableDaoDbEngine : PortableDaoObjectBase
                 if (!routeRes.IsAdmitted)
                 {
                     lease.Dispose();
-                    PortableServiceFailure routeFail = new(
+                    return PortableServiceResult.Fail<PortableDaoDatabase>(new PortableServiceFailure(
                         PortableHResults.E_FAIL,
                         routeRes.RefusalCode ?? "FileRoute.CompetingRouteActive",
                         routeRes.Detail,
-                        Source: DaoSourceName);
-                    ErrorBridge.RecordFailure(routeFail, DaoSourceName);
-                    return PortableServiceResult.Fail<PortableDaoDatabase>(routeFail);
+                        Source: WorkspaceErrorSource));
                 }
-                routeRegistered = true;
+                exclusiveRouteRegistered = true;
             }
 
             BrowserReaderDomainOptions domainOptions = lease.OpenOptions?.DomainOptions ??
@@ -331,7 +377,7 @@ public sealed class PortableDaoDbEngine : PortableDaoObjectBase
             BrowserDatabaseOpenResult openResult = BrowserDatabaseReader.TryOpen(lease.CacheSession, openOptions);
             if (!openResult.Succeeded || openResult.Reader is null)
             {
-                if (routeRegistered)
+                if (exclusiveRouteRegistered)
                 {
                     Runtime.FileRoutes.ReleaseRoute(
                         routeBinding.CanonicalFileKey,
@@ -339,11 +385,15 @@ public sealed class PortableDaoDbEngine : PortableDaoObjectBase
                         routeBinding.HostBinding,
                         routeBinding.ProgramGeneration);
                 }
-                admissionLease?.Dispose();
+                if (cooperatingRouteRegistered)
+                {
+                    Runtime.ReleaseCooperatingRouteKind(lease.CanonicalFileKey, lease.RouteKind);
+                }
+                extraAdmissionLease?.Dispose();
                 lease.Dispose();
 
-                PortableServiceFailure mapped = PortableDaoErrorBridge.FromBrowserReaderFailure(openResult.Failure!, DaoSourceName);
-                ErrorBridge.RecordFailure(mapped, DaoSourceName);
+                PortableServiceFailure mapped = PortableDaoErrorBridge.FromBrowserReaderFailure(openResult.Failure!, WorkspaceErrorSource);
+                ErrorBridge.RecordFailure(mapped, WorkspaceErrorSource);
                 return PortableServiceResult.Fail<PortableDaoDatabase>(mapped);
             }
 
@@ -352,8 +402,9 @@ public sealed class PortableDaoDbEngine : PortableDaoObjectBase
                 name,
                 openResult.Reader,
                 lease,
-                routeRegistered ? routeBinding : null,
-                admissionLease);
+                exclusiveRouteRegistered ? routeBinding : null,
+                cooperatingRouteRegistered,
+                extraAdmissionLease);
 
             lock (_gate)
             {
@@ -364,7 +415,7 @@ public sealed class PortableDaoDbEngine : PortableDaoObjectBase
         }
         catch
         {
-            if (routeRegistered)
+            if (exclusiveRouteRegistered)
             {
                 Runtime.FileRoutes.ReleaseRoute(
                     routeBinding.CanonicalFileKey,
@@ -372,7 +423,11 @@ public sealed class PortableDaoDbEngine : PortableDaoObjectBase
                     routeBinding.HostBinding,
                     routeBinding.ProgramGeneration);
             }
-            admissionLease?.Dispose();
+            if (cooperatingRouteRegistered)
+            {
+                Runtime.ReleaseCooperatingRouteKind(lease.CanonicalFileKey, lease.RouteKind);
+            }
+            extraAdmissionLease?.Dispose();
             lease.Dispose();
             throw;
         }
@@ -400,11 +455,37 @@ public sealed class PortableDaoDbEngine : PortableDaoObjectBase
         }
     }
 
+    internal PortableDaoErrors GetOrCreateErrors()
+    {
+        lock (_gate)
+        {
+            if (_errorsCache is { RefCount: > 0 } existing)
+            {
+                existing.AddRef();
+                return existing;
+            }
+            PortableDaoErrors created = new(this);
+            _errorsCache = created;
+            return created;
+        }
+    }
+
+    internal void ClearErrorsCache(PortableDaoErrors errors)
+    {
+        lock (_gate)
+        {
+            if (ReferenceEquals(_errorsCache, errors))
+            {
+                _errorsCache = null;
+            }
+        }
+    }
+
     protected override void OnFinalReleaseCore()
     {
+        // Note: every live child Database/Errors/Error holds AddRef() on DBEngine, so when DBEngine reaches RefCount==0
+        // no caller holds any child Database or Error object.
         CloseAllDatabases();
-        _errorsObject?.Release();
-        _errorsObject = null;
         Runtime.UntrackEngine(this);
         base.OnFinalReleaseCore();
     }
@@ -414,45 +495,45 @@ public sealed class PortableDaoDbEngine : PortableDaoObjectBase
         switch (frame.Member.DispId)
         {
             case PortableDaoTypeCatalog.DispIdDbEngineVersion:
-                ErrorBridge.Clear();
-                return OkValue(OwnedVariant.FromText("12.0"));
+                return OkValue(OwnedVariant.FromText(AceEngineVersion));
 
             case PortableDaoTypeCatalog.DispIdDbEngineErrors:
-                _errorsObject ??= new PortableDaoErrors(this);
-                _errorsObject.AddRef();
-                return OkHandle(_errorsObject.Handle);
+                return OkHandle(GetOrCreateErrors().Handle);
 
             case PortableDaoTypeCatalog.DispIdDbEngineOpenDatabase:
             {
                 if (!PortableNativeValueCodec.TryReadString(frame.Arguments[0].Value, out string dbName))
                 {
-                    return FailDao(ErrorBridge, 3001, PortableDaoErrorBridge.InvalidArgument);
+                    return FailDao(ErrorBridge, 3001, PortableDaoErrorBridge.InvalidArgument, WorkspaceErrorSource);
                 }
 
                 bool exclusive = false;
-                if (!frame.Arguments[1].WasOmitted && !PortableNativeValueCodec.IsMissingOrEmpty(frame.Arguments[1].Value))
+                if (!frame.Arguments[1].WasOmitted && !PortableNativeValueCodec.IsMissingParam(frame.Arguments[1].Value))
                 {
                     if (!PortableNativeValueCodec.TryReadBoolean(frame.Arguments[1].Value, out exclusive))
                     {
-                        return FailDao(ErrorBridge, 3001, PortableDaoErrorBridge.InvalidArgument);
+                        return FailDao(ErrorBridge, 3001, PortableDaoErrorBridge.InvalidArgument, WorkspaceErrorSource);
                     }
                 }
 
-                bool readOnly = true;
-                if (!frame.Arguments[2].WasOmitted && !PortableNativeValueCodec.IsMissingOrEmpty(frame.Arguments[2].Value))
+                // ACE defaults omitted ReadOnly to False (writable; R-ORACLE-1 OR-WIRE, DbEngine.cs:1670).
+                // Never silently coerce an omitted ReadOnly to true on IDispatch; require ReadOnly=true explicitly
+                // until W-08/browser-query-write implements browser writes.
+                bool readOnly = false;
+                if (!frame.Arguments[2].WasOmitted && !PortableNativeValueCodec.IsMissingParam(frame.Arguments[2].Value))
                 {
                     if (!PortableNativeValueCodec.TryReadBoolean(frame.Arguments[2].Value, out readOnly))
                     {
-                        return FailDao(ErrorBridge, 3001, PortableDaoErrorBridge.InvalidArgument);
+                        return FailDao(ErrorBridge, 3001, PortableDaoErrorBridge.InvalidArgument, WorkspaceErrorSource);
                     }
                 }
 
                 string connect = string.Empty;
-                if (!frame.Arguments[3].WasOmitted && !PortableNativeValueCodec.IsMissingOrEmpty(frame.Arguments[3].Value))
+                if (!frame.Arguments[3].WasOmitted && !PortableNativeValueCodec.IsMissingParam(frame.Arguments[3].Value))
                 {
                     if (!PortableNativeValueCodec.TryReadString(frame.Arguments[3].Value, out connect))
                     {
-                        return FailDao(ErrorBridge, 3001, PortableDaoErrorBridge.InvalidArgument);
+                        return FailDao(ErrorBridge, 3001, PortableDaoErrorBridge.InvalidArgument, WorkspaceErrorSource);
                     }
                 }
 
@@ -464,18 +545,17 @@ public sealed class PortableDaoDbEngine : PortableDaoObjectBase
 
             case PortableDaoTypeCatalog.DispIdDbEngineCreateDatabase:
                 return FailRefusal(
-                    ErrorBridge,
                     "NotImplemented.BrowserCreateDatabase",
-                    "DBEngine.CreateDatabase requires W-08/browser-query-write + W-07/new-database-image (WASM-CREATE).");
+                    "DBEngine.CreateDatabase requires W-08/browser-query-write + W-07/new-database-image (WASM-CREATE).",
+                    WorkspaceErrorSource);
 
             case PortableDaoTypeCatalog.DispIdDbEngineCompactDatabase:
                 return FailRefusal(
-                    ErrorBridge,
                     "NotModelled.BrowserCompactDatabase",
                     "DBEngine.CompactDatabase is not modelled in W-08/portable-caller direct-read slice.");
 
             default:
-                return FailRefusal(ErrorBridge, "NotImplemented.DbEngineMember", $"DBEngine.{frame.Member.Name} is not implemented.");
+                return FailRefusal("NotImplemented.DbEngineMember", $"DBEngine.{frame.Member.Name} is not implemented.");
         }
     }
 }
@@ -484,18 +564,23 @@ public sealed class PortableDaoDbEngine : PortableDaoObjectBase
 /// Browser portable <c>DAO.Database</c> wrapping <see cref="BrowserDatabaseReader"/> (<c>W-04/browser-reader-cursor</c>)
 /// for read-only catalog inspection (<c>TableDefs</c>, <c>TableDef</c>, <c>Fields</c>, <c>Indexes</c>) and
 /// <c>OpenRecordset</c> (<c>WASM-DIRECT</c>, <c>T-PLAT-04</c>, <c>T-INT-59</c>).
+/// Holds an owning reference on <see cref="Engine"/> so releasing <c>DBEngine</c> never closes live databases.
 /// </summary>
 public sealed class PortableDaoDatabase : PortableDaoObjectBase
 {
     private const int HiddenFromTableDefs = 0x0003_0000;
+    internal const int SystemObjectFlag = unchecked((int)0x8000_0000);
+    internal const int MaskedTableDefFlags = 0x0004_0000 | 0x0000_0008; // TableDefs.cs:432, 441.
 
     private readonly Lock _gate = new();
     private readonly List<PortableDaoRecordset> _openRecordsets = [];
     private readonly Dictionary<string, TableDefinition> _decodedTableDefs = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, PropertyBlob?> _decodedPropertyBlobs = new(StringComparer.OrdinalIgnoreCase);
     private readonly BrowserOpenRouteLease _routeLease;
-    private readonly FileSessionRouteBinding? _routeBinding;
-    private readonly IBrowserReaderAdmissionLease? _admissionLease;
-    private PortableDaoTableDefs? _tableDefs;
+    private readonly FileSessionRouteBinding? _exclusiveRouteBinding;
+    private readonly bool _cooperatingRouteRegistered;
+    private readonly IBrowserReaderAdmissionLease? _extraAdmissionLease;
+    private PortableDaoTableDefs? _tableDefsCache; // Non-owning cache: PortableDaoTableDefs holds AddRef on this Database.
     private int _closed;
 
     internal PortableDaoDatabase(
@@ -503,16 +588,19 @@ public sealed class PortableDaoDatabase : PortableDaoObjectBase
         string name,
         BrowserDatabaseReader reader,
         BrowserOpenRouteLease routeLease,
-        FileSessionRouteBinding? routeBinding,
-        IBrowserReaderAdmissionLease? admissionLease)
+        FileSessionRouteBinding? exclusiveRouteBinding,
+        bool cooperatingRouteRegistered,
+        IBrowserReaderAdmissionLease? extraAdmissionLease)
         : base(engine.Runtime, PortableDaoTypeCatalog.IidDatabase, [PortableDaoTypeCatalog.IidDao], "DAO.Database")
     {
         Engine = engine;
         Name = name;
         Reader = reader;
         _routeLease = routeLease;
-        _routeBinding = routeBinding;
-        _admissionLease = admissionLease;
+        _exclusiveRouteBinding = exclusiveRouteBinding;
+        _cooperatingRouteRegistered = cooperatingRouteRegistered;
+        _extraAdmissionLease = extraAdmissionLease;
+        engine.AddRef();
     }
 
     public PortableDaoDbEngine Engine { get; }
@@ -572,14 +660,69 @@ public sealed class PortableDaoDatabase : PortableDaoObjectBase
         return true;
     }
 
+    /// <summary>Lazily decodes and caches the MR2 <see cref="PropertyBlob"/> for <paramref name="entry"/> (<c>CAT-P</c>, <c>T-PLAT-04</c>).</summary>
+    internal PropertyBlob? GetOrDecodePropertyBlob(CatalogEntry entry)
+    {
+        lock (_gate)
+        {
+            if (_decodedPropertyBlobs.TryGetValue(entry.Name, out PropertyBlob? cached))
+            {
+                return cached;
+            }
+        }
+
+        PropertyBlob? blob = null;
+        if (Reader.Catalog.TryReadPropertyBlob(entry, out PropertyBlob? parsed, out _))
+        {
+            blob = parsed;
+        }
+
+        lock (_gate)
+        {
+            _decodedPropertyBlobs[entry.Name] = blob;
+        }
+        return blob;
+    }
+
+    internal PropertyBlob? GetOrDecodePropertyBlob(string tableName)
+    {
+        CatalogEntry? entry = Reader.Catalog.FindLocalTable(tableName, ignoreCase: true);
+        return entry is null ? null : GetOrDecodePropertyBlob(entry);
+    }
+
+    internal PortableDaoTableDefs GetOrCreateTableDefs()
+    {
+        lock (_gate)
+        {
+            if (_tableDefsCache is { RefCount: > 0 } existing)
+            {
+                existing.AddRef();
+                return existing;
+            }
+            PortableDaoTableDefs created = new(this);
+            _tableDefsCache = created;
+            return created;
+        }
+    }
+
+    internal void ClearTableDefsCache(PortableDaoTableDefs tableDefs)
+    {
+        lock (_gate)
+        {
+            if (ReferenceEquals(_tableDefsCache, tableDefs))
+            {
+                _tableDefsCache = null;
+            }
+        }
+    }
+
     /// <summary>Opens a read-only <see cref="PortableDaoRecordset"/> over <paramref name="tableName"/>.</summary>
     public PortableServiceResult<PortableDaoRecordset> OpenRecordset(
         string tableName,
         short recordsetType = PortableDaoTypeCatalog.DbOpenTable,
-        bool typeOmitted = false)
+        bool typeOmitted = false,
+        bool fromTableDef = false)
     {
-        Engine.ErrorBridge.Clear();
-
         if (IsClosed)
         {
             PortableServiceFailure closedFail = PortableDaoErrorBridge.MakeDaoFailure(3420, DaoSourceName, PortableDaoErrorBridge.ObjectInvalid);
@@ -605,6 +748,17 @@ public sealed class PortableDaoDatabase : PortableDaoObjectBase
             return PortableServiceResult.Fail<PortableDaoRecordset>(notFound);
         }
 
+        if ((entry.Flags & SystemObjectFlag) != 0)
+        {
+            // Default Admin cannot read system tables (Database.cs:1482-1491; r-cat-1/msys-queries, r-fmt-1/read-accdb-*).
+            PortableServiceFailure sysFail = PortableDaoErrorBridge.MakeDaoFailure(
+                3112,
+                DaoSourceName,
+                PortableDaoErrorBridge.NoReadPermission(entry.Name));
+            Engine.ErrorBridge.RecordFailure(sysFail, DaoSourceName);
+            return PortableServiceResult.Fail<PortableDaoRecordset>(sysFail);
+        }
+
         if (!TryGetOrDecodeTableDef(entry, out TableDefinition? tableDef, out BrowserReaderFailure? defFail) || tableDef is null)
         {
             PortableServiceFailure mapped = PortableDaoErrorBridge.FromBrowserReaderFailure(defFail!, DaoSourceName);
@@ -612,11 +766,12 @@ public sealed class PortableDaoDatabase : PortableDaoObjectBase
             return PortableServiceResult.Fail<PortableDaoRecordset>(mapped);
         }
 
-        return OpenRecordsetForTable(entry.Name, tableDef, recordsetType);
+        _ = fromTableDef;
+        return OpenRecordsetForTable(entry, tableDef, recordsetType);
     }
 
     internal PortableServiceResult<PortableDaoRecordset> OpenRecordsetForTable(
-        string tableName,
+        CatalogEntry entry,
         TableDefinition tableDef,
         short recordsetType)
     {
@@ -625,6 +780,16 @@ public sealed class PortableDaoDatabase : PortableDaoObjectBase
             PortableServiceFailure closedFail = PortableDaoErrorBridge.MakeDaoFailure(3420, DaoSourceName, PortableDaoErrorBridge.ObjectInvalid);
             Engine.ErrorBridge.RecordFailure(closedFail, DaoSourceName);
             return PortableServiceResult.Fail<PortableDaoRecordset>(closedFail);
+        }
+
+        if ((entry.Flags & SystemObjectFlag) != 0)
+        {
+            PortableServiceFailure sysFail = PortableDaoErrorBridge.MakeDaoFailure(
+                3112,
+                DaoSourceName,
+                PortableDaoErrorBridge.NoReadPermission(entry.Name));
+            Engine.ErrorBridge.RecordFailure(sysFail, DaoSourceName);
+            return PortableServiceResult.Fail<PortableDaoRecordset>(sysFail);
         }
 
         PortableDaoRecordset rs;
@@ -639,7 +804,7 @@ public sealed class PortableDaoDatabase : PortableDaoObjectBase
                     Engine.ErrorBridge.RecordFailure(mapped, DaoSourceName);
                     return PortableServiceResult.Fail<PortableDaoRecordset>(mapped);
                 }
-                rs = new PortableDaoRecordset(this, tableName, recordsetType, open.Cursor, populationCursor: null);
+                rs = new PortableDaoRecordset(this, entry, recordsetType, open.Cursor, populationCursor: null);
                 break;
             }
 
@@ -660,7 +825,7 @@ public sealed class PortableDaoDatabase : PortableDaoObjectBase
                     Engine.ErrorBridge.RecordFailure(mapped, DaoSourceName);
                     return PortableServiceResult.Fail<PortableDaoRecordset>(mapped);
                 }
-                rs = new PortableDaoRecordset(this, tableName, recordsetType, tableCursor: null, open.Cursor);
+                rs = new PortableDaoRecordset(this, entry, recordsetType, tableCursor: null, open.Cursor);
                 break;
             }
 
@@ -677,6 +842,103 @@ public sealed class PortableDaoDatabase : PortableDaoObjectBase
             _openRecordsets.Add(rs);
         }
         return PortableServiceResult.Ok<PortableDaoRecordset>(rs);
+    }
+
+    internal static bool TryParseOpenRecordsetArgs(
+        PortableCallFrame frame,
+        int typeArgIndex,
+        int optionsArgIndex,
+        int? lockEditArgIndex,
+        PortableDaoErrorBridge errors,
+        string sourceName,
+        out short rsType,
+        out bool typeOmitted,
+        out PortableServiceResult<OwnedVariant?>? failureResult)
+    {
+        rsType = PortableDaoTypeCatalog.DbOpenTable;
+        typeOmitted = frame.Arguments[typeArgIndex].WasOmitted ||
+                      PortableNativeValueCodec.IsMissingParam(frame.Arguments[typeArgIndex].Value);
+        failureResult = null;
+
+        if (!typeOmitted)
+        {
+            OwnedVariant typeVar = frame.Arguments[typeArgIndex].Value;
+            if (typeVar.Type == VarType.Empty)
+            {
+                // r-dao-1-err-1/err-bind-optional-cells call 11: VT_EMPTY Type fails DAO 3001.
+                errors.RecordDaoError(3001, sourceName, PortableDaoErrorBridge.InvalidArgument);
+                failureResult = PortableServiceResult.Fail<OwnedVariant?>(
+                    PortableDaoErrorBridge.MakeDaoFailure(3001, sourceName, PortableDaoErrorBridge.InvalidArgument));
+                return false;
+            }
+            if (!PortableNativeValueCodec.TryReadInt32(typeVar, out int parsedType))
+            {
+                // VT_NULL or non-numeric BSTR fails DAO 3421 (Database.cs:1362-1367).
+                errors.RecordDaoError(3421, sourceName, PortableDaoErrorBridge.ConversionError);
+                failureResult = PortableServiceResult.Fail<OwnedVariant?>(
+                    PortableDaoErrorBridge.MakeDaoFailure(3421, sourceName, PortableDaoErrorBridge.ConversionError));
+                return false;
+            }
+            if (parsedType is < short.MinValue or > short.MaxValue)
+            {
+                errors.RecordDaoError(3001, sourceName, PortableDaoErrorBridge.InvalidArgument);
+                failureResult = PortableServiceResult.Fail<OwnedVariant?>(
+                    PortableDaoErrorBridge.MakeDaoFailure(3001, sourceName, PortableDaoErrorBridge.InvalidArgument));
+                return false;
+            }
+            rsType = (short)parsedType;
+        }
+
+        bool optionsOmitted = frame.Arguments[optionsArgIndex].WasOmitted ||
+                              PortableNativeValueCodec.IsMissingParam(frame.Arguments[optionsArgIndex].Value);
+        if (!optionsOmitted)
+        {
+            OwnedVariant optVar = frame.Arguments[optionsArgIndex].Value;
+            if (!PortableNativeValueCodec.TryReadInt32(optVar, out int optVal))
+            {
+                errors.RecordDaoError(3001, sourceName, PortableDaoErrorBridge.InvalidArgument);
+                failureResult = PortableServiceResult.Fail<OwnedVariant?>(
+                    PortableDaoErrorBridge.MakeDaoFailure(3001, sourceName, PortableDaoErrorBridge.InvalidArgument));
+                return false;
+            }
+            // Admit 0 (none) and 4 (dbReadOnly); refuse unmodelled OpenRecordset Options explicitly by name.
+            if (optVal is not (0 or 4))
+            {
+                failureResult = PortableServiceResult.Fail<OwnedVariant?>(
+                    PortableDaoErrorBridge.MakeRefusal(
+                        "NotModelled.BrowserOpenRecordsetOption",
+                        $"OpenRecordset Options value {optVal} is not modelled in browser direct-read slice.",
+                        sourceName));
+                return false;
+            }
+        }
+
+        if (lockEditArgIndex is int lockIdx)
+        {
+            bool lockOmitted = frame.Arguments[lockIdx].WasOmitted ||
+                               PortableNativeValueCodec.IsMissingParam(frame.Arguments[lockIdx].Value);
+            if (!lockOmitted)
+            {
+                if (optionsOmitted)
+                {
+                    errors.RecordDaoError(3001, sourceName, PortableDaoErrorBridge.InvalidArgument);
+                    failureResult = PortableServiceResult.Fail<OwnedVariant?>(
+                        PortableDaoErrorBridge.MakeDaoFailure(3001, sourceName, PortableDaoErrorBridge.InvalidArgument));
+                    return false;
+                }
+                if (!PortableNativeValueCodec.TryReadInt32(frame.Arguments[lockIdx].Value, out int lockVal) || lockVal != 4)
+                {
+                    failureResult = PortableServiceResult.Fail<OwnedVariant?>(
+                        PortableDaoErrorBridge.MakeRefusal(
+                            "NotModelled.BrowserOpenRecordsetOption",
+                            "OpenRecordset LockEdit outside dbReadOnly (4) is not modelled in browser direct-read slice.",
+                            sourceName));
+                    return false;
+                }
+            }
+        }
+
+        return true;
     }
 
     internal void TrackClonedRecordset(PortableDaoRecordset clone)
@@ -698,7 +960,8 @@ public sealed class PortableDaoDatabase : PortableDaoObjectBase
     /// <summary>
     /// Deterministic close ordering: closes all child <see cref="PortableDaoRecordset"/>s first, runs
     /// <see cref="BrowserDatabaseReader.Close"/> (draining reload sources and memory reservations), releases the
-    /// <see cref="BrowserFileRouteRegistry"/> binding and optional reader admission lease, and disposes the route lease.
+    /// <see cref="BrowserFileRouteRegistry"/> or cooperating route-kind slot and optional reader admission lease,
+    /// and disposes the route lease.
     /// </summary>
     public BrowserCloseObservation? Close()
     {
@@ -721,7 +984,7 @@ public sealed class PortableDaoDatabase : PortableDaoObjectBase
 
         BrowserCloseObservation obs = Reader.Close(drainOpenCursors: true);
 
-        if (_routeBinding is { } binding)
+        if (_exclusiveRouteBinding is { } binding)
         {
             Runtime.FileRoutes.ReleaseRoute(
                 binding.CanonicalFileKey,
@@ -730,7 +993,12 @@ public sealed class PortableDaoDatabase : PortableDaoObjectBase
                 binding.ProgramGeneration);
         }
 
-        _admissionLease?.Dispose();
+        if (_cooperatingRouteRegistered)
+        {
+            Runtime.ReleaseCooperatingRouteKind(_routeLease.CanonicalFileKey, _routeLease.RouteKind);
+        }
+
+        _extraAdmissionLease?.Dispose();
         _routeLease.Dispose();
         Engine.UntrackDatabase(this);
         return obs;
@@ -739,16 +1007,14 @@ public sealed class PortableDaoDatabase : PortableDaoObjectBase
     protected override void OnFinalReleaseCore()
     {
         Close();
-        _tableDefs?.Release();
-        _tableDefs = null;
         base.OnFinalReleaseCore();
+        Engine.Release();
     }
 
     protected override PortableServiceResult<OwnedVariant?> InvokeMemberCore(PortableCallFrame frame)
     {
         if (frame.Member.DispId == PortableDaoTypeCatalog.DispIdDatabaseClose)
         {
-            Engine.ErrorBridge.Clear();
             Close();
             return OkVoid();
         }
@@ -761,27 +1027,22 @@ public sealed class PortableDaoDatabase : PortableDaoObjectBase
         switch (frame.Member.DispId)
         {
             case PortableDaoTypeCatalog.DispIdDatabaseName:
-                Engine.ErrorBridge.Clear();
                 return OkValue(OwnedVariant.FromText(Name));
 
             case PortableDaoTypeCatalog.DispIdDatabaseConnect:
-                Engine.ErrorBridge.Clear();
                 return OkValue(OwnedVariant.FromText(string.Empty));
 
             case PortableDaoTypeCatalog.DispIdDatabaseCollatingOrder:
-                Engine.ErrorBridge.Clear();
                 return OkValue(OwnedVariant.FromInt32(Reader.Header.SortOrder.Identifier));
 
             case PortableDaoTypeCatalog.DispIdDatabaseTransactions:
-                Engine.ErrorBridge.Clear();
-                return OkValue(OwnedVariant.FromBoolean(false));
+                // ACE reports Database.Transactions = True even on read-only Jet/ACE opens (Database.cs:71).
+                return OkValue(OwnedVariant.FromBoolean(true));
 
             case PortableDaoTypeCatalog.DispIdDatabaseUpdatable:
-                Engine.ErrorBridge.Clear();
                 return OkValue(OwnedVariant.FromBoolean(false));
 
             case PortableDaoTypeCatalog.DispIdDatabaseVersion:
-                Engine.ErrorBridge.Clear();
                 return Reader.Profile.Format switch
                 {
                     FileFormat.Jet4 => OkValue(OwnedVariant.FromText("4.0")),
@@ -789,14 +1050,11 @@ public sealed class PortableDaoDatabase : PortableDaoObjectBase
                     FileFormat.Ace2010 => OkValue(OwnedVariant.FromText("14.0")),
                     FileFormat.Ace2016 => OkValue(OwnedVariant.FromText("16.7")),
                     FileFormat.Ace2019 => OkValue(OwnedVariant.FromText("32.0")),
-                    var other => FailRefusal(Engine.ErrorBridge, "NotModelled.DatabaseVersionFormat", $"Database.Version of format '{other}' is not observed."),
+                    var other => FailRefusal("NotModelled.DatabaseVersionFormat", $"Database.Version of format '{other}' is not observed."),
                 };
 
             case PortableDaoTypeCatalog.DispIdDatabaseTableDefs:
-                Engine.ErrorBridge.Clear();
-                _tableDefs ??= new PortableDaoTableDefs(this);
-                _tableDefs.AddRef();
-                return OkHandle(_tableDefs.Handle);
+                return OkHandle(GetOrCreateTableDefs().Handle);
 
             case PortableDaoTypeCatalog.DispIdDatabaseOpenRecordset:
             {
@@ -805,15 +1063,18 @@ public sealed class PortableDaoDatabase : PortableDaoObjectBase
                     return FailDao(Engine.ErrorBridge, 3001, PortableDaoErrorBridge.InvalidArgument);
                 }
 
-                bool typeOmitted = frame.Arguments[1].WasOmitted || PortableNativeValueCodec.IsMissingOrEmpty(frame.Arguments[1].Value);
-                short rsType = PortableDaoTypeCatalog.DbOpenTable;
-                if (!typeOmitted)
+                if (!TryParseOpenRecordsetArgs(
+                    frame,
+                    typeArgIndex: 1,
+                    optionsArgIndex: 2,
+                    lockEditArgIndex: 3,
+                    Engine.ErrorBridge,
+                    DaoSourceName,
+                    out short rsType,
+                    out bool typeOmitted,
+                    out PortableServiceResult<OwnedVariant?>? argErr))
                 {
-                    if (!PortableNativeValueCodec.TryReadInt32(frame.Arguments[1].Value, out int parsedType))
-                    {
-                        return FailDao(Engine.ErrorBridge, 3001, PortableDaoErrorBridge.InvalidArgument);
-                    }
-                    rsType = checked((short)parsedType);
+                    return argErr!.Value;
                 }
 
                 PortableServiceResult<PortableDaoRecordset> rs = OpenRecordset(sourceName, rsType, typeOmitted);
@@ -824,12 +1085,11 @@ public sealed class PortableDaoDatabase : PortableDaoObjectBase
 
             case PortableDaoTypeCatalog.DispIdDatabaseExecute:
                 return FailRefusal(
-                    Engine.ErrorBridge,
                     "NotImplemented.BrowserSqlExecute",
                     "Database.Execute requires W-08/browser-query-write.");
 
             default:
-                return FailRefusal(Engine.ErrorBridge, "NotImplemented.DatabaseMember", $"Database.{frame.Member.Name} is not implemented.");
+                return FailRefusal("NotImplemented.DatabaseMember", $"Database.{frame.Member.Name} is not implemented.");
         }
     }
 }
@@ -837,8 +1097,9 @@ public sealed class PortableDaoDatabase : PortableDaoObjectBase
 /// <summary>Portable <c>DAO.TableDefs</c> collection supporting indexed/named lookup and <see cref="PortableEnumVariant"/>.</summary>
 public sealed class PortableDaoTableDefs : PortableDaoObjectBase
 {
+    private readonly Lock _gate = new();
     private readonly PortableDaoDatabase _database;
-    private readonly Dictionary<string, PortableDaoTableDef> _byName = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, PortableDaoTableDef> _cache = new(StringComparer.OrdinalIgnoreCase); // Non-owning cache.
     private IReadOnlyList<CatalogEntry> _entries;
     private long _version = 1;
 
@@ -851,28 +1112,42 @@ public sealed class PortableDaoTableDefs : PortableDaoObjectBase
     {
         _database = database;
         _entries = database.VisibleTableEntries();
+        database.AddRef();
     }
 
     public int Count => _entries.Count;
 
     internal PortableDaoTableDef GetOrCreateTableDef(CatalogEntry entry)
     {
-        if (!_byName.TryGetValue(entry.Name, out PortableDaoTableDef? existing))
+        lock (_gate)
         {
-            existing = new PortableDaoTableDef(_database, entry);
-            _byName.Add(entry.Name, existing);
+            if (_cache.TryGetValue(entry.Name, out PortableDaoTableDef? existing) && existing.RefCount > 0)
+            {
+                existing.AddRef();
+                return existing;
+            }
+            PortableDaoTableDef created = new(_database, this, entry);
+            _cache[entry.Name] = created;
+            return created;
         }
-        return existing;
+    }
+
+    internal void ClearTableDefCache(string name, PortableDaoTableDef td)
+    {
+        lock (_gate)
+        {
+            if (_cache.TryGetValue(name, out PortableDaoTableDef? current) && ReferenceEquals(current, td))
+            {
+                _cache.Remove(name);
+            }
+        }
     }
 
     protected override void OnFinalReleaseCore()
     {
-        foreach (PortableDaoTableDef td in _byName.Values)
-        {
-            td.Release();
-        }
-        _byName.Clear();
+        _database.ClearTableDefsCache(this);
         base.OnFinalReleaseCore();
+        _database.Release();
     }
 
     protected override PortableServiceResult<OwnedVariant?> InvokeMemberCore(PortableCallFrame frame)
@@ -885,11 +1160,9 @@ public sealed class PortableDaoTableDefs : PortableDaoObjectBase
         switch (frame.Member.DispId)
         {
             case PortableDaoTypeCatalog.DispIdCollectionCount:
-                _database.Engine.ErrorBridge.Clear();
                 return OkValue(OwnedVariant.FromInt16(checked((short)_entries.Count)));
 
             case PortableDaoTypeCatalog.DispIdCollectionRefresh:
-                _database.Engine.ErrorBridge.Clear();
                 _entries = _database.VisibleTableEntries();
                 _version++;
                 return OkVoid();
@@ -926,15 +1199,11 @@ public sealed class PortableDaoTableDefs : PortableDaoObjectBase
                     return FailDao(_database.Engine.ErrorBridge, 3265, PortableDaoErrorBridge.ItemNotFound);
                 }
 
-                _database.Engine.ErrorBridge.Clear();
-                PortableDaoTableDef tdItem = GetOrCreateTableDef(found);
-                tdItem.AddRef();
-                return OkHandle(tdItem.Handle);
+                return OkHandle(GetOrCreateTableDef(found).Handle);
             }
 
             case PortableDaoTypeCatalog.DispIdCollectionNewEnum:
             {
-                _database.Engine.ErrorBridge.Clear();
                 IReadOnlyList<CatalogEntry> entriesSnapshot = _entries;
                 PortableEnumVariant enumerator = PortableEnumVariant.CreateFromProducer(
                     entriesSnapshot.Count,
@@ -946,22 +1215,21 @@ public sealed class PortableDaoTableDefs : PortableDaoObjectBase
                                 PortableDaoErrorBridge.MakeDaoFailure(3420, DaoSourceName, PortableDaoErrorBridge.ObjectInvalid));
                         }
                         PortableDaoTableDef td = GetOrCreateTableDef(entriesSnapshot[index]);
-                        td.AddRef();
                         return PortableServiceResult.Ok<OwnedVariant>(OwnedVariant.FromInt32(unchecked((int)td.Handle.Address)));
                     },
                     Runtime.TypeLibrary.Provenance,
                     PortableEnumerationPolicy.LiveVersioned,
                     liveVersionProvider: () => _database.IsClosed ? -1 : _version);
-                PortableDaoEnumeratorObject wrapper = new(Runtime, enumerator);
+                PortableDaoEnumeratorObject wrapper = new(Runtime, this, enumerator);
                 return OkHandle(wrapper.Handle);
             }
 
             case PortableDaoTypeCatalog.DispIdDynaAppend:
             case PortableDaoTypeCatalog.DispIdDynaDelete:
-                return FailRefusal(_database.Engine.ErrorBridge, "NotImplemented.BrowserReadOnlyMutation", $"TableDefs.{frame.Member.Name} is not admitted on read-only browser sessions.");
+                return FailRefusal("NotImplemented.BrowserReadOnlyMutation", $"TableDefs.{frame.Member.Name} is not admitted on read-only browser sessions.");
 
             default:
-                return FailRefusal(_database.Engine.ErrorBridge, "NotImplemented.TableDefsMember", $"TableDefs.{frame.Member.Name} is not implemented.");
+                return FailRefusal("NotImplemented.TableDefsMember", $"TableDefs.{frame.Member.Name} is not implemented.");
         }
     }
 }
@@ -969,19 +1237,24 @@ public sealed class PortableDaoTableDefs : PortableDaoObjectBase
 /// <summary>Portable <c>DAO.TableDef</c> decoding <see cref="TableDefinition"/> lazily on demand (<c>T-PLAT-04</c>).</summary>
 public sealed class PortableDaoTableDef : PortableDaoObjectBase
 {
+    private readonly Lock _gate = new();
     private readonly PortableDaoDatabase _database;
+    private readonly PortableDaoTableDefs _owner;
     private readonly CatalogEntry _entry;
-    private PortableDaoFields? _fields;
-    private PortableDaoIndexes? _indexes;
+    private PortableDaoFields? _fieldsCache;
+    private PortableDaoIndexes? _indexesCache;
 
-    internal PortableDaoTableDef(PortableDaoDatabase database, CatalogEntry entry)
+    internal PortableDaoTableDef(PortableDaoDatabase database, PortableDaoTableDefs owner, CatalogEntry entry)
         : base(database.Runtime, PortableDaoTypeCatalog.IidTableDef, [PortableDaoTypeCatalog.IidDao], "DAO.TableDef")
     {
         _database = database;
+        _owner = owner;
         _entry = entry;
+        owner.AddRef();
     }
 
     public string Name => _entry.Name;
+    public bool IsSystemTable => (_entry.Flags & PortableDaoDatabase.SystemObjectFlag) != 0;
 
     private bool TryLoadDefinition(out TableDefinition? table, out PortableServiceResult<OwnedVariant?>? errorResult)
     {
@@ -994,13 +1267,33 @@ public sealed class PortableDaoTableDef : PortableDaoObjectBase
         return false;
     }
 
+    internal void ClearFieldsCache(PortableDaoFields fields)
+    {
+        lock (_gate)
+        {
+            if (ReferenceEquals(_fieldsCache, fields))
+            {
+                _fieldsCache = null;
+            }
+        }
+    }
+
+    internal void ClearIndexesCache(PortableDaoIndexes indexes)
+    {
+        lock (_gate)
+        {
+            if (ReferenceEquals(_indexesCache, indexes))
+            {
+                _indexesCache = null;
+            }
+        }
+    }
+
     protected override void OnFinalReleaseCore()
     {
-        _fields?.Release();
-        _fields = null;
-        _indexes?.Release();
-        _indexes = null;
+        _owner.ClearTableDefCache(_entry.Name, this);
         base.OnFinalReleaseCore();
+        _owner.Release();
     }
 
     protected override PortableServiceResult<OwnedVariant?> InvokeMemberCore(PortableCallFrame frame)
@@ -1013,23 +1306,19 @@ public sealed class PortableDaoTableDef : PortableDaoObjectBase
         switch (frame.Member.DispId)
         {
             case PortableDaoTypeCatalog.DispIdTableDefName:
-                _database.Engine.ErrorBridge.Clear();
                 return OkValue(OwnedVariant.FromText(_entry.Name));
 
             case PortableDaoTypeCatalog.DispIdTableDefAttributes:
-                _database.Engine.ErrorBridge.Clear();
-                return OkValue(OwnedVariant.FromInt32(_entry.Flags));
+                // Mask internal Jet/ACE catalog bits (TableDefs.cs:432, 441).
+                return OkValue(OwnedVariant.FromInt32(_entry.Flags & ~PortableDaoDatabase.MaskedTableDefFlags));
 
             case PortableDaoTypeCatalog.DispIdTableDefConnect:
-                _database.Engine.ErrorBridge.Clear();
                 return OkValue(OwnedVariant.FromText(_entry.Connect ?? string.Empty));
 
             case PortableDaoTypeCatalog.DispIdTableDefSourceTableName:
-                _database.Engine.ErrorBridge.Clear();
                 return OkValue(OwnedVariant.FromText(_entry.ForeignName ?? string.Empty));
 
             case PortableDaoTypeCatalog.DispIdTableDefUpdatable:
-                _database.Engine.ErrorBridge.Clear();
                 return OkValue(OwnedVariant.FromBoolean(false));
 
             case PortableDaoTypeCatalog.DispIdTableDefRecordCount:
@@ -1038,80 +1327,135 @@ public sealed class PortableDaoTableDef : PortableDaoObjectBase
                 {
                     return err!.Value;
                 }
-                _database.Engine.ErrorBridge.Clear();
                 return OkValue(OwnedVariant.FromInt32(unchecked((int)def!.RowCount)));
             }
 
             case PortableDaoTypeCatalog.DispIdTableDefFields:
             {
-                if (!TryLoadDefinition(out TableDefinition? def, out PortableServiceResult<OwnedVariant?>? err))
+                // System tables report Fields.Count == 0 under default Admin (TableDefs.cs:1001).
+                IReadOnlyList<ColumnDescriptor> columns;
+                if (IsSystemTable)
                 {
-                    return err!.Value;
+                    columns = [];
                 }
-                _database.Engine.ErrorBridge.Clear();
-                _fields ??= new PortableDaoFields(_database, _entry.Name, def!.Columns, recordset: null);
-                _fields.AddRef();
-                return OkHandle(_fields.Handle);
+                else
+                {
+                    if (!TryLoadDefinition(out TableDefinition? def, out PortableServiceResult<OwnedVariant?>? err))
+                    {
+                        return err!.Value;
+                    }
+                    columns = def!.Columns;
+                }
+
+                lock (_gate)
+                {
+                    if (_fieldsCache is { RefCount: > 0 } existing)
+                    {
+                        existing.AddRef();
+                        return OkHandle(existing.Handle);
+                    }
+                    PortableDaoFields created = new(
+                        _database,
+                        this,
+                        _entry,
+                        columns,
+                        recordset: null,
+                        indexColumns: null,
+                        onFinalRelease: ClearFieldsCache);
+                    _fieldsCache = created;
+                    return OkHandle(created.Handle);
+                }
             }
 
             case PortableDaoTypeCatalog.DispIdTableDefIndexes:
             {
+                if (IsSystemTable)
+                {
+                    // System table Indexes fail DAO 3110 under default Admin (r-cat-1b/tabledef-members-ddl, TableDefs.cs:1065).
+                    return FailDao(_database.Engine.ErrorBridge, 3110, PortableDaoErrorBridge.NoReadDefinitions(_entry.Name));
+                }
+
                 if (!TryLoadDefinition(out TableDefinition? def, out PortableServiceResult<OwnedVariant?>? err))
                 {
                     return err!.Value;
                 }
-                _database.Engine.ErrorBridge.Clear();
-                _indexes ??= new PortableDaoIndexes(_database, _entry.Name, def!);
-                _indexes.AddRef();
-                return OkHandle(_indexes.Handle);
+
+                lock (_gate)
+                {
+                    if (_indexesCache is { RefCount: > 0 } existing)
+                    {
+                        existing.AddRef();
+                        return OkHandle(existing.Handle);
+                    }
+                    PortableDaoIndexes created = new(_database, this, _entry, def!, ClearIndexesCache);
+                    _indexesCache = created;
+                    return OkHandle(created.Handle);
+                }
             }
 
             case PortableDaoTypeCatalog.DispIdTableDefOpenRecordset:
             {
+                if (!PortableDaoDatabase.TryParseOpenRecordsetArgs(
+                    frame,
+                    typeArgIndex: 0,
+                    optionsArgIndex: 1,
+                    lockEditArgIndex: null,
+                    _database.Engine.ErrorBridge,
+                    DaoSourceName,
+                    out short rsType,
+                    out _,
+                    out PortableServiceResult<OwnedVariant?>? argErr))
+                {
+                    return argErr!.Value;
+                }
+
+                if (IsSystemTable)
+                {
+                    return FailDao(_database.Engine.ErrorBridge, 3112, PortableDaoErrorBridge.NoReadPermission(_entry.Name), "DAO.Database");
+                }
+
                 if (!TryLoadDefinition(out TableDefinition? def, out PortableServiceResult<OwnedVariant?>? err))
                 {
                     return err!.Value;
                 }
-                short rsType = PortableDaoTypeCatalog.DbOpenTable;
-                if (!frame.Arguments[0].WasOmitted && !PortableNativeValueCodec.IsMissingOrEmpty(frame.Arguments[0].Value))
-                {
-                    if (!PortableNativeValueCodec.TryReadInt32(frame.Arguments[0].Value, out int parsedType))
-                    {
-                        return FailDao(_database.Engine.ErrorBridge, 3001, PortableDaoErrorBridge.InvalidArgument);
-                    }
-                    rsType = checked((short)parsedType);
-                }
 
-                PortableServiceResult<PortableDaoRecordset> rs = _database.OpenRecordsetForTable(_entry.Name, def!, rsType);
+                PortableServiceResult<PortableDaoRecordset> rs = _database.OpenRecordsetForTable(_entry, def!, rsType);
                 return rs.Succeeded && rs.Value is not null
                     ? OkHandle(rs.Value.Handle)
                     : PortableServiceResult.Fail<OwnedVariant?>(rs.Failure!);
             }
 
             default:
-                return FailRefusal(_database.Engine.ErrorBridge, "NotImplemented.TableDefMember", $"TableDef.{frame.Member.Name} is not implemented.");
+                return FailRefusal("NotImplemented.TableDefMember", $"TableDef.{frame.Member.Name} is not implemented.");
         }
     }
 }
 
 /// <summary>
-/// Portable <c>DAO.Fields</c> collection caching retained <see cref="PortableDaoField"/> wrappers so held Field
+/// Portable <c>DAO.Fields</c> collection caching live retained <see cref="PortableDaoField"/> wrappers so held Field
 /// identities survive across <c>MoveNext</c>, <c>Seek</c>, and <c>Close</c> (<c>T-INT-59</c>, <c>II-13 §29</c>).
 /// </summary>
 public sealed class PortableDaoFields : PortableDaoObjectBase
 {
+    private readonly Lock _gate = new();
     private readonly PortableDaoDatabase _database;
-    private readonly string _sourceTableName;
+    private readonly PortableDaoObjectBase _owner;
+    private readonly CatalogEntry _entry;
     private readonly IReadOnlyList<ColumnDescriptor> _columns;
+    private readonly IReadOnlyList<IndexColumn>? _indexColumns;
     private readonly PortableDaoRecordset? _recordset;
-    private readonly PortableDaoField?[] _cachedFields;
+    private readonly PortableDaoField?[] _cache; // Non-owning cache: live Field holds AddRef on this Fields.
+    private readonly Action<PortableDaoFields> _onReleaseCache;
     private long _version = 1;
 
     internal PortableDaoFields(
         PortableDaoDatabase database,
-        string sourceTableName,
+        PortableDaoObjectBase owner,
+        CatalogEntry entry,
         IReadOnlyList<ColumnDescriptor> columns,
-        PortableDaoRecordset? recordset)
+        PortableDaoRecordset? recordset,
+        IReadOnlyList<IndexColumn>? indexColumns,
+        Action<PortableDaoFields> onFinalRelease)
         : base(
             database.Runtime,
             PortableDaoTypeCatalog.IidFields,
@@ -1119,33 +1463,52 @@ public sealed class PortableDaoFields : PortableDaoObjectBase
             "DAO.Fields")
     {
         _database = database;
-        _sourceTableName = sourceTableName;
+        _owner = owner;
+        _entry = entry;
         _columns = columns;
         _recordset = recordset;
-        _cachedFields = new PortableDaoField?[columns.Count];
+        _indexColumns = indexColumns;
+        _cache = new PortableDaoField?[columns.Count];
+        _onReleaseCache = onFinalRelease;
+        owner.AddRef();
     }
 
     private bool IsInvalid => _database.IsClosed || (_recordset is not null && _recordset.IsClosed);
 
     internal PortableDaoField GetOrCreateField(int ordinal)
     {
-        PortableDaoField? existing = _cachedFields[ordinal];
-        if (existing is null)
+        lock (_gate)
         {
-            existing = new PortableDaoField(_database, _sourceTableName, _columns[ordinal], ordinal, _recordset);
-            _cachedFields[ordinal] = existing;
+            if (_cache[ordinal] is { RefCount: > 0 } existing)
+            {
+                existing.AddRef();
+                return existing;
+            }
+            IndexColumn? idxCol = _indexColumns is not null && ordinal < _indexColumns.Count
+                ? _indexColumns[ordinal]
+                : null;
+            PortableDaoField created = new(_database, this, _entry, _columns[ordinal], ordinal, _recordset, idxCol);
+            _cache[ordinal] = created;
+            return created;
         }
-        return existing;
+    }
+
+    internal void ClearFieldCache(int ordinal, PortableDaoField field)
+    {
+        lock (_gate)
+        {
+            if (ordinal >= 0 && ordinal < _cache.Length && ReferenceEquals(_cache[ordinal], field))
+            {
+                _cache[ordinal] = null;
+            }
+        }
     }
 
     protected override void OnFinalReleaseCore()
     {
-        for (int i = 0; i < _cachedFields.Length; i++)
-        {
-            _cachedFields[i]?.Release();
-            _cachedFields[i] = null;
-        }
+        _onReleaseCache(this);
         base.OnFinalReleaseCore();
+        _owner.Release();
     }
 
     protected override PortableServiceResult<OwnedVariant?> InvokeMemberCore(PortableCallFrame frame)
@@ -1158,11 +1521,9 @@ public sealed class PortableDaoFields : PortableDaoObjectBase
         switch (frame.Member.DispId)
         {
             case PortableDaoTypeCatalog.DispIdCollectionCount:
-                _database.Engine.ErrorBridge.Clear();
                 return OkValue(OwnedVariant.FromInt16(checked((short)_columns.Count)));
 
             case PortableDaoTypeCatalog.DispIdCollectionRefresh:
-                _database.Engine.ErrorBridge.Clear();
                 _version++;
                 return OkVoid();
 
@@ -1198,15 +1559,11 @@ public sealed class PortableDaoFields : PortableDaoObjectBase
                     return FailDao(_database.Engine.ErrorBridge, 3265, PortableDaoErrorBridge.ItemNotFound);
                 }
 
-                _database.Engine.ErrorBridge.Clear();
-                PortableDaoField fieldItem = GetOrCreateField(foundIndex);
-                fieldItem.AddRef();
-                return OkHandle(fieldItem.Handle);
+                return OkHandle(GetOrCreateField(foundIndex).Handle);
             }
 
             case PortableDaoTypeCatalog.DispIdCollectionNewEnum:
             {
-                _database.Engine.ErrorBridge.Clear();
                 PortableEnumVariant enumerator = PortableEnumVariant.CreateFromProducer(
                     _columns.Count,
                     (index, _) =>
@@ -1217,58 +1574,73 @@ public sealed class PortableDaoFields : PortableDaoObjectBase
                                 PortableDaoErrorBridge.MakeDaoFailure(3420, DaoSourceName, PortableDaoErrorBridge.ObjectInvalid));
                         }
                         PortableDaoField f = GetOrCreateField(index);
-                        f.AddRef();
                         return PortableServiceResult.Ok<OwnedVariant>(OwnedVariant.FromInt32(unchecked((int)f.Handle.Address)));
                     },
                     Runtime.TypeLibrary.Provenance,
                     PortableEnumerationPolicy.LiveVersioned,
                     liveVersionProvider: () => IsInvalid ? -1 : _version);
-                PortableDaoEnumeratorObject wrapper = new(Runtime, enumerator);
+                PortableDaoEnumeratorObject wrapper = new(Runtime, this, enumerator);
                 return OkHandle(wrapper.Handle);
             }
 
             case PortableDaoTypeCatalog.DispIdDynaAppend:
             case PortableDaoTypeCatalog.DispIdDynaDelete:
-                return FailRefusal(_database.Engine.ErrorBridge, "NotImplemented.BrowserReadOnlyMutation", $"Fields.{frame.Member.Name} is not admitted on read-only browser sessions.");
+                return FailRefusal("NotImplemented.BrowserReadOnlyMutation", $"Fields.{frame.Member.Name} is not admitted on read-only browser sessions.");
 
             default:
-                return FailRefusal(_database.Engine.ErrorBridge, "NotImplemented.FieldsMember", $"Fields.{frame.Member.Name} is not implemented.");
+                return FailRefusal("NotImplemented.FieldsMember", $"Fields.{frame.Member.Name} is not implemented.");
         }
     }
 }
 
 /// <summary>
-/// Portable <c>DAO.Field</c> (<c>_Field</c>): exposes metadata on both <c>TableDef</c> and <c>Recordset</c> fields,
-/// and reads independently owned <see cref="OwnedVariant"/> values on <c>Recordset</c> fields through
-/// <c>W-04/browser-reader-cursor</c> (<c>T-INT-59</c>, <c>T-PLAT-01/04</c>).
+/// Portable <c>DAO.Field</c> (<c>_Field</c>): supports <c>TableDef</c> fields, <c>Index</c> fields
+/// (<c>r-dao-1b/indexfield-members-each</c>), and <c>Recordset</c> fields reading independently owned
+/// <see cref="OwnedVariant"/> values through <c>W-04/browser-reader-cursor</c> (<c>T-INT-59</c>, <c>T-PLAT-01/04</c>).
 /// </summary>
 public sealed class PortableDaoField : PortableDaoObjectBase
 {
     private readonly PortableDaoDatabase _database;
-    private readonly string _sourceTableName;
+    private readonly PortableDaoFields _owner;
+    private readonly CatalogEntry _entry;
     private readonly ColumnDescriptor _column;
     private readonly int _collectionIndex;
     private readonly PortableDaoRecordset? _recordset;
+    private readonly IndexColumn? _indexColumn;
 
     internal PortableDaoField(
         PortableDaoDatabase database,
-        string sourceTableName,
+        PortableDaoFields owner,
+        CatalogEntry entry,
         ColumnDescriptor column,
         int collectionIndex,
-        PortableDaoRecordset? recordset)
+        PortableDaoRecordset? recordset,
+        IndexColumn? indexColumn)
         : base(database.Runtime, PortableDaoTypeCatalog.IidField, [PortableDaoTypeCatalog.IidDao], "DAO.Field")
     {
         _database = database;
-        _sourceTableName = sourceTableName;
+        _owner = owner;
+        _entry = entry;
         _column = column;
         _collectionIndex = collectionIndex;
         _recordset = recordset;
+        _indexColumn = indexColumn;
+        owner.AddRef();
     }
 
     public string Name => _column.Name;
     public ColumnDescriptor Column => _column;
 
     private bool IsInvalid => _database.IsClosed || (_recordset is not null && _recordset.IsClosed);
+
+    /// <summary>Reads a stored boolean column property (<c>Required</c> / <c>AllowZeroLength</c>) from MR2 <see cref="PropertyBlob"/> (<c>CAT-P</c>, <c>TableDefs.cs:1520-1522</c>).</summary>
+    private bool ReadStoredBoolProperty(string propertyName)
+    {
+        PropertyBlob? blob = _database.GetOrDecodePropertyBlob(_entry);
+        StoredProperty? prop = blob?.Map(PropertySectionKind.ColumnValues, _column.Name)?.Properties
+            .FirstOrDefault(p => string.Equals(p.Name, propertyName, StringComparison.OrdinalIgnoreCase));
+        return prop is not null && prop.Payload.Length > 0 && prop.Payload[0] != 0;
+    }
 
     /// <summary>Reads the current row value into a freshly owned <see cref="OwnedVariant"/> (charging <see cref="BrowserMemoryBudget"/> transiently).</summary>
     internal PortableServiceResult<OwnedVariant?> ReadCurrentValue()
@@ -1280,7 +1652,7 @@ public sealed class PortableDaoField : PortableDaoObjectBase
 
         if (_recordset is null)
         {
-            // TableDef.Fields(i).Value fails DAO 3219 (Invalid operation.; TableDefs.cs line 1546).
+            // TableDef.Fields(i).Value and Index.Fields(i).Value fail DAO 3219 (Invalid operation.; TableDefs.cs:1546).
             return FailDao(_database.Engine.ErrorBridge, 3219, PortableDaoErrorBridge.InvalidOperation);
         }
 
@@ -1299,22 +1671,49 @@ public sealed class PortableDaoField : PortableDaoObjectBase
                 return PortableServiceResult.Fail<OwnedVariant?>(projected.Failure!);
             }
 
-            _database.Engine.ErrorBridge.Clear();
             return OkValue(projected.Value);
         }
     }
 
+    protected override void OnFinalReleaseCore()
+    {
+        _owner.ClearFieldCache(_collectionIndex, this);
+        base.OnFinalReleaseCore();
+        _owner.Release();
+    }
+
     protected override PortableServiceResult<OwnedVariant?> InvokeMemberCore(PortableCallFrame frame)
     {
+        // Closed Recordset Field.FieldSize: Dynaset/Snapshot/ForwardOnly returns 3267, TableType returns 3420 (Recordset.cs:3294-3298).
+        if (frame.Member.DispId == PortableDaoTypeCatalog.DispIdFieldFieldSize && _recordset is not null && _recordset.IsClosed)
+        {
+            return _recordset.RecordsetType is PortableDaoTypeCatalog.DbOpenDynaset or PortableDaoTypeCatalog.DbOpenSnapshot or PortableDaoTypeCatalog.DbOpenForwardOnly
+                ? FailDao(_database.Engine.ErrorBridge, 3267, PortableDaoErrorBridge.RecordsetFieldOnly)
+                : FailDao(_database.Engine.ErrorBridge, 3420, PortableDaoErrorBridge.ObjectInvalid);
+        }
+
         if (IsInvalid)
         {
             return FailDao(_database.Engine.ErrorBridge, 3420, PortableDaoErrorBridge.ObjectInvalid);
         }
 
+        // Index fields answer only Name, Attributes (dbDescending=1 else 0), CollectionIndex (0), FieldSize (3267),
+        // and fail 3219 on all other members (r-dao-1b/indexfield-members-each, TableDefs.cs:1484-1509).
+        if (_indexColumn is { } ic)
+        {
+            return frame.Member.DispId switch
+            {
+                PortableDaoTypeCatalog.DispIdFieldName => OkValue(OwnedVariant.FromText(_column.Name)),
+                PortableDaoTypeCatalog.DispIdFieldAttributes => OkValue(OwnedVariant.FromInt32(ic.Ascending ? 0 : 1)),
+                PortableDaoTypeCatalog.DispIdFieldCollectionIndex => OkValue(OwnedVariant.FromInt16(0)),
+                PortableDaoTypeCatalog.DispIdFieldFieldSize => FailDao(_database.Engine.ErrorBridge, 3267, PortableDaoErrorBridge.RecordsetFieldOnly),
+                _ => FailDao(_database.Engine.ErrorBridge, 3219, PortableDaoErrorBridge.InvalidOperation),
+            };
+        }
+
         switch (frame.Member.DispId)
         {
             case PortableDaoTypeCatalog.DispIdFieldName:
-                _database.Engine.ErrorBridge.Clear();
                 return OkValue(OwnedVariant.FromText(_column.Name));
 
             case PortableDaoTypeCatalog.DispIdFieldType:
@@ -1322,57 +1721,55 @@ public sealed class PortableDaoField : PortableDaoObjectBase
                 int? daoType = ColumnFacts.DaoType(_column);
                 if (daoType is null)
                 {
-                    return FailRefusal(_database.Engine.ErrorBridge, "NotModelled.FieldDataType", $"Column '{_column.Name}' native type {_column.TypeCode} has no mapped DAO DataTypeEnum.");
+                    return FailRefusal("NotModelled.FieldDataType", $"Column '{_column.Name}' native type {_column.TypeCode} has no mapped DAO DataTypeEnum.");
                 }
-                _database.Engine.ErrorBridge.Clear();
                 return OkValue(OwnedVariant.FromInt16(checked((short)daoType.Value)));
             }
 
             case PortableDaoTypeCatalog.DispIdFieldSize:
             {
-                int? size = ColumnFacts.Size(_column);
+                int? size = PortableNativeValueCodec.ComputeFieldSize(_column);
                 if (size is null)
                 {
-                    return FailRefusal(_database.Engine.ErrorBridge, "NotModelled.FieldSize", $"Column '{_column.Name}' native type {_column.TypeCode} has no mapped DAO Field.Size.");
+                    return FailRefusal("NotModelled.FieldSize", $"Column '{_column.Name}' native type {_column.TypeCode} has no mapped DAO Field.Size.");
                 }
-                _database.Engine.ErrorBridge.Clear();
                 return OkValue(OwnedVariant.FromInt32(size.Value));
             }
 
             case PortableDaoTypeCatalog.DispIdFieldAttributes:
-                _database.Engine.ErrorBridge.Clear();
-                return OkValue(OwnedVariant.FromInt32(PortableNativeValueCodec.ComputeReadOnlyFieldAttributes(_column)));
+            {
+                int? attr = PortableNativeValueCodec.ComputeReadOnlyFieldAttributes(_column);
+                if (attr is null)
+                {
+                    return FailRefusal("NotModelled.FieldAttributes", $"Field.Attributes of column '{_column.Name}' is not recorded.");
+                }
+                return OkValue(OwnedVariant.FromInt32(attr.Value));
+            }
 
             case PortableDaoTypeCatalog.DispIdFieldCollatingOrder:
-                _database.Engine.ErrorBridge.Clear();
-                return OkValue(OwnedVariant.FromInt32(_column.TextSort?.Identifier ?? _database.Reader.Header.SortOrder.Identifier));
+                return OkValue(OwnedVariant.FromInt32(PortableNativeValueCodec.ComputeFieldCollatingOrder(_column)));
 
             case PortableDaoTypeCatalog.DispIdFieldOrdinalPosition:
-                _database.Engine.ErrorBridge.Clear();
-                return OkValue(OwnedVariant.FromInt16(checked((short)_column.Ordinal)));
+                // TableDef Field.OrdinalPosition is ColumnId; Recordset Field.OrdinalPosition is Ordinal (TableDefs.cs:1502).
+                return OkValue(OwnedVariant.FromInt16(checked((short)(_recordset is null ? _column.ColumnId : _column.Ordinal))));
 
             case PortableDaoTypeCatalog.DispIdFieldCollectionIndex:
-                _database.Engine.ErrorBridge.Clear();
-                return OkValue(OwnedVariant.FromInt16(checked((short)_collectionIndex)));
+                // TableDef Field.CollectionIndex is always 0; Recordset Field.CollectionIndex is ordinal (TableDefs.cs:1506).
+                return OkValue(OwnedVariant.FromInt16(checked((short)(_recordset is null ? 0 : _collectionIndex))));
 
             case PortableDaoTypeCatalog.DispIdFieldRequired:
-                _database.Engine.ErrorBridge.Clear();
-                return OkValue(OwnedVariant.FromBoolean((_column.Flags & 0x02) == 0));
+                return OkValue(OwnedVariant.FromBoolean(ReadStoredBoolProperty("Required")));
 
             case PortableDaoTypeCatalog.DispIdFieldAllowZeroLength:
-                _database.Engine.ErrorBridge.Clear();
-                return OkValue(OwnedVariant.FromBoolean((_column.Flags & 0x04) != 0));
+                return OkValue(OwnedVariant.FromBoolean(ReadStoredBoolProperty("AllowZeroLength")));
 
             case PortableDaoTypeCatalog.DispIdFieldSourceField:
-                _database.Engine.ErrorBridge.Clear();
                 return OkValue(OwnedVariant.FromText(_column.Name));
 
             case PortableDaoTypeCatalog.DispIdFieldSourceTable:
-                _database.Engine.ErrorBridge.Clear();
-                return OkValue(OwnedVariant.FromText(_sourceTableName));
+                return OkValue(OwnedVariant.FromText(_entry.Name));
 
             case PortableDaoTypeCatalog.DispIdFieldDataUpdatable:
-                _database.Engine.ErrorBridge.Clear();
                 return OkValue(OwnedVariant.FromBoolean(false));
 
             case PortableDaoTypeCatalog.DispIdFieldValue when frame.InvokeKind == PortableInvokeKind.PropertyGet:
@@ -1406,27 +1803,38 @@ public sealed class PortableDaoField : PortableDaoObjectBase
                         NativeKind.LongBinary => val.Bytes?.Length ?? 0,
                         _ => 0,
                     };
-                    _database.Engine.ErrorBridge.Clear();
                     return OkValue(OwnedVariant.FromInt32(byteCount));
                 }
             }
 
             default:
-                return FailRefusal(_database.Engine.ErrorBridge, "NotImplemented.FieldMember", $"Field.{frame.Member.Name} is not implemented.");
+                return FailRefusal("NotImplemented.FieldMember", $"Field.{frame.Member.Name} is not implemented.");
         }
     }
 }
 
-/// <summary>Portable <c>DAO.Indexes</c> collection supporting indexed/named lookup and <see cref="PortableEnumVariant"/>.</summary>
+/// <summary>
+/// Portable <c>DAO.Indexes</c> collection filtering hidden internal indexes (primary-side FK <c>RelatedTableType == 1</c>
+/// and <c>ExtendedFlags &amp; 0x02</c>) and sorting deterministically (<c>FMT1-INDEX-ENUM</c>, <c>TableDefs.cs:1216-1300</c>).
+/// </summary>
 public sealed class PortableDaoIndexes : PortableDaoObjectBase
 {
+    private readonly Lock _gate = new();
     private readonly PortableDaoDatabase _database;
-    private readonly string _tableName;
+    private readonly PortableDaoObjectBase _owner;
+    private readonly CatalogEntry _entry;
     private readonly TableDefinition _tableDef;
-    private readonly PortableDaoIndex?[] _cachedIndexes;
+    private readonly LogicalIndex[] _visibleIndexes;
+    private readonly PortableDaoIndex?[] _cache;
+    private readonly Action<PortableDaoIndexes> _onReleaseCache;
     private long _version = 1;
 
-    internal PortableDaoIndexes(PortableDaoDatabase database, string tableName, TableDefinition tableDef)
+    internal PortableDaoIndexes(
+        PortableDaoDatabase database,
+        PortableDaoObjectBase owner,
+        CatalogEntry entry,
+        TableDefinition tableDef,
+        Action<PortableDaoIndexes> onFinalRelease)
         : base(
             database.Runtime,
             PortableDaoTypeCatalog.IidIndexes,
@@ -1434,30 +1842,67 @@ public sealed class PortableDaoIndexes : PortableDaoObjectBase
             "DAO.Indexes")
     {
         _database = database;
-        _tableName = tableName;
+        _owner = owner;
+        _entry = entry;
         _tableDef = tableDef;
-        _cachedIndexes = new PortableDaoIndex?[tableDef.LogicalIndexes.Count];
+        _visibleIndexes = FilterAndSortVisibleIndexes(tableDef, database.Reader.Descriptor.IndexDescriptor);
+        _cache = new PortableDaoIndex?[_visibleIndexes.Length];
+        _onReleaseCache = onFinalRelease;
+        owner.AddRef();
+    }
+
+    private static LogicalIndex[] FilterAndSortVisibleIndexes(TableDefinition tableDef, IndexDescriptorRules rules)
+    {
+        List<LogicalIndex> visible = [];
+        foreach (LogicalIndex li in tableDef.LogicalIndexes)
+        {
+            // Hide primary-side FK shadow indexes (RelatedTableType == 1) and hidden physical trees (ExtendedFlags & 0x02).
+            if (li.IndexType == rules.ForeignKeyType && li.RelatedTableType == 1)
+            {
+                continue;
+            }
+            PhysicalIndex? phys = tableDef.PhysicalOf(li);
+            if (phys is not null && (phys.ExtendedFlags & 0x02) != 0)
+            {
+                continue;
+            }
+            visible.Add(li);
+        }
+        visible.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name));
+        return [.. visible];
     }
 
     private PortableDaoIndex GetOrCreateIndex(int ordinal)
     {
-        PortableDaoIndex? existing = _cachedIndexes[ordinal];
-        if (existing is null)
+        lock (_gate)
         {
-            existing = new PortableDaoIndex(_database, _tableName, _tableDef, _tableDef.LogicalIndexes[ordinal]);
-            _cachedIndexes[ordinal] = existing;
+            if (_cache[ordinal] is { RefCount: > 0 } existing)
+            {
+                existing.AddRef();
+                return existing;
+            }
+            PortableDaoIndex created = new(_database, this, _entry, _tableDef, _visibleIndexes[ordinal], ordinal);
+            _cache[ordinal] = created;
+            return created;
         }
-        return existing;
+    }
+
+    internal void ClearIndexCache(int ordinal, PortableDaoIndex index)
+    {
+        lock (_gate)
+        {
+            if (ordinal >= 0 && ordinal < _cache.Length && ReferenceEquals(_cache[ordinal], index))
+            {
+                _cache[ordinal] = null;
+            }
+        }
     }
 
     protected override void OnFinalReleaseCore()
     {
-        for (int i = 0; i < _cachedIndexes.Length; i++)
-        {
-            _cachedIndexes[i]?.Release();
-            _cachedIndexes[i] = null;
-        }
+        _onReleaseCache(this);
         base.OnFinalReleaseCore();
+        _owner.Release();
     }
 
     protected override PortableServiceResult<OwnedVariant?> InvokeMemberCore(PortableCallFrame frame)
@@ -1470,11 +1915,9 @@ public sealed class PortableDaoIndexes : PortableDaoObjectBase
         switch (frame.Member.DispId)
         {
             case PortableDaoTypeCatalog.DispIdCollectionCount:
-                _database.Engine.ErrorBridge.Clear();
-                return OkValue(OwnedVariant.FromInt16(checked((short)_tableDef.LogicalIndexes.Count)));
+                return OkValue(OwnedVariant.FromInt16(checked((short)_visibleIndexes.Length)));
 
             case PortableDaoTypeCatalog.DispIdCollectionRefresh:
-                _database.Engine.ErrorBridge.Clear();
                 _version++;
                 return OkVoid();
 
@@ -1484,9 +1927,9 @@ public sealed class PortableDaoIndexes : PortableDaoObjectBase
                 int foundIndex = -1;
                 if (PortableNativeValueCodec.TryReadString(key, out string name))
                 {
-                    for (int i = 0; i < _tableDef.LogicalIndexes.Count; i++)
+                    for (int i = 0; i < _visibleIndexes.Length; i++)
                     {
-                        if (string.Equals(_tableDef.LogicalIndexes[i].Name, name, StringComparison.OrdinalIgnoreCase))
+                        if (string.Equals(_visibleIndexes[i].Name, name, StringComparison.OrdinalIgnoreCase))
                         {
                             foundIndex = i;
                             break;
@@ -1495,7 +1938,7 @@ public sealed class PortableDaoIndexes : PortableDaoObjectBase
                 }
                 else if (PortableNativeValueCodec.TryReadInt32(key, out int idx))
                 {
-                    if (idx >= 0 && idx < _tableDef.LogicalIndexes.Count)
+                    if (idx >= 0 && idx < _visibleIndexes.Length)
                     {
                         foundIndex = idx;
                     }
@@ -1510,17 +1953,13 @@ public sealed class PortableDaoIndexes : PortableDaoObjectBase
                     return FailDao(_database.Engine.ErrorBridge, 3265, PortableDaoErrorBridge.ItemNotFound);
                 }
 
-                _database.Engine.ErrorBridge.Clear();
-                PortableDaoIndex indexItem = GetOrCreateIndex(foundIndex);
-                indexItem.AddRef();
-                return OkHandle(indexItem.Handle);
+                return OkHandle(GetOrCreateIndex(foundIndex).Handle);
             }
 
             case PortableDaoTypeCatalog.DispIdCollectionNewEnum:
             {
-                _database.Engine.ErrorBridge.Clear();
                 PortableEnumVariant enumerator = PortableEnumVariant.CreateFromProducer(
-                    _tableDef.LogicalIndexes.Count,
+                    _visibleIndexes.Length,
                     (index, _) =>
                     {
                         if (_database.IsClosed)
@@ -1529,22 +1968,21 @@ public sealed class PortableDaoIndexes : PortableDaoObjectBase
                                 PortableDaoErrorBridge.MakeDaoFailure(3420, DaoSourceName, PortableDaoErrorBridge.ObjectInvalid));
                         }
                         PortableDaoIndex ix = GetOrCreateIndex(index);
-                        ix.AddRef();
                         return PortableServiceResult.Ok<OwnedVariant>(OwnedVariant.FromInt32(unchecked((int)ix.Handle.Address)));
                     },
                     Runtime.TypeLibrary.Provenance,
                     PortableEnumerationPolicy.LiveVersioned,
                     liveVersionProvider: () => _database.IsClosed ? -1 : _version);
-                PortableDaoEnumeratorObject wrapper = new(Runtime, enumerator);
+                PortableDaoEnumeratorObject wrapper = new(Runtime, this, enumerator);
                 return OkHandle(wrapper.Handle);
             }
 
             case PortableDaoTypeCatalog.DispIdDynaAppend:
             case PortableDaoTypeCatalog.DispIdDynaDelete:
-                return FailRefusal(_database.Engine.ErrorBridge, "NotImplemented.BrowserReadOnlyMutation", $"Indexes.{frame.Member.Name} is not admitted on read-only browser sessions.");
+                return FailRefusal("NotImplemented.BrowserReadOnlyMutation", $"Indexes.{frame.Member.Name} is not admitted on read-only browser sessions.");
 
             default:
-                return FailRefusal(_database.Engine.ErrorBridge, "NotImplemented.IndexesMember", $"Indexes.{frame.Member.Name} is not implemented.");
+                return FailRefusal("NotImplemented.IndexesMember", $"Indexes.{frame.Member.Name} is not implemented.");
         }
     }
 }
@@ -1552,34 +1990,53 @@ public sealed class PortableDaoIndexes : PortableDaoObjectBase
 /// <summary>Portable <c>DAO.Index</c> (<c>_Index</c>) exposing real <see cref="LogicalIndex"/> and <see cref="PhysicalIndex"/> metadata.</summary>
 public sealed class PortableDaoIndex : PortableDaoObjectBase
 {
+    private readonly Lock _gate = new();
     private readonly PortableDaoDatabase _database;
-    private readonly string _tableName;
+    private readonly PortableDaoIndexes _owner;
+    private readonly CatalogEntry _entry;
     private readonly TableDefinition _tableDef;
     private readonly LogicalIndex _logical;
     private readonly PhysicalIndex? _physical;
-    private PortableDaoFields? _indexFields;
+    private readonly int _ordinal;
+    private PortableDaoFields? _indexFieldsCache;
 
     internal PortableDaoIndex(
         PortableDaoDatabase database,
-        string tableName,
+        PortableDaoIndexes owner,
+        CatalogEntry entry,
         TableDefinition tableDef,
-        LogicalIndex logical)
+        LogicalIndex logical,
+        int ordinal)
         : base(database.Runtime, PortableDaoTypeCatalog.IidIndex, [PortableDaoTypeCatalog.IidDao], "DAO.Index")
     {
         _database = database;
-        _tableName = tableName;
+        _owner = owner;
+        _entry = entry;
         _tableDef = tableDef;
         _logical = logical;
         _physical = tableDef.PhysicalOf(logical);
+        _ordinal = ordinal;
+        owner.AddRef();
     }
 
     public string Name => _logical.Name;
 
+    private void ClearIndexFieldsCache(PortableDaoFields fields)
+    {
+        lock (_gate)
+        {
+            if (ReferenceEquals(_indexFieldsCache, fields))
+            {
+                _indexFieldsCache = null;
+            }
+        }
+    }
+
     protected override void OnFinalReleaseCore()
     {
-        _indexFields?.Release();
-        _indexFields = null;
+        _owner.ClearIndexCache(_ordinal, this);
         base.OnFinalReleaseCore();
+        _owner.Release();
     }
 
     protected override PortableServiceResult<OwnedVariant?> InvokeMemberCore(PortableCallFrame frame)
@@ -1593,43 +2050,40 @@ public sealed class PortableDaoIndex : PortableDaoObjectBase
         switch (frame.Member.DispId)
         {
             case PortableDaoTypeCatalog.DispIdIndexName:
-                _database.Engine.ErrorBridge.Clear();
                 return OkValue(OwnedVariant.FromText(_logical.Name));
 
             case PortableDaoTypeCatalog.DispIdIndexPrimary:
-                _database.Engine.ErrorBridge.Clear();
                 return OkValue(OwnedVariant.FromBoolean(_logical.IndexType == rules.PrimaryKeyType));
 
             case PortableDaoTypeCatalog.DispIdIndexForeign:
-                _database.Engine.ErrorBridge.Clear();
                 return OkValue(OwnedVariant.FromBoolean(_logical.IndexType == rules.ForeignKeyType));
 
             case PortableDaoTypeCatalog.DispIdIndexUnique:
-                _database.Engine.ErrorBridge.Clear();
                 return OkValue(OwnedVariant.FromBoolean(_physical?.Unique(rules) ?? false));
 
             case PortableDaoTypeCatalog.DispIdIndexRequired:
-                _database.Engine.ErrorBridge.Clear();
                 return OkValue(OwnedVariant.FromBoolean(_physical?.Required(rules) ?? false));
 
             case PortableDaoTypeCatalog.DispIdIndexIgnoreNulls:
-                _database.Engine.ErrorBridge.Clear();
                 return OkValue(OwnedVariant.FromBoolean(_physical?.IgnoreNulls(rules) ?? false));
 
             case PortableDaoTypeCatalog.DispIdIndexClustered:
-                _database.Engine.ErrorBridge.Clear();
                 return OkValue(OwnedVariant.FromBoolean(false));
 
             case PortableDaoTypeCatalog.DispIdIndexDistinctCount:
-                _database.Engine.ErrorBridge.Clear();
                 return OkValue(OwnedVariant.FromInt32(unchecked((int)(_physical?.UniqueEntryCount ?? 0u))));
 
             case PortableDaoTypeCatalog.DispIdIndexFields:
             {
-                _database.Engine.ErrorBridge.Clear();
-                if (_indexFields is null)
+                lock (_gate)
                 {
+                    if (_indexFieldsCache is { RefCount: > 0 } existing)
+                    {
+                        existing.AddRef();
+                        return OkHandle(existing.Handle);
+                    }
                     List<ColumnDescriptor> cols = [];
+                    List<IndexColumn> idxCols = [];
                     if (_physical is not null)
                     {
                         foreach (IndexColumn ic in _physical.Columns)
@@ -1638,17 +2092,25 @@ public sealed class PortableDaoIndex : PortableDaoObjectBase
                             if (col is not null)
                             {
                                 cols.Add(col);
+                                idxCols.Add(ic);
                             }
                         }
                     }
-                    _indexFields = new PortableDaoFields(_database, _tableName, cols, recordset: null);
+                    PortableDaoFields created = new(
+                        _database,
+                        this,
+                        _entry,
+                        cols,
+                        recordset: null,
+                        indexColumns: idxCols,
+                        onFinalRelease: ClearIndexFieldsCache);
+                    _indexFieldsCache = created;
+                    return OkHandle(created.Handle);
                 }
-                _indexFields.AddRef();
-                return OkHandle(_indexFields.Handle);
             }
 
             default:
-                return FailRefusal(_database.Engine.ErrorBridge, "NotImplemented.IndexMember", $"Index.{frame.Member.Name} is not implemented.");
+                return FailRefusal("NotImplemented.IndexMember", $"Index.{frame.Member.Name} is not implemented.");
         }
     }
 }
@@ -1660,31 +2122,33 @@ public sealed class PortableDaoIndex : PortableDaoObjectBase
 /// </summary>
 public sealed class PortableDaoRecordset : PortableDaoObjectBase
 {
+    private readonly Lock _gate = new();
     private readonly PortableDaoDatabase _database;
-    private readonly string _name;
+    private readonly CatalogEntry _entry;
     private readonly short _recordsetType;
     private readonly BrowserTableCursor? _tableCursor;
     private readonly BrowserPopulationCursor? _populationCursor;
-    private PortableDaoFields? _fields;
-    private PortableDaoIndexes? _indexes;
+    private PortableDaoFields? _fieldsCache;
+    private PortableDaoIndexes? _indexesCache;
     private int _closed;
 
     internal PortableDaoRecordset(
         PortableDaoDatabase database,
-        string name,
+        CatalogEntry entry,
         short recordsetType,
         BrowserTableCursor? tableCursor,
         BrowserPopulationCursor? populationCursor)
         : base(database.Runtime, PortableDaoTypeCatalog.IidRecordset, [PortableDaoTypeCatalog.IidDao], "DAO.Recordset")
     {
         _database = database;
-        _name = name;
+        _entry = entry;
         _recordsetType = recordsetType;
         _tableCursor = tableCursor;
         _populationCursor = populationCursor;
+        database.AddRef();
     }
 
-    public string Name => _name;
+    public string Name => _entry.Name;
     public short RecordsetType => _recordsetType;
     public TableDefinition Table => _tableCursor?.Table ?? _populationCursor!.Table;
     public bool IsClosed => Volatile.Read(ref _closed) != 0 || _database.IsClosed;
@@ -1713,21 +2177,61 @@ public sealed class PortableDaoRecordset : PortableDaoObjectBase
         }
     }
 
+    private PortableDaoFields GetOrCreateFields()
+    {
+        lock (_gate)
+        {
+            if (_fieldsCache is { RefCount: > 0 } existing)
+            {
+                existing.AddRef();
+                return existing;
+            }
+            PortableDaoFields created = new(
+                _database,
+                this,
+                _entry,
+                Table.Columns,
+                recordset: this,
+                indexColumns: null,
+                onFinalRelease: ClearFieldsCache);
+            _fieldsCache = created;
+            return created;
+        }
+    }
+
+    private void ClearFieldsCache(PortableDaoFields fields)
+    {
+        lock (_gate)
+        {
+            if (ReferenceEquals(_fieldsCache, fields))
+            {
+                _fieldsCache = null;
+            }
+        }
+    }
+
+    private void ClearIndexesCache(PortableDaoIndexes indexes)
+    {
+        lock (_gate)
+        {
+            if (ReferenceEquals(_indexesCache, indexes))
+            {
+                _indexesCache = null;
+            }
+        }
+    }
+
     protected override void OnFinalReleaseCore()
     {
         Close();
-        _fields?.Release();
-        _fields = null;
-        _indexes?.Release();
-        _indexes = null;
         base.OnFinalReleaseCore();
+        _database.Release();
     }
 
     protected override PortableServiceResult<OwnedVariant?> InvokeMemberCore(PortableCallFrame frame)
     {
         if (frame.Member.DispId == PortableDaoTypeCatalog.DispIdRecordsetClose)
         {
-            _database.Engine.ErrorBridge.Clear();
             Close();
             return OkVoid();
         }
@@ -1740,63 +2244,64 @@ public sealed class PortableDaoRecordset : PortableDaoObjectBase
         switch (frame.Member.DispId)
         {
             case PortableDaoTypeCatalog.DispIdRecordsetName:
-                _database.Engine.ErrorBridge.Clear();
-                return OkValue(OwnedVariant.FromText(_name));
+                return OkValue(OwnedVariant.FromText(_entry.Name));
 
             case PortableDaoTypeCatalog.DispIdRecordsetType:
-                _database.Engine.ErrorBridge.Clear();
                 return OkValue(OwnedVariant.FromInt16(_recordsetType));
 
             case PortableDaoTypeCatalog.DispIdRecordsetBof:
-                _database.Engine.ErrorBridge.Clear();
                 return OkValue(OwnedVariant.FromBoolean(_tableCursor?.Bof ?? _populationCursor!.Bof));
 
             case PortableDaoTypeCatalog.DispIdRecordsetEof:
-                _database.Engine.ErrorBridge.Clear();
                 return OkValue(OwnedVariant.FromBoolean(_tableCursor?.Eof ?? _populationCursor!.Eof));
 
             case PortableDaoTypeCatalog.DispIdRecordsetNoMatch:
-                _database.Engine.ErrorBridge.Clear();
                 return OkValue(OwnedVariant.FromBoolean(_tableCursor?.NoMatch ?? _populationCursor!.NoMatch));
 
             case PortableDaoTypeCatalog.DispIdRecordsetRecordCount:
-                _database.Engine.ErrorBridge.Clear();
+            {
+                // r-cursor-1/pos-empty-singleton (Recordset.cs:30): non-empty ForwardOnly at EOF reports -1.
+                if (_populationCursor is { ForwardOnly: true } fwd && fwd.Eof && fwd.RecordCount > 0)
+                {
+                    return OkValue(OwnedVariant.FromInt32(-1));
+                }
                 return OkValue(OwnedVariant.FromInt32(checked((int)(_tableCursor?.RecordCount ?? _populationCursor!.RecordCount))));
+            }
 
             case PortableDaoTypeCatalog.DispIdRecordsetBookmarkable:
-                _database.Engine.ErrorBridge.Clear();
                 return OkValue(OwnedVariant.FromBoolean(_recordsetType != PortableDaoTypeCatalog.DbOpenForwardOnly));
 
             case PortableDaoTypeCatalog.DispIdRecordsetUpdatable:
-                _database.Engine.ErrorBridge.Clear();
                 return OkValue(OwnedVariant.FromBoolean(false));
 
             case PortableDaoTypeCatalog.DispIdRecordsetEditMode:
-                _database.Engine.ErrorBridge.Clear();
                 return OkValue(OwnedVariant.FromInt16(0));
 
             case PortableDaoTypeCatalog.DispIdRecordsetFields:
-                _database.Engine.ErrorBridge.Clear();
-                _fields ??= new PortableDaoFields(_database, _name, Table.Columns, recordset: this);
-                _fields.AddRef();
-                return OkHandle(_fields.Handle);
+                return OkHandle(GetOrCreateFields().Handle);
 
             case PortableDaoTypeCatalog.DispIdRecordsetIndexes:
                 if (_tableCursor is null)
                 {
                     return FailDao(_database.Engine.ErrorBridge, 3251, PortableDaoErrorBridge.NotSupportedForType);
                 }
-                _database.Engine.ErrorBridge.Clear();
-                _indexes ??= new PortableDaoIndexes(_database, _name, Table);
-                _indexes.AddRef();
-                return OkHandle(_indexes.Handle);
+                lock (_gate)
+                {
+                    if (_indexesCache is { RefCount: > 0 } existing)
+                    {
+                        existing.AddRef();
+                        return OkHandle(existing.Handle);
+                    }
+                    PortableDaoIndexes created = new(_database, this, _entry, Table, ClearIndexesCache);
+                    _indexesCache = created;
+                    return OkHandle(created.Handle);
+                }
 
             case PortableDaoTypeCatalog.DispIdRecordsetIndex when frame.InvokeKind == PortableInvokeKind.PropertyGet:
                 if (_tableCursor is null)
                 {
                     return FailDao(_database.Engine.ErrorBridge, 3251, PortableDaoErrorBridge.NotSupportedForType);
                 }
-                _database.Engine.ErrorBridge.Clear();
                 return OkValue(OwnedVariant.FromText(_tableCursor.Index?.Name ?? string.Empty));
 
             case PortableDaoTypeCatalog.DispIdRecordsetIndex when frame.InvokeKind == PortableInvokeKind.PropertyPut:
@@ -1816,7 +2321,6 @@ public sealed class PortableDaoRecordset : PortableDaoObjectBase
                         ? FailDao(_database.Engine.ErrorBridge, 3800, PortableDaoErrorBridge.NotAnIndex(indexName))
                         : FailBrowser(_database.Engine.ErrorBridge, setRes.Failure!);
                 }
-                _database.Engine.ErrorBridge.Clear();
                 return OkVoid();
             }
 
@@ -1831,7 +2335,6 @@ public sealed class PortableDaoRecordset : PortableDaoObjectBase
                 {
                     return FailBrowser(_database.Engine.ErrorBridge, bm.Failure!);
                 }
-                _database.Engine.ErrorBridge.Clear();
                 return OkValue(ByteSafeArrayProjection.FromBytes(bm.Bookmark).ToOwnedVariant());
             }
 
@@ -1841,16 +2344,21 @@ public sealed class PortableDaoRecordset : PortableDaoObjectBase
                 {
                     return FailDao(_database.Engine.ErrorBridge, 3219, PortableDaoErrorBridge.InvalidOperation);
                 }
-                if (!PortableNativeValueCodec.TryReadByteArray(frame.Arguments[0].Value, out byte[] bmBytes))
+                OwnedVariant bmArg = frame.Arguments[0].Value;
+                // r-cursor-1/id-bookmark-shape (Recordset.cs:2800-2811): empty BSTR "" is a no-op; non-array fails 3421.
+                if (bmArg.Type == VarType.Bstr && PortableNativeValueCodec.TryReadString(bmArg, out string s) && s.Length == 0)
                 {
-                    return FailDao(_database.Engine.ErrorBridge, 3159, PortableDaoErrorBridge.InvalidBookmark);
+                    return OkVoid();
+                }
+                if (!PortableNativeValueCodec.TryReadByteArray(bmArg, out byte[] bmBytes))
+                {
+                    return FailDao(_database.Engine.ErrorBridge, 3421, PortableDaoErrorBridge.ConversionError);
                 }
                 BrowserOperationOutcome setBm = _tableCursor is not null ? _tableCursor.SetBookmark(bmBytes) : _populationCursor!.SetBookmark(bmBytes);
                 if (!setBm.Succeeded)
                 {
                     return FailBrowser(_database.Engine.ErrorBridge, setBm.Failure!);
                 }
-                _database.Engine.ErrorBridge.Clear();
                 return OkVoid();
             }
 
@@ -1865,7 +2373,6 @@ public sealed class PortableDaoRecordset : PortableDaoObjectBase
                 {
                     return FailBrowser(_database.Engine.ErrorBridge, pct.Failure!);
                 }
-                _database.Engine.ErrorBridge.Clear();
                 return OkValue(OwnedVariant.FromSingle(pct.Percent.Value));
             }
 
@@ -1884,7 +2391,6 @@ public sealed class PortableDaoRecordset : PortableDaoObjectBase
                 {
                     return FailBrowser(_database.Engine.ErrorBridge, setPct.Failure!);
                 }
-                _database.Engine.ErrorBridge.Clear();
                 return OkVoid();
             }
 
@@ -1898,7 +2404,6 @@ public sealed class PortableDaoRecordset : PortableDaoObjectBase
                 {
                     return FailDao(_database.Engine.ErrorBridge, 3219, PortableDaoErrorBridge.InvalidOperation);
                 }
-                _database.Engine.ErrorBridge.Clear();
                 return OkValue(OwnedVariant.FromInt32(_populationCursor!.AbsolutePosition ?? -1));
             }
 
@@ -1921,7 +2426,6 @@ public sealed class PortableDaoRecordset : PortableDaoObjectBase
                 {
                     return FailBrowser(_database.Engine.ErrorBridge, setAbs.Failure!);
                 }
-                _database.Engine.ErrorBridge.Clear();
                 return OkVoid();
             }
 
@@ -1945,18 +2449,26 @@ public sealed class PortableDaoRecordset : PortableDaoObjectBase
                 }
                 if (!frame.Arguments[1].WasOmitted && !PortableNativeValueCodec.IsMissingOrEmpty(frame.Arguments[1].Value))
                 {
-                    if (_recordsetType == PortableDaoTypeCatalog.DbOpenForwardOnly)
+                    OwnedVariant startArg = frame.Arguments[1].Value;
+                    // r-cursor-1b/move-start-bookmark (Recordset.cs:2647): Null, "" and empty byte[0] are treated as omitted.
+                    bool treatAsOmitted = startArg.Type == VarType.Null ||
+                        (startArg.Type == VarType.Bstr && PortableNativeValueCodec.TryReadString(startArg, out string sb) && sb.Length == 0) ||
+                        (PortableNativeValueCodec.TryReadByteArray(startArg, out byte[] emptyCheck) && emptyCheck.Length == 0);
+                    if (!treatAsOmitted)
                     {
-                        return FailDao(_database.Engine.ErrorBridge, 3219, PortableDaoErrorBridge.InvalidOperation);
-                    }
-                    if (!PortableNativeValueCodec.TryReadByteArray(frame.Arguments[1].Value, out byte[] startBm))
-                    {
-                        return FailDao(_database.Engine.ErrorBridge, 3159, PortableDaoErrorBridge.InvalidBookmark);
-                    }
-                    BrowserOperationOutcome bmRes = _tableCursor is not null ? _tableCursor.SetBookmark(startBm) : _populationCursor!.SetBookmark(startBm);
-                    if (!bmRes.Succeeded)
-                    {
-                        return FailBrowser(_database.Engine.ErrorBridge, bmRes.Failure!);
+                        if (_recordsetType == PortableDaoTypeCatalog.DbOpenForwardOnly)
+                        {
+                            return FailDao(_database.Engine.ErrorBridge, 3219, PortableDaoErrorBridge.InvalidOperation);
+                        }
+                        if (!PortableNativeValueCodec.TryReadByteArray(startArg, out byte[] startBm))
+                        {
+                            return FailDao(_database.Engine.ErrorBridge, 3159, PortableDaoErrorBridge.InvalidBookmark);
+                        }
+                        BrowserOperationOutcome bmRes = _tableCursor is not null ? _tableCursor.SetBookmark(startBm) : _populationCursor!.SetBookmark(startBm);
+                        if (!bmRes.Succeeded)
+                        {
+                            return FailBrowser(_database.Engine.ErrorBridge, bmRes.Failure!);
+                        }
                     }
                 }
                 return HandleMove(_tableCursor is not null ? _tableCursor.Move(rows) : _populationCursor!.Move(rows));
@@ -1967,7 +2479,6 @@ public sealed class PortableDaoRecordset : PortableDaoObjectBase
 
             case PortableDaoTypeCatalog.DispIdRecordsetCollect:
             {
-                _fields ??= new PortableDaoFields(_database, _name, Table.Columns, recordset: this);
                 OwnedVariant key = frame.Arguments[0].Value;
                 int foundIndex = -1;
                 if (PortableNativeValueCodec.TryReadString(key, out string fieldName))
@@ -1981,9 +2492,13 @@ public sealed class PortableDaoRecordset : PortableDaoObjectBase
                         }
                     }
                 }
-                else if (PortableNativeValueCodec.TryReadInt32(key, out int idx) && idx >= 0 && idx < Table.Columns.Count)
+                else if (PortableNativeValueCodec.TryReadInt32(key, out int idx))
                 {
-                    foundIndex = idx;
+                    // r-def-cursor-dao/recordset-collect-member (Recordset.cs:1586): out-of-range int fails 3265, not 3001.
+                    if (idx >= 0 && idx < Table.Columns.Count)
+                    {
+                        foundIndex = idx;
+                    }
                 }
                 else
                 {
@@ -1995,7 +2510,23 @@ public sealed class PortableDaoRecordset : PortableDaoObjectBase
                     return FailDao(_database.Engine.ErrorBridge, 3265, PortableDaoErrorBridge.ItemNotFound);
                 }
 
-                return _fields.GetOrCreateField(foundIndex).ReadCurrentValue();
+                PortableDaoFields fields = GetOrCreateFields();
+                try
+                {
+                    PortableDaoField field = fields.GetOrCreateField(foundIndex);
+                    try
+                    {
+                        return field.ReadCurrentValue();
+                    }
+                    finally
+                    {
+                        field.Release();
+                    }
+                }
+                finally
+                {
+                    fields.Release();
+                }
             }
 
             case PortableDaoTypeCatalog.DispIdRecordsetClone:
@@ -2011,9 +2542,8 @@ public sealed class PortableDaoRecordset : PortableDaoObjectBase
                     {
                         return FailBrowser(_database.Engine.ErrorBridge, cloned.Failure!);
                     }
-                    PortableDaoRecordset cloneRs = new(_database, _name, _recordsetType, cloned.Cursor, populationCursor: null);
+                    PortableDaoRecordset cloneRs = new(_database, _entry, _recordsetType, cloned.Cursor, populationCursor: null);
                     _database.TrackClonedRecordset(cloneRs);
-                    _database.Engine.ErrorBridge.Clear();
                     return OkHandle(cloneRs.Handle);
                 }
                 else
@@ -2023,21 +2553,23 @@ public sealed class PortableDaoRecordset : PortableDaoObjectBase
                     {
                         return FailBrowser(_database.Engine.ErrorBridge, cloned.Failure!);
                     }
-                    PortableDaoRecordset cloneRs = new(_database, _name, _recordsetType, tableCursor: null, cloned.Cursor);
+                    PortableDaoRecordset cloneRs = new(_database, _entry, _recordsetType, tableCursor: null, cloned.Cursor);
                     _database.TrackClonedRecordset(cloneRs);
-                    _database.Engine.ErrorBridge.Clear();
                     return OkHandle(cloneRs.Handle);
                 }
             }
 
+            case PortableDaoTypeCatalog.DispIdRecordsetUpdate:
+                // Recordset.cs:401 (r-cursor-1b/option-readonly-write): Update without AddNew or Edit fails DAO 3020.
+                return FailDao(_database.Engine.ErrorBridge, 3020, PortableDaoErrorBridge.UpdateWithoutAddNewOrEdit);
+
             case PortableDaoTypeCatalog.DispIdRecordsetEdit:
             case PortableDaoTypeCatalog.DispIdRecordsetAddNew:
-            case PortableDaoTypeCatalog.DispIdRecordsetUpdate:
             case PortableDaoTypeCatalog.DispIdRecordsetDelete:
                 return FailDao(_database.Engine.ErrorBridge, 3027, PortableDaoErrorBridge.ReadOnlyObject);
 
             default:
-                return FailRefusal(_database.Engine.ErrorBridge, "NotImplemented.RecordsetMember", $"Recordset.{frame.Member.Name} is not implemented.");
+                return FailRefusal("NotImplemented.RecordsetMember", $"Recordset.{frame.Member.Name} is not implemented.");
         }
     }
 
@@ -2049,17 +2581,11 @@ public sealed class PortableDaoRecordset : PortableDaoObjectBase
         }
         return move.Outcome switch
         {
-            MoveOutcome.Moved or MoveOutcome.ReachedBoundary => ClearAndVoid(),
+            MoveOutcome.Moved or MoveOutcome.ReachedBoundary => OkVoid(),
             MoveOutcome.NoCurrentRecord => FailDao(_database.Engine.ErrorBridge, 3021, PortableDaoErrorBridge.NoCurrentRecord),
             MoveOutcome.NotSupported => FailDao(_database.Engine.ErrorBridge, 3219, PortableDaoErrorBridge.InvalidOperation),
-            _ => FailRefusal(_database.Engine.ErrorBridge, "NotModelled.MoveOutcome", $"MoveOutcome '{move.Outcome}' is not modelled."),
+            _ => FailRefusal("NotModelled.MoveOutcome", $"MoveOutcome '{move.Outcome}' is not modelled."),
         };
-
-        PortableServiceResult<OwnedVariant?> ClearAndVoid()
-        {
-            _database.Engine.ErrorBridge.Clear();
-            return OkVoid();
-        }
     }
 
     private PortableServiceResult<OwnedVariant?> HandleSeek(PortableCallFrame frame)
@@ -2069,15 +2595,16 @@ public sealed class PortableDaoRecordset : PortableDaoObjectBase
             return FailDao(_database.Engine.ErrorBridge, 3251, PortableDaoErrorBridge.NotSupportedForType);
         }
 
-        if (_tableCursor.Index is not { } currentIndex)
-        {
-            return FailDao(_database.Engine.ErrorBridge, 3019, PortableDaoErrorBridge.NoCurrentIndex);
-        }
-
+        // ACE validates comparison operator (3001) BEFORE NoCurrentIndex (3019) (Recordset.cs:672-688).
         if (!PortableNativeValueCodec.TryReadString(frame.Arguments[0].Value, out string opText) ||
             !PortableNativeValueCodec.TryParseSeekOperator(opText, out SeekOperator op))
         {
             return FailDao(_database.Engine.ErrorBridge, 3001, PortableDaoErrorBridge.InvalidArgument);
+        }
+
+        if (_tableCursor.Index is not { } currentIndex)
+        {
+            return FailDao(_database.Engine.ErrorBridge, 3019, PortableDaoErrorBridge.NoCurrentIndex);
         }
 
         PhysicalIndex? phys = Table.PhysicalOf(currentIndex);
@@ -2086,11 +2613,11 @@ public sealed class PortableDaoRecordset : PortableDaoObjectBase
             return FailDao(_database.Engine.ErrorBridge, 3019, PortableDaoErrorBridge.NoCurrentIndex);
         }
 
-        // Count supplied keys (Key1..Key13).
+        // Only WasOmitted / DISP_E_PARAMNOTFOUND terminates the key list (VT_EMPTY is a supplied Null key; Recordset.cs:690).
         List<OwnedVariant> suppliedKeys = [];
         for (int i = 1; i < frame.Arguments.Count; i++)
         {
-            if (frame.Arguments[i].WasOmitted || PortableNativeValueCodec.IsMissingOrEmpty(frame.Arguments[i].Value))
+            if (frame.Arguments[i].WasOmitted || PortableNativeValueCodec.IsMissingParam(frame.Arguments[i].Value))
             {
                 break;
             }
@@ -2102,13 +2629,10 @@ public sealed class PortableDaoRecordset : PortableDaoObjectBase
             return FailDao(_database.Engine.ErrorBridge, 3001, PortableDaoErrorBridge.InvalidArgument);
         }
 
-        if (suppliedKeys.Count > phys.Columns.Count)
-        {
-            return FailDao(_database.Engine.ErrorBridge, 3250, PortableDaoErrorBridge.CouldNotBuildKey);
-        }
-
-        SeekKey[] seekKeys = new SeekKey[suppliedKeys.Count];
-        for (int k = 0; k < suppliedKeys.Count; k++)
+        // Convert keys 0..Min(given, cols)-1 BEFORE checking TooManyKeys (3250) (r-cursor-1-seek-keys/yes-no-null-key).
+        int convertCount = Math.Min(suppliedKeys.Count, phys.Columns.Count);
+        SeekKey[] seekKeys = new SeekKey[convertCount];
+        for (int k = 0; k < convertCount; k++)
         {
             int colNum = phys.Columns[k].PhysicalNumber;
             ColumnDescriptor? col = Table.Columns.FirstOrDefault(c => c.PhysicalNumber == colNum);
@@ -2125,13 +2649,17 @@ public sealed class PortableDaoRecordset : PortableDaoObjectBase
             seekKeys[k] = converted.Value;
         }
 
+        if (suppliedKeys.Count > phys.Columns.Count)
+        {
+            return FailDao(_database.Engine.ErrorBridge, 3250, PortableDaoErrorBridge.CouldNotBuildKey);
+        }
+
         BrowserSeekResult seekRes = _tableCursor.Seek(op, seekKeys);
         if (!seekRes.Succeeded)
         {
             return FailBrowser(_database.Engine.ErrorBridge, seekRes.Failure!);
         }
 
-        _database.Engine.ErrorBridge.Clear();
         return OkVoid();
     }
 }
@@ -2145,6 +2673,14 @@ public sealed class PortableDaoErrors : PortableDaoObjectBase
         : base(engine.Runtime, PortableDaoTypeCatalog.IidErrors, [PortableDaoTypeCatalog.IidCollection], "DAO.Errors")
     {
         _engine = engine;
+        engine.AddRef();
+    }
+
+    protected override void OnFinalReleaseCore()
+    {
+        _engine.ClearErrorsCache(this);
+        base.OnFinalReleaseCore();
+        _engine.Release();
     }
 
     protected override PortableServiceResult<OwnedVariant?> InvokeMemberCore(PortableCallFrame frame)
@@ -2186,13 +2722,12 @@ public sealed class PortableDaoErrors : PortableDaoObjectBase
                     },
                     Runtime.TypeLibrary.Provenance,
                     PortableEnumerationPolicy.Snapshot);
-                PortableDaoEnumeratorObject wrapper = new(Runtime, enumerator);
+                PortableDaoEnumeratorObject wrapper = new(Runtime, this, enumerator);
                 return OkHandle(wrapper.Handle);
             }
 
             default:
-                return PortableServiceResult.Fail<OwnedVariant?>(
-                    PortableDaoErrorBridge.MakeRefusal("NotImplemented.ErrorsMember", $"Errors.{frame.Member.Name} is not implemented.", DaoSourceName));
+                return FailRefusal("NotImplemented.ErrorsMember", $"Errors.{frame.Member.Name} is not implemented.");
         }
     }
 }
@@ -2200,12 +2735,21 @@ public sealed class PortableDaoErrors : PortableDaoObjectBase
 /// <summary>Portable <c>DAO.Error</c> item representing one snapshot entry in <c>DBEngine.Errors</c> (<c>T-INT-46</c>).</summary>
 public sealed class PortableDaoError : PortableDaoObjectBase
 {
+    private readonly PortableDaoDbEngine _engine;
     private readonly PortableDaoErrorEntry _entry;
 
     internal PortableDaoError(PortableDaoDbEngine engine, PortableDaoErrorEntry entry)
         : base(engine.Runtime, PortableDaoTypeCatalog.IidError, [], "DAO.Error")
     {
+        _engine = engine;
         _entry = entry;
+        engine.AddRef();
+    }
+
+    protected override void OnFinalReleaseCore()
+    {
+        base.OnFinalReleaseCore();
+        _engine.Release();
     }
 
     protected override PortableServiceResult<OwnedVariant?> InvokeMemberCore(PortableCallFrame frame) =>
@@ -2216,7 +2760,6 @@ public sealed class PortableDaoError : PortableDaoObjectBase
             PortableDaoTypeCatalog.DispIdErrorDescription => OkValue(OwnedVariant.FromText(_entry.Description)),
             PortableDaoTypeCatalog.DispIdErrorHelpFile => OkValue(OwnedVariant.FromText(_entry.HelpFile)),
             PortableDaoTypeCatalog.DispIdErrorHelpContext => OkValue(OwnedVariant.FromInt32(_entry.HelpContext)),
-            _ => PortableServiceResult.Fail<OwnedVariant?>(
-                PortableDaoErrorBridge.MakeRefusal("NotImplemented.ErrorMember", $"Error.{frame.Member.Name} is not implemented.", DaoSourceName)),
+            _ => FailRefusal("NotImplemented.ErrorMember", $"Error.{frame.Member.Name} is not implemented."),
         };
 }

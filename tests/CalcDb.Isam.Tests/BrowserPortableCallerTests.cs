@@ -205,6 +205,25 @@ public sealed unsafe class BrowserPortableCallerTests
         return v;
     }
 
+    private static PortableObjectHandle OpenReadOnlyDatabase(
+        BrowserPortableCallerRuntime runtime,
+        PortableObjectHandle engine,
+        DomainParticipantContext caller,
+        string path)
+    {
+        using OwnedVariant pathVar = OwnedVariant.FromText(path);
+        using OwnedVariant roTrue = OwnedVariant.FromBoolean(true);
+        return InvokeAndGetHandle(
+            runtime,
+            engine,
+            caller,
+            "OpenDatabase",
+            PortableInvokeKind.Method,
+            PortableDispParams.FromLogicalOrder(
+                positional: [PortableDispatchArgument.FromValue(pathVar)],
+                named: [(2, PortableDispatchArgument.FromValue(roTrue))]));
+    }
+
     private static PortableObjectHandle InvokeAndGetHandle(
         BrowserPortableCallerRuntime runtime,
         PortableObjectHandle target,
@@ -374,10 +393,12 @@ public sealed unsafe class BrowserPortableCallerTests
     [Fact]
     public void T_PLAT_01_02_WasmAbi_Enforces32BitBounds_Alignment_0x1204CrossMemory_AndSlot19CrossCallDomain()
     {
-        // Raw 32-bit pointer bounds and alignment checks.
+        // Raw 32-bit pointer bounds, guard-page, max-handle, and alignment checks (F8).
         Assert.Equal("WasmAbi.NullHandlePointer", PortableObjectHandle.ValidateRawWasm32Address(0).Failure!.Code);
         Assert.Equal("WasmAbi.AddressExceeds32BitBounds", PortableObjectHandle.ValidateRawWasm32Address(0x1_0000_0000UL).Failure!.Code);
         Assert.Equal("WasmAbi.MisalignedPointer", PortableObjectHandle.ValidateRawWasm32Address(0x1204).Failure!.Code);
+        Assert.Equal("WasmAbi.AddressInGuardPage", PortableObjectHandle.ValidateRawWasm32Address(0x0000_0008).Failure!.Code);
+        Assert.Equal("WasmAbi.AddressAboveMaxHandle", PortableObjectHandle.ValidateRawWasm32Address(0xFFFF_FFFFUL, requiredAlignment: 1).Failure!.Code);
         Assert.True(PortableObjectHandle.ValidateRawWasm32Address(0x0001_0000).Succeeded);
 
         // Cross-worker/UI raw pointer/interface/slot payloads are prohibited (II-14 §§1, 4).
@@ -436,14 +457,14 @@ public sealed unsafe class BrowserPortableCallerTests
             PortableDispParams.FromLogicalOrder([PortableDispatchArgument.FromValue(tblArg)]));
 
         PortableObjectHandle fieldsHandle = InvokeAndGetHandle(runtime, rsHandle, validCaller, "Fields", PortableInvokeKind.PropertyGet);
-        using OwnedVariant fIdx = OwnedVariant.FromInt32(1);
+        using OwnedVariant fNameS = OwnedVariant.FromText("S");
         PortableObjectHandle fieldHandle = InvokeAndGetHandle(
             runtime,
             fieldsHandle,
             validCaller,
             "Item",
             PortableInvokeKind.PropertyGet,
-            PortableDispParams.FromLogicalOrder([PortableDispatchArgument.FromValue(fIdx)]));
+            PortableDispParams.FromLogicalOrder([PortableDispatchArgument.FromValue(fNameS)]));
 
         // II-14 §1 constructed witness 1: same numeric pointer 0x1204 across distinct MemoryDomainId refused by DomainPointerGuard.
         DomainTransferResult ptr0x1204 = DomainPointerGuard.ValidateDirectPointerTransfer(
@@ -461,38 +482,55 @@ public sealed unsafe class BrowserPortableCallerTests
         Assert.Equal("DomainTransfer.ProgramGenerationMismatch", runtime.ResolveHandle<PortableDaoField>(fieldHandle, otherGeneration).Failure!.Code);
         Assert.Equal("DomainTransfer.AllocatorDomainMismatch", runtime.ResolveHandle<PortableDaoField>(fieldHandle, otherAllocator).Failure!.Code);
 
-        // II-14 §1 constructed witness 2 (T-PLAT-02): early-bound vtable slot 19 (_Field::get_Value) refused across distinct CallDomainId even with identical signature!
-        const string expectedFieldValueSig = "_Field.Value:PropertyGet:Variant";
+        // II-14 §1 constructed witness 2 (T-PLAT-02): real DAO _Field vtable slot 19 (_Field::get_Attributes) refused
+        // across distinct CallDomainId by DomainPointerGuard.ValidateIndirectCallSlot BEFORE handle dereference!
+        const string expectedFieldAttributesSig = "_Field.Attributes:PropertyGet:I4";
         using (PortableDispatchInvokeResult crossCallRes = runtime.InvokeTypedVtableSlot(
             fieldHandle,
             otherCallDomain,
-            PortableDaoTypeCatalog.VtableSlotFieldValueGet,
-            expectedFieldValueSig))
+            PortableDaoTypeCatalog.VtableSlotFieldAttributesGet,
+            expectedFieldAttributesSig))
         {
             Assert.False(crossCallRes.Succeeded);
             Assert.Equal("DomainTransfer.CallDomainMismatch", crossCallRes.Failure!.Code);
+            Assert.NotNull(crossCallRes.Failure.DomainRefusal);
+            Assert.Equal(DomainPointerGuard.SameCallDomainAndGenerationContract, crossCallRes.Failure.DomainRefusal!.RequiredBoundaryRepresentation);
         }
 
         // Same-domain slot 19 with wrong signature is also refused.
         using (PortableDispatchInvokeResult wrongSigRes = runtime.InvokeTypedVtableSlot(
             fieldHandle,
             validCaller,
-            PortableDaoTypeCatalog.VtableSlotFieldValueGet,
-            "_Field.Wrong:PropertyGet:Variant"))
+            PortableDaoTypeCatalog.VtableSlotFieldAttributesGet,
+            "_Field.Wrong:PropertyGet:I4"))
         {
             Assert.False(wrongSigRes.Succeeded);
             Assert.Equal("DomainTransfer.CallSignatureMismatch", wrongSigRes.Failure!.Code);
         }
 
-        // Same-domain slot 19 with matching signature succeeds and reads real field value from T1.accdb!
+        // Same-domain slot 19 (_Field::get_Attributes) succeeds and returns the field's DAO attribute bitmask.
         using (PortableDispatchInvokeResult okSlot19 = runtime.InvokeTypedVtableSlot(
+            fieldHandle,
+            validCaller,
+            PortableDaoTypeCatalog.VtableSlotFieldAttributesGet,
+            expectedFieldAttributesSig))
+        {
+            Assert.True(okSlot19.Succeeded, okSlot19.Failure?.Message);
+            Assert.NotNull(okSlot19.ReturnValue);
+            Assert.Equal(VarType.I4, okSlot19.ReturnValue!.Type);
+        }
+
+        // Same-domain real DAO _Field vtable slot 17 (_Field::get_Value) reads the real T1.S string value!
+        const string expectedFieldValueSig = "_Field.Value:PropertyGet:Variant";
+        using (PortableDispatchInvokeResult okSlot17 = runtime.InvokeTypedVtableSlot(
             fieldHandle,
             validCaller,
             PortableDaoTypeCatalog.VtableSlotFieldValueGet,
             expectedFieldValueSig))
         {
-            Assert.True(okSlot19.Succeeded, okSlot19.Failure?.Message);
-            Assert.NotNull(okSlot19.ReturnValue);
+            Assert.True(okSlot17.Succeeded, okSlot17.Failure?.Message);
+            Assert.NotNull(okSlot17.ReturnValue);
+            Assert.False(string.IsNullOrEmpty(ReadBstr(okSlot17.ReturnValue)));
         }
 
         // Cleanup handles cleanly.
@@ -541,6 +579,60 @@ public sealed unsafe class BrowserPortableCallerTests
         // T-INT-43: Named arguments, COM reversed positional arguments, ByRef slot capture, PropertyPut (-3), and error HRESULTs.
         PortableObjectHandle engine = runtime.ActivateDbEngine(caller, PortableDaoTypeCatalog.CalcDbOwnProgId).Value;
 
+        // F5.1: OpenDatabase defaults ReadOnly to False (matching ACE) -> refused with NotImplemented.BrowserWritableOpen,
+        // and non-empty Connect is refused with NotModelled.BrowserOpenConnectOption.
+        using (OwnedVariant navPathOnly = OwnedVariant.FromText("work/nav.accdb"))
+        using (PortableDispatchInvokeResult omittedRo = runtime.InvokeDispatchByName(
+            engine,
+            caller,
+            "OpenDatabase",
+            PortableInvokeKind.Method,
+            PortableDispParams.FromLogicalOrder([PortableDispatchArgument.FromValue(navPathOnly)])))
+        {
+            Assert.False(omittedRo.Succeeded);
+            Assert.Equal(PortableHResults.E_NOTIMPL, omittedRo.HResult);
+            Assert.Equal("NotImplemented.BrowserWritableOpen", omittedRo.Failure!.Code);
+        }
+
+        using (OwnedVariant navPathArg = OwnedVariant.FromText("work/nav.accdb"))
+        using (OwnedVariant exclArg = OwnedVariant.FromBoolean(false))
+        using (OwnedVariant roFalse = OwnedVariant.FromBoolean(false))
+        using (PortableDispatchInvokeResult explicitWritable = runtime.InvokeDispatchByName(
+            engine,
+            caller,
+            "OpenDatabase",
+            PortableInvokeKind.Method,
+            PortableDispParams.FromLogicalOrder([
+                PortableDispatchArgument.FromValue(navPathArg),
+                PortableDispatchArgument.FromValue(exclArg),
+                PortableDispatchArgument.FromValue(roFalse),
+            ])))
+        {
+            Assert.False(explicitWritable.Succeeded);
+            Assert.Equal(PortableHResults.E_NOTIMPL, explicitWritable.HResult);
+            Assert.Equal("NotImplemented.BrowserWritableOpen", explicitWritable.Failure!.Code);
+        }
+
+        using (OwnedVariant navPathArg2 = OwnedVariant.FromText("work/nav.accdb"))
+        using (OwnedVariant roTrueConnect = OwnedVariant.FromBoolean(true))
+        using (OwnedVariant connectArg = OwnedVariant.FromText(";PWD=secret"))
+        using (PortableDispatchInvokeResult connectRefusal = runtime.InvokeDispatchByName(
+            engine,
+            caller,
+            "OpenDatabase",
+            PortableInvokeKind.Method,
+            PortableDispParams.FromLogicalOrder(
+                positional: [PortableDispatchArgument.FromValue(navPathArg2)],
+                named: [
+                    (2, PortableDispatchArgument.FromValue(roTrueConnect)),
+                    (3, PortableDispatchArgument.FromValue(connectArg)),
+                ])))
+        {
+            Assert.False(connectRefusal.Succeeded);
+            Assert.Equal(PortableHResults.E_NOTIMPL, connectRefusal.HResult);
+            Assert.Equal("NotModelled.BrowserOpenConnectOption", connectRefusal.Failure!.Code);
+        }
+
         // Reversed COM order for OpenDatabase(Name="work/nav.accdb", Options=false, ReadOnly=true).
         using OwnedVariant byRefPathTarget = OwnedVariant.FromText("work/nav.accdb");
         using PortableByRefSlot byRefPath = PortableByRefSlot.FromVariant(byRefPathTarget, caller, TargetDeclarations.Wasm32Ilp32);
@@ -567,6 +659,66 @@ public sealed unsafe class BrowserPortableCallerTests
         {
             Assert.False(badByRef.Succeeded);
             Assert.Equal("DomainTransfer.MemoryDomainMismatch", badByRef.Failure!.Code);
+        }
+
+        // F5.2: OpenRecordset Type coercion edge cases — out-of-short (3001, no OverflowException), explicit VT_EMPTY (3001),
+        // non-numeric Type (3421), and non-zero Options / LockEdit refusals.
+        using (OwnedVariant tblCForErr = OwnedVariant.FromText("C"))
+        using (OwnedVariant hugeType = OwnedVariant.FromInt32(100_000))
+        using (PortableDispatchInvokeResult hugeRes = runtime.InvokeDispatchByName(
+            db, caller, "OpenRecordset", PortableInvokeKind.Method,
+            PortableDispParams.FromLogicalOrder([PortableDispatchArgument.FromValue(tblCForErr), PortableDispatchArgument.FromValue(hugeType)])))
+        {
+            Assert.False(hugeRes.Succeeded);
+            Assert.Equal(PortableDaoErrorBridge.DaoHResult(3001), hugeRes.HResult);
+        }
+        using (OwnedVariant tblCForEmpty = OwnedVariant.FromText("C"))
+        using (OwnedVariant emptyType = OwnedVariant.Empty())
+        using (PortableDispatchInvokeResult emptyRes = runtime.InvokeDispatchByName(
+            db, caller, "OpenRecordset", PortableInvokeKind.Method,
+            PortableDispParams.FromLogicalOrder([PortableDispatchArgument.FromValue(tblCForEmpty), PortableDispatchArgument.FromValue(emptyType)])))
+        {
+            Assert.False(emptyRes.Succeeded);
+            Assert.Equal(PortableDaoErrorBridge.DaoHResult(3001), emptyRes.HResult);
+        }
+        using (OwnedVariant tblCForStr = OwnedVariant.FromText("C"))
+        using (OwnedVariant strType = OwnedVariant.FromText("not-a-number"))
+        using (PortableDispatchInvokeResult strRes = runtime.InvokeDispatchByName(
+            db, caller, "OpenRecordset", PortableInvokeKind.Method,
+            PortableDispParams.FromLogicalOrder([PortableDispatchArgument.FromValue(tblCForStr), PortableDispatchArgument.FromValue(strType)])))
+        {
+            Assert.False(strRes.Succeeded);
+            Assert.Equal(PortableDaoErrorBridge.DaoHResult(3421), strRes.HResult);
+        }
+        using (OwnedVariant tblCForOpt = OwnedVariant.FromText("C"))
+        using (OwnedVariant tblTypeOpt = OwnedVariant.FromInt16(PortableDaoTypeCatalog.DbOpenTable))
+        using (OwnedVariant badOpt = OwnedVariant.FromInt32(8))
+        using (PortableDispatchInvokeResult optRes = runtime.InvokeDispatchByName(
+            db, caller, "OpenRecordset", PortableInvokeKind.Method,
+            PortableDispParams.FromLogicalOrder([
+                PortableDispatchArgument.FromValue(tblCForOpt),
+                PortableDispatchArgument.FromValue(tblTypeOpt),
+                PortableDispatchArgument.FromValue(badOpt),
+            ])))
+        {
+            Assert.False(optRes.Succeeded);
+            Assert.Equal("NotModelled.BrowserOpenRecordsetOption", optRes.Failure!.Code);
+        }
+        using (OwnedVariant tblCForLock = OwnedVariant.FromText("C"))
+        using (OwnedVariant tblTypeLock = OwnedVariant.FromInt16(PortableDaoTypeCatalog.DbOpenTable))
+        using (OwnedVariant okOpt = OwnedVariant.FromInt32(0))
+        using (OwnedVariant badLock = OwnedVariant.FromInt32(3))
+        using (PortableDispatchInvokeResult lockRes = runtime.InvokeDispatchByName(
+            db, caller, "OpenRecordset", PortableInvokeKind.Method,
+            PortableDispParams.FromLogicalOrder([
+                PortableDispatchArgument.FromValue(tblCForLock),
+                PortableDispatchArgument.FromValue(tblTypeLock),
+                PortableDispatchArgument.FromValue(okOpt),
+                PortableDispatchArgument.FromValue(badLock),
+            ])))
+        {
+            Assert.False(lockRes.Succeeded);
+            Assert.Equal("NotModelled.BrowserOpenRecordsetOption", lockRes.Failure!.Code);
         }
 
         // OpenRecordset with named parameter Type=dbOpenTable and positional Name="C".
@@ -650,14 +802,7 @@ public sealed unsafe class BrowserPortableCallerTests
         DomainParticipantContext caller = runtime.RuntimeDomain;
 
         PortableObjectHandle engine = runtime.ActivateDbEngine(caller).Value;
-        using OwnedVariant pathVar = OwnedVariant.FromText(dbPath);
-        PortableObjectHandle dbHandle = InvokeAndGetHandle(
-            runtime,
-            engine,
-            caller,
-            "OpenDatabase",
-            PortableInvokeKind.Method,
-            PortableDispParams.FromLogicalOrder([PortableDispatchArgument.FromValue(pathVar)]));
+        PortableObjectHandle dbHandle = OpenReadOnlyDatabase(runtime, engine, caller, dbPath);
 
         // T-PLAT-04: Cold open reads only header + MSysObjects pages, NOT the full database image upfront!
         Assert.True(fixture.Backend.ReadCalls > 0);
@@ -669,12 +814,27 @@ public sealed unsafe class BrowserPortableCallerTests
             Assert.Equal(expectedVersion, ReadBstr(verRes.ReturnValue));
         }
 
+        // F6: Database.Transactions is true (matching ACE on Jet 4 / ACCDB), and Database.CollatingOrder returns db sort order.
+        using (PortableDispatchInvokeResult txRes = runtime.InvokeDispatchByName(dbHandle, caller, "Transactions", PortableInvokeKind.PropertyGet))
+        {
+            Assert.True(txRes.Succeeded);
+            Assert.True(ReadBool(txRes.ReturnValue));
+        }
+        int dbCollatingOrder;
+        using (PortableDispatchInvokeResult dbCollRes = runtime.InvokeDispatchByName(dbHandle, caller, "CollatingOrder", PortableInvokeKind.PropertyGet))
+        {
+            Assert.True(dbCollRes.Succeeded);
+            dbCollatingOrder = ReadInt(dbCollRes.ReturnValue);
+            Assert.True(dbCollatingOrder > 0);
+        }
+
         // Compare every row and column of table "Typed" against native CalcDb.Isam TableCursor!
         (PageCache nativeCache, ulong nativePages, CatalogSnapshot nativeCatalog) = OpenNative(bytes);
+        CatalogEntry nativeTypedEntry = nativeCatalog.LocalTables(D).Single(e => string.Equals(e.Name, "Typed", StringComparison.OrdinalIgnoreCase));
         TableDefinition nativeDef = DecodeNativeTable(nativeCache, nativeCatalog, "Typed");
         using TableCursor nativeCursor = TableCursor.Open(nativeCache, D, nativeDef, nativePages, 1, out _)!;
 
-        // Verify TableDef metadata parity.
+        // Verify TableDef metadata parity (RecordCount & masked Attributes, F6).
         PortableObjectHandle tableDefsHandle = InvokeAndGetHandle(runtime, dbHandle, caller, "TableDefs", PortableInvokeKind.PropertyGet);
         using OwnedVariant tblNameVar = OwnedVariant.FromText("Typed");
         PortableObjectHandle tdHandle = InvokeAndGetHandle(
@@ -689,6 +849,12 @@ public sealed unsafe class BrowserPortableCallerTests
         {
             Assert.True(rcRes.Succeeded);
             Assert.Equal((int)nativeDef.RowCount, ReadInt(rcRes.ReturnValue));
+        }
+        using (PortableDispatchInvokeResult attrRes = runtime.InvokeDispatchByName(tdHandle, caller, "Attributes", PortableInvokeKind.PropertyGet))
+        {
+            Assert.True(attrRes.Succeeded);
+            int expectedTdAttrs = nativeTypedEntry.Flags & ~(0x00040000 | 0x00000008);
+            Assert.Equal(expectedTdAttrs, ReadInt(attrRes.ReturnValue));
         }
 
         PortableObjectHandle rsHandle = InvokeAndGetHandle(
@@ -707,10 +873,12 @@ public sealed unsafe class BrowserPortableCallerTests
         }
         Assert.Equal(nativeDef.Columns.Count, fieldCount);
 
-        // Retain every Field handle once before the row loop (T-INT-59).
+        // Retain every Field handle once before the row loop (T-INT-59) and verify full Field metadata parity (F1, F5.3, F5.4).
+        bool sawAutoNumberColumn = false;
         PortableObjectHandle[] fieldHandles = new PortableObjectHandle[fieldCount];
         for (int c = 0; c < fieldCount; c++)
         {
+            ColumnDescriptor col = nativeDef.Columns[c];
             using OwnedVariant idxVar = OwnedVariant.FromInt32(c);
             fieldHandles[c] = InvokeAndGetHandle(
                 runtime,
@@ -721,11 +889,48 @@ public sealed unsafe class BrowserPortableCallerTests
                 PortableDispParams.FromLogicalOrder([PortableDispatchArgument.FromValue(idxVar)]));
 
             using PortableDispatchInvokeResult nameRes = runtime.InvokeDispatchByName(fieldHandles[c], caller, "Name", PortableInvokeKind.PropertyGet);
-            Assert.Equal(nativeDef.Columns[c].Name, ReadBstr(nameRes.ReturnValue));
+            Assert.Equal(col.Name, ReadBstr(nameRes.ReturnValue));
 
             using PortableDispatchInvokeResult typeRes = runtime.InvokeDispatchByName(fieldHandles[c], caller, "Type", PortableInvokeKind.PropertyGet);
-            Assert.Equal(ColumnFacts.DaoType(nativeDef.Columns[c]), ReadInt(typeRes.ReturnValue));
+            Assert.Equal(ColumnFacts.DaoType(col), ReadInt(typeRes.ReturnValue));
+
+            using PortableDispatchInvokeResult sizeRes = runtime.InvokeDispatchByName(fieldHandles[c], caller, "Size", PortableInvokeKind.PropertyGet);
+            Assert.True(sizeRes.Succeeded, $"Field.Size failed on {col.Name} (0x{col.TypeCode:X2}): {sizeRes.Failure?.Message}");
+            Assert.Equal(PortableNativeValueCodec.ComputeFieldSize(col), ReadInt(sizeRes.ReturnValue));
+
+            using PortableDispatchInvokeResult attrsRes = runtime.InvokeDispatchByName(fieldHandles[c], caller, "Attributes", PortableInvokeKind.PropertyGet);
+            Assert.True(attrsRes.Succeeded);
+            Assert.Equal(PortableNativeValueCodec.ComputeReadOnlyFieldAttributes(col), ReadInt(attrsRes.ReturnValue));
+
+            using PortableDispatchInvokeResult collRes = runtime.InvokeDispatchByName(fieldHandles[c], caller, "CollatingOrder", PortableInvokeKind.PropertyGet);
+            Assert.True(collRes.Succeeded);
+            Assert.Equal(PortableNativeValueCodec.ComputeFieldCollatingOrder(col), ReadInt(collRes.ReturnValue));
+
+            using PortableDispatchInvokeResult ordRes = runtime.InvokeDispatchByName(fieldHandles[c], caller, "OrdinalPosition", PortableInvokeKind.PropertyGet);
+            Assert.True(ordRes.Succeeded);
+            Assert.Equal(col.Ordinal, ReadInt(ordRes.ReturnValue));
+
+            using PortableDispatchInvokeResult collIdxRes = runtime.InvokeDispatchByName(fieldHandles[c], caller, "CollectionIndex", PortableInvokeKind.PropertyGet);
+            Assert.True(collIdxRes.Succeeded);
+            Assert.Equal(c, ReadInt(collIdxRes.ReturnValue));
+
+            using PortableDispatchInvokeResult reqRes = runtime.InvokeDispatchByName(fieldHandles[c], caller, "Required", PortableInvokeKind.PropertyGet);
+            Assert.True(reqRes.Succeeded);
+            Assert.Equal(VarType.Bool, reqRes.ReturnValue!.Type);
+
+            using PortableDispatchInvokeResult azlRes = runtime.InvokeDispatchByName(fieldHandles[c], caller, "AllowZeroLength", PortableInvokeKind.PropertyGet);
+            Assert.True(azlRes.Succeeded);
+            Assert.Equal(VarType.Bool, azlRes.ReturnValue!.Type);
+
+            // F1 regression check: AutoNumber bit (0x04) must NEVER be decoded as AllowZeroLength=true!
+            if ((col.Flags & 0x04) != 0)
+            {
+                sawAutoNumberColumn = true;
+                Assert.False(ReadBool(azlRes.ReturnValue), $"AutoNumber column {col.Name} must report AllowZeroLength=false.");
+                Assert.True((ReadInt(attrsRes.ReturnValue) & 16) != 0, $"AutoNumber column {col.Name} must set dbAutoIncrField (16).");
+            }
         }
+        Assert.True(sawAutoNumberColumn, "Expected an AutoNumber column in Typed table for F1 regression check.");
 
         int rowsCompared = 0;
         while (!nativeCursor.Eof)
@@ -792,8 +997,7 @@ public sealed unsafe class BrowserPortableCallerTests
         DomainParticipantContext caller = runtime.RuntimeDomain;
 
         PortableObjectHandle engine = runtime.ActivateDbEngine(caller).Value;
-        using OwnedVariant pathVar = OwnedVariant.FromText("work/t1.accdb");
-        PortableObjectHandle db = InvokeAndGetHandle(runtime, engine, caller, "OpenDatabase", PortableInvokeKind.Method, PortableDispParams.FromLogicalOrder([PortableDispatchArgument.FromValue(pathVar)]));
+        PortableObjectHandle db = OpenReadOnlyDatabase(runtime, engine, caller, "work/t1.accdb");
         using OwnedVariant tblVar = OwnedVariant.FromText("T1");
         PortableObjectHandle rs = InvokeAndGetHandle(runtime, db, caller, "OpenRecordset", PortableInvokeKind.Method, PortableDispParams.FromLogicalOrder([PortableDispatchArgument.FromValue(tblVar)]));
         PortableObjectHandle fields = InvokeAndGetHandle(runtime, rs, caller, "Fields", PortableInvokeKind.PropertyGet);
@@ -853,6 +1057,32 @@ public sealed unsafe class BrowserPortableCallerTests
             Assert.Equal(PortableDaoErrorBridge.DaoHResult(3420), closedVal.HResult);
         }
 
+        // F5.4: Closed TableType Field.FieldSize fails DAO 3420; closed Dynaset Field.FieldSize fails DAO 3267!
+        using (PortableDispatchInvokeResult closedTableFs = runtime.InvokeDispatchByName(retainedField, caller, "FieldSize", PortableInvokeKind.PropertyGet))
+        {
+            Assert.False(closedTableFs.Succeeded);
+            Assert.Equal(PortableDaoErrorBridge.DaoHResult(3420), closedTableFs.HResult);
+        }
+
+        using OwnedVariant dynType = OwnedVariant.FromInt16(PortableDaoTypeCatalog.DbOpenDynaset);
+        PortableObjectHandle dynRs = InvokeAndGetHandle(
+            runtime, db, caller, "OpenRecordset", PortableInvokeKind.Method,
+            PortableDispParams.FromLogicalOrder([PortableDispatchArgument.FromValue(tblVar), PortableDispatchArgument.FromValue(dynType)]));
+        PortableObjectHandle dynFields = InvokeAndGetHandle(runtime, dynRs, caller, "Fields", PortableInvokeKind.PropertyGet);
+        PortableObjectHandle dynField = InvokeAndGetHandle(runtime, dynFields, caller, "Item", PortableInvokeKind.PropertyGet, PortableDispParams.FromLogicalOrder([PortableDispatchArgument.FromValue(colName)]));
+        using (PortableDispatchInvokeResult closeDyn = runtime.InvokeDispatchByName(dynRs, caller, "Close", PortableInvokeKind.Method))
+        {
+            Assert.True(closeDyn.Succeeded);
+        }
+        using (PortableDispatchInvokeResult closedDynFs = runtime.InvokeDispatchByName(dynField, caller, "FieldSize", PortableInvokeKind.PropertyGet))
+        {
+            Assert.False(closedDynFs.Succeeded);
+            Assert.Equal(PortableDaoErrorBridge.DaoHResult(3267), closedDynFs.HResult);
+        }
+
+        Assert.True(runtime.ReleaseHandle(dynField, caller).Succeeded);
+        Assert.True(runtime.ReleaseHandle(dynFields, caller).Succeeded);
+        Assert.True(runtime.ReleaseHandle(dynRs, caller).Succeeded);
         Assert.True(runtime.ReleaseHandle(retainedField, caller).Succeeded);
         Assert.True(runtime.ReleaseHandle(fields, caller).Succeeded);
         Assert.True(runtime.ReleaseHandle(rs, caller).Succeeded);
@@ -872,27 +1102,62 @@ public sealed unsafe class BrowserPortableCallerTests
 
         using PreparedFixtureSession navFixture = CreateDirectFixtureSession(navBytes, canonicalKey: "opfs:1/nav.accdb", requestedPath: "work/nav.accdb");
         using PreparedFixtureSession bigFixture = CreateDirectFixtureSession(NativeFixtures.Read(BigAccdb), canonicalKey: "opfs:1/big.accdb", requestedPath: "work/big.accdb");
-        using PreparedFixtureSession lvalFixture = CreateDirectFixtureSession(NativeFixtures.Read(LvalMdb), canonicalKey: "opfs:1/lval.mdb", requestedPath: "work/lval.mdb");
+        using PreparedFixtureSession lvalAccdbFixture = CreateDirectFixtureSession(NativeFixtures.Read(LvalAccdb), canonicalKey: "opfs:1/lval.accdb", requestedPath: "work/lval.accdb");
+        using PreparedFixtureSession lvalMdbFixture = CreateDirectFixtureSession(NativeFixtures.Read(LvalMdb), canonicalKey: "opfs:1/lval.mdb", requestedPath: "work/lval.mdb");
 
         PrestagedBrowserRouteProvider provider = new();
         provider.RegisterPrepared("work/nav.accdb", navFixture.CacheSession);
         provider.RegisterPrepared("work/big.accdb", bigFixture.CacheSession);
-        provider.RegisterPrepared("work/lval.mdb", lvalFixture.CacheSession);
+        provider.RegisterPrepared("work/lval.accdb", lvalAccdbFixture.CacheSession);
+        provider.RegisterPrepared("work/lval.mdb", lvalMdbFixture.CacheSession);
 
         using BrowserPortableCallerRuntime runtime = BrowserPortableCallerRuntime.TryCreateForBrowser(CreateBrowserBinding(), provider).Value!;
         DomainParticipantContext caller = runtime.RuntimeDomain;
         PortableObjectHandle engine = runtime.ActivateDbEngine(caller).Value;
 
-        // Open nav.accdb and verify Indexes + Seek.
-        using OwnedVariant navPath = OwnedVariant.FromText("work/nav.accdb");
-        PortableObjectHandle navDb = InvokeAndGetHandle(runtime, engine, caller, "OpenDatabase", PortableInvokeKind.Method, PortableDispParams.FromLogicalOrder([PortableDispatchArgument.FromValue(navPath)]));
+        // Open nav.accdb and verify Indexes + Seek + system-table guards (F5.4, F5.6, F6).
+        PortableObjectHandle navDb = OpenReadOnlyDatabase(runtime, engine, caller, "work/nav.accdb");
         using OwnedVariant cName = OwnedVariant.FromText("C");
         PortableObjectHandle navRs = InvokeAndGetHandle(runtime, navDb, caller, "OpenRecordset", PortableInvokeKind.Method, PortableDispParams.FromLogicalOrder([PortableDispatchArgument.FromValue(cName)]));
 
-        // Seek without current index -> DAO 3019.
+        // F6: System table MSysObjects guards (Fields.Count == 0, Indexes -> 3110, OpenRecordset -> 3112).
+        PortableObjectHandle navTds = InvokeAndGetHandle(runtime, navDb, caller, "TableDefs", PortableInvokeKind.PropertyGet);
+        using OwnedVariant msysName = OwnedVariant.FromText("MSysObjects");
+        PortableObjectHandle msysTd = InvokeAndGetHandle(runtime, navTds, caller, "Item", PortableInvokeKind.PropertyGet, PortableDispParams.FromLogicalOrder([PortableDispatchArgument.FromValue(msysName)]));
+        PortableObjectHandle msysFields = InvokeAndGetHandle(runtime, msysTd, caller, "Fields", PortableInvokeKind.PropertyGet);
+        using (PortableDispatchInvokeResult msysFieldCount = runtime.InvokeDispatchByName(msysFields, caller, "Count", PortableInvokeKind.PropertyGet))
+        {
+            Assert.True(msysFieldCount.Succeeded);
+            Assert.Equal(0, ReadInt(msysFieldCount.ReturnValue));
+        }
+        using (PortableDispatchInvokeResult msysIdxsErr = runtime.InvokeDispatchByName(msysTd, caller, "Indexes", PortableInvokeKind.PropertyGet))
+        {
+            Assert.False(msysIdxsErr.Succeeded);
+            Assert.Equal(PortableDaoErrorBridge.DaoHResult(3110), msysIdxsErr.HResult);
+        }
+        using (PortableDispatchInvokeResult msysOpenErr = runtime.InvokeDispatchByName(navDb, caller, "OpenRecordset", PortableInvokeKind.Method, PortableDispParams.FromLogicalOrder([PortableDispatchArgument.FromValue(msysName)])))
+        {
+            Assert.False(msysOpenErr.Succeeded);
+            Assert.Equal(PortableDaoErrorBridge.DaoHResult(3112), msysOpenErr.HResult);
+        }
+        Assert.True(runtime.ReleaseHandle(msysFields, caller).Succeeded);
+        Assert.True(runtime.ReleaseHandle(msysTd, caller).Succeeded);
+        Assert.True(runtime.ReleaseHandle(navTds, caller).Succeeded);
+
+        // F5.6: Invalid Seek operator checked BEFORE NoCurrentIndex (3001 before 3019)!
+        using OwnedVariant badOp = OwnedVariant.FromText("~");
         using OwnedVariant eqOp = OwnedVariant.FromText("=");
         using OwnedVariant k1 = OwnedVariant.FromInt32(2);
         using OwnedVariant k2 = OwnedVariant.FromInt32(20);
+        using (PortableDispatchInvokeResult badOpSeek = runtime.InvokeDispatchByName(
+            navRs, caller, "Seek", PortableInvokeKind.Method,
+            PortableDispParams.FromLogicalOrder([PortableDispatchArgument.FromValue(badOp), PortableDispatchArgument.FromValue(k1)])))
+        {
+            Assert.False(badOpSeek.Succeeded);
+            Assert.Equal(PortableDaoErrorBridge.DaoHResult(3001), badOpSeek.HResult);
+        }
+
+        // Seek without current index -> DAO 3019.
         using (PortableDispatchInvokeResult noIdxSeek = runtime.InvokeDispatchByName(
             navRs, caller, "Seek", PortableInvokeKind.Method,
             PortableDispParams.FromLogicalOrder([PortableDispatchArgument.FromValue(eqOp), PortableDispatchArgument.FromValue(k1)])))
@@ -929,6 +1194,33 @@ public sealed unsafe class BrowserPortableCallerTests
             Assert.Equal(2, ReadInt(pkFieldCount.ReturnValue));
         }
 
+        // F5.4: Index.Fields(0) is in IndexField mode (Attributes = 0/1, CollectionIndex = 0, Type -> 3219, FieldSize -> 3267).
+        using (OwnedVariant idxZero = OwnedVariant.FromInt32(0))
+        {
+            PortableObjectHandle idxField0 = InvokeAndGetHandle(runtime, pkFields, caller, "Item", PortableInvokeKind.PropertyGet, PortableDispParams.FromLogicalOrder([PortableDispatchArgument.FromValue(idxZero)]));
+            using (PortableDispatchInvokeResult idxFAttr = runtime.InvokeDispatchByName(idxField0, caller, "Attributes", PortableInvokeKind.PropertyGet))
+            {
+                Assert.True(idxFAttr.Succeeded);
+                int attr = ReadInt(idxFAttr.ReturnValue);
+                Assert.True(attr == 0 || attr == 1, $"Expected IndexField Attributes 0 or 1, got {attr}.");
+            }
+            using (PortableDispatchInvokeResult idxFColl = runtime.InvokeDispatchByName(idxField0, caller, "CollectionIndex", PortableInvokeKind.PropertyGet))
+            {
+                Assert.Equal(0, ReadInt(idxFColl.ReturnValue));
+            }
+            using (PortableDispatchInvokeResult idxFType = runtime.InvokeDispatchByName(idxField0, caller, "Type", PortableInvokeKind.PropertyGet))
+            {
+                Assert.False(idxFType.Succeeded);
+                Assert.Equal(PortableDaoErrorBridge.DaoHResult(3219), idxFType.HResult);
+            }
+            using (PortableDispatchInvokeResult idxFFs = runtime.InvokeDispatchByName(idxField0, caller, "FieldSize", PortableInvokeKind.PropertyGet))
+            {
+                Assert.False(idxFFs.Succeeded);
+                Assert.Equal(PortableDaoErrorBridge.DaoHResult(3267), idxFFs.HResult);
+            }
+            Assert.True(runtime.ReleaseHandle(idxField0, caller).Succeeded);
+        }
+
         // Set Index = "PK_C" and Seek("=" 2, 20) — compare with native TableCursor.Seek!
         using (PortableDispatchInvokeResult setPk = runtime.InvokeDispatchByName(
             navRs, caller, "Index", PortableInvokeKind.PropertyPut,
@@ -949,7 +1241,36 @@ public sealed unsafe class BrowserPortableCallerTests
             Assert.Equal(!nativeFound, ReadBool(nmRes.ReturnValue));
         }
 
-        // Too many keys (3 keys for 2-column index) -> DAO 3250.
+        // F5.6: Explicit VT_EMPTY key is treated as Null (not terminator), producing NoMatch=true without 3001!
+        using (OwnedVariant emptyKey = OwnedVariant.Empty())
+        using (PortableDispatchInvokeResult emptySeek = runtime.InvokeDispatchByName(
+            navRs, caller, "Seek", PortableInvokeKind.Method,
+            PortableDispParams.FromLogicalOrder([PortableDispatchArgument.FromValue(eqOp), PortableDispatchArgument.FromValue(emptyKey)])))
+        {
+            Assert.True(emptySeek.Succeeded, emptySeek.Failure?.Message);
+        }
+        using (PortableDispatchInvokeResult nmEmpty = runtime.InvokeDispatchByName(navRs, caller, "NoMatch", PortableInvokeKind.PropertyGet))
+        {
+            Assert.True(ReadBool(nmEmpty.ReturnValue));
+        }
+
+        // F5.6: Non-numeric key coercion runs on 0..Min(given,cols)-1 BEFORE excess-key 3250!
+        using (OwnedVariant badKey = OwnedVariant.FromText("not-an-int"))
+        using (OwnedVariant k3ForOrder = OwnedVariant.FromInt32(99))
+        using (PortableDispatchInvokeResult coerceBeforeTooMany = runtime.InvokeDispatchByName(
+            navRs, caller, "Seek", PortableInvokeKind.Method,
+            PortableDispParams.FromLogicalOrder([
+                PortableDispatchArgument.FromValue(eqOp),
+                PortableDispatchArgument.FromValue(badKey),
+                PortableDispatchArgument.FromValue(k2),
+                PortableDispatchArgument.FromValue(k3ForOrder),
+            ])))
+        {
+            Assert.False(coerceBeforeTooMany.Succeeded);
+            Assert.Equal(PortableDaoErrorBridge.DaoHResult(3421), coerceBeforeTooMany.HResult);
+        }
+
+        // Too many keys (3 valid keys for 2-column index) -> DAO 3250.
         using OwnedVariant k3 = OwnedVariant.FromInt32(99);
         using (PortableDispatchInvokeResult tooMany = runtime.InvokeDispatchByName(
             navRs, caller, "Seek", PortableInvokeKind.Method,
@@ -959,9 +1280,32 @@ public sealed unsafe class BrowserPortableCallerTests
             Assert.Equal(PortableDaoErrorBridge.DaoHResult(3250), tooMany.HResult);
         }
 
-        // Part B: BigAccdb — Dynaset AbsolutePosition, Bookmark, Collect, Clone, and ForwardOnly refusal (3219).
-        using OwnedVariant bigPath = OwnedVariant.FromText("work/big.accdb");
-        PortableObjectHandle bigDb = InvokeAndGetHandle(runtime, engine, caller, "OpenDatabase", PortableInvokeKind.Method, PortableDispParams.FromLogicalOrder([PortableDispatchArgument.FromValue(bigPath)]));
+        // F5.7: ForwardOnly EOF reports RecordCount == -1 on small table C.
+        using (OwnedVariant fwdTypeSmall = OwnedVariant.FromInt16(PortableDaoTypeCatalog.DbOpenForwardOnly))
+        {
+            PortableObjectHandle smallFwd = InvokeAndGetHandle(
+                runtime, navDb, caller, "OpenRecordset", PortableInvokeKind.Method,
+                PortableDispParams.FromLogicalOrder([PortableDispatchArgument.FromValue(cName), PortableDispatchArgument.FromValue(fwdTypeSmall)]));
+            while (true)
+            {
+                using PortableDispatchInvokeResult eofCheck = runtime.InvokeDispatchByName(smallFwd, caller, "EOF", PortableInvokeKind.PropertyGet);
+                if (ReadBool(eofCheck.ReturnValue))
+                {
+                    break;
+                }
+                using PortableDispatchInvokeResult step = runtime.InvokeDispatchByName(smallFwd, caller, "MoveNext", PortableInvokeKind.Method);
+                Assert.True(step.Succeeded);
+            }
+            using (PortableDispatchInvokeResult fwdEofRc = runtime.InvokeDispatchByName(smallFwd, caller, "RecordCount", PortableInvokeKind.PropertyGet))
+            {
+                Assert.True(fwdEofRc.Succeeded);
+                Assert.Equal(-1, ReadInt(fwdEofRc.ReturnValue));
+            }
+            Assert.True(runtime.ReleaseHandle(smallFwd, caller).Succeeded);
+        }
+
+        // Part B: BigAccdb — Dynaset AbsolutePosition, Bookmark, Collect, Clone, Update (3020), Move StartBookmark, ForwardOnly (3219).
+        PortableObjectHandle bigDb = OpenReadOnlyDatabase(runtime, engine, caller, "work/big.accdb");
         using OwnedVariant bigTbl = OwnedVariant.FromText("Big");
         using OwnedVariant dynType = OwnedVariant.FromInt16(PortableDaoTypeCatalog.DbOpenDynaset);
         PortableObjectHandle dynRs = InvokeAndGetHandle(
@@ -1001,6 +1345,50 @@ public sealed unsafe class BrowserPortableCallerTests
             lastId = ReadInt(collectLast.ReturnValue);
         }
 
+        // F5.5: Collect with out-of-range integer index fails DAO 3265 (not 3001)!
+        using (OwnedVariant negIdx = OwnedVariant.FromInt32(-1))
+        using (PortableDispatchInvokeResult collectNeg = runtime.InvokeDispatchByName(dynRs, caller, "Collect", PortableInvokeKind.PropertyGet, PortableDispParams.FromLogicalOrder([PortableDispatchArgument.FromValue(negIdx)])))
+        {
+            Assert.False(collectNeg.Succeeded);
+            Assert.Equal(PortableDaoErrorBridge.DaoHResult(3265), collectNeg.HResult);
+        }
+        using (OwnedVariant highIdx = OwnedVariant.FromInt32(999))
+        using (PortableDispatchInvokeResult collectHigh = runtime.InvokeDispatchByName(dynRs, caller, "Collect", PortableInvokeKind.PropertyGet, PortableDispParams.FromLogicalOrder([PortableDispatchArgument.FromValue(highIdx)])))
+        {
+            Assert.False(collectHigh.Succeeded);
+            Assert.Equal(PortableDaoErrorBridge.DaoHResult(3265), collectHigh.HResult);
+        }
+
+        // F5.7: Update without Edit/AddNew fails DAO 3020; Bookmark="" is a no-op; Bookmark=123 fails DAO 3421; Move(0, Null) treats StartBookmark as omitted.
+        using (PortableDispatchInvokeResult updErr = runtime.InvokeDispatchByName(dynRs, caller, "Update", PortableInvokeKind.Method))
+        {
+            Assert.False(updErr.Succeeded);
+            Assert.Equal(PortableDaoErrorBridge.DaoHResult(3020), updErr.HResult);
+        }
+        using (OwnedVariant emptyStrBm = OwnedVariant.FromText(string.Empty))
+        using (PortableDispatchInvokeResult bmEmptyNoop = runtime.InvokeDispatchByName(
+            dynRs, caller, "Bookmark", PortableInvokeKind.PropertyPut,
+            PortableDispParams.FromComOrder([PortableDispatchArgument.FromValue(emptyStrBm)], [PortableHResults.DISPID_PROPERTYPUT])))
+        {
+            Assert.True(bmEmptyNoop.Succeeded);
+        }
+        using (OwnedVariant intBm = OwnedVariant.FromInt32(123))
+        using (PortableDispatchInvokeResult bmBadType = runtime.InvokeDispatchByName(
+            dynRs, caller, "Bookmark", PortableInvokeKind.PropertyPut,
+            PortableDispParams.FromComOrder([PortableDispatchArgument.FromValue(intBm)], [PortableHResults.DISPID_PROPERTYPUT])))
+        {
+            Assert.False(bmBadType.Succeeded);
+            Assert.Equal(PortableDaoErrorBridge.DaoHResult(3421), bmBadType.HResult);
+        }
+        using (OwnedVariant moveZero = OwnedVariant.FromInt32(0))
+        using (OwnedVariant nullStart = OwnedVariant.Null())
+        using (PortableDispatchInvokeResult moveNullStart = runtime.InvokeDispatchByName(
+            dynRs, caller, "Move", PortableInvokeKind.Method,
+            PortableDispParams.FromLogicalOrder([PortableDispatchArgument.FromValue(moveZero), PortableDispatchArgument.FromValue(nullStart)])))
+        {
+            Assert.True(moveNullStart.Succeeded);
+        }
+
         // Clone starts independently at row 0; jumping via Bookmark lands on lastId!
         PortableObjectHandle cloneRs = InvokeAndGetHandle(runtime, dynRs, caller, "Clone", PortableInvokeKind.Method);
         using OwnedVariant bmVar = ByteSafeArrayProjection.FromBytes(lastBookmark).ToOwnedVariant();
@@ -1026,44 +1414,104 @@ public sealed unsafe class BrowserPortableCallerTests
             Assert.Equal(PortableDaoErrorBridge.DaoHResult(3219), mvPrev.HResult);
         }
 
-        // Part C: LvalMdb — Memo/OLE FieldSize vs non-Memo 3259.
-        using OwnedVariant lvalPath = OwnedVariant.FromText("work/lval.mdb");
-        PortableObjectHandle lvalDb = InvokeAndGetHandle(runtime, engine, caller, "OpenDatabase", PortableInvokeKind.Method, PortableDispParams.FromLogicalOrder([PortableDispatchArgument.FromValue(lvalPath)]));
-        PortableObjectHandle lvalTds = InvokeAndGetHandle(runtime, lvalDb, caller, "TableDefs", PortableInvokeKind.PropertyGet);
-        string? userTableName = null;
-        int tdCount;
-        using (PortableDispatchInvokeResult cnt = runtime.InvokeDispatchByName(lvalTds, caller, "Count", PortableInvokeKind.PropertyGet))
+        // Part C: BOTH LvalAccdb AND LvalMdb — real Memo/OLE FieldSize parity vs non-Memo 3259 (F11).
+        foreach (string lvalDbPath in new[] { "work/lval.accdb", "work/lval.mdb" })
         {
-            tdCount = ReadInt(cnt.ReturnValue);
-        }
-        for (int i = 0; i < tdCount; i++)
-        {
-            using OwnedVariant idx = OwnedVariant.FromInt32(i);
-            PortableObjectHandle td = InvokeAndGetHandle(runtime, lvalTds, caller, "Item", PortableInvokeKind.PropertyGet, PortableDispParams.FromLogicalOrder([PortableDispatchArgument.FromValue(idx)]));
-            using PortableDispatchInvokeResult nm = runtime.InvokeDispatchByName(td, caller, "Name", PortableInvokeKind.PropertyGet);
-            string n = ReadBstr(nm.ReturnValue);
-            Assert.True(runtime.ReleaseHandle(td, caller).Succeeded);
-            if (!n.StartsWith("MSys", StringComparison.OrdinalIgnoreCase))
+            PortableObjectHandle lvalDb = OpenReadOnlyDatabase(runtime, engine, caller, lvalDbPath);
+            PortableObjectHandle lvalTds = InvokeAndGetHandle(runtime, lvalDb, caller, "TableDefs", PortableInvokeKind.PropertyGet);
+            string? userTableName = null;
+            int tdCount;
+            using (PortableDispatchInvokeResult cnt = runtime.InvokeDispatchByName(lvalTds, caller, "Count", PortableInvokeKind.PropertyGet))
             {
-                userTableName = n;
-                break;
+                tdCount = ReadInt(cnt.ReturnValue);
             }
-        }
-        Assert.NotNull(userTableName);
-        using OwnedVariant lvalTblVar = OwnedVariant.FromText(userTableName!);
-        PortableObjectHandle lvalRs = InvokeAndGetHandle(runtime, lvalDb, caller, "OpenRecordset", PortableInvokeKind.Method, PortableDispParams.FromLogicalOrder([PortableDispatchArgument.FromValue(lvalTblVar)]));
-        PortableObjectHandle lvalFields = InvokeAndGetHandle(runtime, lvalRs, caller, "Fields", PortableInvokeKind.PropertyGet);
-        using OwnedVariant col0 = OwnedVariant.FromInt32(0);
-        PortableObjectHandle f0 = InvokeAndGetHandle(runtime, lvalFields, caller, "Item", PortableInvokeKind.PropertyGet, PortableDispParams.FromLogicalOrder([PortableDispatchArgument.FromValue(col0)]));
-        using (PortableDispatchInvokeResult f0Size = runtime.InvokeDispatchByName(f0, caller, "FieldSize", PortableInvokeKind.PropertyGet))
-        {
-            // Column 0 is an ID integer column -> DAO 3259 (Invalid field data type.).
-            Assert.False(f0Size.Succeeded);
-            Assert.Equal(PortableDaoErrorBridge.DaoHResult(3259), f0Size.HResult);
+            for (int i = 0; i < tdCount; i++)
+            {
+                using OwnedVariant idx = OwnedVariant.FromInt32(i);
+                PortableObjectHandle td = InvokeAndGetHandle(runtime, lvalTds, caller, "Item", PortableInvokeKind.PropertyGet, PortableDispParams.FromLogicalOrder([PortableDispatchArgument.FromValue(idx)]));
+                using PortableDispatchInvokeResult nm = runtime.InvokeDispatchByName(td, caller, "Name", PortableInvokeKind.PropertyGet);
+                string n = ReadBstr(nm.ReturnValue);
+                Assert.True(runtime.ReleaseHandle(td, caller).Succeeded);
+                if (!n.StartsWith("MSys", StringComparison.OrdinalIgnoreCase))
+                {
+                    userTableName = n;
+                    break;
+                }
+            }
+            Assert.NotNull(userTableName);
+            using OwnedVariant lvalTblVar = OwnedVariant.FromText(userTableName!);
+            PortableObjectHandle lvalRs = InvokeAndGetHandle(runtime, lvalDb, caller, "OpenRecordset", PortableInvokeKind.Method, PortableDispParams.FromLogicalOrder([PortableDispatchArgument.FromValue(lvalTblVar)]));
+            PortableObjectHandle lvalFields = InvokeAndGetHandle(runtime, lvalRs, caller, "Fields", PortableInvokeKind.PropertyGet);
+            int lvalFieldCount;
+            using (PortableDispatchInvokeResult fc = runtime.InvokeDispatchByName(lvalFields, caller, "Count", PortableInvokeKind.PropertyGet))
+            {
+                lvalFieldCount = ReadInt(fc.ReturnValue);
+            }
+
+            bool checkedNonMemo3259 = false;
+            bool checkedRealLvalFieldSize = false;
+            for (int c = 0; c < lvalFieldCount; c++)
+            {
+                using OwnedVariant colIdx = OwnedVariant.FromInt32(c);
+                PortableObjectHandle f = InvokeAndGetHandle(runtime, lvalFields, caller, "Item", PortableInvokeKind.PropertyGet, PortableDispParams.FromLogicalOrder([PortableDispatchArgument.FromValue(colIdx)]));
+                int daoType;
+                using (PortableDispatchInvokeResult ft = runtime.InvokeDispatchByName(f, caller, "Type", PortableInvokeKind.PropertyGet))
+                {
+                    daoType = ReadInt(ft.ReturnValue);
+                }
+
+                if (daoType != 11 && daoType != 12)
+                {
+                    using PortableDispatchInvokeResult fErr = runtime.InvokeDispatchByName(f, caller, "FieldSize", PortableInvokeKind.PropertyGet);
+                    Assert.False(fErr.Succeeded);
+                    Assert.Equal(PortableDaoErrorBridge.DaoHResult(3259), fErr.HResult);
+                    checkedNonMemo3259 = true;
+                }
+                else
+                {
+                    using PortableDispatchInvokeResult fsRes = runtime.InvokeDispatchByName(f, caller, "FieldSize", PortableInvokeKind.PropertyGet);
+                    Assert.True(fsRes.Succeeded, $"{lvalDbPath} col {c} FieldSize failed: {fsRes.Failure?.Message}");
+                    int reportedSize = ReadInt(fsRes.ReturnValue);
+                    using PortableDispatchInvokeResult fvRes = runtime.InvokeDispatchByName(f, caller, "Value", PortableInvokeKind.PropertyGet);
+                    Assert.True(fvRes.Succeeded);
+                    if (fvRes.ReturnValue!.Type == VarType.Null)
+                    {
+                        Assert.Equal(0, reportedSize);
+                    }
+                    else if (daoType == 12)
+                    {
+                        // R-STRING-1 STR-LV (r-dao-1b/recordset-fields-members-each): Memo FieldSize is bytes (UTF-16 units * 2).
+                        Assert.Equal(ReadBstr(fvRes.ReturnValue).Length * 2, reportedSize);
+                        if (reportedSize > 0)
+                        {
+                            checkedRealLvalFieldSize = true;
+                        }
+                    }
+                    else
+                    {
+                        Assert.True(PortableNativeValueCodec.TryReadByteArray(fvRes.ReturnValue, out byte[] payload));
+                        Assert.Equal(payload.Length, reportedSize);
+                        if (reportedSize > 0)
+                        {
+                            checkedRealLvalFieldSize = true;
+                        }
+                    }
+                }
+
+                Assert.True(runtime.ReleaseHandle(f, caller).Succeeded);
+            }
+
+            Assert.True(checkedNonMemo3259, $"Expected non-Memo 3259 check on {lvalDbPath}.");
+            Assert.True(checkedRealLvalFieldSize, $"Expected non-empty Memo/OLE FieldSize check on {lvalDbPath}.");
+
+            Assert.True(runtime.ReleaseHandle(lvalFields, caller).Succeeded);
+            Assert.True(runtime.ReleaseHandle(lvalRs, caller).Succeeded);
+            Assert.True(runtime.ReleaseHandle(lvalTds, caller).Succeeded);
+            Assert.True(runtime.ReleaseHandle(lvalDb, caller).Succeeded);
         }
 
-        // Release all handles cleanly.
-        foreach (PortableObjectHandle h in new[] { f0, lvalFields, lvalRs, lvalTds, lvalDb, fwdRs, cloneRs, dynRs, bigDb, pkFields, pkIdx, idxs, navRs, navDb, engine })
+        // Release remaining handles cleanly.
+        foreach (PortableObjectHandle h in new[] { fwdRs, cloneRs, dynRs, bigDb, pkFields, pkIdx, idxs, navRs, navDb, engine })
         {
             Assert.True(runtime.ReleaseHandle(h, caller).Succeeded);
         }
@@ -1084,8 +1532,7 @@ public sealed unsafe class BrowserPortableCallerTests
         using BrowserPortableCallerRuntime runtime = BrowserPortableCallerRuntime.TryCreateForBrowser(CreateBrowserBinding(), provider).Value!;
         DomainParticipantContext caller = runtime.RuntimeDomain;
         PortableObjectHandle engine = runtime.ActivateDbEngine(caller).Value;
-        using OwnedVariant pathVar = OwnedVariant.FromText("work/rich.accdb");
-        PortableObjectHandle db = InvokeAndGetHandle(runtime, engine, caller, "OpenDatabase", PortableInvokeKind.Method, PortableDispParams.FromLogicalOrder([PortableDispatchArgument.FromValue(pathVar)]));
+        PortableObjectHandle db = OpenReadOnlyDatabase(runtime, engine, caller, "work/rich.accdb");
         PortableObjectHandle tableDefs = InvokeAndGetHandle(runtime, db, caller, "TableDefs", PortableInvokeKind.PropertyGet);
 
         int totalTables;
@@ -1181,8 +1628,13 @@ public sealed unsafe class BrowserPortableCallerTests
             admittedHostCapabilities: ["calcvba-host-udf", "scalar-eval"]).Value!;
         DomainParticipantContext caller = runtime.RuntimeDomain;
         PortableObjectHandle engine = runtime.ActivateDbEngine(caller).Value;
-        using OwnedVariant pathVar = OwnedVariant.FromText("work/t1.accdb");
-        PortableObjectHandle db = InvokeAndGetHandle(runtime, engine, caller, "OpenDatabase", PortableInvokeKind.Method, PortableDispParams.FromLogicalOrder([PortableDispatchArgument.FromValue(pathVar)]));
+        // F6: DBEngine.Version reports "16.0" matching ACE 16.0 oracle.
+        using (PortableDispatchInvokeResult engVer = runtime.InvokeDispatchByName(engine, caller, "Version", PortableInvokeKind.PropertyGet))
+        {
+            Assert.True(engVer.Succeeded);
+            Assert.Equal("16.0", ReadBstr(engVer.ReturnValue));
+        }
+        PortableObjectHandle db = OpenReadOnlyDatabase(runtime, engine, caller, "work/t1.accdb");
 
         // T-INT-46: Two isolated CallDomainIds have completely independent PortableErrorSlots (no ambient Win32 TLS!).
         CallDomainId domainA = new("caller-domain-A");
@@ -1245,19 +1697,40 @@ public sealed unsafe class BrowserPortableCallerTests
         Assert.True(slotB.HasError);
         Assert.False(slotA.HasError);
 
-        // A succeeding DAO call clears live DBEngine.Errors without touching unconsumed slotB!
+        // F3 (R-ORACLE-1 OR-OBS): A succeeding DAO call NEVER clears DBEngine.Errors, and an E_NOTIMPL refusal
+        // (e.g., db.Execute) MUST NOT fabricate or overwrite DBEngine.Errors!
         using (PortableDispatchInvokeResult okName = runtime.InvokeDispatchByName(db, caller, "Name", PortableInvokeKind.PropertyGet))
         {
             Assert.True(okName.Succeeded);
         }
-        using (PortableDispatchInvokeResult errCntAfter = runtime.InvokeDispatchByName(errorsHandle, caller, "Count", PortableInvokeKind.PropertyGet))
+        using (PortableDispatchInvokeResult errCntAfterSuccess = runtime.InvokeDispatchByName(errorsHandle, caller, "Count", PortableInvokeKind.PropertyGet))
         {
-            Assert.Equal(0, ReadInt(errCntAfter.ReturnValue));
+            Assert.Equal(1, ReadInt(errCntAfterSuccess.ReturnValue));
         }
+        using (OwnedVariant sqlArg = OwnedVariant.FromText("SELECT 1"))
+        using (PortableDispatchInvokeResult execRefusal = runtime.InvokeDispatchByName(
+            db, caller, "Execute", PortableInvokeKind.Method,
+            PortableDispParams.FromLogicalOrder([PortableDispatchArgument.FromValue(sqlArg)])))
+        {
+            Assert.False(execRefusal.Succeeded);
+            Assert.Equal(PortableHResults.E_NOTIMPL, execRefusal.HResult);
+        }
+        using (PortableDispatchInvokeResult errCntAfterRefusal = runtime.InvokeDispatchByName(errorsHandle, caller, "Count", PortableInvokeKind.PropertyGet))
+        {
+            Assert.Equal(1, ReadInt(errCntAfterRefusal.ReturnValue));
+        }
+        PortableObjectHandle errStill3078 = InvokeAndGetHandle(runtime, errorsHandle, caller, "Item", PortableInvokeKind.PropertyGet, PortableDispParams.FromLogicalOrder([PortableDispatchArgument.FromValue(idx0)]));
+        using (PortableDispatchInvokeResult errNumStill3078 = runtime.InvokeDispatchByName(errStill3078, caller, "Number", PortableInvokeKind.PropertyGet))
+        {
+            Assert.Equal(3078, ReadInt(errNumStill3078.ReturnValue));
+        }
+        Assert.True(runtime.ReleaseHandle(errStill3078, caller).Succeeded);
+
+        // Unconsumed slotB is still intact until consumed.
         Assert.True(slotB.HasError);
         Assert.NotNull(slotB.GetErrorInfo());
 
-        // TableDef.Fields(0).Value fails DAO 3219; Recordset.Edit / Field.Value Put fails DAO 3027.
+        // TableDef.Fields(0).Value fails DAO 3219; Recordset.Edit fails DAO 3027 (updating DBEngine.Errors).
         PortableObjectHandle tds = InvokeAndGetHandle(runtime, db, caller, "TableDefs", PortableInvokeKind.PropertyGet);
         using OwnedVariant t1Name = OwnedVariant.FromText("T1");
         PortableObjectHandle td1 = InvokeAndGetHandle(runtime, tds, caller, "Item", PortableInvokeKind.PropertyGet, PortableDispParams.FromLogicalOrder([PortableDispatchArgument.FromValue(t1Name)]));
@@ -1268,6 +1741,14 @@ public sealed unsafe class BrowserPortableCallerTests
             Assert.False(tdValErr.Succeeded);
             Assert.Equal(PortableDaoErrorBridge.DaoHResult(3219), tdValErr.HResult);
         }
+        PortableObjectHandle rsEdit = InvokeAndGetHandle(runtime, td1, caller, "OpenRecordset", PortableInvokeKind.Method);
+        using (PortableDispatchInvokeResult editErr = runtime.InvokeDispatchByName(rsEdit, caller, "Edit", PortableInvokeKind.Method))
+        {
+            Assert.False(editErr.Succeeded);
+            Assert.Equal(PortableDaoErrorBridge.DaoHResult(3027), editErr.HResult);
+            Assert.Equal("DAO.Recordset", editErr.ExcepInfo!.Source);
+        }
+        Assert.True(runtime.ReleaseHandle(rsEdit, caller).Succeeded);
 
         // Bounded OOM error-slot fallback never leaks or throws (T-INT-46).
         AllocationBudget tinyBudget = new(8);
@@ -1375,10 +1856,17 @@ public sealed unsafe class BrowserPortableCallerTests
     {
         byte[] bytes = NativeFixtures.Read(T1Accdb);
 
-        // A. Prestaged-only session refuses unprepared name with NotImplemented.DynamicAcquisitionPrestagedOnly (II-14 §4).
+        // A. Prestaged-only session refuses unprepared name with NotImplemented.DynamicAcquisitionPrestagedOnly (II-14 §4),
+        // even when a dynamic acquirer is attached (F7: prestaged-only gate MUST run before dynamic acquirer!).
         using (PreparedFixtureSession prestagedFix = CreateDirectFixtureSession(bytes, canonicalKey: "opfs:1/pre.accdb", requestedPath: "work/pre.accdb", prestaged: true))
         {
-            PrestagedBrowserRouteProvider preProvider = new();
+            int prestagedDynamicCalls = 0;
+            StubDynamicAcquirer neverCalledAcquirer = new(_ =>
+            {
+                prestagedDynamicCalls++;
+                return new BrowserRouteAcquireResult(false, null, PortableDaoErrorBridge.MakeRefusal("Test.ShouldNotBeCalled", "Should not be called in prestaged-only mode."));
+            });
+            PrestagedBrowserRouteProvider preProvider = new(dynamicAcquirer: neverCalledAcquirer);
             preProvider.RegisterPrepared("work/pre.accdb", prestagedFix.CacheSession);
             using BrowserPortableCallerRuntime preRuntime = BrowserPortableCallerRuntime.TryCreateForBrowser(
                 CreateBrowserBinding(prestagedOnly: true),
@@ -1387,46 +1875,86 @@ public sealed unsafe class BrowserPortableCallerTests
             PortableObjectHandle eng = preRuntime.ActivateDbEngine(caller).Value;
 
             using OwnedVariant missingPath = OwnedVariant.FromText("work/unprepared.accdb");
+            using OwnedVariant roTrue = OwnedVariant.FromBoolean(true);
             using (PortableDispatchInvokeResult res = preRuntime.InvokeDispatchByName(
                 eng, caller, "OpenDatabase", PortableInvokeKind.Method,
-                PortableDispParams.FromLogicalOrder([PortableDispatchArgument.FromValue(missingPath)])))
+                PortableDispParams.FromLogicalOrder(
+                    positional: [PortableDispatchArgument.FromValue(missingPath)],
+                    named: [(2, PortableDispatchArgument.FromValue(roTrue))])))
             {
                 Assert.False(res.Succeeded);
                 Assert.Equal("NotImplemented.DynamicAcquisitionPrestagedOnly", res.Failure!.Code);
+                Assert.Equal(0, prestagedDynamicCalls);
             }
 
             // Single-route-per-file-session exclusivity blocks a competing second open until Close releases the route!
             using OwnedVariant prePath = OwnedVariant.FromText("work/pre.accdb");
-            PortableObjectHandle db1 = InvokeAndGetHandle(preRuntime, eng, caller, "OpenDatabase", PortableInvokeKind.Method, PortableDispParams.FromLogicalOrder([PortableDispatchArgument.FromValue(prePath)]));
+            PortableObjectHandle db1 = OpenReadOnlyDatabase(preRuntime, eng, caller, "work/pre.accdb");
             Assert.Equal(1, preRuntime.FileRoutes.ActiveCount);
 
             using (PortableDispatchInvokeResult competing = preRuntime.InvokeDispatchByName(
                 eng, caller, "OpenDatabase", PortableInvokeKind.Method,
-                PortableDispParams.FromLogicalOrder([PortableDispatchArgument.FromValue(prePath)])))
+                PortableDispParams.FromLogicalOrder(
+                    positional: [PortableDispatchArgument.FromValue(prePath)],
+                    named: [(2, PortableDispatchArgument.FromValue(roTrue))])))
             {
                 Assert.False(competing.Succeeded);
                 Assert.Equal("FileRoute.CompetingRouteActive", competing.Failure!.Code);
             }
 
-            using (PortableDispatchInvokeResult close1 = preRuntime.InvokeDispatchByName(db1, caller, "Close", PortableInvokeKind.Method))
-            {
-                Assert.True(close1.Succeeded);
-            }
-            Assert.Equal(0, preRuntime.FileRoutes.ActiveCount);
+            // F2: Release DBEngine FIRST while Database, Recordset, Field, and _NewEnum are still live!
+            // Acyclic child->parent AddRef keeps DBEngine alive and Database open; CanUnloadNow stays false until last child is released!
+            using OwnedVariant t1NameVar = OwnedVariant.FromText("T1");
+            PortableObjectHandle liveRs = InvokeAndGetHandle(preRuntime, db1, caller, "OpenRecordset", PortableInvokeKind.Method, PortableDispParams.FromLogicalOrder([PortableDispatchArgument.FromValue(t1NameVar)]));
+            PortableObjectHandle liveFields = InvokeAndGetHandle(preRuntime, liveRs, caller, "Fields", PortableInvokeKind.PropertyGet);
+            using OwnedVariant colS = OwnedVariant.FromText("S");
+            PortableObjectHandle liveField = InvokeAndGetHandle(preRuntime, liveFields, caller, "Item", PortableInvokeKind.PropertyGet, PortableDispParams.FromLogicalOrder([PortableDispatchArgument.FromValue(colS)]));
+            using PortableDispatchInvokeResult liveEnumRes = preRuntime.InvokeDispatch(liveFields, caller, PortableHResults.DISPID_NEWENUM, PortableInvokeKind.Method);
+            Assert.True(liveEnumRes.Succeeded);
+            PortableDaoEnumeratorObject liveEnum = preRuntime.ResolveHandleFromVariant<PortableDaoEnumeratorObject>(liveEnumRes.ReturnValue!, caller).Value!;
 
-            // Detach while engine is held transitions Active -> Residual and refuses new activation (no standalone fallback!).
-            Assert.Equal(PortableHostBindingState.Residual, preRuntime.BeginDetach());
+            // Releasing caller's DBEngine handle must NOT close db1 or allow unload!
+            Assert.True(preRuntime.ReleaseHandle(eng, caller).Succeeded);
             Assert.False(preRuntime.CanUnloadNow());
+            Assert.Equal(PortableHostBindingState.Residual, preRuntime.BeginDetach());
             Assert.Equal(PortableHResults.CLASS_E_CLASSNOTAVAILABLE, preRuntime.ActivateDbEngine(caller).HResult);
 
+            // Live Database, Field, and Enumerator remain completely usable after DBEngine handle release!
+            using (PortableDispatchInvokeResult verStillAlive = preRuntime.InvokeDispatchByName(db1, caller, "Version", PortableInvokeKind.PropertyGet))
+            {
+                Assert.True(verStillAlive.Succeeded);
+                Assert.Equal("12.0", ReadBstr(verStillAlive.ReturnValue));
+            }
+            using (PortableDispatchInvokeResult valStillAlive = preRuntime.InvokeDispatchByName(liveField, caller, "Value", PortableInvokeKind.PropertyGet))
+            {
+                Assert.True(valStillAlive.Succeeded);
+                Assert.False(string.IsNullOrEmpty(ReadBstr(valStillAlive.ReturnValue)));
+            }
+            using (PortableEnumNextResult enumStep = liveEnum.Next(1))
+            {
+                Assert.Equal(PortableHResults.S_OK, enumStep.HResult);
+                Assert.Equal(1, enumStep.FetchedCount);
+                PortableObjectHandle tmpFieldH = preRuntime.TryGetHandleFromVariant(enumStep.Items[0], caller).Value;
+                Assert.True(preRuntime.ReleaseHandle(tmpFieldH, caller).Succeeded);
+            }
+
+            // Releasing child handles one by one keeps Residual & CanUnloadNow()==false until the final live handle drops!
+            Assert.True(preRuntime.ReleaseHandle(liveField, caller).Succeeded);
+            Assert.True(preRuntime.ReleaseHandle(liveFields, caller).Succeeded);
+            Assert.True(preRuntime.ReleaseHandle(liveRs, caller).Succeeded);
             Assert.True(preRuntime.ReleaseHandle(db1, caller).Succeeded);
-            Assert.True(preRuntime.ReleaseHandle(eng, caller).Succeeded);
+            Assert.False(preRuntime.CanUnloadNow()); // liveEnum still holds Fields -> RS -> DB -> DBEngine!
+            Assert.Equal(PortableHostBindingState.Residual, preRuntime.RefreshDetachState());
+
+            // Final release of liveEnum drops the entire chain and closes db1's route cleanly!
+            liveEnum.Release();
+            Assert.Equal(0, preRuntime.Handles.LiveHandleCount);
+            Assert.Equal(0, preRuntime.FileRoutes.ActiveCount);
             Assert.Equal(PortableHostBindingState.Detached, preRuntime.RefreshDetachState());
             Assert.True(preRuntime.CanUnloadNow());
-            Assert.Equal(0, preRuntime.Handles.LiveHandleCount);
         }
 
-        // B. Downstream W-08/browser-dynamic-path (pr9k) seam: IBrowserDynamicRouteAcquirer acquires unprepared database on demand.
+        // B. Downstream W-08/browser-dynamic-path (pr9k) seam + secondary error-domain cleanup on Dispose (F2).
         using (PreparedFixtureSession dynFixture = CreateDirectFixtureSession(bytes, canonicalKey: "opfs:1/dyn.accdb", requestedPath: "work/dyn.accdb"))
         {
             int dynamicAcquires = 0;
@@ -1442,27 +1970,36 @@ public sealed unsafe class BrowserPortableCallerTests
                     null);
             });
             PrestagedBrowserRouteProvider provider = new(dynamicAcquirer: dynAcquirer);
-            using BrowserPortableCallerRuntime runtime = BrowserPortableCallerRuntime.TryCreateForBrowser(CreateBrowserBinding(), provider).Value!;
-            DomainParticipantContext caller = runtime.RuntimeDomain;
-            PortableObjectHandle eng = runtime.ActivateDbEngine(caller).Value;
-
-            using OwnedVariant dynPath = OwnedVariant.FromText("work/dyn.accdb");
-            PortableObjectHandle db = InvokeAndGetHandle(runtime, eng, caller, "OpenDatabase", PortableInvokeKind.Method, PortableDispParams.FromLogicalOrder([PortableDispatchArgument.FromValue(dynPath)]));
-            Assert.Equal(1, dynamicAcquires);
-
-            using (PortableDispatchInvokeResult ver = runtime.InvokeDispatchByName(db, caller, "Version", PortableInvokeKind.PropertyGet))
+            BrowserPortableCallerRuntime runtime = BrowserPortableCallerRuntime.TryCreateForBrowser(CreateBrowserBinding(), provider).Value!;
+            using (runtime)
             {
-                Assert.Equal("12.0", ReadBstr(ver.ReturnValue));
+                DomainParticipantContext caller = runtime.RuntimeDomain;
+                // Allocate both primary and a secondary error domain without manually retiring them; Dispose() must clean up all allocated domains (F2)!
+                Assert.True(runtime.GetOrCreateErrorSlot(caller.CallDomain).Succeeded);
+                Assert.True(runtime.GetOrCreateErrorSlot(new CallDomainId("secondary-unretired")).Succeeded);
+                Assert.Equal(2, runtime.ErrorSlots.ActiveDomainCount);
+
+                PortableObjectHandle eng = runtime.ActivateDbEngine(caller).Value;
+                PortableObjectHandle db = OpenReadOnlyDatabase(runtime, eng, caller, "work/dyn.accdb");
+                Assert.Equal(1, dynamicAcquires);
+
+                using (PortableDispatchInvokeResult ver = runtime.InvokeDispatchByName(db, caller, "Version", PortableInvokeKind.PropertyGet))
+                {
+                    Assert.Equal("12.0", ReadBstr(ver.ReturnValue));
+                }
+                Assert.True(runtime.ReleaseHandle(db, caller).Succeeded);
+                Assert.True(runtime.ReleaseHandle(eng, caller).Succeeded);
             }
-            Assert.True(runtime.ReleaseHandle(db, caller).Succeeded);
-            Assert.True(runtime.ReleaseHandle(eng, caller).Succeeded);
+            Assert.Equal(0, runtime.ErrorSlots.ActiveDomainCount);
         }
 
-        // C. Downstream W-10/browser-readers-only (mdjx) seam: IBrowserReaderAdmissionPolicy admits 2 concurrent readers, denies 3rd, and releases on Close.
+        // C. Downstream W-10/browser-readers-only (mdjx) seam: admits 2 concurrent same-route readers, denies 3rd,
+        // rejects mixed StorageRouteKind on the same canonical file (F7 / II-14 §4), and releases on Close.
         using PreparedFixtureSession r1Fix = CreateDirectFixtureSession(bytes, canonicalKey: "opfs:1/shared.accdb", requestedPath: "work/shared.accdb");
         using PreparedFixtureSession r2Fix = CreateDirectFixtureSession(bytes, canonicalKey: "opfs:1/shared.accdb", requestedPath: "work/shared.accdb");
         using PreparedFixtureSession r3Fix = CreateDirectFixtureSession(bytes, canonicalKey: "opfs:1/shared.accdb", requestedPath: "work/shared.accdb");
-        Queue<BrowserReadCacheSession> sessionQueue = new([r1Fix.CacheSession, r2Fix.CacheSession, r3Fix.CacheSession]);
+        using PreparedFixtureSession r4Fix = CreateDirectFixtureSession(bytes, canonicalKey: "opfs:1/shared.accdb", requestedPath: "work/shared.accdb");
+        Queue<BrowserReadCacheSession> sessionQueue = new([r1Fix.CacheSession, r2Fix.CacheSession, r3Fix.CacheSession, r4Fix.CacheSession]);
 
         PrestagedBrowserRouteProvider sharedProvider = new();
         sharedProvider.RegisterPreparedFactory("work/shared.accdb", sessionQueue.Dequeue, ownsCacheSession: false);
@@ -1476,15 +2013,33 @@ public sealed unsafe class BrowserPortableCallerTests
             DomainParticipantContext caller = sharedRuntime.RuntimeDomain;
             PortableObjectHandle eng = sharedRuntime.ActivateDbEngine(caller).Value;
             using OwnedVariant sharedPath = OwnedVariant.FromText("work/shared.accdb");
+            using OwnedVariant roTrue = OwnedVariant.FromBoolean(true);
 
-            PortableObjectHandle reader1 = InvokeAndGetHandle(sharedRuntime, eng, caller, "OpenDatabase", PortableInvokeKind.Method, PortableDispParams.FromLogicalOrder([PortableDispatchArgument.FromValue(sharedPath)]));
-            PortableObjectHandle reader2 = InvokeAndGetHandle(sharedRuntime, eng, caller, "OpenDatabase", PortableInvokeKind.Method, PortableDispParams.FromLogicalOrder([PortableDispatchArgument.FromValue(sharedPath)]));
+            PortableObjectHandle reader1 = OpenReadOnlyDatabase(sharedRuntime, eng, caller, "work/shared.accdb");
+            PortableObjectHandle reader2 = OpenReadOnlyDatabase(sharedRuntime, eng, caller, "work/shared.accdb");
             Assert.Equal(2, readerPolicy.ActiveReaderCount);
+            Assert.Equal(1, sharedRuntime.FileRoutes.ActiveCount);
+
+            // P2-F1: Exclusive open while cooperating readers are active MUST be refused via unified FileRoutes!
+            using (OwnedVariant exclTrue = OwnedVariant.FromBoolean(true))
+            using (PortableDispatchInvokeResult exclBlocked = sharedRuntime.InvokeDispatchByName(
+                eng, caller, "OpenDatabase", PortableInvokeKind.Method,
+                PortableDispParams.FromLogicalOrder([
+                    PortableDispatchArgument.FromValue(sharedPath),
+                    PortableDispatchArgument.FromValue(exclTrue),
+                    PortableDispatchArgument.FromValue(roTrue),
+                ])))
+            {
+                Assert.False(exclBlocked.Succeeded);
+                Assert.Equal("FileRoute.CompetingRouteActive", exclBlocked.Failure!.Code);
+            }
 
             // 3rd open denied by policy.
             using (PortableDispatchInvokeResult third = sharedRuntime.InvokeDispatchByName(
                 eng, caller, "OpenDatabase", PortableInvokeKind.Method,
-                PortableDispParams.FromLogicalOrder([PortableDispatchArgument.FromValue(sharedPath)])))
+                PortableDispParams.FromLogicalOrder(
+                    positional: [PortableDispatchArgument.FromValue(sharedPath)],
+                    named: [(2, PortableDispatchArgument.FromValue(roTrue))])))
             {
                 Assert.False(third.Succeeded);
                 Assert.Equal("BrowserReaderAdmission.MaxReadersReached", third.Failure!.Code);
@@ -1502,10 +2057,53 @@ public sealed unsafe class BrowserPortableCallerTests
                 Assert.True(c2.Succeeded);
             }
             Assert.Equal(0, readerPolicy.ActiveReaderCount);
+            Assert.Equal(0, sharedRuntime.FileRoutes.ActiveCount);
 
             Assert.True(sharedRuntime.ReleaseHandle(reader1, caller).Succeeded);
             Assert.True(sharedRuntime.ReleaseHandle(reader2, caller).Succeeded);
             Assert.True(sharedRuntime.ReleaseHandle(eng, caller).Succeeded);
+        }
+
+        // F7: Cooperating multi-reader policy still enforces II-14 §4 same-StorageRouteKind agreement per canonical file!
+        using PreparedFixtureSession mixFix1 = CreateDirectFixtureSession(bytes, canonicalKey: "opfs:1/mixed.accdb", requestedPath: "work/mixed.accdb");
+        using PreparedFixtureSession mixFix2 = CreateDirectFixtureSession(bytes, canonicalKey: "opfs:1/mixed.accdb", requestedPath: "work/mixed.accdb");
+        int mixCall = 0;
+        StubDynamicAcquirer mixedRouteAcquirer = new(_ =>
+        {
+            mixCall++;
+            return mixCall == 1
+                ? new BrowserRouteAcquireResult(true, new BrowserOpenRouteLease("opfs:1/mixed.accdb", StorageRouteKind.DirectPreparedHandle, mixFix1.CacheSession), null)
+                : new BrowserRouteAcquireResult(true, new BrowserOpenRouteLease("opfs:1/mixed.accdb", StorageRouteKind.BrokerOwnedHandle, mixFix2.CacheSession), null);
+        });
+        PrestagedBrowserRouteProvider mixedProvider = new(dynamicAcquirer: mixedRouteAcquirer);
+        StubMultiReaderAdmissionPolicy mixedPolicy = new(maxConcurrentReaders: 4);
+        using (BrowserPortableCallerRuntime mixedRuntime = BrowserPortableCallerRuntime.TryCreateForBrowser(
+            CreateBrowserBinding(),
+            mixedProvider,
+            readerAdmissionPolicy: mixedPolicy).Value!)
+        {
+            DomainParticipantContext caller = mixedRuntime.RuntimeDomain;
+            PortableObjectHandle eng = mixedRuntime.ActivateDbEngine(caller).Value;
+            PortableObjectHandle firstReader = OpenReadOnlyDatabase(mixedRuntime, eng, caller, "work/mixed.accdb");
+            Assert.Equal(1, mixedPolicy.ActiveReaderCount);
+
+            using OwnedVariant mixedPath = OwnedVariant.FromText("work/mixed.accdb");
+            using OwnedVariant roTrue = OwnedVariant.FromBoolean(true);
+            using (PortableDispatchInvokeResult mismatchedRoute = mixedRuntime.InvokeDispatchByName(
+                eng, caller, "OpenDatabase", PortableInvokeKind.Method,
+                PortableDispParams.FromLogicalOrder(
+                    positional: [PortableDispatchArgument.FromValue(mixedPath)],
+                    named: [(2, PortableDispatchArgument.FromValue(roTrue))])))
+            {
+                Assert.False(mismatchedRoute.Succeeded);
+                Assert.Equal("FileRoute.CompetingRouteKindMismatch", mismatchedRoute.Failure!.Code);
+            }
+            // Reader policy lease from failed 2nd open must have been released cleanly!
+            Assert.Equal(1, mixedPolicy.ActiveReaderCount);
+
+            Assert.True(mixedRuntime.ReleaseHandle(firstReader, caller).Succeeded);
+            Assert.True(mixedRuntime.ReleaseHandle(eng, caller).Succeeded);
+            Assert.Equal(0, mixedPolicy.ActiveReaderCount);
         }
     }
 

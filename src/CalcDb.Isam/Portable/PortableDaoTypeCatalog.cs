@@ -150,8 +150,10 @@ public static class PortableDaoTypeCatalog
     public const int DispIdErrorHelpFile = 1610743811;
     public const int DispIdErrorHelpContext = 1610743812;
 
-    // Vtable slot index witness matching II-14 §1 (slot 19 on _Field::get_Value, validated via DomainPointerGuard).
-    public const int VtableSlotFieldValueGet = 19;
+    // Real ACE DAO 12.0 vtable slots (byte offset / 8 on x64 from r-dao-1-err-1/manifest-library / Dao.g.cs):
+    // _Field::get_Value = offset 136 (slot 17), _Field::get_Attributes = offset 152 (slot 19, II-14 §1 slot 19 witness).
+    public const int VtableSlotFieldValueGet = 17;
+    public const int VtableSlotFieldAttributesGet = 19;
     public const int VtableSlotDbEngineOpenDatabase = 22;
     public const int VtableSlotDatabaseOpenRecordset = 47;
     public const int VtableSlotRecordsetMoveNext = 59;
@@ -372,11 +374,11 @@ public static class PortableDaoTypeCatalog
             PropGet(DispIdFieldSize, "Size", VarType.I4, vtableSlot: 13),
             PropGet(DispIdFieldSourceField, "SourceField", VarType.Bstr, vtableSlot: 15),
             PropGet(DispIdFieldSourceTable, "SourceTable", VarType.Bstr, vtableSlot: 16),
-            // Slot 19 matches II-14 §1 constructed indirect-call slot witness (T-PLAT-02).
+            // Exact ACE DAO 12.0 _Field slots (Dao.g.cs: Value get=17, put=18, Attributes=19, OrdinalPosition=21).
             PropGet(DispIdFieldValue, "Value", VarType.Variant, vtableSlot: VtableSlotFieldValueGet),
-            PropPut(DispIdFieldValue, "Value", vtableSlot: 20, Param("rhs", 0, VarType.Variant)),
-            PropGet(DispIdFieldAttributes, "Attributes", VarType.I4, vtableSlot: 21),
-            PropGet(DispIdFieldOrdinalPosition, "OrdinalPosition", VarType.I2, vtableSlot: 23),
+            PropPut(DispIdFieldValue, "Value", vtableSlot: 18, Param("rhs", 0, VarType.Variant)),
+            PropGet(DispIdFieldAttributes, "Attributes", VarType.I4, vtableSlot: VtableSlotFieldAttributesGet),
+            PropGet(DispIdFieldOrdinalPosition, "OrdinalPosition", VarType.I2, vtableSlot: 21),
             PropGet(DispIdFieldRequired, "Required", VarType.Bool, vtableSlot: 31),
             PropGet(DispIdFieldAllowZeroLength, "AllowZeroLength", VarType.Bool, vtableSlot: 33),
             PropGet(DispIdFieldDataUpdatable, "DataUpdatable", VarType.Bool, vtableSlot: 35),

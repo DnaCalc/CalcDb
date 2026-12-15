@@ -62,6 +62,22 @@ public readonly record struct PortableObjectHandle(
                 $"WASM-ABI pointer 0x{addr32:X8} does not satisfy {requiredAlignment}-byte alignment.");
         }
 
+        if (addr32 < MinAddress)
+        {
+            return PortableServiceResult.Fail<uint>(
+                PortableHResults.E_INVALIDARG,
+                "WasmAbi.AddressInGuardPage",
+                $"WASM-ABI handle address 0x{addr32:X8} lies inside the reserved low guard page (< 0x{MinAddress:X8}).");
+        }
+
+        if (addr32 > MaxAddress)
+        {
+            return PortableServiceResult.Fail<uint>(
+                PortableHResults.E_INVALIDARG,
+                "WasmAbi.AddressAboveMaxHandle",
+                $"WASM-ABI handle address 0x{addr32:X8} exceeds maximum aligned handle address 0x{MaxAddress:X8}.");
+        }
+
         return PortableServiceResult.Ok<uint>(addr32);
     }
 }
@@ -279,6 +295,21 @@ public sealed class PortableWasmAbiHandleTable
         }
 
         return ResolveAddressLocked<T>(addrCheck.Value, expectedGeneration: null, requiredInterfaceId);
+    }
+
+    /// <summary>Peeks the primary interface IID of a live handle address for pre-dispatch vtable slot validation without dereferencing the object.</summary>
+    public bool TryPeekInterfaceId(uint address, out Guid primaryInterfaceId)
+    {
+        lock (_gate)
+        {
+            if (_byAddress.TryGetValue(address, out HandleEntry? entry))
+            {
+                primaryInterfaceId = entry.Handle.InterfaceId;
+                return true;
+            }
+        }
+        primaryInterfaceId = Guid.Empty;
+        return false;
     }
 
     /// <summary>
