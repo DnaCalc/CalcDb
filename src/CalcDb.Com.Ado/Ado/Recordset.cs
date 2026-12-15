@@ -197,7 +197,9 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
         providerError = null;
         refusal = null;
         failedOpenColumns = null;
-        string effectiveSql = !isSavedQuery && commandParameters is not null
+        // evidence/r-oledb-odbc/error-record-channels (#122): rewrite positional '?' placeholders on direct SQL even when
+        // executed via Connection.Execute without a Command, so unbound '?' surfaces 0x80040E10 (3061) instead of syntax error.
+        string effectiveSql = !isSavedQuery
             ? AdoSqlText.RewriteQuestionMarkParameters(sql, out _)
             : sql;
         BoundSelect? plan = BoundSelect.Prepare(effectiveSql, session.SqlWithViews, out SqlFailure? failure, ansi92Like: true);
@@ -938,7 +940,7 @@ internal sealed class TableRowSource : IAdoRowSource
             ComplexColumnInfo? info = c.TypeCode == NativeTypes.Complex
                 ? complexInfos?.FirstOrDefault(i => string.Equals(i.ColumnName, c.Name, StringComparison.OrdinalIgnoreCase))
                 : null;
-            return AdoFieldDescriptor.FromTableColumn(c, complexInfo: info);
+            return AdoFieldDescriptor.FromTableColumn(c, complexInfo: info, baseTableName: tableName);
         })];
         var rowIds = new List<RowId>();
         bool fullyScanned = false;
@@ -1718,6 +1720,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         .Method("Supports", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).Supports(args[0]))
         .Method("Open", (self, args) => ((RecordsetObject)self).Open(args))
         .Method("Close", (self, args) => ((RecordsetObject)self).Close())
+        .Method("Cancel", (self, args) => ((RecordsetObject)self).Cancel())
         .Method("MoveFirst", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).MoveFirst())
         .Method("MoveLast", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).MoveLast())
         .Method("MoveNext", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).MoveNext())
@@ -1782,6 +1785,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
     private bool _openedFromExecute;
     private bool _openedFromSavedQuery;
     private bool _openedFromCommand;
+    private bool _openedWithAsyncFetch;
     private AdoRecordCountSource _recordCountSource = AdoRecordCountSource.Select;
     private AdoSelectShape _selectShape = AdoSelectShape.PlainSingleTable;
     private bool _hasBookmarks;
@@ -1790,6 +1794,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
     private bool _bof;
     private bool _eof;
     private bool _bothBofEofAfterForwardMove;
+    private bool _pendingForwardGetRowsZeroBackwards;
     private bool _suspendedAfterForwardMoveLast;
     private bool _serverStaticBookmarkFailedNoRow;
     private bool _keysetTruncatedAfterRollback;
@@ -1895,6 +1900,20 @@ internal sealed unsafe class RecordsetObject : AdoObject
     internal int CurrentCursorTypeValue => CurrentCursorType;
 
     internal int CurrentLockTypeValue => CurrentLockType;
+
+    internal int CacheSizeValue => _cacheSize;
+
+    internal bool IsDirectSqlSelectSource =>
+        !_openedFromSavedQuery && _recordCountSource is AdoRecordCountSource.Select or AdoRecordCountSource.KeysetSelect;
+
+    internal int? DatabaseCollatingOrder => _activeConnection?.OpenSession?.SortOrder?.Identifier;
+
+    internal CallResult? RefuseIfPendingForwardGetRowsZero(string member) =>
+        _pendingForwardGetRowsZeroBackwards
+            ? CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoForwardGetRowsZeroPending",
+                $"Recordset.{member} after ForwardOnly CacheSize=-1 GetRows(0) before EOF() is not recorded"))
+            : null;
 
     /// <summary>
     /// True only for server cursors on a Mode=1 read-only connection downgraded to (0, 1)
@@ -2154,6 +2173,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         public bool OpenedFromCommand { get; init; }
         public CommandObject? SourceCommand { get; init; }
         public bool AsyncNonBlockingFetch { get; init; }
+        public bool OpenedWithAsyncFetch { get; init; }
         public bool IsCanceled { get; set; }
         public bool CompletionRequested { get; set; }
         public bool Resolved { get; set; }
@@ -2305,6 +2325,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 op.OpenedFromCommand,
                 op.SourceCommand,
                 op.AsyncNonBlockingFetch,
+                op.OpenedWithAsyncFetch,
                 out failure)
             : InstallForExecuteRows(outcome.RowSource, op.SelectContext, isCanceledEmpty: false, out failure);
         if (!installed)
@@ -2337,6 +2358,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             openedFromCommand: false,
             sourceCommand: null,
             asyncNonBlockingFetch: false,
+            openedWithAsyncFetch: false,
             out failure);
 
     private bool InstallForAsyncOpen(
@@ -2354,6 +2376,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         bool openedFromCommand,
         CommandObject? sourceCommand,
         bool asyncNonBlockingFetch,
+        bool openedWithAsyncFetch,
         out Failure? failure)
     {
         if (!connection.IsOpen || !ReferenceEquals(connection.OpenSession, session))
@@ -2407,7 +2430,8 @@ internal sealed unsafe class RecordsetObject : AdoObject
             openedFromSavedQuery: openedFromSavedQuery,
             openedFromCommand: openedFromCommand,
             recordCountSource: rcSource,
-            selectShape: selectShape);
+            selectShape: selectShape,
+            openedWithAsyncFetch: openedWithAsyncFetch);
         connection.EmitExecuteComplete(0, null, AdoEventStatus.Ok, sourceCommand, this);
         AdoEvents.WillMove(_events, AdoEventReason.Move, AdoEventStatus.CantDeny, this);
         AdoEvents.MoveComplete(_events, AdoEventReason.Move, null, AdoEventStatus.Ok, this);
@@ -2683,6 +2707,20 @@ internal sealed unsafe class RecordsetObject : AdoObject
     internal CallResult FailWrongType() => FailAdo(AdoErrors.ArgumentsWrongType);
 
     internal CallResult FailItemNotFound() => FailAdo(AdoErrors.ItemNotFound);
+
+    internal CallResult FailNotAllowedInContext() => FailAdo(AdoErrors.NotAllowedInContext);
+
+    internal CallResult FailNoCurrentRecord() => FailAdo(AdoErrors.NoCurrentRecord);
+
+    internal void OnGetRowsZeroFailed()
+    {
+        // evidence/r-oledb-odbc/fetch-batches (#27-33): ForwardOnly server cursor with CacheSize = -1 fails the next EOF()
+        // with 0x80040E24 (IRowset) and transitions to BOF=True, EOF=True, AbsolutePosition=-1.
+        if (!IsClientCursor && _effectiveCursorType == 0 && _cacheSize == -1)
+        {
+            _pendingForwardGetRowsZeroBackwards = true;
+        }
+    }
 
     internal bool TryGetKnownViewCount(out int count)
     {
@@ -2978,6 +3016,12 @@ internal sealed unsafe class RecordsetObject : AdoObject
             // r-ado-1b/rs-readonly-mode-edit: Mode=1 server cursors downgraded to (0, 1) refuse AddNew/Update/Delete with 0x800A0CB3.
             return FailAdo(AdoErrors.UpdatingNotSupported);
         }
+        if (_openedCommandType == AdoSqlText.AdCmdTableDirect)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoTableDirectEdit",
+                $"{member} on an adCmdTableDirect server cursor is not recorded"));
+        }
         if (IsReadOnlyLock)
         {
             return NotImplemented($"{member} on a read-only server cursor ({_effectiveCursorType}, {_effectiveLockType}) (not recorded)");
@@ -3136,6 +3180,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         _bof = false;
         _eof = false;
         _bothBofEofAfterForwardMove = false;
+        _pendingForwardGetRowsZeroBackwards = false;
         _suspendedAfterForwardMoveLast = false;
         AdoEvents.RecordChangeComplete(_events, AdoEventReason.AddNew, 1, null, AdoEventStatus.Ok, this);
         AdoEvents.MoveComplete(_events, AdoEventReason.Move, null, AdoEventStatus.Ok, this);
@@ -3415,6 +3460,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         _bof = false;
         _eof = false;
         _bothBofEofAfterForwardMove = false;
+        _pendingForwardGetRowsZeroBackwards = false;
         _suspendedAfterForwardMoveLast = false;
         AdoEvents.RecordChangeComplete(_events, AdoEventReason.AddNew, 1, null, AdoEventStatus.Ok, this);
         AdoEvents.MoveComplete(_events, AdoEventReason.Move, null, AdoEventStatus.Ok, this);
@@ -4525,14 +4571,20 @@ internal sealed unsafe class RecordsetObject : AdoObject
 
     /// <summary>
     /// Recordset.Properties:
-    /// - Open server Keyset (1, 3) cursor: 88-name OLE DB rowset inventory (evidence/r-q-ado-misc/props-lookup-refresh #34-38).
-    /// - Open ACCDB client batch-optimistic (3, 4) cursor: full 103-property inventory incl. "Update Criteria" (0..3) and
+    /// - Open ACCDB server base-source cursors for the 7 recorded <c>prop-rowset-requests</c> tuples
+    ///   (<c>(0,1)->(0,1)</c>, <c>(1,3)->(1,3)</c> SQL &amp; TableDirect, <c>(3,1)->(3,1)</c>, <c>(2,2)->(1,2)</c>,
+    ///   <c>(0,4)->(1,4)</c>, <c>(0,2)->(1,2)</c>): full 88-property OLE DB rowset inventory
+    ///   (evidence/r-q-ado-misc/props-lookup-refresh #34-38, evidence/r-oledb-odbc/prop-rowset-requests q1..q8).
+    /// - Open ACCDB server read-only <c>(1,1)</c> and Dynamic-downgraded <c>(2,1)</c> cursors: visibility-only reads
+    ///   ("Others' Changes Visible", "Own Changes Visible", "Remove Deleted Rows"; evidence/r-oledb-odbc/update-others-visible k1, k3).
+    /// - Open ACCDB client read-only <c>(3,3,1)</c> SQL cursor: visibility-only reads (evidence/r-oledb-odbc/update-others-visible k4).
+    /// - Open ACCDB client batch-optimistic <c>(3,3,4)</c> cursor: full 103-property inventory incl. "Update Criteria" (0..3) and
     ///   "Update Resync" (0..15) (evidence/r-q48-ado-batch-edits/client-props-inventory-accdb, r-ado-1b/batch-update-criteria, batch-update-resync).
-    /// - Open ACCDB client optimistic (3, 3) cursor: Count=103 + read-only "Update Criteria" and "Update Resync"
+    /// - Open ACCDB client optimistic <c>(3,3,3)</c> cursor: Count=103 + read-only "Update Criteria" and "Update Resync"
     ///   (evidence/r-q48-ado-batch-edits/client-props-inventory-accdb #121-131).
-    /// - Open Jet 4 MDB client batch-optimistic (3, 4) cursor: read/write "Update Criteria" (0..3)
+    /// - Open Jet 4 MDB client batch-optimistic <c>(3,3,4)</c> cursor: read/write "Update Criteria" (0..3)
     ///   (evidence/r-q48-ado-batch-edits/conflict-update-criteria-mdb).
-    /// - All other cursor/lock/format combinations refuse by name.
+    /// - All other cursor/lock/format/source combinations refuse by name.
     /// </summary>
     private CallResult GetProperties()
     {
@@ -4555,9 +4607,22 @@ internal sealed unsafe class RecordsetObject : AdoObject
                     PropertiesMode.ClientBatchMdb);
                 return Object(_properties);
             }
+            if (_effectiveLockType == 1)
+            {
+                if (_openedFromSavedQuery || _openedSelectContext is null || _effectiveCursorType != 3)
+                {
+                    return NotImplemented("Recordset.Properties on client read-only cursor outside ACCDB SQL (3, 3, 1) (not recorded)");
+                }
+                _properties ??= new PropertiesObject(
+                    AceProperties.CreateClientRecordsetSlots(),
+                    ClearConnectionErrors,
+                    entries => _activeConnection?.ReplaceProviderErrors(entries),
+                    PropertiesMode.ClientReadOnlyAccdb);
+                return Object(_properties);
+            }
             if (_effectiveLockType is not (3 or 4))
             {
-                return NotImplemented($"Recordset.Properties on client cursor with LockType={_effectiveLockType} (only LockType 3 and 4 are recorded)");
+                return NotImplemented($"Recordset.Properties on client cursor with LockType={_effectiveLockType} (only LockType 1, 3, and 4 are recorded)");
             }
             _properties ??= new PropertiesObject(
                 AceProperties.CreateClientRecordsetSlots(),
@@ -4566,16 +4631,58 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 _effectiveLockType == 4 ? PropertiesMode.ClientRecordset : PropertiesMode.ClientOptimisticAccdb);
             return Object(_properties);
         }
-        if (_effectiveCursorType != 1 || _effectiveLockType != 3)
+        if (_isMdb || _openedFromSavedQuery
+            || _recordCountSource is not (AdoRecordCountSource.Select or AdoRecordCountSource.KeysetSelect or AdoRecordCountSource.KeysetTable or AdoRecordCountSource.Table))
         {
-            return NotImplemented($"Recordset.Properties on server cursor ({_effectiveCursorType}, {_effectiveLockType}) (only Keyset (1, 3) is recorded)");
+            return NotImplemented($"Recordset.Properties on server cursor (isMdb={_isMdb}, savedQuery={_openedFromSavedQuery}, source={_recordCountSource}) is not recorded");
         }
-        _properties ??= new PropertiesObject(
-            AceProperties.CreateServerRecordsetOrCommandSlots(),
-            ClearConnectionErrors,
-            entries => _activeConnection?.SetProviderError(entries[0]),
-            PropertiesMode.ServerRecordsetOrCommand);
-        return Object(_properties);
+        bool isTableDirect = _openedCommandType == AdoSqlText.AdCmdTableDirect;
+        bool fullServerRecorded = (_requestedCursorType, _requestedLockType, _effectiveCursorType, _effectiveLockType, isTableDirect) switch
+        {
+            (0, 1, 0, 1, false) => true,
+            (1, 3, 1, 3, false) => true,
+            (3, 1, 3, 1, false) => true,
+            (2, 2, 1, 2, false) => true,
+            (0, 4, 1, 4, false) => true,
+            (0, 2, 1, 2, false) => true,
+            (1, 3, 1, 3, true) => true,
+            _ => false,
+        };
+        if (fullServerRecorded)
+        {
+            bool othersChangesVisible = _effectiveCursorType == 1;
+            _properties ??= new PropertiesObject(
+                AceProperties.CreateServerRecordsetSlots(
+                    _effectiveCursorType,
+                    _effectiveLockType,
+                    _hasBookmarks,
+                    isTableDirect,
+                    othersChangesVisible),
+                ClearConnectionErrors,
+                entries => _activeConnection?.SetProviderError(entries[0]),
+                PropertiesMode.ServerRecordset);
+            return Object(_properties);
+        }
+        if (!isTableDirect
+            && _recordCountSource is AdoRecordCountSource.Select or AdoRecordCountSource.KeysetSelect
+            && (_requestedCursorType, _requestedLockType, _effectiveCursorType, _effectiveLockType) is (1, 1, 1, 1) or (2, 1, 1, 1))
+        {
+            // evidence/r-oledb-odbc/update-others-visible k1 (1,1 -> True) & k3 (2,1 -> False):
+            // only visibility properties are recorded; Count, ordinals, and all other names refuse by name.
+            bool othersChangesVisible = _requestedCursorType == 1;
+            _properties ??= new PropertiesObject(
+                AceProperties.CreateServerRecordsetSlots(
+                    _effectiveCursorType,
+                    _effectiveLockType,
+                    _hasBookmarks,
+                    isTableDirect: false,
+                    othersChangesVisible),
+                ClearConnectionErrors,
+                entries => _activeConnection?.SetProviderError(entries[0]),
+                PropertiesMode.ServerRecordsetVisibilityOnly);
+            return Object(_properties);
+        }
+        return NotImplemented($"Recordset.Properties on server cursor req=({_requestedCursorType}, {_requestedLockType}) eff=({_effectiveCursorType}, {_effectiveLockType}) tableDirect={isTableDirect} is not recorded");
     }
 
     // ---- Filter / Sort / Find (evidence/r-ado-1b/view-*, evidence/r-q-ado-misc/view-*, evidence/r-str-ado-act/ado-view) ----
@@ -5144,6 +5251,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             _position = -1;
         }
         _bothBofEofAfterForwardMove = false;
+        _pendingForwardGetRowsZeroBackwards = false;
         _suspendedAfterForwardMoveLast = false;
         return CallResult.Nothing;
     }
@@ -5226,6 +5334,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
     {
         ResetServerValueReadState();
         _bothBofEofAfterForwardMove = false;
+        _pendingForwardGetRowsZeroBackwards = false;
         _suspendedAfterForwardMoveLast = false;
         if (ViewIsEmpty)
         {
@@ -5439,6 +5548,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         _bof = false;
         _eof = false;
         _bothBofEofAfterForwardMove = false;
+        _pendingForwardGetRowsZeroBackwards = false;
         _suspendedAfterForwardMoveLast = false;
         _position = target;
         return CallResult.Nothing;
@@ -5645,6 +5755,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             return FailAdo(AdoErrors.ObjectClosed);
         }
+        if (RefuseIfPendingForwardGetRowsZero("BOF") is { } pendingZeroBof)
+        {
+            return pendingZeroBof;
+        }
         EnsureInitialPositionRealized();
         return Bool(_bof);
     }
@@ -5658,6 +5772,17 @@ internal sealed unsafe class RecordsetObject : AdoObject
         if (!IsOpen)
         {
             return FailAdo(AdoErrors.ObjectClosed);
+        }
+        if (_pendingForwardGetRowsZeroBackwards)
+        {
+            // evidence/r-oledb-odbc/fetch-batches (#28-33): ForwardOnly CacheSize=-1 after GetRows(0)
+            // fails next EOF() with 0x80040E24 (IRowset) and transitions to BOF=True, EOF=True.
+            _pendingForwardGetRowsZeroBackwards = false;
+            _bof = true;
+            _eof = true;
+            MappedProviderError err = AdoSqlErrors.CannotFetchBackwards();
+            ReportProviderError(err);
+            return CallResult.Fail(err.ComFailure);
         }
         EnsureInitialPositionRealized();
         return Bool(_eof);
@@ -5993,6 +6118,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             return FailAdo(AdoErrors.ObjectClosed);
         }
+        if (RefuseIfPendingForwardGetRowsZero("AbsolutePosition") is { } pendingZeroPos)
+        {
+            return pendingZeroPos;
+        }
         if (_suspendedAfterForwardMoveLast || _bothBofEofAfterForwardMove || (_bof && _eof))
         {
             return Int32(-1);
@@ -6052,6 +6181,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         _bof = false;
         _eof = false;
         _bothBofEofAfterForwardMove = false;
+        _pendingForwardGetRowsZeroBackwards = false;
         _suspendedAfterForwardMoveLast = false;
         _position = pos - 1;
         return CallResult.Nothing;
@@ -6199,6 +6329,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         _bof = false;
         _eof = false;
         _bothBofEofAfterForwardMove = false;
+        _pendingForwardGetRowsZeroBackwards = false;
         _suspendedAfterForwardMoveLast = false;
         _position = viewIndex;
         ClearConnectionErrors();
@@ -6846,7 +6977,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             return CallResult.Fail(Failure.NotImplemented($"Recordset.Open with async options (0x{rawOptions:X})"));
         }
         bool preferKeyset = !isClient && effCursor == 1;
-        bool updatableKeyset = preferKeyset && effLock is 2 or 3;
+        bool updatableKeyset = preferKeyset && effLock is 2 or 3 && cmdType != AdoSqlText.AdCmdTableDirect;
         bool lockPessimistic = effLock == 2;
         // r-ado-1b/rs-readonly-mode-edit #105-118: client (3,3,4) on a Mode=1 read-only connection still opens
         // as a client batch buffer, stages locally, and fails 3073 on UpdateBatch.
@@ -6854,6 +6985,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         bool clientBatchOptimistic = effLock == 4;
         bool isMdb = session.Profile.Format == FileFormat.Jet4;
         bool asyncNonBlockingFetch = isClient && effCursor == 3 && (asyncFetchFlags & AdoSqlText.AdAsyncFetchNonBlocking) != 0;
+        bool openedWithAsyncFetch = isClient && effCursor == 3 && (asyncFetchFlags & AdoSqlText.AdAsyncFetch) != 0;
         var selectContext = new AdoSelectContext(
             isMdb,
             sourceWasCommand ? AdoSelectRoute.RecordsetOpenCommand : AdoSelectRoute.RecordsetOpenSql,
@@ -6887,6 +7019,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 OpenedFromCommand = sourceWasCommand,
                 SourceCommand = sourceCommand,
                 AsyncNonBlockingFetch = asyncNonBlockingFetch,
+                OpenedWithAsyncFetch = openedWithAsyncFetch,
             };
             ConnectionObject activeConn = _activeConnection;
             op.Task = Task.Run(() =>
@@ -6973,6 +7106,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             sourceWasCommand,
             sourceCommand,
             asyncNonBlockingFetch,
+            openedWithAsyncFetch,
             out Failure? installFailure)
             ? CallResult.Nothing
             : CallResult.Fail(installFailure!);
@@ -7524,6 +7658,15 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 supportedOptions = (ServerScrollBase & ~AdNotify) | AdSeek;
                 return true;
             }
+            if (!connectionReadOnly && requestedCursor == 1 && requestedLock == 3)
+            {
+                // evidence/r-oledb-odbc/prop-rowset-requests (2862dd72da.a1 q8 #256-276): writable TableDirect Keyset+Optimistic.
+                effectiveCursor = 1;
+                effectiveLock = 3;
+                hasBookmarks = true;
+                supportedOptions = ((ServerScrollBase & ~AdNotify) | AdSeek) | EditBits;
+                return true;
+            }
             refusal = Failure.NotModelled(
                 "NotModelled.AdoCursorLock",
                 $"Server adCmdTableDirect cursor (readOnly={connectionReadOnly}, CursorType={requestedCursor}, LockType={requestedLock}) is not recorded");
@@ -7567,7 +7710,8 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 effectiveCursor = 0; effectiveLock = 1; hasBookmarks = false; supportedOptions = AdFind | AdNotify;
                 return true;
             case (0, 2): // r-q2-cursor-dao/errado-warning-infomessage #44-50, r-oledb-odbc/prop-rowset-requests (2862dd72da.a1) #3479-3500: ForwardOnly + Pessimistic -> Keyset + Pessimistic without bookmarks
-                effectiveCursor = 1; effectiveLock = 2; hasBookmarks = false; supportedOptions = ServerNoBookmarkScroll | EditBits;
+            case (0, 4): // evidence/r-oledb-odbc/prop-rowset-requests (2862dd72da.a1 q6 #186-206): ForwardOnly + BatchOptimistic -> Keyset + BatchOptimistic without bookmarks
+                effectiveCursor = 1; effectiveLock = requestedLock; hasBookmarks = false; supportedOptions = ServerNoBookmarkScroll | EditBits;
                 return true;
             case (1, 1): // r-ado-1b/rs-lock-matrix m0, r-fix-wire-ado/ado-rs-cursors-writable c2
                 effectiveCursor = 1; effectiveLock = 1; hasBookmarks = true; supportedOptions = ServerScrollBase;
@@ -7576,6 +7720,9 @@ internal sealed unsafe class RecordsetObject : AdoObject
             case (1, 3): // r-ado-1b/rs-lock-matrix m2, r-fix-wire-ado/ado-rs-cursors-writable c5
             case (1, 4): // r-ado-1b/rs-lock-matrix m3
                 effectiveCursor = 1; effectiveLock = requestedLock; hasBookmarks = true; supportedOptions = ServerScrollBase | EditBits;
+                return true;
+            case (2, 1): // evidence/r-oledb-odbc/update-others-visible (dd3de677e8.a1 k3 #55-75, #132-147): Dynamic + ReadOnly -> non-bookmarkable (RecordCount=-1)
+                effectiveCursor = 1; effectiveLock = 1; hasBookmarks = false; supportedOptions = ServerNoBookmarkScroll;
                 return true;
             case (2, 2): // r-fix-wire-ado/ado-rs-cursors-writable c3: Dynamic -> Keyset without bookmarks
             case (2, 3): // r-q-ado-misc/cursor-external-visibility #376-378: RecordCount=-1 (no bookmarks)
@@ -7609,7 +7756,8 @@ internal sealed unsafe class RecordsetObject : AdoObject
         bool openedFromSavedQuery = false,
         bool openedFromCommand = false,
         AdoRecordCountSource recordCountSource = AdoRecordCountSource.Select,
-        AdoSelectShape selectShape = AdoSelectShape.PlainSingleTable)
+        AdoSelectShape selectShape = AdoSelectShape.PlainSingleTable,
+        bool openedWithAsyncFetch = false)
     {
         _wasEverOpened = true;
         _closedAfterOpen = false;
@@ -7636,6 +7784,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         _openedFromExecute = openedFromExecute;
         _openedFromSavedQuery = openedFromSavedQuery;
         _openedFromCommand = openedFromCommand;
+        _openedWithAsyncFetch = openedWithAsyncFetch;
         _recordCountSource = recordCountSource;
         _selectShape = selectShape;
         _hasBookmarks = hasBookmarks;
@@ -7644,6 +7793,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         // Non-empty client batch cursors also defer their initial WillMove(10)/MoveComplete(10) until first field access/move.
         _initialPositionPending = effectiveCursorLocation == 2 || (rowSource is ClientBatchRowSource && !rowSource.IsEmpty);
         _bothBofEofAfterForwardMove = false;
+        _pendingForwardGetRowsZeroBackwards = false;
         _suspendedAfterForwardMoveLast = false;
         ResetChunkState();
         _serverStaticRowToBookmark = null;
@@ -7667,6 +7817,23 @@ internal sealed unsafe class RecordsetObject : AdoObject
         }
         FieldsCollection.Bind(rowSource.Columns);
         _activeConnection?.OpenSession?.RegisterRecordset(this);
+    }
+
+    private CallResult Cancel()
+    {
+        // evidence/r-str-ado-act/ado-async (#23-29): Recordset.Cancel on an open idle ACCDB client (3,3,1) Recordset
+        // opened with adAsyncFetch (State=1) succeeds (S_OK), leaving State=1 and Connection.Errors untouched.
+        if (_asyncExecute is not null)
+        {
+            return NotImplemented("Recordset.Cancel while an asynchronous operation is in progress (not recorded)");
+        }
+        if (!_isMdb && IsOpen && IsClientCursor && _effectiveCursorType == 3 && _effectiveLockType == 1 && _openedWithAsyncFetch && !IsEditing)
+        {
+            return CallResult.Nothing;
+        }
+        return CallResult.Fail(Failure.NotModelled(
+            "NotModelled.AdoRecordsetCancel",
+            $"Recordset.Cancel on isOpen={IsOpen}, isMdb={_isMdb}, client={IsClientCursor}, cursor=({_effectiveCursorType}, {_effectiveLockType}), asyncFetch={_openedWithAsyncFetch}, editing={IsEditing} is not recorded"));
     }
 
     private CallResult Close()
@@ -7775,6 +7942,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         _bof = false;
         _eof = false;
         _bothBofEofAfterForwardMove = false;
+        _pendingForwardGetRowsZeroBackwards = false;
         _suspendedAfterForwardMoveLast = false;
         _position = 0;
         _hasBookmarks = false;
@@ -7811,6 +7979,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             return FailAdo(AdoErrors.ObjectClosed);
         }
+        if (RefuseIfPendingForwardGetRowsZero("MoveFirst") is { } pendingZeroFirst)
+        {
+            return pendingZeroFirst;
+        }
         if (HasActiveChunkState)
         {
             return FailChunkNavigation("MoveFirst");
@@ -7837,6 +8009,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         _bof = false;
         _eof = false;
         _bothBofEofAfterForwardMove = false;
+        _pendingForwardGetRowsZeroBackwards = false;
         _suspendedAfterForwardMoveLast = false;
         _position = 0;
         ResetServerValueReadState();
@@ -7849,6 +8022,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
         if (!IsOpen)
         {
             return FailAdo(AdoErrors.ObjectClosed);
+        }
+        if (RefuseIfPendingForwardGetRowsZero("MoveLast") is { } pendingZeroLast)
+        {
+            return pendingZeroLast;
         }
         if (HasActiveChunkState)
         {
@@ -7916,6 +8093,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         _bof = false;
         _eof = false;
         _bothBofEofAfterForwardMove = false;
+        _pendingForwardGetRowsZeroBackwards = false;
         _suspendedAfterForwardMoveLast = false;
         _position = last;
         ResetServerValueReadState();
@@ -7928,6 +8106,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
         if (!IsOpen)
         {
             return FailAdo(AdoErrors.ObjectClosed);
+        }
+        if (RefuseIfPendingForwardGetRowsZero("MoveNext") is { } pendingZeroNext)
+        {
+            return pendingZeroNext;
         }
         bool wasPending = _initialPositionPending;
         _initialPositionPending = false;
@@ -8087,6 +8269,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             return FailAdo(AdoErrors.ObjectClosed);
         }
+        if (RefuseIfPendingForwardGetRowsZero("MovePrevious") is { } pendingZeroPrev)
+        {
+            return pendingZeroPrev;
+        }
         if (HasActiveChunkState)
         {
             return FailChunkNavigation("MovePrevious");
@@ -8152,6 +8338,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         _bof = false;
         _eof = false;
         _bothBofEofAfterForwardMove = false;
+        _pendingForwardGetRowsZeroBackwards = false;
         _suspendedAfterForwardMoveLast = false;
         _position = target;
         ResetServerValueReadState();
@@ -8164,6 +8351,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
         if (!IsOpen)
         {
             return FailAdo(AdoErrors.ObjectClosed);
+        }
+        if (RefuseIfPendingForwardGetRowsZero("Move") is { } pendingZeroMove)
+        {
+            return pendingZeroMove;
         }
         if (HasActiveChunkState)
         {
@@ -8297,6 +8488,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         _bof = false;
         _eof = false;
         _bothBofEofAfterForwardMove = false;
+        _pendingForwardGetRowsZeroBackwards = false;
         _suspendedAfterForwardMoveLast = false;
         _position = target;
         ResetServerValueReadState();
@@ -8385,6 +8577,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             ClearConnectionErrors();
             return field.Fail(AdoErrors.NoCurrentRecord);
+        }
+        if (RefuseIfPendingForwardGetRowsZero("Field.Value") is { } pendingZeroVal)
+        {
+            return pendingZeroVal;
         }
         EnsureInitialPositionRealized();
         if (_rows is ClientBatchRowSource cb)
@@ -8670,9 +8866,33 @@ internal sealed unsafe class RecordsetObject : AdoObject
             }
             return CallResult.Of(undVal);
         }
+        if (IsOpen && !_isMdb && !_openedFromSavedQuery && IsClientCursor && _effectiveCursorType == 3 && _effectiveLockType == 1 && _openedSelectContext is not null)
+        {
+            EnsureInitialPositionRealized();
+            if (!IsAtBofOrEof)
+            {
+                // evidence/r-oledb-odbc/update-others-visible k4 (#149, #165):
+                // Client read-only (3, 3, 1) Field.UnderlyingValue fails 0x80004005 (Microsoft Cursor Engine, NativeError 1006).
+                MappedProviderError err = AdoSqlErrors.InsufficientBaseTableInfo();
+                _activeConnection?.ReplaceProviderErrors([err.ErrorEntry]);
+                return CallResult.Fail(err.ComFailure);
+            }
+        }
+        if (IsOpen && !_isMdb && !_openedFromSavedQuery && !IsClientCursor && _effectiveLockType == 1 && _effectiveCursorType is 1 or 3
+            && _recordCountSource is AdoRecordCountSource.Select or AdoRecordCountSource.KeysetSelect)
+        {
+            EnsureInitialPositionRealized();
+            if (!IsAtBofOrEof)
+            {
+                // evidence/r-oledb-odbc/update-others-visible k1 (#101), k2 (#117), k3 (#133):
+                // Server read-only Keyset/Static/Dynamic-downgraded Field.UnderlyingValue fails 0x800A0CB3 (ADODB.Field, 1240648).
+                ClearConnectionErrors();
+                return field.Fail(AdoErrors.RefreshingUnderlyingNotSupported);
+            }
+        }
         if (!IsLiveUpdatableKeysetRow)
         {
-            return NotImplemented("Field.UnderlyingValue (only recorded on updatable server keysets and client batch/optimistic cursors)");
+            return NotImplemented("Field.UnderlyingValue (only recorded on updatable/read-only server keyset/static and client cursors)");
         }
         // r-fix-wire-ado/ado-edit-fresh #90/#102, r-ado-1b/values-keyset-conflict #30/#38/#45/#60/#69:
         // ACE updatable server keysets refuse Field.UnderlyingValue with 0x800A0CB3.
@@ -8767,6 +8987,12 @@ internal sealed unsafe class RecordsetObject : AdoObject
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.AdoComplexWrite",
                 $"Writing ADO complex field '{targetDesc.Name}' is not recorded"));
+        }
+        if (_openedCommandType == AdoSqlText.AdCmdTableDirect)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoTableDirectEdit",
+                "Field.Value put on an adCmdTableDirect server cursor is not recorded"));
         }
         if (IsReadOnlyLock)
         {

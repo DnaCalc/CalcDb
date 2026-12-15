@@ -1094,7 +1094,8 @@ public sealed unsafe class AdoImmediateEditTests
             nint fro = (nint)Get(rsRo, "Fields")!;
             nint froS = (nint)Get(fro, "Item", "S")!;
             Assert.Equal(HResults.E_NOTIMPL, TryGet(froS, "OriginalValue").Failure!.Value.Scode);
-            Assert.Equal(HResults.E_NOTIMPL, TryGet(froS, "UnderlyingValue").Failure!.Value.Scode);
+            // evidence/r-oledb-odbc/update-others-visible k1 (#101): read-only server keyset Field.UnderlyingValue fails 0x800A0CB3.
+            AssertError(TryGet(froS, "UnderlyingValue"), unchecked((int)0x800A0CB3), expectedHelpContext: 1240648u, expectedInfoGuid: IidField);
             Assert.Equal(HResults.E_NOTIMPL, TryGet(froS, "Status").Failure!.Value.Scode);
             Release(froS);
             Release(fro);
