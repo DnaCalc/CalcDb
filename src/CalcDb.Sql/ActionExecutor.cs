@@ -515,7 +515,7 @@ public static unsafe class ActionExecutor
                             }
                         }
 
-                        SqlFailure? rowFail = InsertOneRow(frame, createdTable.Columns, converted, failOnError, out bool inserted);
+                        SqlFailure? rowFail = InsertOneRow(frame, createdTable.Columns, converted, failOnError, out bool inserted, allowEmptyLongBinary: errorSource == ActionErrorSource.AdoCommand);
                         ClearAll(converted);
                         if (rowFail is not null)
                         {
@@ -670,7 +670,7 @@ public static unsafe class ActionExecutor
                 }
 
                 long? beforeCounter = editContext!.Counter?.Last;
-                SqlFailure? rowFail = InsertOneRow(frame, plan.InsertColumns, converted, failOnError, out bool inserted);
+                SqlFailure? rowFail = InsertOneRow(frame, plan.InsertColumns, converted, failOnError, out bool inserted, allowEmptyLongBinary: errorSource == ActionErrorSource.AdoCommand);
                 if (abortOnSuccess
                     && beforeCounter.HasValue
                     && editContext.Counter is { Increment: 1 } abortCtr
@@ -957,7 +957,7 @@ public static unsafe class ActionExecutor
                             return FailWithRollback(database.Workspace, ref txnStarted, reseedOpen, acceptsFailure);
                         }
 
-                        SqlFailure? rowFail = InsertOneRow(frame, plan.InsertColumns, converted, failOnError, out bool inserted);
+                        SqlFailure? rowFail = InsertOneRow(frame, plan.InsertColumns, converted, failOnError, out bool inserted, allowEmptyLongBinary: errorSource == ActionErrorSource.AdoCommand);
                         ClearAll(converted);
                         if (rowFail is not null)
                         {
@@ -1166,7 +1166,7 @@ public static unsafe class ActionExecutor
                         return ActionOutcome.Fail(evalFail!);
                     }
 
-                    if (!ApplyEvaluatedUpdateRow(plan, frame, failOnError, evaluated, rowConvertedToNull, ref affected, out SqlFailure? writeFail))
+                    if (!ApplyEvaluatedUpdateRow(plan, frame, failOnError, evaluated, rowConvertedToNull, ref affected, out SqlFailure? writeFail, allowEmptyLongBinary: errorSource == ActionErrorSource.AdoCommand))
                     {
                         return ActionOutcome.Fail(writeFail!);
                     }
@@ -1348,7 +1348,7 @@ public static unsafe class ActionExecutor
                                 }
                                 return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.Storage", $"UPDATE bookmark failed on {rowId}: {bmFail}"));
                             }
-                            if (!ApplyEvaluatedSlotUpdateRow(plan, slotAssignments[k], frame, failOnError, values, clearValues: false, out bool applied, out SqlFailure? writeFail))
+                            if (!ApplyEvaluatedSlotUpdateRow(plan, slotAssignments[k], frame, failOnError, values, clearValues: false, out bool applied, out SqlFailure? writeFail, allowEmptyLongBinary: errorSource == ActionErrorSource.AdoCommand))
                             {
                                 return ActionOutcome.Fail(writeFail!);
                             }
@@ -1477,7 +1477,8 @@ public static unsafe class ActionExecutor
         NativeVariant[] evaluated,
         bool clearValues,
         out bool applied,
-        out SqlFailure? failure)
+        out SqlFailure? failure,
+        bool allowEmptyLongBinary = false)
     {
         applied = false;
         EditOutcome edit = frame.Edit();
@@ -1500,7 +1501,7 @@ public static unsafe class ActionExecutor
         for (int j = 0; j < assignmentIndexes.Count; j++)
         {
             int i = assignmentIndexes[j];
-            EditOutcome assignOutcome = frame.Assign(plan.Assignments[i].Column, evaluated[i], ExtendedDateTimeWriteMode.SqlUpdateOrDynaset);
+            EditOutcome assignOutcome = frame.Assign(plan.Assignments[i].Column, evaluated[i], ExtendedDateTimeWriteMode.SqlUpdateOrDynaset, allowEmptyLongBinary: allowEmptyLongBinary);
             if (!assignOutcome.Succeeded)
             {
                 frame.Discard();
@@ -1544,7 +1545,8 @@ public static unsafe class ActionExecutor
         NativeVariant[] evaluated,
         bool rowConvertedToNull,
         ref int affected,
-        out SqlFailure? failure)
+        out SqlFailure? failure,
+        bool allowEmptyLongBinary = false)
     {
         EditOutcome edit = frame.Edit();
         if (!edit.Succeeded)
@@ -1562,7 +1564,7 @@ public static unsafe class ActionExecutor
         bool stopRow = false;
         for (int i = 0; i < plan.Assignments.Count; i++)
         {
-            EditOutcome assignOutcome = frame.Assign(plan.Assignments[i].Column, evaluated[i], ExtendedDateTimeWriteMode.SqlUpdateOrDynaset);
+            EditOutcome assignOutcome = frame.Assign(plan.Assignments[i].Column, evaluated[i], ExtendedDateTimeWriteMode.SqlUpdateOrDynaset, allowEmptyLongBinary: allowEmptyLongBinary);
             if (!assignOutcome.Succeeded)
             {
                 frame.Discard();
@@ -1864,7 +1866,8 @@ public static unsafe class ActionExecutor
         IReadOnlyList<ColumnDescriptor> columns,
         NativeVariant[] values,
         bool failOnError,
-        out bool inserted)
+        out bool inserted,
+        bool allowEmptyLongBinary = false)
     {
         inserted = false;
         EditOutcome add = frame.AddNew();
@@ -1874,7 +1877,7 @@ public static unsafe class ActionExecutor
         }
         for (int i = 0; i < columns.Count; i++)
         {
-            EditOutcome assign = frame.Assign(columns[i], values[i], ExtendedDateTimeWriteMode.SqlInsert);
+            EditOutcome assign = frame.Assign(columns[i], values[i], ExtendedDateTimeWriteMode.SqlInsert, allowEmptyLongBinary: allowEmptyLongBinary);
             if (!assign.Succeeded)
             {
                 frame.Discard();

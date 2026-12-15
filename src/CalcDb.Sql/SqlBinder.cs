@@ -275,6 +275,9 @@ internal sealed record SingleTableWhereOrder(SingleTableWhereKind Kind, ColumnDe
 /// </summary>
 public sealed record QueryParameter(string Name, int DaoType, bool Declared, int? FieldType = null)
 {
+    /// <summary>Whether this parameter is referenced by at least one expression in the statement.</summary>
+    internal bool Used { get; set; }
+
     /// <summary>The name a reference spells: <see cref="Name"/> without the brackets it was written with.</summary>
     internal string Key => Name is ['[', .., ']'] ? Name[1..^1] : Name;
 
@@ -1463,14 +1466,14 @@ public sealed class BoundSelect : IDisposable
     }
 
     /// <summary>
-    /// qualified.md SQL-META parameters: Parameters.Count fails when 255 or more parameters are all used (3360,
-    /// r-sql-13b/params-count-limit), a limit not explained; named from 255 on.
+    /// qualified.md SQL-META parameters (r-sql-13b/params-count-limit #42..#98): declared-only parameters succeed past
+    /// 255 (up to 300 recorded), while 255 or more used parameters fail ACE 3360 ("Query is too complex.") at Parameters.Count.
     /// </summary>
     internal void CheckParameterCount()
     {
-        if (ParameterList.Count >= 255 && ParametersFailure is null)
+        if (ParametersFailure is null && ParameterList.Count(static p => p.Used) >= 255)
         {
-            ParametersFailure = SqlFailure.Open(SqlPhase.Bind, "NotModelled.ParameterCount", $"{ParameterList.Count} parameters: Parameters.Count fails from 255 used parameters on, unexplained");
+            ParametersFailure = SqlFailure.Ace(SqlPhase.Bind, 3360, "Query is too complex.");
         }
     }
 
@@ -2051,6 +2054,7 @@ public sealed class BoundSelect : IDisposable
             if (declaredIdx >= 0)
             {
                 QueryParameter dp = parameters[declaredIdx];
+                dp.Used = true;
                 return new SlotBinding(ParameterSlot0 + declaredIdx, dp.Declaring, dp.DaoType == 1 ? StaticType.Boolean : StaticType.Value, OperandOrigin.Parameter, dp.DaoType == 20, IsDeclaredParameter: true, AllowBareBinary: dp.DaoType is 9 or 11);
             }
             if (Column(name, out _) is not null || (!TreatAliasesAsParameters && aliases.Contains(name)))
@@ -2090,6 +2094,7 @@ public sealed class BoundSelect : IDisposable
                 index = parameters.Count - 1;
             }
             QueryParameter p = parameters[index];
+            p.Used = true;
             return new SlotBinding(ParameterSlot0 + index, p.Declaring, p.DaoType == 1 ? StaticType.Boolean : StaticType.Value, OperandOrigin.Parameter, p.DaoType == 20);
         }
 
@@ -2700,6 +2705,19 @@ public sealed class BoundSelect : IDisposable
         /// <c>SELECT K, P, P, P, P</c>); other collisions rename by a rule not identified (<c>R.lid, R.lid</c> gives
         /// "Expr1001", "lid"; an alias equal to another column's name renames that column, r-expr-1/b-floating-fidelity).
         /// </summary>
+        private static int? BareSourceOf(ResultColumn c)
+        {
+            if (c.Program.BareField is { } bf)
+            {
+                return bf.Source;
+            }
+            if (c.Program.BareSlot is int ds && ds >= DerivedSlot0 && ds < ComplexSlot0)
+            {
+                return DecodeDerivedSlot(ds).SourceIndex;
+            }
+            return null;
+        }
+
         private SqlFailure? Collisions()
         {
             if (allowDuplicateOutputNames && bound.SourceList.Count == 1)
@@ -2719,37 +2737,70 @@ public sealed class BoundSelect : IDisposable
                 {
                     continue;
                 }
-                bool unaliasedFields = group.All(c => c.Program.BareField is not null
+                bool unaliasedQualifiedOrStar = group.All(c => BareSourceOf(c) is not null
                     && (c.Root is null
                         || (c.Root is { Kind: SyntaxKind.Name, Text: { } t } && t.Contains('.')
                             && !syntax.Items.Any(i => i.Alias is { } a && ReferenceEquals(i.Expression?.Syntax.Root, c.Root)))));
-                if (!unaliasedFields || group.Select(c => c.Program.BareField!.Value.Source).Distinct().Count() != group.Count)
+                if (unaliasedQualifiedOrStar && group.Select(BareSourceOf).Distinct().Count() == group.Count)
                 {
-                    return Open("NotModelled.DuplicateOutputName", $"two output columns named '{same.Key}' (ACE renames one by a rule not identified)");
+                    foreach (ResultColumn c in group)
+                    {
+                        int at = bound.ColumnList.IndexOf(c);
+                        string qualifiedName = c.Root is null
+                            ? $"{bound.SourceList[BareSourceOf(c)!.Value].ScopeName}.{c.Name}"
+                            : c.Root.Text!;
+                        bound.ColumnList[at] = Renamed(c, qualifiedName);
+                    }
+                    continue;
                 }
-                foreach (ResultColumn c in group)
+                if (!allowRepeatedSingleSourceColumn
+                    && group.Count == 2
+                    && BareSourceOf(group[0]) is int s0
+                    && BareSourceOf(group[1]) is int s1
+                    && s0 == s1
+                    && group[0].Root is { Kind: SyntaxKind.Name }
+                    && group[1].Root is { Kind: SyntaxKind.Name }
+                    && !syntax.Items.Any(i => i.Alias is not null && (ReferenceEquals(i.Expression?.Syntax.Root, group[0].Root) || ReferenceEquals(i.Expression?.Syntax.Root, group[1].Root))))
                 {
-                    int at = bound.ColumnList.IndexOf(c);
-                    string qualifiedName = c.Root is null
-                        ? $"{bound.SourceList[c.Program.BareField!.Value.Source].ScopeName}.{c.Name}"
-                        : c.Root.Text!;
-                    bound.ColumnList[at] = Renamed(c, qualifiedName);
+                    // r-sql-1/b-output-names #26 (SELECT L.*, R.lid, R.lid -> "Expr1001", "lid") and
+                    // r-sql-13b/sub-derived-table-forms #85 (SELECT a, a FROM JA -> "Expr1000", "a"):
+                    // an unaliased same-source duplicate pair renames the first to Expr{1000 + itemIndex} and keeps the second.
+                    int itemIndex = syntax.Items.FindIndex(i => i.Alias is null && ReferenceEquals(i.Expression?.Syntax.Root, group[0].Root));
+                    if (itemIndex >= 0)
+                    {
+                        string renamed = $"Expr{1000 + itemIndex}";
+                        if (!bound.ColumnList.Any(c => string.Equals(c.Name, renamed, StringComparison.OrdinalIgnoreCase)))
+                        {
+                            int at = bound.ColumnList.IndexOf(group[0]);
+                            bound.ColumnList[at] = Renamed(group[0], renamed);
+                            continue;
+                        }
+                    }
                 }
+                return Open("NotModelled.DuplicateOutputName", $"two output columns named '{same.Key}' (ACE renames one by a rule not identified)");
             }
             return null;
         }
 
         /// <summary>
-        /// DISTINCT's refusals (qualified.md "refusals of a SELECT's output", SQL-EQ): a Memo column is 3163, an OLE or
-        /// Binary one is named (3114 in SQL-EQ, its text not read here), an ORDER BY key that is not a select item is 3093.
+        /// DISTINCT's refusals (qualified.md "refusals of a SELECT's output", SQL-EQ): a Memo column is 3163, an OLE
+        /// column is 3114 (r-sql-2-3/dr-long-values #17), Binary stays named, an ORDER BY key that is not a select item is 3093.
         /// </summary>
         private SqlFailure? Distinct()
         {
             foreach (ResultColumn c in bound.ColumnList)
             {
-                if (c.Program.BareField is { } g && g.Column.TypeCode is NativeTypes.Ole or NativeTypes.Binary)
+                if (c.Program.BareField is { } g)
                 {
-                    return Open("NotModelled.DistinctLongBinary", "DISTINCT over an OLE or Binary field (3114, its text not read)");
+                    if (g.Column.TypeCode == NativeTypes.Ole)
+                    {
+                        // r-sql-2-3/dr-long-values #17: SELECT DISTINCT AM.Bn FROM AM fails ACE 3114.
+                        return SqlFailure.Ace(SqlPhase.Bind, 3114, $"Cannot include Memo, OLE, or Hyperlink Object when you select unique values ({c.Root?.Text ?? c.Name}).");
+                    }
+                    if (g.Column.TypeCode == NativeTypes.Binary)
+                    {
+                        return Open("NotModelled.DistinctLongBinary", "DISTINCT over a Binary field (only OLE 3114 is recorded)");
+                    }
                 }
                 if (c.Program.BareField is { } guidField && guidField.Column.TypeCode == NativeTypes.Guid)
                 {
@@ -4273,10 +4324,13 @@ public sealed class BoundSelect : IDisposable
         /// </summary>
         private void Computed(ResultColumn column, SyntaxNode root, GroupScope? group = null)
         {
-            // r-expr-1b/cmp-between-in, r-expr-1/pat-06-null-and-operand-order: Between and Like with a Null literal operand
-            // are 9 when Null, as the operators are; In stays 3 (Null In (1, 2) is 3 with a Null value).
+            // r-expr-1b/cmp-between-in, r-expr-1/pat-06-null-and-operand-order: constant Between/Like with a Null literal
+            // operand fold to 9 at open; field-bearing Between/Like stay bound Integer (3, Size 2)
+            // (r-sql-13b/between-null-mixed-types #167[4].1, r-sql-13b/like-null-pattern-edges #97[3].1);
+            // In stays 3 (Null In (1, 2) is 3 with a Null value).
             bool nullOperator = root is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Null }
-                || (root.Kind is SyntaxKind.Unary or SyntaxKind.Binary or SyntaxKind.Like or SyntaxKind.Between
+                || ((root.Kind is SyntaxKind.Unary or SyntaxKind.Binary
+                        || (root.Kind is SyntaxKind.Like or SyntaxKind.Between && column.Program.IsConstant))
                     && (IsNullLiteral(root.Left) || IsNullLiteral(root.Right) || root.Items.Any(IsNullLiteral)));
             StaticTypeResult result = StaticTypeOf(root, group);
             int? type = result.FieldType;
@@ -4290,6 +4344,12 @@ public sealed class BoundSelect : IDisposable
                 : type is not null && result.InnerMatchesDao ? ColumnTypeRule.Bound
                 : ColumnTypeRule.NotModelled;
             column.FieldType = nullOperator ? null : type;
+            // r-sql-13b/sub-exists-vs-in-null #57[1].2 vs #67[1].2: bare/parenthesized EXISTS(...) reports Field.Type 3,
+            // Field.Size 4, while NOT EXISTS(...) reports Field.Type 3, Field.Size 2.
+            if (root.Kind == SyntaxKind.Exists && column.TypeRule == ColumnTypeRule.Bound)
+            {
+                column.Size = 4;
+            }
             // qualified.md: 1 <> Null, False And Null, True Or Null, False Imp Null and Null Imp True are 3 (r-expr-1/d-logical-bitwise),
             // 7 & Null is 10 (the other operators' non-Null case is not recorded).
             column.NonNullType = nullOperator && root is { Kind: SyntaxKind.Binary, Operation: ScalarOperation.NotEqual or ScalarOperation.And or ScalarOperation.Or or ScalarOperation.Imp or ScalarOperation.Concatenate } ? type : null;
@@ -4402,8 +4462,29 @@ public sealed class BoundSelect : IDisposable
             { Kind: SyntaxKind.Unary, Operation: ScalarOperation.Negate } => StaticNegate(root, group),
             { Kind: SyntaxKind.Binary, Operation: ScalarOperation.Add or ScalarOperation.Subtract or ScalarOperation.Multiply
                 or ScalarOperation.Divide or ScalarOperation.IntegerDivide or ScalarOperation.Modulo or ScalarOperation.Power } => StaticArithmetic(root, group),
+            { Kind: SyntaxKind.Subquery } => StaticSubquery(root),
             _ => StaticTypeResult.Unknown,
         };
+
+        /// <summary>
+        /// Static Field.Type of a scalar subquery operand (r-sql-13b/sub-correlated-select-list #107[1].1:
+        /// <c>(SELECT Count(*) FROM JB) + 1</c> is Long 4, Size 4). Only inner Long (4) is recorded as an
+        /// outer-expression operand; other inner types stay <see cref="StaticTypeResult.Unknown"/>.
+        /// </summary>
+        private StaticTypeResult StaticSubquery(SyntaxNode node)
+        {
+            BoundSubquery? sub = bound.Subqueries.Find(s => s.Kind == SubqueryKind.Scalar && s.Site == node.Offset);
+            if (sub is null || sub.Plan.Columns.Count != 1)
+            {
+                return StaticTypeResult.Unknown;
+            }
+            ResultColumn inner = sub.Plan.Columns[0];
+            if (inner.TypeRule != ColumnTypeRule.Bound || inner.FieldType != 4)
+            {
+                return StaticTypeResult.Unknown;
+            }
+            return new(OperandKind.Long, 4, true);
+        }
 
         /// <summary>
         /// Static Field.Type of bare non-Null literals (r-wire/expr-literal-tags #6..#260, r-expr-1b/meta-conversion-field-types,

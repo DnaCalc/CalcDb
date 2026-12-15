@@ -34,7 +34,8 @@ public static unsafe class AssignmentConversion
         uint lcid,
         ExtendedDateTimeWriteMode dt2Mode = ExtendedDateTimeWriteMode.DaoTable,
         bool allowEmptyBstrBinaryNull = false,
-        bool allowDaoConversions = false)
+        bool allowDaoConversions = false,
+        bool allowEmptyLongBinary = false)
     {
         VarType vt = incoming.Type;
         if (vt == VarType.Null)
@@ -76,7 +77,7 @@ public static unsafe class AssignmentConversion
         {
             if (vt == (VarType.Array | VarType.UI1))
             {
-                return ByteArray(incoming);
+                return ByteArray(incoming, allowEmptyLongBinary);
             }
             if (allowEmptyBstrBinaryNull && vt == VarType.Bstr && (incoming.Pointer == 0 || Bstrs.Chars(incoming.Pointer).IsEmpty))
             {
@@ -249,11 +250,13 @@ public static unsafe class AssignmentConversion
     }
 
     /// <summary>
-    /// A one-dimensional VT_ARRAY|VT_UI1 into a Long Binary field: its bytes exactly, an empty array as Null (qualified.md
-    /// R-FMT-2 "Binary and OLE (public side)": table-recordset puts of all 256 byte values and 4,000 patterned bytes read
-    /// back exactly, empty arrays read back Null). Other shapes are not recorded.
+    /// A one-dimensional VT_ARRAY|VT_UI1 into a Long Binary field: its bytes exactly, an empty array as Null by default
+    /// (qualified.md R-FMT-2 "Binary and OLE (public side)": table-recordset puts of all 256 byte values and 4,000 patterned
+    /// bytes read back exactly, empty arrays read back Null; r-wire/ado-getrows-tags #296), or as a non-null 0-byte
+    /// <see cref="NativeKind.LongBinary"/> when <paramref name="allowEmptyLongBinary"/> is true (r-wire/ado-command-parameters
+    /// #461/#632: ADO Command.Execute binding an empty [0+0] adLongVarBinary parameter). Other shapes are not recorded.
     /// </summary>
-    private static ConversionResult ByteArray(in NativeVariant incoming)
+    private static ConversionResult ByteArray(in NativeVariant incoming, bool allowEmptyLongBinary)
     {
         if (incoming.Pointer == 0)
         {
@@ -266,7 +269,9 @@ public static unsafe class AssignmentConversion
         }
         if (shape[0].Count == 0)
         {
-            return new ConversionResult(NativeValue.Null);
+            return allowEmptyLongBinary
+                ? new ConversionResult(new NativeValue(NativeKind.LongBinary) { Bytes = [] })
+                : new ConversionResult(NativeValue.Null);
         }
         byte[] bytes = new ReadOnlySpan<byte>(SafeArrays.ElementPointer(incoming.Pointer, shape[0].Lower), shape[0].Count).ToArray();
         return new ConversionResult(new NativeValue(NativeKind.LongBinary) { Bytes = bytes });

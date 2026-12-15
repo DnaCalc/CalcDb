@@ -48,8 +48,23 @@ public static unsafe class SqlParameters
                 // evidence/r-wire/param-select-money-date-bool-decimal (d8946002a3.a1 #159..#210),
                 // evidence/r-wire/create-param (deb6f0bf2e.a1 #448..#474):
                 // Bit (Yes/No) parameter stores VT_I2 -1 (non-zero) or VT_I2 0 (zero) for recorded numeric tags
-                // (VT_BOOL, VT_UI1, VT_I2, VT_I4, finite VT_R8) and non-empty boolean/numeric strings; unrecorded
-                // tags (VT_DATE, VT_CURRENCY, VT_I8, VT_R4, non-finite VT_R8, empty VT_BSTR, VT_EMPTY) stay open.
+                // (VT_BOOL, VT_UI1, VT_I2, VT_I4, finite VT_R8), VT_EMPTY -> 0 (r-sql-13b/params-value-readback #138),
+                // finite VT_DATE -> -1/0 (r-sql-13b/params-values-other #110), and non-empty boolean/numeric strings;
+                // unrecorded tags (VT_CURRENCY, VT_I8, VT_R4, non-finite VT_R8/VT_DATE, empty VT_BSTR) stay open.
+                if (vt == VarType.Empty)
+                {
+                    adapted = new NativeVariant { Vt = (ushort)VarType.I2, Int64 = 0 };
+                    return null;
+                }
+                if (vt == VarType.Date)
+                {
+                    if (!double.IsFinite(value.Double))
+                    {
+                        return open;
+                    }
+                    adapted = new NativeVariant { Vt = (ushort)VarType.I2, Int64 = value.Double != 0.0 ? 0xFFFF : 0 };
+                    return null;
+                }
                 if (vt is VarType.Bool or VarType.UI1 or VarType.I2 or VarType.I4 or VarType.R8)
                 {
                     if (vt == VarType.R8 && !double.IsFinite(value.Double))
@@ -140,6 +155,12 @@ public static unsafe class SqlParameters
                 return open;
             }
             case 8:
+                if (vt == VarType.Empty)
+                {
+                    // r-sql-13b/params-value-readback #188: DateTime parameter stores VT_DATE 0 after Value = Empty.
+                    adapted = new NativeVariant { Vt = (ushort)VarType.Date, Double = 0.0 };
+                    return null;
+                }
                 if (vt == VarType.Bstr)
                 {
                     NativeVariant src = value;

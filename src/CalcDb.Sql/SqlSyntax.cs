@@ -243,12 +243,15 @@ public static class SqlParser
     private static readonly Dictionary<string, int> ParameterTypes = new(StringComparer.OrdinalIgnoreCase)
     {
         ["Bit"] = 1,
+        ["YesNo"] = 1,
         ["Byte"] = 2,
         ["Short"] = 3,
+        ["SmallInt"] = 3,
         ["Long"] = 4,
         ["Integer"] = 4,
         ["Int"] = 4,
         ["Currency"] = 5,
+        ["Money"] = 5,
         ["IEEESingle"] = 6,
         ["Single"] = 6,
         ["Real"] = 6,
@@ -257,6 +260,7 @@ public static class SqlParser
         ["Float"] = 7,
         ["Numeric"] = 7,
         ["DateTime"] = 8,
+        ["Date"] = 8,
         ["Binary"] = 9,
         ["Text"] = 10,
         ["Char"] = 10,
@@ -274,6 +278,8 @@ public static class SqlParser
         ["Variant"] = 0,
         ["TinyInt"] = 0,
         ["DateTimeExtended"] = 0,
+        ["Object"] = 0,
+        ["OLEObject"] = 0,
     };
 
     [Flags]
@@ -1486,17 +1492,18 @@ public static class SqlParser
                         _p++;
                     }
                     int digitsEnd = _p;
-                    if (type != 10 || digitsEnd == digits || !TakeSymbol(')'))
+                    bool allowsLength = (type == 10 && !typeWord.Equals("Value", StringComparison.OrdinalIgnoreCase)) || type == 9;
+                    if (!allowsLength || digitsEnd == digits || !TakeSymbol(')'))
                     {
-                        return Open("NotModelled.ParameterLength", $"a length on a {typeWord} parameter (only Text ( n ) is recorded)");
+                        return Open("NotModelled.ParameterLength", $"a length on a {typeWord} parameter (only Text/Char/VarChar/Binary ( n ) is recorded)");
                     }
                     if (!int.TryParse(s.AsSpan(digits, digitsEnd - digits), System.Globalization.CultureInfo.InvariantCulture, out int parsedSize))
                     {
-                        return Open("NotModelled.ParameterLength", $"Text parameter length '{s[digits..digitsEnd]}' overflows Int32");
+                        return Open("NotModelled.ParameterLength", $"parameter length '{s[digits..digitsEnd]}' overflows Int32");
                     }
                     textSize = parsedSize;
                 }
-                statement.Parameters.Add(new ParameterDeclaration(name, type, typeWord.ToUpperInvariant() switch { "VALUE" => null, "BIGINT" => 16, "DATETIME2" => 26, _ => type }, textSize));
+                statement.Parameters.Add(new ParameterDeclaration(name, type, typeWord.ToUpperInvariant() switch { "VALUE" => 0, "BIGINT" => 16, "DATETIME2" => 26, _ => type }, textSize));
             }
             while (TakeSymbol(','));
             return TakeSymbol(';') ? null : clause;
@@ -2168,6 +2175,7 @@ public static class SqlParser
                 }
                 return TakeSymbol(')') ? null : SqlFailure.Ace(SqlPhase.Parse, 3131, FromSyntaxError);
             }
+            bool bracketed = _p < s.Length && s[_p] == '[';
             string? name = Name();
             if (name is null)
             {
@@ -2186,6 +2194,39 @@ public static class SqlParser
                 }
                 source = new NamedSource(externalTable, extAlias, offset, ExternalConnect: name);
                 return null;
+            }
+            if (bracketed && TakeSymbol('.'))
+            {
+                ReadOnlySpan<char> trimmed = name.AsSpan().TrimStart();
+                if (trimmed.StartsWith("SELECT", StringComparison.OrdinalIgnoreCase)
+                    && (trimmed.Length == 6 || char.IsWhiteSpace(trimmed[6]) || trimmed[6] is '(' or '*'))
+                {
+                    // r-sql-13b/sub-derived-table-forms #35: Jet bracket-dot derived table [SELECT ...]. [AS] alias.
+                    var subParser = new Parser(name) { _armDepth = _armDepth + 1 };
+                    var inner = new SelectSyntax(name);
+                    SqlFailure? subFailure = subParser.QueryBody(inner);
+                    if (subFailure is null)
+                    {
+                        subParser.Skip();
+                        if (subParser._p < name.Length)
+                        {
+                            subFailure = SqlFailure.Ace(SqlPhase.Parse, 3131, FromSyntaxError);
+                        }
+                    }
+                    if (subFailure is not null)
+                    {
+                        inner.Dispose();
+                        return subFailure;
+                    }
+                    if (SourceAlias(out string? subAlias) is { } subAliasFailure)
+                    {
+                        inner.Dispose();
+                        return subAliasFailure;
+                    }
+                    source = new SubquerySource(inner, subAlias, offset);
+                    return null;
+                }
+                return SqlFailure.Ace(SqlPhase.Parse, 3131, FromSyntaxError);
             }
             if (IsWord("IN"))
             {

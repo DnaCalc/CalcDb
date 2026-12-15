@@ -223,7 +223,6 @@ public sealed unsafe class BinaryProjectionTests
     [InlineData("SELECT Sum(FOle) FROM W", "NotModelled.FieldType")]
     [InlineData("SELECT First(FBin) FROM W", "NotModelled.FieldType")]
     [InlineData("SELECT DISTINCT FBin FROM W", "NotModelled.DistinctLongBinary")]
-    [InlineData("SELECT DISTINCT FOle FROM W", "NotModelled.DistinctLongBinary")]
     [InlineData("SELECT FBin FROM W UNION SELECT FBin FROM W", "NotModelled.UnionType")]
     [InlineData("SELECT FOle FROM W UNION ALL SELECT FOle FROM W", "NotModelled.UnionType")]
     [InlineData("SELECT FBin FROM (SELECT FBin FROM W) AS S", "NotModelled.FieldType")]
@@ -235,6 +234,18 @@ public sealed unsafe class BinaryProjectionTests
         Assert.Null(plan);
         Assert.NotNull(failure);
         Assert.Equal(expectedNotModelled, failure!.NotModelled);
+    }
+
+    [Fact]
+    public void Distinct_over_ole_column_fails_ace_3114()
+    {
+        // evidence/r-sql-2-3/dr-long-values #17: SELECT DISTINCT AM.Bn FROM AM fails ACE 3114.
+        var db = new SqlFixture(WireDaoSha);
+        using BoundSelect? plan = BoundSelect.Prepare("SELECT DISTINCT FOle FROM W", db, out SqlFailure? failure);
+        Assert.Null(plan);
+        Assert.NotNull(failure);
+        Assert.Equal(3114, failure!.Number);
+        Assert.Equal("Cannot include Memo, OLE, or Hyperlink Object when you select unique values (FOle).", failure.Message);
     }
 
     [Fact]

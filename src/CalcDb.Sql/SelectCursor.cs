@@ -1741,6 +1741,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         private readonly List<NativeVariant> _slots = [];
         private readonly List<NativeVariant> _derivedSlots = [];
         private readonly List<NativeVariant[]>?[]? _joinedDerived = plan.Sources.Count > 1 && plan.Sources.Any(static s => s.Subquery is not null) ? new List<NativeVariant[]>[plan.Sources.Count] : null;
+        private readonly bool[]? _joinedDerivedOrdered = plan.Sources.Count > 1 && plan.Sources.Any(static s => s.Subquery is not null) ? new bool[plan.Sources.Count] : null;
         private readonly int[]? _joinedDerivedRow = plan.Sources.Count > 1 && plan.Sources.Any(static s => s.Subquery is not null) ? CreateNegOneArray(plan.Sources.Count) : null;
         private readonly List<NativeVariant> _complexSlots = [];
         private readonly List<NativeVariant> _keys = [];
@@ -1763,6 +1764,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         private int _group = -1;
         private int _derivedRow = -1;
         private bool _joinOrderIdentified;
+        private int _distinctRowSource = -1;
         private string? _joinOrderOpenReason;
         private TextCollation? Collation => plan.Context.DatabaseOrder;
 
@@ -1881,12 +1883,12 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
 
         public Prepared? Run(out SqlFailure? failure)
         {
-            if (plan.Predicate == SelectPredicate.DistinctRow && (plan.Sources.Count != 1 || plan.Sources[0].Subquery is not null || plan.Grouped))
+            if (plan.Predicate == SelectPredicate.DistinctRow && !IsDistinctRowSupported(out _distinctRowSource))
             {
-                // qualified.md R-SQL-3 SQL-DR-01..05: single-table DISTINCTROW never merges equal rows (r-sql-2-3/dr-long-values,
-                // r-def-cursor-dao/prov-distinct-distinctrow-plain); joined/grouped/subquery DISTINCTROW deduplication stays open
-                // at execution/cursor open while binding remains available for QueryDef.Parameters()/Fields() (r-cat-1/querydefs 7[7]).
-                failure = SqlFailure.Open(SqlPhase.Bind, "NotModelled.DistinctRow", "DISTINCTROW over joins, derived tables, or grouped queries (R-SQL-3 SQL-DR)");
+                // qualified.md R-SQL-3 SQL-DR-01..05: single-table, single saved/derived query, and ungrouped base-table
+                // joins with 0, 1, or all contributing base sources are modelled (r-sql-2-3/dr-*); grouped DISTINCTROW,
+                // joined derived tables, and multi-source proper subsets stay refused at cursor open.
+                failure = SqlFailure.Open(SqlPhase.Bind, "NotModelled.DistinctRow", "DISTINCTROW over grouped queries, joined derived tables, or multi-source proper subsets (R-SQL-3 SQL-DR)");
                 return null;
             }
             int n = plan.ColumnList.Count;
@@ -3875,11 +3877,18 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 innerOrderKnown = true;
             }
 
-            _joinOrderIdentified = kind is ResultKind.Snapshot or ResultKind.Dynaset
-                && singlePage
+            bool textUnindexedSnapshot = kind == ResultKind.Snapshot
+                && two.Form is TwoTableJoinForm.InnerEquality or TwoTableJoinForm.LeftEquality
+                && two.LeftKey!.TypeCode == Format.NativeTypes.Text
+                && two.RightKey!.TypeCode == Format.NativeTypes.Text
+                && two.LeftIndex is null
+                && two.RightIndex is null;
+            _joinOrderIdentified = singlePage
                 && count0 <= 6 && count1 <= 6
-                && two.LeftKey!.TypeCode == Format.NativeTypes.Long
-                && two.RightKey!.TypeCode == Format.NativeTypes.Long
+                && ((kind is ResultKind.Snapshot or ResultKind.Dynaset
+                        && two.LeftKey!.TypeCode == Format.NativeTypes.Long
+                        && two.RightKey!.TypeCode == Format.NativeTypes.Long)
+                    || textUnindexedSnapshot)
                 && !two.WhereTouchesBothOrIndexed
                 && innerOrderKnown;
 
@@ -4200,9 +4209,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     bool rightPreserved = join.Kind == JoinKind.Right;
                     (List<RowId?[]> outer, List<RowId?[]> inner) = rightPreserved ? (right, left) : (left, right);
                     var list = new List<RowId?[]>();
+                    int maxMatchesPerOuter = 0;
                     foreach (RowId?[] o in outer)
                     {
-                        bool matched = false;
+                        int matches = 0;
                         foreach (RowId?[] i in inner)
                         {
                             var t = new RowId?[width];
@@ -4219,14 +4229,36 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             }
                             if (test == RowTest.Match)
                             {
-                                matched = true;
+                                matches++;
                                 list.Add(t);
                             }
                         }
-                        if (!matched && join.Kind != JoinKind.Inner)
+                        if (matches > maxMatchesPerOuter)
+                        {
+                            maxMatchesPerOuter = matches;
+                        }
+                        if (matches == 0 && join.Kind != JoinKind.Inner)
                         {
                             list.Add((RowId?[])o.Clone());
                         }
+                    }
+                    if (ReferenceEquals(join, plan.Tree)
+                        && kind == ResultKind.Snapshot
+                        && plan.Where is null
+                        && join.Kind is JoinKind.Inner or JoinKind.Left
+                        && join.OnSyntax.Syntax.Root is { Kind: SyntaxKind.Binary, Operation: ScalarOperation.Equal }
+                        && join.Left is TableNode leftTable && plan.Sources[leftTable.Slots[0]].Subquery is not null
+                        && join.Right is TableNode rightTable && plan.Sources[rightTable.Slots[0]].Subquery is not null
+                        && _joinedDerivedOrdered![leftTable.Slots[0]]
+                        && _joinedDerivedOrdered[rightTable.Slots[0]]
+                        && left.Count <= 6 && right.Count <= 6
+                        && (join.Kind == JoinKind.Left || maxMatchesPerOuter <= 1))
+                    {
+                        // r-sql-1/b-saved-nesting #26 (QL AS a INNER JOIN QL2 AS b) and r-sql-13b/sub-derived-table-forms #75
+                        // ((SELECT a FROM JA) AS d LEFT JOIN (SELECT b FROM JB) AS e): two-way Snapshot equality INNER/LEFT
+                        // join over small ordered derived/saved sources (without ambiguous INNER multi-matches) preserves
+                        // left-outer, right-inner row order.
+                        _joinOrderIdentified = true;
                     }
                     return list;
                 }
@@ -4283,6 +4315,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 return null;
             }
             var subRows = new List<NativeVariant[]>();
+            bool childUnordered = false;
             try
             {
                 child.MoveFirst();
@@ -4300,7 +4333,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         {
                             continue;
                         }
-                        if (!child.Read(c, out NativeVariant v, out SqlFailure? read, anyOrder: true, out _))
+                        if (!child.Read(c, out NativeVariant v, out SqlFailure? read, anyOrder: true, out bool rowUnordered))
                         {
                             for (int clean = 0; clean < c; clean++)
                             {
@@ -4309,6 +4342,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             failure = read! with { Phase = SqlPhase.Open };
                             return null;
                         }
+                        childUnordered |= rowUnordered;
                         row[c] = Copy(v);
                     }
                     subRows.Add(row);
@@ -4320,6 +4354,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     return null;
                 }
                 _joinedDerived[sourceIndex] = subRows;
+                _joinedDerivedOrdered![sourceIndex] = !childUnordered;
                 subRows = null!;
                 return _joinedDerived[sourceIndex];
             }
@@ -4385,6 +4420,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 {
                     return null;
                 }
+            }
+            else if (plan.Predicate == SelectPredicate.DistinctRow && _distinctRowSource >= 0)
+            {
+                rows = DistinctRow(rows, _distinctRowSource);
             }
             if (plan.Tree is not null && !_joinOrderIdentified && !plan.Grouped && plan.Predicate != SelectPredicate.Distinct && plan.Order.Count == 0 && rows.Count > 1)
             {
@@ -5849,6 +5888,115 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         /// DISTINCT (qualified.md SQL-EQ, PAR-ORDER): every projected value is read at open; rows equal under the relational
         /// order are one row, shown by the first in scan order; the rows come out ascending.
         /// </summary>
+        private bool IsDistinctRowSupported(out int singleSource)
+        {
+            singleSource = -1;
+            if (plan.Grouped || plan.Sources.Count == 0)
+            {
+                return false;
+            }
+            if (plan.Sources.Count == 1)
+            {
+                // r-sql-2-3/dr-participation #17, dr-long-values #9, r-def-cursor-dao/prov-distinct-distinctrow-plain:
+                // single base table never merges rows. r-sql-2-3/dr-calc-saved-outer #17 (SELECT DISTINCTROW QAB.Label FROM QAB):
+                // single saved/derived query does not deduplicate across the saved-query boundary.
+                return true;
+            }
+            // All retained joined DISTINCTROW records (r-sql-2-3/dr-whole-row, dr-participation, dr-long-values,
+            // dr-calc-saved-outer, dr-updatable) are two-table INNER/LEFT base-table joins without ORDER BY.
+            if (plan.Sources.Count != 2
+                || plan.Tree is not JoinNode { Kind: JoinKind.Inner or JoinKind.Left }
+                || plan.Sources.Any(static s => s.Subquery is not null)
+                || plan.ColumnList.Any(static c => c.Program.UsesSubqueries))
+            {
+                return false;
+            }
+            uint mask = 0;
+            int count = 0;
+            int sole = -1;
+            foreach (ResultColumn c in plan.ColumnList)
+            {
+                foreach (ColumnBinding f in c.Program.Fields)
+                {
+                    uint bit = 1u << f.Source;
+                    if ((mask & bit) == 0)
+                    {
+                        mask |= bit;
+                        count++;
+                        sole = f.Source;
+                    }
+                }
+            }
+            if (count == 0 || count == plan.Sources.Count)
+            {
+                // r-sql-2-3/dr-calc-saved-outer #5, #13, #21; r-sql-2-3/dr-participation #9:
+                // 0 contributing base sources or all base sources contributing keep every join row without dedup.
+                return true;
+            }
+            if (count == 1)
+            {
+                if (plan.Order.Count > 0)
+                {
+                    return false;
+                }
+                // r-sql-2-3/dr-whole-row #5, #17; dr-participation #5, #21, #25, #29; dr-long-values #5;
+                // dr-calc-saved-outer #9, #25; dr-updatable #5: single contributing base source deduplicates by RowId.
+                singleSource = sole;
+                return true;
+            }
+            return false;
+        }
+
+        private List<ResultRow> DistinctRow(List<ResultRow> roots, int sourceSlot)
+        {
+            int width = readers.Length;
+            var seen = new HashSet<RowId?>();
+            var kept = new List<ResultRow>(roots.Count);
+            uint? singlePage = null;
+            bool allSamePage = true;
+            foreach (ResultRow r in roots)
+            {
+                RowId? id = _tuples[(r.Tuple * width) + sourceSlot];
+                if (seen.Add(id))
+                {
+                    kept.Add(r);
+                    if (id is { } nonNull)
+                    {
+                        if (singlePage is null)
+                        {
+                            singlePage = nonNull.Page;
+                        }
+                        else if (singlePage.Value != nonNull.Page)
+                        {
+                            allSamePage = false;
+                        }
+                    }
+                }
+            }
+            kept.Sort((x, y) => CompareNullableRowId(_tuples[(x.Tuple * width) + sourceSlot], _tuples[(y.Tuple * width) + sourceSlot]));
+            // RowId-ascending order is established on single-page small (<= 6 rows) contributing sources
+            // (Snapshot or unindexed Dynaset, matching r-sql-2-3/dr-*). Larger/multi-page/indexed Dynasets stay unnamed.
+            _joinOrderIdentified = allSamePage
+                && kept.Count <= 6
+                && (kind == ResultKind.Snapshot
+                    || (kind == ResultKind.Dynaset && plan.Sources[sourceSlot].Table.PhysicalIndexes.Count == 0));
+            return kept;
+        }
+
+        private static int CompareNullableRowId(RowId? a, RowId? b)
+        {
+            if (a is null)
+            {
+                return b is null ? 0 : -1;
+            }
+            if (b is null)
+            {
+                return 1;
+            }
+            int page = a.Value.Page.CompareTo(b.Value.Page);
+            return page != 0 ? page : a.Value.Row.CompareTo(b.Value.Row);
+        }
+
         private List<ResultRow>? Distinct(List<ResultRow> roots, out SqlFailure? failure)
         {
             failure = null;

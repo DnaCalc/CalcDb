@@ -35,6 +35,7 @@ internal static class UnionTypes
         var types = new List<int>();
         bool nullFirst = false;
         bool hasNull = false;
+        bool hasCsngArm = false;
         for (int a = 0; a < arms.Count; a++)
         {
             ResultColumn c = arms[a].ColumnList[column];
@@ -44,11 +45,23 @@ internal static class UnionTypes
                 hasNull = true;
                 continue;
             }
-            if (c.TypeRule != ColumnTypeRule.Bound || c.FieldType is not int t)
+            // r-sql-13b/union-dedup-cross-type #45, #135: CSng(...) has FieldType 7 (Double) with TypeRule NotModelled
+            // on standalone SELECT (StaticFieldTypeTests), while UNION widens CSng(...) with CDbl(...) to Double (7, Size 8).
+            bool csngArm = c.TypeRule == ColumnTypeRule.NotModelled
+                && c.Origin == ColumnOrigin.Expression
+                && c.FieldType == 7
+                && c.Root is { Kind: SyntaxKind.Call, Text: { } fn }
+                && fn.Equals("CSng", StringComparison.OrdinalIgnoreCase);
+            if ((!csngArm && c.TypeRule != ColumnTypeRule.Bound) || c.FieldType is not int t)
             {
                 return Open($"arm {a + 1}'s column {column + 1} has no identified static type ({c.TypeOpen})");
             }
+            hasCsngArm |= csngArm;
             types.Add(t);
+        }
+        if (hasCsngArm && (hasNull || !types.All(static t => t == 7)))
+        {
+            return Open("CSng(...) UNION arm paired with a non-Double arm is not recorded");
         }
         if (types.Count == 0)
         {
@@ -116,6 +129,14 @@ internal static class UnionTypes
             5 or 7 or 8 => 8,
             10 when types.Any(t => t != 10) => 255,
             10 when arms.All(a => a.ColumnList[column].Size is 255 or null) && arms.Any(a => a.ColumnList[column].Size is 255) => 255,
+            // r-sql-13b/union-dedup-cross-type #75, #85, #95: all-expression Text/Null UNIONs report Field.Size 255.
+            10 when arms.All(a => a.ColumnList[column].Size is null && a.ColumnList[column].Origin == ColumnOrigin.Expression) => 255,
+            // r-sql-13b/union-all-numeric-ladder #267 (yn -> 1), #277 (l -> 4) and r-sql-1/union-types, union-types-mdb #499
+            // (TEXT(60) t -> 120 UTF-16 bytes): pure UNION ALL widened to Memo reports the first arm's raw byte width.
+            // r-sql-1/union-types, union-types-mdb #370 (t UNION m -> 0): pure distinct UNION widened to Memo reports 0.
+            12 when armAll.All(static all => all) && arms[0].ColumnList[column].FieldType is 1 or 4 && arms[0].ColumnList[column].Size is int firstFixedSize => firstFixedSize,
+            12 when armAll.All(static all => all) && arms[0].ColumnList[column].FieldType == 10 && arms[0].ColumnList[column].Size is int firstTextChars and > 0 => firstTextChars * 2,
+            12 when armAll.All(static all => !all) && arms[0].ColumnList[column].FieldType == 10 => 0,
             _ => null,
         };
         return null;
@@ -151,7 +172,8 @@ internal static class UnionTypes
         }
         if (types.Any(t => t == 8))
         {
-            return types.All(t => t is 7 or 8) ? 10 : null;
+            // r-sql-1/union-types (Date + Double -> Text 10) and r-sql-13b/union-dedup-cross-type #105 (Date + Long -> Text 10, Size 255).
+            return types.All(t => t is 4 or 7 or 8) ? 10 : null;
         }
         if (types.Any(t => t == 6))
         {
