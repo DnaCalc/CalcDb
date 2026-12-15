@@ -857,15 +857,9 @@ public sealed unsafe class AdoReadViewBulkAndPropsTests
 
             nint srvDecRs = New(OwnRecordset);
             Assert.Null(Put(srvDecRs, "CursorLocation", 2).Failure);
-            Assert.Null(Call(srvDecRs, "Open", "SELECT ID, FDec FROM W WHERE ID = 1304", new Dispatch(wCn), 3, 1, 1).Failure);
-            nint srvFlds = (nint)Get(srvDecRs, "Fields")!;
-            nint srvFDec = (nint)Call(srvFlds, "Item", 1).Value!;
-            Outcome srvRead = TryGet(srvFDec, "Value");
-            Assert.Equal(HResults.E_NOTIMPL, srvRead.Failure!.Value.Scode);
-            Assert.Contains("NotModelled.AdoPrecision38Decimal", srvRead.Failure!.Value.Description);
-            Release(srvFDec);
-            Release(srvFlds);
-            Assert.Null(Call(srvDecRs, "Close").Failure);
+            Outcome srvOpen = Call(srvDecRs, "Open", "SELECT ID, FDec FROM W WHERE ID = 1304", new Dispatch(wCn), 3, 1, 1);
+            Assert.Equal(HResults.E_NOTIMPL, srvOpen.Failure!.Value.Scode);
+            Assert.Contains("NotModelled.AdoPrecision38Decimal", srvOpen.Failure!.Value.Description);
             Release(srvDecRs);
         }
         finally
