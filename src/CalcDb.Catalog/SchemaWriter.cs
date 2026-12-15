@@ -1135,7 +1135,7 @@ public sealed partial class SchemaWriter
             {
                 return new SchemaRefusal(null, "CREATE TABLE combining a 2-column PRIMARY KEY with UNIQUE, FOREIGN KEY, NOT NULL (non-ADO), or Memo/Ole columns is not recorded (evidence/r-q34-ddl-sweep/fk-table-2col-accdb-dao records a standalone 2-column PRIMARY KEY)");
             }
-            if (IndexRefusal(pk, fieldTypes, allowText: pk.Fields.Count == 2 || (pk.Fields.Count == 1 && request.Route == SchemaRoute.Sql)) is { } pkRefused)
+            if (IndexRefusal(pk, fieldTypes, allowText: pk.Fields.Count == 2 || (pk.Fields.Count == 1 && request.Route == SchemaRoute.Sql), route: request.Route) is { } pkRefused)
             {
                 return pkRefused;
             }
@@ -13485,9 +13485,10 @@ public sealed partial class SchemaWriter
             {
                 return new SchemaRefusal(null, $"DAO Relation '{fk.Name}' with dbRelationUnique on populated child table '{childTableName}' is not recorded (qualified.md r-q47 Open)");
             }
-            if (isSelfRef && childTable.RowCount > 0)
+            if (isSelfRef && childTable.RowCount > 0
+                && (!isDao || fk.Unique || fk.OnUpdateCascade || fk.Fields.Count != 1 || matchedChildCols[0].TypeCode != NativeTypes.Long))
             {
-                return new SchemaRefusal(null, $"self-referencing DAO Relation '{fk.Name}' on populated table '{childTableName}' is not recorded (evidence/r-q47-bigint-expr-edges/rel-selfref-unique-* records empty Node)");
+                return new SchemaRefusal(null, $"self-referencing DAO Relation '{fk.Name}' on populated table '{childTableName}' is not recorded (evidence/r-q47-bigint-expr-edges/rel-selfref-unique-* records empty Node; r-def-cat-txn/cat-rel-self-reference-* records populated 1-col Long plain/delete-cascade)");
             }
 
             if (!isDao)
@@ -13777,9 +13778,12 @@ public sealed partial class SchemaWriter
                 }
                 if (anyNull)
                 {
-                    if (route == SchemaRoute.Dao)
+                    // evidence/r-def-cat-txn/cat-rel-self-reference-plain (306145f8bc.a1 #15),
+                    // evidence/r-def-cat-txn/cat-rel-self-reference-cascade (304e55f8dd.a1 #15):
+                    // enforced 1-column DAO Relation admits NULL foreign-key values on existing rows (e.g. (1, Null, 'root')).
+                    if (route == SchemaRoute.Dao && childCols.Length != 1)
                     {
-                        return new SchemaRefusal(null, $"enforced DAO Relation '{fkName}' over a child table with NULL foreign-key values is not recorded");
+                        return new SchemaRefusal(null, $"enforced compound DAO Relation '{fkName}' over a child table with NULL foreign-key values is not recorded");
                     }
                     continue;
                 }
@@ -16267,6 +16271,16 @@ public sealed partial class SchemaWriter
             byte tc = matchedFields[i].TypeCode;
             if (tc == NativeTypes.Long || (allowText && tc == NativeTypes.Text))
             {
+                continue;
+            }
+            if (tc == NativeTypes.Integer
+                && !allowExtendedCreateIndexTypes
+                && route == SchemaRoute.Sql
+                && index.PrimaryKey
+                && index.Fields.Count == 1
+                && !(index.Descending is { Count: > 0 } && index.Descending[0]))
+            {
+                // evidence/r-def-cat-txn/cat-rel-type-pairs (faee8cb732.a1 #7: CREATE TABLE P_Int (ID SMALLINT CONSTRAINT PK_PI PRIMARY KEY)).
                 continue;
             }
             if (allowExtendedCreateIndexTypes && tc is NativeTypes.Double or NativeTypes.DateTime or NativeTypes.Guid or NativeTypes.Memo

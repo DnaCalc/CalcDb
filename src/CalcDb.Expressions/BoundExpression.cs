@@ -415,6 +415,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
         Binary,
         GuidTextParamEqual,
         LongUndeclaredParamEqual,
+        NumericLiteralUndeclaredParamEqual,
         Ternary,
 
         /// <summary>Like with a constant compiled pattern; <see cref="Instruction.Flag"/> marks a subject that leads an index.</summary>
@@ -1211,6 +1212,83 @@ public sealed unsafe partial class BoundExpression : IDisposable
                         }
                         break;
                     }
+                case Op.NumericLiteralUndeclaredParamEqual:
+                    {
+                        // evidence/r-expr-1/b-floating-fidelity (b3769829ab.a1 #95..#155):
+                        // SELECT [u] AS v, [u] = 0 AS z FROM One where [u] is an undeclared parameter
+                        // ("-0" -> -1, "4.94065645841247E-324"/"1.401298E-45" -> 0, "nan"/"inf"/"-inf" -> 3464).
+                        Slot literalSlot = ins.Flag ? stack[sp - 2] : stack[sp - 1];
+                        Slot paramSlot = ins.Flag ? stack[sp - 1] : stack[sp - 2];
+                        bool anyNull = literalSlot.Value.Vt == (ushort)VarType.Null || paramSlot.Value.Vt == (ushort)VarType.Null;
+                        ScalarDescriptor eqDesc = _descriptors[ins.Descriptor];
+                        if (anyNull)
+                        {
+                            Release(ref stack[sp - 1]);
+                            Release(ref stack[sp - 2]);
+                            sp -= 2;
+                            r = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Null });
+                            break;
+                        }
+                        if (paramSlot.Value.Vt == (ushort)VarType.Bstr)
+                        {
+                            ScalarOutcome numConv = ScalarKernel.Apply(
+                                ScalarDescriptor.Unary(ScalarOperation.CDbl, eqDesc.Site, OperandContract.Expression),
+                                paramSlot.Value,
+                                _active);
+                            if (!numConv.Succeeded)
+                            {
+                                Release(ref stack[sp - 1]);
+                                Release(ref stack[sp - 2]);
+                                sp -= 2;
+                                if (numConv.Failure.Kind == ScalarFailureKind.NotModelled)
+                                {
+                                    r = numConv;
+                                    break;
+                                }
+                                if (numConv.Failure.Number == AceError.TypeMismatch)
+                                {
+                                    r = ScalarOutcome.Fail(ScalarFailure.Ace(AceError.TypeMismatch, eqDesc.Site, ScalarOperation.Equal));
+                                    break;
+                                }
+                                LastFailure = ExpressionFailure.Open(
+                                    ExpressionPhase.Evaluate,
+                                    "NotModelled.ParameterComparison",
+                                    $"comparing an undeclared parameter whose CDbl conversion failed with ACE {numConv.Failure.Number} against a numeric literal");
+                                Unwind(sp);
+                                return false;
+                            }
+                            NativeVariant leftVal = ins.Flag ? literalSlot.Value : numConv.Value;
+                            NativeVariant rightVal = ins.Flag ? numConv.Value : literalSlot.Value;
+                            r = ScalarKernel.Apply(eqDesc, leftVal, rightVal, _active);
+                            numConv.Clear();
+                            Release(ref stack[sp - 1]);
+                            Release(ref stack[sp - 2]);
+                            sp -= 2;
+                            booleanTag = r.Succeeded && r.Value.Vt == (ushort)VarType.I2;
+                            break;
+                        }
+                        if (paramSlot.Value.Vt is (ushort)VarType.UI1 or (ushort)VarType.I2 or (ushort)VarType.I4
+                            or (ushort)VarType.R4 or (ushort)VarType.R8 or (ushort)VarType.Currency or (ushort)VarType.Decimal)
+                        {
+                            NativeVariant leftVal = stack[sp - 2].Value;
+                            NativeVariant rightVal = stack[sp - 1].Value;
+                            r = ScalarKernel.Apply(eqDesc, leftVal, rightVal, _active);
+                            Release(ref stack[sp - 1]);
+                            Release(ref stack[sp - 2]);
+                            sp -= 2;
+                            booleanTag = r.Succeeded && r.Value.Vt == (ushort)VarType.I2;
+                            break;
+                        }
+                        Release(ref stack[sp - 1]);
+                        Release(ref stack[sp - 2]);
+                        sp -= 2;
+                        LastFailure = ExpressionFailure.Open(
+                            ExpressionPhase.Evaluate,
+                            "NotModelled.ParameterComparison",
+                            "comparing an undeclared parameter with a non-text/non-numeric value against a numeric literal");
+                        Unwind(sp);
+                        return false;
+                    }
                 default:
                     r = Between(ref sp, ins);
                     break;
@@ -1615,16 +1693,6 @@ public sealed unsafe partial class BoundExpression : IDisposable
             }
             else if (_active.TextOrder is { } textOrder)
             {
-                if (ContainsHalfwidthOrFullwidth(s1) || ContainsHalfwidthOrFullwidth(s2))
-                {
-                    // r-def-expr-sql/str-stored-instr-strcomp (#305, #2433): ACE returns 0 for InStr('\uFF21', 'a') and
-                    // InStr(1, '\uFF21', 'A', 1), whereas ExpressionContext.TextOrder folds width (NORM_IGNOREWIDTH).
-                    LastFailure = ExpressionFailure.Open(
-                        ExpressionPhase.Evaluate,
-                        "NotModelled.InStrWidthFold",
-                        "InStr text compare with halfwidth/fullwidth form (r-def-expr-sql/str-stored-instr-strcomp)");
-                    return false;
-                }
                 TextSearchStatus searchStatus = TrySearchText(s1[(start - 1)..], s2, textOrder, isInStr: true, out int relPos);
                 if (searchStatus == TextSearchStatus.UnrecordedSortOrder)
                 {
@@ -1632,6 +1700,14 @@ public sealed unsafe partial class BoundExpression : IDisposable
                         ExpressionPhase.Evaluate,
                         "NotModelled.SortOrder",
                         $"InStr text compare outside recorded non-General repertoire ({textOrder.Identity})");
+                    return false;
+                }
+                if (searchStatus == TextSearchStatus.WidthFold)
+                {
+                    LastFailure = ExpressionFailure.Open(
+                        ExpressionPhase.Evaluate,
+                        "NotModelled.InStrWidthFold",
+                        "InStr text compare with unrecorded halfwidth/fullwidth fold");
                     return false;
                 }
                 if (searchStatus == TextSearchStatus.VariableLengthCollation)
@@ -1919,19 +1995,40 @@ public sealed unsafe partial class BoundExpression : IDisposable
             }
             else if (_active.TextOrder is { } textOrder)
             {
-                if (!s1.IsEmpty && !s2.IsEmpty && (s1.IndexOf('\0') >= 0 || s2.IndexOf('\0') >= 0))
+                // r-expr-1b/str-strcomp-and-text-operators (StrComp(Chr(0), '', 1) = 1),
+                // r-def-expr-sql/str-self-join-equality-classes (#21: "" matches only "", never "\0"/"\uFFFE"/"\u00AD"/"\u200B"):
+                // empty vs non-empty orders empty first before collation/NUL stripping.
+                if (s1.IsEmpty && s2.IsEmpty)
                 {
-                    // r-def-expr-sql/str-stored-instr-strcomp (#5805, #5820, #7411, #7426): ACE returns 0 for
-                    // StrComp('a' & Chr(0), 'a', 1) and StrComp(Chr(0) & 'a', 'a', 1) (and against 'A'), whereas
-                    // ExpressionContext.TextOrder splits on U+0000 (empty vs non-empty stays matched for
-                    // r-expr-1b/str-strcomp-and-text-operators StrComp(Chr(0), '') = 1).
-                    LastFailure = ExpressionFailure.Open(
-                        ExpressionPhase.Evaluate,
-                        "NotModelled.StrCompEmbeddedNul",
-                        "StrComp text compare with U+0000 in a non-empty comparison (r-def-expr-sql/str-stored-instr-strcomp)");
-                    return false;
+                    cmp = 0;
                 }
-                if (!textOrder.TryCompare(s1, s2, out cmp))
+                else if (s1.IsEmpty)
+                {
+                    cmp = -1;
+                }
+                else if (s2.IsEmpty)
+                {
+                    cmp = 1;
+                }
+                else if (s1.IndexOf('\0') >= 0 || s2.IndexOf('\0') >= 0)
+                {
+                    // r-def-expr-sql/str-stored-instr-strcomp (#5805, #5820, #7411, #7426) and
+                    // r-def-expr-sql/str-self-join-equality-classes (#21): in non-empty StrComp text compare,
+                    // U+0000 is ignored (zero collation weight), so "a\0" == "a", "\0a" == "a", "\0" == "\uFFFE".
+                    ReadOnlySpan<char> c1 = StripNuls(s1, stackalloc char[256], out char[]? rented1);
+                    ReadOnlySpan<char> c2 = StripNuls(s2, stackalloc char[256], out char[]? rented2);
+                    _ = rented1;
+                    _ = rented2;
+                    if (!textOrder.TryCompare(c1, c2, out cmp))
+                    {
+                        LastFailure = ExpressionFailure.Open(
+                            ExpressionPhase.Evaluate,
+                            "NotModelled.SortOrder",
+                            $"StrComp database compare outside recorded non-General repertoire ({textOrder.Identity})");
+                        return false;
+                    }
+                }
+                else if (!textOrder.TryCompare(s1, s2, out cmp))
                 {
                     LastFailure = ExpressionFailure.Open(
                         ExpressionPhase.Evaluate,
@@ -1959,6 +2056,27 @@ public sealed unsafe partial class BoundExpression : IDisposable
             }
             sp = first;
         }
+    }
+
+    private static ReadOnlySpan<char> StripNuls(ReadOnlySpan<char> input, Span<char> scratch, out char[]? heap)
+    {
+        heap = null;
+        if (input.IndexOf('\0') < 0)
+        {
+            return input;
+        }
+        Span<char> dest = input.Length <= scratch.Length
+            ? scratch
+            : (heap = new char[input.Length]);
+        int written = 0;
+        for (int i = 0; i < input.Length; i++)
+        {
+            if (input[i] != '\0')
+            {
+                dest[written++] = input[i];
+            }
+        }
+        return dest[..written];
     }
 
     private static bool IsHalfwidthOrFullwidth(char c) => c is >= '\uFF00' and <= '\uFFEF';
@@ -2066,7 +2184,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
     {
         int sliceVarChars = CountVariableLengthCollationChars(slice);
         bool needleHasVarChars = ContainsVariableLengthCollationChar(needle);
-        bool checkWidthFold = !isInStr && (ContainsHalfwidthOrFullwidth(slice) || ContainsHalfwidthOrFullwidth(needle));
+        bool checkWidthFold = ContainsHalfwidthOrFullwidth(slice) || ContainsHalfwidthOrFullwidth(needle);
         if (sliceVarChars == 0 && !needleHasVarChars)
         {
             for (int i = 0; i + needle.Length <= slice.Length; i++)
@@ -2132,6 +2250,17 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     if (isInStr && w == 1 && (slice[i] is 'æ' or 'Æ') && needle.Equals("ae", StringComparison.OrdinalIgnoreCase))
                     {
                         continue;
+                    }
+                    // r-def-expr-sql/str-stored-instr-strcomp (#15[6], ID 9: InStr("\uFEFFbom", "b") = 1):
+                    // leading U+FEFF (BOM) at index 0 is zero-weight in InStr text compare and matches starting at 0.
+                    if (isInStr && i == 0 && w == needle.Length + 1 && slice[0] == '\uFEFF'
+                        && !(w < slice.Length && IsCombiningMark(slice[w]))
+                        && !checkWidthFold
+                        && textOrder.TryCompare(slice.Slice(1, needle.Length), needle, out int afterBomCmp)
+                        && afterBomCmp == 0)
+                    {
+                        matchIndex = 0;
+                        return TextSearchStatus.Found;
                     }
                     matchIndex = -1;
                     return TextSearchStatus.VariableLengthCollation;
@@ -2860,6 +2989,25 @@ public sealed unsafe partial class BoundExpression : IDisposable
                         Bound leftParam = Bind(node.Left!, at);
                         Bound rightParam = Bind(node.Right!, at + 1);
                         Program.Add(new Instruction(Op.LongUndeclaredParamEqual, 0, -1, Flag: !leftLongField));
+                        return new Bound(StaticType.Boolean, BooleanExpression, Math.Max(leftParam.Depth, rightParam.Depth + 1));
+                    }
+                }
+            }
+            if (node.Operation == ScalarOperation.Equal)
+            {
+                bool leftNumLit = node.Left is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Number };
+                bool rightNumLit = !leftNumLit && node.Right is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Number };
+                if (leftNumLit || rightNumLit)
+                {
+                    SyntaxNode other = leftNumLit ? node.Right! : node.Left!;
+                    if (schema.Substitute(other) is { Origin: OperandOrigin.Parameter, IsDeclaredParameter: false })
+                    {
+                        // evidence/r-expr-1/b-floating-fidelity (b3769829ab.a1 #95..#155):
+                        // SELECT [u] AS v, [u] = 0 AS z FROM One parses undeclared parameter text via CDbl for numeric comparison.
+                        Bound leftParam = Bind(node.Left!, at);
+                        Bound rightParam = Bind(node.Right!, at + 1);
+                        int desc = Descriptor(ScalarOperation.Equal, node.Offset, 2, OperandContract.Expression, OperandContract.Expression);
+                        Program.Add(new Instruction(Op.NumericLiteralUndeclaredParamEqual, 0, desc, Flag: leftNumLit));
                         return new Bound(StaticType.Boolean, BooleanExpression, Math.Max(leftParam.Depth, rightParam.Depth + 1));
                     }
                 }

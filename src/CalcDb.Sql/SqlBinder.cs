@@ -314,6 +314,12 @@ public enum ColumnTypeRule : byte
     /// the evaluator's inner values, which DAO converts to that type.
     /// </summary>
     NotModelled,
+
+    /// <summary>
+    /// Two undeclared parameters subtracted (<c>[ua] - [ub]</c>; r-expr-1/c-date-payloads bd3dea3b00.a1 #180[0].1[2].1):
+    /// 7 (Double) when the parameter-only expression evaluates to <c>VT_R8</c> at open; pre-open and Null stay named.
+    /// </summary>
+    DoubleAtOpen,
 }
 
 /// <summary>
@@ -4274,7 +4280,13 @@ public sealed class BoundSelect : IDisposable
                     && (IsNullLiteral(root.Left) || IsNullLiteral(root.Right) || root.Items.Any(IsNullLiteral)));
             StaticTypeResult result = StaticTypeOf(root, group);
             int? type = result.FieldType;
+            bool undeclaredParamSubtract = !nullOperator
+                && type is null
+                && root is { Kind: SyntaxKind.Binary, Operation: ScalarOperation.Subtract }
+                && OperandOf(root.Left!, group).Kind == OperandKind.UndeclaredParameter
+                && OperandOf(root.Right!, group).Kind == OperandKind.UndeclaredParameter;
             column.TypeRule = nullOperator ? ColumnTypeRule.NullAtOpen
+                : undeclaredParamSubtract ? ColumnTypeRule.DoubleAtOpen
                 : type is not null && result.InnerMatchesDao ? ColumnTypeRule.Bound
                 : ColumnTypeRule.NotModelled;
             column.FieldType = nullOperator ? null : type;

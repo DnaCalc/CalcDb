@@ -736,6 +736,7 @@ public static unsafe class ActionExecutor
 
         var sourceRows = new List<NativeVariant[]>();
         var sourceIsGuid = new List<bool[]>();
+        var sourceRowHadError = new List<bool>();
         SqlFailure? lateReadFailure = null;
         try
         {
@@ -757,24 +758,33 @@ public static unsafe class ActionExecutor
                     var row = new NativeVariant[width];
                     var rowIsGuid = new bool[width];
                     bool readFailed = false;
+                    bool rowHadError = false;
                     for (int c = 0; c < width; c++)
                     {
                         if (!source.Read(c, out NativeVariant v, out SqlFailure? readFail))
                         {
-                            ClearAll(row);
                             if (readFail!.IsNotModelled)
                             {
+                                ClearAll(row);
                                 return ActionOutcome.Fail(readFail);
                             }
                             SqlFailure mapped = MapSelectReadFailure(readFail);
                             if (mapped.IsNotModelled)
                             {
+                                ClearAll(row);
                                 return ActionOutcome.Fail(mapped);
                             }
                             if (!failOnError)
                             {
-                                return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.InsertExpressionErrorWithoutFailOnError", $"INSERT SELECT read error without dbFailOnError: {mapped}"));
+                                // evidence/r-expr-1b/route-action-query-expressions (92a71c40cb.a1 #26..#29):
+                                // without dbFailOnError, an expression evaluation error in INSERT ... SELECT stores
+                                // Null in the failing column, still inserts the row, and excludes the row from RecordsAffected.
+                                row[c] = new NativeVariant { Vt = (ushort)VarType.Null };
+                                rowIsGuid[c] = false;
+                                rowHadError = true;
+                                continue;
                             }
+                            ClearAll(row);
                             if (sourceRows.Count > 0)
                             {
                                 // W-07/actions (56cs, evidence/r-q18-statements/ins-div0-fail): stream the prefix rows
@@ -795,6 +805,7 @@ public static unsafe class ActionExecutor
                     }
                     sourceRows.Add(row);
                     sourceIsGuid.Add(rowIsGuid);
+                    sourceRowHadError.Add(rowHadError);
                 }
                 if (lateReadFailure is null && source.FetchFailure is { } fetchFail)
                 {
@@ -893,6 +904,7 @@ public static unsafe class ActionExecutor
                     for (int r = 0; r < sourceRows.Count; r++)
                     {
                         NativeVariant[] rawRow = sourceRows[r];
+                        bool rowHadError = sourceRowHadError[r];
                         for (int c = 0; c < rawRow.Length; c++)
                         {
                             if (!ConvertForColumn(rawRow[c], plan.InsertColumns[c], plan.Context, errorSource, out converted[c], out SqlFailure? convFail, allowGuidLiteralText: sourceIsGuid[r][c]))
@@ -951,7 +963,7 @@ public static unsafe class ActionExecutor
                         {
                             return FailWithRollback(database.Workspace, ref txnStarted, rowFail, acceptsFailure);
                         }
-                        if (inserted)
+                        if (inserted && !rowHadError)
                         {
                             affected++;
                         }
@@ -1745,6 +1757,17 @@ public static unsafe class ActionExecutor
                     {
                         if (bmFail == CursorFailure.InvalidBookmark)
                         {
+                            if (r > 0 && editContext!.HasEnforcedParentRelations)
+                            {
+                                // Multi-row DELETE over a self-referencing or cyclic cascade relationship where an earlier
+                                // row's delete cascaded to remove a later candidate row has no retained record
+                                // (cat-rel-self-reference-cascade #32/#40 and cat-rel-cascade-cycle #49 test single-row DELETE only).
+                                SqlFailure cascadeBmOpen = SqlFailure.Open(
+                                    SqlPhase.Execute,
+                                    "NotModelled.MultiRowCascadeDelete",
+                                    $"multi-row DELETE encountered already-removed row {rowId} on a table with enforced parent relationships");
+                                return FailWithRollback(database.Workspace, ref txnStarted, cascadeBmOpen, acceptsFailure);
+                            }
                             if (failOnError)
                             {
                                 SqlFailure conflictFail = SqlFailure.Ace(SqlPhase.Execute, MutationError.WriteConflict, new MutationError(MutationError.WriteConflict, MutationErrorSource.Database).Describe());
@@ -2251,6 +2274,25 @@ public static unsafe class ActionExecutor
                         // evidence/r-q53-conv-abspos-subq-loc/conv-sql-ins-upd-accdb, conv-sql-ins-upd-mdb (calls 24, 29):
                         // SQL INSERT/UPDATE rejects boolean-word text ('True', 'False') into Yes/No (BIT) with 3464.
                         failure = SqlFailure.Ace(SqlPhase.Execute, 3464, SqlMessages.DataTypeMismatch);
+                        return false;
+                    }
+                }
+                if (vt is VarType.R4 or VarType.R8 or VarType.Decimal or VarType.Currency)
+                {
+                    // evidence/r-wire/create-sql (6fbd2ee0bf.a1 #89: INSERT INTO W (ID, FBool) VALUES (1205, 0.5)) and
+                    // evidence/r-wire/read-sql (85[5]): SQL INSERT/UPDATE rounds fractional numbers via CLng before
+                    // testing non-zero (0.5 -> 0 -> False), unlike DAO Field.Value (CBool(0.5) -> True).
+                    ScalarOutcome rounded = ScalarKernel.Apply(ScalarDescriptor.Unary(ScalarOperation.CLng, 0, OperandContract.Expression), incoming, context);
+                    if (rounded.Succeeded)
+                    {
+                        bool b = (int)rounded.Value.Int64 != 0;
+                        rounded.Clear();
+                        converted = new NativeVariant { Vt = (ushort)VarType.Bool, Int64 = b ? -1L : 0L };
+                        return true;
+                    }
+                    if (rounded.Failure.Number != AceError.Overflow)
+                    {
+                        failure = MapConversionKernelFailure(rounded, column, overflowIs3464: false, overflowIs6: false);
                         return false;
                     }
                 }

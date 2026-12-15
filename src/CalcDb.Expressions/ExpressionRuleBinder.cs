@@ -148,7 +148,23 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
             notAdmitted = "NotModelled.FieldRuleMultiClause: enforcing an unrecorded multi-clause or parenthesized implied-operand field ValidationRule has no ACE enforcement record";
             return null;
         }
-        BoundExpression? bound = BoundExpression.Compile(source, new ExpressionSchema(table), _rule, out ExpressionFailure? failure);
+        bool bareTextLiteral = false;
+        string bindSource = source;
+        if (form == FieldRuleForm.Literal)
+        {
+            using ExpressionSyntax literalSyntax = ExpressionSyntax.Parse(text.TrimEnd('\0').Trim());
+            bareTextLiteral = literalSyntax.Root is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text };
+            if (literalSyntax.Root is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Boolean } boolLiteral
+                && column.TypeCode == NativeTypes.Long)
+            {
+                // r-expr-1/mut-validation-rules (0c02b9534a.a1 #135..#165) and r-fix-expr-sql/validation-rule-literals
+                // (e7c3545cec.a1 Vr6/Vr7): bare field rules "True"/"False" on a LONG column compare numerically against
+                // -1/0 (admitting only -1/Null for True and 0/Null for False), not by SQL predicate truthiness.
+                int numericTarget = (short)boolLiteral.Value.Int64 != 0 ? -1 : 0;
+                bindSource = $"[{column.Name.Replace("]", "]]")}] = ({numericTarget})";
+            }
+        }
+        BoundExpression? bound = BoundExpression.Compile(bindSource, new ExpressionSchema(table), _rule, out ExpressionFailure? failure);
         if (bound is null)
         {
             notAdmitted = failure?.ToString();
@@ -163,12 +179,6 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
             bound.Dispose();
             notAdmitted = "NotModelled.FieldRuleForm: a field rule that does not name its field alone, read as a complete expression";
             return null;
-        }
-        bool bareTextLiteral = false;
-        if (form == FieldRuleForm.Literal)
-        {
-            using ExpressionSyntax literalSyntax = ExpressionSyntax.Parse(text.TrimEnd('\0').Trim());
-            bareTextLiteral = literalSyntax.Root is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text };
         }
         notAdmitted = null;
         return new Rule(bound, bareTextLiteral: bareTextLiteral, zeroFieldFieldRule: bound.Fields.Count == 0);
