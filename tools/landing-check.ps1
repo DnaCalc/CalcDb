@@ -38,6 +38,7 @@ param(
     [switch] $Finish,                               # with -Land and -Compare: if nothing lost, record baseline, push and clean up
     [int] $MaxCpuCount = 4,                         # MSBuild -m cap (with -nr:false) so builds do not spawn 16 resident nodes
     [int] $MaxParallelTests = 3,                    # concurrent dotnet test --no-build processes (c68k)
+    [int] $MaxXunitThreads = 0,                     # optional xUnit.MaxParallelThreads cap per test process (0 = xUnit default)
     [int] $LockWaitMinutes = 90)                    # how long a run waits for another run's lock before it gives up
 $ErrorActionPreference = 'Stop'
 # pwsh -File passes "a,b" as one string: split lists on commas.
@@ -741,7 +742,8 @@ try {
                 } else {
                     $filterArgs
                 }
-                foreach ($a in @('test', "tests/CalcDb.$TestName.Tests", '--no-build') + $projFilterArgs + @('--logger', 'console;verbosity=detailed', '--logger', "trx;LogFileName=$TestName.trx", '--results-directory', $out)) {
+                $xunitArgs = if ($MaxXunitThreads -gt 0) { @('--', "xUnit.MaxParallelThreads=$MaxXunitThreads") } else { @() }
+                foreach ($a in @('test', "tests/CalcDb.$TestName.Tests", '--no-build') + $projFilterArgs + @('--logger', 'console;verbosity=detailed', '--logger', "trx;LogFileName=$TestName.trx", '--results-directory', $out) + $xunitArgs) {
                     [void] $psi.ArgumentList.Add($a)
                 }
                 $outStream = $null; $errStream = $null; $proc = $null
