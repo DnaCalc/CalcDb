@@ -54,6 +54,72 @@ internal sealed class OleDbErrorRecordEntry
     public nint CustomError { get; }
     public NativeVariant[]? Parameters { get; }
 
+    public unsafe OleDbErrorRecordEntry CloneOwned()
+    {
+        if (CustomError == 0 && (Parameters is null || Parameters.Length == 0))
+        {
+            return this;
+        }
+        NativeVariant[]? copiedParams = null;
+        if (Parameters is not null && Parameters.Length > 0)
+        {
+            copiedParams = new NativeVariant[Parameters.Length];
+            int copied = 0;
+            try
+            {
+                for (; copied < Parameters.Length; copied++)
+                {
+                    copiedParams[copied] = OleDbErrorObject.DeepCopyVariant(in Parameters[copied]);
+                }
+            }
+            catch
+            {
+                for (int j = 0; j < copied; j++)
+                {
+                    NativeVariant tmp = copiedParams[j];
+                    OleDbTaskMem.ClearVariant(&tmp);
+                    copiedParams[j] = default;
+                }
+                throw;
+            }
+        }
+        try
+        {
+            var clone = new OleDbErrorRecordEntry(
+                hrError: Basic.HrError,
+                minor: Basic.Minor,
+                clsid: Basic.Clsid,
+                iid: Basic.Iid,
+                source: Source,
+                description: Description,
+                helpFile: HelpFile,
+                helpContext: HelpContext,
+                dispId: Basic.DispId,
+                lookupId: LookupId,
+                dynamicErrorId: DynamicErrorId,
+                customError: CustomError,
+                parameters: copiedParams);
+            if (CustomError != 0)
+            {
+                ((delegate* unmanaged<nint, uint>)(*(nint**)CustomError)[1])(CustomError);
+            }
+            return clone;
+        }
+        catch
+        {
+            if (copiedParams is not null)
+            {
+                for (int j = 0; j < copiedParams.Length; j++)
+                {
+                    NativeVariant tmp = copiedParams[j];
+                    OleDbTaskMem.ClearVariant(&tmp);
+                    copiedParams[j] = default;
+                }
+            }
+            throw;
+        }
+    }
+
     public unsafe void ReleaseOwnedResources()
     {
         if (CustomError != 0)
@@ -194,7 +260,7 @@ internal sealed unsafe class OleDbErrorObject : ComObject
     private readonly List<OleDbErrorRecordEntry> _records = [];
 
     private OleDbErrorObject(ReadOnlySpan<OleDbErrorRecordEntry> initialRecords)
-        : base(ErrorInfoVtable, ErrorRecordsVtable)
+        : base(trackModuleLifetime: false, ErrorInfoVtable, ErrorRecordsVtable)
     {
         try
         {
@@ -220,8 +286,11 @@ internal sealed unsafe class OleDbErrorObject : ComObject
         return -1;
     }
 
+    internal bool IsReleased { get; private set; }
+
     protected override void OnFinalRelease()
     {
+        IsReleased = true;
         for (int i = 0; i < _records.Count; i++)
         {
             _records[i].ReleaseOwnedResources();
@@ -234,7 +303,7 @@ internal sealed unsafe class OleDbErrorObject : ComObject
     private static nint AllocBstr(string text) =>
         Bstrs.FromUnits(text.Length, text, static (dst, src) => src.AsSpan().CopyTo(dst));
 
-    private static NativeVariant DeepCopyVariant(in NativeVariant source)
+    internal static NativeVariant DeepCopyVariant(in NativeVariant source)
     {
         VarType vt = (VarType)source.Vt;
         if (vt == VarType.Bstr && source.Pointer != 0)
@@ -573,7 +642,10 @@ internal static unsafe class OleDbErrorPublisher
     [ThreadStatic]
     private static OleDbErrorRecordEntry[]? t_pendingRecords;
 
-    public static void Clear()
+    [ThreadStatic]
+    private static OleDbErrorObject? t_osPublished;
+
+    private static void ReleasePendingRecords()
     {
         OleDbErrorRecordEntry[]? prev = t_pendingRecords;
         t_pendingRecords = null;
@@ -586,14 +658,34 @@ internal static unsafe class OleDbErrorPublisher
         }
     }
 
+    public static void Clear()
+    {
+        t_osPublished = null;
+        ReleasePendingRecords();
+        _ = ErrorPublication.SetRawErrorInfo(0);
+    }
+
     /// <summary>
     /// Retrieves and clears the current thread's full OLE DB error object (<c>IErrorInfo</c> + <c>IErrorRecords</c>),
     /// matching COM <c>GetErrorInfo(0, ppErrorInfo)</c> ownership transfer semantics (<c>S_OK</c> with AddRef'd pointer,
-    /// or <c>S_FALSE</c> with 0 if no error is pending).
+    /// or <c>S_FALSE</c> with 0 if no error is pending or an external consumer already consumed the OS slot via
+    /// <c>oleaut32!GetErrorInfo(0)</c>).
     /// </summary>
     public static int GetThreadErrorInfo(out nint errorInfo)
     {
         errorInfo = 0;
+        OleDbErrorObject? osPublished = t_osPublished;
+        t_osPublished = null;
+        bool wasLiveBeforeClear = osPublished is not null && !osPublished.IsReleased;
+        _ = ErrorPublication.SetRawErrorInfo(0);
+        // When an OS error object was published to OLEAUT32's TLS slot, SetErrorInfo(0, 0) drops its sole
+        // TLS reference (IsReleased: false -> true) iff no external caller already transferred it via GetErrorInfo(0).
+        // If already transferred (still live under caller's ref or already released), discard the shadow copy and return S_FALSE.
+        if (osPublished is not null && !(wasLiveBeforeClear && osPublished.IsReleased))
+        {
+            ReleasePendingRecords();
+            return OleDbHResults.S_FALSE;
+        }
         OleDbErrorRecordEntry[]? pending = t_pendingRecords;
         t_pendingRecords = null;
         if (pending is null || pending.Length == 0)
@@ -619,15 +711,50 @@ internal static unsafe class OleDbErrorPublisher
         }
         try
         {
+            // Clear any prior OS TLS slot first so an exception below never leaves a stale prior error published.
+            t_osPublished = null;
+            _ = ErrorPublication.SetRawErrorInfo(0);
+
             OleDbErrorRecordEntry[] copy = records.ToArray();
-            OleDbErrorRecordEntry[]? prev = t_pendingRecords;
+            ReleasePendingRecords();
             t_pendingRecords = copy;
-            if (prev is not null)
+
+            // Publish an independent OleDbErrorObject (IErrorInfo + IErrorRecords, trackModuleLifetime=false) to the
+            // thread's COM error slot via CalcDb.Com.Core ErrorPublication.SetRawErrorInfo -> CalcDb.Values.OleAut.SetErrorInfo
+            // (II-14 §30; OLE-ERROR; zero direct oleaut32.dll P/Invokes in CalcDb.Com).
+            var osEntries = new OleDbErrorRecordEntry[copy.Length];
+            int cloned = 0;
+            bool ownershipTransferredToOsObject = false;
+            try
             {
-                for (int i = 0; i < prev.Length; i++)
+                for (; cloned < copy.Length; cloned++)
                 {
-                    prev[i].ReleaseOwnedResources();
+                    osEntries[cloned] = copy[cloned].CloneOwned();
                 }
+                OleDbErrorObject osError = OleDbErrorObject.CreateInstance(osEntries);
+                ownershipTransferredToOsObject = true;
+                nint errInfoHead = 0;
+                int hr = osError.Publish(OleDbIids.IErrorInfo, &errInfoHead);
+                if (hr == HResults.S_OK && errInfoHead != 0)
+                {
+                    int setHr = ErrorPublication.SetRawErrorInfo(errInfoHead);
+                    ((delegate* unmanaged<nint, uint>)(*(nint**)errInfoHead)[2])(errInfoHead);
+                    if (setHr == HResults.S_OK)
+                    {
+                        t_osPublished = osError;
+                    }
+                }
+            }
+            catch
+            {
+                if (!ownershipTransferredToOsObject)
+                {
+                    for (int j = 0; j < cloned; j++)
+                    {
+                        osEntries[j].ReleaseOwnedResources();
+                    }
+                }
+                throw;
             }
         }
         catch (Exception)

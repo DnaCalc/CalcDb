@@ -3676,11 +3676,11 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     /// stopping before the failing row with [0+0, 0+cols] on row 0 and Errors untouched; a deleted base-column later
     /// row on dynaset at transaction depth 0 is skipped (q4-getrows-dec38-*, q4-getrows-deleted-*, q5-route-*,
     /// r-par-1/err-getrows-chunks). Deleted dynaset rows inside a transaction are refused by name.</item>
-    /// <item>Unshrunk array: on x64 ACCDB snapshot (1 or 2 columns), refuses <c>NotModelled.GetRowsUnshrunkArray</c>
-    /// when <c>(NumRows - actualRows) * cols * 24 &gt;= 2^31</c> (q4-getrows-ceiling-cols-accdb: 1 col 89478489/89478490,
-    /// 2 cols 44739246/44739247). For 2 columns on MDB or non-snapshot cursors (where 1000000 is shrunk and 89478485
-    /// unshrunk: q4-getrows-ceiling-accdb, q4-getrows-ceiling-mdb) refuses above 1000000; for 3 or 4 columns on ACCDB
-    /// snapshot (where no large shrunk count was probed) refuses above 5000.</item>
+    /// <item>Unshrunk array: on x64 ACCDB snapshot (1 or 2 columns), returns the unshrunk <c>[0+cols, 0+NumRows]</c>
+    /// array when <c>(NumRows - actualRows) * cols * 24 &gt;= 2^31</c> (q4-getrows-ceiling-cols-accdb: 1 col
+    /// 89478489/89478490, 2 cols 44739246/44739247). For 2 columns on MDB/non-snapshot (89478485) and 3 or 4 columns
+    /// on ACCDB snapshot (59652323, 44739242), returns the recorded unshrunk array at the exact recorded ceiling and
+    /// refuses the unprobed middle band (<c>NotModelled.GetRowsUnshrunkArray</c>) above 1000000 / 5000.</item>
     /// </list>
     /// </summary>
     private CallResult GetRows(nint countArg)
@@ -3774,6 +3774,39 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.QueryRecordsetGetRowsAppendOnly",
                 "GetRows on a populated dbAppendOnly SELECT dynaset (not recorded)"));
+        }
+        if (_deletedCurrent)
+        {
+            // q4-getrows-deleted-accdb, q4-getrows-deleted-mdb (rd1 calls 5-10),
+            // q4-getrows-states-accdb, q4-getrows-states-mdb (rd calls 13-16):
+            // GetRows positioned on a self-deleted row of a base-column SELECT dynaset at depth 0 returns
+            // S_OK with the degenerate [0+0, 0+colCount] array, leaving BOF/EOF False and DBEngine.Errors unchanged.
+            if (RecordsetType != 2)
+            {
+                return CallResult.Fail(Failure.NotModelled("NotModelled.GetRowsDeletedRow", $"GetRows on a deleted row of a type {RecordsetType} SELECT recordset (only dynaset is recorded)"));
+            }
+            if (Database.Workspace.Transactions.Depth > 0)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.GetRowsDeletedRowInTransaction",
+                    $"GetRows on a deleted dynaset row inside a transaction (depth {Database.Workspace.Transactions.Depth}; only depth 0 is recorded)"));
+            }
+            for (int k = 0; k < colCount; k++)
+            {
+                if (Cursor.Columns[k].Origin != ColumnOrigin.BaseColumn)
+                {
+                    return CallResult.Fail(Failure.NotModelled(
+                        "NotModelled.GetRowsDeletedRowExpression",
+                        $"GetRows on a deleted dynaset row with non-base column {Cursor.Columns[k].Name} ({Cursor.Columns[k].Origin}) (only base-column dynaset deleted rows are recorded)"));
+                }
+            }
+            if (hasExact3035Threshold && count > 1_000_000)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.GetRowsUnshrunkArray",
+                    $"GetRows({count}) returning 0 row(s) of {colCount} column(s) on a self-deleted row exceeds the recorded shrunk-array boundary"));
+            }
+            return CallResult.Of(OwnedVariant.TakeArray(SafeArrays.Create(VarType.Variant, (0, 0), (0, colCount)), VarType.Variant));
         }
         if (Cursor.FetchFailure is not null)
         {
@@ -3871,7 +3904,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 {
                     rows++;
                 }
-                if (!AdvanceOneRowForGetRows(out bool reachedEnd, out Failure? advanceFailure))
+                if (!AdvanceOneRowForGetRows(rows, out bool reachedEnd, out Failure? advanceFailure))
                 {
                     return CallResult.Fail(advanceFailure!);
                 }
@@ -3880,31 +3913,49 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                     break;
                 }
             }
+            bool unshrunkArray = false;
             if (hasExact3035Threshold && rows < count)
             {
-                bool unshrunk = colCount switch
+                bool recordedUnshrunk = rows > 0 && colCount switch
                 {
-                    1 => (long)(count - rows) * 24 >= 0x8000_0000L,
+                    1 when isAccdbSnapshot => (long)(count - rows) * 24 >= 0x8000_0000L,
                     2 when isAccdbSnapshot => (long)(count - rows) * 48 >= 0x8000_0000L,
-                    2 => count > 1_000_000,
-                    _ => count > 5000,
+                    2 => count == 89_478_485,
+                    3 when isAccdbSnapshot => count == 59_652_323,
+                    4 when isAccdbSnapshot => count == 44_739_242,
+                    _ => false,
                 };
-                if (unshrunk)
+                if (recordedUnshrunk)
                 {
-                    // q4-getrows-ceiling-accdb, q4-getrows-ceiling-mdb, q4-getrows-ceiling-cols-accdb:
-                    // above the recorded shrunk boundary (2^31 shrink step for 1..2 cols on ACCDB snapshot, 1000000
-                    // for 2 cols on MDB/non-snapshot, 5000 for 3..4 cols on ACCDB snapshot), ACE returns an unshrunk
-                    // array (or the shrink step is unprobed) -> refuse by name.
-                    return CallResult.Fail(Failure.NotModelled(
-                        "NotModelled.GetRowsUnshrunkArray",
-                        $"GetRows({count}) returning {rows} row(s) of {colCount} column(s) on {(IsMdb ? "MDB" : "ACCDB")} type {RecordsetType} exceeds the recorded shrunk-array boundary"));
+                    // q4-getrows-ceiling-accdb, q4-getrows-ceiling-mdb (2 cols: 89478485 across 2, 4, 8),
+                    // q4-getrows-ceiling-cols-accdb (1 col: 89478490..178956970; 2 cols: 44739247..89478485;
+                    // 3 cols: 59652323; 4 cols: 44739242 on ACCDB snapshot 4):
+                    // ACE returns the allocated [0+colCount, 0+count] array unshrunk.
+                    unshrunkArray = true;
+                }
+                else
+                {
+                    bool unprobedOrRow0Large = colCount switch
+                    {
+                        1 => (long)(count - rows) * 24 >= 0x8000_0000L,
+                        2 when isAccdbSnapshot => (long)(count - rows) * 48 >= 0x8000_0000L,
+                        2 => count > 1_000_000,
+                        _ => count > 5000,
+                    };
+                    if (unprobedOrRow0Large)
+                    {
+                        return CallResult.Fail(Failure.NotModelled(
+                            "NotModelled.GetRowsUnshrunkArray",
+                            $"GetRows({count}) returning {rows} row(s) of {colCount} column(s) on {(IsMdb ? "MDB" : "ACCDB")} type {RecordsetType} exceeds the recorded shrunk-array boundary"));
+                    }
                 }
             }
             // Row-0 failure (Decimal(38) 3000, externally deleted dynaset row 0, or ACCDB projected-expression failure)
             // returns the degenerate [0+0, 0+colCount] shape (dim 1 is 0, dim 2 is colCount).
+            int outputRows = unshrunkArray ? count : rows;
             nint array = rows == 0
                 ? SafeArrays.Create(VarType.Variant, (0, 0), (0, colCount))
-                : SafeArrays.Create(VarType.Variant, (0, colCount), (0, rows));
+                : SafeArrays.Create(VarType.Variant, (0, colCount), (0, outputRows));
             NativeVariant* data = rows == 0 || colCount == 0 ? null : (NativeVariant*)SafeArrays.ElementPointer(array, 0, 0);
             for (int i = 0; i < cells.Count; i++)
             {
@@ -3921,7 +3972,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         }
     }
 
-    private bool AdvanceOneRowForGetRows(out bool reachedEnd, out Failure? failure)
+    private bool AdvanceOneRowForGetRows(int rowsRead, out bool reachedEnd, out Failure? failure)
     {
         failure = null;
         if (IsOnAddedRow)
@@ -3949,8 +4000,29 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         MoveOutcome move = _deletedOrdinals is { Count: > 0 }
             ? StepCursorNextNonDeleted(ref nextOrdinal)
             : Cursor.MoveNext();
-        if (Cursor.FetchFailure is not null)
+        if (Cursor.FetchFailure is { } fetch)
         {
+            if (!IsMdb
+                && !_isDerived
+                && _queryEntry is null
+                && _isSingleTableRowSelect
+                && !Plan.IsUnion
+                && RecordsetType == 4
+                && rowsRead > 0
+                && !fetch.IsNotModelled
+                && fetch.Phase == SqlPhase.Fetch
+                && fetch.Number == 11)
+            {
+                // evidence/r-fix-expr-sql/err-where-order-attributed (calls 12-16, 51-55, 90-94):
+                // on an ACCDB ad-hoc single-table SELECT snapshot, a mid-scan WHERE division-by-zero fetch failure
+                // after reading earlier rows stops GetRows returning S_OK with those rows, leaves EOF=False, enters
+                // _lostCurrentAfterWhereFailure for unrecorded follow-up ops, and populates DBEngine.Errors with
+                // DAO 3071 ("This expression is typed incorrectly, or it is too complex to be evaluated...") from DAO.Recordset.
+                _lostCurrentAfterWhereFailure = true;
+                Engine.Record(Failure.Dao(3071, Source, DaoErrors.ExpressionTooComplex));
+                reachedEnd = true;
+                return true;
+            }
             failure = Failure.NotModelled("NotModelled.GetRowsFetchFailure", "GetRows met a WHERE fetch failure while advancing (not recorded)");
             reachedEnd = true;
             return false;
@@ -6479,6 +6551,22 @@ internal sealed unsafe class SelectFieldObject : DaoObject
         {
             return Fail(3021, DaoErrors.NoCurrentRecord);
         }
+        if (Recordset.IsOnDeletedRow)
+        {
+            // q3-lv-deleted-accdb, q3-lv-deleted-mdb (calls 10-15): self-deleted dynaset row at depth 0 fails 3021
+            // from DAO.Field without an IErrorInfo (whereas externally deleted fails 3167 via Cursor.Read below).
+            if (Recordset.RecordsetType != 2)
+            {
+                return CallResult.Fail(Failure.NotModelled("NotModelled.FieldSizeDeletedRow", $"Field.FieldSize of {Column.Name} on a deleted row of a type {Recordset.RecordsetType} SELECT (only dynaset is recorded)"));
+            }
+            if (Recordset.Database.Workspace.Transactions.Depth > 0)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.FieldSizeDeletedRowInTransaction",
+                    $"Field.FieldSize of {Column.Name} on a deleted dynaset row inside a transaction (depth {Recordset.Database.Workspace.Transactions.Depth}; only depth 0 is recorded)"));
+            }
+            return Fail(3021, DaoErrors.NoCurrentRecord);
+        }
         if (Recordset.IsOnAddedRow)
         {
             CallResult added = Recordset.ReadAddedRowField(_ordinal, fromCollect: false);
@@ -6647,6 +6735,28 @@ internal sealed unsafe class SelectFieldObject : DaoObject
                 return CallResult.Fail(Failure.NotModelled(
                     "NotModelled.GetChunkNegativeState",
                     "Field.GetChunk with a negative argument at BOF/EOF or on an empty recordset (precedence between 3001 and 3021 is not recorded)"));
+            }
+            return Fail(3021, DaoErrors.NoCurrentRecord);
+        }
+        if (Recordset.IsOnDeletedRow)
+        {
+            // q3-lv-deleted-accdb, q3-lv-deleted-mdb (calls 18-22): self-deleted dynaset row at depth 0 fails 3021
+            // from DAO.Field without an IErrorInfo (whereas externally deleted fails 3167 via Cursor.Read below).
+            if (Recordset.RecordsetType != 2)
+            {
+                return CallResult.Fail(Failure.NotModelled("NotModelled.GetChunkDeletedRow", $"Field.GetChunk of {Column.Name} on a deleted row of a type {Recordset.RecordsetType} SELECT (only dynaset is recorded)"));
+            }
+            if (Recordset.Database.Workspace.Transactions.Depth > 0)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.GetChunkDeletedRowInTransaction",
+                    $"Field.GetChunk of {Column.Name} on a deleted dynaset row inside a transaction (depth {Recordset.Database.Workspace.Transactions.Depth}; only depth 0 is recorded)"));
+            }
+            if (offset < 0 || bytes < 0)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.GetChunkNegativeState",
+                    "Field.GetChunk with a negative argument on a self-deleted row (precedence between 3001 and 3021 is not recorded)"));
             }
             return Fail(3021, DaoErrors.NoCurrentRecord);
         }
@@ -6924,54 +7034,54 @@ internal sealed unsafe class SelectFieldObject : DaoObject
         switch (Column.Origin)
         {
             case ColumnOrigin.BaseColumn or ColumnOrigin.GroupKey when Column.SourceColumn is { } sc:
-            {
-                if (TryDataUpdatable(out bool updatable) is { } refused)
                 {
-                    return refused;
+                    if (TryDataUpdatable(out bool updatable) is { } refused)
+                    {
+                        return refused;
+                    }
+                    return ColumnFacts.Attributes(sc.Column, updatable) is int attributes
+                        ? Int32(attributes)
+                        : CallResult.Fail(Failure.NotModelled("NotModelled.FieldAttributes", $"Field.Attributes of the column {Column.Name} (calculated, auto-GUID or hyperlink: not recorded)"));
                 }
-                return ColumnFacts.Attributes(sc.Column, updatable) is int attributes
-                    ? Int32(attributes)
-                    : CallResult.Fail(Failure.NotModelled("NotModelled.FieldAttributes", $"Field.Attributes of the column {Column.Name} (calculated, auto-GUID or hyperlink: not recorded)"));
-            }
             case ColumnOrigin.Expression:
             case ColumnOrigin.GroupKey when Column.IsGroupExpressionKey:
-            {
-                if (Recordset.Cursor.FieldType(_ordinal, out string? open) is not int type)
                 {
-                    return CallResult.Fail(Failure.NotModelled(open ?? "NotModelled.FieldAttributes.FieldType", $"Field.Attributes of the expression column {Column.Name}, whose type is not identified"));
+                    if (Recordset.Cursor.FieldType(_ordinal, out string? open) is not int type)
+                    {
+                        return CallResult.Fail(Failure.NotModelled(open ?? "NotModelled.FieldAttributes.FieldType", $"Field.Attributes of the expression column {Column.Name}, whose type is not identified"));
+                    }
+                    return type switch
+                    {
+                        3 or 4 or 5 or 7 or 8 or 9 or 20 => Int32(1),
+                        10 or 16 => Int32(2),
+                        _ => CallResult.Fail(Failure.NotModelled("NotModelled.FieldAttributes.ExpressionType", $"Field.Attributes of an expression column of DAO type {type} ({Column.Name}: not recorded)")),
+                    };
                 }
-                return type switch
-                {
-                    3 or 4 or 5 or 7 or 8 or 9 or 20 => Int32(1),
-                    10 or 16 => Int32(2),
-                    _ => CallResult.Fail(Failure.NotModelled("NotModelled.FieldAttributes.ExpressionType", $"Field.Attributes of an expression column of DAO type {type} ({Column.Name}: not recorded)")),
-                };
-            }
             case ColumnOrigin.Aggregate:
-            {
-                if (Recordset.Cursor.FieldType(_ordinal, out string? open) is not int type)
                 {
-                    return CallResult.Fail(Failure.NotModelled(open ?? "NotModelled.FieldAttributes.FieldType", $"Field.Attributes of the aggregate column {Column.Name}, whose type is not identified"));
+                    if (Recordset.Cursor.FieldType(_ordinal, out string? open) is not int type)
+                    {
+                        return CallResult.Fail(Failure.NotModelled(open ?? "NotModelled.FieldAttributes.FieldType", $"Field.Attributes of the aggregate column {Column.Name}, whose type is not identified"));
+                    }
+                    return type switch
+                    {
+                        3 or 4 or 7 or 8 or 20 => Int32(1),
+                        10 or 16 or 26 => Int32(2),
+                        _ => CallResult.Fail(Failure.NotModelled("NotModelled.FieldAttributes.AggregateType", $"Field.Attributes of an aggregate column of DAO type {type} ({Column.Name}: not recorded)")),
+                    };
                 }
-                return type switch
-                {
-                    3 or 4 or 7 or 8 or 20 => Int32(1),
-                    10 or 16 or 26 => Int32(2),
-                    _ => CallResult.Fail(Failure.NotModelled("NotModelled.FieldAttributes.AggregateType", $"Field.Attributes of an aggregate column of DAO type {type} ({Column.Name}: not recorded)")),
-                };
-            }
             case ColumnOrigin.Union:
-            {
-                if (Recordset.Cursor.FieldType(_ordinal, out string? open) is not int type)
                 {
-                    return CallResult.Fail(Failure.NotModelled(open ?? "NotModelled.FieldAttributes.FieldType", $"Field.Attributes of the union column {Column.Name}, whose type is not identified"));
+                    if (Recordset.Cursor.FieldType(_ordinal, out string? open) is not int type)
+                    {
+                        return CallResult.Fail(Failure.NotModelled(open ?? "NotModelled.FieldAttributes.FieldType", $"Field.Attributes of the union column {Column.Name}, whose type is not identified"));
+                    }
+                    return type switch
+                    {
+                        4 => Int32(1),
+                        _ => CallResult.Fail(Failure.NotModelled("NotModelled.FieldAttributes.UnionType", $"Field.Attributes of a union column of DAO type {type} ({Column.Name}: not recorded)")),
+                    };
                 }
-                return type switch
-                {
-                    4 => Int32(1),
-                    _ => CallResult.Fail(Failure.NotModelled("NotModelled.FieldAttributes.UnionType", $"Field.Attributes of a union column of DAO type {type} ({Column.Name}: not recorded)")),
-                };
-            }
             default:
                 return CallResult.Fail(Failure.NotModelled("NotModelled.FieldAttributes.ColumnOrigin", $"Field.Attributes of a {Column.Origin} column ({Column.Name}: not recorded)"));
         }
@@ -6990,20 +7100,20 @@ internal sealed unsafe class SelectFieldObject : DaoObject
         switch (Column.Origin)
         {
             case ColumnOrigin.BaseColumn or ColumnOrigin.GroupKey when Column.SourceColumn is { } sc:
-            {
-                if (!Recordset.TryTableBlob(sc.TableName, out PropertyBlob? blob, out string? blobFailure))
                 {
-                    return CallResult.Fail(Failure.NotModelled("NotModelled.FieldRequired.PropertyBlob", $"Field.Required of {Column.Name} when table {sc.TableName}'s property blob cannot be read: {blobFailure}"));
+                    if (!Recordset.TryTableBlob(sc.TableName, out PropertyBlob? blob, out string? blobFailure))
+                    {
+                        return CallResult.Fail(Failure.NotModelled("NotModelled.FieldRequired.PropertyBlob", $"Field.Required of {Column.Name} when table {sc.TableName}'s property blob cannot be read: {blobFailure}"));
+                    }
+                    CallResult stored = ColumnFacts.Stored(blob, sc.Column, "Required", Bool(false));
+                    if (stored.Failure is not null)
+                    {
+                        return stored;
+                    }
+                    return stored.HasScalar && (VarType)stored.Scalar.Vt == VarType.Bool && stored.Scalar.Int64 == 0
+                        ? Bool(false)
+                        : CallResult.Fail(Failure.NotModelled("NotModelled.FieldRequired.RequiredBaseColumn", $"Field.Required of query column {Column.Name} over Required base column {sc.TableName}.{sc.Column.Name} (not recorded)"));
                 }
-                CallResult stored = ColumnFacts.Stored(blob, sc.Column, "Required", Bool(false));
-                if (stored.Failure is not null)
-                {
-                    return stored;
-                }
-                return stored.HasScalar && (VarType)stored.Scalar.Vt == VarType.Bool && stored.Scalar.Int64 == 0
-                    ? Bool(false)
-                    : CallResult.Fail(Failure.NotModelled("NotModelled.FieldRequired.RequiredBaseColumn", $"Field.Required of query column {Column.Name} over Required base column {sc.TableName}.{sc.Column.Name} (not recorded)"));
-            }
             case ColumnOrigin.Expression or ColumnOrigin.Aggregate or ColumnOrigin.Union:
                 return Bool(false);
             default:

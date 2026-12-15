@@ -1285,7 +1285,8 @@ internal sealed unsafe class DatabaseObject : DaoObject
                     && !Exclusive
                     && Profile.IsAce
                     && _session.LastDeferredFieldAppendPage == pending.PendingTableDefPage)
-                || (allowTableAppendOpenFlush && Profile.IsAce))
+                || (allowTableAppendOpenFlush
+                    && (Profile.IsAce || (Exclusive && _session.LastDeferredFieldAppendPage == pending.PendingTableDefPage))))
             {
                 _session.LastDeferredFieldAppendPage = null;
                 ClearSameWorkspacePendingDeferredCatalogCaches();

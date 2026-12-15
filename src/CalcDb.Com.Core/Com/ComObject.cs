@@ -68,6 +68,7 @@ public abstract unsafe class ComObject
 {
     private readonly InterfaceHead* _heads;
     private readonly int _headCount;
+    private readonly bool _trackModuleLifetime;
     private GCHandle _self;
     private int _references = 1;
 
@@ -77,8 +78,13 @@ public abstract unsafe class ComObject
     /// <summary>The nondelegating IUnknown head of an aggregated wrapper; null when not aggregated.</summary>
     private InterfaceHead* _inner;
 
-    protected ComObject(params ReadOnlySpan<nint> vtables)
+    protected ComObject(params ReadOnlySpan<nint> vtables) : this(trackModuleLifetime: true, vtables)
     {
+    }
+
+    protected ComObject(bool trackModuleLifetime, params ReadOnlySpan<nint> vtables)
+    {
+        _trackModuleLifetime = trackModuleLifetime;
         _headCount = vtables.Length;
         _heads = (InterfaceHead*)NativeMemory.AllocZeroed((nuint)(sizeof(InterfaceHead) * _headCount));
         try
@@ -95,7 +101,10 @@ public abstract unsafe class ComObject
             _heads[i].Vtable = vtables[i];
             _heads[i].Owner = GCHandle.ToIntPtr(_self);
         }
-        ModuleLifetime.ObjectCreated();
+        if (_trackModuleLifetime)
+        {
+            ModuleLifetime.ObjectCreated();
+        }
     }
 
     /// <summary>The controlling IUnknown.</summary>
@@ -143,7 +152,10 @@ public abstract unsafe class ComObject
         if (left == 0)
         {
             OnFinalRelease();
-            ModuleLifetime.ObjectFreed();
+            if (_trackModuleLifetime)
+            {
+                ModuleLifetime.ObjectFreed();
+            }
             if (_inner is not null || !Park())
             {
                 Discard();
@@ -231,7 +243,10 @@ public abstract unsafe class ComObject
     protected void Revive()
     {
         _references = 1;
-        ModuleLifetime.ObjectCreated();
+        if (_trackModuleLifetime)
+        {
+            ModuleLifetime.ObjectCreated();
+        }
     }
 
     /// <summary>Roll back base construction accounting and native allocations if a subclass constructor throws.</summary>
@@ -239,13 +254,18 @@ public abstract unsafe class ComObject
     {
         if (_self.IsAllocated)
         {
-            ModuleLifetime.ObjectFreed();
+            if (_trackModuleLifetime)
+            {
+                ModuleLifetime.ObjectFreed();
+            }
             ModuleLifetime.ConstructionAborted();
             Discard();
         }
     }
 
     internal bool HasLiveHandle => _self.IsAllocated;
+
+    internal bool TracksModuleLifetime => _trackModuleLifetime;
 
     /// <summary>Free the heads and the handle: at the final release, or when a parent drops a parked wrapper.</summary>
     public void Discard()
