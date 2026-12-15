@@ -1860,6 +1860,8 @@ public static class NativeImageInspector
         return ok;
     }
 
+    private const byte ReleasedTableDefKind = 0x08;
+
     private static void ReconcileAllocationAndFreeSpace(
         ReadOnlySpan<byte> bytes,
         FormatDescriptor d,
@@ -1872,6 +1874,12 @@ public static class NativeImageInspector
         List<StructuralFinding> findings,
         List<string> notes)
     {
+        HashSet<uint>? releasedTableOwners = null;
+        HashSet<uint>? releasedTableDefPages = null;
+        if (options.AllowDeferredGlobalFreeOnOpenDatabase)
+        {
+            (releasedTableOwners, releasedTableDefPages) = CollectReleasedTableDefPages(bytes, d, pageCount, globalFreePages, ownership);
+        }
         for (uint p = 0; p < (uint)pageCount; p++)
         {
             bool isFreeInGlobal = globalFreePages.Contains(p);
@@ -1887,11 +1895,20 @@ public static class NativeImageInspector
             else if (!isOwned && !isFreeInGlobal)
             {
                 if (options.AllowDeferredGlobalFreeOnOpenDatabase
-                    && TryDescribeDeferredObjectFree(bytes, d, p, liveTableOwners, objectFreePages, out string? deferredReason))
+                    && TryDescribeDeferredObjectFree(bytes, d, p, liveTableOwners, releasedTableOwners, releasedTableDefPages, objectFreePages, out string? deferredReason))
                 {
-                    // R-FMT-2 / r-q17-growth/retire-delete-au1-read-open / r-q20-delete-pages/dynaset-empty-all-asc:
-                    // While a database lock file is open, ACE clears the object's OwnedMap/FreeMap for deleted/retired
-                    // pages and defers freeing them in page-1 GlobalUsageMap until Database.Close().
+                    // R-FMT-2 / r-q17-growth/retire-delete-au1-read-open / r-q20-delete-pages/dynaset-empty-all-asc /
+                    // r-q37-valrule-put/long-rule-spill-lval-accdb / r-q37-valrule-put/long-rule-spill-lval-mdb /
+                    // r-q39-querydef-bytes/delete-querydef-accdb / r-q39-querydef-bytes/delete-querydef-mdb /
+                    // r-q45-querydef-stream-rollback/qd-del-expr-lval-accdb / r-q45-querydef-stream-rollback/qd-del-expr-lval-mdb /
+                    // r-q49-dt2-draftprops/draft-props-errors-accdb / r-q49-dt2-draftprops/draft-props-errors-mdb /
+                    // r-q49-dt2-draftprops/held-tabledefs-dao-mutations-accdb / r-q49-dt2-draftprops/held-tabledefs-sql-ddl-accdb /
+                    // r-q53-conv-abspos-subq-loc/txnddl-commit-rollback-accdb / r-q53-conv-abspos-subq-loc/txnddl-commit-rollback-mdb /
+                    // r-q54-excl-ddl-ix-cmd/drop-populated-indexed-lval-accdb / r-q54-excl-ddl-ix-cmd/qd-deferred-then-ddl-accdb /
+                    // r-q72-polish-ready-gate/interior-free-multi-ddl-and-index-accdb / r-q72-polish-ready-gate/lvprop-3page-chain-and-second-extent-accdb:
+                    // While a database lock file is open, ACE clears object ownership / marks released TableDef (0x08) or
+                    // LVAL/data (0x09) pages / empties usage-map containers / holds zeroed reserved extent pages and defers
+                    // freeing them in page-1 GlobalUsageMap until Database.Close().
                     notes.Add($"AllocationUnreachableAllocatedPage (informational, deferred-global-free): page[{p}] ({deferredReason}) awaits Database.Close() global-map free.");
                 }
                 else
@@ -1906,11 +1923,58 @@ public static class NativeImageInspector
         }
     }
 
+    private static (HashSet<uint>? HeadOwners, HashSet<uint>? AllPages) CollectReleasedTableDefPages(
+        ReadOnlySpan<byte> bytes,
+        FormatDescriptor d,
+        int pageCount,
+        HashSet<uint> globalFreePages,
+        OwnershipTracker ownership)
+    {
+        HashSet<uint>? headOwners = null;
+        HashSet<uint>? allPages = null;
+        for (uint p = 1; p < (uint)pageCount; p++)
+        {
+            if (ownership.IsOwned(p) || globalFreePages.Contains(p))
+            {
+                continue;
+            }
+            ReadOnlySpan<byte> page = bytes.Slice((int)(p * (long)d.PageSize), d.PageSize);
+            if (page[d.DataPage.Kind.Offset] != ReleasedTableDefKind || page[1] != 0x01)
+            {
+                continue;
+            }
+            headOwners ??= [];
+            allPages ??= [];
+            headOwners.Add(p);
+            uint curr = p;
+            int guard = 0;
+            while (curr != 0 && curr < (uint)pageCount && guard++ < pageCount && allPages.Add(curr))
+            {
+                ReadOnlySpan<byte> currPage = bytes.Slice((int)(curr * (long)d.PageSize), d.PageSize);
+                uint next = (uint)d.TableDef.NextPage.Read(currPage);
+                if (next == 0 || next >= (uint)pageCount || ownership.IsOwned(next) || globalFreePages.Contains(next))
+                {
+                    break;
+                }
+                ReadOnlySpan<byte> nextPage = bytes.Slice((int)(next * (long)d.PageSize), d.PageSize);
+                byte nextKind = nextPage[d.DataPage.Kind.Offset];
+                if ((nextKind != ReleasedTableDefKind && nextKind != 0x02) || nextPage[1] != 0x01)
+                {
+                    break;
+                }
+                curr = next;
+            }
+        }
+        return (headOwners, allPages);
+    }
+
     private static bool TryDescribeDeferredObjectFree(
         ReadOnlySpan<byte> bytes,
         FormatDescriptor d,
         uint pageNumber,
         HashSet<uint> liveTableOwners,
+        HashSet<uint>? releasedTableOwners,
+        HashSet<uint>? releasedTableDefPages,
         HashSet<uint> objectFreePages,
         out string? reason)
     {
@@ -1920,7 +1984,33 @@ public static class NativeImageInspector
             return true;
         }
         ReadOnlySpan<byte> page = bytes.Slice((int)(pageNumber * (long)d.PageSize), d.PageSize);
+        if (page.IndexOfAnyExcept((byte)0) < 0)
+        {
+            // r-q72-polish-ready-gate/interior-free-multi-ddl-and-index-accdb (after-zdn1, page 127):
+            // ACE pre-reserves zeroed pages from page-1 GlobalUsageMap in session extent batches while open.
+            reason = "zeroed reserved-extent page";
+            return true;
+        }
         byte kind = page[d.DataPage.Kind.Offset];
+        if (releasedTableDefPages is not null && releasedTableDefPages.Contains(pageNumber))
+        {
+            reason = $"released TableDef page (0x{kind:X2})";
+            return true;
+        }
+        if ((kind == d.DataPage.ReleasedDataKind || kind == 0x01)
+            && page[1] == 0x01
+            && DataPages.IsLvalPage(page, d)
+            && (int)d.DataPage.RowCount.Read(page) <= d.DataPage.ReaderSlotCapacity)
+        {
+            // Released LVAL (0x09 + "LVAL": r-q37-valrule-put/long-rule-spill-lval-accdb, r-q39-querydef-bytes/delete-querydef-accdb,
+            // r-q45-querydef-stream-rollback/qd-del-expr-lval-accdb, r-q49-dt2-draftprops/draft-props-errors-accdb) or unreferenced
+            // superseded/dropped LVAL (0x01 + "LVAL": r-q54-excl-ddl-ix-cmd/drop-populated-indexed-lval-accdb,
+            // r-q72-polish-ready-gate/lvprop-3page-chain-and-second-extent-accdb).
+            reason = kind == d.DataPage.ReleasedDataKind
+                ? $"released LVAL page (0x{kind:X2})"
+                : "unreferenced LVAL page (0x01)";
+            return true;
+        }
         if ((kind == 0x01 && !DataPages.IsLvalPage(page, d)) || kind == d.DataPage.ReleasedDataKind)
         {
             uint owner = (uint)d.DataPage.Owner.Read(page);
@@ -1929,6 +2019,21 @@ public static class NativeImageInspector
                 reason = kind == d.DataPage.ReleasedDataKind
                     ? $"released data page (0x{kind:X2}) OwnedMap-freed by TableDef[{owner}]"
                     : $"data page OwnedMap-freed by TableDef[{owner}]";
+                return true;
+            }
+            if (releasedTableOwners is not null && releasedTableOwners.Contains(owner))
+            {
+                reason = kind == d.DataPage.ReleasedDataKind
+                    ? $"released data page (0x{kind:X2}) of released TableDef[{owner}]"
+                    : $"data page of released TableDef[{owner}]";
+                return true;
+            }
+            if (kind == 0x01 && page[1] == 0x01 && owner == 0 && IsEmptiedUsageMapContainerPage(page, d))
+            {
+                // r-q49-dt2-draftprops/draft-props-errors-accdb, r-q49-dt2-draftprops/held-tabledefs-dao-mutations-accdb,
+                // r-q53-conv-abspos-subq-loc/txnddl-commit-rollback-accdb, r-q54-excl-ddl-ix-cmd/drop-populated-indexed-lval-accdb,
+                // r-q54-excl-ddl-ix-cmd/qd-deferred-then-ddl-accdb: dropped/aborted TableDef's usage-map page with owner=0 and all slots deleted.
+                reason = "emptied usage-map container page";
                 return true;
             }
         }
@@ -1940,9 +2045,38 @@ public static class NativeImageInspector
                 reason = $"index page (0x{kind:X2}) OwnedMap-freed by TableDef[{ip.Owner}]";
                 return true;
             }
+            if (ip is not null && releasedTableOwners is not null && releasedTableOwners.Contains(ip.Owner))
+            {
+                reason = $"index page (0x{kind:X2}) of released TableDef[{ip.Owner}]";
+                return true;
+            }
         }
         reason = null;
         return false;
+    }
+
+    private static bool IsEmptiedUsageMapContainerPage(ReadOnlySpan<byte> page, FormatDescriptor d)
+    {
+        DataPageRules r = d.DataPage;
+        int count = (int)r.RowCount.Read(page);
+        if (count <= 0 || count > r.ReaderSlotCapacity)
+        {
+            return false;
+        }
+        int directoryEnd = r.SlotBase + (count * r.SlotEntryBytes);
+        if (directoryEnd > d.PageSize)
+        {
+            return false;
+        }
+        for (int s = 0; s < count; s++)
+        {
+            ushort raw = BinaryPrimitives.ReadUInt16LittleEndian(page.Slice(r.SlotBase + (s * r.SlotEntryBytes), 2));
+            if ((raw & r.DeletedFlag) == 0)
+            {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static void VerifyDataPageHeaderAndSlots(
