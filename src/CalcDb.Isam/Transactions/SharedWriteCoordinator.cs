@@ -179,6 +179,19 @@ public sealed class SharedWritePreparationRequest
 
     /// <summary>Optional native read certificate for external refresh verification (II-09 §§20, 24).</summary>
     public NativeReadCertificate? ExternalReadCertificate { get; init; }
+
+    /// <summary>Optional SMB2/network handle incarnation supervisor for II-09 §33 (<c>T-LOCK-59</c>).</summary>
+    public NetworkSessionSupervisor? NetworkSupervisor { get; init; }
+
+    /// <summary>Optional coordination boundary counter collector for II-09 §34 (<c>T-LOCK-60</c>) and II-14 §37 codec byte accounting.</summary>
+    public CoordinationMeasurementTracker? MeasurementTracker { get; init; }
+
+    /// <summary>
+    /// Optional stored-vs-decoded page codec (<c>W-L1</c> + <c>W-12</c>, II-14 §37): decodes stored fresh pages before
+    /// delta rebase and re-encodes modified pages before sealing <see cref="PreparedRevision"/>s; charges zero codec
+    /// bytes when <see cref="IPageCodec.Transforms"/> is false.
+    /// </summary>
+    public IPageCodec? PageCodec { get; init; }
 }
 
 /// <summary>Sealed participant publication program ready for one-shot execution or crash-cut export (II-09 §24, T-LOCK-48).</summary>
@@ -279,6 +292,76 @@ public sealed record LocalScopeRollbackResult(
 /// </summary>
 public static class SharedWriteCoordinator
 {
+    private static ulong s_nextNativeRequestId;
+
+    /// <summary>
+    /// Lazy decoding overlay used by <see cref="IndexNavigator"/> during encrypted Step 8 traversal so interior/leaf
+    /// index pages loaded from <see cref="PageCache"/> are decoded through <see cref="IPageCodec"/> without adding
+    /// unmodified interior pages to <c>workingPages</c> (H3, II-14 §37).
+    /// </summary>
+    private sealed class DecodingWorkingPagesView(
+        PageCache cache,
+        Dictionary<ulong, byte[]> workingPages,
+        IPageCodec codec,
+        CoordinationMeasurementTracker? tracker) : IReadOnlyDictionary<ulong, byte[]>
+    {
+        private readonly Dictionary<ulong, byte[]> _decodedReadOnly = [];
+
+        public byte[] this[ulong key] => TryGetValue(key, out byte[]? val)
+            ? val
+            : throw new KeyNotFoundException($"Page {key} could not be decoded.");
+
+        public IEnumerable<ulong> Keys => workingPages.Keys;
+
+        public IEnumerable<byte[]> Values => workingPages.Values;
+
+        public int Count => workingPages.Count;
+
+        public bool ContainsKey(ulong key) => TryGetValue(key, out _);
+
+        public IEnumerator<KeyValuePair<ulong, byte[]>> GetEnumerator() => workingPages.GetEnumerator();
+
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+
+        public bool TryGetValue(ulong key, out byte[] value)
+        {
+            if (workingPages.TryGetValue(key, out byte[]? existing))
+            {
+                value = existing;
+                return true;
+            }
+            if (_decodedReadOnly.TryGetValue(key, out byte[]? cached))
+            {
+                value = cached;
+                return true;
+            }
+            if (!codec.Transforms(key))
+            {
+                value = null!;
+                return false;
+            }
+            PinResult pin = cache.Pin(key);
+            if (!pin.Succeeded || pin.Pin is null)
+            {
+                value = null!;
+                return false;
+            }
+            using (pin.Pin)
+            {
+                tracker?.RecordImagePin();
+                byte[] decoded = new byte[pin.Pin.Bytes.Length];
+                codec.Decode(key, pin.Pin.Bytes, decoded);
+                if (codec is not FormatCipherPageCodecAdapter { ReportsToTracker: true } adapter
+                    || !ReferenceEquals(adapter.Tracker, tracker))
+                {
+                    tracker?.RecordCodecBytes(decoded.Length);
+                }
+                _decodedReadOnly[key] = decoded;
+                value = decoded;
+                return true;
+            }
+        }
+    }
     /// <summary>
     /// Prepare a sealed physical publication program over the latest committed base without ever holding a publication
     /// gate across a transaction wait or replaying accepted semantic callbacks/AutoNumbers (II-09 §24).
@@ -287,6 +370,28 @@ public static class SharedWriteCoordinator
     {
         ArgumentNullException.ThrowIfNull(request);
         ILockScheduler scheduler = request.Scheduler ?? ThreadLockScheduler.System;
+
+        if (request.NetworkSupervisor is { } netSupervisor)
+        {
+            if (!netSupervisor.CanReplayOperation(request.AttemptSerial, out string? replayRefusal))
+            {
+                return new PrepareProgramResult(
+                    PrepareProgramStatus.Failure,
+                    OpenReason: MutationOpen.Publication,
+                    FailureDetail: replayRefusal,
+                    TransactionGrantsRetained: true,
+                    SemanticReceiptsPreserved: true);
+            }
+            if (!netSupervisor.CanAdmitFreshOperation(isMutation: true, out string? netRefusal))
+            {
+                return new PrepareProgramResult(
+                    PrepareProgramStatus.Failure,
+                    OpenReason: MutationOpen.Publication,
+                    FailureDetail: netRefusal,
+                    TransactionGrantsRetained: true,
+                    SemanticReceiptsPreserved: true);
+            }
+        }
 
         if (request.Mode == SharedWriteMode.External)
         {
@@ -334,6 +439,7 @@ public static class SharedWriteCoordinator
                     SemanticReceiptsPreserved: true);
             }
 
+            request.MeasurementTracker?.RecordLocalOwnerLookup(missingLocalClaims.Count);
             LockAcquisition localAcq = request.LocalLocks.Acquire(
                 request.LockerId,
                 [.. missingLocalClaims],
@@ -341,8 +447,17 @@ public static class SharedWriteCoordinator
                 request.WaitPolicy,
                 scheduler);
 
+            if (localAcq.Waits > 0)
+            {
+                request.MeasurementTracker?.RecordWaitNodeCreation(localAcq.Waits);
+            }
+
             if (!localAcq.Granted)
             {
+                if (localAcq.Conflict is { } contendedConflict)
+                {
+                    request.MeasurementTracker?.RecordContendedPage(contendedConflict.Resource.Page);
+                }
                 int err = request.Mode == SharedWriteMode.External ? 3260 : MutationError.LockedBySession;
                 return new PrepareProgramResult(
                     PrepareProgramStatus.Failure,
@@ -552,7 +667,10 @@ public static class SharedWriteCoordinator
                     uint resolvedLeafPage = idxDelta.TargetLeafPage;
                     if (idxDelta.TraverseFromRoot || resolvedLeafPage == 0)
                     {
-                        var workingSource = new PageSource(request.Cache, workingPages);
+                        IReadOnlyDictionary<ulong, byte[]> navPages = request.PageCodec is { } navCodec
+                            ? new DecodingWorkingPagesView(request.Cache, workingPages, navCodec, request.MeasurementTracker)
+                            : workingPages;
+                        var workingSource = new PageSource(request.Cache, navPages);
                         var nav = new IndexNavigator(workingSource, request.Format, idxDelta.PhysicalIndex, idxDelta.TableDefPage);
                         IndexPosition? found = nav.LowerBound(KeyBound.Low(idxDelta.NewKeyBytes));
                         if (nav.LastFailure is { } navFail)
@@ -601,7 +719,21 @@ public static class SharedWriteCoordinator
                         }
                         using (leafPin.Pin)
                         {
-                            leafBytes = leafPin.Pin.Bytes.ToArray();
+                            request.MeasurementTracker?.RecordImagePin();
+                            if (request.PageCodec is { } leafCodec && leafCodec.Transforms(resolvedLeafPage))
+                            {
+                                leafBytes = new byte[leafPin.Pin.Bytes.Length];
+                                leafCodec.Decode(resolvedLeafPage, leafPin.Pin.Bytes, leafBytes);
+                                if (leafCodec is not FormatCipherPageCodecAdapter { ReportsToTracker: true } leafAdapter
+                                    || !ReferenceEquals(leafAdapter.Tracker, request.MeasurementTracker))
+                                {
+                                    request.MeasurementTracker?.RecordCodecBytes(leafBytes.Length);
+                                }
+                            }
+                            else
+                            {
+                                leafBytes = leafPin.Pin.Bytes.ToArray();
+                            }
                             workingPages[resolvedLeafPage] = leafBytes;
                         }
                     }
@@ -613,6 +745,7 @@ public static class SharedWriteCoordinator
                             [new LockResource(resolvedLeafPage, LockPurpose.IndexLeaf)]);
                         if (leafConflict is not null)
                         {
+                            request.MeasurementTracker?.RecordContendedPage(resolvedLeafPage);
                             int lockErr = request.Mode == SharedWriteMode.External ? 3260 : MutationError.LockedBySession;
                             request.PublicationGate.Release(gateLease);
                             IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
@@ -642,20 +775,87 @@ public static class SharedWriteCoordinator
                 }
             }
 
-            // Step 9: Seal PreparedUnit + NativeProgram, then clear EditMode on admitted optimistic writes.
+            // Step 9: Check optional network publication boundary, re-encode transformed pages (W-L1 ENC), and seal
+            // PreparedUnit + NativeProgram before clearing EditMode on admitted optimistic writes.
+            if (request.NetworkSupervisor is { } pubNetSupervisor)
+            {
+                NetworkFaultInjectionDecision pubFault = pubNetSupervisor.CheckFaultBoundary(
+                    NetworkFaultBoundary.Publication,
+                    request.AttemptSerial,
+                    request.AttemptSerial,
+                    request.LockerId,
+                    lastSubmittedEffectIndex: 0,
+                    targetDetail: $"attempt={request.AttemptSerial};pages={workingPages.Count}");
+                if (pubFault.InjectFault)
+                {
+                    request.PublicationGate.Release(gateLease);
+                    IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
+                    return new PrepareProgramResult(
+                        PrepareProgramStatus.Failure,
+                        OpenReason: MutationOpen.Publication,
+                        FailureDetail: pubFault.Detail ?? $"Network fault at Publication boundary ({pubFault.Disposition}).",
+                        TransactionGrantsRetained: true,
+                        SemanticReceiptsPreserved: true,
+                        RetainedReleaseObligations: retained);
+                }
+            }
+
             List<PreparedRevision> revisions = [];
             int revId = 0;
             ulong maxPagePlusOne = request.Cache.KnownExtentPages;
+            IPageCodec? codec = request.PageCodec;
             foreach (KeyValuePair<ulong, byte[]> kvp in workingPages.OrderBy(k => k.Key))
             {
                 PageRole role = request.PageRoles is not null && request.PageRoles.TryGetValue(kvp.Key, out PageRole r)
                     ? r
                     : PageRole.Unclassified;
-                revisions.Add(new PreparedRevision(revId++, kvp.Key, kvp.Value) { Role = role });
+                byte[] storedBytes;
+                if (codec is not null && codec.Transforms(kvp.Key))
+                {
+                    storedBytes = new byte[kvp.Value.Length];
+                    codec.Encode(kvp.Key, kvp.Value, storedBytes);
+                    if (codec is not FormatCipherPageCodecAdapter { ReportsToTracker: true } encAdapter
+                        || !ReferenceEquals(encAdapter.Tracker, request.MeasurementTracker))
+                    {
+                        request.MeasurementTracker?.RecordCodecBytes(storedBytes.Length);
+                    }
+                }
+                else
+                {
+                    storedBytes = kvp.Value;
+                }
+                revisions.Add(new PreparedRevision(revId++, kvp.Key, storedBytes) { Role = role });
                 if (kvp.Key + 1UL > maxPagePlusOne)
                 {
                     maxPagePlusOne = kvp.Key + 1UL;
                 }
+            }
+
+            if (request.MeasurementTracker is { } tracker)
+            {
+                long intermediateRevisions = 0;
+                foreach (AcceptedMutationDelta delta in request.AcceptedDeltas)
+                {
+                    intermediateRevisions += delta.PageDeltas.Count + delta.IndexDeltas.Count + delta.AllocationReservations.Count;
+                    tracker.RecordSharedPageTouch(delta.DataPage);
+                    if (delta.AllocationReservations.Count > 0)
+                    {
+                        tracker.RecordSharedPageTouch(delta.GlobalMapPage);
+                        tracker.RecordSharedPageTouch(delta.OwnerMapPage);
+                    }
+                    foreach (IndexClosureDelta idx in delta.IndexDeltas)
+                    {
+                        if (idx.TargetLeafPage != 0)
+                        {
+                            tracker.RecordSharedPageTouch(idx.TargetLeafPage);
+                        }
+                    }
+                }
+                tracker.RecordMutationMetrics(
+                    distinctChangedPages: revisions.Count,
+                    intermediateRevisions: intermediateRevisions,
+                    protectedReadRebaseBytes: checked((long)revisions.Count * request.Format.PageSize));
+                tracker.RecordSynchronizationCrossing();
             }
 
             ulong fileExtentBytes = checked(maxPagePlusOne * (ulong)request.Format.PageSize);
@@ -819,7 +1019,6 @@ public static class SharedWriteCoordinator
         SharedLockRequestCoordinator coordinator = request.RequestCoordinator ?? new SharedLockRequestCoordinator();
 
         var orderedRequests = new List<(int Rank, NativeRangeRequest Req, NativeResourceRecipe Recipe)>();
-        ulong seq = 0;
         foreach (ExternalResourceTarget target in request.PreflightNativeTargets)
         {
             if (!profile.TryResolveRecipe(target.RequiredRole, out NativeResourceRecipe? recipe) || recipe is null || !recipe.IsQualified)
@@ -830,7 +1029,7 @@ public static class SharedWriteCoordinator
             (ulong offset, ulong length) = recipe.OffsetAndLengthRule(target);
             orderedRequests.Add((recipe.OrderRank, new NativeRangeRequest
             {
-                RequestId = ++seq,
+                RequestId = Interlocked.Increment(ref s_nextNativeRequestId),
                 Generation = profile.ProfileGeneration,
                 LogicalOwnerId = request.LockerId,
                 ParentAttemptId = request.AttemptSerial,
@@ -863,7 +1062,9 @@ public static class SharedWriteCoordinator
             scheduler,
             adapter,
             budgetPolicy: request.LockBudget,
-            existingHeldLocalLocks: request.ExistingHeldTransactionLocks);
+            existingHeldLocalLocks: request.ExistingHeldTransactionLocks,
+            tracker: request.MeasurementTracker,
+            networkSupervisor: request.NetworkSupervisor);
 
         if (!result.Succeeded)
         {
@@ -890,7 +1091,22 @@ public static class SharedWriteCoordinator
             }
             using (pin.Pin)
             {
-                pages[pageNumber] = pin.Pin.Bytes.ToArray();
+                request.MeasurementTracker?.RecordImagePin();
+                if (request.PageCodec is { } codec && codec.Transforms(pageNumber))
+                {
+                    byte[] decoded = new byte[pin.Pin.Bytes.Length];
+                    codec.Decode(pageNumber, pin.Pin.Bytes, decoded);
+                    if (codec is not FormatCipherPageCodecAdapter { ReportsToTracker: true } decAdapter
+                        || !ReferenceEquals(decAdapter.Tracker, request.MeasurementTracker))
+                    {
+                        request.MeasurementTracker?.RecordCodecBytes(decoded.Length);
+                    }
+                    pages[pageNumber] = decoded;
+                }
+                else
+                {
+                    pages[pageNumber] = pin.Pin.Bytes.ToArray();
+                }
             }
         }
 

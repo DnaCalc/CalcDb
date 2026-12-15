@@ -392,6 +392,88 @@ public sealed partial class PageCache
         }
     }
 
+    /// <summary>Snapshot of active reader/history retention preventing reclamation, distinct from cache residency (II-09 §34, T-LOCK-60).</summary>
+    public readonly record struct CacheRetentionSnapshot(
+        int HistoryPages,
+        int RetainedHistoryImages,
+        long RetainedHistoryBytes,
+        int OwnedDistinctImages,
+        long OwnedDistinctImageBytes,
+        int OwnedResidentFrames,
+        int RegisteredViews,
+        int VisibleIntervals,
+        int PendingLoads,
+        int PinnedFrames,
+        long ResidentImageBytes,
+        long SpillWrites);
+
+    /// <summary>
+    /// Measure images currently kept alive by registered views, visible intervals, or active owners separately from
+    /// ordinary cache residency in one atomic latch acquisition (II-09 §34, T-LOCK-60).
+    /// </summary>
+    public CacheRetentionSnapshot CaptureRetentionAccounting()
+    {
+        lock (_latch)
+        {
+            int historyImages = 0;
+            foreach (ulong pageNumber in _historyPages)
+            {
+                if (_pages.TryGetValue(pageNumber, out PageEntry? entry) && entry.Versions is { Count: > 1 } versions)
+                {
+                    historyImages += versions.Count - 1;
+                }
+            }
+
+            int ownedDistinct = 0;
+            foreach (ImageRecord rec in _directory.Values)
+            {
+                if (rec.Owners > 0)
+                {
+                    ownedDistinct++;
+                }
+            }
+
+            int resident = 0;
+            int ownedResident = 0;
+            int pendingLoads = 0;
+            int pinnedFrames = 0;
+            for (int i = 0; i < _slots.Length; i++)
+            {
+                FrameSlot s = _slots[i];
+                if (s.State is FrameState.Immutable or FrameState.MutablePrivate or FrameState.SpillInFlight)
+                {
+                    resident++;
+                }
+                if (s.Pins > 0)
+                {
+                    pinnedFrames++;
+                }
+                if (s.State == FrameState.Loading)
+                {
+                    pendingLoads++;
+                }
+                else if (s.Record is { Owners: > 0 })
+                {
+                    ownedResident++;
+                }
+            }
+
+            return new CacheRetentionSnapshot(
+                HistoryPages: _historyPages.Count,
+                RetainedHistoryImages: historyImages,
+                RetainedHistoryBytes: checked((long)historyImages * PageSize),
+                OwnedDistinctImages: ownedDistinct,
+                OwnedDistinctImageBytes: checked((long)ownedDistinct * PageSize),
+                OwnedResidentFrames: ownedResident,
+                RegisteredViews: _viewCount,
+                VisibleIntervals: _viewSerials.Count,
+                PendingLoads: pendingLoads,
+                PinnedFrames: pinnedFrames,
+                ResidentImageBytes: checked((long)resident * PageSize),
+                SpillWrites: _spillWrites);
+        }
+    }
+
     internal ImageId? ResolveView(ReadView view, ulong pageNumber)
     {
         lock (_latch)
