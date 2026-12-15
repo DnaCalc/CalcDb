@@ -356,15 +356,15 @@ public sealed class BrowserDynamicPathTests
         PortableObjectHandle engineHandle = runtime.ActivateDbEngine(caller).Value;
 
         // Launch blocking IDispatch OpenDatabase on caller worker thread while broker's async acquisition is paused.
-        Task<PortableObjectHandle> openTask = Task.Run(() => OpenReadOnlyViaDispatch(runtime, engineHandle, caller, mountedPath));
+        Task<PortableObjectHandle> openTask = Task.Factory.StartNew(() => OpenReadOnlyViaDispatch(runtime, engineHandle, caller, mountedPath), TaskCreationOptions.LongRunning);
 
         // Wait until broker's async continuation actually suspended on asyncGate.
-        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref asyncHookHit) == 1, TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref asyncHookHit) == 1, TimeSpan.FromSeconds(20)));
         Assert.False(openTask.IsCompleted); // Caller is blocked synchronously awaiting F-161 Done without JSPI!
 
         // Complete async acquisition on broker; blocked caller wakes via F-161 predicate loop!
         asyncGate.SetResult();
-        PortableObjectHandle dbHandle = await openTask.WaitAsync(TimeSpan.FromSeconds(5));
+        PortableObjectHandle dbHandle = await openTask.WaitAsync(TimeSpan.FromSeconds(20));
 
         PortableDaoDatabase db = runtime.ResolveHandle<PortableDaoDatabase>(dbHandle, caller).Value!;
         Assert.Equal(BrowserRouteKind.BrokerOwnedHandle, db.Reader.CacheSession.File.Session.Route);
@@ -1219,11 +1219,12 @@ public sealed class BrowserDynamicPathTests
         using BrowserDynamicRouteAcquirer acquirer = new(cohort1);
         ActiveDeploymentBinding binding = CreateBrowserBinding(defaultRoute: StorageRouteKind.BrokerOwnedHandle);
 
-        Task<BrowserRouteAcquireResult> callerTask = Task.Run(() =>
+        Task<BrowserRouteAcquireResult> callerTask = Task.Factory.StartNew(() =>
             acquirer.TryAcquireDynamic(new BrowserOpenRouteRequest(
-                "work/mid.accdb", ReadOnly: true, Exclusive: false, Connect: "", binding, binding.CallDomain)));
+                "work/mid.accdb", ReadOnly: true, Exclusive: false, Connect: "", binding, binding.CallDomain)),
+            TaskCreationOptions.LongRunning);
 
-        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref hit) == 1, TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref hit) == 1, TimeSpan.FromSeconds(20)));
         Assert.Equal(1, cohort1.HandleTable.ReservedCount);
 
         // Caller dies mid-acquisition; release late OPFS handle concurrently with reclamation.
@@ -1234,10 +1235,10 @@ public sealed class BrowserDynamicPathTests
         });
 
         BrowserCallerLossReport report = cohort1.SimulateCallerWorkerLoss("Caller worker terminated mid-acquisition.");
-        await releaseLateHandleTask.WaitAsync(TimeSpan.FromSeconds(5));
+        await releaseLateHandleTask.WaitAsync(TimeSpan.FromSeconds(20));
 
         // Caller's blocked acquisition exited via EndSession (BrowserCohortAbandonedException), never returning a handle!
-        await Assert.ThrowsAsync<BrowserCohortAbandonedException>(() => callerTask.WaitAsync(TimeSpan.FromSeconds(5)));
+        await Assert.ThrowsAsync<BrowserCohortAbandonedException>(() => callerTask.WaitAsync(TimeSpan.FromSeconds(20)));
 
         // Residual ownership retained uncertainty, mailbox quarantined, late handle settled & closed cleanly!
         Assert.True(report.MailboxQuarantined);

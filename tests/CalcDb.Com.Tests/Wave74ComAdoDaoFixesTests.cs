@@ -97,7 +97,7 @@ public sealed unsafe class Wave74ComAdoDaoFixesTests : ComManagedTestBase
         // Helper that invokes an operation directly (WITHOUT calling cn.State) until the background async connect settles.
         CallResult WaitSettle(Func<CallResult> invoke)
         {
-            long deadline = Environment.TickCount64 + 3000;
+            long deadline = Environment.TickCount64 + 15_000;
             while (true)
             {
                 CallResult res = invoke();

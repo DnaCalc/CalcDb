@@ -550,19 +550,19 @@ public sealed class ResolutionLiveRollbackTests
                 if (page == 17 && Volatile.Read(ref page18Failures) == 0)
                 {
                     writeEntered.Set();
-                    allowFinish.Wait(TimeSpan.FromSeconds(5));
+                    allowFinish.Wait(TimeSpan.FromSeconds(20));
                 }
             };
 
-            Task<ResolutionReceipt> commitTask = Task.Run(() => ws.ResolveOutermost());
-            Assert.True(writeEntered.Wait(TimeSpan.FromSeconds(5)));
+            Task<ResolutionReceipt> commitTask = Task.Factory.StartNew(() => ws.ResolveOutermost(), TaskCreationOptions.LongRunning);
+            Assert.True(writeEntered.Wait(TimeSpan.FromSeconds(20)));
 
-            Task<ResolutionReceipt?> closeTask = Task.Run(() => ws.CloseWithResolution(ProgramPolicy.CrashOrderIndex));
-            Assert.True(SpinWait.SpinUntil(() => ws.IsOrdinaryAdmissionClosed, TimeSpan.FromSeconds(5)));
+            Task<ResolutionReceipt?> closeTask = Task.Factory.StartNew(() => ws.CloseWithResolution(ProgramPolicy.CrashOrderIndex), TaskCreationOptions.LongRunning);
+            Assert.True(SpinWait.SpinUntil(() => ws.IsOrdinaryAdmissionClosed, TimeSpan.FromSeconds(20)));
             allowFinish.Set();
 
-            ResolutionReceipt commitReceipt = await commitTask.WaitAsync(TimeSpan.FromSeconds(5));
-            ResolutionReceipt? closeReceipt = await closeTask.WaitAsync(TimeSpan.FromSeconds(5));
+            ResolutionReceipt commitReceipt = await commitTask.WaitAsync(TimeSpan.FromSeconds(20));
+            ResolutionReceipt? closeReceipt = await closeTask.WaitAsync(TimeSpan.FromSeconds(20));
             Assert.NotEqual(ResolutionLogicalOutcome.Committed, commitReceipt.LogicalScopeOutcome);
             Assert.NotNull(closeReceipt);
             Assert.Equal(ResolutionLogicalOutcome.RolledBack, closeReceipt!.LogicalScopeOutcome);

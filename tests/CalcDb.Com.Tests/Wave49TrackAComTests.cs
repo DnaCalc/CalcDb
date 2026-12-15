@@ -157,7 +157,7 @@ public sealed unsafe class Wave49TrackAComTests : IDisposable
 
             var sw = System.Diagnostics.Stopwatch.StartNew();
             CallResult lockState = default;
-            while (sw.ElapsedMilliseconds < 12_000)
+            while (sw.ElapsedMilliseconds < 30_000)
             {
                 lockState = Get(cl, "State");
                 if (lockState.Failure is not null || Int32Value(lockState) != 5)

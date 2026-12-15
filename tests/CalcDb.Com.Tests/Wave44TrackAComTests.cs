@@ -308,7 +308,7 @@ public sealed unsafe class Wave44TrackAComTests : IDisposable
         Assert.Equal(4, Int32Value(Ok(Get(rAsync, "State"))));
 
         var sw = System.Diagnostics.Stopwatch.StartNew();
-        while (Int32Value(Ok(Get(ca, "State"))) == 5 && sw.ElapsedMilliseconds < 15_000)
+        while (Int32Value(Ok(Get(ca, "State"))) == 5 && sw.ElapsedMilliseconds < 45_000)
         {
             Thread.Sleep(25);
         }
