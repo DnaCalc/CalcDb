@@ -277,8 +277,14 @@ public sealed class NetworkFeatureSharingStorageTests
 
         // Path B: Subsequent interruption ends in ConfirmedClosed -> revokes cert and invalidates grants!
         supervisor.ReportTransportInterruptionDurableOpen("Second transport interruption exceeds durable timeout.");
+        // H1: CompleteRevalidation MUST NOT bypass EvidenceSuspended!
+        Assert.False(supervisor.CompleteRevalidation(new FileCatalogRowAllocationRevalidation(
+            originalInc, 1, 1, 1, 8, true, true, true, true, "Illegal bypass while suspended"), out _));
         NetworkHandleEvidence closed = supervisor.ConfirmHandleClosed("Server expired durable handle.");
         Assert.Equal(NetworkHandleEvidenceState.ConfirmedClosed, closed.State);
+        // H1: CompleteRevalidation MUST NOT resurrect a ConfirmedClosed handle without ReopenHandle!
+        Assert.False(supervisor.CompleteRevalidation(new FileCatalogRowAllocationRevalidation(
+            originalInc, 1, 1, 1, 8, true, true, true, true, "Illegal resurrection of closed handle"), out _));
         Assert.False(cert.IsLive);
         Assert.False(supervisor.ValidateGrantForCurrentIncarnation(grant).ValidForCurrentHandle);
         Assert.False(supervisor.CanAdmitFreshOperation(isMutation: false, out _));
@@ -556,6 +562,50 @@ public sealed class NetworkFeatureSharingStorageTests
         Assert.True(quarantine.TryReleaseNativeMapBit(90, LockerA, out _));
         Assert.True(quarantine.GetRecord(90)!.IsNativeMapFree);
         Assert.True(quarantine.TryAllocateRetiredPage(90, LockerA, isLaterLvAddition: true, out _));
+
+        // M7: RequireSingleUserAndLaterLvAdd refuses an unregistered allocator while another single participant is active.
+        var singleUserQuarantine = new RetiredPageQuarantine(
+            RetiredPageReusePolicy.RequireSingleUserAndLaterLvAdd,
+            ["evidence/r-lock-3-4-txn/write-lv-replace-reuse"]);
+        singleUserQuarantine.RegisterParticipant(LockerB);
+        singleUserQuarantine.RetirePage(91, LockerB);
+        Assert.False(singleUserQuarantine.TryAllocateRetiredPage(91, LockerA, isLaterLvAddition: true, out _));
+        Assert.True(singleUserQuarantine.TryAllocateRetiredPage(91, LockerB, isLaterLvAddition: true, out _));
+    }
+
+    [Fact]
+    public void Gate4_regressions_M1_M5_multi_grant_suspension_and_released_grant_filtering()
+    {
+        // M1: Durable-open GrantNotification fault on step 2 MUST retain BOTH step 1 AND step 2 grants in RemainingReleaseObligations.
+        int notifyCount = 0;
+        var injector = new DelegateNetworkSessionFaultInjector((b, _, _, _) =>
+        {
+            if (b == NetworkFaultBoundary.GrantNotification && ++notifyCount == 2)
+            {
+                return new NetworkFaultInjectionDecision(true, b, NetworkChannelDisposition.DurableOpenPreservedEvidenceSuspended, Detail: "Durable suspend on step 2");
+            }
+            return NetworkFaultInjectionDecision.Pass(b);
+        });
+        var supervisor = new NetworkSessionSupervisor(SameFileId, SameSharePath, 88, faultInjector: injector);
+        var coordinator = new SharedLockRequestCoordinator();
+        var adapter = new PortableNativeRangeAdapter();
+        var req = coordinator.ReserveRequest(
+            LockerA, "owner-A", 1, 88, "SMB", [], [],
+            [
+                new NativeRangeRequest { RequestId = 801, Generation = 1, LogicalOwnerId = LockerA, FileSessionIncarnation = 88, ResourceNamespace = NativeResourceNamespace.DatabaseFile, Offset = 0x7000, Length = 1, SharedOrExclusive = NativeLockMode.Exclusive },
+                new NativeRangeRequest { RequestId = 802, Generation = 1, LogicalOwnerId = LockerA, FileSessionIncarnation = 88, ResourceNamespace = NativeResourceNamespace.DatabaseFile, Offset = 0x7001, Length = 1, SharedOrExclusive = NativeLockMode.Exclusive },
+            ],
+            1, LockWaitPolicy.NoWait);
+
+        LockRequestResult res = coordinator.AcquireResources(req, new LocalLockManager(), LockLifetime.Transaction, NoWaitScheduler.Instance, adapter, networkSupervisor: supervisor);
+        Assert.False(res.Succeeded);
+        Assert.Equal(LockRequestPrimaryOutcome.PlanUnresolved, res.Request.PrimaryOutcome);
+        Assert.Equal(2, res.Grants!.RemainingReleaseObligations.Count);
+        Assert.Equal(2, supervisor.SnapshotEvidence().RetainedGrantIds.Count);
+
+        // M5: Cleanly releasing one grant drops it immediately from RetainedGrantIds and ConfirmedSurvivingGrants.
+        Assert.True(coordinator.RetryRetainedReleases(req, res.Grants, adapter));
+        Assert.Empty(supervisor.SnapshotEvidence().RetainedGrantIds);
     }
 
     [Fact]

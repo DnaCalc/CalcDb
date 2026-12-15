@@ -429,7 +429,8 @@ public sealed class NetworkFeatureCombinationsTests
             Assert.True(afterMutation.ExternalAcquisitions >= 1);
             Assert.True(afterMutation.DistinctChangedPages >= 1);
             Assert.True(afterMutation.ProtectedReadRebaseBytes >= PageSize);
-            Assert.True(afterMutation.ContendedPageHits.GetValueOrDefault(17UL) >= 2);
+            Assert.True(afterMutation.ContendedPageHits.GetValueOrDefault(17UL) >= 1);
+            Assert.True(afterMutation.SharedPageTouches.GetValueOrDefault(17UL) >= 1);
             // Unencrypted mutation still charges ZERO codec bytes (II-14 §37).
             Assert.Equal(0, afterMutation.CodecInputOutputBytes);
         }
@@ -750,9 +751,18 @@ public sealed class NetworkFeatureCombinationsTests
         ComplexAttachmentSharedWriteResult blocked3186 = combo.PrepareComplexAttachment(cxUnit, baseReq, encAdapter);
         Assert.False(blocked3186.Succeeded);
         Assert.Equal(3186, blocked3186.DaoError);
+        Assert.Null(combo.LvQuarantine.GetRecord(53)); // H2: refused 3186 did NOT quarantine page 53
 
-        // Once LockerB closes its memo read, LockerB still holds an external ReadView capture on retired LVAL page 53!
+        // H2: Failed Step 2 (e.g. suspended network session) MUST NOT prematurely retire live LVAL page 53!
         combo.LvQuarantine.ReleaseMemoReads(LockerB);
+        supervisor.ReportTransportInterruptionDurableOpen("Temporary suspend before CX prepare");
+        ComplexAttachmentSharedWriteResult failedPrepare = combo.PrepareComplexAttachment(cxUnit, baseReq, encAdapter);
+        Assert.False(failedPrepare.Succeeded);
+        Assert.Null(failedPrepare.RetiredLvRecord);
+        Assert.Null(combo.LvQuarantine.GetRecord(53));
+        supervisor.ConfirmDurableOpenContinuation("Resumed durable open");
+
+        // Now LockerB holds an external ReadView capture on retired LVAL page 53, and preparation succeeds!
         combo.LvQuarantine.RegisterLvCaptureHold(LockerB, lvPage: 53, registeredViewSerial: 12, isExternalReader: true);
 
         ComplexAttachmentSharedWriteResult preparedCx = combo.PrepareComplexAttachment(cxUnit, baseReq, encAdapter);
@@ -829,7 +839,31 @@ public sealed class NetworkFeatureCombinationsTests
         Assert.Equal(3045, mdbHeld.DaoError);
         Assert.True(mdbHeld.SourceUnchanged);
 
-        // 3. Unresolved network handle incarnation (durable open suspended) refuses rebuild even with 0 local count!
+        // 3a. M6: Live Established NetworkSupervisor (open handle) refuses rebuild; HeldExclusivelyOrNativeHandle takes 3045 precedence!
+        RebuildPublicationDecision openNetRefusal = combo.EvaluateRebuildPublication(new RebuildSourceProtectionState(
+            FileFormat.Ace2007, @"\\srv\share\source.accdb", @"\\srv\share\compacted.accdb",
+            DestinationAlreadyExists: false, ActiveSharedParticipantCount: 0, HeldExclusivelyOrNativeHandle: false,
+            ActiveExternalLeases: [], NetworkSupervisor: supervisor));
+        Assert.False(openNetRefusal.Permitted);
+        Assert.Equal(3704, openNetRefusal.DaoError);
+
+        RebuildPublicationDecision exclPrecedence = combo.EvaluateRebuildPublication(new RebuildSourceProtectionState(
+            FileFormat.Ace2007, @"\\srv\share\source.accdb", @"\\srv\share\compacted.accdb",
+            DestinationAlreadyExists: false, ActiveSharedParticipantCount: 0, HeldExclusivelyOrNativeHandle: true,
+            ActiveExternalLeases: [], NetworkSupervisor: supervisor));
+        Assert.False(exclPrecedence.Permitted);
+        Assert.Equal(3045, exclPrecedence.DaoError);
+
+        // 3b. H4: ReleaseFailedRetained external lease is STILL unsettled and refuses rebuild!
+        activeExternalGrant.MarkReleaseFailedRetained("Simulated unlock failure");
+        RebuildPublicationDecision retainedLeaseRefusal = combo.EvaluateRebuildPublication(new RebuildSourceProtectionState(
+            FileFormat.Ace2007, @"\\srv\share\source.accdb", @"\\srv\share\compacted.accdb",
+            DestinationAlreadyExists: false, ActiveSharedParticipantCount: 0, HeldExclusivelyOrNativeHandle: false,
+            ActiveExternalLeases: [activeExternalGrant]));
+        Assert.False(retainedLeaseRefusal.Permitted);
+        Assert.Equal(3704, retainedLeaseRefusal.DaoError);
+
+        // 3c. Unresolved network handle incarnation (durable open suspended) refuses rebuild even with 0 local count!
         supervisor.ReportTransportInterruptionDurableOpen("Server retains durable open on source.");
         RebuildPublicationDecision unresolvedNet = combo.EvaluateRebuildPublication(new RebuildSourceProtectionState(
             FileFormat.Ace2007, @"\\srv\share\source.accdb", @"\\srv\share\compacted.accdb",

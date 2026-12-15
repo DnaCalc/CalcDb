@@ -397,14 +397,19 @@ public sealed partial class PageCache
         int HistoryPages,
         int RetainedHistoryImages,
         long RetainedHistoryBytes,
+        int OwnedDistinctImages,
+        long OwnedDistinctImageBytes,
         int OwnedResidentFrames,
         int RegisteredViews,
         int VisibleIntervals,
-        int PendingLoads);
+        int PendingLoads,
+        int PinnedFrames,
+        long ResidentImageBytes,
+        long SpillWrites);
 
     /// <summary>
     /// Measure images currently kept alive by registered views, visible intervals, or active owners separately from
-    /// ordinary cache residency (II-09 §34, T-LOCK-60).
+    /// ordinary cache residency in one atomic latch acquisition (II-09 §34, T-LOCK-60).
     /// </summary>
     public CacheRetentionSnapshot CaptureRetentionAccounting()
     {
@@ -419,11 +424,30 @@ public sealed partial class PageCache
                 }
             }
 
+            int ownedDistinct = 0;
+            foreach (ImageRecord rec in _directory.Values)
+            {
+                if (rec.Owners > 0)
+                {
+                    ownedDistinct++;
+                }
+            }
+
+            int resident = 0;
             int ownedResident = 0;
             int pendingLoads = 0;
+            int pinnedFrames = 0;
             for (int i = 0; i < _slots.Length; i++)
             {
                 FrameSlot s = _slots[i];
+                if (s.State is FrameState.Immutable or FrameState.MutablePrivate or FrameState.SpillInFlight)
+                {
+                    resident++;
+                }
+                if (s.Pins > 0)
+                {
+                    pinnedFrames++;
+                }
                 if (s.State == FrameState.Loading)
                 {
                     pendingLoads++;
@@ -438,10 +462,15 @@ public sealed partial class PageCache
                 HistoryPages: _historyPages.Count,
                 RetainedHistoryImages: historyImages,
                 RetainedHistoryBytes: checked((long)historyImages * PageSize),
+                OwnedDistinctImages: ownedDistinct,
+                OwnedDistinctImageBytes: checked((long)ownedDistinct * PageSize),
                 OwnedResidentFrames: ownedResident,
                 RegisteredViews: _viewCount,
                 VisibleIntervals: _viewSerials.Count,
-                PendingLoads: pendingLoads);
+                PendingLoads: pendingLoads,
+                PinnedFrames: pinnedFrames,
+                ResidentImageBytes: checked((long)resident * PageSize),
+                SpillWrites: _spillWrites);
         }
     }
 

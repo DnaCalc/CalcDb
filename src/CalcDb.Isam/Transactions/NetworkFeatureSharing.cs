@@ -1,7 +1,6 @@
-using System.Security.Cryptography;
 using CalcDb.Format;
-using CalcDb.Storage;
 using CalcDb.Isam.Edit;
+using CalcDb.Storage;
 
 namespace CalcDb.Isam.Transactions;
 
@@ -177,6 +176,10 @@ public static class SharedWriteCrashCutBuilder
                 ActiveLockerIds = [prepared.LockerId.Value],
             });
 
+        if (enumeration.Cuts.Count == 0)
+        {
+            throw new InvalidOperationException("Prepared program produced zero crash cuts.");
+        }
         int clampedIndex = Math.Clamp(interruptedAfterStepCount, 0, enumeration.Cuts.Count - 1);
         CrashCut interruptedCut = enumeration.Cuts[clampedIndex];
         InspectionReport report = Inspector.Inspect(interruptedCut.Image, format);
@@ -211,6 +214,9 @@ public sealed class FormatCipherPageCodecAdapter : IPageCodec
     }
 
     public IFormatPageCipher Cipher => _cipher;
+
+    /// <summary>The tracker receiving codec byte counts from this adapter, if any.</summary>
+    public CoordinationMeasurementTracker? Tracker => _tracker;
 
     /// <summary>Whether this adapter reports codec input/output bytes directly to a <see cref="CoordinationMeasurementTracker"/>.</summary>
     public bool ReportsToTracker => _tracker is not null;
@@ -292,9 +298,12 @@ public sealed class EncryptedSharedWriteAdapter
         {
             lock (_latch)
             {
+                NetworkHandleEvidence evidence = _supervisor.SnapshotEvidence();
                 return _boundCipher is not null
-                    && _boundIncarnation == _supervisor.CurrentHandleIncarnation
-                    && _supervisor.State is NetworkHandleEvidenceState.Established
+                    && _boundIncarnation == evidence.HandleIncarnation
+                    && !evidence.FreshOperationsFrozen
+                    && !evidence.RequiresRevalidation
+                    && evidence.State is NetworkHandleEvidenceState.Established
                         or NetworkHandleEvidenceState.ConfirmedContinuation
                         or NetworkHandleEvidenceState.Revalidated;
             }
@@ -305,11 +314,12 @@ public sealed class EncryptedSharedWriteAdapter
     /// Resolve the active <see cref="IPageCodec"/> only if the credential owner matches the current handle incarnation;
     /// handle replacement invalidates the old credential/codec owner immediately (II-14 §37, II-09 §33).
     /// </summary>
-    public bool TryGetActiveCodec(out IPageCodec? codec, out string? refusal)
+    public bool TryGetActiveCodec(out IPageCodec? codec, out string? refusal, CoordinationMeasurementTracker? overrideTracker = null)
     {
         lock (_latch)
         {
-            HandleIncarnationId current = _supervisor.CurrentHandleIncarnation;
+            NetworkHandleEvidence evidence = _supervisor.SnapshotEvidence();
+            HandleIncarnationId current = evidence.HandleIncarnation;
             if (_boundCipher is null || _boundIncarnation != current)
             {
                 codec = null;
@@ -322,7 +332,7 @@ public sealed class EncryptedSharedWriteAdapter
                 refusal = netRefusal;
                 return false;
             }
-            codec = new FormatCipherPageCodecAdapter(_boundCipher, _tracker);
+            codec = new FormatCipherPageCodecAdapter(_boundCipher, overrideTracker ?? _tracker);
             refusal = null;
             return true;
         }
@@ -336,13 +346,16 @@ public sealed class EncryptedSharedWriteAdapter
         ArgumentNullException.ThrowIfNull(freshCipher);
         lock (_latch)
         {
-            if (!_supervisor.CanAdmitFreshOperation(isMutation: false, out string? netRefusal))
+            NetworkHandleEvidence evidence = _supervisor.SnapshotEvidence();
+            if (evidence.State == NetworkHandleEvidenceState.ConfirmedClosed
+                || evidence.FreshOperationsFrozen
+                || evidence.RequiresRevalidation)
             {
-                refusal = $"Cannot rebind encryption credentials before handle revalidation completes: {netRefusal}";
+                refusal = $"Cannot rebind encryption credentials while handle {evidence.HandleIncarnation} is in {evidence.State} (frozen={evidence.FreshOperationsFrozen}, requiresRevalidation={evidence.RequiresRevalidation}).";
                 return false;
             }
             _boundCipher = freshCipher;
-            _boundIncarnation = _supervisor.CurrentHandleIncarnation;
+            _boundIncarnation = evidence.HandleIncarnation;
             _credentialGeneration++;
             refusal = null;
             return true;
@@ -356,7 +369,8 @@ public sealed class EncryptedSharedWriteAdapter
     public PrepareProgramResult PrepareEncryptedPublication(SharedWritePreparationRequest baseRequest)
     {
         ArgumentNullException.ThrowIfNull(baseRequest);
-        if (!TryGetActiveCodec(out IPageCodec? codec, out string? refusal) || codec is null)
+        CoordinationMeasurementTracker? effectiveTracker = baseRequest.MeasurementTracker ?? _tracker;
+        if (!TryGetActiveCodec(out IPageCodec? codec, out string? refusal, effectiveTracker) || codec is null)
         {
             return new PrepareProgramResult(
                 PrepareProgramStatus.Failure,
@@ -395,7 +409,7 @@ public sealed class EncryptedSharedWriteAdapter
             LateClosureDiscovery = baseRequest.LateClosureDiscovery,
             ExternalReadCertificate = baseRequest.ExternalReadCertificate,
             NetworkSupervisor = _supervisor,
-            MeasurementTracker = baseRequest.MeasurementTracker ?? _tracker,
+            MeasurementTracker = effectiveTracker,
             PageCodec = codec,
         };
         return SharedWriteCoordinator.PreparePublicationProgram(requestWithCodec);
@@ -420,7 +434,8 @@ public sealed record ParticipantLedgerEntry(
     ParticipantOutcomeKind Outcome,
     bool ReplayForbidden,
     int? DaoError,
-    string Detail);
+    string Detail,
+    IReadOnlyList<NativeGrant>? RetainedReleaseObligations = null);
 
 /// <summary>
 /// Per-file outcome ledger across local host DB and linked native Access sources (II-08 §19, II-14 §37,
@@ -539,11 +554,39 @@ public static class LinkedSourceSharedWriteCoordinator
                 continue;
             }
 
-            using PreparedParticipantProgram prepared = prep.Prepared;
-            participant.ExecutePublication?.Invoke(prepared);
+            PreparedParticipantProgram prepared = prep.Prepared;
+            try
+            {
+                participant.ExecutePublication?.Invoke(prepared);
+            }
+            catch (Exception ex)
+            {
+                participant.Supervisor.ReportUncertainWriteOrFlush(
+                    req.AttemptSerial,
+                    req.AttemptSerial,
+                    req.LockerId,
+                    NetworkFaultBoundary.Publication,
+                    lastSubmittedEffectIndex: 0,
+                    detail: $"Exception during ExecutePublication for '{participant.ParticipantName}': {ex.Message}");
+                IReadOnlyList<NativeGrant>? retainedOnEx = ReleaseGrantsWithNetworkUnlockCheck(prepared, participant.Supervisor, req);
+                prepared.MarkGrantsConsumed();
+                prepared.GateLease.Dispose();
+                anyUncertain = true;
+                ledgerEntries.Add(new ParticipantLedgerEntry(
+                    participant.ParticipantName,
+                    participant.IsLinkedSource,
+                    participant.FileIdentity,
+                    incarnation,
+                    ParticipantOutcomeKind.Uncertain,
+                    ReplayForbidden: true,
+                    DaoError: null,
+                    Detail: $"Participant '{participant.ParticipantName}' threw during publication; outcome uncertain and replay forbidden: {ex.Message}",
+                    RetainedReleaseObligations: retainedOnEx));
+                continue;
+            }
 
             // Evaluate Flush boundary independently per participant so a linked-source disconnect after local commit
-            // produces Uncertain for the link ONLY without replaying the settled local participant.
+            // produces Uncertain for the link ONLY without replaying the settled local participant (M4).
             NetworkFaultInjectionDecision flushFault = participant.Supervisor.CheckFaultBoundary(
                 NetworkFaultBoundary.Flush,
                 req.AttemptSerial,
@@ -553,30 +596,41 @@ public static class LinkedSourceSharedWriteCoordinator
                 targetDetail: $"participant={participant.ParticipantName}");
             if (flushFault.InjectFault)
             {
-                bool isUncertain = flushFault.Disposition == NetworkChannelDisposition.WriteOrFlushOutcomeUncertain
-                    || participant.Supervisor.State == NetworkHandleEvidenceState.WriteUncertainRestricted;
-                ParticipantOutcomeKind outcome = isUncertain
-                    ? ParticipantOutcomeKind.Uncertain
-                    : ParticipantOutcomeKind.FailedAfterEffects;
-                if (isUncertain)
+                // Any post-write Flush interruption (including DurableOpenPreservedEvidenceSuspended) leaves written
+                // effects uncertain and forbids replay (II-09 §33 row 4, M4).
+                if (participant.Supervisor.CanReplayOperation(req.AttemptSerial, out _))
                 {
-                    anyUncertain = true;
+                    participant.Supervisor.ReportUncertainWriteOrFlush(
+                        req.AttemptSerial,
+                        req.AttemptSerial,
+                        req.LockerId,
+                        NetworkFaultBoundary.Flush,
+                        lastSubmittedEffectIndex: prepared.Program.Effects.Count - 1,
+                        detail: flushFault.Detail ?? $"Post-write Flush fault ({flushFault.Disposition}) left participant '{participant.ParticipantName}' uncertain.");
                 }
-                else
+                IReadOnlyList<NativeGrant>? retainedOnFlush = ReleaseGrantsWithNetworkUnlockCheck(prepared, participant.Supervisor, req);
+                prepared.MarkGrantsConsumed();
+                if (retainedOnFlush is null || retainedOnFlush.Count == 0)
                 {
-                    anyFailed = true;
+                    prepared.GateLease.Dispose();
                 }
+                anyUncertain = true;
                 ledgerEntries.Add(new ParticipantLedgerEntry(
                     participant.ParticipantName,
                     participant.IsLinkedSource,
                     participant.FileIdentity,
                     incarnation,
-                    outcome,
-                    ReplayForbidden: isUncertain,
+                    ParticipantOutcomeKind.Uncertain,
+                    ReplayForbidden: true,
                     DaoError: flushFault.NativeError,
-                    Detail: flushFault.Detail ?? $"Participant '{participant.ParticipantName}' interrupted at Flush ({flushFault.Disposition})."));
+                    Detail: flushFault.Detail ?? $"Participant '{participant.ParticipantName}' interrupted at Flush ({flushFault.Disposition}); outcome uncertain and replay forbidden.",
+                    RetainedReleaseObligations: retainedOnFlush));
                 continue;
             }
+
+            IReadOnlyList<NativeGrant>? retainedOnClean = ReleaseGrantsWithNetworkUnlockCheck(prepared, participant.Supervisor, req);
+            prepared.MarkGrantsConsumed();
+            prepared.GateLease.Dispose();
 
             anyCompleted = true;
             ledgerEntries.Add(new ParticipantLedgerEntry(
@@ -587,7 +641,8 @@ public static class LinkedSourceSharedWriteCoordinator
                 ParticipantOutcomeKind.Completed,
                 ReplayForbidden: false,
                 DaoError: null,
-                Detail: $"Participant '{participant.ParticipantName}' settled on {incarnation} ({prepared.Unit.Revisions.Count} page(s))."));
+                Detail: $"Participant '{participant.ParticipantName}' settled on {incarnation} ({prepared.Unit.Revisions.Count} page(s)).",
+                RetainedReleaseObligations: retainedOnClean));
         }
 
         ResolutionLogicalOutcome overall = anyUncertain
@@ -603,6 +658,48 @@ public static class LinkedSourceSharedWriteCoordinator
             GlobalTwoPhaseCommitFabricated: false,
             SettledParticipantsReplayed: false,
             Detail: $"Executed {ledgerEntries.Count} participant(s) in FileIdentity order -> {overall} (completed={ledgerEntries.Count(e => e.Outcome == ParticipantOutcomeKind.Completed)}, uncertain={ledgerEntries.Count(e => e.Outcome == ParticipantOutcomeKind.Uncertain)}, failed={ledgerEntries.Count(e => e.Outcome is ParticipantOutcomeKind.FailedBeforeEffects or ParticipantOutcomeKind.FailedAfterEffects)}).");
+    }
+
+    private static IReadOnlyList<NativeGrant>? ReleaseGrantsWithNetworkUnlockCheck(
+        PreparedParticipantProgram prepared,
+        NetworkSessionSupervisor supervisor,
+        SharedWritePreparationRequest req)
+    {
+        if (prepared.NativeGrants is not { } grants || prepared.NativeAdapter is not { } adapter)
+        {
+            return null;
+        }
+        for (int i = grants.ExactNativeGrantHandles.Count - 1; i >= 0; i--)
+        {
+            NativeGrant grant = grants.ExactNativeGrantHandles[i];
+            if (grant.ReleaseState == NativeGrantReleaseState.Released)
+            {
+                grants.RemoveSettledObligation(grant);
+                continue;
+            }
+            NetworkFaultInjectionDecision unlockFault = supervisor.CheckFaultBoundary(
+                NetworkFaultBoundary.Unlock,
+                grant.OriginalRequestId,
+                req.AttemptSerial,
+                req.LockerId,
+                targetDetail: $"grant={grant.GrantId}");
+            if (unlockFault.InjectFault)
+            {
+                grant.MarkReleaseFailedRetained(unlockFault.Detail ?? $"Network fault at Unlock ({unlockFault.Disposition}).");
+                grants.RecordRemainingReleaseObligation(grant);
+                continue;
+            }
+            NativeRangeReleaseResult rel = adapter.Release(grant, req.LockerId);
+            if (rel.Succeeded)
+            {
+                grants.RemoveSettledObligation(grant);
+            }
+            else
+            {
+                grants.RecordRemainingReleaseObligation(grant);
+            }
+        }
+        return grants.RemainingReleaseObligations.Count > 0 ? [.. grants.RemainingReleaseObligations] : null;
     }
 }
 
@@ -649,16 +746,19 @@ public static class ComplexAttachmentSharedWriteCoordinator
         ArgumentNullException.ThrowIfNull(baseRequest);
         ArgumentNullException.ThrowIfNull(lvQuarantine);
 
-        // Step 1: Enforce R-LOCK-4 WRITE-LV (3186 if another reader holds a live memo/attachment read on this row;
-        // also check active LV-definition->chunk captures or ReadViews referencing the retired LVAL page).
-        RetiredPageRecord? retiredRecord = null;
+        if (unit.AllocationReservations is { Count: > 0 } && unit.OwnerMapPage == 0)
+        {
+            throw new ArgumentException("OwnerMapPage must be non-zero when AllocationReservations are supplied (page 0 is the database header).", nameof(unit));
+        }
+
+        // Step 1: Side-effect-free WRITE-LV check (3186 if another reader holds a live memo/attachment read on this row).
+        // Do NOT retire unit.RetiredAttachmentLvPage until Step 2 succeeds so failed preparations never quarantine live data (H2).
         if (unit.RetiredAttachmentLvPage != 0)
         {
-            if (!lvQuarantine.TryReplaceMemo(
+            if (!lvQuarantine.CanReplaceMemo(
                     baseRequest.LockerId,
                     unit.ParentRowRoot.Page,
                     unit.ParentRowRoot.Row,
-                    unit.RetiredAttachmentLvPage,
                     out int? lvError,
                     out string? lvDetail))
             {
@@ -669,7 +769,6 @@ public static class ComplexAttachmentSharedWriteCoordinator
                     DaoError: lvError,
                     Detail: lvDetail ?? "Attachment LVAL replacement refused due to active reader hold (3186).");
             }
-            retiredRecord = lvQuarantine.GetRecord(unit.RetiredAttachmentLvPage);
         }
 
         // Step 2: Join parent row, child f_* backing table, and attachment LVAL page into one SharedWriteCoordinator unit.
@@ -750,14 +849,38 @@ public static class ComplexAttachmentSharedWriteCoordinator
             ? encryptedAdapter.PrepareEncryptedPublication(combinedRequest)
             : SharedWriteCoordinator.PreparePublicationProgram(combinedRequest);
 
-        if (prep.Status != PrepareProgramStatus.Prepared)
+        if (prep.Status != PrepareProgramStatus.Prepared || prep.Prepared is null)
         {
             return new ComplexAttachmentSharedWriteResult(
                 Succeeded: false,
                 PrepareResult: prep,
-                RetiredLvRecord: retiredRecord,
+                RetiredLvRecord: null,
                 DaoError: prep.Error?.Number,
                 Detail: prep.FailureDetail ?? $"Complex/attachment shared preparation returned {prep.Status}.");
+        }
+
+        // Step 3: Now that publication preparation succeeded, commit LVAL retirement into quarantine atomically (H2).
+        // If a concurrent reader acquired a memo hold in the interim, dispose the prepared program cleanly and return 3186.
+        RetiredPageRecord? retiredRecord = null;
+        if (unit.RetiredAttachmentLvPage != 0)
+        {
+            if (!lvQuarantine.TryReplaceMemo(
+                    baseRequest.LockerId,
+                    unit.ParentRowRoot.Page,
+                    unit.ParentRowRoot.Row,
+                    unit.RetiredAttachmentLvPage,
+                    out int? lvError,
+                    out string? lvDetail))
+            {
+                prep.Prepared.Dispose();
+                return new ComplexAttachmentSharedWriteResult(
+                    Succeeded: false,
+                    PrepareResult: null,
+                    RetiredLvRecord: null,
+                    DaoError: lvError,
+                    Detail: lvDetail ?? "Attachment LVAL replacement refused due to concurrent active reader hold (3186).");
+            }
+            retiredRecord = lvQuarantine.GetRecord(unit.RetiredAttachmentLvPage);
         }
 
         return new ComplexAttachmentSharedWriteResult(
@@ -817,26 +940,7 @@ public static class RebuildSharedPublicationGuard
                 Detail: "Database already exists or destination aliases source (3204); source untouched, no destination created.");
         }
 
-        // 2. Unresolved network handle incarnation (durable open suspended or uncertain write) refuses source replacement.
-        if (state.NetworkSupervisor is { } supervisor)
-        {
-            NetworkHandleEvidence evidence = supervisor.SnapshotEvidence();
-            if (evidence.State is NetworkHandleEvidenceState.EvidenceSuspended
-                or NetworkHandleEvidenceState.WriteUncertainRestricted
-                or NetworkHandleEvidenceState.ReacquiredAwaitingRevalidation
-                || evidence.RetainedGrantIds.Count > 0)
-            {
-                int err = state.SourceFormat == FileFormat.Jet4 ? ExclusiveOrMdbHolderError : SharedHolderAccdbError;
-                return new RebuildPublicationDecision(
-                    Permitted: false,
-                    DaoError: err,
-                    SourceUnchanged: true,
-                    DestinationCreated: false,
-                    Detail: $"Rebuild destination publication refused while network participant holds active lease or unresolved handle incarnation ({evidence.HandleIncarnation}, state={evidence.State}, grants={evidence.RetainedGrantIds.Count}); ACE {err}, source intact.");
-            }
-        }
-
-        // 3. Exclusive / native-handle holder -> 3045 (ACCDB & MDB, publish-held-inproc / publish-held-xproc).
+        // 2. Exclusive / native-handle holder -> 3045 (ACCDB & MDB, publish-held-inproc / publish-held-xproc; takes precedence over 3704, M6).
         if (state.HeldExclusivelyOrNativeHandle)
         {
             return new RebuildPublicationDecision(
@@ -847,9 +951,26 @@ public static class RebuildSharedPublicationGuard
                 Detail: "Could not use source database; file already in use exclusively or via native handle (3045); source intact.");
         }
 
-        // 4. Shared participant or active external native lease -> 3704 (ACCDB) / 3045 (MDB) (publish-held-inproc / publish-held-xproc).
-        int activeLeases = state.ActiveExternalLeases.Count(static g => g.ReleaseState == NativeGrantReleaseState.Active);
-        if (state.ActiveSharedParticipantCount > 0 || activeLeases > 0)
+        // 3. Any open or unresolved network handle incarnation (non-ConfirmedClosed or retained grants) refuses source replacement (M6).
+        if (state.NetworkSupervisor is { } supervisor)
+        {
+            NetworkHandleEvidence evidence = supervisor.SnapshotEvidence();
+            if (evidence.State != NetworkHandleEvidenceState.ConfirmedClosed
+                || evidence.RetainedGrantIds.Count > 0)
+            {
+                int err = state.SourceFormat == FileFormat.Jet4 ? ExclusiveOrMdbHolderError : SharedHolderAccdbError;
+                return new RebuildPublicationDecision(
+                    Permitted: false,
+                    DaoError: err,
+                    SourceUnchanged: true,
+                    DestinationCreated: false,
+                    Detail: $"Rebuild destination publication refused while network participant holds active handle or unresolved incarnation ({evidence.HandleIncarnation}, state={evidence.State}, grants={evidence.RetainedGrantIds.Count}); ACE {err}, source intact.");
+            }
+        }
+
+        // 4. Shared participant or any unsettled external native lease (Active, Releasing, ReleaseFailedRetained, Transferred) -> 3704 (ACCDB) / 3045 (MDB) (H4).
+        int unsettledLeases = state.ActiveExternalLeases.Count(static g => g.ReleaseState != NativeGrantReleaseState.Released);
+        if (state.ActiveSharedParticipantCount > 0 || unsettledLeases > 0)
         {
             int err = state.SourceFormat == FileFormat.Jet4 ? ExclusiveOrMdbHolderError : SharedHolderAccdbError;
             return new RebuildPublicationDecision(
@@ -857,7 +978,7 @@ public static class RebuildSharedPublicationGuard
                 DaoError: err,
                 SourceUnchanged: true,
                 DestinationCreated: false,
-                Detail: $"Rebuild destination publication refused while {state.ActiveSharedParticipantCount} shared participant(s) and {activeLeases} active external lease(s) hold source (ACE {err}); source untouched.");
+                Detail: $"Rebuild destination publication refused while {state.ActiveSharedParticipantCount} shared participant(s) and {unsettledLeases} unsettled external lease(s) hold source (ACE {err}); source untouched.");
         }
 
         return new RebuildPublicationDecision(

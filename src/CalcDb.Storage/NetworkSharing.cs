@@ -369,20 +369,7 @@ public sealed class NetworkSessionSupervisor
     {
         lock (_latch)
         {
-            return new NetworkHandleEvidence(
-                _fileIdentity,
-                _normalizedPath,
-                _currentIncarnation,
-                _sessionIncarnation,
-                _state,
-                _lastDisposition,
-                Environment,
-                [.. _grants.Values.Where(g => g.Active).Select(static g => g.Grant.GrantId)],
-                [.. _requests.Values.Where(r => r.Active).Select(static r => r.Request.RequestId)],
-                _freshOperationsFrozen,
-                _requiresRevalidation,
-                _uncertainWrites.Count > 0,
-                _detail);
+            return SnapshotEvidenceLocked();
         }
     }
 
@@ -510,14 +497,18 @@ public sealed class NetworkSessionSupervisor
                     false,
                     $"Grant {grant.GrantId} is no longer active (entryActive={entry.Active}, releaseState={grant.ReleaseState}).");
             }
-            if (_state is NetworkHandleEvidenceState.EvidenceSuspended or NetworkHandleEvidenceState.ConfirmedClosed or NetworkHandleEvidenceState.ReacquiredAwaitingRevalidation)
+            if (_freshOperationsFrozen
+                || _state is NetworkHandleEvidenceState.EvidenceSuspended
+                    or NetworkHandleEvidenceState.ConfirmedClosed
+                    or NetworkHandleEvidenceState.ReacquiredAwaitingRevalidation
+                    or NetworkHandleEvidenceState.WriteUncertainRestricted)
             {
                 return new GrantOwnershipCheck(
                     grant.GrantId,
                     entry.Incarnation,
                     _currentIncarnation,
                     false,
-                    $"Grant {grant.GrantId} cannot authorize fresh work while handle evidence state is {_state}.");
+                    $"Grant {grant.GrantId} cannot authorize fresh work while handle evidence state is {_state} (frozen={_freshOperationsFrozen}).");
             }
             return new GrantOwnershipCheck(
                 grant.GrantId,
@@ -628,7 +619,10 @@ public sealed class NetworkSessionSupervisor
                 req.Request.FailureError = requestSucceeded ? null : nativeError;
                 req.Request.FailureDetail = requestSucceeded ? null : detail;
             }
-            int surviving = _grants.Values.Count(g => g.Active && g.Incarnation == _currentIncarnation);
+            int surviving = _grants.Values.Count(g =>
+                g.Active
+                && g.Incarnation == _currentIncarnation
+                && g.Grant.ReleaseState == NativeGrantReleaseState.Active);
             _detail = $"Single-channel failure for request {requestId} (succeeded={requestSucceeded}, err={nativeError}): session remains usable with {surviving} surviving grant(s). {detail}";
             return new SingleChannelFailureOutcome(
                 requestId,
@@ -772,8 +766,8 @@ public sealed class NetworkSessionSupervisor
     }
 
     /// <summary>
-    /// Explicitly query whether <paramref name="operationId"/> may be replayed after reconnect (II-09 §33 row 4).
-    /// Always returns <c>false</c> for any operation with an <see cref="UncertainWriteOutcome"/>.
+    /// Explicitly query whether <paramref name="operationId"/> (or matching <see cref="UncertainWriteOutcome.AttemptSerial"/>)
+    /// may be replayed after reconnect (II-09 §33 row 4). Always returns <c>false</c> for any uncertain operation.
     /// </summary>
     public bool CanReplayOperation(ulong operationId, out string? refusal)
     {
@@ -784,6 +778,14 @@ public sealed class NetworkSessionSupervisor
                 refusal = $"Operation {operationId} (attempt {uncertain.AttemptSerial}) has an uncertain {uncertain.FaultBoundary} outcome on {uncertain.HandleIncarnation}; reconnect is NEVER permission to replay a DAO/ISAM mutation (II-09 §33).";
                 return false;
             }
+            foreach (UncertainWriteOutcome entry in _uncertainWrites.Values)
+            {
+                if (entry.AttemptSerial != 0 && entry.AttemptSerial == operationId)
+                {
+                    refusal = $"Attempt {operationId} (operation {entry.OperationId}) has an uncertain {entry.FaultBoundary} outcome on {entry.HandleIncarnation}; reconnect is NEVER permission to replay a DAO/ISAM mutation (II-09 §33).";
+                    return false;
+                }
+            }
             refusal = null;
             return true;
         }
@@ -791,13 +793,19 @@ public sealed class NetworkSessionSupervisor
 
     /// <summary>
     /// Row 5 of II-09 §33: Complete explicit header, catalog, row, and allocation epoch revalidation after confirmed
-    /// reacquisition across a genuine gap before admitting new work.
+    /// reacquisition across a genuine gap before admitting new work. Refuses to resurrect a closed or suspended handle
+    /// without an explicit <see cref="ReopenHandle"/>.
     /// </summary>
     public bool CompleteRevalidation(FileCatalogRowAllocationRevalidation revalidation, out string? refusal)
     {
         ArgumentNullException.ThrowIfNull(revalidation);
         lock (_latch)
         {
+            if (_state != NetworkHandleEvidenceState.ReacquiredAwaitingRevalidation)
+            {
+                refusal = $"Cannot complete revalidation while handle {_currentIncarnation} is in state {_state}; explicit reopen after a gap is required (II-09 §33).";
+                return false;
+            }
             if (revalidation.HandleIncarnation != _currentIncarnation)
             {
                 refusal = $"Revalidation target {revalidation.HandleIncarnation} does not match current handle incarnation {_currentIncarnation}.";
@@ -826,6 +834,8 @@ public sealed class NetworkSessionSupervisor
     /// <summary>
     /// Verify whether a retained local historical <see cref="ReadView"/> remains readable under its separate read-view
     /// policy even while fresh network operations are suspended or awaiting revalidation (II-09 §33 row 5, T-LOCK-59).
+    /// When fresh network reads are not currently admitted, requires local resident or spilled backing so an
+    /// unmaterialized page cannot trigger a live native reload.
     /// </summary>
     public bool CanReadRetainedHistoricalView(ReadView view, PageCache cache, ulong pageNumber, out string? refusal)
     {
@@ -840,6 +850,12 @@ public sealed class NetworkSessionSupervisor
         if (resolved is null)
         {
             refusal = $"Retained ReadView {view.Serial} has no preserved local image for page {pageNumber}; historical views remain usable ONLY under their separate read-view backing policy (II-09 §33).";
+            return false;
+        }
+        bool freshAllowed = CanAdmitFreshOperation(isMutation: false, out _);
+        if (!freshAllowed && !cache.IsResident(resolved.Value) && !cache.IsSpilled(resolved.Value))
+        {
+            refusal = $"Retained ReadView {view.Serial} has no locally materialized (resident or spilled) backing for page {pageNumber} while network handle is not admitted for fresh native loads (II-09 §33).";
             return false;
         }
         refusal = null;
@@ -906,7 +922,7 @@ public sealed class NetworkSessionSupervisor
             _state,
             _lastDisposition,
             Environment,
-            [.. _grants.Values.Where(g => g.Active).Select(static g => g.Grant.GrantId)],
+            [.. _grants.Values.Where(g => g.Active && g.Grant.ReleaseState != NativeGrantReleaseState.Released).Select(static g => g.Grant.GrantId)],
             [.. _requests.Values.Where(r => r.Active).Select(static r => r.Request.RequestId)],
             _freshOperationsFrozen,
             _requiresRevalidation,
@@ -973,8 +989,11 @@ public sealed record CoordinationMeasurementCounters
     /// <summary>Full-page codec input/output bytes (II-14 §37: MUST remain 0 for unencrypted reads).</summary>
     public long CodecInputOutputBytes { get; init; }
 
-    /// <summary>Concrete shared-page contention counts (e.g. data page 17, index ancestors, usage maps).</summary>
+    /// <summary>Concrete shared-page conflict/contention counts (only actual lock or promotion conflicts).</summary>
     public IReadOnlyDictionary<ulong, long> ContendedPageHits { get; init; } = new Dictionary<ulong, long>();
+
+    /// <summary>Concrete shared-page physical touches during mutation preparation (distinct from lock conflicts).</summary>
+    public IReadOnlyDictionary<ulong, long> SharedPageTouches { get; init; } = new Dictionary<ulong, long>();
 
     /// <summary>Breakdown of retention owners keeping historical images alive (e.g. RegisteredViews, PendingLoads).</summary>
     public IReadOnlyDictionary<string, long> RetentionAttribution { get; init; } = new Dictionary<string, long>(StringComparer.Ordinal);
@@ -991,6 +1010,16 @@ public sealed record CoordinationMeasurementCounters
             if (diff != 0)
             {
                 pageDelta[page] = diff;
+            }
+        }
+        var touchDelta = new Dictionary<ulong, long>();
+        foreach ((ulong page, long touches) in SharedPageTouches)
+        {
+            long prev = baseline.SharedPageTouches.GetValueOrDefault(page);
+            long diff = touches - prev;
+            if (diff != 0)
+            {
+                touchDelta[page] = diff;
             }
         }
         return new CoordinationMeasurementCounters
@@ -1013,6 +1042,7 @@ public sealed record CoordinationMeasurementCounters
             SynchronizationCrossings = SynchronizationCrossings - baseline.SynchronizationCrossings,
             CodecInputOutputBytes = CodecInputOutputBytes - baseline.CodecInputOutputBytes,
             ContendedPageHits = pageDelta,
+            SharedPageTouches = touchDelta,
             RetentionAttribution = RetentionAttribution,
         };
     }
@@ -1039,6 +1069,7 @@ public sealed class CoordinationMeasurementTracker
     private long _synchronizationCrossings;
     private long _codecInputOutputBytes;
     private readonly ConcurrentDictionary<ulong, long> _contendedPages = [];
+    private readonly ConcurrentDictionary<ulong, long> _sharedPageTouches = [];
 
     public void RecordExternalAcquisition(long count = 1) => Interlocked.Add(ref _externalAcquisitions, count);
 
@@ -1092,10 +1123,13 @@ public sealed class CoordinationMeasurementTracker
     public void RecordContendedPage(ulong pageNumber, long count = 1) =>
         _contendedPages.AddOrUpdate(pageNumber, count, (_, existing) => existing + count);
 
+    public void RecordSharedPageTouch(ulong pageNumber, long count = 1) =>
+        _sharedPageTouches.AddOrUpdate(pageNumber, count, (_, existing) => existing + count);
+
     /// <summary>
     /// Capture an immutable <see cref="CoordinationMeasurementCounters"/> snapshot. When <paramref name="cache"/> is
-    /// provided, charges retained historical image bytes (<c>RetainedFrames * PageSize</c>) separately from cache
-    /// residency (<c>ResidentImageBytes</c>) and records active view/load owners (II-09 §34, T-LOCK-60).
+    /// provided, charges retained historical/owned image bytes separately from cache residency in one atomic latch
+    /// snapshot (II-09 §34, T-LOCK-60).
     /// </summary>
     public CoordinationMeasurementCounters CaptureSnapshot(PageCache? cache = null)
     {
@@ -1106,17 +1140,17 @@ public sealed class CoordinationMeasurementTracker
 
         if (cache is not null)
         {
-            CacheCounters cc = cache.Counters;
             PageCache.CacheRetentionSnapshot retention = cache.CaptureRetentionAccounting();
-            retainedBytes = Math.Max(retention.RetainedHistoryBytes, checked((long)retention.OwnedResidentFrames * cache.PageSize));
-            residentBytes = cc.ResidentImageBytes;
-            historySpilled = Math.Max(historySpilled, checked(cc.SpillWrites * cache.PageSize));
+            retainedBytes = Math.Max(retention.OwnedDistinctImageBytes, retention.RetainedHistoryBytes);
+            residentBytes = retention.ResidentImageBytes;
+            historySpilled = Math.Max(historySpilled, checked(retention.SpillWrites * cache.PageSize));
             attribution["RegisteredViews"] = retention.RegisteredViews;
             attribution["VisibleIntervals"] = retention.VisibleIntervals;
             attribution["RetainedHistoryImages"] = retention.RetainedHistoryImages;
+            attribution["OwnedDistinctImages"] = retention.OwnedDistinctImages;
             attribution["OwnedResidentFrames"] = retention.OwnedResidentFrames;
             attribution["PendingLoads"] = retention.PendingLoads;
-            attribution["PinnedFrames"] = cc.PinnedFrames;
+            attribution["PinnedFrames"] = retention.PinnedFrames;
         }
 
         return new CoordinationMeasurementCounters
@@ -1139,6 +1173,7 @@ public sealed class CoordinationMeasurementTracker
             SynchronizationCrossings = Volatile.Read(ref _synchronizationCrossings),
             CodecInputOutputBytes = Volatile.Read(ref _codecInputOutputBytes),
             ContendedPageHits = new Dictionary<ulong, long>(_contendedPages),
+            SharedPageTouches = new Dictionary<ulong, long>(_sharedPageTouches),
             RetentionAttribution = attribution,
         };
     }
