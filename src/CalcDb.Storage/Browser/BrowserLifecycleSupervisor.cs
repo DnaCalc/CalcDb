@@ -478,6 +478,19 @@ public sealed class BrowserLifecycleSupervisor
     }
 
     /// <summary>
+    /// Unregisters a short-lived disposed session (e.g. a reclaimed <c>WASM-SPILL</c> backing session) so the
+    /// supervisor's live session list stays bounded across long query runs (<c>T-PLAT-16</c>).
+    /// </summary>
+    public bool UnregisterSession(BrowserFileSession session)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+        lock (_gate)
+        {
+            return _sessions.Remove(session);
+        }
+    }
+
+    /// <summary>
     /// Subscribe a deterministic cohort failure observer invoked whenever <see cref="DeclareFailure"/> triggers
     /// (for both <see cref="BrowserFailureExitKind.EndSession"/> and <see cref="BrowserFailureExitKind.ReturnError"/>;
     /// <c>W-10/browser-readers-only</c>, <c>WASM-BROKER-LOSS</c>). If failure was already declared, invokes

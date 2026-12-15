@@ -1,7 +1,10 @@
+using CalcDb.Format;
 using CalcDb.Foundation;
+using CalcDb.Isam;
 using CalcDb.Isam.Browser;
 using CalcDb.Isam.Portable;
 using CalcDb.Storage.Browser;
+using CalcDb.Values;
 using CalcDb.Values.Portable;
 
 namespace CalcDb.Catalog.Browser;
@@ -18,7 +21,10 @@ public sealed record BrowserOpenRouteRequest(
     string Connect,
     ActiveDeploymentBinding ActiveBinding,
     CallDomainId CallDomain,
-    CancellationToken Cancellation = default);
+    CancellationToken Cancellation = default)
+{
+    public bool AllowWritable { get; init; }
+}
 
 /// <summary>
 /// Disposable multi-reader admission lease returned by <see cref="IBrowserReaderAdmissionPolicy"/>
@@ -102,9 +108,173 @@ public interface IBrowserDynamicRouteAcquirer
 }
 
 /// <summary>
-/// Extension seam for downstream <c>W-08/browser-query-write</c> (<c>stzj</c>, <c>II-16 §24</c> F-221 line 690):
-/// enables future writable browser opens, <c>CreateDatabase</c>, and Access SQL queries/action statements over
-/// direct or broker-owned sessions without duplicating <see cref="PortableDaoDbEngine"/> or <see cref="PortableDaoDatabase"/>.
+/// Request context for <c>DBEngine.CreateDatabase</c> over browser storage (<c>W-08/browser-query-write</c>,
+/// <c>II-14 §5.1</c>, <c>R-WASM-1 WASM-CREATE</c>, <c>T-PLAT-65</c>).
+/// </summary>
+public sealed record BrowserCreateDatabaseRequest(
+    string RequestedName,
+    string Locale,
+    int? Option,
+    ActiveDeploymentBinding ActiveBinding,
+    CallDomainId CallDomain,
+    Func<ulong>? CreationDateBitsProvider = null,
+    CancellationToken Cancellation = default);
+
+/// <summary>
+/// Outcome of <c>WASM-CREATE</c> dynamic database creation (<c>II-14 §5.1</c>, <c>T-PLAT-65</c>), retaining the
+/// exact <see cref="CreationAttempt"/> receipt alongside the opened <see cref="BrowserOpenRouteLease"/> or failure.
+/// </summary>
+public sealed record BrowserCreateDatabaseResult(
+    bool Succeeded,
+    BrowserOpenRouteLease? Lease,
+    CreationAttempt? CreationAttempt,
+    PortableServiceFailure? Failure);
+
+/// <summary>
+/// Optional route-provider / acquirer capability for exclusive dynamic database creation (<c>WASM-CREATE</c>,
+/// <c>II-14 §5.1</c>, <c>T-PLAT-65</c>). Implemented by <see cref="BrowserDynamicRouteAcquirer"/> and
+/// <see cref="BrowserDynamicPathRouteProvider"/>.
+/// </summary>
+public interface IBrowserDynamicCreateAcquirer
+{
+    BrowserCreateDatabaseResult TryCreateDynamic(
+        BrowserCreateDatabaseRequest request,
+        byte[][] synthesizedPages);
+}
+
+/// <summary>
+/// Per-DBEngine workspace transaction session supplied by <see cref="IBrowserQueryWriteSeam"/>
+/// over shared <c>CalcDb.Isam.Transactions.TransactionCoordinator</c> (<c>W-05/resolution-live-rollback</c>).
+/// </summary>
+public interface IBrowserWorkspaceSession : IDisposable
+{
+    int TransactionDepth { get; }
+    bool IsFaulted { get; }
+    PortableServiceFailure? BeginTrans();
+    PortableServiceFailure? CommitTrans(int options = 0);
+    PortableServiceFailure? Rollback();
+    void FaultFromBrokerLoss(SupervisorFailureRecord failureRecord);
+    void DeferClosedDatabaseCleanup(Action onSettled);
+}
+
+/// <summary>Outcome of executing a SQL DML or DDL statement through <see cref="IBrowserDatabaseQueryWriteSession"/>.</summary>
+public sealed record BrowserSqlExecuteResult(
+    bool Succeeded,
+    int RecordsAffected,
+    bool PreservesRecordsAffected,
+    PortableServiceFailure? Failure,
+    bool SchemaChanged = false);
+
+/// <summary>Metadata for one column of a SQL-backed or writable table-backed browser recordset.</summary>
+public sealed record BrowserRecordsetFieldInfo(
+    string Name,
+    int Ordinal,
+    short DaoType,
+    int Size,
+    int Attributes,
+    int CollatingOrder,
+    string SourceField,
+    string SourceTable,
+    bool DataUpdatable,
+    bool Required = false,
+    bool AllowZeroLength = false,
+    ColumnDescriptor? UnderlyingColumn = null);
+
+/// <summary>
+/// Live cursor session returned by <see cref="IBrowserDatabaseQueryWriteSession"/> for either a SQL SELECT / saved
+/// QueryDef cursor (with bounded <see cref="BrowserSpillBackingPool"/> and <see cref="BrowserMemoryBudget"/> accounting)
+/// or a writable table cursor over shared <c>CalcDb.Isam.Edit.EditFrame</c> + <c>TransactionCoordinator</c>.
+/// </summary>
+public interface IBrowserQueryWriteCursor : IDisposable
+{
+    string SourceName { get; }
+    short RecordsetType { get; }
+    bool IsSqlCursor { get; }
+    bool Updatable { get; }
+    short EditMode { get; }
+    bool Bof { get; }
+    bool Eof { get; }
+    bool NoMatch { get; }
+    long RecordCount { get; }
+    bool Bookmarkable { get; }
+    int? AbsolutePosition { get; }
+    string CurrentIndexName { get; }
+    bool IsClosed { get; }
+    IReadOnlyList<BrowserRecordsetFieldInfo> Fields { get; }
+    TableDefinition? UnderlyingTable { get; }
+    int SpillBackingsUsed { get; }
+    long SpillBytesWritten { get; }
+
+    PortableServiceResult<OwnedVariant?> ReadField(int ordinal);
+    PortableServiceResult<int> GetFieldSize(int ordinal);
+    PortableServiceFailure? WriteField(int ordinal, OwnedVariant value);
+
+    PortableServiceFailure? MoveFirst();
+    PortableServiceFailure? MoveLast();
+    PortableServiceFailure? MoveNext();
+    PortableServiceFailure? MovePrevious();
+    PortableServiceFailure? Move(int rows, byte[]? startBookmark = null);
+
+    PortableServiceResult<byte[]> GetBookmark();
+    PortableServiceFailure? SetBookmark(byte[] bookmark);
+    PortableServiceResult<float> GetPercentPosition();
+    PortableServiceFailure? SetPercentPosition(float percent);
+    PortableServiceFailure? SetAbsolutePosition(int position);
+    PortableServiceFailure? SetIndex(string? indexName);
+    PortableServiceFailure? Seek(SeekOperator op, IReadOnlyList<OwnedVariant> keys, uint lcid);
+
+    PortableServiceFailure? AddNew();
+    PortableServiceFailure? Edit();
+    PortableServiceFailure? Update(int updateType = 1, bool force = false);
+    PortableServiceFailure? CancelUpdate();
+    PortableServiceFailure? Delete();
+
+    PortableServiceResult<IBrowserQueryWriteCursor> Clone();
+    void FaultFromBrokerLoss(SupervisorFailureRecord failureRecord);
+    void Close();
+}
+
+/// <summary>
+/// Per-database writable/SQL session attached to a <see cref="PortableDaoDatabase"/> when
+/// <see cref="BrowserPortableCallerRuntime.QueryWriteSeam"/> is configured (<c>W-08/browser-query-write</c>).
+/// </summary>
+public interface IBrowserDatabaseQueryWriteSession : IDisposable
+{
+    bool IsWritable { get; }
+    bool IsFaulted { get; }
+    ulong CurrentPageCount { get; }
+    CatalogSnapshot CurrentCatalog { get; }
+    DatabaseHeader Header { get; }
+    FileProfile Profile { get; }
+
+    void RefreshCatalog();
+    bool TryDecodeTableDefinition(CatalogEntry entry, out TableDefinition? table, out PortableServiceFailure? failure);
+    PropertyBlob? TryReadPropertyBlob(CatalogEntry entry);
+    bool IsSavedQuery(string name);
+
+    PortableServiceResult<IBrowserQueryWriteCursor> OpenRecordset(
+        string source,
+        short recordsetType,
+        bool typeOmitted,
+        bool readOnlyOption,
+        CancellationToken cancellation = default);
+
+    BrowserSqlExecuteResult ExecuteSql(
+        string sql,
+        int options = 0,
+        CancellationToken cancellation = default);
+
+    PortableServiceResult<byte[]> ExportPhysicalBytes();
+    bool HasActiveTransactionParticipation { get; }
+    void FaultFromBrokerLoss(SupervisorFailureRecord failureRecord);
+    PortableServiceFailure? Close();
+}
+
+/// <summary>
+/// Extension seam for <c>W-08/browser-query-write</c> (<c>stzj</c>, <c>II-16 §24</c> F-221 line 690):
+/// enables writable browser opens, <c>CreateDatabase</c>, Access SQL queries/action/DDL statements,
+/// bounded <c>WASM-SPILL</c>, and live workspace transactions over direct or broker-owned sessions without
+/// duplicating <see cref="PortableDaoDbEngine"/> or <see cref="PortableDaoDatabase"/>.
 /// Absent in <c>W-08/browser-dynamic-path</c>, keeping writable opens (<c>NotImplemented.BrowserWritableOpen</c>) and
 /// SQL queries (<c>NotModelled.BrowserQueryOrWrite</c>) honestly refused.
 /// </summary>
@@ -112,6 +282,20 @@ public interface IBrowserQueryWriteSeam
 {
     bool SupportsWritableOpen { get; }
     bool SupportsSqlQueries { get; }
+    bool SupportsCreateDatabase { get; }
+
+    IBrowserWorkspaceSession CreateWorkspaceSession(BrowserPortableCallerRuntime runtime);
+
+    PortableServiceResult<IBrowserDatabaseQueryWriteSession> AttachDatabaseSession(
+        IBrowserWorkspaceSession workspace,
+        BrowserDatabaseReader reader,
+        BrowserOpenRouteLease routeLease,
+        bool readOnly);
+
+    BrowserCreateDatabaseResult CreateDatabase(
+        IBrowserWorkspaceSession workspace,
+        BrowserCreateDatabaseRequest request,
+        IBrowserDatabaseRouteProvider routeProvider);
 }
 
 /// <summary>
@@ -210,7 +394,7 @@ public interface IBrowserDatabaseRouteProvider
 /// unprepared names honestly (<c>NotImplemented.DynamicAcquisitionPrestagedOnly</c> on prestaged-only sessions or
 /// DAO <c>3024</c>).
 /// </summary>
-public sealed class PrestagedBrowserRouteProvider : IBrowserDatabaseRouteProvider
+public sealed class PrestagedBrowserRouteProvider : IBrowserDatabaseRouteProvider, IBrowserDynamicCreateAcquirer
 {
     private readonly Lock _gate = new();
     private readonly Dictionary<string, PreparedEntry> _entries = new(StringComparer.OrdinalIgnoreCase);
@@ -332,6 +516,39 @@ public sealed class PrestagedBrowserRouteProvider : IBrowserDatabaseRouteProvide
                 3024,
                 "DAO.Workspace",
                 PortableDaoErrorBridge.FileNotFound(request.RequestedName)));
+    }
+
+    public BrowserCreateDatabaseResult TryCreateDynamic(BrowserCreateDatabaseRequest request, byte[][] synthesizedPages)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(synthesizedPages);
+
+        if (request.ActiveBinding.ExecutionProfile.IsPrestagedOnly ||
+            request.ActiveBinding.StorageProfile.Enumeration == NamespaceEnumerationSemantics.FixedPrestagedSetOnly)
+        {
+            return new BrowserCreateDatabaseResult(
+                false,
+                null,
+                null,
+                PortableDaoErrorBridge.MakeRefusal(
+                    "NotImplemented.DynamicAcquisitionPrestagedOnly",
+                    $"Database '{request.RequestedName}' cannot be created dynamically on a prestaged-only session (II-14 §§4, 5.1).",
+                    source: "DAO.Workspace"));
+        }
+
+        if (_dynamicAcquirer is IBrowserDynamicCreateAcquirer creator)
+        {
+            return creator.TryCreateDynamic(request, synthesizedPages);
+        }
+
+        return new BrowserCreateDatabaseResult(
+            false,
+            null,
+            null,
+            PortableDaoErrorBridge.MakeRefusal(
+                "NotImplemented.BrowserCreateDatabase",
+                "Route provider has no dynamic creation acquirer attached for WASM-CREATE.",
+                source: "DAO.Workspace"));
     }
 
     private static StorageRouteKind MapRouteKind(BrowserRouteKind route) => route switch

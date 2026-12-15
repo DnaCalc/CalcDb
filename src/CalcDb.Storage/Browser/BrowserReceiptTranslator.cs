@@ -53,6 +53,7 @@ public static class BrowserReceiptTranslator
     public const int CauseBackendException = -2008;
     public const int CauseNotFound = -2009;
     public const int CauseReadWriteUnsafeProhibited = -2010;
+    public const int CauseAlreadyExists = -2011;
 
     /// <summary>
     /// Validate a 64-bit positioned range before narrowing into any browser primitive call (II-14 §§7, 10; T-PLAT-07).
@@ -354,6 +355,7 @@ public static class BrowserReceiptTranslator
         "NoModificationAllowedError" or "NotAllowedError" or "SecurityError" => CausePermissionDenied,
         "RangeError" => CauseRangeOverflow,
         "NotFoundError" => CauseNotFound,
+        "InvalidModificationError" => CauseAlreadyExists,
         _ => CauseBackendException,
     };
 
@@ -367,6 +369,7 @@ public static class BrowserReceiptTranslator
         CauseBackendException => "UnknownError",
         CauseNotFound => "NotFoundError",
         CauseReadWriteUnsafeProhibited => "ReadWriteUnsafeProhibited",
+        CauseAlreadyExists => "InvalidModificationError",
         _ => null,
     };
 }
