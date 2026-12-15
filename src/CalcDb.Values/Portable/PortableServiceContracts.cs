@@ -92,7 +92,10 @@ public sealed record PortableServiceFailure(
     string Code,
     string Message,
     int? ArgErr = null,
-    DomainTransferRefusal? DomainRefusal = null);
+    DomainTransferRefusal? DomainRefusal = null,
+    string? Source = null,
+    string? HelpFile = null,
+    uint HelpContext = 0);
 
 /// <summary>Outcome of one portable service operation.</summary>
 public readonly record struct PortableServiceResult<T>(
@@ -114,8 +117,11 @@ public static class PortableServiceResult
         string code,
         string message,
         int? argErr = null,
-        DomainTransferRefusal? domainRefusal = null) =>
-        new(hresult, default, new PortableServiceFailure(hresult, code, message, argErr, domainRefusal));
+        DomainTransferRefusal? domainRefusal = null,
+        string? source = null,
+        string? helpFile = null,
+        uint helpContext = 0) =>
+        new(hresult, default, new PortableServiceFailure(hresult, code, message, argErr, domainRefusal, source, helpFile, helpContext));
 
     public static PortableServiceResult<T> Fail<T>(PortableServiceFailure failure)
     {
