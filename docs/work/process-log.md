@@ -2401,6 +2401,15 @@ speedup (`C:\Work\RoslynSkills`, Claude Sonnet).
 - **Book progress:** **`26 / 81` Done** (`P3`: **`9/9`**, `W-L6`: **`3/3`**) + **`52 / 81` Partial** = **`78 / 81 = 96.3%`**; `wqqp` & `w45w` running in Wave 93 right now (leaving only optional `W-06/measured-specialization` `grhc`).
 - **Next:** Land Wave 93 (`wqqp` + `w45w`), run NativeAOT Checkpoint #24 (full unfiltered `CalcDb.Com.Tests` + `verify-ace`), and pivot directly into targeted high-yield **DAO in-process parity waves** driven by the noise-free `w91-checkpoint-23-wide-structural-v2` stop list (plus optional `W-06/measured-specialization` `grhc`).
 
+## Entry 85 — Wave 93 (`W-L5` `2/2` Complete `wqqp` + `W-12` Complete `w45w`: `3d3a7ac9`, `da0fc6d8`, 2/2 First-Run Green) + NativeAOT Checkpoint #24 (`6,279 / 6,279`, `80 / 81` Book Slices!)
+- **What ran (2/2 first-run green on `mcp-p14`, completing both remaining required P4 Book slices):**
+  - **Wave 93 Track 2 (`W-L5/commands-updates-consumers` `wqqp`, `3d3a7ac9`, `166 s`, first-run green, completes **both `2/2` `W-L5` OLE DB slices**):** Gate 4 `944454b0` (`9/9` applied), `12` files `+9,464/-492`, `44/44` citations, `Com 947/947` managed (`30` OLE DB tests, `0` warnings, `0` `oleaut32.dll` P/Invokes).
+  - **Wave 93 Track 1 (`W-12/network-feature-combinations` `w45w` + NativeAOT Checkpoint #24, `da0fc6d8`, `357 s`, first-run green, `0` flakes!):** Gate 4 `e1694a0a` (`17/17` applied), `7` files `+5,130/-132`, `24/24` citations; **`8/8` affected unfiltered suites `6,279 / 6,279` (`6,508` total suite count with unchanged `Format 219` + `Perf 10`, `0` failed, `0` skipped)**: `Evidence 148`, `Isam 1,425`, `Corpus 288`, `Sql 2,138`, `Values 216`, `Storage 242` (`PageCacheTests` deterministic sync held cleanly under parallel load!), **`Com 996`** (all `947` managed + all `49` `NativeAot` suites), `Expressions 826`; `CalcDb.dll` SHA-256 `22A275DEE164C0918E0C5CB6FD0C5336B6E6180FAEB04C2F5401EE935EC48F34`; pruned `w87`/`w89` snapshots (keeping `w91-checkpoint-23` & `w93-checkpoint-24`).
+- **Book progress:** **`28 / 81` Done** (`P3`: **`9/9`**, `W-L5`: **`2/2`**, `W-L6`: **`3/3`**, `W-12`: **`2/2`**) + **`52 / 81` Partial** = **`80 / 81 = 98.8%`**!
+- **Next:** **Wave 94** already launched in parallel:
+  - `CalcDb-w1` (`1d733572`): **`W-06/measured-specialization` (`grhc`)** — the **final unstarted Book slice (`81 / 81 = 100%`)**!
+  - `CalcDb-w2` (`0aa6e75b`): **Core DAO In-Process & Wire Parity** (`r-q32-dao-select-lv` 11 cases, `r-dec-read` 8 cases, `r-fix-expr-sql` `GetRows`/relations, `r-q42-field-rule-and/azl-*`, `r-wire/expr-literal-tags`, `OleDb` `SetRawErrorInfo`).
+
 
 
 
