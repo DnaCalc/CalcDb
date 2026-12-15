@@ -2417,6 +2417,22 @@ speedup (`C:\Work\RoslynSkills`, Claude Sonnet).
 - **Book construction index milestone:** **`29 / 81` Done + `52 / 81` Partial = `81 / 81` (`100.0%` — ZERO unstarted slices remaining across `P1`/`P2`/`P3`/`P4`!)**.
 - **Next:** **Wave 95** already launched in parallel focusing 100% on high-yield **DAO in-process parity** (`CalcDb-w2` `d160964f`: `r-q42-field-rule-and` 22 cases, `r-q32/create-*`, `r-dec-read` `PageAllocator`, `fk-actions-dao-relations`, `index-null-sorts-after-duplicate`, `r-wire/expr-literal-tags`; `CalcDb-w1` `78893e27`: `r-dec-read/*-daofield-*`, `r-sql-1`, `r-sql-13b`, `r-fix-expr-sql`, `r-q-expr-sql` pure SQL parity), followed by **NativeAOT Checkpoint #25** + targeted/wide ACE 16 compares!
 
+## Entry 87 — Wave 95 DAO In-Process Parity (`15c76872`, `d8a58573`, 2/2 First-Run Green) + NativeAOT Checkpoint #25 (`Com 1,017/1,017`) + Live 9-Folder Compare (`+49` Gained / `+54` Call-Clean, `0` Lost — Wide Corpus Crosses `80%` Call-Clean!)
+- **What ran (2/2 first-run green on `mcp-p14`, focused 100% on DAO in-process ACE 16 parity):**
+  - **Wave 95 Track 2 (`alta/w95-dao-inproc-isam-catalog-expr`, `15c76872`, `12` files `+986/-48`, `1,340/1,340` citations, first-run green):** Gate 4 `bd687de8` (`6/6` applied), `6/6` suites (`Com 968`, `Values 216`, `Storage 242`, `Isam 1,428`, `Sql 2,157`, `Expressions 827`).
+  - **Wave 95 Track 1 (`alta/w95-dao-inproc-sql-parity` + NativeAOT Checkpoint #25, `d8a58573`, `8` files `+1,120/-105`, `1,041/1,041` citations, first-run green):** Gate 4 `974d60cb` (`9/9` applied), **`Com 1,017/1,017`** (all `968` managed + `49` `NativeAot` suites), **`Sql 2,178/2,178`** (`29,122` replay actions [+37], `183,229` replay values [+594], `0` mismatched), `6,573` total tests across all 10 suites, `CalcDb.dll` SHA-256 `33714534...`; pruned `w91-checkpoint-23` snapshot (keeping `w93-checkpoint-24` & `w95-checkpoint-25`).
+- **Live 9-Folder `calls.structural@2` Compare (`w95-checkpoint-25-dao-parity`, `379` q in `219 s`, vs CP23):**
+  - **`+49` direct Gained + `+5` new `(valid-standalone)` = `+54` call-clean closures, `0` Lost!**
+  - **`r-q42-field-rule-and`:** `+26` -> **`36 / 36` (`100%` call-clean!)** (`30` matched + `6` valid-standalone, `0` other).
+  - **`r-q32-dao-select-lv`:** `+11` -> **`40 / 40` matched (`100%`!)**.
+  - **`r-sql-13b`:** `+5` -> **`49 / 57`** (`87.5%` of 56 comparable).
+  - **`r-fix-expr-sql`:** `+4` matched + `+3` valid-standalone -> **`40 / 54` call-clean**.
+  - **`r-sql-1`:** `+2` -> **`26 / 43`**.
+  - **`r-wire`:** `+1` -> **`57 / 60` call-clean** (`55` matched + `2` valid-standalone, `96.6%` of 59 comparable!).
+  - **`r-dec-read`:** `+2` valid-standalone (`accdb-dao-put`, `mdb-dao-put`).
+  - **Overlaid corpus totals:** All 4,275 wide **`2,675` exact (`62.6%`) / `3,448` call-clean (`80.7%`!)**; DAO in-process (`3,430` q) **`2,185` exact (`63.7%`) / `2,857` call-clean (`83.3%`!)**; Core DAO/Cursor/Errors **`93.9%`** call-clean (`582/620`).
+- **Next:** **Wave 96** already running in parallel (`CalcDb-w2` `213f4831`: `r-cplx-rebuild`, `r-enc-link`, `r-fix-cat-txn` complex/calc/linked/enc DAO parity; `CalcDb-w1` `922f7b8b`: `r-dec-read` `sql-literal`, `r-fix-expr-sql`, `r-q-expr-sql`, `r-q2-expr-sql`, `r-sql-13b`, `r-q3-sql` SQL & Expressions parity).
+
 
 
 
