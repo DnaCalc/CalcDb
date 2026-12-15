@@ -30,6 +30,26 @@ public interface IBrowserReaderAdmissionLease : IDisposable
     bool IsHeld { get; }
 }
 
+/// <summary>
+/// Extended cooperating reader/exclusive admission lease for <c>W-10/browser-readers-only</c> (<c>mdjx</c>,
+/// <c>II-14 §§8–9</c>, <c>WASM-READERS</c>, <c>WASM-IDENTITY</c>, <c>WASM-BROKER-LOSS</c>, <c>VIEW-ADMIT</c>):
+/// carries canonical file incarnation/generation identity, broker-loss fault state, <see cref="ReadView"/> registration
+/// guarded by lease liveness, and deterministic fault-observer registration.
+/// </summary>
+public interface IBrowserCooperatingReaderLease : IBrowserReaderAdmissionLease
+{
+    ulong FileIncarnation { get; }
+    ulong? SnapshotGenerationTag { get; }
+    bool IsExclusive { get; }
+    bool IsFaulted { get; }
+    SupervisorFailureRecord? BrokerLossFailure { get; }
+    IDisposable RegisterBrokerLossCallback(Action<SupervisorFailureRecord> onBrokerLoss);
+    CalcDb.Storage.ViewResult TryRegisterView(
+        CalcDb.Storage.PublicationAttempt? within = null,
+        CancellationToken cancellation = default);
+    void ReleaseTrackedView(CalcDb.Storage.ReadView view);
+}
+
 /// <summary>Outcome of requesting reader-only admission from <see cref="IBrowserReaderAdmissionPolicy"/>.</summary>
 public sealed record BrowserReaderAdmissionResult(
     bool IsAdmitted,
@@ -47,6 +67,27 @@ public interface IBrowserReaderAdmissionPolicy
         string canonicalFileKey,
         BrowserOpenRouteRequest request,
         BrowserReadCacheSession cacheSession);
+}
+
+/// <summary>
+/// Optional extension implemented by concrete <c>W-10/browser-readers-only</c> policies so
+/// <c>OpenDatabase(..., exclusive: true)</c> also acquires an exclusive cooperating lock on
+/// <see cref="CooperatingWebLockCoordinator"/> and mutually excludes cooperating readers and host writers
+/// across contexts (<c>II-14 §9</c>, <c>T-PLAT-18</c>).
+/// </summary>
+public interface IBrowserExclusiveAdmissionPolicy : IBrowserReaderAdmissionPolicy
+{
+    BrowserReaderAdmissionResult TryAcquireReader(
+        string canonicalFileKey,
+        BrowserOpenRouteRequest request,
+        BrowserReadCacheSession cacheSession,
+        ulong? snapshotGenerationTag);
+
+    BrowserReaderAdmissionResult TryAcquireExclusive(
+        string canonicalFileKey,
+        BrowserOpenRouteRequest request,
+        BrowserReadCacheSession cacheSession,
+        ulong? snapshotGenerationTag = null);
 }
 
 /// <summary>
@@ -75,7 +116,9 @@ public sealed class BrowserOpenRouteLease : IDisposable
         BrowserDatabaseOpenOptions? openOptions = null,
         IBrowserReaderAdmissionLease? readerAdmission = null,
         bool ownsCacheSession = false,
-        Action? onRelease = null)
+        Action? onRelease = null,
+        bool isSharedCacheSession = false,
+        ulong? snapshotGenerationTag = null)
     {
         ArgumentNullException.ThrowIfNull(cacheSession);
         CanonicalFileKey = canonicalFileKey;
@@ -85,6 +128,8 @@ public sealed class BrowserOpenRouteLease : IDisposable
         ReaderAdmission = readerAdmission;
         OwnsCacheSession = ownsCacheSession;
         _onRelease = onRelease;
+        IsSharedCacheSession = isSharedCacheSession;
+        SnapshotGenerationTag = snapshotGenerationTag;
     }
 
     public string CanonicalFileKey { get; }
@@ -93,6 +138,8 @@ public sealed class BrowserOpenRouteLease : IDisposable
     public BrowserDatabaseOpenOptions? OpenOptions { get; }
     public IBrowserReaderAdmissionLease? ReaderAdmission { get; }
     public bool OwnsCacheSession { get; }
+    public bool IsSharedCacheSession { get; }
+    public ulong? SnapshotGenerationTag { get; }
     public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
 
     public void Dispose()

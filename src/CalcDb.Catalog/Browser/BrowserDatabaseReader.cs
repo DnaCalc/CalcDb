@@ -87,6 +87,19 @@ public sealed class BrowserDatabaseReader : IDisposable
 
     public bool IsClosed => Volatile.Read(ref _closed) != 0 || Catalog.IsClosed || Cursors.IsClosed;
 
+    public bool IsFaulted => Cursors.IsFaulted;
+
+    public SupervisorFailureRecord? BrokerLossFailure => Cursors.BrokerLossFailure;
+
+    /// <summary>Deterministically fault this reader, its open cursors, and catalog reservation on broker loss (<c>WASM-BROKER-LOSS</c>).</summary>
+    public void FaultFromBrokerLoss(SupervisorFailureRecord failureRecord)
+    {
+        ArgumentNullException.ThrowIfNull(failureRecord);
+        Interlocked.Exchange(ref _closed, 1);
+        Cursors.FaultFromBrokerLoss(failureRecord);
+        Catalog.Dispose();
+    }
+
     /// <summary>
     /// Open a read-only Access database (Jet 4 MDB or ACE ACCDB) over <paramref name="cacheSession"/>:
     /// validates <c>W-02/portable-domain</c>, extent bounds (<c>T-PLAT-15</c>), page-0 profile &amp; header mask
@@ -428,6 +441,7 @@ public sealed class BrowserDatabaseReader : IDisposable
     }
 
     private BrowserReaderFailure? CheckActive() =>
+        Cursors.CreateBrokerLossFailure() ??
         BrowserReaderFailureClassifier.CheckSessionActive(CacheSession, Volatile.Read(ref _closed) != 0);
 
     private static BrowserDatabaseOpenResult Fail(BrowserReaderFailure failure) =>
