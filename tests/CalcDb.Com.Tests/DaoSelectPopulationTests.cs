@@ -274,10 +274,18 @@ public sealed unsafe class DaoSelectPopulationTests : IDisposable
         Ok(Method(ws, "BeginTrans"));
         AssertNotModelled(Method(ord, "Requery"), "NotModelled.QueryRecordsetRequery");
 
-        // Recordset opened inside a rolled-back level refuses Requery via TransactionRefusal.
+        // Recordset opened inside a rolled-back depth-1 level fails Requery with DAO 3420
+        // (r-txn-1b/rs-types-after-rollback #237, r-txn-1b/temp-querydef-recordset-rollback #20),
+        // while unrecorded members (MoveNext) stay refused by name.
         SelectRecordsetObject inner = OpenSelect(accdb, "SELECT ID, V FROM R ORDER BY ID", 2);
         Ok(Method(ws, "Rollback"));
-        AssertNotModelled(Method(inner, "Requery"), "NotModelled.Txn.RecordsetAfterRollback");
+        CallResult innerRequery = Method(inner, "Requery");
+        Assert.NotNull(innerRequery.Failure);
+        Assert.Equal(FailureKind.Dao, innerRequery.Failure!.Kind);
+        Assert.Equal(3420, innerRequery.Failure.Number);
+        Assert.Equal("DAO.Recordset", innerRequery.Failure.Source);
+        Assert.False(innerRequery.Failure.PublishesErrorInfo);
+        AssertNotModelled(Method(inner, "MoveNext"), "NotModelled.Txn.RecordsetAfterRollback");
         Ok(Method(inner, "Close"));
         Ok(Method(ord, "Close"));
 

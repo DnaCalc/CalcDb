@@ -108,6 +108,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
     private readonly Dictionary<int, string> _sessionSavedSqlOverrides = [];
     private readonly List<TableDefObject> _heldTableDefs = [];
     private readonly Dictionary<int, WeakReference<QueryDefObject>> _pendingCreatedQueryDefs = [];
+    private List<QueryDefObject>? _txnTemporaryQueryDefs;
     private HashSet<int>? _peerDropped;
     private Dictionary<int, int>? _sessionTableDefRowCounts;
     private Dictionary<int, Dictionary<string, int>>? _sessionIndexDistinctCounts;
@@ -1612,7 +1613,9 @@ internal sealed unsafe class DatabaseObject : DaoObject
         if (trimmed.StartsWith("SELECT", StringComparison.OrdinalIgnoreCase)
             || trimmed.StartsWith("(SELECT", StringComparison.OrdinalIgnoreCase)
             || trimmed.StartsWith("TRANSFORM", StringComparison.OrdinalIgnoreCase)
-            || trimmed.StartsWith("(TRANSFORM", StringComparison.OrdinalIgnoreCase))
+            || trimmed.StartsWith("(TRANSFORM", StringComparison.OrdinalIgnoreCase)
+            // evidence/r-sql-1/union-binding (#56): "TABLE L UNION SELECT rid, 'r' FROM R"
+            || (trimmed.StartsWith("TABLE", StringComparison.OrdinalIgnoreCase) && trimmed.Length > 5 && char.IsWhiteSpace(trimmed[5])))
         {
             return true;
         }
@@ -4439,6 +4442,29 @@ internal sealed unsafe class DatabaseObject : DaoObject
                     return Fail(parseFailure.Number, parseFailure.Message);
                 }
             }
+            // r-wire/create-param #480, r-wire/param-select-money-date-bool-decimal #217,
+            // r-sql-13b/params-declaration-syntax #5, #13, #21, #29, #37, #53, #93:
+            // temporary CreateQueryDef("", sql) validates PARAMETERS declarations (and trailing PARAMETERS in FROM)
+            // and fails 3139, 3129, or 3131 from DAO.Database without IErrorInfo.
+            if (sql.Length > 0 && ContainsSqlWord(sql, "PARAMETERS"))
+            {
+                if (ActionParser.IsAction(sql))
+                {
+                    using ActionSyntax? parsedAction = ActionParser.Parse(sql, out SqlFailure? actionFailure);
+                    if (parsedAction is null && actionFailure is { IsNotModelled: false, Number: 3139 or 3129 or 3131 })
+                    {
+                        return Fail(actionFailure.Number, actionFailure.Message);
+                    }
+                }
+                else
+                {
+                    using SelectSyntax? parsed = SqlParser.Parse(sql, out SqlFailure? parseFailure);
+                    if (parsed is null && parseFailure is { IsNotModelled: false, Number: 3139 or 3129 or 3131 })
+                    {
+                        return Fail(parseFailure.Number, parseFailure.Message);
+                    }
+                }
+            }
             var temp = new QueryDefObject(this, QueryDefMode.Temporary, sql);
             CallResult tempResult = Object(temp);
             temp.Release();
@@ -5340,7 +5366,37 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             r.RolledBack(level, outermost);
         }
+        if (_txnTemporaryQueryDefs is { Count: > 0 } tempQueries)
+        {
+            foreach (QueryDefObject q in tempQueries.ToArray())
+            {
+                q.RolledBack(level, outermost);
+            }
+        }
     }
+
+    internal void TrackTemporaryQueryDef(QueryDefObject query) => (_txnTemporaryQueryDefs ??= []).Add(query);
+
+    internal void ForgetTemporaryQueryDef(QueryDefObject query) => _txnTemporaryQueryDefs?.Remove(query);
+
+    private static bool ContainsSqlWord(string sql, string word)
+    {
+        int index = 0;
+        while ((index = sql.IndexOf(word, index, StringComparison.OrdinalIgnoreCase)) >= 0)
+        {
+            bool leftOk = index == 0 || !IsSqlWordChar(sql[index - 1]);
+            int end = index + word.Length;
+            bool rightOk = end == sql.Length || !IsSqlWordChar(sql[end]);
+            if (leftOk && rightOk)
+            {
+                return true;
+            }
+            index = end;
+        }
+        return false;
+    }
+
+    private static bool IsSqlWordChar(char c) => char.IsLetterOrDigit(c) || c == '_';
 
     /// <summary>A CommitTrans of <paramref name="level"/> of this Database's Workspace reaches each of its recordsets.</summary>
     public void Committed(Isam.Transactions.ExplicitFrame level, bool outermost, bool hadOverlay, bool hadSchemaChanges = false)
@@ -5412,6 +5468,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         _queryDefs?.Release();
         _queryDefs = null;
         _pendingCreatedQueryDefs.Clear();
+        _txnTemporaryQueryDefs?.Clear();
         _sessionTableDefRowCounts?.Clear();
         _sessionIndexDistinctCounts?.Clear();
         _linkedSessionConnects?.Clear();
