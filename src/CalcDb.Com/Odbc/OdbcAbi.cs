@@ -172,6 +172,113 @@ internal unsafe struct SqlNumericStruct
         }
         return result;
     }
+
+    /// <summary>
+    /// Converts a .NET <see cref="decimal"/> into a <see cref="SqlNumericStruct"/> using explicit target precision
+    /// and scale (ODBC 3.8 ARD <c>SQL_DESC_PRECISION</c>/<c>SQL_DESC_SCALE</c>), reporting fractional truncation
+    /// (<c>01S07</c>) or overflow (<c>22003</c>).
+    /// </summary>
+    public static bool TryFromDecimalScaled(
+        decimal value,
+        byte targetPrecision,
+        sbyte targetScale,
+        out SqlNumericStruct result,
+        out bool fractionalTruncated)
+    {
+        result = default;
+        fractionalTruncated = false;
+
+        if (targetPrecision == 0 || targetPrecision > 38 || targetScale < 0 || targetScale > 28)
+        {
+            return false;
+        }
+
+        Span<int> bits = stackalloc int[4];
+        decimal.GetBits(value, bits);
+        uint lo = unchecked((uint)bits[0]);
+        uint mid = unchecked((uint)bits[1]);
+        uint hi = unchecked((uint)bits[2]);
+        int flags = bits[3];
+        int srcScale = (flags >> 16) & 0x7F;
+        bool isNegative = (flags & unchecked((int)0x80000000)) != 0;
+
+        UInt128 magnitude = ((UInt128)hi << 64) | ((UInt128)mid << 32) | lo;
+
+        if (targetScale < srcScale)
+        {
+            int drop = srcScale - targetScale;
+            for (int i = 0; i < drop; i++)
+            {
+                if (magnitude % 10 != 0)
+                {
+                    fractionalTruncated = true;
+                }
+                magnitude /= 10;
+            }
+        }
+        else if (targetScale > srcScale)
+        {
+            int add = targetScale - srcScale;
+            for (int i = 0; i < add; i++)
+            {
+                if (magnitude > UInt128.MaxValue / 10)
+                {
+                    return false;
+                }
+                magnitude *= 10;
+            }
+        }
+
+        // Count significant digits against targetPrecision.
+        int digits = 0;
+        UInt128 temp = magnitude;
+        while (temp > 0)
+        {
+            temp /= 10;
+            digits++;
+        }
+        if (digits > targetPrecision)
+        {
+            return false;
+        }
+
+        result.Precision = targetPrecision;
+        result.Scale = targetScale;
+        result.Sign = (isNegative && magnitude != 0) ? (byte)0 : (byte)1;
+
+        UInt128 rem = magnitude;
+        for (int i = 0; i < 16; i++)
+        {
+            result.Val[i] = (byte)(rem & 0xFF);
+            rem >>= 8;
+        }
+        return true;
+    }
+
+    /// <summary>Converts an ODBC <see cref="SqlNumericStruct"/> back into a .NET <see cref="decimal"/>.</summary>
+    public readonly bool TryToDecimal(out decimal value)
+    {
+        value = 0m;
+        if (Scale < 0 || Scale > 28)
+        {
+            return false;
+        }
+        // Bytes 12..15 must be zero for 96-bit .NET decimal range.
+        for (int i = 12; i < 16; i++)
+        {
+            if (Val[i] != 0)
+            {
+                return false;
+            }
+        }
+
+        uint lo = (uint)Val[0] | ((uint)Val[1] << 8) | ((uint)Val[2] << 16) | ((uint)Val[3] << 24);
+        uint mid = (uint)Val[4] | ((uint)Val[5] << 8) | ((uint)Val[6] << 16) | ((uint)Val[7] << 24);
+        uint hi = (uint)Val[8] | ((uint)Val[9] << 8) | ((uint)Val[10] << 16) | ((uint)Val[11] << 24);
+        bool isNegative = Sign == 0 && (lo != 0 || mid != 0 || hi != 0);
+        value = new decimal((int)lo, (int)mid, (int)hi, isNegative, (byte)Scale);
+        return true;
+    }
 }
 
 /// <summary>
@@ -255,6 +362,56 @@ internal static class OdbcAbiConstants
     public const nint SQL_NO_TOTAL = -4;
     public const nint SQL_DEFAULT_PARAM = -5;
     public const nint SQL_LEN_DATA_AT_EXEC_OFFSET = -100;
+
+    /// <summary>Matches Windows SDK <c>SQL_LEN_DATA_AT_EXEC(length) = (-(length) + SQL_LEN_DATA_AT_EXEC_OFFSET)</c>.</summary>
+    public static nint SqlLenDataAtExec(nint length) => checked(-length + SQL_LEN_DATA_AT_EXEC_OFFSET);
+
+    // Fetch orientations (sql.h lines 287-294; sqlext.h line 1806)
+    public const short SQL_FETCH_NEXT = 1;
+    public const short SQL_FETCH_FIRST = 2;
+    public const short SQL_FETCH_LAST = 3;
+    public const short SQL_FETCH_PRIOR = 4;
+    public const short SQL_FETCH_ABSOLUTE = 5;
+    public const short SQL_FETCH_RELATIVE = 6;
+    public const short SQL_FETCH_BOOKMARK = 8;
+
+    // Row status / operation values (sqlext.h lines 1809-1818)
+    public const ushort SQL_ROW_SUCCESS = 0;
+    public const ushort SQL_ROW_DELETED = 1;
+    public const ushort SQL_ROW_UPDATED = 2;
+    public const ushort SQL_ROW_NOROW = 3;
+    public const ushort SQL_ROW_ADDED = 4;
+    public const ushort SQL_ROW_ERROR = 5;
+    public const ushort SQL_ROW_SUCCESS_WITH_INFO = 6;
+    public const ushort SQL_ROW_PROCEED = 0;
+    public const ushort SQL_ROW_IGNORE = 1;
+
+    // Parameter status / operation values (sqlext.h lines 1823-1830)
+    public const ushort SQL_PARAM_SUCCESS = 0;
+    public const ushort SQL_PARAM_DIAG_UNAVAILABLE = 1;
+    public const ushort SQL_PARAM_ERROR = 5;
+    public const ushort SQL_PARAM_SUCCESS_WITH_INFO = 6;
+    public const ushort SQL_PARAM_UNUSED = 7;
+    public const ushort SQL_PARAM_PROCEED = 0;
+    public const ushort SQL_PARAM_IGNORE = 1;
+
+    // Updatability / searchability metadata codes (sqlext.h lines 649-651; sql.h)
+    public const short SQL_ATTR_READONLY = 0;
+    public const short SQL_ATTR_WRITE = 1;
+    public const short SQL_ATTR_READWRITE_UNKNOWN = 2;
+    public const short SQL_UNSEARCHABLE = 0;
+    public const short SQL_LIKE_ONLY = 1;
+    public const short SQL_ALL_EXCEPT_LIKE = 2;
+    public const short SQL_SEARCHABLE = 3;
+
+    // ODBC 2.x SQLColAttributeW aliases (sqlext.h)
+    public const ushort SQL_COLUMN_COUNT = 0;
+    public const ushort SQL_COLUMN_NAME = 1;
+    public const ushort SQL_COLUMN_TYPE = 2;
+    public const ushort SQL_COLUMN_LENGTH = 3;
+    public const ushort SQL_COLUMN_PRECISION = 4;
+    public const ushort SQL_COLUMN_SCALE = 5;
+    public const ushort SQL_COLUMN_NULLABLE = 7;
 
     // Handle types (sql.h lines 86-89, 310)
     public const short SQL_HANDLE_ENV = 1;
@@ -596,6 +753,11 @@ internal static class OdbcAbiConstants
     public const ushort SQL_CB_CLOSE = 1;
     public const ushort SQL_CB_PRESERVE = 2;
     public const uint SQL_FD_FETCH_NEXT = 0x00000001;
+    public const uint SQL_FD_FETCH_FIRST = 0x00000002;
+    public const uint SQL_FD_FETCH_LAST = 0x00000004;
+    public const uint SQL_FD_FETCH_PRIOR = 0x00000008;
+    public const uint SQL_FD_FETCH_ABSOLUTE = 0x00000010;
+    public const uint SQL_FD_FETCH_RELATIVE = 0x00000020;
     public const uint SQL_GD_ANY_COLUMN = 0x00000001;
     public const uint SQL_GD_ANY_ORDER = 0x00000002;
     public const uint SQL_GD_BLOCK = 0x00000004;
@@ -617,13 +779,23 @@ internal static class OdbcAbiConstants
     public const ushort SQL_API_ODBC3_ALL_FUNCTIONS = 999;
     public const int SQL_API_ODBC3_ALL_FUNCTIONS_SIZE = 250;
     public const ushort SQL_API_SQLALLOCHANDLE = 1001;
+    public const ushort SQL_API_SQLBINDCOL = 4;
+    public const ushort SQL_API_SQLBINDPARAMETER = 72;
+    public const ushort SQL_API_SQLBULKOPERATIONS = 24;
+    public const ushort SQL_API_SQLCANCEL = 5;
     public const ushort SQL_API_SQLCLOSECURSOR = 1003;
+    public const ushort SQL_API_SQLCOLATTRIBUTE = 6;
     public const ushort SQL_API_SQLCONNECT = 7;
     public const ushort SQL_API_SQLCOPYDESC = 1004;
+    public const ushort SQL_API_SQLDESCRIBECOL = 8;
+    public const ushort SQL_API_SQLDESCRIBEPARAM = 58;
     public const ushort SQL_API_SQLDISCONNECT = 9;
     public const ushort SQL_API_SQLDRIVERCONNECT = 41;
     public const ushort SQL_API_SQLENDTRAN = 1005;
+    public const ushort SQL_API_SQLEXECDIRECT = 11;
+    public const ushort SQL_API_SQLEXECUTE = 12;
     public const ushort SQL_API_SQLFETCH = 13;
+    public const ushort SQL_API_SQLFETCHSCROLL = 1021;
     public const ushort SQL_API_SQLFREEHANDLE = 1006;
     public const ushort SQL_API_SQLFREESTMT = 16;
     public const ushort SQL_API_SQLGETCONNECTATTR = 1007;
@@ -636,12 +808,19 @@ internal static class OdbcAbiConstants
     public const ushort SQL_API_SQLGETFUNCTIONS = 44;
     public const ushort SQL_API_SQLGETINFO = 45;
     public const ushort SQL_API_SQLGETSTMTATTR = 1014;
+    public const ushort SQL_API_SQLMORERESULTS = 61;
+    public const ushort SQL_API_SQLNUMPARAMS = 63;
+    public const ushort SQL_API_SQLNUMRESULTCOLS = 18;
+    public const ushort SQL_API_SQLPARAMDATA = 48;
+    public const ushort SQL_API_SQLPREPARE = 19;
+    public const ushort SQL_API_SQLPUTDATA = 49;
+    public const ushort SQL_API_SQLROWCOUNT = 20;
     public const ushort SQL_API_SQLSETCONNECTATTR = 1016;
     public const ushort SQL_API_SQLSETDESCFIELD = 1017;
     public const ushort SQL_API_SQLSETDESCREC = 1018;
     public const ushort SQL_API_SQLSETENVATTR = 1019;
+    public const ushort SQL_API_SQLSETPOS = 68;
     public const ushort SQL_API_SQLSETSTMTATTR = 1020;
-    public const ushort SQL_API_SQLCANCEL = 5;
 
     /// <summary>Reads a caller-supplied <c>SQLWCHAR*</c> string using either <see cref="SQL_NTS"/> or an explicit character length.</summary>
     public static unsafe bool TryReadUnicodeChars(ushort* ptr, int charLength, out string text)

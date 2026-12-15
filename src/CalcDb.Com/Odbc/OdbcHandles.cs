@@ -289,6 +289,15 @@ internal sealed class OdbcStatementHandle : OdbcHandle
     public string? PreparedSql { get; private set; }
     public nuint CurrentRowNumber { get; internal set; }
 
+    // Execution state owned by the statement (W-L6/bound-query-streams nn75; II-14 §§31–34).
+    public OdbcPreparedStatement? PreparedStatement { get; private set; }
+    public OdbcPreparedStatement? TransientPlan { get; private set; }
+    public OdbcResultCursor? ActiveCursor { get; internal set; }
+    public Queue<OdbcResultCursor> QueuedCursors { get; } = new();
+    public OdbcGetDataCursor? ActiveGetData { get; internal set; }
+    public OdbcDataAtExecOperation? ActiveDae { get; internal set; }
+    public long ExecutionIncarnation { get; internal set; }
+
     // Four automatic statement-owned descriptors.
     public OdbcDescriptorHandle ImplicitArd { get; }
     public OdbcDescriptorHandle ImplicitApd { get; }
@@ -495,20 +504,126 @@ internal sealed class OdbcStatementHandle : OdbcHandle
             {
                 return Diagnostics.PostError("24000", 0, "Invalid cursor state: no cursor is open on this statement.");
             }
+            ClearActiveCursors();
             if (State == OdbcStatementState.Executed)
             {
-                State = HasPreparedPlan ? OdbcStatementState.Prepared : OdbcStatementState.Allocated;
+                CloseToPostExecutionState();
             }
             return SQL_SUCCESS;
         }
 
-        CurrentRowNumber = 0;
-        State = HasPreparedPlan ? OdbcStatementState.Prepared : OdbcStatementState.Allocated;
+        ClearActiveCursors();
+        CloseToPostExecutionState();
         return SQL_SUCCESS;
+    }
+
+    internal void SetPreparedPlan(OdbcPreparedStatement plan, string rawSql)
+    {
+        ClearActiveCursors();
+        TransientPlan?.Dispose();
+        TransientPlan = null;
+        PreparedStatement?.Dispose();
+        PreparedStatement = plan;
+        HasPreparedPlan = true;
+        PreparedSql = rawSql;
+        ImplicitIrd.PopulateIrd(plan.Columns);
+        State = OdbcStatementState.Prepared;
+        CurrentRowNumber = 0;
+    }
+
+    internal void ResetPreparedPlan()
+    {
+        ClearActiveCursors();
+        TransientPlan?.Dispose();
+        TransientPlan = null;
+        PreparedStatement?.Dispose();
+        PreparedStatement = null;
+        HasPreparedPlan = false;
+        PreparedSql = null;
+        ImplicitIrd.SetCountInternal(0);
+        State = OdbcStatementState.Allocated;
+        CurrentRowNumber = 0;
+    }
+
+    internal void AttachTransientPlan(OdbcPreparedStatement plan)
+    {
+        if (ReferenceEquals(TransientPlan, plan))
+        {
+            return;
+        }
+        TransientPlan?.Dispose();
+        TransientPlan = plan;
+    }
+
+    internal void ClearActiveCursors()
+    {
+        ActiveGetData = null;
+        ActiveCursor?.Dispose();
+        ActiveCursor = null;
+        while (QueuedCursors.Count > 0)
+        {
+            QueuedCursors.Dequeue().Dispose();
+        }
+        CurrentRowNumber = 0;
+    }
+
+    internal void SetStateCursorOpen()
+    {
+        State = OdbcStatementState.CursorOpen;
+        CurrentRowNumber = 0;
+    }
+
+    internal void SetStateExecuted()
+    {
+        State = OdbcStatementState.Executed;
+        CurrentRowNumber = 0;
+    }
+
+    internal void SetStatePrepared()
+    {
+        State = OdbcStatementState.Prepared;
+        CurrentRowNumber = 0;
+    }
+
+    internal void SetStateAllocated()
+    {
+        State = OdbcStatementState.Allocated;
+        HasPreparedPlan = false;
+        PreparedSql = null;
+        CurrentRowNumber = 0;
+    }
+
+    internal void CloseToPostExecutionState()
+    {
+        ClearActiveCursors();
+        if (HasPreparedPlan)
+        {
+            TransientPlan?.Dispose();
+            TransientPlan = null;
+            State = OdbcStatementState.Prepared;
+        }
+        else
+        {
+            TransientPlan?.Dispose();
+            TransientPlan = null;
+            ImplicitIrd.SetCountInternal(0);
+            State = OdbcStatementState.Allocated;
+            HasPreparedPlan = false;
+            PreparedSql = null;
+        }
+        CurrentRowNumber = 0;
     }
 
     internal void FreeOwnedResources(OdbcHandleTable table)
     {
+        ActiveDae?.Retire();
+        ActiveDae = null;
+        ClearActiveCursors();
+        TransientPlan?.Dispose();
+        TransientPlan = null;
+        PreparedStatement?.Dispose();
+        PreparedStatement = null;
+
         if (!ActiveArd.IsAutomatic)
         {
             ActiveArd.DetachArdStatement(this);

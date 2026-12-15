@@ -1,7 +1,12 @@
 using CalcDb.Catalog;
+using CalcDb.Com.Com;
+using CalcDb.Expressions;
 using CalcDb.Format;
 using CalcDb.Isam;
+using CalcDb.Sql;
 using CalcDb.Storage;
+using CalcDb.Values.Scalar;
+using CalcDb.Values.Windows;
 
 namespace CalcDb.Com.Odbc;
 
@@ -16,6 +21,7 @@ internal sealed class OdbcOpenDatabase : IDisposable
 
     private readonly SessionFile _file;
     private readonly EncryptedDatabaseFile _encryptedFile;
+    private readonly OdbcSqlDatabase _sqlDatabase;
     private bool _disposed;
 
     private OdbcOpenDatabase(
@@ -39,6 +45,7 @@ internal sealed class OdbcOpenDatabase : IDisposable
         PageCount = pageCount;
         Catalog = catalog;
         Source = new PageSource(cache);
+        _sqlDatabase = new OdbcSqlDatabase(this);
     }
 
     public string FullPath { get; }
@@ -50,6 +57,7 @@ internal sealed class OdbcOpenDatabase : IDisposable
     public ulong PageCount { get; }
     public CatalogSnapshot Catalog { get; }
     public PageSource Source { get; }
+    public ISqlDatabase SqlDatabase => _sqlDatabase;
 
     public static bool TryOpen(
         string dbqPath,
@@ -221,7 +229,103 @@ internal sealed class OdbcOpenDatabase : IDisposable
             return;
         }
         _disposed = true;
+        _sqlDatabase.ClearCache();
         _encryptedFile.Dispose();
         _file.Dispose();
+    }
+
+    /// <summary>
+    /// Direct <see cref="ISqlDatabase"/> adapter over <see cref="OdbcOpenDatabase"/> so ODBC read queries execute
+    /// strictly through the shared <c>CalcDb.Sql</c> + <c>CalcDb.Isam</c> + <c>CalcDb.Catalog</c> + <c>CalcDb.Values</c>
+    /// engine without touching DAO, ADO, or OLE DB (II-14 §§31, 36; II-16 §23; <c>W-L6/bound-query-streams</c> <c>nn75</c>).
+    /// </summary>
+    private sealed class OdbcSqlDatabase : ISqlDatabase
+    {
+        private readonly OdbcOpenDatabase _db;
+        private readonly Dictionary<string, TableDefinition?> _tables = new(StringComparer.OrdinalIgnoreCase);
+        private QueryCatalog? _queries;
+        private bool _queriesLoaded;
+
+        public OdbcSqlDatabase(OdbcOpenDatabase db)
+        {
+            _db = db;
+            TextCollation? collation = DatabaseCollation.For(db.Header.SortOrder);
+            Context = new ExpressionContext(
+                SessionLocale.Lcid,
+                TextCompareMode.Database,
+                collation,
+                ExpressionUse.Query,
+                WindowsTextCollation.For(SessionLocale.Lcid));
+        }
+
+        public ExpressionContext Context { get; }
+
+        public void ClearCache() => _tables.Clear();
+
+        public TableDefinition? Table(string name)
+        {
+            if (_tables.TryGetValue(name, out TableDefinition? cached))
+            {
+                return cached;
+            }
+            TableDefinition? resolved = _db.TryResolveTable(name, out _, out TableDefinition? def, out _) ? def : null;
+            _tables[name] = resolved;
+            return resolved;
+        }
+
+        public bool IsQuery(string name)
+        {
+            QueryCatalog? catalog = GetQueries();
+            return catalog is not null &&
+                   catalog.Queries.Any(q => string.Equals(q.Name, name, StringComparison.OrdinalIgnoreCase));
+        }
+
+        public string? SavedSelectSql(string name)
+        {
+            QueryCatalog? catalog = GetQueries();
+            if (catalog?.Queries.FirstOrDefault(q => string.Equals(q.Name, name, StringComparison.OrdinalIgnoreCase)) is { Family: QueryFamily.Select } q &&
+                !q.Role(QueryAttributes.Parameter).Any() &&
+                !q.Role(QueryAttributes.Options).Any(r => (r.Flag & 0x0004) != 0))
+            {
+                return QuerySql.Render(q).Text;
+            }
+            return null;
+        }
+
+        public RowReader? OpenRows(TableDefinition table, out string? failure)
+        {
+            RowReader? reader = RowReader.Open(_db.Source, _db.Format, table, _db.PageCount, out TraversalFailure? f);
+            failure = f?.Predicate;
+            return reader;
+        }
+
+        public IndexNavigator? OpenIndex(TableDefinition table, PhysicalIndex index, out string? failure)
+        {
+            failure = null;
+            return new IndexNavigator(_db.Source, _db.Format, index, table.FirstPage);
+        }
+
+        public bool IsSystemTable(string name, TableDefinition table) =>
+            table.TableType == 0x53
+            || string.Equals(name, "MSysComplexColumns", StringComparison.OrdinalIgnoreCase)
+            || name.StartsWith("MSysComplexType_", StringComparison.OrdinalIgnoreCase)
+            || (_db.Catalog.LocalTables(_db.Format).FirstOrDefault(e => string.Equals(e.Name, name, StringComparison.OrdinalIgnoreCase)) is { } entry
+                && (entry.Flags & unchecked((int)0x80000002)) != 0);
+
+        public IReadOnlyList<ComplexColumnInfo>? ComplexColumns(string tableName, TableDefinition table, out string? failure) =>
+            ComplexColumnsCatalog.ReadForTable(_db.Cache, _db.Format, _db.Catalog, _db.PageCount, (int)table.FirstPage, out failure);
+
+        public TableDefinition? OpenComplexFlatTable(int flatTableId, out string? failure) =>
+            ComplexColumnsCatalog.OpenFlatTable(_db.Cache, _db.Format, flatTableId, out failure);
+
+        private QueryCatalog? GetQueries()
+        {
+            if (!_queriesLoaded)
+            {
+                _queriesLoaded = true;
+                _queries = QueryCatalog.Read(_db.Cache, _db.Format, _db.Catalog, _db.PageCount, out _);
+            }
+            return _queries;
+        }
     }
 }

@@ -54,6 +54,7 @@ internal sealed class OdbcDescriptorRecord
     public short AutoUniqueValue { get; set; }
     public short CaseSensitive { get; set; }
     public short Searchable { get; set; }
+    public bool HasExplicitPrecisionScale { get; set; }
 
     public static OdbcDescriptorRecord CreateDefault(bool isAppDescriptor)
     {
@@ -100,6 +101,7 @@ internal sealed class OdbcDescriptorRecord
         AutoUniqueValue = AutoUniqueValue,
         CaseSensitive = CaseSensitive,
         Searchable = Searchable,
+        HasExplicitPrecisionScale = HasExplicitPrecisionScale,
     };
 }
 
@@ -119,7 +121,9 @@ internal readonly record struct OdbcBoundSlot(
     short Scale,
     nint DataPtr,
     nint IndicatorPtr,
-    nint OctetLengthPtr);
+    nint OctetLengthPtr,
+    bool HasExplicitPrecisionScale = false,
+    short ParameterType = SQL_PARAM_INPUT);
 
 /// <summary>
 /// Immutable binding-plan snapshot captured from an application descriptor (<c>ARD</c>/<c>APD</c>/explicit).
@@ -255,7 +259,9 @@ internal sealed class OdbcDescriptorHandle : OdbcHandle
                 Scale: r.Scale,
                 DataPtr: r.DataPtr,
                 IndicatorPtr: r.IndicatorPtr,
-                OctetLengthPtr: r.OctetLengthPtr);
+                OctetLengthPtr: r.OctetLengthPtr,
+                HasExplicitPrecisionScale: r.HasExplicitPrecisionScale,
+                ParameterType: r.ParameterType);
         }
         return new OdbcBindingPlanSnapshot(
             DescriptorHandle: HandleValue,
@@ -265,6 +271,142 @@ internal sealed class OdbcDescriptorHandle : OdbcHandle
             BindOffsetPtr: BindOffsetPtr,
             ArrayStatusPtr: ArrayStatusPtr,
             Slots: slots);
+    }
+
+    /// <summary>
+    /// Updates an ARD slot for <c>SQLBindCol</c>, or unbinds it when both <paramref name="dataPtr"/> and
+    /// <paramref name="strLenOrIndPtr"/> are null (shrinking <c>SQL_DESC_COUNT</c> to the highest remaining bound slot).
+    /// </summary>
+    internal void BindColumnInternal(
+        short columnNumber,
+        short targetType,
+        nint dataPtr,
+        nint bufferLength,
+        nint strLenOrIndPtr)
+    {
+        if (dataPtr == 0 && strLenOrIndPtr == 0)
+        {
+            if (columnNumber <= Count)
+            {
+                _records[columnNumber] = OdbcDescriptorRecord.CreateDefault(IsAppDescriptor);
+                // Shrink Count to highest remaining bound slot (preserving bookmark record 0).
+                int newCount = Count;
+                while (newCount > 0 &&
+                       _records[newCount].DataPtr == 0 &&
+                       _records[newCount].IndicatorPtr == 0 &&
+                       _records[newCount].OctetLengthPtr == 0)
+                {
+                    newCount--;
+                }
+                if (newCount < Count)
+                {
+                    _records.RemoveRange(newCount + 1, Count - newCount);
+                }
+                BumpGeneration();
+            }
+            return;
+        }
+
+        OdbcDescriptorRecord rec = EnsureRecordInternal(columnNumber);
+        ApplyConciseType(rec, targetType);
+        rec.HasExplicitPrecisionScale = false;
+        if (bufferLength > 0 || OdbcTypeMapping.IsVariableLengthCType(targetType))
+        {
+            rec.OctetLength = bufferLength;
+        }
+        rec.DataPtr = dataPtr;
+        rec.OctetLengthPtr = strLenOrIndPtr;
+        rec.IndicatorPtr = strLenOrIndPtr;
+        BumpGeneration();
+    }
+
+    /// <summary>Updates an APD slot for <c>SQLBindParameter</c>.</summary>
+    internal void BindParameterApdInternal(
+        short paramNumber,
+        short valueType,
+        nint dataPtr,
+        nint bufferLength,
+        nint strLenOrIndPtr)
+    {
+        OdbcDescriptorRecord rec = EnsureRecordInternal(paramNumber);
+        ApplyConciseType(rec, valueType);
+        rec.HasExplicitPrecisionScale = false;
+        if (bufferLength > 0 || OdbcTypeMapping.IsVariableLengthCType(valueType))
+        {
+            rec.OctetLength = bufferLength;
+        }
+        rec.DataPtr = dataPtr;
+        rec.OctetLengthPtr = strLenOrIndPtr;
+        rec.IndicatorPtr = strLenOrIndPtr;
+        BumpGeneration();
+    }
+
+    /// <summary>Updates an IPD slot for <c>SQLBindParameter</c>.</summary>
+    internal void BindParameterIpdInternal(
+        short paramNumber,
+        short inputOutputType,
+        short sqlType,
+        nuint columnSize,
+        short decimalDigits)
+    {
+        OdbcDescriptorRecord rec = EnsureRecordInternal(paramNumber);
+        ApplyConciseType(rec, sqlType);
+        rec.ParameterType = inputOutputType;
+        rec.Length = columnSize;
+        if (sqlType is SQL_DECIMAL or SQL_NUMERIC)
+        {
+            rec.Precision = (short)Math.Clamp(columnSize, 1, 38);
+            rec.Scale = decimalDigits;
+            rec.HasExplicitPrecisionScale = true;
+        }
+        else if (sqlType is SQL_TYPE_TIMESTAMP or SQL_TYPE_TIME)
+        {
+            rec.Precision = decimalDigits;
+        }
+        BumpGeneration();
+    }
+
+    /// <summary>Populates IRD records <c>1..N</c> from bound <c>CalcDb.Sql</c> result column metadata.</summary>
+    internal void PopulateIrd(IReadOnlyList<OdbcColumnMetadata> columns)
+    {
+        // Preserve record 0 (bookmark) and header pointers (ArrayStatusPtr / RowsProcessedPtr).
+        if (_records.Count > 1)
+        {
+            _records.RemoveRange(1, _records.Count - 1);
+        }
+
+        for (int i = 0; i < columns.Count; i++)
+        {
+            OdbcColumnMetadata col = columns[i];
+            _records.Add(new OdbcDescriptorRecord
+            {
+                Type = col.VerboseType,
+                ConciseType = col.ConciseType,
+                DatetimeIntervalCode = col.DatetimeIntervalCode,
+                Length = col.ColumnSize,
+                OctetLength = col.OctetLength,
+                Precision = col.Precision,
+                Scale = col.Scale,
+                NumPrecRadix = col.NumPrecRadix,
+                Nullable = col.Nullable,
+                Name = col.Name,
+                Unnamed = col.Name.Length == 0 ? SQL_UNNAMED : SQL_NAMED,
+                Label = col.Name,
+                BaseColumnName = col.BaseColumnName,
+                TableName = col.TableName,
+                BaseTableName = col.BaseTableName,
+                TypeName = col.TypeName,
+                DisplaySize = col.DisplaySize,
+                Unsigned = col.Unsigned,
+                FixedPrecScale = col.FixedPrecScale,
+                Updatable = SQL_ATTR_READONLY,
+                AutoUniqueValue = col.AutoUniqueValue,
+                CaseSensitive = col.CaseSensitive,
+                Searchable = col.Searchable,
+                ParameterType = SQL_RESULT_COL,
+            });
+        }
+        BumpGeneration();
     }
 
     public unsafe short GetFieldW(
@@ -613,6 +755,7 @@ internal sealed class OdbcDescriptorHandle : OdbcHandle
                     }
                     OdbcDescriptorRecord rec = EnsureRecordInternal(recNumber);
                     rec.Precision = precision;
+                    rec.HasExplicitPrecisionScale = true;
                     rec.DataPtr = 0;
                     BumpGeneration();
                     return SQL_SUCCESS;
@@ -626,6 +769,7 @@ internal sealed class OdbcDescriptorHandle : OdbcHandle
                     }
                     OdbcDescriptorRecord rec = EnsureRecordInternal(recNumber);
                     rec.Scale = scale;
+                    rec.HasExplicitPrecisionScale = true;
                     rec.DataPtr = 0;
                     BumpGeneration();
                     return SQL_SUCCESS;
@@ -842,6 +986,7 @@ internal sealed class OdbcDescriptorHandle : OdbcHandle
         rec.Length = unchecked((nuint)length);
         rec.Precision = precision;
         rec.Scale = scale;
+        rec.HasExplicitPrecisionScale = resolvedConcise is SQL_C_NUMERIC or SQL_NUMERIC or SQL_DECIMAL;
         rec.DataPtr = (nint)dataPtr;
         rec.OctetLengthPtr = (nint)stringLengthPtr;
         rec.IndicatorPtr = (nint)indicatorPtr;
@@ -969,6 +1114,7 @@ internal sealed class OdbcDescriptorHandle : OdbcHandle
         rec.Type = verboseType;
         rec.DatetimeIntervalCode = 0;
         rec.DatetimeIntervalPrecision = 0;
+        rec.HasExplicitPrecisionScale = false;
         rec.DataPtr = 0; // ODBC 3.8 consistency check: unbinds DataPtr when type changes.
 
         if (verboseType is SQL_DATETIME or SQL_INTERVAL)
@@ -990,6 +1136,7 @@ internal sealed class OdbcDescriptorHandle : OdbcHandle
     {
         rec.ConciseType = conciseType;
         rec.DatetimeIntervalPrecision = 0;
+        rec.HasExplicitPrecisionScale = false;
         rec.DataPtr = 0; // ODBC 3.8 consistency check: unbinds DataPtr when concise type changes.
 
         switch (conciseType)

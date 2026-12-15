@@ -257,11 +257,12 @@ public sealed unsafe class OdbcManagerHandlesDescriptorsTests
             Assert.Equal(SQL_SUCCESS, Api.SQLGetFunctions(hDbc, SQL_API_SQLCOPYDESC, &supported));
             Assert.Equal((ushort)SQL_TRUE, supported);
 
-            // Honest capability advertisement (II-14 §31): functions belonging to nn75/p2bs return SQL_FALSE.
+            // Honest capability advertisement (II-14 §31): nn75 query/fetch/GetData functions return SQL_TRUE;
+            // functions belonging to W-L6/mutation-transaction-cancel (p2bs) return SQL_FALSE.
             Assert.Equal(SQL_SUCCESS, Api.SQLGetFunctions(hDbc, SQL_API_SQLFETCH, &supported));
-            Assert.Equal((ushort)SQL_FALSE, supported);
+            Assert.Equal((ushort)SQL_TRUE, supported);
             Assert.Equal(SQL_SUCCESS, Api.SQLGetFunctions(hDbc, SQL_API_SQLGETDATA, &supported));
-            Assert.Equal((ushort)SQL_FALSE, supported);
+            Assert.Equal((ushort)SQL_TRUE, supported);
             Assert.Equal(SQL_SUCCESS, Api.SQLGetFunctions(hDbc, SQL_API_SQLENDTRAN, &supported));
             Assert.Equal((ushort)SQL_FALSE, supported);
             Assert.Equal(SQL_SUCCESS, Api.SQLGetFunctions(hDbc, SQL_API_SQLCANCEL, &supported));
@@ -274,7 +275,7 @@ public sealed unsafe class OdbcManagerHandlesDescriptorsTests
             Assert.True(HasBit(bitmap, SQL_API_SQLDRIVERCONNECT));
             Assert.True(HasBit(bitmap, SQL_API_SQLGETDIAGREC));
             Assert.True(HasBit(bitmap, SQL_API_SQLSETDESCFIELD));
-            Assert.False(HasBit(bitmap, SQL_API_SQLFETCH));
+            Assert.True(HasBit(bitmap, SQL_API_SQLFETCH));
             Assert.False(HasBit(bitmap, SQL_API_SQLENDTRAN));
         }
         finally
@@ -419,7 +420,7 @@ public sealed unsafe class OdbcManagerHandlesDescriptorsTests
                 Assert.Equal((ushort)64, GetInfoUShort(hDbc, SQL_MAX_TABLE_NAME_LEN));
                 Assert.Equal((ushort)64, GetInfoUShort(hDbc, SQL_MAX_IDENTIFIER_LEN));
                 Assert.Equal((ushort)SQL_TC_NONE, GetInfoUShort(hDbc, SQL_TXN_CAPABLE));
-                Assert.Equal(0u, GetInfoUInt(hDbc, SQL_GETDATA_EXTENSIONS));
+                Assert.Equal(SQL_GD_ANY_COLUMN | SQL_GD_ANY_ORDER | SQL_GD_BOUND, GetInfoUInt(hDbc, SQL_GETDATA_EXTENSIONS));
                 Assert.Equal(SQL_AM_NONE, GetInfoUInt(hDbc, SQL_ASYNC_MODE));
 
                 // SQLGetInfoW byte-unit truncation posts 01004 and reports exact full byte length.
@@ -1188,7 +1189,8 @@ public sealed unsafe class OdbcManagerHandlesDescriptorsTests
                 Assert.Null(dbcObj.LastRefusalReason);
                 Assert.Equal((ushort)SQL_TRUE, all100[SQL_API_SQLCONNECT]);
                 Assert.Equal((ushort)SQL_TRUE, all100[SQL_API_SQLGETINFO]);
-                Assert.Equal((ushort)SQL_FALSE, all100[SQL_API_SQLFETCH]);
+                Assert.Equal((ushort)SQL_TRUE, all100[SQL_API_SQLFETCH]);
+                Assert.Equal((ushort)SQL_FALSE, all100[SQL_API_SQLCANCEL]);
                 Assert.Equal((ushort)SQL_FALSE, all100[0]);
 
                 // Finding 8: SQLGetDiagFieldW with Count == 0 still returns SQL_ERROR on invalid field ID,

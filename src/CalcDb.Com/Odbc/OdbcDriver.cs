@@ -607,7 +607,7 @@ internal static unsafe class OdbcDriver
             case SQL_INTEGRITY:
                 return WriteInfoString(dbc, "N", infoValuePtr, bufferLengthBytes, stringLengthPtr);
             case SQL_DESCRIBE_PARAMETER:
-                return WriteInfoString(dbc, "N", infoValuePtr, bufferLengthBytes, stringLengthPtr);
+                return WriteInfoString(dbc, "Y", infoValuePtr, bufferLengthBytes, stringLengthPtr);
             case SQL_XOPEN_CLI_YEAR:
                 return WriteInfoString(dbc, "1995", infoValuePtr, bufferLengthBytes, stringLengthPtr);
 
@@ -640,10 +640,14 @@ internal static unsafe class OdbcDriver
 
             // 32-bit SQLUINTEGER metadata.
             case SQL_GETDATA_EXTENSIONS:
-                // Honest per II-14 §§31, 33: do not advertise GetData extensions until W-L6/bound-query-streams (nn75).
-                return WriteInfoUInt(0, infoValuePtr, stringLengthPtr);
+                // Honest per II-14 §§31, 33: advertise only qualified GetData extensions (SQL_GD_BLOCK waits for SQLSetPos in p2bs).
+                return WriteInfoUInt(SQL_GD_ANY_COLUMN | SQL_GD_ANY_ORDER | SQL_GD_BOUND, infoValuePtr, stringLengthPtr);
             case SQL_FETCH_DIRECTION:
-                return WriteInfoUInt(SQL_FD_FETCH_NEXT, infoValuePtr, stringLengthPtr);
+                return WriteInfoUInt(
+                    SQL_FD_FETCH_NEXT | SQL_FD_FETCH_FIRST | SQL_FD_FETCH_LAST |
+                    SQL_FD_FETCH_PRIOR | SQL_FD_FETCH_ABSOLUTE | SQL_FD_FETCH_RELATIVE,
+                    infoValuePtr,
+                    stringLengthPtr);
             case SQL_SCROLL_CONCURRENCY:
                 return WriteInfoUInt(SQL_SCCO_READ_ONLY, infoValuePtr, stringLengthPtr);
             case SQL_CURSOR_SENSITIVITY:
@@ -1574,6 +1578,240 @@ internal static unsafe class OdbcDriver
         return target.CopyFrom(source);
     }
 
+    // -------------------------------------------------------------------------
+    // W-L6/bound-query-streams (nn75): Query prepare/execute/metadata/binding,
+    // row & parameter arrays, SQLGetData streaming, and SQL_DATA_AT_EXEC.
+    // -------------------------------------------------------------------------
+
+    public static short PrepareW(nint hStmt, ushort* statementText, int textLengthChars)
+    {
+        if (!Handles.TryGet(SQL_HANDLE_STMT, hStmt, out OdbcStatementHandle? stmt) || stmt is null)
+        {
+            return SQL_INVALID_HANDLE;
+        }
+        return OdbcStatementExecutor.PrepareW(stmt, statementText, textLengthChars);
+    }
+
+    public static short ExecDirectW(nint hStmt, ushort* statementText, int textLengthChars)
+    {
+        if (!Handles.TryGet(SQL_HANDLE_STMT, hStmt, out OdbcStatementHandle? stmt) || stmt is null)
+        {
+            return SQL_INVALID_HANDLE;
+        }
+        return OdbcStatementExecutor.ExecDirectW(stmt, statementText, textLengthChars);
+    }
+
+    public static short Execute(nint hStmt)
+    {
+        if (!Handles.TryGet(SQL_HANDLE_STMT, hStmt, out OdbcStatementHandle? stmt) || stmt is null)
+        {
+            return SQL_INVALID_HANDLE;
+        }
+        return OdbcStatementExecutor.Execute(stmt);
+    }
+
+    public static short BindCol(
+        nint hStmt,
+        ushort columnNumber,
+        short targetType,
+        void* targetValuePtr,
+        nint bufferLength,
+        nint* strLenOrIndPtr)
+    {
+        if (!Handles.TryGet(SQL_HANDLE_STMT, hStmt, out OdbcStatementHandle? stmt) || stmt is null)
+        {
+            return SQL_INVALID_HANDLE;
+        }
+        return OdbcStatementExecutor.BindCol(stmt, columnNumber, targetType, targetValuePtr, bufferLength, strLenOrIndPtr);
+    }
+
+    public static short BindParameter(
+        nint hStmt,
+        ushort parameterNumber,
+        short inputOutputType,
+        short valueType,
+        short parameterType,
+        nuint columnSize,
+        short decimalDigits,
+        void* parameterValuePtr,
+        nint bufferLength,
+        nint* strLenOrIndPtr)
+    {
+        if (!Handles.TryGet(SQL_HANDLE_STMT, hStmt, out OdbcStatementHandle? stmt) || stmt is null)
+        {
+            return SQL_INVALID_HANDLE;
+        }
+        return OdbcStatementExecutor.BindParameter(
+            stmt,
+            parameterNumber,
+            inputOutputType,
+            valueType,
+            parameterType,
+            columnSize,
+            decimalDigits,
+            parameterValuePtr,
+            bufferLength,
+            strLenOrIndPtr);
+    }
+
+    public static short NumResultCols(nint hStmt, short* columnCountPtr)
+    {
+        if (!Handles.TryGet(SQL_HANDLE_STMT, hStmt, out OdbcStatementHandle? stmt) || stmt is null)
+        {
+            return SQL_INVALID_HANDLE;
+        }
+        return OdbcStatementExecutor.NumResultCols(stmt, columnCountPtr);
+    }
+
+    public static short DescribeColW(
+        nint hStmt,
+        ushort columnNumber,
+        ushort* columnName,
+        short bufferLengthChars,
+        short* nameLengthPtrChars,
+        short* dataTypePtr,
+        nuint* columnSizePtr,
+        short* decimalDigitsPtr,
+        short* nullablePtr)
+    {
+        if (!Handles.TryGet(SQL_HANDLE_STMT, hStmt, out OdbcStatementHandle? stmt) || stmt is null)
+        {
+            return SQL_INVALID_HANDLE;
+        }
+        return OdbcStatementExecutor.DescribeColW(
+            stmt,
+            columnNumber,
+            columnName,
+            bufferLengthChars,
+            nameLengthPtrChars,
+            dataTypePtr,
+            columnSizePtr,
+            decimalDigitsPtr,
+            nullablePtr);
+    }
+
+    public static short ColAttributeW(
+        nint hStmt,
+        ushort columnNumber,
+        ushort fieldIdentifier,
+        void* characterAttributePtr,
+        short bufferLengthBytes,
+        short* stringLengthPtrBytes,
+        nint* numericAttributePtr)
+    {
+        if (!Handles.TryGet(SQL_HANDLE_STMT, hStmt, out OdbcStatementHandle? stmt) || stmt is null)
+        {
+            return SQL_INVALID_HANDLE;
+        }
+        return OdbcStatementExecutor.ColAttributeW(
+            stmt,
+            columnNumber,
+            fieldIdentifier,
+            characterAttributePtr,
+            bufferLengthBytes,
+            stringLengthPtrBytes,
+            numericAttributePtr);
+    }
+
+    public static short NumParams(nint hStmt, short* parameterCountPtr)
+    {
+        if (!Handles.TryGet(SQL_HANDLE_STMT, hStmt, out OdbcStatementHandle? stmt) || stmt is null)
+        {
+            return SQL_INVALID_HANDLE;
+        }
+        return OdbcStatementExecutor.NumParams(stmt, parameterCountPtr);
+    }
+
+    public static short DescribeParam(
+        nint hStmt,
+        ushort parameterNumber,
+        short* dataTypePtr,
+        nuint* parameterSizePtr,
+        short* decimalDigitsPtr,
+        short* nullablePtr)
+    {
+        if (!Handles.TryGet(SQL_HANDLE_STMT, hStmt, out OdbcStatementHandle? stmt) || stmt is null)
+        {
+            return SQL_INVALID_HANDLE;
+        }
+        return OdbcStatementExecutor.DescribeParam(
+            stmt,
+            parameterNumber,
+            dataTypePtr,
+            parameterSizePtr,
+            decimalDigitsPtr,
+            nullablePtr);
+    }
+
+    public static short RowCount(nint hStmt, nint* rowCountPtr)
+    {
+        if (!Handles.TryGet(SQL_HANDLE_STMT, hStmt, out OdbcStatementHandle? stmt) || stmt is null)
+        {
+            return SQL_INVALID_HANDLE;
+        }
+        return OdbcStatementExecutor.RowCount(stmt, rowCountPtr);
+    }
+
+    public static short Fetch(nint hStmt)
+    {
+        if (!Handles.TryGet(SQL_HANDLE_STMT, hStmt, out OdbcStatementHandle? stmt) || stmt is null)
+        {
+            return SQL_INVALID_HANDLE;
+        }
+        return OdbcStatementExecutor.Fetch(stmt);
+    }
+
+    public static short FetchScroll(nint hStmt, short fetchOrientation, nint fetchOffset)
+    {
+        if (!Handles.TryGet(SQL_HANDLE_STMT, hStmt, out OdbcStatementHandle? stmt) || stmt is null)
+        {
+            return SQL_INVALID_HANDLE;
+        }
+        return OdbcStatementExecutor.FetchScroll(stmt, fetchOrientation, fetchOffset);
+    }
+
+    public static short GetData(
+        nint hStmt,
+        ushort columnNumber,
+        short targetType,
+        void* targetValuePtr,
+        nint bufferLength,
+        nint* strLenOrIndPtr)
+    {
+        if (!Handles.TryGet(SQL_HANDLE_STMT, hStmt, out OdbcStatementHandle? stmt) || stmt is null)
+        {
+            return SQL_INVALID_HANDLE;
+        }
+        return OdbcStatementExecutor.GetData(stmt, columnNumber, targetType, targetValuePtr, bufferLength, strLenOrIndPtr);
+    }
+
+    public static short ParamData(nint hStmt, nint* valuePtrPtr)
+    {
+        if (!Handles.TryGet(SQL_HANDLE_STMT, hStmt, out OdbcStatementHandle? stmt) || stmt is null)
+        {
+            return SQL_INVALID_HANDLE;
+        }
+        return OdbcStatementExecutor.ParamData(stmt, valuePtrPtr);
+    }
+
+    public static short PutData(nint hStmt, void* dataPtr, nint strLenOrInd)
+    {
+        if (!Handles.TryGet(SQL_HANDLE_STMT, hStmt, out OdbcStatementHandle? stmt) || stmt is null)
+        {
+            return SQL_INVALID_HANDLE;
+        }
+        return OdbcStatementExecutor.PutData(stmt, dataPtr, strLenOrInd);
+    }
+
+    public static short MoreResults(nint hStmt)
+    {
+        if (!Handles.TryGet(SQL_HANDLE_STMT, hStmt, out OdbcStatementHandle? stmt) || stmt is null)
+        {
+            return SQL_INVALID_HANDLE;
+        }
+        return OdbcStatementExecutor.MoreResults(stmt);
+    }
+
     private static short AssociateApplicationDescriptor(OdbcStatementHandle stmt, bool isArd, nint descHandleValue)
     {
         // SQL_NULL_HANDLE reverts to the statement's original automatic descriptor.
@@ -1757,14 +1995,24 @@ internal static unsafe class OdbcDriver
     private static readonly ushort[] SupportedFunctionIds =
     [
         SQL_API_SQLALLOCHANDLE,
+        SQL_API_SQLBINDCOL,
+        SQL_API_SQLBINDPARAMETER,
         SQL_API_SQLCLOSECURSOR,
+        SQL_API_SQLCOLATTRIBUTE,
         SQL_API_SQLCONNECT,
         SQL_API_SQLCOPYDESC,
+        SQL_API_SQLDESCRIBECOL,
+        SQL_API_SQLDESCRIBEPARAM,
         SQL_API_SQLDISCONNECT,
         SQL_API_SQLDRIVERCONNECT,
+        SQL_API_SQLEXECDIRECT,
+        SQL_API_SQLEXECUTE,
+        SQL_API_SQLFETCH,
+        SQL_API_SQLFETCHSCROLL,
         SQL_API_SQLFREEHANDLE,
         SQL_API_SQLFREESTMT,
         SQL_API_SQLGETCONNECTATTR,
+        SQL_API_SQLGETDATA,
         SQL_API_SQLGETDESCFIELD,
         SQL_API_SQLGETDESCREC,
         SQL_API_SQLGETDIAGFIELD,
@@ -1773,6 +2021,13 @@ internal static unsafe class OdbcDriver
         SQL_API_SQLGETFUNCTIONS,
         SQL_API_SQLGETINFO,
         SQL_API_SQLGETSTMTATTR,
+        SQL_API_SQLMORERESULTS,
+        SQL_API_SQLNUMPARAMS,
+        SQL_API_SQLNUMRESULTCOLS,
+        SQL_API_SQLPARAMDATA,
+        SQL_API_SQLPREPARE,
+        SQL_API_SQLPUTDATA,
+        SQL_API_SQLROWCOUNT,
         SQL_API_SQLSETCONNECTATTR,
         SQL_API_SQLSETDESCFIELD,
         SQL_API_SQLSETDESCREC,

@@ -1,0 +1,2535 @@
+using System.Runtime.InteropServices;
+using CalcDb.Foundation;
+using CalcDb.Isam;
+using CalcDb.Sql;
+using CalcDb.Values;
+using static CalcDb.Com.Odbc.OdbcAbiConstants;
+
+namespace CalcDb.Com.Odbc;
+
+/// <summary>
+/// Prepared read-only ODBC query owning the bound <see cref="BoundSelect"/> plan and resolved column metadata
+/// (II-14 §31; <c>W-L6/bound-query-streams</c> <c>nn75</c>).
+/// </summary>
+internal sealed class OdbcPreparedStatement : IDisposable
+{
+    private bool _disposed;
+
+    public OdbcPreparedStatement(
+        OdbcPreprocessedSql preprocessed,
+        BoundSelect boundSelect,
+        OdbcColumnMetadata[] columns,
+        int[] positionalToBoundParamIndex)
+    {
+        Preprocessed = preprocessed;
+        BoundSelect = boundSelect;
+        Columns = columns;
+        PositionalToBoundParamIndex = positionalToBoundParamIndex;
+    }
+
+    public OdbcPreprocessedSql Preprocessed { get; }
+    public BoundSelect BoundSelect { get; }
+    public OdbcColumnMetadata[] Columns { get; private set; }
+    public int[] PositionalToBoundParamIndex { get; }
+
+    public int ParameterCount =>
+        PositionalToBoundParamIndex.Length > 0
+            ? PositionalToBoundParamIndex.Length
+            : BoundSelect.Parameters.Count;
+
+    public void RefreshColumnsFromCursor(SelectCursor cursor)
+    {
+        bool changed = false;
+        OdbcColumnMetadata[] updated = new OdbcColumnMetadata[Columns.Length];
+        for (int i = 0; i < Columns.Length; i++)
+        {
+            int? resolvedType = cursor.FieldType(i, out _);
+            if (resolvedType is not null && resolvedType != Columns[i].DaoFieldType)
+            {
+                updated[i] = OdbcTypeMapping.FromResultColumn(BoundSelect.Columns[i], resolvedType);
+                changed = true;
+            }
+            else
+            {
+                updated[i] = Columns[i];
+            }
+        }
+        if (changed)
+        {
+            Columns = updated;
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+        _disposed = true;
+        BoundSelect.Dispose();
+    }
+}
+
+/// <summary>
+/// Owned streaming state for successive <c>SQLGetData</c> calls on a single active column (II-14 §33;
+/// <c>T-PLAT-61</c>, <c>ODBC-GETDATA</c>). Completely decoupled from ISAM/LV page pins; retired on column change,
+/// row advancement, cursor close, re-execution, or statement disposal.
+/// </summary>
+internal sealed class OdbcGetDataCursor
+{
+    public OdbcGetDataCursor(
+        long executionIncarnation,
+        long rowIndexZeroBased,
+        short columnNumber,
+        short resolvedCType,
+        bool isNull,
+        byte[] payload)
+    {
+        ExecutionIncarnation = executionIncarnation;
+        RowIndexZeroBased = rowIndexZeroBased;
+        ColumnNumber = columnNumber;
+        ResolvedCType = resolvedCType;
+        IsNull = isNull;
+        Payload = payload;
+    }
+
+    public long ExecutionIncarnation { get; }
+    public long RowIndexZeroBased { get; }
+    public short ColumnNumber { get; }
+    public short ResolvedCType { get; }
+    public bool IsNull { get; }
+    public byte[] Payload { get; }
+    public int ByteOffset { get; set; }
+    public bool Exhausted { get; set; }
+
+    public bool Matches(long incarnation, long rowIndexZeroBased, short columnNumber) =>
+        ExecutionIncarnation == incarnation &&
+        RowIndexZeroBased == rowIndexZeroBased &&
+        ColumnNumber == columnNumber;
+}
+
+/// <summary>
+/// Active ODBC result cursor wrapping shared <see cref="SelectCursor"/> with explicit rowset positioning
+/// for forward-only and static-scrollable cursors (II-14 §§31–33; <c>T-PLAT-59</c>, <c>ODBC-FETCH</c>).
+/// </summary>
+internal sealed class OdbcResultCursor : IDisposable
+{
+    private readonly SelectCursor _cursor;
+    private readonly bool _isScrollable;
+    private readonly long _maxRows; // 0 = unlimited
+    private bool _disposed;
+
+    // Position of underlying SelectCursor: -1 if empty/before, >= 0 when standing on 0-based row index, -2 if at EOF.
+    private long _selectRowIndex;
+    private bool _knownTotalRows;
+    private long _totalRows;
+
+    // Current ODBC rowset window (1-based start row; 0 = before-start, -1 = after-end).
+    private long _rowsetStartOneBased;
+    private long _rowsetLength;
+    private nuint _lastRowArraySize = 1;
+    private bool _afterEnd;
+
+    public OdbcResultCursor(
+        SelectCursor cursor,
+        OdbcColumnMetadata[] columns,
+        bool isScrollable,
+        nuint maxRows)
+    {
+        _cursor = cursor;
+        Columns = columns;
+        _isScrollable = isScrollable;
+        _maxRows = maxRows > unchecked((nuint)long.MaxValue) ? long.MaxValue : (long)maxRows;
+
+        if (_cursor.Eof)
+        {
+            _selectRowIndex = -2;
+            _knownTotalRows = true;
+            _totalRows = 0;
+        }
+        else
+        {
+            _selectRowIndex = 0;
+        }
+    }
+
+    public OdbcColumnMetadata[] Columns { get; }
+    public bool IsScrollable => _isScrollable;
+    public long CurrentRowsetStartOneBased => _rowsetStartOneBased;
+    public long CurrentRowsetLength => _rowsetLength;
+    public nuint LastRowArraySize => _lastRowArraySize;
+
+    /// <summary>
+    /// Positions the cursor for <c>SQLFetch</c> / <c>SQLFetchScroll</c> and yields the 0-based start row index
+    /// and number of available rows in the rowset (0 means <c>SQL_NO_DATA</c>).
+    /// </summary>
+    public bool TryPositionRowset(
+        short fetchOrientation,
+        nint fetchOffset,
+        nuint rowArraySize,
+        out long startZeroBased,
+        out long rowCount,
+        out SqlFailure? fetchFailure)
+    {
+        startZeroBased = 0;
+        rowCount = 0;
+        fetchFailure = null;
+        _lastRowArraySize = rowArraySize;
+
+        long reqSize = rowArraySize > (nuint)int.MaxValue ? int.MaxValue : (long)rowArraySize;
+        if (!_isScrollable)
+        {
+            return TryPositionForwardOnlyNext(reqSize, out startZeroBased, out rowCount, out fetchFailure);
+        }
+
+        // Scrollable static cursor positioning (ODBC 3.8 SQLFetchScroll rules).
+        long targetStartOneBased;
+        switch (fetchOrientation)
+        {
+            case SQL_FETCH_NEXT:
+                if (_afterEnd)
+                {
+                    _rowsetLength = 0;
+                    return false;
+                }
+                targetStartOneBased = _rowsetStartOneBased <= 0
+                    ? 1
+                    : _rowsetStartOneBased + _rowsetLength;
+                break;
+
+            case SQL_FETCH_FIRST:
+                targetStartOneBased = 1;
+                break;
+
+            case SQL_FETCH_LAST:
+                if (!EnsureTotalRows(out fetchFailure))
+                {
+                    return false;
+                }
+                if (_totalRows == 0)
+                {
+                    _rowsetStartOneBased = 0;
+                    _rowsetLength = 0;
+                    _afterEnd = true;
+                    return false;
+                }
+                targetStartOneBased = Math.Max(1, _totalRows - reqSize + 1);
+                break;
+
+            case SQL_FETCH_PRIOR:
+                if (_rowsetStartOneBased <= 1 && !_afterEnd)
+                {
+                    _rowsetStartOneBased = 0;
+                    _rowsetLength = 0;
+                    _afterEnd = false;
+                    return false;
+                }
+                if (_afterEnd)
+                {
+                    if (!EnsureTotalRows(out fetchFailure))
+                    {
+                        return false;
+                    }
+                    if (_totalRows == 0)
+                    {
+                        _rowsetStartOneBased = 0;
+                        _rowsetLength = 0;
+                        return false;
+                    }
+                    targetStartOneBased = Math.Max(1, _totalRows - reqSize + 1);
+                }
+                else
+                {
+                    targetStartOneBased = Math.Max(1, _rowsetStartOneBased - reqSize);
+                }
+                break;
+
+            case SQL_FETCH_ABSOLUTE:
+                if (fetchOffset == 0)
+                {
+                    _rowsetStartOneBased = 0;
+                    _rowsetLength = 0;
+                    _afterEnd = false;
+                    return false;
+                }
+                if (fetchOffset > 0)
+                {
+                    targetStartOneBased = fetchOffset;
+                }
+                else
+                {
+                    if (!EnsureTotalRows(out fetchFailure))
+                    {
+                        return false;
+                    }
+                    long computed = _totalRows + fetchOffset + 1;
+                    if (computed >= 1)
+                    {
+                        targetStartOneBased = computed;
+                    }
+                    else if (computed + reqSize - 1 >= 1)
+                    {
+                        // ODBC 3.8 partial rowset clamp when negative FetchOffset falls before row 1 within rowset size.
+                        reqSize = computed + reqSize - 1;
+                        targetStartOneBased = 1;
+                    }
+                    else
+                    {
+                        _rowsetStartOneBased = 0;
+                        _rowsetLength = 0;
+                        _afterEnd = false;
+                        return false;
+                    }
+                }
+                break;
+
+            case SQL_FETCH_RELATIVE:
+                if (_rowsetStartOneBased == 0 && !_afterEnd)
+                {
+                    // Before start: positive relative acts like ABSOLUTE; <= 0 stays before start.
+                    if (fetchOffset <= 0)
+                    {
+                        _rowsetLength = 0;
+                        return false;
+                    }
+                    targetStartOneBased = fetchOffset;
+                }
+                else if (_afterEnd)
+                {
+                    if (fetchOffset >= 0)
+                    {
+                        _rowsetLength = 0;
+                        return false;
+                    }
+                    if (!EnsureTotalRows(out fetchFailure))
+                    {
+                        return false;
+                    }
+                    long computed = _totalRows + fetchOffset + 1;
+                    if (computed < 1)
+                    {
+                        _rowsetStartOneBased = 0;
+                        _rowsetLength = 0;
+                        _afterEnd = false;
+                        return false;
+                    }
+                    targetStartOneBased = computed;
+                }
+                else
+                {
+                    long computed = _rowsetStartOneBased + fetchOffset;
+                    if (computed <= 0)
+                    {
+                        _rowsetStartOneBased = 0;
+                        _rowsetLength = 0;
+                        _afterEnd = false;
+                        return false;
+                    }
+                    targetStartOneBased = computed;
+                }
+                break;
+
+            default:
+                return false;
+        }
+
+        if (_maxRows > 0 && targetStartOneBased > _maxRows)
+        {
+            _rowsetStartOneBased = 0;
+            _rowsetLength = 0;
+            _afterEnd = true;
+            return false;
+        }
+
+        long zeroBased = targetStartOneBased - 1;
+        if (!TrySeekTo(zeroBased, out fetchFailure))
+        {
+            _rowsetStartOneBased = 0;
+            _rowsetLength = 0;
+            _afterEnd = true;
+            return false;
+        }
+
+        // Count how many rows exist starting at zeroBased up to reqSize (and MaxRows).
+        long available = 1;
+        long maxAllowed = _maxRows > 0 ? Math.Min(reqSize, _maxRows - zeroBased) : reqSize;
+        while (available < maxAllowed)
+        {
+            if (!TryAdvanceOne(out fetchFailure))
+            {
+                if (fetchFailure is not null)
+                {
+                    return false;
+                }
+                break;
+            }
+            available++;
+        }
+
+        // Re-seek back to start of rowset so caller iterates rows 0..available-1 cleanly.
+        if (available > 1 && !TrySeekTo(zeroBased, out fetchFailure))
+        {
+            return false;
+        }
+
+        _rowsetStartOneBased = targetStartOneBased;
+        _rowsetLength = available;
+        _afterEnd = false;
+        startZeroBased = zeroBased;
+        rowCount = available;
+        return true;
+    }
+
+    private bool TryPositionForwardOnlyNext(
+        long reqSize,
+        out long startZeroBased,
+        out long rowCount,
+        out SqlFailure? fetchFailure)
+    {
+        startZeroBased = 0;
+        rowCount = 0;
+        fetchFailure = null;
+
+        if (_afterEnd)
+        {
+            _rowsetLength = 0;
+            return false;
+        }
+
+        long targetZeroBased = _rowsetStartOneBased <= 0 ? 0 : (_rowsetStartOneBased - 1) + _rowsetLength;
+        if (_maxRows > 0 && targetZeroBased >= _maxRows)
+        {
+            _rowsetStartOneBased = 0;
+            _rowsetLength = 0;
+            _afterEnd = true;
+            return false;
+        }
+
+        if (_selectRowIndex == -2)
+        {
+            _rowsetStartOneBased = 0;
+            _rowsetLength = 0;
+            _afterEnd = true;
+            return false;
+        }
+
+        // Advance underlying SelectCursor from its current row to targetZeroBased.
+        while (_selectRowIndex < targetZeroBased)
+        {
+            if (!TryAdvanceOne(out fetchFailure))
+            {
+                _rowsetStartOneBased = 0;
+                _rowsetLength = 0;
+                _afterEnd = true;
+                return false;
+            }
+        }
+
+        _rowsetStartOneBased = targetZeroBased + 1;
+        // For forward-only, we stream rows sequentially during fetch (actual count determined as we step up to reqSize).
+        startZeroBased = targetZeroBased;
+        rowCount = _maxRows > 0 ? Math.Min(reqSize, _maxRows - targetZeroBased) : reqSize;
+        _rowsetLength = 0; // Updated via SetActualForwardOnlyFetchedCount as rows are read.
+        return true;
+    }
+
+    internal void SetActualForwardOnlyFetchedCount(long fetchedCount, bool hitEnd)
+    {
+        _rowsetLength = fetchedCount;
+        if (fetchedCount == 0 && hitEnd)
+        {
+            _rowsetStartOneBased = 0;
+            _afterEnd = true;
+        }
+    }
+
+    /// <summary>Advances the underlying <see cref="SelectCursor"/> by one row, returning <see langword="false"/> at EOF or error.</summary>
+    public bool TryAdvanceOne(out SqlFailure? fetchFailure)
+    {
+        fetchFailure = null;
+        if (_selectRowIndex == -2)
+        {
+            return false;
+        }
+        if (_maxRows > 0 && _selectRowIndex + 1 >= _maxRows)
+        {
+            _selectRowIndex = -2;
+            _knownTotalRows = true;
+            _totalRows = _maxRows;
+            return false;
+        }
+
+        MoveOutcome outcome = _cursor.MoveNext();
+        if (_cursor.FetchFailure is { } fail)
+        {
+            fetchFailure = fail;
+            return false;
+        }
+        if (outcome != MoveOutcome.Moved || _cursor.Eof)
+        {
+            _knownTotalRows = true;
+            _totalRows = _selectRowIndex + 1;
+            _selectRowIndex = -2;
+            return false;
+        }
+
+        _selectRowIndex++;
+        return true;
+    }
+
+    public bool TrySeekTo(long targetZeroBased, out SqlFailure? fetchFailure)
+    {
+        fetchFailure = null;
+        if (targetZeroBased < 0)
+        {
+            return false;
+        }
+        if (_maxRows > 0 && targetZeroBased >= _maxRows)
+        {
+            return false;
+        }
+        if (_selectRowIndex == targetZeroBased)
+        {
+            return true;
+        }
+
+        if (_selectRowIndex < 0)
+        {
+            MoveOutcome first = _cursor.MoveFirst();
+            if (_cursor.FetchFailure is { } f1)
+            {
+                fetchFailure = f1;
+                return false;
+            }
+            if (first != MoveOutcome.Moved || _cursor.Eof)
+            {
+                _selectRowIndex = -2;
+                _knownTotalRows = true;
+                _totalRows = 0;
+                return false;
+            }
+            _selectRowIndex = 0;
+        }
+
+        long delta = targetZeroBased - _selectRowIndex;
+        if (delta == 0)
+        {
+            return true;
+        }
+
+        MoveOutcome moved = _cursor.Move(delta);
+        if (_cursor.FetchFailure is { } f2)
+        {
+            fetchFailure = f2;
+            return false;
+        }
+        if (moved != MoveOutcome.Moved || _cursor.Eof || _cursor.Bof)
+        {
+            if (_cursor.Eof)
+            {
+                _selectRowIndex = -2;
+            }
+            else if (_cursor.Bof)
+            {
+                _selectRowIndex = -1;
+            }
+            return false;
+        }
+        _selectRowIndex = targetZeroBased;
+        return true;
+    }
+
+    private bool EnsureTotalRows(out SqlFailure? fetchFailure)
+    {
+        fetchFailure = null;
+        if (_knownTotalRows)
+        {
+            return true;
+        }
+
+        MoveOutcome last = _cursor.MoveLast();
+        if (_cursor.FetchFailure is { } fail)
+        {
+            fetchFailure = fail;
+            return false;
+        }
+        if (last != MoveOutcome.Moved || _cursor.Eof)
+        {
+            _totalRows = 0;
+            _selectRowIndex = -2;
+            _knownTotalRows = true;
+            return true;
+        }
+
+        long count = _cursor.RecordCount;
+        if (_maxRows > 0 && count > _maxRows)
+        {
+            count = _maxRows;
+        }
+        _totalRows = count;
+        _selectRowIndex = _cursor.RecordCount - 1;
+        _knownTotalRows = true;
+        return true;
+    }
+
+    public bool ReadColumn(int zeroBasedColumn, out NativeVariant value, out SqlFailure? failure) =>
+        _cursor.Read(zeroBasedColumn, out value, out failure);
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+        _disposed = true;
+        _cursor.Dispose();
+    }
+}
+
+/// <summary>
+/// Data-at-execution ownership phases matching II-14 §34 Figure F-180 (<c>T-PLAT-62</c>, <c>ODBC-NEEDDATA</c>).
+/// </summary>
+internal enum OdbcDaePhase : byte
+{
+    NeedData = 1,
+    Receiving = 2,
+    Running = 3,
+    Retiring = 4,
+    Settled = 5,
+}
+
+/// <summary>One pending data-at-execution parameter slot tracked across <c>SQLParamData</c>/<c>SQLPutData</c>.</summary>
+internal sealed class OdbcDaeEntry
+{
+    public OdbcDaeEntry(
+        int setIndex,
+        int paramOrdinalOneBased,
+        nint opaqueToken,
+        short valueType,
+        short sqlParamType,
+        long? declaredByteLength)
+    {
+        SetIndex = setIndex;
+        ParamOrdinalOneBased = paramOrdinalOneBased;
+        OpaqueToken = opaqueToken;
+        ValueType = valueType;
+        SqlParamType = sqlParamType;
+        DeclaredByteLength = declaredByteLength;
+    }
+
+    public int SetIndex { get; }
+    public int ParamOrdinalOneBased { get; }
+    /// <summary>Caller-supplied opaque token (<c>SQL_DESC_DATA_PTR</c>); NEVER dereferenced by the driver (II-14 §34).</summary>
+    public nint OpaqueToken { get; }
+    public short ValueType { get; }
+    public short SqlParamType { get; }
+    public long? DeclaredByteLength { get; }
+
+    public bool HasReceivedAnyPutData { get; set; }
+    public bool IsNull { get; set; }
+    public MemoryStream? StagingBytes { get; set; }
+    public long AccumulatedBytes { get; set; }
+}
+
+/// <summary>
+/// Owned cross-call data-at-execution operation retained by <see cref="OdbcStatementHandle"/> across
+/// <c>SQLExecute</c>/<c>SQLExecDirectW</c> -> <c>SQLParamData</c> -> <c>SQLPutData</c> -> final <c>SQLParamData</c>
+/// (II-14 §34 Figure F-180; <c>T-PLAT-62</c>, <c>ODBC-NEEDDATA</c>).
+/// </summary>
+internal sealed class OdbcDataAtExecOperation : IDisposable
+{
+    private const long MaxStagedBytes = 64L * 1024 * 1024; // 64 MiB bounded staging limit
+
+    private bool _disposed;
+
+    public OdbcDataAtExecOperation(
+        OdbcPreparedStatement prepared,
+        int paramSetCount,
+        int paramCount,
+        bool[] setIgnored,
+        string?[] setPreErrors,
+        int[] setPreErrorColumns,
+        OwnedVariant?[][] stagedValues,
+        List<OdbcDaeEntry> entries,
+        nint paramStatusPtr,
+        nint paramsProcessedPtr)
+    {
+        Prepared = prepared;
+        ParamSetCount = paramSetCount;
+        ParamCount = paramCount;
+        SetIgnored = setIgnored;
+        SetPreErrors = setPreErrors;
+        SetPreErrorColumns = setPreErrorColumns;
+        StagedValues = stagedValues;
+        Entries = entries;
+        ParamStatusPtr = paramStatusPtr;
+        ParamsProcessedPtr = paramsProcessedPtr;
+        Phase = OdbcDaePhase.NeedData;
+        CurrentEntryIndex = -1;
+    }
+
+    public OdbcPreparedStatement Prepared { get; }
+    public int ParamSetCount { get; }
+    public int ParamCount { get; }
+    public bool[] SetIgnored { get; }
+    public string?[] SetPreErrors { get; }
+    public int[] SetPreErrorColumns { get; }
+    public OwnedVariant?[][] StagedValues { get; }
+    public List<OdbcDaeEntry> Entries { get; }
+    public nint ParamStatusPtr { get; }
+    public nint ParamsProcessedPtr { get; }
+
+    public OdbcDaePhase Phase { get; set; }
+    public int CurrentEntryIndex { get; set; }
+    public OdbcDaeEntry? CurrentEntry =>
+        CurrentEntryIndex >= 0 && CurrentEntryIndex < Entries.Count ? Entries[CurrentEntryIndex] : null;
+
+    public static bool TryAppendBytes(OdbcDaeEntry entry, ReadOnlySpan<byte> chunk, out string errorMessage)
+    {
+        try
+        {
+            long nextTotal = checked(entry.AccumulatedBytes + chunk.Length);
+            if (nextTotal > MaxStagedBytes)
+            {
+                errorMessage = $"Data-at-execution staged size {nextTotal} exceeds bounded staging limit ({MaxStagedBytes} bytes).";
+                return false;
+            }
+            entry.StagingBytes ??= new MemoryStream(Math.Max(chunk.Length, 64));
+            if (!chunk.IsEmpty)
+            {
+                entry.StagingBytes.Write(chunk);
+            }
+            entry.AccumulatedBytes = nextTotal;
+            errorMessage = string.Empty;
+            return true;
+        }
+        catch (OverflowException)
+        {
+            errorMessage = "Data-at-execution byte total overflow.";
+            return false;
+        }
+    }
+
+    public void Retire()
+    {
+        Phase = OdbcDaePhase.Retiring;
+        Dispose();
+        Phase = OdbcDaePhase.Settled;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+        _disposed = true;
+        for (int s = 0; s < StagedValues.Length; s++)
+        {
+            OwnedVariant?[] row = StagedValues[s];
+            for (int p = 0; p < row.Length; p++)
+            {
+                if (row[p] is OwnedVariant ov)
+                {
+                    ov.Dispose();
+                    row[p] = null;
+                }
+            }
+        }
+        foreach (OdbcDaeEntry entry in Entries)
+        {
+            entry.StagingBytes?.Dispose();
+            entry.StagingBytes = null;
+        }
+    }
+}
+
+/// <summary>
+/// Core ODBC 3.8 statement execution engine for <c>W-L6/bound-query-streams</c> (<c>nn75</c>; II-14 §§31–34;
+/// <c>T-PLAT-59..62</c>; A-02 <c>R-ODBC-1</c>: <c>ODBC-ARRAY</c>, <c>ODBC-FETCH</c>, <c>ODBC-GETDATA</c>,
+/// <c>ODBC-NEEDDATA</c>, <c>ODBC-DESC</c>).
+/// </summary>
+internal static unsafe class OdbcStatementExecutor
+{
+    public static short PrepareW(OdbcStatementHandle stmt, ushort* statementText, int textLengthChars)
+    {
+        stmt.Diagnostics.Clear();
+        stmt.LastRefusalReason = null;
+
+        if (stmt.State == OdbcStatementState.CursorOpen)
+        {
+            return stmt.Diagnostics.PostError("24000", 0, "Invalid cursor state: close the open cursor before SQLPrepareW.");
+        }
+        if (stmt.State is OdbcStatementState.NeedData or OdbcStatementState.SuspendedUnresolved)
+        {
+            return stmt.Diagnostics.PostError("HY010", 0, "Function sequence error: statement has an active or unresolved operation.");
+        }
+        if (statementText is null)
+        {
+            return stmt.Diagnostics.PostError("HY009", 0, "Invalid use of null StatementText pointer.");
+        }
+        if (!TryReadUnicodeChars(statementText, textLengthChars, out string rawSql))
+        {
+            return stmt.Diagnostics.PostError("HY090", 0, $"Invalid SQLPrepareW TextLength {textLengthChars}.");
+        }
+
+        // A failed SQLPrepareW drops any previously prepared plan (ODBC 3.8).
+        stmt.ResetPreparedPlan();
+
+        if (!TryCompilePreparedStatement(stmt, rawSql, out OdbcPreparedStatement? prepared) || prepared is null)
+        {
+            return SQL_ERROR;
+        }
+
+        stmt.SetPreparedPlan(prepared, rawSql);
+        return SQL_SUCCESS;
+    }
+
+    public static short ExecDirectW(OdbcStatementHandle stmt, ushort* statementText, int textLengthChars)
+    {
+        stmt.Diagnostics.Clear();
+        stmt.LastRefusalReason = null;
+
+        if (stmt.State == OdbcStatementState.CursorOpen)
+        {
+            return stmt.Diagnostics.PostError("24000", 0, "Invalid cursor state: close the open cursor before SQLExecDirectW.");
+        }
+        if (stmt.State is OdbcStatementState.NeedData or OdbcStatementState.SuspendedUnresolved)
+        {
+            return stmt.Diagnostics.PostError("HY010", 0, "Function sequence error: statement has an active or unresolved operation.");
+        }
+        if (statementText is null)
+        {
+            return stmt.Diagnostics.PostError("HY009", 0, "Invalid use of null StatementText pointer.");
+        }
+        if (!TryReadUnicodeChars(statementText, textLengthChars, out string rawSql))
+        {
+            return stmt.Diagnostics.PostError("HY090", 0, $"Invalid SQLExecDirectW TextLength {textLengthChars}.");
+        }
+
+        // SQLExecDirectW replaces any prior prepared plan.
+        stmt.ResetPreparedPlan();
+
+        if (!TryCompilePreparedStatement(stmt, rawSql, out OdbcPreparedStatement? directPlan) || directPlan is null)
+        {
+            return SQL_ERROR;
+        }
+
+        short rc = ExecutePlan(stmt, directPlan, isPreparedExecution: false);
+        if (rc != SQL_NEED_DATA)
+        {
+            // Keep directPlan alive while cursors are open on it, or dispose if no cursor opened.
+            if (stmt.State == OdbcStatementState.CursorOpen)
+            {
+                stmt.AttachTransientPlan(directPlan);
+            }
+            else
+            {
+                directPlan.Dispose();
+            }
+        }
+        return rc;
+    }
+
+    public static short Execute(OdbcStatementHandle stmt)
+    {
+        stmt.Diagnostics.Clear();
+        stmt.LastRefusalReason = null;
+
+        if (stmt.State == OdbcStatementState.CursorOpen)
+        {
+            return stmt.Diagnostics.PostError("24000", 0, "Invalid cursor state: close the open cursor before SQLExecute.");
+        }
+        if (stmt.State is OdbcStatementState.NeedData or OdbcStatementState.SuspendedUnresolved)
+        {
+            return stmt.Diagnostics.PostError("HY010", 0, "Function sequence error: statement has an active or unresolved operation.");
+        }
+        if (!stmt.HasPreparedPlan || stmt.PreparedStatement is null)
+        {
+            return stmt.Diagnostics.PostError("HY010", 0, "Function sequence error: statement has not been prepared.");
+        }
+
+        return ExecutePlan(stmt, stmt.PreparedStatement, isPreparedExecution: true);
+    }
+
+    public static short BindCol(
+        OdbcStatementHandle stmt,
+        ushort columnNumber,
+        short targetType,
+        void* targetValuePtr,
+        nint bufferLength,
+        nint* strLenOrIndPtr)
+    {
+        stmt.Diagnostics.Clear();
+        stmt.LastRefusalReason = null;
+
+        if (stmt.State is OdbcStatementState.NeedData or OdbcStatementState.SuspendedUnresolved)
+        {
+            return stmt.Diagnostics.PostError("HY010", 0, "Function sequence error: cannot bind columns while statement operation is active.");
+        }
+        if (columnNumber == 0)
+        {
+            stmt.LastRefusalReason = "NotModelled.OdbcBookmarkBinding";
+            return stmt.Diagnostics.PostError("HYC00", 0, "Binding bookmark column 0 is not implemented.");
+        }
+        if (columnNumber > short.MaxValue)
+        {
+            return stmt.Diagnostics.PostError("07009", 0, $"Invalid column number {columnNumber}.");
+        }
+        if (bufferLength < 0)
+        {
+            return stmt.Diagnostics.PostError("HY090", 0, $"Invalid BufferLength {bufferLength}.");
+        }
+        if (targetValuePtr is not null || strLenOrIndPtr is not null)
+        {
+            if (!OdbcTypeMapping.IsRecognizedCValueType(targetType) || targetType is SQL_ARD_TYPE or SQL_APD_TYPE)
+            {
+                return stmt.Diagnostics.PostError("HY003", 0, $"Invalid TargetType {targetType}.");
+            }
+        }
+
+        stmt.ActiveArd.BindColumnInternal(
+            (short)columnNumber,
+            targetType,
+            (nint)targetValuePtr,
+            bufferLength,
+            (nint)strLenOrIndPtr);
+        return SQL_SUCCESS;
+    }
+
+    public static short BindParameter(
+        OdbcStatementHandle stmt,
+        ushort parameterNumber,
+        short inputOutputType,
+        short valueType,
+        short parameterType,
+        nuint columnSize,
+        short decimalDigits,
+        void* parameterValuePtr,
+        nint bufferLength,
+        nint* strLenOrIndPtr)
+    {
+        stmt.Diagnostics.Clear();
+        stmt.LastRefusalReason = null;
+
+        if (stmt.State is OdbcStatementState.NeedData or OdbcStatementState.SuspendedUnresolved)
+        {
+            return stmt.Diagnostics.PostError("HY010", 0, "Function sequence error: cannot bind parameters while statement operation is active.");
+        }
+        if (parameterNumber < 1 || parameterNumber > short.MaxValue)
+        {
+            return stmt.Diagnostics.PostError("07009", 0, $"Invalid parameter number {parameterNumber}.");
+        }
+        if (inputOutputType is SQL_PARAM_INPUT_OUTPUT or SQL_PARAM_OUTPUT)
+        {
+            stmt.LastRefusalReason = "NotModelled.OdbcOutputParameter";
+            return stmt.Diagnostics.PostError("HYC00", 0, $"Parameter direction {inputOutputType} is not supported on read-only SELECT statements.");
+        }
+        if (inputOutputType != SQL_PARAM_INPUT)
+        {
+            return stmt.Diagnostics.PostError("HY105", 0, $"Invalid InputOutputType {inputOutputType}.");
+        }
+        if (!OdbcTypeMapping.IsRecognizedCValueType(valueType) || valueType is SQL_ARD_TYPE or SQL_APD_TYPE)
+        {
+            return stmt.Diagnostics.PostError("HY003", 0, $"Invalid ValueType {valueType}.");
+        }
+        if (!OdbcTypeMapping.IsRecognizedSqlType(parameterType))
+        {
+            return stmt.Diagnostics.PostError("HY004", 0, $"Invalid ParameterType {parameterType}.");
+        }
+        if (bufferLength < 0)
+        {
+            return stmt.Diagnostics.PostError("HY090", 0, $"Invalid BufferLength {bufferLength}.");
+        }
+        if (parameterValuePtr is null && strLenOrIndPtr is null)
+        {
+            return stmt.Diagnostics.PostError("HY009", 0, "Invalid use of null ParameterValuePtr and StrLen_or_IndPtr.");
+        }
+
+        // Update both APD and IPD atomically after all validations succeeded.
+        stmt.ActiveApd.BindParameterApdInternal(
+            (short)parameterNumber,
+            valueType,
+            (nint)parameterValuePtr,
+            bufferLength,
+            (nint)strLenOrIndPtr);
+        stmt.ImplicitIpd.BindParameterIpdInternal(
+            (short)parameterNumber,
+            inputOutputType,
+            parameterType,
+            columnSize,
+            decimalDigits);
+        return SQL_SUCCESS;
+    }
+
+    public static short NumResultCols(OdbcStatementHandle stmt, short* columnCountPtr)
+    {
+        stmt.Diagnostics.Clear();
+        stmt.LastRefusalReason = null;
+
+        if (stmt.State is OdbcStatementState.Allocated or OdbcStatementState.NeedData or OdbcStatementState.SuspendedUnresolved)
+        {
+            return stmt.Diagnostics.PostError("HY010", 0, "Function sequence error: statement has not been prepared or executed.");
+        }
+        if (columnCountPtr is null)
+        {
+            return stmt.Diagnostics.PostError("HY009", 0, "Invalid use of null ColumnCountPtr.");
+        }
+
+        *columnCountPtr = stmt.ImplicitIrd.Count;
+        return SQL_SUCCESS;
+    }
+
+    public static short DescribeColW(
+        OdbcStatementHandle stmt,
+        ushort columnNumber,
+        ushort* columnName,
+        short bufferLengthChars,
+        short* nameLengthPtrChars,
+        short* dataTypePtr,
+        nuint* columnSizePtr,
+        short* decimalDigitsPtr,
+        short* nullablePtr)
+    {
+        stmt.Diagnostics.Clear();
+        stmt.LastRefusalReason = null;
+
+        if (stmt.State is OdbcStatementState.Allocated or OdbcStatementState.NeedData or OdbcStatementState.SuspendedUnresolved)
+        {
+            return stmt.Diagnostics.PostError("HY010", 0, "Function sequence error: statement has not been prepared or executed.");
+        }
+        if (bufferLengthChars < 0)
+        {
+            return stmt.Diagnostics.PostError("HY090", 0, $"Invalid BufferLength {bufferLengthChars}.");
+        }
+        if (columnNumber < 1 || columnNumber > stmt.ImplicitIrd.Count)
+        {
+            return stmt.Diagnostics.PostError("07009", 0, $"Invalid column number {columnNumber}.");
+        }
+
+        OdbcDescriptorRecord rec = stmt.ImplicitIrd.TryGetRecord((short)columnNumber)!;
+        if (dataTypePtr is not null)
+        {
+            *dataTypePtr = rec.ConciseType;
+        }
+        if (columnSizePtr is not null)
+        {
+            *columnSizePtr = rec.Length;
+        }
+        if (decimalDigitsPtr is not null)
+        {
+            *decimalDigitsPtr = rec.Scale;
+        }
+        if (nullablePtr is not null)
+        {
+            *nullablePtr = rec.Nullable;
+        }
+
+        bool truncated = WriteUnicodeChars(rec.Name, columnName, bufferLengthChars, nameLengthPtrChars);
+        return truncated
+            ? stmt.Diagnostics.PostWarning("01004", 0, "String data, right truncated.")
+            : SQL_SUCCESS;
+    }
+
+    public static short ColAttributeW(
+        OdbcStatementHandle stmt,
+        ushort columnNumber,
+        ushort fieldIdentifier,
+        void* characterAttributePtr,
+        short bufferLengthBytes,
+        short* stringLengthPtrBytes,
+        nint* numericAttributePtr)
+    {
+        stmt.Diagnostics.Clear();
+        stmt.LastRefusalReason = null;
+
+        if (stmt.State is OdbcStatementState.Allocated or OdbcStatementState.NeedData or OdbcStatementState.SuspendedUnresolved)
+        {
+            return stmt.Diagnostics.PostError("HY010", 0, "Function sequence error: statement has not been prepared or executed.");
+        }
+
+        // Header-level count attributes ignore columnNumber.
+        if (fieldIdentifier is (ushort)SQL_DESC_COUNT or SQL_COLUMN_COUNT)
+        {
+            if (numericAttributePtr is not null)
+            {
+                *numericAttributePtr = stmt.ImplicitIrd.Count;
+            }
+            return SQL_SUCCESS;
+        }
+
+        if (columnNumber < 1 || columnNumber > stmt.ImplicitIrd.Count)
+        {
+            return stmt.Diagnostics.PostError("07009", 0, $"Invalid column number {columnNumber}.");
+        }
+
+        OdbcDescriptorRecord rec = stmt.ImplicitIrd.TryGetRecord((short)columnNumber)!;
+
+        // Character attributes (lengths in bytes per Windows SDK sqlucode.h).
+        string? charValue = fieldIdentifier switch
+        {
+            (ushort)SQL_DESC_NAME or SQL_COLUMN_NAME => rec.Name,
+            (ushort)SQL_DESC_LABEL => rec.Label,
+            (ushort)SQL_DESC_BASE_COLUMN_NAME => rec.BaseColumnName,
+            (ushort)SQL_DESC_BASE_TABLE_NAME => rec.BaseTableName,
+            (ushort)SQL_DESC_TABLE_NAME => rec.TableName,
+            (ushort)SQL_DESC_SCHEMA_NAME => rec.SchemaName,
+            (ushort)SQL_DESC_CATALOG_NAME => rec.CatalogName,
+            (ushort)SQL_DESC_TYPE_NAME => rec.TypeName,
+            _ => null,
+        };
+
+        if (charValue is not null)
+        {
+            if (bufferLengthBytes < 0)
+            {
+                return stmt.Diagnostics.PostError("HY090", 0, $"Invalid BufferLength {bufferLengthBytes}.");
+            }
+            bool truncated = WriteUnicodeBytesSmallInt(charValue, characterAttributePtr, bufferLengthBytes, stringLengthPtrBytes);
+            return truncated
+                ? stmt.Diagnostics.PostWarning("01004", 0, "String data, right truncated.")
+                : SQL_SUCCESS;
+        }
+
+        // Numeric attributes (written as 8-byte SQLLEN on Windows x64).
+        nint numValue;
+        switch (fieldIdentifier)
+        {
+            case (ushort)SQL_DESC_TYPE:
+                numValue = rec.Type;
+                break;
+            case (ushort)SQL_DESC_CONCISE_TYPE:
+                numValue = rec.ConciseType;
+                break;
+            case (ushort)SQL_DESC_DATETIME_INTERVAL_CODE:
+                numValue = rec.DatetimeIntervalCode;
+                break;
+            case (ushort)SQL_DESC_LENGTH:
+            case SQL_COLUMN_LENGTH:
+                numValue = unchecked((nint)rec.Length);
+                break;
+            case (ushort)SQL_DESC_OCTET_LENGTH:
+                numValue = rec.OctetLength;
+                break;
+            case (ushort)SQL_DESC_PRECISION:
+            case SQL_COLUMN_PRECISION:
+                numValue = rec.Precision;
+                break;
+            case (ushort)SQL_DESC_SCALE:
+            case SQL_COLUMN_SCALE:
+                numValue = rec.Scale;
+                break;
+            case (ushort)SQL_DESC_NUM_PREC_RADIX:
+                numValue = rec.NumPrecRadix;
+                break;
+            case (ushort)SQL_DESC_NULLABLE:
+            case SQL_COLUMN_NULLABLE:
+                numValue = rec.Nullable;
+                break;
+            case (ushort)SQL_DESC_UNSIGNED:
+                numValue = rec.Unsigned;
+                break;
+            case (ushort)SQL_DESC_FIXED_PREC_SCALE:
+                numValue = rec.FixedPrecScale;
+                break;
+            case (ushort)SQL_DESC_UPDATABLE:
+                numValue = rec.Updatable;
+                break;
+            case (ushort)SQL_DESC_AUTO_UNIQUE_VALUE:
+                numValue = rec.AutoUniqueValue;
+                break;
+            case (ushort)SQL_DESC_CASE_SENSITIVE:
+                numValue = rec.CaseSensitive;
+                break;
+            case (ushort)SQL_DESC_SEARCHABLE:
+                numValue = rec.Searchable;
+                break;
+            case (ushort)SQL_DESC_DISPLAY_SIZE:
+                numValue = rec.DisplaySize;
+                break;
+            case (ushort)SQL_DESC_UNNAMED:
+                numValue = rec.Unnamed;
+                break;
+            default:
+                return stmt.Diagnostics.PostError("HY091", 0, $"Invalid descriptor field identifier {fieldIdentifier}.");
+        }
+
+        if (numericAttributePtr is not null)
+        {
+            *numericAttributePtr = numValue;
+        }
+        return SQL_SUCCESS;
+    }
+
+    public static short NumParams(OdbcStatementHandle stmt, short* parameterCountPtr)
+    {
+        stmt.Diagnostics.Clear();
+        stmt.LastRefusalReason = null;
+
+        if (stmt.State is OdbcStatementState.Allocated or OdbcStatementState.NeedData or OdbcStatementState.SuspendedUnresolved)
+        {
+            return stmt.Diagnostics.PostError("HY010", 0, "Function sequence error: statement has not been prepared.");
+        }
+        if (parameterCountPtr is null)
+        {
+            return stmt.Diagnostics.PostError("HY009", 0, "Invalid use of null ParameterCountPtr.");
+        }
+
+        OdbcPreparedStatement? plan = stmt.PreparedStatement ?? stmt.TransientPlan;
+        *parameterCountPtr = plan is null ? (short)0 : (short)plan.ParameterCount;
+        return SQL_SUCCESS;
+    }
+
+    public static short DescribeParam(
+        OdbcStatementHandle stmt,
+        ushort parameterNumber,
+        short* dataTypePtr,
+        nuint* parameterSizePtr,
+        short* decimalDigitsPtr,
+        short* nullablePtr)
+    {
+        stmt.Diagnostics.Clear();
+        stmt.LastRefusalReason = null;
+
+        if (stmt.State is OdbcStatementState.Allocated or OdbcStatementState.NeedData or OdbcStatementState.SuspendedUnresolved)
+        {
+            return stmt.Diagnostics.PostError("HY010", 0, "Function sequence error: statement has not been prepared.");
+        }
+        OdbcPreparedStatement? plan = stmt.PreparedStatement ?? stmt.TransientPlan;
+        if (plan is null || parameterNumber < 1 || parameterNumber > plan.ParameterCount)
+        {
+            return stmt.Diagnostics.PostError("07009", 0, $"Invalid parameter number {parameterNumber}.");
+        }
+
+        int boundIndex = plan.PositionalToBoundParamIndex.Length > 0
+            ? plan.PositionalToBoundParamIndex[parameterNumber - 1]
+            : parameterNumber - 1;
+        QueryParameter param = plan.BoundSelect.Parameters[boundIndex];
+        (short sqlType, nuint size, short scale, short nullable) = OdbcTypeMapping.DescribeQueryParameter(param);
+
+        if (dataTypePtr is not null) *dataTypePtr = sqlType;
+        if (parameterSizePtr is not null) *parameterSizePtr = size;
+        if (decimalDigitsPtr is not null) *decimalDigitsPtr = scale;
+        if (nullablePtr is not null) *nullablePtr = nullable;
+        return SQL_SUCCESS;
+    }
+
+    public static short RowCount(OdbcStatementHandle stmt, nint* rowCountPtr)
+    {
+        stmt.Diagnostics.Clear();
+        stmt.LastRefusalReason = null;
+
+        if (stmt.State is not (OdbcStatementState.Executed or OdbcStatementState.CursorOpen))
+        {
+            return stmt.Diagnostics.PostError("HY010", 0, "Function sequence error: statement has not been executed.");
+        }
+        if (rowCountPtr is null)
+        {
+            return stmt.Diagnostics.PostError("HY009", 0, "Invalid use of null RowCountPtr.");
+        }
+
+        // ODBC 3.8: SELECT statements return -1 (affected row count is not applicable to SELECT).
+        *rowCountPtr = -1;
+        return SQL_SUCCESS;
+    }
+
+    public static short Fetch(OdbcStatementHandle stmt) =>
+        FetchScroll(stmt, SQL_FETCH_NEXT, 0, fromSqlFetch: true);
+
+    public static short FetchScroll(OdbcStatementHandle stmt, short fetchOrientation, nint fetchOffset, bool fromSqlFetch = false)
+    {
+        stmt.Diagnostics.Clear();
+        stmt.LastRefusalReason = null;
+
+        if (stmt.State is OdbcStatementState.NeedData or OdbcStatementState.SuspendedUnresolved)
+        {
+            return stmt.Diagnostics.PostError("HY010", 0, "Function sequence error: statement operation is active or unresolved.");
+        }
+        if (stmt.State != OdbcStatementState.CursorOpen || stmt.ActiveCursor is null)
+        {
+            return stmt.Diagnostics.PostError("HY010", 0, "Function sequence error: no cursor is open on this statement.");
+        }
+
+        if (!fromSqlFetch)
+        {
+            if (fetchOrientation == SQL_FETCH_BOOKMARK)
+            {
+                stmt.LastRefusalReason = "NotModelled.OdbcBookmarkFetch";
+                return stmt.Diagnostics.PostError("HYC00", 0, "SQL_FETCH_BOOKMARK is not implemented.");
+            }
+            if (fetchOrientation is not (SQL_FETCH_NEXT or SQL_FETCH_FIRST or SQL_FETCH_LAST or
+                SQL_FETCH_PRIOR or SQL_FETCH_ABSOLUTE or SQL_FETCH_RELATIVE))
+            {
+                return stmt.Diagnostics.PostError("HY106", 0, $"Fetch type {fetchOrientation} out of range.");
+            }
+            if (!stmt.ActiveCursor.IsScrollable && fetchOrientation != SQL_FETCH_NEXT)
+            {
+                return stmt.Diagnostics.PostError("HY106", 0, "Fetch type out of range: forward-only cursor supports only SQL_FETCH_NEXT.");
+            }
+        }
+
+        // Retire any active SQLGetData cursor whenever cursor position changes (II-14 §33).
+        stmt.ActiveGetData = null;
+
+        // Capture immutable ARD binding plan snapshot at start of fetch (II-14 §§31–32).
+        OdbcBindingPlanSnapshot ardPlan = stmt.ActiveArd.CaptureBindingPlan();
+        nuint rowArraySize = ardPlan.ArraySize;
+        uint rowBindType = ardPlan.BindType;
+        nint rowBindOffset = ardPlan.BindOffsetPtr != 0 ? *(nint*)ardPlan.BindOffsetPtr : 0;
+        ushort* rowStatusPtr = (ushort*)stmt.ImplicitIrd.ArrayStatusPtr;
+        nuint* rowsFetchedPtr = (nuint*)stmt.ImplicitIrd.RowsProcessedPtr;
+
+        OdbcResultCursor cursor = stmt.ActiveCursor;
+        if (!cursor.TryPositionRowset(fetchOrientation, fetchOffset, rowArraySize, out long startZeroBased, out long maxRowsetCount, out SqlFailure? posFailure))
+        {
+            if (posFailure is not null)
+            {
+                return PostSqlFailure(stmt, posFailure);
+            }
+            stmt.CurrentRowNumber = 0;
+            stmt.Diagnostics.SetReturnCode(SQL_NO_DATA);
+            return SQL_NO_DATA;
+        }
+
+        long rowsFetched = 0;
+        long errorRows = 0;
+        long warningRows = 0;
+        long reqSlots = rowArraySize > (nuint)int.MaxValue ? int.MaxValue : (long)rowArraySize;
+
+        for (long r = 0; r < maxRowsetCount; r++)
+        {
+            if (r > 0)
+            {
+                if (!cursor.TryAdvanceOne(out SqlFailure? stepFailure))
+                {
+                    if (stepFailure is not null)
+                    {
+                        return PostSqlFailure(stmt, stepFailure);
+                    }
+                    break;
+                }
+            }
+
+            rowsFetched++;
+            bool rowHadError = false;
+            bool rowHadWarning = false;
+
+            if (stmt.RetrieveData == SQL_RD_ON)
+            {
+                int colCount = cursor.Columns.Length;
+                for (int s = 0; s < ardPlan.Slots.Length; s++)
+                {
+                    OdbcBoundSlot slot = ardPlan.Slots[s];
+                    if (slot.Ordinal < 1 || slot.Ordinal > colCount)
+                    {
+                        continue;
+                    }
+                    if (slot.DataPtr == 0 && slot.IndicatorPtr == 0 && slot.OctetLengthPtr == 0)
+                    {
+                        continue;
+                    }
+
+                    OdbcColumnMetadata colMeta = cursor.Columns[slot.Ordinal - 1];
+                    short resolvedCType = slot.ConciseType == SQL_C_DEFAULT
+                        ? OdbcTypeMapping.ResolveDefaultCType(colMeta.ConciseType)
+                        : slot.ConciseType;
+
+                    nuint dataStride = rowBindType == SQL_BIND_BY_COLUMN
+                        ? OdbcTypeMapping.GetColumnWiseValueStride(resolvedCType, slot.OctetLength)
+                        : rowBindType;
+                    nuint indStride = rowBindType == SQL_BIND_BY_COLUMN
+                        ? (nuint)sizeof(nint)
+                        : rowBindType;
+
+                    if (!OdbcBufferAddressing.TryComputeCellAddress(slot.DataPtr, rowBindOffset, (nuint)r, dataStride, out nint dataAddr) ||
+                        !OdbcBufferAddressing.TryComputeCellAddress(slot.OctetLengthPtr, rowBindOffset, (nuint)r, indStride, out nint lenAddr) ||
+                        !OdbcBufferAddressing.TryComputeCellAddress(slot.IndicatorPtr, rowBindOffset, (nuint)r, indStride, out nint indAddr))
+                    {
+                        stmt.Diagnostics.PostError("22003", 0, "Checked buffer address overflow during row fetch.", rowNumber: (nint)(r + 1), columnNumber: slot.Ordinal);
+                        rowHadError = true;
+                        continue;
+                    }
+
+                    if (!cursor.ReadColumn(slot.Ordinal - 1, out NativeVariant val, out SqlFailure? readFail))
+                    {
+                        PostSqlFailure(stmt, readFail!, rowNumber: (nint)(r + 1), columnNumber: slot.Ordinal);
+                        rowHadError = true;
+                        continue;
+                    }
+
+                    OdbcTransferOutcome outcome = OdbcDataTransfer.WriteVariantToBuffer(
+                        val,
+                        colMeta,
+                        resolvedCType,
+                        dataAddr,
+                        slot.OctetLength,
+                        lenAddr,
+                        indAddr,
+                        slot.HasExplicitPrecisionScale,
+                        slot.Precision,
+                        slot.Scale);
+
+                    if (outcome.ReturnCode == SQL_ERROR)
+                    {
+                        stmt.Diagnostics.PostError(outcome.SqlState, 0, outcome.Message, rowNumber: (nint)(r + 1), columnNumber: slot.Ordinal);
+                        rowHadError = true;
+                    }
+                    else if (outcome.ReturnCode == SQL_SUCCESS_WITH_INFO)
+                    {
+                        stmt.Diagnostics.PostWarning(outcome.SqlState, 0, outcome.Message, rowNumber: (nint)(r + 1), columnNumber: slot.Ordinal);
+                        rowHadWarning = true;
+                    }
+                }
+            }
+
+            if (rowStatusPtr is not null)
+            {
+                rowStatusPtr[r] = rowHadError
+                    ? SQL_ROW_ERROR
+                    : rowHadWarning
+                        ? SQL_ROW_SUCCESS_WITH_INFO
+                        : SQL_ROW_SUCCESS;
+            }
+            if (rowHadError)
+            {
+                errorRows++;
+            }
+            else if (rowHadWarning)
+            {
+                warningRows++;
+            }
+        }
+
+        if (!cursor.IsScrollable)
+        {
+            cursor.SetActualForwardOnlyFetchedCount(rowsFetched, hitEnd: rowsFetched < maxRowsetCount);
+        }
+
+        if (rowsFetched == 0)
+        {
+            stmt.CurrentRowNumber = 0;
+            stmt.Diagnostics.SetReturnCode(SQL_NO_DATA);
+            return SQL_NO_DATA;
+        }
+
+        // Mark trailing unpopulated slots as SQL_ROW_NOROW without touching their value/indicator buffers (II-14 §32).
+        if (rowStatusPtr is not null)
+        {
+            for (long r = rowsFetched; r < reqSlots; r++)
+            {
+                rowStatusPtr[r] = SQL_ROW_NOROW;
+            }
+        }
+        if (rowsFetchedPtr is not null)
+        {
+            *rowsFetchedPtr = (nuint)rowsFetched;
+        }
+
+        stmt.CurrentRowNumber = (nuint)(startZeroBased + 1);
+
+        if (errorRows == rowsFetched)
+        {
+            stmt.Diagnostics.SetReturnCode(SQL_ERROR);
+            return SQL_ERROR;
+        }
+        if (errorRows > 0 || warningRows > 0)
+        {
+            stmt.Diagnostics.SetReturnCode(SQL_SUCCESS_WITH_INFO);
+            return SQL_SUCCESS_WITH_INFO;
+        }
+        return SQL_SUCCESS;
+    }
+
+    public static short GetData(
+        OdbcStatementHandle stmt,
+        ushort columnNumber,
+        short targetType,
+        void* targetValuePtr,
+        nint bufferLength,
+        nint* strLenOrIndPtr)
+    {
+        stmt.Diagnostics.Clear();
+        stmt.LastRefusalReason = null;
+
+        if (stmt.State is OdbcStatementState.NeedData or OdbcStatementState.SuspendedUnresolved)
+        {
+            return stmt.Diagnostics.PostError("HY010", 0, "Function sequence error: statement operation is active or unresolved.");
+        }
+        if (stmt.State != OdbcStatementState.CursorOpen || stmt.ActiveCursor is null || stmt.ActiveCursor.CurrentRowsetLength == 0)
+        {
+            return stmt.Diagnostics.PostError("24000", 0, "Invalid cursor state: no current row is positioned.");
+        }
+        if (stmt.ActiveCursor.LastRowArraySize > 1)
+        {
+            // Honest capability check: SQL_GETDATA_EXTENSIONS does not advertise SQL_GD_BLOCK until SQLSetPos (p2bs).
+            stmt.LastRefusalReason = "NotModelled.OdbcGetDataBlockRowset";
+            return stmt.Diagnostics.PostError("HYC00", 0, "SQLGetData on multi-row block rowsets (SQL_GD_BLOCK) is not implemented until W-L6/mutation-transaction-cancel.");
+        }
+
+        OdbcResultCursor cursor = stmt.ActiveCursor;
+        if (columnNumber < 1 || columnNumber > cursor.Columns.Length)
+        {
+            return stmt.Diagnostics.PostError("07009", 0, $"Invalid column number {columnNumber}.");
+        }
+        if (bufferLength < 0)
+        {
+            return stmt.Diagnostics.PostError("HY090", 0, $"Invalid BufferLength {bufferLength}.");
+        }
+        if (targetValuePtr is null)
+        {
+            return stmt.Diagnostics.PostError("HY009", 0, "Invalid use of null TargetValuePtr.");
+        }
+        if (!OdbcTypeMapping.IsRecognizedCValueType(targetType) || targetType == SQL_APD_TYPE)
+        {
+            return stmt.Diagnostics.PostError("HY003", 0, $"Invalid TargetType {targetType}.");
+        }
+
+        OdbcColumnMetadata colMeta = cursor.Columns[columnNumber - 1];
+
+        // Resolve SQL_ARD_TYPE and SQL_C_DEFAULT.
+        short resolvedCType = targetType;
+        bool hasExplicitNum = false;
+        short explicitPrec = 18;
+        short explicitScale = 0;
+        if (resolvedCType == SQL_ARD_TYPE)
+        {
+            OdbcDescriptorRecord? ardRec = stmt.ActiveArd.TryGetRecord((short)columnNumber);
+            resolvedCType = ardRec is not null ? ardRec.ConciseType : SQL_C_DEFAULT;
+            if (ardRec is not null && ardRec.HasExplicitPrecisionScale)
+            {
+                hasExplicitNum = true;
+                explicitPrec = ardRec.Precision;
+                explicitScale = ardRec.Scale;
+            }
+        }
+        if (resolvedCType == SQL_C_DEFAULT)
+        {
+            resolvedCType = OdbcTypeMapping.ResolveDefaultCType(colMeta.ConciseType);
+        }
+
+        long currentRowZeroBased = cursor.CurrentRowsetStartOneBased - 1;
+        OdbcGetDataCursor? active = stmt.ActiveGetData;
+
+        // If continuing on the exact same (incarnation, row, column):
+        if (active is not null && active.Matches(stmt.ExecutionIncarnation, currentRowZeroBased, (short)columnNumber))
+        {
+            if (active.Exhausted)
+            {
+                stmt.Diagnostics.SetReturnCode(SQL_NO_DATA);
+                return SQL_NO_DATA;
+            }
+            if (active.ResolvedCType != resolvedCType)
+            {
+                return stmt.Diagnostics.PostError(
+                    "07006",
+                    0,
+                    $"Restricted data type attribute violation: cannot switch SQLGetData TargetType mid-stream from {active.ResolvedCType} to {resolvedCType}.",
+                    rowNumber: 1,
+                    columnNumber: columnNumber);
+            }
+        }
+        else
+        {
+            // Switching column or starting fresh retires any previous GetData cursor (II-14 §33).
+            stmt.ActiveGetData = null;
+
+            if (!cursor.ReadColumn(columnNumber - 1, out NativeVariant val, out SqlFailure? readFail))
+            {
+                return PostSqlFailure(stmt, readFail!, rowNumber: 1, columnNumber: columnNumber);
+            }
+
+            VarType vt = (VarType)val.Vt;
+            if (vt is VarType.Null or VarType.Empty)
+            {
+                if (strLenOrIndPtr is null)
+                {
+                    return stmt.Diagnostics.PostError("22002", 0, "Indicator variable required but not supplied.", rowNumber: 1, columnNumber: columnNumber);
+                }
+                *strLenOrIndPtr = SQL_NULL_DATA;
+                stmt.ActiveGetData = new OdbcGetDataCursor(stmt.ExecutionIncarnation, currentRowZeroBased, (short)columnNumber, resolvedCType, isNull: true, [])
+                {
+                    Exhausted = true,
+                };
+                return SQL_SUCCESS;
+            }
+
+            // Fixed-size types ignore BufferLength as a truncation bound (II-14 §33).
+            if (!OdbcTypeMapping.IsVariableLengthCType(resolvedCType))
+            {
+                OdbcTransferOutcome fixedOutcome = OdbcDataTransfer.WriteVariantToBuffer(
+                    val,
+                    colMeta,
+                    resolvedCType,
+                    (nint)targetValuePtr,
+                    bufferLength,
+                    (nint)strLenOrIndPtr,
+                    (nint)strLenOrIndPtr,
+                    hasExplicitNum,
+                    explicitPrec,
+                    explicitScale);
+                if (fixedOutcome.ReturnCode == SQL_ERROR)
+                {
+                    return stmt.Diagnostics.PostError(fixedOutcome.SqlState, 0, fixedOutcome.Message, rowNumber: 1, columnNumber: columnNumber);
+                }
+
+                stmt.ActiveGetData = new OdbcGetDataCursor(stmt.ExecutionIncarnation, currentRowZeroBased, (short)columnNumber, resolvedCType, isNull: false, [])
+                {
+                    Exhausted = true,
+                };
+                return fixedOutcome.ReturnCode == SQL_SUCCESS_WITH_INFO
+                    ? stmt.Diagnostics.PostWarning(fixedOutcome.SqlState, 0, fixedOutcome.Message, rowNumber: 1, columnNumber: columnNumber)
+                    : SQL_SUCCESS;
+            }
+
+            // Variable-length type (SQL_C_BINARY, SQL_C_WCHAR, SQL_C_CHAR): materialize owned stream decoupled from LV pins.
+            if (!OdbcDataTransfer.TryMaterializeForGetData(val, colMeta, resolvedCType, out byte[] payload, out string matState, out string matMsg))
+            {
+                return stmt.Diagnostics.PostError(matState, 0, matMsg, rowNumber: 1, columnNumber: columnNumber);
+            }
+
+            active = new OdbcGetDataCursor(stmt.ExecutionIncarnation, currentRowZeroBased, (short)columnNumber, resolvedCType, isNull: false, payload);
+            stmt.ActiveGetData = active;
+        }
+
+        // Stream next chunk from active OdbcGetDataCursor.
+        return StreamNextGetDataChunk(stmt, active, targetValuePtr, bufferLength, strLenOrIndPtr, columnNumber);
+    }
+
+    private static short StreamNextGetDataChunk(
+        OdbcStatementHandle stmt,
+        OdbcGetDataCursor active,
+        void* targetValuePtr,
+        nint bufferLength,
+        nint* strLenOrIndPtr,
+        ushort columnNumber)
+    {
+        int totalBytes = active.Payload.Length;
+        int remainingBytes = totalBytes - active.ByteOffset;
+
+        if (active.ResolvedCType == SQL_C_BINARY)
+        {
+            if (strLenOrIndPtr is not null)
+            {
+                *strLenOrIndPtr = remainingBytes;
+            }
+
+            int capBytes = (int)Math.Min(bufferLength, int.MaxValue);
+            int copyBytes = Math.Min(remainingBytes, capBytes);
+            if (copyBytes > 0)
+            {
+                active.Payload.AsSpan(active.ByteOffset, copyBytes)
+                    .CopyTo(new Span<byte>(targetValuePtr, copyBytes));
+                active.ByteOffset += copyBytes;
+            }
+
+            if (active.ByteOffset < totalBytes)
+            {
+                return stmt.Diagnostics.PostWarning("01004", 0, "Binary data, right truncated.", rowNumber: 1, columnNumber: columnNumber);
+            }
+
+            active.Exhausted = true;
+            return SQL_SUCCESS;
+        }
+
+        if (active.ResolvedCType == SQL_C_WCHAR)
+        {
+            if (strLenOrIndPtr is not null)
+            {
+                *strLenOrIndPtr = remainingBytes;
+            }
+
+            // Tiny buffer (< 2 bytes): cannot even write 2-byte NUL terminator without corrupting guard bytes!
+            if (bufferLength < sizeof(ushort))
+            {
+                return stmt.Diagnostics.PostWarning(
+                    "01004",
+                    0,
+                    "String data, right truncated: buffer smaller than wide NUL terminator.",
+                    rowNumber: 1,
+                    columnNumber: columnNumber);
+            }
+
+            int capBytes = (int)Math.Min(bufferLength, int.MaxValue);
+            int maxPayloadBytes = ((capBytes / sizeof(ushort)) - 1) * sizeof(ushort);
+            int copyBytes = Math.Min(remainingBytes, maxPayloadBytes);
+
+            if (copyBytes > 0)
+            {
+                active.Payload.AsSpan(active.ByteOffset, copyBytes)
+                    .CopyTo(new Span<byte>(targetValuePtr, copyBytes));
+                active.ByteOffset += copyBytes;
+            }
+
+            // Always write 2-byte UTF-16 NUL terminator immediately after copied payload units.
+            *(ushort*)((byte*)targetValuePtr + copyBytes) = 0;
+
+            if (active.ByteOffset < totalBytes)
+            {
+                return stmt.Diagnostics.PostWarning("01004", 0, "String data, right truncated.", rowNumber: 1, columnNumber: columnNumber);
+            }
+
+            active.Exhausted = true;
+            return SQL_SUCCESS;
+        }
+
+        // SQL_C_CHAR (1-byte NUL terminator).
+        if (strLenOrIndPtr is not null)
+        {
+            *strLenOrIndPtr = remainingBytes;
+        }
+
+        if (bufferLength < 1)
+        {
+            return stmt.Diagnostics.PostWarning(
+                "01004",
+                0,
+                "String data, right truncated: buffer smaller than NUL terminator.",
+                rowNumber: 1,
+                columnNumber: columnNumber);
+        }
+
+        int ansiCap = (int)Math.Min(bufferLength, int.MaxValue);
+        int maxAnsiPayload = ansiCap - 1;
+        int copyAnsi = Math.Min(remainingBytes, maxAnsiPayload);
+
+        if (copyAnsi > 0)
+        {
+            active.Payload.AsSpan(active.ByteOffset, copyAnsi)
+                .CopyTo(new Span<byte>(targetValuePtr, copyAnsi));
+            active.ByteOffset += copyAnsi;
+        }
+        *((byte*)targetValuePtr + copyAnsi) = 0;
+
+        if (active.ByteOffset < totalBytes)
+        {
+            return stmt.Diagnostics.PostWarning("01004", 0, "String data, right truncated.", rowNumber: 1, columnNumber: columnNumber);
+        }
+
+        active.Exhausted = true;
+        return SQL_SUCCESS;
+    }
+
+    public static short ParamData(OdbcStatementHandle stmt, nint* valuePtrPtr)
+    {
+        stmt.Diagnostics.Clear();
+        stmt.LastRefusalReason = null;
+
+        if (stmt.State != OdbcStatementState.NeedData || stmt.ActiveDae is null)
+        {
+            return stmt.Diagnostics.PostError("HY010", 0, "Function sequence error: statement is not in SQL_NEED_DATA state.");
+        }
+
+        OdbcDataAtExecOperation dae = stmt.ActiveDae;
+
+        // If currently receiving a parameter, finalize it first (II-14 §34 F-180: Receiving -> NeedData).
+        if (dae.Phase == OdbcDaePhase.Receiving && dae.CurrentEntry is { } finished)
+        {
+            if (!finished.HasReceivedAnyPutData)
+            {
+                RetireDaeOnFailure(stmt, dae);
+                return stmt.Diagnostics.PostError(
+                    "HY010",
+                    0,
+                    "Function sequence error: SQLParamData called without supplying data via SQLPutData.",
+                    rowNumber: finished.SetIndex + 1,
+                    columnNumber: finished.ParamOrdinalOneBased);
+            }
+
+            if (!finished.IsNull && finished.DeclaredByteLength is long declared && finished.AccumulatedBytes != declared)
+            {
+                RetireDaeOnFailure(stmt, dae);
+                string kind = finished.AccumulatedBytes < declared ? "short" : "excess";
+                return stmt.Diagnostics.PostError(
+                    "22001",
+                    0,
+                    $"Data-at-execution byte length mismatch ({kind}): declared {declared} bytes, received {finished.AccumulatedBytes} bytes.",
+                    rowNumber: finished.SetIndex + 1,
+                    columnNumber: finished.ParamOrdinalOneBased);
+            }
+
+            OwnedVariant? staged;
+            if (finished.IsNull)
+            {
+                staged = OwnedVariant.Null();
+            }
+            else
+            {
+                ReadOnlySpan<byte> payload = finished.StagingBytes is { } ms
+                    ? ms.GetBuffer().AsSpan(0, (int)ms.Length)
+                    : ReadOnlySpan<byte>.Empty;
+
+                if (!OdbcDataTransfer.TryConvertBytesToOwnedVariant(
+                        finished.ValueType,
+                        finished.SqlParamType,
+                        payload,
+                        out staged,
+                        out string convState,
+                        out string convMsg) || staged is null)
+                {
+                    RetireDaeOnFailure(stmt, dae);
+                    return stmt.Diagnostics.PostError(
+                        convState,
+                        0,
+                        convMsg,
+                        rowNumber: finished.SetIndex + 1,
+                        columnNumber: finished.ParamOrdinalOneBased);
+                }
+            }
+
+            // Release staging buffer immediately once converted into OwnedVariant.
+            finished.StagingBytes?.Dispose();
+            finished.StagingBytes = null;
+            dae.StagedValues[finished.SetIndex][finished.ParamOrdinalOneBased - 1] = staged;
+            dae.Phase = OdbcDaePhase.NeedData;
+        }
+
+        // Advance to next pending DAE entry.
+        int nextIndex = dae.CurrentEntryIndex + 1;
+        if (nextIndex < dae.Entries.Count)
+        {
+            dae.CurrentEntryIndex = nextIndex;
+            dae.Phase = OdbcDaePhase.Receiving;
+            OdbcDaeEntry next = dae.Entries[nextIndex];
+            if (valuePtrPtr is not null)
+            {
+                // Return caller's opaque token without dereferencing it (II-14 §34).
+                *valuePtrPtr = next.OpaqueToken;
+            }
+            if (dae.ParamsProcessedPtr != 0)
+            {
+                // Update current 1-based parameter-set ordinal so caller can distinguish array rows (II-14 §34).
+                *(nuint*)dae.ParamsProcessedPtr = (nuint)(next.SetIndex + 1);
+            }
+            stmt.Diagnostics.SetReturnCode(SQL_NEED_DATA);
+            return SQL_NEED_DATA;
+        }
+
+        // All required DAE inputs accepted: NeedData -> Running -> Settled!
+        dae.Phase = OdbcDaePhase.Running;
+        bool isPreparedExec = stmt.HasPreparedPlan && ReferenceEquals(stmt.PreparedStatement, dae.Prepared);
+        try
+        {
+            short rc = ExecuteStagedParameterSets(
+                stmt,
+                dae.Prepared,
+                dae.ParamSetCount,
+                dae.SetIgnored,
+                dae.SetPreErrors,
+                dae.SetPreErrorColumns,
+                dae.StagedValues,
+                dae.ParamStatusPtr,
+                dae.ParamsProcessedPtr,
+                isPreparedExecution: isPreparedExec);
+
+            if (stmt.State == OdbcStatementState.CursorOpen && !isPreparedExec)
+            {
+                stmt.AttachTransientPlan(dae.Prepared);
+            }
+            dae.Retire();
+            stmt.ActiveDae = null;
+            return rc;
+        }
+        finally
+        {
+            if (stmt.ActiveDae is not null)
+            {
+                RetireDaeOnFailure(stmt, stmt.ActiveDae);
+            }
+        }
+    }
+
+    public static short PutData(OdbcStatementHandle stmt, void* dataPtr, nint strLenOrInd)
+    {
+        stmt.Diagnostics.Clear();
+        stmt.LastRefusalReason = null;
+
+        if (stmt.State != OdbcStatementState.NeedData || stmt.ActiveDae is null)
+        {
+            return stmt.Diagnostics.PostError("HY010", 0, "Function sequence error: statement is not in SQL_NEED_DATA state.");
+        }
+
+        OdbcDataAtExecOperation dae = stmt.ActiveDae;
+        if (dae.Phase != OdbcDaePhase.Receiving || dae.CurrentEntry is not { } entry)
+        {
+            return stmt.Diagnostics.PostError("HY010", 0, "Function sequence error: call SQLParamData before SQLPutData.");
+        }
+
+        if (strLenOrInd == SQL_NULL_DATA)
+        {
+            if (entry.HasReceivedAnyPutData)
+            {
+                RetireDaeOnFailure(stmt, dae);
+                return stmt.Diagnostics.PostError(
+                    "HY020",
+                    0,
+                    "Attempt to concatenate a null value in SQLPutData.",
+                    rowNumber: entry.SetIndex + 1,
+                    columnNumber: entry.ParamOrdinalOneBased);
+            }
+            entry.HasReceivedAnyPutData = true;
+            entry.IsNull = true;
+            return SQL_SUCCESS;
+        }
+
+        if (strLenOrInd == SQL_DEFAULT_PARAM)
+        {
+            RetireDaeOnFailure(stmt, dae);
+            if (entry.HasReceivedAnyPutData)
+            {
+                return stmt.Diagnostics.PostError(
+                    "HY020",
+                    0,
+                    "Attempt to concatenate SQL_DEFAULT_PARAM with prior data in SQLPutData.",
+                    rowNumber: entry.SetIndex + 1,
+                    columnNumber: entry.ParamOrdinalOneBased);
+            }
+            return stmt.Diagnostics.PostError(
+                "07S01",
+                0,
+                "Invalid use of default parameter in SQLPutData.",
+                rowNumber: entry.SetIndex + 1,
+                columnNumber: entry.ParamOrdinalOneBased);
+        }
+
+        // Reject any subsequent piece if prior piece was NULL (HY020).
+        if (entry.HasReceivedAnyPutData && entry.IsNull)
+        {
+            RetireDaeOnFailure(stmt, dae);
+            return stmt.Diagnostics.PostError(
+                "HY020",
+                0,
+                "Attempt to concatenate a null value in SQLPutData.",
+                rowNumber: entry.SetIndex + 1,
+                columnNumber: entry.ParamOrdinalOneBased);
+        }
+
+        short resolvedCType = entry.ValueType == SQL_C_DEFAULT
+            ? OdbcTypeMapping.ResolveDefaultCType(entry.SqlParamType)
+            : entry.ValueType;
+
+        // Reject pieced input for non-character / non-binary C types (HY019; II-14 §34).
+        if (entry.HasReceivedAnyPutData && !OdbcTypeMapping.IsVariableLengthCType(resolvedCType))
+        {
+            RetireDaeOnFailure(stmt, dae);
+            return stmt.Diagnostics.PostError(
+                "HY019",
+                0,
+                "Non-character and non-binary data sent in pieces.",
+                rowNumber: entry.SetIndex + 1,
+                columnNumber: entry.ParamOrdinalOneBased);
+        }
+
+        int byteCount;
+        if (!OdbcTypeMapping.IsVariableLengthCType(resolvedCType))
+        {
+            // ODBC 3.8 SQLPutData: StrLen_or_Ind is ignored for fixed-size C types (other than SQL_NULL_DATA / SQL_DEFAULT_PARAM).
+            if (dataPtr is null)
+            {
+                RetireDaeOnFailure(stmt, dae);
+                return stmt.Diagnostics.PostError("HY009", 0, "Invalid use of null DataPtr for fixed-size C type in SQLPutData.");
+            }
+            int fixedSize = OdbcTypeMapping.GetFixedCTypeByteSize(resolvedCType);
+            if (fixedSize <= 0)
+            {
+                RetireDaeOnFailure(stmt, dae);
+                return stmt.Diagnostics.PostError("07006", 0, $"Unsupported parameter C data type {resolvedCType} in SQLPutData.");
+            }
+            byteCount = fixedSize;
+        }
+        else if (strLenOrInd == SQL_NTS)
+        {
+            if (dataPtr is null)
+            {
+                RetireDaeOnFailure(stmt, dae);
+                return stmt.Diagnostics.PostError("HY009", 0, "Invalid use of null DataPtr with SQL_NTS.");
+            }
+            if (resolvedCType == SQL_C_WCHAR)
+            {
+                byteCount = checked(MemoryMarshal.CreateReadOnlySpanFromNullTerminated((char*)dataPtr).Length * sizeof(ushort));
+            }
+            else if (resolvedCType == SQL_C_CHAR)
+            {
+                byteCount = MemoryMarshal.CreateReadOnlySpanFromNullTerminated((byte*)dataPtr).Length;
+            }
+            else
+            {
+                RetireDaeOnFailure(stmt, dae);
+                return stmt.Diagnostics.PostError("HY090", 0, "SQL_NTS is valid only for character data in SQLPutData.");
+            }
+        }
+        else if (strLenOrInd < 0 || strLenOrInd > int.MaxValue)
+        {
+            RetireDaeOnFailure(stmt, dae);
+            return stmt.Diagnostics.PostError("HY090", 0, $"Invalid StrLen_or_Ind {strLenOrInd} in SQLPutData.");
+        }
+        else
+        {
+            byteCount = (int)strLenOrInd;
+            if (byteCount > 0 && dataPtr is null)
+            {
+                RetireDaeOnFailure(stmt, dae);
+                return stmt.Diagnostics.PostError("HY009", 0, "Invalid use of null DataPtr with positive byte length.");
+            }
+        }
+
+        ReadOnlySpan<byte> chunk = byteCount > 0 ? new ReadOnlySpan<byte>(dataPtr, byteCount) : ReadOnlySpan<byte>.Empty;
+        if (!OdbcDataAtExecOperation.TryAppendBytes(entry, chunk, out string appendErr))
+        {
+            RetireDaeOnFailure(stmt, dae);
+            return stmt.Diagnostics.PostError("HY001", 0, appendErr, rowNumber: entry.SetIndex + 1, columnNumber: entry.ParamOrdinalOneBased);
+        }
+
+        entry.HasReceivedAnyPutData = true;
+        return SQL_SUCCESS;
+    }
+
+    public static short MoreResults(OdbcStatementHandle stmt)
+    {
+        stmt.Diagnostics.Clear();
+        stmt.LastRefusalReason = null;
+
+        if (stmt.State is OdbcStatementState.NeedData or OdbcStatementState.SuspendedUnresolved)
+        {
+            return stmt.Diagnostics.PostError("HY010", 0, "Function sequence error: statement operation is active or unresolved.");
+        }
+
+        // Close current result cursor and pop next queued cursor from parameter-array execution if available.
+        stmt.ActiveGetData = null;
+        stmt.ActiveCursor?.Dispose();
+        stmt.ActiveCursor = null;
+        stmt.CurrentRowNumber = 0;
+
+        if (stmt.QueuedCursors.Count > 0)
+        {
+            OdbcResultCursor next = stmt.QueuedCursors.Dequeue();
+            stmt.ActiveCursor = next;
+            stmt.ExecutionIncarnation++;
+            stmt.ImplicitIrd.PopulateIrd(next.Columns);
+            stmt.SetStateCursorOpen();
+            return SQL_SUCCESS;
+        }
+
+        stmt.CloseToPostExecutionState();
+        stmt.Diagnostics.SetReturnCode(SQL_NO_DATA);
+        return SQL_NO_DATA;
+    }
+
+    private static void RetireDaeOnFailure(OdbcStatementHandle stmt, OdbcDataAtExecOperation dae)
+    {
+        dae.Retire();
+        stmt.ActiveDae = null;
+        stmt.CloseToPostExecutionState();
+    }
+
+    private static bool TryCompilePreparedStatement(
+        OdbcStatementHandle stmt,
+        string rawSql,
+        out OdbcPreparedStatement? prepared)
+    {
+        prepared = null;
+        OdbcOpenDatabase? db = stmt.ParentConnection.Database;
+        if (db is null)
+        {
+            stmt.Diagnostics.PostError("08003", 0, "Connection not open.");
+            return false;
+        }
+
+        OdbcPreprocessedSql pre = OdbcSqlPreprocessor.Preprocess(rawSql);
+        if (pre.Classification == OdbcStatementClassification.Empty)
+        {
+            stmt.Diagnostics.PostError("42000", 0, "Empty SQL statement.");
+            return false;
+        }
+
+        if (pre.Classification == OdbcStatementClassification.MutationOrDdl)
+        {
+            stmt.LastRefusalReason = "NotModelled.OdbcMutationStatement";
+            stmt.Diagnostics.PostError(
+                "HYC00",
+                0,
+                $"SQL mutation/DDL statement '{pre.LeadingKeyword}' is not implemented until W-L6/mutation-transaction-cancel.");
+            return false;
+        }
+
+        BoundSelect? bound = BoundSelect.Prepare(pre.TranslatedSql, db.SqlDatabase, out SqlFailure? bindFailure);
+        if (bound is null)
+        {
+            PostSqlFailure(stmt, bindFailure!);
+            return false;
+        }
+
+        // Map positional '?' parameter names to BoundSelect.Parameters indices.
+        if (pre.PositionalParameterNames.Length > 0 && pre.PositionalParameterNames.Length != bound.Parameters.Count)
+        {
+            bound.Dispose();
+            stmt.LastRefusalReason = "NotModelled.OdbcMixedNamedAndPositionalParameters";
+            stmt.Diagnostics.PostError(
+                "HYC00",
+                0,
+                "Mixing positional '?' markers with named Access parameters in the same ODBC statement is not supported.");
+            return false;
+        }
+        int[] positionalMap = new int[pre.PositionalParameterNames.Length];
+        for (int i = 0; i < pre.PositionalParameterNames.Length; i++)
+        {
+            string targetName = pre.PositionalParameterNames[i];
+            int idx = -1;
+            for (int j = 0; j < bound.Parameters.Count; j++)
+            {
+                string key = bound.Parameters[j].Name;
+                if (key is ['[', .., ']'])
+                {
+                    key = key[1..^1];
+                }
+                if (string.Equals(key, targetName, StringComparison.OrdinalIgnoreCase))
+                {
+                    idx = j;
+                    break;
+                }
+            }
+            if (idx < 0)
+            {
+                bound.Dispose();
+                stmt.Diagnostics.PostError("HY000", 0, $"Internal error: positional parameter {i + 1} was not bound.");
+                return false;
+            }
+            positionalMap[i] = idx;
+        }
+
+        OdbcColumnMetadata[] cols = new OdbcColumnMetadata[bound.Columns.Count];
+        for (int i = 0; i < bound.Columns.Count; i++)
+        {
+            cols[i] = OdbcTypeMapping.FromResultColumn(bound.Columns[i]);
+        }
+
+        prepared = new OdbcPreparedStatement(pre, bound, cols, positionalMap);
+        return true;
+    }
+
+    private static short ExecutePlan(
+        OdbcStatementHandle stmt,
+        OdbcPreparedStatement plan,
+        bool isPreparedExecution)
+    {
+        // Capture immutable APD & IPD snapshots at execution start (II-14 §§31–32).
+        OdbcBindingPlanSnapshot apdPlan = stmt.ActiveApd.CaptureBindingPlan();
+        OdbcBindingPlanSnapshot ipdPlan = stmt.ImplicitIpd.CaptureBindingPlan();
+        nint paramStatusPtr = stmt.ImplicitIpd.ArrayStatusPtr;
+        nint paramsProcessedPtr = stmt.ImplicitIpd.RowsProcessedPtr;
+
+        nuint paramSetSize = apdPlan.ArraySize;
+        int paramSetCount = paramSetSize > (nuint)int.MaxValue ? int.MaxValue : (int)paramSetSize;
+        uint paramBindType = apdPlan.BindType;
+        nint paramBindOffset = apdPlan.BindOffsetPtr != 0 ? *(nint*)apdPlan.BindOffsetPtr : 0;
+        ushort* paramOpPtr = (ushort*)apdPlan.ArrayStatusPtr;
+
+        int requiredParams = plan.ParameterCount;
+        if (requiredParams > apdPlan.Slots.Length)
+        {
+            return stmt.Diagnostics.PostError("07002", 0, $"COUNT field incorrect: query requires {requiredParams} parameter(s), only {apdPlan.Slots.Length} bound.");
+        }
+        for (int p = 0; p < requiredParams; p++)
+        {
+            OdbcBoundSlot apdSlot = apdPlan.Slots[p];
+            if (apdSlot.DataPtr == 0 && apdSlot.IndicatorPtr == 0 && apdSlot.OctetLengthPtr == 0)
+            {
+                return stmt.Diagnostics.PostError("07002", 0, $"COUNT field incorrect: parameter {p + 1} is not bound.");
+            }
+        }
+
+        bool[] setIgnored = new bool[paramSetCount];
+        string?[] setPreErrors = new string?[paramSetCount];
+        int[] setPreErrorCols = new int[paramSetCount];
+        OwnedVariant?[][] stagedValues = new OwnedVariant?[paramSetCount][];
+        List<OdbcDaeEntry> daeEntries = [];
+
+        bool transferredToDae = false;
+        try
+        {
+            for (int s = 0; s < paramSetCount; s++)
+            {
+                stagedValues[s] = new OwnedVariant?[requiredParams];
+
+                if (paramOpPtr is not null && paramOpPtr[s] == SQL_PARAM_IGNORE)
+                {
+                    setIgnored[s] = true;
+                    continue;
+                }
+
+                for (int p = 0; p < requiredParams; p++)
+                {
+                    OdbcBoundSlot apdSlot = apdPlan.Slots[p];
+                    short sqlParamType = p < ipdPlan.Slots.Length && ipdPlan.Slots[p].ConciseType != SQL_UNKNOWN_TYPE
+                        ? ipdPlan.Slots[p].ConciseType
+                        : SQL_WVARCHAR;
+                    short resolvedCType = apdSlot.ConciseType == SQL_C_DEFAULT
+                        ? OdbcTypeMapping.ResolveDefaultCType(sqlParamType)
+                        : apdSlot.ConciseType;
+
+                    nuint dataStride = paramBindType == SQL_PARAM_BIND_BY_COLUMN
+                        ? OdbcTypeMapping.GetColumnWiseValueStride(resolvedCType, apdSlot.OctetLength)
+                        : paramBindType;
+                    nuint indStride = paramBindType == SQL_PARAM_BIND_BY_COLUMN
+                        ? (nuint)sizeof(nint)
+                        : paramBindType;
+
+                    // Compute indicator and octet-length addresses BEFORE DataPtr so opaque high-bit DAE tokens
+                    // or uninitialized DataPtr on SQL_NULL_DATA never spuriously overflow TryComputeCellAddress!
+                    if (!OdbcBufferAddressing.TryComputeCellAddress(apdSlot.IndicatorPtr, paramBindOffset, (nuint)s, indStride, out nint indAddr) ||
+                        !OdbcBufferAddressing.TryComputeCellAddress(apdSlot.OctetLengthPtr, paramBindOffset, (nuint)s, indStride, out nint lenAddr))
+                    {
+                        FailSetPreError(s, p + 1, "22003|Checked buffer address overflow reading parameter indicator/length.", setPreErrors, setPreErrorCols, stagedValues, daeEntries);
+                        break;
+                    }
+
+                    // ODBC 3.8 APD rules: separate SQL_DESC_INDICATOR_PTR and SQL_DESC_OCTET_LENGTH_PTR are honored independently.
+                    if (indAddr != 0 && *(nint*)indAddr == SQL_NULL_DATA)
+                    {
+                        stagedValues[s][p] = OwnedVariant.Null();
+                        continue;
+                    }
+
+                    bool hasLen = lenAddr != 0;
+                    nint lenVal = hasLen ? *(nint*)lenAddr : 0;
+
+                    if (hasLen && lenVal == SQL_NULL_DATA && lenAddr == indAddr)
+                    {
+                        stagedValues[s][p] = OwnedVariant.Null();
+                        continue;
+                    }
+
+                    if (hasLen && (lenVal == SQL_DATA_AT_EXEC || lenVal <= SQL_LEN_DATA_AT_EXEC_OFFSET))
+                    {
+                        long? declaredLen = null;
+                        if (lenVal <= SQL_LEN_DATA_AT_EXEC_OFFSET)
+                        {
+                            if (lenVal == nint.MinValue)
+                            {
+                                FailSetPreError(s, p + 1, "HY090|Invalid SQL_LEN_DATA_AT_EXEC value.", setPreErrors, setPreErrorCols, stagedValues, daeEntries);
+                                break;
+                            }
+                            declaredLen = -(long)lenVal + SQL_LEN_DATA_AT_EXEC_OFFSET;
+                        }
+
+                        // Opaque token is the bound SQL_DESC_DATA_PTR (never dereferenced or address-shifted!).
+                        daeEntries.Add(new OdbcDaeEntry(
+                            setIndex: s,
+                            paramOrdinalOneBased: p + 1,
+                            opaqueToken: apdSlot.DataPtr,
+                            valueType: apdSlot.ConciseType,
+                            sqlParamType: sqlParamType,
+                            declaredByteLength: declaredLen));
+                        continue;
+                    }
+
+                    if (hasLen && lenVal == SQL_DEFAULT_PARAM)
+                    {
+                        FailSetPreError(s, p + 1, "07S01|Invalid use of default parameter: Access SQL SELECT parameters have no default values.", setPreErrors, setPreErrorCols, stagedValues, daeEntries);
+                        break;
+                    }
+
+                    if (!OdbcBufferAddressing.TryComputeCellAddress(apdSlot.DataPtr, paramBindOffset, (nuint)s, dataStride, out nint dataAddr))
+                    {
+                        FailSetPreError(s, p + 1, "22003|Checked buffer address overflow reading parameter value.", setPreErrors, setPreErrorCols, stagedValues, daeEntries);
+                        break;
+                    }
+
+                    if (!OdbcDataTransfer.TryReadParameterVariant(
+                            apdSlot.ConciseType,
+                            sqlParamType,
+                            dataAddr,
+                            apdSlot.OctetLength,
+                            lenVal,
+                            hasLen,
+                            out OwnedVariant? ownedVal,
+                            out string errState,
+                            out string errMsg) || ownedVal is null)
+                    {
+                        FailSetPreError(s, p + 1, $"{errState}|{errMsg}", setPreErrors, setPreErrorCols, stagedValues, daeEntries);
+                        break;
+                    }
+
+                    stagedValues[s][p] = ownedVal;
+                }
+            }
+
+            if (daeEntries.Count > 0)
+            {
+                // Enter SQL_NEED_DATA state with an owned cross-call operation (II-14 §34 F-180).
+                if (!stmt.TryTransitionTo(OdbcStatementState.NeedData, out string transState, out string transMsg))
+                {
+                    return stmt.Diagnostics.PostError(transState, 0, transMsg);
+                }
+
+                // If this came from SQLExecDirectW, attach transient plan to stmt rather than double-disposing in DAE.
+                if (!isPreparedExecution)
+                {
+                    stmt.AttachTransientPlan(plan);
+                }
+
+                stmt.ActiveDae = new OdbcDataAtExecOperation(
+                    plan,
+                    paramSetCount,
+                    requiredParams,
+                    setIgnored,
+                    setPreErrors,
+                    setPreErrorCols,
+                    stagedValues,
+                    daeEntries,
+                    paramStatusPtr,
+                    paramsProcessedPtr);
+                transferredToDae = true;
+                stmt.Diagnostics.SetReturnCode(SQL_NEED_DATA);
+                return SQL_NEED_DATA;
+            }
+
+            return ExecuteStagedParameterSets(
+                stmt,
+                plan,
+                paramSetCount,
+                setIgnored,
+                setPreErrors,
+                setPreErrorCols,
+                stagedValues,
+                paramStatusPtr,
+                paramsProcessedPtr,
+                isPreparedExecution);
+        }
+        finally
+        {
+            if (!transferredToDae)
+            {
+                for (int s = 0; s < stagedValues.Length; s++)
+                {
+                    OwnedVariant?[] row = stagedValues[s];
+                    if (row is null) continue;
+                    for (int p = 0; p < row.Length; p++)
+                    {
+                        if (row[p] is OwnedVariant ov)
+                        {
+                            ov.Dispose();
+                            row[p] = null;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static short ExecuteStagedParameterSets(
+        OdbcStatementHandle stmt,
+        OdbcPreparedStatement plan,
+        int paramSetCount,
+        bool[] setIgnored,
+        string?[] setPreErrors,
+        int[] setPreErrorCols,
+        OwnedVariant?[][] stagedValues,
+        nint paramStatusPtr,
+        nint paramsProcessedPtr,
+        bool isPreparedExecution)
+    {
+        OdbcOpenDatabase? db = stmt.ParentConnection.Database;
+        if (db is null)
+        {
+            return stmt.Diagnostics.PostError("08003", 0, "Connection not open.");
+        }
+
+        ushort* statusArr = (ushort*)paramStatusPtr;
+        nuint* processedPtr = (nuint*)paramsProcessedPtr;
+
+        // Clear any leftover cursors from prior calls.
+        stmt.ClearActiveCursors();
+
+        ResultKind resultKind = stmt.CursorScrollable == SQL_SCROLLABLE ? ResultKind.Snapshot : ResultKind.ForwardOnly;
+        bool isScrollable = stmt.CursorScrollable == SQL_SCROLLABLE;
+
+        List<OdbcResultCursor> openedCursors = [];
+        int succeededSets = 0;
+        int failedSets = 0;
+        int ignoredSets = 0;
+        int processedSets = 0;
+
+        try
+        {
+            for (int s = 0; s < paramSetCount; s++)
+            {
+                processedSets++;
+
+                if (setIgnored[s])
+                {
+                    ignoredSets++;
+                    if (statusArr is not null)
+                    {
+                        statusArr[s] = SQL_PARAM_UNUSED;
+                    }
+                    continue;
+                }
+
+                if (setPreErrors[s] is string preErr)
+                {
+                    failedSets++;
+                    int sep = preErr.IndexOf('|');
+                    string errState = sep > 0 ? preErr[..sep] : "HY000";
+                    string errMsg = sep > 0 ? preErr[(sep + 1)..] : preErr;
+                    stmt.Diagnostics.PostError(errState, 0, errMsg, rowNumber: s + 1, columnNumber: setPreErrorCols[s]);
+                    if (statusArr is not null)
+                    {
+                        statusArr[s] = SQL_PARAM_ERROR;
+                    }
+                    continue;
+                }
+
+                // Map ODBC positional parameters into BoundSelect.Parameters order.
+                NativeVariant?[]? boundParams = null;
+                int boundParamCount = plan.BoundSelect.Parameters.Count;
+                if (boundParamCount > 0)
+                {
+                    boundParams = new NativeVariant?[boundParamCount];
+                    for (int p = 0; p < stagedValues[s].Length; p++)
+                    {
+                        int targetIdx = plan.PositionalToBoundParamIndex.Length > 0
+                            ? plan.PositionalToBoundParamIndex[p]
+                            : p;
+                        boundParams[targetIdx] = stagedValues[s][p] is { } ov ? *ov.Pointer : null;
+                    }
+                }
+
+                SelectCursor? cursor = SelectCursor.Open(plan.BoundSelect, db.SqlDatabase, resultKind, boundParams, out SqlFailure? openFail);
+                if (cursor is null)
+                {
+                    failedSets++;
+                    PostSqlFailure(stmt, openFail!, rowNumber: s + 1, columnNumber: SQL_NO_COLUMN_NUMBER);
+                    if (statusArr is not null)
+                    {
+                        statusArr[s] = SQL_PARAM_ERROR;
+                    }
+                    continue;
+                }
+
+                plan.RefreshColumnsFromCursor(cursor);
+                openedCursors.Add(new OdbcResultCursor(cursor, plan.Columns, isScrollable, stmt.MaxRows));
+                succeededSets++;
+                if (statusArr is not null)
+                {
+                    statusArr[s] = SQL_PARAM_SUCCESS;
+                }
+            }
+
+            if (processedPtr is not null)
+            {
+                *processedPtr = (nuint)processedSets;
+            }
+
+            if (openedCursors.Count > 0)
+            {
+                stmt.ActiveCursor = openedCursors[0];
+                for (int i = 1; i < openedCursors.Count; i++)
+                {
+                    stmt.QueuedCursors.Enqueue(openedCursors[i]);
+                }
+                openedCursors.Clear(); // Ownership transferred to stmt.
+
+                stmt.ExecutionIncarnation++;
+                stmt.ImplicitIrd.PopulateIrd(stmt.ActiveCursor.Columns);
+                stmt.SetStateCursorOpen();
+
+                if (failedSets > 0)
+                {
+                    stmt.Diagnostics.SetReturnCode(SQL_SUCCESS_WITH_INFO);
+                    return SQL_SUCCESS_WITH_INFO;
+                }
+                return SQL_SUCCESS;
+            }
+
+            // No cursors opened: either all sets were ignored, or all non-ignored sets failed.
+            if (failedSets > 0)
+            {
+                stmt.CloseToPostExecutionState();
+                stmt.Diagnostics.SetReturnCode(SQL_ERROR);
+                return SQL_ERROR;
+            }
+
+            // All sets ignored (SQL_PARAM_IGNORE).
+            if (!isPreparedExecution)
+            {
+                stmt.CloseToPostExecutionState();
+            }
+            stmt.SetStateExecuted();
+            return SQL_SUCCESS;
+        }
+        finally
+        {
+            foreach (OdbcResultCursor orphan in openedCursors)
+            {
+                orphan.Dispose();
+            }
+        }
+    }
+
+    private static void FailSetPreError(
+        int setIndex,
+        int columnOrdinal,
+        string errorPayload,
+        string?[] setPreErrors,
+        int[] setPreErrorCols,
+        OwnedVariant?[][] stagedValues,
+        List<OdbcDaeEntry> daeEntries)
+    {
+        setPreErrors[setIndex] = errorPayload;
+        setPreErrorCols[setIndex] = columnOrdinal;
+        // Drop any DAE entries and dispose already-staged variants for this failed parameter set.
+        for (int i = daeEntries.Count - 1; i >= 0; i--)
+        {
+            if (daeEntries[i].SetIndex == setIndex)
+            {
+                daeEntries[i].StagingBytes?.Dispose();
+                daeEntries.RemoveAt(i);
+            }
+        }
+        OwnedVariant?[] row = stagedValues[setIndex];
+        for (int i = 0; i < row.Length; i++)
+        {
+            if (row[i] is OwnedVariant ov)
+            {
+                ov.Dispose();
+                row[i] = null;
+            }
+        }
+    }
+
+    private static short PostSqlFailure(
+        OdbcStatementHandle stmt,
+        SqlFailure failure,
+        nint rowNumber = SQL_NO_ROW_NUMBER,
+        int columnNumber = SQL_NO_COLUMN_NUMBER)
+    {
+        if (failure.IsNotModelled)
+        {
+            stmt.LastRefusalReason = failure.NotModelled;
+            return stmt.Diagnostics.PostError(
+                "HYC00",
+                0,
+                failure.Message,
+                rowNumber: rowNumber,
+                columnNumber: columnNumber);
+        }
+
+        string sqlState = failure.Number switch
+        {
+            3078 => "42S02", // Base table or view not found
+            3075 or 3131 or 3141 => "42000", // Syntax error
+            3061 => "07002", // Too few parameters
+            3464 or 3421 => "22018", // Data type mismatch
+            6 or 11 => "22003", // Overflow / division by zero
+            3112 => "42000", // System table read permission denied
+            _ => "HY000",
+        };
+        return stmt.Diagnostics.PostError(
+            sqlState,
+            failure.Number,
+            failure.Message,
+            rowNumber: rowNumber,
+            columnNumber: columnNumber);
+    }
+}
