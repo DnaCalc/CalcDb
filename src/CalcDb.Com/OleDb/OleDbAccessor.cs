@@ -777,9 +777,38 @@ internal sealed unsafe class OleDbAccessorManager
         return OleDbConstants.DBSTATUS_S_TRUNCATED;
     }
 
+    private enum ExtractStatus : byte
+    {
+        Ok,
+        Overflow,
+        CantConvert,
+    }
+
+    private static byte[] EncodeWindowsAcp(string text)
+    {
+        if (text.Length == 0)
+        {
+            return [];
+        }
+        fixed (char* pSrc = text)
+        {
+            int needed = OleDbTaskMem.WideCharToMultiByte(0 /* CP_ACP */, 0, pSrc, text.Length, null, 0, null, null);
+            if (needed <= 0)
+            {
+                return Encoding.Latin1.GetBytes(text);
+            }
+            byte[] encoded = new byte[needed];
+            fixed (byte* pDst = encoded)
+            {
+                _ = OleDbTaskMem.WideCharToMultiByte(0 /* CP_ACP */, 0, pSrc, text.Length, pDst, needed, null, null);
+            }
+            return encoded;
+        }
+    }
+
     private static uint WriteAnsiStr(CompiledBinding binding, string text, byte* pData, out ulong length)
     {
-        byte[] encoded = Encoding.Latin1.GetBytes(text);
+        byte[] encoded = EncodeWindowsAcp(text);
         length = (ulong)encoded.Length;
         ulong maxLen = binding.RawDeclaration.MaxLen;
 
@@ -907,7 +936,12 @@ internal sealed unsafe class OleDbAccessorManager
     private static uint WriteInteger(CompiledBinding binding, ushort target, in NativeValue value, byte* pData, out ulong length)
     {
         length = 0;
-        if (!TryExtractSignedInt128(in value, out Int128 n))
+        ExtractStatus extract = TryExtractSignedInt128(in value, out Int128 n);
+        if (extract == ExtractStatus.Overflow)
+        {
+            return OleDbConstants.DBSTATUS_E_DATAOVERFLOW;
+        }
+        if (extract != ExtractStatus.Ok)
         {
             return OleDbConstants.DBSTATUS_E_CANTCONVERTVALUE;
         }
@@ -1023,8 +1057,19 @@ internal sealed unsafe class OleDbAccessorManager
         {
             scaled = value.Integer;
         }
-        else if (TryExtractDecimal(in value, out decimal dec))
+        else
         {
+            ExtractStatus extract = TryExtractDecimal(in value, out decimal dec);
+            if (extract == ExtractStatus.Overflow)
+            {
+                length = 0;
+                return OleDbConstants.DBSTATUS_E_DATAOVERFLOW;
+            }
+            if (extract != ExtractStatus.Ok)
+            {
+                length = 0;
+                return OleDbConstants.DBSTATUS_E_CANTCONVERTVALUE;
+            }
             try
             {
                 scaled = decimal.ToOACurrency(dec);
@@ -1034,11 +1079,6 @@ internal sealed unsafe class OleDbAccessorManager
                 length = 0;
                 return OleDbConstants.DBSTATUS_E_DATAOVERFLOW;
             }
-        }
-        else
-        {
-            length = 0;
-            return OleDbConstants.DBSTATUS_E_CANTCONVERTVALUE;
         }
 
         length = 8;
@@ -1062,7 +1102,15 @@ internal sealed unsafe class OleDbAccessorManager
         }
         else if (value.Kind == NativeKind.Text && DateTime.TryParse(value.Text, CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTime parsed))
         {
-            oaDate = parsed.ToOADate();
+            try
+            {
+                oaDate = parsed.ToOADate();
+            }
+            catch (OverflowException)
+            {
+                length = 0;
+                return OleDbConstants.DBSTATUS_E_DATAOVERFLOW;
+            }
         }
         else
         {
@@ -1138,14 +1186,33 @@ internal sealed unsafe class OleDbAccessorManager
         {
             nd = value.Decimal;
         }
-        else if (TryExtractDecimal(in value, out decimal dec))
-        {
-            nd = FromClrDecimal(dec);
-        }
         else
         {
+            ExtractStatus extract = TryExtractDecimal(in value, out decimal dec);
+            if (extract == ExtractStatus.Overflow)
+            {
+                length = 0;
+                return OleDbConstants.DBSTATUS_E_DATAOVERFLOW;
+            }
+            if (extract != ExtractStatus.Ok)
+            {
+                length = 0;
+                return OleDbConstants.DBSTATUS_E_CANTCONVERTVALUE;
+            }
+            nd = FromClrDecimal(dec);
+        }
+
+        // Honor caller's requested bScale when caller explicitly specified bPrecision != 0, and enforce bPrecision digit bound.
+        byte targetScale = binding.RawDeclaration.Precision != 0 ? binding.RawDeclaration.Scale : nd.Scale;
+        if (targetScale > prec)
+        {
             length = 0;
-            return OleDbConstants.DBSTATUS_E_CANTCONVERTVALUE;
+            return OleDbConstants.DBSTATUS_E_DATAOVERFLOW;
+        }
+        if (!TryRescaleNativeDecimal(nd, targetScale, prec, out NativeDecimal scaledNd))
+        {
+            length = 0;
+            return OleDbConstants.DBSTATUS_E_DATAOVERFLOW;
         }
 
         length = 19;
@@ -1153,14 +1220,76 @@ internal sealed unsafe class OleDbAccessorManager
         {
             DbNumeric num = default;
             num.Precision = prec;
-            num.Scale = nd.Scale;
-            num.Sign = (nd.Negative && nd.Magnitude != 0) ? (byte)0 : (byte)1;
+            num.Scale = scaledNd.Scale;
+            num.Sign = (scaledNd.Negative && scaledNd.Magnitude != 0) ? (byte)0 : (byte)1;
             Span<byte> valSpan = new Span<byte>(num.Val, 16);
-            BinaryPrimitives.WriteUInt64LittleEndian(valSpan[..8], (ulong)nd.Magnitude);
-            BinaryPrimitives.WriteUInt64LittleEndian(valSpan[8..], (ulong)(nd.Magnitude >> 64));
+            BinaryPrimitives.WriteUInt64LittleEndian(valSpan[..8], (ulong)scaledNd.Magnitude);
+            BinaryPrimitives.WriteUInt64LittleEndian(valSpan[8..], (ulong)(scaledNd.Magnitude >> 64));
             Unsafe.WriteUnaligned(pData + binding.RawDeclaration.ObValue, num);
         }
         return OleDbConstants.DBSTATUS_S_OK;
+    }
+
+    private static bool TryRescaleNativeDecimal(NativeDecimal source, byte targetScale, byte maxPrecision, out NativeDecimal result)
+    {
+        UInt128 mag = source.Magnitude;
+        int delta = targetScale - source.Scale;
+        if (delta > 0)
+        {
+            for (int i = 0; i < delta; i++)
+            {
+                if (mag > UInt128.MaxValue / 10)
+                {
+                    result = default;
+                    return false;
+                }
+                mag *= 10;
+            }
+        }
+        else if (delta < 0)
+        {
+            int drop = -delta;
+            UInt128 divisor = 1;
+            for (int i = 0; i < drop; i++)
+            {
+                if (divisor > UInt128.MaxValue / 10)
+                {
+                    // More than 38 digits dropped -> magnitude rounds to 0.
+                    mag = 0;
+                    divisor = 1;
+                    break;
+                }
+                divisor *= 10;
+            }
+            if (divisor > 1)
+            {
+                UInt128 quotient = mag / divisor;
+                UInt128 remainder = mag % divisor;
+                UInt128 half = divisor / 2;
+                if (remainder > half || (remainder == half && (quotient & 1) != 0))
+                {
+                    quotient++;
+                }
+                mag = quotient;
+            }
+        }
+
+        if (maxPrecision < 38)
+        {
+            UInt128 limit = 1;
+            for (int i = 0; i < maxPrecision; i++)
+            {
+                limit *= 10;
+            }
+            if (mag >= limit)
+            {
+                result = default;
+                return false;
+            }
+        }
+
+        result = new NativeDecimal(source.Negative && mag != 0, mag, targetScale);
+        return true;
     }
 
     private static uint WriteOleDecimal(CompiledBinding binding, in NativeValue value, byte* pData, out ulong length)
@@ -1170,14 +1299,20 @@ internal sealed unsafe class OleDbAccessorManager
         {
             nd = value.Decimal;
         }
-        else if (TryExtractDecimal(in value, out decimal dec))
-        {
-            nd = FromClrDecimal(dec);
-        }
         else
         {
-            length = 0;
-            return OleDbConstants.DBSTATUS_E_CANTCONVERTVALUE;
+            ExtractStatus extract = TryExtractDecimal(in value, out decimal dec);
+            if (extract == ExtractStatus.Overflow)
+            {
+                length = 0;
+                return OleDbConstants.DBSTATUS_E_DATAOVERFLOW;
+            }
+            if (extract != ExtractStatus.Ok)
+            {
+                length = 0;
+                return OleDbConstants.DBSTATUS_E_CANTCONVERTVALUE;
+            }
+            nd = FromClrDecimal(dec);
         }
 
         // OLE Automation DECIMAL holds 96-bit magnitude and scale 0..28.
@@ -1276,7 +1411,7 @@ internal sealed unsafe class OleDbAccessorManager
                 }
                 catch
                 {
-                    _ = OleDbTaskMem.SafeArrayDestroy(psa);
+                    using OwnedVariant cleanup = OwnedVariant.TakeArray(psa, VarType.UI1);
                     throw;
                 }
                 break;
@@ -1329,8 +1464,16 @@ internal sealed unsafe class OleDbAccessorManager
                 text = decimal.FromOACurrency(value.Integer).ToString(CultureInfo.InvariantCulture);
                 return true;
             case NativeKind.DateTime:
-                text = DateTime.FromOADate(BitConverter.UInt64BitsToDouble(value.Bits)).ToString("O", CultureInfo.InvariantCulture);
+            {
+                double oa = BitConverter.UInt64BitsToDouble(value.Bits);
+                if (!ScalarFormat.TryDateToUDate(oa, out OleUDate ud, out _))
+                {
+                    text = null;
+                    return false;
+                }
+                text = string.Create(CultureInfo.InvariantCulture, $"{ud.St.Year:D4}-{ud.St.Month:D2}-{ud.St.Day:D2}T{ud.St.Hour:D2}:{ud.St.Minute:D2}:{ud.St.Second:D2}");
                 return true;
+            }
             case NativeKind.Guid when value.Bytes is { Length: 16 }:
                 text = new Guid(value.Bytes).ToString("B").ToUpperInvariant();
                 return true;
@@ -1360,43 +1503,61 @@ internal sealed unsafe class OleDbAccessorManager
         return (nd.Negative && nd.Magnitude != 0) ? "-" + digits : digits;
     }
 
-    private static bool TryExtractSignedInt128(in NativeValue value, out Int128 result)
+    private static ExtractStatus TryExtractSignedInt128(in NativeValue value, out Int128 result)
     {
+        // Safe finite double bounds strictly inside Int128 (|x| < 1e38 < 1.701e38) so casts never wrap to Int128.MinValue.
+        const double SafeInt128Limit = 1e38;
         switch (value.Kind)
         {
             case NativeKind.Boolean:
                 result = value.Boolean ? -1 : 0;
-                return true;
+                return ExtractStatus.Ok;
             case NativeKind.Byte or NativeKind.Integer or NativeKind.Long or NativeKind.BigInt:
                 result = value.Integer;
-                return true;
+                return ExtractStatus.Ok;
             case NativeKind.Currency:
                 result = (Int128)Math.Round(decimal.FromOACurrency(value.Integer), MidpointRounding.ToEven);
-                return true;
+                return ExtractStatus.Ok;
             case NativeKind.Single:
+            {
                 float f = BitConverter.UInt32BitsToSingle((uint)value.Bits);
-                if (!float.IsFinite(f)) { result = 0; return false; }
-                result = (Int128)MathF.Round(f, MidpointRounding.ToEven);
-                return true;
+                if (!float.IsFinite(f)) { result = 0; return ExtractStatus.Overflow; }
+                double rounded = Math.Round(f, MidpointRounding.ToEven);
+                if (rounded < -SafeInt128Limit || rounded > SafeInt128Limit) { result = 0; return ExtractStatus.Overflow; }
+                result = (Int128)rounded;
+                return ExtractStatus.Ok;
+            }
             case NativeKind.Double:
+            {
                 double d = BitConverter.UInt64BitsToDouble(value.Bits);
-                if (!double.IsFinite(d)) { result = 0; return false; }
-                result = (Int128)Math.Round(d, MidpointRounding.ToEven);
-                return true;
+                if (!double.IsFinite(d)) { result = 0; return ExtractStatus.Overflow; }
+                double rounded = Math.Round(d, MidpointRounding.ToEven);
+                if (rounded < -SafeInt128Limit || rounded > SafeInt128Limit) { result = 0; return ExtractStatus.Overflow; }
+                result = (Int128)rounded;
+                return ExtractStatus.Ok;
+            }
             case NativeKind.Decimal:
-                if (TryExtractDecimal(in value, out decimal dec))
+            {
+                ExtractStatus decSt = TryExtractDecimal(in value, out decimal dec);
+                if (decSt == ExtractStatus.Ok)
                 {
                     result = (Int128)Math.Round(dec, MidpointRounding.ToEven);
-                    return true;
+                    return ExtractStatus.Ok;
                 }
                 result = 0;
-                return false;
-            case NativeKind.Text when Int128.TryParse(value.Text, NumberStyles.Integer, CultureInfo.InvariantCulture, out Int128 parsed):
-                result = parsed;
-                return true;
+                return decSt;
+            }
+            case NativeKind.Text:
+                if (Int128.TryParse(value.Text, NumberStyles.Integer, CultureInfo.InvariantCulture, out Int128 parsed))
+                {
+                    result = parsed;
+                    return ExtractStatus.Ok;
+                }
+                result = 0;
+                return ExtractStatus.CantConvert;
             default:
                 result = 0;
-                return false;
+                return ExtractStatus.CantConvert;
         }
     }
 
@@ -1431,46 +1592,56 @@ internal sealed unsafe class OleDbAccessorManager
         }
     }
 
-    private static bool TryExtractDecimal(in NativeValue value, out decimal result)
+    private static ExtractStatus TryExtractDecimal(in NativeValue value, out decimal result)
     {
         switch (value.Kind)
         {
             case NativeKind.Boolean:
                 result = value.Boolean ? -1m : 0m;
-                return true;
+                return ExtractStatus.Ok;
             case NativeKind.Byte or NativeKind.Integer or NativeKind.Long or NativeKind.BigInt:
                 result = value.Integer;
-                return true;
+                return ExtractStatus.Ok;
             case NativeKind.Currency:
                 result = decimal.FromOACurrency(value.Integer);
-                return true;
+                return ExtractStatus.Ok;
             case NativeKind.Single:
+            {
                 float f = BitConverter.UInt32BitsToSingle((uint)value.Bits);
-                if (!float.IsFinite(f)) { result = 0; return false; }
-                result = (decimal)f;
-                return true;
+                if (!float.IsFinite(f)) { result = 0; return ExtractStatus.Overflow; }
+                try { result = (decimal)f; return ExtractStatus.Ok; } catch (OverflowException) { result = 0; return ExtractStatus.Overflow; }
+            }
             case NativeKind.Double:
+            {
                 double d = BitConverter.UInt64BitsToDouble(value.Bits);
-                if (!double.IsFinite(d)) { result = 0; return false; }
-                try { result = (decimal)d; return true; } catch (OverflowException) { result = 0; return false; }
+                if (!double.IsFinite(d)) { result = 0; return ExtractStatus.Overflow; }
+                try { result = (decimal)d; return ExtractStatus.Ok; } catch (OverflowException) { result = 0; return ExtractStatus.Overflow; }
+            }
             case NativeKind.Decimal:
+            {
                 NativeDecimal nd = value.Decimal;
                 if (nd.Scale > 28 || (nd.Magnitude >> 96) != 0)
                 {
                     result = 0;
-                    return false;
+                    return ExtractStatus.Overflow;
                 }
                 int lo = unchecked((int)(uint)nd.Magnitude);
                 int mid = unchecked((int)(uint)(nd.Magnitude >> 32));
                 int hi = unchecked((int)(uint)(nd.Magnitude >> 64));
                 result = new decimal(lo, mid, hi, nd.Negative && nd.Magnitude != 0, nd.Scale);
-                return true;
-            case NativeKind.Text when decimal.TryParse(value.Text, NumberStyles.Number, CultureInfo.InvariantCulture, out decimal parsed):
-                result = parsed;
-                return true;
+                return ExtractStatus.Ok;
+            }
+            case NativeKind.Text:
+                if (decimal.TryParse(value.Text, NumberStyles.Number, CultureInfo.InvariantCulture, out decimal parsed))
+                {
+                    result = parsed;
+                    return ExtractStatus.Ok;
+                }
+                result = 0;
+                return ExtractStatus.CantConvert;
             default:
                 result = 0;
-                return false;
+                return ExtractStatus.CantConvert;
         }
     }
 

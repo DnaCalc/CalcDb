@@ -137,15 +137,23 @@ internal sealed unsafe class OleDbDataSourceObject : ComObject
     private OleDbDataSourceObject(HostBinding binding, Guid clsid, string progId)
         : base(DbInitializeVtable, DbPropertiesVtable, DbCreateSessionVtable, PersistVtable)
     {
-        Binding = binding;
-        IdentityInfo = new OleDbProviderIdentity(
-            Clsid: clsid,
-            ProgId: progId,
-            ProviderName: OwnProgId,
-            OleDbVersion: "02.10",
-            DbmsName: "CalcDb Jet/ACE",
-            DbmsVersion: "04.00.0000",
-            VerificationLane: OleDbVerificationLane.DirectVtableConstructedModel);
+        try
+        {
+            Binding = binding;
+            IdentityInfo = new OleDbProviderIdentity(
+                Clsid: clsid,
+                ProgId: progId,
+                ProviderName: OwnProgId,
+                OleDbVersion: "02.10",
+                DbmsName: "CalcDb Jet/ACE",
+                DbmsVersion: "04.00.0000",
+                VerificationLane: OleDbVerificationLane.DirectVtableConstructedModel);
+        }
+        catch
+        {
+            AbortConstruction();
+            throw;
+        }
     }
 
     public HostBinding Binding { get; }

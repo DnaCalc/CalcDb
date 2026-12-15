@@ -327,7 +327,7 @@ public sealed unsafe class OleDbFactoryRowsetTests
                     {
                         fixed (NativeVariant* pv = &propArr[i].Value)
                         {
-                            _ = OleDbTaskMem.VariantClear(pv);
+                            OleDbTaskMem.ClearVariant(pv);
                         }
                     }
                 }
@@ -347,7 +347,7 @@ public sealed unsafe class OleDbFactoryRowsetTests
                     }
                     finally
                     {
-                        _ = OleDbTaskMem.VariantClear(&pwdProp.Value);
+                        OleDbTaskMem.ClearVariant(&pwdProp.Value);
                     }
                 }
             }
@@ -675,7 +675,7 @@ public sealed unsafe class OleDbFactoryRowsetTests
         }
         finally
         {
-            _ = OleDbTaskMem.VariantClear(&p.Value);
+            OleDbTaskMem.ClearVariant(&p.Value);
             Release(props);
         }
     }
@@ -750,11 +750,11 @@ public sealed unsafe class OleDbFactoryRowsetTests
                     {
                         fixed (NativeVariant* pv = &mixed[0].Value)
                         {
-                            _ = OleDbTaskMem.VariantClear(pv);
+                            OleDbTaskMem.ClearVariant(pv);
                         }
                     }
 
-                    // Mode 99 -> DBPROPSTATUS_BADVALUE + DB_E_ERRORSOCCURRED (r-oledb-odbc/error-open-failures fg).
+                    // Mode 99 exceeds standard OLE DB DB_MODE_* bitmask (0x00..0x1F, oledb.h) -> DBPROPSTATUS_BADVALUE + DB_E_ERRORSOCCURRED.
                     var badMode = new DbProp { PropertyId = OleDbPropIds.InitMode, Options = OleDbConstants.DBPROPOPTIONS_REQUIRED, Value = OleDbVariantHelper.FromI4(99) };
                     var badSet = new DbPropSet { Properties = &badMode, PropertyCount = 1, PropertySetGuid = OleDbPropSetGuids.DbInit };
                     Assert.Equal(OleDbHResults.DB_E_ERRORSOCCURRED, DbPropsSetProperties(dProps, 1, &badSet));
@@ -1684,7 +1684,7 @@ public sealed unsafe class OleDbFactoryRowsetTests
                 }
                 finally
                 {
-                    _ = OleDbTaskMem.VariantClear(&wrongPwd.Value);
+                    OleDbTaskMem.ClearVariant(&wrongPwd.Value);
                     Release(pBad);
                 }
                 Assert.Equal(OleDbHResults.DB_SEC_E_AUTH_FAILED, DbInitInitialize(dBad));
@@ -1861,7 +1861,7 @@ public sealed unsafe class OleDbFactoryRowsetTests
                                 NativeVariant vBin = Unsafe.ReadUnaligned<NativeVariant>(pBuf + 152);
                                 Assert.Equal((ushort)(VarType.Array | VarType.UI1), vBin.Vt);
                                 Assert.Equal(10, SafeArrays.Shape(vBin.Pointer)[0].Count);
-                                _ = OleDbTaskMem.VariantClear(&vBin);
+                                OleDbTaskMem.ClearVariant(&vBin);
                             }
                             Assert.Equal(HResults.S_OK, AccessorRelease(acc, hAcc, out _));
 
@@ -1982,6 +1982,272 @@ public sealed unsafe class OleDbFactoryRowsetTests
             {
                 Release(session);
                 Release(dso);
+            }
+        }
+        finally
+        {
+            Directory.Delete(work, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void OleDb_gate4_review_regressions_null_propids_maxopenrows_backward_conflicts_overflow_and_acp()
+    {
+        string work = Directory.CreateTempSubdirectory("calcdb-oledb-g4-").FullName;
+        try
+        {
+            string accdb = ExtractFixture(work, "v2.accdb", OleDbV2AccdbSha);
+            string encPath = ExtractFixture(work, "enc.accdb", EncAccdbPwdSha);
+
+            (nint dso, nint session) = OpenInitializedSession(accdb);
+            try
+            {
+                // Finding #1: GetPropertyInfo with PropertyIdCount > 0 and PropertyIds == null returns E_INVALIDARG (no AV).
+                Assert.Equal(HResults.S_OK, Qi(dso, OleDbIids.IDBProperties, out nint dProps));
+                try
+                {
+                    var nullIdReq = new DbPropIdSet { PropertyIds = null, PropertyIdCount = 1, PropertySetGuid = OleDbPropSetGuids.DbInit };
+                    Assert.Equal(HResults.E_INVALIDARG, DbPropsGetPropertyInfo(dProps, 1, &nullIdReq, out _, out _, out _));
+
+                    // Finding #10: Unknown PropertySetGuid with PropertyIdCount == 0 returns DB_E_ERRORSOCCURRED (not S_OK).
+                    var unknownSet = new DbPropIdSet { PropertyIds = null, PropertyIdCount = 0, PropertySetGuid = new Guid("11111111-2222-3333-4444-555555555555") };
+                    Assert.Equal(OleDbHResults.DB_E_ERRORSOCCURRED, DbPropsGetProperties(dProps, 1, &unknownSet, out uint uCount, out DbPropSet* uSets));
+                    OleDbTaskMem.FreePropSets(uCount, uSets);
+                }
+                finally
+                {
+                    Release(dProps);
+                }
+
+                fixed (char* pSeq = "Seq")
+                fixed (char* pItems = "Items")
+                {
+                    DbId seqId = DbId.FromName(pSeq);
+                    DbId itemsId = DbId.FromName(pItems);
+
+                    // Finding #4: Winning REQUIRED Bookmarks=false keeps DBPROPSTATUS_OK; losing OPTIONAL IRowsetLocate=true gets CONFLICTING.
+                    var optConflict = stackalloc DbProp[2];
+                    optConflict[0] = new DbProp { PropertyId = OleDbPropIds.Bookmarks, Options = OleDbConstants.DBPROPOPTIONS_REQUIRED, Value = OleDbVariantHelper.FromBool(false) };
+                    optConflict[1] = new DbProp { PropertyId = OleDbPropIds.IRowsetLocate, Options = OleDbConstants.DBPROPOPTIONS_OPTIONAL, Value = OleDbVariantHelper.FromBool(true) };
+                    var optSet = new DbPropSet { Properties = optConflict, PropertyCount = 2, PropertySetGuid = OleDbPropSetGuids.Rowset };
+                    Assert.Equal(OleDbHResults.DB_S_ERRORSOCCURRED, OpenRowset(session, 0, &seqId, null, OleDbIids.IRowset, 1, &optSet, out nint rsOptWin));
+                    Assert.NotEqual(0, rsOptWin);
+                    Assert.Equal(OleDbConstants.DBPROPSTATUS_OK, optConflict[0].Status);
+                    Assert.Equal(OleDbConstants.DBPROPSTATUS_CONFLICTING, optConflict[1].Status);
+                    Assert.Equal(HResults.E_NOINTERFACE, Qi(rsOptWin, OleDbIids.IRowsetLocate, out _));
+                    Release(rsOptWin);
+
+                    // Findings #2, #3, #7: MAXOPENROWS=2 preservation across 0-row limit hit, backward out-of-range & long.MaxValue offset,
+                    // DBPROP_ORDEREDBOOKMARKS=true, and DBROWSTATUS_E_LIMITREACHED on GetRowsByBookmark!
+                    var props = stackalloc DbProp[4];
+                    props[0] = new DbProp { PropertyId = OleDbPropIds.CanHoldRows, Options = OleDbConstants.DBPROPOPTIONS_REQUIRED, Value = OleDbVariantHelper.FromBool(true) };
+                    props[1] = new DbProp { PropertyId = OleDbPropIds.CanFetchBackwards, Options = OleDbConstants.DBPROPOPTIONS_REQUIRED, Value = OleDbVariantHelper.FromBool(true) };
+                    props[2] = new DbProp { PropertyId = OleDbPropIds.Bookmarks, Options = OleDbConstants.DBPROPOPTIONS_REQUIRED, Value = OleDbVariantHelper.FromBool(true) };
+                    props[3] = new DbProp { PropertyId = OleDbPropIds.MaxOpenRows, Options = OleDbConstants.DBPROPOPTIONS_REQUIRED, Value = OleDbVariantHelper.FromI4(2) };
+                    var pSet = new DbPropSet { Properties = props, PropertyCount = 4, PropertySetGuid = OleDbPropSetGuids.Rowset };
+                    Assert.Equal(HResults.S_OK, OpenRowset(session, 0, &seqId, null, OleDbIids.IRowsetLocate, 1, &pSet, out nint loc));
+                    Assert.Equal(HResults.S_OK, Qi(loc, OleDbIids.IAccessor, out nint acc));
+                    Assert.Equal(HResults.S_OK, Qi(loc, OleDbIids.IRowsetInfo, out nint rsInfo));
+                    Assert.Equal(HResults.S_OK, Qi(loc, OleDbIids.IColumnsInfo, out nint colInfo));
+                    try
+                    {
+                        // Finding #7: DBPROP_ORDEREDBOOKMARKS agrees with Compare() returning LT/GT.
+                        uint obId = OleDbPropIds.OrderedBookmarks;
+                        var obReq = new DbPropIdSet { PropertyIds = &obId, PropertyIdCount = 1, PropertySetGuid = OleDbPropSetGuids.Rowset };
+                        Assert.Equal(HResults.S_OK, RowsetInfoGetProperties(rsInfo, 1, &obReq, out uint oc, out DbPropSet* os));
+                        try
+                        {
+                            Assert.True(OleDbVariantHelper.TryGetBool(os[0].Properties[0].Value, out bool ordered) && ordered);
+                        }
+                        finally
+                        {
+                            OleDbTaskMem.FreePropSets(oc, os);
+                        }
+
+                        // Finding #13: MapColumnIDs rejects PGUID with null GuidPtr or non-empty bogus GUID.
+                        fixed (char* pIdName = "ID")
+                        {
+                            Guid bogus = new("AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE");
+                            var badIds = stackalloc DbId[2];
+                            badIds[0] = new DbId { Kind = OleDbConstants.DBKIND_PGUID_NAME, GuidPtr = null, Name = pIdName };
+                            badIds[1] = new DbId { Kind = OleDbConstants.DBKIND_GUID_NAME, Guid = bogus, Name = pIdName };
+                            var badOrds = stackalloc ulong[2];
+                            Assert.Equal(OleDbHResults.DB_E_ERRORSOCCURRED, ColumnsInfoMapColumnIds(colInfo, 2, badIds, badOrds));
+                            Assert.Equal(OleDbConstants.DB_INVALIDCOLUMN, badOrds[0]);
+                            Assert.Equal(OleDbConstants.DB_INVALIDCOLUMN, badOrds[1]);
+                        }
+
+                        var b = new DbBinding { Ordinal = 1, ObValue = 0, Part = OleDbConstants.DBPART_VALUE, Type = OleDbConstants.DBTYPE_I4 };
+                        Assert.Equal(HResults.S_OK, AccessorCreate(acc, OleDbConstants.DBACCESSOR_ROWDATA, 1, &b, 0, out nuint hAcc, null));
+                        try
+                        {
+                            // Fill MAXOPENROWS=2 with rows 1 & 2.
+                            nuint* h12 = null;
+                            Assert.Equal(HResults.S_OK, RowsetGetNextRows(loc, 0, 0, 2, out ulong got2, ref h12));
+                            Assert.Equal(2UL, got2);
+
+                            // Finding #2: Next fetch hits MAXOPENROWS with 0 rows, must NOT corrupt fetch cursor to EOF!
+                            nuint* hZero = null;
+                            Assert.Equal(OleDbHResults.DB_S_ROWLIMITEXCEEDED, RowsetGetNextRows(loc, 0, 0, 2, out ulong got0, ref hZero));
+                            Assert.Equal(0UL, got0);
+
+                            // Finding #7: GetRowsByBookmark for row 32 (DBBMK_LAST) while MAXOPENROWS is full returns DBROWSTATUS_E_LIMITREACHED (17).
+                            byte bmkLast = OleDbConstants.DBBMK_LAST;
+                            ulong cbLast = 1;
+                            byte* pLast = &bmkLast;
+                            nuint hLim = 0;
+                            uint stLim = 0;
+                            Assert.Equal(OleDbHResults.DB_E_ERRORSOCCURRED, LocateGetRowsByBookmark(loc, 0, 1, &cbLast, &pLast, &hLim, &stLim));
+                            Assert.Equal(OleDbConstants.DBROWSTATUS_E_LIMITREACHED, stLim);
+
+                            // Release rows 1 & 2, then retry GetNextRows -> MUST yield row 3 (not EOF)!
+                            Assert.Equal(HResults.S_OK, RowsetReleaseRows(loc, 2, h12, null, null, null));
+                            OleDbTaskMem.CoTaskMemFree(h12);
+
+                            nuint* h3 = null;
+                            Assert.Equal(HResults.S_OK, RowsetGetNextRows(loc, 0, 0, 1, out ulong got3, ref h3));
+                            Assert.Equal(1UL, got3);
+                            byte* idBuf = stackalloc byte[8];
+                            Assert.Equal(HResults.S_OK, RowsetGetData(loc, h3[0], hAcc, idBuf));
+                            Assert.Equal(3, Unsafe.ReadUnaligned<int>(idBuf));
+                            Assert.Equal(HResults.S_OK, RowsetReleaseRows(loc, 1, h3, null, null, null));
+                            OleDbTaskMem.CoTaskMemFree(h3);
+
+                            // Finding #3: Out-of-range positive offset with backward fetch returns DB_S_ENDOFROWSET (not clamped!),
+                            // and long.MaxValue offset does not wrap around!
+                            Assert.Equal(HResults.S_OK, RowsetRestartPosition(loc, 0));
+                            nuint* hOut = null;
+                            Assert.Equal(OleDbHResults.DB_S_ENDOFROWSET, RowsetGetNextRows(loc, 0, 100, -1, out ulong gotOut1, ref hOut));
+                            Assert.Equal(0UL, gotOut1);
+                            Assert.Equal(OleDbHResults.DB_S_ENDOFROWSET, RowsetGetNextRows(loc, 0, long.MaxValue, 1, out ulong gotOut2, ref hOut));
+                            Assert.Equal(0UL, gotOut2);
+                        }
+                        finally
+                        {
+                            Assert.Equal(HResults.S_OK, AccessorRelease(acc, hAcc, out _));
+                        }
+                    }
+                    finally
+                    {
+                        Release(colInfo);
+                        Release(rsInfo);
+                        Release(acc);
+                        Release(loc);
+                    }
+
+                    // Findings #5 & #8: Positive Double overflow (+1e300 in Items row 4 D) -> DBTYPE_UI4 returns DATAOVERFLOW (not SIGNMISMATCH),
+                    // and DB_NUMERIC honors bScale / bPrecision digit bounds!
+                    Assert.Equal(HResults.S_OK, OpenRowset(session, 0, &itemsId, null, OleDbIids.IRowset, 0, null, out nint rsItems));
+                    Assert.Equal(HResults.S_OK, Qi(rsItems, OleDbIids.IAccessor, out nint accItems));
+                    Assert.Equal(HResults.S_OK, Qi(rsItems, OleDbIids.IColumnsInfo, out nint colItems));
+                    try
+                    {
+                        ulong ordD, ordC;
+                        fixed (char* sD = "D")
+                        fixed (char* sC = "C")
+                        {
+                            var ids = stackalloc DbId[2] { DbId.FromName(sD), DbId.FromName(sC) };
+                            var ords = stackalloc ulong[2];
+                            Assert.Equal(HResults.S_OK, ColumnsInfoMapColumnIds(colItems, 2, ids, ords));
+                            ordD = ords[0];
+                            ordC = ords[1];
+                        }
+
+                        // Row 4 (offset 3): D = 1e300 (7e37e43c8800759c) -> DBTYPE_UI4 and DBTYPE_DECIMAL both report DATAOVERFLOW!
+                        var ovfBinds = stackalloc DbBinding[2];
+                        ovfBinds[0] = new DbBinding { Ordinal = ordD, ObStatus = 0, ObValue = 8, Part = OleDbConstants.DBPART_STATUS | OleDbConstants.DBPART_VALUE, Type = OleDbConstants.DBTYPE_UI4 };
+                        ovfBinds[1] = new DbBinding { Ordinal = ordD, ObStatus = 16, ObValue = 24, Part = OleDbConstants.DBPART_STATUS | OleDbConstants.DBPART_VALUE, Type = OleDbConstants.DBTYPE_DECIMAL };
+                        Assert.Equal(HResults.S_OK, AccessorCreate(accItems, OleDbConstants.DBACCESSOR_ROWDATA, 2, ovfBinds, 0, out nuint hOvf, null));
+
+                        nuint* hRow4 = null;
+                        Assert.Equal(HResults.S_OK, RowsetGetNextRows(rsItems, 0, 3, 1, out ulong got4, ref hRow4));
+                        byte* ovfBuf = stackalloc byte[48];
+                        Assert.Equal(OleDbHResults.DB_E_ERRORSOCCURRED, RowsetGetData(rsItems, hRow4[0], hOvf, ovfBuf));
+                        Assert.Equal(OleDbConstants.DBSTATUS_E_DATAOVERFLOW, Unsafe.ReadUnaligned<uint>(ovfBuf + 0));
+                        Assert.Equal(OleDbConstants.DBSTATUS_E_DATAOVERFLOW, Unsafe.ReadUnaligned<uint>(ovfBuf + 16));
+                        Assert.Equal(HResults.S_OK, RowsetReleaseRows(rsItems, got4, hRow4, null, null, null));
+                        OleDbTaskMem.CoTaskMemFree(hRow4);
+                        Assert.Equal(HResults.S_OK, AccessorRelease(accItems, hOvf, out _));
+
+                        // Row 1: C = 2.25 -> DBTYPE_NUMERIC(p=5, s=1) rescales to 2.2 (mag=22, scale=1); DBTYPE_NUMERIC(p=1, s=0) fits (2); DBTYPE_NUMERIC(p=2, s=2) overflows (225 >= 100)!
+                        Assert.Equal(HResults.S_OK, RowsetRestartPosition(rsItems, 0));
+                        var numBinds = stackalloc DbBinding[2];
+                        numBinds[0] = new DbBinding { Ordinal = ordC, ObStatus = 0, ObValue = 8, Part = OleDbConstants.DBPART_STATUS | OleDbConstants.DBPART_VALUE, Type = OleDbConstants.DBTYPE_NUMERIC, Precision = 5, Scale = 1 };
+                        numBinds[1] = new DbBinding { Ordinal = ordC, ObStatus = 32, ObValue = 40, Part = OleDbConstants.DBPART_STATUS | OleDbConstants.DBPART_VALUE, Type = OleDbConstants.DBTYPE_NUMERIC, Precision = 2, Scale = 2 };
+                        Assert.Equal(HResults.S_OK, AccessorCreate(accItems, OleDbConstants.DBACCESSOR_ROWDATA, 2, numBinds, 0, out nuint hNum, null));
+
+                        nuint* hRow1 = null;
+                        Assert.Equal(HResults.S_OK, RowsetGetNextRows(rsItems, 0, 0, 1, out ulong got1, ref hRow1));
+                        byte* numBuf = stackalloc byte[64];
+                        Assert.Equal(OleDbHResults.DB_S_ERRORSOCCURRED, RowsetGetData(rsItems, hRow1[0], hNum, numBuf));
+                        Assert.Equal(OleDbConstants.DBSTATUS_S_OK, Unsafe.ReadUnaligned<uint>(numBuf + 0));
+                        DbNumeric rescaled = Unsafe.ReadUnaligned<DbNumeric>(numBuf + 8);
+                        Assert.Equal((byte)5, rescaled.Precision);
+                        Assert.Equal((byte)1, rescaled.Scale);
+                        Assert.Equal((byte)1, rescaled.Sign);
+                        Assert.Equal(22UL, BinaryPrimitives.ReadUInt64LittleEndian(new ReadOnlySpan<byte>(rescaled.Val, 8)));
+                        Assert.Equal(OleDbConstants.DBSTATUS_E_DATAOVERFLOW, Unsafe.ReadUnaligned<uint>(numBuf + 32));
+                        Assert.Equal(HResults.S_OK, RowsetReleaseRows(rsItems, got1, hRow1, null, null, null));
+                        OleDbTaskMem.CoTaskMemFree(hRow1);
+                        Assert.Equal(HResults.S_OK, AccessorRelease(accItems, hNum, out _));
+                    }
+                    finally
+                    {
+                        Release(colItems);
+                        Release(accItems);
+                        Release(rsItems);
+                    }
+                }
+            }
+            finally
+            {
+                Release(session);
+                Release(dso);
+            }
+
+            // Finding #9: DBTYPE_STR uses Windows ACP (CP 1252 maps '€' U+20AC to 0x80, not '?') on encrypted fixture U ("Bä€").
+            (nint encDso, nint encSess) = OpenInitializedSession(encPath, dbPassword: "secret1");
+            try
+            {
+                fixed (char* pU = "U")
+                {
+                    DbId uId = DbId.FromName(pU);
+                    Assert.Equal(HResults.S_OK, OpenRowset(encSess, 0, &uId, null, OleDbIids.IRowset, 0, null, out nint rsU));
+                    Assert.Equal(HResults.S_OK, Qi(rsU, OleDbIids.IAccessor, out nint accU));
+                    try
+                    {
+                        var strBind = new DbBinding { Ordinal = 1, ObStatus = 0, ObLength = 8, ObValue = 16, Part = OleDbConstants.DBPART_STATUS | OleDbConstants.DBPART_LENGTH | OleDbConstants.DBPART_VALUE, Type = OleDbConstants.DBTYPE_STR, MaxLen = 16 };
+                        Assert.Equal(HResults.S_OK, AccessorCreate(accU, OleDbConstants.DBACCESSOR_ROWDATA, 1, &strBind, 0, out nuint hStr, null));
+                        nuint* hRows = null;
+                        Assert.Equal(OleDbHResults.DB_S_ENDOFROWSET, RowsetGetNextRows(rsU, 0, 0, 10, out ulong got, ref hRows));
+                        byte* buf = stackalloc byte[32];
+                        bool foundEuro = false;
+                        for (ulong i = 0; i < got; i++)
+                        {
+                            Assert.Equal(HResults.S_OK, RowsetGetData(rsU, hRows[i], hStr, buf));
+                            ulong len = Unsafe.ReadUnaligned<ulong>(buf + 8);
+                            byte[] raw = new ReadOnlySpan<byte>(buf + 16, (int)len).ToArray();
+                            if (raw.Length == 3 && raw[0] == (byte)'B' && raw[1] == 0xE4 && raw[2] == 0x80)
+                            {
+                                foundEuro = true;
+                            }
+                        }
+                        Assert.True(foundEuro, "Expected Windows-1252 ACP encoding of 'Bä€' as [0x42, 0xE4, 0x80].");
+                        Assert.Equal(HResults.S_OK, RowsetReleaseRows(rsU, got, hRows, null, null, null));
+                        OleDbTaskMem.CoTaskMemFree(hRows);
+                        Assert.Equal(HResults.S_OK, AccessorRelease(accU, hStr, out _));
+                    }
+                    finally
+                    {
+                        Release(accU);
+                        Release(rsU);
+                    }
+                }
+            }
+            finally
+            {
+                Release(encSess);
+                Release(encDso);
             }
         }
         finally

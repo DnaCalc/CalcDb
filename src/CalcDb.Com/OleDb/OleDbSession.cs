@@ -25,9 +25,23 @@ internal sealed unsafe class OleDbSessionObject : ComObject
     private OleDbSessionObject(OleDbDataSourceObject dataSource)
         : base(OpenRowsetVtable, SessionPropertiesVtable, GetDataSourceVtable)
     {
-        _dataSource = dataSource;
-        _dataSource.AddRef();
-        _dataSource.RegisterSession();
+        bool addedRef = false;
+        try
+        {
+            _dataSource = dataSource;
+            _dataSource.AddRef();
+            addedRef = true;
+            _dataSource.RegisterSession();
+        }
+        catch
+        {
+            if (addedRef)
+            {
+                _dataSource!.Release();
+            }
+            AbortConstruction();
+            throw;
+        }
     }
 
     public OleDbDataSourceObject DataSource => _dataSource;
@@ -220,44 +234,57 @@ internal sealed unsafe class OleDbSessionObject : ComObject
 
         int total = 0;
         int succeeded = 0;
-        for (int s = 0; s < requests.Count; s++)
+        bool anyUnknownSet = false;
+        try
         {
-            (Guid setGuid, uint[] ids) = requests[s];
-            resultSets[s].PropertySetGuid = setGuid;
-            resultSets[s].PropertyCount = (uint)ids.Length;
-            if (ids.Length == 0)
+            for (int s = 0; s < requests.Count; s++)
             {
-                continue;
-            }
-            DbProp* props = OleDbTaskMem.AllocZeroed<DbProp>((nuint)ids.Length);
-            if (props is null)
-            {
-                OleDbTaskMem.FreePropSets((uint)requests.Count, resultSets);
-                return OleDbHResults.E_OUTOFMEMORY;
-            }
-            resultSets[s].Properties = props;
+                (Guid setGuid, uint[] ids) = requests[s];
+                resultSets[s].PropertySetGuid = setGuid;
+                resultSets[s].PropertyCount = (uint)ids.Length;
+                if (ids.Length == 0)
+                {
+                    if (setGuid != OleDbPropSetGuids.Session)
+                    {
+                        anyUnknownSet = true;
+                    }
+                    continue;
+                }
+                DbProp* props = OleDbTaskMem.AllocZeroed<DbProp>((nuint)ids.Length);
+                if (props is null)
+                {
+                    OleDbTaskMem.FreePropSets((uint)requests.Count, resultSets);
+                    return OleDbHResults.E_OUTOFMEMORY;
+                }
+                resultSets[s].Properties = props;
 
-            for (int p = 0; p < ids.Length; p++)
-            {
-                total++;
-                props[p].PropertyId = ids[p];
-                props[p].Options = OleDbConstants.DBPROPOPTIONS_REQUIRED;
-                if (setGuid == OleDbPropSetGuids.Session && ids[p] == OleDbPropIds.SessAutoCommitIsoLevels)
+                for (int p = 0; p < ids.Length; p++)
                 {
-                    props[p].Value = OleDbVariantHelper.FromI4(_autoCommitIsolationLevel);
-                    props[p].Status = OleDbConstants.DBPROPSTATUS_OK;
-                    succeeded++;
-                }
-                else
-                {
-                    props[p].Status = OleDbConstants.DBPROPSTATUS_NOTSUPPORTED;
+                    total++;
+                    props[p].PropertyId = ids[p];
+                    props[p].Options = OleDbConstants.DBPROPOPTIONS_REQUIRED;
+                    if (setGuid == OleDbPropSetGuids.Session && ids[p] == OleDbPropIds.SessAutoCommitIsoLevels)
+                    {
+                        props[p].Value = OleDbVariantHelper.FromI4(_autoCommitIsolationLevel);
+                        props[p].Status = OleDbConstants.DBPROPSTATUS_OK;
+                        succeeded++;
+                    }
+                    else
+                    {
+                        props[p].Status = OleDbConstants.DBPROPSTATUS_NOTSUPPORTED;
+                    }
                 }
             }
+        }
+        catch
+        {
+            OleDbTaskMem.FreePropSets((uint)requests.Count, resultSets);
+            throw;
         }
 
         *outSetCount = (uint)requests.Count;
         *outSets = resultSets;
-        if (total == 0 || succeeded == total)
+        if (!anyUnknownSet && (total == 0 || succeeded == total))
         {
             return HResults.S_OK;
         }

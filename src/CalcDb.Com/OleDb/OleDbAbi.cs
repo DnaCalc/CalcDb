@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using CalcDb.Foundation;
 using CalcDb.Values;
 
 namespace CalcDb.Com.OleDb;
@@ -283,6 +284,7 @@ internal static class OleDbConstants
     public const uint DBROWSTATUS_E_DELETED = 8;
     public const uint DBROWSTATUS_E_INVALID = 12;
     public const uint DBROWSTATUS_E_OUTOFMEMORY = 15;
+    public const uint DBROWSTATUS_E_LIMITREACHED = 17;
     public const uint DBROWSTATUS_E_FAIL = 19;
 
     // DBCOLUMNFLAGS
@@ -362,10 +364,19 @@ internal unsafe struct DbId
         return id;
     }
 
+    public readonly bool HasValidGuidForDefaultSet() => Kind switch
+    {
+        OleDbConstants.DBKIND_NAME or OleDbConstants.DBKIND_PROPID => true,
+        OleDbConstants.DBKIND_GUID_NAME or OleDbConstants.DBKIND_GUID_PROPID => Guid == Guid.Empty,
+        OleDbConstants.DBKIND_PGUID_NAME or OleDbConstants.DBKIND_PGUID_PROPID => GuidPtr is not null && *GuidPtr == Guid.Empty,
+        _ => false,
+    };
+
     public readonly string? TryReadName() => Kind switch
     {
-        OleDbConstants.DBKIND_NAME or OleDbConstants.DBKIND_GUID_NAME or OleDbConstants.DBKIND_PGUID_NAME when Name is not null
-            => Marshal.PtrToStringUni((nint)Name),
+        OleDbConstants.DBKIND_NAME when Name is not null => Marshal.PtrToStringUni((nint)Name),
+        OleDbConstants.DBKIND_GUID_NAME when Name is not null && Guid == Guid.Empty => Marshal.PtrToStringUni((nint)Name),
+        OleDbConstants.DBKIND_PGUID_NAME when Name is not null && GuidPtr is not null && *GuidPtr == Guid.Empty => Marshal.PtrToStringUni((nint)Name),
         _ => null,
     };
 }
@@ -521,11 +532,45 @@ internal static unsafe partial class OleDbTaskMem
     [LibraryImport("ole32.dll")]
     public static partial void CoTaskMemFree(void* pv);
 
-    [LibraryImport("oleaut32.dll")]
-    public static partial int VariantClear(NativeVariant* pvarg);
+    [LibraryImport("kernel32.dll")]
+    public static partial int WideCharToMultiByte(
+        uint codePage,
+        uint dwFlags,
+        char* lpWideCharStr,
+        int cchWideChar,
+        byte* lpMultiByteStr,
+        int cbMultiByte,
+        byte* lpDefaultChar,
+        int* lpUsedDefaultChar);
 
-    [LibraryImport("oleaut32.dll")]
-    public static partial int SafeArrayDestroy(nint psa);
+    /// <summary>
+    /// Releases any Automation resource owned by a <see cref="NativeVariant"/> cell through centralized
+    /// <c>CalcDb.Values</c> allocators (<c>Bstrs</c> / <c>OwnedVariant</c>, honoring <c>docs/work/oleaut32-usage.md</c>
+    /// so <c>oleaut32.dll</c> is never P/Invoked outside <c>CalcDb.Values.OleAut</c>).
+    /// </summary>
+    public static void ClearVariant(NativeVariant* cell)
+    {
+        if (cell is null)
+        {
+            return;
+        }
+        VarType vt = (VarType)cell->Vt;
+        nint ptr = cell->Pointer;
+        if (vt == VarType.Bstr && ptr != 0)
+        {
+            Bstrs.Free(ptr);
+        }
+        else if ((vt & VarType.Array) != 0 && ptr != 0)
+        {
+            VarType elem = vt & VarType.TypeMask;
+            using OwnedVariant owned = OwnedVariant.TakeArray(ptr, elem);
+        }
+        else if (vt is VarType.Unknown or VarType.Dispatch && ptr != 0)
+        {
+            ((delegate* unmanaged<nint, uint>)(*(nint**)ptr)[2])(ptr);
+        }
+        *cell = default;
+    }
 
     public static T* AllocZeroed<T>(nuint count) where T : unmanaged
     {
@@ -543,19 +588,6 @@ internal static unsafe partial class OleDbTaskMem
         return (T*)p;
     }
 
-    public static char* AllocString(string text)
-    {
-        nuint chars = (nuint)text.Length + 1;
-        char* p = AllocZeroed<char>(chars);
-        if (p is null)
-        {
-            return null;
-        }
-        text.AsSpan().CopyTo(new Span<char>(p, text.Length));
-        p[text.Length] = '\0';
-        return p;
-    }
-
     public static void FreePropSets(uint count, DbPropSet* sets)
     {
         if (sets is null)
@@ -569,7 +601,7 @@ internal static unsafe partial class OleDbTaskMem
             {
                 for (uint j = 0; j < sets[i].PropertyCount; j++)
                 {
-                    _ = VariantClear(&props[j].Value);
+                    ClearVariant(&props[j].Value);
                 }
                 CoTaskMemFree(props);
             }
@@ -588,7 +620,7 @@ internal static unsafe partial class OleDbTaskMem
                 {
                     for (uint j = 0; j < sets[i].PropertyInfoCount; j++)
                     {
-                        _ = VariantClear(&infos[j].Values);
+                        ClearVariant(&infos[j].Values);
                     }
                     CoTaskMemFree(infos);
                 }

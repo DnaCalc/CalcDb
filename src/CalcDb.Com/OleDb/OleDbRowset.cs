@@ -73,15 +73,23 @@ internal sealed unsafe class OleDbRowsetObject : ComObject
         OleDbRowsetProperties properties)
         : base(RowsetVtable, RowsetInfoVtable, AccessorVtable, ColumnsInfoVtable, RowsetLocateVtable)
     {
-        _session = session;
-        _database = database;
-        _table = table;
-        _fetchCursor = fetchCursor;
-        _readCursor = readCursor;
-        _properties = properties;
-        _columns = OleDbColumnSchema.Build(table, includeBookmark: properties.Bookmarks);
-        _accessors = new OleDbAccessorManager(_columns, hasBookmark: properties.Bookmarks);
-        _session.AddRef();
+        try
+        {
+            _session = session;
+            _database = database;
+            _table = table;
+            _fetchCursor = fetchCursor;
+            _readCursor = readCursor;
+            _properties = properties;
+            _columns = OleDbColumnSchema.Build(table, includeBookmark: properties.Bookmarks);
+            _accessors = new OleDbAccessorManager(_columns, hasBookmark: properties.Bookmarks);
+            _session.AddRef();
+        }
+        catch
+        {
+            AbortConstruction();
+            throw;
+        }
     }
 
     public OleDbRowsetProperties EffectiveProperties => _properties;
@@ -273,39 +281,44 @@ internal sealed unsafe class OleDbRowsetObject : ComObject
         }
 
         long startIndex;
+        Int128 candidate = (Int128)_nextFetchIndex + rowsOffset;
         if (backward)
         {
-            // When fetching backward from current fetch position, step backward starting at (_nextFetchIndex - 1 + rowsOffset).
-            long candidate = _nextFetchIndex + rowsOffset;
-            if (candidate >= _rows.Count)
-            {
-                startIndex = _rows.Count - 1;
-            }
-            else if (candidate > 0)
-            {
-                startIndex = candidate - 1;
-            }
-            else
+            // When fetching backward from current fetch position, only 0 < candidate <= _rows.Count lands on a row;
+            // candidate > _rows.Count is past EOF and candidate <= 0 is at/before BOF (both return DB_S_ENDOFROWSET).
+            if (_rows.Count == 0 || candidate <= 0)
             {
                 _nextFetchIndex = 0;
                 return OleDbHResults.DB_S_ENDOFROWSET;
             }
+            if (candidate > _rows.Count)
+            {
+                _nextFetchIndex = _rows.Count;
+                return OleDbHResults.DB_S_ENDOFROWSET;
+            }
+            startIndex = (long)(candidate - 1);
         }
         else
         {
-            long candidate = _nextFetchIndex + rowsOffset;
             if (candidate < 0)
             {
                 _nextFetchIndex = 0;
                 return OleDbHResults.DB_S_ENDOFROWSET;
             }
-            EnsurePopulatedThrough(candidate);
-            if (candidate >= _rows.Count)
+            if (candidate > int.MaxValue)
+            {
+                EnsureAllPopulated();
+                _nextFetchIndex = _rows.Count;
+                return OleDbHResults.DB_S_ENDOFROWSET;
+            }
+            long target = (long)candidate;
+            EnsurePopulatedThrough(target);
+            if (target >= _rows.Count)
             {
                 _nextFetchIndex = _rows.Count;
                 return OleDbHResults.DB_S_ENDOFROWSET;
             }
-            startIndex = candidate;
+            startIndex = target;
         }
 
         return FetchRange(startIndex, backward ? -1 : 1, (int)wanted, updateFetchPosition: true, obtainedOut, handlesOut);
@@ -356,7 +369,7 @@ internal sealed unsafe class OleDbRowsetObject : ComObject
 
         if (indices.Count == 0)
         {
-            if (updateFetchPosition)
+            if (updateFetchPosition && !hitRowLimit)
             {
                 _nextFetchIndex = step > 0 ? _rows.Count : 0;
             }
@@ -609,7 +622,8 @@ internal sealed unsafe class OleDbRowsetObject : ComObject
                     }
                 }
             }
-            else if (id.Kind is OleDbConstants.DBKIND_PROPID or OleDbConstants.DBKIND_GUID_PROPID or OleDbConstants.DBKIND_PGUID_PROPID)
+            else if (id.Kind is OleDbConstants.DBKIND_PROPID or OleDbConstants.DBKIND_GUID_PROPID or OleDbConstants.DBKIND_PGUID_PROPID
+                && id.HasValidGuidForDefaultSet())
             {
                 for (int c = 0; c < _columns.Length; c++)
                 {
@@ -634,37 +648,47 @@ internal sealed unsafe class OleDbRowsetObject : ComObject
 
     // --- IRowsetLocate (exposed only when EffectiveProperties.IRowsetLocate == true) ---
 
-    private bool TryResolveBookmarkIndex(ulong cbBookmark, byte* pBookmark, out int rowIndex)
+    private enum BookmarkResolution : byte
+    {
+        Invalid,
+        Row,
+        EmptyRowsetStandard,
+    }
+
+    private BookmarkResolution ResolveBookmark(ulong cbBookmark, byte* pBookmark, out int rowIndex, out byte standardTag)
     {
         rowIndex = -1;
+        standardTag = 0;
         if (cbBookmark == 0 || pBookmark is null)
         {
-            return false;
+            return BookmarkResolution.Invalid;
         }
         EnsureAllPopulated();
         if (cbBookmark == 1)
         {
             if (pBookmark[0] == OleDbConstants.DBBMK_FIRST)
             {
-                if (_rows.Count == 0) return false;
+                standardTag = OleDbConstants.DBBMK_FIRST;
+                if (_rows.Count == 0) return BookmarkResolution.EmptyRowsetStandard;
                 rowIndex = 0;
-                return true;
+                return BookmarkResolution.Row;
             }
             if (pBookmark[0] == OleDbConstants.DBBMK_LAST)
             {
-                if (_rows.Count == 0) return false;
+                standardTag = OleDbConstants.DBBMK_LAST;
+                if (_rows.Count == 0) return BookmarkResolution.EmptyRowsetStandard;
                 rowIndex = _rows.Count - 1;
-                return true;
+                return BookmarkResolution.Row;
             }
-            return false;
+            return BookmarkResolution.Invalid;
         }
         if (cbBookmark == 8 && OleDbBookmark.TryDecode(new ReadOnlySpan<byte>(pBookmark, 8), out RowId rowId)
             && _rowIndexById.TryGetValue(rowId, out int idx))
         {
             rowIndex = idx;
-            return true;
+            return BookmarkResolution.Row;
         }
-        return false;
+        return BookmarkResolution.Invalid;
     }
 
     private int CompareBookmarksCore(nuint chapter, ulong cb1, byte* bm1, ulong cb2, byte* bm2, uint* comparisonOut)
@@ -677,9 +701,18 @@ internal sealed unsafe class OleDbRowsetObject : ComObject
         {
             return OleDbHResults.DB_E_BADCHAPTER;
         }
-        if (!TryResolveBookmarkIndex(cb1, bm1, out int idx1) || !TryResolveBookmarkIndex(cb2, bm2, out int idx2))
+        BookmarkResolution r1 = ResolveBookmark(cb1, bm1, out int idx1, out byte tag1);
+        BookmarkResolution r2 = ResolveBookmark(cb2, bm2, out int idx2, out byte tag2);
+        if (r1 == BookmarkResolution.Invalid || r2 == BookmarkResolution.Invalid)
         {
             return OleDbHResults.DB_E_BADBOOKMARK;
+        }
+        if (r1 == BookmarkResolution.EmptyRowsetStandard && r2 == BookmarkResolution.EmptyRowsetStandard)
+        {
+            *comparisonOut = tag1 == tag2 ? OleDbConstants.DBCOMPARE_EQ
+                : tag1 < tag2 ? OleDbConstants.DBCOMPARE_LT
+                : OleDbConstants.DBCOMPARE_GT;
+            return HResults.S_OK;
         }
         *comparisonOut = idx1 == idx2 ? OleDbConstants.DBCOMPARE_EQ
             : idx1 < idx2 ? OleDbConstants.DBCOMPARE_LT
@@ -707,7 +740,8 @@ internal sealed unsafe class OleDbRowsetObject : ComObject
         {
             return OleDbHResults.DB_E_CANTFETCHBACKWARDS;
         }
-        if (!TryResolveBookmarkIndex(cbBookmark, pBookmark, out int baseIndex))
+        BookmarkResolution res = ResolveBookmark(cbBookmark, pBookmark, out int baseIndex, out _);
+        if (res == BookmarkResolution.Invalid)
         {
             return OleDbHResults.DB_E_BADBOOKMARK;
         }
@@ -715,15 +749,19 @@ internal sealed unsafe class OleDbRowsetObject : ComObject
         {
             return HResults.S_OK;
         }
+        if (res == BookmarkResolution.EmptyRowsetStandard)
+        {
+            return OleDbHResults.DB_S_ENDOFROWSET;
+        }
 
-        long startIndex = baseIndex + rowsOffset;
-        if (startIndex < 0 || startIndex >= _rows.Count)
+        Int128 startIndex128 = (Int128)baseIndex + rowsOffset;
+        if (startIndex128 < 0 || startIndex128 >= _rows.Count)
         {
             return OleDbHResults.DB_S_ENDOFROWSET;
         }
         bool backward = cRows < 0;
         ulong wanted = backward ? (ulong)(-(cRows + 1)) + 1UL : (ulong)cRows;
-        return FetchRange(startIndex, backward ? -1 : 1, (int)Math.Min(wanted, (ulong)int.MaxValue), updateFetchPosition: false, obtainedOut, handlesOut);
+        return FetchRange((long)startIndex128, backward ? -1 : 1, (int)Math.Min(wanted, (ulong)int.MaxValue), updateFetchPosition: false, obtainedOut, handlesOut);
     }
 
     private int GetRowsByBookmarkCore(nuint chapter, ulong count, ulong* cbBookmarks, byte** pBookmarks, nuint* handlesOut, uint* statusesOut)
@@ -749,7 +787,13 @@ internal sealed unsafe class OleDbRowsetObject : ComObject
         ulong failed = 0;
         for (ulong i = 0; i < count; i++)
         {
-            if (TryResolveBookmarkIndex(cbBookmarks[i], pBookmarks[i], out int idx) && TryAcquireRowHandle(idx, out nuint hRow))
+            if (ResolveBookmark(cbBookmarks[i], pBookmarks[i], out int idx, out _) != BookmarkResolution.Row)
+            {
+                handlesOut[i] = OleDbConstants.DB_NULL_HROW;
+                if (statusesOut is not null) statusesOut[i] = OleDbConstants.DBROWSTATUS_E_INVALID;
+                failed++;
+            }
+            else if (TryAcquireRowHandle(idx, out nuint hRow))
             {
                 handlesOut[i] = hRow;
                 if (statusesOut is not null) statusesOut[i] = OleDbConstants.DBROWSTATUS_S_OK;
@@ -758,7 +802,7 @@ internal sealed unsafe class OleDbRowsetObject : ComObject
             else
             {
                 handlesOut[i] = OleDbConstants.DB_NULL_HROW;
-                if (statusesOut is not null) statusesOut[i] = OleDbConstants.DBROWSTATUS_E_INVALID;
+                if (statusesOut is not null) statusesOut[i] = OleDbConstants.DBROWSTATUS_E_LIMITREACHED;
                 failed++;
             }
         }
@@ -786,7 +830,7 @@ internal sealed unsafe class OleDbRowsetObject : ComObject
         ulong failed = 0;
         for (ulong i = 0; i < count; i++)
         {
-            if (TryResolveBookmarkIndex(cbBookmarks[i], pBookmarks[i], out int idx))
+            if (ResolveBookmark(cbBookmarks[i], pBookmarks[i], out int idx, out _) == BookmarkResolution.Row)
             {
                 RowId rid = _rows[idx];
                 hashesOut[i] = ((ulong)rid.Page << 8) | rid.Row;

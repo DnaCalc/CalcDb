@@ -133,7 +133,9 @@ internal sealed unsafe class OleDbDataSourceProperties
 
     /// <summary>
     /// Validates <c>DBPROP_INIT_MODE</c> against the ACE mode matrix (<c>r-oledb-odbc/prop-modes</c>,
-    /// <c>r-oledb-odbc/error-open-failures</c>): Modes 0, 1, 3, 12, 13, 16, 17, 19 are admitted;
+    /// <c>r-q41-create-session-counter/excl-open-ado-*</c>): Modes 0, 1, 3, 12, 13, 16, 17, 19 are admitted
+    /// (note: Modes 12/13 open read-only via <c>SessionFile.OpenReader</c> in this read-only slice without
+    /// exclusive file-lock enforcement, which stays open for <c>W-L5/commands-updates-consumers</c> <c>wqqp</c>);
     /// Modes 2, 5, 11, 15 fail Open with <c>DB_E_ERRORSOCCURRED</c> (0x80040E21).
     /// </summary>
     public static bool IsSupportedOpenMode(int mode) => mode is
@@ -245,7 +247,7 @@ internal sealed unsafe class OleDbDataSourceProperties
                     {
                         return OleDbConstants.DBPROPSTATUS_BADVALUE;
                     }
-                    // Reject clearly out-of-range/unknown bit patterns (e.g. Mode 99 in r-oledb-odbc/error-open-failures);
+                    // Reject bit patterns outside the standard OLE DB DB_MODE_* mask (0x00..0x1F, oledb.h);
                     // keep valid DB_MODE_* bit combinations (including 2, 5, 11, 15) so Initialize can surface 0x80040E21.
                     if (mode < 0 || (mode & ~0x1F) != 0)
                     {
@@ -410,50 +412,63 @@ internal sealed unsafe class OleDbDataSourceProperties
 
         int total = 0;
         int succeeded = 0;
+        bool anyUnknownSet = false;
 
-        for (int s = 0; s < requests.Count; s++)
+        try
         {
-            (Guid setGuid, uint[]? requestedIds) = requests[s];
-            uint[] ids = requestedIds ?? DefaultIdsFor(setGuid, isInitialized);
-            resultSets[s].PropertySetGuid = setGuid;
-            resultSets[s].PropertyCount = (uint)ids.Length;
-            if (ids.Length == 0)
+            for (int s = 0; s < requests.Count; s++)
             {
-                continue;
-            }
-            DbProp* props = OleDbTaskMem.AllocZeroed<DbProp>((nuint)ids.Length);
-            if (props is null)
-            {
-                OleDbTaskMem.FreePropSets((uint)requests.Count, resultSets);
-                return OleDbHResults.E_OUTOFMEMORY;
-            }
-            resultSets[s].Properties = props;
-
-            for (int p = 0; p < ids.Length; p++)
-            {
-                total++;
-                props[p].PropertyId = ids[p];
-                props[p].Options = OleDbConstants.DBPROPOPTIONS_REQUIRED;
-                if (TryReadProperty(setGuid, ids[p], isInitialized, identity, out NativeVariant val, out uint status))
+                (Guid setGuid, uint[]? requestedIds) = requests[s];
+                uint[] ids = requestedIds ?? DefaultIdsFor(setGuid, isInitialized);
+                resultSets[s].PropertySetGuid = setGuid;
+                resultSets[s].PropertyCount = (uint)ids.Length;
+                if (ids.Length == 0)
                 {
-                    props[p].Value = val;
-                    props[p].Status = status;
-                    if (status == OleDbConstants.DBPROPSTATUS_OK)
+                    if (requestedIds is null && setGuid != OleDbPropSetGuids.DataSourceInfo)
                     {
-                        succeeded++;
+                        anyUnknownSet = true;
+                    }
+                    continue;
+                }
+                DbProp* props = OleDbTaskMem.AllocZeroed<DbProp>((nuint)ids.Length);
+                if (props is null)
+                {
+                    OleDbTaskMem.FreePropSets((uint)requests.Count, resultSets);
+                    return OleDbHResults.E_OUTOFMEMORY;
+                }
+                resultSets[s].Properties = props;
+
+                for (int p = 0; p < ids.Length; p++)
+                {
+                    total++;
+                    props[p].PropertyId = ids[p];
+                    props[p].Options = OleDbConstants.DBPROPOPTIONS_REQUIRED;
+                    if (TryReadProperty(setGuid, ids[p], isInitialized, identity, out NativeVariant val, out uint status))
+                    {
+                        props[p].Value = val;
+                        props[p].Status = status;
+                        if (status == OleDbConstants.DBPROPSTATUS_OK)
+                        {
+                            succeeded++;
+                        }
+                    }
+                    else
+                    {
+                        props[p].Status = status;
                     }
                 }
-                else
-                {
-                    props[p].Status = status;
-                }
             }
+        }
+        catch
+        {
+            OleDbTaskMem.FreePropSets((uint)requests.Count, resultSets);
+            throw;
         }
 
         *outSetCount = (uint)requests.Count;
         *outSets = resultSets;
 
-        if (total == 0 || succeeded == total)
+        if (!anyUnknownSet && (total == 0 || succeeded == total))
         {
             return HResults.S_OK;
         }
@@ -558,6 +573,10 @@ internal sealed unsafe class OleDbDataSourceProperties
                 }
                 else
                 {
+                    if (idSets[i].PropertyIds is null)
+                    {
+                        return HResults.E_INVALIDARG;
+                    }
                     var items = new (uint Id, uint Flags, ushort Vt, string Desc)[idSets[i].PropertyIdCount];
                     for (uint j = 0; j < idSets[i].PropertyIdCount; j++)
                     {
@@ -826,11 +845,11 @@ internal sealed unsafe class OleDbRowsetProperties
         int requiredFailures = 0;
         int optionalFailures = 0;
 
-        // Track indices of bookmark/locate and fetch/scroll requests so conflict statuses are written back to caller's DBPROP.dwStatus.
-        (uint Set, uint Prop)? locatePropRef = null;
-        (uint Set, uint Prop)? bookmarkPropRef = null;
-        (uint Set, uint Prop)? fetchBackPropRef = null;
-        (uint Set, uint Prop)? scrollBackPropRef = null;
+        // Track all occurrences of bookmark/locate and fetch/scroll requests so duplicate entries and conflicts update accurately.
+        List<(uint Set, uint Prop)>? locatePropRefs = null;
+        List<(uint Set, uint Prop)>? bookmarkPropRefs = null;
+        List<(uint Set, uint Prop)>? fetchBackPropRefs = null;
+        List<(uint Set, uint Prop)>? scrollBackPropRefs = null;
 
         for (uint s = 0; s < setCount; s++)
         {
@@ -865,17 +884,17 @@ internal sealed unsafe class OleDbRowsetProperties
                     p,
                     ref reqBookmarks,
                     ref bookmarksRequired,
-                    ref bookmarkPropRef,
+                    ref bookmarkPropRefs,
                     ref reqLocate,
                     ref locateRequired,
-                    ref locatePropRef,
+                    ref locatePropRefs,
                     ref reqCanHoldRows,
                     ref reqCanFetchBackwards,
                     ref fetchBackRequired,
-                    ref fetchBackPropRef,
+                    ref fetchBackPropRefs,
                     ref reqCanScrollBackwards,
                     ref scrollBackRequired,
-                    ref scrollBackPropRef,
+                    ref scrollBackPropRefs,
                     ref maxOpenRows,
                     ref maxRows);
 
@@ -893,10 +912,7 @@ internal sealed unsafe class OleDbRowsetProperties
         {
             if (reqLocate == false)
             {
-                if (locatePropRef is { } locRef)
-                {
-                    sets[locRef.Set].Properties[locRef.Prop].Status = OleDbConstants.DBPROPSTATUS_CONFLICTING;
-                }
+                MarkConflicting(sets, locatePropRefs);
                 if (locateRequired)
                 {
                     requiredFailures++;
@@ -921,31 +937,25 @@ internal sealed unsafe class OleDbRowsetProperties
         {
             if (bookmarksRequired)
             {
-                if (locatePropRef is { } locRef)
-                {
-                    sets[locRef.Set].Properties[locRef.Prop].Status = OleDbConstants.DBPROPSTATUS_CONFLICTING;
-                }
-                if (bookmarkPropRef is { } bmRef)
-                {
-                    sets[bmRef.Set].Properties[bmRef.Prop].Status = OleDbConstants.DBPROPSTATUS_CONFLICTING;
-                }
+                MarkConflicting(sets, locatePropRefs);
                 if (locateRequired)
                 {
+                    // Both REQUIRED -> mark both conflicting and fail DB_E_ERRORSOCCURRED.
+                    MarkConflicting(sets, bookmarkPropRefs);
                     requiredFailures++;
                 }
                 else
                 {
+                    // Bookmarks=false (REQUIRED) wins over IRowsetLocate=true (OPTIONAL): keep winner OK!
                     optionalFailures++;
                     finalLocate = false;
                 }
             }
             else
             {
-                if (bookmarkPropRef is { } bmRef)
-                {
-                    sets[bmRef.Set].Properties[bmRef.Prop].Status = OleDbConstants.DBPROPSTATUS_CONFLICTING;
-                    optionalFailures++;
-                }
+                // IRowsetLocate=true wins over Bookmarks=false (OPTIONAL): mark only the losing OPTIONAL Bookmarks conflicting.
+                MarkConflicting(sets, bookmarkPropRefs);
+                optionalFailures++;
                 finalBookmarks = true;
             }
         }
@@ -966,31 +976,25 @@ internal sealed unsafe class OleDbRowsetProperties
         {
             if (scrollBackRequired)
             {
-                if (fetchBackPropRef is { } fbRef)
-                {
-                    sets[fbRef.Set].Properties[fbRef.Prop].Status = OleDbConstants.DBPROPSTATUS_CONFLICTING;
-                }
-                if (scrollBackPropRef is { } sbRef)
-                {
-                    sets[sbRef.Set].Properties[sbRef.Prop].Status = OleDbConstants.DBPROPSTATUS_CONFLICTING;
-                }
+                MarkConflicting(sets, fetchBackPropRefs);
                 if (fetchBackRequired)
                 {
+                    // Both REQUIRED -> mark both conflicting and fail DB_E_ERRORSOCCURRED.
+                    MarkConflicting(sets, scrollBackPropRefs);
                     requiredFailures++;
                 }
                 else
                 {
+                    // CanScrollBackwards=false (REQUIRED) wins over CanFetchBackwards=true (OPTIONAL): keep winner OK!
                     optionalFailures++;
                     finalFetchBack = false;
                 }
             }
             else
             {
-                if (scrollBackPropRef is { } sbRef)
-                {
-                    sets[sbRef.Set].Properties[sbRef.Prop].Status = OleDbConstants.DBPROPSTATUS_CONFLICTING;
-                    optionalFailures++;
-                }
+                // CanFetchBackwards=true wins over CanScrollBackwards=false (OPTIONAL): mark only the losing OPTIONAL property conflicting.
+                MarkConflicting(sets, scrollBackPropRefs);
+                optionalFailures++;
                 finalScrollBack = true;
             }
         }
@@ -1018,6 +1022,18 @@ internal sealed unsafe class OleDbRowsetProperties
         return optionalFailures > 0 ? OleDbHResults.DB_S_ERRORSOCCURRED : HResults.S_OK;
     }
 
+    private static void MarkConflicting(DbPropSet* sets, List<(uint Set, uint Prop)>? refs)
+    {
+        if (refs is null)
+        {
+            return;
+        }
+        foreach ((uint s, uint p) in refs)
+        {
+            sets[s].Properties[p].Status = OleDbConstants.DBPROPSTATUS_CONFLICTING;
+        }
+    }
+
     private static uint EvaluateSingle(
         uint propId,
         in NativeVariant val,
@@ -1026,17 +1042,17 @@ internal sealed unsafe class OleDbRowsetProperties
         uint propIndex,
         ref bool? reqBookmarks,
         ref bool bookmarksRequired,
-        ref (uint Set, uint Prop)? bookmarkPropRef,
+        ref List<(uint Set, uint Prop)>? bookmarkPropRefs,
         ref bool? reqLocate,
         ref bool locateRequired,
-        ref (uint Set, uint Prop)? locatePropRef,
+        ref List<(uint Set, uint Prop)>? locatePropRefs,
         ref bool? reqCanHoldRows,
         ref bool? reqCanFetchBackwards,
         ref bool fetchBackRequired,
-        ref (uint Set, uint Prop)? fetchBackPropRef,
+        ref List<(uint Set, uint Prop)>? fetchBackPropRefs,
         ref bool? reqCanScrollBackwards,
         ref bool scrollBackRequired,
-        ref (uint Set, uint Prop)? scrollBackPropRef,
+        ref List<(uint Set, uint Prop)>? scrollBackPropRefs,
         ref int maxOpenRows,
         ref int maxRows)
     {
@@ -1065,8 +1081,8 @@ internal sealed unsafe class OleDbRowsetProperties
                     return OleDbConstants.DBPROPSTATUS_BADVALUE;
                 }
                 reqBookmarks = bm;
-                bookmarksRequired = isRequired;
-                bookmarkPropRef = (setIndex, propIndex);
+                bookmarksRequired |= isRequired;
+                (bookmarkPropRefs ??= []).Add((setIndex, propIndex));
                 return OleDbConstants.DBPROPSTATUS_OK;
 
             case OleDbPropIds.IRowsetLocate:
@@ -1075,8 +1091,8 @@ internal sealed unsafe class OleDbRowsetProperties
                     return OleDbConstants.DBPROPSTATUS_BADVALUE;
                 }
                 reqLocate = loc;
-                locateRequired = isRequired;
-                locatePropRef = (setIndex, propIndex);
+                locateRequired |= isRequired;
+                (locatePropRefs ??= []).Add((setIndex, propIndex));
                 return OleDbConstants.DBPROPSTATUS_OK;
 
             case OleDbPropIds.CanHoldRows:
@@ -1093,8 +1109,8 @@ internal sealed unsafe class OleDbRowsetProperties
                     return OleDbConstants.DBPROPSTATUS_BADVALUE;
                 }
                 reqCanFetchBackwards = fetchBack;
-                fetchBackRequired = isRequired;
-                fetchBackPropRef = (setIndex, propIndex);
+                fetchBackRequired |= isRequired;
+                (fetchBackPropRefs ??= []).Add((setIndex, propIndex));
                 return OleDbConstants.DBPROPSTATUS_OK;
 
             case OleDbPropIds.CanScrollBackwards:
@@ -1103,8 +1119,8 @@ internal sealed unsafe class OleDbRowsetProperties
                     return OleDbConstants.DBPROPSTATUS_BADVALUE;
                 }
                 reqCanScrollBackwards = scrollBack;
-                scrollBackRequired = isRequired;
-                scrollBackPropRef = (setIndex, propIndex);
+                scrollBackRequired |= isRequired;
+                (scrollBackPropRefs ??= []).Add((setIndex, propIndex));
                 return OleDbConstants.DBPROPSTATUS_OK;
 
             case OleDbPropIds.MaxOpenRows:
@@ -1190,6 +1206,10 @@ internal sealed unsafe class OleDbRowsetProperties
             OleDbPropIds.MaxOpenRows,
             OleDbPropIds.MaxRows,
             OleDbPropIds.Updatability,
+            OleDbPropIds.OwnInsert,
+            OleDbPropIds.OwnUpdateDelete,
+            OleDbPropIds.OtherInsert,
+            OleDbPropIds.OtherUpdateDelete,
             OleDbPropIds.CommitPreserve,
             OleDbPropIds.AbortPreserve,
         ];
@@ -1232,45 +1252,58 @@ internal sealed unsafe class OleDbRowsetProperties
 
         int total = 0;
         int succeeded = 0;
+        bool anyUnknownSet = false;
 
-        for (int s = 0; s < requests.Count; s++)
+        try
         {
-            (Guid setGuid, uint[] ids) = requests[s];
-            resultSets[s].PropertySetGuid = setGuid;
-            resultSets[s].PropertyCount = (uint)ids.Length;
-            if (ids.Length == 0)
+            for (int s = 0; s < requests.Count; s++)
             {
-                continue;
-            }
-            DbProp* props = OleDbTaskMem.AllocZeroed<DbProp>((nuint)ids.Length);
-            if (props is null)
-            {
-                OleDbTaskMem.FreePropSets((uint)requests.Count, resultSets);
-                return OleDbHResults.E_OUTOFMEMORY;
-            }
-            resultSets[s].Properties = props;
+                (Guid setGuid, uint[] ids) = requests[s];
+                resultSets[s].PropertySetGuid = setGuid;
+                resultSets[s].PropertyCount = (uint)ids.Length;
+                if (ids.Length == 0)
+                {
+                    if (setGuid != OleDbPropSetGuids.Rowset)
+                    {
+                        anyUnknownSet = true;
+                    }
+                    continue;
+                }
+                DbProp* props = OleDbTaskMem.AllocZeroed<DbProp>((nuint)ids.Length);
+                if (props is null)
+                {
+                    OleDbTaskMem.FreePropSets((uint)requests.Count, resultSets);
+                    return OleDbHResults.E_OUTOFMEMORY;
+                }
+                resultSets[s].Properties = props;
 
-            for (int p = 0; p < ids.Length; p++)
-            {
-                total++;
-                props[p].PropertyId = ids[p];
-                props[p].Options = OleDbConstants.DBPROPOPTIONS_REQUIRED;
-                if (setGuid == OleDbPropSetGuids.Rowset && TryReadRowsetProp(ids[p], out NativeVariant val))
+                for (int p = 0; p < ids.Length; p++)
                 {
-                    props[p].Value = val;
-                    props[p].Status = OleDbConstants.DBPROPSTATUS_OK;
-                    succeeded++;
-                }
-                else
-                {
-                    props[p].Status = OleDbConstants.DBPROPSTATUS_NOTSUPPORTED;
+                    total++;
+                    props[p].PropertyId = ids[p];
+                    props[p].Options = OleDbConstants.DBPROPOPTIONS_REQUIRED;
+                    if (setGuid == OleDbPropSetGuids.Rowset && TryReadRowsetProp(ids[p], out NativeVariant val))
+                    {
+                        props[p].Value = val;
+                        props[p].Status = OleDbConstants.DBPROPSTATUS_OK;
+                        succeeded++;
+                    }
+                    else
+                    {
+                        props[p].Status = OleDbConstants.DBPROPSTATUS_NOTSUPPORTED;
+                    }
                 }
             }
+        }
+        catch
+        {
+            OleDbTaskMem.FreePropSets((uint)requests.Count, resultSets);
+            throw;
         }
 
         *outSetCount = (uint)requests.Count;
         *outSets = resultSets;
-        if (total == 0 || succeeded == total)
+        if (!anyUnknownSet && (total == 0 || succeeded == total))
         {
             return HResults.S_OK;
         }
@@ -1295,9 +1328,9 @@ internal sealed unsafe class OleDbRowsetProperties
                 value = OleDbVariantHelper.FromBool(Bookmarks);
                 return true;
             case OleDbPropIds.LiteralBookmarks:
+            case OleDbPropIds.OrderedBookmarks:
                 value = OleDbVariantHelper.FromBool(Bookmarks);
                 return true;
-            case OleDbPropIds.OrderedBookmarks:
             case OleDbPropIds.ImmobileRows:
             case OleDbPropIds.IRowsetChange:
             case OleDbPropIds.IRowsetUpdate:
