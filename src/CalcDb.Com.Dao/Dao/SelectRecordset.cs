@@ -642,6 +642,11 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         : RecordsetType is 2 or 4 ? TableHold.Locked
         : TableHold.ForwardOnly;
 
+    public bool HoldsLinkedTarget(ComDatabaseSession targetSession, string sourceTableName) =>
+        !Closed
+        && RecordsetType == 2
+        && Database.AnyLinkedSourceTargets(Plan.Sources.Select(static s => s.TableName), targetSession, sourceTableName);
+
     public void RolledBack(ExplicitFrame level, bool outermost)
     {
         if (Closed)
@@ -5928,7 +5933,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             {
                 sourceReader.Position(null);
             }
-            CaptureSeeChangesRow(invalidateChild: false);
+            CaptureSeeChangesRow(invalidateChild: true);
             ClearChunkAppends();
         }
         return result;
@@ -6025,6 +6030,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             _pendingEditSurvivedCommit = false;
             _editReader?.Position(null);
+            _childRowToken++;
             ClearChunkAppends();
         }
         return result;

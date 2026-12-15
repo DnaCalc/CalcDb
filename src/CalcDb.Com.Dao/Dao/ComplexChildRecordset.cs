@@ -26,14 +26,14 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
     private static readonly OperationTable Operations = new OperationTable(Decl)
         .Get("Type", (self, args) => Live(self, r => Int16(2)))
         .Get("Name", (self, args) => Live(self, r => Text(r._info.ColumnName)))
-        .Get("RecordCount", (self, args) => Live(self, r => Int32(r._rows.Count)))
+        .Get("RecordCount", (self, args) => Live(self, r => Int32(r._seenCount)))
         .Get("BOF", (self, args) => Live(self, r => Bool(r.Bof)))
         .Get("EOF", (self, args) => Live(self, r => Bool(r.Eof)))
         .Get("NoMatch", (self, args) => Live(self, r => Bool(false)))
         .Get("EditMode", (self, args) => Live(self, r => Int16(r._frame is { Mode: not EditMode.None } f ? (short)f.Mode : (short)0)))
         .Get("Bookmark", (self, args) => Live(self, r => r.GetBookmark()))
         .Put("Bookmark", (self, args) => { nint valueArg = args.Length > 0 ? args[^1] : 0; return Live(self, r => r.SetBookmark(valueArg)); })
-        .Get("Fields", (self, args) => Live(self, r => Object(r.FieldsCollection)))
+        .Get("Fields", (self, args) => ((ComplexChildRecordsetObject)self).FieldsResult())
         .Method("MoveFirst", (self, args) => Live(self, r => r.MoveFirst()))
         .Method("MoveLast", (self, args) => Live(self, r => r.MoveLast()))
         .Method("MoveNext", (self, args) => Live(self, r => r.MoveNext()))
@@ -61,6 +61,8 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
     private readonly int? _parentFkId;
     private readonly List<RowId> _rows = [];
     private int _pos = -1;
+    private int _seenCount;
+    private bool _childAddNewDirty;
     private bool _closed;
     private ComplexChildFieldsObject? _fields;
     private EditFrame? _frame;
@@ -133,7 +135,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
             return CallResult.Fail(failure);
         }
         ComplexColumnInfo? info = infos.FirstOrDefault(i => string.Equals(i.ColumnName, parentComplexCol.Name, StringComparison.OrdinalIgnoreCase));
-        if (info is null || info.DaoComplexType is not (109 or 104 or 101))
+        if (info is null || info.DaoComplexType is not (>= 101 and <= 109))
         {
             failure = Failure.NotModelled(
                 "NotModelled.FieldType",
@@ -197,7 +199,33 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
     public ComplexColumnInfo Info => _info;
     public EditFrame? Frame => _frame;
 
-    private ComplexChildFieldsObject FieldsCollection => _fields ??= new ComplexChildFieldsObject(this);
+    private CallResult FieldsResult()
+    {
+        if (_closed)
+        {
+            // BugCrb131: after direct child.Close(), child.Fields fails 3420;
+            // after parent Update/CancelUpdate without direct child.Close() (edit-parent-update-vs-cancel seq 36-37),
+            // child.Fields returns S_OK and subsequent Fields.Count/Item fails 3420 from DAO.Recordset.
+            return Fail(3420, DaoErrors.ObjectInvalid);
+        }
+        if (_fields is { } existing)
+        {
+            return Object(existing);
+        }
+        var created = new ComplexChildFieldsObject(this);
+        _fields = created;
+        CallResult res = Object(created);
+        created.Release();
+        return res;
+    }
+
+    internal void NotifyFieldsReleased(ComplexChildFieldsObject fields)
+    {
+        if (ReferenceEquals(_fields, fields))
+        {
+            _fields = null;
+        }
+    }
 
     private static CallResult Live(ComObject self, Func<ComplexChildRecordsetObject, CallResult> op)
     {
@@ -211,18 +239,24 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
     private ulong LiveExtent() =>
         PageAllocator.ExtentOf(_targetSession.Cache, _targetSession.PageCount, _database.Workspace.Transactions.OverlayOf(_targetSession.Cache));
 
-    private void RefreshRows(RowId? preserveRow)
+    private void RefreshRows(RowId? preserveRow, bool markAllSeen = false)
     {
         _rows.Clear();
         _pos = -1;
         if (_parentFkId is not int fkId)
         {
+            _seenCount = 0;
             return;
         }
         using TableCursor? scan = TableCursor.Open(LiveSource(), _targetSession.Format, _flatTable, LiveExtent(), 0, out _);
         if (scan is null)
         {
+            _seenCount = 0;
             return;
+        }
+        if (_flatTable.FindIndex("IdxFKPrimaryScalar") is not null)
+        {
+            _ = scan.SetIndex("IdxFKPrimaryScalar");
         }
         if (!scan.Eof)
         {
@@ -249,11 +283,17 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
             {
                 _pos = 0;
             }
+            _seenCount = markAllSeen ? _rows.Count : Math.Max(1, _pos + 1);
+        }
+        else
+        {
+            _seenCount = 0;
         }
     }
 
     private void DiscardEdit()
     {
+        _childAddNewDirty = false;
         _frame?.Discard();
     }
 
@@ -291,6 +331,10 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
     {
         DiscardEdit();
         _pos = _rows.Count > 0 ? 0 : -1;
+        if (_rows.Count > 0)
+        {
+            _seenCount = Math.Max(_seenCount, 1);
+        }
         return CallResult.Nothing;
     }
 
@@ -298,6 +342,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
     {
         DiscardEdit();
         _pos = _rows.Count > 0 ? _rows.Count - 1 : -1;
+        _seenCount = _rows.Count;
         return CallResult.Nothing;
     }
 
@@ -309,6 +354,14 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
             return Fail(3021, DaoErrors.NoCurrentRecord);
         }
         _pos++;
+        if (_pos >= _rows.Count)
+        {
+            _seenCount = _rows.Count;
+        }
+        else if (_pos >= 0)
+        {
+            _seenCount = Math.Max(_seenCount, _pos + 1);
+        }
         return CallResult.Nothing;
     }
 
@@ -320,6 +373,10 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
             return Fail(3021, DaoErrors.NoCurrentRecord);
         }
         _pos--;
+        if (_pos >= 0 && _pos < _rows.Count)
+        {
+            _seenCount = Math.Max(_seenCount, _pos + 1);
+        }
         return CallResult.Nothing;
     }
 
@@ -353,10 +410,12 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         else if (next >= _rows.Count)
         {
             _pos = _rows.Count;
+            _seenCount = _rows.Count;
         }
         else
         {
             _pos = (int)next;
+            _seenCount = Math.Max(_seenCount, _pos + 1);
         }
         return CallResult.Nothing;
     }
@@ -403,17 +462,20 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         {
             return Fail(3001, DaoErrors.InvalidArgument);
         }
+        _childAddNewDirty = false;
         _frame?.Discard();
         _pos = target;
+        _seenCount = Math.Max(_seenCount, _pos + 1);
         return CallResult.Nothing;
     }
 
-    private static CallResult ParentNotInEditModeFailure() =>
+    private static CallResult ParentNotInEditModeFailure(string source = "DAO.Recordset") =>
         CallResult.Fail(Failure.Dao(
             3852,
-            "DAO.Recordset",
+            source,
             "Cannot update a multivalued field if its parent recordset is not in edit mode. To place the parent recordset in edit mode use the AddNew or Edit method.")
-            with { HelpFile = null, HelpContext = -1 });
+            with
+        { HelpFile = null, HelpContext = -1 });
 
     private CallResult AddNew()
     {
@@ -444,6 +506,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
             _frame.Discard();
             return MapEditFailure(fkAssign);
         }
+        _childAddNewDirty = false;
         return CallResult.Nothing;
     }
 
@@ -489,14 +552,24 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
             return ParentNotInEditModeFailure();
         }
         bool wasAdd = _frame.Mode == EditMode.AddNew;
-        RowId? before = wasAdd || _pos < 0 || _pos >= _rows.Count ? null : _rows[_pos];
+        if (wasAdd && !_childAddNewDirty)
+        {
+            // r-cplx-rebuild/att-file-failures call 34 & r-fix-cat-txn/att-file-failures-reacquired call 50:
+            // Update() on an unmodified AddNew child buffer (e.g. after LoadFromFile failed 3024 before modifying any field)
+            // exits edit mode silently, inserts no row, and preserves Engine.Errors.
+            _frame.Discard();
+            return CallResult.Nothing;
+        }
+        // r-cplx-rebuild/edit-parent-update-vs-cancel seq 12-25, 44-57:
+        // Update() after AddNew preserves the pre-AddNew current row/Bookmark while exposing the updated RecordCount.
+        RowId? before = _pos >= 0 && _pos < _rows.Count ? _rows[_pos] : null;
         UpdateOutcome outcome = _frame.Update();
         if (!outcome.Succeeded)
         {
             return MapUpdateFailure(outcome);
         }
-        RowId? inserted = wasAdd ? outcome.Change?.Inserted : before;
-        RefreshRows(inserted);
+        _childAddNewDirty = false;
+        RefreshRows(before, markAllSeen: wasAdd || _seenCount >= _rows.Count);
         return CallResult.Nothing;
     }
 
@@ -506,6 +579,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         {
             return Fail(MutationError.NoEdit, "Update or CancelUpdate without AddNew or Edit.");
         }
+        _childAddNewDirty = false;
         _frame.Discard();
         return CallResult.Nothing;
     }
@@ -540,10 +614,12 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
             return MapUpdateFailure(outcome);
         }
         int prevPos = _pos;
+        int prevSeen = _seenCount;
         RefreshRows(null);
         if (_rows.Count > 0)
         {
             _pos = Math.Min(prevPos, _rows.Count - 1);
+            _seenCount = Math.Clamp(Math.Max(prevSeen - 1, _pos + 1), 1, _rows.Count);
         }
         return CallResult.Nothing;
     }
@@ -606,40 +682,113 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         }
         if (!_isParentEditing())
         {
-            return ParentNotInEditModeFailure();
+            return ParentNotInEditModeFailure("DAO.Field");
+        }
+        if (_info.DaoComplexType == 101 && string.Equals(col.Name, "FileData", StringComparison.OrdinalIgnoreCase))
+        {
+            // r-cplx-rebuild/att-replace-remove call 29 & r-fix-cat-txn/att-replace-remove-reacquired call 28:
+            // direct Value put on Attachment.FileData fails DAO 3001 ("Invalid argument.") from DAO.Field with IErrorInfo.
+            return CallResult.Fail(Failure.Dao(3001, "DAO.Field", DaoErrors.InvalidArgument) with { PublishesErrorInfo = true });
+        }
+        if (_frame.Mode == EditMode.AddNew)
+        {
+            _childAddNewDirty = true;
         }
         NativeVariant incoming = ByRefValues.Dereference(Args.Cell(valueArg));
         EditOutcome outcome = _frame.Assign(col, incoming, ExtendedDateTimeWriteMode.DaoTable, allowDaoConversions: true);
-        return outcome.Succeeded ? CallResult.Nothing : MapEditFailure(outcome, "DAO.Field", publishesErrorInfo: true);
+        if (!outcome.Succeeded)
+        {
+            return MapEditFailure(outcome, "DAO.Field", publishesErrorInfo: true);
+        }
+        if (_info.DaoComplexType == 101 && string.Equals(col.Name, "FileName", StringComparison.OrdinalIgnoreCase))
+        {
+            // r-cplx-rebuild/att-replace-remove calls 23, 30, 46[0] & 46[1]:
+            // assigning FileName updates FileType from the filename extension (without leading dot, or "" when extensionless).
+            ColumnDescriptor? typeCol = _visibleColumns.FirstOrDefault(c => string.Equals(c.Name, "FileType", StringComparison.OrdinalIgnoreCase));
+            if (typeCol is not null)
+            {
+                FieldResult assignedName = _frame.Read(col);
+                NativeValue derivedType = assignedName.Succeeded && assignedName.Value.Kind == NativeKind.Text && assignedName.Value.Text is { } nameText
+                    ? new NativeValue(NativeKind.Text) { Text = Path.GetExtension(nameText).TrimStart('.') }
+                    : NativeValue.Null;
+                _ = _frame.AssignNative(typeCol, derivedType);
+            }
+        }
+        return CallResult.Nothing;
     }
 
     public CallResult LoadFromFile(ColumnDescriptor col, string filePath)
     {
         if (_info.DaoComplexType != 101 || !string.Equals(col.Name, "FileData", StringComparison.OrdinalIgnoreCase))
         {
-            return Fail(3219, DaoErrors.InvalidOperation);
+            return CallResult.Fail(Failure.Dao(3219, "DAO.Field", DaoErrors.InvalidOperation));
         }
         if (!_isParentUpdatable())
         {
-            return Fail(MutationError.ReadOnly, "Cannot update. Database or object is read-only.");
-        }
-        if (!_isParentEditing())
-        {
-            return ParentNotInEditModeFailure();
+            return CallResult.Fail(Failure.Dao(MutationError.ReadOnly, "DAO.Field", "Cannot update. Database or object is read-only."));
         }
         if (_frame is null || _frame.Mode == EditMode.None)
         {
-            return Fail(MutationError.NoEdit, "Update or CancelUpdate without AddNew or Edit.");
+            return CallResult.Fail(Failure.Dao(MutationError.NoEdit, "DAO.Field", "Update or CancelUpdate without AddNew or Edit."));
+        }
+        if (!_isParentEditing())
+        {
+            return ParentNotInEditModeFailure("DAO.Field");
+        }
+        string displayPath;
+        try
+        {
+            displayPath = Path.GetFullPath(filePath);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            displayPath = filePath;
         }
         if (!File.Exists(filePath))
         {
-            return Fail(3044, $"'{filePath}' is not a valid path.");
+            // r-cplx-rebuild/att-file-failures call 30 & r-fix-cat-txn/att-file-failures-reacquired call 46:
+            // missing source file fails DAO 3024 from DAO.Field without IErrorInfo and leaves AddNew buffer clean.
+            return CallResult.Fail(Failure.Dao(3024, "DAO.Field", DaoErrors.FileNotFound(displayPath)));
         }
-        byte[] encoded = AttachmentBlobCodec.EncodeFromFile(filePath, out string fileName, out string fileType);
+        byte[] encoded;
+        string fileName;
+        string fileType;
+        try
+        {
+            encoded = AttachmentBlobCodec.EncodeFromFile(filePath, out fileName, out fileType);
+        }
+        catch (IOException ex) when (ex.HResult == unchecked((int)0x80070020))
+        {
+            // r-fix-cat-txn/att-file-failures-reacquired calls 96, 98, 100:
+            // locked source file (e.g. open .accdb) fails 0x800C000E (Number=-30020) from CDAO.Field and leaves AddNew dirty (subsequent Update -> 3058).
+            if (_frame.Mode == EditMode.AddNew)
+            {
+                _childAddNewDirty = true;
+            }
+            return CallResult.Fail(new Failure(
+                FailureKind.Dao,
+                unchecked((int)0x800C000E),
+                "CDAO.Field",
+                "<Unknown Error-message> HRESULT: &H800C000E",
+                HelpFile: "jeterr40.chm",
+                HelpContext: 4969980));
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return CallResult.Fail(Failure.Dao(3024, "DAO.Field", DaoErrors.FileNotFound(displayPath)));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AttachmentFileIo", $"LoadFromFile('{displayPath}') failed with {ex.GetType().Name}: {ex.Message}"));
+        }
+        if (_frame.Mode == EditMode.AddNew)
+        {
+            _childAddNewDirty = true;
+        }
         EditOutcome fdRes = _frame.AssignNative(col, new NativeValue(NativeKind.LongBinary) { Bytes = encoded });
         if (!fdRes.Succeeded)
         {
-            return MapEditFailure(fdRes);
+            return MapEditFailure(fdRes, "DAO.Field");
         }
         ColumnDescriptor? nameCol = _visibleColumns.FirstOrDefault(c => string.Equals(c.Name, "FileName", StringComparison.OrdinalIgnoreCase));
         if (nameCol is not null)
@@ -647,7 +796,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
             EditOutcome fnRes = _frame.AssignNative(nameCol, new NativeValue(NativeKind.Text) { Text = fileName });
             if (!fnRes.Succeeded)
             {
-                return MapEditFailure(fnRes);
+                return MapEditFailure(fnRes, "DAO.Field");
             }
         }
         ColumnDescriptor? typeCol = _visibleColumns.FirstOrDefault(c => string.Equals(c.Name, "FileType", StringComparison.OrdinalIgnoreCase));
@@ -656,7 +805,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
             EditOutcome ftRes = _frame.AssignNative(typeCol, new NativeValue(NativeKind.Text) { Text = fileType });
             if (!ftRes.Succeeded)
             {
-                return MapEditFailure(ftRes);
+                return MapEditFailure(ftRes, "DAO.Field");
             }
         }
         return CallResult.Nothing;
@@ -666,7 +815,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
     {
         if (_info.DaoComplexType != 101 || !string.Equals(col.Name, "FileData", StringComparison.OrdinalIgnoreCase))
         {
-            return Fail(3219, DaoErrors.InvalidOperation);
+            return CallResult.Fail(Failure.Dao(3219, "DAO.Field", DaoErrors.InvalidOperation));
         }
         byte[]? storedBytes = null;
         if (_frame is { Mode: not EditMode.None } f)
@@ -674,7 +823,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
             FieldResult buffered = f.Read(col);
             if (!buffered.Succeeded)
             {
-                return Fail(3021, DaoErrors.NoCurrentRecord);
+                return CallResult.Fail(Failure.Dao(3021, "DAO.Field", DaoErrors.NoCurrentRecord));
             }
             storedBytes = buffered.Value.Bytes?.ToArray();
         }
@@ -682,7 +831,9 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         {
             if (Bof || Eof)
             {
-                return Fail(3021, DaoErrors.NoCurrentRecord);
+                // r-cplx-rebuild/att-file-failures call 47 & r-fix-cat-txn/att-file-failures-reacquired call 73:
+                // SaveToFile on empty/EOF attachment child fails DAO 3021 from DAO.Field without IErrorInfo.
+                return CallResult.Fail(Failure.Dao(3021, "DAO.Field", DaoErrors.NoCurrentRecord));
             }
             using RowReader? reader = RowReader.Open(LiveSource(), _targetSession.Format, _flatTable, LiveExtent(), out TraversalFailure? openFail);
             if (reader is null)
@@ -693,16 +844,46 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
             FieldResult read = reader.Read(col);
             if (!read.Succeeded)
             {
-                return Fail(3021, DaoErrors.NoCurrentRecord);
+                return CallResult.Fail(Failure.Dao(3021, "DAO.Field", DaoErrors.NoCurrentRecord));
             }
             storedBytes = read.Value.Bytes?.ToArray();
         }
+        if (File.Exists(filePath))
+        {
+            // r-cplx-rebuild/att-file-failures call 23 & r-fix-cat-txn/att-file-failures-reacquired calls 23, 123:
+            // SaveToFile to an existing destination fails DAO 3839 (0x800A0EFF) from DAO.Field without overwriting.
+            return CallResult.Fail(new Failure(
+                FailureKind.Dao,
+                unchecked((int)0x800A0EFF),
+                "DAO.Field",
+                "The specified file exists already.",
+                HelpFile: null,
+                HelpContext: -1));
+        }
         if (storedBytes is not { Length: > 0 })
         {
-            return Fail(3219, DaoErrors.InvalidOperation);
+            return CallResult.Fail(Failure.Dao(3219, "DAO.Field", DaoErrors.InvalidOperation));
         }
         byte[] rawPayload = AttachmentBlobCodec.ExtractRawPayload(storedBytes);
-        File.WriteAllBytes(filePath, rawPayload);
+        try
+        {
+            using var fs = new FileStream(filePath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            fs.Write(rawPayload, 0, rawPayload.Length);
+        }
+        catch (IOException) when (File.Exists(filePath))
+        {
+            return CallResult.Fail(new Failure(
+                FailureKind.Dao,
+                unchecked((int)0x800A0EFF),
+                "DAO.Field",
+                "The specified file exists already.",
+                HelpFile: null,
+                HelpContext: -1));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AttachmentFileIo", $"SaveToFile('{filePath}') failed with {ex.GetType().Name}: {ex.Message}"));
+        }
         return CallResult.Nothing;
     }
 
@@ -723,13 +904,38 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
             return CallResult.Fail(Failure.NotModelled("NotModelled.Edit." + outcome.Open, outcome.Detail ?? outcome.Open.ToString()));
         }
         MutationError err = outcome.Error!.Value;
+        if (err.Number == MutationError.Duplicate)
+        {
+            // r-cplx-rebuild/att-load-variants calls 90, 102, 114 & r-cplx-rebuild/create-cx-mv-text call 82:
+            // duplicate value/FileName in a complex or attachment child Recordset2 fails DAO 3820 (0x800A0EEC),
+            // HelpFile=null, HelpContext=-1, without IErrorInfo.
+            return CallResult.Fail(new Failure(
+                FailureKind.Dao,
+                unchecked((int)0x800A0EEC),
+                "DAO.Recordset",
+                "You cannot enter that value because it duplicates an existing value in the multi-valued lookup or attachment field. Multi-valued lookup or attachment fields cannot contain duplicate values.",
+                HelpFile: null,
+                HelpContext: -1));
+        }
         return Fail(err.Number, err.Describe());
     }
 
-    internal void CloseFromDatabase() => Close();
+    internal void CloseFromDatabase() => Close(allowWhenParentInvalidated: true);
 
-    private CallResult Close()
+    private CallResult Close(bool allowWhenParentInvalidated = false)
     {
+        if (!allowWhenParentInvalidated && !_closed && _isParentClosed())
+        {
+            // r-fix-cat-txn/att-file-failures-reacquired calls 60, 110:
+            // calling Close() on a child Recordset2 invalidated by parent CancelUpdate/Update fails DAO 3420,
+            // while still releasing underlying edit/cursor resources immediately.
+            _database.UnregisterComplexChild(this);
+            _frame?.Dispose();
+            _frame = null;
+            _cursor?.Dispose();
+            _cursor = null;
+            return Fail(3420, DaoErrors.ObjectInvalid);
+        }
         if (!_closed)
         {
             _closed = true;
@@ -744,7 +950,6 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
 
     protected override void OnFinalRelease()
     {
-        _fields?.Release();
         _fields = null;
         _database.UnregisterComplexChild(this);
         if (!_closed)
@@ -776,6 +981,13 @@ internal sealed unsafe class ComplexChildFieldsObject : DaoObject, IDaoEnumerabl
         : base(Decl, Vtable, owner.Engine, "DAO.Fields")
     {
         _owner = owner;
+        _owner.AddRef();
+    }
+
+    protected override void OnFinalRelease()
+    {
+        _owner.NotifyFieldsReleased(this);
+        _owner.Release();
     }
 
     protected override OperationTable Table => Operations;

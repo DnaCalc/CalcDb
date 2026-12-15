@@ -574,6 +574,41 @@ public sealed class EditFrame : IDisposable
         {
             return _cursor.Read(column);
         }
+        ColumnSemantics cs = _table.Semantics.Columns[column.Ordinal];
+        if ((cs.CalculatedExpressionText is not null || column.CalculatedResultType is not null)
+            && cs.CalculatedStatus == CalculatedBindStatus.Admitted
+            && cs.Calculated is not null
+            && column.CalculatedResultType is byte resultType)
+        {
+            // r-cplx-rebuild/calc-source-data-change call 29: reading a calculated column during Edit/AddNew
+            // evaluates its expression live against the uncommitted candidate buffer before rs.Update().
+            bool allowsInlineError = resultType is not (NativeTypes.Memo or NativeTypes.Ole);
+            if (!cs.Calculated.TryEvaluate(_candidate, out NativeVariant evalValue, out int? aceError, out _))
+            {
+                int? inlineError = aceError switch
+                {
+                    6 or 11 or 13 => aceError,
+                    3464 => 13,
+                    _ => null,
+                };
+                if (allowsInlineError && inlineError is { } errCode)
+                {
+                    return new FieldResult(NativeValue.OfCalculatedError(errCode), null);
+                }
+            }
+            else
+            {
+                ConversionResult converted = AssignmentConversion.ConvertCalculated(evalValue, resultType, _table.Lcid, out int? convError);
+                if (converted.Succeeded)
+                {
+                    return new FieldResult(converted.Value, null);
+                }
+                if (allowsInlineError && convError is 6 or 11 or 13)
+                {
+                    return new FieldResult(NativeValue.OfCalculatedError(convError.Value), null);
+                }
+            }
+        }
         ref EditCell cell = ref _cells[column.Ordinal];
         return new FieldResult(cell.State == CellState.Unset ? NativeValue.Null : cell.Value, null);
     }
@@ -1134,24 +1169,40 @@ public sealed class EditFrame : IDisposable
             {
                 if (s.AutoNumber is { } nullAuto)
                 {
+                    bool recordedComplexFlatNullIndex = nullPhys == 2
+                        && s.Table.Columns.Any(c => (c.ExtendedFlags & 0x08) != 0)
+                        && s.Table.LogicalIndexes.Any(l => l.PhysicalNumber == 2
+                            && string.Equals(l.Name, "IdxFKPrimaryScalar", StringComparison.Ordinal));
+                    PrivateOverlay? liveOverlay = _workspace.OverlayOf(nullWriter.File);
+                    using PagePin? liveTdefPin = (liveOverlay is not null
+                        ? new PageSource(nullWriter.File, liveOverlay).Pin(s.Table.FirstPage)
+                        : nullWriter.File.Pin(s.Table.FirstPage)).Pin;
+                    ulong liveRowCount = liveTdefPin is not null
+                        ? FormatDescriptor.Jet4Family.TableDef.RowCount.Read(liveTdefPin.Bytes)
+                        : (ulong)s.Table.RowCount;
                     if (_workspace.Depth > 0
-                        || nullPhys != 0
+                        || (nullPhys != 0 && !recordedComplexFlatNullIndex)
                         || _cells[nullAuto.Ordinal].Assigned
                         || _table.Counter is not { Increment: 1 } nullCounter
-                        || !nullWriter.IsAccdb(_workspace.OverlayOf(nullWriter.File))
-                        || s.Table.RowCount != 0)
+                        || !nullWriter.IsAccdb(liveOverlay)
+                        || liveRowCount != 0)
                     {
                         return new UpdateOutcome(null, MutationOpen.CounterWrite, $"a 3058 Null-in-index refusal on AutoNumber table {s.TableName} is not recorded (r-fix-fmt-sort/sort3b-nulls-refusals, r-q72-q5)");
                     }
                     IReadOnlyList<uint> reservedPool = _workspace.SessionReservedPages(nullWriter.File);
-                    if (reservedPool.Count == 0)
+                    bool exclusiveComplexFlatZeroPage = reservedPool.Count == 0
+                        && recordedComplexFlatNullIndex
+                        && _workspace.IsExclusiveSession(nullWriter.File)
+                        && !_workspace.InStatement;
+                    if (reservedPool.Count == 0 && !exclusiveComplexFlatZeroPage)
                     {
                         return new UpdateOutcome(null, MutationOpen.CounterWrite, $"a 3058 Null-in-index refusal on AutoNumber table {s.TableName} without an active session extent reservation is not recorded (r-q72-q5)");
                     }
-                    // R-FMT-2 / R-EDIT-1 / R-TXN-1 (evidence/r-q72-polish-ready-gate/excl-mdb-index-append-appendonly-and-calc-spill/r-q72-q5.a1.json DX1):
-                    // shared ACCDB depth-0 generated unit-increment AutoNumber 3058 on empty table DX1 persists AutoNumber
-                    // floor 0 -> 1 on TableDef and consumes 1 reserved page into PendingRolledBackPages so the next valid
-                    // insert gets S=2 and allocates the following page.
+                    // R-FMT-2 / R-EDIT-1 / R-TXN-1 (evidence/r-q72-polish-ready-gate/excl-mdb-index-append-appendonly-and-calc-spill/r-q72-q5.a1.json DX1;
+                    // evidence/r-fix-cat-txn/create-cx-types-accdb 4bc0cb15ada7 Page 112 MDecimal f_*_V, Pages 119-120):
+                    // shared ACCDB depth-0 generated unit-increment AutoNumber 3058 on an empty table persists AutoNumber
+                    // floor and prior-index UniqueEntryCount increments on TableDef and consumes 1 reserved page into PendingRolledBackPages;
+                    // exclusive ACCDB CreateDatabase on empty complex flat table allocates 1 zeroed rolled-back page on Page 1.
                     var autoCandidateValues = new NativeValue[_cells.Length];
                     for (int i = 0; i < autoCandidateValues.Length; i++)
                     {
@@ -1173,19 +1224,38 @@ public sealed class EditFrame : IDisposable
                     {
                         return new UpdateOutcome(null, MutationOpen.Publication, autoSideEffect.NotWritten);
                     }
+                    IReadOnlyList<PageEdit> publishEdits = autoCompiled.Edits;
+                    IReadOnlyList<LockResource> publishFootprint = autoCompiled.Footprint;
+                    uint allocatedZeroPage = 0;
+                    if (exclusiveComplexFlatZeroPage)
+                    {
+                        FormatDescriptor fd = FormatDescriptor.Jet4Family;
+                        PrivateOverlay? seen = _workspace.OverlayOf(nullWriter.File);
+                        ulong extent = PageAllocator.ExtentOf(nullWriter.File, nullWriter.File.KnownExtentPages, seen);
+                        var alloc = new PageAllocator(nullWriter.File, fd, extent, []);
+                        List<PageEdit> extraEdits = [.. autoCompiled.Edits];
+                        if (!alloc.TryAllocate(seen, extraEdits, out allocatedZeroPage, out string? allocFail))
+                        {
+                            return new UpdateOutcome(null, MutationOpen.Publication, allocFail);
+                        }
+                        extraEdits.Add(new PageEdit(allocatedZeroPage, new WholePage(new byte[fd.PageSize]), PageRole.Data));
+                        List<LockResource> extraFootprint = [.. autoCompiled.Footprint, new LockResource(fd.Map.GlobalMapPage, LockPurpose.Map), new LockResource(allocatedZeroPage, LockPurpose.DataPage)];
+                        publishEdits = extraEdits;
+                        publishFootprint = extraFootprint;
+                    }
                     (MutationOpen autoOpen, string? autoDetail) = _workspace.InStatement
                         ? _workspace.RecordStatementSideEffect(
                             nullWriter.File,
-                            autoCompiled.Edits,
-                            autoCompiled.Footprint,
+                            publishEdits,
+                            publishFootprint,
                             ConflictSource,
                             out MutationError? autoPubError,
                             allowJet4Mdb: false,
                             targetHasAutoNumber: true)
                         : _workspace.PublishNonTransactional(
                             nullWriter.File,
-                            autoCompiled.Edits,
-                            autoCompiled.Footprint,
+                            publishEdits,
+                            publishFootprint,
                             CommitMode.Immediate,
                             ConflictSource,
                             out autoPubError);
@@ -1197,14 +1267,21 @@ public sealed class EditFrame : IDisposable
                     {
                         return new UpdateOutcome(null, autoOpen, autoDetail);
                     }
+                    if (exclusiveComplexFlatZeroPage)
+                    {
+                        nullWriter.File.NoteExtent((ulong)allocatedZeroPage + 1);
+                    }
                     if (_workspace.InStatement)
                     {
                         _workspace.SaveStatementCounterBefore(nullCounter, _counterBeforeAddNew);
                     }
                     nullCounter.Observe(autoCandidateValues[nullAuto.Ordinal].Integer);
-                    _workspace.RecordReservedPageRollback(nullWriter.File, [reservedPool[0]], []);
+                    if (reservedPool.Count > 0)
+                    {
+                        _workspace.RecordReservedPageRollback(nullWriter.File, [reservedPool[0]], []);
+                    }
                 }
-                if (nullPhys > 0)
+                else if (nullPhys > 0)
                 {
                     if (_workspace.Depth > 0)
                     {
@@ -2119,7 +2196,7 @@ public sealed class EditFrame : IDisposable
                 }
                 startedTxn = true;
             }
-            for (; !_cursor.Eof; )
+            for (; !_cursor.Eof;)
             {
                 UpdateOutcome outcome = Delete();
                 if (!outcome.Succeeded)

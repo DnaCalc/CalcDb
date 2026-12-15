@@ -32,6 +32,9 @@ internal interface IDatabaseRecordset
     /// <summary>How this recordset holds local table <paramref name="table"/> against a DDL statement of its Database (<see cref="TableHold"/>).</summary>
     TableHold Holds(string table);
 
+    /// <summary>Whether this open recordset holds a linked table backed by <paramref name="targetSession"/> and <paramref name="sourceTableName"/>.</summary>
+    bool HoldsLinkedTarget(ComDatabaseSession targetSession, string sourceTableName) => false;
+
     /// <summary>Whether this open recordset holds <c>dbDenyWrite</c> on local table <paramref name="table"/>.</summary>
     bool DeniesWrite(string table) => false;
 

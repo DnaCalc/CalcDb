@@ -9,10 +9,17 @@ namespace CalcDb.Catalog;
 public sealed partial class SchemaWriter
 {
     private const short AttachedTableObjectType = 6;
+    private const int AttachedSavePwdFlags = 0x20000000;
     private const int HiddenComplexTableFlags = unchecked((int)0x8000000A);
     private const int VersionHistoryComplexTypeFlags = unchecked((int)0x80000003);
-    private const int ComplexTypeTextObjectId = 37;
+    private const int ComplexTypeByteObjectId = 23;
+    private const int ComplexTypeShortObjectId = 25;
     private const int ComplexTypeLongObjectId = 27;
+    private const int ComplexTypeSingleObjectId = 29;
+    private const int ComplexTypeDoubleObjectId = 31;
+    private const int ComplexTypeGuidObjectId = 33;
+    private const int ComplexTypeDecimalObjectId = 35;
+    private const int ComplexTypeTextObjectId = 37;
     private const int ComplexTypeAttachmentObjectId = 39;
     private const byte ComplexColumnFlags = 0x07;
     private const byte ComplexHiddenExtendedFlags = 0x20;
@@ -45,9 +52,9 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"CreateLinkedTable on {request.Route} route is not recorded"), default, _pageCount);
         }
-        if (request.Connect is not null)
+        if (request.Connect is not null && !IsRecordedAccessLinkedConnect(request.Connect, request.SavePassword))
         {
-            return new SchemaOutcome(new SchemaRefusal(null, "CreateLinkedTable with non-null MSysObjects.Connect (e.g. ODBC) is not recorded"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, "CreateLinkedTable with non-Access MSysObjects.Connect (e.g. ODBC) is not recorded"), default, _pageCount);
         }
         if (!IsValidName(request.Name))
         {
@@ -79,7 +86,7 @@ public sealed partial class SchemaWriter
         AcceptOutcome accepted = workspace.AcceptSchemaChange(
             _cache,
             ObjectSemantics,
-            p => CompileCreateLinkedTable(p, aces, linkId, request.Name, request.ForeignName, request.DatabasePath, dateCreateBits, dateUpdateBits, sessionReserved, out extent));
+            p => CompileCreateLinkedTable(p, aces, linkId, request.Name, request.ForeignName, request.DatabasePath, request.Connect, request.SavePassword, dateCreateBits, dateUpdateBits, sessionReserved, out extent));
         return new SchemaOutcome(null, accepted, extent, PublishedAny: Published(accepted));
     }
 
@@ -106,9 +113,9 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"RefreshLink on {request.Route} route is not recorded"), default, _pageCount);
         }
-        if (request.Connect is not null)
+        if (request.Connect is not null && !IsRecordedAccessLinkedConnect(request.Connect, request.SavePassword))
         {
-            return new SchemaOutcome(new SchemaRefusal(null, "RefreshLink with non-null MSysObjects.Connect (e.g. ODBC) is not recorded"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, "RefreshLink with non-Access MSysObjects.Connect (e.g. ODBC) is not recorded"), default, _pageCount);
         }
         if (string.IsNullOrWhiteSpace(request.DatabasePath))
         {
@@ -146,7 +153,7 @@ public sealed partial class SchemaWriter
         AcceptOutcome accepted = workspace.AcceptSchemaChange(
             _cache,
             ObjectSemantics,
-            p => CompileRefreshLinkedTable(p, aces, entry, newLinkId, request.DatabasePath, dateCreateBits, dateUpdateBits, sessionReserved, out extent));
+            p => CompileRefreshLinkedTable(p, aces, entry, newLinkId, request.DatabasePath, request.Connect, request.SavePassword, dateCreateBits, dateUpdateBits, sessionReserved, out extent));
         return new SchemaOutcome(null, accepted, extent, PublishedAny: Published(accepted));
     }
 
@@ -214,6 +221,9 @@ public sealed partial class SchemaWriter
         return id;
     }
 
+    private static bool IsRecordedAccessLinkedConnect(string connect, bool savePassword) =>
+        savePassword && connect.StartsWith("MS Access;PWD=", StringComparison.OrdinalIgnoreCase);
+
     private CompiledChange CompileCreateLinkedTable(
         FileParticipant p,
         TableDefinition aces,
@@ -221,6 +231,8 @@ public sealed partial class SchemaWriter
         string name,
         string foreignName,
         string databasePath,
+        string? connect,
+        bool savePassword,
         ulong dateCreateBits,
         ulong dateUpdateBits,
         IReadOnlyList<uint> sessionReserved,
@@ -234,7 +246,7 @@ public sealed partial class SchemaWriter
             return NotWritten("page 0 could not be read for the SID keystream");
         }
         byte[] keystream = DefaultAdminSecurity.Keystream(page0, _d);
-        if (!InsertLinkedObjectAndAces(work, allocator, aces, keystream, linkId, _catalog.TablesContainer!.Value, name, foreignName, databasePath, dateCreateBits, dateUpdateBits))
+        if (!InsertLinkedObjectAndAces(work, allocator, aces, keystream, linkId, _catalog.TablesContainer!.Value, name, foreignName, databasePath, connect, savePassword, dateCreateBits, dateUpdateBits))
         {
             return work.NotWritten();
         }
@@ -247,6 +259,8 @@ public sealed partial class SchemaWriter
         CatalogEntry entry,
         int newLinkId,
         string newDatabasePath,
+        string? connect,
+        bool savePassword,
         ulong dateCreateBits,
         ulong dateUpdateBits,
         IReadOnlyList<uint> sessionReserved,
@@ -265,7 +279,7 @@ public sealed partial class SchemaWriter
         {
             return work.NotWritten();
         }
-        if (!InsertLinkedObjectAndAces(work, allocator, aces, keystream, newLinkId, entry.ParentId, entry.Name, entry.ForeignName!, newDatabasePath, dateCreateBits, dateUpdateBits))
+        if (!InsertLinkedObjectAndAces(work, allocator, aces, keystream, newLinkId, entry.ParentId, entry.Name, entry.ForeignName!, newDatabasePath, connect, savePassword, dateCreateBits, dateUpdateBits))
         {
             return work.NotWritten();
         }
@@ -315,6 +329,8 @@ public sealed partial class SchemaWriter
         string name,
         string foreignName,
         string databasePath,
+        string? connect,
+        bool savePassword,
         ulong dateCreateBits,
         ulong dateUpdateBits)
     {
@@ -325,10 +341,15 @@ public sealed partial class SchemaWriter
         Set(objects, row, "ParentId", Long(parentId));
         Set(objects, row, "Name", new NativeValue(NativeKind.Text) { Text = name });
         Set(objects, row, "Type", new NativeValue(NativeKind.Integer) { Integer = AttachedTableObjectType });
-        Set(objects, row, "Flags", Long(NewTableFlags));
+        // r-enc-link/create-linked (71871f1208ea): dbAttachSavePWD sets Flags bit 0x20000000 and Connect="MS Access;PWD=...;".
+        Set(objects, row, "Flags", Long(NewTableFlags | (savePassword ? AttachedSavePwdFlags : 0)));
         Set(objects, row, "DateCreate", new NativeValue(NativeKind.DateTime) { Bits = dateCreateBits });
         Set(objects, row, "DateUpdate", new NativeValue(NativeKind.DateTime) { Bits = dateUpdateBits });
         Set(objects, row, "Owner", new NativeValue(NativeKind.Binary) { Bytes = DefaultAdminSecurity.Mask(DefaultAdminSecurity.Admin, keystream) });
+        if (connect is not null)
+        {
+            Set(objects, row, "Connect", new NativeValue(NativeKind.Text) { Text = connect });
+        }
         Set(objects, row, "Database", new NativeValue(NativeKind.Text) { Text = databasePath });
         Set(objects, row, "ForeignName", new NativeValue(NativeKind.Text) { Text = foreignName });
         if (!work.Insert(this, objects, row, out _, extent: allocator.ExtentPages, externalAllocator: allocator))
@@ -374,7 +395,7 @@ public sealed partial class SchemaWriter
         }
         if (workspace.Depth > 0
             || route != SchemaRoute.Dao
-            || (workspace.IsExclusiveSession(_cache) && f.Type is not (NewFieldType.ComplexText or NewFieldType.ComplexLong or NewFieldType.Attachment)))
+            || (workspace.IsExclusiveSession(_cache) && !IsComplexFieldType(f.Type)))
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"adding complex or AppendOnly field '{f.Name}' inside BeginTrans, exclusive session, or on {route} is not recorded"), default, _pageCount);
         }
@@ -391,7 +412,7 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"adding complex/AppendOnly field '{f.Name}' with Required/AllowZeroLength/UnicodeCompression/Expression is not recorded"), default, _pageCount);
         }
-        if (f.Type is not (NewFieldType.ComplexText or NewFieldType.ComplexLong or NewFieldType.Attachment) && !(f.Type == NewFieldType.Memo && f.AppendOnly))
+        if (!IsComplexFieldType(f.Type) && !(f.Type == NewFieldType.Memo && f.AppendOnly))
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"AppendOnly on {f.Type} field '{f.Name}' is not recorded (only Memo supports AppendOnly)"), default, _pageCount);
         }
@@ -422,7 +443,7 @@ public sealed partial class SchemaWriter
             return new SchemaOutcome(new SchemaRefusal(null, "MSysComplexColumns: " + ccReadFail), default, _pageCount);
         }
 
-        if (f.Type is NewFieldType.ComplexText or NewFieldType.ComplexLong or NewFieldType.Attachment)
+        if (IsComplexFieldType(f.Type))
         {
             int nextComplexId = existingComplexRows.Count == 0 ? 1 : existingComplexRows.Max(r => (int)r[0].Integer) + 1;
             string guid32 = (flatGuidOverride ?? Guid.NewGuid()).ToString("N").ToUpperInvariant();
@@ -1193,10 +1214,16 @@ public sealed partial class SchemaWriter
             return work.NotWritten();
         }
 
-        // Insert MSysComplexColumns row (ComplexTypeObjectID = 37 for Text, 27 for Long, 39 for Attachment).
+        // Insert MSysComplexColumns row (23=Byte, 25=Short, 27=Long, 29=Single, 31=Double, 33=GUID, 35=Decimal, 37=Text, 39=Attachment).
         int complexTypeObjectId = f.Type switch
         {
+            NewFieldType.ComplexByte => ComplexTypeByteObjectId,
+            NewFieldType.ComplexShort => ComplexTypeShortObjectId,
             NewFieldType.ComplexLong => ComplexTypeLongObjectId,
+            NewFieldType.ComplexSingle => ComplexTypeSingleObjectId,
+            NewFieldType.ComplexDouble => ComplexTypeDoubleObjectId,
+            NewFieldType.ComplexGuid => ComplexTypeGuidObjectId,
+            NewFieldType.ComplexDecimal => ComplexTypeDecimalObjectId,
             NewFieldType.Attachment => ComplexTypeAttachmentObjectId,
             _ => ComplexTypeTextObjectId,
         };
@@ -1546,8 +1573,14 @@ public sealed partial class SchemaWriter
         TableDefSpec flatSpec;
         uint[][] mapRows;
         string lvPropColName;
-        if (fieldType == NewFieldType.ComplexText)
+        if (fieldType is NewFieldType.ComplexText or NewFieldType.ComplexDecimal)
         {
+            // r-q2-ado-misc/create-cx (7391ca9d) & r-fix-cat-txn/create-cx-types-accdb (4bc0cb15ada7):
+            // dbComplexText(109) and dbComplexDecimal(108) both use VarCols=3 with variable Value column
+            // (Text: Type=0x0A, Flags=0x02, Len=510, TypeInfo=sortInfo; Decimal: Type=0x10, Flags=0x02, Len=9, TypeInfo=0x00000012).
+            byte valueNativeType = fieldType == NewFieldType.ComplexDecimal ? NativeTypes.Numeric : NativeTypes.Text;
+            uint valueTypeInfo = fieldType == NewFieldType.ComplexDecimal ? 0x00000012u : sortInfo;
+            ushort valueLength = fieldType == NewFieldType.ComplexDecimal ? (ushort)9 : (ushort)510;
             flatSpec = new TableDefSpec(
                 TableType: UserTableType,
                 RowCount: 0,
@@ -1561,7 +1594,7 @@ public sealed partial class SchemaWriter
                     new(idColName, NativeTypes.Long, 2, 2, 0, 0, VariableColumnFlags, 0x08, 0, 4),
                     // ACE 16 writes FixedOffset=0 on the variable-slot-only complex FK scalar column (evidence/r-q2-ado-misc/create-cx 7391ca9d page 45).
                     new(fkColName, NativeTypes.Long, 1, 1, 0, 0, FlatFkScalarColumnFlags, 0x04, 0, 4),
-                    new("Value", NativeTypes.Text, 0, 0, 0, sortInfo, VariableColumnFlags, 0x00, 0, 510),
+                    new("Value", valueNativeType, 0, 0, 0, valueTypeInfo, VariableColumnFlags, 0x00, 0, valueLength),
                 ],
                 PhysicalIndexes:
                 [
@@ -1579,11 +1612,22 @@ public sealed partial class SchemaWriter
             mapRows = [[], [], [leaf0], [leaf1], [leaf2]];
             lvPropColName = "Value";
         }
-        else if (fieldType == NewFieldType.ComplexLong)
+        else if (fieldType is NewFieldType.ComplexByte or NewFieldType.ComplexShort or NewFieldType.ComplexLong
+            or NewFieldType.ComplexSingle or NewFieldType.ComplexDouble or NewFieldType.ComplexGuid)
         {
-            // evidence/r-q68-ready-gate/edit-pub-and-cx-history-persist-accdb (pgcx1 f_*_Nums):
-            // dbComplexLong(104) writes fixed Value (Flags=0x03, len=4, off=0, sortInfo),
+            // evidence/r-q68-ready-gate/edit-pub-and-cx-history-persist-accdb (pgcx1 f_*_Nums)
+            // and evidence/r-fix-cat-txn/create-cx-types-accdb (4bc0cb15ada7):
+            // fixed scalar complex types (102..107) write fixed Value (Flags=0x03, off=0, sortInfo, len=1/2/4/4/8/16),
             // <Host>_<Col> (Flags=0x06, ext=0x04, var=0, len=4), and _<Col> (Flags=0x02, ext=0x08, var=1, len=4).
+            (byte valueNativeType, ushort valueLength) = fieldType switch
+            {
+                NewFieldType.ComplexByte => (NativeTypes.Byte, (ushort)1),
+                NewFieldType.ComplexShort => (NativeTypes.Integer, (ushort)2),
+                NewFieldType.ComplexLong => (NativeTypes.Long, (ushort)4),
+                NewFieldType.ComplexSingle => (NativeTypes.Single, (ushort)4),
+                NewFieldType.ComplexDouble => (NativeTypes.Double, (ushort)8),
+                _ => (NativeTypes.Guid, (ushort)16),
+            };
             flatSpec = new TableDefSpec(
                 TableType: UserTableType,
                 RowCount: 0,
@@ -1596,7 +1640,7 @@ public sealed partial class SchemaWriter
                 [
                     new(idColName, NativeTypes.Long, 2, 1, 0, 0, VariableColumnFlags, 0x08, 0, 4),
                     new(fkColName, NativeTypes.Long, 1, 0, 0, 0, FlatFkScalarColumnFlags, 0x04, 0, 4),
-                    new("Value", NativeTypes.Long, 0, 0, 0, sortInfo, FixedColumnFlags, 0x00, 0, 4),
+                    new("Value", valueNativeType, 0, 0, 0, sortInfo, FixedColumnFlags, 0x00, 0, valueLength),
                 ],
                 PhysicalIndexes:
                 [
