@@ -480,7 +480,9 @@ public sealed class QueryDefBytesReplayTests
     [InlineData("SELECT ID FROM T HAVING Count(ID) > 1", "NotModelled.QueryDefHaving")]
     [InlineData("SELECT ID FROM T, U", "NotModelled.QueryDefMultipleSources")]
     [InlineData("SELECT ID FROM (SELECT ID FROM T)", "NotModelled.QueryDefSubquery")]
-    [InlineData("SELECT ID FROM T WITH OWNERACCESS OPTION", "NotModelled.QueryDefOwnerAccess")]
+    // Plain SELECT ... WITH OWNERACCESS OPTION is admitted per r-q-expr-sql/act-owneraccess-routes (#41 ACCDB, #181 MDB);
+    // combining WITH OWNERACCESS OPTION with WHERE/clauses stays refused as NotModelled.QueryDefOwnerAccess.
+    [InlineData("SELECT ID FROM T WHERE ID = 1 WITH OWNERACCESS OPTION", "NotModelled.QueryDefOwnerAccess")]
     [InlineData("TRANSFORM Count(ID) SELECT V FROM T GROUP BY V PIVOT W IN ('a','b')", "NotModelled.QueryDefPivotIn")]
     [InlineData("SELECT ID FROM T UNION SELECT ID FROM T UNION SELECT ID FROM T UNION SELECT ID FROM T", "NotModelled.QueryDefMultiUnion")]
     [InlineData("DROP TABLE T", "NotModelled.QueryDefDdlStatement")]

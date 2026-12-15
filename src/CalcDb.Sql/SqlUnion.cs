@@ -8,7 +8,14 @@ namespace CalcDb.Sql;
 /// How a union column converts each arm's value (II-11 §15: the arm-to-output conversion policy): to the column's
 /// VARIANT type, with its DAO type.
 /// </summary>
-internal readonly record struct UnionConversion(VarType Target, int DaoType, bool NullToFalse = false, VarType RawBytesSource = VarType.Empty);
+internal readonly record struct UnionConversion(
+    VarType Target,
+    int DaoType,
+    bool NullToFalse = false,
+    VarType RawBytesSource = VarType.Empty,
+    byte? DecimalPrecision = null,
+    byte? DecimalScale = null,
+    byte? TopLevelUnionAllDecimalScale = null);
 
 /// <summary>
 /// The output type of a union column (qualified.md R-SQL-1 SQL-UNION-01..04 and the Null-first follow-up;
@@ -73,6 +80,49 @@ internal static class UnionTypes
             // all-Null UNION ALL has Type 9 (dbBinary), Size 510, and all-Null distinct UNION deduplicates to 1 Null row.
             conversion = new UnionConversion(VarType.Array | VarType.UI1, 9);
             size = 510;
+            return null;
+        }
+        if (!hasNull && types.All(static t => t is 5 or 20) && types.Contains(5) && types.Contains(20))
+        {
+            // r-fix-expr-sql/union-types-decimal (#7, #25, #43, #61) and r-fix-expr-sql/eq-decimal-bigint-groups (#76, #94):
+            // Currency (5) + DECIMAL(18, 4) (20) takes the first arm's type: Currency first -> Type 5 Size 8;
+            // DECIMAL(18, 4) first -> Type 20 Size 16 (Precision 22, Scale 4; distinct UNION & derived GROUP BY keep scale 4,
+            // while top-level UNION ALL rescales values to scale 10). Other Decimal precisions/scales stay refused.
+            bool allRecorded18Scale4 = true;
+            for (int a = 0; a < arms.Count; a++)
+            {
+                ResultColumn c = arms[a].ColumnList[column];
+                if (c.FieldType != 20)
+                {
+                    continue;
+                }
+                byte? prec = c.DecimalPrecision ?? c.SourceColumn?.Column.NumericPrecision;
+                byte? scale = c.DecimalScale ?? c.SourceColumn?.Column.NumericScale;
+                if (prec != 18 || scale != 4)
+                {
+                    allRecorded18Scale4 = false;
+                    break;
+                }
+            }
+            if (!allRecorded18Scale4)
+            {
+                return Open("Decimal + Currency UNION over a Decimal column other than DECIMAL(18,4): scale rule is not recorded");
+            }
+            if (types[0] == 5)
+            {
+                conversion = Of(5);
+                size = 8;
+                return null;
+            }
+            conversion = new UnionConversion(VarType.Decimal, 20, DecimalPrecision: 22, DecimalScale: 4, TopLevelUnionAllDecimalScale: 10);
+            size = 16;
+            return null;
+        }
+        if (!hasNull && armAll.All(static all => all) && types.All(static t => t is 7 or 16) && types.Contains(7) && types.Contains(16))
+        {
+            // r-fix-expr-sql/eq-decimal-bigint-groups (#112, #130): BigInt (16) UNION ALL Double (7) in either order widens to Double (7, Size 8).
+            conversion = Of(7);
+            size = 8;
             return null;
         }
         if (Widen(types) is not int type)
