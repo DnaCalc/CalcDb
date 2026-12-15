@@ -386,7 +386,9 @@ internal sealed unsafe class QueryDefObject : DaoObject
         if (BoundParameters is not { } newBound)
         {
             InvalidatePriorParameters(priorParams, priorValuesByName);
-            bool deny = family == QueryFamily.Crosstab && _planFailure is { IsNotModelled: false };
+            // evidence/r-expr-1/a-optional-arguments (7b1e2e3cf6.a1 #84.count, #85, #123.count, #124):
+            // Both Crosstab and Select QueryDefs surface deterministic ACE bind failures on Parameters.Count / Item.
+            bool deny = family is QueryFamily.Crosstab or QueryFamily.Select && _planFailure is { IsNotModelled: false };
             string? gap = deny ? null : _planFailure is { } f
                 ? $"the Parameters of '{CurrentName}' whose SQL does not bind here: {f.NotModelled ?? f.Number.ToString(System.Globalization.CultureInfo.InvariantCulture)} {f.Message}"
                 : $"the Parameters of a {family?.ToString() ?? "unclassified"} query (the binder reads SELECT; W-07/actions)";
@@ -1351,7 +1353,9 @@ internal sealed unsafe class QueryDefObject : DaoObject
         Plan();
         if (BoundParameters is not { } parameters)
         {
-            bool deny = family == QueryFamily.Crosstab && _planFailure is { IsNotModelled: false };
+            // evidence/r-expr-1/a-optional-arguments (7b1e2e3cf6.a1 #84.count, #85, #123.count, #124):
+            // Both Crosstab and Select QueryDefs surface deterministic ACE bind failures on Parameters.Count / Item.
+            bool deny = family is QueryFamily.Crosstab or QueryFamily.Select && _planFailure is { IsNotModelled: false };
             return _parameters = new DefinitionCollection(DaoTypes.Parameters, "DAO.Parameters", Database, [], (c, i) => throw new InvalidOperationException("no parameters"))
             {
                 ClosedSource = "DAO.QueryDef",

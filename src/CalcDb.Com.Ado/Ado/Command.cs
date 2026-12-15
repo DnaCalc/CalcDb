@@ -1248,14 +1248,17 @@ internal sealed unsafe class ParameterObject : AdoObject
         {
             if (hr == HResults.DISP_E_OVERFLOW)
             {
-                // r-fix-wire-ado/ado-command-parameters-fresh #23/#47/#71/#95, r-wire/ado-command-parameters #151/#249:
+                // r-fix-wire-ado/ado-command-parameters-fresh #23/#47/#71/#95, r-wire/ado-command-parameters #151/#249,
+                // r-oledb-odbc/param-types-insert #202 (Command.CreateParameter("q1", 3, 1, 0, 3000000000.0)):
                 // Parameter.Value overflow (I4 -> adSmallInt(2), R8 -> adInteger(3), R8 -> adSingle(4), R8 -> adCurrency(6))
-                // fails 0x8002000A Provider "Out of present range." (helpContext 1240640, IErrorInfo = _Parameter IID) and keeps previous Value.
-                if (ReferenceEquals(source, this)
-                    && ((Type == 2 && given == VarType.I4)
-                        || (Type == 3 && given == VarType.R8)
-                        || (Type == 4 && given == VarType.R8)
-                        || (Type == 6 && given == VarType.R8)))
+                // and Command.CreateParameter R8 -> adInteger(3) overflow fail 0x8002000A Provider "Out of present range."
+                // (helpContext 1240640, IErrorInfo = source IID) and keep previous Value.
+                if ((ReferenceEquals(source, this)
+                        && ((Type == 2 && given == VarType.I4)
+                            || (Type == 3 && given == VarType.R8)
+                            || (Type == 4 && given == VarType.R8)
+                            || (Type == 6 && given == VarType.R8)))
+                    || (source is CommandObject && Type == 3 && given == VarType.R8))
                 {
                     return CallResult.Fail(AdoObject.ProviderFailure(AdoObject.HResultOutOfRange, "Out of present range.", source.Declaration.Iid));
                 }

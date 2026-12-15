@@ -1094,6 +1094,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
     private int _isolationLevel = 4096; // adXactReadCommitted
     private int _attributes;
     private bool _failedOpenModeRefreshPending;
+    private bool _unrecordedFailedOpenModeStringPending;
     private bool _connectionStringFromFailedOpen;
     private bool _isPersistenceOpen;
     internal interface IConnectionAsyncOperation
@@ -1235,6 +1236,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
         public int? LockingMode { get; init; }
         public bool IsAce { get; init; }
         public bool PersistSecurityInfo { get; init; }
+        public bool StripExtendedProperties { get; init; }
         public int Scode { get; init; }
         public string? Description { get; init; }
         public int HelpContext { get; init; }
@@ -1804,6 +1806,10 @@ internal sealed unsafe class ConnectionObject : AdoObject
             }
             return BuildOpenConnectionString(_pinned!.Value.Name, s.DataSource, s.EffectiveMode, s.EngineType, lockingMode, s.OpenInitValues);
         }
+        if (_unrecordedFailedOpenModeStringPending)
+        {
+            return NotImplemented($"Connection.ConnectionString materialized after failed Open with Mode={_mode} (not recorded)");
+        }
         return _connectionString is { } text ? Text(text) : CallResult.OfOwnedBstr(0);
     }
 
@@ -1825,6 +1831,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
         }
         _connectionString = text;
         _failedOpenModeRefreshPending = false;
+        _unrecordedFailedOpenModeStringPending = false;
         _connectionStringFromFailedOpen = false;
         return CallResult.Nothing;
     }
@@ -1861,6 +1868,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
             return NotImplemented($"Connection.Mode = {mode} (not asked)");
         }
         _mode = mode;
+        _unrecordedFailedOpenModeStringPending = false;
         return CallResult.Nothing;
     }
 
@@ -2070,11 +2078,16 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 if (_failedOpenModeRefreshPending && string.IsNullOrEmpty(_connectionString) && _mode != 0)
                 {
                     // r-ado-1b/conn-datasource-spellings sp_extended: reading Properties after a failed ACE open with Mode set materializes Provider+Mode;.
-                    if (TryFormatMode(_mode) is not { } modeName)
+                    // r-oledb-odbc/prop-modes #102, #240, #286, #332: Modes 2, 5, 11, 15 still expose closed Properties ("Mode", "Jet OLEDB:Database Locking Mode");
+                    // defer any unrecorded Mode ConnectionString materialization until ConnectionString is actually read.
+                    if (TryFormatMode(_mode) is { } modeName)
                     {
-                        return NotImplemented($"Connection.Properties materializing ConnectionString with Mode={_mode} (not asked)");
+                        _connectionString = $"Provider={effective.Name};Mode={modeName};";
                     }
-                    _connectionString = $"Provider={effective.Name};Mode={modeName};";
+                    else
+                    {
+                        _unrecordedFailedOpenModeStringPending = true;
+                    }
                     _failedOpenModeRefreshPending = false;
                 }
                 return Object(_properties ??= CreateProperties(AceProperties.CreateClosed(_mode == 0 ? null : _mode)));
@@ -2214,6 +2227,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
             _isPersistenceOpen = true;
             _pinned = new EffectiveProvider(ProviderRoute.Persistence, "MSPersist.1", "MSPersist open");
             _failedOpenModeRefreshPending = false;
+            _unrecordedFailedOpenModeStringPending = false;
             _connectionStringFromFailedOpen = false;
             ErrorsCollection.Clear();
             return CallResult.Nothing;
@@ -2365,18 +2379,53 @@ internal sealed unsafe class ConnectionObject : AdoObject
         switch (outcome.Kind)
         {
             case AsyncOpenOutcomeKind.Success:
-            {
-                if (!isAsync)
                 {
-                    EmitWillConnect(request);
-                }
-                if (request.Effective.Route == ProviderRoute.Persistence)
-                {
-                    _isPersistenceOpen = true;
-                    _pinned = new EffectiveProvider(ProviderRoute.Persistence, "MSPersist.1", "MSPersist open");
+                    if (!isAsync)
+                    {
+                        EmitWillConnect(request);
+                    }
+                    if (request.Effective.Route == ProviderRoute.Persistence)
+                    {
+                        _isPersistenceOpen = true;
+                        _pinned = new EffectiveProvider(ProviderRoute.Persistence, "MSPersist.1", "MSPersist open");
+                        _failedOpenModeRefreshPending = false;
+                        _unrecordedFailedOpenModeStringPending = false;
+                        _connectionStringFromFailedOpen = false;
+                        ErrorsCollection.Clear();
+                        if (isAsync)
+                        {
+                            _pendingConnectComplete = true;
+                        }
+                        else
+                        {
+                            AdoEvents.ConnectComplete(_events, null, AdoEventStatus.Ok, this);
+                        }
+                        return CallResult.Nothing;
+                    }
+                    _session = new AdoOpenSession(
+                        outcome.Shared!,
+                        readOnly: outcome.EffectiveMode == 1,
+                        outcome.DataSource!,
+                        outcome.FullPath!,
+                        outcome.EffectiveMode,
+                        outcome.EngineType,
+                        outcome.LockingMode,
+                        request.InitValues);
+                    _pinned = request.Effective;
+                    _mode = outcome.EffectiveMode;
                     _failedOpenModeRefreshPending = false;
+                    _unrecordedFailedOpenModeStringPending = false;
                     _connectionStringFromFailedOpen = false;
+                    _connectionString = null;
                     ErrorsCollection.Clear();
+                    if (outcome.LockingMode is not null)
+                    {
+                        _properties?.MarkStale(BuildOpenSlots);
+                    }
+                    else
+                    {
+                        _properties?.MarkUnrecorded(UnrecordedOpenPropertiesReason(outcome.EffectiveMode, outcome.IsAce));
+                    }
                     if (isAsync)
                     {
                         _pendingConnectComplete = true;
@@ -2387,68 +2436,36 @@ internal sealed unsafe class ConnectionObject : AdoObject
                     }
                     return CallResult.Nothing;
                 }
-                _session = new AdoOpenSession(
-                    outcome.Shared!,
-                    readOnly: outcome.EffectiveMode == 1,
-                    outcome.DataSource!,
-                    outcome.FullPath!,
-                    outcome.EffectiveMode,
-                    outcome.EngineType,
-                    outcome.LockingMode,
-                    request.InitValues);
-                _pinned = request.Effective;
-                _mode = outcome.EffectiveMode;
-                _failedOpenModeRefreshPending = false;
-                _connectionStringFromFailedOpen = false;
-                _connectionString = null;
-                ErrorsCollection.Clear();
-                if (outcome.LockingMode is not null)
-                {
-                    _properties?.MarkStale(BuildOpenSlots);
-                }
-                else
-                {
-                    _properties?.MarkUnrecorded(UnrecordedOpenPropertiesReason(outcome.EffectiveMode, outcome.IsAce));
-                }
-                if (isAsync)
-                {
-                    _pendingConnectComplete = true;
-                }
-                else
-                {
-                    AdoEvents.ConnectComplete(_events, null, AdoEventStatus.Ok, this);
-                }
-                return CallResult.Nothing;
-            }
             case AsyncOpenOutcomeKind.FailAce:
-            {
-                if (!isAsync)
                 {
-                    EmitWillConnect(request);
+                    if (!isAsync)
+                    {
+                        EmitWillConnect(request);
+                    }
+                    return FailAceOpen(
+                        request.OpenText,
+                        outcome.PersistSecurityInfo,
+                        outcome.Scode,
+                        outcome.Description!,
+                        outcome.HelpContext,
+                        outcome.SqlState!,
+                        outcome.NativeError,
+                        emitConnectComplete: !isAsync,
+                        stripExtendedProperties: outcome.StripExtendedProperties);
                 }
-                return FailAceOpen(
-                    request.OpenText,
-                    outcome.PersistSecurityInfo,
-                    outcome.Scode,
-                    outcome.Description!,
-                    outcome.HelpContext,
-                    outcome.SqlState!,
-                    outcome.NativeError,
-                    emitConnectComplete: !isAsync);
-            }
             case AsyncOpenOutcomeKind.FailProvider:
-            {
-                if (!isAsync)
                 {
-                    EmitWillConnect(request);
+                    if (!isAsync)
+                    {
+                        EmitWillConnect(request);
+                    }
+                    return FailProviderOpen(
+                        request.OpenText,
+                        outcome.PersistSecurityInfo,
+                        outcome.Scode,
+                        outcome.Description!,
+                        emitConnectComplete: !isAsync);
                 }
-                return FailProviderOpen(
-                    request.OpenText,
-                    outcome.PersistSecurityInfo,
-                    outcome.Scode,
-                    outcome.Description!,
-                    emitConnectComplete: !isAsync);
-            }
             default:
                 return CallResult.Fail(outcome.Refusal!);
         }
@@ -2539,8 +2556,47 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 }
             }
 
-            if (!string.IsNullOrEmpty(ReadText(initValues["Extended Properties"])))
+            string extProps = ReadText(initValues["Extended Properties"]);
+            if (!string.IsNullOrEmpty(extProps))
             {
+                string extDataSource = csDataSource ?? request.PropsDataSource ?? ReadText(initValues["Data Source"]);
+                if (!string.IsNullOrEmpty(extDataSource) && File.Exists(extDataSource))
+                {
+                    bool isJetDatabasePath = extDataSource.EndsWith(".accdb", StringComparison.OrdinalIgnoreCase)
+                        || extDataSource.EndsWith(".mdb", StringComparison.OrdinalIgnoreCase);
+                    if (isJetDatabasePath && string.Equals(extProps, "Excel 12.0 Xml;HDR=Yes", StringComparison.OrdinalIgnoreCase))
+                    {
+                        // evidence/r-oledb-odbc/error-open-failures (#50-55): opening an ACCDB/MDB file with Excel 12.0 Xml Extended Properties fails ACE 3274.
+                        DisposeValues(initValues);
+                        return new AsyncOpenOutcome
+                        {
+                            Kind = AsyncOpenOutcomeKind.FailAce,
+                            PersistSecurityInfo = persistSecurityInfo,
+                            StripExtendedProperties = true,
+                            Scode = HResultFail,
+                            Description = "External table is not in the expected format.",
+                            HelpContext = 5003274,
+                            SqlState = "3274",
+                            NativeError = -328602519,
+                        };
+                    }
+                    if (string.Equals(extProps, "Text", StringComparison.OrdinalIgnoreCase))
+                    {
+                        // evidence/r-oledb-odbc/error-open-failures (#66-71): opening a file path (not a directory) with Extended Properties=Text fails ACE 3044.
+                        DisposeValues(initValues);
+                        return new AsyncOpenOutcome
+                        {
+                            Kind = AsyncOpenOutcomeKind.FailAce,
+                            PersistSecurityInfo = persistSecurityInfo,
+                            StripExtendedProperties = true,
+                            Scode = HResultFail,
+                            Description = $"'{extDataSource}' is not a valid path. Make sure that the path name is spelled correctly and that you are connected to the server on which the file resides.",
+                            HelpContext = 5003044,
+                            SqlState = "3044",
+                            NativeError = -534774783,
+                        };
+                    }
+                }
                 DisposeValues(initValues);
                 return new AsyncOpenOutcome { Kind = AsyncOpenOutcomeKind.Refusal, Refusal = Failure.NotImplemented("Connection.Open with Extended Properties (external ISAMs are outside CalcDb)") };
             }
@@ -2920,6 +2976,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
             // r-str-ado-act/ado-persist #77: Close() on open MSPersist connection succeeds and resets State to 0.
             _isPersistenceOpen = false;
             _pinned = null;
+            _unrecordedFailedOpenModeStringPending = false;
             ErrorsCollection.Clear();
             return CallResult.Nothing;
         }
@@ -2934,6 +2991,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
         _pinned = null;
         _connectionString = null;
         _failedOpenModeRefreshPending = false;
+        _unrecordedFailedOpenModeStringPending = false;
         _connectionStringFromFailedOpen = false;
         _deletedRecordCommandTables?.Clear();
         ErrorsCollection.Clear();
@@ -3226,6 +3284,13 @@ internal sealed unsafe class ConnectionObject : AdoObject
 
         if (args.Length > 2 && args[2] != 0 && !TypedCall.IsMissing(Args.Cell(args[2])) && Args.TypeOf(args[2]) != VarType.Empty)
         {
+            // evidence/r-oledb-odbc/schema-others (#220): adSchemaProviderSpecific (-1) with zero-GUID SchemaID fails 0x800A0CB3.
+            if (schemaId.Value == -1
+                && Args.TypeOf(args[2]) == VarType.Bstr
+                && string.Equals(Args.Text(args[2]), "{00000000-0000-0000-0000-000000000000}", StringComparison.OrdinalIgnoreCase))
+            {
+                return Fail(AdoErrors.OperationNotSupported);
+            }
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.AdoOpenSchemaId",
                 "Connection.OpenSchema with a SchemaID argument is not recorded"));
@@ -3272,9 +3337,14 @@ internal sealed unsafe class ConnectionObject : AdoObject
         if (!IsOpen)
         {
             int? closedOpt = args[2] == 0 ? -1 : AdoArgs.Int32(args[2]);
-            return closedOpt is -1 or 1 or 129
-                ? Fail(AdoErrors.ObjectClosed)
-                : NotImplemented("Connection.Execute on a closed Connection with these Options (not asked)");
+            if (closedOpt is -1 or 1 or 129)
+            {
+                // evidence/r-oledb-odbc/prop-modes (#112-114, #250-252, #296-298, #342-344),
+                // evidence/r-oledb-odbc/error-ado-origin (#16-18): closed Connection.Execute clears Connection.Errors before 0x800A0E78.
+                ClearErrors();
+                return Fail(AdoErrors.ObjectClosed);
+            }
+            return NotImplemented("Connection.Execute on a closed Connection with these Options (not asked)");
         }
 
         string? commandText = args[0] == 0 ? null : Args.Text(args[0]);
@@ -3360,6 +3430,12 @@ internal sealed unsafe class ConnectionObject : AdoObject
         {
             // r-ado-1b/cmd-execute-args #96: invalid Options=12345 on Command.Execute fails 0x800A0BB9 (ADODB.Command).
             return explicitCommand.Fail(AdoErrors.ArgumentsWrongType);
+        }
+        if (explicitCommand is null && options == 123456)
+        {
+            // evidence/r-oledb-odbc/error-ado-origin (#37-39): invalid Options=123456 on Connection.Execute fails 0x800A0BB9 (ADODB.Connection) and clears Connection.Errors.
+            ClearErrors();
+            return Fail(AdoErrors.ArgumentsWrongType);
         }
         if (_asyncExecute is { } activeExec)
         {
@@ -4351,9 +4427,10 @@ internal sealed unsafe class ConnectionObject : AdoObject
         int helpContext,
         string sqlState,
         int nativeError,
-        bool emitConnectComplete = true)
+        bool emitConnectComplete = true,
+        bool stripExtendedProperties = false)
     {
-        UpdateStateAfterFailedOpen(openText, persistSecurityInfo);
+        UpdateStateAfterFailedOpen(openText, persistSecurityInfo, stripExtendedProperties);
         ErrorsCollection.Replace(new AdoErrorEntry(scode, AceEngineSource, description, "", helpContext, sqlState, nativeError));
         if (emitConnectComplete)
         {
@@ -4365,7 +4442,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
 
     private CallResult FailProviderOpen(string? openText, bool persistSecurityInfo, int scode, string description, bool emitConnectComplete = true)
     {
-        UpdateStateAfterFailedOpen(openText, persistSecurityInfo);
+        UpdateStateAfterFailedOpen(openText, persistSecurityInfo, stripExtendedProperties: false);
         ErrorsCollection.Replace(new AdoErrorEntry(scode, ProviderSource, description, "", ProviderHelpContext, "", scode));
         if (emitConnectComplete)
         {
@@ -4374,20 +4451,21 @@ internal sealed unsafe class ConnectionObject : AdoObject
         return CallResult.Fail(ProviderFailure(scode, description, Decl.Iid));
     }
 
-    private void UpdateStateAfterFailedOpen(string? openText, bool persistSecurityInfo)
+    private void UpdateStateAfterFailedOpen(string? openText, bool persistSecurityInfo, bool stripExtendedProperties = false)
     {
         int closedMode = _mode == 0 ? 16 : _mode;
         _properties?.MarkStale(() => AceProperties.CreateClosed(closedMode));
+        _unrecordedFailedOpenModeStringPending = false;
         if (openText is not null)
         {
             bool wasUnset = _connectionString is null;
-            _connectionString = FormatFailedConnectionString(openText, persistSecurityInfo);
+            _connectionString = FormatFailedConnectionString(openText, persistSecurityInfo, stripExtendedProperties);
             _failedOpenModeRefreshPending = false;
             _connectionStringFromFailedOpen = wasUnset;
         }
         else if (!string.IsNullOrEmpty(_connectionString))
         {
-            _connectionString = FormatFailedConnectionString(_connectionString, persistSecurityInfo);
+            _connectionString = FormatFailedConnectionString(_connectionString, persistSecurityInfo, stripExtendedProperties);
             _failedOpenModeRefreshPending = false;
         }
         else
@@ -4398,25 +4476,28 @@ internal sealed unsafe class ConnectionObject : AdoObject
         }
     }
 
-    private static string FormatFailedConnectionString(string raw, bool persistSecurityInfo)
+    private static string FormatFailedConnectionString(string raw, bool persistSecurityInfo, bool stripExtendedProperties = false)
     {
         string trimmed = raw.Trim();
-        if (!persistSecurityInfo)
+        ConnectionText parsed = ConnectionText.Parse(trimmed);
+        bool stripPassword = !persistSecurityInfo
+            && parsed.Keys.Any(k => k.HasEquals && string.Equals(k.Key, "Password", StringComparison.OrdinalIgnoreCase));
+        bool stripExtended = stripExtendedProperties
+            && parsed.Keys.Any(k => k.HasEquals && string.Equals(k.Key, "Extended Properties", StringComparison.OrdinalIgnoreCase));
+        if (stripPassword || stripExtended)
         {
-            ConnectionText parsed = ConnectionText.Parse(trimmed);
-            if (parsed.Keys.Any(k => k.HasEquals && string.Equals(k.Key, "Password", StringComparison.OrdinalIgnoreCase)))
+            var sb = new StringBuilder();
+            foreach (ConnectionKey k in parsed.Keys)
             {
-                var sb = new StringBuilder();
-                foreach (ConnectionKey k in parsed.Keys)
+                if (k.HasEquals
+                    && ((stripPassword && string.Equals(k.Key, "Password", StringComparison.OrdinalIgnoreCase))
+                        || (stripExtended && string.Equals(k.Key, "Extended Properties", StringComparison.OrdinalIgnoreCase))))
                 {
-                    if (k.HasEquals && string.Equals(k.Key, "Password", StringComparison.OrdinalIgnoreCase))
-                    {
-                        continue;
-                    }
-                    sb.Append(k.HasEquals ? $"{k.Key}={k.Raw};" : $"{k.Key};");
+                    continue;
                 }
-                return sb.ToString();
+                sb.Append(k.HasEquals ? $"{k.Key}={k.Raw};" : $"{k.Key};");
             }
+            return sb.ToString();
         }
         return trimmed.EndsWith(';') ? trimmed : trimmed + ";";
     }

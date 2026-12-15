@@ -943,7 +943,9 @@ public sealed unsafe class AdoReadViewBulkAndPropsTests
     private static void PropertiesInventoriesAndInvalidation(string ado1bPath, string qMiscPath)
     {
         // 1) Server Recordset (Keyset + Optimistic (1, 3)) and Command Properties on r-q-ado-misc-main.accdb
-        //    (evidence/r-q-ado-misc/props-lookup-refresh #34-43): 88-name ordinal-only inventory, plus invalidation on Close / ActiveConnection change.
+        //    (evidence/r-q-ado-misc/props-lookup-refresh #34-43; evidence/r-oledb-odbc/prop-rowset-requests q1..q8;
+        //    evidence/r-oledb-odbc/update-others-visible k1..k3): full 88-property server Recordset inventory with Value/name lookup,
+        //    plus invalidation on Close / ActiveConnection change.
         nint qCn = OpenAceConnection(qMiscPath);
         nint qCn2 = OpenAceConnection(qMiscPath);
         try
@@ -954,10 +956,13 @@ public sealed unsafe class AdoReadViewBulkAndPropsTests
             Assert.Equal(88, Get(srvProps, "Count"));
             nint p0 = (nint)Get(srvProps, "Item", 0)!;
             Assert.Equal("Preserve on Abort", Get(p0, "Name"));
-            Assert.Equal(HResults.E_NOTIMPL, TryGet(p0, "Value").Failure!.Value.Scode);
-            // Unrecorded on rs.Properties: Refresh, string Item lookup, out-of-range ordinal -> E_NOTIMPL.
+            Assert.Equal(false, Get(p0, "Value"));
+            Assert.Equal(513, Get(p0, "Attributes"));
+            nint pBmSrv = (nint)Get(srvProps, "Item", "Bookmarkable")!;
+            Assert.Equal(true, Get(pBmSrv, "Value"));
+            Release(pBmSrv);
+            // Unrecorded on rs.Properties: Refresh, missing name, out-of-range ordinal -> E_NOTIMPL.
             Assert.Equal(HResults.E_NOTIMPL, Call(srvProps, "Refresh").Failure!.Value.Scode);
-            Assert.Equal(HResults.E_NOTIMPL, TryGet(srvProps, "Item", "Bookmarkable").Failure!.Value.Scode);
             Assert.Equal(HResults.E_NOTIMPL, TryGet(srvProps, "Item", "NoSuchProp").Failure!.Value.Scode);
             Assert.Equal(HResults.E_NOTIMPL, TryGet(srvProps, "Item", 88).Failure!.Value.Scode);
 
@@ -973,12 +978,26 @@ public sealed unsafe class AdoReadViewBulkAndPropsTests
             Release(srvProps);
             Release(srv);
 
-            // Unrecorded server cursor combinations refuse rs.Properties by name.
-            foreach ((int cur, int lck) in new[] { (0, 1), (1, 1), (3, 1) })
+            // Recorded server read-only cursors (0, 1) and (3, 1) expose all 88 server Recordset.Properties
+            // (evidence/r-oledb-odbc/prop-rowset-requests q1, q3); server (1, 1) exposes visibility-only reads and refuses Count
+            // (evidence/r-oledb-odbc/update-others-visible k1).
+            foreach ((int cur, int lck, bool expectedOthersVis, bool hasFullCount) in new[] { (0, 1, false, true), (1, 1, true, false), (3, 1, false, true) })
             {
                 nint otherSrv = New(OwnRecordset);
                 Assert.Null(Call(otherSrv, "Open", "SELECT ID FROM K", new Dispatch(qCn), cur, lck, 1).Failure);
-                Assert.Equal(HResults.E_NOTIMPL, TryGet(otherSrv, "Properties").Failure!.Value.Scode);
+                nint oProps = (nint)Get(otherSrv, "Properties")!;
+                if (hasFullCount)
+                {
+                    Assert.Equal(88, Get(oProps, "Count"));
+                }
+                else
+                {
+                    Assert.Equal(HResults.E_NOTIMPL, TryGet(oProps, "Count").Failure!.Value.Scode);
+                }
+                nint pVis = (nint)Get(oProps, "Item", "Others' Changes Visible")!;
+                Assert.Equal(expectedOthersVis, Get(pVis, "Value"));
+                Release(pVis);
+                Release(oProps);
                 Assert.Null(Call(otherSrv, "Close").Failure);
                 Release(otherSrv);
             }
@@ -1026,14 +1045,23 @@ public sealed unsafe class AdoReadViewBulkAndPropsTests
         // 2) Client Recordset Properties on r-ado-1b-main.accdb:
         //    Client BatchOptimistic (3, 4) exposes all 103 dynamic properties, Update Criteria (0..3) and Update Resync (0..15)
         //    with 0x80040E21 out-of-range validation (evidence/r-q48-ado-batch-edits/client-props-inventory-accdb,
-        //    evidence/r-ado-1b/batch-update-criteria, batch-update-resync); client ReadOnly (3, 1) refuses Properties by name.
+        //    evidence/r-ado-1b/batch-update-criteria, batch-update-resync); client ReadOnly (3, 1) exposes recorded visibility
+        //    properties and refuses Count and other names by name (evidence/r-oledb-odbc/update-others-visible k4).
         nint aCn = OpenAceConnection(ado1bPath);
         try
         {
+            // Client ReadOnly (3, 1) exposes recorded visibility properties (evidence/r-oledb-odbc/update-others-visible k4 #84-96)
+            // and refuses unrecorded names by name.
             nint cliRo = New(OwnRecordset);
             Assert.Null(Put(cliRo, "CursorLocation", 3).Failure);
             Assert.Null(Call(cliRo, "Open", "SELECT ID FROM T", new Dispatch(aCn), 3, 1, 1).Failure);
-            Assert.Equal(HResults.E_NOTIMPL, TryGet(cliRo, "Properties").Failure!.Value.Scode);
+            nint cliRoProps = (nint)Get(cliRo, "Properties")!;
+            nint cliRoVis = (nint)Get(cliRoProps, "Item", "Others' Changes Visible")!;
+            Assert.Equal(false, Get(cliRoVis, "Value"));
+            Assert.Equal(513, Get(cliRoVis, "Attributes"));
+            Release(cliRoVis);
+            Assert.Equal(HResults.E_NOTIMPL, TryGet(cliRoProps, "Item", "Update Criteria").Failure!.Value.Scode);
+            Release(cliRoProps);
             Assert.Null(Call(cliRo, "Close").Failure);
             Release(cliRo);
 

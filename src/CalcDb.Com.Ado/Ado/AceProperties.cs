@@ -36,6 +36,12 @@ internal enum PropertySlotKind
     /// (r-q48-ado-batch-edits/client-props-inventory-accdb [0..102]).
     /// </summary>
     ClientRecordsetRecordedRead,
+
+    /// <summary>
+    /// Server Recordset or Field property whose Name, Type, Attributes, and Value are recorded while put is not recorded
+    /// (evidence/r-oledb-odbc/prop-rowset-requests, update-others-visible, buffer-typed-server, buffer-typed-client).
+    /// </summary>
+    RecordedReadOnly,
 }
 
 /// <summary>A property's current value; the collection owns it, so every wrapper of the entry sees the same value.</summary>
@@ -524,6 +530,157 @@ internal static class AceProperties
         }
         return slots;
     }
+
+    /// <summary>
+    /// All 88 server Recordset dynamic properties with exact recorded Name, Type, Value, and Attributes
+    /// (evidence/r-oledb-odbc/prop-rowset-requests q1..q4, q6..q8; evidence/r-oledb-odbc/update-others-visible k1..k3).
+    /// </summary>
+    public static PropertySlot[] CreateServerRecordsetSlots(
+        int effectiveCursorType,
+        int effectiveLockType,
+        bool hasBookmarks,
+        bool isTableDirect,
+        bool othersChangesVisible)
+    {
+        bool scrollable = effectiveCursorType != 0;
+        bool updatable = effectiveLockType != 1;
+        bool pessimistic = effectiveLockType == 2;
+        int grbit = effectiveCursorType switch
+        {
+            0 => 128,
+            3 => 160,
+            _ => 176,
+        };
+
+        static PropertySlot Bool(string name, int attr, bool v) =>
+            new(new PropertyDescriptor(name, 11, attr), OwnedVariant.FromBoolean(v), PropertySlotKind.RecordedReadOnly);
+        static PropertySlot Int(string name, int attr, int v) =>
+            new(new PropertyDescriptor(name, 3, attr), OwnedVariant.FromInt32(v), PropertySlotKind.RecordedReadOnly);
+        static PropertySlot Str(string name, int attr, string v) =>
+            new(new PropertyDescriptor(name, 8, attr), OwnedVariant.FromText(v), PropertySlotKind.RecordedReadOnly);
+
+        return
+        [
+            Bool("Preserve on Abort", ReadOnlyAttr, false),
+            Bool("Blocking Storage Objects", ReadOnlyAttr, true),
+            Bool("Use Bookmarks", ReadWriteAttr, scrollable),
+            Bool("Skip Deleted Bookmarks", ReadOnlyAttr, false),
+            Int("Bookmark Type", ReadOnlyAttr, 1),
+            Bool("Cache Deferred Columns", ReadOnlyAttr, false),
+            Bool("Fetch Backwards", ReadWriteAttr, scrollable),
+            Bool("Hold Rows", ReadWriteAttr, scrollable),
+            Bool("Scroll Backwards", ReadWriteAttr, scrollable),
+            Bool("Column Privileges", ReadOnlyAttr, true),
+            Bool("Preserve on Commit", ReadOnlyAttr, true),
+            Bool("Defer Column", ReadOnlyAttr, true),
+            Bool("Delay Storage Object Updates", ReadOnlyAttr, true),
+            Bool("Immobile Rows", ReadOnlyAttr, false),
+            Bool("Literal Bookmarks", ReadOnlyAttr, false),
+            Bool("Literal Row Identity", ReadOnlyAttr, false),
+            Int("Maximum Open Rows", ReadOnlyAttr, scrollable ? 0 : 1),
+            Int("Maximum Pending Rows", ReadOnlyAttr, 1),
+            Int("Maximum Rows", ReadOnlyAttr, 0),
+            Bool("Column Writable", ReadOnlyAttr, true),
+            Int("Memory Usage", ReadOnlyAttr, 0),
+            Int("Notification Phases", ReadOnlyAttr, 27),
+            Bool("Bookmarks Ordered", ReadOnlyAttr, false),
+            Bool("Others' Inserts Visible", ReadOnlyAttr, false),
+            Bool("Others' Changes Visible", ReadWriteAttr, othersChangesVisible),
+            Bool("Own Inserts Visible", ReadWriteAttr, scrollable),
+            Bool("Own Changes Visible", ReadWriteAttr, scrollable),
+            Bool("Quick Restart", ReadWriteAttr, scrollable),
+            Bool("Reentrant Events", ReadOnlyAttr, false),
+            Bool("Remove Deleted Rows", ReadOnlyAttr, true),
+            Bool("Report Multiple Changes", ReadOnlyAttr, true),
+            Bool("Row Privileges", ReadOnlyAttr, false),
+            Int("Row Threading Model", ReadOnlyAttr, 1),
+            Bool("Objects Transacted", ReadOnlyAttr, true),
+            Int("Updatability", ReadWriteAttr, updatable ? 7 : 0),
+            Bool("Strong Row Identity", ReadOnlyAttr, false),
+            Bool("IAccessor", ReadOnlyAttr, true),
+            Bool("IColumnsInfo", ReadOnlyAttr, true),
+            Bool("IColumnsRowset", ReadWriteAttr, true),
+            Bool("IConnectionPointContainer", ReadWriteAttr, !isTableDirect),
+            Bool("IRowset", ReadOnlyAttr, true),
+            Bool("IRowsetChange", ReadWriteAttr, updatable),
+            Bool("IRowsetIdentity", ReadWriteAttr, false),
+            Bool("IRowsetInfo", ReadOnlyAttr, true),
+            Bool("IRowsetLocate", ReadWriteAttr, hasBookmarks),
+            Bool("IRowsetResynch", ReadOnlyAttr, false),
+            Bool("IRowsetScroll", ReadWriteAttr, false),
+            Bool("IRowsetUpdate", ReadWriteAttr, updatable),
+            Bool("ISupportErrorInfo", ReadWriteAttr, false),
+            Bool("ILockBytes", ReadWriteAttr, false),
+            Bool("ISequentialStream", ReadWriteAttr, true),
+            Bool("IStorage", ReadOnlyAttr, false),
+            Bool("IStream", ReadOnlyAttr, false),
+            Bool("IRowsetIndex", ReadWriteAttr, isTableDirect),
+            Int("Column Set Notification", ReadOnlyAttr, 3),
+            Int("Row Delete Notification", ReadOnlyAttr, 3),
+            Int("Row First Change Notification", ReadOnlyAttr, 3),
+            Int("Row Insert Notification", ReadOnlyAttr, 3),
+            Int("Row Resynchronization Notification", ReadOnlyAttr, 3),
+            Int("Rowset Release Notification", ReadOnlyAttr, 3),
+            Int("Rowset Fetch Position Change Notification", ReadOnlyAttr, 3),
+            Int("Row Undo Change Notification", ReadOnlyAttr, 3),
+            Int("Row Undo Delete Notification", ReadOnlyAttr, 3),
+            Int("Row Undo Insert Notification", ReadOnlyAttr, 3),
+            Int("Row Update Notification", ReadOnlyAttr, 3),
+            Bool("Append-Only Rowset", ReadWriteAttr, false),
+            Bool("Change Inserted Rows", ReadOnlyAttr, true),
+            Bool("Return Pending Inserts", ReadOnlyAttr, false),
+            Bool("IConvertType", ReadOnlyAttr, true),
+            Int("Notification Granularity", ReadOnlyAttr, 2),
+            Int("Access Order", ReadOnlyAttr, 2),
+            Int("Lock Mode", ReadWriteAttr, pessimistic ? 2 : 1),
+            Bool("Server Data on Insert", ReadWriteAttr, true),
+            Bool("IRowsetCurrentIndex", ReadWriteAttr, isTableDirect),
+            Bool("Jet OLEDB:Validate Rules On Set", ReadWriteAttr, false),
+            Int("Jet OLEDB:Fat Cursor Cache Size", ReadWriteAttr, 0),
+            Bool("Jet OLEDB:Enable Fat Cursors", ReadWriteAttr, false),
+            Int("Jet OLEDB:Partial Bulk Ops", ReadWriteAttr, 0),
+            Str("Jet OLEDB:Pass Through Query Connect String", ReadWriteAttr, ""),
+            Bool("Jet OLEDB:ODBC Pass-Through Statement", ReadWriteAttr, false),
+            Int("Jet OLEDB:Grbit Value", ReadWriteAttr, grbit),
+            Int("Jet OLEDB:Use Grbit", ReadWriteAttr, 0),
+            Bool("Jet OLEDB:Stored Query", ReadWriteAttr, false),
+            Int("Jet OLEDB:Locking Granularity", ReadWriteAttr, 2),
+            Int("Jet OLEDB:Bulk Transactions", ReadWriteAttr, 0),
+            Bool("Jet OLEDB:Inconsistent", ReadWriteAttr, true),
+            Bool("Jet OLEDB:Pass Through Query Bulk-Op", ReadWriteAttr, false),
+            Bool("Bookmarkable", ReadWriteAttr, hasBookmarks),
+        ];
+    }
+
+    /// <summary>
+    /// The 5 dynamic properties of an open server-cursor base-table Field
+    /// (evidence/r-oledb-odbc/buffer-typed-server #16-44, evidence/r-oledb-odbc/act-describe-adodb #30).
+    /// </summary>
+    public static PropertySlot[] CreateFieldServerSlots(AdoFieldDescriptor desc) =>
+    [
+        new(new PropertyDescriptor("BASECOLUMNNAME", 202, 1), desc.BaseColumn?.Name is { } col ? OwnedVariant.FromText(col) : OwnedVariant.Null(), PropertySlotKind.RecordedReadOnly),
+        new(new PropertyDescriptor("BASETABLENAME", 202, 1), desc.BaseTableName is { } tbl ? OwnedVariant.FromText(tbl) : OwnedVariant.Null(), PropertySlotKind.RecordedReadOnly),
+        new(new PropertyDescriptor("ISAUTOINCREMENT", 11, 1), OwnedVariant.FromBoolean(desc.BaseColumn?.IsAutoNumber ?? false), PropertySlotKind.RecordedReadOnly),
+        new(new PropertyDescriptor("ISCASESENSITIVE", 11, 1), OwnedVariant.FromBoolean(false), PropertySlotKind.RecordedReadOnly),
+        new(new PropertyDescriptor("COLLATINGSEQUENCE", 3, 1), OwnedVariant.FromInt32(1033), PropertySlotKind.RecordedReadOnly),
+    ];
+
+    /// <summary>
+    /// The 9 dynamic properties of an open client-cursor read-only Field
+    /// (evidence/r-oledb-odbc/buffer-typed-client #19-47).
+    /// </summary>
+    public static PropertySlot[] CreateFieldClientReadOnlySlots() =>
+    [
+        new(new PropertyDescriptor("BASECOLUMNNAME", 202, 1), OwnedVariant.Null(), PropertySlotKind.RecordedReadOnly),
+        new(new PropertyDescriptor("BASETABLENAME", 202, 1), OwnedVariant.Null(), PropertySlotKind.RecordedReadOnly),
+        new(new PropertyDescriptor("BASECATALOGNAME", 202, 1), OwnedVariant.Null(), PropertySlotKind.RecordedReadOnly),
+        new(new PropertyDescriptor("BASESCHEMANAME", 202, 1), OwnedVariant.Null(), PropertySlotKind.RecordedReadOnly),
+        new(new PropertyDescriptor("KEYCOLUMN", 11, 1), OwnedVariant.FromBoolean(false), PropertySlotKind.RecordedReadOnly),
+        new(new PropertyDescriptor("ISAUTOINCREMENT", 11, 1), OwnedVariant.FromBoolean(false), PropertySlotKind.RecordedReadOnly),
+        new(new PropertyDescriptor("RELATIONCONDITIONS", 204, 1), OwnedVariant.Null(), PropertySlotKind.RecordedReadOnly),
+        new(new PropertyDescriptor("CALCULATIONINFO", 204, 1), OwnedVariant.Null(), PropertySlotKind.RecordedReadOnly),
+        new(new PropertyDescriptor("OPTIMIZE", 11, 1), OwnedVariant.FromBoolean(false), PropertySlotKind.RecordedReadOnly),
+    ];
 }
 
 internal enum PropertiesMode : byte
@@ -532,11 +689,29 @@ internal enum PropertiesMode : byte
     Connection,
 
     /// <summary>
-    /// Server Recordset (Keyset 1,3) and bound Command with CommandText: 88-name inventory from
-    /// evidence/r-q-ado-misc/props-lookup-refresh (#36-44). Only Count and valid ordinal Item(0..87).Name are recorded;
-    /// Refresh and string/out-of-range Item lookups refuse by name.
+    /// Bound Command with CommandText: 88-name inventory from evidence/r-q-ado-misc/props-lookup-refresh (#36-44).
+    /// Only Count and valid ordinal Item(0..87).Name are recorded; Refresh and string/out-of-range Item lookups refuse by name.
     /// </summary>
     ServerRecordsetOrCommand,
+
+    /// <summary>
+    /// Open server Recordset: full 88-property inventory with Name, Type, Value, and Attributes
+    /// (evidence/r-oledb-odbc/prop-rowset-requests q1..q4, q6..q8; evidence/r-oledb-odbc/update-others-visible k1..k3).
+    /// Supports Count, ordinal Item(0..87), and exact/case-insensitive name lookup; Refresh, misses, out-of-range ordinals, and puts refuse by name.
+    /// </summary>
+    ServerRecordset,
+
+    /// <summary>
+    /// ACCDB client read-only (3,3,1) Recordset: only "Others' Changes Visible", "Own Changes Visible", and "Remove Deleted Rows"
+    /// are recorded (evidence/r-oledb-odbc/update-others-visible k4 #84-96); other names, ordinals, and puts refuse by name.
+    /// </summary>
+    ClientReadOnlyAccdb,
+
+    /// <summary>
+    /// Open Field.Properties: 5-property server base-table inventory (evidence/r-oledb-odbc/buffer-typed-server, act-describe-adodb)
+    /// or 9-property client read-only inventory (evidence/r-oledb-odbc/buffer-typed-client).
+    /// </summary>
+    Field,
 
     /// <summary>
     /// ACCDB client batch-optimistic (3,3,4) Recordset: full 103-property inventory from
@@ -557,6 +732,13 @@ internal enum PropertiesMode : byte
     /// (evidence/r-q48-ado-batch-edits/conflict-update-criteria-mdb); Count, "Update Resync", and other names refuse by name.
     /// </summary>
     ClientBatchMdb,
+
+    /// <summary>
+    /// ACCDB server read-only (1,1) / Dynamic-downgraded (2,1) Recordset: only "Others' Changes Visible",
+    /// "Own Changes Visible", and "Remove Deleted Rows" are recorded (evidence/r-oledb-odbc/update-others-visible k1, k3);
+    /// Count, ordinals, and all other names refuse by name.
+    /// </summary>
+    ServerRecordsetVisibilityOnly,
 }
 
 /// <summary>
@@ -709,9 +891,9 @@ internal sealed class PropertiesObject : AdoObject
         {
             return NotImplemented(refusal);
         }
-        if (_mode == PropertiesMode.ClientBatchMdb)
+        if (_mode is PropertiesMode.ClientBatchMdb or PropertiesMode.ClientReadOnlyAccdb or PropertiesMode.ServerRecordsetVisibilityOnly)
         {
-            return NotImplemented("Client Recordset.Properties.Count on Jet 4 MDB (not recorded)");
+            return NotImplemented($"{_mode} Recordset.Properties.Count (not recorded)");
         }
         EnsureFresh();
         return Int32(_slots.Length);
@@ -814,6 +996,52 @@ internal sealed class PropertiesObject : AdoObject
                 return NotImplemented($"Client Recordset.Properties.Item('{clientName}') miss (not recorded)");
             }
             return NotImplemented("Client Recordset.Properties.Item with out-of-range ordinal or unrecorded index form");
+        }
+        if (_mode is PropertiesMode.ClientReadOnlyAccdb or PropertiesMode.ServerRecordsetVisibilityOnly)
+        {
+            // evidence/r-oledb-odbc/update-others-visible k1/k3/k4: only visibility/delete-row reads are recorded on server (1,1)/(2,1) and client (3,3,1).
+            if (Args.Text(index) is { } roName
+                && (string.Equals(roName, "Others' Changes Visible", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(roName, "Own Changes Visible", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(roName, "Remove Deleted Rows", StringComparison.OrdinalIgnoreCase)))
+            {
+                for (int i = 0; i < _names.Length; i++)
+                {
+                    if (string.Equals(_names[i], roName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return Object(_wrappers[i] ??= new PropertyObject(_slots[i], _onReadOnlyPropertyPut));
+                    }
+                }
+            }
+            string label = _mode == PropertiesMode.ClientReadOnlyAccdb ? "Client read-only (3,3,1)" : "Server read-only (1,1)/(2,1)";
+            return NotImplemented($"{label} Recordset.Properties.Item outside recorded visibility properties (not recorded)");
+        }
+        if (_mode is PropertiesMode.ServerRecordset or PropertiesMode.Field)
+        {
+            string kindLabel = _mode == PropertiesMode.Field ? "Field" : "Server Recordset";
+            NativeVariant deref = index != 0 ? ByRefValues.Dereference(Args.Cell(index)) : default;
+            VarType indexVt = index != 0 ? (VarType)deref.Vt : VarType.Empty;
+            if (indexVt is VarType.I2 or VarType.I4)
+            {
+                int ord = indexVt == VarType.I2 ? (short)deref.Int64 : (int)deref.Int64;
+                if (ord >= 0 && ord < _slots.Length)
+                {
+                    return Object(_wrappers[ord] ??= new PropertyObject(_slots[ord], _onReadOnlyPropertyPut));
+                }
+            }
+            else if (indexVt == VarType.Bstr)
+            {
+                string propName = deref.Pointer != 0 ? System.Runtime.InteropServices.Marshal.PtrToStringBSTR(deref.Pointer) : "";
+                for (int i = 0; i < _names.Length; i++)
+                {
+                    if (string.Equals(_names[i], propName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return Object(_wrappers[i] ??= new PropertyObject(_slots[i], _onReadOnlyPropertyPut));
+                    }
+                }
+                return NotImplemented($"{kindLabel}.Properties.Item('{propName}') miss (not recorded)");
+            }
+            return NotImplemented($"{kindLabel}.Properties.Item with out-of-range ordinal or unrecorded index form");
         }
         if (_mode == PropertiesMode.ServerRecordsetOrCommand)
         {
@@ -927,7 +1155,7 @@ internal sealed unsafe class PropertyObject : AdoObject
         {
             return NotImplemented("Property.Value = Missing");
         }
-        if (_slot.Kind is PropertySlotKind.NameOnlyUnrecorded or PropertySlotKind.ClientRecordsetRecordedRead)
+        if (_slot.Kind is PropertySlotKind.NameOnlyUnrecorded or PropertySlotKind.ClientRecordsetRecordedRead or PropertySlotKind.RecordedReadOnly)
         {
             return NotImplemented($"Property.Value = ... on '{_slot.Descriptor.Name}' (not recorded)");
         }
