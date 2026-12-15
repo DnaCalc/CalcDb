@@ -165,6 +165,13 @@ public static unsafe partial class ErrorPublication
         return failure.Scode;
     }
 
+    /// <summary>
+    /// Publishes (or clears when <paramref name="errorInfo"/> is 0) a raw COM <c>IErrorInfo</c> pointer
+    /// into the calling thread's Automation error slot via <see cref="OleAut.SetErrorInfo"/>
+    /// (II-14 §30; <c>OLE-ERROR</c>; zero direct <c>oleaut32.dll</c> P/Invokes outside <c>CalcDb.Values</c>).
+    /// </summary>
+    public static int SetRawErrorInfo(nint errorInfo) => OleAut.SetErrorInfo(0, errorInfo);
+
     private static nint Bstr(string text) => OwnedVariant.FromText(text).TransferBstr();
 
     private static void OleAutRelease(nint unknown) => ((delegate* unmanaged<nint, uint>)(*(nint**)unknown)[2])(unknown);

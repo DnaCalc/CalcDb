@@ -527,7 +527,9 @@ internal static class AdoSqlErrors
         bool allowAdoCheckViolation = false,
         bool isConnectionExecuteAction = false,
         bool isSelect = false,
-        ComDatabaseSession? session = null)
+        ComDatabaseSession? session = null,
+        bool allowAdoFieldValidationRuleViolation = false,
+        bool allowAdoZeroLengthViolation = false)
     {
         if (failure.IsNotModelled)
         {
@@ -662,6 +664,34 @@ internal static class AdoSqlErrors
             3163 when !isSavedQuery && isConnectionExecuteAction => Make(AdoObject.HResultDataOverflow, failure.Message, 5003163, "3163", -68551703, AdoObject.IidCommand),
             // r-oledb-odbc/error-record-channels #253-263 (DROP TABLE / cannot delete index or table on Connection.Execute only)
             3281 when !isSavedQuery && isConnectionExecuteAction => Make(AdoObject.HResultFail, failure.Message, 5003281, "3281", -68813851, AdoObject.IidCommand),
+            // r-q42-field-rule-and/azl-explicit-false-accdb, azl-explicit-false-mdb (calls 51, 95):
+            // ad-hoc Connection.Execute INSERT ... VALUES violating AllowZeroLength=False (3315) fails 0x80004005 (E_FAIL),
+            // helpContext 5003000, IID_ICommand; SQLState and NativeError were not observed and refuse on read.
+            3315 when !isSavedQuery && isConnectionExecuteAction && allowAdoZeroLengthViolation => Make(
+                AdoObject.HResultFail,
+                failure.Message,
+                5003000,
+                null,
+                null,
+                AdoObject.IidCommand),
+            3315 => FailUnmodelledDetail(
+                "ADO OLE DB error detail for ACE error 3315 on this route or statement is not recorded (only ad-hoc Connection.Execute INSERT ... VALUES is recorded in r-q42-field-rule-and/azl-explicit-false-*)",
+                out unmodelled),
+            // r-q42-field-rule-and/azl-false-order-accdb, azl-false-order-mdb (call 51),
+            // r-q42-field-rule-and/rule-and2-ne-accdb, rule-and2-ne-mdb (call 741-744):
+            // ad-hoc Connection.Execute INSERT ... VALUES violating a field-level ValidationRule with ValidationText (3316)
+            // fails 0x80004005 (E_FAIL), helpContext 5003000, SQLState "3316", NativeError -541462135, IID_ICommand.
+            // Table-level ValidationRule 3316, Command.Execute, saved queries, and UPDATE remain refused by name.
+            3316 when !isSavedQuery && isConnectionExecuteAction && allowAdoFieldValidationRuleViolation => Make(
+                AdoObject.HResultFail,
+                failure.Message,
+                5003000,
+                "3316",
+                -541462135,
+                AdoObject.IidCommand),
+            3316 => FailUnmodelledDetail(
+                "ADO OLE DB error detail for ACE error 3316 on this route, statement, or rule kind is not modelled yet (ad-hoc Connection.Execute INSERT ... VALUES field-level ValidationRule is implemented from r-q42-field-rule-and/azl-false-order-* and rule-*; single-row UPDATE is also recorded in rule-* while table-level ValidationRule and multi-row UPDATE remain unrecorded)",
+                out unmodelled),
             // r-oledb-odbc/error-record-channels #142-152, r-q-cat-txn-lock/ii11-ado-check-constraint #20/#22,
             // r-q30-sql-check/mdb-viol-ado-exec #28-39, r-q30-sql-check/upd-viol-ado-exec #29-40,
             // r-q31-sql-check-2/multi-ins-ado-exec #32-43, r-q31-sql-check-2/multi-upd-ado-exec #30-41:

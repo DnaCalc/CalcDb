@@ -1158,10 +1158,12 @@ public sealed unsafe class AdoExecuteAndRecordsetTests
     /// W-07/W-09 (x8vx):
     /// (1) Recorded ADO action/DDL error tuples 3201, 3314, 3464, 3163, 3281 match r-oledb-odbc/error-record-channels
     ///     and r-q2-expr-sql/act-ado-failure-lane verbatim (scode, helpContext, IID_ICommand, SQLState, NativeError).
-    /// (2) Unmapped ACE failures (3316 field/table ValidationRule with text, 3315 AllowZeroLength=False, 3058 Null in PK,
+    /// (2) Unmapped ACE failures (table ValidationRule 3316, Command.Execute 3316/3315, 3058 Null in PK,
     ///     11 division by zero, 6 overflow, and textless 3317 ValidationRule) abort cleanly via ActionExecutor's predicate
     ///     on both Connection.Execute and Command.Execute — including after earlier rows in multi-row UPDATE, multi-row
-    ///     INSERT ... SELECT with AutoNumber, and inside BeginTrans + CommitTrans — leaving the file byte-identical.
+    ///     INSERT ... SELECT with AutoNumber, and inside BeginTrans + CommitTrans — leaving the file byte-identical,
+    ///     while recorded ad-hoc Connection.Execute INSERT ... VALUES field ValidationRule 3316 and AllowZeroLength 3315
+    ///     return ACE's 0x80004005 / 5003000 / IID_ICommand tuple (r-q42-field-rule-and).
     /// (3) Textless ValidationRule no longer pre-refuses: a violating write refuses via NotModelled.AdoProviderError with
     ///     zero disk writes, while a satisfying write succeeds.
     /// </summary>
@@ -1313,9 +1315,10 @@ public sealed unsafe class AdoExecuteAndRecordsetTests
                     }
                 }
 
-                // 2. Unmapped ACE failures on Connection.Execute and Command.Execute leave the file byte-identical:
-                //    3316 (field & table ValidationRule with text), 3315 (AllowZeroLength=False), 3058 (Null in PK),
-                //    11 (division by zero), 6 (overflow), plus 3314 on Command.Execute (no retained Command record).
+                // 2. Recorded ad-hoc Connection.Execute INSERT ... VALUES 3316 (field ValidationRule) and 3315
+                //    (AllowZeroLength=False) return ACE's 0x80004005 tuple, while unmapped ACE failures (table-level
+                //    3316, Command.Execute 3316/3315/3314, 3058 Null in PK, 11 division by zero, 6 overflow) refuse
+                //    by name; all leave the file byte-identical.
                 {
                     byte[] beforeErrBase = File.ReadAllBytes(dbErrBase);
                     nint cn = OpenAceConnection(dbErrBase);
@@ -1324,14 +1327,24 @@ public sealed unsafe class AdoExecuteAndRecordsetTests
                         // 3314 Required field on Command.Execute (non-CHECK table P.Req) refuses by name via clean abort.
                         AssertUnmappedProviderRefusal(RunCommandExecute(cn, "INSERT INTO P (ID) VALUES (99)"));
 
-                        // 3316 field & table ValidationRule (Connection.Execute + Command.Execute)
-                        AssertUnmappedProviderRefusal(Call(cn, "Execute", "INSERT INTO VR (ID, Pv, A, B2) VALUES (10, -1, 1, 2)", Missing, 1));
+                        // 3316 field ValidationRule with ValidationText on ad-hoc Connection.Execute INSERT ... VALUES
+                        // is now mapped (r-q42-field-rule-and/azl-false-order-* call 51, rule-and2-ne-* call 741-744);
+                        // table-level ValidationRule 3316 and Command.Execute remain refused by name.
+                        AssertProviderError(
+                            cn,
+                            Call(cn, "Execute", "INSERT INTO VR (ID, Pv, A, B2) VALUES (10, -1, 1, 2)", Missing, 1),
+                            unchecked((int)0x80004005), 5003000, "3316", -541462135);
                         AssertUnmappedProviderRefusal(RunCommandExecute(cn, "INSERT INTO VR (ID, Pv, A, B2) VALUES (10, -1, 1, 2)"));
                         AssertUnmappedProviderRefusal(Call(cn, "Execute", "INSERT INTO VR (ID, Pv, A, B2) VALUES (11, 1, 5, 2)", Missing, 1));
                         AssertUnmappedProviderRefusal(RunCommandExecute(cn, "INSERT INTO VR (ID, Pv, A, B2) VALUES (11, 1, 5, 2)"));
 
-                        // 3315 AllowZeroLength=False
-                        AssertUnmappedProviderRefusal(Call(cn, "Execute", "INSERT INTO P (ID, Req) VALUES (99, '')", Missing, 1));
+                        // 3315 AllowZeroLength=False on ad-hoc Connection.Execute INSERT ... VALUES is now mapped
+                        // (r-q42-field-rule-and/azl-explicit-false-* calls 51, 95); Command.Execute remains refused.
+                        Outcome azl3315 = Call(cn, "Execute", "INSERT INTO P (ID, Req) VALUES (99, '')", Missing, 1);
+                        Assert.NotNull(azl3315.Failure);
+                        Assert.Equal(unchecked((int)0x80004005), azl3315.Failure!.Value.Scode);
+                        Assert.Equal(5003000u, azl3315.Failure.Value.HelpContext);
+                        Assert.Equal(IidCommand, azl3315.Failure.Value.InfoGuid);
                         AssertUnmappedProviderRefusal(RunCommandExecute(cn, "INSERT INTO P (ID, Req) VALUES (99, '')"));
 
                         // 3058 Null in primary key

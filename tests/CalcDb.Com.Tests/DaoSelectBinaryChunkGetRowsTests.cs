@@ -885,14 +885,22 @@ public sealed unsafe class DaoSelectBinaryChunkGetRowsTests : IDisposable
             Assert.Equal(1, Int32Value(Ok(Get(rs2, "Collect", "ID")))); // cursor unchanged after 3035
             if (ext == ".accdb" && rsType == 4)
             {
-                AssertNotModelled(Method(rs2, "GetRows", 44_739_247), "NotModelled.GetRowsUnshrunkArray");
+                // q4-getrows-ceiling-cols-accdb call 17: 2-col 44_739_247 returns unshrunk [0+2, 0+44_739_247].
+                using (OwnedVariant unshrunk2 = TakeArray(Ok(Method(rs2, "GetRows", 44_739_247))))
+                {
+                    Assert.Equal([(0, 2), (0, 44_739_247)], SafeArrays.Shape(unshrunk2.Pointer->Pointer));
+                }
                 Ok(Method(rs2, "MoveFirst"));
                 using OwnedVariant okSnap = TakeArray(Ok(Method(rs2, "GetRows", 44_739_246)));
                 Assert.Equal([(0, 2), (0, 4)], SafeArrays.Shape(okSnap.Pointer->Pointer));
             }
             else
             {
-                AssertNotModelled(Method(rs2, "GetRows", 89_478_485), "NotModelled.GetRowsUnshrunkArray");
+                // q4-getrows-ceiling-accdb / q4-getrows-ceiling-mdb calls 7, 22, 36: 89_478_485 returns unshrunk [0+2, 0+89_478_485].
+                using (OwnedVariant unshrunkMax = TakeArray(Ok(Method(rs2, "GetRows", 89_478_485))))
+                {
+                    Assert.Equal([(0, 2), (0, 89_478_485)], SafeArrays.Shape(unshrunkMax.Pointer->Pointer));
+                }
                 Ok(Method(rs2, "Close"));
                 rs2 = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset",
                     "SELECT ID, FLong FROM T ORDER BY ID", rsType)));
@@ -910,11 +918,11 @@ public sealed unsafe class DaoSelectBinaryChunkGetRowsTests : IDisposable
         // other formats/cursors refuse large counts with NotModelled.GetRowsCountCeiling.
         if (ext == ".accdb")
         {
-            (string Sql, int Cols, int SafeMax, int RefuseAt, int Threshold3035)[] colBounds =
+            (string Sql, int Cols, int SafeMax, int? RefuseAt, int UnshrunkAt, int Threshold3035)[] colBounds =
             [
-                ("SELECT ID FROM T ORDER BY ID", 1, 89_478_489, 89_478_490, 178_956_971),
-                ("SELECT ID, FLong, FDouble FROM T ORDER BY ID", 3, 5000, 5001, 59_652_324),
-                ("SELECT ID, FLong, FDouble, FText FROM T ORDER BY ID", 4, 5000, 5001, 44_739_243),
+                ("SELECT ID FROM T ORDER BY ID", 1, 89_478_489, null, 89_478_490, 178_956_971),
+                ("SELECT ID, FLong, FDouble FROM T ORDER BY ID", 3, 5000, 5001, 59_652_323, 59_652_324),
+                ("SELECT ID, FLong, FDouble, FText FROM T ORDER BY ID", 4, 5000, 5001, 44_739_242, 44_739_243),
             ];
             foreach (var b in colBounds)
             {
@@ -922,7 +930,16 @@ public sealed unsafe class DaoSelectBinaryChunkGetRowsTests : IDisposable
                 AssertDaoError(Method(rs, "GetRows", b.Threshold3035), 3035, "DAO.Recordset", publishesErrorInfo: false);
                 Assert.False(BoolValue(Ok(Get(rs, "EOF"))));
                 Assert.Equal(1, Int32Value(Ok(Get(rs, "Collect", "ID"))));
-                AssertNotModelled(Method(rs, "GetRows", b.RefuseAt), "NotModelled.GetRowsUnshrunkArray");
+                if (b.RefuseAt is int refuseAt)
+                {
+                    AssertNotModelled(Method(rs, "GetRows", refuseAt), "NotModelled.GetRowsUnshrunkArray");
+                    Ok(Method(rs, "MoveFirst"));
+                }
+                // q4-getrows-ceiling-cols-accdb calls 7, 25, 31: at >= 2^31 tail bytes, returns unshrunk [0+Cols, 0+UnshrunkAt].
+                using (OwnedVariant unshrunk = TakeArray(Ok(Method(rs, "GetRows", b.UnshrunkAt))))
+                {
+                    Assert.Equal([(0, b.Cols), (0, b.UnshrunkAt)], SafeArrays.Shape(unshrunk.Pointer->Pointer));
+                }
                 Ok(Method(rs, "MoveFirst"));
                 using (OwnedVariant okGrid = TakeArray(Ok(Method(rs, "GetRows", b.SafeMax))))
                 {

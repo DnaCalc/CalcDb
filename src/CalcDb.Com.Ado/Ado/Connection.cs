@@ -3974,10 +3974,19 @@ internal sealed unsafe class ConnectionObject : AdoObject
         TableEditContext? editContext,
         SqlFailure failure,
         bool allowAdoConnectionExecute,
-        out Failure? unmodelled)
+        out Failure? unmodelled,
+        ActionKind? parsedActionKind = null)
     {
+        bool isInsertValues = parsedActionKind is { } kind
+            ? kind == ActionKind.InsertValues
+            : IsInsertValuesSql(effectiveSql);
         bool allowAdoCheckViolation = failure.Number == 3317
             && IsRecordedAdoCheckViolation(editContext, failure.Message, allowAdoConnectionExecute);
+        bool allowAdoFieldValidationRuleViolation = failure.Number == 3316
+            && IsRecordedAdoFieldValidationRuleViolation(editContext, isInsertValues, failure.Message, allowAdoConnectionExecute);
+        bool allowAdoZeroLengthViolation = failure.Number == 3315
+            && allowAdoConnectionExecute
+            && isInsertValues;
         return AdoSqlErrors.TryMap(
             failure,
             isSavedQuery: false,
@@ -3985,7 +3994,9 @@ internal sealed unsafe class ConnectionObject : AdoObject
             effectiveSql,
             allowAdoCheckViolation,
             isConnectionExecuteAction: allowAdoConnectionExecute,
-            session: session.Core);
+            session: session.Core,
+            allowAdoFieldValidationRuleViolation: allowAdoFieldValidationRuleViolation,
+            allowAdoZeroLengthViolation: allowAdoZeroLengthViolation);
     }
 
     private CallResult ExecuteActionAsync(
@@ -4168,8 +4179,9 @@ internal sealed unsafe class ConnectionObject : AdoObject
             session.Core.RefreshBeforeWrite(allPages: false);
         }
 
+        ActionKind? parsedActionKind = parsed?.Kind;
         MappedProviderError? TryMapFailure(SqlFailure failure, out Failure? unmodelled) =>
-            TryMapActionFailure(session, effectiveSql, editContext, failure, allowAdoConnectionExecute, out unmodelled);
+            TryMapActionFailure(session, effectiveSql, editContext, failure, allowAdoConnectionExecute, out unmodelled, parsedActionKind);
         bool canRetryLock = !DdlParser.IsDdlLeadingKeyword(effectiveSql);
         ActionOutcome outcome;
         const double SyncLockWaitMs = 2150.0;
@@ -4322,6 +4334,44 @@ internal sealed unsafe class ConnectionObject : AdoObject
     internal static bool IsRecordedAdoCheckActionKind(bool isMdb, ActionKind kind) => isMdb
         ? kind == ActionKind.InsertValues
         : kind is ActionKind.InsertValues or ActionKind.InsertSelect or ActionKind.Update;
+
+    /// <summary>
+    /// True only when an ACE 3316 failure came from ad-hoc <c>Connection.Execute</c> <c>INSERT ... VALUES</c>
+    /// violating a field-level <c>ValidationRule</c> with <c>ValidationText</c>
+    /// (<c>evidence/r-q42-field-rule-and/azl-false-order-accdb</c>, <c>azl-false-order-mdb</c> call 51;
+    /// <c>rule-and2-ne-accdb</c>, <c>rule-and2-ne-mdb</c> calls 741-744).
+    /// </summary>
+    private static bool IsRecordedAdoFieldValidationRuleViolation(
+        TableEditContext? editContext,
+        bool isInsertValues,
+        string message,
+        bool allowAdoConnectionExecute)
+    {
+        if (!allowAdoConnectionExecute || editContext is null || !isInsertValues)
+        {
+            return false;
+        }
+        if (editContext.Semantics.TableRule?.ValidationText is { } tableText
+            && string.Equals(message, tableText, StringComparison.Ordinal))
+        {
+            return false;
+        }
+        foreach (ColumnSemantics col in editContext.Semantics.Columns)
+        {
+            if (col.Rule?.ValidationText is { } fieldText
+                && string.Equals(message, fieldText, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool IsInsertValuesSql(string sql)
+    {
+        using ActionSyntax? parsed = ActionParser.Parse(sql, out _);
+        return parsed is { Kind: ActionKind.InsertValues };
+    }
 
     /// <summary>
     /// True only when an ACE 3317 failure came from ad-hoc <c>Connection.Execute</c> violating a SQL <c>CHECK</c>
