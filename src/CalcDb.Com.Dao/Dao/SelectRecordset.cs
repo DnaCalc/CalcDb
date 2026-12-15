@@ -187,6 +187,47 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     private string? _resolvedOverlayAfterCommit;
     private string? _committedOpenLevel;
     private string? _forwardOnlyResolved;
+    private SelectAfterRollback _afterRollback;
+    private bool _rolledBackBof;
+    private bool _rolledBackEof;
+    private bool _readsNullAfterAddNewRollback;
+    private bool _pendingEditSurvivedCommit;
+    private ExplicitFrame? _editedInFrame;
+
+    internal enum SelectAfterRollback
+    {
+        None,
+        Invalid,
+        LostCurrentAfterRollback,
+    }
+
+    internal SelectAfterRollback AfterRollbackState => _afterRollback;
+
+    internal bool ReadsNullAfterAddNewRollback => _readsNullAfterAddNewRollback;
+
+    internal void CollectPendingAddNewForRollback(List<SelectRecordsetObject> target)
+    {
+        if (!Closed
+            && !IsMdb
+            && !_appendOnly
+            && !IsAtBof
+            && !IsAtEof
+            && _isSingleTableRowSelect
+            && RecordsetType == 2
+            && _openLevels.Length == 0
+            && _frame is { Mode: EditMode.AddNew })
+        {
+            target.Add(this);
+        }
+    }
+
+    internal void MarkReadsNullAfterAddNewRollback()
+    {
+        if (!Closed && _afterRollback == SelectAfterRollback.None && NotRecordedAfterRollback is null)
+        {
+            _readsNullAfterAddNewRollback = true;
+        }
+    }
     private int _childRowToken;
     private int _childBookmarkEpoch;
     internal int ChildRowToken => _childRowToken;
@@ -562,10 +603,16 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         _dirtyJoinSource = -1;
         _editReader?.Position(null);
         DiscardJoinReaders();
+        if (outermost)
+        {
+            _frame?.Discard();
+            _pendingEditSurvivedCommit = false;
+        }
         // W-08 / R-TXN-1 (evidence/r-def-cat-txn/txn-close-original-recordset-while-clone-holds-level 376ee07e15.a1
         // calls 11-14, 18-19, 31-32): discard appended keyset slots inserted inside the rolled-back level so a
         // surviving clone/dynaset does not count or point to rows from the discarded transaction overlay.
-        if (_keyset.RollbackFrame(level) > 0)
+        int rolledBackAddedSlots = _keyset.RollbackFrame(level);
+        if (rolledBackAddedSlots > 0)
         {
             if (_addedRowIndex >= _keyset.SlotCount)
             {
@@ -582,9 +629,50 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 _lastModifiedRow = null;
             }
         }
+        bool hadEditedInFrame = ReferenceEquals(_editedInFrame, level);
+        if (outermost || hadEditedInFrame)
+        {
+            _editedInFrame = null;
+        }
         if (Array.IndexOf(_openLevels, level) >= 0)
         {
-            NotRecordedAfterRollback ??= $"a query recordset opened inside a level ({level.Level}) that was rolled back, not recorded (TXN-CLOSE)";
+            if (outermost
+                && _openLevels.Length == 1
+                && NotRecordedAfterRollback is null
+                && !IsMdb
+                && _isSingleTableRowSelect
+                && RecordsetType is 2 or 4)
+            {
+                // r-txn-1/pending-edit-across-rollback (#21-#34), r-txn-1b/rs-types-after-rollback (ks, kd #110-#259),
+                // r-txn-1b/temp-querydef-recordset-rollback (rq #18-#25): single-table ACCDB SELECT dynaset or
+                // snapshot opened inside a rolled-back depth-1 level becomes Invalid (EditMode 0, preserved BOF/EOF,
+                // Fields Count/Item succeed with Field.Value 3420 + IErrorInfo, Update 3020 on dynaset,
+                // RecordCount/AbsolutePosition/Bookmark/Move(0)/MoveFirst/Requery 3420, Close succeeds).
+                _afterRollback = SelectAfterRollback.Invalid;
+                _rolledBackBof = IsAtBof;
+                _rolledBackEof = IsAtEof;
+                _lastModifiedRow = null;
+            }
+            else
+            {
+                _afterRollback = SelectAfterRollback.None;
+                NotRecordedAfterRollback ??= $"a query recordset opened inside a level ({level.Level}) that was rolled back, not recorded (TXN-CLOSE)";
+            }
+        }
+        else if (outermost
+            && !IsMdb
+            && _isSingleTableRowSelect
+            && RecordsetType == 2
+            && _openLevels.Length == 0
+            && hadEditedInFrame
+            && rolledBackAddedSlots > 0)
+        {
+            // r-txn-1b/rs-lastmodified-across-rollback (#51-#73): pre-transaction single-table ACCDB SELECT dynaset
+            // after in-transaction Edit+Update and AddNew+Update followed by Rollback clears LastModified to a null
+            // SAFEARRAY and loses its current record (BOF/EOF False, RecordCount 1, AbsolutePosition -1,
+            // Bookmark/Move(0) 3021 without IErrorInfo, Fields Count/Item succeed with Field.Value 3021 + IErrorInfo).
+            _afterRollback = SelectAfterRollback.LostCurrentAfterRollback;
+            _lastModifiedRow = null;
         }
         else if (RecordsetType == 8)
         {
@@ -598,6 +686,10 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return;
         }
+        if (outermost)
+        {
+            _editedInFrame = null;
+        }
         ExplicitFrame? parentFrame = outermost || Database.Workspace.Transactions.Depth == 0
             ? null
             : Database.Workspace.Transactions.Frames[^1];
@@ -607,6 +699,20 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             if (_openOverlay is not null || hadOverlay)
             {
                 _resolvedOverlayAfterCommit ??= $"a SELECT recordset opened inside a level ({level.Level}) whose overlay was committed (not recorded)";
+            }
+            else if (outermost
+                && _openLevels.Length == 1
+                && _committedOpenLevel is null
+                && _resolvedOverlayAfterCommit is null
+                && !IsMdb
+                && _isSingleTableRowSelect
+                && RecordsetType == 2
+                && _frame is { Mode: EditMode.Edit })
+            {
+                // r-txn-1b/rs-pending-edit-across-commit (#21-#34): a single-table ACCDB SELECT dynaset opened inside
+                // a depth-1 transaction with a pending Edit keeps EditMode = 1 across CommitTrans, succeeds on Update
+                // at depth 0, and stays valid for subsequent reads.
+                _pendingEditSurvivedCommit = true;
             }
             else
             {
@@ -619,9 +725,72 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         }
     }
 
-    protected override Operation? Find(MemberDecl member) => !Closed && member.Name != "Close" && TransactionRefusal($"Recordset.{member.Name}") is { } refused
-        ? (self, args) => refused
-        : base.Find(member);
+    protected override Operation? Find(MemberDecl member)
+    {
+        if (!Closed && _afterRollback == SelectAfterRollback.Invalid)
+        {
+            return InvalidAfterRollbackOperations.Find(member) ?? AfterRollbackNamedOperation(member);
+        }
+        if (!Closed && _afterRollback == SelectAfterRollback.LostCurrentAfterRollback)
+        {
+            return LostCurrentAfterRollbackOperations.Find(member) ?? AfterRollbackNamedOperation(member);
+        }
+        return !Closed && member.Name != "Close" && TransactionRefusal($"Recordset.{member.Name}") is { } refused
+            ? (self, args) => refused
+            : base.Find(member);
+    }
+
+    private Operation AfterRollbackNamedOperation(MemberDecl member) =>
+        (self, args) => ((SelectRecordsetObject)self).AfterRollbackNamed($"Recordset.{member.Name}");
+
+    internal CallResult AfterRollbackNamed(string member) => CallResult.Fail(Failure.NotModelled(
+        "NotModelled.Txn.RecordsetAfterRollback",
+        $"{member} on a SELECT recordset after Rollback ({_afterRollback}) is not recorded (TXN-CLOSE)"));
+
+    /// <summary>
+    /// Single-table ACCDB SELECT dynaset or snapshot opened inside a rolled-back depth-1 level
+    /// (r-txn-1/pending-edit-across-rollback, r-txn-1b/rs-types-after-rollback ks/kd,
+    /// r-txn-1b/temp-querydef-recordset-rollback rq).
+    /// </summary>
+    private static readonly OperationTable InvalidAfterRollbackOperations = new OperationTable(Decl)
+        .Get("EditMode", (self, args) => Int16(0))
+        .Get("BOF", (self, args) => Bool(((SelectRecordsetObject)self)._rolledBackBof))
+        .Get("EOF", (self, args) => Bool(((SelectRecordsetObject)self)._rolledBackEof))
+        .Get("RecordCount", (self, args) => ((SelectRecordsetObject)self).Fail(3420, DaoErrors.ObjectInvalid))
+        .Get("AbsolutePosition", (self, args) => ((SelectRecordsetObject)self).Fail(3420, DaoErrors.ObjectInvalid))
+        .Get("Bookmark", (self, args) => ((SelectRecordsetObject)self).Fail(3420, DaoErrors.ObjectInvalid))
+        .Get("Fields", (self, args) => Live(self, r => Object(r.FieldsCollection)))
+        .Method("MoveFirst", (self, args) => ((SelectRecordsetObject)self) is { RecordsetType: 2 } r
+            ? r.Fail(3420, DaoErrors.ObjectInvalid)
+            : ((SelectRecordsetObject)self).AfterRollbackNamed("Recordset.MoveFirst"))
+        .Method("Move", (self, args) => Args.Int32(args[0], omitted: null) == 0 && (args.Length < 2 || args[1] == 0)
+            ? ((SelectRecordsetObject)self).Fail(3420, DaoErrors.ObjectInvalid)
+            : ((SelectRecordsetObject)self).AfterRollbackNamed("Recordset.Move"))
+        .Method("Requery", (self, args) => args.Length == 0 || args[0] == 0 || TypedCall.IsMissing(Args.Cell(args[0]))
+            ? ((SelectRecordsetObject)self).Fail(3420, DaoErrors.ObjectInvalid)
+            : ((SelectRecordsetObject)self).AfterRollbackNamed("Recordset.Requery"))
+        .Method("Update", (self, args) => ((SelectRecordsetObject)self) is { RecordsetType: 2 } r
+            ? r.Fail(3020, "Update or CancelUpdate without AddNew or Edit.")
+            : ((SelectRecordsetObject)self).AfterRollbackNamed("Recordset.Update"))
+        .Method("Close", (self, args) => Live(self, r => r.Close()));
+
+    /// <summary>
+    /// Pre-transaction single-table ACCDB SELECT dynaset after in-transaction Edit+Update and AddNew+Update
+    /// rolled back at depth 1 (r-txn-1b/rs-lastmodified-across-rollback #51-#73).
+    /// </summary>
+    private static readonly OperationTable LostCurrentAfterRollbackOperations = new OperationTable(Decl)
+        .Get("LastModified", (self, args) => NullArray)
+        .Get("EditMode", (self, args) => Int16(0))
+        .Get("BOF", (self, args) => Bool(false))
+        .Get("EOF", (self, args) => Bool(false))
+        .Get("RecordCount", (self, args) => Int32(1))
+        .Get("AbsolutePosition", (self, args) => Int32(-1))
+        .Get("Bookmark", (self, args) => ((SelectRecordsetObject)self).Fail(3021, DaoErrors.NoCurrentRecord))
+        .Get("Fields", (self, args) => Live(self, r => Object(r.FieldsCollection)))
+        .Method("Move", (self, args) => Args.Int32(args[0], omitted: null) == 0 && (args.Length < 2 || args[1] == 0)
+            ? ((SelectRecordsetObject)self).Fail(3021, DaoErrors.NoCurrentRecord)
+            : ((SelectRecordsetObject)self).AfterRollbackNamed("Recordset.Move"))
+        .Method("Close", (self, args) => Live(self, r => r.Close()));
 
     /// <summary>
     /// Named refusal for any transaction or overlay state not backed by a retained record (tasks dqtr, zdh5).
@@ -657,6 +826,10 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     /// </summary>
     internal CallResult? TransactionRefusal(string member)
     {
+        if (_afterRollback != SelectAfterRollback.None)
+        {
+            return AfterRollbackNamed(member);
+        }
         if (NotRecordedAfterRollback is { } rollbackWhy)
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.Txn.RecordsetAfterRollback", $"{member}: {rollbackWhy}"));
@@ -3058,6 +3231,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     /// </summary>
     private CallResult Moved(MoveOutcome outcome)
     {
+        _readsNullAfterAddNewRollback = false;
         if (Cursor.FetchFailure is { } fetch)
         {
             if (_isDerived && !fetch.IsNotModelled && fetch.Phase == SqlPhase.Fetch && fetch.Number is 13 or 94 or 3464)
@@ -3871,6 +4045,28 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return Fail(3251, DaoErrors.NotSupportedForType);
         }
+        // r-txn-1b/nest-depth-recordset-writes & nest-depth-recordset-writes-mdb (#144..#208):
+        // Requery on an ungrouped single-table aggregate SELECT snapshot opened at depth 0 fails 3246
+        // ("Operation not supported in transactions.") from DAO.Recordset while Transactions.Depth > 0,
+        // and succeeds at Depth == 0 across both ACCDB and Jet 4 MDB.
+        bool isUngroupedAggregateSnapshot = RecordsetType == 4
+            && _openLevels.Length == 0
+            && _isMaterializedSnapshot
+            && !Plan.IsUnion
+            && !Plan.IsCrosstab
+            && !HasGroupBy
+            && Plan.Predicate == SelectPredicate.All
+            && Plan.Top is null
+            && Plan.Sources.Count == 1
+            && Plan.Sources[0].Table is not null
+            && Plan.Columns.Count > 0
+            && Plan.Columns.All(static c => c.Origin == ColumnOrigin.Aggregate)
+            && Plan.Parameters.Count == 0
+            && _options == 0;
+        if (isUngroupedAggregateSnapshot && Database.Workspace.Transactions.Depth > 0)
+        {
+            return Fail(3246, DaoErrors.NotSupportedInTransactions);
+        }
         bool allowSingleTableNoOrderDynaset = !IsMdb && !Database.ReadOnly && RecordsetType == 2 && _isSingleTableRowSelect && !_hasOrderBy && _openLevels.Length <= 1;
         bool allowKnownNonUpdatableNoOrderDynaset = !IsMdb && !Database.ReadOnly && RecordsetType == 2 && IsKnownNonUpdatable && !_hasOrderBy && !_appendOnly && Plan.Parameters.Count == 0 && _openLevels.Length <= 1 && Database.Workspace.Transactions.Depth == _openLevels.Length;
         bool allowUpdatableJoinDynaset = !IsMdb && !Database.ReadOnly && RecordsetType == 2 && _isUpdatableJoin && !_isDerived && Plan.Parameters.Count == 0 && Database.Workspace.Transactions.Depth == _openLevels.Length && _openLevels.Length <= 1;
@@ -3885,9 +4081,9 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             && (_hasOrderBy || RecordsetType == 2);
         if (_appendOnly
             || (_options & 64) != 0
-            || (IsMdb && !(RecordsetType is 2 or 4 && _openLevels.Length == 0))
+            || (IsMdb && !isUngroupedAggregateSnapshot && !(RecordsetType is 2 or 4 && _openLevels.Length == 0))
             || RecordsetType is not (2 or 4)
-            || (!_isSingleTableRowSelect && !allowUpdatableJoinDynaset && !allowKnownNonUpdatableNoOrderDynaset)
+            || (!_isSingleTableRowSelect && !allowUpdatableJoinDynaset && !allowKnownNonUpdatableNoOrderDynaset && !isUngroupedAggregateSnapshot)
             || (_isSingleTableRowSelect && !_hasOrderBy && !allowSingleTableNoOrderDynaset && !allowKnownNonUpdatableNoOrderDynaset && !(Plan.Parameters.Count > 0 && allowParameterizedSingleTable))
             || (Plan.Parameters.Count > 0 && !allowParameterizedSingleTable)
             || Database.Workspace.Transactions.Depth != _openLevels.Length
@@ -3954,6 +4150,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         _familyPopulatedHere = false;
         _movedSinceOpen = false;
         _parentRequeried = false;
+        _readsNullAfterAddNewRollback = false;
+        _pendingEditSurvivedCommit = false;
         _deletedCurrent = false;
         _deletedCursorOrdinal = -1;
         _deletedAddedRowIndex = -1;
@@ -4014,6 +4212,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             ClearJoinAddParentValues();
             DiscardJoinReaders();
         }
+        _pendingEditSurvivedCommit = false;
         ClearChunkAppends();
         return null;
     }
@@ -4219,6 +4418,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         if (invalidateChild)
         {
             _childRowToken++;
+            _readsNullAfterAddNewRollback = false;
+            _pendingEditSurvivedCommit = false;
         }
         if (!_isSingleTableRowSelect || RecordsetType != 2 || !RecordsetOptions.HasSeeChanges(_options))
         {
@@ -4771,6 +4972,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         CallResult editRes = EditPublication.Of(frame.Edit(), Database);
         if (editRes.Failure is null)
         {
+            _readsNullAfterAddNewRollback = false;
+            _pendingEditSurvivedCommit = false;
             ClearChunkAppends();
         }
         return editRes;
@@ -4853,6 +5056,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         CallResult addResult = EditPublication.Of(frame.AddNew());
         if (addResult.Failure is null)
         {
+            _readsNullAfterAddNewRollback = false;
+            _pendingEditSurvivedCommit = false;
             ClearChunkAppends();
         }
         return addResult;
@@ -5056,6 +5261,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                     }
                 }
             }
+            _readsNullAfterAddNewRollback = false;
+            _pendingEditSurvivedCommit = false;
             _deletedCurrent = true;
             _selectOrdinal = -1;
             _editReader.Position(null);
@@ -5389,6 +5596,20 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             else if (mode == EditMode.Edit && _isSingleTableRowSelect && _selectOrdinal >= 0)
             {
                 _lastModifiedRow = KeysetBookmark.Encode(KeysetBookmark.FirstBase, _selectOrdinal);
+                if (Database.Workspace.Transactions.Depth == 1)
+                {
+                    _editedInFrame = Database.Workspace.Transactions.Frames[0];
+                }
+                if (_pendingEditSurvivedCommit && Database.Workspace.Transactions.Depth == 0)
+                {
+                    // r-txn-1b/rs-pending-edit-across-commit (#22, #30): Update after a pending Edit survived
+                    // CommitTrans publishes at depth 0 and leaves the keyset fully populated (RecordCount = 8).
+                    _pendingEditSurvivedCommit = false;
+                    if (PopulateCursorCountPreservingPosition() is { } popFail)
+                    {
+                        return popFail;
+                    }
+                }
             }
             if (outcome.Change is { } change && Database.Workspace.Transactions.Depth == 0)
             {
@@ -5498,6 +5719,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         CallResult result = EditPublication.Of(frame.CancelUpdate());
         if (result.Failure is null)
         {
+            _pendingEditSurvivedCommit = false;
             _editReader?.Position(null);
             ClearChunkAppends();
         }
@@ -5801,7 +6023,7 @@ internal sealed unsafe class SelectFieldsObject : DaoObject, IDaoEnumerableColle
     private static readonly InterfaceDecl Decl = DaoTypes.Fields;
     private static readonly nint Vtable = DualEntries.Build(Decl);
     private static readonly OperationTable Operations = new OperationTable(Decl)
-        .Get("Count", (self, args) => Live(self, f => Int16(f.Recordset.Cursor.Columns.Count)))
+        .Get("Count", (self, args) => LiveRead(self, f => Int16(f.Recordset.Cursor.Columns.Count)))
         .Get("Item", static (self, args) => (SelectFieldsObject)self is { Recordset.Closed: true } closed ? closed.Recordset.Fail(3420, DaoErrors.ObjectInvalid) : ((SelectFieldsObject)self).Item(args[0]))
         .Method("_NewEnum", (self, args) => Live(self, f => NewEnumResult(f)))
         .Method("Append", (self, args) => Live(self, f => f.Fail(3273, DaoErrors.MethodNotApplicable)))
@@ -5826,6 +6048,20 @@ internal sealed unsafe class SelectFieldsObject : DaoObject, IDaoEnumerableColle
         var f = (SelectFieldsObject)self;
         return f.Recordset.Closed ? f.Recordset.Fail(3420, DaoErrors.ObjectInvalid)
             : f.Recordset.TransactionRefusal("Fields") ?? op(f);
+    }
+
+    private static CallResult LiveRead(ComObject self, Func<SelectFieldsObject, CallResult> op)
+    {
+        var f = (SelectFieldsObject)self;
+        if (f.Recordset.Closed)
+        {
+            return f.Recordset.Fail(3420, DaoErrors.ObjectInvalid);
+        }
+        if (f.Recordset.AfterRollbackState is SelectRecordsetObject.SelectAfterRollback.Invalid or SelectRecordsetObject.SelectAfterRollback.LostCurrentAfterRollback)
+        {
+            return op(f);
+        }
+        return f.Recordset.TransactionRefusal("Fields") ?? op(f);
     }
 
     private CallResult Item(nint index)
@@ -5891,7 +6127,7 @@ internal sealed unsafe class SelectFieldObject : DaoObject
         .Get("Type", (self, args) => Live(self, f => f.FieldType()))
         .Get("Size", (self, args) => Live(self, f => f.Size()))
         .Get("Attributes", (self, args) => Live(self, f => f.Attributes()))
-        .Get("SourceTable", (self, args) => Live(self, f => Origin(f.Column.SourceTable, "SourceTable", f.Column.Name)))
+        .Get("SourceTable", (self, args) => Live(self, f => f.SourceTable()))
         .Get("SourceField", (self, args) => Live(self, f => Origin(f.Column.SourceField, "SourceField", f.Column.Name)))
         .Get("DataUpdatable", (self, args) => Live(self, f => f.DataUpdatable()))
         .Get("Required", (self, args) => Live(self, f => f.Required()))
@@ -6567,7 +6803,8 @@ internal sealed unsafe class SelectFieldObject : DaoObject
             isBase
             || (Column.Origin == ColumnOrigin.Expression && Column.IsScalarSubquery)
             || (Column.Origin == ColumnOrigin.GroupKey && Column.SourceColumn is not null)
-            || Column.Origin == ColumnOrigin.Aggregate);
+            || Column.Origin == ColumnOrigin.Aggregate
+            || Column.Origin == ColumnOrigin.Union);
         if (Recordset.RecordsetType == 2 ? (!isBase && !isSingleColumnExpr) : !isSnapshotMeta)
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.FieldProperties.ColumnOrigin", $"Field.Properties of a {Column.Origin} column ({Column.Name}: not recorded)"));
@@ -6864,6 +7101,39 @@ internal sealed unsafe class SelectFieldObject : DaoObject
             : CallResult.Fail(Failure.NotModelled("NotModelled.FieldProperties.Scale", $"Field.Properties(\"Scale\") of Decimal query column {Column.Name} (not recorded)"));
     }
 
+    private CallResult SourceTable()
+    {
+        if (Column.SourceTable is { } table)
+        {
+            return Text(table);
+        }
+        // evidence/r-sql-1/eq-numeric-domains (en1 #8[0].3, en3, en5): when a GROUP BY query projects a
+        // select-list alias whose name differs only in case from the base table name (e.g.
+        // "SELECT d, Count(*) AS n FROM N GROUP BY d"), ACE reports the alias's casing as SourceTable.
+        if (Column.Origin == ColumnOrigin.GroupKey && Column.SourceColumn is { } sc)
+        {
+            string? colliding = null;
+            foreach (ResultColumn other in Recordset.Plan.Columns)
+            {
+                if (string.Equals(other.Name, sc.TableName, StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(other.Name, sc.TableName, StringComparison.Ordinal))
+                {
+                    if (colliding is not null && !string.Equals(colliding, other.Name, StringComparison.Ordinal))
+                    {
+                        colliding = null;
+                        break;
+                    }
+                    colliding = other.Name;
+                }
+            }
+            if (colliding is not null)
+            {
+                return Text(colliding);
+            }
+        }
+        return Origin(Column.SourceTable, "SourceTable", Column.Name);
+    }
+
     private CallResult Value() => Recordset.Closed ? Fail(3420, DaoErrors.ObjectInvalid, publishesErrorInfo: true) : ReadValue(Recordset, _ordinal);
 
     /// <summary>
@@ -7001,6 +7271,18 @@ internal sealed unsafe class SelectFieldObject : DaoObject
     /// <summary>The current row's value of column <paramref name="ordinal"/> of an open query recordset (Field.Value, Recordset.Collect, Recordset.GetRows).</summary>
     public static CallResult ReadValue(SelectRecordsetObject recordset, int ordinal, bool fromCollect = false)
     {
+        if (recordset.AfterRollbackState == SelectRecordsetObject.SelectAfterRollback.Invalid)
+        {
+            return fromCollect
+                ? recordset.AfterRollbackNamed("Recordset.Collect")
+                : CallResult.Fail(Failure.Dao(3420, "DAO.Field", DaoErrors.ObjectInvalid) with { PublishesErrorInfo = true });
+        }
+        if (recordset.AfterRollbackState == SelectRecordsetObject.SelectAfterRollback.LostCurrentAfterRollback)
+        {
+            return fromCollect
+                ? recordset.AfterRollbackNamed("Recordset.Collect")
+                : CallResult.Fail(Failure.Dao(3021, "DAO.Field", DaoErrors.NoCurrentRecord) with { PublishesErrorInfo = true });
+        }
         if (recordset.TransactionRefusal("Field.Value") is { } refused)
         {
             return refused;
@@ -7091,6 +7373,14 @@ internal sealed unsafe class SelectFieldObject : DaoObject
             return fromCollect
                 ? CallResult.Fail(Failure.Dao(3021, "DAO.Recordset", DaoErrors.NoCurrentRecord))
                 : CallResult.Fail(Failure.Dao(3021, "DAO.Field", DaoErrors.NoCurrentRecord) with { PublishesErrorInfo = true });
+        }
+        if (recordset.ReadsNullAfterAddNewRollback && !recordset.IsAtBof && !recordset.IsAtEof)
+        {
+            // r-txn-1b/rs-addnew-pending-across-rollback (#43[0..2].0): after Rollback discards a pending AddNew
+            // on a pre-transaction single-table ACCDB SELECT dynaset, Field.Value reads VT_NULL until moved/edited.
+            return fromCollect
+                ? CallResult.Fail(Failure.NotModelled("NotModelled.QueryRecordsetCollectAfterAddNewRollback", "Recordset.Collect after Rollback discarded a pending AddNew (not recorded)"))
+                : CallResult.Of(OwnedVariant.Null());
         }
         if (recordset.IsOnAddedRow)
         {
