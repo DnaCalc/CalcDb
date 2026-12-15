@@ -618,15 +618,18 @@ public sealed unsafe class OleDbFactoryRowsetTests
                     Assert.Equal(OleDbHResults.DB_E_ALREADYINITIALIZED, DbInitInitialize(dso));
                     Assert.Equal(OleDbHResults.DB_E_OBJECTOPEN, DbInitUninitialize(dso));
 
-                    // Session hierarchy & wqqp seams: IGetDataSource returns same DataSource; IDBCreateCommand / ITransactionLocal -> E_NOINTERFACE.
+                    // Session hierarchy & wqqp interfaces: IDBCreateCommand / ITransactionLocal now supported; distributed ITransactionJoin & IDispatch -> E_NOINTERFACE.
                     Assert.Equal(HResults.S_OK, Qi(session, OleDbIids.IGetDataSource, out nint getDs));
                     Assert.Equal(HResults.S_OK, SessionGetDataSource(getDs, OleDbIids.IDBInitialize, out nint dsoBack));
                     Assert.Equal(IdentityOf(dso), IdentityOf(dsoBack));
                     Release(dsoBack);
                     Release(getDs);
 
-                    Assert.Equal(HResults.E_NOINTERFACE, Qi(session, OleDbIids.IDBCreateCommand, out _));
-                    Assert.Equal(HResults.E_NOINTERFACE, Qi(session, OleDbIids.ITransactionLocal, out _));
+                    Assert.Equal(HResults.S_OK, Qi(session, OleDbIids.IDBCreateCommand, out nint createCmd));
+                    Release(createCmd);
+                    Assert.Equal(HResults.S_OK, Qi(session, OleDbIids.ITransactionLocal, out nint txnLocal));
+                    Release(txnLocal);
+                    Assert.Equal(HResults.E_NOINTERFACE, Qi(session, OleDbIids.ITransactionJoin, out _));
                     Assert.Equal(HResults.E_NOINTERFACE, Qi(session, ComIids.IDispatch, out _));
 
                     // ISessionProperties: ISOLATIONLEVEL_READCOMMITTED (4096) reported and validated.
@@ -840,10 +843,13 @@ public sealed unsafe class OleDbFactoryRowsetTests
                     // Index-only rowset -> DB_E_NOTSUPPORTED
                     Assert.Equal(OleDbHResults.DB_E_NOTSUPPORTED, OpenRowset(session, 0, &itemsId, &itemsId, OleDbIids.IRowset, 0, null, out _));
 
-                    // Unsupported update interface directly -> E_NOINTERFACE (wqqp seam)
-                    Assert.Equal(HResults.E_NOINTERFACE, OpenRowset(session, 0, &itemsId, null, OleDbIids.IRowsetChange, 0, null, out _));
+                    // Unsupported interface directly -> E_NOINTERFACE; requesting IRowsetChange on writable session succeeds with QI agreement.
+                    Assert.Equal(HResults.E_NOINTERFACE, OpenRowset(session, 0, &itemsId, null, ComIids.IDispatch, 0, null, out _));
+                    Assert.Equal(HResults.S_OK, OpenRowset(session, 0, &itemsId, null, OleDbIids.IRowsetChange, 0, null, out nint rsDirectChange));
+                    Assert.NotEqual(0, rsDirectChange);
+                    Release(rsDirectChange);
 
-                    // Default rowset: IRowsetLocate is NOT exposed -> QI returns E_NOINTERFACE, in agreement with IRowsetInfo.
+                    // Default rowset: IRowsetLocate/IRowsetChange/IRowsetUpdate are NOT exposed -> QI returns E_NOINTERFACE, in agreement with IRowsetInfo.
                     Assert.Equal(HResults.S_OK, OpenRowset(session, 0, &itemsId, null, OleDbIids.IRowset, 0, null, out nint rsDefault));
                     Assert.Equal(HResults.E_NOINTERFACE, Qi(rsDefault, OleDbIids.IRowsetLocate, out _));
                     Assert.Equal(HResults.E_NOINTERFACE, Qi(rsDefault, OleDbIids.IRowsetChange, out _));
@@ -860,17 +866,17 @@ public sealed unsafe class OleDbFactoryRowsetTests
                     Assert.Equal(OleDbConstants.DBPROPSTATUS_CONFLICTING, conflictProps[0].Status);
                     Assert.Equal(OleDbConstants.DBPROPSTATUS_CONFLICTING, conflictProps[1].Status);
 
-                    // Required IRowsetChange=true -> DBPROPSTATUS_NOTSUPPORTED, DB_E_ERRORSOCCURRED, no rowset (wqqp seam).
-                    var reqChange = new DbProp { PropertyId = OleDbPropIds.IRowsetChange, Options = OleDbConstants.DBPROPOPTIONS_REQUIRED, Value = OleDbVariantHelper.FromBool(true) };
-                    var reqChangeSet = new DbPropSet { Properties = &reqChange, PropertyCount = 1, PropertySetGuid = OleDbPropSetGuids.Rowset };
-                    Assert.Equal(OleDbHResults.DB_E_ERRORSOCCURRED, OpenRowset(session, 0, &itemsId, null, OleDbIids.IRowset, 1, &reqChangeSet, out nint rsChange));
-                    Assert.Equal(0, rsChange);
-                    Assert.Equal(OleDbConstants.DBPROPSTATUS_NOTSUPPORTED, reqChange.Status);
+                    // Required OtherInsert=true -> DBPROPSTATUS_NOTSUPPORTED, DB_E_ERRORSOCCURRED, no rowset.
+                    var reqOther = new DbProp { PropertyId = OleDbPropIds.OtherInsert, Options = OleDbConstants.DBPROPOPTIONS_REQUIRED, Value = OleDbVariantHelper.FromBool(true) };
+                    var reqOtherSet = new DbPropSet { Properties = &reqOther, PropertyCount = 1, PropertySetGuid = OleDbPropSetGuids.Rowset };
+                    Assert.Equal(OleDbHResults.DB_E_ERRORSOCCURRED, OpenRowset(session, 0, &itemsId, null, OleDbIids.IRowset, 1, &reqOtherSet, out nint rsOther));
+                    Assert.Equal(0, rsOther);
+                    Assert.Equal(OleDbConstants.DBPROPSTATUS_NOTSUPPORTED, reqOther.Status);
 
-                    // Optional IRowsetChange=true + Required Bookmarks=true + Optional ImmobileRows -> DB_S_ERRORSOCCURRED, rowset created, IRowsetLocate QI succeeds!
+                    // Optional OtherInsert=true + Required Bookmarks=true + Optional ImmobileRows -> DB_S_ERRORSOCCURRED, rowset created, IRowsetLocate QI succeeds!
                     var optProps = stackalloc DbProp[3];
                     optProps[0] = new DbProp { PropertyId = OleDbPropIds.Bookmarks, Options = OleDbConstants.DBPROPOPTIONS_REQUIRED, Value = OleDbVariantHelper.FromBool(true) };
-                    optProps[1] = new DbProp { PropertyId = OleDbPropIds.IRowsetChange, Options = OleDbConstants.DBPROPOPTIONS_OPTIONAL, Value = OleDbVariantHelper.FromBool(true) };
+                    optProps[1] = new DbProp { PropertyId = OleDbPropIds.OtherInsert, Options = OleDbConstants.DBPROPOPTIONS_OPTIONAL, Value = OleDbVariantHelper.FromBool(true) };
                     optProps[2] = new DbProp { PropertyId = OleDbPropIds.ImmobileRows, Options = OleDbConstants.DBPROPOPTIONS_OPTIONAL, Value = OleDbVariantHelper.FromBool(true) };
                     var optSet = new DbPropSet { Properties = optProps, PropertyCount = 3, PropertySetGuid = OleDbPropSetGuids.Rowset };
                     Assert.Equal(OleDbHResults.DB_S_ERRORSOCCURRED, OpenRowset(session, 0, &itemsId, null, OleDbIids.IRowset, 1, &optSet, out nint rsOpt));
@@ -931,7 +937,7 @@ public sealed unsafe class OleDbFactoryRowsetTests
                         Assert.Equal(0u, zeroRef);
 
                         // Per-binding validation statuses across 6 distinct errors:
-                        DbObject streamObj = new() { Flags = 0, Iid = OleDbIids.ISequentialStream };
+                        DbObject badStorageObj = new() { Flags = 0, Iid = ComIids.IDispatch };
                         var invalid = stackalloc DbBinding[6];
                         // [0] ordinal 0 without bookmarks -> BADORDINAL
                         invalid[0] = new DbBinding { Ordinal = 0, Part = OleDbConstants.DBPART_VALUE, Type = OleDbConstants.DBTYPE_BYTES, MaxLen = 8 };
@@ -943,8 +949,8 @@ public sealed unsafe class OleDbFactoryRowsetTests
                         invalid[3] = new DbBinding { Ordinal = 1, Part = OleDbConstants.DBPART_VALUE, MemOwner = OleDbConstants.DBMEMOWNER_PROVIDEROWNED, Type = OleDbConstants.DBTYPE_I4 };
                         // [4] overlapping status & length within same binding -> BADBINDINFO
                         invalid[4] = new DbBinding { Ordinal = 1, Part = OleDbConstants.DBPART_STATUS | OleDbConstants.DBPART_LENGTH, ObStatus = 4, ObLength = 6, Type = OleDbConstants.DBTYPE_I4 };
-                        // [5] DBTYPE_IUNKNOWN + DBOBJECT(ISequentialStream) -> NOINTERFACE (wqqp seam)
-                        invalid[5] = new DbBinding { Ordinal = 8, Part = OleDbConstants.DBPART_VALUE, Type = OleDbConstants.DBTYPE_IUNKNOWN, Object = &streamObj };
+                        // [5] DBTYPE_IUNKNOWN + unsupported DBOBJECT(IDispatch) -> NOINTERFACE (ISequentialStream is now supported in wqqp)
+                        invalid[5] = new DbBinding { Ordinal = 8, Part = OleDbConstants.DBPART_VALUE, Type = OleDbConstants.DBTYPE_IUNKNOWN, Object = &badStorageObj };
 
                         var statuses = stackalloc uint[6];
                         Assert.Equal(OleDbHResults.DB_E_ERRORSOCCURRED, AccessorCreate(acc, OleDbConstants.DBACCESSOR_ROWDATA, 6, invalid, 0, out nuint failedAcc, statuses));

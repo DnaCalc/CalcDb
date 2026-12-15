@@ -53,20 +53,48 @@ internal static class OleDbIids
     public static readonly Guid ISessionProperties = new("0C733A85-2A1C-11CE-ADE5-00AA0044773D");
     public static readonly Guid IGetDataSource = new("0C733A75-2A1C-11CE-ADE5-00AA0044773D");
 
-    // Reserved for W-L5/commands-updates-consumers (wqqp) — cleanly refused with E_NOINTERFACE in W-L5/factory-rowset.
+    // W-L5/commands-updates-consumers (wqqp) session, command, transaction, schema, stream & error IIDs (Windows SDK 10.0.26100.0).
     public static readonly Guid IDBCreateCommand = new("0C733A1D-2A1C-11CE-ADE5-00AA0044773D");
+    public static readonly Guid IDBSchemaRowset = new("0C733A7B-2A1C-11CE-ADE5-00AA0044773D");
+    public static readonly Guid ITransaction = new("0FB15084-AF41-11CE-BD2B-204C4F4F5020");
     public static readonly Guid ITransactionLocal = new("0C733A5F-2A1C-11CE-ADE5-00AA0044773D");
+    public static readonly Guid ITransactionJoin = new("0C733A5E-2A1C-11CE-ADE5-00AA0044773D");
+
+    public static readonly Guid ICommand = new("0C733A63-2A1C-11CE-ADE5-00AA0044773D");
+    public static readonly Guid ICommandText = new("0C733A27-2A1C-11CE-ADE5-00AA0044773D");
+    public static readonly Guid ICommandProperties = new("0C733A79-2A1C-11CE-ADE5-00AA0044773D");
+    public static readonly Guid ICommandPrepare = new("0C733A26-2A1C-11CE-ADE5-00AA0044773D");
+    public static readonly Guid ICommandWithParameters = new("0C733A64-2A1C-11CE-ADE5-00AA0044773D");
+    public static readonly Guid IConvertType = new("0C733A88-2A1C-11CE-ADE5-00AA0044773D");
 
     public static readonly Guid IRowset = new("0C733A7C-2A1C-11CE-ADE5-00AA0044773D");
     public static readonly Guid IRowsetInfo = new("0C733A55-2A1C-11CE-ADE5-00AA0044773D");
     public static readonly Guid IAccessor = new("0C733A8C-2A1C-11CE-ADE5-00AA0044773D");
     public static readonly Guid IColumnsInfo = new("0C733A11-2A1C-11CE-ADE5-00AA0044773D");
     public static readonly Guid IRowsetLocate = new("0C733A7D-2A1C-11CE-ADE5-00AA0044773D");
-
-    // Reserved for W-L5/commands-updates-consumers (wqqp) — cleanly refused with E_NOINTERFACE in W-L5/factory-rowset.
     public static readonly Guid IRowsetChange = new("0C733A05-2A1C-11CE-ADE5-00AA0044773D");
     public static readonly Guid IRowsetUpdate = new("0C733A6D-2A1C-11CE-ADE5-00AA0044773D");
+
     public static readonly Guid ISequentialStream = new("0C733A30-2A1C-11CE-ADE5-00AA0044773D");
+    public static readonly Guid IErrorInfo = new("1CF2B120-547D-101B-8E65-08002B2BD119");
+    public static readonly Guid IErrorRecords = new("0C733A67-2A1C-11CE-ADE5-00AA0044773D");
+    public static readonly Guid ISupportErrorInfo = new("DF0B3D60-548F-101B-8E65-08002B2BD119");
+}
+
+/// <summary>Standard OLE DB command dialect GUIDs (<c>oledb.h</c> / <c>oledbguid.h</c>).</summary>
+internal static class OleDbDialectGuids
+{
+    public static readonly Guid Default = new("C8B521FB-5CF3-11CE-ADE5-00AA0044773D");
+    public static readonly Guid Sql = new("C8B522D7-5CF3-11CE-ADE5-00AA0044773D");
+}
+
+/// <summary>Standard OLE DB schema rowset GUIDs (<c>oledb.h</c> / <c>oledbguid.h</c>).</summary>
+internal static class OleDbSchemaGuids
+{
+    public static readonly Guid Tables = new("C8B52229-5CF3-11CE-ADE5-00AA0044773D");
+    public static readonly Guid Columns = new("C8B52214-5CF3-11CE-ADE5-00AA0044773D");
+    public static readonly Guid Indexes = new("C8B5221E-5CF3-11CE-ADE5-00AA0044773D");
+    public static readonly Guid PrimaryKeys = new("C8B522C5-5CF3-11CE-ADE5-00AA0044773D");
 }
 
 /// <summary>Standard OLE DB property-set GUIDs (<c>oledb.h</c> lines 1527–1538) and Jet/ACE DBINIT GUID.</summary>
@@ -143,38 +171,73 @@ internal static class OleDbPropIds
 [System.Diagnostics.CodeAnalysis.SuppressMessage("Naming", "CA1707:Identifiers should not contain underscores", Justification = "Win32 / OLE DB HRESULT constant names.")]
 internal static class OleDbHResults
 {
+    public const int S_FALSE = 1;
     public const int E_FAIL = unchecked((int)0x80004005);
     public const int E_OUTOFMEMORY = unchecked((int)0x8007000E);
+    public const int STG_E_ACCESSDENIED = unchecked((int)0x80030005);
+    public const int STG_E_INVALIDPOINTER = unchecked((int)0x80030009);
+    public const int STG_E_READFAULT = unchecked((int)0x8003001E);
 
     public const int DB_E_BADACCESSORHANDLE = unchecked((int)0x80040E00);
+    public const int DB_E_READONLYACCESSOR = unchecked((int)0x80040E02);
+    public const int DB_E_SCHEMAVIOLATION = unchecked((int)0x80040E03);
     public const int DB_E_BADROWHANDLE = unchecked((int)0x80040E04);
     public const int DB_E_OBJECTOPEN = unchecked((int)0x80040E05);
     public const int DB_E_BADCHAPTER = unchecked((int)0x80040E06);
     public const int DB_E_CANTCONVERTVALUE = unchecked((int)0x80040E07);
     public const int DB_E_BADBINDINFO = unchecked((int)0x80040E08);
     public const int DB_E_NOTAREFERENCECOLUMN = unchecked((int)0x80040E0A);
+    public const int DB_E_NOCOMMAND = unchecked((int)0x80040E0C);
     public const int DB_E_BADBOOKMARK = unchecked((int)0x80040E0E);
+    public const int DB_E_PARAMNOTOPTIONAL = unchecked((int)0x80040E10);
+    public const int DB_E_ERRORSINCOMMAND = unchecked((int)0x80040E14);
+    public const int DB_E_CANTCANCEL = unchecked((int)0x80040E15);
+    public const int DB_E_DIALECTNOTSUPPORTED = unchecked((int)0x80040E16);
     public const int DB_E_NOTFOUND = unchecked((int)0x80040E19);
+    public const int DB_E_NEWLYINSERTED = unchecked((int)0x80040E1B);
     public const int DB_E_UNSUPPORTEDCONVERSION = unchecked((int)0x80040E1D);
     public const int DB_E_BADSTARTPOSITION = unchecked((int)0x80040E1E);
+    public const int DB_E_NOTREENTRANT = unchecked((int)0x80040E20);
     public const int DB_E_ERRORSOCCURRED = unchecked((int)0x80040E21);
     public const int DB_E_NOAGGREGATION = unchecked((int)0x80040E22);
     public const int DB_E_DELETEDROW = unchecked((int)0x80040E23);
     public const int DB_E_CANTFETCHBACKWARDS = unchecked((int)0x80040E24);
     public const int DB_E_ROWSNOTRELEASED = unchecked((int)0x80040E25);
     public const int DB_E_CANTSCROLLBACKWARDS = unchecked((int)0x80040E29);
+    public const int DB_E_INTEGRITYVIOLATION = unchecked((int)0x80040E2F);
+    public const int DB_E_BADTYPENAME = unchecked((int)0x80040E30);
     public const int DB_E_NOTABLE = unchecked((int)0x80040E37);
+    public const int DB_E_CONCURRENCYVIOLATION = unchecked((int)0x80040E38);
+    public const int DB_E_BADTYPE = unchecked((int)0x80040E3D);
+    public const int DB_E_BADRECORDNUM = unchecked((int)0x80040E42);
     public const int DB_E_BADACCESSORFLAGS = unchecked((int)0x80040E46);
+    public const int DB_E_NOTPREPARED = unchecked((int)0x80040E4A);
     public const int DB_E_BADACCESSORTYPE = unchecked((int)0x80040E4B);
+    public const int DB_E_WRITEONLYACCESSOR = unchecked((int)0x80040E4C);
     public const int DB_SEC_E_AUTH_FAILED = unchecked((int)0x80040E4D);
     public const int DB_E_CANCELED = unchecked((int)0x80040E4E);
+    public const int DB_E_PARAMUNAVAILABLE = unchecked((int)0x80040E51);
     public const int DB_E_ALREADYINITIALIZED = unchecked((int)0x80040E52);
     public const int DB_E_NOTSUPPORTED = unchecked((int)0x80040E53);
+    public const int DB_E_MAXPENDCHANGESEXCEEDED = unchecked((int)0x80040E54);
     public const int DB_E_BADORDINAL = unchecked((int)0x80040E55);
+    public const int DB_E_PENDINGCHANGES = unchecked((int)0x80040E56);
+    public const int DB_E_BADPARAMETERNAME = unchecked((int)0x80040E5D);
+
+    public const int XACT_E_CANTRETAIN = unchecked((int)0x8004D001);
+    public const int XACT_E_COMMITFAILED = unchecked((int)0x8004D002);
+    public const int XACT_E_ISOLATIONLEVEL = unchecked((int)0x8004D008);
+    public const int XACT_E_NOASYNC = unchecked((int)0x8004D009);
+    public const int XACT_E_NOTRANSACTION = unchecked((int)0x8004D00E);
+    public const int XACT_E_NOTSUPPORTED = unchecked((int)0x8004D00F);
+    public const int XACT_E_XTIONEXISTS = unchecked((int)0x8004D013);
+    public const int XACT_E_INDOUBT = unchecked((int)0x8004D016);
+    public const int XACT_E_ABORTED = unchecked((int)0x8004D019);
 
     public const int DB_S_ROWLIMITEXCEEDED = 0x00040EC0;
     public const int DB_S_BOOKMARKSKIPPED = 0x00040EC3;
     public const int DB_S_ENDOFROWSET = 0x00040EC6;
+    public const int DB_S_STOPLIMITREACHED = 0x00040ED6;
     public const int DB_S_ERRORSOCCURRED = 0x00040EDA;
 }
 
@@ -232,7 +295,55 @@ internal static class OleDbConstants
     public const int DB_MODE_SHARE_DENY_NONE = 0x10;
 
     // ISOLATIONLEVEL
+    public const int ISOLATIONLEVEL_UNSPECIFIED = unchecked((int)0xFFFFFFFF);
+    public const int ISOLATIONLEVEL_CHAOS = 0x0010;
+    public const int ISOLATIONLEVEL_READUNCOMMITTED = 0x0100;
     public const int ISOLATIONLEVEL_READCOMMITTED = 0x1000; // 4096 (r-oledb-odbc/prop-connection-inventory)
+    public const int ISOLATIONLEVEL_REPEATABLEREAD = 0x10000;
+    public const int ISOLATIONLEVEL_SERIALIZABLE = 0x100000;
+
+    // XACTTC
+    public const uint XACTTC_NONE = 0;
+    public const uint XACTTC_SYNC_PHASEONE = 1;
+    public const uint XACTTC_SYNC_PHASETWO = 2;
+    public const uint XACTTC_SYNC = 2;
+    public const uint XACTTC_ASYNC_PHASEONE = 4;
+    public const uint XACTTC_ASYNC = 4;
+
+    // DBPROPVAL_UP_*
+    public const int DBPROPVAL_UP_CHANGE = 0x1;
+    public const int DBPROPVAL_UP_DELETE = 0x2;
+    public const int DBPROPVAL_UP_INSERT = 0x4;
+    public const int DBPROPVAL_UP_ALL = DBPROPVAL_UP_CHANGE | DBPROPVAL_UP_DELETE | DBPROPVAL_UP_INSERT;
+
+    // DBPENDINGSTATUS
+    public const uint DBPENDINGSTATUS_NEW = 0x1;
+    public const uint DBPENDINGSTATUS_CHANGED = 0x2;
+    public const uint DBPENDINGSTATUS_DELETED = 0x4;
+    public const uint DBPENDINGSTATUS_UNCHANGED = 0x8;
+    public const uint DBPENDINGSTATUS_INVALIDROW = 0x10;
+
+    // DBPARAMFLAGS
+    public const uint DBPARAMFLAGS_ISINPUT = 0x1;
+    public const uint DBPARAMFLAGS_ISOUTPUT = 0x2;
+    public const uint DBPARAMFLAGS_ISSIGNED = 0x10;
+    public const uint DBPARAMFLAGS_ISNULLABLE = 0x40;
+    public const uint DBPARAMFLAGS_ISLONG = 0x80;
+
+    // DBCONVERTFLAGS
+    public const uint DBCONVERTFLAGS_COLUMN = 0x0;
+    public const uint DBCONVERTFLAGS_PARAMETER = 0x1;
+    public const uint DBCONVERTFLAGS_ISLONG = 0x2;
+    public const uint DBCONVERTFLAGS_ISFIXEDLENGTH = 0x4;
+    public const uint DBCONVERTFLAGS_FROMVARIANT = 0x8;
+
+    // STGM storage flags for DBOBJECT
+    public const uint STGM_READ = 0x00000000;
+    public const uint STGM_WRITE = 0x00000001;
+    public const uint STGM_READWRITE = 0x00000002;
+    public const uint STGM_SHARE_DENY_NONE = 0x00000040;
+    public const uint STGM_SHARE_EXCLUSIVE = 0x00000010;
+    public const uint STGM_SUPPORTED_MASK = STGM_READWRITE | STGM_SHARE_DENY_NONE | STGM_SHARE_EXCLUSIVE;
 
     // DBACCESSORFLAGS
     public const uint DBACCESSOR_INVALID = 0;
@@ -276,15 +387,29 @@ internal static class OleDbConstants
     public const uint DBSTATUS_E_DATAOVERFLOW = 6;
     public const uint DBSTATUS_E_CANTCREATE = 7;
     public const uint DBSTATUS_E_UNAVAILABLE = 8;
+    public const uint DBSTATUS_E_PERMISSIONDENIED = 9;
+    public const uint DBSTATUS_E_INTEGRITYVIOLATION = 10;
+    public const uint DBSTATUS_E_SCHEMAVIOLATION = 11;
+    public const uint DBSTATUS_E_BADSTATUS = 12;
     public const uint DBSTATUS_S_DEFAULT = 13;
     public const uint DBSTATUS_S_IGNORE = 15;
 
     // DBROWSTATUS
     public const uint DBROWSTATUS_S_OK = 0;
+    public const uint DBROWSTATUS_E_CANCELED = 4;
+    public const uint DBROWSTATUS_E_CANTRELEASE = 6;
+    public const uint DBROWSTATUS_E_CONCURRENCYVIOLATION = 7;
     public const uint DBROWSTATUS_E_DELETED = 8;
+    public const uint DBROWSTATUS_E_PENDINGINSERT = 9;
+    public const uint DBROWSTATUS_E_NEWLYINSERTED = 10;
+    public const uint DBROWSTATUS_E_INTEGRITYVIOLATION = 11;
     public const uint DBROWSTATUS_E_INVALID = 12;
+    public const uint DBROWSTATUS_E_MAXPENDCHANGESEXCEEDED = 13;
+    public const uint DBROWSTATUS_E_OBJECTOPEN = 14;
     public const uint DBROWSTATUS_E_OUTOFMEMORY = 15;
+    public const uint DBROWSTATUS_E_PERMISSIONDENIED = 16;
     public const uint DBROWSTATUS_E_LIMITREACHED = 17;
+    public const uint DBROWSTATUS_E_SCHEMAVIOLATION = 18;
     public const uint DBROWSTATUS_E_FAIL = 19;
 
     // DBCOLUMNFLAGS
@@ -523,6 +648,75 @@ internal struct DbTimeStamp
     public uint Fraction;
 }
 
+/// <summary>Windows x64 <c>DBPARAMS</c> (24 bytes, alignment 8; <c>oledb.h</c> line 2383).</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct DbParams
+{
+    public byte* Data;
+    public ulong ParamSets;
+    public nuint Accessor;
+}
+
+/// <summary>Windows x64 <c>DBPARAMBINDINFO</c> (32 bytes, alignment 8; <c>oledb.h</c> line 7569).</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct DbParamBindInfo
+{
+    public char* DataSourceType;
+    public char* Name;
+    public ulong ParamSize;
+    public uint Flags;
+    public byte Precision;
+    public byte Scale;
+}
+
+/// <summary>Windows x64 <c>DBPARAMINFO</c> (48 bytes, alignment 8; <c>oledb.h</c> line 2410).</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct DbParamInfo
+{
+    public uint Flags;
+    public ulong Ordinal;
+    public char* Name;
+    public nint TypeInfo;
+    public ulong ParamSize;
+    public ushort Type;
+    public byte Precision;
+    public byte Scale;
+}
+
+/// <summary>Windows x64 <c>ERRORINFO</c> (44 bytes, alignment 4; <c>oledb.h</c> line 11671).</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct OleDbErrorInfoRecord
+{
+    public int HrError;
+    public uint Minor;
+    public Guid Clsid;
+    public Guid Iid;
+    public int DispId;
+}
+
+/// <summary>Windows x64 <c>XACTTRANSINFO</c> (40 bytes, alignment 4; <c>transact.h</c> line 178).</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct XactTransInfo
+{
+    public Guid Uow;
+    public int IsoLevel;
+    public uint IsoFlags;
+    public uint GrfTcSupported;
+    public uint GrfRmSupported;
+    public uint GrfTcSupportedRetaining;
+    public uint GrfRmSupportedRetaining;
+}
+
+/// <summary>Windows x64 <c>DISPPARAMS</c> (24 bytes, alignment 8; <c>oaidl.h</c>).</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct OleDbDispParams
+{
+    public NativeVariant* Args;
+    public int* NamedArgDispIds;
+    public uint ArgCount;
+    public uint NamedArgCount;
+}
+
 /// <summary>COM task memory allocator (<c>ole32.dll</c> <c>CoTaskMemAlloc</c> / <c>CoTaskMemFree</c>) required by OLE DB out-arrays.</summary>
 internal static unsafe partial class OleDbTaskMem
 {
@@ -542,6 +736,15 @@ internal static unsafe partial class OleDbTaskMem
         int cbMultiByte,
         byte* lpDefaultChar,
         int* lpUsedDefaultChar);
+
+    [LibraryImport("kernel32.dll")]
+    public static partial int MultiByteToWideChar(
+        uint codePage,
+        uint dwFlags,
+        byte* lpMultiByteStr,
+        int cbMultiByte,
+        char* lpWideCharStr,
+        int cchWideChar);
 
     /// <summary>
     /// Releases any Automation resource owned by a <see cref="NativeVariant"/> cell through centralized

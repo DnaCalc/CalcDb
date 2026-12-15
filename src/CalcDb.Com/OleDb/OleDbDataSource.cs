@@ -10,48 +10,40 @@ namespace CalcDb.Com.OleDb;
 
 /// <summary>
 /// Owned open database handle held by an initialized <see cref="OleDbDataSourceObject"/> over shared
-/// <c>CalcDb.Storage</c> / <c>CalcDb.Format</c> / <c>CalcDb.Catalog</c> / <c>CalcDb.Isam</c> (II-14 §27;
-/// never forwarding through DAO or ADO).
+/// <c>CalcDb.Storage</c> / <c>CalcDb.Format</c> / <c>CalcDb.Catalog</c> / <c>CalcDb.Isam</c> / <see cref="ComDatabaseSession"/>
+/// (II-14 §27; never forwarding through DAO or ADO).
 /// </summary>
 internal sealed class OleDbOpenDatabase : IDisposable
 {
-    private readonly SessionFile _file;
-    private readonly EncryptedDatabaseFile _encryptedFile;
     private bool _disposed;
 
     public OleDbOpenDatabase(
         string fullPath,
-        SessionFile file,
-        EncryptedDatabaseFile encryptedFile,
-        PageCache cache,
-        FileProfile profile,
-        DatabaseHeader header,
-        ulong pageCount,
-        CatalogSnapshot catalog)
+        ComDatabaseSession session,
+        LocalLockManager locks,
+        bool isReadOnly)
     {
         FullPath = fullPath;
-        _file = file;
-        _encryptedFile = encryptedFile;
-        Cache = cache;
-        Profile = profile;
-        Header = header;
-        PageCount = pageCount;
-        Catalog = catalog;
-        Source = new PageSource(cache);
+        Session = session;
+        Locks = locks;
+        IsReadOnly = isReadOnly;
     }
 
     public string FullPath { get; }
-    public PageCache Cache { get; }
-    public FileProfile Profile { get; }
-    public FormatDescriptor Format => Profile.Descriptor;
-    public DatabaseHeader Header { get; }
-    public ulong PageCount { get; }
-    public CatalogSnapshot Catalog { get; }
-    public PageSource Source { get; }
+    public ComDatabaseSession Session { get; }
+    public LocalLockManager Locks { get; }
+    public bool IsReadOnly { get; }
+    public PageCache Cache => Session.Cache;
+    public FileProfile Profile => Session.Profile;
+    public FormatDescriptor Format => Session.Format;
+    public DatabaseHeader Header => Session.Header;
+    public ulong PageCount => Session.PageCount;
+    public CatalogSnapshot Catalog => Session.Catalog;
+    public PageSource Source => new(Session.Cache);
 
     public bool TryResolveTable(string tableName, out CatalogEntry? entry, out TableDefinition? definition, out string? failure)
     {
-        entry = Catalog.LocalTables(Format).FirstOrDefault(e =>
+        entry = Session.Catalog.LocalTables(Format).FirstOrDefault(e =>
             string.Equals(e.Name, tableName, StringComparison.OrdinalIgnoreCase));
         if (entry is null)
         {
@@ -59,39 +51,8 @@ internal sealed class OleDbOpenDatabase : IDisposable
             failure = $"Table '{tableName}' not found.";
             return false;
         }
-        TableDefSegmentView? view = TableDefSegmentView.Open((uint)entry.Id, PinCopy, Format, 64, out failure);
-        TableDefinition? raw = view is null ? null : TableDefDecoder.Decode(view, (uint)entry.Id, Format, out failure);
-        if (raw is null)
-        {
-            definition = null;
-            return false;
-        }
-        if (raw.Columns.Any(c => ScalarCodecs.IsCalculated(c, Format.Payload)))
-        {
-            PropertyBlob? blob = ReadPropertyBlob(entry);
-            definition = blob is null ? raw : ScalarCodecs.BindCalculatedResults(raw, blob, Format.Payload);
-        }
-        else
-        {
-            definition = raw;
-        }
-        failure = null;
-        return true;
-    }
-
-    private ReadOnlyMemory<byte>? PinCopy(uint page)
-    {
-        using PagePin? pin = Cache.Pin(page).Pin;
-        return pin is null ? null : pin.Bytes.ToArray();
-    }
-
-    private static PropertyBlob? ReadPropertyBlob(CatalogEntry entry)
-    {
-        if (entry.Properties is not { Length: > 0 } cached)
-        {
-            return null;
-        }
-        return PropertyBlob.Read(cached, out _);
+        definition = Session.Definition(entry, out failure);
+        return definition is not null;
     }
 
     public void Dispose()
@@ -101,8 +62,7 @@ internal sealed class OleDbOpenDatabase : IDisposable
             return;
         }
         _disposed = true;
-        _encryptedFile.Dispose();
-        _file.Dispose();
+        Session.DisposeAll();
     }
 }
 
@@ -129,13 +89,14 @@ internal sealed unsafe class OleDbDataSourceObject : ComObject
     private static readonly nint DbPropertiesVtable = BuildDbPropertiesVtable();
     private static readonly nint DbCreateSessionVtable = BuildDbCreateSessionVtable();
     private static readonly nint PersistVtable = BuildPersistVtable();
+    private static readonly nint SupportErrorInfoVtable = OleDbErrorPublisher.BuildSupportErrorInfoVtable(&InterfaceSupportsErrorInfoEntry);
 
     private readonly OleDbDataSourceProperties _properties = new();
     private OleDbOpenDatabase? _database;
     private int _activeSessions;
 
     private OleDbDataSourceObject(HostBinding binding, Guid clsid, string progId)
-        : base(DbInitializeVtable, DbPropertiesVtable, DbCreateSessionVtable, PersistVtable)
+        : base(DbInitializeVtable, DbPropertiesVtable, DbCreateSessionVtable, PersistVtable, SupportErrorInfoVtable)
     {
         try
         {
@@ -194,6 +155,7 @@ internal sealed unsafe class OleDbDataSourceObject : ComObject
         if (iid == OleDbIids.IDBProperties) return 1;
         if (iid == OleDbIids.IDBCreateSession) return 2;
         if (iid == OleDbIids.IPersist) return 3;
+        if (iid == OleDbIids.ISupportErrorInfo) return 4;
         return -1;
     }
 
@@ -264,11 +226,13 @@ internal sealed unsafe class OleDbDataSourceObject : ComObject
 
         bool kept = false;
         EncryptedDatabaseFile? encryptedFile = null;
+        ComDatabaseSession? session = null;
         try
         {
             byte[] headerBytes = new byte[4096];
             if (file.GetExtent() < (ulong)headerBytes.Length || file.ReadAt(0, headerBytes).Status != TransferStatus.Complete)
             {
+                OleDbErrorPublisher.PublishSingle(OleDbHResults.E_FAIL, OleDbIids.IDBInitialize, $"Unrecognized database format '{fullPath}'.", clsid: IdentityInfo.Clsid);
                 return OleDbHResults.E_FAIL;
             }
 
@@ -276,6 +240,7 @@ internal sealed unsafe class OleDbDataSourceObject : ComObject
             if (profile is null)
             {
                 LastRefusalReason = $"NotModelled.OleDbFileProfile({refusal})";
+                OleDbErrorPublisher.PublishSingle(OleDbHResults.E_FAIL, OleDbIids.IDBInitialize, $"Unsupported database profile '{refusal}'.", clsid: IdentityInfo.Clsid);
                 return OleDbHResults.E_FAIL;
             }
 
@@ -286,23 +251,43 @@ internal sealed unsafe class OleDbDataSourceObject : ComObject
                 if (protInfo?.Kind == DatabaseProtectionKind.UnsupportedProvider)
                 {
                     LastRefusalReason = "NotModelled.UnsupportedCryptoProvider";
+                    OleDbErrorPublisher.PublishSingle(OleDbHResults.E_FAIL, OleDbIids.IDBInitialize, "Unsupported database encryption provider.", clsid: IdentityInfo.Clsid);
                     return OleDbHResults.E_FAIL;
                 }
+                OleDbErrorPublisher.PublishSingle(OleDbHResults.DB_SEC_E_AUTH_FAILED, OleDbIids.IDBInitialize, "Not a valid password.", clsid: IdentityInfo.Clsid);
                 return OleDbHResults.DB_SEC_E_AUTH_FAILED;
             }
 
+            bool isReadOnly = (_properties.Mode & (OleDbConstants.DB_MODE_READ | OleDbConstants.DB_MODE_WRITE)) == OleDbConstants.DB_MODE_READ;
+            bool isExclusive = (_properties.Mode & OleDbConstants.DB_MODE_SHARE_EXCLUSIVE) == OleDbConstants.DB_MODE_SHARE_EXCLUSIVE;
+
             DatabaseHeader header = DatabaseHeader.Decode(headerBytes, format);
             ulong pageCount = file.GetExtent() / (ulong)format.PageSize;
-            PageCache cache = file.CreateCache(format.PageSize, DefaultCachePages, locks: null, cipher, out encryptedFile);
+            var locks = new LocalLockManager();
+            PageCache cache = file.CreateCache(format.PageSize, DefaultCachePages, locks: locks, cipher, out encryptedFile);
             CatalogSnapshot? catalog = CatalogBootstrap.Open(cache, format, pageCount, out _, readProperties: true);
             if (catalog is null)
             {
+                OleDbErrorPublisher.PublishSingle(OleDbHResults.E_FAIL, OleDbIids.IDBInitialize, $"Failed to read catalog from '{fullPath}'.", clsid: IdentityInfo.Clsid);
                 return OleDbHResults.E_FAIL;
             }
 
+            session = new ComDatabaseSession(
+                file,
+                lockFile: null,
+                cache,
+                profile,
+                header,
+                pageCount,
+                catalog,
+                readOnly: isReadOnly,
+                ownerLabel: "OLE DB provider",
+                exclusive: isExclusive,
+                encryptedFile: encryptedFile);
+
             // r-oledb-odbc/prop-jet-options: Engine Type reads back 6 for ACCDB, 5 for Jet 4 MDB regardless of requested Engine Type.
             _properties.EffectiveEngineType = profile.Format == FileFormat.Jet4 ? 5 : 6;
-            _database = new OleDbOpenDatabase(fullPath, file, encryptedFile, cache, profile, header, pageCount, catalog);
+            _database = new OleDbOpenDatabase(fullPath, session, locks, isReadOnly);
             kept = true;
             return HResults.S_OK;
         }
@@ -310,8 +295,15 @@ internal sealed unsafe class OleDbDataSourceObject : ComObject
         {
             if (!kept)
             {
-                encryptedFile?.Dispose();
-                file.Dispose();
+                if (session is not null)
+                {
+                    session.DisposeAll();
+                }
+                else
+                {
+                    encryptedFile?.Dispose();
+                    file.Dispose();
+                }
             }
         }
     }
@@ -495,6 +487,24 @@ internal sealed unsafe class OleDbDataSourceObject : ComObject
         {
             *clsidOut = Recover<OleDbDataSourceObject>(self).IdentityInfo.Clsid;
             return HResults.S_OK;
+        }
+        catch (Exception)
+        {
+            return HResults.E_UNEXPECTED;
+        }
+    }
+
+    [UnmanagedCallersOnly]
+    private static int InterfaceSupportsErrorInfoEntry(nint self, Guid* riid)
+    {
+        if (riid is null) return HResults.E_INVALIDARG;
+        try
+        {
+            _ = Recover<OleDbDataSourceObject>(self);
+            Guid g = *riid;
+            return (g == OleDbIids.IDBInitialize || g == OleDbIids.IDBProperties || g == OleDbIids.IDBCreateSession || g == OleDbIids.IPersist)
+                ? HResults.S_OK
+                : OleDbHResults.S_FALSE;
         }
         catch (Exception)
         {
