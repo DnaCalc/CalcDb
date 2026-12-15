@@ -2410,6 +2410,13 @@ speedup (`C:\Work\RoslynSkills`, Claude Sonnet).
   - `CalcDb-w1` (`1d733572`): **`W-06/measured-specialization` (`grhc`)** — the **final unstarted Book slice (`81 / 81 = 100%`)**!
   - `CalcDb-w2` (`0aa6e75b`): **Core DAO In-Process & Wire Parity** (`r-q32-dao-select-lv` 11 cases, `r-dec-read` 8 cases, `r-fix-expr-sql` `GetRows`/relations, `r-q42-field-rule-and/azl-*`, `r-wire/expr-literal-tags`, `OleDb` `SetRawErrorInfo`).
 
+## Entry 86 — Wave 94 (`81 / 81` Book Construction Slices Complete! `grhc` `5304b6d3` + Core DAO In-Process COM/ADO/OLE DB Parity `83b5e11d`, 2/2 First-Run Green)
+- **What ran (2/2 first-run green on `mcp-p14`, reaching `100%` of the Book's 81-slice construction index):**
+  - **Wave 94 Track 2 (`alta/w94-dao-inproc-com-parity`, `83b5e11d`, `163 s`, first-run green):** Gate 4 `2480a440` (`6/6` applied), `10` files `+1,010/-103`, `892/892` citations, `Com 956/956` managed (`0` warnings). Directly unblocks **+14** ACE 16 cases (`9` in `r-q32-dao-select-lv`, `1` in `r-fix-expr-sql/err-where-order-attributed`, `4` in `r-q42-field-rule-and/azl-*`), wires `OleDbErrorPublisher` to OS `SetErrorInfo` via `ErrorPublication.SetRawErrorInfo`, and hands off 6 surgical lower-layer rules for Wave 95.
+  - **Wave 94 Track 1 (`W-06/measured-specialization` `grhc`, `5304b6d3`, `171 s`, first-run green):** Gate 4 `b39bd558` (`10/10` applied), `8` files `+6,438`, `175/175` citations, `Sql 2,157/2,157` (`19` new `MeasuredSpecializationTests`, `0` warnings). Delivers `WorkerCoordinator` (`D-PAR-1`, F-115), `InstalledPlanDiagnostic` (`T-SQL-82`), `SqlCostModel` (`T-SQL-83`), and all 9 Figure F-116 rules with real ACCDB/MDB parity.
+- **Book construction index milestone:** **`29 / 81` Done + `52 / 81` Partial = `81 / 81` (`100.0%` — ZERO unstarted slices remaining across `P1`/`P2`/`P3`/`P4`!)**.
+- **Next:** **Wave 95** already launched in parallel focusing 100% on high-yield **DAO in-process parity** (`CalcDb-w2` `d160964f`: `r-q42-field-rule-and` 22 cases, `r-q32/create-*`, `r-dec-read` `PageAllocator`, `fk-actions-dao-relations`, `index-null-sorts-after-duplicate`, `r-wire/expr-literal-tags`; `CalcDb-w1` `78893e27`: `r-dec-read/*-daofield-*`, `r-sql-1`, `r-sql-13b`, `r-fix-expr-sql`, `r-q-expr-sql` pure SQL parity), followed by **NativeAOT Checkpoint #25** + targeted/wide ACE 16 compares!
+
 
 
 
