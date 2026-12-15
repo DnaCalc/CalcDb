@@ -461,6 +461,9 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 MaxRunBufferBytes = executionOptions.MaxRunBufferBytes,
                 MaxMergeFanIn = executionOptions.MaxMergeFanIn,
                 MaxHashRepartitionDepth = executionOptions.MaxHashRepartitionDepth,
+                PlanTracker = executionOptions.PlanTracker,
+                SortOperatorId = executionOptions.SortOperatorId,
+                HashOperatorId = executionOptions.HashOperatorId,
             }
             : executionOptions;
         var preparing = new Preparer(plan, readers, kind, values, database, observableColumns, outerValues: [], isSubquery: false, derived, effectiveOptions, elideOrderBy, cancellationToken);
@@ -5087,9 +5090,40 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     tieOpen ??= "a snapshot or forward-only sort of >= 16 rows with distinct ORDER BY keys uses an unidentified multi-level quicksort tie permutation";
                 }
 
+                int spilledRunsBeforeFinish = sorter.SpilledRunCount;
                 if (!sorter.TryFinish(out SortMergeCursor? cursor, out failure))
                 {
                     return null;
+                }
+
+                if (executionOptions?.PlanTracker is { } sortTracker)
+                {
+                    int sortOp = executionOptions.SortOperatorId;
+                    sortTracker.MarkOperatorExecuted(sortOp);
+                    sortTracker.CountersFor(sortOp).RecordPeakOwnerBytes(GetSpillBudget().PeakOrdinaryUsedBytes);
+                    int observedRuns = Math.Max(spilledRunsBeforeFinish, sorter.SpilledRunCount);
+                    if (observedRuns > 0 || sorter.MergePassCount > 0)
+                    {
+                        sortTracker.RecordContinuation(
+                            CalcDb.Sql.Specialization.PlanContinuationEventKind.RunSpilled,
+                            sortOp,
+                            oldSegmentId: "sort-resident",
+                            newSegmentId: $"sort-spilled-runs:{Math.Max(observedRuns, 1)}",
+                            cause: "ordinary memory budget triggered external merge-sort run spill",
+                            acceptedSemanticFrontier: rows.Count,
+                            retainedInputReceipt: $"runs={Math.Max(observedRuns, 1)},rows={rows.Count}");
+                    }
+                    if (sorter.MergePassCount > 0)
+                    {
+                        sortTracker.RecordContinuation(
+                            CalcDb.Sql.Specialization.PlanContinuationEventKind.MergeFanInSelected,
+                            sortOp,
+                            oldSegmentId: $"sort-spilled-runs:{Math.Max(observedRuns, 1)}",
+                            newSegmentId: $"sort-merge-fanin:{executionOptions.MaxMergeFanIn}",
+                            cause: $"selected bounded merge fan-in across {sorter.MergePassCount} pass(es)",
+                            acceptedSemanticFrontier: rows.Count,
+                            retainedInputReceipt: $"passes={sorter.MergePassCount},maxFanIn={executionOptions.MaxMergeFanIn}");
+                    }
                 }
 
                 using SortMergeCursor activeCursor = cursor!;
@@ -6313,6 +6347,24 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             {
                 return null;
             }
+            if (executionOptions?.PlanTracker is { } hashTracker)
+            {
+                int hashOp = executionOptions.HashOperatorId;
+                hashTracker.MarkOperatorExecuted(hashOp);
+                hashTracker.CountersFor(hashOp).AddComparisonHashProbes(roots.Count + distinct.HashCollisionCount);
+                hashTracker.CountersFor(hashOp).RecordPeakOwnerBytes(GetSpillBudget().PeakOrdinaryUsedBytes);
+                if (distinct.SpilledToContinuation)
+                {
+                    hashTracker.RecordContinuation(
+                        CalcDb.Sql.Specialization.PlanContinuationEventKind.HashStateTransferred,
+                        hashOp,
+                        oldSegmentId: "hash-distinct-resident",
+                        newSegmentId: "hash-distinct-ordered-spill",
+                        cause: "hash table exceeded ordinary budget or directory cap and transferred to ordered spill continuation",
+                        acceptedSemanticFrontier: roots.Count,
+                        retainedInputReceipt: $"collisions={distinct.HashCollisionCount},rehashes={distinct.RehashCount}");
+                }
+            }
             using (cursor!)
             {
                 var result = new List<ResultRow>();
@@ -6865,6 +6917,23 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 out failure))
             {
                 return null;
+            }
+            if (executionOptions?.PlanTracker is { } aggTracker)
+            {
+                int aggOp = executionOptions.HashOperatorId;
+                aggTracker.MarkOperatorExecuted(aggOp);
+                aggTracker.CountersFor(aggOp).RecordPeakOwnerBytes(GetSpillBudget().PeakOrdinaryUsedBytes);
+                if (store.SpilledRunCount > 0 || store.EvictionCount > 0)
+                {
+                    aggTracker.RecordContinuation(
+                        CalcDb.Sql.Specialization.PlanContinuationEventKind.RunSpilled,
+                        aggOp,
+                        oldSegmentId: "aggregate-resident",
+                        newSegmentId: $"aggregate-spilled-runs:{store.SpilledRunCount}",
+                        cause: $"aggregate store evicted {store.EvictionCount} batch(es) to temporary runs",
+                        acceptedSemanticFrontier: roots.Count,
+                        retainedInputReceipt: $"runs={store.SpilledRunCount},evictions={store.EvictionCount},reloads={store.ReloadCount}");
+                }
             }
             return rows;
         }
