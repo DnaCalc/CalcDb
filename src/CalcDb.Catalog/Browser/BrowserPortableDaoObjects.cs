@@ -133,12 +133,14 @@ public sealed class PortableDaoEnumeratorObject : PortableObjectBase, IDisposabl
     private static readonly Guid IidEnumVariant = new("00020404-0000-0000-C000-000000000046");
     private readonly BrowserPortableCallerRuntime _runtime;
     private readonly PortableDaoObjectBase _ownerCollection;
+    private readonly Func<PortableServiceFailure?>? _brokerLossCheck;
     private int _disposed;
 
     internal PortableDaoEnumeratorObject(
         BrowserPortableCallerRuntime runtime,
         PortableDaoObjectBase ownerCollection,
-        PortableEnumVariant enumerator)
+        PortableEnumVariant enumerator,
+        Func<PortableServiceFailure?>? brokerLossCheck = null)
         : base(
             Guid.NewGuid(),
             runtime.ActiveBinding.HostBinding,
@@ -147,6 +149,7 @@ public sealed class PortableDaoEnumeratorObject : PortableObjectBase, IDisposabl
     {
         _runtime = runtime;
         _ownerCollection = ownerCollection;
+        _brokerLossCheck = brokerLossCheck;
         Enumerator = enumerator;
 
         ownerCollection.AddRef();
@@ -173,19 +176,26 @@ public sealed class PortableDaoEnumeratorObject : PortableObjectBase, IDisposabl
     public PortableEnumNextResult Next(int requestedCount, AllocationBudget? budget = null) =>
         Enumerator.Next(requestedCount, budget);
 
-    public int Skip(int count) => Enumerator.Skip(count);
+    public int Skip(int count) =>
+        _brokerLossCheck?.Invoke() is { } fault ? fault.HResult : Enumerator.Skip(count);
 
-    public int Reset() => Enumerator.Reset();
+    public int Reset() =>
+        _brokerLossCheck?.Invoke() is { } fault ? fault.HResult : Enumerator.Reset();
 
     public PortableServiceResult<PortableDaoEnumeratorObject> Clone()
     {
+        if (_brokerLossCheck?.Invoke() is { } fault)
+        {
+            return PortableServiceResult.Fail<PortableDaoEnumeratorObject>(fault);
+        }
+
         PortableServiceResult<PortableEnumVariant> cloned = Enumerator.Clone();
         if (!cloned.Succeeded || cloned.Value is null)
         {
             return PortableServiceResult.Fail<PortableDaoEnumeratorObject>(cloned.Failure!);
         }
         return PortableServiceResult.Ok<PortableDaoEnumeratorObject>(
-            new PortableDaoEnumeratorObject(_runtime, _ownerCollection, cloned.Value));
+            new PortableDaoEnumeratorObject(_runtime, _ownerCollection, cloned.Value, _brokerLossCheck));
     }
 
     protected override void OnFinalReleaseCore()
@@ -333,7 +343,9 @@ public sealed class PortableDaoDbEngine : PortableDaoObjectBase
 
                 if (lease.ReaderAdmission is null && Runtime.ReaderAdmissionPolicy is { } admissionPolicy)
                 {
-                    BrowserReaderAdmissionResult adm = admissionPolicy.TryAcquireReader(lease.CanonicalFileKey, request, lease.CacheSession);
+                    BrowserReaderAdmissionResult adm = admissionPolicy is IBrowserExclusiveAdmissionPolicy taggedPolicy
+                        ? taggedPolicy.TryAcquireReader(lease.CanonicalFileKey, request, lease.CacheSession, lease.SnapshotGenerationTag)
+                        : admissionPolicy.TryAcquireReader(lease.CanonicalFileKey, request, lease.CacheSession);
                     if (!adm.IsAdmitted)
                     {
                         Runtime.ReleaseCooperatingRouteKind(lease.CanonicalFileKey, lease.RouteKind);
@@ -360,6 +372,33 @@ public sealed class PortableDaoDbEngine : PortableDaoObjectBase
                         Source: WorkspaceErrorSource));
                 }
                 exclusiveRouteRegistered = true;
+
+                // W-10/browser-readers-only (mdjx): when an IBrowserExclusiveAdmissionPolicy is attached,
+                // exclusive opens also acquire an Exclusive cooperating Web Lock so cooperating readers and
+                // host writers across contexts mutually exclude each other (II-14 §9, T-PLAT-18).
+                if (lease.ReaderAdmission is null && Runtime.ReaderAdmissionPolicy is IBrowserExclusiveAdmissionPolicy exclusivePolicy)
+                {
+                    BrowserReaderAdmissionResult adm = exclusivePolicy.TryAcquireExclusive(
+                        lease.CanonicalFileKey,
+                        request,
+                        lease.CacheSession,
+                        lease.SnapshotGenerationTag);
+                    if (!adm.IsAdmitted)
+                    {
+                        Runtime.FileRoutes.ReleaseRoute(
+                            routeBinding.CanonicalFileKey,
+                            routeBinding.RouteKind,
+                            routeBinding.HostBinding,
+                            routeBinding.ProgramGeneration);
+                        exclusiveRouteRegistered = false;
+                        lease.Dispose();
+                        PortableServiceFailure admFail = adm.Failure ??
+                            PortableDaoErrorBridge.MakeRefusal("BrowserReaderAdmission.ExclusiveRefused", $"Exclusive admission refused for '{name}'.", WorkspaceErrorSource);
+                        ErrorBridge.RecordFailure(admFail, WorkspaceErrorSource);
+                        return PortableServiceResult.Fail<PortableDaoDatabase>(admFail);
+                    }
+                    extraAdmissionLease = adm.Lease;
+                }
             }
 
             BrowserReaderDomainOptions domainOptions = lease.OpenOptions?.DomainOptions ??
@@ -377,6 +416,11 @@ public sealed class PortableDaoDbEngine : PortableDaoObjectBase
             BrowserDatabaseOpenResult openResult = BrowserDatabaseReader.TryOpen(lease.CacheSession, openOptions);
             if (!openResult.Succeeded || openResult.Reader is null)
             {
+                SupervisorFailureRecord? midOpenBrokerLoss =
+                    (lease.ReaderAdmission ?? extraAdmissionLease) is IBrowserCooperatingReaderLease coopMidLoss
+                        ? coopMidLoss.BrokerLossFailure
+                        : null;
+
                 if (exclusiveRouteRegistered)
                 {
                     Runtime.FileRoutes.ReleaseRoute(
@@ -392,6 +436,19 @@ public sealed class PortableDaoDbEngine : PortableDaoObjectBase
                 extraAdmissionLease?.Dispose();
                 lease.Dispose();
 
+                // II-14 §8: if broker loss raced with TryOpen, report the named broker-loss failure without inventing DAO 3420.
+                if (midOpenBrokerLoss is not null)
+                {
+                    string lossCode = midOpenBrokerLoss.SelectedExit == BrowserFailureExitKind.ReturnError
+                        ? "BrowserRead.BrokerLossReturnError"
+                        : "BrowserRead.BrokerCohortAbandoned";
+                    return PortableServiceResult.Fail<PortableDaoDatabase>(new PortableServiceFailure(
+                        PortableHResults.E_FAIL,
+                        lossCode,
+                        midOpenBrokerLoss.Detail,
+                        Source: WorkspaceErrorSource));
+                }
+
                 PortableServiceFailure mapped = PortableDaoErrorBridge.FromBrowserReaderFailure(openResult.Failure!, WorkspaceErrorSource);
                 ErrorBridge.RecordFailure(mapped, WorkspaceErrorSource);
                 return PortableServiceResult.Fail<PortableDaoDatabase>(mapped);
@@ -406,9 +463,24 @@ public sealed class PortableDaoDbEngine : PortableDaoObjectBase
                 cooperatingRouteRegistered,
                 extraAdmissionLease);
 
+            // Track under _gate only while live so a concurrent Close/FaultFromBrokerLoss cannot leave db orphaned.
+            bool tracked = false;
+            PortableServiceFailure? racedFault = null;
             lock (_gate)
             {
-                _openDatabases.Add(db);
+                racedFault = db.CreateBrokerLossFailure(WorkspaceErrorSource);
+                if (racedFault is null && !db.IsClosed)
+                {
+                    _openDatabases.Add(db);
+                    tracked = true;
+                }
+            }
+
+            if (!tracked)
+            {
+                db.Release();
+                return PortableServiceResult.Fail<PortableDaoDatabase>(
+                    racedFault ?? PortableDaoErrorBridge.MakeDaoFailure(3420, WorkspaceErrorSource, PortableDaoErrorBridge.ObjectInvalid));
             }
 
             return PortableServiceResult.Ok<PortableDaoDatabase>(db);
@@ -580,6 +652,8 @@ public sealed class PortableDaoDatabase : PortableDaoObjectBase
     private readonly FileSessionRouteBinding? _exclusiveRouteBinding;
     private readonly bool _cooperatingRouteRegistered;
     private readonly IBrowserReaderAdmissionLease? _extraAdmissionLease;
+    private IDisposable? _brokerLossSubscription;
+    private SupervisorFailureRecord? _brokerLossFailure;
     private PortableDaoTableDefs? _tableDefsCache; // Non-owning cache: PortableDaoTableDefs holds AddRef on this Database.
     private int _closed;
 
@@ -601,12 +675,37 @@ public sealed class PortableDaoDatabase : PortableDaoObjectBase
         _cooperatingRouteRegistered = cooperatingRouteRegistered;
         _extraAdmissionLease = extraAdmissionLease;
         engine.AddRef();
+
+        if (ActiveAdmissionLease is IBrowserCooperatingReaderLease coopLease)
+        {
+            _brokerLossSubscription = coopLease.RegisterBrokerLossCallback(FaultFromBrokerLoss);
+        }
     }
 
     public PortableDaoDbEngine Engine { get; }
     public string Name { get; }
     public BrowserDatabaseReader Reader { get; }
+    public IBrowserReaderAdmissionLease? ActiveAdmissionLease => _routeLease.ReaderAdmission ?? _extraAdmissionLease;
+    public bool IsFaulted => Volatile.Read(ref _brokerLossFailure) is not null || Reader.IsFaulted;
+    public SupervisorFailureRecord? BrokerLossFailure => Volatile.Read(ref _brokerLossFailure) ?? Reader.BrokerLossFailure;
     public bool IsClosed => Volatile.Read(ref _closed) != 0 || Reader.IsClosed;
+
+    internal PortableServiceFailure? CreateBrokerLossFailure(string source)
+    {
+        SupervisorFailureRecord? record = BrokerLossFailure;
+        if (record is null)
+        {
+            return null;
+        }
+        string code = record.SelectedExit == BrowserFailureExitKind.ReturnError
+            ? "BrowserRead.BrokerLossReturnError"
+            : "BrowserRead.BrokerCohortAbandoned";
+        return new PortableServiceFailure(
+            PortableHResults.E_FAIL,
+            code,
+            record.Detail,
+            Source: source);
+    }
 
     public int OpenRecordsetCount
     {
@@ -723,6 +822,11 @@ public sealed class PortableDaoDatabase : PortableDaoObjectBase
         bool typeOmitted = false,
         bool fromTableDef = false)
     {
+        if (CreateBrokerLossFailure(DaoSourceName) is { } brokerFault)
+        {
+            return PortableServiceResult.Fail<PortableDaoRecordset>(brokerFault);
+        }
+
         if (IsClosed)
         {
             PortableServiceFailure closedFail = PortableDaoErrorBridge.MakeDaoFailure(3420, DaoSourceName, PortableDaoErrorBridge.ObjectInvalid);
@@ -775,6 +879,11 @@ public sealed class PortableDaoDatabase : PortableDaoObjectBase
         TableDefinition tableDef,
         short recordsetType)
     {
+        if (CreateBrokerLossFailure(DaoSourceName) is { } brokerFault)
+        {
+            return PortableServiceResult.Fail<PortableDaoRecordset>(brokerFault);
+        }
+
         if (IsClosed)
         {
             PortableServiceFailure closedFail = PortableDaoErrorBridge.MakeDaoFailure(3420, DaoSourceName, PortableDaoErrorBridge.ObjectInvalid);
@@ -837,10 +946,37 @@ public sealed class PortableDaoDatabase : PortableDaoObjectBase
             }
         }
 
+        bool tracked;
+        PortableServiceFailure? racedFault;
         lock (_gate)
         {
-            _openRecordsets.Add(rs);
+            racedFault = CreateBrokerLossFailure(DaoSourceName);
+            if (racedFault is null && Volatile.Read(ref _closed) == 0)
+            {
+                _openRecordsets.Add(rs);
+                tracked = true;
+            }
+            else
+            {
+                tracked = false;
+            }
         }
+
+        if (!tracked)
+        {
+            if (BrokerLossFailure is { } loss)
+            {
+                rs.FaultFromBrokerLoss(loss);
+            }
+            else
+            {
+                rs.CloseFromDatabase();
+            }
+            rs.Release();
+            return PortableServiceResult.Fail<PortableDaoRecordset>(
+                racedFault ?? PortableDaoErrorBridge.MakeDaoFailure(3420, DaoSourceName, PortableDaoErrorBridge.ObjectInvalid));
+        }
+
         return PortableServiceResult.Ok<PortableDaoRecordset>(rs);
     }
 
@@ -943,9 +1079,31 @@ public sealed class PortableDaoDatabase : PortableDaoObjectBase
 
     internal void TrackClonedRecordset(PortableDaoRecordset clone)
     {
+        SupervisorFailureRecord? loss = null;
+        bool alreadyClosed = false;
         lock (_gate)
         {
-            _openRecordsets.Add(clone);
+            if (Volatile.Read(ref _closed) != 0)
+            {
+                alreadyClosed = true;
+                loss = BrokerLossFailure;
+            }
+            else
+            {
+                _openRecordsets.Add(clone);
+            }
+        }
+
+        if (alreadyClosed)
+        {
+            if (loss is not null)
+            {
+                clone.FaultFromBrokerLoss(loss);
+            }
+            else
+            {
+                clone.CloseFromDatabase();
+            }
         }
     }
 
@@ -958,31 +1116,38 @@ public sealed class PortableDaoDatabase : PortableDaoObjectBase
     }
 
     /// <summary>
-    /// Deterministic close ordering: closes all child <see cref="PortableDaoRecordset"/>s first, runs
-    /// <see cref="BrowserDatabaseReader.Close"/> (draining reload sources and memory reservations), releases the
-    /// <see cref="BrowserFileRouteRegistry"/> or cooperating route-kind slot and optional reader admission lease,
-    /// and disposes the route lease.
+    /// Deterministically transitions this database and every open child <see cref="PortableDaoRecordset"/> to faulted
+    /// state on broker/cohort loss (<c>W-10/browser-readers-only</c>, <c>WASM-BROKER-LOSS</c>, <c>II-14 §8</c>):
+    /// closes cursors, releases route registrations and Web Lock leases without wedging surviving sessions, and ensures
+    /// subsequent reads refuse cleanly by name without corrupting shared cache state.
     /// </summary>
-    public BrowserCloseObservation? Close()
+    internal void FaultFromBrokerLoss(SupervisorFailureRecord failureRecord)
     {
-        if (Interlocked.Exchange(ref _closed, 1) != 0)
-        {
-            return null;
-        }
+        ArgumentNullException.ThrowIfNull(failureRecord);
 
         PortableDaoRecordset[] snapshot;
         lock (_gate)
         {
+            if (Volatile.Read(ref _closed) != 0)
+            {
+                return;
+            }
+
+            // Publish _brokerLossFailure BEFORE setting _closed = 1 so concurrent callers never see IsClosed without BrokerLossFailure.
+            Volatile.Write(ref _brokerLossFailure, failureRecord);
+            Volatile.Write(ref _closed, 1);
             snapshot = [.. _openRecordsets];
             _openRecordsets.Clear();
         }
 
+        Interlocked.Exchange(ref _brokerLossSubscription, null)?.Dispose();
+
+        Reader.FaultFromBrokerLoss(failureRecord);
+
         foreach (PortableDaoRecordset rs in snapshot)
         {
-            rs.CloseFromDatabase();
+            rs.FaultFromBrokerLoss(failureRecord);
         }
-
-        BrowserCloseObservation obs = Reader.Close(drainOpenCursors: true);
 
         if (_exclusiveRouteBinding is { } binding)
         {
@@ -1001,6 +1166,87 @@ public sealed class PortableDaoDatabase : PortableDaoObjectBase
         _extraAdmissionLease?.Dispose();
         _routeLease.Dispose();
         Engine.UntrackDatabase(this);
+    }
+
+    /// <summary>
+    /// Deterministic close ordering: closes all child <see cref="PortableDaoRecordset"/>s first, drains this reader's
+    /// cursors and memory reservations (without tearing down a shared <see cref="BrowserReadCacheSession"/>
+    /// registered for cooperating/reusable opens), releases the <see cref="BrowserFileRouteRegistry"/> or cooperating
+    /// route-kind slot and admission lease, and disposes the route lease.
+    /// </summary>
+    public BrowserCloseObservation? Close()
+    {
+        PortableDaoRecordset[] snapshot;
+        lock (_gate)
+        {
+            if (Volatile.Read(ref _closed) != 0)
+            {
+                return null;
+            }
+
+            Volatile.Write(ref _closed, 1);
+            snapshot = [.. _openRecordsets];
+            _openRecordsets.Clear();
+        }
+
+        Interlocked.Exchange(ref _brokerLossSubscription, null)?.Dispose();
+
+        foreach (PortableDaoRecordset rs in snapshot)
+        {
+            rs.CloseFromDatabase();
+        }
+
+        // W-10/browser-readers-only (mdjx): whenever a route shares a reusable BrowserReadCacheSession
+        // (including exclusive: true opens on a shared canonical route) or a cooperating reader does not own
+        // the cache session, detach only this reader's cursors/catalog/reservations and release its lease,
+        // leaving the shared BrowserFileSession and PageCache live for sibling or subsequent opens.
+        bool detachSharedCacheSession =
+            _routeLease.IsSharedCacheSession ||
+            (_cooperatingRouteRegistered && !_routeLease.OwnsCacheSession);
+
+        BrowserCloseObservation? obs = null;
+        if (detachSharedCacheSession)
+        {
+            Reader.Dispose();
+        }
+        else
+        {
+            obs = Reader.Close(drainOpenCursors: true);
+        }
+
+        if (_exclusiveRouteBinding is { } binding)
+        {
+            Runtime.FileRoutes.ReleaseRoute(
+                binding.CanonicalFileKey,
+                binding.RouteKind,
+                binding.HostBinding,
+                binding.ProgramGeneration);
+        }
+
+        if (_cooperatingRouteRegistered)
+        {
+            Runtime.ReleaseCooperatingRouteKind(_routeLease.CanonicalFileKey, _routeLease.RouteKind);
+        }
+
+        _extraAdmissionLease?.Dispose();
+        _routeLease.Dispose();
+        Engine.UntrackDatabase(this);
+
+        if (detachSharedCacheSession)
+        {
+            obs = new BrowserCloseObservation
+            {
+                Succeeded = true,
+                Refusal = BrowserCloseRefusal.None,
+                NewAdmissionStopped = true,
+                AcceptedRequestsDrained = true,
+                LateAcquisitionsSettled = true,
+                ReloadSourcesEnded = true,
+                HandleCloseObserved = false,
+                LeaseReleaseObserved = ActiveAdmissionLease is null || !ActiveAdmissionLease.IsHeld,
+            };
+        }
+
         return obs;
     }
 
@@ -1017,6 +1263,11 @@ public sealed class PortableDaoDatabase : PortableDaoObjectBase
         {
             Close();
             return OkVoid();
+        }
+
+        if (CreateBrokerLossFailure(DaoSourceName) is { } brokerFault)
+        {
+            return PortableServiceResult.Fail<OwnedVariant?>(brokerFault);
         }
 
         if (IsClosed)
@@ -1152,6 +1403,11 @@ public sealed class PortableDaoTableDefs : PortableDaoObjectBase
 
     protected override PortableServiceResult<OwnedVariant?> InvokeMemberCore(PortableCallFrame frame)
     {
+        if (_database.CreateBrokerLossFailure(DaoSourceName) is { } brokerFault)
+        {
+            return PortableServiceResult.Fail<OwnedVariant?>(brokerFault);
+        }
+
         if (_database.IsClosed)
         {
             return FailDao(_database.Engine.ErrorBridge, 3420, PortableDaoErrorBridge.ObjectInvalid);
@@ -1209,6 +1465,10 @@ public sealed class PortableDaoTableDefs : PortableDaoObjectBase
                     entriesSnapshot.Count,
                     (index, _) =>
                     {
+                        if (_database.CreateBrokerLossFailure(DaoSourceName) is { } enumBrokerFault)
+                        {
+                            return PortableServiceResult.Fail<OwnedVariant>(enumBrokerFault);
+                        }
                         if (_database.IsClosed)
                         {
                             return PortableServiceResult.Fail<OwnedVariant>(
@@ -1219,8 +1479,8 @@ public sealed class PortableDaoTableDefs : PortableDaoObjectBase
                     },
                     Runtime.TypeLibrary.Provenance,
                     PortableEnumerationPolicy.LiveVersioned,
-                    liveVersionProvider: () => _database.IsClosed ? -1 : _version);
-                PortableDaoEnumeratorObject wrapper = new(Runtime, this, enumerator);
+                    liveVersionProvider: () => _database.IsFaulted ? _version : (_database.IsClosed ? -1 : _version));
+                PortableDaoEnumeratorObject wrapper = new(Runtime, this, enumerator, () => _database.CreateBrokerLossFailure(DaoSourceName));
                 return OkHandle(wrapper.Handle);
             }
 
@@ -1298,6 +1558,11 @@ public sealed class PortableDaoTableDef : PortableDaoObjectBase
 
     protected override PortableServiceResult<OwnedVariant?> InvokeMemberCore(PortableCallFrame frame)
     {
+        if (_database.CreateBrokerLossFailure(DaoSourceName) is { } brokerFault)
+        {
+            return PortableServiceResult.Fail<OwnedVariant?>(brokerFault);
+        }
+
         if (_database.IsClosed)
         {
             return FailDao(_database.Engine.ErrorBridge, 3420, PortableDaoErrorBridge.ObjectInvalid);
@@ -1513,6 +1778,11 @@ public sealed class PortableDaoFields : PortableDaoObjectBase
 
     protected override PortableServiceResult<OwnedVariant?> InvokeMemberCore(PortableCallFrame frame)
     {
+        if (_database.CreateBrokerLossFailure(DaoSourceName) is { } brokerFault)
+        {
+            return PortableServiceResult.Fail<OwnedVariant?>(brokerFault);
+        }
+
         if (IsInvalid)
         {
             return FailDao(_database.Engine.ErrorBridge, 3420, PortableDaoErrorBridge.ObjectInvalid);
@@ -1568,6 +1838,10 @@ public sealed class PortableDaoFields : PortableDaoObjectBase
                     _columns.Count,
                     (index, _) =>
                     {
+                        if ((_recordset?.CreateBrokerLossFailure(DaoSourceName) ?? _database.CreateBrokerLossFailure(DaoSourceName)) is { } enumBrokerFault)
+                        {
+                            return PortableServiceResult.Fail<OwnedVariant>(enumBrokerFault);
+                        }
                         if (IsInvalid)
                         {
                             return PortableServiceResult.Fail<OwnedVariant>(
@@ -1578,8 +1852,8 @@ public sealed class PortableDaoFields : PortableDaoObjectBase
                     },
                     Runtime.TypeLibrary.Provenance,
                     PortableEnumerationPolicy.LiveVersioned,
-                    liveVersionProvider: () => IsInvalid ? -1 : _version);
-                PortableDaoEnumeratorObject wrapper = new(Runtime, this, enumerator);
+                    liveVersionProvider: () => (_recordset?.IsFaulted ?? false) || _database.IsFaulted ? _version : (IsInvalid ? -1 : _version));
+                PortableDaoEnumeratorObject wrapper = new(Runtime, this, enumerator, () => _recordset?.CreateBrokerLossFailure(DaoSourceName) ?? _database.CreateBrokerLossFailure(DaoSourceName));
                 return OkHandle(wrapper.Handle);
             }
 
@@ -1645,6 +1919,11 @@ public sealed class PortableDaoField : PortableDaoObjectBase
     /// <summary>Reads the current row value into a freshly owned <see cref="OwnedVariant"/> (charging <see cref="BrowserMemoryBudget"/> transiently).</summary>
     internal PortableServiceResult<OwnedVariant?> ReadCurrentValue()
     {
+        if ((_recordset?.CreateBrokerLossFailure(DaoSourceName) ?? _database.CreateBrokerLossFailure(DaoSourceName)) is { } brokerFault)
+        {
+            return PortableServiceResult.Fail<OwnedVariant?>(brokerFault);
+        }
+
         if (IsInvalid)
         {
             return FailDao(_database.Engine.ErrorBridge, 3420, PortableDaoErrorBridge.ObjectInvalid);
@@ -1684,6 +1963,11 @@ public sealed class PortableDaoField : PortableDaoObjectBase
 
     protected override PortableServiceResult<OwnedVariant?> InvokeMemberCore(PortableCallFrame frame)
     {
+        if ((_recordset?.CreateBrokerLossFailure(DaoSourceName) ?? _database.CreateBrokerLossFailure(DaoSourceName)) is { } brokerFault)
+        {
+            return PortableServiceResult.Fail<OwnedVariant?>(brokerFault);
+        }
+
         // Closed Recordset Field.FieldSize: Dynaset/Snapshot/ForwardOnly returns 3267, TableType returns 3420 (Recordset.cs:3294-3298).
         if (frame.Member.DispId == PortableDaoTypeCatalog.DispIdFieldFieldSize && _recordset is not null && _recordset.IsClosed)
         {
@@ -1907,6 +2191,11 @@ public sealed class PortableDaoIndexes : PortableDaoObjectBase
 
     protected override PortableServiceResult<OwnedVariant?> InvokeMemberCore(PortableCallFrame frame)
     {
+        if (_database.CreateBrokerLossFailure(DaoSourceName) is { } brokerFault)
+        {
+            return PortableServiceResult.Fail<OwnedVariant?>(brokerFault);
+        }
+
         if (_database.IsClosed)
         {
             return FailDao(_database.Engine.ErrorBridge, 3420, PortableDaoErrorBridge.ObjectInvalid);
@@ -1962,6 +2251,10 @@ public sealed class PortableDaoIndexes : PortableDaoObjectBase
                     _visibleIndexes.Length,
                     (index, _) =>
                     {
+                        if (_database.CreateBrokerLossFailure(DaoSourceName) is { } enumBrokerFault)
+                        {
+                            return PortableServiceResult.Fail<OwnedVariant>(enumBrokerFault);
+                        }
                         if (_database.IsClosed)
                         {
                             return PortableServiceResult.Fail<OwnedVariant>(
@@ -1972,8 +2265,8 @@ public sealed class PortableDaoIndexes : PortableDaoObjectBase
                     },
                     Runtime.TypeLibrary.Provenance,
                     PortableEnumerationPolicy.LiveVersioned,
-                    liveVersionProvider: () => _database.IsClosed ? -1 : _version);
-                PortableDaoEnumeratorObject wrapper = new(Runtime, this, enumerator);
+                    liveVersionProvider: () => _database.IsFaulted ? _version : (_database.IsClosed ? -1 : _version));
+                PortableDaoEnumeratorObject wrapper = new(Runtime, this, enumerator, () => _database.CreateBrokerLossFailure(DaoSourceName));
                 return OkHandle(wrapper.Handle);
             }
 
@@ -2041,6 +2334,11 @@ public sealed class PortableDaoIndex : PortableDaoObjectBase
 
     protected override PortableServiceResult<OwnedVariant?> InvokeMemberCore(PortableCallFrame frame)
     {
+        if (_database.CreateBrokerLossFailure(DaoSourceName) is { } brokerFault)
+        {
+            return PortableServiceResult.Fail<OwnedVariant?>(brokerFault);
+        }
+
         if (_database.IsClosed)
         {
             return FailDao(_database.Engine.ErrorBridge, 3420, PortableDaoErrorBridge.ObjectInvalid);
@@ -2130,6 +2428,7 @@ public sealed class PortableDaoRecordset : PortableDaoObjectBase
     private readonly BrowserPopulationCursor? _populationCursor;
     private PortableDaoFields? _fieldsCache;
     private PortableDaoIndexes? _indexesCache;
+    private SupervisorFailureRecord? _brokerLossFailure;
     private int _closed;
 
     internal PortableDaoRecordset(
@@ -2151,7 +2450,22 @@ public sealed class PortableDaoRecordset : PortableDaoObjectBase
     public string Name => _entry.Name;
     public short RecordsetType => _recordsetType;
     public TableDefinition Table => _tableCursor?.Table ?? _populationCursor!.Table;
+    public bool IsFaulted => Volatile.Read(ref _brokerLossFailure) is not null || _database.IsFaulted;
+    public SupervisorFailureRecord? BrokerLossFailure => Volatile.Read(ref _brokerLossFailure) ?? _database.BrokerLossFailure;
     public bool IsClosed => Volatile.Read(ref _closed) != 0 || _database.IsClosed;
+
+    internal PortableServiceFailure? CreateBrokerLossFailure(string source)
+    {
+        SupervisorFailureRecord? record = BrokerLossFailure;
+        if (record is null)
+        {
+            return null;
+        }
+        string code = record.SelectedExit == BrowserFailureExitKind.ReturnError
+            ? "BrowserRead.BrokerLossReturnError"
+            : "BrowserRead.BrokerCohortAbandoned";
+        return new PortableServiceFailure(PortableHResults.E_FAIL, code, record.Detail, Source: source);
+    }
 
     internal BrowserOwnedValueReadResult ReadOwnedColumn(ColumnDescriptor column) =>
         _tableCursor is not null
@@ -2170,6 +2484,16 @@ public sealed class PortableDaoRecordset : PortableDaoObjectBase
 
     internal void CloseFromDatabase()
     {
+        if (Interlocked.Exchange(ref _closed, 1) == 0)
+        {
+            _tableCursor?.Close();
+            _populationCursor?.Close();
+        }
+    }
+
+    internal void FaultFromBrokerLoss(SupervisorFailureRecord failureRecord)
+    {
+        Interlocked.CompareExchange(ref _brokerLossFailure, failureRecord, null);
         if (Interlocked.Exchange(ref _closed, 1) == 0)
         {
             _tableCursor?.Close();
@@ -2234,6 +2558,11 @@ public sealed class PortableDaoRecordset : PortableDaoObjectBase
         {
             Close();
             return OkVoid();
+        }
+
+        if (CreateBrokerLossFailure(DaoSourceName) is { } brokerFault)
+        {
+            return PortableServiceResult.Fail<OwnedVariant?>(brokerFault);
         }
 
         if (IsClosed)

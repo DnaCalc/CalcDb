@@ -374,8 +374,33 @@ public sealed class BrowserLifecycleSupervisor
     private readonly List<BrowserFileSession> _sessions = [];
     private readonly List<HostInvocationRecord> _invocations = [];
     private readonly List<ResidualAttemptRecord> _attempts = [];
+    private readonly List<FailureObserverSubscription> _failureObservers = [];
     private long _nextAttemptId;
     private long _nextInvocationId;
+
+    private sealed class FailureObserverSubscription(
+        BrowserLifecycleSupervisor supervisor,
+        Action<SupervisorFailureRecord> callback) : IDisposable
+    {
+        private int _disposed;
+        public Action<SupervisorFailureRecord> Callback { get; } = callback;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                supervisor.UnsubscribeFailureObserver(this);
+            }
+        }
+    }
+
+    private sealed class NoOpDisposable : IDisposable
+    {
+        public static NoOpDisposable Instance { get; } = new();
+        public void Dispose()
+        {
+        }
+    }
 
     public BrowserLifecycleSupervisor(
         string callerWorkerId,
@@ -449,6 +474,45 @@ public sealed class BrowserLifecycleSupervisor
                 session.Revoke($"CohortAlreadyFailed:{FailureRecord.ObservationKind}");
             }
             _sessions.Add(session);
+        }
+    }
+
+    /// <summary>
+    /// Subscribe a deterministic cohort failure observer invoked whenever <see cref="DeclareFailure"/> triggers
+    /// (for both <see cref="BrowserFailureExitKind.EndSession"/> and <see cref="BrowserFailureExitKind.ReturnError"/>;
+    /// <c>W-10/browser-readers-only</c>, <c>WASM-BROKER-LOSS</c>). If failure was already declared, invokes
+    /// <paramref name="onFailure"/> immediately outside the supervisor lock.
+    /// </summary>
+    public IDisposable RegisterFailureObserver(Action<SupervisorFailureRecord> onFailure)
+    {
+        ArgumentNullException.ThrowIfNull(onFailure);
+
+        SupervisorFailureRecord? existing;
+        FailureObserverSubscription? subscription = null;
+        lock (_gate)
+        {
+            existing = FailureRecord;
+            if (existing is null)
+            {
+                subscription = new FailureObserverSubscription(this, onFailure);
+                _failureObservers.Add(subscription);
+            }
+        }
+
+        if (existing is not null)
+        {
+            onFailure(existing);
+            return NoOpDisposable.Instance;
+        }
+
+        return subscription!;
+    }
+
+    private void UnsubscribeFailureObserver(FailureObserverSubscription subscription)
+    {
+        lock (_gate)
+        {
+            _failureObservers.Remove(subscription);
         }
     }
 
@@ -569,6 +633,7 @@ public sealed class BrowserLifecycleSupervisor
     {
         Action? terminateCaller = null;
         Action? terminateBroker = null;
+        Action<SupervisorFailureRecord>[] observers;
         SupervisorFailureRecord record;
 
         lock (_gate)
@@ -649,11 +714,62 @@ public sealed class BrowserLifecycleSupervisor
                 terminateCaller = OnRequestCallerTermination;
                 terminateBroker = OnRequestBrokerTermination;
             }
+
+            observers = _failureObservers.Count == 0
+                ? []
+                : _failureObservers.Select(static s => s.Callback).ToArray();
+            _failureObservers.Clear();
+        }
+
+        // Propagate deterministic broker-loss faults to registered cohort observers (cooperating readers, leases, cursors)
+        // outside the supervisor gate so observers can release Web Locks and drain cursors without deadlocking.
+        // Isolate per-observer/hook exceptions so a failing observer never wedges sibling leases or skips termination hooks.
+        List<Exception>? callbackExceptions = null;
+        foreach (Action<SupervisorFailureRecord> observer in observers)
+        {
+            try
+            {
+                observer(record);
+            }
+            catch (Exception ex)
+            {
+                callbackExceptions ??= [];
+                callbackExceptions.Add(ex);
+            }
         }
 
         // Invoke termination hooks outside supervisor gate.
-        terminateCaller?.Invoke();
-        terminateBroker?.Invoke();
+        if (terminateCaller is not null)
+        {
+            try
+            {
+                terminateCaller();
+            }
+            catch (Exception ex)
+            {
+                callbackExceptions ??= [];
+                callbackExceptions.Add(ex);
+            }
+        }
+
+        if (terminateBroker is not null)
+        {
+            try
+            {
+                terminateBroker();
+            }
+            catch (Exception ex)
+            {
+                callbackExceptions ??= [];
+                callbackExceptions.Add(ex);
+            }
+        }
+
+        if (callbackExceptions is { Count: > 0 })
+        {
+            throw new AggregateException("One or more broker-loss failure observers or termination hooks threw.", callbackExceptions);
+        }
+
         return record;
     }
 

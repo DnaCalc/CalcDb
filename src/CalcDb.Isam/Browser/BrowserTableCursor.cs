@@ -17,6 +17,7 @@ public sealed class BrowserTableCursor : IDisposable, IBrowserManagedCursor
     private readonly ulong _reloadSourceId;
     private readonly BrowserMemoryReservation? _stateReservation;
     private BrowserMemoryReservation? _indexScratchReservation;
+    private SupervisorFailureRecord? _brokerLossFailure;
     private int _closed;
 
     internal BrowserTableCursor(
@@ -54,6 +55,10 @@ public sealed class BrowserTableCursor : IDisposable, IBrowserManagedCursor
     public RowToken? Current => _inner.Current;
 
     public bool IsClosed => Volatile.Read(ref _closed) != 0 || _session.IsClosed;
+
+    public bool IsFaulted => Volatile.Read(ref _brokerLossFailure) is not null || _session.IsFaulted;
+
+    public SupervisorFailureRecord? BrokerLossFailure => Volatile.Read(ref _brokerLossFailure) ?? _session.BrokerLossFailure;
 
     public BrowserVerificationOrigin VerificationOrigin => _session.VerificationOrigin;
 
@@ -549,6 +554,15 @@ public sealed class BrowserTableCursor : IDisposable, IBrowserManagedCursor
         }
     }
 
+    void IBrowserManagedCursor.ForceFaultFromBrokerLoss(SupervisorFailureRecord failureRecord)
+    {
+        Interlocked.CompareExchange(ref _brokerLossFailure, failureRecord, null);
+        if (Interlocked.Exchange(ref _closed, 1) == 0)
+        {
+            ReleaseOwnedResources();
+        }
+    }
+
     private void ReleaseOwnedResources()
     {
         _inner.Dispose();
@@ -559,6 +573,11 @@ public sealed class BrowserTableCursor : IDisposable, IBrowserManagedCursor
 
     private BrowserReaderFailure? CheckOpen()
     {
+        if (BrowserCursorSession.CreateBrokerLossFailure(Volatile.Read(ref _brokerLossFailure)) is { } brokerLoss)
+        {
+            return brokerLoss;
+        }
+
         if (Volatile.Read(ref _closed) != 0)
         {
             return new BrowserReaderFailure(
@@ -611,6 +630,7 @@ public sealed class BrowserPopulationCursor : IDisposable, IBrowserManagedCursor
     private readonly PopulationCursor _inner;
     private readonly ulong _reloadSourceId;
     private readonly BrowserMemoryReservation? _stateReservation;
+    private SupervisorFailureRecord? _brokerLossFailure;
     private int _closed;
 
     internal BrowserPopulationCursor(
@@ -651,6 +671,10 @@ public sealed class BrowserPopulationCursor : IDisposable, IBrowserManagedCursor
     public bool ForwardOnly => _inner.ForwardOnly;
 
     public bool IsClosed => Volatile.Read(ref _closed) != 0 || _session.IsClosed;
+
+    public bool IsFaulted => Volatile.Read(ref _brokerLossFailure) is not null || _session.IsFaulted;
+
+    public SupervisorFailureRecord? BrokerLossFailure => Volatile.Read(ref _brokerLossFailure) ?? _session.BrokerLossFailure;
 
     public BrowserVerificationOrigin VerificationOrigin => _session.VerificationOrigin;
 
@@ -895,6 +919,15 @@ public sealed class BrowserPopulationCursor : IDisposable, IBrowserManagedCursor
         }
     }
 
+    void IBrowserManagedCursor.ForceFaultFromBrokerLoss(SupervisorFailureRecord failureRecord)
+    {
+        Interlocked.CompareExchange(ref _brokerLossFailure, failureRecord, null);
+        if (Interlocked.Exchange(ref _closed, 1) == 0)
+        {
+            ReleaseOwnedResources();
+        }
+    }
+
     private void ReleaseOwnedResources()
     {
         _inner.Dispose();
@@ -904,6 +937,11 @@ public sealed class BrowserPopulationCursor : IDisposable, IBrowserManagedCursor
 
     private BrowserReaderFailure? CheckOpen()
     {
+        if (BrowserCursorSession.CreateBrokerLossFailure(Volatile.Read(ref _brokerLossFailure)) is { } brokerLoss)
+        {
+            return brokerLoss;
+        }
+
         if (Volatile.Read(ref _closed) != 0)
         {
             return new BrowserReaderFailure(

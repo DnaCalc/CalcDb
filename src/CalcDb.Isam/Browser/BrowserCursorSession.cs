@@ -92,6 +92,8 @@ public sealed record BrowserFindResult(
 internal interface IBrowserManagedCursor
 {
     void ForceCloseFromSession();
+
+    void ForceFaultFromBrokerLoss(SupervisorFailureRecord failureRecord);
 }
 
 /// <summary>
@@ -108,6 +110,7 @@ public sealed class BrowserCursorSession : IDisposable
     private static long s_nextReloadSourceId;
     private readonly Lock _gate = new();
     private readonly HashSet<IBrowserManagedCursor> _openCursors = [];
+    private SupervisorFailureRecord? _brokerLossFailure;
     private int _closed;
 
     private BrowserCursorSession(
@@ -144,6 +147,12 @@ public sealed class BrowserCursorSession : IDisposable
     public bool IsObservedBrowserRuntime => CacheSession.IsObservedBrowserRuntime;
 
     public bool IsClosed => Volatile.Read(ref _closed) != 0 || CacheSession.IsClosed;
+
+    /// <summary>True when this reader cursor session transitioned to faulted state due to broker/cohort loss (<c>WASM-BROKER-LOSS</c>).</summary>
+    public bool IsFaulted => Volatile.Read(ref _brokerLossFailure) is not null;
+
+    /// <summary>Supervisor failure record captured when broker loss terminated this session, if any.</summary>
+    public SupervisorFailureRecord? BrokerLossFailure => Volatile.Read(ref _brokerLossFailure);
 
     public int ActiveCursorCount
     {
@@ -386,7 +395,7 @@ public sealed class BrowserCursorSession : IDisposable
             if (!TryTrackCursor(cursor))
             {
                 ((IBrowserManagedCursor)cursor).ForceCloseFromSession();
-                return new BrowserTableCursorOpenResult(false, null, ClosedSessionFailure());
+                return new BrowserTableCursorOpenResult(false, null, CreateBrokerLossFailure() ?? ClosedSessionFailure());
             }
             return new BrowserTableCursorOpenResult(true, cursor, null);
         }
@@ -467,7 +476,7 @@ public sealed class BrowserCursorSession : IDisposable
             if (!TryTrackCursor(cursor))
             {
                 ((IBrowserManagedCursor)cursor).ForceCloseFromSession();
-                return new BrowserPopulationCursorOpenResult(false, null, ClosedSessionFailure());
+                return new BrowserPopulationCursorOpenResult(false, null, CreateBrokerLossFailure() ?? ClosedSessionFailure());
             }
             return new BrowserPopulationCursorOpenResult(true, cursor, null);
         }
@@ -485,6 +494,39 @@ public sealed class BrowserCursorSession : IDisposable
 
     /// <summary>Snapshot page-boundary crossings, warm hits, mailbox copy bytes, queue occupancy, and peak memory (II-14 §12).</summary>
     public BrowserStorageCrossingSnapshot SnapshotMetrics() => CacheSession.SnapshotMetrics();
+
+    /// <summary>
+    /// Register a <see cref="ReadView"/> (<c>VIEW-ADMIT</c>, <c>T-LOCK-19..24/66</c>) over this session's
+    /// <see cref="BrowserReadCacheSession"/>, refusing registration if this cursor session is closed or faulted.
+    /// </summary>
+    public ViewResult RegisterView(PublicationAttempt? within = null, CancellationToken cancellation = default)
+    {
+        if (CreateBrokerLossFailure() is { } brokerLoss)
+        {
+            return new ViewResult(null, ViewFailureKind.SessionClosed, $"{brokerLoss.Code}: {brokerLoss.Detail}");
+        }
+        if (Volatile.Read(ref _closed) != 0)
+        {
+            return new ViewResult(null, ViewFailureKind.SessionClosed, "BrowserCursorSession is closed; cannot register ReadView.");
+        }
+        return CacheSession.RegisterView(within, cancellation);
+    }
+
+    /// <summary>
+    /// Deterministically fault and terminate this cursor session and every open cursor on broker/worker loss
+    /// (<c>W-10/browser-readers-only</c>, <c>WASM-BROKER-LOSS</c>, <c>II-14 §8</c>): closes open cursors, releases
+    /// reload sources and memory reservations, closes cache admission, and ensures subsequent reads refuse cleanly by name.
+    /// </summary>
+    public void FaultFromBrokerLoss(SupervisorFailureRecord failureRecord)
+    {
+        ArgumentNullException.ThrowIfNull(failureRecord);
+        Interlocked.CompareExchange(ref _brokerLossFailure, failureRecord, null);
+        if (Interlocked.Exchange(ref _closed, 1) == 0)
+        {
+            FaultAllCursors(failureRecord);
+        }
+        CacheSession.Close();
+    }
 
     /// <summary>
     /// Controlled session close through <see cref="BrowserCloseCoordinator"/> (II-14 §8, WASM-CLOSE):
@@ -526,7 +568,28 @@ public sealed class BrowserCursorSession : IDisposable
     }
 
     internal BrowserReaderFailure? CheckActive() =>
+        CreateBrokerLossFailure() ??
         BrowserReaderFailureClassifier.CheckSessionActive(CacheSession, Volatile.Read(ref _closed) != 0);
+
+    /// <summary>Returns a named broker-loss <see cref="BrowserReaderFailure"/> when this session was faulted by broker loss, otherwise null.</summary>
+    public BrowserReaderFailure? CreateBrokerLossFailure() =>
+        CreateBrokerLossFailure(Volatile.Read(ref _brokerLossFailure));
+
+    internal static BrowserReaderFailure? CreateBrokerLossFailure(SupervisorFailureRecord? record)
+    {
+        if (record is null)
+        {
+            return null;
+        }
+        bool returnError = record.SelectedExit == BrowserFailureExitKind.ReturnError;
+        return new BrowserReaderFailure(
+            BrowserReaderFailureKind.SessionRevoked,
+            returnError ? "BrowserRead.BrokerLossReturnError" : "BrowserRead.BrokerCohortAbandoned",
+            record.Detail,
+            StorageFailure: returnError
+                ? BrowserLoadFailureKind.BrokerLossReturnError
+                : BrowserLoadFailureKind.BrokerCohortAbandoned);
+    }
 
     internal bool TryReserveCursorState(string ownerLabel, out BrowserMemoryReservation? reservation, out BrowserReaderFailure? failure)
     {
@@ -623,6 +686,21 @@ public sealed class BrowserCursorSession : IDisposable
         }
     }
 
+    private void FaultAllCursors(SupervisorFailureRecord failureRecord)
+    {
+        IBrowserManagedCursor[] snapshot;
+        lock (_gate)
+        {
+            snapshot = [.. _openCursors];
+            _openCursors.Clear();
+        }
+
+        foreach (IBrowserManagedCursor cursor in snapshot)
+        {
+            cursor.ForceFaultFromBrokerLoss(failureRecord);
+        }
+    }
+
     internal void MarkClosed()
     {
         Interlocked.Exchange(ref _closed, 1);
@@ -653,7 +731,7 @@ public sealed class BrowserCursorSession : IDisposable
         if (!TryTrackCursor(cursor))
         {
             ((IBrowserManagedCursor)cursor).ForceCloseFromSession();
-            return new BrowserTableCursorOpenResult(false, null, ClosedSessionFailure());
+            return new BrowserTableCursorOpenResult(false, null, CreateBrokerLossFailure() ?? ClosedSessionFailure());
         }
         return new BrowserTableCursorOpenResult(true, cursor, null);
     }
@@ -686,7 +764,7 @@ public sealed class BrowserCursorSession : IDisposable
         if (!TryTrackCursor(cursor))
         {
             ((IBrowserManagedCursor)cursor).ForceCloseFromSession();
-            return new BrowserPopulationCursorOpenResult(false, null, ClosedSessionFailure());
+            return new BrowserPopulationCursorOpenResult(false, null, CreateBrokerLossFailure() ?? ClosedSessionFailure());
         }
         return new BrowserPopulationCursorOpenResult(true, cursor, null);
     }
