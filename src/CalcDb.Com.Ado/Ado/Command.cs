@@ -416,72 +416,213 @@ internal sealed unsafe class CommandObject : AdoObject
             _parameters?.OnCommandExecuted();
         }
 
-        if (boundParams is null)
+        List<OwnedVariant>? tempParamVariants = null;
+        try
         {
-            if (_parameters is { Count: > 0 })
+            if (boundParams is null)
             {
-                IReadOnlyList<ParameterObject> items = _parameters.Items;
-                AdoSqlText.RewriteQuestionMarkParameters(text, out int qCount);
-                boundParams = new List<AdoCommandParam>(items.Count);
-                for (int i = 0; i < items.Count; i++)
+                if (_parameters is { Count: > 0 })
                 {
-                    ParameterObject p = items[i];
-                    if (p.Direction is 2 or 3 or 4)
+                    IReadOnlyList<ParameterObject> items = _parameters.Items;
+                    AdoSqlText.RewriteQuestionMarkParameters(text, out int qCount);
+                    boundParams = new List<AdoCommandParam>(items.Count);
+                    for (int i = 0; i < items.Count; i++)
                     {
-                        // r-oledb-odbc/param-edge #55, #77, #99: Output/InputOutput/ReturnValue direction on ? command fails 0x80040E21 on IID_IAccessor.
-                        MappedProviderError dirErr = AdoSqlErrors.MultipleStepOnAccessor();
-                        _activeConnection.SetProviderError(dirErr.ErrorEntry);
-                        return CallResult.Fail(dirErr.ComFailure);
-                    }
-                    if (p.ValueVariant.Type == VarType.Empty)
-                    {
-                        if (qCount > 0)
+                        ParameterObject p = items[i];
+                        if (p.Direction is 2 or 3 or 4)
                         {
-                            // r-fix-wire-ado/ado-command-parameters-fresh #73, #97; r-fix-wire-ado/ado-params-manual-append #38, #54:
-                            // unset appended Parameter (VT_EMPTY) on a ? command fails 0x80040E10 "Parameter ?_N has no default value." (3748).
-                            MappedProviderError noDef = AdoSqlErrors.ParameterNoDefaultValue(i + 1);
-                            _activeConnection.SetProviderError(noDef.ErrorEntry);
-                            return CallResult.Fail(noDef.ComFailure);
+                            // r-oledb-odbc/param-edge #55, #77, #99: Output/InputOutput/ReturnValue direction on ? command fails 0x80040E21 on IID_IAccessor.
+                            MappedProviderError dirErr = AdoSqlErrors.MultipleStepOnAccessor();
+                            _activeConnection.SetProviderError(dirErr.ErrorEntry);
+                            return CallResult.Fail(dirErr.ComFailure);
                         }
-                        return NotImplemented("Command.Execute with an unset (VT_EMPTY) appended Parameter on a non-? command (not recorded)");
+                        if (p.HasPendingOversizeValue)
+                        {
+                            // r-wire/ado-command-parameters #365-#366 (adVarWChar Size=255 + 256 chars on INSERT),
+                            // #436-#437 (adVarBinary Size=255 + 256 bytes on INSERT): Execute after oversize put fails 0x80040E57 (3163) on IID_ICommand.
+                            if (qCount > 0 && p.Size == 255 && CalcDb.Sql.ActionParser.IsAction(AdoSqlText.RewriteQuestionMarkParameters(text, out _)))
+                            {
+                                MappedProviderError overErr = AdoSqlErrors.FieldTooSmallOnCommand();
+                                _activeConnection.SetProviderError(overErr.ErrorEntry);
+                                return CallResult.Fail(overErr.ComFailure);
+                            }
+                            return CallResult.Fail(Failure.NotModelled(
+                                "NotModelled.AdoCommandOversizeParameterExecute",
+                                $"Command.Execute after an oversize Parameter.Value put (Type={p.Type}, Size={p.Size}) on this SQL shape is not recorded"));
+                        }
+                        if (p.ValueVariant.Type == VarType.Empty)
+                        {
+                            if (qCount > 0)
+                            {
+                                // r-fix-wire-ado/ado-command-parameters-fresh #73, #97; r-fix-wire-ado/ado-params-manual-append #38, #54:
+                                // unset appended Parameter (VT_EMPTY) on a ? command fails 0x80040E10 "Parameter ?_N has no default value." (3748).
+                                MappedProviderError noDef = AdoSqlErrors.ParameterNoDefaultValue(i + 1);
+                                _activeConnection.SetProviderError(noDef.ErrorEntry);
+                                return CallResult.Fail(noDef.ComFailure);
+                            }
+                            return NotImplemented("Command.Execute with an unset (VT_EMPTY) appended Parameter on a non-? command (not recorded)");
+                        }
+                        if (!isAsyncExecute && p.Type == 11 && p.ValueVariant.Type == VarType.Bool && p.CheckAndMarkBoolReuseMismatch())
+                        {
+                            // r-q76-lab-ready-gate/ado-param-reuse-and-stream-lineseparator c6bc00e0c6.a1 calls 46..59 (cmdL), 149..155 (cBl), 168..171 (cBl2);
+                            // r-q54-excl-ddl-ix-cmd/ado-cmd-exec-params-accdb #78-#81, #96: executing an explicit adBoolean (11) parameter
+                            // with the opposite non-null VT_BOOL fails 0x80040E07 (3464) and poisons subsequent non-null executes (cmdL #55-#59), while VT_NULL succeeds (cBl #155).
+                            MappedProviderError boolReuseErr = AdoSqlErrors.DataTypeMismatchOnCommand();
+                            _activeConnection.SetProviderError(boolReuseErr.ErrorEntry);
+                            return CallResult.Fail(boolReuseErr.ComFailure);
+                        }
+                        if (p.Type == 17 && p.ValueVariant.Type == VarType.I2)
+                        {
+                            // r-wire/ado-command-parameters #25-#35, #532: adUnsignedTinyInt (17) parameter holds VT_I2 and wraps modulo 256 to VT_UI1 on Execute (256 -> 0, -1 -> 255).
+                            OwnedVariant wrappedByte = OwnedVariant.FromByte(unchecked((byte)(short)p.ValueVariant.Pointer->Int64));
+                            (tempParamVariants ??= []).Add(wrappedByte);
+                            boundParams.Add(new AdoCommandParam(wrappedByte));
+                            continue;
+                        }
+                        if (p.Type == 4 && p.ValueVariant.Type == VarType.R4)
+                        {
+                            float f = *(float*)&p.ValueVariant.Pointer->Int64;
+                            if (!float.IsFinite(f))
+                            {
+                                // r-wire/ado-command-parameters #134-#152: non-finite VT_R4 (Infinity, -Infinity, NaN) on adSingle fails 0x80040E21 on IID_ICommand.
+                                MappedProviderError nonFiniteErr = AdoSqlErrors.MultipleStepOnCommand();
+                                _activeConnection.SetProviderError(nonFiniteErr.ErrorEntry);
+                                return CallResult.Fail(nonFiniteErr.ComFailure);
+                            }
+                        }
+                        if (p.Type == 5 && p.ValueVariant.Type == VarType.R8)
+                        {
+                            double d = p.ValueVariant.Pointer->Double;
+                            if (!double.IsFinite(d))
+                            {
+                                // r-wire/ado-command-parameters #192-#207: non-finite VT_R8 (Infinity, -Infinity, NaN) on adDouble fails 0x80040E21 on IID_ICommand.
+                                MappedProviderError nonFiniteErr = AdoSqlErrors.MultipleStepOnCommand();
+                                _activeConnection.SetProviderError(nonFiniteErr.ErrorEntry);
+                                return CallResult.Fail(nonFiniteErr.ComFailure);
+                            }
+                        }
+                        if (p.Type == 7 && p.ValueVariant.Type == VarType.Date)
+                        {
+                            double d = p.ValueVariant.Pointer->Double;
+                            if (double.IsNaN(d))
+                            {
+                                // r-wire/ado-command-parameters #299: VT_DATE NaN on adDate fails 0x80040E07 (3464) on IID_ICommand.
+                                MappedProviderError nanDateErr = AdoSqlErrors.DataTypeMismatchOnCommand();
+                                _activeConnection.SetProviderError(nanDateErr.ErrorEntry);
+                                return CallResult.Fail(nanDateErr.ComFailure);
+                            }
+                            if (!TryNormalizeOleDbDateParameter(d, out double normalizedDate))
+                            {
+                                // r-wire/ado-command-parameters #278 (-657435), #281 (2958466), #302 (Infinity): out-of-range/infinite VT_DATE fails 0x80040E21 on IID_ICommand.
+                                MappedProviderError rangeDateErr = AdoSqlErrors.MultipleStepOnCommand();
+                                _activeConnection.SetProviderError(rangeDateErr.ErrorEntry);
+                                return CallResult.Fail(rangeDateErr.ComFailure);
+                            }
+                            OwnedVariant normVar = OwnedVariant.FromDate(normalizedDate);
+                            (tempParamVariants ??= []).Add(normVar);
+                            boundParams.Add(new AdoCommandParam(normVar));
+                            continue;
+                        }
+                        if (p.Type is 204 or 205 && p.ValueVariant.Type == (VarType.Array | VarType.UI1) && p.ValueVariant.Pointer->Pointer != 0)
+                        {
+                            (int Lower, int Count)[] shape = SafeArrays.Shape(p.ValueVariant.Pointer->Pointer);
+                            if (shape.Length == 1 && shape[0].Count == 0)
+                            {
+                                if (p.Type == 205)
+                                {
+                                    // r-wire/ado-command-parameters #461/#632: empty [0+0] byte array on adLongVarBinary (205)
+                                    // stores a non-null 0-byte LVAL in ACE, whereas unowned CalcDb.Isam AssignmentConversion.ByteArray
+                                    // currently maps 0-byte arrays to NativeValue.Null; refuse honestly until CalcDb.Isam/CalcDb.Sql supports it.
+                                    return CallResult.Fail(Failure.NotModelled(
+                                        "NotModelled.AdoCommandEmptyLongBinary",
+                                        "Command.Execute binding an empty [0+0] byte array on adLongVarBinary (205) requires non-null 0-byte LVAL write support in CalcDb.Isam/CalcDb.Sql"));
+                                }
+                                // r-wire/ado-command-parameters #424/#622: empty [0+0] byte array on adVarBinary (204)
+                                // pads fixed BINARY(N) with N zero bytes (ActionExecutor pads null VT_ARRAY|VT_UI1 pointer).
+                                OwnedVariant emptyBin = OwnedVariant.TakeArray(0, VarType.UI1);
+                                (tempParamVariants ??= []).Add(emptyBin);
+                                boundParams.Add(new AdoCommandParam(emptyBin));
+                                continue;
+                            }
+                        }
+                        boundParams.Add(new AdoCommandParam(p.ValueVariant));
                     }
-                    if (!isAsyncExecute && p.Type == 11 && p.ValueVariant.Type == VarType.Bool && p.CheckAndMarkBoolReuseMismatch())
-                    {
-                        // r-q76-lab-ready-gate/ado-param-reuse-and-stream-lineseparator c6bc00e0c6.a1 calls 46..59 (cmdL), 149..155 (cBl), 168..171 (cBl2);
-                        // r-q54-excl-ddl-ix-cmd/ado-cmd-exec-params-accdb #78-#81, #96: executing an explicit adBoolean (11) parameter
-                        // with the opposite non-null VT_BOOL fails 0x80040E07 (3464) and poisons subsequent non-null executes (cmdL #55-#59), while VT_NULL succeeds (cBl #155).
-                        MappedProviderError boolReuseErr = AdoSqlErrors.DataTypeMismatchOnCommand();
-                        _activeConnection.SetProviderError(boolReuseErr.ErrorEntry);
-                        return CallResult.Fail(boolReuseErr.ComFailure);
-                    }
-                    boundParams.Add(new AdoCommandParam(p.ValueVariant));
                 }
-            }
-            else if (_lastScalarParam is not null)
-            {
-                boundParams = [new AdoCommandParam(_lastScalarParam)];
-            }
-        }
-
-        CallResult execResult = _activeConnection.ExecuteCommandText(
-            text,
-            _commandType,
-            recordsAffectedArg,
-            optionsArg,
-            "Command.Execute",
-            explicitCommand: this,
-            commandParameters: boundParams ?? (IReadOnlyList<AdoCommandParam>)Array.Empty<AdoCommandParam>());
-        if (execResult.Failure is null && !isAsyncExecute && parametersOmitted && _parameters is { Count: > 0 })
-        {
-            foreach (ParameterObject p in _parameters.Items)
-            {
-                if (p.Type == 11 && p.ValueVariant.Type == VarType.Bool)
+                else if (_lastScalarParam is not null)
                 {
-                    p.MarkBoolExecuted();
+                    boundParams = [new AdoCommandParam(_lastScalarParam)];
+                }
+            }
+
+            CallResult execResult = _activeConnection.ExecuteCommandText(
+                text,
+                _commandType,
+                recordsAffectedArg,
+                optionsArg,
+                "Command.Execute",
+                explicitCommand: this,
+                commandParameters: boundParams ?? (IReadOnlyList<AdoCommandParam>)Array.Empty<AdoCommandParam>());
+            if (execResult.Failure is null && !isAsyncExecute && parametersOmitted && _parameters is { Count: > 0 })
+            {
+                foreach (ParameterObject p in _parameters.Items)
+                {
+                    if (p.Type == 11 && p.ValueVariant.Type == VarType.Bool)
+                    {
+                        p.MarkBoolExecuted();
+                    }
+                }
+            }
+            return execResult;
+        }
+        finally
+        {
+            if (tempParamVariants is not null)
+            {
+                foreach (OwnedVariant v in tempParamVariants)
+                {
+                    v.Dispose();
                 }
             }
         }
-        return execResult;
+    }
+
+    /// <summary>
+    /// Normalize an OLE DB <c>DBTYPE_DATE</c> parameter value the way ACE OLE DB's
+    /// <c>VariantTimeToSystemTime</c>/<c>SystemTimeToVariantTime</c> round-trip does
+    /// (r-wire/ado-command-parameters #268-#308, #592): rejects non-finite and dates outside
+    /// <c>[-657434, 2958465.999988426]</c>, rounds sub-second fractions to whole seconds, and normalizes
+    /// negative zero-day times (<c>-0.25 -> +0.25</c>).
+    /// </summary>
+    private static bool TryNormalizeOleDbDateParameter(double value, out double normalized)
+    {
+        normalized = 0.0;
+        if (!double.IsFinite(value))
+        {
+            return false;
+        }
+        double dayPart = Math.Truncate(value);
+        if (dayPart < -657434.0 || dayPart > 2958465.0)
+        {
+            return false;
+        }
+        double fracAbs = Math.Abs(value - dayPart);
+        long seconds = (long)Math.Round(fracAbs * 86400.0, MidpointRounding.AwayFromZero);
+        if (seconds >= 86400)
+        {
+            seconds = 0;
+            dayPart += 1.0;
+            if (dayPart > 2958465.0)
+            {
+                return false;
+            }
+        }
+        double timeFrac = seconds / 86400.0;
+        normalized = dayPart == 0.0
+            ? timeFrac
+            : dayPart < 0.0
+                ? dayPart - timeFrac
+                : dayPart + timeFrac;
+        return true;
     }
 
     protected override void OnFinalRelease()
@@ -857,6 +998,7 @@ internal sealed unsafe class ParameterObject : AdoObject
     private OwnedVariant _value = OwnedVariant.Empty();
     private short? _executedBoolValue;
     private bool _boolPoisoned;
+    private bool _pendingOversizeValue;
 
     public ParameterObject(string name, int type, int direction, int size, byte precision = 0, byte numericScale = 0, int attributes = 0)
         : base(Decl, Vtable, "ADODB.Parameter")
@@ -881,6 +1023,8 @@ internal sealed unsafe class ParameterObject : AdoObject
     public bool Appended { get; set; }
 
     internal OwnedVariant ValueVariant => _value;
+
+    internal bool HasPendingOversizeValue => _pendingOversizeValue;
 
     internal bool CheckAndMarkBoolReuseMismatch()
     {
@@ -931,6 +1075,7 @@ internal sealed unsafe class ParameterObject : AdoObject
         if (Type != type.Value)
         {
             ResetBoolExecutionState();
+            _pendingOversizeValue = false;
         }
         Type = type.Value;
         return CallResult.Nothing;
@@ -965,6 +1110,7 @@ internal sealed unsafe class ParameterObject : AdoObject
         }
         // r-ado-1b/param-mutate-after-append #41: Size is mutable after Append.
         Size = size.Value;
+        _pendingOversizeValue = false;
         return CallResult.Nothing;
     }
 
@@ -1040,9 +1186,23 @@ internal sealed unsafe class ParameterObject : AdoObject
         }
         if (Type is 204 or 205)
         {
-            // r-oledb-odbc/param-types-insert #31-#33: adVarBinary (204) / adLongVarBinary (205) accept VT_ARRAY|VT_UI1.
+            NativeVariant deref = ByRefValues.Dereference(cell);
+            // r-oledb-odbc/param-types-insert #31-#33, r-wire/ado-command-parameters #424-#476:
+            // adVarBinary (204) / adLongVarBinary (205) accept VT_ARRAY|VT_UI1 and VT_BSTR (raw UTF-16LE bytes, even-truncated).
             if (given == (VarType.Array | VarType.UI1))
             {
+                if (Type == 204 && Size > 0 && deref.Pointer != 0)
+                {
+                    (int Lower, int Count)[] shape = SafeArrays.Shape(deref.Pointer);
+                    if (shape.Length == 1 && shape[0].Count > Size)
+                    {
+                        if (ReferenceEquals(source, this))
+                        {
+                            _pendingOversizeValue = true;
+                        }
+                        return source.Fail(AdoErrors.WrongValueType); // r-wire/ado-command-parameters #436: 256 bytes into adVarBinary(255)
+                    }
+                }
                 OwnedVariant? copy = OwnedVariant.ChangeType(cell, given, SessionLocale.Lcid, out _);
                 if (copy is null)
                 {
@@ -1051,12 +1211,31 @@ internal sealed unsafe class ParameterObject : AdoObject
                 Replace(copy);
                 return CallResult.Nothing;
             }
+            if (given == VarType.Bstr)
+            {
+                ReadOnlySpan<byte> rawBytes = Bstrs.Bytes(deref.Pointer);
+                int evenLen = rawBytes.Length & ~1;
+                if (Type == 204 && Size > 0 && evenLen > Size)
+                {
+                    return source.Fail(AdoErrors.WrongValueType);
+                }
+                nint psa = SafeArrays.Create(VarType.UI1, (0, evenLen));
+                if (evenLen > 0)
+                {
+                    rawBytes[..evenLen].CopyTo(new Span<byte>(SafeArrays.ElementPointer(psa, 0), evenLen));
+                }
+                Replace(OwnedVariant.TakeArray(psa, VarType.UI1));
+                return CallResult.Nothing;
+            }
             return NotImplemented($"Parameter.Value of type {Type} with {given} (not asked)");
         }
-        if (AdoValues.VarTypeOf(Type) is not { } target)
+        if (AdoValues.VarTypeOf(Type) is not { } resolvedTarget)
         {
             return NotImplemented($"Parameter.Value of a type {Type} parameter (not asked)");
         }
+        // r-oledb-odbc/param-types-insert #166, r-wire/ado-command-parameters #19-#35:
+        // adUnsignedTinyInt (17) converts and stores Value as VT_I2 (accepting 256 and -1) and wraps to VT_UI1 at Execute.
+        VarType target = Type == 17 ? VarType.I2 : resolvedTarget;
         if (given == VarType.Empty)
         {
             // r-ado-1b/param-mutate-after-append #99, r-ado-1b/param-value-tag-matrix #196:
@@ -1069,10 +1248,14 @@ internal sealed unsafe class ParameterObject : AdoObject
         {
             if (hr == HResults.DISP_E_OVERFLOW)
             {
-                // r-fix-wire-ado/ado-command-parameters-fresh #23/#47/#71/#95:
-                // Parameter.Value overflow (I4 -> adSmallInt(2), R8 -> adInteger(3)) fails 0x8002000A Provider
-                // "Out of present range." (helpContext 1240640, IErrorInfo = _Parameter IID) and keeps previous Value.
-                if (ReferenceEquals(source, this) && ((Type == 2 && given == VarType.I4) || (Type == 3 && given == VarType.R8)))
+                // r-fix-wire-ado/ado-command-parameters-fresh #23/#47/#71/#95, r-wire/ado-command-parameters #151/#249:
+                // Parameter.Value overflow (I4 -> adSmallInt(2), R8 -> adInteger(3), R8 -> adSingle(4), R8 -> adCurrency(6))
+                // fails 0x8002000A Provider "Out of present range." (helpContext 1240640, IErrorInfo = _Parameter IID) and keeps previous Value.
+                if (ReferenceEquals(source, this)
+                    && ((Type == 2 && given == VarType.I4)
+                        || (Type == 3 && given == VarType.R8)
+                        || (Type == 4 && given == VarType.R8)
+                        || (Type == 6 && given == VarType.R8)))
                 {
                     return CallResult.Fail(AdoObject.ProviderFailure(AdoObject.HResultOutOfRange, "Out of present range.", source.Declaration.Iid));
                 }
@@ -1080,17 +1263,26 @@ internal sealed unsafe class ParameterObject : AdoObject
             }
             return source.Fail(AdoErrors.WrongValueType);
         }
-        if (Type == 17 && converted.Type == VarType.UI1)
+        if (target == VarType.Bstr && Type is 202 or 203)
         {
-            // r-oledb-odbc/param-types-insert #166: adUnsignedTinyInt (17) parameter reads back Value as VT_I2.
-            byte b = *(byte*)&converted.Pointer->Int64;
-            converted.Dispose();
-            converted = OwnedVariant.FromInt16(b);
+            // r-wire/ado-command-parameters #353/#356/#359/#393/#396/#408, #602/#612:
+            // odd-byte BSTRs on adVarWChar / adLongVarWChar drop their trailing odd byte.
+            ReadOnlySpan<byte> bstrBytes = Bstrs.Bytes(converted.Pointer->Pointer);
+            if ((bstrBytes.Length & 1) != 0)
+            {
+                OwnedVariant evenBstr = OwnedVariant.FromBstrBytes(bstrBytes[..(bstrBytes.Length & ~1)]);
+                converted.Dispose();
+                converted = evenBstr;
+            }
         }
-        if (target == VarType.Bstr && Type != 72 && Size > 0 && System.Runtime.InteropServices.Marshal.PtrToStringBSTR(converted.Pointer->Pointer).Length > Size)
+        if (target == VarType.Bstr && Type != 72 && Size > 0 && OleAut.SysStringLen(converted.Pointer->Pointer) > (uint)Size)
         {
+            if (ReferenceEquals(source, this) && Type == 202)
+            {
+                _pendingOversizeValue = true;
+            }
             converted.Dispose();
-            return source.Fail(AdoErrors.WrongValueType); // r-q-ado-misc: "abcdef" with Size 2, 60 characters with Size 50
+            return source.Fail(AdoErrors.WrongValueType); // r-q-ado-misc: "abcdef" with Size 2, 60 characters with Size 50; r-wire/ado-command-parameters #365
         }
         Replace(converted);
         return CallResult.Nothing;
@@ -1098,6 +1290,7 @@ internal sealed unsafe class ParameterObject : AdoObject
 
     private void Replace(OwnedVariant value)
     {
+        _pendingOversizeValue = false;
         _value.Dispose();
         _value = value;
     }

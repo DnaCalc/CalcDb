@@ -42,6 +42,8 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
     private bool _failedAddPut;
     private int _failedAddPutOrdinal = -1;
     private bool _failedAddPutRead;
+
+    internal bool IsFailedAddPutUnconsumed => _failedAddPut && !_failedAddPutRead;
     private bool _failedDelete;
     private bool _hasPendingDateTime2BstrPut;
     private bool _hasKeysetShapeMutated;
@@ -492,6 +494,43 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             }
             CaptureOriginalSnapshot(fromFrame: false);
             startedImplicitEdit = true;
+        }
+
+        if (_frame.Mode == EditMode.AddNew && _failedAddPut)
+        {
+            if (_failedAddPutRead)
+            {
+                refusal = Failure.NotModelled(
+                    "NotModelled.AdoPoisonedAddPutAfterRead",
+                    $"Field.Value put on '{col.Name}' after reading back a poisoned AddNew field has no retained ADO record");
+                return false;
+            }
+            // r-wire/ado-write-values #274-#383: after an engine put failure (such as 5004043) poisons an AddNew
+            // buffer, client-side conversion failures (such as non-hex VT_BSTR on FOle #383) still surface Provider
+            // 0x80040E21 (helpContext 1240640, Field IID), while recorded post-poison puts that pass client conversion
+            // fail ACE 3020 "Update or CancelUpdate without AddNew or Edit." on IID_IRowset ({0C733A7C-...}).
+            if (col.TypeCode is NativeTypes.Binary or NativeTypes.Ole && incoming.Type == VarType.Bstr)
+            {
+                if (!TryCoerceToBinaryVariant(col.TypeCode, in incoming, out OwnedVariant? discarded))
+                {
+                    providerError = AdoSqlErrors.MultipleStepOn(errorIid);
+                    return false;
+                }
+                discarded?.Dispose();
+                providerError = AdoSqlErrors.UpdateWithoutAddNewOrEditOnRowset();
+                return false;
+            }
+            if ((col.TypeCode == NativeTypes.Long && incoming.Type == VarType.I4)
+                || (col.TypeCode is NativeTypes.Text or NativeTypes.Memo && incoming.Type == VarType.Bstr)
+                || (col.TypeCode is NativeTypes.Binary or NativeTypes.Ole && incoming.Type == (VarType.Array | VarType.UI1)))
+            {
+                providerError = AdoSqlErrors.UpdateWithoutAddNewOrEditOnRowset();
+                return false;
+            }
+            refusal = Failure.NotModelled(
+                "NotModelled.AdoPoisonedAddPutConversion",
+                $"Field.Value put of {incoming.Type} into '{col.Name}' (type {col.TypeCode}) on a poisoned AddNew buffer has no retained ADO record");
+            return false;
         }
 
         if (col.TypeCode == NativeTypes.Text

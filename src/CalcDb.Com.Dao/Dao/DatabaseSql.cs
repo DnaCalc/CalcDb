@@ -214,8 +214,11 @@ internal static unsafe class SelectRoute
             {
                 return viewRefusal ?? Published(database, failure!);
             }
-            DerivedSourceSpec? derivedSpec = singleTableRowSelect && syntax.Where is null && !hasOrderBy
-                ? BuildDerivedSpec(plan, baseWhere: null, baseOrderBy: null)
+            string? pkAscOrderCol = singleTableRowSelect && syntax.Where is null && recordsetType == 2 && hasOrderBy
+                ? TryMatchSingleColumnAscPrimaryKey(database, plan, syntax.OrderBy, sql)
+                : null;
+            DerivedSourceSpec? derivedSpec = singleTableRowSelect && syntax.Where is null && (!hasOrderBy || pkAscOrderCol is not null)
+                ? BuildDerivedSpec(plan, baseWhere: null, baseOrderBy: null, pkAscOrderColumn: pkAscOrderCol)
                 : database.ReadOnly
                     ? BuildSubqueryDerivedSpec(plan, sql)
                     : null;
@@ -240,6 +243,48 @@ internal static unsafe class SelectRoute
         }
     }
 
+    private static string? TryMatchSingleColumnAscPrimaryKey(DatabaseObject database, BoundSelect plan, IReadOnlyList<OrderItem> orderBy, string sql)
+    {
+        if (orderBy.Count != 1 || orderBy[0].Descending || plan.Sources.Count != 1 || plan.Sources[0].Table is not { } table)
+        {
+            return null;
+        }
+        IndexDescriptorRules idxRules = database.Format.IndexDescriptor;
+        PhysicalIndex? pkPhys = null;
+        foreach (LogicalIndex li in table.LogicalIndexes)
+        {
+            if (li.IndexType == idxRules.PrimaryKeyType && li.PhysicalNumber >= 0 && li.PhysicalNumber < table.PhysicalIndexes.Count)
+            {
+                pkPhys = table.PhysicalIndexes[li.PhysicalNumber];
+                break;
+            }
+        }
+        if (pkPhys is null || pkPhys.Columns.Count != 1 || !pkPhys.Columns[0].Ascending || pkPhys.IgnoreNulls(idxRules))
+        {
+            return null;
+        }
+        int pkColNum = pkPhys.Columns[0].PhysicalNumber;
+        ColumnDescriptor? pkCol = null;
+        foreach (ColumnDescriptor col in table.Columns)
+        {
+            if (col.PhysicalNumber == pkColNum)
+            {
+                pkCol = col;
+                break;
+            }
+        }
+        if (pkCol is null)
+        {
+            return null;
+        }
+        string rawKey = orderBy[0].Expression.Text(sql).Trim();
+        if (rawKey.Length >= 2 && rawKey[0] == '[' && rawKey[^1] == ']')
+        {
+            rawKey = rawKey[1..^1];
+        }
+        return string.Equals(rawKey, pkCol.Name, StringComparison.OrdinalIgnoreCase) ? pkCol.Name : null;
+    }
+
     internal static DerivedSourceSpec? BuildSubqueryDerivedSpec(BoundSelect plan, string sql)
     {
         if (plan.Parameters.Count > 0 || plan.IsUnion || plan.IsCrosstab || plan.Columns.Count == 0)
@@ -255,13 +300,15 @@ internal static unsafe class SelectRoute
         return new DerivedSourceSpec("", string.Join(", ", cols), BaseWhere: null, BaseOrderBy: null, ParentSql: parentSql);
     }
 
-    internal static DerivedSourceSpec? BuildDerivedSpec(BoundSelect plan, string? baseWhere, string? baseOrderBy, bool hasOriginalWhere = false, bool hasOriginalOrderBy = false)
+    internal static DerivedSourceSpec? BuildDerivedSpec(BoundSelect plan, string? baseWhere, string? baseOrderBy, bool hasOriginalWhere = false, bool hasOriginalOrderBy = false, string? pkAscOrderColumn = null)
     {
         if (plan.Sources.Count != 1 || plan.Sources[0].Table is null || hasOriginalWhere || hasOriginalOrderBy)
         {
             return null;
         }
         var cols = new List<string>(plan.Columns.Count);
+        var projectedBaseCols = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        bool hasAlias = false;
         foreach (ResultColumn col in plan.Columns)
         {
             if (col.Origin != ColumnOrigin.BaseColumn || col.SourceColumn is not { SourceIndex: 0 } sc)
@@ -269,11 +316,18 @@ internal static unsafe class SelectRoute
                 return null;
             }
             string colName = sc.Column.Name;
-            cols.Add(string.Equals(col.Name, colName, StringComparison.OrdinalIgnoreCase)
-                ? $"[{colName}]"
-                : $"[{colName}] AS [{col.Name}]");
+            projectedBaseCols.Add(colName);
+            bool aliased = !string.Equals(col.Name, colName, StringComparison.OrdinalIgnoreCase);
+            hasAlias |= aliased;
+            cols.Add(aliased ? $"[{colName}] AS [{col.Name}]" : $"[{colName}]");
         }
-        return new DerivedSourceSpec(plan.Sources[0].TableName, string.Join(", ", cols), baseWhere, baseOrderBy);
+        if (hasAlias && pkAscOrderColumn is not null)
+        {
+            // Keep renamed/aliased single-table PK-ordered parents on the subquery path so aliases stay exact.
+            return null;
+        }
+        IReadOnlySet<string>? projectedColumns = projectedBaseCols.Count < plan.Sources[0].Table!.Columns.Count ? projectedBaseCols : null;
+        return new DerivedSourceSpec(plan.Sources[0].TableName, string.Join(", ", cols), baseWhere, baseOrderBy, ProjectedColumns: projectedColumns, PkAscOrderColumn: pkAscOrderColumn);
     }
 
     /// <summary>
@@ -337,7 +391,12 @@ internal static unsafe class SelectRoute
             (true, false) => trimmedFilter,
             (false, false) => $"({source.BaseWhere}) AND ({trimmedFilter})",
         };
-        string? combinedOrderBy = trimmedSort.Length > 0 ? trimmedSort : source.BaseOrderBy;
+        // When a Dynaset parent inherited single-column ascending PK order, keep ORDER BY omitted on Dynaset
+        // (SelectSingleDynaset streams via FilteredIndexScan in ascending PK order), and restore ORDER BY [pk]
+        // if the derived OpenRecordset requests Snapshot (4) or ForwardOnly (8).
+        string? combinedOrderBy = trimmedSort.Length > 0
+            ? trimmedSort
+            : source.BaseOrderBy ?? (recordsetType != 2 && source.PkAscOrderColumn is { } pkCol ? $"[{pkCol}]" : null);
 
         string fromClause = source.ParentSql is not null
             ? $"({source.ParentSql}) AS [__src]"
@@ -360,20 +419,24 @@ internal static unsafe class SelectRoute
         {
             return TryLinkedTargetFailure(database, failure!) ?? PublishedDerived(caller, failure!, trimmedFilter, trimmedSort);
         }
-        if (plan.Parameters.Count == 1)
+        int unprojectedColumnParams = source.ParentSql is null && source.ProjectedColumns is { } projectedSet && plan.Sources.Count == 1 && plan.Sources[0].Table is { } baseTable
+            ? CountUnprojectedBaseColumns(syntax, plan.Sources[0].TableName, baseTable, projectedSet, plan.Parameters)
+            : 0;
+        int totalParams = plan.Parameters.Count + unprojectedColumnParams;
+        if (totalParams == 1)
         {
-            // filter-sort-edit-errors-accdb, filter-sort-edit-errors-mdb calls 140, 157: single unknown column in
-            // Filter or Sort reports 3061 "Too few parameters. Expected 2."
+            // filter-sort-edit-errors-accdb, filter-sort-edit-errors-mdb calls 140, 157;
+            // r-expr-1b/route-recordset-filter-sort #40 (Format(D, '0') = '3'), #76 (DateDiff('d', DT, ...)), #161 (NoSuchField):
+            // single unknown or unprojected column in Filter or Sort reports 3061 "Too few parameters. Expected 2."
             plan.Dispose();
             return caller.Fail(3061, "Too few parameters. Expected 2.");
         }
-        if (plan.Parameters.Count > 1)
+        if (totalParams > 1)
         {
-            int count = plan.Parameters.Count;
             plan.Dispose();
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.DerivedOpenRecordsetParameters",
-                $"Recordset.OpenRecordset with {count} unbound parameters in Filter/Sort (only 1 is recorded)"));
+                $"Recordset.OpenRecordset with {totalParams} unbound parameters in Filter/Sort (only 1 is recorded)"));
         }
         foreach (SourceSlot slot in plan.Sources)
         {
@@ -396,6 +459,28 @@ internal static unsafe class SelectRoute
             {
                 return viewRefusal ?? PublishedDerived(caller, failure!, trimmedFilter, trimmedSort);
             }
+            if (cursor.FetchFailure is { } initFetch)
+            {
+                if (initFetch.IsNotModelled)
+                {
+                    return CallResult.Fail(Failure.NotModelled(initFetch.NotModelled!, initFetch.Message));
+                }
+                if (initFetch.Number is 94 or 3464)
+                {
+                    // r-expr-1b/route-recordset-filter-sort #82 (Filter = "Val(T) = 12"):
+                    // a Null argument or type mismatch error encountered before any row matches fails derived OpenRecordset with 3464.
+                    return caller.Fail(3464, "Data type mismatch in criteria expression.");
+                }
+                if (initFetch.Number == 11)
+                {
+                    // r-expr-1b/route-recordset-filter-sort #118 (Filter = "1/0 = 1"):
+                    // Division by zero at derived OpenRecordset fails DAO 11 ("Division by zero", no HelpFile, HelpContext -1).
+                    return caller.Fail(11, initFetch.Message);
+                }
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.DerivedWhereFailureAtOpen",
+                    $"Recordset.OpenRecordset WHERE row failure {initFetch.Number}: {initFetch.Message}"));
+            }
             if (hasOrderBy && recordsetType != 8 && !cursor.Eof)
             {
                 // filter-sort-openrs-read-accdb, filter-sort-openrs-read-mdb calls 37, 77, 106, 129, 148:
@@ -403,7 +488,7 @@ internal static unsafe class SelectRoute
                 cursor.MoveLast();
                 cursor.MoveFirst();
             }
-            var childSpec = new DerivedSourceSpec(source.TableName, source.SelectList, combinedWhere, combinedOrderBy, source.ParentSql);
+            var childSpec = new DerivedSourceSpec(source.TableName, source.SelectList, combinedWhere, combinedOrderBy, source.ParentSql, source.ProjectedColumns, trimmedSort.Length == 0 ? source.PkAscOrderColumn : null);
             var recordset = new SelectRecordsetObject(database, plan, cursor, recordsetType, singleTableRowSelect, hasOrderBy, snapshotView, snapshotOverlay, options, database.Engine.NextSequence(), joinKeys: null, hasGroupBy, childSpec, isDerived: true);
             if (recordsetType == 4)
             {
@@ -421,6 +506,80 @@ internal static unsafe class SelectRoute
                 snapshotOverlay?.Dispose();
                 snapshotView?.Dispose();
             }
+        }
+    }
+
+    private static int CountUnprojectedBaseColumns(SelectSyntax syntax, string tableName, TableDefinition baseTable, IReadOnlySet<string> projected, IReadOnlyList<CalcDb.Sql.QueryParameter> boundParameters)
+    {
+        var unprojected = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (ColumnDescriptor col in baseTable.Columns)
+        {
+            if (!projected.Contains(col.Name))
+            {
+                unprojected.Add(col.Name);
+            }
+        }
+        if (unprojected.Count == 0)
+        {
+            return 0;
+        }
+        var alreadyBound = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (CalcDb.Sql.QueryParameter qp in boundParameters)
+        {
+            string raw = qp.Name is ['[', .., ']'] ? qp.Name[1..^1] : qp.Name;
+            alreadyBound.Add(raw);
+        }
+        var found = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (syntax.Where?.Syntax.Root is { } whereRoot)
+        {
+            CollectUnprojectedNames(whereRoot, tableName, unprojected, alreadyBound, found);
+        }
+        foreach (OrderItem item in syntax.OrderBy)
+        {
+            if (item.Expression.Syntax.Root is { } orderRoot)
+            {
+                CollectUnprojectedNames(orderRoot, tableName, unprojected, alreadyBound, found);
+            }
+        }
+        return found.Count;
+    }
+
+    private static void CollectUnprojectedNames(CalcDb.Expressions.SyntaxNode node, string tableName, HashSet<string> unprojected, HashSet<string> alreadyBound, HashSet<string> found)
+    {
+        if (node.Kind == CalcDb.Expressions.SyntaxKind.Name && node.Text is { Length: > 0 } name)
+        {
+            int dot = name.LastIndexOf('.');
+            if (dot >= 0)
+            {
+                string qual = name[..dot].Trim();
+                if (qual.Length >= 2 && qual[0] == '[' && qual[^1] == ']')
+                {
+                    qual = qual[1..^1];
+                }
+                if (!string.Equals(qual, tableName, StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(qual, "__src", StringComparison.OrdinalIgnoreCase))
+                {
+                    return;
+                }
+            }
+            string leaf = dot >= 0 ? name[(dot + 1)..] : name;
+            if (unprojected.Contains(leaf) && !alreadyBound.Contains(name) && !alreadyBound.Contains(leaf))
+            {
+                found.Add(leaf);
+            }
+            return;
+        }
+        if (node.Left is { } left)
+        {
+            CollectUnprojectedNames(left, tableName, unprojected, alreadyBound, found);
+        }
+        if (node.Right is { } right)
+        {
+            CollectUnprojectedNames(right, tableName, unprojected, alreadyBound, found);
+        }
+        foreach (CalcDb.Expressions.SyntaxNode item in node.Items)
+        {
+            CollectUnprojectedNames(item, tableName, unprojected, alreadyBound, found);
         }
     }
 

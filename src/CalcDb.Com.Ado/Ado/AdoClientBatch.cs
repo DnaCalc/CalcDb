@@ -484,6 +484,9 @@ internal sealed unsafe class ClientRowBuffer
                 refusal = Failure.NotImplemented($"Client batch RowReader failure for '{tableName}': {tf?.Predicate}");
                 return null;
             }
+            // r-q36-publication-bytes/feff-*, r-wire/ado-command-parameters #359/#602 (row 812 [FF FE FD] -> ""):
+            // SQL SELECT client cursors round-trip uncompressed Text through ACE's compressed-text decode rules.
+            reader.QueryTextRoundTrip = true;
 
             int[] pkOrdinals = ResolvePrimaryKeyOrdinals(table, session.Format, columnMap);
             var rows = new List<ClientRow>(rowIds.Count);

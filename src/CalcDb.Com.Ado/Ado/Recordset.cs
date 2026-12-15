@@ -1785,6 +1785,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
     private AdoRecordCountSource _recordCountSource = AdoRecordCountSource.Select;
     private AdoSelectShape _selectShape = AdoSelectShape.PlainSingleTable;
     private bool _hasBookmarks;
+    private bool _schemaExactRecordCount;
     private int _supportedOptions;
     private bool _bof;
     private bool _eof;
@@ -2553,9 +2554,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
     /// <summary>
     /// Create an open read-only Recordset returned by <c>Connection.OpenSchema</c>
     /// (r-q54-excl-ddl-ix-cmd/ado-openschema-accdb, r-q54-excl-ddl-ix-cmd/ado-openschema-mdb: State=1, CursorType=3, LockType=1;
-    /// r-q-ado-misc/schema-ids-no-restrictions: RecordCount=-1).
+    /// r-q-ado-misc/schema-ids-no-restrictions: RecordCount is exact row count for adSchemaDBInfoKeywords(30)=67 and
+    /// adSchemaDBInfoLiterals(31)=16, and -1 for other schema rowsets).
     /// </summary>
-    public static RecordsetObject CreateOpenForSchema(ConnectionObject connection, MemoryRowSource rows)
+    public static RecordsetObject CreateOpenForSchema(ConnectionObject connection, MemoryRowSource rows, bool exactRecordCount = false)
     {
         var rs = new RecordsetObject();
         rs.SetActiveConnectionInternal(connection);
@@ -2563,6 +2565,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         rs._cursorLocation = connection.CursorLocationValue;
         rs._requestedCursorType = 3;
         rs._requestedLockType = 1;
+        rs._schemaExactRecordCount = exactRecordCount;
         rs.InstallOpenRows(
             rows,
             effectiveCursorType: 3,
@@ -3100,6 +3103,14 @@ internal sealed unsafe class RecordsetObject : AdoObject
 
         if (IsEditing)
         {
+            if (fieldMissing && ks is { IsFailedAddPutUnconsumed: true })
+            {
+                // r-wire/ado-write-values #273, #277..#381: calling AddNew() after a failed engine put poisoned
+                // the pending AddNew buffer fails ACE 3020 "Update or CancelUpdate without AddNew or Edit." on IID_IRowsetUpdate.
+                MappedProviderError addErr = AdoSqlErrors.UpdateWithoutAddNewOrEdit();
+                ReportProviderError(addErr);
+                return CallResult.Fail(addErr.ComFailure);
+            }
             return NotImplemented($"Recordset.AddNew while EditMode={ks!.EditModeValue} (implicit Update on AddNew is not recorded)");
         }
 
@@ -5672,7 +5683,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 "NotModelled.AdoDeferredRowErrorBookmarkOrCount",
                 "Reading RecordCount on a server static Recordset with deferred WHERE row errors has no retained ACE record"));
         }
-        int count = _hasBookmarks && ViewKnownCount >= 0 ? ViewKnownCount : -1;
+        int count = (_hasBookmarks || _schemaExactRecordCount) && ViewKnownCount >= 0 ? ViewKnownCount : -1;
         if (count > 0 && IsServerStaticBookmarkMode)
         {
             // r-fix-wire-ado/book-position-readback b3 #210-#241: reading RecordCount on a server static cursor
@@ -7767,6 +7778,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         _suspendedAfterForwardMoveLast = false;
         _position = 0;
         _hasBookmarks = false;
+        _schemaExactRecordCount = false;
         _supportedOptions = 0;
         _lastSavedFilePath = null;
         _lastSavedFormat = 0;

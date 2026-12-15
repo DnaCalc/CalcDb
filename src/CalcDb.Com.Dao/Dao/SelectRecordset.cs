@@ -17,7 +17,7 @@ namespace CalcDb.Com.Dao;
 
 internal readonly record struct JoinKeys(JoinKind Kind, string LeftColumn, string RightColumn);
 
-internal sealed record DerivedSourceSpec(string TableName, string SelectList, string? BaseWhere, string? BaseOrderBy, string? ParentSql = null);
+internal sealed record DerivedSourceSpec(string TableName, string SelectList, string? BaseWhere, string? BaseOrderBy, string? ParentSql = null, IReadOnlySet<string>? ProjectedColumns = null, string? PkAscOrderColumn = null);
 
 /// <summary>
 /// A Recordset (Recordset2) over a SELECT's result (W-06/parser-binder-scan; II-11 §1 ExecutionInstance, II-12 §10): the
@@ -3060,6 +3060,14 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     {
         if (Cursor.FetchFailure is { } fetch)
         {
+            if (_isDerived && !fetch.IsNotModelled && fetch.Phase == SqlPhase.Fetch && fetch.Number is 13 or 94 or 3464)
+            {
+                // r-expr-1b/route-recordset-filter-sort #47[0].3, #47[1].3, #47[2].3:
+                // per-row conversion/null error inside a derived Filter (CInt(T) = 7 on "abc", "", Null,
+                // emitted by CalcDb.Expressions in WHERE as SqlPhase.Fetch 3464/13/94) surfaces DAO 3071
+                // from DAO.Recordset while keeping the cursor on the prior matching row.
+                return Fail(3071, DaoErrors.ExpressionTooComplex);
+            }
             return CallResult.Fail(fetch.IsNotModelled ? Failure.NotModelled(fetch.NotModelled!, fetch.Message) : Failure.Dao(fetch.Number, Source, fetch.Message));
         }
         if (outcome is MoveOutcome.Moved or MoveOutcome.ReachedBoundary)
@@ -5765,13 +5773,11 @@ internal static unsafe class SqlResults
 
     private static CallResult CopyByteArray(nint source, string member)
     {
-        if (member == "Parameter.Value")
-        {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.ParameterByteArray", "Parameter.Value of a VT_ARRAY|VT_UI1 parameter (not recorded)"));
-        }
         if (source == 0)
         {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.SqlNullByteArray", $"{member} of a null VT_ARRAY|VT_UI1 pointer (not recorded)"));
+            // r-wire/param-select-binary #10 (qnpv.Value), #12[0].1[0].0 (f.Value), #67 (qopv.Value):
+            // a zero-length binary Parameter.Value / SELECT projection carries a null SAFEARRAY (VT_ARRAY|VT_UI1, pointer 0).
+            return CallResult.Of(OwnedVariant.TakeArray(0, VarType.UI1));
         }
         (int Lower, int Count)[] shape = SafeArrays.Shape(source);
         if (shape.Length != 1 || shape[0].Lower != 0 || shape[0].Count <= 0)

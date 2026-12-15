@@ -31,6 +31,9 @@ internal static class DaoErrors
     /// <summary>3271 (r-dao-1-err-1/boot-createworkspace: Workspaces.Append of a Workspace named "").</summary>
     public const string InvalidPropertyValue = "Invalid property value.";
 
+    /// <summary>3071 (r-expr-1b/route-recordset-filter-sort #47[0..2].3: per-row conversion/null error inside derived Filter).</summary>
+    public const string ExpressionTooComplex = "This expression is typed incorrectly, or it is too complex to be evaluated. For example, a numeric expression may contain too many complicated elements. Try simplifying the expression by assigning parts of the expression to variables.";
+
     /// <summary>3358 (R-DAO-1 DAO-META: Container and Document Permissions before a put; r-dao-1b/containers-members-each).</summary>
     public const string NoWorkgroupFile = "Cannot open the Microsoft Access database engine workgroup information file.";
 

@@ -250,7 +250,7 @@ internal static class AdoSqlErrors
         -105121349,
         AdoObject.IidRowsetUpdate);
 
-    /// <summary>Update after a failed engine Field.Value put inside AddNew (3020; r-oledb-odbc/update-errors #260-272).</summary>
+    /// <summary>Update or AddNew after a failed engine Field.Value put inside AddNew (3020 on IID_IRowsetUpdate; r-oledb-odbc/update-errors #260-272, r-wire/ado-write-values #272-#384).</summary>
     public static MappedProviderError UpdateWithoutAddNewOrEdit() => Make(
         AdoObject.HResultErrorsOccurred,
         "Update or CancelUpdate without AddNew or Edit.",
@@ -258,6 +258,15 @@ internal static class AdoSqlErrors
         "3020",
         -105383497,
         AdoObject.IidRowsetUpdate);
+
+    /// <summary>Field.Value put after a failed engine Field.Value put inside AddNew (3020 on IID_IRowset; r-wire/ado-write-values #274-#382).</summary>
+    public static MappedProviderError UpdateWithoutAddNewOrEditOnRowset() => Make(
+        AdoObject.HResultErrorsOccurred,
+        "Update or CancelUpdate without AddNew or Edit.",
+        5003020,
+        "3020",
+        -105383497,
+        AdoObject.IidRowset);
 
     /// <summary>Missing value in a Required field on server keyset Update (3314; r-oledb-odbc/update-errors #187-199).</summary>
     public static MappedProviderError RequiredOnRowset(string description) => Make(
@@ -451,6 +460,24 @@ internal static class AdoSqlErrors
         "",
         0,
         AdoObject.IidAccessor);
+
+    /// <summary>Command.Execute with non-finite float/double or out-of-range/infinite date parameter (r-wire/ado-command-parameters #134-#152, #192-#207, #278, #281, #302).</summary>
+    public static MappedProviderError MultipleStepOnCommand() => Make(
+        AdoObject.HResultErrorsOccurred,
+        AdoObject.MultipleStepDescription,
+        5000000,
+        "",
+        0,
+        AdoObject.IidCommand);
+
+    /// <summary>Command.Execute after an oversize adVarWChar or adVarBinary parameter put (3163 on IID_ICommand; r-wire/ado-command-parameters #366, #437).</summary>
+    public static MappedProviderError FieldTooSmallOnCommand() => Make(
+        AdoObject.HResultDataOverflow,
+        "The field is too small to accept the amount of data you attempted to add. Try inserting or pasting less data.",
+        5003163,
+        "3163",
+        -68551703,
+        AdoObject.IidCommand);
 
     /// <summary>Command.Execute parameter conversion mismatch on inline PARAMETERS query (r-oledb-odbc/param-order-binding #141).</summary>
     public static MappedProviderError UnspecifiedCommandError() => Make(

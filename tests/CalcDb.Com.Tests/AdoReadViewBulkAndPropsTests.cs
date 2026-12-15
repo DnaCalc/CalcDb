@@ -742,8 +742,8 @@ public sealed unsafe class AdoReadViewBulkAndPropsTests
         }
 
         // 3) evidence/r-wire/ado-getrows-tags on r-wire-dao.accdb:
-        //    Exact recorded SQL opens across all 13 typed bands; 12 succeed with exact VarTypes and byte arrays
-        //    (including FBin native type 9 and FOle native type 11), and FDec (precision-38) hits NotModelled.AdoPrecision38Decimal.
+        //    Exact recorded SQL opens across all 13 typed bands (including FBin native type 9, FOle native type 11,
+        //    and FDec precision-38 scale-0 client-cursor 32-bit shift at #134/#139).
         nint wCn = OpenAceConnection(wireDaoPath, mode: 1);
         try
         {
@@ -839,14 +839,34 @@ public sealed unsafe class AdoReadViewBulkAndPropsTests
                 Release(wRs);
             }
 
-            // evidence/r-wire/ado-getrows-tags opens FDec (precision 38/scale 0, row 1304 with non-zero High32/Mid32) via adCmdText SQL;
-            // AdoFields currently refuses non-Lo32 precision-38 Decimal values by name (NotModelled.AdoPrecision38Decimal).
+            // evidence/r-wire/ado-getrows-tags #133-#140: client-cursor FDec (precision 38/scale 0) succeeds and
+            // shifts 96-bit payloads left by 32 bits (1304 -> 79228162514264337589248983040, 1306 -> 0, 1309 -> 30064771072).
+            // Server-cursor non-Lo32 precision-38 Decimal stays refused by name (NotModelled.AdoPrecision38Decimal).
             nint sqlDecRs = New(OwnRecordset);
             Assert.Null(Put(sqlDecRs, "CursorLocation", 3).Failure);
-            Outcome decOpen = Call(sqlDecRs, "Open", "SELECT ID, FDec FROM W WHERE ID BETWEEN 1300 AND 1399 ORDER BY ID", new Dispatch(wCn), 3, 1, 1);
-            Assert.Equal(HResults.E_NOTIMPL, decOpen.Failure!.Value.Scode);
-            Assert.Contains("NotModelled.AdoPrecision38Decimal", decOpen.Failure!.Value.Description);
+            Assert.Null(Call(sqlDecRs, "Open", "SELECT ID, FDec FROM W WHERE ID BETWEEN 1300 AND 1399 ORDER BY ID", new Dispatch(wCn), 3, 1, 1).Failure);
+            object[,] decGrid = (object[,])Call(sqlDecRs, "GetRows", -1).Value!;
+            Assert.Equal(2, decGrid.GetLength(0));
+            Assert.Equal(10, decGrid.GetLength(1));
+            Assert.Same(DBNull.Value, decGrid[1, 0]);
+            Assert.Equal(79228162514264337589248983040m, (decimal)decGrid[1, 4]!);
+            Assert.Equal(0m, (decimal)decGrid[1, 6]!);
+            Assert.Equal(30064771072m, (decimal)decGrid[1, 9]!);
+            Assert.Null(Call(sqlDecRs, "Close").Failure);
             Release(sqlDecRs);
+
+            nint srvDecRs = New(OwnRecordset);
+            Assert.Null(Put(srvDecRs, "CursorLocation", 2).Failure);
+            Assert.Null(Call(srvDecRs, "Open", "SELECT ID, FDec FROM W WHERE ID = 1304", new Dispatch(wCn), 3, 1, 1).Failure);
+            nint srvFlds = (nint)Get(srvDecRs, "Fields")!;
+            nint srvFDec = (nint)Call(srvFlds, "Item", 1).Value!;
+            Outcome srvRead = TryGet(srvFDec, "Value");
+            Assert.Equal(HResults.E_NOTIMPL, srvRead.Failure!.Value.Scode);
+            Assert.Contains("NotModelled.AdoPrecision38Decimal", srvRead.Failure!.Value.Description);
+            Release(srvFDec);
+            Release(srvFlds);
+            Assert.Null(Call(srvDecRs, "Close").Failure);
+            Release(srvDecRs);
         }
         finally
         {

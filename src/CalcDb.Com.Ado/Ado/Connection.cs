@@ -3250,7 +3250,8 @@ internal sealed unsafe class ConnectionObject : AdoObject
         }
 
         ClearErrors();
-        RecordsetObject rs = RecordsetObject.CreateOpenForSchema(this, rows);
+        bool exactRecordCount = schemaId.Value is AdoSchema.AdSchemaDBInfoKeywords or AdoSchema.AdSchemaDBInfoLiterals;
+        RecordsetObject rs = RecordsetObject.CreateOpenForSchema(this, rows, exactRecordCount);
         CallResult result = Object(rs);
         rs.Release();
         return result;

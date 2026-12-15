@@ -439,8 +439,15 @@ internal static unsafe class AdoFieldValues
             case NativeKind.Text:
                 return OwnedVariant.FromText(v.Text ?? "");
             case NativeKind.Binary:
-            case NativeKind.LongBinary:
                 return v.Bytes is { Length: > 0 } bytes ? ByteArray(bytes) : OwnedVariant.Null();
+            case NativeKind.LongBinary:
+                // r-wire/ado-command-parameters #461/#632: non-null 0-byte LongBinary reads back as empty [0+0] byte array on client cursor;
+                // SQL NULL rows are NativeKind.Null and still return VT_NULL (r-ado-1b/fields-meta-mdb, r-wire/ado-getrows-tags #296).
+                return v.Bytes is { Length: > 0 } longBytes
+                    ? ByteArray(longBytes)
+                    : isClientCursor && v.Bytes is not null
+                        ? ByteArray([])
+                        : OwnedVariant.Null();
             case NativeKind.Guid:
                 return OwnedVariant.FromText(new Guid(v.Bytes!).ToString("B").ToUpperInvariant());
             case NativeKind.Decimal:
@@ -483,16 +490,23 @@ internal static unsafe class AdoFieldValues
         if (desc.IsBaseTableColumn && desc.BaseColumn is { CalculatedResultType: null, NumericPrecision: 38, NumericScale: 0 })
         {
             // r-ado-1b/fields-meta-mdb #202, 21[2].1[14].0 (server cursor preserves stored -0 sign 0x80) vs
-            // r-ado-1b/fields-meta-mdb 32[2].1[14].0 & r-str-ado-act/ado-rs-read-close 17[3].1[9].0
-            // (client Cursor Engine normalizes zero Decimal to positive sign 0x00).
-            if (d.High32 == 0 && (d.Low64 >> 32) == 0)
+            // r-ado-1b/fields-meta-mdb 32[2].1[14].0, r-str-ado-act/ado-rs-read-close 17[3].1[9].0, and
+            // r-wire/ado-getrows-tags #139 (client Cursor Engine normalizes zero Decimal to positive sign 0x00
+            // and shifts 96-bit Precision-38 Scale-0 payloads left by 32 bits: Hi32 <- Mid32, Mid32 <- Lo32, Lo32 <- 0).
+            if (isClientCursor && (d.Magnitude >> 96) == UInt128.Zero)
             {
-                bool negative = isClientCursor ? (d.Negative && d.Low64 != 0) : d.Negative;
-                return OwnedVariant.FromDecimal(new DecimalValue(0, negative, 0, (d.Low64 & 0xFFFF_FFFFUL) << 32));
+                uint outHi32 = (uint)(d.Low64 >> 32);
+                ulong outLow64 = (d.Low64 & 0xFFFF_FFFFUL) << 32;
+                bool negative = d.Negative && (outHi32 != 0 || outLow64 != 0);
+                return OwnedVariant.FromDecimal(new DecimalValue(0, negative, outHi32, outLow64));
+            }
+            if (!isClientCursor && d.High32 == 0 && (d.Low64 >> 32) == 0)
+            {
+                return OwnedVariant.FromDecimal(new DecimalValue(0, d.Negative, 0, (d.Low64 & 0xFFFF_FFFFUL) << 32));
             }
             refusal = Failure.NotModelled(
                 "NotModelled.AdoPrecision38Decimal",
-                $"ADO Field.Value of Precision-38 Decimal with High32={d.High32} Mid32={d.Low64 >> 32} (only Lo32-only values are recorded)");
+                $"ADO Field.Value of Precision-38 Decimal with High32={d.High32} Mid32={d.Low64 >> 32} (server cursor non-Lo32 and >96-bit magnitudes are not recorded)");
             return null;
         }
         if (desc.IsBaseTableColumn && desc.BaseColumn is { CalculatedResultType: null, NumericPrecision: > 28 })
@@ -660,9 +674,13 @@ internal static unsafe class AdoFieldValues
                     return OwnedVariant.Null();
                 }
                 (int lower, int count) = SafeArrays.Shape(psa)[0];
-                if (count <= 0)
+                if (count < 0)
                 {
                     return OwnedVariant.Null();
+                }
+                if (count == 0)
+                {
+                    return ByteArray([]);
                 }
                 byte[] copy = new Span<byte>(SafeArrays.ElementPointer(psa, lower), count).ToArray();
                 return ByteArray(copy);
@@ -709,7 +727,10 @@ internal static unsafe class AdoFieldValues
     private static OwnedVariant ByteArray(byte[] bytes)
     {
         nint array = SafeArrays.Create(VarType.UI1, (0, bytes.Length));
-        bytes.CopyTo(new Span<byte>(SafeArrays.ElementPointer(array, 0), bytes.Length));
+        if (bytes.Length > 0)
+        {
+            bytes.CopyTo(new Span<byte>(SafeArrays.ElementPointer(array, 0), bytes.Length));
+        }
         return OwnedVariant.TakeArray(array, VarType.UI1);
     }
 }
